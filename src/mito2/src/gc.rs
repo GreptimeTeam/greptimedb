@@ -34,6 +34,7 @@ use object_store::services::{GCS_SCHEME, MEMORY_SCHEME, OSS_SCHEME, S3_SCHEME};
 use object_store::{Entry, ErrorKind, Lister, ObjectStore};
 use serde::{Deserialize, Serialize};
 use snafu::{ResultExt as _, ensure};
+use store_api::ManifestVersion;
 use store_api::storage::{FileId, FileRef, FileRefsManifest, GcReport, IndexVersion, RegionId};
 use tokio::sync::{OwnedSemaphorePermit, TryAcquireError};
 use tokio_stream::StreamExt;
@@ -51,7 +52,7 @@ use crate::metrics::{
     GC_DELETE_FILE_CNT, GC_DURATION_SECONDS, GC_ERRORS_TOTAL, GC_FILES_DELETED_TOTAL,
     GC_ORPHANED_INDEX_FILES, GC_RUNS_TOTAL, GC_SKIPPED_UNPARSABLE_FILES,
 };
-use crate::region::{MitoRegionRef, RegionRoleState};
+use crate::region::{MitoRegionRef, RegionState};
 use crate::sst::file::{RegionFileId, RegionIndexId, delete_files, delete_indexes};
 use crate::sst::location::SstObjectType;
 use crate::sst::location::{self};
@@ -67,7 +68,6 @@ fn should_delete_file(
     is_in_tmp_ref: bool,
     is_linger: bool,
     is_eligible_for_delete: bool,
-    is_region_dropped: bool,
     entry: &Entry,
     unknown_file_may_linger_until: chrono::DateTime<chrono::Utc>,
 ) -> bool {
@@ -80,17 +80,9 @@ fn should_delete_file(
         return is_eligible_for_delete;
     }
 
-    // Unknown file: not in manifest, tmp_ref, or known removed records.
-    // For dropped regions, unknown files not protected by manifest/tmp refs/cross-region refs
-    // are deleted immediately. This relies on meta collecting FileRefsManifest from related
-    // active regions before issuing dropped-region GC; preserving young unknown files would
-    // also require keeping the table_repart tombstone for retry.
-    // For active/open regions, only delete if the object's last-modified time exceeds the
+    // Unknown file: not in manifest, tmp_ref, or known removed records. Only
+    // delete if the object's last-modified time exceeds the
     // unknown_file_lingering_time TTL.
-    if is_region_dropped {
-        return true;
-    }
-
     entry
         .metadata()
         .last_modified()
@@ -118,7 +110,6 @@ fn is_deferred_unknown_file(
     is_in_tmp_ref: bool,
     is_linger: bool,
     is_eligible_for_delete: bool,
-    is_region_dropped: bool,
     entry: &Entry,
     unknown_file_may_linger_until: chrono::DateTime<chrono::Utc>,
 ) -> bool {
@@ -129,7 +120,6 @@ fn is_deferred_unknown_file(
             is_in_tmp_ref,
             is_linger,
             is_eligible_for_delete,
-            is_region_dropped,
             entry,
             unknown_file_may_linger_until,
         )
@@ -148,6 +138,30 @@ pub struct DeletableFiles {
     /// An unknown object was withheld by the young-object rule and needs a later
     /// pass.
     pub deferred_unknown: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct DeletedFileCounts {
+    narthex: u64,
+    parquet: u64,
+    index: u64,
+}
+
+impl DeletedFileCounts {
+    fn inc_metrics(self) {
+        for (label, count) in [
+            ("narthex", self.narthex),
+            ("parquet", self.parquet),
+            ("index", self.index),
+        ] {
+            if count > 0 {
+                GC_FILES_DELETED_TOTAL
+                    .with_label_values(&[label])
+                    .inc_by(count);
+                GC_DELETE_FILE_CNT.inc_by(count);
+            }
+        }
+    }
 }
 
 /// Limit the amount of concurrent GC jobs on the datanode
@@ -270,6 +284,9 @@ pub struct LocalGcWorker {
     /// The region hook (if any), fired via `on_region_gc` after each GC pass so
     /// extensions with sidecar files outside the mito2 region dir can clean up.
     pub(crate) hook: Option<RegionHookRef>,
+    /// Test override for [`NARTHEX_GC_BATCH_SIZE`].
+    #[cfg(test)]
+    narthex_gc_batch_size: usize,
 }
 
 pub struct ManifestOpenConfig {
@@ -285,6 +302,13 @@ impl From<MitoConfig> for ManifestOpenConfig {
         }
     }
 }
+
+// Each artifact can issue two recursive directory deletes. Bound the fan-out
+// per job independently of the number of files retired by the region.
+const NARTHEX_DELETE_CONCURRENCY: usize = 8;
+// Clearing a batch scans the current removal list under the manifest lock.
+// Amortize that cost without waiting for a million-file pass to finish.
+const NARTHEX_GC_BATCH_SIZE: usize = 32 * 1024;
 
 impl LocalGcWorker {
     /// Create a new LocalGcWorker, with `regions_to_gc` regions to GC.
@@ -328,6 +352,8 @@ impl LocalGcWorker {
             _permit: permit,
             full_file_listing,
             hook,
+            #[cfg(test)]
+            narthex_gc_batch_size: NARTHEX_GC_BATCH_SIZE,
         })
     }
 
@@ -368,9 +394,7 @@ impl LocalGcWorker {
         let tmp_ref_files = self.read_tmp_ref_files().await?;
         for (region_id, region) in &self.regions {
             let per_region_time = std::time::Instant::now();
-            if region.as_ref().map(|r| r.manifest_ctx.current_state())
-                == Some(RegionRoleState::Follower)
-            {
+            if region.as_ref().is_some_and(|r| r.is_follower()) {
                 return UnexpectedSnafu {
                     reason: format!(
                         "Region {} is in Follower state, should not run GC on follower regions",
@@ -392,6 +416,7 @@ impl LocalGcWorker {
                 snapshot_changed,
                 completed,
             } = outcome;
+            let acknowledged = !removed_files.is_empty();
             let index_files = removed_files
                 .iter()
                 .filter_map(|f| f.index_version().map(|v| (f.file_id(), v)))
@@ -405,15 +430,19 @@ impl LocalGcWorker {
                 .collect();
             // Don't acknowledge the region as processed until extension cleanup
             // succeeds and the snapshot recheck allows deletion; retry it next
-            // pass instead.
-            if extension_cleanup_failed || snapshot_changed {
+            // pass instead. Files already deleted this pass stay reported: a fast
+            // Narthex batch prefix acknowledged by the hook and manifest clear, or
+            // a dropped region's batch while younger objects defer the region.
+            let retry = extension_cleanup_failed || snapshot_changed;
+            if retry {
                 need_retry_regions.insert(*region_id);
-            } else {
+            }
+            if !retry || acknowledged {
                 deleted_files.insert(*region_id, data_files);
                 deleted_indexes.insert(*region_id, index_files);
-                if completed {
-                    processed_regions.insert(*region_id);
-                }
+            }
+            if !retry && completed {
+                processed_regions.insert(*region_id);
             }
             debug!(
                 "GC for region {} took {} secs.",
@@ -440,14 +469,17 @@ impl LocalGcWorker {
 /// An entry safety skip is neither completed nor retried; other unfinished
 /// work is retried through `extension_cleanup_failed` or `snapshot_changed`.
 pub(crate) struct RegionGcOutcome {
-    /// Files physically deleted this pass.
+    /// Files acknowledged as removed this pass, and safe to report as deleted.
+    /// A dropped region reports its deleted files even when it retries for
+    /// younger objects, since a later listing cannot recover their IDs.
     pub removed_files: Vec<RemovedFile>,
     /// `true` when the pass is not settled and the caller must retry the region
     /// next pass: a registered extension's `on_region_gc` returned `Err`, the
     /// protection snapshot changed, a narthex artifact directory still holds
     /// objects this pass did not judge, an open region has no collected
-    /// manifest version, or a dropped region's directory holds an SST object
-    /// written after the listing.
+    /// manifest version, or a dropped region still holds an unknown object
+    /// withheld by the young-object rule or an SST object written after the
+    /// listing.
     pub extension_cleanup_failed: bool,
     /// `true` if the manifest snapshot or leadership changed before deletion;
     /// the caller retries the region next pass.
@@ -503,7 +535,7 @@ impl LocalGcWorker {
         );
 
         let manifest = if let Some(region) = &region {
-            let manager = region.manifest_ctx.manifest_manager.read().await;
+            let manager = region.region_ctx.manifest_manager.read().await;
             let manifest = manager.manifest();
             // If the manifest version does not match, skip GC for this region to avoid deleting files that are still in use.
             let file_ref_manifest_version = self
@@ -617,8 +649,6 @@ impl LocalGcWorker {
             })
             .unwrap_or_default();
 
-        let is_region_dropped = region.is_none();
-
         let in_tmp_ref = tmp_ref_files
             .iter()
             .map(|file_ref| (file_ref.file_id, file_ref.index_version))
@@ -631,7 +661,6 @@ impl LocalGcWorker {
         } = self
             .list_to_be_deleted_files(
                 region_id,
-                is_region_dropped,
                 &in_manifest,
                 &in_tmp_ref,
                 recently_removed_files,
@@ -662,23 +691,33 @@ impl LocalGcWorker {
             region_id
         );
 
-        let _delete_timer = GC_DURATION_SECONDS
-            .with_label_values(&["delete_files"])
-            .start_timer();
-        // The manifest snapshot is taken before the object listing, so an
-        // ingestion (for example `/v1/sst/ingest`) can commit an SST while we
-        // list. Recheck the snapshot once more without holding the manifest
-        // lock across remote deletion. An empty candidate set takes neither the
-        // lock nor the recheck.
+        if !self.full_file_listing
+            && let (Some(live), Some(snapshot)) = (&region, &manifest)
+            && deletable_files
+                .iter()
+                .any(|f| matches!(f, RemovedFile::Narthex(_)))
+        {
+            return self
+                .delete_narthex_batches(
+                    live,
+                    snapshot.manifest_version,
+                    deletable_files,
+                    self.narthex_gc_batch_size(),
+                )
+                .await;
+        }
+
+        // An ingestion can commit an SST while we list. Never hold the manifest
+        // lock across remote deletion.
         let snapshot_changed = !deletable_files.is_empty()
             && if let (Some(region), Some(snapshot)) = (&region, &manifest) {
-                let manifest_guard = region.manifest_ctx.manifest_manager.read().await;
-                manifest_guard.is_stopped()
-                    || manifest_guard.manifest().manifest_version != snapshot.manifest_version
-                    || !matches!(region.state(), RegionRoleState::Leader(_))
+                Self::snapshot_changed(region, snapshot.manifest_version).await
             } else {
                 false
             };
+        let delete_timer = GC_DURATION_SECONDS
+            .with_label_values(&["delete_files"])
+            .start_timer();
         let narthex_cleanup_pending = if snapshot_changed {
             debug!(
                 "gc: region {} changed after the manifest snapshot, deferring deletion",
@@ -687,8 +726,8 @@ impl LocalGcWorker {
             deletable_files.clear();
             false
         } else {
-            let pending = self
-                .delete_files(region_id, &deletable_files, &narthex_parts)
+            let (pending, _) = self
+                .delete_files(region_id, &deletable_files, &narthex_parts, false)
                 .await?;
             if pending {
                 info!(
@@ -705,6 +744,8 @@ impl LocalGcWorker {
             pending
         };
 
+        drop(delete_timer);
+
         // Nothing else reclaims the manifest and the drop marker of a dropped region. Remove the
         // directory before notifying extensions, which may check whether it is gone. A
         // referenced SST keeps it until the pass after the reference goes away. The recursive
@@ -712,7 +753,9 @@ impl LocalGcWorker {
         // publishes Parquet files here, and it publishes none once it enters staging, so such a
         // file is referenced by no region.
         let mut dropped_dir_pending = false;
-        if region.is_none() {
+        // Removing the directory would also delete unknown objects this pass
+        // withheld by the young-object rule.
+        if region.is_none() && !deferred_unknown_files {
             let region_dir = self.access_layer.build_region_dir(region_id);
             if !remove_region_dir_once(&region_dir, self.access_layer.object_store(), false).await?
                 && tmp_ref_files.is_empty()
@@ -729,6 +772,120 @@ impl LocalGcWorker {
             }
         }
 
+        let hook_failed = self
+            .finish_gc_batch(region_id, region.as_ref(), &deletable_files)
+            .await?;
+
+        // A dropped region is rediscovered only through its meta-srv tombstone.
+        // Young unknown objects must keep that tombstone (retry) until they are
+        // actually reclaimed; reporting success here would let the procedure drop
+        // the tombstone and leak them. Hook-protected candidates no longer appear
+        // here since the pre-pass protection filtering was removed on main.
+        let dropped_files_deferred = region.is_none() && deferred_unknown_files;
+        let retry =
+            hook_failed || dropped_files_deferred || narthex_cleanup_pending || dropped_dir_pending;
+
+        // A later listing cannot recover deleted Parquet or index IDs. For a
+        // dropped region, keep reporting them even if a Narthex directory still
+        // has unjudged parts. The pending flag covers the whole Narthex batch,
+        // so we cannot tell which artifact IDs are safe to acknowledge.
+        if region.is_none() && narthex_cleanup_pending {
+            deletable_files.retain(|file| !matches!(file, RemovedFile::Narthex(_)));
+        }
+        let report_deleted =
+            !snapshot_changed && !hook_failed && (region.is_none() || !narthex_cleanup_pending);
+
+        Ok(RegionGcOutcome {
+            removed_files: if report_deleted {
+                deletable_files
+            } else {
+                vec![]
+            },
+            extension_cleanup_failed: retry,
+            snapshot_changed,
+            completed: true,
+        })
+    }
+
+    fn narthex_gc_batch_size(&self) -> usize {
+        #[cfg(test)]
+        {
+            self.narthex_gc_batch_size
+        }
+        #[cfg(not(test))]
+        {
+            NARTHEX_GC_BATCH_SIZE
+        }
+    }
+
+    async fn snapshot_changed(region: &MitoRegionRef, version: ManifestVersion) -> bool {
+        let manager = region.region_ctx.manifest_manager.read().await;
+        manager.is_stopped()
+            || manager.manifest().manifest_version != version
+            || !matches!(region.state(), RegionState::Leader(_))
+    }
+
+    // Only live, manifest-tracked Narthex GC can acknowledge progress in chunks.
+    // Full listings need a single extension reconciliation after the full inventory.
+    async fn delete_narthex_batches(
+        &self,
+        region: &MitoRegionRef,
+        snapshot_version: ManifestVersion,
+        files: Vec<RemovedFile>,
+        batch_size: usize,
+    ) -> Result<RegionGcOutcome> {
+        let region_id = region.region_id();
+        let mut done = 0;
+        let parts = NarthexParts::new();
+        for batch in files.chunks(batch_size) {
+            // A later candidate may have become live during deletion or the hook.
+            // Clearing completed batches does not advance the manifest version.
+            if Self::snapshot_changed(region, snapshot_version).await {
+                return Ok(RegionGcOutcome {
+                    removed_files: files.into_iter().take(done).collect(),
+                    extension_cleanup_failed: false,
+                    snapshot_changed: true,
+                    completed: false,
+                });
+            }
+            let start = std::time::Instant::now();
+            let timer = GC_DURATION_SECONDS
+                .with_label_values(&["delete_files"])
+                .start_timer();
+            let (_, counts) = self.delete_files(region_id, batch, &parts, true).await?;
+            drop(timer);
+            if self.finish_gc_batch(region_id, Some(region), batch).await? {
+                return Ok(RegionGcOutcome {
+                    removed_files: files.into_iter().take(done).collect(),
+                    extension_cleanup_failed: true,
+                    snapshot_changed: false,
+                    completed: false,
+                });
+            }
+            counts.inc_metrics();
+            done += batch.len();
+            info!(
+                "Narthex GC region {region_id} cleared {done}/{} records, batch {} in {:.3}s",
+                files.len(),
+                batch.len(),
+                start.elapsed().as_secs_f64()
+            );
+        }
+        Ok(RegionGcOutcome {
+            removed_files: files,
+            extension_cleanup_failed: false,
+            snapshot_changed: false,
+            completed: true,
+        })
+    }
+
+    /// Returns true if extension cleanup failed and the batch must be retried.
+    async fn finish_gc_batch(
+        &self,
+        region_id: RegionId,
+        region: Option<&MitoRegionRef>,
+        deletable_files: &[RemovedFile],
+    ) -> Result<bool> {
         // Notify extensions so they can clean up sidecar files. Fire when there
         // are removed files, or on a full-listing pass (lets extensions reconcile
         // orphans even when mito deleted nothing). Cleanup is always scoped to
@@ -736,15 +893,15 @@ impl LocalGcWorker {
         let extension_cleanup_failed = if let Some(hook) = &self.hook
             && (!deletable_files.is_empty() || self.full_file_listing)
         {
-            let region_metadata = region.as_ref().map(|r| r.metadata());
+            let region_metadata = region.map(|r| r.metadata());
             let result = hook
                 .on_region_gc(
                     region_id,
                     region_metadata.as_ref(),
                     &self.access_layer,
                     &RegionGcInfo {
-                        removed_files: &deletable_files,
-                        is_region_dropped,
+                        removed_files: deletable_files,
+                        is_region_dropped: region.is_none(),
                         full_file_listing: self.full_file_listing,
                     },
                 )
@@ -766,30 +923,15 @@ impl LocalGcWorker {
         // Defer clearing the manifest tracking until the extension succeeds, so
         // a failed live-region cleanup is replayed next pass. (Dropped regions
         // have no manifest.)
-        if !extension_cleanup_failed && let Some(region) = &region {
+        if !extension_cleanup_failed && let Some(region) = region {
             let _update_timer = GC_DURATION_SECONDS
                 .with_label_values(&["update_manifest"])
                 .start_timer();
-            self.update_manifest_removed_files(region, deletable_files.clone())
+            self.update_manifest_removed_files(region, deletable_files.to_vec())
                 .await?;
         }
 
-        // A dropped region is rediscovered only through its meta-srv tombstone.
-        // Young unknown objects must keep that tombstone (retry) until they are
-        // actually reclaimed; reporting success here would let the procedure drop
-        // the tombstone and leak them. Hook-protected candidates no longer appear
-        // here since the pre-pass protection filtering was removed on main.
-        let dropped_files_deferred = region.is_none() && deferred_unknown_files;
-
-        Ok(RegionGcOutcome {
-            removed_files: deletable_files,
-            extension_cleanup_failed: extension_cleanup_failed
-                || dropped_files_deferred
-                || narthex_cleanup_pending
-                || dropped_dir_pending,
-            snapshot_changed,
-            completed: true,
-        })
+        Ok(extension_cleanup_failed)
     }
 
     /// Whether `region_dir` holds a Parquet or narthex object that a full listing judges.
@@ -811,7 +953,7 @@ impl LocalGcWorker {
                     == Some(region_dir.trim_start_matches('/'))
                     && matches!(
                         location::parse_sst_object_path(entry.name()),
-                        Ok((file_id, SstObjectType::Parquet)) if entry.name() == format!("{file_id}.parquet")
+                        Ok((file_id, SstObjectType::Parquet)) if entry.name() == location::sst_file_name(file_id)
                     )
             };
             if listed {
@@ -823,7 +965,9 @@ impl LocalGcWorker {
 
     /// Deletes `removed_files` and reclaims their narthex artifacts.
     ///
-    /// Returns whether a narthex artifact still needs a later pass to reclaim it.
+    /// Returns whether a narthex artifact still needs a later pass to reclaim it
+    /// and the deletion counts. With `defer_metrics`, the caller records the
+    /// counts itself once it acknowledges the batch.
     #[common_telemetry::tracing::instrument(
         skip_all,
         fields(region_id = %region_id, removed_file_count = removed_files.len())
@@ -833,7 +977,8 @@ impl LocalGcWorker {
         region_id: RegionId,
         removed_files: &[RemovedFile],
         narthex_parts: &NarthexParts,
-    ) -> Result<bool> {
+        defer_metrics: bool,
+    ) -> Result<(bool, DeletedFileCounts)> {
         let mut index_ids = vec![];
         let file_pairs = removed_files
             .iter()
@@ -857,67 +1002,93 @@ impl LocalGcWorker {
         )
         .await?;
 
+        let mut ids = removed_files.iter().filter_map(|f| match f {
+            RemovedFile::Narthex(id) => Some(*id),
+            _ => None,
+        });
         let mut narthex_cleanup_pending = false;
-        for removed in removed_files {
-            if let RemovedFile::Narthex(id) = removed {
-                match narthex_parts.get(id) {
-                    Some(directories) => {
-                        for (dir, parts) in directories {
-                            match self
-                                .access_layer
-                                .delete_narthex_artifact_parts(dir, parts)
-                                .await?
-                            {
-                                NarthexDirCleanup::Removed => {
-                                    debug!(
-                                        "Deleted Narthex directory {dir} for region {region_id}"
-                                    );
-                                }
-                                NarthexDirCleanup::Pending => narthex_cleanup_pending = true,
-                            }
-                        }
-                    }
-                    // Fast mode has no listing snapshot and only reclaims artifacts
-                    // past their lingering time, so no writer appends here. Their
-                    // individually cached objects age out with the generation.
-                    None if !self.full_file_listing => {
-                        self.access_layer
-                            .delete_narthex_artifact(region_id, *id)
-                            .await?;
-                        debug!("Deleted Narthex artifact {id} for region {region_id}");
-                    }
-                    None => {
-                        return UnexpectedSnafu {
-                            reason: format!("Missing GC inventory for Narthex artifact {id}"),
-                        }
-                        .fail();
-                    }
-                }
+        let mut counts = DeletedFileCounts {
+            parquet: file_pairs.len() as u64,
+            ..Default::default()
+        };
+        let mut deletes = futures::stream::FuturesUnordered::new();
+        loop {
+            while deletes.len() < NARTHEX_DELETE_CONCURRENCY {
+                let Some(id) = ids.next() else { break };
+                deletes.push(self.delete_narthex_id(region_id, id, narthex_parts));
+            }
+            let Some(result) = deletes.next().await else {
+                break;
+            };
+            if result? {
+                narthex_cleanup_pending = true;
+            } else {
+                counts.narthex += 1;
             }
         }
-
-        if !file_pairs.is_empty() {
-            let deleted_count = file_pairs.len() as u64;
-            GC_FILES_DELETED_TOTAL
-                .with_label_values(&["parquet"])
-                .inc_by(deleted_count);
-            GC_DELETE_FILE_CNT.inc_by(deleted_count);
+        if !defer_metrics {
+            counts.inc_metrics();
         }
 
         if !index_ids.is_empty() {
-            let deleted_count = index_ids.len() as u64;
             delete_indexes(&index_ids, &self.access_layer, &self.cache_manager)
                 .await
                 .inspect_err(|_| {
                     GC_ERRORS_TOTAL.with_label_values(&["delete_failed"]).inc();
                 })?;
-            GC_FILES_DELETED_TOTAL
-                .with_label_values(&["index"])
-                .inc_by(deleted_count);
-            GC_DELETE_FILE_CNT.inc_by(deleted_count);
+            counts.index = index_ids.len() as u64;
+            if !defer_metrics {
+                DeletedFileCounts {
+                    index: counts.index,
+                    ..Default::default()
+                }
+                .inc_metrics();
+            }
         }
 
-        Ok(narthex_cleanup_pending)
+        Ok((narthex_cleanup_pending, counts))
+    }
+
+    /// A full listing must only remove the parts it actually inspected.
+    async fn delete_narthex_id(
+        &self,
+        region_id: RegionId,
+        id: FileId,
+        narthex_parts: &NarthexParts,
+    ) -> Result<bool> {
+        let mut pending = false;
+        match narthex_parts.get(&id) {
+            Some(directories) => {
+                for (dir, parts) in directories {
+                    match self
+                        .access_layer
+                        .delete_narthex_artifact_parts(dir, parts)
+                        .await?
+                    {
+                        NarthexDirCleanup::Removed => {
+                            debug!("Deleted Narthex directory {dir} for region {region_id}");
+                        }
+                        NarthexDirCleanup::Pending => pending = true,
+                    }
+                }
+            }
+            // Fast mode has no listing snapshot and only reclaims artifacts
+            // past their lingering time, so no writer appends here. Their
+            // individually cached objects age out with the generation.
+            None if !self.full_file_listing => {
+                self.access_layer
+                    .delete_narthex_artifact(region_id, id)
+                    .await?;
+                debug!("Deleted Narthex artifact {id} for region {region_id}");
+            }
+            None => {
+                return UnexpectedSnafu {
+                    reason: format!("Missing GC inventory for Narthex artifact {id}"),
+                }
+                .fail();
+            }
+        }
+        Ok(pending)
     }
 
     /// Update region manifest for clear the actually deleted files
@@ -936,7 +1107,7 @@ impl LocalGcWorker {
             region.region_id()
         );
 
-        let mut manager = region.manifest_ctx.manifest_manager.write().await;
+        let mut manager = region.region_ctx.manifest_manager.write().await;
         let cnt = deleted_files.len();
         manager.clear_deleted_files(deleted_files);
         debug!(
@@ -1184,7 +1355,6 @@ impl LocalGcWorker {
     fn filter_deletable_files(
         &self,
         region_id: RegionId,
-        is_region_dropped: bool,
         entries: Vec<Entry>,
         in_manifest: &HashMap<FileId, Option<IndexVersion>>,
         in_tmp_ref: &HashSet<(FileId, Option<IndexVersion>)>,
@@ -1238,7 +1408,6 @@ impl LocalGcWorker {
                     in_tmp_ref,
                     linger,
                     eligible,
-                    is_region_dropped,
                     &entry,
                     unknown_file_may_linger_until,
                 );
@@ -1247,7 +1416,6 @@ impl LocalGcWorker {
                     in_tmp_ref,
                     linger,
                     eligible,
-                    is_region_dropped,
                     &entry,
                     unknown_file_may_linger_until,
                 );
@@ -1282,7 +1450,6 @@ impl LocalGcWorker {
                     continue;
                 }
             };
-
             let should_delete = match file_type {
                 SstObjectType::Parquet => {
                     let is_in_manifest = in_manifest.contains_key(&file_id);
@@ -1295,7 +1462,6 @@ impl LocalGcWorker {
                         is_in_tmp_ref,
                         is_linger,
                         is_eligible_for_delete,
-                        is_region_dropped,
                         &entry,
                         unknown_file_may_linger_until,
                     );
@@ -1304,7 +1470,6 @@ impl LocalGcWorker {
                         is_in_tmp_ref,
                         is_linger,
                         is_eligible_for_delete,
-                        is_region_dropped,
                         &entry,
                         unknown_file_may_linger_until,
                     )
@@ -1326,7 +1491,6 @@ impl LocalGcWorker {
                         is_in_tmp_ref,
                         is_linger,
                         is_eligible_for_delete,
-                        is_region_dropped,
                         &entry,
                         unknown_file_may_linger_until,
                     );
@@ -1335,7 +1499,6 @@ impl LocalGcWorker {
                         is_in_tmp_ref,
                         is_linger,
                         is_eligible_for_delete,
-                        is_region_dropped,
                         &entry,
                         unknown_file_may_linger_until,
                     )
@@ -1380,7 +1543,6 @@ impl LocalGcWorker {
     pub async fn list_to_be_deleted_files(
         &self,
         region_id: RegionId,
-        is_region_dropped: bool,
         in_manifest: &HashMap<FileId, Option<IndexVersion>>,
         in_tmp_ref: &HashSet<(FileId, Option<IndexVersion>)>,
         recently_removed_files: BTreeMap<Timestamp, HashSet<RemovedFile>>,
@@ -1471,7 +1633,6 @@ impl LocalGcWorker {
         // Step 3: Filter files to determine which ones can be deleted
         Ok(self.filter_deletable_files(
             region_id,
-            is_region_dropped,
             all_entries,
             in_manifest,
             in_tmp_ref,

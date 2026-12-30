@@ -18,9 +18,7 @@ use std::sync::Arc;
 
 use common_time::{TimeToLive, Timestamp};
 use store_api::metadata::RegionMetadataRef;
-#[cfg(test)]
-use store_api::storage::FileId;
-use store_api::storage::RegionId;
+use store_api::storage::{FileId, RegionId};
 
 use crate::sst::file::{self, FileHandle, FileMeta, FileMetaRef, FileTimeRange, Level};
 use crate::sst::file_map::FileMap;
@@ -174,13 +172,18 @@ impl SstVersion {
                     .get(&file.file_id)
                     .is_some_and(|visible| visible.file_id() != file.file_id())
                 {
-                    level_meta.files.remove(&file.file_id);
+                    level_meta.remove_file(&file.file_id);
                 }
             }
             // A trusted L0 adoption changes classification, not the physical object.
             // Detach the old handle without marking it deleted (old readers may hold it).
             let slot = level as usize;
-            levels[slot]
+            let level_meta = &mut levels[slot];
+            let previous_bytes = level_meta
+                .files
+                .get(&file.file_id)
+                .map_or(0, FileHandle::size);
+            level_meta
                 .files
                 .entry(file.file_id)
                 .and_modify(|f| {
@@ -218,6 +221,11 @@ impl SstVersion {
                 .or_insert_with(|| {
                     FileHandle::new(file.clone(), file_purger.clone())
                 });
+            let current_bytes = level_meta
+                .files
+                .get(&file.file_id)
+                .map_or(0, FileHandle::size);
+            level_meta.note_size_change(previous_bytes, current_bytes);
         }
     }
 
@@ -229,7 +237,7 @@ impl SstVersion {
         let levels = Arc::make_mut(&mut self.levels);
         for file in files_to_remove {
             let slot = file.level as usize;
-            if let Some(handle) = levels[slot].files.remove(&file.file_id) {
+            if let Some(handle) = levels[slot].remove_file(&file.file_id) {
                 handle.advance_cleanup_metadata(&file);
                 handle.mark_deleted();
             }
@@ -275,6 +283,9 @@ pub struct LevelMeta {
     pub level: Level,
     /// Handles of SSTs in this level.
     pub files: FileMap<FileHandle>,
+    /// Total size of the visible files, kept in step with `files` so a layout
+    /// sample does not walk the level.
+    total_bytes: u64,
 }
 
 impl LevelMeta {
@@ -283,7 +294,33 @@ impl LevelMeta {
         LevelMeta {
             level,
             files: FileMap::default(),
+            total_bytes: 0,
         }
+    }
+
+    /// Returns the number of visible files in this level.
+    pub fn file_count(&self) -> u64 {
+        self.files.len() as u64
+    }
+
+    /// Returns the total size of the visible files in this level.
+    pub fn total_bytes(&self) -> u64 {
+        self.total_bytes
+    }
+
+    /// Removes a file and keeps [Self::total_bytes] in step.
+    fn remove_file(&mut self, id: &FileId) -> Option<FileHandle> {
+        let handle = self.files.remove(id)?;
+        self.total_bytes = self.total_bytes.saturating_sub(handle.size());
+        Some(handle)
+    }
+
+    /// Applies the size of a handle an edit replaced.
+    fn note_size_change(&mut self, previous_bytes: u64, current_bytes: u64) {
+        self.total_bytes = self
+            .total_bytes
+            .saturating_sub(previous_bytes)
+            .saturating_add(current_bytes);
     }
 
     /// Returns expired SSTs from current level.
@@ -308,6 +345,7 @@ impl fmt::Debug for LevelMeta {
                 "files",
                 &fmt::from_fn(|f| f.debug_list().entries(self.files.keys()).finish()),
             )
+            .field("total_bytes", &self.total_bytes)
             .finish()
     }
 }

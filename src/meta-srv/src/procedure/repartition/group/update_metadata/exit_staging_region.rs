@@ -183,7 +183,7 @@ mod tests {
     use common_meta::ddl::test_util::datanode_handler::DatanodeWatcher;
     use common_meta::error;
     use common_meta::peer::Peer;
-    use common_meta::rpc::router::{LeaderState, Region, RegionRoute};
+    use common_meta::rpc::router::{LeaderState, Region, RegionOwnership, RegionRoute};
     use common_meta::test_util::MockDatanodeManager;
     use store_api::storage::RegionId;
     use tokio::sync::mpsc;
@@ -294,6 +294,11 @@ mod tests {
         let json = |start, end| range_expr("x", start, end).as_json_str().unwrap();
         let mut merged = test_region_route(kept_id, &json(0, 100));
         merged.set_leader_staging();
+        let ownership = Some(RegionOwnership {
+            owner_term: 6,
+            leader_start_term: 5,
+        });
+        merged.ownership = ownership;
         let mut retiring = test_region_route(retiring_id, &json(50, 100));
         retiring.set_leader_staging();
         retiring.set_ignore_all_writes();
@@ -343,6 +348,7 @@ mod tests {
         assert_eq!(routes.len(), 1);
         assert_eq!(routes[0].region.id, kept_id);
         assert!(!routes[0].is_leader_staging());
+        assert_eq!(routes[0].ownership, ownership);
         let mapping = ctx
             .table_metadata_manager
             .table_repart_manager()

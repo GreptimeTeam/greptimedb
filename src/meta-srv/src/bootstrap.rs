@@ -32,6 +32,7 @@ use common_meta::kv_backend::{KvBackendRef, ResettableKvBackendRef};
 use common_telemetry::{info, warn};
 use either::Either;
 use servers::configurator::GrpcRouterConfiguratorRef;
+use servers::grpc::HTTP2_MAX_LOCAL_ERROR_RESET_STREAMS;
 use servers::http::{ExtraHttpRouterProviders, HttpServer, HttpServerBuilder};
 use servers::metrics_handler::MetricsHandler;
 use servers::server::Server;
@@ -278,7 +279,8 @@ pub fn router(metasrv: Arc<Metasrv>) -> Router {
         .accept_http1(legacy_maintenance)
         // For quick network failures detection.
         .http2_keepalive_interval(Some(metasrv.options().grpc.http2_keep_alive_interval))
-        .http2_keepalive_timeout(Some(metasrv.options().grpc.http2_keep_alive_timeout));
+        .http2_keepalive_timeout(Some(metasrv.options().grpc.http2_keep_alive_timeout))
+        .http2_max_local_error_reset_streams(Some(HTTP2_MAX_LOCAL_ERROR_RESET_STREAMS));
     let grpc_config = metasrv.options().grpc.as_config();
     let router = add_compressed_service!(
         router,

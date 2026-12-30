@@ -27,6 +27,8 @@ mod batch_catchup_test;
 #[cfg(test)]
 mod batch_open_test;
 #[cfg(test)]
+mod bound_edit_toctou_test;
+#[cfg(test)]
 mod bulk_insert_validation_test;
 #[cfg(test)]
 mod bump_committed_sequence_test;
@@ -73,6 +75,8 @@ mod projection_test;
 #[cfg(test)]
 mod prune_test;
 pub mod region_hook;
+#[cfg(all(test, feature = "enterprise"))]
+mod remote_cache_test;
 #[cfg(test)]
 mod row_selector_test;
 #[cfg(test)]
@@ -139,6 +143,7 @@ use region_hook::RegionHookRef;
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::ManifestVersion;
 use store_api::codec::PrimaryKeyEncoding;
+use store_api::compaction_progress::{self as compaction_progress, CompactionProgressEntry};
 use store_api::compaction_task::{self, CompactionTaskEntry};
 use store_api::logstore::provider::{KafkaProvider, Provider};
 use store_api::logstore::{EntryId, LogStore, ObjectStoreWalIoPermit};
@@ -158,8 +163,10 @@ use store_api::region_request::{
     AffectedRows, RegionCatchupRequest, RegionOpenRequest, RegionPutRequest, RegionRequest,
 };
 use store_api::sketch::SketchReader;
-use store_api::sst_entry::{self, ManifestSstEntry, PuffinIndexMetaEntry, StorageSstEntry};
-use store_api::storage::{FileId, FileRefsManifest, RegionId, ScanRequest, SequenceNumber};
+use store_api::sst_entry::{self, IndexMetaEntry, ManifestSstEntry, StorageSstEntry};
+use store_api::storage::{
+    FileRefsManifest, RegionId, ReplicaRequirement, ScanRequest, SequenceNumber,
+};
 use tokio::sync::{Notify, Semaphore, oneshot};
 
 use crate::access_layer::RegionFilePathFactory;
@@ -177,7 +184,7 @@ use crate::error::{
 #[cfg(feature = "enterprise")]
 use crate::extension::BoxedExtensionRangeProviderFactory;
 use crate::gc::GcLimiterRef;
-use crate::manifest::action::{RegionEdit, WalRecoveryEdit, cap_wal_release};
+use crate::manifest::action::{RegionEdit, WalRecoveryEdit};
 use crate::memtable::MemtableStats;
 use crate::metrics::{
     HANDLE_REQUEST_ELAPSED, SCAN_MEMORY_EXHAUSTED_TOTAL, SCAN_MEMORY_USAGE_BYTES,
@@ -185,13 +192,14 @@ use crate::metrics::{
 };
 use crate::read::scan_region::{ScanRegion, Scanner, exact_sequence_range};
 use crate::read::stream::ScanBatchStream;
-use crate::region::catchup::{TakeoverPrepared, takeover_source};
+use crate::region::catchup::{CatchupPreparation, TakeoverPrepared, takeover_source};
 use crate::region::opener::{PartitionExprFetcherRef, sanitize_open_request_options};
 use crate::region::options::{RegionOptions, parse_wal_options};
-use crate::region::{MitoRegion, MitoRegionRef, RegionMetadataLoader, RegionRoleState};
+use crate::region::version::VersionControlData;
+use crate::region::{LeaderState, MitoRegion, MitoRegionRef, RegionMetadataLoader, RegionState};
 use crate::request::{RegionEditKind, RegionEditRequest, WorkerRequest};
 use crate::sst::FormatType;
-use crate::sst::file::{FileFormat, FileMeta, RegionFileId, RegionIndexId};
+use crate::sst::file::{FileFormat, FileMeta};
 use crate::sst::file_ref::FileReferenceManagerRef;
 use crate::sst::index::handler::IndexKindProviderRef;
 use crate::sst::index::intermediate::IntermediateManager;
@@ -203,7 +211,7 @@ use crate::wal::entry_distributor::{
     DEFAULT_ENTRY_RECEIVER_BUFFER_SIZE, WalSource, build_wal_entry_distributor_and_receivers,
 };
 use crate::wal::raw_entry_reader::{LogStoreRawEntryReader, RawEntryReader};
-use crate::wal::{DurabilityBarrierFactory, Wal};
+use crate::wal::{DurabilityBarrierFactory, Wal, WalRelease};
 use crate::worker::WorkerGroup;
 
 pub const MITO_ENGINE_NAME: &str = "mito";
@@ -326,6 +334,18 @@ impl<'a, S: LogStore> MitoEngineBuilder<'a, S> {
 pub struct MitoEngine {
     inner: Arc<EngineInner>,
 }
+
+const _: fn(&MitoEngine) = |this| {
+    fn assert_send_sync<T: Send + Sync>(_: &T) {}
+    let MitoEngine { inner } = this;
+    assert_send_sync(inner);
+};
+
+// SAFETY: The exhaustive destructuring above verifies at compile time that all fields of
+// `MitoEngine` are `Send + Sync`. Explicit impls avoid repeatedly traversing `EngineInner`
+// and `WorkerRequest` structurally during downstream `async fn` obligation checks.
+unsafe impl Send for MitoEngine {}
+unsafe impl Sync for MitoEngine {}
 
 impl MitoEngine {
     fn build_index_snapshot(&self, region_id: RegionId) -> Result<MitoIndexSnapshot, BoxedError> {
@@ -452,7 +472,7 @@ impl MitoEngine {
     /// the lease as a whole. Does nothing if the region is not open.
     pub fn extend_leader_deadline(&self, region_id: RegionId, deadline: Instant) {
         if let Ok(region) = self.inner.find_region(region_id) {
-            region.manifest_ctx.leader_deadline.extend(deadline);
+            region.state_control().extend_leader_deadline(deadline);
         }
     }
 
@@ -532,8 +552,9 @@ impl MitoEngine {
         )
         .load_manifest(&region_dir, &options)
         .await?;
-        Ok(manifest
-            .map(|manifest| cap_wal_release(&manifest.pending_tails, Some(node_id), entry_id)))
+        Ok(manifest.map(|manifest| {
+            WalRelease::keeping_tails(&manifest.pending_tails, Some(node_id), entry_id).upto()
+        }))
     }
 
     pub fn puffin_manager_factory(&self) -> &PuffinManagerFactory {
@@ -673,10 +694,23 @@ impl MitoEngine {
         request: ScanRequest,
         filter_deleted: bool,
     ) -> Result<ScanBatchStream> {
-        let mut scan_region = self.scan_region(region_id, request)?;
-        scan_region.set_filter_deleted(filter_deleted);
-        scan_region.keep_fixed_columns();
-        scan_region.scanner().await?.scan_batch()
+        self.read_snapshot(region_id)?
+            .scan_batch(request, filter_deleted)
+            .await
+    }
+
+    /// Pins one region instance, its version and the role observed for that version.
+    pub fn read_snapshot(&self, region_id: RegionId) -> Result<RegionReadSnapshot<'_>> {
+        let query_start = Instant::now();
+        let region = self.inner.find_region(region_id)?;
+        let (version_data, state) = region.current_with_state();
+        Ok(RegionReadSnapshot {
+            engine: &self.inner,
+            region,
+            version_data,
+            state,
+            query_start,
+        })
     }
 
     /// Returns a scanner to scan for `request`.
@@ -691,7 +725,7 @@ impl MitoEngine {
     /// Scans a region.
     #[tracing::instrument(skip_all, fields(region_id = %region_id))]
     fn scan_region(&self, region_id: RegionId, request: ScanRequest) -> Result<ScanRegion> {
-        self.inner.scan_region(region_id, request)
+        self.read_snapshot(region_id)?.scan_region(request)
     }
 
     /// Edit region's metadata by [RegionEdit] directly. Use with care.
@@ -710,7 +744,7 @@ impl MitoEngine {
     /// containing only visible files leaves the manifest and write-load counter unchanged.
     ///
     /// A stale routing version returns `PartitionExprVersionMismatch` with status
-    /// `InvalidArguments` and the `RetryAfterRouteRefresh` hint.
+    /// `RequestOutdated` and the `RetryAfterRouteRefresh` hint.
     pub async fn ingest_ssts(
         &self,
         region_id: RegionId,
@@ -753,6 +787,56 @@ impl MitoEngine {
             ..Default::default()
         };
         self.ingest_edit(region_id, edit, partition_expr_version)
+            .await
+    }
+
+    /// Publishes region-local Narthex samples and, unless a published index already covers
+    /// them, the series index that describes them.
+    ///
+    /// A missing index is accepted only while the current version holds a series index whose
+    /// time range overlaps the samples; the worker rejects the edit otherwise. Pass the
+    /// partition expression version the rows were routed with.
+    pub async fn ingest_narthex_samples(
+        &self,
+        region_id: RegionId,
+        samples: FileMeta,
+        series_index: Option<FileMeta>,
+        partition_expr_version: u64,
+    ) -> Result<()> {
+        let Some(index) = series_index else {
+            let invalid = |reason: String| InvalidRequestSnafu { region_id, reason };
+            ensure!(
+                samples.region_id == region_id,
+                invalid(format!(
+                    "File {} belongs to region {}",
+                    samples.file_id, samples.region_id
+                ))
+            );
+            ensure!(
+                matches!(samples.format, FileFormat::NarthexSamples(_)),
+                invalid(format!(
+                    "File {} is not a Narthex samples file",
+                    samples.file_id
+                ))
+            );
+            ensure!(
+                samples.time_range.0 <= samples.time_range.1,
+                invalid(format!(
+                    "File {} has reversed time range {:?}",
+                    samples.file_id, samples.time_range
+                ))
+            );
+            let edit = RegionEdit {
+                files_to_add: vec![samples.into()],
+                ..Default::default()
+            };
+            return self
+                .ingest_edit(region_id, edit, partition_expr_version)
+                .await;
+        };
+        // A pair carries the same pairing rules as a group: the index must be an index, its range
+        // must contain the samples, and no file id may repeat.
+        self.ingest_narthex_group(region_id, vec![samples], index, partition_expr_version)
             .await
     }
 
@@ -967,27 +1051,7 @@ impl MitoEngine {
         &self,
         region_id: RegionId,
     ) -> Result<(Vec<MemtableStats>, Vec<FileMeta>)> {
-        let region = self
-            .find_region(region_id)
-            .context(RegionNotFoundSnafu { region_id })?;
-
-        let version = region.version();
-        version.ensure_no_pending_tails()?;
-        let memtable_stats = version
-            .memtables
-            .list_memtables()
-            .iter()
-            .map(|x| x.stats())
-            .collect::<Vec<_>>();
-
-        let sst_stats = version
-            .ssts
-            .levels()
-            .iter()
-            .flat_map(|level| level.files().map(|x| x.meta_ref()))
-            .cloned()
-            .collect::<Vec<_>>();
-        Ok((memtable_stats, sst_stats))
+        self.read_snapshot(region_id)?.memtable_and_sst_stats()
     }
 
     /// Lists all SSTs from the manifest of all regions in the engine.
@@ -1053,8 +1117,8 @@ impl MitoEngine {
         })
     }
 
-    /// Lists metadata about all puffin index targets stored in the engine.
-    pub async fn all_index_metas(&self) -> Vec<PuffinIndexMetaEntry> {
+    /// Lists Puffin targets and Narthex series indexes in the manifest.
+    pub async fn all_index_metas(&self) -> Vec<IndexMetaEntry> {
         let node_id = self.inner.workers.file_ref_manager().node_id();
         let cache_manager = self.inner.workers.cache_manager();
         let puffin_metadata_cache = cache_manager.puffin_metadata_cache().cloned();
@@ -1064,15 +1128,20 @@ impl MitoEngine {
         let mut results = Vec::new();
 
         for region in self.inner.workers.all_regions() {
-            let manifest_entries = region.manifest_sst_entries().await;
+            let (puffin_files, series) = region.manifest_indexes(node_id).await;
+            results.extend(series);
+            if puffin_files.is_empty() {
+                continue;
+            }
+            let region_id = region.region_id();
             let access_layer = region.access_layer.clone();
-            let table_dir = access_layer.table_dir().to_string();
+            let table_dir = access_layer.table_dir();
             let path_type = access_layer.path_type();
             let object_store = access_layer.object_store().clone();
             let puffin_factory = access_layer.puffin_manager_factory().clone();
-            let path_factory = RegionFilePathFactory::new(table_dir, path_type);
+            let path_factory = RegionFilePathFactory::new(table_dir.to_string(), path_type);
 
-            let entry_futures = manifest_entries.into_iter().map(|entry| {
+            let entry_futures = puffin_files.into_iter().map(|file| {
                 let object_store = object_store.clone();
                 let path_factory = path_factory.clone();
                 let puffin_factory = puffin_factory.clone();
@@ -1081,39 +1150,17 @@ impl MitoEngine {
                 let inverted_index_cache = inverted_index_cache.clone();
 
                 async move {
-                    let Some(index_file_path) = entry.index_file_path.as_ref() else {
-                        return Vec::new();
-                    };
-
-                    let index_version = entry.index_version;
-                    let file_id = match FileId::parse_str(&entry.file_id) {
-                        Ok(file_id) => file_id,
-                        Err(err) => {
-                            warn!(
-                                err;
-                                "Failed to parse puffin index file id, table_dir: {}, file_id: {}",
-                                entry.table_dir,
-                                entry.file_id
-                            );
-                            return Vec::new();
-                        }
-                    };
-                    // The index file path is derived from the physical file owner. After
-                    // repartition, `entry.region_id` is only the referring region.
-                    let region_index_id = RegionIndexId::new(
-                        RegionFileId::new(entry.origin_region_id, file_id),
-                        index_version,
+                    let region_index_id = file.index_id();
+                    let index_file_path = crate::sst::location::index_file_path(
+                        table_dir,
+                        region_index_id,
+                        path_type,
                     );
                     let context = IndexEntryContext {
-                        table_dir: &entry.table_dir,
-                        index_file_path: index_file_path.as_str(),
-                        region_id: entry.region_id,
-                        table_id: entry.table_id,
-                        region_number: entry.region_number,
-                        region_group: entry.region_group,
-                        region_sequence: entry.region_sequence,
-                        file_id: &entry.file_id,
-                        index_file_size: entry.index_file_size,
+                        table_dir,
+                        index_file_path: &index_file_path,
+                        region_id,
+                        file: &file,
                         node_id,
                     };
 
@@ -1173,6 +1220,80 @@ impl MitoEngine {
             }
         }
         Ok(entries)
+    }
+
+    /// Lazily emits bounded batches of layout progress.
+    ///
+    /// The scan starts at execution time and walks the live regions through weak
+    /// references, so a slow or cancelled query never pins a closed instance.
+    /// Nodes and regions are pruned before their files are grouped into windows,
+    /// and a batch is yielded as soon as it is full.
+    pub fn scan_compaction_progress(
+        &self,
+        filters: &[Expr],
+        batch_size: usize,
+    ) -> futures::stream::BoxStream<'static, Result<Vec<CompactionProgressEntry>>> {
+        let engine = self.clone();
+        let filters = MetadataFilter::new(filters);
+        Box::pin(async_stream::stream! {
+            let node_id = engine.inner.workers.file_ref_manager().node_id();
+            if !filters.matches(|column| match column {
+                compaction_progress::NODE_ID => Some(ScalarValue::UInt64(node_id)),
+                _ => None,
+            }) {
+                return;
+            }
+            let batch_size = batch_size.max(1);
+            let mut batch = Vec::with_capacity(batch_size);
+            let schema_metadata_manager = engine.inner.workers.schema_metadata_manager().clone();
+            for region in engine.inner.workers.region_weak_refs() {
+                let Some(region) = region.upgrade() else {
+                    continue;
+                };
+                // A replaced instance can outlive its registration, but only the
+                // registered one reports the current layout.
+                match engine.inner.workers.get_region(region.region_id) {
+                    Some(current) if Arc::ptr_eq(&current, &region) => {}
+                    _ => continue,
+                }
+                if !filters.matches(|column| match column {
+                    compaction_progress::REGION_ID => {
+                        Some(ScalarValue::UInt64(Some(region.region_id.as_u64())))
+                    }
+                    compaction_progress::TABLE_ID => {
+                        Some(ScalarValue::UInt32(Some(region.region_id.table_id())))
+                    }
+                    _ => None,
+                }) {
+                    continue;
+                }
+                let entries = match region
+                    .compaction_progress_entries(node_id, &schema_metadata_manager)
+                    .await
+                {
+                    Ok(entries) => entries,
+                    Err(error) => {
+                        yield Err(error);
+                        return;
+                    }
+                };
+                for entry in entries {
+                    if !entry.matches(&filters) {
+                        continue;
+                    }
+                    batch.push(entry);
+                    if batch.len() == batch_size {
+                        yield Ok(std::mem::replace(
+                            &mut batch,
+                            Vec::with_capacity(batch_size),
+                        ));
+                    }
+                }
+            }
+            if !batch.is_empty() {
+                yield Ok(batch);
+            }
+        })
     }
 
     /// Lists region info entries of all regions in the engine.
@@ -1246,10 +1367,205 @@ fn is_valid_region_edit(edit: &RegionEdit) -> bool {
                 compaction_time_window: None,
                 flushed_entry_id: None,
                 flushed_sequence: None,
+                owner: None,
                 ..
             }
         )
         && edit.wal_recovery == WalRecoveryEdit::default()
+}
+
+/// A region version and its observed role. Consumers can check the role and
+/// use the same version without looking up the region again.
+pub struct RegionReadSnapshot<'a> {
+    engine: &'a EngineInner,
+    region: MitoRegionRef,
+    version_data: VersionControlData,
+    state: RegionState,
+    query_start: Instant,
+}
+
+impl RegionReadSnapshot<'_> {
+    /// Returns the role observed when the version was pinned.
+    pub fn role(&self) -> RegionRole {
+        self.state.reported_role()
+    }
+
+    /// Collects memtable and SST statistics from the pinned version.
+    pub fn memtable_and_sst_stats(&self) -> Result<(Vec<MemtableStats>, Vec<FileMeta>)> {
+        let version = &self.version_data.version;
+        version.ensure_no_pending_tails()?;
+        let memtable_stats = version
+            .memtables
+            .list_memtables()
+            .iter()
+            .map(|x| x.stats())
+            .collect::<Vec<_>>();
+
+        let sst_stats = version
+            .ssts
+            .levels()
+            .iter()
+            .flat_map(|level| level.files().map(|x| x.meta_ref()))
+            .cloned()
+            .collect::<Vec<_>>();
+        Ok((memtable_stats, sst_stats))
+    }
+
+    /// Scans the pinned version with the fixed columns retained.
+    pub async fn scan_batch(
+        self,
+        request: ScanRequest,
+        filter_deleted: bool,
+    ) -> Result<ScanBatchStream> {
+        let mut scan_region = self.scan_region(request)?;
+        scan_region.set_filter_deleted(filter_deleted);
+        scan_region.keep_fixed_columns();
+        scan_region.scanner().await?.scan_batch()
+    }
+
+    #[tracing::instrument(skip_all, fields(region_id = %self.region.region_id))]
+    fn scan_region(self, mut request: ScanRequest) -> Result<ScanRegion> {
+        let Self {
+            engine,
+            region,
+            version_data,
+            state,
+            query_start,
+        } = self;
+        let region_id = region.region_id;
+        if request.replica_requirement == ReplicaRequirement::Leader
+            && state == RegionState::Follower
+        {
+            return crate::error::RegionStateSnafu {
+                region_id,
+                state,
+                expect: RegionState::Leader(LeaderState::NORMAL),
+            }
+            .fail();
+        }
+        let version = version_data.version;
+        version.ensure_no_pending_tails()?;
+
+        if request.snapshot_on_scan && request.memtable_max_sequence.is_none() {
+            request.memtable_max_sequence = Some(version_data.committed_sequence);
+        }
+
+        // Select the files and decide the exact capability from the same version
+        // snapshot. Keep them together so the reader cannot recompute either
+        // side from a different file set.
+        let exact_selection = if request.exact_sequence_range {
+            match exact_sequence_range(&request, &version) {
+                Ok((files, sequence_range)) => Some((files, sequence_range)),
+                Err(err) => {
+                    debug!(
+                        "Scan region {} exact sequence range denied: min={:?}, max={:?}, denial_reason=foreign_file_missing_barrier",
+                        region_id, request.memtable_min_sequence, request.memtable_max_sequence,
+                    );
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
+        let exact_sequence_range = exact_selection
+            .as_ref()
+            .and_then(|(_, sequence_range)| *sequence_range);
+
+        // An extension range provider may contribute ranges on a follower
+        // region, and extension streams are returned without a row-level
+        // sequence filter (`scan_flat_extension_range`), so exactness cannot
+        // be proven when one is attached. Treat the capability as missing so
+        // the request fails closed below instead of emitting out-of-range
+        // rows. See the injection point in `ScanRegion::scan_input`.
+        #[cfg(feature = "enterprise")]
+        let provider_factory = engine
+            .extension_range_provider_factory
+            .as_ref()
+            .filter(|_| state == RegionState::Follower);
+        #[cfg(feature = "enterprise")]
+        let extension_provider_blocks_exact =
+            provider_factory.is_some() && exact_sequence_range.is_some();
+        #[cfg(not(feature = "enterprise"))]
+        let extension_provider_blocks_exact = false;
+        let exact_sequence_range = if extension_provider_blocks_exact {
+            None
+        } else {
+            exact_sequence_range
+        };
+        let exact_selection = exact_selection.map(|(files, _)| (files, exact_sequence_range));
+        let exact_denial_reason = if !request.exact_sequence_range {
+            "not_requested"
+        } else if request.skip_sst_files {
+            "sst_files_skipped"
+        } else if request.memtable_min_sequence.is_none() {
+            "missing_lower_bound"
+        } else if request.memtable_max_sequence.is_none() {
+            "missing_upper_bound"
+        } else if !version.options.preserve_row_sequence {
+            "preserve_row_sequence_disabled"
+        } else if extension_provider_blocks_exact {
+            "extension_provider"
+        } else if exact_sequence_range.is_none() {
+            "selected_file_barrier_not_admitted"
+        } else {
+            "none"
+        };
+
+        debug!(
+            "Scan region {} exact sequence range: requested={}, min={:?}, max={:?}, committed={}, flushed={}, available={}, selected_files={}, denial_reason={}",
+            region_id,
+            request.exact_sequence_range,
+            request.memtable_min_sequence,
+            request.memtable_max_sequence,
+            version_data.committed_sequence,
+            version.flushed_sequence,
+            exact_sequence_range.is_some(),
+            exact_selection.as_ref().map_or(0, |(files, _)| files.len()),
+            exact_denial_reason,
+        );
+        validate_sequence_fences(
+            &request,
+            &version,
+            region_id,
+            exact_sequence_range.is_some(),
+            extension_provider_blocks_exact,
+        )?;
+
+        // Get cache.
+        let cache_manager = engine.workers.cache_manager();
+
+        let scan_region = ScanRegion::new(
+            version,
+            region.access_layer.clone(),
+            request,
+            CacheStrategy::EnableAll(cache_manager),
+        )
+        .with_query_stat_counters(region.region_stats.query_stat_counters())
+        .with_max_concurrent_scan_files(engine.config.max_concurrent_scan_files)
+        .with_scan_memory_tracker(engine.scan_memory_tracker.clone())
+        .with_experimental_metadata_aggr(engine.config.experimental_metadata_aggr)
+        .with_ignore_inverted_index(engine.config.inverted_index.apply_on_query.disabled())
+        .with_ignore_fulltext_index(engine.config.fulltext_index.apply_on_query.disabled())
+        .with_ignore_bloom_filter(engine.config.bloom_filter_index.apply_on_query.disabled())
+        .with_start_time(query_start);
+        let scan_region = if let Some(selection) = exact_selection {
+            scan_region.with_exact_selection(selection)
+        } else {
+            scan_region
+        };
+
+        #[cfg(feature = "enterprise")]
+        let scan_region = if let Some(factory) = provider_factory {
+            let mut scan_region = scan_region;
+            scan_region
+                .set_extension_range_provider(factory.create_extension_range_provider(region));
+            scan_region
+        } else {
+            scan_region
+        };
+
+        Ok(scan_region)
+    }
 }
 
 /// Inner struct of [MitoEngine].
@@ -1516,9 +1832,9 @@ impl EngineInner {
         &self,
         parallelism: usize,
         requests: &[(RegionId, RegionCatchupRequest)],
-    ) -> Vec<Option<Result<TakeoverPrepared>>> {
+    ) -> Vec<CatchupPreparation> {
         let mut prepared = Vec::new();
-        prepared.resize_with(requests.len(), || None);
+        prepared.resize_with(requests.len(), || CatchupPreparation::Nothing);
         let mut takeovers = Vec::new();
         for (position, (region_id, request)) in requests.iter().enumerate() {
             let region_id = *region_id;
@@ -1533,7 +1849,7 @@ impl EngineInner {
                     region_id,
                     reason: "a takeover must name its candidate lease",
                 };
-                prepared[position] = Some(error.fail());
+                prepared[position] = CatchupPreparation::Takeover(error.fail());
                 continue;
             };
             takeovers.push((position, region, source_node_id, candidate_lease_id));
@@ -1546,7 +1862,7 @@ impl EngineInner {
         let versions = join_all(takeovers.iter().map(|(_, region, _, _)| async {
             // Safety: the semaphore is never closed.
             let _permit = semaphore.acquire().await.unwrap();
-            let version = region.manifest_ctx.latest_stored_version().await;
+            let version = region.region_ctx.latest_stored_version().await;
             (version, Instant::now())
         }))
         .await;
@@ -1585,7 +1901,7 @@ impl EngineInner {
                 })
             }
             .await;
-            prepared[position] = Some(result);
+            prepared[position] = CatchupPreparation::Takeover(result);
         }
         prepared
     }
@@ -1614,8 +1930,7 @@ impl EngineInner {
             let (request, receiver) = WorkerRequest::new_catchup_region_request(
                 region_id,
                 request,
-                Some(entry_receiver),
-                None,
+                CatchupPreparation::SharedRead(entry_receiver),
             );
             let submitted = self.workers.submit_to_worker(region_id, request).await;
             responses.push(async move {
@@ -1694,13 +2009,13 @@ impl EngineInner {
         }
 
         if !remaining_region_requests.is_empty() {
-            let takeovers = self
+            let preparations = self
                 .prepare_takeovers(parallelism, &remaining_region_requests)
                 .await;
             let mut tasks = Vec::with_capacity(remaining_region_requests.len());
             let mut region_ids = Vec::with_capacity(remaining_region_requests.len());
-            for ((region_id, request), takeover) in
-                remaining_region_requests.into_iter().zip(takeovers)
+            for ((region_id, request), preparation) in
+                remaining_region_requests.into_iter().zip(preparations)
             {
                 // A failed preparation is answered by the worker, which first skips the catchup
                 // of a region that is writable and awaits no Leader lease.
@@ -1709,9 +2024,8 @@ impl EngineInner {
                 tasks.push(async move {
                     // Safety: semaphore must exist
                     let _permit = semaphore_moved.acquire().await.unwrap();
-                    let (request, receiver) = WorkerRequest::new_catchup_region_request(
-                        region_id, request, None, takeover,
-                    );
+                    let (request, receiver) =
+                        WorkerRequest::new_catchup_region_request(region_id, request, preparation);
 
                     self.workers.submit_to_worker(region_id, request).await?;
 
@@ -1747,126 +2061,6 @@ impl EngineInner {
             .map(|r| r.find_committed_sequence())
     }
 
-    /// Handles the scan `request` and returns a [ScanRegion].
-    #[tracing::instrument(skip_all, fields(region_id = %region_id))]
-    fn scan_region(&self, region_id: RegionId, mut request: ScanRequest) -> Result<ScanRegion> {
-        let query_start = Instant::now();
-        // Reading a region doesn't need to go through the region worker thread.
-        let region = self.find_region(region_id)?;
-        let version_data = region.version_control.current();
-        let version = version_data.version;
-        version.ensure_no_pending_tails()?;
-
-        if request.snapshot_on_scan && request.memtable_max_sequence.is_none() {
-            request.memtable_max_sequence = Some(version_data.committed_sequence);
-        }
-
-        // Select the files and decide the exact capability from the same version
-        // snapshot. Keep them together so the reader cannot recompute either
-        // side from a different file set.
-        let exact_selection = if request.exact_sequence_range {
-            match exact_sequence_range(&request, &version) {
-                Ok((files, sequence_range)) => Some((files, sequence_range)),
-                Err(err) => {
-                    debug!(
-                        "Scan region {} exact sequence range denied: min={:?}, max={:?}, denial_reason=foreign_file_missing_barrier",
-                        region_id, request.memtable_min_sequence, request.memtable_max_sequence,
-                    );
-                    return Err(err);
-                }
-            }
-        } else {
-            None
-        };
-        let exact_sequence_range = exact_selection
-            .as_ref()
-            .and_then(|(_, sequence_range)| *sequence_range);
-
-        // An extension range provider may contribute ranges on a follower
-        // region, and extension streams are returned without a row-level
-        // sequence filter (`scan_flat_extension_range`), so exactness cannot
-        // be proven when one is attached. Treat the capability as missing so
-        // the request fails closed below instead of emitting out-of-range
-        // rows. See the injection point in `ScanRegion::scan_input`.
-        #[cfg(feature = "enterprise")]
-        let extension_provider_blocks_exact = region.is_follower()
-            && self.extension_range_provider_factory.is_some()
-            && exact_sequence_range.is_some();
-        #[cfg(not(feature = "enterprise"))]
-        let extension_provider_blocks_exact = false;
-        let exact_sequence_range = if extension_provider_blocks_exact {
-            None
-        } else {
-            exact_sequence_range
-        };
-        let exact_selection = exact_selection.map(|(files, _)| (files, exact_sequence_range));
-        let exact_denial_reason = if !request.exact_sequence_range {
-            "not_requested"
-        } else if request.skip_sst_files {
-            "sst_files_skipped"
-        } else if request.memtable_min_sequence.is_none() {
-            "missing_lower_bound"
-        } else if request.memtable_max_sequence.is_none() {
-            "missing_upper_bound"
-        } else if !version.options.preserve_row_sequence {
-            "preserve_row_sequence_disabled"
-        } else if extension_provider_blocks_exact {
-            "extension_provider"
-        } else if exact_sequence_range.is_none() {
-            "selected_file_barrier_not_admitted"
-        } else {
-            "none"
-        };
-
-        debug!(
-            "Scan region {} exact sequence range: requested={}, min={:?}, max={:?}, committed={}, flushed={}, available={}, selected_files={}, denial_reason={}",
-            region_id,
-            request.exact_sequence_range,
-            request.memtable_min_sequence,
-            request.memtable_max_sequence,
-            version_data.committed_sequence,
-            version.flushed_sequence,
-            exact_sequence_range.is_some(),
-            exact_selection.as_ref().map_or(0, |(files, _)| files.len()),
-            exact_denial_reason,
-        );
-        validate_sequence_fences(
-            &request,
-            &version,
-            region_id,
-            exact_sequence_range.is_some(),
-            extension_provider_blocks_exact,
-        )?;
-
-        // Get cache.
-        let cache_manager = self.workers.cache_manager();
-
-        let scan_region = ScanRegion::new(
-            version,
-            region.access_layer.clone(),
-            request,
-            CacheStrategy::EnableAll(cache_manager),
-        )
-        .with_query_stat_counters(region.region_stats.query_stat_counters())
-        .with_max_concurrent_scan_files(self.config.max_concurrent_scan_files)
-        .with_scan_memory_tracker(self.scan_memory_tracker.clone())
-        .with_experimental_metadata_aggr(self.config.experimental_metadata_aggr)
-        .with_ignore_inverted_index(self.config.inverted_index.apply_on_query.disabled())
-        .with_ignore_fulltext_index(self.config.fulltext_index.apply_on_query.disabled())
-        .with_ignore_bloom_filter(self.config.bloom_filter_index.apply_on_query.disabled())
-        .with_start_time(query_start);
-        let scan_region = if let Some(selection) = exact_selection {
-            scan_region.with_exact_selection(selection)
-        } else {
-            scan_region
-        };
-
-        #[cfg(feature = "enterprise")]
-        let scan_region = self.maybe_fill_extension_range_provider(scan_region, region);
-
-        Ok(scan_region)
-    }
-
     async fn scan_bounds(
         &self,
         region_id: RegionId,
@@ -1893,78 +2087,57 @@ impl EngineInner {
         .await
     }
 
-    #[cfg(feature = "enterprise")]
-    fn maybe_fill_extension_range_provider(
-        &self,
-        mut scan_region: ScanRegion,
-        region: MitoRegionRef,
-    ) -> ScanRegion {
-        if region.is_follower()
-            && let Some(factory) = self.extension_range_provider_factory.as_ref()
-        {
-            scan_region
-                .set_extension_range_provider(factory.create_extension_range_provider(region));
-        }
-        scan_region
-    }
-
-    /// Converts the [`RegionRole`]. Unlike lease and catchup promotions, a conversion to Leader
-    /// does not check whether the region waits for a reload, and unlike a lease it is not held
-    /// back while a catchup runs on the region.
+    /// Applies a direct role change and notifies the worker of its effects.
     fn set_region_role(&self, region_id: RegionId, role: RegionRole) -> Result<()> {
         let region = self.find_region(region_id)?;
-        let was_leader = region.region_role() == RegionRole::Leader;
-        let previous = region.set_role(role);
-        let mut ended_wait = None;
-        if role == RegionRole::Leader && !was_leader {
-            // No lease comes for a direct promotion, so it counts as one. A leader is not promoted.
-            ended_wait = region.manifest_ctx.record_leader_lease(Instant::now());
-        }
-        self.notify_if_can_no_longer_replay(&region, previous);
-        self.notify_if_became_writable(&region, previous);
-        self.notify_if_leader_lease_wait_ended(&region, ended_wait);
+        let (replaced_state, wait_duration) = region.state_control().apply_direct_role_change(role);
+        self.notify_if_can_no_longer_replay(&region, replaced_state);
+        self.notify_if_became_writable(&region, replaced_state);
+        self.notify_if_leader_lease_wait_ended(&region, wait_duration);
         Ok(())
     }
 
-    /// Asks the worker to cancel the tail replay of `region` if a role change left it unable to
-    /// replay. `previous` is the state the change replaced; a later state could come from a
-    /// concurrent promotion. A change to Leader only replaces states that cannot replay. A replay
-    /// may wait on I/O that never notices the role change.
+    /// Cancels tail replay when the old state allowed it and this role change ended it.
+    /// Use the state replaced by the atomic update. A later read could see a new promotion.
     fn notify_if_can_no_longer_replay(
         &self,
         region: &MitoRegionRef,
-        previous: Option<RegionRoleState>,
+        replaced_state: Option<RegionState>,
     ) {
-        if previous.is_some_and(RegionRoleState::can_replay_tails) {
+        if replaced_state.is_some_and(RegionState::can_replay_tails) {
             self.workers.notify_cannot_replay(region);
         }
     }
 
-    /// Logs the end of the wait of `region` for its Leader lease, which lasted `waited`, and
-    /// tells its worker to start what the wait deferred. Does nothing if the lease ended no wait
-    /// or the region waits again, so a wait ends with one notification.
-    fn notify_if_leader_lease_wait_ended(&self, region: &MitoRegionRef, waited: Option<Duration>) {
-        let Some(waited) = waited else {
+    /// Resumes deferred work if this grant ended a wait and no new wait has started.
+    fn notify_if_leader_lease_wait_ended(
+        &self,
+        region: &MitoRegionRef,
+        wait_duration: Option<Duration>,
+    ) {
+        let Some(wait_duration) = wait_duration else {
             return;
         };
-        if region.manifest_ctx.awaits_leader_lease() {
+        if region.state_control().awaits_leader_lease() {
             return;
         }
         info!(
             "Region {} received its Leader lease {:?} after a catchup made it writable",
-            region.region_id, waited
+            region.region_id, wait_duration
         );
         self.workers.notify_leader_lease_wait_ended(region);
     }
 
-    /// Tells the worker that a role change outside it made `region` a writable leader from the
-    /// state `replaced`, so it replays the pending tails and runs the work due once the region is
-    /// a writable leader with its Leader lease. The worker may already have started an ALTER or
-    /// an edit of the region. Only a change that replaced a state that cannot replay tails (a
-    /// staging, downgrading or follower region) sends it, so the Leader lease a writable leader
-    /// receives with every heartbeat, which changes no state, sends none.
-    fn notify_if_became_writable(&self, region: &MitoRegionRef, replaced: Option<RegionRoleState>) {
-        if replaced.is_some_and(|state| !state.can_replay_tails()) && region.can_replay_tails() {
+    /// Notifies the worker when a role change enables tail replay. Repeated Leader
+    /// grants replace no state and need no notification.
+    fn notify_if_became_writable(
+        &self,
+        region: &MitoRegionRef,
+        replaced_state: Option<RegionState>,
+    ) {
+        if replaced_state.is_some_and(|state| !state.can_replay_tails())
+            && region.can_replay_tails()
+        {
             self.workers.notify_writable(region);
         }
     }
@@ -2329,38 +2502,21 @@ impl RegionEngine for MitoEngine {
         // Before the role, so a lease the region ignores still counts.
         self.record_granted_lease(region_id, sent_at, candidate_lease_id);
         let region = self.inner.find_region(region_id).map_err(BoxedError::new)?;
-        // Before the role, and even if the role leaves the region's state unchanged.
-        if role.writable() {
-            region.manifest_ctx.leader_deadline.extend(deadline);
-        }
+        let outcome =
+            region
+                .state_control()
+                .apply_lease(role, sent_at, deadline, candidate_lease_id);
         if role == RegionRole::Leader {
-            let promotion = region
-                .manifest_ctx
-                .promote_unless_downgrade_started_after(sent_at, region_id);
             self.inner
-                .notify_if_became_writable(&region, promotion.replaced);
-            self.inner
-                .notify_if_leader_lease_wait_ended(&region, promotion.ended_wait);
-            return Ok(promotion.promoted);
+                .notify_if_became_writable(&region, outcome.replaced_state);
         }
-        // The metasrv grants it to the leader of a region whose route is in staging, and unless a
-        // catchup runs on the region it ends the wait for a Leader lease too.
-        if role == RegionRole::StagingLeader && region.manifest_ctx.awaits_leader_lease() {
-            let ended_wait = region.manifest_ctx.record_staging_leader_lease(sent_at);
+        self.inner
+            .notify_if_leader_lease_wait_ended(&region, outcome.wait_duration);
+        if role != RegionRole::Leader {
             self.inner
-                .notify_if_leader_lease_wait_ended(&region, ended_wait);
+                .notify_if_can_no_longer_replay(&region, outcome.replaced_state);
         }
-        // A Follower lease carrying a candidate lease id goes to a migration's target. It leaves
-        // the state of a region that awaits its Leader lease unchanged instead of demoting it, and
-        // still counts as applied. Keep this out of `MitoRegion::set_role`, whose other callers
-        // must demote such a region.
-        let previous = if role == RegionRole::Follower && candidate_lease_id.is_some() {
-            region.manifest_ctx.demote_candidate(region_id)
-        } else {
-            region.set_role(role)
-        };
-        self.inner.notify_if_can_no_longer_replay(&region, previous);
-        Ok(true)
+        Ok(outcome.applied)
     }
 
     async fn persist_backfilled_metadata(&self, region_id: RegionId) -> Result<(), BoxedError> {
@@ -2636,6 +2792,10 @@ mod tests {
             assert!(is_valid_region_edit(&edit));
             assert!(!is_valid_region_edit(&RegionEdit {
                 flushed_entry_id: Some(1),
+                ..edit.clone()
+            }));
+            assert!(!is_valid_region_edit(&RegionEdit {
+                owner: crate::test_util::owner_edit().owner,
                 ..edit
             }));
         }

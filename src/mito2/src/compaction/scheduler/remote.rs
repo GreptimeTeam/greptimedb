@@ -232,9 +232,9 @@ impl RemoteUnitScheduler {
     /// include it; reloading the region from the manifest restores that state
     /// instead of trusting a failed callback.
     async fn fence_claimed_publication(&self) {
-        let mut manager = self.region.manifest_ctx.manifest_manager.write().await;
+        let mut manager = self.region.region_ctx.manifest_manager.write().await;
         self.region
-            .manifest_ctx
+            .region_ctx
             .fence_for_reload(&mut manager, self.region.region_id)
             .await;
     }
@@ -247,6 +247,7 @@ impl RemoteUnitScheduler {
                 ..self.region.clone()
             },
             picker_output: PickerOutput {
+                cache_window_start: unit.cache_window_start,
                 outputs: unit.outputs.clone(),
                 expired_ssts: if unit.outputs.is_empty() {
                     unit.inputs.clone()
@@ -256,6 +257,7 @@ impl RemoteUnitScheduler {
                 time_window_size: unit.time_window_size,
                 max_file_size: unit.max_file_size,
             },
+            cache_window_start: unit.cache_window_start,
             start_time: self.start_time,
             ttl: self.ttl,
             waiters: Vec::new(),
@@ -358,6 +360,7 @@ mod tests {
         request_sender: mpsc::Sender<WorkerRequestWithTime>,
     ) -> CompactionTask {
         let picked = PickerOutput {
+            cache_window_start: None,
             expired_ssts: vec![file],
             time_window_size: 3600,
             ..Default::default()
@@ -393,7 +396,7 @@ mod tests {
         };
         // The proposed removal is otherwise valid: only revocation can reject it.
         region
-            .manifest_ctx
+            .region_ctx
             .update_manifest_for_compaction(RegionMetaActionList::with_action(
                 RegionMetaAction::Edit(RegionEdit {
                     files_to_add: vec![meta.clone().into()],
@@ -458,7 +461,7 @@ mod tests {
             "unexpected terminal notification"
         );
         assert!(
-            !late.manifest_ctx.is_reload_pending(),
+            !late.region_ctx.state_control.is_reload_pending(),
             "a submission without a claim must not fence"
         );
         let output = MergeOutput {
@@ -495,6 +498,22 @@ mod tests {
         }
     }
 
+    /// Captures the write authorization each submitted job carries.
+    struct AuthorizationScheduler(mpsc::UnboundedSender<Option<i64>>);
+
+    #[async_trait::async_trait]
+    impl RemoteJobScheduler for AuthorizationScheduler {
+        async fn schedule(
+            &self,
+            job: RemoteJob,
+            _notifier: Box<dyn Notifier>,
+        ) -> Result<JobId, RemoteJobSchedulerError> {
+            let RemoteJob::CompactionJob(job) = job;
+            self.0.send(job.cache_window_start).unwrap();
+            Ok(JobId::parse_str("00000000-0000-0000-0000-0000000000a2").unwrap())
+        }
+    }
+
     struct HoldingScheduler(mpsc::UnboundedSender<(CompactionRegion, Box<dyn Notifier>)>);
 
     #[async_trait::async_trait]
@@ -516,11 +535,14 @@ mod tests {
         request_sender: mpsc::Sender<WorkerRequestWithTime>,
     ) -> CompactionTask {
         let picked = PickerOutput {
+            cache_window_start: None,
             outputs: vec![CompactionOutput {
                 output_level: 1,
                 inputs: inputs.clone(),
                 filter_deleted: false,
+                flushed_sequence: 0,
                 output_time_range: None,
+                unselected_ranges: None,
             }],
             time_window_size: 3600,
             ..Default::default()
@@ -560,7 +582,7 @@ mod tests {
             ..Default::default()
         };
         region
-            .manifest_ctx
+            .region_ctx
             .update_manifest_for_compaction(RegionMetaActionList::with_action(
                 RegionMetaAction::Edit(RegionEdit {
                     files_to_add: vec![a.clone().into(), b.clone().into()],
@@ -638,18 +660,61 @@ mod tests {
         assert!(
             matches!(err.as_ref(), Error::RemoteCompaction { reason, .. } if reason.contains("notifier dropped"))
         );
-        assert!(region.manifest_ctx.is_reload_pending());
+        assert!(region.region_ctx.state_control.is_reload_pending());
 
         if blocked {
             hook.resume.notify_one();
             assert!(publish.take().unwrap().await.unwrap().is_err());
         }
-        let manifest = region.manifest_ctx.manifest().await;
+        let manifest = region.region_ctx.manifest().await;
         assert_eq!(
             blocked,
             manifest.files.keys().all(|id| *id != output_meta.file_id)
         );
         applied.send(()).unwrap();
         timeout(TIMEOUT, released).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_remote_job_carries_the_unit_write_authorization() {
+        const TIMEOUT: Duration = Duration::from_secs(10);
+        let env = SchedulerEnv::new().await;
+        let region = test_compaction_region_in(&env).await;
+        let file = FileMeta {
+            region_id: region.region_id,
+            file_id: FileId::random(),
+            level: 0,
+            ..Default::default()
+        };
+        let (tx, _worker) = mpsc::channel(2);
+        let mut task = merge_task(
+            &region,
+            vec![FileHandle::new(file, new_noop_file_purger())],
+            tx,
+        );
+        // The picker authorized the window the plan may write through.
+        task.unit.cache_window_start = Some(3600);
+
+        let (captured, mut jobs) = mpsc::unbounded_channel();
+        let remote = Arc::new(RemoteUnitScheduler::new(
+            region.clone(),
+            Arc::new(AuthorizationScheduler(captured)),
+            Instant::now(),
+            TimeToLive::default(),
+            0,
+        ));
+        let submit = tokio::spawn(async move {
+            remote.submit(
+                task,
+                |_, _| crate::error::InvalidSchedulerStateSnafu.fail(),
+                Box::pin(async {}),
+            );
+        });
+
+        assert_eq!(
+            Some(Some(3600)),
+            timeout(TIMEOUT, jobs.recv()).await.unwrap()
+        );
+        submit.abort();
     }
 }

@@ -17,7 +17,7 @@ use std::time::Instant;
 
 use catalog::CatalogManagerRef;
 use common_error::ext::BoxedError;
-use common_query::{WriteProgress, prelude};
+use common_query::WriteProgress;
 use common_telemetry::debug;
 use mito_codec::tsid::TsidHash;
 use operator::write_dispatcher::TrackedWrite;
@@ -90,13 +90,9 @@ pub(crate) async fn flush_batch(
 
     // Physical-table-level flush: transform all logical table batches
     // into physical format and write them together.
-    let physical_table_name = ctx
-        .extension(logical_table::PHYSICAL_TABLE_KEY)
-        .unwrap_or(prelude::GREPTIME_PHYSICAL_TABLE)
-        .to_string();
     let result = flush_batch_physical_tracked(
         &table_batches,
-        &physical_table_name,
+        logical_table::physical_table_name(&ctx),
         &ctx,
         partition_manager,
         write_dispatcher,
@@ -131,11 +127,11 @@ pub(crate) async fn flush_batch(
             let affected_rows = progress.iter().map(|result| result.affected_rows).sum();
             metrics::FLUSH_DROPPED_ROWS
                 .inc_by(total_row_count.saturating_sub(affected_rows) as u64);
+            // Owners index the dispatch results, including failed submissions.
             let successful = progress
                 .iter()
-                .enumerate()
-                .filter_map(|(owner, result)| result.error.is_none().then_some(owner))
-                .collect::<HashSet<_>>();
+                .map(|result| result.error.is_none())
+                .collect::<Vec<_>>();
             for (waiter, result) in waiters.into_iter().zip(progress) {
                 operator::metrics::DIST_INGEST_ROW_COUNT
                     .with_label_values(&[db_string.as_str()])
@@ -147,7 +143,7 @@ pub(crate) async fn flush_batch(
                 .filter_map(|mut table| {
                     table
                         .batches
-                        .retain(|batch| successful.contains(&batch.owner));
+                        .retain(|batch| successful.get(batch.owner) == Some(&true));
                     table.row_count = table
                         .batches
                         .iter()
@@ -282,7 +278,7 @@ async fn flush_batch_physical_tracked(
     // row comes from here, and nothing re-derives it further down, so the hash has to match
     // the one the target data region stores.
     let tsid_hash = physical_table_tsid_hash(physical_table_info.as_ref());
-    let modified_batches = batch_convert::transform_logical_batches_to_physical(
+    let (modified_batches, routing_tsids) = batch_convert::transform_logical_batches_to_physical(
         table_batches,
         &name_to_ids,
         &partition_columns_set,
@@ -305,8 +301,11 @@ async fn flush_batch_physical_tracked(
             err_msg: "Physical transformation changed row ownership"
         }
     );
-    let masks =
-        region_write::split_combined_batch_by_region(&combined_batch, partition_rule.as_ref())?;
+    let masks = region_write::split_combined_batch_by_region(
+        &combined_batch,
+        routing_tsids,
+        partition_rule.as_ref(),
+    )?;
     let mut writes = Vec::new();
     for (region, mask) in masks {
         let mut selected = Vec::with_capacity(mask.selected_rows());
@@ -580,6 +579,7 @@ mod tests {
         for (expected_progress, successful_flush, expected_timestamps) in [
             ([(1, false), (2, false)], true, vec![1000; 3]),
             ([(1, false), (1, true)], false, vec![1000]),
+            ([(0, true), (2, false)], false, vec![1000; 2]),
             ([(0, true), (0, true)], false, vec![]),
         ] {
             let limiter = RequestLimiter::try_new(2).unwrap();
@@ -959,6 +959,92 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_flush_batch_physical_routes_by_table_id_and_tsid() {
+        use arrow::array::BinaryArray;
+        use datatypes::value::Value;
+        use mito_codec::row_converter::sparse::SparsePrimaryKeyCodec;
+        use mito_codec::tsid::TsidHash;
+        use partition::expr::col;
+        use partition::multi_dim::MultiDimPartitionRule;
+        use store_api::metric_engine_consts::{
+            DATA_SCHEMA_TABLE_ID_COLUMN_NAME as ID, DATA_SCHEMA_TSID_COLUMN_NAME as TSID,
+        };
+        use store_api::mito_engine_options::SST_FORMAT_KEY;
+        use store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
+
+        let tables = [10, 20].map(|table_id| TableBatch {
+            table_name: format!("metric_{table_id}"),
+            table_id,
+            batches: vec![
+                mock_aligned_tag_batch("tag1", "a", 1000, 1.0),
+                mock_aligned_tag_batch("tag1", "b", 2000, 2.0),
+            ],
+            row_count: 2,
+        });
+        let codec = SparsePrimaryKeyCodec::schemaless();
+        for format in ["flat", "narthex"] {
+            let mut table = mock_physical_table_metadata(1024);
+            Arc::make_mut(&mut table.table_info)
+                .meta
+                .options
+                .extra_options
+                .insert(SST_FORMAT_KEY.into(), format.into());
+            let hash = TsidHash::from_sst_format(Some(format));
+            let [a, b] =
+                ["a", "b"].map(|tag| hash.tsid_from_sorted_tags([("tag1", tag)].into_iter()));
+            let rule = MultiDimPartitionRule::try_new(
+                vec![ID.to_string(), TSID.to_string()],
+                vec![1, 2, 3],
+                vec![
+                    col(ID)
+                        .lt(Value::UInt32(15))
+                        .and(col(TSID).eq(Value::UInt64(a))),
+                    col(ID)
+                        .lt(Value::UInt32(15))
+                        .and(col(TSID).not_eq(Value::UInt64(a))),
+                    col(ID).gt_eq(Value::UInt32(15)),
+                ],
+                true,
+            )
+            .unwrap();
+            let dispatcher = RecordingDispatcher::default();
+            flush_batch_physical(
+                &tables,
+                "phy",
+                &session::context::QueryContext::arc(),
+                &RulePartitions(Arc::new(rule), HashMap::new()),
+                &dispatcher,
+                &MockFlushCatalogProvider { table: Some(table) },
+            )
+            .await
+            .unwrap();
+
+            let mut routed = Vec::new();
+            for write in dispatcher.0.into_inner().unwrap() {
+                let (region, _, batch) = decode_bulk_insert(write.request);
+                assert!(batch.column_by_name(TSID).is_none());
+                let keys = batch
+                    .column_by_name(PRIMARY_KEY_COLUMN_NAME)
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<BinaryArray>()
+                    .unwrap();
+                for row in 0..batch.num_rows() {
+                    routed.push((
+                        region.region_number(),
+                        codec.decode_ids(keys.value(row)).unwrap(),
+                    ));
+                }
+            }
+            routed.sort_by_key(|(region, _)| *region);
+            assert_eq!(
+                routed,
+                [(1, (10, a)), (2, (10, b)), (3, (20, a)), (3, (20, b))]
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn test_flush_batch_physical_retains_partition_columns_through_encoding() {
         use arrow::array::{Float64Array, StringArray, TimestampMillisecondArray};
         use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
@@ -1036,17 +1122,14 @@ mod tests {
         assert_eq!(writes.len(), 2);
         // The physical rows before routing: `__primary_key` still encodes `zone`, which a later
         // rule can route by, while only the partition column `host` stays a column.
-        let expected = batch_convert::concat_modified_batches(
-            &batch_convert::transform_logical_batches_to_physical(
-                &table_batches,
-                &HashMap::from([("host".to_string(), 1), ("zone".to_string(), 2)]),
-                &HashSet::from(["host"]),
-                TsidHash::from_sst_format(None),
-            )
-            .unwrap(),
+        let (modified, _) = batch_convert::transform_logical_batches_to_physical(
             &table_batches,
+            &HashMap::from([("host".to_string(), 1), ("zone".to_string(), 2)]),
+            &HashSet::from(["host"]),
+            TsidHash::from_sst_format(None),
         )
         .unwrap();
+        let expected = batch_convert::concat_modified_batches(&modified, &table_batches).unwrap();
         assert!(expected.column_by_name("host").is_some());
         assert!(expected.column_by_name("zone").is_none());
         assert_eq!(

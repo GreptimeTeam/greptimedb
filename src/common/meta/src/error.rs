@@ -15,7 +15,7 @@
 use std::str::Utf8Error;
 use std::sync::Arc;
 
-use common_error::ext::{BoxedError, ErrorExt, RetryHint};
+use common_error::ext::{BoxedError, ErrorExt, RetryHint, SubmissionDisposition};
 use common_error::status_code::StatusCode;
 use common_macro::stack_trace_debug;
 use common_procedure::ProcedureId;
@@ -275,13 +275,6 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Failed to find table repartition metadata for table id {}", table_id))]
-    TableRepartNotFound {
-        table_id: TableId,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
     #[snafu(display("Failed to decode packed file references"))]
     DecodePackedFileRefs {
         #[snafu(implicit)]
@@ -477,13 +470,6 @@ pub enum Error {
     #[snafu(display("Table not found: '{}'", table_name))]
     TableNotFound {
         table_name: String,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display("Region not found: {}", region_id))]
-    RegionNotFound {
-        region_id: RegionId,
         #[snafu(implicit)]
         location: Location,
     },
@@ -824,16 +810,6 @@ pub enum Error {
     #[snafu(display("Failed to get cache"))]
     GetCache { source: Arc<Error> },
 
-    #[snafu(display(
-        "Failed to get latest cache value after {} attempts due to concurrent invalidation",
-        attempts
-    ))]
-    GetLatestCacheRetryExceeded {
-        attempts: usize,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
     #[cfg(feature = "pg_kvbackend")]
     #[snafu(display("Failed to execute via Postgres, sql: {}", sql))]
     PostgresExecution {
@@ -849,14 +825,6 @@ pub enum Error {
     CreatePostgresPool {
         #[snafu(source)]
         error: deadpool_postgres::CreatePoolError,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[cfg(feature = "pg_kvbackend")]
-    #[snafu(display("Failed to get Postgres connection from pool: {}", reason))]
-    GetPostgresConnection {
-        reason: String,
         #[snafu(implicit)]
         location: Location,
     },
@@ -1357,7 +1325,6 @@ impl ErrorExt for Error {
             | MoveValues { .. }
             | TombstoneTargetAlreadyExists { .. }
             | GetCache { .. }
-            | GetLatestCacheRetryExceeded { .. }
             | SerializeToJson { .. }
             | DeserializeFromJson { .. }
             | ElectionNoLeader { .. }
@@ -1412,7 +1379,6 @@ impl ErrorExt for Error {
             | InvalidPackedFileRefs { .. }
             | BuildTableMeta { .. }
             | TableRouteNotFound { .. }
-            | TableRepartNotFound { .. }
             | RegionOperatingRace { .. }
             | SerializeWalOptions { .. }
             | BuildKafkaClient { .. }
@@ -1465,9 +1431,7 @@ impl ErrorExt for Error {
             FlowRouteNotFound { .. } => StatusCode::Unexpected,
             FlowAlreadyExists { .. } => StatusCode::FlowAlreadyExists,
 
-            ViewNotFound { .. } | TableNotFound { .. } | RegionNotFound { .. } => {
-                StatusCode::TableNotFound
-            }
+            ViewNotFound { .. } | TableNotFound { .. } => StatusCode::TableNotFound,
             ViewAlreadyExists { .. }
             | TableAlreadyExists { .. }
             | TableNameTombstoneConflict { .. } => StatusCode::TableAlreadyExists,
@@ -1510,7 +1474,6 @@ impl ErrorExt for Error {
             #[cfg(feature = "pg_kvbackend")]
             PostgresExecution { .. }
             | CreatePostgresPool { .. }
-            | GetPostgresConnection { .. }
             | GetPostgresClient { .. }
             | PostgresTransaction { .. }
             | PostgresTlsConfig { .. } => StatusCode::Internal,
@@ -1540,8 +1503,7 @@ impl ErrorExt for Error {
                 RetryHint::RetryAfterRouteRefresh => RetryHint::RetryAfterRouteRefresh,
                 RetryHint::Retryable | RetryHint::NonRetryable => RetryHint::Retryable,
             },
-            GetLatestCacheRetryExceeded { .. }
-            | NoLeader { .. }
+            NoLeader { .. }
             | ElectionNoLeader { .. }
             | ElectionLeaderLeaseExpired { .. }
             | ElectionLeaderLeaseChanged { .. } => RetryHint::Retryable,
@@ -1592,6 +1554,14 @@ impl ErrorExt for Error {
             _ => RetryHint::NonRetryable,
         }
     }
+
+    fn submission_disposition(&self) -> SubmissionDisposition {
+        match self {
+            Error::External { source, .. } => source.submission_disposition(),
+            Error::BatchRequest { source } => source.submission_disposition(),
+            _ => SubmissionDisposition::PotentiallySubmitted,
+        }
+    }
 }
 
 impl Error {
@@ -1632,10 +1602,23 @@ impl Error {
 
     /// Determine whether it is a retry later type through [StatusCode]
     pub fn is_retry_later(&self) -> bool {
-        matches!(
-            self,
-            Error::RetryLater { .. } | Error::GetLatestCacheRetryExceeded { .. }
-        )
+        matches!(self, Error::RetryLater { .. })
+    }
+
+    /// Preserves the retry policy when the procedure can safely release its poisons.
+    pub(crate) fn with_clean_poisons(self) -> Self {
+        if self.retry_hint().is_retryable() {
+            Self::RetryLater {
+                source: BoxedError::new(self),
+                clean_poisons: true,
+            }
+        } else {
+            Self::AbortProcedure {
+                source: BoxedError::new(self),
+                clean_poisons: true,
+                location: snafu::location!(),
+            }
+        }
     }
 
     /// Determine whether it needs to clean poisons.
@@ -1674,13 +1657,6 @@ mod retry_hint_tests {
     #[test]
     fn test_retry_later_hint_is_retryable() {
         let err = Error::retry_later(MockError::new(StatusCode::Internal));
-
-        assert_eq!(err.retry_hint(), RetryHint::Retryable);
-    }
-
-    #[test]
-    fn test_latest_cache_retry_exceeded_hint_is_retryable() {
-        let err = GetLatestCacheRetryExceededSnafu { attempts: 3_usize }.build();
 
         assert_eq!(err.retry_hint(), RetryHint::Retryable);
     }

@@ -27,6 +27,9 @@ pub const FIXED_DIRECTORY_GENERATION: u64 = 0;
 /// The shortest flush interval the object store WAL runs with.
 pub const MIN_FLUSH_INTERVAL: Duration = Duration::from_millis(10);
 
+/// The default of [`max_in_flight_creates`](ObjectStoreWalConfig::max_in_flight_creates).
+pub const DEFAULT_MAX_IN_FLIGHT_CREATES: usize = 16;
+
 /// Plugin marker allowing metasrv and its datanodes to use object-store WAL.
 ///
 /// OSS does not register this marker. Cluster integration registers it only after
@@ -80,12 +83,45 @@ pub struct ObjectStoreWalConfig {
     /// [`MIN_FLUSH_INTERVAL`], defaults to 100ms.
     #[serde(with = "humantime_serde")]
     pub flush_interval: Duration,
+    /// How long after its first append a batch may seal in the `durable` mode,
+    /// ahead of the flush interval and while the creates in flight and the
+    /// sealed batches not indexed yet are each fewer than
+    /// [`max_in_flight_creates`](Self::max_in_flight_creates). Greater than 0
+    /// and at most
+    /// [`flush_interval`](Self::flush_interval), at which no batch seals early
+    /// whatever [`durable_batch_wait_adaptive`](Self::durable_batch_wait_adaptive)
+    /// says. The size limit or the flush interval may seal the batch first.
+    /// Defaults to 6250us.
+    #[serde(with = "humantime_serde")]
+    pub durable_batch_wait: Duration,
+    /// Whether tests at run time decide if batches may seal after
+    /// [`durable_batch_wait`](Self::durable_batch_wait). Each comparison of a
+    /// test uses two rates of appended bytes: both leave out the 100 ms with the
+    /// most bytes on each side, and one also caps other large bursts, so they
+    /// can differ from the total bytes per second. Early sealing switches on for
+    /// a time only after a test in which the same rate was more than 1.15 times
+    /// as high with it in three comparisons. When false, batches may seal early
+    /// at any time, whether or not that raises the throughput. Defaults to true.
+    pub durable_batch_wait_adaptive: bool,
     /// The max size of a single batch object, defaults to 8MiB.
     pub max_batch_bytes: ReadableSize,
+    /// How many object creates, and how many object deletes, may be in flight
+    /// at a time, from 2 to 64, defaults to 16. An append is admitted only
+    /// while two more sealed batches fit in twice this number, so with 1 none
+    /// would be admitted during an upload.
+    pub max_in_flight_creates: usize,
+    /// Whether objects are written in format version 2, which compresses each
+    /// segment of 8 KiB to 16 MiB with LZ4 when the block is at most 85% of its
+    /// length, or in format version 1 when false. Older builds that know only
+    /// format version 1 do not open a prefix once it contains a version 2
+    /// object, including the start object written by an open. Both versions are
+    /// read whatever this says. Defaults to true.
+    pub compress_segments: bool,
     /// When an append returns, defaults to `durable`.
     pub ack_mode: AckMode,
-    /// Size of the unpersisted backlog at which appends stall until an
-    /// upload completes in `enqueued` mode, defaults to 64MiB.
+    /// Estimated size of the unpersisted backlog, before compression, at which
+    /// appends stall until an upload completes in `enqueued` mode, defaults to
+    /// 64MiB.
     pub max_unpersisted_bytes: ReadableSize,
     /// Age of the oldest unpersisted entry at which appends stall until an
     /// upload completes in `enqueued` mode, defaults to 8s.
@@ -108,7 +144,11 @@ impl Default for ObjectStoreWalConfig {
             storage_provider: String::new(),
             prefix: "wal".to_string(),
             flush_interval: Duration::from_millis(100),
+            durable_batch_wait: Duration::from_micros(6250),
+            durable_batch_wait_adaptive: true,
             max_batch_bytes: ReadableSize::mb(8),
+            max_in_flight_creates: DEFAULT_MAX_IN_FLIGHT_CREATES,
+            compress_segments: true,
             ack_mode: AckMode::Durable,
             max_unpersisted_bytes: ReadableSize::mb(64),
             max_unpersisted_age: Duration::from_secs(8),
@@ -136,8 +176,9 @@ impl fmt::Display for InvalidSetting {
 }
 
 impl ObjectStoreWalConfig {
-    /// Validates the flush interval and the sizes and age that bound batches
-    /// and the unpersisted backlog. The prefix is validated by
+    /// Validates the flush interval, the durable batch wait, the limit of
+    /// creates in flight and the sizes and age that bound batches and the
+    /// unpersisted backlog. The prefix is validated by
     /// [`validate_prefix`](Self::validate_prefix).
     pub fn validate(&self) -> Result<(), InvalidSetting> {
         if self.flush_interval < MIN_FLUSH_INTERVAL {
@@ -147,11 +188,28 @@ impl ObjectStoreWalConfig {
                 reason: format!("must be at least {MIN_FLUSH_INTERVAL:?}"),
             });
         }
+        if self.durable_batch_wait.is_zero() || self.durable_batch_wait > self.flush_interval {
+            return Err(InvalidSetting {
+                field: "durable_batch_wait",
+                value: format!("{:?}", self.durable_batch_wait),
+                reason: format!(
+                    "must be greater than 0 and at most flush_interval ({:?})",
+                    self.flush_interval
+                ),
+            });
+        }
         if self.max_batch_bytes.as_bytes() == 0 {
             return Err(InvalidSetting {
                 field: "max_batch_bytes",
                 value: self.max_batch_bytes.to_string(),
                 reason: "must be greater than 0".to_string(),
+            });
+        }
+        if !(2..=64).contains(&self.max_in_flight_creates) {
+            return Err(InvalidSetting {
+                field: "max_in_flight_creates",
+                value: self.max_in_flight_creates.to_string(),
+                reason: "must be from 2 to 64".to_string(),
             });
         }
         if self.max_unpersisted_bytes.as_bytes() == 0 {
@@ -173,7 +231,7 @@ impl ObjectStoreWalConfig {
 
     /// Validates the public root prefix without changing its stored identity.
     /// Other WAL settings are irrelevant to metasrv; [`validate`](Self::validate)
-    /// checks the flush interval and the limits.
+    /// checks the intervals and the limits.
     pub fn validate_prefix(&self) -> Result<(), &'static str> {
         let prefix = self.prefix.trim();
         if prefix.is_empty() {
@@ -244,6 +302,19 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(Ok(()), config.validate());
+        // Early sealing is off when the wait is the flush interval.
+        let config = ObjectStoreWalConfig {
+            durable_batch_wait: Duration::from_millis(100),
+            ..Default::default()
+        };
+        assert_eq!(Ok(()), config.validate());
+        for max_in_flight_creates in [2, 64] {
+            let config = ObjectStoreWalConfig {
+                max_in_flight_creates,
+                ..Default::default()
+            };
+            assert_eq!(Ok(()), config.validate());
+        }
         // The prefix is left to `validate_prefix`.
         let config = ObjectStoreWalConfig {
             prefix: "/absolute".to_string(),
@@ -261,10 +332,38 @@ mod tests {
             ),
             (
                 ObjectStoreWalConfig {
+                    durable_batch_wait: Duration::ZERO,
+                    ..Default::default()
+                },
+                r#"durable_batch_wait = "0ns": must be greater than 0 and at most flush_interval (100ms)"#,
+            ),
+            (
+                ObjectStoreWalConfig {
+                    durable_batch_wait: Duration::from_millis(101),
+                    ..Default::default()
+                },
+                r#"durable_batch_wait = "101ms": must be greater than 0 and at most flush_interval (100ms)"#,
+            ),
+            (
+                ObjectStoreWalConfig {
                     max_batch_bytes: ReadableSize(0),
                     ..Default::default()
                 },
                 r#"max_batch_bytes = "0B": must be greater than 0"#,
+            ),
+            (
+                ObjectStoreWalConfig {
+                    max_in_flight_creates: 1,
+                    ..Default::default()
+                },
+                r#"max_in_flight_creates = "1": must be from 2 to 64"#,
+            ),
+            (
+                ObjectStoreWalConfig {
+                    max_in_flight_creates: 65,
+                    ..Default::default()
+                },
+                r#"max_in_flight_creates = "65": must be from 2 to 64"#,
             ),
             (
                 ObjectStoreWalConfig {

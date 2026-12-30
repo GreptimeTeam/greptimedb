@@ -130,7 +130,7 @@ impl RemotePublication {
         output: MergeOutput,
     ) -> Result<(RegionEdit, ManifestVersion)> {
         self.validate_result(region, &output)?;
-        let ctx = &region.manifest_ctx;
+        let ctx = &region.region_ctx;
         let hook = region.plugins.get::<RegionHookRef>();
         let claim_at_write = hook.is_none();
         if let Some(hook) = hook {

@@ -78,7 +78,7 @@ use query::parser::QueryStatement;
 use query::plan::extract_and_rewrite_full_table_names;
 use query::promql::planner::NATIVE_PROMQL_EXTENSION_KEY;
 use query::query_engine::DefaultSerializer;
-use query::sql::create_table_stmt;
+use query::sql::{create_sql_options, primary_key_columns_for_show_create};
 use session::context::QueryContextRef;
 use session::table_name::table_idents_to_full_name;
 use snafu::{OptionExt, ResultExt, ensure};
@@ -102,7 +102,8 @@ use sqlparser::ast::{
 };
 use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME, LOGICAL_TABLE_METADATA_KEY,
-    METRIC_ENGINE_NAME, PHYSICAL_TABLE_METADATA_KEY,
+    METRIC_ENGINE_NAME, PHYSICAL_TABLE_METADATA_KEY, is_metric_engine,
+    is_metric_engine_internal_column,
 };
 use store_api::mito_engine_options::{APPEND_MODE_KEY, TTL_KEY};
 use substrait::{DFLogicalSubstraitConvertor, SubstraitPlan};
@@ -111,7 +112,8 @@ use table::dist_table::DistTable;
 use table::metadata::{self, TableId, TableInfo, TableMeta, TableType};
 use table::requests::{
     AlterKind, AlterTableRequest, COMMENT_KEY, DDL_TIMEOUT, DDL_WAIT, INGEST_ROWS_RATE_LIMIT_KEY,
-    TableOptions, validate_and_normalize_annotation_options,
+    TableOptions, canonical_storage_key, normalize_storage_option_list, normalize_storage_options,
+    validate_and_normalize_annotation_options,
 };
 use table::table_name::TableName;
 use table::table_reference::TableReference;
@@ -390,6 +392,19 @@ const INSTANT_TTL_FLOW_QUERY_ERROR: &str = "instant-TTL source tables are no lon
 
 const DISTINCT_ON_FLOW_QUERY_ERROR: &str = "DISTINCT ON is not supported in flow queries";
 
+/// Checks all CREATE targets before submitting or merging a request.
+pub(crate) fn validate_create_table_names<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+) -> Result<()> {
+    for table_name in names {
+        ensure!(
+            NAME_PATTERN_REG.is_match(table_name),
+            InvalidTableNameSnafu { table_name }
+        );
+    }
+    Ok(())
+}
+
 impl StatementExecutor {
     pub fn catalog_manager(&self) -> CatalogManagerRef {
         self.catalog_manager.clone()
@@ -429,9 +444,14 @@ impl StatementExecutor {
 
         let mut create_expr = expr_helper::create_to_expr(stmt, ctx)?;
         // TTL and compaction options are handled separately; ingestion quota is database-only.
+        // Mixed-case storage keys in persisted schema extra_options came from pre-upgrade
+        // gRPC database creation where they were unrecognized and inert.
         if let Some(schema_options) = schema_options {
             for (key, value) in schema_options.extra_options.iter() {
-                if key == INGEST_ROWS_RATE_LIMIT_KEY || key.starts_with("compaction.") {
+                if key == INGEST_ROWS_RATE_LIMIT_KEY
+                    || key.starts_with("compaction.")
+                    || canonical_storage_key(key).is_some()
+                {
                     continue;
                 }
                 create_expr
@@ -551,13 +571,8 @@ impl StatementExecutor {
             validate_create_like(&table_info, partitions)?;
             partitions.set_quote(quote_style);
         }
-        let mut create_stmt = create_table_stmt(&table_info, schema_options, quote_style)
-            .context(error::ParseQuerySnafu)?;
-        create_stmt.name = stmt.table_name;
-        create_stmt.if_not_exists = stmt.if_not_exists;
-
-        let create_expr = &mut expr_helper::create_to_expr(&create_stmt, &ctx)?;
-        self.create_table_inner(create_expr, partitions, ctx, TriggerReason::Manual)
+        let mut create_expr = create_table_like_expr(&table_info, schema_options, &stmt, &ctx)?;
+        self.create_table_inner(&mut create_expr, partitions, ctx, TriggerReason::Manual)
             .await
     }
 
@@ -615,6 +630,9 @@ impl StatementExecutor {
         trigger_reason: TriggerReason,
     ) -> Result<TableRef> {
         ensure_table_definition_writable(&create_table.schema_name, &create_table.table_name)?;
+        // Direct gRPC DDL bypasses SQL key normalization. Resolve the table kind afterwards.
+        normalize_storage_options(&mut create_table.table_options)
+            .context(UnrecognizedTableOptionSnafu)?;
 
         if create_table.engine == METRIC_ENGINE_NAME
             && create_table
@@ -695,12 +713,7 @@ impl StatementExecutor {
             };
         }
 
-        ensure!(
-            NAME_PATTERN_REG.is_match(&create_table.table_name),
-            InvalidTableNameSnafu {
-                table_name: &create_table.table_name,
-            }
-        );
+        validate_create_table_names([create_table.table_name.as_str()])?;
 
         let table_name = TableName::new(
             &create_table.catalog_name,
@@ -763,6 +776,8 @@ impl StatementExecutor {
             .iter()
             .cloned()
             .map(|mut create| {
+                normalize_storage_options(&mut create.table_options)
+                    .context(UnrecognizedTableOptionSnafu)?;
                 if create
                     .table_options
                     .get(TTL_KEY)
@@ -770,19 +785,15 @@ impl StatementExecutor {
                 {
                     create.table_options.remove(TTL_KEY);
                 }
-                create
+                Ok(create)
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>>>()?;
 
-        // Check table names
-        for create_table in &create_table_exprs {
-            ensure!(
-                NAME_PATTERN_REG.is_match(&create_table.table_name),
-                InvalidTableNameSnafu {
-                    table_name: &create_table.table_name,
-                }
-            );
-        }
+        validate_create_table_names(
+            create_table_exprs
+                .iter()
+                .map(|expr| expr.table_name.as_str()),
+        )?;
 
         let raw_tables_info = create_table_exprs
             .iter()
@@ -815,24 +826,19 @@ impl StatementExecutor {
         // metadata (e.g. partition_key_indices) from their physical tables.
         // And the returned table info also included extra partition columns that are in physical table but not in logical table's create table expr
         let mut tables_info = Vec::with_capacity(table_ids.len());
-        for (table_id, create_table) in table_ids.iter().zip(create_table_exprs.iter()) {
-            let table = self
-                .catalog_manager
-                .table(
-                    &create_table.catalog_name,
-                    &create_table.schema_name,
-                    &create_table.table_name,
-                    Some(&query_context),
-                )
-                .await
-                .context(CatalogSnafu)?
-                .with_context(|| TableNotFoundSnafu {
-                    table_name: format_full_table_name(
-                        &create_table.catalog_name,
-                        &create_table.schema_name,
-                        &create_table.table_name,
-                    ),
-                })?;
+        let names = create_table_exprs
+            .iter()
+            .map(|expr| TableName::new(&expr.catalog_name, &expr.schema_name, &expr.table_name))
+            .collect::<Vec<_>>();
+        let tables = self
+            .catalog_manager
+            .tables_by_names(&names, Some(&query_context))
+            .await
+            .context(CatalogSnafu)?;
+        for ((table_id, name), table) in table_ids.iter().zip(names).zip(tables) {
+            let table = table.with_context(|| TableNotFoundSnafu {
+                table_name: name.to_string(),
+            })?;
 
             let table_info = table.table_info();
             // Safety check: ensure we are returning the table info that matches the newly created table id.
@@ -843,11 +849,7 @@ impl StatementExecutor {
                         "Table id mismatch after creation, expected {}, got {} for table {}",
                         table_id,
                         table_info.table_id(),
-                        format_full_table_name(
-                            &create_table.catalog_name,
-                            &create_table.schema_name,
-                            &create_table.table_name
-                        )
+                        name
                     )
                 }
             );
@@ -1638,37 +1640,40 @@ impl StatementExecutor {
         query_context: QueryContextRef,
         trigger_reason: TriggerReason,
     ) -> Result<Output> {
+        let names = alter_table_exprs
+            .iter()
+            .map(|expr| {
+                let catalog = if expr.catalog_name.is_empty() {
+                    query_context.current_catalog()
+                } else {
+                    &expr.catalog_name
+                };
+                let schema = if expr.schema_name.is_empty() {
+                    query_context.current_schema()
+                } else {
+                    expr.schema_name.clone()
+                };
+                TableName::new(catalog, schema, &expr.table_name)
+            })
+            .collect::<Vec<_>>();
+        let resolved = self
+            .catalog_manager
+            .tables_by_names(&names, Some(&query_context))
+            .await
+            .context(CatalogSnafu)?;
         let mut tables = Vec::with_capacity(alter_table_exprs.len());
-        for expr in alter_table_exprs {
-            // Get table_id from catalog_manager
-            let catalog = if expr.catalog_name.is_empty() {
-                query_context.current_catalog()
-            } else {
-                &expr.catalog_name
-            };
-            let schema = if expr.schema_name.is_empty() {
-                query_context.current_schema()
-            } else {
-                expr.schema_name.clone()
-            };
-            let table_name = &expr.table_name;
-            let table = self
-                .catalog_manager
-                .table(catalog, &schema, table_name, Some(&query_context))
-                .await
-                .context(CatalogSnafu)?
-                .with_context(|| TableNotFoundSnafu {
-                    table_name: format_full_table_name(catalog, &schema, table_name),
-                })?;
-            let table_id = table.table_info().ident.table_id;
-            tables.push((table_id, expr));
+        for ((expr, name), table) in alter_table_exprs.into_iter().zip(names).zip(resolved) {
+            let table = table.with_context(|| TableNotFoundSnafu {
+                table_name: name.to_string(),
+            })?;
+            tables.push((table.table_info().table_id(), expr));
         }
         self.alter_logical_tables_with_ids(tables, query_context, trigger_reason)
             .await
     }
 
     /// Alters the captured table generations, rejecting concurrent drop/recreate under DDL locks.
-    pub(crate) async fn alter_logical_tables_with_ids(
+    pub async fn alter_logical_tables_with_ids(
         &self,
         tables: Vec<(TableId, AlterTableExpr)>,
         query_context: QueryContextRef,
@@ -1682,13 +1687,14 @@ impl StatementExecutor {
             }
         );
         let mut groups: HashMap<TableId, Vec<(TableId, AlterTableExpr)>> = HashMap::new();
-        for (table_id, expr) in tables {
-            let physical_table_id = self
-                .table_metadata_manager
-                .table_route_manager()
-                .get_physical_table_id(table_id)
-                .await
-                .context(TableMetadataManagerSnafu)?;
+        let table_ids = tables.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+        let physical_ids = self
+            .table_metadata_manager
+            .table_route_manager()
+            .batch_get_physical_table_ids(&table_ids)
+            .await
+            .context(TableMetadataManagerSnafu)?;
+        for ((table_id, expr), physical_table_id) in tables.into_iter().zip(physical_ids) {
             groups
                 .entry(physical_table_id)
                 .or_default()
@@ -2080,6 +2086,24 @@ impl StatementExecutor {
             .map(|expr| convert_one_expr(expr, &target_column_name_and_type, &timezone))
             .collect::<Result<Vec<_>>>()?;
 
+        #[cfg(not(feature = "enterprise"))]
+        {
+            let explicit_columns = match &request.source {
+                RepartitionSource::Partitions {
+                    target_partition_columns,
+                    ..
+                } => target_partition_columns.as_deref(),
+                RepartitionSource::Unpartitioned { partition_columns } => {
+                    Some(partition_columns.as_slice())
+                }
+            };
+            crate::statement::partition::reject_tsid_split(
+                &table_info,
+                explicit_columns,
+                &into_partition_exprs,
+            )?;
+        }
+
         // `MERGE PARTITION` (and some `REPARTITION`) generates a single `OR` expression from
         // multiple source partitions; try to simplify it for better readability and stability.
         if matches!(&request.source, RepartitionSource::Partitions { .. })
@@ -2236,7 +2260,7 @@ impl StatementExecutor {
     #[tracing::instrument(skip_all)]
     pub async fn alter_table_inner(
         &self,
-        expr: AlterTableExpr,
+        mut expr: AlterTableExpr,
         query_context: QueryContextRef,
         trigger_reason: TriggerReason,
     ) -> Result<Output> {
@@ -2271,6 +2295,9 @@ impl StatementExecutor {
             })?;
 
         let table_id = table.table_info().ident.table_id;
+        if let Some(Kind::SetTableOptions(options)) = &mut expr.kind {
+            normalize_storage_option_list(&mut options.table_options).context(error::TableSnafu)?;
+        }
         let need_alter = verify_alter(table_id, table.table_info(), expr.clone())?;
         if !need_alter {
             return Ok(Output::new_with_affected_rows(0));
@@ -2762,7 +2789,12 @@ fn validate_table_partition_columns(
             InvalidPartitionColumnsSnafu {
                 table: &table_info.name,
                 reason: format!(
-                    "Narthex requires (__table_id) or (__table_id, __tsid), got ({})",
+                    "Narthex requires {}, got ({})",
+                    if cfg!(feature = "enterprise") {
+                        "(__table_id) or (__table_id, __tsid)"
+                    } else {
+                        "(__table_id)"
+                    },
                     partition_cols.join(", ")
                 ),
             }
@@ -2899,6 +2931,10 @@ pub fn verify_alter(
         .check_sparse_mito_alter_tag_defaults(&request.alter_kind)
         .context(error::TableSnafu)?;
 
+    table_info
+        .check_alter_rename(&request.alter_kind)
+        .context(error::TableSnafu)?;
+
     let new_meta = table_info
         .meta
         .builder_with_alter_kind(table_name, &request.alter_kind)
@@ -2915,6 +2951,56 @@ pub fn verify_alter(
 /// `instant`. Invalid values return false so they fail normal option validation.
 pub(crate) fn is_retention_ttl(ttl: &str) -> bool {
     TimeToLive::from_humantime_or_str(ttl).is_ok_and(|ttl| !ttl.is_instant())
+}
+
+fn create_table_like_expr(
+    table_info: &TableInfo,
+    schema_options: Option<common_meta::SchemaOptions>,
+    stmt: &CreateTableLike,
+    ctx: &QueryContextRef,
+) -> Result<CreateTableExpr> {
+    // SHOW CREATE TABLE can omit fields without a SQL type, including native histograms.
+    let meta = &table_info.meta;
+    let (catalog_name, schema_name, table_name) = table_idents_to_full_name(&stmt.table_name, ctx)
+        .map_err(BoxedError::new)
+        .context(ExternalSnafu)?;
+    let primary_keys = primary_key_columns_for_show_create(meta, &meta.engine)
+        .into_iter()
+        .cloned()
+        .collect::<Vec<_>>();
+    let metric = is_metric_engine(&meta.engine);
+    let columns = meta
+        .schema
+        .column_schemas()
+        .iter()
+        .filter(|column| !metric || !is_metric_engine_internal_column(&column.name))
+        .cloned()
+        .collect();
+    let create_expr = CreateTableExpr {
+        catalog_name,
+        schema_name,
+        table_name,
+        column_defs: expr_helper::column_schemas_to_defs(columns, &primary_keys)?,
+        time_index: meta
+            .schema
+            .timestamp_column()
+            .context(InvalidSqlSnafu {
+                err_msg: "missing time index",
+            })?
+            .name
+            .clone(),
+        primary_keys,
+        create_if_not_exists: stmt.if_not_exists,
+        table_options: expr_helper::create_table_options(&create_sql_options(
+            meta,
+            schema_options,
+        ))?,
+        desc: table_info.desc.clone().unwrap_or_default(),
+        engine: meta.engine.clone(),
+        ..Default::default()
+    };
+    expr_helper::validate_create_expr(&create_expr)?;
+    Ok(create_expr)
 }
 
 pub fn create_table_info(
@@ -3401,7 +3487,7 @@ async fn execute_undrop_table(
 }
 
 #[cfg(test)]
-mod test {
+pub(crate) mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -4589,7 +4675,7 @@ SELECT max(c1), min(c2) FROM schema_2.table_2;";
         assert!(err.to_string().contains("device_id"));
     }
 
-    fn create_expr_from_sql(sql: &str) -> CreateTableExpr {
+    pub(crate) fn create_expr_from_sql(sql: &str) -> CreateTableExpr {
         let result =
             ParserContext::create_with_dialect(sql, &GreptimeDbDialect {}, ParseOptions::default())
                 .unwrap();
@@ -4600,6 +4686,34 @@ SELECT max(c1), min(c2) FROM schema_2.table_2;";
             }
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn test_create_table_like_preserves_metadata() {
+        let original = create_expr_from_sql(
+            "CREATE TABLE src (host STRING PRIMARY KEY, ts TIMESTAMP TIME INDEX, v INT DEFAULT 7 COMMENT 'reading', msg STRING FULLTEXT INDEX) WITH ('comment'='measurements')",
+        );
+        let info = create_table_info(&original, vec!["host".into()]).unwrap();
+        let stmt = CreateTableLike {
+            table_name: sql::ast::ObjectName::from(vec![Ident::new("dst")]),
+            source_name: sql::ast::ObjectName::from(vec![Ident::new("src")]),
+            if_not_exists: true,
+        };
+        let options = common_meta::SchemaOptions {
+            ttl: Some(Duration::from_secs(3600).into()),
+            ..Default::default()
+        };
+        let cloned =
+            create_table_like_expr(&info, Some(options), &stmt, &QueryContext::arc()).unwrap();
+        assert_eq!(cloned.table_name, "dst");
+        assert!(cloned.create_if_not_exists);
+        assert_eq!(cloned.time_index, original.time_index);
+        assert_eq!(cloned.primary_keys, original.primary_keys);
+        assert_eq!(cloned.column_defs, original.column_defs);
+        assert_eq!(cloned.engine, original.engine);
+        assert_eq!(cloned.table_options[COMMENT_KEY], "measurements");
+        assert_eq!(cloned.desc, "measurements");
+        assert_eq!(cloned.table_options[TTL_KEY], "1h");
     }
 
     fn alter_expr_from_sql(sql: &str) -> AlterTableExpr {
@@ -4656,7 +4770,7 @@ SELECT max(c1), min(c2) FROM schema_2.table_2;";
                 .contains_key(METRIC_TABLE_PARTITIONS_KEY)
         );
 
-        for value in ["-1", "abc", "0", "1", "1025"] {
+        for value in ["-1", "abc", "0", "1025"] {
             assert!(prepare_table_partitions(&mut create(value), None, &ctx).is_err());
         }
         let explicit = Partitions {
@@ -5156,6 +5270,88 @@ WITH ('repartition.column.hint' = ' host ')",
             err,
             error::Error::InvalidTableName { table_name, .. } if table_name == "Hi👋"
         ));
+    }
+
+    #[test]
+    fn test_verify_alter_rejects_metric_physical_exemplar_and_reserved_renames() {
+        use common_error::ext::ErrorExt;
+        use common_error::status_code::StatusCode;
+        use common_query::prelude::GREPTIME_PHYSICAL_TABLE;
+
+        let rename_expr = |table_name: &str, new_table_name: &str| AlterTableExpr {
+            catalog_name: "greptime".to_string(),
+            schema_name: "public".to_string(),
+            table_name: table_name.to_string(),
+            kind: Some(Kind::RenameTable(api::v1::RenameTable {
+                new_table_name: new_table_name.to_string(),
+            })),
+        };
+
+        // Metric physical tables (default, custom, and Narthex histogram companion) are rejected.
+        for sql in [
+            "CREATE TABLE greptime_physical_table (ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric WITH (physical_metric_table='');",
+            "CREATE TABLE phy (ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric WITH (physical_metric_table='');",
+            "CREATE TABLE phy_metrics_native_histogram (ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric WITH (physical_metric_table='', sst_format='narthex');",
+        ] {
+            let expr = create_expr_from_sql(sql);
+            let table_info = Arc::new(create_table_info(&expr, vec![]).unwrap());
+            let err =
+                verify_alter(1, table_info, rename_expr(&expr.table_name, "renamed")).unwrap_err();
+            assert_eq!(err.status_code(), StatusCode::Unsupported, "{sql}: {err}");
+        }
+
+        // Stamped exemplar companion table is rejected.
+        let stamped_exemplar = create_expr_from_sql(
+            "CREATE TABLE phy_metrics_exemplar (ts TIMESTAMP TIME INDEX, val DOUBLE) WITH ('append_mode'='true', 'primary_key_encoding'='sparse', 'table_data_model'='greptime_metrics_exemplar_v1');",
+        );
+        let stamped_info = Arc::new(create_table_info(&stamped_exemplar, vec![]).unwrap());
+        let err = verify_alter(
+            1,
+            stamped_info,
+            rename_expr("phy_metrics_exemplar", "renamed"),
+        )
+        .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::Unsupported, "{err}");
+
+        // `CREATE TABLE ... LIKE` clone carrying the exemplar model on an ordinary name stays allowed.
+        let cloned = create_expr_from_sql(
+            "CREATE TABLE exemplar_backup (ts TIMESTAMP TIME INDEX, val DOUBLE) WITH ('append_mode'='true', 'primary_key_encoding'='sparse', 'table_data_model'='greptime_metrics_exemplar_v1');",
+        );
+        let cloned_info = Arc::new(create_table_info(&cloned, vec![]).unwrap());
+        assert!(
+            verify_alter(
+                1,
+                cloned_info,
+                rename_expr("exemplar_backup", "exemplar_backup_old")
+            )
+            .unwrap()
+        );
+
+        // Unstamped colliding ordinary tables remain renameable for recovery.
+        for name in ["phy_metrics_exemplar", "phy_metrics_native_histogram"] {
+            let colliding = create_expr_from_sql(&format!(
+                "CREATE TABLE {name} (ts TIMESTAMP TIME INDEX, val DOUBLE);"
+            ));
+            let colliding_info = Arc::new(create_table_info(&colliding, vec![]).unwrap());
+            assert!(verify_alter(1, colliding_info, rename_expr(name, "recovered")).unwrap());
+        }
+
+        // Renaming an ordinary table into reserved metric names is rejected.
+        let ordinary = create_expr_from_sql("CREATE TABLE ordinary (ts TIMESTAMP TIME INDEX);");
+        let ordinary_info = Arc::new(create_table_info(&ordinary, vec![]).unwrap());
+        for target in [
+            GREPTIME_PHYSICAL_TABLE,
+            "phy_metrics_exemplar",
+            "phy_metrics_native_histogram",
+        ] {
+            let err = verify_alter(1, ordinary_info.clone(), rename_expr("ordinary", target))
+                .unwrap_err();
+            assert_eq!(
+                err.status_code(),
+                StatusCode::Unsupported,
+                "{target}: {err}"
+            );
+        }
     }
 
     #[test]

@@ -19,10 +19,11 @@ that agrees keeps the mainline expectation; one that differs records the native 
 - A case's `.sql` is a symlink into `tests/cases` whenever the statements are identical, so a
   statement change on the mainline is picked up here on the next run. A case whose statements need
   a directive the mainline copy does not carry keeps a real file instead, so the mainline corpus
-  stays untouched. Two cases do: `common/promql/regex` adds `SORT_RESULT` before the statements whose
-  row order the native route does not fix, and `common/promql/native_time_selection` adds `REPLACE`
-  for the per-node compute time and reserved bytes that `TQL ANALYZE VERBOSE` reports differently on
-  every run. Each real file states at its top that it is a copy, and must follow the mainline one.
+  stays untouched. For example, `promql/regex` uses `SORT_RESULT` for unordered rows and
+  `promql/native_time_selection` uses `REPLACE` for variable runtime metrics. Both cases share
+  the native SQL through links from `distributed/promql/` to `standalone/promql/`. Their separate
+  expectations preserve the time bounds as a single `AND` filter in standalone and separate
+  filters in distributed.
 - A `.result` is never a symlink. sqlness writes what it produced into the `.result` it compared
   against, so a link would carry the native answer back into `tests/cases`; each expectation is a
   real file here, copied from the mainline one when the two agree.

@@ -548,6 +548,8 @@ pub struct TwcsOptions {
     #[serde(rename = "inactive_window.trigger_file_num")]
     pub inactive_window_trigger_file_num: usize,
     /// Minimum L1 file num to trigger a compaction in an inactive window.
+    /// Narthex regions merge files of similar size below this number, except in
+    /// the window right before the active one.
     #[serde_as(as = "DisplayFromStr")]
     #[serde(rename = "inactive_window.l1_merge_trigger")]
     pub inactive_window_l1_merge_trigger: usize,
@@ -563,6 +565,7 @@ pub struct TwcsOptions {
     /// Soft output SST size threshold for TWCS and strict-window compaction.
     /// `None` or zero disables size-based splitting. With a primary key, files
     /// split at series boundaries, so a single series may exceed the threshold.
+    /// Narthex writes one SST per merge and never splits it.
     pub max_output_file_size: Option<ReadableSize>,
     /// Whether to use remote compaction.
     #[serde_as(as = "DisplayFromStr")]
@@ -573,6 +576,11 @@ pub struct TwcsOptions {
 }
 
 with_prefix!(prefix_twcs "compaction.twcs.");
+
+/// Memtables split writes into partitions of whole seconds of this window.
+pub(crate) fn is_valid_compaction_time_window(window: Duration) -> bool {
+    window >= Duration::from_secs(1)
+}
 
 impl TwcsOptions {
     /// Returns time window in second resolution.

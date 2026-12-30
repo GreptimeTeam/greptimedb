@@ -364,3 +364,141 @@ async fn test_cancel_compaction_routing_errors() {
     .await
     .expect("datanode cancellation routing did not complete");
 }
+
+/// Reads the layout progress of a flushed region and its convergence after a merge.
+#[tokio::test]
+async fn test_compaction_progress_scan_and_pushdown() {
+    use futures::StreamExt;
+    use store_api::compaction_progress::{CompactionProgressBatchBuilder, CompactionProgressEntry};
+
+    use crate::region_server::catalog::inspect::CompactionProgressSource;
+
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(31, 1);
+    // A fixed window keeps both the pre-merge and the post-merge layout in the
+    // same window, so the assertions do not depend on the inferred span.
+    let create = CreateRequestBuilder::new()
+        .insert_option("compaction.type", "twcs")
+        .insert_option("compaction.twcs.trigger_file_num", "100")
+        .insert_option("compaction.twcs.time_window", "1h")
+        .build();
+    let schema = rows_schema(&create);
+    engine
+        .handle_request(region_id, RegionRequest::Create(create))
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        put_rows(
+            &engine,
+            region_id,
+            Rows {
+                schema: schema.clone(),
+                rows: build_rows_for_key("a", 0, 10, 0),
+            },
+        )
+        .await;
+        flush_region(&engine, region_id, None).await;
+    }
+
+    let collect = |engine: &mito2::engine::MitoEngine| {
+        let engine = engine.clone();
+        async move {
+            engine
+                .scan_compaction_progress(&[], 1024)
+                .collect::<Vec<_>>()
+                .await
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+                .into_iter()
+                .flatten()
+                .collect::<Vec<CompactionProgressEntry>>()
+        }
+    };
+
+    // Both level-0 files of the window are visible, so the window is at 0%.
+    let entries = collect(&engine).await;
+    assert_eq!(1, entries.len());
+    let window = &entries[0];
+    assert_eq!(0, window.window_start_seconds);
+    assert_eq!(3600, window.window_seconds);
+    assert_eq!(2, window.l0_files);
+    assert_eq!(0, window.l1_files);
+    assert!(window.l0_bytes > 0);
+    assert!(!window.is_compacting);
+    assert_eq!(0.0, window.compaction_progress());
+    // A test engine has no reporting node identity.
+    assert_eq!(None, window.node_id);
+
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Compact(RegionCompactRequest {
+                options: api::v1::region::compact_request::Options::StrictWindow(
+                    api::v1::region::StrictWindow {
+                        window_seconds: 3600,
+                    },
+                ),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+    // The merged window holds one level-1 file and is converged.
+    let entries = collect(&engine).await;
+    assert_eq!(1, entries.len());
+    let window = &entries[0];
+    assert_eq!(0, window.l0_files);
+    assert_eq!(1, window.l1_files);
+    assert_eq!(0, window.l0_bytes);
+    assert!(window.l1_bytes > 0);
+    assert_eq!(1.0, window.compaction_progress());
+    // The heartbeat sample reads the same installed layout.
+    assert_eq!(
+        Some(1.0),
+        engine
+            .get_region_statistic(region_id)
+            .and_then(|statistic| statistic.compaction_progress)
+    );
+
+    // The lazy table matches an eager snapshot of the same entries.
+    let lazy = SessionContext::new();
+    lazy.register_table(
+        "progress",
+        Arc::new(InspectTable::new(Arc::new(CompactionProgressSource::new(
+            engine.clone(),
+        )))),
+    )
+    .unwrap();
+    let eager = SessionContext::new();
+    let schema = CompactionProgressEntry::schema().arrow_schema().clone();
+    let batch = CompactionProgressBatchBuilder::new(schema.clone())
+        .build(&entries[..1])
+        .unwrap();
+    eager
+        .register_table(
+            "progress",
+            Arc::new(MemTable::try_new(batch.schema(), vec![vec![batch]]).unwrap()),
+        )
+        .unwrap();
+    for sql in [
+        "SELECT l0_files, l1_files, compaction_progress, is_compacting FROM progress",
+        "SELECT count(*) FROM progress WHERE l1_files > 0",
+        "SELECT count(*) FROM progress WHERE l0_files > 0",
+        "SELECT window_seconds FROM progress WHERE window_start_seconds = 0",
+        "SELECT window_seconds FROM progress WHERE window_start IS NOT NULL",
+        "SELECT count(*) FROM progress LIMIT 0",
+        "SELECT 1 FROM progress LIMIT 1",
+        "SELECT 1 FROM progress WHERE region_id = 0",
+    ] {
+        // The residual filter of a bare boolean runs after the inexact pushdown.
+        let actual = query(&lazy, sql).await;
+        if sql.ends_with("region_id = 0") {
+            assert_eq!(0, actual.num_rows(), "{sql}");
+            continue;
+        }
+        assert_eq!(query(&eager, sql).await, actual, "{sql}");
+    }
+}

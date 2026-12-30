@@ -48,7 +48,7 @@ use crate::manifest::action::{
     HandoffFloor, PendingTail, RegionEdit, RegionMetaAction, RegionMetaActionList, UptoKind,
 };
 use crate::manifest::storage::{LAST_CHECKPOINT_FILE, delta_file, manifest_dir};
-use crate::region::RegionLeaderState;
+use crate::region::LeaderState;
 use crate::sst::location::region_dir_from_table_dir;
 use crate::test_util::{
     CreateRequestBuilder, LogStoreImpl, TestEnv, build_rows, encode_delta, flush_region,
@@ -83,11 +83,10 @@ async fn create_region_with_entries(
 pub(crate) async fn commit_edit(engine: &MitoEngine, region_id: RegionId, edit: RegionEdit) {
     let region = engine.get_region(region_id).unwrap();
     region
-        .manifest_ctx
-        .update_manifest(
-            RegionLeaderState::Writable,
+        .region_ctx
+        .update_committed(
+            LeaderState::NORMAL,
             RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone())),
-            false,
         )
         .await
         .unwrap();
@@ -359,7 +358,10 @@ async fn test_alter_rejects_no_op_with_pending_tails() {
         .column_metadatas
         .clone();
 
-    let kind = AlterKind::SyncColumns { column_metadatas };
+    let kind = AlterKind::SyncColumns {
+        primary_key: vec![],
+        column_metadatas,
+    };
     let err = engine
         .handle_request(region_id, RegionRequest::Alter(RegionAlterRequest { kind }))
         .await
@@ -626,7 +628,7 @@ async fn test_wal_release_bound_reads_highest_checkpoint() {
     let (table_dir, _, _) = create_leased_region_on(&engine, region_id).await;
     let region = engine.get_region(region_id).unwrap();
     let wait_for_checkpoint = || async {
-        let mut manager = region.manifest_ctx.manifest_manager.write().await;
+        let mut manager = region.region_ctx.manifest_manager.write().await;
         manager.wait_for_pending_checkpoint().await;
     };
     let manifest_dir = manifest_dir(&region_dir_from_table_dir(

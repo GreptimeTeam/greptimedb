@@ -376,6 +376,16 @@ fn expired_float_tail(timestamps: &[i64], lower: i64) -> usize {
     start + timestamps[start..end].partition_point(|&timestamp| timestamp <= lower)
 }
 
+/// The first position from `from` on whose timestamp is after `bound`, if that is `stride`
+/// positions ahead. Successive windows often advance by the same number of samples, so the
+/// previous step's count is tried before searching.
+fn predict_boundary(timestamps: &[i64], from: usize, stride: usize, bound: i128) -> Option<usize> {
+    let bound = i64::try_from(bound).ok()?;
+    let at = from + stride;
+    let next = *timestamps.get(at)?;
+    (next > bound && (stride == 0 || timestamps[at - 1] <= bound)).then_some(at)
+}
+
 /// Records a contiguous run of ready windows for one float field without a range modifier.
 /// When a gap is found, the cursor skips it and the caller publishes the run before resuming.
 fn accumulate_float_points(
@@ -392,9 +402,14 @@ fn accumulate_float_points(
     let mut head = field.head;
     let mut end = pending.ends[0];
     let mut positioned = pending.positioned[0];
+    let (mut head_stride, mut end_stride) = (0, 0);
     while *cursor < grid.len() && spans.len() < EVALUATION_BATCH {
         let eval_ts = grid[*cursor];
-        head += expired_float_samples(&times[head..], i128::from(eval_ts) - range);
+        let lower = i128::from(eval_ts) - range;
+        let previous = head;
+        head = predict_boundary(times, head, head_stride, lower)
+            .unwrap_or_else(|| head + expired_float_samples(&times[head..], lower));
+        head_stride = head - previous;
         let Some(&earliest) = times.get(head) else {
             *cursor = grid.len();
             break;
@@ -409,16 +424,21 @@ fn accumulate_float_points(
             start = *cursor;
             continue;
         }
+        let previous = end;
         end = end.max(head);
-        if positioned {
-            while end < times.len() && timestamp_le(times[end], eval_ts) {
-                end += 1;
-            }
-        } else {
+        let ahead = (previous + end_stride).saturating_sub(end);
+        if !positioned {
             end =
                 head + times[head..].partition_point(|&timestamp| timestamp_le(timestamp, eval_ts));
             positioned = true;
+        } else if let Some(at) = predict_boundary(times, end, ahead, i128::from(eval_ts)) {
+            end = at;
+        } else {
+            while end < times.len() && timestamp_le(times[end], eval_ts) {
+                end += 1;
+            }
         }
+        end_stride = end - previous;
         spans.push(head..end);
         *cursor += 1;
     }
@@ -1893,17 +1913,20 @@ pub(crate) fn fold_offset(grid: GridSpec, window: RangeWindow) -> Result<i64> {
 
 /// The inner grid of a subquery read by `window` from the outer grid `outer`: the multiples of
 /// `step_ms` after `start - F - range` up to the last window end, where `F` is the fold offset
-/// of `window`; with `@`, the only window end is `start - F`. `None` when no multiple falls in
-/// the windows.
-pub fn subquery_grid(
-    outer: GridSpec,
-    window: RangeWindow,
-    step_ms: i64,
-) -> Result<Option<GridSpec>> {
+/// of `window`; with `@`, the only window end is `start - F`.
+///
+/// The grid names no point -- [`GridSpec::len`] is zero -- when no multiple falls in the windows,
+/// or when `outer` itself names no point. A boundary past `i64` is not an error then:
+/// the empty grid's [`GridSpec::start_ms`] is only a placeholder.
+pub fn subquery_grid(outer: GridSpec, window: RangeWindow, step_ms: i64) -> Result<GridSpec> {
     if step_ms <= 0 {
         return Err(DataFusionError::Plan(format!(
             "subquery step must be positive, got {step_ms} ms"
         )));
+    }
+    if outer.len == 0 {
+        return GridSpec::try_new(outer.start_ms, step_ms, 0)
+            .map_err(|error| DataFusionError::External(Box::new(error)));
     }
     let fold_offset = i128::from(fold_offset(outer, window)?);
     let step = i128::from(step_ms);
@@ -1914,15 +1937,16 @@ pub fn subquery_grid(
     };
     let first = ((start - fold_offset - i128::from(window.range_ms)).div_euclid(step) + 1) * step;
     let last = last_eval - fold_offset;
-    if first > last {
-        return Ok(None);
-    }
-    let len = u64::try_from((last - first) / step + 1)
-        .map_err(|_| DataFusionError::Plan("subquery grid has too many points".into()))?;
-    let first = i64::try_from(first).map_err(|_| {
-        DataFusionError::Plan(format!("subquery grid start {first} ms is out of range"))
-    })?;
-    GridSpec::try_new(first, step_ms, len)
-        .map(Some)
+    let (start_ms, len) = if first > last {
+        (i64::try_from(first).unwrap_or(outer.start_ms), 0)
+    } else {
+        let len = u64::try_from((last - first) / step + 1)
+            .map_err(|_| DataFusionError::Plan("subquery grid has too many points".into()))?;
+        let start_ms = i64::try_from(first).map_err(|_| {
+            DataFusionError::Plan(format!("subquery grid start {first} ms is out of range"))
+        })?;
+        (start_ms, len)
+    };
+    GridSpec::try_new(start_ms, step_ms, len)
         .map_err(|error| DataFusionError::External(Box::new(error)))
 }

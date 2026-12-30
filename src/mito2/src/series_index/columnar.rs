@@ -131,8 +131,9 @@ pub(crate) struct TimeBounds {
 
 impl TimeBounds {
     /// Pruning only needs bounds as fine as typical query steps and lookbacks. Coarser
-    /// values repeat across series and compress better.
-    const GRANULARITY_SECONDS: i64 = 60;
+    /// values repeat across series and compress better. The coverage bucket is a multiple of the
+    /// same granularity, so both read it from one definition.
+    const GRANULARITY_SECONDS: i64 = crate::series_index::coverage::TIME_BOUNDS_SECONDS;
 
     pub(crate) fn new(unit: TimeUnit) -> Self {
         Self {
