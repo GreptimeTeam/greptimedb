@@ -24,6 +24,7 @@ use arrow::datatypes::Int32Type;
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use async_stream::try_stream;
 use common_function::scalars::json::json_get::{JsonGetWithType, json_object_path};
+use common_query::stream::StreamScanAdapter;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::functions_aggregate::count::Count;
@@ -33,18 +34,18 @@ use datafusion::physical_plan::execution_plan::EmissionType;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
-    DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, Partitioning,
-    PlanProperties, apply_expression_roots,
+    ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties,
+    Partitioning, PlanProperties, ReplaceChildrenOptions, apply_expression_roots,
 };
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{Result, ScalarValue, internal_datafusion_err, internal_err};
-use datafusion_physical_expr::expressions::{CastExpr, Column as PhysicalColumn, Literal};
+use datafusion_physical_expr::expressions::{Column as PhysicalColumn, Literal};
 use datafusion_physical_expr::{EquivalenceProperties, PhysicalExpr, ScalarFunctionExpr};
 use datatypes::extension::json::is_json2_extension_type;
 use datatypes::schema::STRING_DICTIONARY_TYPE;
 use futures::stream::BoxStream;
-use futures::{StreamExt, TryStreamExt};
+use futures::{SinkExt, StreamExt, TryStreamExt};
 use store_api::region_engine::DictionaryCountBatch;
 use table::table::scan::RegionScanExec;
 
@@ -76,31 +77,25 @@ fn specialize_dictionary_aggregate(
     let Some(agg) = plan.downcast_ref::<AggregateExec>() else {
         return Ok(Transformed::no(plan));
     };
-    let Some((expr, name)) = single_group(agg) else {
+    let Some((function, name)) = string_group(agg) else {
         return Ok(Transformed::no(plan));
     };
-    // A bare tag needs no marker, but only a partial row count can use it.
-    if let Some(key) = tag_count_key(agg, expr)
-        && can_count_rows(agg)?
-    {
-        let exec = PositionCountExec::new(agg.input().clone(), key, agg.schema());
-        return Ok(Transformed::yes(Arc::new(exec)));
-    }
-    let Some(function) = expr.downcast_ref::<ScalarFunctionExpr>() else {
-        return Ok(Transformed::no(plan));
-    };
-    if function.name() != "to_low_cardinality" {
-        return Ok(Transformed::no(plan));
-    }
     let [arg] = function.args() else {
         return Ok(Transformed::no(plan));
     };
+    // Keep the original partial aggregate for tag batches the reader cannot count.
+    if let Some(key) = tag_count_key(agg, arg)
+        && can_count_rows(agg)?
+    {
+        let exec = PositionCountExec::new(agg.input().clone(), key, agg.schema(), Some(plan));
+        return Ok(Transformed::yes(Arc::new(exec)));
+    }
     let Some(key) = dictionary_key(arg, &agg.input().schema())? else {
         return Ok(Transformed::no(plan));
     };
     // Position counts need a final aggregate to merge equal keys across batches.
     if agg.mode() == &AggregateMode::Partial && can_count_rows(agg)? {
-        let exec = PositionCountExec::new(agg.input().clone(), key, agg.schema());
+        let exec = PositionCountExec::new(agg.input().clone(), key, agg.schema(), None);
         return Ok(Transformed::yes(Arc::new(exec)));
     }
     let grouped = AggregateExec::try_new(
@@ -134,18 +129,12 @@ fn tag_count_key(agg: &AggregateExec, expr: &Arc<dyn PhysicalExpr>) -> Option<Di
         return None;
     }
     Some(DictionaryKey {
-        // Only fallback batches evaluate this expression. The partial output
-        // retains the original unsigned dictionary type.
-        expr: Arc::new(CastExpr::new(
-            expr.clone(),
-            STRING_DICTIONARY_TYPE.clone(),
-            None,
-        )),
+        expr: expr.clone(),
         path: Arc::from([field.name().clone()]),
     })
 }
 
-fn single_group(agg: &AggregateExec) -> Option<(&Arc<dyn PhysicalExpr>, &str)> {
+fn string_group(agg: &AggregateExec) -> Option<(&ScalarFunctionExpr, &str)> {
     if !matches!(agg.mode(), AggregateMode::Partial | AggregateMode::Single)
         || agg.input().boundedness().is_unbounded()
         || (agg.limit_options().is_some() && !agg.is_unordered_unfiltered_group_by_distinct())
@@ -156,7 +145,11 @@ fn single_group(agg: &AggregateExec) -> Option<(&Arc<dyn PhysicalExpr>, &str)> {
     let [(expr, name)] = agg.group_expr().expr() else {
         return None;
     };
-    Some((expr, name))
+    let marker = expr.downcast_ref::<ScalarFunctionExpr>()?;
+    if marker.name() != "to_low_cardinality" {
+        return None;
+    }
+    Some((marker, name))
 }
 
 fn dictionary_result(function: &ScalarFunctionExpr) -> Arc<dyn PhysicalExpr> {
@@ -297,11 +290,17 @@ fn can_count_rows(agg: &AggregateExec) -> Result<bool> {
 struct PositionCountExec {
     input: Arc<dyn ExecutionPlan>,
     key: DictionaryKey,
+    tag_aggregate: Option<Arc<dyn ExecutionPlan>>,
     properties: Arc<PlanProperties>,
 }
 
 impl PositionCountExec {
-    fn new(input: Arc<dyn ExecutionPlan>, key: DictionaryKey, schema: SchemaRef) -> Self {
+    fn new(
+        input: Arc<dyn ExecutionPlan>,
+        key: DictionaryKey,
+        schema: SchemaRef,
+        tag_aggregate: Option<Arc<dyn ExecutionPlan>>,
+    ) -> Self {
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(schema),
             Partitioning::UnknownPartitioning(input.output_partitioning().partition_count()),
@@ -311,6 +310,7 @@ impl PositionCountExec {
         Self {
             input,
             key,
+            tag_aggregate,
             properties,
         }
     }
@@ -353,6 +353,15 @@ impl ExecutionPlan for PositionCountExec {
             input.clone(),
             self.key.clone(),
             self.schema(),
+            self.tag_aggregate
+                .as_ref()
+                .map(|agg| {
+                    agg.clone().replace_children(
+                        children,
+                        ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+                    )
+                })
+                .transpose()?,
         )))
     }
 
@@ -361,18 +370,27 @@ impl ExecutionPlan for PositionCountExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
-        let reservation = MemoryConsumer::new(format!("PositionCountExec[{partition}]"))
-            .register(context.memory_pool());
         let counts = self
             .input
             .downcast_ref::<RegionScanExec>()
             .and_then(|scan| {
                 scan.scan_dictionary_counts(self.key.path.clone(), partition, &context)
             });
-        let input = match counts {
-            Some(stream) => stream
+        let counts = counts.map(|stream| {
+            stream
                 .map_err(|e| datafusion_common::DataFusionError::External(Box::new(e)))
-                .boxed(),
+                .boxed()
+        });
+        if let Some(agg) = &self.tag_aggregate {
+            let Some(counts) = counts else {
+                return agg.execute(partition, context);
+            };
+            return self.count_tags(counts, agg.clone(), context);
+        }
+        let reservation = MemoryConsumer::new(format!("PositionCountExec[{partition}]"))
+            .register(context.memory_pool());
+        let input = match counts {
+            Some(stream) => stream,
             None => self
                 .input
                 .execute(partition, context)?
@@ -389,6 +407,48 @@ impl ExecutionPlan for PositionCountExec {
 }
 
 impl PositionCountExec {
+    // A tag dictionary can be as wide as the batch. Let DataFusion handle decoded
+    // rows, including its adaptive partial-aggregation bypass. Already counted
+    // groups have the same partial schema and go straight to the final aggregate.
+    fn count_tags(
+        &self,
+        mut input: BoxStream<'static, Result<DictionaryCountBatch>>,
+        aggregate: Arc<dyn ExecutionPlan>,
+        context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        // Poll both outputs in the same task. A bounded channel keeps only one
+        // counted group pending while the aggregate pulls rows from the scan.
+        let (mut tx, counts) = futures::channel::mpsc::channel(0);
+        let schema = self.schema();
+        let rows = try_stream! {
+            while let Some(item) = input.try_next().await? {
+                match item {
+                    DictionaryCountBatch::Rows(batch) => yield batch,
+                    DictionaryCountBatch::Counts(groups) => {
+                        let batch = count_batch(&schema, groups.iter().map(|(k, n)| (k.as_deref(), *n)))?;
+                        if tx.send(Ok(batch)).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        };
+        let rows = RecordBatchStreamAdapter::new(self.input.schema(), rows);
+        let rows = common_recordbatch::adapter::RecordBatchStreamAdapter::try_new(Box::pin(rows))
+            .map_err(|e| datafusion_common::DataFusionError::External(Box::new(e)))?;
+        let scan = Arc::new(StreamScanAdapter::new(Box::pin(rows)));
+        let partial = aggregate
+            .replace_children(
+                vec![scan],
+                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+            )?
+            .execute(0, context)?;
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            self.schema(),
+            futures::stream::select(counts, partial),
+        )))
+    }
+
     fn count_stream(
         mut input: BoxStream<'static, Result<DictionaryCountBatch>>,
         key: Arc<dyn PhysicalExpr>,
@@ -720,7 +780,7 @@ mod tests {
                 Arc::new(input),
                 schema.clone(),
             )?;
-            assert_eq!(single_group(&agg).is_some(), !infinite);
+            assert_eq!(string_group(&agg).is_some(), !infinite);
         }
         Ok(())
     }
