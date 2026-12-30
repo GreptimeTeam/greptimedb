@@ -762,7 +762,7 @@ fn write_groups(
     if mutations.len() == 1 {
         return write_group(partitions, &mutations);
     }
-    let writes = mutations.into_iter().map(Write::Mutation).collect();
+    let writes = mutations.into_iter().map(Write::Mutation);
     let groups = group_writes(writes, partitions, MAX_SHARED_BYTES);
     let write = |group| match group {
         Group::Mutations(group, _) => write_group(partitions, &group),
@@ -826,7 +826,7 @@ const MIN_PARTS: usize = 4;
 /// rows each, until a group has [UNORDERED_COMPACT_THRESHOLD] rows. These are the default row
 /// counts with which a memtable buffers small parts and merges them.
 fn group_writes(
-    writes: Vec<Write>,
+    writes: impl IntoIterator<Item = Write>,
     partitions: &TimePartitions,
     max_shared_bytes: usize,
 ) -> impl Iterator<Item = Group> {
@@ -863,22 +863,23 @@ fn group_writes(
     writes.into_iter().map(to_group).coalesce(join)
 }
 
-/// Splits mutations among tasks. Each gets one mutation, or adjacent ones that have at most
-/// [MAX_MERGED_ROWS] rows together and can share a part. At least `min_parts` tasks of similar size
-/// remain if the mutations allow it.
+/// Splits mutations among tasks by their rows. A task gets one mutation, or adjacent ones that have
+/// at most [MAX_MERGED_ROWS] rows together. At least `min_parts` tasks remain if there are as many
+/// mutations. Which mutations of a task share a part is up to [group_writes].
 fn split_mutations(
     mutations: Vec<KeyValues>,
     partitions: &TimePartitions,
     min_parts: usize,
 ) -> impl Iterator<Item = SmallVec<[KeyValues; 1]>> {
-    // Each join leaves one task less.
-    let mut max_joins = if partitions.can_share_parts() {
-        mutations.len().saturating_sub(min_parts)
+    let can_join = mutations.len() > min_parts && partitions.can_share_parts();
+    let (mut max_joins, max_rows) = if can_join {
+        let num_rows = mutations.iter().map(|kvs| kvs.num_rows()).sum::<usize>();
+        // Each join leaves one task less.
+        let max_joins = mutations.len() - min_parts;
+        (max_joins, MAX_MERGED_ROWS.min(num_rows / min_parts))
     } else {
-        0
+        (0, 0)
     };
-    let num_rows = mutations.iter().map(|kvs| kvs.num_rows()).sum::<usize>();
-    let max_rows = MAX_MERGED_ROWS.min(num_rows / min_parts);
     let join = move |(rows, mut task): (_, SmallVec<_>), (next_rows, mut next)| {
         if max_joins > 0 && rows + next_rows <= max_rows {
             max_joins -= 1;
@@ -2193,7 +2194,6 @@ mod tests {
         partitions: &TimePartitions,
         max_shared_bytes: usize,
     ) -> Vec<usize> {
-        let writes = writes.into_iter().collect();
         let groups = group_writes(writes, partitions, max_shared_bytes);
         let sizes = groups.map(|group| match group {
             Group::Mutations(group, _) => group.len(),
