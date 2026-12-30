@@ -311,7 +311,8 @@ struct DescriptorScratch {
     compressed: Vec<u8>,
 }
 
-/// Key columns of the pending block, which holds rows of the series in `SamplesWriter::last`.
+/// Time bounds of a nonempty run: its first and last timestamps when `sorted`, otherwise its
+/// minimum and maximum.
 #[inline]
 fn run_time_bounds(times: &[i64], sorted: bool) -> (i64, i64) {
     if sorted {
@@ -327,6 +328,7 @@ fn run_time_bounds(times: &[i64], sorted: bool) -> (i64, i64) {
         })
 }
 
+/// Key columns of the pending block, which holds rows of the series in `SamplesWriter::last`.
 #[derive(Default)]
 struct PendingRows {
     timestamps: Vec<i64>,
