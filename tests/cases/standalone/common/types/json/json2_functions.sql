@@ -107,7 +107,8 @@ create table json2_numeric_overloads (
 
 insert into json2_numeric_overloads values
     (1, '{"u":9223372036854775808,"n":9007199254740993}', '{"u":9223372036854775808}', 1, 2, 3.25),
-    (2, '{"n":"invalid"}', '{}', 4, 5, 6.25);
+    (2, '{"n":"invalid"}', '{}', 4, 5, 6.25),
+    (3, '{"u":-1}', '{"u":-1}', 7, 8, 9.25);
 
 select coalesce(j.u, u) as unsigned_value,
        coalesce(legacy.u, u) as legacy_value,
