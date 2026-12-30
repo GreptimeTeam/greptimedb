@@ -183,6 +183,13 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("Physical table {} is still used by logical tables", table_name))]
+    PhysicalTableInUse {
+        table_name: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Trying to write to a read-only kv backend: {}", name))]
     ReadOnlyKvBackend {
         name: String,
@@ -1409,6 +1416,7 @@ impl ErrorExt for Error {
             | EmptyKey { .. }
             | AlterLogicalTablesInvalidArguments { .. }
             | CreateLogicalTablesInvalidArguments { .. }
+            | PhysicalTableInUse { .. }
             | MismatchPrefix { .. }
             | TlsConfig { .. }
             | InvalidSetDatabaseOption { .. }

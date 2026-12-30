@@ -35,7 +35,7 @@ use common_wal::options::WalOptions;
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "enterprise")]
 use snafu::OptionExt;
-use snafu::ResultExt;
+use snafu::{ResultExt, ensure};
 use store_api::storage::RegionNumber;
 use strum::AsRefStr;
 use table::metadata::TableId;
@@ -153,9 +153,48 @@ impl DropTableProcedure {
         self.fill_table_metadata().await?;
         #[cfg(feature = "enterprise")]
         self.prepare_soft_drop().await?;
+        if self.data.parent_physical_table_id().is_none() {
+            self.prepare_physical_table().await?;
+        }
         self.data.state = DropTableState::DeleteMetadata;
 
         Ok(Status::executing(true))
+    }
+
+    async fn prepare_physical_table(&self) -> Result<()> {
+        let table_id = self.data.table_id();
+        let table_metadata_manager = &self.context.table_metadata_manager;
+        // Only a metric physical table can be rolled back.
+        if self.data.allow_rollback {
+            // The datanodes look for logical tables too, but not in a region that isn't open.
+            ensure!(
+                !table_metadata_manager
+                    .table_route_manager()
+                    .has_logical_tables(table_id)
+                    .await?,
+                error::PhysicalTableInUseSnafu {
+                    table_name: self.data.table_ref().to_string(),
+                }
+            );
+        }
+        if self.data.soft_drop_enabled {
+            // An earlier drop that failed may have recorded the table, which can be restored now.
+            table_metadata_manager
+                .dropped_table_manager()
+                .delete(table_id)
+                .await?;
+        } else {
+            // The datanodes delete the files in the background, and report success for a region that
+            // isn't open. So the drop can't tell whether everything is deleted.
+            table_metadata_manager
+                .record_dropped_table(
+                    table_id,
+                    self.data.task.table_name(),
+                    self.data.physical_region_routes.clone(),
+                )
+                .await?;
+        }
+        Ok(())
     }
 
     /// Register dropping regions if doesn't exist.

@@ -36,6 +36,12 @@ and durable DDL procedures. Metasrv process and service wiring live in
   Replays must finish cache invalidation even after table-name keys are gone;
   physical-region removal follows the logical phase. Keep the legacy single-table
   executor readable for in-flight procedures from older versions.
+- The answer of a datanode to a drop doesn't prove that the region is gone: it deletes the files in
+  the background, and reports success for a region that isn't open. So `DROP TABLE` calls
+  `TableMetadataManager::record_dropped_table` before it changes the metadata of a physical table,
+  and `src/common/meta/src/dropped_table_gc.rs` deletes what is left, on the metasrv leader and in
+  standalone, whatever `gc.enable` says. The cleanup finds the regions from the record alone, and
+  skips a table that still exists or can be restored.
 - Marker-style table options that no region consumes (`greptime.semantic.*`,
   `repartition.column.hint`) go through `AnnotationFamily` in
   `src/table/src/requests.rs` — classification, validation, logical-table

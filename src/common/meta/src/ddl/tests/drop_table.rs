@@ -61,7 +61,7 @@ use crate::key::schema_name::SchemaNameKey;
 #[cfg(feature = "enterprise")]
 use crate::key::table_name::TableNameKey;
 use crate::key::table_route::{TableRouteKey, TableRouteValue};
-use crate::key::{MetadataKey, MetadataValue};
+use crate::key::{DROPPED_TABLE_KEY_PREFIX, MetadataKey, MetadataValue};
 #[cfg(feature = "enterprise")]
 use crate::kv_backend::KvBackend;
 use crate::kv_backend::memory::MemoryKvBackend;
@@ -332,6 +332,26 @@ async fn test_disabled_soft_drop_creates_hard_drop_procedure() {
     assert!(!procedure.data.soft_drop_enabled);
     assert_eq!(None, procedure.data.dropped_at);
     assert_eq!(None, procedure.data.retention_expires_at);
+}
+
+/// The first drop fails before it deletes the metadata.
+#[cfg(feature = "enterprise")]
+#[tokio::test]
+async fn test_soft_drop_deletes_record_of_failed_hard_drop() {
+    let mut context = new_ddl_context(Arc::new(MockDatanodeManager::new(())));
+    let table_id = create_physical_table(&context, "foo").await;
+    let task = new_drop_table_task("foo", table_id, false);
+    let table_metadata_manager = context.table_metadata_manager.clone();
+    let dropped_table_manager = table_metadata_manager.dropped_table_manager();
+    let mut procedure = DropTableProcedure::new(task.clone(), context.clone());
+    procedure.on_prepare().await.unwrap();
+    assert!(dropped_table_manager.get(table_id).await.unwrap().is_some());
+
+    context.soft_drop_enabled = true;
+    let mut procedure = DropTableProcedure::new(task, context);
+    procedure.on_prepare().await.unwrap();
+
+    assert!(dropped_table_manager.get(table_id).await.unwrap().is_none());
 }
 
 #[tokio::test]
@@ -2688,8 +2708,6 @@ async fn test_on_rollback() {
     )
     .await;
     let physical_table_id = table_id;
-    let logical_id = create_logical_table(ddl_context.clone(), physical_table_id, "foo").await;
-    assert_eq!(1025, logical_id);
     let ctx = new_test_procedure_context();
 
     let expected_kvs = kv_backend.dump();
@@ -2717,11 +2735,16 @@ async fn test_on_rollback() {
         // Rollback again
         assert!(procedure.rollback_supported());
         procedure.rollback(&ctx).await.unwrap();
-        let kvs = kv_backend.dump();
+        let mut kvs = kv_backend.dump();
+        // GC deletes the record of a table that still exists.
+        let record = format!("{DROPPED_TABLE_KEY_PREFIX}/{physical_table_id}");
+        assert!(kvs.remove(record.as_bytes()).is_some());
         assert_eq!(kvs, expected_kvs);
     }
 
     // Drops the logical table
+    let logical_id = create_logical_table(ddl_context.clone(), physical_table_id, "foo").await;
+    assert_eq!(1025, logical_id);
     ddl_context.soft_drop_enabled = false;
     let task = new_drop_table_task("foo", logical_id, false);
     let mut procedure = DropTableProcedure::new(task, ddl_context.clone());

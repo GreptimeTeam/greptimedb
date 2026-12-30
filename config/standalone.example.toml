@@ -507,7 +507,7 @@ overwrite_entry_start_id = false
 ## 2. Flush every table, also those the server writes itself, such as `greptime_private.events`, and keep writing until every object below the start object is deleted. The objects are `<path>/objects/<sequence>.wal` under that root. An upload that a crash cut off can still arrive. If it lands below the start object, the running instance does not delete it: when an object stays there although every table is flushed, restart once more with `false` and repeat this step. If it lands above, a few writes fail with `was written by the earlier epoch` in `durable` mode and succeed on retry, and in `enqueued` mode the WAL stops with that error until the next restart.
 ## 3. Stop the instance and check every object that is left, also those above the start object, since an upload from before a crash can arrive late. Bytes 8 and 9 of an object, counted from 0, are its format version: `00 01` or `00 02`. If one is `00 02`, start the newer version with `false` again and repeat from step 2.
 ## 4. Remove this option if the older version starts with `--strict`, which rejects it, and start the older version.
-## A region that is never released keeps its objects for good, for example one whose table was dropped during a crash (#9577). No flush reaches it, so the older version cannot open this WAL.
+## A region that is never released keeps its objects for good, for example one whose database was dropped during a crash, or whose table was dropped during a crash by an earlier version (#9577). No flush reaches it, so the older version cannot open this WAL.
 ## **It's only used when the provider is `experimental_object_store`**.
 #+ compress_segments = true
 

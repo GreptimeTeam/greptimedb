@@ -35,6 +35,7 @@ use common_meta::ddl_manager::DdlManagerRef;
 use common_meta::distributed_time_constants::{
     self, BASE_HEARTBEAT_INTERVAL, default_distributed_time_constants, frontend_heartbeat_interval,
 };
+use common_meta::dropped_table_gc::DroppedTableGcRef;
 use common_meta::election::LeaderChangeMessage;
 pub use common_meta::election::{ElectionRef, MetasrvNodeInfo};
 use common_meta::key::TableMetadataManagerRef;
@@ -861,6 +862,7 @@ pub struct Metasrv {
     reconciliation_manager: ReconciliationManagerRef,
     resource_stat: ResourceStatRef,
     gc_ticker: Option<GcTickerRef>,
+    dropped_table_gc: DroppedTableGcRef,
     database_operator: DatabaseOperatorRef,
     node_scheduling_manager: NodeSchedulingManagerRef,
 
@@ -1017,6 +1019,7 @@ impl Metasrv {
         if let Some(gc_ticker) = &self.gc_ticker {
             notifier.add_listener(gc_ticker.clone() as _);
         }
+        notifier.add_listener(self.dropped_table_gc.clone() as _);
         if let Some(customizer) = self.plugins.get::<LeadershipChangeNotifierCustomizerRef>() {
             customizer.customize(notifier);
         }
