@@ -23,8 +23,14 @@
 //!
 //! The rule is enabled by the `query.experimental_time_range_join_chunk` session
 //! option and defaults off.
+//!
+//! With `query.experimental_group_key_bucket` on and a finite query budget, the
+//! rule first tries the join-key buckets of [`join::key_bucket`], which keep the
+//! join whole and cut it by key instead, and only falls back to the time-range
+//! chunking above when that attempt keeps no plan.
 
 mod join;
+mod key_range;
 mod throttle;
 
 use std::fmt;
@@ -49,7 +55,9 @@ use datafusion_expr::{Expr, Filter, LogicalPlan, Operator, TableScan, binary_exp
 use datafusion_optimizer::optimizer::{Optimizer, OptimizerContext};
 use datafusion_optimizer::push_down_filter::PushDownFilter;
 
+use crate::optimizer::time_range_chunk::join::key_bucket::KeyBucketSourceExec;
 use crate::options::TimeRangeChunkOptions;
+pub(crate) use join::flow_watermark_guard;
 
 /// Upper bound on pre-planned segment leaves to keep huge ranges from exhausting memory.
 const MAX_SEGMENTS: usize = 256;
@@ -78,10 +86,18 @@ impl PhysicalOptimizerRule for TimeRangeJoinChunk {
         plan: Arc<dyn ExecutionPlan>,
         config: &ConfigOptions,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
-        let enabled = config
-            .extensions
-            .get::<TimeRangeChunkOptions>()
-            .is_some_and(|options| options.join);
+        let options = config.extensions.get::<TimeRangeChunkOptions>().copied();
+        if options.is_some_and(|options| options.bucket_plan_admitted()) {
+            match join::key_bucket::try_wrap_with_budget(&plan, config) {
+                Ok(Some(wrapped)) => return Ok(wrapped),
+                Ok(None) => {}
+                Err(err) => {
+                    debug!("{JOIN_EXEC_NAME} FE join key bucket wrap failed: {err}");
+                    log_reject("fe_key", "try_wrap_with_budget_error", line!());
+                }
+            }
+        }
+        let enabled = options.is_some_and(|options| options.join);
         if !enabled {
             return Ok(plan);
         }
@@ -107,9 +123,15 @@ impl PhysicalOptimizerRule for TimeRangeJoinChunk {
 
 /// The figures the segments recorded for the nodes of a chunked join's template, for a reader that
 /// reached that join while walking the plan.
+///
+/// A join chunked by time and one chunked by join key both keep their figures on the template they
+/// drive, so a reader asks whichever wrapper it reached.
 pub(crate) fn chunked_node_metrics(plan: &dyn ExecutionPlan) -> Option<Vec<CollectedNodeMetrics>> {
-    plan.downcast_ref::<TimeRangeChunkSourceExec>()
-        .map(TimeRangeChunkSourceExec::node_metrics)
+    if let Some(chunks) = plan.downcast_ref::<TimeRangeChunkSourceExec>() {
+        return Some(chunks.node_metrics());
+    }
+    plan.downcast_ref::<KeyBucketSourceExec>()
+        .map(KeyBucketSourceExec::node_metrics)
 }
 
 fn same_partitioning(left: &Partitioning, right: &Partitioning) -> bool {

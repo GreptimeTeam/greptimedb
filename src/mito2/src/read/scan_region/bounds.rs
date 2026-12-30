@@ -28,14 +28,18 @@ use bytes::Bytes;
 use common_time::Timestamp;
 use common_time::range::TimestampRange;
 use common_time::timestamp::TimeUnit;
+use datafusion_common::ScalarValue;
 use datatypes::arrow::datatypes::DataType as ArrowDataType;
 use datatypes::data_type::DataType;
+use datatypes::prelude::ConcreteDataType;
+use mito_codec::row_converter::{DensePrimaryKeyCodec, PrimaryKeyCodec};
 use parquet::file::metadata::{PageIndexPolicy, RowGroupMetaData};
 use parquet::file::statistics::Statistics as ParquetStatistics;
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::metadata::{RegionMetadata, RegionMetadataRef};
 use store_api::region_engine::{
-    ExpectedScanColumn, RegionScanBounds, RegionScanBoundsOutcome, RegionScanBoundsRequest,
+    ExpectedScanColumn, FirstKeyRange, RegionScanBounds, RegionScanBoundsOutcome,
+    RegionScanBoundsRequest,
 };
 use store_api::storage::ColumnId;
 
@@ -73,6 +77,7 @@ pub(crate) async fn scan_version_bounds(
     if !expected_columns_match(metadata, &request.expected_columns) {
         return budget.outcome(None);
     }
+    let mut first_key_hint = FirstKeyHintPlan::new(metadata, request);
 
     let Some(parsed) = AggrFilters::for_pruning(metadata, &request.filters) else {
         return budget.outcome(None);
@@ -131,13 +136,14 @@ pub(crate) async fn scan_version_bounds(
         .levels()
         .iter()
         .flat_map(|level| level.files.values());
-    let Some(sst_bounds) = bound_sst_files(
+    let Some((sst_bounds, first_key_range)) = bound_sst_files(
         metadata,
         version.ssts.primary_key_mapper().as_ref(),
         cache_strategy,
         files,
         &parsed,
         pruning_range.as_ref(),
+        &mut first_key_hint,
         &mut budget,
     )
     .await
@@ -152,10 +158,13 @@ pub(crate) async fn scan_version_bounds(
         return budget.outcome(None);
     };
 
-    budget.outcome(Some(RegionScanBounds {
-        max_rows,
-        scan_cost_bytes,
-    }))
+    budget.outcome_with(
+        Some(RegionScanBounds {
+            max_rows,
+            scan_cost_bytes,
+        }),
+        first_key_range,
+    )
 }
 
 fn expected_columns_match(metadata: &RegionMetadata, expected: &[ExpectedScanColumn]) -> bool {
@@ -214,6 +223,12 @@ impl BudgetTracker {
         true
     }
 
+    /// Returns whether a later `consume` of `units` can succeed, without charging
+    /// or running the clock check.
+    fn can_consume(&self, units: usize) -> bool {
+        self.remaining_units.is_none_or(|rem| rem >= units)
+    }
+
     fn consume(&mut self, units: usize) -> bool {
         if let Some(rem) = &mut self.remaining_units {
             let Some(next) = rem.checked_sub(units) else {
@@ -233,11 +248,156 @@ impl BudgetTracker {
     }
 
     fn outcome(&self, bounds: Option<RegionScanBounds>) -> RegionScanBoundsOutcome {
+        self.outcome_with(bounds, None)
+    }
+
+    fn outcome_with(
+        &self,
+        bounds: Option<RegionScanBounds>,
+        first_key_range: Option<FirstKeyRange>,
+    ) -> RegionScanBoundsOutcome {
+        let before_deadline = self.check_deadline();
         RegionScanBoundsOutcome {
-            bounds: bounds.filter(|_| self.check_deadline()),
+            bounds: bounds.filter(|_| before_deadline),
             consumed_work_units: self.consumed_units,
+            first_key_range: first_key_range.filter(|_| before_deadline),
         }
     }
+}
+
+/// Optional first-key range hint folded from the SSTs one bounds pass retains.
+///
+/// The hint only names key endpoints the SSTs are known to hold, so it may be
+/// narrower than the region (memtables and unknown endpoints are not covered) and
+/// must never prune a result. The fold keeps the extremes of the encoded leftmost
+/// field only, so it neither copies whole composite keys nor retains per-file state.
+struct FirstKeyHintPlan {
+    /// Full key codec: slices and decodes the leftmost field out of one dense key.
+    key_codec: DensePrimaryKeyCodec,
+    data_type: ConcreteDataType,
+    min: Option<Bytes>,
+    max: Option<Bytes>,
+    offsets: Vec<usize>,
+    /// Set when the budget or deadline can no longer cover the hint.
+    stopped: bool,
+}
+
+impl FirstKeyHintPlan {
+    /// Plans the hint only for a requested dense leftmost primary key that the
+    /// scan already binds and that holds common integer or string keys.
+    fn new(metadata: &RegionMetadata, request: &RegionScanBoundsRequest) -> Option<Self> {
+        let column_id = request.first_key_column_id?;
+        if metadata.primary_key_encoding != PrimaryKeyEncoding::Dense {
+            return None;
+        }
+        let column = leftmost_primary_key(metadata)?;
+        if column.column_id != column_id
+            || !is_hintable_first_key(&column.column_schema.data_type)
+            || !request
+                .expected_columns
+                .iter()
+                .any(|spec| spec.binding.column_id == column_id)
+        {
+            return None;
+        }
+        let data_type = column.column_schema.data_type.clone();
+        Some(Self {
+            key_codec: DensePrimaryKeyCodec::new(metadata),
+            data_type,
+            min: None,
+            max: None,
+            offsets: Vec::new(),
+            stopped: false,
+        })
+    }
+
+    /// Folds one retained SST's key bounds into the hint.
+    ///
+    /// The bounds come from the in-memory manifest, so a cold and a resident SST
+    /// are treated alike: no footer is decoded and no scanner is opened. The fold
+    /// starts only while the budget can still cover its own final visit.
+    fn record(&mut self, file: &FileHandle, budget: &BudgetTracker) {
+        if self.stopped {
+            return;
+        }
+        if !budget.check_deadline() || !budget.can_consume(1) {
+            self.stopped = true;
+            return;
+        }
+        let Some((low, high)) = file.raw_primary_key_range() else {
+            return;
+        };
+        self.observe(&low, true);
+        self.observe(&high, false);
+    }
+
+    /// Keeps the extreme encoded leftmost field of one composite key endpoint.
+    ///
+    /// Dense appends primary key fields after the first one, so a longer suffix
+    /// never changes the compared prefix and is not validated here. The field is
+    /// framed under the current codec from a capped key prefix, which keeps an
+    /// overlong field from being walked in full: a field cut by the cap has no
+    /// terminating marker, so `encoded_value_at` rejects it instead of returning
+    /// a partial value to copy or decode.
+    fn observe(&mut self, key: &[u8], is_low: bool) {
+        let scanned = &key[..key.len().min(MAX_HINT_ENDPOINT_ENCODED_BYTES)];
+        self.offsets.clear();
+        let Ok(leftmost) = self
+            .key_codec
+            .encoded_value_at(scanned, 0, &mut self.offsets)
+        else {
+            return;
+        };
+        let kept = if is_low { &mut self.min } else { &mut self.max };
+        let wins = match kept.as_ref() {
+            Some(current) if is_low => leftmost < &current[..],
+            Some(current) => leftmost > &current[..],
+            None => true,
+        };
+        if wins {
+            *kept = Some(Bytes::copy_from_slice(leftmost));
+        }
+    }
+
+    /// Decodes the accumulated extremes into the reported hint.
+    ///
+    /// [`FirstKeyRange::new`] rejects an unusable end, including a null, another
+    /// key type, and a string longer than 256 bytes.
+    fn finish(self) -> Option<FirstKeyRange> {
+        let min = self.decode_endpoint(self.min.as_deref()?)?;
+        let max = self.decode_endpoint(self.max.as_deref()?)?;
+        FirstKeyRange::new(min, max)
+    }
+
+    /// Decodes one stored leftmost endpoint, which is a complete field encoding.
+    fn decode_endpoint(&self, encoded: &[u8]) -> Option<ScalarValue> {
+        let value = self.key_codec.decode_leftmost(encoded).ok()??;
+        value.try_to_scalar_value(&self.data_type).ok()
+    }
+}
+
+/// Logical bytes of the longest accepted [`FirstKeyRange`] string end.
+const MAX_HINT_STRING_BYTES: usize = 256;
+
+/// Encoded width of the widest hintable endpoint: a dense string of
+/// [`MAX_HINT_STRING_BYTES`] with its two header bytes and one 9-byte group per
+/// 8 payload bytes. Longer keys are screened only up to this prefix.
+const MAX_HINT_ENDPOINT_ENCODED_BYTES: usize = 2 + MAX_HINT_STRING_BYTES.div_ceil(8) * 9;
+
+/// Only common integer and string keys get a hint; other key types stay unknown.
+fn is_hintable_first_key(data_type: &ConcreteDataType) -> bool {
+    matches!(
+        data_type,
+        ConcreteDataType::Int8(_)
+            | ConcreteDataType::Int16(_)
+            | ConcreteDataType::Int32(_)
+            | ConcreteDataType::Int64(_)
+            | ConcreteDataType::UInt8(_)
+            | ConcreteDataType::UInt16(_)
+            | ConcreteDataType::UInt32(_)
+            | ConcreteDataType::UInt64(_)
+            | ConcreteDataType::String(_)
+    )
 }
 
 fn file_time_bounds_in_unit(file: &FileHandle, unit: TimeUnit) -> Option<(i64, i64)> {
@@ -540,6 +700,7 @@ fn classify_row_group_key(
     Some(parsed.classify_mapped_key_bounds(&mapped_min, &mapped_max))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn bound_sst_files<'a>(
     current_metadata: &RegionMetadata,
     primary_key_mapper: &PrimaryKeyRangeMapper,
@@ -547,8 +708,9 @@ async fn bound_sst_files<'a>(
     files: impl Iterator<Item = &'a FileHandle>,
     parsed: &AggrFilters,
     pruning_range: Option<&TimestampRange>,
+    first_key_hint: &mut Option<FirstKeyHintPlan>,
     budget: &mut BudgetTracker,
-) -> Option<RegionScanBounds> {
+) -> Option<(RegionScanBounds, Option<FirstKeyRange>)> {
     let mut total_rows: u64 = 0;
     let mut total_bytes: u64 = 0;
 
@@ -613,6 +775,9 @@ async fn bound_sst_files<'a>(
             let file_rows = u64::try_from(file.num_rows()).ok()?;
             total_rows = total_rows.checked_add(file_rows)?;
             total_bytes = total_bytes.checked_add(file.size())?;
+            if let Some(plan) = first_key_hint.as_mut() {
+                plan.record(file, budget);
+            }
             continue;
         };
 
@@ -717,11 +882,24 @@ async fn bound_sst_files<'a>(
             };
             total_rows = total_rows.checked_add(file_surviving_rows)?;
             total_bytes = total_bytes.checked_add(file_bytes)?;
+            if let Some(plan) = first_key_hint.as_mut() {
+                plan.record(file, budget);
+            }
         }
     }
 
-    Some(RegionScanBounds {
-        max_rows: total_rows,
-        scan_cost_bytes: total_bytes,
-    })
+    // Folding the retained endpoints is one metadata visit of its own, so a budget
+    // that only covers the sources keeps the bound and drops the hint.
+    let first_key_range = first_key_hint
+        .take()
+        .filter(|plan| plan.min.is_some() && budget.consume(1))
+        .and_then(FirstKeyHintPlan::finish);
+
+    Some((
+        RegionScanBounds {
+            max_rows: total_rows,
+            scan_cost_bytes: total_bytes,
+        },
+        first_key_range,
+    ))
 }

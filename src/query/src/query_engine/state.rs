@@ -132,6 +132,7 @@ pub struct QueryEngineState {
     experimental_native_promql: bool,
     experimental_slice_agg_cache: bool,
     experimental_time_range_join_chunk: bool,
+    experimental_group_key_bucket: bool,
     /// Whether this engine plans distributed statements.
     with_dist_planner: bool,
     /// Allocation policy of the engine's memory pool, kept so a scoped pool can
@@ -429,6 +430,7 @@ impl QueryEngineState {
             experimental_native_promql: options.experimental_native_promql,
             experimental_slice_agg_cache: options.experimental_slice_agg_cache,
             experimental_time_range_join_chunk: options.experimental_time_range_join_chunk,
+            experimental_group_key_bucket: options.experimental_group_key_bucket,
             with_dist_planner,
             memory_pool_policy: options.experimental_memory_pool_policy,
             scalar_functions: Arc::new(RwLock::new(HashMap::new())),
@@ -506,12 +508,38 @@ impl QueryEngineState {
             .map_or(self.experimental_time_range_join_chunk, |enabled| {
                 enabled == "true"
             });
+        let group_key_bucket = options
+            .get("query.experimental_group_key_bucket")
+            .map_or(self.experimental_group_key_bucket, |enabled| {
+                enabled == "true"
+            });
+        let bucket_budget_bytes = if group_key_bucket {
+            let engine_pool = &self.runtime_env.memory_pool;
+            let session_pool = &state.runtime_env().memory_pool;
+            let finite = |pool: &Arc<dyn MemoryPool>| match pool.memory_limit() {
+                MemoryLimit::Finite(limit) if limit > 0 => Some(limit),
+                _ => None,
+            };
+            // A session state without a memory scope runs on the engine pool; count that pool once.
+            if Arc::ptr_eq(engine_pool, session_pool) {
+                finite(engine_pool)
+            } else {
+                match (finite(engine_pool), finite(session_pool)) {
+                    (Some(engine), Some(session)) => Some(engine.min(session)),
+                    (engine, session) => engine.or(session),
+                }
+            }
+        } else {
+            None
+        };
         state
             .config_mut()
             .options_mut()
             .extensions
             .insert(TimeRangeChunkOptions {
                 join: time_range_join_chunk,
+                group_key_bucket,
+                bucket_budget_bytes,
             });
         if let Some(fallback) = options.get("query.allow_query_fallback") {
             state
@@ -1262,7 +1290,7 @@ mod tests {
     use datatypes::schema::SchemaRef;
     use datatypes::vectors::{Float64Vector, StringVector, TimestampMillisecondVector, VectorRef};
     use promql::extension_plan::{FusedSeries, RawSeriesSource};
-    use session::context::QueryContext;
+    use session::context::{QueryContext, QueryContextBuilder};
     use store_api::metadata::RegionMetadataRef;
     use store_api::region_engine::{
         PartitionRange, PrepareRequest, QueryScanContext, RegionScanner, ScanSplit, ScanSplitKind,
@@ -2152,6 +2180,66 @@ mod tests {
         ));
         reservation.try_grow(1).unwrap_err();
         assert_eq!(1024, node_pool.reserved());
+    }
+
+    /// `apply_query_options` derives bucket-plan admission from the request switch and the finite
+    /// planning budget, and every request recomputes it over the same session.
+    #[test]
+    fn apply_query_options_recomputes_bucket_plan_admission_per_request() {
+        let state = new_query_engine_state_with(
+            Plugins::default(),
+            QueryOptions {
+                memory_pool_size: MemoryLimit::Size(ReadableSize(1024)),
+                ..Default::default()
+            },
+        );
+        let bucket_ctx = |enabled: bool| {
+            Arc::new(
+                QueryContextBuilder::default()
+                    .set_extension(
+                        "query.experimental_group_key_bucket".to_string(),
+                        enabled.to_string(),
+                    )
+                    .build(),
+            )
+        };
+        let chunk_options = |session: &SessionState| {
+            session
+                .config_options()
+                .extensions
+                .get::<TimeRangeChunkOptions>()
+                .copied()
+                .expect("apply_query_options records the chunk options")
+        };
+
+        // Default off with a finite engine pool: bucket planning is not admitted and no budget
+        // is extracted.
+        let mut session = state.session_state();
+        state
+            .apply_query_options(&mut session, QueryContext::arc())
+            .unwrap();
+        assert!(!chunk_options(&session).bucket_plan_admitted());
+        assert_eq!(None, chunk_options(&session).bucket_budget_bytes);
+
+        // The same session turns the switch on, off and on again; each request recomputes the
+        // admission instead of keeping an earlier value.
+        state
+            .apply_query_options(&mut session, bucket_ctx(true))
+            .unwrap();
+        assert!(chunk_options(&session).bucket_plan_admitted());
+        assert_eq!(Some(1024), chunk_options(&session).bucket_budget_bytes);
+
+        state
+            .apply_query_options(&mut session, bucket_ctx(false))
+            .unwrap();
+        assert!(!chunk_options(&session).bucket_plan_admitted());
+        assert_eq!(None, chunk_options(&session).bucket_budget_bytes);
+
+        state
+            .apply_query_options(&mut session, bucket_ctx(true))
+            .unwrap();
+        assert!(chunk_options(&session).bucket_plan_admitted());
+        assert_eq!(Some(1024), chunk_options(&session).bucket_budget_bytes);
     }
 
     #[test]

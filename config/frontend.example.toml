@@ -457,6 +457,12 @@ allow_query_fallback = false
 #+ experimental_time_range_join_chunk = false
 # --- End time-range join chunk ---
 
+# --- Experimental: join-key bucket ---
+## Enable experimental join-key bucketing for joins locally on this node.
+## A per-request query.experimental_group_key_bucket option overrides it.
+#+ experimental_group_key_bucket = false
+# --- End join-key bucket ---
+
 ## Hosts that object storage in SQL statements may connect to: `COPY`, `COPY DATABASE`,
 ## `EXPORT/IMPORT DATABASE`, and external tables. Frontends check statements; datanodes check
 ## external table scans. Unset or empty means no restriction.

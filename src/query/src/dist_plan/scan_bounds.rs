@@ -13,8 +13,10 @@
 // limitations under the License.
 
 //! Frontend planning-time scan upper-bound admission, read-fence guard, side-local predicate
-//! extraction, single-route peer batching, and shared query work-unit budgeting.
+//! extraction, single-route peer batching, shared query work-unit budgeting, and bucket-source
+//! first-key hinting.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -32,6 +34,7 @@ use datafusion::execution::context::SessionState;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, JoinType, Result as DfResult, ScalarValue};
 use datafusion_expr::expr::{Cast, Exists, InSubquery, SetComparison};
+use datafusion_expr::logical_plan::Aggregate;
 use datafusion_expr::utils::split_conjunction;
 use datafusion_expr::{
     BinaryExpr, Expr, ExprSchemable, LogicalPlan, Operator, SkipType, TableScan,
@@ -42,14 +45,18 @@ use datatypes::data_type::DataType;
 use futures::future::join_all;
 use session::ReadPreference;
 use session::context::QueryContext;
-use store_api::region_engine::{ExpectedScanColumn, RegionScanBounds, ScanColumnBinding};
-use store_api::storage::{RegionId, TableId};
+use store_api::region_engine::{
+    ExpectedScanColumn, FirstKeyRange, RegionScanBounds, ScanColumnBinding,
+};
+use store_api::storage::{ColumnId, RegionId, TableId};
 use table::metadata::{TableInfo, TableType};
 use table::table::adapter::DfTableProviderAdapter;
 use tokio::sync::Semaphore;
 
+use crate::dist_plan::merge_scan::MergeScanBucketPlanInput;
 use crate::dist_plan::{MergeScanLogicalPlan, RemoteDynFilterProducerId};
-use crate::options::FlowQueryExtensions;
+use crate::optimizer::time_range_chunk::flow_watermark_guard;
+use crate::options::{FlowQueryExtensions, TimeRangeChunkOptions};
 use crate::region_query::{RegionQueryHandlerRef, RegionQueryTarget};
 
 /// Default per-query planning timeout for fetching region scan upper bounds.
@@ -172,6 +179,7 @@ pub(crate) struct JoinScanBoundsQueryScope {
     budget: Mutex<ScanBudget>,
     pub(crate) peer_semaphore: Arc<Semaphore>,
     eligible_occurrences: HashSet<MergeScanOccurrenceKey>,
+    bucket_occurrences: HashSet<MergeScanOccurrenceKey>,
 }
 
 #[derive(Debug)]
@@ -194,16 +202,19 @@ impl JoinScanBoundsQueryScope {
         max_work_units: usize,
         max_concurrent_peers: usize,
         eligible_occurrences: HashSet<MergeScanOccurrenceKey>,
+        bucket_occurrences: HashSet<MergeScanOccurrenceKey>,
     ) -> Self {
+        let unstarted_scans = eligible_occurrences.union(&bucket_occurrences).count();
         Self {
             deadline,
             budget: Mutex::new(ScanBudget {
                 unspent: max_work_units,
                 reserved: 0,
-                unstarted_scans: eligible_occurrences.len(),
+                unstarted_scans,
             }),
             peer_semaphore: Arc::new(Semaphore::new(max_concurrent_peers.max(1))),
             eligible_occurrences,
+            bucket_occurrences,
         }
     }
 
@@ -216,6 +227,11 @@ impl JoinScanBoundsQueryScope {
     /// Returns whether `key` belongs to an admitted candidate Join in this query.
     pub(crate) fn contains(&self, key: MergeScanOccurrenceKey) -> bool {
         self.eligible_occurrences.contains(&key)
+    }
+
+    /// Returns whether `key` may resolve bucket-source planning inputs in this query.
+    fn is_bucket_candidate(&self, key: MergeScanOccurrenceKey) -> bool {
+        self.bucket_occurrences.contains(&key)
     }
 
     /// Returns the currently remaining shared work units in this query scope.
@@ -253,9 +269,37 @@ impl JoinScanBoundsQueryScope {
     }
 }
 
+/// How far a query's read fences admit Frontend planning-time scan inputs.
+///
+/// Bucket inputs use this enum, while `query_context_has_read_fences` remains stricter
+/// for join row bounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScanBoundsFence {
+    /// No read fence: join row bounds and bucket inputs are both admitted.
+    Clear,
+    /// Explicit snapshots or Flow terminal watermarks admit only bucket inputs.
+    BucketOnly,
+    /// `sst_min_sequences` bounds, incremental or sink Flow reads, or malformed Flow extensions.
+    Blocked,
+}
+
+fn scan_bounds_fence(query_ctx: &QueryContext) -> ScanBoundsFence {
+    if !query_ctx.sst_min_sequences().is_empty() {
+        return ScanBoundsFence::Blocked;
+    }
+    match flow_watermark_guard(query_ctx) {
+        Some(false) if query_ctx.snapshots().is_empty() => ScanBoundsFence::Clear,
+        Some(_) => ScanBoundsFence::BucketOnly,
+        None => ScanBoundsFence::Blocked,
+    }
+}
+
 /// Returns `true` when `query_ctx` carries any sequence snapshot fences, `sst_min_sequences`
-/// bounds, or Flow incremental/watermark extensions (`FlowQueryExtensions`), or when Flow
-/// extension parsing fails.
+/// bounds, or Flow extensions (`FlowQueryExtensions`), including a terminal region-watermark
+/// request, or when Flow extension parsing fails.
+///
+/// Deliberately stricter than `ScanBoundsFence`: explicit snapshots and Flow's terminal
+/// watermark admit bucket inputs only, not join row bounds.
 ///
 /// Purely read-only: never mutates `QueryContext` snapshot maps or extensions.
 pub fn query_context_has_read_fences(query_ctx: &QueryContext) -> bool {
@@ -266,6 +310,14 @@ pub fn query_context_has_read_fences(query_ctx: &QueryContext) -> bool {
         FlowQueryExtensions::parse_flow_extensions(&query_ctx.extensions()),
         Ok(None)
     )
+}
+
+/// Returns `true` when a bucket-source planning request may ask a datanode for region scan
+/// bounds under `query_ctx`. Explicit snapshots and Flow's terminal watermark admit bucket
+/// hints; `sst_min_sequences`, incremental or sink Flow reads, and malformed Flow extensions
+/// block them.
+pub fn bucket_scan_bounds_allowed(query_ctx: &QueryContext) -> bool {
+    scan_bounds_fence(query_ctx) != ScanBoundsFence::Blocked
 }
 
 /// Returns `true` when `plan` is a unary chain of row-non-increasing operators over a single
@@ -314,9 +366,13 @@ pub fn remote_plan_preserves_scan_upper_bound(mut plan: &LogicalPlan) -> bool {
 }
 
 fn expr_contains_unnest(expr: &Expr) -> bool {
+    expr_contains(expr, |node| matches!(node, Expr::Unnest(_)))
+}
+
+fn expr_contains(expr: &Expr, predicate: impl Fn(&Expr) -> bool) -> bool {
     let mut found = false;
     let _ = expr.apply(|node| {
-        if matches!(node, Expr::Unnest(_)) {
+        if predicate(node) {
             found = true;
             return Ok(TreeNodeRecursion::Stop);
         }
@@ -326,39 +382,69 @@ fn expr_contains_unnest(expr: &Expr) -> bool {
 }
 
 /// Inspects the post-Analyzer, post-Optimizer logical plan and builds a
-/// [`JoinScanBoundsQueryScope`] iff join scan-bounds is enabled, no read fences are active,
-/// and at least one candidate equijoin has bilateral scan-upper-bound-preserving `MergeScan` sides.
+/// [`JoinScanBoundsQueryScope`] iff join scan-bounds or bucket-source planning inputs are enabled,
+/// the read fence permits them, and at least one candidate occurrence was admitted.
+///
+/// Explicit snapshots and a Flow terminal watermark admit only bucket-source inputs.
 pub(crate) fn build_join_scan_bounds_query_scope(
     plan: &LogicalPlan,
     session_state: &SessionState,
 ) -> Option<Arc<JoinScanBoundsQueryScope>> {
     let config = session_state.config_options();
-    let options = config.extensions.get::<JoinScanBoundsOptions>()?;
-    if !options.enabled || options.timeout.is_zero() || options.max_work_units == 0 {
+    let options = config
+        .extensions
+        .get::<JoinScanBoundsOptions>()
+        .cloned()
+        .unwrap_or_default();
+    if options.timeout.is_zero() || options.max_work_units == 0 {
         return None;
     }
 
     let target_partitions = session_state.config().target_partitions();
     let can_repartition = target_partitions > 1 && config.optimizer.repartition_joins;
-    // Only a repartitioned hash join can use the row bounds. Avoid planning
-    // RPCs when join selection cannot produce one or reordering is disabled.
-    if !can_repartition || !config.optimizer.prefer_hash_join || !config.optimizer.join_reordering {
+    // Only a repartitioned hash join can use the row bounds.
+    let partitioned_hash_join = can_repartition && config.optimizer.prefer_hash_join;
+    let join_switch = options.enabled && partitioned_hash_join && config.optimizer.join_reordering;
+    let bucket_switch = (target_partitions == 1 || can_repartition)
+        && config.optimizer.prefer_hash_join
+        && config
+            .extensions
+            .get::<TimeRangeChunkOptions>()
+            .is_some_and(TimeRangeChunkOptions::bucket_plan_admitted);
+    // Both switches off: no query parses Flow extensions for nothing.
+    if !join_switch && !bucket_switch {
         return None;
     }
-
-    if let Some(query_ctx) = session_state.config().get_extension::<QueryContext>()
-        && query_context_has_read_fences(&query_ctx)
-    {
+    let fence = match session_state.config().get_extension::<QueryContext>() {
+        Some(query_ctx) => scan_bounds_fence(&query_ctx),
+        None => ScanBoundsFence::Clear,
+    };
+    if fence == ScanBoundsFence::Blocked {
         return None;
     }
+    let join_admitted = join_switch && fence == ScanBoundsFence::Clear;
+    let bucket_admitted = bucket_switch;
 
     let deadline = Instant::now().checked_add(options.timeout)?;
-    let eligible_occurrences = collect_eligible_join_occurrences(plan, deadline)?;
+    let eligible_occurrences = if join_admitted {
+        collect_eligible_join_occurrences(plan, deadline)?
+    } else {
+        HashSet::new()
+    };
+    let bucket_occurrences = if bucket_admitted {
+        collect_bucket_occurrences(plan, deadline)?
+    } else {
+        HashSet::new()
+    };
+    if eligible_occurrences.is_empty() && bucket_occurrences.is_empty() {
+        return None;
+    }
     Some(Arc::new(JoinScanBoundsQueryScope::new(
         deadline,
         options.max_work_units,
         options.max_concurrent_peers,
         eligible_occurrences,
+        bucket_occurrences,
     )))
 }
 
@@ -383,13 +469,129 @@ fn collect_eligible_join_occurrences(
     })
     .ok()?;
 
-    if !matches!(visited, TreeNodeRecursion::Continue)
-        || eligible.is_empty()
-        || Instant::now() >= deadline
-    {
+    if !matches!(visited, TreeNodeRecursion::Continue) || Instant::now() >= deadline {
         return None;
     }
     Some(eligible)
+}
+
+/// Collects `MergeScan` occurrences of an equijoin grouped by a plain non-empty aggregation.
+///
+/// The physical rule that consumes these inputs proves the join equality and the grouping
+/// lineage itself; this only screens the shapes worth asking the datanodes about.
+fn collect_bucket_occurrences(
+    plan: &LogicalPlan,
+    deadline: Instant,
+) -> Option<HashSet<MergeScanOccurrenceKey>> {
+    let mut candidates = HashSet::new();
+    let visited = visit_logical_plan_with_subqueries(plan, deadline, &mut |node| {
+        let LogicalPlan::Aggregate(aggregate) = node else {
+            return;
+        };
+        if !is_plain_grouped_aggregate(aggregate) {
+            return;
+        }
+        let Some((left, right)) = grouped_inner_join_sides(aggregate.input.as_ref(), deadline)
+        else {
+            return;
+        };
+        let (Some((left_key, left_remote)), Some((right_key, right_remote))) = (
+            find_side_merge_scan(left, deadline),
+            find_side_merge_scan(right, deadline),
+        ) else {
+            return;
+        };
+        // Both sides must carry bucket inputs: one side alone cannot pair buckets.
+        if supports_bucket_scan_source(left_remote, deadline)
+            && supports_bucket_scan_source(right_remote, deadline)
+        {
+            candidates.insert(left_key);
+            candidates.insert(right_key);
+        }
+    })
+    .ok()?;
+
+    if !matches!(visited, TreeNodeRecursion::Continue) || Instant::now() >= deadline {
+        return None;
+    }
+    Some(candidates)
+}
+
+/// Returns the physical column id of the table's leftmost primary key, if it has one.
+///
+/// A hint only describes a region's leftmost primary key, so asking for any other column would
+/// make every datanode drop it.
+fn first_primary_key_column_id(table_info: &TableInfo) -> Option<ColumnId> {
+    let meta = &table_info.meta;
+    meta.column_ids
+        .get(*meta.primary_key_indices.first()?)
+        .copied()
+}
+
+fn is_plain_grouped_aggregate(aggregate: &Aggregate) -> bool {
+    !aggregate.group_expr.is_empty()
+        && !aggregate
+            .group_expr
+            .iter()
+            .any(|expr| expr_contains(expr, |node| matches!(node, Expr::GroupingSet(_))))
+}
+
+fn supports_bucket_scan_source(remote_plan: &LogicalPlan, deadline: Instant) -> bool {
+    bucket_scan_source(remote_plan, deadline).is_some_and(remote_plan_preserves_scan_upper_bound)
+}
+
+/// Walks down from the input of one grouping through wrappers that keep its grouped rows, and
+/// returns the sides of the equijoin they group.
+fn grouped_inner_join_sides(
+    mut plan: &LogicalPlan,
+    deadline: Instant,
+) -> Option<(&LogicalPlan, &LogicalPlan)> {
+    loop {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        match plan {
+            LogicalPlan::Join(join)
+                if join.join_type == JoinType::Inner && !join.on.is_empty() && !join.null_aware =>
+            {
+                return Some((&join.left, &join.right));
+            }
+            LogicalPlan::Projection(projection)
+                if !projection.expr.iter().any(expr_contains_unnest) =>
+            {
+                plan = &projection.input;
+            }
+            LogicalPlan::Filter(filter) => plan = &filter.input,
+            LogicalPlan::SubqueryAlias(alias) => plan = &alias.input,
+            LogicalPlan::Repartition(repartition) => plan = &repartition.input,
+            _ => return None,
+        }
+    }
+}
+
+/// Returns the plan whose table rows bound `remote_plan`, skipping one plain grouped aggregation
+/// and everything above it: a filter over the aggregation's output is not a scan predicate.
+fn bucket_scan_source(plan: &LogicalPlan, deadline: Instant) -> Option<&LogicalPlan> {
+    let mut cursor = plan;
+    loop {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        match cursor {
+            LogicalPlan::Aggregate(aggregate) => {
+                return is_plain_grouped_aggregate(aggregate).then_some(aggregate.input.as_ref());
+            }
+            LogicalPlan::Projection(projection)
+                if !projection.expr.iter().any(expr_contains_unnest) =>
+            {
+                cursor = &projection.input;
+            }
+            LogicalPlan::Filter(filter) => cursor = &filter.input,
+            LogicalPlan::SubqueryAlias(alias) => cursor = &alias.input,
+            LogicalPlan::Repartition(repartition) => cursor = &repartition.input,
+            _ => return Some(plan),
+        }
+    }
 }
 
 fn visit_logical_plan_with_subqueries(
@@ -430,6 +632,9 @@ fn is_candidate_hash_join(join_type: JoinType, has_equijoin_keys: bool, null_awa
 
 /// Locates a single [`MergeScanLogicalPlan`] occurrence under local Frontend unary wrappers
 /// (`Projection`, `Filter`, `SubqueryAlias`, `Sort`, `Limit`, `Repartition`).
+///
+/// An aggregation above the `MergeScan` is not such a wrapper: bucketing would then describe the
+/// rows of the scan while the side consumes merged states from the regions.
 fn find_side_merge_scan(
     mut plan: &LogicalPlan,
     deadline: Instant,
@@ -481,6 +686,17 @@ pub fn extract_scan_bounds_subplan(
     table_info: &TableInfo,
     deadline: Instant,
 ) -> Option<ExtractedScanBoundsPlan> {
+    extract_scan_bounds_subplan_with_columns(remote_plan, table_info, &[], deadline)
+}
+
+/// [`extract_scan_bounds_subplan`] that also binds `pinned_column_ids`, so a request declares
+/// columns it only needs a hint on even when no predicate references them.
+fn extract_scan_bounds_subplan_with_columns(
+    remote_plan: &LogicalPlan,
+    table_info: &TableInfo,
+    pinned_column_ids: &[ColumnId],
+    deadline: Instant,
+) -> Option<ExtractedScanBoundsPlan> {
     if Instant::now() >= deadline
         || table_info.table_type != TableType::Base
         || !matches!(table_info.meta.engine.as_str(), MITO_ENGINE | MITO2_ENGINE)
@@ -528,6 +744,12 @@ pub fn extract_scan_bounds_subplan(
                 referenced_base_names.insert(col.name.clone());
             }
         }
+    }
+    for &column_id in pinned_column_ids {
+        let col = base_columns_by_index
+            .iter()
+            .find(|col| col.binding.column_id == column_id)?;
+        referenced_base_names.insert(col.name.clone());
     }
 
     // Initialize bottom-up pass-through map `{ exposed_unqualified_name -> base_column_name }`.
@@ -918,19 +1140,95 @@ pub fn merge_all_or_nothing_region_bounds(
     selected_regions: &[RegionId],
     entries: impl IntoIterator<Item = (RegionId, Option<RegionScanBounds>)>,
 ) -> Option<RegionScanBounds> {
+    merge_all_or_nothing_region_scan(
+        selected_regions,
+        entries
+            .into_iter()
+            .map(|(region_id, bounds)| (region_id, bounds, None)),
+        // Row bounds alone never report hints, so nothing is folded.
+        &mut None::<FirstKeyEnvelope>,
+    )
+}
+
+/// Strictly merges per-region scan inputs across `selected_regions`: the row bounds keep the
+/// all-or-nothing rule of [`merge_all_or_nothing_region_bounds`], while each reported first-key
+/// hint is folded into the occurrence-wide `hints` envelope, which the caller only holds for an
+/// occurrence that asked for one. A missing hint never invalidates the bounds.
+fn merge_all_or_nothing_region_scan(
+    selected_regions: &[RegionId],
+    entries: impl IntoIterator<Item = (RegionId, Option<RegionScanBounds>, Option<FirstKeyRange>)>,
+    hints: &mut Option<FirstKeyEnvelope>,
+) -> Option<RegionScanBounds> {
     let mut remaining: HashSet<_> = selected_regions.iter().copied().collect();
     if remaining.len() != selected_regions.len() {
         return None;
     }
 
     let mut total = EMPTY_SCAN_BOUNDS;
-    for (region_id, bounds) in entries {
+    for (region_id, bounds, hint) in entries {
         if !remaining.remove(&region_id) {
             return None;
         }
         total = checked_add_bounds(total, bounds?)?;
+        if let Some(hints) = hints.as_mut() {
+            hints.record(hint);
+        }
     }
     remaining.is_empty().then_some(total)
+}
+
+/// Occurrence-wide first-key hint, folded one region at a time.
+///
+/// A region without a hint, or with one whose ends do not share the envelope's type, is final: the
+/// envelope stays empty, so a later region can never narrow the promise back to a shorter range.
+#[derive(Debug, Default, PartialEq, Eq)]
+enum FirstKeyEnvelope {
+    #[default]
+    Unreported,
+    Range(FirstKeyRange),
+    Lost,
+}
+
+impl FirstKeyEnvelope {
+    fn record(&mut self, hint: Option<FirstKeyRange>) {
+        *self = match (std::mem::take(self), hint) {
+            (FirstKeyEnvelope::Lost, _) | (_, None) => FirstKeyEnvelope::Lost,
+            (FirstKeyEnvelope::Range(envelope), Some(hint)) => widen_first_key(envelope, hint)
+                .map_or(FirstKeyEnvelope::Lost, FirstKeyEnvelope::Range),
+            (FirstKeyEnvelope::Unreported, Some(hint)) => FirstKeyEnvelope::Range(hint),
+        };
+    }
+
+    fn finish(self) -> Option<FirstKeyRange> {
+        match self {
+            FirstKeyEnvelope::Range(envelope) => Some(envelope),
+            FirstKeyEnvelope::Unreported | FirstKeyEnvelope::Lost => None,
+        }
+    }
+}
+
+/// Returns the smallest range enclosing both hints, or `None` when their ends do not share one
+/// hinted type. Takes both by value so endpoints move instead of being copied.
+fn widen_first_key(envelope: FirstKeyRange, hint: FirstKeyRange) -> Option<FirstKeyRange> {
+    let FirstKeyRange {
+        min: envelope_min,
+        max: envelope_max,
+    } = envelope;
+    let FirstKeyRange {
+        min: hint_min,
+        max: hint_max,
+    } = hint;
+    let min = if envelope_min.partial_cmp(&hint_min)? == Ordering::Greater {
+        hint_min
+    } else {
+        envelope_min
+    };
+    let max = if envelope_max.partial_cmp(&hint_max)? == Ordering::Less {
+        hint_max
+    } else {
+        envelope_max
+    };
+    FirstKeyRange::new(min, max)
 }
 
 fn checked_add_bounds(a: RegionScanBounds, b: RegionScanBounds) -> Option<RegionScanBounds> {
@@ -986,10 +1284,22 @@ pub(crate) fn slice_work_units_proportionally(
     Some(allocations)
 }
 
-/// Resolves summed [`RegionScanBounds`] for one `MergeScan` occurrence by extracting its
+/// Planning-time scan inputs one `MergeScan` occurrence resolved from its datanode peers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ResolvedOccurrenceScan {
+    /// Row bound and scan cost of this occurrence as a candidate join side.
+    pub(crate) bounds: Option<RegionScanBounds>,
+    /// Bucket planning input, absent unless this occurrence is a bucket candidate.
+    pub(crate) bucket: Option<MergeScanBucketPlanInput>,
+}
+
+/// Resolves the planning-time scan inputs of one `MergeScan` occurrence by extracting its
 /// base-table predicates, grouping selected regions in $O(R)$ from `physical_table_route`,
 /// slicing shared work units from `scope`, fanning out one batch RPC per peer, reclaiming
 /// unused work units, and merging all-or-nothing across `selected_regions`.
+///
+/// One call issues at most one batch per peer, so an occurrence admitted both as a join side and
+/// as a bucket candidate is inspected once.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn resolve_occurrence_scan_bounds(
     scope: &JoinScanBoundsQueryScope,
@@ -1001,18 +1311,51 @@ pub(crate) async fn resolve_occurrence_scan_bounds(
     selected_regions: &[RegionId],
     query_ctx: &Arc<QueryContext>,
     region_query_handler: &RegionQueryHandlerRef,
-) -> Option<RegionScanBounds> {
-    if !scope.contains(occurrence_key)
+) -> Option<ResolvedOccurrenceScan> {
+    let fence = scan_bounds_fence(query_ctx);
+    if fence == ScanBoundsFence::Blocked {
+        return None;
+    }
+    // Snapshot and Flow fences must not fill join row bounds, even if the scope was built
+    // before the fence appeared. They can supply only bucket inputs.
+    let join_candidate = fence == ScanBoundsFence::Clear && scope.contains(occurrence_key);
+    // Bucket inputs name the table's leftmost primary key. Without one nothing can be bucketed,
+    // so a bucket-only occurrence must not cost a request of its own.
+    let bucket_column_id = if scope.is_bucket_candidate(occurrence_key) {
+        first_primary_key_column_id(table_info)
+    } else {
+        None
+    };
+    if !join_candidate && bucket_column_id.is_none()
         || Instant::now() >= scope.deadline
         || physical_table_id != table_info.table_id()
-        || query_context_has_read_fences(query_ctx)
     {
         return None;
     }
 
-    let extracted = extract_scan_bounds_subplan(remote_plan, table_info, scope.deadline)?;
+    // A join side must keep its whole remote plan scan-upper-bound preserving. A bucket candidate
+    // may also read one plain grouped aggregation, whose own output no longer bounds the scan.
+    let scan_source = if bucket_column_id.is_some() {
+        bucket_scan_source(remote_plan, scope.deadline)?
+    } else {
+        remote_plan
+    };
+    let extracted = extract_scan_bounds_subplan_with_columns(
+        scan_source,
+        table_info,
+        bucket_column_id.as_slice(),
+        scope.deadline,
+    )?;
+    let resolved = |bounds: RegionScanBounds, first_key_range| ResolvedOccurrenceScan {
+        bounds: join_candidate.then_some(bounds),
+        bucket: bucket_column_id.map(|first_key_column_id| MergeScanBucketPlanInput {
+            scan_bounds: bounds,
+            first_key_column_id,
+            first_key_range,
+        }),
+    };
     if selected_regions.is_empty() {
-        return Some(EMPTY_SCAN_BOUNDS);
+        return Some(resolved(EMPTY_SCAN_BOUNDS, None));
     }
 
     let peer_batches = group_regions_by_peer_single_route(
@@ -1064,6 +1407,7 @@ pub(crate) async fn resolve_occurrence_scan_bounds(
                     region_ids: region_ids.clone(),
                     expected_columns,
                     filters,
+                    first_key_column_id: bucket_column_id,
                     deadline,
                     max_work_units: Some(alloc),
                 };
@@ -1105,18 +1449,20 @@ pub(crate) async fn resolve_occurrence_scan_bounds(
     }
 
     // The route partitions selected regions into disjoint batches. Check each batch
-    // against its own request so one peer cannot supply another peer's missing region.
+    // against its own request so one peer cannot supply another peer's missing region. Hints
+    // stream into one envelope, and only an occurrence that asked for one holds it at all.
+    let mut hints = bucket_column_id.map(|_| FirstKeyEnvelope::default());
     let mut total = EMPTY_SCAN_BOUNDS;
     for response in responses {
         let (region_ids, response) = response?;
         let entries = response
             .regions
             .into_iter()
-            .map(|entry| (entry.region_id, entry.bounds));
-        let batch = merge_all_or_nothing_region_bounds(&region_ids, entries)?;
+            .map(|entry| (entry.region_id, entry.bounds, entry.first_key_range));
+        let batch = merge_all_or_nothing_region_scan(&region_ids, entries, &mut hints)?;
         total = checked_add_bounds(total, batch)?;
     }
-    Some(total)
+    Some(resolved(total, hints.and_then(FirstKeyEnvelope::finish)))
 }
 
 #[cfg(test)]
@@ -1133,7 +1479,9 @@ mod tests {
     use datafusion::execution::config::SessionConfig;
     use datafusion::functions::string::concat;
     use datafusion::functions_aggregate::count::count;
-    use datafusion_expr::{LogicalPlanBuilder, LogicalTableSource, col, lit};
+    use datafusion_expr::{
+        LogicalPlanBuilder, LogicalTableSource, Partitioning, Repartition, col, lit,
+    };
     use datatypes::prelude::ConcreteDataType;
     use datatypes::schema::{ColumnSchema, Schema};
     use session::context::QueryContextBuilder;
@@ -1141,7 +1489,10 @@ mod tests {
     use table::requests::TableOptions;
 
     use super::*;
-    use crate::options::FLOW_RETURN_REGION_SEQ;
+    use crate::options::{
+        FLOW_INCREMENTAL_AFTER_SEQS, FLOW_INCREMENTAL_MODE, FLOW_INCREMENTAL_MODE_MEMTABLE_ONLY,
+        FLOW_RETURN_REGION_SEQ, FLOW_SINK_TABLE_ID, TimeRangeChunkOptions,
+    };
     use crate::region_query::RegionQueryHandler;
 
     fn test_mito_table_info(table_id: TableId, name: &str) -> TableInfo {
@@ -1209,6 +1560,7 @@ mod tests {
         unimplemented: bool,
         consumed_per_region: usize,
         bounds_by_region: HashMap<RegionId, Option<RegionScanBounds>>,
+        hints_by_region: HashMap<RegionId, Option<FirstKeyRange>>,
         response_ids_by_peer: HashMap<u64, Vec<RegionId>>,
     }
 
@@ -1271,6 +1623,7 @@ mod tests {
                 .map(|&id| RegionScanBoundsEntry {
                     region_id: id,
                     bounds: self.bounds_by_region.get(&id).copied().flatten(),
+                    first_key_range: self.hints_by_region.get(&id).cloned().flatten(),
                 })
                 .collect();
             let consumed = self.consumed_per_region * request.region_ids.len();
@@ -1567,6 +1920,7 @@ mod tests {
                 40,
                 2,
                 keys.into(),
+                HashSet::new(),
             );
             let a = scope.reserve_scan_budget(1);
             let b = scope.reserve_scan_budget(1);
@@ -1608,6 +1962,7 @@ mod tests {
                 20,
                 2,
                 [key].into(),
+                HashSet::new(),
             );
             let b_bound = RegionScanBounds {
                 scan_cost_bytes: b_cost,
@@ -1671,6 +2026,7 @@ mod tests {
             60,
             4,
             [key_a, key_b].into(),
+            HashSet::new(),
         );
 
         let handler = Arc::new(CountingBoundsHandler {
@@ -1719,12 +2075,13 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            bounds_a,
-            RegionScanBounds {
+            bounds_a.bounds,
+            Some(RegionScanBounds {
                 max_rows: 350,
                 scan_cost_bytes: 3_500,
-            }
+            })
         );
+        assert!(bounds_a.bucket.is_none());
         assert_eq!(handler.calls.load(Ordering::SeqCst), 2);
         assert_eq!(scope.remaining_work_units(), 54);
 
@@ -1743,11 +2100,11 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            bounds_b,
-            RegionScanBounds {
+            bounds_b.bounds,
+            Some(RegionScanBounds {
                 max_rows: 100,
                 scan_cost_bytes: 1_000,
-            }
+            })
         );
         assert_eq!(handler.calls.load(Ordering::SeqCst), 3);
         assert_eq!(scope.remaining_work_units(), 52);
@@ -1772,6 +2129,7 @@ mod tests {
             2,
             1,
             [key_a, key_b].into(),
+            HashSet::new(),
         );
         assert!(
             resolve_occurrence_scan_bounds(
@@ -1800,6 +2158,7 @@ mod tests {
             60,
             4,
             [key_a].into(),
+            HashSet::new(),
         );
         assert_eq!(
             resolve_occurrence_scan_bounds(
@@ -1854,5 +2213,1303 @@ mod tests {
         ] {
             assert_eq!(merge_all_or_nothing_region_bounds(&[a, b], entries), None);
         }
+    }
+
+    fn utf8(value: &str) -> ScalarValue {
+        ScalarValue::Utf8(Some(value.to_string()))
+    }
+
+    fn first_key_hint(min: &str, max: &str) -> Option<FirstKeyRange> {
+        Some(FirstKeyRange::new(utf8(min), utf8(max)).unwrap())
+    }
+
+    /// The session options a finite bucket-planning budget carries; `join` stays off so only the
+    /// bucket switch is under test.
+    fn bucket_plan_options(group_key_bucket: bool) -> TimeRangeChunkOptions {
+        TimeRangeChunkOptions {
+            join: false,
+            group_key_bucket,
+            bucket_budget_bytes: Some(1024),
+        }
+    }
+
+    fn bucket_scope(
+        keys: impl IntoIterator<Item = MergeScanOccurrenceKey>,
+    ) -> JoinScanBoundsQueryScope {
+        JoinScanBoundsQueryScope::new(
+            Instant::now() + Duration::from_secs(2),
+            DEFAULT_JOIN_SCAN_BOUNDS_MAX_WORK_UNITS,
+            DEFAULT_JOIN_SCAN_BOUNDS_MAX_CONCURRENT_PEERS,
+            HashSet::new(),
+            keys.into_iter().collect(),
+        )
+    }
+
+    /// Inner equijoin of two `MergeScan` sides, aliased `e1` and `e2`.
+    fn equijoin_plan(src: &Arc<LogicalTableSource>, first_id: u64, second_id: u64) -> LogicalPlan {
+        let side = |id: u64| {
+            MergeScanLogicalPlan::new(
+                LogicalPlanBuilder::scan("events", src.clone(), None)
+                    .unwrap()
+                    .build()
+                    .unwrap(),
+                false,
+            )
+            .with_remote_dyn_filter_producer_id(RemoteDynFilterProducerId::new(id))
+            .into_logical_plan()
+        };
+        let left = LogicalPlanBuilder::from(side(first_id))
+            .alias("e1")
+            .unwrap()
+            .build()
+            .unwrap();
+        let right = LogicalPlanBuilder::from(side(second_id))
+            .alias("e2")
+            .unwrap()
+            .build()
+            .unwrap();
+        LogicalPlanBuilder::from(left)
+            .join(
+                right,
+                JoinType::Inner,
+                (vec!["e1.host"], vec!["e2.host"]),
+                None,
+            )
+            .unwrap()
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn test_scan_bounds_bucket_plan_switch_admits_only_grouped_equijoin() {
+        let info = test_mito_table_info(100, "events");
+        let src = test_logical_source(&info);
+        let join = equijoin_plan(&src, 11, 12);
+        let keys = [11, 12]
+            .map(|id| MergeScanOccurrenceKey::ProducerId(RemoteDynFilterProducerId::new(id)));
+        // A grouped aggregation keeps its bucket candidates when a predicate over the grouping
+        // output follows it, and that predicate stays out of every scan request.
+        let grouped = LogicalPlanBuilder::from(join.clone())
+            .aggregate(vec![col("e1.host")], vec![count(col("e1.ts"))])
+            .unwrap()
+            .filter(col("e1.host").eq(lit("a")))
+            .unwrap()
+            .build()
+            .unwrap();
+        let base = SessionConfig::new().with_target_partitions(4);
+        let state =
+            |cfg: &SessionConfig| SessionStateBuilder::new().with_config(cfg.clone()).build();
+
+        // Neither an absent switch nor a disabled one plans any request.
+        assert!(build_join_scan_bounds_query_scope(&grouped, &state(&base)).is_none());
+        let mut disabled = base.clone();
+        disabled
+            .options_mut()
+            .extensions
+            .insert(bucket_plan_options(false));
+        assert!(build_join_scan_bounds_query_scope(&grouped, &state(&disabled)).is_none());
+        let mut no_budget = base.clone();
+        no_budget
+            .options_mut()
+            .extensions
+            .insert(TimeRangeChunkOptions {
+                join: false,
+                group_key_bucket: true,
+                bucket_budget_bytes: None,
+            });
+        assert!(build_join_scan_bounds_query_scope(&grouped, &state(&no_budget)).is_none());
+        no_budget = no_budget.with_target_partitions(1);
+        assert!(build_join_scan_bounds_query_scope(&grouped, &state(&no_budget)).is_none());
+
+        // The switch alone admits both sides and never widens the join-reorder whitelist.
+        let mut marked = base.clone();
+        marked
+            .options_mut()
+            .extensions
+            .insert(bucket_plan_options(true));
+        let marked_state = state(&marked);
+        let scope = build_join_scan_bounds_query_scope(&grouped, &marked_state)
+            .expect("grouped equijoin is a bucket candidate");
+        for key in keys {
+            assert!(scope.is_bucket_candidate(key));
+            assert!(!scope.contains(key));
+        }
+
+        let mut single = marked.clone().with_target_partitions(1);
+        single.options_mut().optimizer.prefer_hash_join = true;
+        single.options_mut().optimizer.join_reordering = true;
+        single
+            .options_mut()
+            .extensions
+            .insert(JoinScanBoundsOptions {
+                enabled: true,
+                ..Default::default()
+            });
+        for repartition_joins in [true, false] {
+            single.options_mut().optimizer.repartition_joins = repartition_joins;
+            let scope = build_join_scan_bounds_query_scope(&grouped, &state(&single))
+                .expect("single-partition grouped equijoin is a bucket candidate");
+            for key in keys {
+                assert!(scope.is_bucket_candidate(key));
+                assert!(!scope.contains(key));
+            }
+            assert!(build_join_scan_bounds_query_scope(&join, &state(&single)).is_none());
+        }
+        let mut single_no_reorder = single.clone();
+        single_no_reorder.options_mut().optimizer.join_reordering = false;
+        assert!(build_join_scan_bounds_query_scope(&grouped, &state(&single_no_reorder)).is_some());
+        let mut no_bucket = single.clone();
+        no_bucket
+            .options_mut()
+            .extensions
+            .insert(bucket_plan_options(false));
+        assert!(build_join_scan_bounds_query_scope(&grouped, &state(&no_bucket)).is_none());
+
+        for (parallelism, repartition_joins, prefer_hash_join) in [
+            (1, true, false),
+            (1, false, false),
+            (4, false, true),
+            (4, true, false),
+        ] {
+            let mut cfg = single.clone().with_target_partitions(parallelism);
+            cfg.options_mut().optimizer.repartition_joins = repartition_joins;
+            cfg.options_mut().optimizer.prefer_hash_join = prefer_hash_join;
+            assert!(build_join_scan_bounds_query_scope(&grouped, &state(&cfg)).is_none());
+        }
+
+        // Join reordering stays independent of the bucket path.
+        let mut no_reorder = marked.clone();
+        no_reorder.options_mut().optimizer.join_reordering = false;
+        assert!(build_join_scan_bounds_query_scope(&grouped, &state(&no_reorder)).is_some());
+
+        // A snapshot admits bucket occurrences but never the join whitelist.
+        let fenced = QueryContext::arc();
+        fenced.set_snapshot(RegionId::new(100, 0).as_u64(), 99);
+        let mut fenced_cfg = marked.clone();
+        fenced_cfg.set_extension(fenced);
+        let fenced_scope = build_join_scan_bounds_query_scope(&grouped, &state(&fenced_cfg))
+            .expect("snapshots admit bucket inputs");
+        for key in keys {
+            assert!(fenced_scope.is_bucket_candidate(key));
+            assert!(!fenced_scope.contains(key));
+        }
+
+        // A plain equijoin has no grouping above it, so it is not a bucket candidate.
+        assert!(build_join_scan_bounds_query_scope(&join, &marked_state).is_none());
+
+        // Global aggregation and grouping sets are outside the bucket path.
+        let global = LogicalPlanBuilder::from(join.clone())
+            .aggregate(Vec::<Expr>::new(), vec![count(col("e1.ts"))])
+            .unwrap()
+            .build()
+            .unwrap();
+        assert!(build_join_scan_bounds_query_scope(&global, &marked_state).is_none());
+        let grouping_sets = LogicalPlanBuilder::from(join)
+            .aggregate(
+                vec![Expr::GroupingSet(
+                    datafusion_expr::expr::GroupingSet::Rollup(vec![col("e1.host")]),
+                )],
+                vec![count(col("e1.ts"))],
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        assert!(build_join_scan_bounds_query_scope(&grouping_sets, &marked_state).is_none());
+
+        // The join path keeps its own gate: its options alone admit the same plan's sides with
+        // no bucket candidate at all.
+        let mut join_only = base;
+        join_only
+            .options_mut()
+            .extensions
+            .insert(JoinScanBoundsOptions {
+                enabled: true,
+                ..Default::default()
+            });
+        let scope =
+            build_join_scan_bounds_query_scope(&equijoin_plan(&src, 11, 12), &state(&join_only))
+                .expect("a plain equijoin keeps its join-reorder admission");
+        let join_keys = [11, 12]
+            .map(|id| MergeScanOccurrenceKey::ProducerId(RemoteDynFilterProducerId::new(id)));
+        for key in join_keys {
+            assert!(scope.contains(key));
+            assert!(!scope.is_bucket_candidate(key));
+        }
+        for options in [
+            JoinScanBoundsOptions {
+                enabled: true,
+                timeout: Duration::ZERO,
+                ..Default::default()
+            },
+            JoinScanBoundsOptions {
+                enabled: true,
+                max_work_units: 0,
+                ..Default::default()
+            },
+        ] {
+            let mut cfg = single.clone();
+            cfg.options_mut().extensions.insert(options);
+            assert!(build_join_scan_bounds_query_scope(&grouped, &state(&cfg)).is_none());
+        }
+    }
+
+    /// Inner equijoin of two `MergeScan` sides that each read a plain grouped aggregation, under
+    /// one grouping of the join.
+    fn aggregated_sides_equijoin_plan(left: LogicalPlan, right: LogicalPlan) -> LogicalPlan {
+        let side = |id: u64, remote: LogicalPlan| {
+            MergeScanLogicalPlan::new(remote, false)
+                .with_remote_dyn_filter_producer_id(RemoteDynFilterProducerId::new(id))
+                .into_logical_plan()
+        };
+        let left = LogicalPlanBuilder::from(side(31, left))
+            .alias("l")
+            .unwrap()
+            .build()
+            .unwrap();
+        let right = LogicalPlanBuilder::from(side(32, right))
+            .alias("r")
+            .unwrap()
+            .build()
+            .unwrap();
+        LogicalPlanBuilder::from(left)
+            .join(
+                right,
+                JoinType::Inner,
+                (vec!["l.host"], vec!["r.host"]),
+                None,
+            )
+            .unwrap()
+            .aggregate(vec![col("l.host")], vec![count(col("l.c"))])
+            .unwrap()
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn test_scan_bounds_bucket_plan_keeps_bucket_whitelist_beside_join_reorder() {
+        let info = test_mito_table_info(400, "events");
+        let src = test_logical_source(&info);
+        let grouped_remote = || {
+            LogicalPlanBuilder::scan("events", src.clone(), None)
+                .unwrap()
+                .aggregate(vec![col("host")], vec![count(col("ts")).alias("c")])
+                .unwrap()
+                .build()
+                .unwrap()
+        };
+        let keys = [31, 32]
+            .map(|id| MergeScanOccurrenceKey::ProducerId(RemoteDynFilterProducerId::new(id)));
+        let state =
+            |cfg: &SessionConfig| SessionStateBuilder::new().with_config(cfg.clone()).build();
+        let mut both_switches = SessionConfig::new().with_target_partitions(4);
+        both_switches
+            .options_mut()
+            .extensions
+            .insert(bucket_plan_options(true));
+        both_switches
+            .options_mut()
+            .extensions
+            .insert(JoinScanBoundsOptions {
+                enabled: true,
+                ..Default::default()
+            });
+        let both_state = state(&both_switches);
+
+        // Neither side is a join-reorder candidate, which must not drop the bucket whitelist.
+        let scope = build_join_scan_bounds_query_scope(
+            &aggregated_sides_equijoin_plan(grouped_remote(), grouped_remote()),
+            &both_state,
+        )
+        .expect("remote aggregations must not drop the bucket whitelist");
+        for key in keys {
+            assert!(scope.is_bucket_candidate(key));
+            assert!(!scope.contains(key));
+        }
+
+        // An empty join whitelist on its own still builds no scope.
+        let mut join_only = SessionConfig::new().with_target_partitions(4);
+        join_only
+            .options_mut()
+            .extensions
+            .insert(JoinScanBoundsOptions {
+                enabled: true,
+                ..Default::default()
+            });
+        assert!(
+            build_join_scan_bounds_query_scope(
+                &aggregated_sides_equijoin_plan(grouped_remote(), grouped_remote()),
+                &state(&join_only),
+            )
+            .is_none()
+        );
+
+        // One side that cannot supply a bucket source keeps both sides out.
+        let unsupported = LogicalPlanBuilder::from(grouped_remote())
+            .limit(0, Some(5))
+            .unwrap()
+            .build()
+            .unwrap();
+        assert!(
+            build_join_scan_bounds_query_scope(
+                &aggregated_sides_equijoin_plan(grouped_remote(), unsupported),
+                &both_state,
+            )
+            .is_none()
+        );
+    }
+
+    /// Flow always sends `flow.return_region_seq=true`, a terminal watermark request rather
+    /// than a read fence, so its full-snapshot rounds can still bucket.
+    #[tokio::test]
+    async fn test_scan_bounds_flow_terminal_watermark_buckets_without_join_bounds() {
+        let info = test_mito_table_info(600, "events");
+        let src = test_logical_source(&info);
+        let grouped = LogicalPlanBuilder::from(equijoin_plan(&src, 71, 72))
+            .aggregate(vec![col("e1.host")], vec![count(col("e1.ts"))])
+            .unwrap()
+            .build()
+            .unwrap();
+        let keys = [71, 72]
+            .map(|id| MergeScanOccurrenceKey::ProducerId(RemoteDynFilterProducerId::new(id)));
+        let state =
+            |cfg: &SessionConfig| SessionStateBuilder::new().with_config(cfg.clone()).build();
+        let context = |extensions: &[(&str, &str)]| {
+            let mut query_ctx = QueryContext::arc().as_ref().clone();
+            for &(key, value) in extensions {
+                query_ctx.set_extension(key, value);
+            }
+            Arc::new(query_ctx)
+        };
+
+        // Both switches on: the joins of this plan are admitted for reordering and bucketing.
+        let mut dual = SessionConfig::new().with_target_partitions(4);
+        dual.options_mut()
+            .extensions
+            .insert(bucket_plan_options(true));
+        // A generous deadline keeps both resolutions off the default 150ms planning budget.
+        dual.options_mut().extensions.insert(JoinScanBoundsOptions {
+            enabled: true,
+            timeout: Duration::from_secs(30),
+            ..Default::default()
+        });
+        let plain_scope = build_join_scan_bounds_query_scope(&grouped, &state(&dual)).unwrap();
+        for key in keys {
+            assert!(plain_scope.contains(key) && plain_scope.is_bucket_candidate(key));
+        }
+
+        // Flow's terminal watermark keeps the bucket whitelist and drops the join one.
+        let watermark = context(&[(FLOW_RETURN_REGION_SEQ, "true")]);
+        let mut flow = dual.clone();
+        flow.set_extension(watermark.clone());
+        let flow_scope = build_join_scan_bounds_query_scope(&grouped, &state(&flow))
+            .expect("a terminal watermark request still admits bucket inputs");
+        let mut single = dual.clone().with_target_partitions(1);
+        single.options_mut().optimizer.repartition_joins = false;
+        let single_scope = build_join_scan_bounds_query_scope(&grouped, &state(&single))
+            .expect("a single-partition grouped equijoin admits bucket inputs");
+        let mut single_flow = single.clone();
+        single_flow.set_extension(watermark.clone());
+        let single_flow_scope = build_join_scan_bounds_query_scope(&grouped, &state(&single_flow))
+            .expect("a single-partition terminal watermark request admits bucket inputs");
+        for scope in [&flow_scope, &single_scope, &single_flow_scope] {
+            for key in keys {
+                assert!(scope.is_bucket_candidate(key));
+                assert!(!scope.contains(key));
+            }
+        }
+        // The public helper stays strict for its downstream callers: every Flow context fences.
+        assert!(query_context_has_read_fences(&watermark));
+        assert!(bucket_scan_bounds_allowed(&watermark));
+
+        // The bucket side spends real peer requests and gets real hints, never row bounds.
+        let remote = LogicalPlanBuilder::scan("events", src.clone(), None)
+            .unwrap()
+            .build()
+            .unwrap();
+        let r0 = RegionId::new(600, 0);
+        let r1 = RegionId::new(600, 1);
+        let p1 = Peer::new(1, "127.0.0.1:4001");
+        let p2 = Peer::new(2, "127.0.0.1:4002");
+        let route = test_route(&[(r0, &p1), (r1, &p2)]);
+        let total = RegionScanBounds {
+            max_rows: 30,
+            scan_cost_bytes: 300,
+        };
+        let handler = Arc::new(CountingBoundsHandler {
+            consumed_per_region: 2,
+            bounds_by_region: HashMap::from([
+                (
+                    r0,
+                    Some(RegionScanBounds {
+                        max_rows: 10,
+                        scan_cost_bytes: 100,
+                    }),
+                ),
+                (
+                    r1,
+                    Some(RegionScanBounds {
+                        max_rows: 20,
+                        scan_cost_bytes: 200,
+                    }),
+                ),
+            ]),
+            hints_by_region: HashMap::from([
+                (r0, first_key_hint("m", "z")),
+                (r1, first_key_hint("a", "c")),
+            ]),
+            ..Default::default()
+        });
+        let handler_ref: RegionQueryHandlerRef = handler.clone();
+        let clear = QueryContext::arc();
+        for (scope, query_ctx) in [
+            (&flow_scope, &watermark),
+            (&single_scope, &clear),
+            (&single_flow_scope, &watermark),
+        ] {
+            let resolved = resolve_occurrence_scan_bounds(
+                scope,
+                keys[0],
+                &remote,
+                &info,
+                600,
+                &route,
+                &[r0, r1],
+                query_ctx,
+                &handler_ref,
+            )
+            .await
+            .unwrap();
+            assert!(resolved.bounds.is_none());
+            let bucket = resolved.bucket.expect("bucket input");
+            assert_eq!(bucket.scan_bounds, total);
+            assert_eq!(bucket.first_key_column_id, 1);
+            assert_eq!(bucket.first_key_range, first_key_hint("a", "z"));
+        }
+        assert_eq!(handler.calls.load(Ordering::SeqCst), 6);
+        assert!(
+            handler
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(_, request)| request.first_key_column_id == Some(1))
+        );
+
+        // A scope that also carries the join whitelist still re-admits itself under Flow: the
+        // join side stays unused, while the same complete bucket inputs come back.
+        let resolved = resolve_occurrence_scan_bounds(
+            &plain_scope,
+            keys[0],
+            &remote,
+            &info,
+            600,
+            &route,
+            &[r0, r1],
+            &watermark,
+            &handler_ref,
+        )
+        .await
+        .expect("a Flow occurrence still resolves its bucket inputs");
+        assert!(
+            resolved.bounds.is_none(),
+            "Flow must not fill join row bounds"
+        );
+        assert_eq!(
+            resolved.bucket,
+            Some(MergeScanBucketPlanInput {
+                scan_bounds: total,
+                first_key_column_id: 1,
+                first_key_range: first_key_hint("a", "z"),
+            })
+        );
+        assert_eq!(handler.calls.load(Ordering::SeqCst), 8);
+        // The mock answers from one canned map, so an identical bucket here means the second
+        // resolution issued its own two peer requests instead of reusing the first response.
+        assert_eq!(handler.requests.lock().unwrap().len(), 8);
+
+        // Every other Flow fence keeps both paths off and spends no new request.
+        let calls_before_fences = handler.calls.load(Ordering::SeqCst);
+        for extensions in [
+            vec![
+                (FLOW_RETURN_REGION_SEQ, "true"),
+                (FLOW_INCREMENTAL_MODE, FLOW_INCREMENTAL_MODE_MEMTABLE_ONLY),
+                (FLOW_INCREMENTAL_AFTER_SEQS, r#"{"600":7}"#),
+            ],
+            vec![(FLOW_RETURN_REGION_SEQ, "true"), (FLOW_SINK_TABLE_ID, "42")],
+            vec![(FLOW_RETURN_REGION_SEQ, "false")],
+            vec![(FLOW_RETURN_REGION_SEQ, "not_a_bool")],
+        ] {
+            let query_ctx = context(&extensions);
+            assert!(query_context_has_read_fences(&query_ctx), "{extensions:?}");
+            assert!(!bucket_scan_bounds_allowed(&query_ctx), "{extensions:?}");
+            for config in [&dual, &single] {
+                let mut cfg = config.clone();
+                cfg.set_extension(query_ctx.clone());
+                assert!(
+                    build_join_scan_bounds_query_scope(&grouped, &state(&cfg)).is_none(),
+                    "{extensions:?}"
+                );
+            }
+            assert!(
+                resolve_occurrence_scan_bounds(
+                    &flow_scope,
+                    keys[1],
+                    &remote,
+                    &info,
+                    600,
+                    &route,
+                    &[r0, r1],
+                    &query_ctx,
+                    &handler_ref,
+                )
+                .await
+                .is_none(),
+                "{extensions:?}"
+            );
+        }
+
+        // SST sequence windows still fence the downstream extraction.
+        let sst_min = Arc::new(
+            QueryContextBuilder::default()
+                .sst_min_sequences(Arc::new(RwLock::new(HashMap::from([(r0.as_u64(), 5_u64)]))))
+                .build(),
+        );
+        assert!(query_context_has_read_fences(&sst_min));
+        assert!(!bucket_scan_bounds_allowed(&sst_min));
+        for config in [&dual, &single] {
+            let mut cfg = config.clone();
+            cfg.set_extension(sst_min.clone());
+            assert!(build_join_scan_bounds_query_scope(&grouped, &state(&cfg)).is_none());
+        }
+        assert!(
+            resolve_occurrence_scan_bounds(
+                &flow_scope,
+                keys[1],
+                &remote,
+                &info,
+                600,
+                &route,
+                &[r0, r1],
+                &sst_min,
+                &handler_ref,
+            )
+            .await
+            .is_none()
+        );
+        assert_eq!(handler.calls.load(Ordering::SeqCst), calls_before_fences);
+    }
+
+    #[tokio::test]
+    async fn test_scan_bounds_snapshot_only_admits_bucket_hints() {
+        let info = test_mito_table_info(600, "events");
+        let src = test_logical_source(&info);
+        let grouped = LogicalPlanBuilder::from(equijoin_plan(&src, 71, 72))
+            .aggregate(vec![col("e1.host")], vec![count(col("e1.ts"))])
+            .unwrap()
+            .build()
+            .unwrap();
+        let remote = LogicalPlanBuilder::scan("events", src, None)
+            .unwrap()
+            .build()
+            .unwrap();
+        let keys = [71, 72]
+            .map(|id| MergeScanOccurrenceKey::ProducerId(RemoteDynFilterProducerId::new(id)));
+        let state =
+            |cfg: &SessionConfig| SessionStateBuilder::new().with_config(cfg.clone()).build();
+        let mut dual = SessionConfig::new().with_target_partitions(4);
+        dual.options_mut()
+            .extensions
+            .insert(bucket_plan_options(true));
+        dual.options_mut().extensions.insert(JoinScanBoundsOptions {
+            enabled: true,
+            timeout: Duration::from_secs(30),
+            ..Default::default()
+        });
+        let clear_scope = build_join_scan_bounds_query_scope(&grouped, &state(&dual)).unwrap();
+        for key in keys {
+            assert!(clear_scope.contains(key));
+            assert!(clear_scope.is_bucket_candidate(key));
+        }
+        let mut join_only = SessionConfig::new().with_target_partitions(4);
+        join_only
+            .options_mut()
+            .extensions
+            .insert(JoinScanBoundsOptions {
+                enabled: true,
+                ..Default::default()
+            });
+        let join_only_scope = build_join_scan_bounds_query_scope(&grouped, &state(&join_only))
+            .expect("the clear query admits join bounds");
+
+        let r0 = RegionId::new(600, 0);
+        let r1 = RegionId::new(600, 1);
+        let unrelated = RegionId::new(601, 0);
+        let expected = HashMap::from([(r0.as_u64(), 9), (unrelated.as_u64(), 17)]);
+        let p1 = Peer::new(1, "127.0.0.1:4001");
+        let p2 = Peer::new(2, "127.0.0.1:4002");
+        let route = test_route(&[(r0, &p1), (r1, &p2)]);
+        let total = RegionScanBounds {
+            max_rows: 30,
+            scan_cost_bytes: 300,
+        };
+        let handler = Arc::new(CountingBoundsHandler {
+            consumed_per_region: 2,
+            bounds_by_region: HashMap::from([
+                (
+                    r0,
+                    Some(RegionScanBounds {
+                        max_rows: 10,
+                        scan_cost_bytes: 100,
+                    }),
+                ),
+                (
+                    r1,
+                    Some(RegionScanBounds {
+                        max_rows: 20,
+                        scan_cost_bytes: 200,
+                    }),
+                ),
+            ]),
+            hints_by_region: HashMap::from([
+                (r0, first_key_hint("m", "z")),
+                (r1, first_key_hint("a", "c")),
+            ]),
+            ..Default::default()
+        });
+        let handler_ref: RegionQueryHandlerRef = handler.clone();
+
+        for watermark in [false, true] {
+            let mut ctx = QueryContext::arc().as_ref().clone();
+            for (&region, &sequence) in &expected {
+                ctx.set_snapshot(region, sequence);
+            }
+            if watermark {
+                ctx.set_extension(FLOW_RETURN_REGION_SEQ, "true");
+            }
+            let ctx = Arc::new(ctx);
+            assert!(query_context_has_read_fences(&ctx));
+            assert!(bucket_scan_bounds_allowed(&ctx));
+            let mut cfg = dual.clone();
+            cfg.set_extension(ctx.clone());
+            let scope = build_join_scan_bounds_query_scope(&grouped, &state(&cfg))
+                .expect("explicit snapshots still admit bucket hints");
+            for key in keys {
+                assert!(scope.is_bucket_candidate(key));
+                assert!(!scope.contains(key));
+            }
+            let mut cfg = join_only.clone();
+            cfg.set_extension(ctx.clone());
+            assert!(build_join_scan_bounds_query_scope(&grouped, &state(&cfg)).is_none());
+
+            // Revalidation also suppresses join bounds when a previously clear scope is reused.
+            for scope in [&scope, &clear_scope] {
+                let resolved = resolve_occurrence_scan_bounds(
+                    scope,
+                    keys[0],
+                    &remote,
+                    &info,
+                    600,
+                    &route,
+                    &[r0, r1],
+                    &ctx,
+                    &handler_ref,
+                )
+                .await
+                .expect("the bucket hint resolves");
+                assert_eq!(resolved.bounds, None);
+                assert_eq!(
+                    resolved.bucket,
+                    Some(MergeScanBucketPlanInput {
+                        scan_bounds: total,
+                        first_key_column_id: 1,
+                        first_key_range: first_key_hint("a", "z"),
+                    })
+                );
+            }
+            let before = handler.calls.load(Ordering::SeqCst);
+            assert!(
+                resolve_occurrence_scan_bounds(
+                    &join_only_scope,
+                    keys[0],
+                    &remote,
+                    &info,
+                    600,
+                    &route,
+                    &[r0, r1],
+                    &ctx,
+                    &handler_ref,
+                )
+                .await
+                .is_none()
+            );
+            assert_eq!(handler.calls.load(Ordering::SeqCst), before);
+            assert_eq!(ctx.snapshots(), expected);
+        }
+        assert_eq!(handler.calls.load(Ordering::SeqCst), 8);
+        for (_, request) in handler.requests.lock().unwrap().iter() {
+            assert_eq!(request.first_key_column_id, Some(1));
+            let sequences = request
+                .header
+                .as_ref()
+                .unwrap()
+                .query_context
+                .as_ref()
+                .unwrap()
+                .snapshot_seqs
+                .as_ref()
+                .unwrap();
+            assert_eq!(sequences.snapshot_seqs, expected);
+            assert!(sequences.sst_min_sequences.is_empty());
+        }
+
+        // A snapshot must not mask any independent fence, even on a pre-existing scope.
+        let mut blocked = Vec::new();
+        for extensions in [
+            vec![
+                (FLOW_RETURN_REGION_SEQ, "true"),
+                (FLOW_INCREMENTAL_MODE, FLOW_INCREMENTAL_MODE_MEMTABLE_ONLY),
+                (FLOW_INCREMENTAL_AFTER_SEQS, r#"{"600":7}"#),
+            ],
+            vec![
+                (FLOW_RETURN_REGION_SEQ, "true"),
+                (FLOW_INCREMENTAL_MODE, FLOW_INCREMENTAL_MODE_MEMTABLE_ONLY),
+            ],
+            vec![
+                (FLOW_RETURN_REGION_SEQ, "true"),
+                (FLOW_INCREMENTAL_AFTER_SEQS, r#"{"600":7}"#),
+            ],
+            vec![
+                (FLOW_RETURN_REGION_SEQ, "true"),
+                (FLOW_SINK_TABLE_ID, "600"),
+            ],
+            vec![(FLOW_RETURN_REGION_SEQ, "false")],
+            vec![(FLOW_RETURN_REGION_SEQ, "not_a_bool")],
+        ] {
+            let mut ctx = QueryContext::arc().as_ref().clone();
+            ctx.set_snapshot(r0.as_u64(), 9);
+            for (key, value) in extensions {
+                ctx.set_extension(key, value);
+            }
+            blocked.push(Arc::new(ctx));
+        }
+        let sst_min = Arc::new(
+            QueryContextBuilder::default()
+                .sst_min_sequences(Arc::new(RwLock::new(HashMap::from([(r1.as_u64(), 5)]))))
+                .build(),
+        );
+        sst_min.set_snapshot(r0.as_u64(), 9);
+        blocked.push(sst_min);
+        for ctx in blocked {
+            assert!(query_context_has_read_fences(&ctx));
+            assert!(!bucket_scan_bounds_allowed(&ctx));
+            let mut cfg = dual.clone();
+            cfg.set_extension(ctx.clone());
+            assert!(build_join_scan_bounds_query_scope(&grouped, &state(&cfg)).is_none());
+            assert!(
+                resolve_occurrence_scan_bounds(
+                    &clear_scope,
+                    keys[0],
+                    &remote,
+                    &info,
+                    600,
+                    &route,
+                    &[r0, r1],
+                    &ctx,
+                    &handler_ref,
+                )
+                .await
+                .is_none()
+            );
+        }
+        assert_eq!(handler.calls.load(Ordering::SeqCst), 8);
+    }
+
+    /// Issue #881: only an aggregation that is pushed all the way down can be bucketed on the raw
+    /// table scan below it.
+    ///
+    /// The Analyzer's staged pre-aggregation (`analyzer/test.rs::expand_step_aggr_proj`) instead
+    /// leaves `Projection → Aggregate(__*_merge) → MergeScan(remote __*_state)` on the frontend:
+    /// the join consumes *merged per-region states*, not table rows. Bucketing that occurrence on
+    /// its scan's row bounds and first key would describe rows the join never sees, so it must not
+    /// qualify and must not buy a `GetFlightInfo`. This is why the hint rule cannot be loosened to
+    /// skip the merge aggregation: the time-chunked hash join template only supports
+    /// `Repartition → MergeScan`.
+    #[test]
+    fn test_scan_bounds_bucket_plan_requires_fully_pushed_down_aggregation() {
+        let info = test_mito_table_info(500, "events");
+        let src = test_logical_source(&info);
+        // One join side of that template: `Repartition → MergeScan(remote grouped aggregation)`,
+        // with `merged` adding the frontend merge the Analyzer keeps above the `MergeScan`.
+        let side = |alias: &str, id: u64, merged: bool| {
+            let remote = LogicalPlanBuilder::scan("events", src.clone(), None)
+                .unwrap()
+                .aggregate(vec![col("host")], vec![count(col("ts")).alias("c")])
+                .unwrap()
+                .build()
+                .unwrap();
+            let side = LogicalPlan::Repartition(Repartition {
+                input: Arc::new(
+                    MergeScanLogicalPlan::new(remote, false)
+                        .with_remote_dyn_filter_producer_id(RemoteDynFilterProducerId::new(id))
+                        .into_logical_plan(),
+                ),
+                partitioning_scheme: Partitioning::Hash(vec![col("host")], 4),
+            });
+            let side = if merged {
+                LogicalPlanBuilder::from(side)
+                    .aggregate(
+                        vec![col("host")],
+                        vec![count(col("c")).alias("merged_count")],
+                    )
+                    .unwrap()
+                    .project(vec![col("host"), col("merged_count")])
+                    .unwrap()
+                    .build()
+                    .unwrap()
+            } else {
+                side
+            };
+            LogicalPlanBuilder::from(side)
+                .alias(alias)
+                .unwrap()
+                .build()
+                .unwrap()
+        };
+        let grouped = |left: LogicalPlan, right: LogicalPlan, aggr: Expr| {
+            LogicalPlanBuilder::from(left)
+                .join(
+                    right,
+                    JoinType::Inner,
+                    (vec!["l.host"], vec!["r.host"]),
+                    None,
+                )
+                .unwrap()
+                .aggregate(vec![col("l.host")], vec![aggr])
+                .unwrap()
+                .build()
+                .unwrap()
+        };
+        let mut cfg = SessionConfig::new().with_target_partitions(4);
+        cfg.options_mut()
+            .extensions
+            .insert(bucket_plan_options(true));
+        let state = SessionStateBuilder::new().with_config(cfg).build();
+        let keys = [61, 62]
+            .map(|id| MergeScanOccurrenceKey::ProducerId(RemoteDynFilterProducerId::new(id)));
+
+        // Both partition keys are in the group and both aggregations are fully pushed down.
+        let pushed = grouped(
+            side("l", 61, false),
+            side("r", 62, false),
+            count(col("l.c")),
+        );
+        let scope = build_join_scan_bounds_query_scope(&pushed, &state)
+            .expect("fully pushed-down aggregations can be bucketed");
+        for key in keys {
+            assert!(scope.is_bucket_candidate(key));
+        }
+
+        // The frontend merge above each `MergeScan` keeps the same plan out of the hint path;
+        // without a scope no peer is asked at all.
+        let staged = grouped(
+            side("l", 61, true),
+            side("r", 62, true),
+            count(col("l.merged_count")),
+        );
+        assert!(build_join_scan_bounds_query_scope(&staged, &state).is_none());
+    }
+
+    #[test]
+    fn test_scan_bounds_bucket_plan_source_skips_filters_above_remote_aggregate() {
+        let info = test_mito_table_info(200, "events");
+        let src = test_logical_source(&info);
+        let deadline = Instant::now() + Duration::from_secs(2);
+
+        // Remote plain grouped aggregation over a time-filtered scan, with a predicate over the
+        // grouping output above it: only the scan predicate may become a scan filter.
+        let grouped = LogicalPlanBuilder::scan("events", src.clone(), Some(vec![1, 2, 3]))
+            .unwrap()
+            .filter(col("ts").gt_eq(ts_ms(10)))
+            .unwrap()
+            .aggregate(vec![col("other_tag")], vec![count(col("status"))])
+            .unwrap()
+            .filter(col("other_tag").eq(lit("a")))
+            .unwrap()
+            .build()
+            .unwrap();
+        assert!(extract_scan_bounds_subplan(&grouped, &info, deadline).is_none());
+
+        let scan_source = bucket_scan_source(&grouped, deadline).unwrap();
+        let unpinned = extract_scan_bounds_subplan(scan_source, &info, deadline).unwrap();
+        assert!(
+            unpinned
+                .expected_columns
+                .iter()
+                .all(|column| column.binding.column_id != 1)
+        );
+
+        let extracted =
+            extract_scan_bounds_subplan_with_columns(scan_source, &info, &[1], deadline).unwrap();
+        assert_eq!(extracted.filters.as_ref(), &[col("ts").gt_eq(ts_ms(10))]);
+        let bound: Vec<(u32, &str)> = extracted
+            .expected_columns
+            .iter()
+            .map(|column| (column.binding.column_id, column.name.as_str()))
+            .collect();
+        assert_eq!(
+            bound,
+            vec![(1, "host"), (2, "other_tag"), (3, "status"), (4, "ts")]
+        );
+
+        // A global aggregation and grouping sets have no plain grouped rows to bucket.
+        let global = LogicalPlanBuilder::scan("events", src.clone(), None)
+            .unwrap()
+            .aggregate(Vec::<Expr>::new(), vec![count(col("ts"))])
+            .unwrap()
+            .build()
+            .unwrap();
+        assert!(bucket_scan_source(&global, deadline).is_none());
+
+        let grouping_sets = LogicalPlanBuilder::scan("events", src, None)
+            .unwrap()
+            .aggregate(
+                vec![Expr::GroupingSet(
+                    datafusion_expr::expr::GroupingSet::Rollup(vec![col("host")]),
+                )],
+                vec![count(col("ts"))],
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        assert!(bucket_scan_source(&grouping_sets, deadline).is_none());
+    }
+
+    /// Folds per-region bounds and hints the way one occurrence does across peer batches.
+    fn merge_region_scans(
+        selected: &[RegionId],
+        entries: Vec<(RegionId, Option<RegionScanBounds>, Option<FirstKeyRange>)>,
+    ) -> Option<(RegionScanBounds, Option<FirstKeyRange>)> {
+        let mut hints = Some(FirstKeyEnvelope::default());
+        let bounds = merge_all_or_nothing_region_scan(selected, entries, &mut hints)?;
+        Some((bounds, hints.and_then(FirstKeyEnvelope::finish)))
+    }
+
+    #[test]
+    fn test_scan_bounds_bucket_hint_envelope_keeps_bounds() {
+        let a = RegionId::new(200, 0);
+        let b = RegionId::new(200, 1);
+        let c = RegionId::new(200, 2);
+        let bound = |rows: u64| {
+            Some(RegionScanBounds {
+                max_rows: rows,
+                scan_cost_bytes: rows * 10,
+            })
+        };
+        let expected = |rows: u64, hint: Option<FirstKeyRange>| {
+            Some((
+                RegionScanBounds {
+                    max_rows: rows,
+                    scan_cost_bytes: rows * 10,
+                },
+                hint,
+            ))
+        };
+
+        // Widest endpoints of both hints become the envelope.
+        assert_eq!(
+            merge_region_scans(
+                &[a, b],
+                vec![
+                    (a, bound(10), first_key_hint("m", "z")),
+                    (b, bound(20), first_key_hint("a", "c")),
+                ]
+            ),
+            expected(30, first_key_hint("a", "z"))
+        );
+        // A region without a hint keeps the bounds and leaves no hint at all, even when the next
+        // region reports one: a lost hint never comes back.
+        assert_eq!(
+            merge_region_scans(
+                &[a, b],
+                vec![
+                    (a, bound(10), first_key_hint("m", "z")),
+                    (b, bound(20), None)
+                ]
+            ),
+            expected(30, None)
+        );
+        assert_eq!(
+            merge_region_scans(
+                &[a, b, c],
+                vec![
+                    (a, bound(10), None),
+                    (b, bound(20), first_key_hint("a", "c")),
+                    (c, bound(30), first_key_hint("m", "z")),
+                ]
+            ),
+            expected(60, None)
+        );
+        // Hints of different types are never coerced into one range, and a later matching hint
+        // does not recover the envelope either.
+        let ints = Some(
+            FirstKeyRange::new(ScalarValue::Int64(Some(1)), ScalarValue::Int64(Some(9))).unwrap(),
+        );
+        assert_eq!(
+            merge_region_scans(
+                &[a, b, c],
+                vec![
+                    (a, bound(10), first_key_hint("m", "z")),
+                    (b, bound(20), ints),
+                    (c, bound(30), first_key_hint("a", "c")),
+                ]
+            ),
+            expected(60, None)
+        );
+        // A missing bound rejects the batch even when both hints are present, and a hint never
+        // fills in for another region.
+        assert_eq!(
+            merge_region_scans(
+                &[a, b],
+                vec![
+                    (a, bound(10), first_key_hint("m", "z")),
+                    (b, None, first_key_hint("a", "c")),
+                ]
+            ),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn test_scan_bounds_bucket_plan_resolve_widens_hints_and_keeps_bounds() {
+        let info = test_mito_table_info(300, "events");
+        let remote =
+            LogicalPlanBuilder::scan("events", test_logical_source(&info), Some(vec![1, 2, 3]))
+                .unwrap()
+                .filter(col("ts").gt_eq(ts_ms(10)))
+                .unwrap()
+                .aggregate(vec![col("other_tag")], vec![count(col("status"))])
+                .unwrap()
+                .build()
+                .unwrap();
+        let r0 = RegionId::new(300, 0);
+        let r1 = RegionId::new(300, 1);
+        let p1 = Peer::new(1, "127.0.0.1:4001");
+        let p2 = Peer::new(2, "127.0.0.1:4002");
+        let route = test_route(&[(r0, &p1), (r1, &p2)]);
+        let bounds = HashMap::from([
+            (
+                r0,
+                Some(RegionScanBounds {
+                    max_rows: 10,
+                    scan_cost_bytes: 100,
+                }),
+            ),
+            (
+                r1,
+                Some(RegionScanBounds {
+                    max_rows: 20,
+                    scan_cost_bytes: 200,
+                }),
+            ),
+        ]);
+        let total = RegionScanBounds {
+            max_rows: 30,
+            scan_cost_bytes: 300,
+        };
+        let query_ctx = QueryContext::arc();
+
+        // Two peer batches widen their hints into one envelope over the first primary key.
+        let key = MergeScanOccurrenceKey::ProducerId(RemoteDynFilterProducerId::new(21));
+        let scope = bucket_scope([key]);
+        let handler = Arc::new(CountingBoundsHandler {
+            consumed_per_region: 2,
+            bounds_by_region: bounds.clone(),
+            hints_by_region: HashMap::from([
+                (r0, first_key_hint("m", "z")),
+                (r1, first_key_hint("a", "c")),
+            ]),
+            ..Default::default()
+        });
+        let handler_ref: RegionQueryHandlerRef = handler.clone();
+        let resolved = resolve_occurrence_scan_bounds(
+            &scope,
+            key,
+            &remote,
+            &info,
+            300,
+            &route,
+            &[r0, r1],
+            &query_ctx,
+            &handler_ref,
+        )
+        .await
+        .unwrap();
+        assert_eq!(handler.calls.load(Ordering::SeqCst), 2);
+        assert!(resolved.bounds.is_none());
+        let bucket = resolved.bucket.unwrap();
+        assert_eq!(bucket.scan_bounds, total);
+        assert_eq!(bucket.first_key_column_id, 1);
+        assert_eq!(bucket.first_key_range, first_key_hint("a", "z"));
+        {
+            let recorded = handler.requests.lock().unwrap();
+            assert_eq!(recorded.len(), 2);
+            assert_eq!(recorded[0].1.region_ids, vec![r0]);
+            assert_eq!(recorded[1].1.region_ids, vec![r1]);
+            for (_, request) in recorded.iter() {
+                assert_eq!(request.first_key_column_id, Some(1));
+                assert_eq!(request.filters.as_ref(), &[col("ts").gt_eq(ts_ms(10))]);
+                assert!(
+                    request
+                        .expected_columns
+                        .iter()
+                        .any(|column| column.binding.column_id == 1)
+                );
+            }
+        }
+
+        // A region without a hint keeps the bounds and reports no hint.
+        let key = MergeScanOccurrenceKey::ProducerId(RemoteDynFilterProducerId::new(22));
+        let scope = bucket_scope([key]);
+        let partial: RegionQueryHandlerRef = Arc::new(CountingBoundsHandler {
+            consumed_per_region: 2,
+            bounds_by_region: bounds.clone(),
+            hints_by_region: HashMap::from([(r0, first_key_hint("m", "z"))]),
+            ..Default::default()
+        });
+        let resolved = resolve_occurrence_scan_bounds(
+            &scope,
+            key,
+            &remote,
+            &info,
+            300,
+            &route,
+            &[r0, r1],
+            &query_ctx,
+            &partial,
+        )
+        .await
+        .unwrap();
+        let bucket = resolved.bucket.unwrap();
+        assert_eq!(bucket.first_key_range, None);
+        assert_eq!(bucket.scan_bounds, total);
+
+        // A join-only occurrence never turns responses into bucket inputs.
+        let key = MergeScanOccurrenceKey::ProducerId(RemoteDynFilterProducerId::new(23));
+        let plain = LogicalPlanBuilder::scan("events", test_logical_source(&info), None)
+            .unwrap()
+            .build()
+            .unwrap();
+        let scope = JoinScanBoundsQueryScope::new(
+            Instant::now() + Duration::from_secs(2),
+            DEFAULT_JOIN_SCAN_BOUNDS_MAX_WORK_UNITS,
+            DEFAULT_JOIN_SCAN_BOUNDS_MAX_CONCURRENT_PEERS,
+            [key].into(),
+            HashSet::new(),
+        );
+        let resolved = resolve_occurrence_scan_bounds(
+            &scope,
+            key,
+            &plain,
+            &info,
+            300,
+            &route,
+            &[r0, r1],
+            &query_ctx,
+            &handler_ref,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolved.bounds, Some(total));
+        assert!(resolved.bucket.is_none());
+
+        // A table without a primary key has nothing to bucket: no bucket input, no own request.
+        let mut no_pk = info.clone();
+        no_pk.meta.primary_key_indices.clear();
+        let key = MergeScanOccurrenceKey::ProducerId(RemoteDynFilterProducerId::new(25));
+        let bucket_only = bucket_scope([key]);
+        let counter = Arc::new(CountingBoundsHandler {
+            consumed_per_region: 2,
+            bounds_by_region: bounds.clone(),
+            hints_by_region: HashMap::from([(r0, first_key_hint("m", "z"))]),
+            ..Default::default()
+        });
+        let counter_ref: RegionQueryHandlerRef = counter.clone();
+        assert!(
+            resolve_occurrence_scan_bounds(
+                &bucket_only,
+                key,
+                &remote,
+                &no_pk,
+                300,
+                &route,
+                &[r0, r1],
+                &query_ctx,
+                &counter_ref,
+            )
+            .await
+            .is_none()
+        );
+        assert_eq!(counter.calls.load(Ordering::SeqCst), 0);
+
+        // The join path is unaffected by the missing primary key.
+        let resolved = resolve_occurrence_scan_bounds(
+            &JoinScanBoundsQueryScope::new(
+                Instant::now() + Duration::from_secs(2),
+                DEFAULT_JOIN_SCAN_BOUNDS_MAX_WORK_UNITS,
+                DEFAULT_JOIN_SCAN_BOUNDS_MAX_CONCURRENT_PEERS,
+                [key].into(),
+                HashSet::new(),
+            ),
+            key,
+            &plain,
+            &no_pk,
+            300,
+            &route,
+            &[r0, r1],
+            &query_ctx,
+            &counter_ref,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolved.bounds, Some(total));
+        assert!(resolved.bucket.is_none());
+        assert_eq!(counter.calls.load(Ordering::SeqCst), 2);
+
+        // An occurrence admitted for both outputs is inspected once.
+        let key = MergeScanOccurrenceKey::ProducerId(RemoteDynFilterProducerId::new(24));
+        let scope = JoinScanBoundsQueryScope::new(
+            Instant::now() + Duration::from_secs(2),
+            DEFAULT_JOIN_SCAN_BOUNDS_MAX_WORK_UNITS,
+            DEFAULT_JOIN_SCAN_BOUNDS_MAX_CONCURRENT_PEERS,
+            [key].into(),
+            [key].into(),
+        );
+        let shared: RegionQueryHandlerRef = Arc::new(CountingBoundsHandler {
+            consumed_per_region: 2,
+            bounds_by_region: bounds,
+            hints_by_region: HashMap::from([
+                (r0, first_key_hint("m", "z")),
+                (r1, first_key_hint("a", "c")),
+            ]),
+            ..Default::default()
+        });
+        let resolved = resolve_occurrence_scan_bounds(
+            &scope,
+            key,
+            &plain,
+            &info,
+            300,
+            &route,
+            &[r0, r1],
+            &query_ctx,
+            &shared,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolved.bounds, Some(total));
+        assert_eq!(
+            resolved.bucket.expect("bucket input").first_key_range,
+            first_key_hint("a", "z")
+        );
     }
 }

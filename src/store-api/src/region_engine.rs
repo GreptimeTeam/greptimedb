@@ -15,6 +15,7 @@
 //! Region Engine's definition
 
 use std::any::Any;
+use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::{Debug, Display};
 use std::pin::Pin;
@@ -1447,6 +1448,74 @@ mod tests {
     }
 
     #[test]
+    fn test_first_key_range_contract() {
+        let utf8 = |value: &str| ScalarValue::Utf8(Some(value.to_string()));
+        for (min, max) in [
+            (ScalarValue::Int8(Some(-1)), ScalarValue::Int8(Some(1))),
+            (ScalarValue::Int64(Some(-1)), ScalarValue::Int64(Some(1))),
+            (ScalarValue::UInt32(Some(1)), ScalarValue::UInt32(Some(1))),
+            (utf8("a"), utf8("a")),
+            (utf8("a"), utf8("m")),
+            (utf8(&"a".repeat(256)), utf8(&"a".repeat(256))),
+        ] {
+            assert!(
+                FirstKeyRange::new(min.clone(), max.clone()).is_some(),
+                "{min:?}..{max:?}"
+            );
+        }
+
+        for (case, min, max) in [
+            (
+                "mixed integer widths",
+                ScalarValue::Int64(Some(-1)),
+                ScalarValue::UInt64(Some(1)),
+            ),
+            ("mixed types", ScalarValue::Int64(Some(1)), utf8("m")),
+            (
+                "inverted",
+                ScalarValue::Int64(Some(2)),
+                ScalarValue::Int64(Some(1)),
+            ),
+            (
+                "null end",
+                ScalarValue::Int64(None),
+                ScalarValue::Int64(Some(1)),
+            ),
+            (
+                "float",
+                ScalarValue::Float64(Some(1.0)),
+                ScalarValue::Float64(Some(2.0)),
+            ),
+            (
+                "timestamp",
+                ScalarValue::TimestampMillisecond(Some(1), None),
+                ScalarValue::TimestampMillisecond(Some(2), None),
+            ),
+            (
+                "dictionary keys",
+                ScalarValue::Dictionary(
+                    Box::new(datatypes::arrow::datatypes::DataType::UInt32),
+                    Box::new(ScalarValue::UInt32(Some(1))),
+                ),
+                ScalarValue::Dictionary(
+                    Box::new(datatypes::arrow::datatypes::DataType::UInt32),
+                    Box::new(ScalarValue::UInt32(Some(2))),
+                ),
+            ),
+            (
+                "oversize string",
+                utf8(&"a".repeat(257)),
+                utf8(&"a".repeat(257)),
+            ),
+        ] {
+            assert!(
+                FirstKeyRange::new(min.clone(), max.clone()).is_none(),
+                "{case}: {min:?}..{max:?}"
+            );
+        }
+    }
+
+    #[test]
     fn test_scanner_properties_dyn_filter_mask_and_range_subset() {
         let range = PartitionRange {
             start: Timestamp::new_millisecond(0),
@@ -1966,13 +2035,73 @@ pub struct RegionScanBounds {
     pub scan_cost_bytes: u64,
 }
 
+/// Longest accepted string end of a [`FirstKeyRange`].
+const MAX_FIRST_KEY_STRING_BYTES: usize = 256;
+
+/// Optional hint on the first-key values covered by one region's sources.
+///
+/// The hint only steers bucket selection on the Frontend: it does not promise to be
+/// exhaustive and is never used as a filter bound. Both ends are logical scalars, so a
+/// physically dictionary-encoded column reports its decoded `Utf8` values and never the
+/// dictionary keys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirstKeyRange {
+    /// Inclusive lower end of the hinted range.
+    pub min: ScalarValue,
+    /// Inclusive upper end of the hinted range.
+    pub max: ScalarValue,
+}
+
+impl FirstKeyRange {
+    /// Builds a hint, or `None` when [`FirstKeyRange::is_valid`] rejects the pair.
+    pub fn new(min: ScalarValue, max: ScalarValue) -> Option<Self> {
+        let range = Self { min, max };
+        range.is_valid().then_some(range)
+    }
+
+    /// Returns whether both ends are non-null values of one supported type and ordered.
+    ///
+    /// Supported values are `Int8`/`Int16`/`Int32`/`Int64`, `UInt8`/`UInt16`/`UInt32`/
+    /// `UInt64` and `Utf8` of at most 256 bytes per end.
+    pub fn is_valid(&self) -> bool {
+        fn is_supported(value: &ScalarValue) -> bool {
+            match value {
+                ScalarValue::Int8(Some(_))
+                | ScalarValue::Int16(Some(_))
+                | ScalarValue::Int32(Some(_))
+                | ScalarValue::Int64(Some(_))
+                | ScalarValue::UInt8(Some(_))
+                | ScalarValue::UInt16(Some(_))
+                | ScalarValue::UInt32(Some(_))
+                | ScalarValue::UInt64(Some(_)) => true,
+                ScalarValue::Utf8(Some(value)) => value.len() <= MAX_FIRST_KEY_STRING_BYTES,
+                _ => false,
+            }
+        }
+
+        is_supported(&self.min)
+            && is_supported(&self.max)
+            && self.min.data_type() == self.max.data_type()
+            && matches!(
+                self.min.partial_cmp(&self.max),
+                Some(Ordering::Less | Ordering::Equal)
+            )
+    }
+}
+
 /// Outcome of a memory-only metadata inspection on one region.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RegionScanBoundsOutcome {
     /// An estimate is available only when every selected source was accounted for.
     pub bounds: Option<RegionScanBounds>,
     /// Accounted work, including any memtable inspection that exceeded its allowance.
     pub consumed_work_units: usize,
+    /// Optional first-key hint folded from the sources one bounds pass retains.
+    ///
+    /// A partially retained SST still contributes its manifest key range, and the
+    /// hint covers neither memtables nor sources without usable bounds, so it is
+    /// non-exhaustive. It only selects candidate points and never prunes results.
+    pub first_key_range: Option<FirstKeyRange>,
 }
 
 /// Memory-only request for a row bound and a scan cost on one region.
@@ -1986,6 +2115,8 @@ pub struct RegionScanBoundsRequest {
     pub deadline: Option<Instant>,
     /// Soft allowance for metadata visits, including memtable ranges and cached row groups.
     pub max_work_units: Option<usize>,
+    /// Optional [`ColumnId`] whose [`FirstKeyRange`] the caller wants, if the column exists.
+    pub first_key_column_id: Option<ColumnId>,
 }
 
 #[async_trait]
@@ -2125,6 +2256,13 @@ pub trait RegionEngine: Send + Sync {
     /// Returns `bounds = None` in [`RegionScanBoundsOutcome`] when the engine does
     /// not support memory-only scan bounds or when the region's current read view,
     /// schema bindings, or metadata budget cannot bound all sources safely.
+    ///
+    /// `first_key_range` stays `None` unless the request names
+    /// [`RegionScanBoundsRequest::first_key_column_id`] and the pass can fold the
+    /// retained sources into one [`FirstKeyRange`]. The hint may be folded from
+    /// partially retained SSTs and is non-exhaustive: it only selects candidate
+    /// points and must never prune results. A hint that cannot be established is
+    /// simply omitted.
     async fn scan_bounds(
         &self,
         _region_id: RegionId,

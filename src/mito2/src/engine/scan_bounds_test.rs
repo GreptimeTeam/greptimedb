@@ -29,15 +29,15 @@ use datatypes::arrow::array::{ArrayRef, Float64Array, StringArray, TimestampMill
 use datatypes::arrow::datatypes::{
     DataType as ArrowDataType, Field, Schema, TimeUnit as ArrowTimeUnit,
 };
-use datatypes::prelude::ConcreteDataType;
-use datatypes::schema::ColumnSchema;
+use datatypes::prelude::{ConcreteDataType, DataType, Value};
+use datatypes::schema::{ColumnDefaultConstraint, ColumnSchema};
 use object_store::layers::mock::MockLayerBuilder;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::metadata::ColumnMetadata;
 use store_api::metric_engine_consts::{DATA_SCHEMA_TABLE_ID_COLUMN_NAME, PRIMARY_KEY_ENCODING};
 use store_api::region_engine::{
-    ExpectedScanColumn, RegionEngine, RegionScanBounds, RegionScanBoundsOutcome,
+    ExpectedScanColumn, FirstKeyRange, RegionEngine, RegionScanBounds, RegionScanBoundsOutcome,
     RegionScanBoundsRequest, ScanColumnBinding,
 };
 use store_api::region_request::{
@@ -1084,6 +1084,7 @@ async fn test_scan_bounds_column_binding_validation_and_multipart_bulk_budget(
         RegionScanBoundsOutcome {
             bounds: None,
             consumed_work_units: 0,
+            first_key_range: None,
         }
     );
 
@@ -1178,6 +1179,7 @@ async fn test_scan_bounds_column_binding_validation_and_multipart_bulk_budget(
         RegionScanBoundsOutcome {
             bounds: None,
             consumed_work_units: 1 + num_ranges,
+            first_key_range: None,
         }
     );
 
@@ -1201,7 +1203,604 @@ async fn test_scan_bounds_column_binding_validation_and_multipart_bulk_budget(
                 scan_cost_bytes: file.file_size,
             }),
             consumed_work_units: budget,
+            first_key_range: None,
         }
+    );
+
+    engine.stop().await.unwrap();
+}
+
+fn expected_column(column: &ColumnMetadata) -> ExpectedScanColumn {
+    ExpectedScanColumn {
+        name: column.column_schema.name.clone(),
+        binding: ScanColumnBinding {
+            column_id: column.column_id,
+            semantic_type: column.semantic_type,
+        },
+        data_type: column.column_schema.data_type.as_arrow_type(),
+        is_nullable: column.column_schema.is_nullable(),
+    }
+}
+
+fn first_key_hint(outcome: RegionScanBoundsOutcome) -> Option<(ScalarValue, ScalarValue)> {
+    outcome
+        .first_key_range
+        .map(|FirstKeyRange { min, max }| (min, max))
+}
+
+fn first_key_hint_rows(hosts: [&str; 2], ts_base: i64) -> Vec<Row> {
+    hosts
+        .iter()
+        .enumerate()
+        .map(|(idx, host)| {
+            row(vec![
+                ValueData::StringValue((*host).to_string()),
+                ValueData::StringValue(format!("s{idx}")),
+                ValueData::F64Value(idx as f64),
+                ValueData::TimestampMillisecondValue(ts_base + idx as i64),
+            ])
+        })
+        .collect()
+}
+
+fn utf8(text: &str) -> ScalarValue {
+    ScalarValue::Utf8(Some(text.to_string()))
+}
+
+#[tokio::test]
+async fn test_scan_bounds_first_key_range_hint() {
+    let parquet_reads = Arc::new(AtomicUsize::new(0));
+    let observed = parquet_reads.clone();
+    let layer = MockLayerBuilder::default()
+        .reader_factory(Arc::new(move |path, _, inner| {
+            if path.ends_with(".parquet") {
+                observed.fetch_add(1, Ordering::Relaxed);
+            }
+            inner
+        }))
+        .build()
+        .unwrap();
+
+    let mut env = TestEnv::new().await.with_mock_layer(layer);
+    let engine = env
+        .create_engine(MitoConfig {
+            experimental_metadata_aggr: false,
+            schedule_compaction_after_edit: false,
+            ..Default::default()
+        })
+        .await;
+
+    let region_id = RegionId::new(400, 1);
+    let mut create = CreateRequestBuilder::new()
+        .table_dir("first_key_hint")
+        .tag_num(2)
+        .field_num(1)
+        .insert_option("append_mode", "true")
+        .build();
+    create.column_metadatas[0].column_schema.name = "host".to_string();
+    create.column_metadatas[1].column_schema.name = "sub".to_string();
+    let schema = rows_schema(&create);
+    engine
+        .handle_request(region_id, RegionRequest::Create(create))
+        .await
+        .unwrap();
+
+    // SST 1 holds `host` in [b, d] during [0, 4) ms and SST 2 holds [a, c] during
+    // [100, 104) ms, so no single SST covers the aggregate `host` range.
+    put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: schema.clone(),
+            rows: first_key_hint_rows(["b", "d"], 0),
+        },
+    )
+    .await;
+    flush_region(&engine, region_id, None).await;
+    put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema,
+            rows: first_key_hint_rows(["a", "c"], 100),
+        },
+    )
+    .await;
+    flush_region(&engine, region_id, None).await;
+
+    let files = region_file_metas(&engine, region_id);
+    assert_eq!(files.len(), 2);
+    for file in &files {
+        wait_for_decoded_footer(&engine, file.file_id()).await;
+    }
+    let all_rows = RegionScanBounds {
+        max_rows: 4,
+        scan_cost_bytes: files.iter().map(|file| file.file_size).sum(),
+    };
+
+    let meta = engine.get_metadata(region_id).await.unwrap();
+    let host = meta.column_by_name("host").unwrap();
+    let sub = meta.column_by_name("sub").unwrap();
+    let host_column = expected_column(host);
+    let hint_request = |filters: Vec<Expr>| RegionScanBoundsRequest {
+        expected_columns: vec![host_column.clone()],
+        filters,
+        first_key_column_id: Some(host.column_id),
+        ..Default::default()
+    };
+
+    // The hint stays off unless the request names the first key column.
+    let off = engine
+        .scan_bounds(
+            region_id,
+            &RegionScanBoundsRequest {
+                expected_columns: vec![host_column.clone()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(off.bounds, Some(all_rows));
+    assert_eq!(first_key_hint(off), None);
+
+    // Overlapping SST key ranges aggregate into one hint.
+    let all = engine
+        .scan_bounds(region_id, &hint_request(vec![]))
+        .await
+        .unwrap();
+    assert_eq!(all.bounds, Some(all_rows));
+    let full_units = all.consumed_work_units;
+    assert_eq!(first_key_hint(all), Some((utf8("a"), utf8("d"))));
+
+    // Charging the hint work never decides the bound: one unit short keeps the
+    // bound and drops only the hint.
+    let short = engine
+        .scan_bounds(
+            region_id,
+            &RegionScanBoundsRequest {
+                max_work_units: Some(full_units - 1),
+                ..hint_request(vec![])
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(short.bounds, Some(all_rows));
+    assert_eq!(first_key_hint(short), None);
+
+    // Endpoints come from the manifest, so a cold cache keeps the hint without
+    // decoding any footer.
+    for file in &files {
+        engine
+            .cache_manager()
+            .remove_parquet_meta_data(file.file_id())
+            .await;
+        assert!(
+            engine
+                .cache_manager()
+                .get_parquet_meta_data_from_mem_cache(file.file_id())
+                .await
+                .is_none()
+        );
+    }
+    parquet_reads.store(0, Ordering::Relaxed);
+    let cold = engine
+        .scan_bounds(region_id, &hint_request(vec![]))
+        .await
+        .unwrap();
+    assert_eq!(
+        parquet_reads.load(Ordering::Relaxed),
+        0,
+        "the hint must not read a footer"
+    );
+    assert_eq!(cold.bounds, Some(all_rows));
+    assert_eq!(first_key_hint(cold), Some((utf8("a"), utf8("d"))));
+
+    // Time pruning keeps the hint to the SSTs it selects.
+    let early = engine
+        .scan_bounds(
+            region_id,
+            &hint_request(vec![col("ts").gt_eq(ts_ms(0)).and(col("ts").lt(ts_ms(50)))]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(early.bounds.map(|bounds| bounds.max_rows), Some(2));
+    assert_eq!(first_key_hint(early), Some((utf8("b"), utf8("d"))));
+
+    let late = engine
+        .scan_bounds(
+            region_id,
+            &hint_request(vec![
+                col("ts").gt_eq(ts_ms(100)).and(col("ts").lt(ts_ms(200))),
+            ]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(late.bounds.map(|bounds| bounds.max_rows), Some(2));
+    assert_eq!(first_key_hint(late), Some((utf8("a"), utf8("c"))));
+
+    let pruned_all = engine
+        .scan_bounds(region_id, &hint_request(vec![col("ts").gt_eq(ts_ms(1000))]))
+        .await
+        .unwrap();
+    assert_eq!(
+        pruned_all.bounds,
+        Some(RegionScanBounds {
+            max_rows: 0,
+            scan_cost_bytes: 0,
+        })
+    );
+    assert_eq!(first_key_hint(pruned_all), None);
+
+    // The first key must be one of the columns the request binds.
+    let unbound = engine
+        .scan_bounds(
+            region_id,
+            &RegionScanBoundsRequest {
+                first_key_column_id: Some(host.column_id),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(unbound.bounds, Some(all_rows));
+    assert_eq!(first_key_hint(unbound), None);
+
+    // A later primary key column is not the first key.
+    let later_key = engine
+        .scan_bounds(
+            region_id,
+            &RegionScanBoundsRequest {
+                expected_columns: vec![host_column.clone(), expected_column(sub)],
+                first_key_column_id: Some(sub.column_id),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(later_key.bounds, Some(all_rows));
+    assert_eq!(first_key_hint(later_key), None);
+
+    // An unknown column id stays without a hint.
+    let unknown = engine
+        .scan_bounds(
+            region_id,
+            &RegionScanBoundsRequest {
+                expected_columns: vec![host_column.clone()],
+                first_key_column_id: Some(host.column_id + 1000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(unknown.bounds, Some(all_rows));
+    assert_eq!(first_key_hint(unknown), None);
+
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_scan_bounds_first_key_range_hint_limits_key_types() {
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            experimental_metadata_aggr: false,
+            schedule_compaction_after_edit: false,
+            ..Default::default()
+        })
+        .await;
+
+    // A float first key is outside the hint's key types.
+    let float_region = RegionId::new(401, 1);
+    let mut float_create = CreateRequestBuilder::new()
+        .table_dir("float_first_key")
+        .tag_num(1)
+        .field_num(1)
+        .insert_option("append_mode", "true")
+        .build();
+    float_create.column_metadatas[0].column_schema =
+        ColumnSchema::new("host", ConcreteDataType::float64_datatype(), true);
+    let float_schema = rows_schema(&float_create);
+    engine
+        .handle_request(float_region, RegionRequest::Create(float_create))
+        .await
+        .unwrap();
+    put_rows(
+        &engine,
+        float_region,
+        Rows {
+            schema: float_schema,
+            rows: (0..3_i64)
+                .map(|i| {
+                    row(vec![
+                        ValueData::F64Value(i as f64),
+                        ValueData::F64Value(i as f64),
+                        ValueData::TimestampMillisecondValue(i),
+                    ])
+                })
+                .collect(),
+        },
+    )
+    .await;
+    flush_region(&engine, float_region, None).await;
+    for file in region_file_metas(&engine, float_region) {
+        wait_for_decoded_footer(&engine, file.file_id()).await;
+    }
+    let float_meta = engine.get_metadata(float_region).await.unwrap();
+    let float_host = float_meta.column_by_name("host").unwrap();
+    let float_out = engine
+        .scan_bounds(
+            float_region,
+            &RegionScanBoundsRequest {
+                expected_columns: vec![expected_column(float_host)],
+                first_key_column_id: Some(float_host.column_id),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(float_out.bounds.map(|bounds| bounds.max_rows), Some(3));
+    assert_eq!(first_key_hint(float_out), None);
+
+    // A string first key wider than 256 bytes stays without an endpoint hint.
+    let long_region = RegionId::new(401, 2);
+    let mut long_create = CreateRequestBuilder::new()
+        .table_dir("long_first_key")
+        .tag_num(1)
+        .field_num(1)
+        .insert_option("append_mode", "true")
+        .build();
+    long_create.column_metadatas[0].column_schema.name = "host".to_string();
+    let long_schema = rows_schema(&long_create);
+    engine
+        .handle_request(long_region, RegionRequest::Create(long_create))
+        .await
+        .unwrap();
+    put_rows(
+        &engine,
+        long_region,
+        Rows {
+            schema: long_schema,
+            rows: vec![
+                row(vec![
+                    ValueData::StringValue(format!("a{}", "x".repeat(400))),
+                    ValueData::F64Value(1.0),
+                    ValueData::TimestampMillisecondValue(1),
+                ]),
+                row(vec![
+                    ValueData::StringValue(format!("b{}", "y".repeat(400))),
+                    ValueData::F64Value(2.0),
+                    ValueData::TimestampMillisecondValue(2),
+                ]),
+            ],
+        },
+    )
+    .await;
+    flush_region(&engine, long_region, None).await;
+    for file in region_file_metas(&engine, long_region) {
+        wait_for_decoded_footer(&engine, file.file_id()).await;
+    }
+    let long_meta = engine.get_metadata(long_region).await.unwrap();
+    let long_host = long_meta.column_by_name("host").unwrap();
+    let long_out = engine
+        .scan_bounds(
+            long_region,
+            &RegionScanBoundsRequest {
+                expected_columns: vec![expected_column(long_host)],
+                first_key_column_id: Some(long_host.column_id),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(long_out.bounds.map(|bounds| bounds.max_rows), Some(2));
+    assert_eq!(first_key_hint(long_out), None);
+
+    engine.stop().await.unwrap();
+}
+
+/// Appends a nullable tag with a default, so keys written before the ALTER are a
+/// strict prefix of the region's current dense schema.
+async fn append_tag_with_default(
+    engine: &MitoEngine,
+    region_id: RegionId,
+    name: &str,
+    column_id: u32,
+) {
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Alter(RegionAlterRequest {
+                kind: AlterKind::AddColumns {
+                    columns: vec![AddColumn {
+                        column_metadata: ColumnMetadata {
+                            column_schema: ColumnSchema::new(
+                                name,
+                                ConcreteDataType::string_datatype(),
+                                true,
+                            )
+                            .with_default_constraint(Some(ColumnDefaultConstraint::Value(
+                                Value::from("z"),
+                            )))
+                            .unwrap(),
+                            semantic_type: SemanticType::Tag,
+                            column_id,
+                        },
+                        location: None,
+                    }],
+                },
+            }),
+        )
+        .await
+        .unwrap();
+}
+
+/// Returns the row bound and first-key hint for `column_name` as the first key.
+async fn scan_bounds_hint(
+    engine: &MitoEngine,
+    region_id: RegionId,
+    column_name: &str,
+) -> (Option<u64>, Option<(ScalarValue, ScalarValue)>) {
+    let meta = engine.get_metadata(region_id).await.unwrap();
+    let column = meta.column_by_name(column_name).unwrap();
+    let outcome = engine
+        .scan_bounds(
+            region_id,
+            &RegionScanBoundsRequest {
+                expected_columns: vec![expected_column(column)],
+                first_key_column_id: Some(column.column_id),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    (
+        outcome.bounds.map(|bounds| bounds.max_rows),
+        outcome
+            .first_key_range
+            .map(|FirstKeyRange { min, max }| (min, max)),
+    )
+}
+
+#[tokio::test]
+async fn test_scan_bounds_first_key_range_hint_appended_and_overlong_keys() {
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            experimental_metadata_aggr: false,
+            schedule_compaction_after_edit: false,
+            ..Default::default()
+        })
+        .await;
+
+    // A long composite payload after the first key must neither break the hint
+    // nor make the fold rebuild or copy the whole key once a column is appended.
+    let region = RegionId::new(402, 1);
+    let mut create = CreateRequestBuilder::new()
+        .table_dir("appended_composite_key")
+        .tag_num(2)
+        .field_num(1)
+        .insert_option("append_mode", "true")
+        .build();
+    create.column_metadatas[0].column_schema.name = "host".to_string();
+    create.column_metadatas[1].column_schema.name = "sub".to_string();
+    let schema = rows_schema(&create);
+    engine
+        .handle_request(region, RegionRequest::Create(create))
+        .await
+        .unwrap();
+    put_rows(
+        &engine,
+        region,
+        Rows {
+            schema,
+            rows: vec![
+                row(vec![
+                    ValueData::StringValue("a".to_string()),
+                    ValueData::StringValue("x".repeat(400)),
+                    ValueData::F64Value(1.0),
+                    ValueData::TimestampMillisecondValue(1),
+                ]),
+                row(vec![
+                    ValueData::StringValue("b".to_string()),
+                    ValueData::StringValue("y".repeat(400)),
+                    ValueData::F64Value(2.0),
+                    ValueData::TimestampMillisecondValue(2),
+                ]),
+            ],
+        },
+    )
+    .await;
+    flush_region(&engine, region, None).await;
+    append_tag_with_default(&engine, region, "extra", 99).await;
+    assert_eq!(
+        scan_bounds_hint(&engine, region, "host").await,
+        (Some(2), Some((utf8("a"), utf8("b"))))
+    );
+
+    // Exactly 256 UTF-8 bytes is a legal hint end even after an appended column.
+    let boundary_region = RegionId::new(402, 2);
+    let mut boundary_create = CreateRequestBuilder::new()
+        .table_dir("boundary_first_key")
+        .tag_num(1)
+        .field_num(1)
+        .insert_option("append_mode", "true")
+        .build();
+    boundary_create.column_metadatas[0].column_schema.name = "host".to_string();
+    let boundary_schema = rows_schema(&boundary_create);
+    engine
+        .handle_request(boundary_region, RegionRequest::Create(boundary_create))
+        .await
+        .unwrap();
+    let boundary_low = format!("a{}", "x".repeat(255));
+    let boundary_high = format!("b{}", "y".repeat(255));
+    assert_eq!((boundary_low.len(), boundary_high.len()), (256, 256));
+    put_rows(
+        &engine,
+        boundary_region,
+        Rows {
+            schema: boundary_schema,
+            rows: vec![
+                row(vec![
+                    ValueData::StringValue(boundary_low.clone()),
+                    ValueData::F64Value(1.0),
+                    ValueData::TimestampMillisecondValue(1),
+                ]),
+                row(vec![
+                    ValueData::StringValue(boundary_high.clone()),
+                    ValueData::F64Value(2.0),
+                    ValueData::TimestampMillisecondValue(2),
+                ]),
+            ],
+        },
+    )
+    .await;
+    flush_region(&engine, boundary_region, None).await;
+    append_tag_with_default(&engine, boundary_region, "extra", 99).await;
+    assert_eq!(
+        scan_bounds_hint(&engine, boundary_region, "host").await,
+        (Some(2), Some((utf8(&boundary_low), utf8(&boundary_high))))
+    );
+
+    // One byte past the logical limit is overlong: the hint is dropped before
+    // the endpoint is copied or decoded, even with an appended column.
+    let overlong_region = RegionId::new(402, 3);
+    let mut overlong_create = CreateRequestBuilder::new()
+        .table_dir("overlong_first_key")
+        .tag_num(1)
+        .field_num(1)
+        .insert_option("append_mode", "true")
+        .build();
+    overlong_create.column_metadatas[0].column_schema.name = "host".to_string();
+    let overlong_schema = rows_schema(&overlong_create);
+    engine
+        .handle_request(overlong_region, RegionRequest::Create(overlong_create))
+        .await
+        .unwrap();
+    put_rows(
+        &engine,
+        overlong_region,
+        Rows {
+            schema: overlong_schema,
+            rows: vec![
+                row(vec![
+                    ValueData::StringValue(format!("a{}", "x".repeat(256))),
+                    ValueData::F64Value(1.0),
+                    ValueData::TimestampMillisecondValue(1),
+                ]),
+                row(vec![
+                    ValueData::StringValue(format!("b{}", "y".repeat(256))),
+                    ValueData::F64Value(2.0),
+                    ValueData::TimestampMillisecondValue(2),
+                ]),
+            ],
+        },
+    )
+    .await;
+    flush_region(&engine, overlong_region, None).await;
+    append_tag_with_default(&engine, overlong_region, "extra", 99).await;
+    assert_eq!(
+        scan_bounds_hint(&engine, overlong_region, "host").await,
+        (Some(2), None)
     );
 
     engine.stop().await.unwrap();

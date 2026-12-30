@@ -14,14 +14,20 @@
 
 use std::sync::Arc;
 
+use common_base::memory_limit::MemoryLimit;
+use common_base::readable_size::ReadableSize;
 use common_query::{Output, OutputData};
+use common_recordbatch::RecordBatches;
 use frontend::instance::Instance;
 use query::datafusion::QUERY_PARALLELISM_HINT;
 use query::options::QUERY_ENABLE_REMOTE_DYNAMIC_FILTER_PUSHDOWN;
+use query::options::QueryOptions;
+use serde_json::Value;
 use servers::query_handler::sql::SqlQueryHandler;
 use session::context::QueryContext;
 
-use crate::test_util::execute_sql;
+use crate::cluster::GreptimeDbClusterBuilder;
+use crate::test_util::{execute_sql, execute_sql_and_expect};
 use crate::tests;
 
 #[tokio::test(flavor = "multi_thread")]
@@ -408,6 +414,126 @@ async fn test_time_range_join_chunk_select_e2e() {
     assert_eq!(1, plan_nodes(stage, "HashJoinExec").len(), "{metrics}");
 }
 
+/// Real two-datanode TCP acceptance for the join-key bucket rule: a flushed dense Mito join whose
+/// final aggregation groups by the first primary key both sides match on.
+///
+/// Each side holds one million rows: 500 keys with 500 rows in every 6h segment of `2024-01-01`, so
+/// the natural-day filter splits into four segments and every key spans all of them. The row index
+/// of a key and segment is its value modulo 1000 on both sides, so `v % 1000 < 50` joins the first
+/// 50 rows of every one of them: the region keeps a million rows while only 100,000 join.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_group_key_bucket_time_range_join_distributed() {
+    common_telemetry::init_default_ut_logging();
+
+    let cluster = GreptimeDbClusterBuilder::new("test_group_key_bucket_time_range_join")
+        .await
+        .with_datanodes(2)
+        .with_real_datanode_grpc_addr(true)
+        .with_frontend_real_datanode_grpc(true)
+        .with_query_options(QueryOptions {
+            memory_pool_size: MemoryLimit::Size(ReadableSize::mb(80)),
+            ..Default::default()
+        })
+        .build(false)
+        .await;
+    let frontend = cluster.fe_instance().clone();
+    prepare_group_key_bucket_tables(&frontend).await;
+    let expected = gkb_expected_groups();
+    let read = format!(
+        "SELECT k, to_unixtime(day) AS day_secs, matched_rows, total_value FROM ({}) gkb",
+        gkb_join_sql()
+    );
+
+    for (chunk, bucket, parallelism) in [
+        (false, false, 2),
+        (true, false, 2),
+        (false, true, 2),
+        (true, true, 2),
+        (false, true, 1),
+    ] {
+        let case = format!("chunk={chunk} bucket={bucket} parallelism={parallelism}");
+        let Output { data, meta } = execute_gkb(&frontend, &read, chunk, bucket, parallelism).await;
+        assert_eq!(gkb_groups(data).await, expected, "{case}");
+
+        let plan = meta.plan.expect("the query output retains its plan");
+        let metrics = query::analyze_plan_metrics_to_json_value(&plan, false).unwrap();
+        let stage0 = &metrics[0]["plan"];
+        let (buckets, chunks) = (
+            plan_nodes(stage0, "TimeRangeJoinKeyBucketExec"),
+            plan_nodes(stage0, "TimeRangeJoinChunkExec"),
+        );
+        let joins = plan_nodes(stage0, "HashJoinExec");
+        assert_eq!(joins.len(), 1, "{case}: {stage0}");
+        let join_rows = joins[0]["output_rows"].as_u64();
+        assert_eq!(join_rows, Some(GKB_JOIN_ROWS as u64), "{case}");
+        assert_eq!(plan_nodes(stage0, "MergeScanExec").len(), 2, "{case}");
+
+        if chunk {
+            let node = chunks
+                .first()
+                .copied()
+                .unwrap_or_else(|| panic!("the join is chunked by time: {case}: {stage0}"));
+            assert_eq!(plan_metric(node, "chunk_segments"), 4, "{case}");
+            assert_eq!(plan_metric(node, "chunk_segments_released"), 4, "{case}");
+            let chunk_rows = plan_metric(node, "chunk_output_rows");
+            assert_eq!(chunk_rows, GKB_JOIN_ROWS as u64, "{case}");
+            assert!(buckets.is_empty(), "{case}: {stage0}");
+        } else if bucket {
+            // 44 bytes over the million rows of one side is more than half of the pool, and only a
+            // join that stays in one time segment pays it: two buckets bring it back under.
+            let node = buckets
+                .first()
+                .copied()
+                .unwrap_or_else(|| panic!("the join key is bucketed: {case}: {stage0}"));
+            assert_eq!(plan_metric(node, "key_buckets"), 2, "{case}: {stage0}");
+            assert_eq!(plan_metric(node, "key_buckets_released"), 2, "{case}");
+            let key_rows = plan_metric(node, "key_bucket_rows");
+            assert_eq!(key_rows, GKB_KEYS as u64, "{case}");
+            assert!(chunks.is_empty(), "{case}: {stage0}");
+        } else {
+            assert!(buckets.is_empty() && chunks.is_empty(), "{case}: {stage0}");
+        }
+    }
+
+    // A target that never reads the join: the write plan buckets, its buckets all release, and the
+    // rows read back from the target are the groups the select returned.
+    let agg = "CREATE TABLE gkb_agg (k INT, bucket_day TIMESTAMP TIME INDEX, matched_rows BIGINT, total_value BIGINT, PRIMARY KEY(k)) engine=mito";
+    execute_sql(&frontend, agg).await;
+    let insert = format!(
+        "INSERT INTO gkb_agg(k, bucket_day, matched_rows, total_value) SELECT k, day, matched_rows, total_value FROM ({}) gkb",
+        gkb_join_sql()
+    );
+    let metrics = gkb_write_metrics(&frontend, &insert, false, true).await;
+    let buckets = plan_nodes(&metrics[0]["plan"], "TimeRangeJoinKeyBucketExec");
+    assert_eq!(buckets.len(), 1, "the write plan buckets: {metrics}");
+    let released = plan_metric(buckets[0], "key_buckets_released");
+    assert_eq!(released, 2, "{metrics}");
+    assert_eq!(
+        plan_metric(buckets[0], "key_bucket_rows"),
+        GKB_KEYS as u64,
+        "{metrics}"
+    );
+    let written = gkb_groups(execute_sql(&frontend, GKB_AGG_SQL).await.data).await;
+    assert_eq!(written, expected, "the rows written to the target");
+
+    // The same candidate writing back into one of its own sources is chunked neither by time nor
+    // by key with both switches on, and it rewrites one row of every key, so it runs after
+    // everything else.
+    let write_back = format!(
+        "INSERT INTO gkb_left(k, ts, v) SELECT k, day, total_value FROM ({}) gkb",
+        gkb_join_sql()
+    );
+    let metrics = gkb_write_metrics(&frontend, &write_back, true, true).await;
+    assert!(
+        plan_nodes(&metrics[0]["plan"], "TimeRangeJoinKeyBucketExec").is_empty(),
+        "a write over its own source is not bucketed: {metrics}"
+    );
+    assert!(
+        plan_nodes(&metrics[0]["plan"], "TimeRangeJoinChunkExec").is_empty(),
+        "a write over its own source is not chunked by time: {metrics}"
+    );
+}
+
 async fn prepare_remote_dyn_filter_tables(frontend: &Arc<Instance>) {
     execute_sql(
         frontend,
@@ -750,4 +876,160 @@ fn assert_seq_scan_has_dyn_filter(explain: &str) {
         has_dyn_filter,
         "expected at least one region SeqScan line with dyn_filters in:\n{explain}"
     );
+}
+
+const GKB_CHUNK_OPTION: &str = "query.experimental_time_range_join_chunk";
+const GKB_BUCKET_OPTION: &str = "query.experimental_group_key_bucket";
+const GKB_AGG_SQL: &str =
+    "SELECT k, to_unixtime(bucket_day), matched_rows, total_value FROM gkb_agg";
+
+/// Keys of the fixture, i.e. the groups the joined day emits.
+const GKB_KEYS: i64 = 500;
+/// Rows of one key inside one 6h segment.
+const GKB_SEGMENT_ROWS: i64 = 500;
+/// Rows of one key and segment whose value modulo 1000 keeps them in the join.
+const GKB_MATCHED_ROWS: i64 = 50;
+/// 6h segments of the queried natural day.
+const GKB_SEGMENTS: i64 = 4;
+const GKB_ROWS_PER_KEY: i64 = GKB_SEGMENT_ROWS * GKB_SEGMENTS;
+const GKB_TABLE_ROWS: i64 = GKB_KEYS * GKB_ROWS_PER_KEY;
+const GKB_JOIN_ROWS: i64 = GKB_KEYS * GKB_MATCHED_ROWS * GKB_SEGMENTS;
+/// 2024-01-01T00:00:00Z, the start of the queried day.
+const GKB_DAY_START_MILLIS: i64 = 1_704_067_200_000;
+const GKB_SEGMENT_MILLIS: i64 = 6 * 60 * 60 * 1000;
+const GKB_ROW_STEP_MILLIS: i64 = 43_000;
+/// Value base of the right side, so a swapped or leaked side changes every grouped sum.
+const GKB_RIGHT_VALUE_BASE: i64 = 1_000_000_000;
+/// The queried day in unix seconds, i.e. the day every joined row bins into.
+const GKB_DAY_SECONDS: i64 = 1_704_067_200;
+
+fn gkb_join_sql() -> &'static str {
+    r#"SELECT l.k AS k, date_bin(INTERVAL '1 day', l.ts, '2024-01-01T00:00:00Z') AS day,
+    count(*) AS matched_rows, sum(l.v + r.v) AS total_value
+FROM (SELECT k, ts, v FROM gkb_left
+    WHERE ts >= '2024-01-01T00:00:00Z' AND ts < '2024-01-02T00:00:00Z' AND v % 1000 < 50) l
+INNER JOIN (SELECT k, ts, v FROM gkb_right
+    WHERE ts >= '2024-01-01T00:00:00Z' AND ts < '2024-01-02T00:00:00Z' AND v % 1000 < 50) r
+    ON l.k = r.k AND l.ts = r.ts
+GROUP BY l.k, date_bin(INTERVAL '1 day', l.ts, '2024-01-01T00:00:00Z')"#
+}
+
+async fn execute_gkb(
+    frontend: &Arc<Instance>,
+    sql: &str,
+    chunk: bool,
+    bucket: bool,
+    parallelism: usize,
+) -> Output {
+    let mut query_ctx = QueryContext::with_db_name(None);
+    query_ctx.set_extension(QUERY_PARALLELISM_HINT, parallelism.to_string());
+    query_ctx.set_extension(GKB_CHUNK_OPTION, chunk.to_string());
+    query_ctx.set_extension(GKB_BUCKET_OPTION, bucket.to_string());
+    SqlQueryHandler::do_query(frontend.as_ref(), sql, Arc::new(query_ctx))
+        .await
+        .remove(0)
+        .unwrap()
+}
+
+/// The plan figures of one write of the join query, which must report the groups it wrote.
+async fn gkb_write_metrics(
+    frontend: &Arc<Instance>,
+    sql: &str,
+    chunk: bool,
+    bucket: bool,
+) -> Value {
+    let Output { data, meta } = execute_gkb(frontend, sql, chunk, bucket, 2).await;
+    let written = data.pretty_print().await;
+    assert_eq!(written, format!("Affected Rows: {}", GKB_KEYS));
+    let plan = meta.plan.expect("the write keeps the plan it ran");
+    query::analyze_plan_metrics_to_json_value(&plan, false).unwrap()
+}
+
+/// The grouped rows of one output as `(k, day in unix seconds, matched rows, summed values)`,
+/// ordered by key.
+async fn gkb_groups(data: OutputData) -> Vec<(i64, i64, i64, i64)> {
+    let batches = match data {
+        OutputData::RecordBatches(batches) => batches,
+        OutputData::Stream(stream) => RecordBatches::try_collect(stream).await.unwrap(),
+        OutputData::AffectedRows(_) => panic!("the grouped join returns rows"),
+    };
+    let int = |value: Option<String>| value.unwrap().parse::<i64>().unwrap();
+    let mut groups = Vec::new();
+    for batch in batches.iter() {
+        let (k, day) = (
+            batch.iter_column_as_string(0),
+            batch.iter_column_as_string(1),
+        );
+        let (count, total) = (
+            batch.iter_column_as_string(2),
+            batch.iter_column_as_string(3),
+        );
+        for (((k, day), count), total) in k.zip(day).zip(count).zip(total) {
+            groups.push((int(k), int(day), int(count), int(total)));
+        }
+    }
+    groups.sort();
+    groups
+}
+
+async fn prepare_group_key_bucket_tables(frontend: &Arc<Instance>) {
+    for table in ["gkb_left", "gkb_right"] {
+        let sql = format!(
+            "CREATE TABLE {table} (k INT, ts TIMESTAMP TIME INDEX, v BIGINT, PRIMARY KEY(k)) engine=mito"
+        );
+        execute_sql(frontend, &sql).await;
+    }
+    for (table, base) in [("gkb_left", 0), ("gkb_right", GKB_RIGHT_VALUE_BASE)] {
+        let rows = format!(
+            "INSERT INTO {table}(k, ts, v) SELECT (n % {keys})::INT, to_timestamp_millis({day_start} + ((n / {srows}) % {segments}) * {smillis} + ((n / {rpk}) % {srows}) * {rstep}), ((n % {keys}) * 4000 + ((n / {srows}) % {segments}) * 1000 + ((n / {rpk}) % {srows}) + {base})::BIGINT FROM generate_series(0, {last}) AS t(n)",
+            keys = GKB_KEYS,
+            srows = GKB_SEGMENT_ROWS,
+            segments = GKB_SEGMENTS,
+            day_start = GKB_DAY_START_MILLIS,
+            smillis = GKB_SEGMENT_MILLIS,
+            rstep = GKB_ROW_STEP_MILLIS,
+            rpk = GKB_ROWS_PER_KEY,
+            last = GKB_TABLE_ROWS - 1,
+        );
+        let affected = format!("Affected Rows: {}", GKB_TABLE_ROWS);
+        execute_sql_and_expect(frontend, &rows, &affected).await;
+    }
+    // Rows outside the half-open day and rows a key holds at a time no other side does keep both
+    // filters and the inner join honest; their keys stay inside the joined key domain.
+    execute_sql(
+        frontend,
+        "INSERT INTO gkb_left(k, ts, v) VALUES (0, '2023-12-31T23:59:59Z', -1), (0, '2024-01-02T00:00:00Z', -2), (7, '2024-01-01T03:25:45Z', -3), (9, '2024-01-01T14:22:11Z', -4)",
+    )
+    .await;
+    execute_sql(
+        frontend,
+        "INSERT INTO gkb_right(k, ts, v) VALUES (0, '2023-12-31T23:59:59Z', -11), (0, '2024-01-02T00:00:00Z', -12), (8, '2024-01-01T09:15:45Z', -13), (10, '2024-01-01T17:45:33Z', -14)",
+    )
+    .await;
+    for table in ["gkb_left", "gkb_right"] {
+        execute_sql(frontend, &format!("ADMIN FLUSH_TABLE('{table}')")).await;
+    }
+}
+
+/// The groups the fixture must produce, computed from the row formulas rather than read back.
+fn gkb_expected_groups() -> Vec<(i64, i64, i64, i64)> {
+    (0..GKB_KEYS)
+        .map(|key| {
+            let mut total = 0;
+            for segment in 0..GKB_SEGMENTS {
+                for row in 0..GKB_MATCHED_ROWS {
+                    let left = key * 4_000 + segment * 1_000 + row;
+                    total += left + GKB_RIGHT_VALUE_BASE + left;
+                }
+            }
+            let matched = GKB_MATCHED_ROWS * GKB_SEGMENTS;
+            (key, GKB_DAY_SECONDS, matched, total)
+        })
+        .collect()
+}
+
+fn plan_metric(node: &Value, metric: &str) -> u64 {
+    node["metrics"][metric]
+        .as_u64()
+        .unwrap_or_else(|| panic!("the plan node reports {metric}: {node}"))
 }

@@ -235,8 +235,8 @@ fn scanned_base_table(scan: &TableScan) -> Option<TableRef> {
 }
 
 /// Returns the id of `table` when it is a plain base table of either Mito engine (`mito` or
-/// `mito2`): the identity of those tables proves that a read of another table cannot touch the
-/// rows a statement writes.
+/// `mito2`), the only tables whose regions a bucket-source plan may be derived from and whose
+/// identity proves that a read of another table cannot touch the rows being written.
 pub(crate) fn mito_base_table_id(table: &TableRef) -> Option<TableId> {
     let info = table.table_info();
     (info.table_type == TableType::Base
