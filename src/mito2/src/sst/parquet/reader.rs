@@ -1694,7 +1694,7 @@ impl ParquetReaderBuilder {
             skip_fields,
         );
         let stats = match bindings {
-            Some(bindings) => stats.with_bindings(bindings, parquet_meta),
+            Some(bindings) => stats.with_bindings(bindings),
             None => stats,
         };
         let prune_schema = self
@@ -3440,7 +3440,6 @@ mod tests {
     use crate::cache::CacheManager;
     use crate::cache::test_util::{GatedStorageReader, parquet_file_data_with_region_metadata};
     use crate::read::read_columns::JsonReadTarget;
-    use crate::sst::parquet::Json2NanFree;
     use crate::sst::parquet::metadata::MetadataLoader;
     use crate::sst::parquet::prefilter::{
         build_reader_filter_plan, eval_simple_filter_mask, evaluate_physical_mask,
@@ -6837,18 +6836,6 @@ mod tests {
         dir: &str,
         statistics: Option<EnabledStatistics>,
     ) -> WrittenJsonLeafSst {
-        write_json_leaf_sst_with_evidence(metadata, batch, rows_per_group, dir, statistics, true)
-            .await
-    }
-
-    async fn write_json_leaf_sst_with_evidence(
-        metadata: RegionMetadataRef,
-        batch: RecordBatch,
-        rows_per_group: usize,
-        dir: &str,
-        statistics: Option<EnabledStatistics>,
-        add_evidence: bool,
-    ) -> WrittenJsonLeafSst {
         let rows = batch.num_rows();
         let file_handle = sst_file_handle(0, rows as i64);
         let file_path = file_handle.file_path(dir, PathType::Bare);
@@ -6864,24 +6851,12 @@ mod tests {
         let props = props.build();
         let mut bytes = Vec::new();
         let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), Some(props)).unwrap();
-        let mut nan_free = add_evidence
-            .then(|| Json2NanFree::new(batch.schema_ref(), rows_per_group))
-            .flatten();
         let mut offset = 0;
         while offset < rows {
             let len = rows_per_group.min(rows - offset);
-            let group = batch.slice(offset, len);
-            if let Some(nan_free) = nan_free.as_mut() {
-                nan_free.update(&group);
-            }
-            writer.write(&group).unwrap();
+            writer.write(&batch.slice(offset, len)).unwrap();
             writer.flush().unwrap();
             offset += len;
-        }
-        if let Some(nan_free) = nan_free
-            && let Some(marker) = nan_free.into_key_value(writer.flushed_row_groups())
-        {
-            writer.append_key_value_metadata(marker);
         }
         writer.close().unwrap();
         let file_size = bytes.len() as u64;
@@ -7726,16 +7701,6 @@ mod tests {
         float32: bool,
         statistics: EnabledStatistics,
         nan: f64,
-    ) -> WrittenJsonLeafSst {
-        nonfinite_json_leaf_sst_with_evidence(nested, float32, statistics, nan, true, false).await
-    }
-
-    async fn nonfinite_json_leaf_sst_with_evidence(
-        nested: bool,
-        float32: bool,
-        statistics: EnabledStatistics,
-        nan: f64,
-        add_evidence: bool,
         same_bounds: bool,
     ) -> WrittenJsonLeafSst {
         let path: &[&str] = if nested { &["a", "f"] } else { &["f"] };
@@ -7855,15 +7820,8 @@ mod tests {
             })
             .collect();
         let batch = RecordBatch::try_new(schema, columns).unwrap();
-        let sst = write_json_leaf_sst_with_evidence(
-            metadata,
-            batch,
-            2,
-            "nonfinite_json_leaf",
-            Some(statistics),
-            add_evidence,
-        )
-        .await;
+        let sst =
+            write_json_leaf_sst(metadata, batch, 2, "nonfinite_json_leaf", Some(statistics)).await;
         assert!(json_leaf_root_layout(&sst).is_version_2());
         let leaf_path = if nested {
             vec!["j", "a", "f"]
@@ -8074,7 +8032,7 @@ mod tests {
         for nested in [false, true] {
             for statistics in [EnabledStatistics::Chunk, EnabledStatistics::None] {
                 for nan in [f64::NAN, f64::from_bits(0xfff8_0000_0000_0000)] {
-                    let sst = nonfinite_json_leaf_sst(nested, false, statistics, nan).await;
+                    let sst = nonfinite_json_leaf_sst(nested, false, statistics, nan, false).await;
                     let path = if nested { "a.f" } else { "f" };
                     let has_stats = matches!(statistics, EnabledStatistics::Chunk);
                     let file_meta = sst.parquet_meta.file_metadata();
@@ -8150,7 +8108,7 @@ mod tests {
                 (f64::NAN, true, &[0, 3][..]),
                 (f64::from_bits(0xfff8_0000_0000_0000), false, &[0, 2]),
             ] {
-                let sst = nonfinite_json_leaf_sst(false, false, statistics, nan).await;
+                let sst = nonfinite_json_leaf_sst(false, false, statistics, nan, false).await;
                 if matches!(statistics, EnabledStatistics::Chunk) {
                     let leaf = two_json_leaf_index(&sst, &["j", "f"]);
                     let Some(Statistics::Double(stats)) =
@@ -8176,11 +8134,7 @@ mod tests {
                         nan,
                         same_bounds: false,
                         rows: expected_rows,
-                        groups: if matches!(statistics, EnabledStatistics::None) {
-                            Some(&[0, 1, 2, 3])
-                        } else {
-                            None
-                        },
+                        groups: Some(&[0, 1, 2, 3]),
                     },
                 )
                 .await;
@@ -8189,117 +8143,78 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_json_leaf_float_nan_evidence_is_per_group() {
-        for add_evidence in [false, true] {
-            let sst = nonfinite_json_leaf_sst_with_evidence(
-                false,
-                false,
-                EnabledStatistics::Chunk,
-                f64::NAN,
-                add_evidence,
-                true,
-            )
-            .await;
-            let leaf = two_json_leaf_index(&sst, &["j", "f"]);
-            for group in [0, 3] {
-                let Some(Statistics::Double(stats)) =
-                    sst.parquet_meta.row_group(group).column(leaf).statistics()
-                else {
-                    panic!("missing Float64 statistics");
-                };
-                assert_eq!(Some(&1.25), stats.min_opt());
-                assert_eq!(Some(&1.25), stats.max_opt());
-            }
-            let markers = sst
-                .parquet_meta
-                .file_metadata()
-                .key_value_metadata()
-                .unwrap();
-            let marker = markers
-                .iter()
-                .find(|kv| kv.key == crate::sst::parquet::JSON2_NAN_FREE_KEY);
-            assert_eq!(
-                add_evidence.then_some("0111"),
-                marker.and_then(|kv| kv.value.as_deref())
-            );
-
-            let expr = json_leaf_f("f").gt(lit(ScalarValue::Float64(Some(2.0))));
-            let projection = json_leaf_projection(&sst, nonfinite_json_target(false, false));
-            let (context, _) =
-                json_leaf_builder(&sst, Predicate::new(vec![expr.clone()]), projection.clone())
-                    .build_reader_input(&mut ReaderMetrics::default())
-                    .await
-                    .unwrap()
-                    .unwrap();
-            let bound = bind_json_predicate(
-                &Predicate::new(vec![expr.clone()]),
-                context.read_format().metadata(),
-                Some(sst.metadata.as_ref()),
-                context.read_format(),
-                sst.parquet_meta.file_metadata().schema_descr(),
-                BindingMode::Materialized,
-                &context.reader_builder().projection.mask,
-            )
-            .unwrap();
-            let bindings = bound.bindings.bindings();
-            let binding = &bindings[0];
-            let column =
-                datafusion_common::Column::new_unqualified(binding.synthetic_name.as_str());
-            let stats = RowGroupPruningStats::new(
-                sst.parquet_meta.row_groups(),
-                context.read_format(),
-                Some(sst.metadata.clone()),
-                false,
-            )
-            .with_bindings(&bound.bindings, &sst.parquet_meta);
-            for values in [
-                datafusion_common::pruning::PruningStatistics::min_values(&stats, &column),
-                datafusion_common::pruning::PruningStatistics::max_values(&stats, &column),
-            ] {
-                let values = values.unwrap();
-                let values = values.as_any().downcast_ref::<Float64Array>().unwrap();
-                assert_eq!(None, values.iter().next().unwrap());
-                assert_eq!(add_evidence.then_some(1.25), values.iter().nth(3).unwrap());
-            }
-            let nulls = datafusion_common::pruning::PruningStatistics::null_counts(&stats, &column)
-                .unwrap();
-            let nulls = nulls.as_any().downcast_ref::<UInt64Array>().unwrap();
-            assert_eq!(
-                vec![Some(0), Some(0), Some(1), Some(0)],
-                nulls.iter().collect::<Vec<_>>()
-            );
-            let reordered = [
-                &sst.parquet_meta.row_groups()[3],
-                &sst.parquet_meta.row_groups()[2],
-                &sst.parquet_meta.row_groups()[1],
-                &sst.parquet_meta.row_groups()[0],
-            ];
-            let stats = RowGroupPruningStats::new(
-                &reordered,
-                context.read_format(),
-                Some(sst.metadata.clone()),
-                false,
-            )
-            .with_bindings(&bound.bindings, &sst.parquet_meta);
-            let values =
-                datafusion_common::pruning::PruningStatistics::min_values(&stats, &column).unwrap();
-            assert_eq!(4, values.null_count());
-
-            assert_nonfinite_matches_residual(
-                &sst,
-                projection,
-                expr,
-                true,
-                NonfiniteExpectations {
-                    path: "f",
-                    nan: f64::NAN,
-                    same_bounds: true,
-                    rows: &[0, 3],
-                    groups: Some(if add_evidence { &[0, 1] } else { &[0, 1, 2, 3] }),
-                },
-            )
-            .await;
+    async fn test_json_leaf_float_pruning_falls_back_on_unchanged_stats() {
+        let sst =
+            nonfinite_json_leaf_sst(false, false, EnabledStatistics::Chunk, f64::NAN, true).await;
+        let leaf = two_json_leaf_index(&sst, &["j", "f"]);
+        for group in [0, 3] {
+            let Some(Statistics::Double(stats)) =
+                sst.parquet_meta.row_group(group).column(leaf).statistics()
+            else {
+                panic!("missing Float64 statistics");
+            };
+            assert_eq!(Some(&1.25), stats.min_opt());
+            assert_eq!(Some(&1.25), stats.max_opt());
         }
+
+        let expr = json_leaf_f("f").gt(lit(ScalarValue::Float64(Some(2.0))));
+        let projection = json_leaf_projection(&sst, nonfinite_json_target(false, false));
+        let (context, _) =
+            json_leaf_builder(&sst, Predicate::new(vec![expr.clone()]), projection.clone())
+                .build_reader_input(&mut ReaderMetrics::default())
+                .await
+                .unwrap()
+                .unwrap();
+        let bound = bind_json_predicate(
+            &Predicate::new(vec![expr.clone()]),
+            context.read_format().metadata(),
+            Some(sst.metadata.as_ref()),
+            context.read_format(),
+            sst.parquet_meta.file_metadata().schema_descr(),
+            BindingMode::Materialized,
+            &context.reader_builder().projection.mask,
+        )
+        .unwrap();
+        let bindings = bound.bindings.bindings();
+        let binding = &bindings[0];
+        let column = datafusion_common::Column::new_unqualified(binding.synthetic_name.as_str());
+        let stats = RowGroupPruningStats::new(
+            sst.parquet_meta.row_groups(),
+            context.read_format(),
+            Some(sst.metadata.clone()),
+            false,
+        )
+        .with_bindings(&bound.bindings);
+        for values in [
+            datafusion_common::pruning::PruningStatistics::min_values(&stats, &column),
+            datafusion_common::pruning::PruningStatistics::max_values(&stats, &column),
+        ] {
+            let values = values.unwrap();
+            assert_eq!(4, values.len());
+            assert_eq!(4, values.null_count());
+        }
+        let nulls =
+            datafusion_common::pruning::PruningStatistics::null_counts(&stats, &column).unwrap();
+        let nulls = nulls.as_any().downcast_ref::<UInt64Array>().unwrap();
+        assert_eq!(
+            vec![Some(0), Some(0), Some(1), Some(0)],
+            nulls.iter().collect::<Vec<_>>()
+        );
+
+        assert_nonfinite_matches_residual(
+            &sst,
+            projection,
+            expr,
+            true,
+            NonfiniteExpectations {
+                path: "f",
+                nan: f64::NAN,
+                same_bounds: true,
+                rows: &[0, 3],
+                groups: Some(&[0, 1, 2, 3]),
+            },
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -8307,7 +8222,7 @@ mod tests {
         for nested in [false, true] {
             for statistics in [EnabledStatistics::Chunk, EnabledStatistics::None] {
                 for nan in [f64::NAN, f64::from_bits(0xfff8_0000_0000_0000)] {
-                    let sst = nonfinite_json_leaf_sst(nested, true, statistics, nan).await;
+                    let sst = nonfinite_json_leaf_sst(nested, true, statistics, nan, false).await;
                     let path = if nested { "a.f" } else { "f" };
                     let leaf_path = if nested {
                         vec!["j", "a", "f"]
@@ -8436,26 +8351,55 @@ mod tests {
             )
             .await;
         }
-        for (json_expr, ordinary_expr, expected) in [
+        for (json_expr, ordinary_expr, ordinary_groups, expected_rows) in [
             (
                 json_leaf_f("f").eq(lit(ScalarValue::Float64(Some(10.5)))),
                 col("ord_f").eq(lit(ScalarValue::Float64(Some(10.5)))),
                 &[2][..],
+                &[5][..],
             ),
             (
                 json_leaf_f("f").gt(lit(ScalarValue::Float64(Some(4.2)))),
                 col("ord_f").gt(lit(ScalarValue::Float64(Some(4.2)))),
                 &[2, 3][..],
+                &[4, 5, 7][..],
             ),
         ] {
-            assert_json_leaf_groups_with_columns(
+            let read_cols = json_leaf_float_and_ordinary_columns(&sst);
+            let json_groups = json_leaf_groups(json_leaf_builder(
                 &sst,
-                Predicate::new(vec![json_expr]),
-                Predicate::new(vec![ordinary_expr]),
-                expected,
-                json_leaf_float_and_ordinary_columns(&sst),
-            )
+                Predicate::new(vec![json_expr.clone()]),
+                read_cols.clone(),
+            ))
             .await;
+            assert_eq!(
+                vec![0, 1, 2, 3],
+                json_groups,
+                "JSON2 float min/max statistics must stay conservative"
+            );
+            let actual_ordinary_groups = json_leaf_groups(json_leaf_builder(
+                &sst,
+                Predicate::new(vec![ordinary_expr.clone()]),
+                read_cols.clone(),
+            ))
+            .await;
+            assert_eq!(
+                ordinary_groups, actual_ordinary_groups,
+                "ordinary float column pruning is unchanged"
+            );
+            for (predicate, expected_groups) in [
+                (Predicate::new(vec![json_expr]), &[0, 1, 2, 3][..]),
+                (Predicate::new(vec![ordinary_expr]), ordinary_groups),
+            ] {
+                let (groups, batches) =
+                    json_leaf_read_with_predicate(&sst, Some(predicate), read_cols.clone()).await;
+                assert_eq!(expected_groups, groups.as_slice());
+                assert_eq!(
+                    expected_rows,
+                    json_leaf_row_timestamps(&batches).as_slice(),
+                    "the query keeps the same rows"
+                );
+            }
         }
     }
 

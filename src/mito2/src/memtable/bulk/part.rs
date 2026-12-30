@@ -82,7 +82,7 @@ use crate::sst::parquet::flat_format::primary_key_column_index;
 use crate::sst::parquet::format::{PrimaryKeyArray, PrimaryKeyArrayBuilder};
 use crate::sst::parquet::metadata::deduped_sst_marker;
 use crate::sst::parquet::{
-    COLUMN_INDEX_TRUNCATE_LENGTH, Json2NanFree, PARQUET_METADATA_KEY, RowGroupValueBytes, SstInfo,
+    COLUMN_INDEX_TRUNCATE_LENGTH, PARQUET_METADATA_KEY, RowGroupValueBytes, SstInfo,
     apply_column_compression, apply_float_field_encoding, apply_internal_column_encoding,
     large_value_fields, max_row_group_decoded_size, max_row_group_uncompressed_size,
     skip_statistics,
@@ -1942,12 +1942,6 @@ impl BulkPartEncoder {
         let mut buf = Vec::with_capacity(4096);
         let props = self.writer_props_for(&first);
         let mut row_group_value_bytes = Self::row_group_value_bytes(&props);
-        let row_group_size = props
-            .as_ref()
-            .map(WriterProperties::max_row_group_row_count)
-            .unwrap_or_else(|| WriterProperties::default().max_row_group_row_count())
-            .unwrap_or(usize::MAX);
-        let mut json2_nan_free = Json2NanFree::new(&arrow_schema, row_group_size);
         let mut writer = ArrowWriter::try_new(&mut buf, arrow_schema.clone(), props)
             .context(EncodeMemtableSnafu)?;
         let mut total_rows = 0;
@@ -1965,9 +1959,6 @@ impl BulkPartEncoder {
             metrics.raw_size += batch_decoded_size(&batch);
             let write_start = Instant::now();
             writer.write(&batch).context(EncodeMemtableSnafu)?;
-            if let Some(nan_free) = &mut json2_nan_free {
-                nan_free.update(&batch);
-            }
             metrics.write_cost += write_start.elapsed();
             total_rows += batch.num_rows();
             iter_start = Instant::now();
@@ -1978,14 +1969,9 @@ impl BulkPartEncoder {
         for kv in row_group_value_bytes.into_key_values() {
             writer.append_key_value_metadata(kv);
         }
-        if json2_nan_free.is_some() || self.dedup_mode == Some(MergeMode::LastNonNull) {
-            // Include the final row group in both the NaN evidence and delete check.
+        if self.dedup_mode == Some(MergeMode::LastNonNull) {
+            // The final row group must also participate in the delete check.
             writer.flush().context(EncodeMemtableSnafu)?;
-        }
-        if let Some(evidence) =
-            json2_nan_free.and_then(|tracker| tracker.into_key_value(writer.flushed_row_groups()))
-        {
-            writer.append_key_value_metadata(evidence);
         }
         if let Some(marker) = deduped_sst_marker(self.dedup_mode, writer.flushed_row_groups()) {
             writer.append_key_value_metadata(marker);

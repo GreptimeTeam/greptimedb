@@ -18,24 +18,19 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use api::v1::SemanticType;
-use arrow_schema::extension::ExtensionType;
 use common_base::readable_size::ReadableSize;
-use datatypes::arrow::array::{AsArray, Float32Array, Float64Array, OffsetSizeTrait, StructArray};
-use datatypes::arrow::datatypes::{DataType, Field, SchemaRef};
+use datatypes::arrow::array::{AsArray, OffsetSizeTrait};
+use datatypes::arrow::datatypes::DataType;
 use datatypes::arrow::record_batch::RecordBatch;
-use datatypes::extension::json::{
-    JSON2_REMAINDER_FIELD_NAME, Json2PhysicalLayout, is_json2_extension_type,
-};
 use datatypes::json::JsonSettings;
 use datatypes::schema::ColumnEncoding;
 use parquet::arrow::parquet_to_arrow_schema;
 use parquet::basic::{Compression, Encoding, ZstdLevel};
-use parquet::file::metadata::{KeyValue, ParquetMetaData, RowGroupMetaData};
+use parquet::file::metadata::{KeyValue, ParquetMetaData};
 use parquet::file::properties::{
     DEFAULT_DICTIONARY_PAGE_SIZE_LIMIT, EnabledStatistics, WriterPropertiesBuilder,
 };
 use parquet::schema::types::ColumnPath;
-use parquet::variant::VariantType;
 use snafu::ResultExt;
 use store_api::metadata::RegionMetadataRef;
 use store_api::mito_engine_options::FloatFieldEncoding;
@@ -266,166 +261,6 @@ impl RowGroupValueBytes {
                 self.max_width.to_string(),
             ),
         ]
-    }
-}
-
-/// Footer key containing one NaN-free flag per JSON2 V2 row group.
-pub(crate) const JSON2_NAN_FREE_KEY: &str = "greptime:json2_nan_free_v1";
-
-/// Tracks NaNs in the materialized JSON2 V2 floating-point paths of one output file.
-#[derive(Debug)]
-pub(crate) struct Json2NanFree {
-    row_group_size: usize,
-    schema: SchemaRef,
-    paths: Vec<Vec<usize>>,
-    rows_in_current: usize,
-    current_free: bool,
-    groups: Vec<(usize, bool)>,
-    valid: bool,
-}
-
-impl Json2NanFree {
-    pub(crate) fn new(schema: &SchemaRef, row_group_size: usize) -> Option<Self> {
-        let mut paths = Vec::new();
-        for (index, field) in schema.fields().iter().enumerate() {
-            if is_json2_extension_type(field)
-                && Json2PhysicalLayout::try_from_root(field)
-                    .is_ok_and(|layout| layout.is_version_2())
-                && let DataType::Struct(fields) = field.data_type()
-            {
-                let mut path = vec![index];
-                for (child_index, child) in fields.iter().enumerate() {
-                    path.push(child_index);
-                    collect_json2_float_paths(child, &mut path, &mut paths);
-                    path.pop();
-                }
-            }
-        }
-        if paths.is_empty() {
-            return None;
-        }
-        Some(Self {
-            row_group_size: row_group_size.max(1),
-            schema: schema.clone(),
-            paths,
-            rows_in_current: 0,
-            current_free: true,
-            groups: Vec::new(),
-            valid: true,
-        })
-    }
-
-    /// Observes the actual batch passed to the Parquet writer, after conversion.
-    /// A NaN in a null slot conservatively invalidates that row group.
-    pub(crate) fn update(&mut self, batch: &RecordBatch) {
-        if !self.valid || batch.num_rows() == 0 {
-            return;
-        }
-        if !Arc::ptr_eq(&self.schema, batch.schema_ref())
-            && self.schema.as_ref() != batch.schema_ref().as_ref()
-        {
-            self.valid = false;
-            return;
-        }
-
-        let mut offset = 0;
-        while offset < batch.num_rows() {
-            let len = (self.row_group_size - self.rows_in_current).min(batch.num_rows() - offset);
-            if self.current_free {
-                for path in &self.paths {
-                    let mut array = batch.column(path[0]);
-                    for index in &path[1..] {
-                        let Some(structs) = array.as_any().downcast_ref::<StructArray>() else {
-                            self.valid = false;
-                            return;
-                        };
-                        let Some(child) = structs.columns().get(*index) else {
-                            self.valid = false;
-                            return;
-                        };
-                        array = child;
-                    }
-                    let has_nan = match array.data_type() {
-                        DataType::Float32 => array
-                            .as_any()
-                            .downcast_ref::<Float32Array>()
-                            .is_none_or(|values| {
-                                values.values()[offset..offset + len]
-                                    .iter()
-                                    .any(|v| v.is_nan())
-                            }),
-                        DataType::Float64 => array
-                            .as_any()
-                            .downcast_ref::<Float64Array>()
-                            .is_none_or(|values| {
-                                values.values()[offset..offset + len]
-                                    .iter()
-                                    .any(|v| v.is_nan())
-                            }),
-                        _ => true,
-                    };
-                    if has_nan {
-                        self.current_free = false;
-                        break;
-                    }
-                }
-            }
-            self.rows_in_current += len;
-            offset += len;
-            if self.rows_in_current == self.row_group_size {
-                self.finish_group();
-            }
-        }
-    }
-
-    fn finish_group(&mut self) {
-        if self.rows_in_current > 0 {
-            self.groups.push((self.rows_in_current, self.current_free));
-            self.rows_in_current = 0;
-            self.current_free = true;
-        }
-    }
-
-    /// Returns evidence only when the calculated boundaries match every flushed row group.
-    pub(crate) fn into_key_value(mut self, groups: &[RowGroupMetaData]) -> Option<KeyValue> {
-        self.finish_group();
-        if !self.valid
-            || self.paths.is_empty()
-            || groups.is_empty()
-            || self.groups.len() != groups.len()
-            || self
-                .groups
-                .iter()
-                .zip(groups)
-                .any(|((rows, _), actual)| i64::try_from(*rows).ok() != Some(actual.num_rows()))
-        {
-            return None;
-        }
-        let value: String = self
-            .groups
-            .into_iter()
-            .map(|(_, free)| if free { '1' } else { '0' })
-            .collect();
-        Some(KeyValue::new(JSON2_NAN_FREE_KEY.to_string(), value))
-    }
-}
-
-fn collect_json2_float_paths(field: &Field, path: &mut Vec<usize>, paths: &mut Vec<Vec<usize>>) {
-    if field.name() == JSON2_REMAINDER_FIELD_NAME
-        || field.extension_type_name() == Some(VariantType::NAME)
-    {
-        return;
-    }
-    match field.data_type() {
-        DataType::Struct(fields) => {
-            for (index, child) in fields.iter().enumerate() {
-                path.push(index);
-                collect_json2_float_paths(child, path, paths);
-                path.pop();
-            }
-        }
-        DataType::Float32 | DataType::Float64 => paths.push(path.clone()),
-        _ => {}
     }
 }
 
