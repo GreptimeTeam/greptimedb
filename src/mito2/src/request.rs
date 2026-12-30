@@ -31,7 +31,9 @@ use datatypes::arrow::array::{Array, ArrayRef, AsArray};
 use datatypes::arrow::datatypes::DataType as ArrowDataType;
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::prelude::{ConcreteDataType, DataType};
-use mito_codec::row_converter::sparse::{MAX_SPARSE_KEY_BYTES, SparsePrimaryKeyValidator};
+use mito_codec::row_converter::sparse::{
+    MAX_SPARSE_KEY_BYTES, SparsePrimaryKeyValidator, read_prevalidated_series_ids,
+};
 use partition::expr::PartitionExpr;
 use prometheus::HistogramTimer;
 use prost::Message;
@@ -782,11 +784,14 @@ pub(crate) fn time_index_out_of_range(metadata: &RegionMetadata, value: i64) -> 
     .build()
 }
 
-/// Checks the encoded primary keys of sparse rows, each distinct key once. The memtable reads
-/// the key from the first column whatever its name, so this checks that column. Replayed rows
-/// from older releases may name it differently.
+/// Checks the encoded primary keys of sparse rows, skipping a key equal to the last validated key
+/// with the same table id and TSID. The memtable reads the key from the first column whatever its
+/// name, so this checks that column. Replayed rows from older releases may name it differently.
 pub fn check_sparse_rows(rows: &Rows) -> Result<()> {
-    let mut validated = hashbrown::HashSet::new();
+    // The ids are read before the key is validated. They only select the key to compare with, so
+    // a key with wrong ids is validated again rather than skipped.
+    let mut validated_by_series: hashbrown::HashMap<Option<(u32, u64)>, &[u8]> =
+        hashbrown::HashMap::new();
     let mut validator = SparsePrimaryKeyValidator::default();
     for row in &rows.rows {
         let Some(ValueData::BinaryValue(key)) = row
@@ -799,8 +804,10 @@ pub fn check_sparse_rows(rows: &Rows) -> Result<()> {
             }
             .fail();
         };
-        if validated.insert(key.as_slice()) {
+        let series = read_prevalidated_series_ids(key);
+        if validated_by_series.get(&series) != Some(&key.as_slice()) {
             validator.validate(key).context(EncodeSnafu)?;
+            validated_by_series.insert(series, key);
         }
     }
     Ok(())
