@@ -386,7 +386,9 @@ impl ErrorExt for Error {
     fn retry_hint(&self) -> RetryHint {
         match self {
             // Only propagate cache read failures, not arbitrary metadata mutations.
-            Error::TableMetadataManager {
+            Error::GetTableCache { source, .. }
+            | Error::GetViewCache { source, .. }
+            | Error::TableMetadataManager {
                 source: source @ common_meta::error::Error::GetKvCache { .. },
                 ..
             } => source.retry_hint(),
@@ -416,10 +418,19 @@ mod tests {
         use common_meta::error::Error as MetaError;
         use snafu::IntoError;
         let source = || common_meta::error::NoLeaderSnafu { table_id: 42_u32 }.build();
-        let read = TableMetadataManagerSnafu.into_error(MetaError::GetKvCache {
+        let cache = || MetaError::GetCache {
             error: source().into(),
-        });
-        assert_eq!(read.retry_hint(), RetryHint::Retryable);
+        };
+        for read in [
+            TableMetadataManagerSnafu.into_error(MetaError::GetKvCache {
+                error: source().into(),
+            }),
+            GetTableCacheSnafu.into_error(cache()),
+            GetViewCacheSnafu.into_error(cache()),
+        ] {
+            assert_eq!(read.status_code(), source().status_code());
+            assert_eq!(read.retry_hint(), RetryHint::Retryable);
+        }
         assert_eq!(
             TableMetadataManagerSnafu.into_error(source()).retry_hint(),
             RetryHint::NonRetryable
