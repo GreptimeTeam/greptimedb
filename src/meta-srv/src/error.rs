@@ -1082,7 +1082,6 @@ impl ErrorExt for Error {
             | Error::StartGrpc { .. }
             | Error::PublishMessage { .. }
             | Error::ChooseItems { .. }
-            | Error::FlowStateHandler { .. }
             | Error::BuildWalProvider { .. }
             | Error::BuildPartitionClient { .. }
             | Error::BuildKafkaClient { .. } => StatusCode::Internal,
@@ -1151,6 +1150,7 @@ impl ErrorExt for Error {
             | Error::DrainDatanodeRescanExceeded { .. } => StatusCode::Unexpected,
             Error::TableNotFound { .. } => StatusCode::TableNotFound,
             Error::SaveClusterInfo { source, .. }
+            | Error::FlowStateHandler { source, .. }
             | Error::InvalidClusterInfoFormat { source, .. }
             | Error::InvalidDatanodeStatFormat { source, .. }
             | Error::InvalidNodeInfoFormat { source, .. } => source.status_code(),
@@ -1334,8 +1334,18 @@ mod tests {
 
     use super::{
         BuildPartitionClientSnafu, DeallocateRegionsSnafu, DeleteRecordsSnafu,
-        DrainDatanodeRunningSnafu, GetOffsetSnafu, RetryLaterSnafu,
+        DrainDatanodeRunningSnafu, FlowStateHandlerSnafu, GetOffsetSnafu, RetryLaterSnafu,
     };
+
+    #[test]
+    fn test_flow_state_handler_preserves_metadata_error() {
+        let error = common_meta::error::NoLeaderSnafu { table_id: 1_u32 }
+            .fail::<()>()
+            .context(FlowStateHandlerSnafu)
+            .unwrap_err();
+        assert_eq!(error.status_code(), StatusCode::TableUnavailable);
+        assert_eq!(error.retry_hint(), RetryHint::Retryable);
+    }
 
     #[test]
     fn test_drain_errors_retry_hint() {
