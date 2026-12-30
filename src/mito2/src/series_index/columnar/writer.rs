@@ -41,6 +41,7 @@ use crate::series_index::columnar::metadata::{
 use crate::series_index::columnar::{
     ColumnarSeriesFormat, Part, TimeBounds, catalog, invalid, require,
 };
+use crate::series_index::coverage::BucketBounds;
 use crate::series_index::format::FormatWriter;
 use crate::series_index::identity::{TagOrdinals, visit_series_labels};
 use crate::series_index::samples::series_id;
@@ -123,6 +124,18 @@ impl ColumnarWriter {
         self.outputs.metrics = Some(metrics);
     }
 
+    #[cfg(feature = "enterprise")]
+    pub(crate) fn set_remote_write(&mut self, remote: crate::cache::remote_write::RemoteParts) {
+        self.outputs.remote = Some(Box::new(remote));
+    }
+
+    #[cfg(feature = "enterprise")]
+    pub(crate) fn set_time_end(&mut self, end: Timestamp) {
+        if let Some(remote) = &mut self.outputs.remote {
+            remote.set_time_end(end);
+        }
+    }
+
     pub(crate) fn set_upload(&mut self, upload: crate::cache::write_cache::NarthexUpload) {
         self.outputs.upload = Some(upload);
     }
@@ -155,14 +168,7 @@ impl ColumnarWriter {
             prefix,
             generation: file_id,
             parts: Vec::new(),
-            outputs: Outputs {
-                store,
-                active: None,
-                paths: Vec::new(),
-                committed: false,
-                upload: None,
-                metrics: None,
-            },
+            outputs: Outputs::new(store),
             ordinals: TagOrdinals::new(tags.iter().map(|(id, _)| *id)),
             block: SeriesBlock {
                 slots: vec![usize::MAX; tags.len()],
@@ -252,14 +258,82 @@ impl ColumnarWriter {
         Ok(())
     }
 
+    /// Append one run whose published row claims a whole coverage bucket.
+    ///
+    /// `count` covers the rows of `key` in this file, and the stored bounds are the bucket in
+    /// the writer's unit and granularity, so the row stays covered after the bucket rolls over.
+    pub(crate) async fn append_covering_samples(
+        &mut self,
+        id: MetricSeriesId,
+        key: &[u8],
+        count: u64,
+        bounds: BucketBounds,
+    ) -> Result<()> {
+        let stats = SeriesStats::new(
+            self.time_bounds,
+            count,
+            (bounds.start, bounds.end_inclusive),
+        )?;
+        self.append_run(id, key, stats).await
+    }
+
     /// Reuse the compressed column payloads. File offsets and pages belong to the destination.
+    /// ADD appends tag ordinals; absent columns in older blocks are null.
     pub(crate) async fn append_blocks(&mut self, series: &EncodedSeries) -> Result<()> {
         require(
-            series.tags == self.tags && series.bounds == self.time_bounds,
+            self.tags.starts_with(&series.tags) && series.bounds == self.time_bounds,
             "bulk series schema changed",
         )?;
         for (block, chunks) in &series.blocks {
             self.write_block(block.clone(), chunks.clone()).await?;
+        }
+        Ok(())
+    }
+
+    /// Reuse every compressed tag payload of a bulk block and re-encode only its time bounds.
+    pub(crate) async fn append_covered_blocks(
+        &mut self,
+        series: &EncodedSeries,
+        bounds: BucketBounds,
+    ) -> Result<()> {
+        require(
+            self.tags.starts_with(&series.tags) && series.bounds == self.time_bounds,
+            "bulk series schema changed",
+        )?;
+        for (block, chunks) in &series.blocks {
+            let stats = SeriesStats::new(
+                self.time_bounds,
+                block.rows as u64,
+                (bounds.start, bounds.end_inclusive),
+            )?;
+            let mut block = block.clone();
+            let mut chunks = chunks.clone();
+            for name in [MIN_TS_COLUMN, MAX_TS_COLUMN] {
+                let position = block
+                    .columns
+                    .iter()
+                    .position(|column| column.name.as_ref() == name)
+                    .ok_or_else(|| invalid(format!("missing integer column {name}")))?;
+                let value = if name == MIN_TS_COLUMN {
+                    stats.min
+                } else {
+                    stats.max
+                };
+                let values = vec![value as u64; block.rows as usize];
+                let (payload, bytes) = pack(
+                    &encode_integers(&values),
+                    0,
+                    codec::INTEGER,
+                    self.options.compression,
+                    self.options.zstd_level,
+                    false,
+                )?;
+                let column = &mut block.columns[position];
+                column.payload = payload;
+                column.null_count = 0;
+                chunks[position] = bytes;
+            }
+            self.write_block(block, chunks).await?;
         }
         Ok(())
     }
@@ -438,7 +512,9 @@ impl ColumnarWriter {
             extension_size: 0,
         };
         self.outputs.write(trailer.encode().into()).await?;
-        self.outputs.close(FileType::Series(part_id)).await?;
+        self.outputs
+            .close(FileType::Series(part_id), file_length)
+            .await?;
         self.parts[part_id as usize].file_size = file_length;
         self.position = 0;
         self.part_rows = 0;
@@ -470,6 +546,10 @@ impl ColumnarWriter {
         }
         let catalog_tail_size = trailer.file_length - trailer.catalog_start()?;
         self.outputs.commit().await;
+        #[cfg(feature = "enterprise")]
+        if let Some(remote) = self.outputs.remote.take() {
+            remote.commit(self.parts.iter().map(|part| part.file_size));
+        }
         Ok(ColumnarWriterOutput {
             file_size,
             num_series,
@@ -699,11 +779,16 @@ impl SeriesBlock {
 #[derive(Debug)]
 pub(crate) struct EncodedSeries {
     pub(super) tags: Vec<(u32, std::sync::Arc<str>)>,
-    bounds: TimeBounds,
+    pub(super) bounds: TimeBounds,
     pub(super) blocks: Vec<EncodedBlock>,
 }
 
 impl EncodedSeries {
+    /// Number of encoded blocks, in row order.
+    pub(crate) fn block_count(&self) -> usize {
+        self.blocks.len()
+    }
+
     pub(crate) fn size_bytes(&self) -> usize {
         self.tags.capacity() * size_of::<(u32, std::sync::Arc<str>)>()
             + self.tags.iter().map(|(_, name)| name.len()).sum::<usize>()

@@ -192,6 +192,28 @@ jobs:
         env:
           CARGO_BUILD_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
 
+  # Takes one to two hours, so it runs here instead of in codeql.yml and does not
+  # hold up the notification.
+  codeql-rust:
+    name: Analyze (rust)
+    if: ${{ github.repository == 'GreptimeTeam/greptimedb' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@v4
+        with:
+          languages: rust
+          build-mode: none
+      - uses: github/codeql-action/analyze@v4
+        with:
+          category: "/language:rust"
+
   check-status:
     name: Check status
     needs: [sqlness-test, sqlness-windows, test-on-windows, test-on-linux-real-s3]

@@ -68,6 +68,11 @@ fn raw_input() -> NativeNode {
     }
 }
 
+/// `rate(x[5m])` on `out`.
+fn rate_window(out: Arc<EvalGrid>) -> NativeNode {
+    window_over(raw_input(), RangeFunction::Rate, 300_000, 0, None, out)
+}
+
 fn window_over(
     inner: NativeNode,
     function: RangeFunction,
@@ -118,16 +123,9 @@ fn a_tree_is_plan_lines_only() {
 
     assert_eq!(tree.to_string(), shown(&["Input: raw samples source=0"]));
     assert_eq!(
-        NativeTree::try_new(window_over(
-            raw_input(),
-            RangeFunction::Rate,
-            300_000,
-            0,
-            None,
-            grid(0, 60_000, 4),
-        ))
-        .unwrap()
-        .to_string(),
+        NativeTree::try_new(rate_window(grid(0, 60_000, 4)))
+            .unwrap()
+            .to_string(),
         shown(&[
             "Window: rate [300000ms] offset 0 anchor - on grid 0/60000x4",
             "  Input: raw samples source=0",
@@ -270,14 +268,7 @@ fn an_aggregate_and_a_binary_name_their_binding() {
     ] {
         let aggregate = NativeNode {
             expr: NativeExpr::Aggregate {
-                input: Box::new(window_over(
-                    raw_input(),
-                    RangeFunction::Rate,
-                    300_000,
-                    0,
-                    None,
-                    Arc::clone(&out),
-                )),
+                input: Box::new(rate_window(Arc::clone(&out))),
                 op: BoundAggregate {
                     kind: AggregateKind::Sum,
                     group,
@@ -304,14 +295,7 @@ fn an_aggregate_and_a_binary_name_their_binding() {
                 expr: NativeExpr::Scalar(BoundScalar { value: 2.0 }),
                 output: NativeType::Scalar(Arc::clone(&out)),
             }),
-            right: Box::new(window_over(
-                raw_input(),
-                RangeFunction::Rate,
-                300_000,
-                0,
-                None,
-                Arc::clone(&out),
-            )),
+            right: Box::new(rate_window(Arc::clone(&out))),
             matching: BinaryMatching {
                 op: BinaryOp::Add,
                 return_bool: false,
@@ -354,16 +338,7 @@ fn an_aggregate_and_a_binary_name_their_binding() {
 #[test]
 fn a_set_operation_names_its_operator_and_labels() {
     let out = grid(0, 60_000, 4);
-    let operand = || {
-        window_over(
-            raw_input(),
-            RangeFunction::Rate,
-            300_000,
-            0,
-            None,
-            Arc::clone(&out),
-        )
-    };
+    let operand = || rate_window(Arc::clone(&out));
     let root_line = |op: SetOp, labels: MatchingLabels| {
         let tree = NativeTree::try_new(NativeNode {
             expr: NativeExpr::Set {
@@ -418,14 +393,7 @@ fn instant_at_and_timestamp_are_displayed() {
 #[test]
 fn a_vector_operation_names_its_binding() {
     let out = grid(0, 60_000, 4);
-    let window = window_over(
-        raw_input(),
-        RangeFunction::Rate,
-        300_000,
-        0,
-        None,
-        Arc::clone(&out),
-    );
+    let window = rate_window(Arc::clone(&out));
     let lines = [
         (
             BoundVectorOp::TopK {
@@ -487,14 +455,7 @@ fn a_vector_operation_names_its_binding() {
 #[test]
 fn a_modified_window_names_its_modifier() {
     let out = grid(0, 60_000, 4);
-    let mut node = window_over(
-        raw_input(),
-        RangeFunction::Rate,
-        300_000,
-        0,
-        None,
-        Arc::clone(&out),
-    );
+    let mut node = rate_window(Arc::clone(&out));
     let NativeExpr::Window { op, .. } = &mut node.expr else {
         unreachable!()
     };
@@ -514,14 +475,7 @@ fn a_modified_window_names_its_modifier() {
 fn aggregate_over_window(out: Arc<EvalGrid>) -> NativeTree {
     NativeTree::try_new(NativeNode {
         expr: NativeExpr::Aggregate {
-            input: Box::new(window_over(
-                raw_input(),
-                RangeFunction::Rate,
-                300_000,
-                0,
-                None,
-                Arc::clone(&out),
-            )),
+            input: Box::new(rate_window(Arc::clone(&out))),
             op: BoundAggregate {
                 kind: AggregateKind::Sum,
                 group: Grouping::By(Arc::new(["job".into()])),

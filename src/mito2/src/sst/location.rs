@@ -17,7 +17,7 @@ use snafu::OptionExt as _;
 use store_api::metric_engine_consts::{DATA_REGION_SUBDIR, METADATA_REGION_SUBDIR};
 use store_api::path_utils::region_name;
 use store_api::region_request::PathType;
-use store_api::storage::{FileId, RegionId};
+use store_api::storage::{FileId, IndexVersion, RegionId};
 
 use crate::error::UnexpectedSnafu;
 use crate::sst::file::{RegionFileId, RegionIndexId};
@@ -80,25 +80,33 @@ pub(crate) fn parse_narthex_file_id(path: &str) -> Option<FileId> {
     parent.rsplit('/').next()?.parse().ok()
 }
 
+/// File name of an SST in its region dir.
+pub(crate) fn sst_file_name(file_id: FileId) -> String {
+    format!("{file_id}.parquet")
+}
+
+/// File name of an index in its index dir. The initial index has version 0.
+pub(crate) fn index_file_name(file_id: FileId, version: IndexVersion) -> String {
+    if version == 0 {
+        format!("{file_id}.puffin")
+    } else {
+        format!("{file_id}.{version}.puffin")
+    }
+}
+
 pub fn sst_file_path(table_dir: &str, region_file_id: RegionFileId, path_type: PathType) -> String {
     let region_dir = region_dir_from_table_dir(table_dir, region_file_id.region_id(), path_type);
-    util::join_path(
-        &region_dir,
-        &format!("{}.parquet", region_file_id.file_id()),
-    )
+    util::join_path(&region_dir, &sst_file_name(region_file_id.file_id()))
 }
 
 pub fn index_file_path(table_dir: &str, index_id: RegionIndexId, path_type: PathType) -> String {
-    let region_dir = region_dir_from_table_dir(table_dir, index_id.file_id.region_id(), path_type);
+    let region_dir = region_dir_from_table_dir(table_dir, index_id.region_id(), path_type);
     let index_dir = index_dir(&region_dir);
 
-    let filename = if index_id.version == 0 {
-        format!("{}.puffin", index_id.file_id.file_id())
-    } else {
-        format!("{}.{}.puffin", index_id.file_id.file_id(), index_id.version)
-    };
-
-    util::join_path(&index_dir, &filename)
+    util::join_path(
+        &index_dir,
+        &index_file_name(index_id.file_id(), index_id.version),
+    )
 }
 
 /// Legacy function for backward compatibility - creates index file path using RegionFileId with version 0

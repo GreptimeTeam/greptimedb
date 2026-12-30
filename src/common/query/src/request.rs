@@ -13,9 +13,15 @@
 // limitations under the License.
 
 mod base64_serde;
+mod batch_scan_bounds;
 mod initial_remote_dyn_filter_reg;
 #[cfg(any(test, feature = "testing"))]
 pub mod remote_membership_test_support;
+
+pub use self::batch_scan_bounds::{
+    BATCH_SCAN_BOUNDS_WIRE_VERSION, BatchScanBoundsRequest, BatchScanBoundsResponse,
+    BatchScanBoundsWireRequest, RegionScanBoundsEntry,
+};
 
 use std::cell::Cell;
 use std::sync::Arc;

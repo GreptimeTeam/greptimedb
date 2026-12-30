@@ -89,7 +89,7 @@ drop table test;
 CREATE TABLE metrics(val DOUBLE, ts TIMESTAMP TIME INDEX, host STRING PRIMARY KEY);
 
 -- Insert sample data with fixed timestamps for predictable testing
-INSERT INTO metrics VALUES 
+INSERT INTO metrics VALUES
     (10.0, '2024-01-01 00:00:00', 'host1'),
     (15.0, '2024-01-01 06:00:00', 'host1'),
     (20.0, '2024-01-01 12:00:00', 'host1'),
@@ -103,8 +103,8 @@ INSERT INTO metrics VALUES
 
 -- Test TQL with date_trunc function
 -- SQLNESS SORT_RESULT 2 1
-TQL EVAL (date_trunc('day', '2024-01-01 10:00:00'::timestamp), 
-          date_trunc('day', '2024-01-02 10:00:00'::timestamp), 
+TQL EVAL (date_trunc('day', '2024-01-01 10:00:00'::timestamp),
+          date_trunc('day', '2024-01-02 10:00:00'::timestamp),
           '6h') last_over_time(metrics[12h]);
 
 -- Test TQL with date_trunc and interval arithmetic (now() - interval '1' day pattern)
@@ -117,14 +117,14 @@ TQL EVAL (date_trunc('day', '2024-01-02 00:00:00'::timestamp) - interval '1' day
 -- SQLNESS SORT_RESULT 2 1
 TQL EVAL ('2024-01-01 06:00:00'::timestamp,
           '2024-01-01 18:00:00'::timestamp,
-          '3h', 
+          '3h',
           '6h') metrics;
 
 -- Test TQL with complex interval arithmetic
 -- SQLNESS SORT_RESULT 2 1
 TQL EVAL ('2024-01-01 00:00:00'::timestamp + interval '12' hour,
           '2024-01-02 00:00:00'::timestamp - interval '6' hour,
-          '6h', 
+          '6h',
           '6h') metrics{host="host2"};
 
 DROP TABLE metrics;

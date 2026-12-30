@@ -176,7 +176,10 @@ async fn sync_columns_preserves_sketch_window() {
 
     let sync = |column_metadatas| {
         RegionRequest::Alter(RegionAlterRequest {
-            kind: AlterKind::SyncColumns { column_metadatas },
+            kind: AlterKind::SyncColumns {
+                primary_key: vec![],
+                column_metadatas,
+            },
         })
     };
     let region = engine.get_region(region_id).unwrap();

@@ -108,6 +108,7 @@ tikv-jemalloc-ctl.workspace = true
 
 [dev-dependencies]
 auth = { workspace = true, features = ["testing"] }
+cache.workspace = true
 catalog = { workspace = true, features = ["testing"] }
 chrono.workspace = true
 common-meta = { workspace = true, features = ["testing"] }

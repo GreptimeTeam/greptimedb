@@ -23,10 +23,12 @@ use std::task::{Context, Poll};
 use datafusion_common::cast_column;
 use datafusion_common::format::DEFAULT_CAST_OPTIONS;
 use datatypes::arrow::array::{ArrayRef, new_null_array};
+use datatypes::arrow::compute::cast;
 use datatypes::arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use datatypes::arrow::record_batch::RecordBatch;
-use datatypes::extension::json::{JsonMetadata, is_json2_extension_type};
+use datatypes::extension::json::{JsonMetadata, is_json2_extension_type, json2_remainder_field};
 use datatypes::json::{JsonSettings, TypeHintMismatchPolicy};
+use datatypes::schema::{STRING_DICTIONARY_TYPE, replace_single_json_leaf};
 use datatypes::vectors::json::array::JsonArray;
 use datatypes::vectors::json::json2_physical_data_type;
 use futures::Stream;
@@ -35,7 +37,8 @@ use serde_json::from_str;
 use snafu::{ResultExt, ensure};
 
 use crate::error::{
-    CastColumnSnafu, DataTypeMismatchSnafu, NewRecordBatchSnafu, Result, UnexpectedSnafu,
+    CastColumnSnafu, ComputeArrowSnafu, DataTypeMismatchSnafu, NewRecordBatchSnafu, Result,
+    UnexpectedSnafu,
 };
 use crate::sst::parquet::Json2TargetLayout;
 
@@ -266,14 +269,7 @@ fn align_array(
     }
 
     if is_json2_extension_type(target_field) {
-        if is_json2_extension_type(source_field) {
-            return JsonArray::from(source_array)
-                .project_to_v2(source_field, target_field.data_type())
-                .context(DataTypeMismatchSnafu);
-        }
-        return JsonArray::from(source_array)
-            .project_to(target_field.data_type())
-            .context(DataTypeMismatchSnafu);
+        return align_json_array(source_array, source_field, target_field.data_type());
     }
 
     if !matches!(target_field.data_type(), DataType::Struct(_)) {
@@ -286,6 +282,49 @@ fn align_array(
         &DEFAULT_CAST_OPTIONS,
     )
     .context(CastColumnSnafu)
+}
+
+fn align_json_array(source: &ArrayRef, field: &Field, target: &DataType) -> Result<ArrayRef> {
+    let json = JsonArray::from(source);
+    let has_remainder = is_json2_extension_type(field)
+        && json2_remainder_field(field)
+            .context(DataTypeMismatchSnafu)?
+            .is_some();
+
+    // Project existing leaves directly even if siblings or field metadata differ.
+    if !has_remainder && has_projected_leaf(source.data_type(), target) {
+        return json.project_to(target).context(DataTypeMismatchSnafu);
+    }
+
+    // JSON builders reconstruct remainder and variant values as ordinary strings.
+    let logical = replace_single_json_leaf(target, &STRING_DICTIONARY_TYPE, &DataType::Utf8);
+    let projection = logical.as_ref().unwrap_or(target);
+    let array = if has_remainder {
+        json.project_to_v2(field, projection)
+    } else {
+        json.project_to(projection)
+    }
+    .context(DataTypeMismatchSnafu)?;
+
+    if logical.is_some() {
+        cast(&array, target).context(ComputeArrowSnafu)
+    } else {
+        Ok(array)
+    }
+}
+
+fn has_projected_leaf(source: &DataType, target: &DataType) -> bool {
+    match (source, target) {
+        (DataType::Struct(stored), DataType::Struct(fields)) => {
+            let [child] = fields.as_ref() else {
+                return false;
+            };
+            stored
+                .find(child.name())
+                .is_some_and(|(_, field)| has_projected_leaf(field.data_type(), child.data_type()))
+        }
+        _ => source == target,
+    }
 }
 
 fn rewrite_array(
@@ -373,9 +412,11 @@ mod tests {
     use super::*;
     use crate::test_util;
     use datatypes::arrow::array::{
-        Array, ArrayRef, BinaryArray, Int64Array, StringArray, StringViewArray, StructArray,
+        Array, ArrayRef, AsArray, BinaryArray, Int64Array, StringArray, StringViewArray,
+        StructArray,
     };
     use datatypes::arrow::datatypes::{DataType, Field, Fields, Schema};
+    use datatypes::arrow_array::string_array_value_at_index;
     use datatypes::extension::json::{Json2ExtensionType, JsonMetadata};
     use datatypes::json::JsonTypeHint;
     use datatypes::prelude::ConcreteDataType;
@@ -597,6 +638,76 @@ mod tests {
             .unwrap();
         assert_eq!(2, nested.columns().len());
         assert_eq!(2, nested.column(1).null_count());
+    }
+
+    #[test]
+    fn test_dictionary_alignment_reuses_leaf_with_siblings()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let dict = cast(&string_array(["post", "post"]), &STRING_DICTIONARY_TYPE)?;
+        let kind = Field::new("kind", STRING_DICTIONARY_TYPE.clone(), true);
+        let stored = kind
+            .clone()
+            .with_metadata(HashMap::from([("id".into(), "1".into())]));
+        let array: ArrayRef = Arc::new(StructArray::from(vec![
+            (Arc::new(stored), dict.clone()),
+            (
+                Arc::new(Field::new("other", DataType::Int64, true)),
+                int_array([1, 2]),
+            ),
+        ]));
+        let source = Field::new("j", array.data_type().clone(), true)
+            .with_extension_type(Json2ExtensionType::default());
+        let target = Arc::new(
+            Field::new_struct("j", [Arc::new(kind)], true)
+                .with_extension_type(Json2ExtensionType::default()),
+        );
+        let aligned = align_array(&array, &source, &target)?;
+        assert_eq!(aligned.data_type(), target.data_type());
+        assert!(Arc::ptr_eq(&dict, aligned.as_struct().column(0)));
+        Ok(())
+    }
+
+    #[test]
+    fn test_dictionary_alignment_from_variant_and_remainder()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let values = [
+            Some(parse_string_to_jsonb(r#"{"event":{"kind":"post"}}"#)?),
+            Some(parse_string_to_jsonb("{}")?),
+            None,
+        ];
+        let variant: ArrayRef =
+            Arc::new(BinaryArray::from_iter(values.iter().map(Option::as_deref)));
+        let source = Field::new("j", DataType::Binary, true);
+        let settings = JsonSettings::try_new(vec![], Some(0))?;
+        let remainder = JsonArray::from(&variant).rewrite_to_v2(
+            &source
+                .clone()
+                .with_extension_type(Json2ExtensionType::default()),
+            &settings,
+            &settings,
+        )?;
+        let remainder_field = Field::new("j", remainder.data_type().clone(), true)
+            .with_extension_type(Json2ExtensionType::new(Arc::new(JsonMetadata::new(
+                settings,
+            ))));
+
+        let kind = Field::new("kind", STRING_DICTIONARY_TYPE.clone(), true);
+        let event = Field::new_struct("event", [Arc::new(kind)], true);
+        let target = Arc::new(
+            Field::new_struct("j", [Arc::new(event)], true)
+                .with_extension_type(Json2ExtensionType::default()),
+        );
+
+        for (array, field) in [(variant, source), (remainder, remainder_field)] {
+            let aligned = align_array(&array, &field, &target)?;
+            assert_eq!(aligned.data_type(), target.data_type());
+            let leaf = aligned.as_struct().column(0).as_struct().column(0);
+            assert_eq!(string_array_value_at_index(leaf, 0), Some("post"));
+            assert_eq!(leaf.null_count(), 2);
+            let reused = align_array(&aligned, &target, &target)?;
+            assert!(Arc::ptr_eq(&aligned, &reused));
+        }
+        Ok(())
     }
 
     #[tokio::test]

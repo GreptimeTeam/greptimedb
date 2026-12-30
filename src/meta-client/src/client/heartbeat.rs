@@ -119,12 +119,14 @@ impl HeartbeatSender {
 pub struct HeartbeatStream {
     id: Id,
     stream: Streaming<HeartbeatResponse>,
+    not_leader: bool,
 }
 
 impl HeartbeatStream {
-    #[inline]
-    fn new(id: Id, stream: Streaming<HeartbeatResponse>) -> Self {
-        Self { id, stream }
+    /// Startup may tolerate a rejected handshake, but reconnects must back off.
+    pub fn check_handshake(&self) -> Result<()> {
+        ensure!(!self.not_leader, error::NoLeaderSnafu);
+        Ok(())
     }
 
     #[inline]
@@ -273,13 +275,17 @@ impl Inner {
         let config = HeartbeatConfig::from_response(&res);
 
         info!(
-            "Handshake successful with Metasrv at {}, received config: {}",
+            "Heartbeat handshake response from Metasrv at {}, config: {}",
             leader_addr, config
         );
 
         Ok((
             HeartbeatSender::new(self.id, self.role, sender),
-            HeartbeatStream::new(self.id, stream),
+            HeartbeatStream {
+                id: self.id,
+                stream,
+                not_leader: crate::client::util::is_not_leader(&res.header),
+            },
             config,
         ))
     }

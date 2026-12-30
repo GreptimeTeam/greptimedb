@@ -42,7 +42,7 @@ use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
 use crate::engine::listener::EventListener;
 use crate::manifest::action::RegionEdit;
-use crate::region::{MitoRegionRef, RegionLeaderState, RegionRoleState};
+use crate::region::{LeaderState, MitoRegionRef, RegionState};
 use crate::request::{RegionEditRequest, WorkerRequest};
 use crate::sst::file::{ColumnIndexMetadata, FileMeta, IndexType};
 use crate::sst::location;
@@ -118,10 +118,9 @@ async fn test_delayed_series_index_notification_after_removal() -> WhateverResul
                         },
                         waiters: crate::request::Waiters::one(tx),
                         result: Ok(crate::request::RegionEditOutcome::Written),
-                        is_staging: false,
                         preload_sst_cache: false,
                         published_at: None,
-                        update_region_state: false,
+                        editing: None,
                     },
                 ),
             },
@@ -829,6 +828,82 @@ async fn narthex_import_preloads_all_parts_from_the_physical_owner() {
 }
 
 #[tokio::test]
+async fn test_queued_truncate_rejects_only_new_writes() {
+    use store_api::region_request::RegionTruncateRequest;
+
+    use crate::request::DdlRequest;
+
+    let mut env = TestEnv::new().await;
+    let (engine, mut rx) = create_engine_with_request_listener(&mut env).await;
+    let id = RegionId::new(1, 1);
+    let create = CreateRequestBuilder::new().build();
+    let schema = rows_schema(&create);
+    engine
+        .handle_request(id, RegionRequest::Create(create))
+        .await
+        .unwrap();
+    let region = engine.get_region(id).unwrap();
+    let guard = region.manifest_ctx.manifest_manager.write().await;
+    let editor = engine.clone();
+    let edit = tokio::spawn(async move {
+        editor
+            .edit_region(id, test_region_edit(id, FileId::random()))
+            .await
+    });
+    wait_until_region_is_in_editing(&region).await;
+
+    let put = |start| {
+        RegionRequest::Put(RegionPutRequest {
+            rows: Rows {
+                schema: schema.clone(),
+                rows: build_rows(start, start + 1),
+            },
+            skip_wal: false,
+            hint: None,
+            partition_expr_version: None,
+        })
+    };
+    let submit = |request| {
+        let engine = engine.clone();
+        tokio::spawn(async move { engine.handle_request(id, request).await })
+    };
+
+    // Keep the edit in progress until the worker has received both sides of the truncate.
+    drain_worker_recv_events(&mut rx);
+    let stalled = submit(put(0));
+    wait_worker_recv_event(&mut rx).await;
+    let truncate = submit_control(
+        &engine,
+        id,
+        DdlRequest::Truncate(RegionTruncateRequest::Unflushed),
+    )
+    .await;
+    wait_worker_recv_event(&mut rx).await;
+    let later = submit(put(1));
+    wait_worker_recv_event(&mut rx).await;
+    let bulk = submit(RegionRequest::BulkInserts(build_bulk_insert_request(
+        id, 2, 3,
+    )));
+    wait_worker_recv_event(&mut rx).await;
+    drop(guard);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        edit.await.unwrap().unwrap();
+        assert_eq!(1, stalled.await.unwrap().unwrap().affected_rows);
+        truncate.await.unwrap().unwrap();
+        for write in [later, bulk] {
+            let err = write.await.unwrap().unwrap_err();
+            assert_eq!(StatusCode::RegionBusy, err.status_code());
+        }
+        assert_eq!(0, region.version().memtables.num_rows());
+        engine.handle_request(id, put(3)).await.unwrap();
+        assert_eq!(1, region.version().memtables.num_rows());
+    })
+    .await
+    .expect("queued truncate did not release writes");
+}
+
+#[tokio::test]
 async fn test_write_during_region_editing_is_queued() {
     let mut env = TestEnv::new().await;
     let (engine, mut request_rx) = create_engine_with_request_listener(&mut env).await;
@@ -1214,10 +1289,7 @@ async fn test_failed_region_edit_preserves_sequence() {
             .await
             .is_err()
     );
-    assert_eq!(
-        region.state(),
-        RegionRoleState::Leader(RegionLeaderState::Editing)
-    );
+    assert_eq!(region.state(), RegionState::Leader(LeaderState::EDITING));
     assert_eq!(region.version_control.current().last_sequence, 3);
     assert_eq!(region.version_control.committed_sequence(), 0);
     region.set_role(RegionRole::Follower);
@@ -1413,9 +1485,10 @@ async fn test_reimport_of_own_l0_meta_keeps_the_visible_proof() {
     );
 }
 
-async fn wait_until_region_is_in_editing(region: &MitoRegionRef) {
+/// Waits for an ordinary edit to enter the manifest update phase.
+pub(crate) async fn wait_until_region_is_in_editing(region: &MitoRegionRef) {
     tokio::time::timeout(Duration::from_secs(3), async {
-        while region.state() != RegionRoleState::Leader(RegionLeaderState::Editing) {
+        while region.state() != RegionState::Leader(LeaderState::EDITING) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -1468,7 +1541,8 @@ async fn wait_worker_recv_event(rx: &mut mpsc::UnboundedReceiver<usize>) {
         .unwrap();
 }
 
-fn test_region_edit(region_id: RegionId, file_id: FileId) -> RegionEdit {
+/// Builds an edit that adds one level-zero file without changing flush progress.
+pub(crate) fn test_region_edit(region_id: RegionId, file_id: FileId) -> RegionEdit {
     RegionEdit {
         files_to_add: vec![
             FileMeta {
@@ -1842,7 +1916,7 @@ async fn test_alter_precedes_edit_backlog() {
 }
 
 #[tokio::test]
-async fn test_drop_rejects_alter_and_edit_queues_after_flush_commit() {
+async fn test_drop_rejects_new_requests_while_waiting_for_flush_commit() {
     use store_api::region_request::{
         AddColumn, AlterKind, RegionAlterRequest, RegionDropRequest, RegionFlushRequest,
     };
@@ -1921,7 +1995,7 @@ async fn test_drop_rejects_alter_and_edit_queues_after_flush_commit() {
     });
     wait_worker_recv_event(&mut rx).await;
 
-    // The first ALTER waits in the flush scheduler; the second uses pending_ddls.
+    // Neither a new DDL nor an edit can join a drop waiting on a committed flush.
     let mut alters = Vec::new();
     for _ in 0..2 {
         let e = engine.clone();
@@ -1963,17 +2037,17 @@ async fn test_drop_rejects_alter_and_edit_queues_after_flush_commit() {
         assert!(engine.get_region(region_id).is_none());
         for alter in alters {
             let err = alter.await.unwrap().unwrap_err();
-            assert_eq!(err.status_code(), StatusCode::RegionNotFound);
+            assert_eq!(err.status_code(), StatusCode::RegionBusy);
         }
         let err = edit.await.unwrap().unwrap_err();
-        assert_eq!(err.status_code(), StatusCode::RegionNotFound);
+        assert_eq!(err.status_code(), StatusCode::RegionBusy);
     })
     .await
     .expect("DROP left queued ALTER or edit requests unresolved");
 }
 
 /// Submits without awaiting the reply so a test can observe a deferred control request.
-async fn submit_control(
+pub(super) async fn submit_control(
     engine: &MitoEngine,
     region_id: RegionId,
     request: crate::request::DdlRequest,
@@ -1993,6 +2067,200 @@ async fn submit_control(
         .await
         .unwrap();
     receiver
+}
+
+fn drop_request() -> crate::request::DdlRequest {
+    crate::request::DdlRequest::Drop(store_api::region_request::RegionDropRequest {
+        force: false,
+        fast_path: false,
+        partial_drop: false,
+    })
+}
+
+#[tokio::test]
+async fn test_failed_drop_preserves_flush_on_close_rejection() {
+    use std::sync::atomic::AtomicBool;
+
+    use super::pending_tail_test::set_pending_tails;
+    use super::staging_test::drop_marker_failure_layer;
+    use crate::request::DdlRequest;
+    use crate::test_util::tail;
+
+    let mut env = TestEnv::new()
+        .await
+        .with_node_id(1)
+        .with_mock_layer(drop_marker_failure_layer(Arc::new(AtomicBool::new(true))));
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let id = RegionId::new(1, 1);
+    engine
+        .handle_request(
+            id,
+            RegionRequest::Create(CreateRequestBuilder::new().build()),
+        )
+        .await
+        .unwrap();
+    set_pending_tails(&engine, id, vec![tail(1, 0, 1)]).await;
+    let region = engine.get_region(id).unwrap();
+    let guard = region.manifest_ctx.manifest_manager.write().await;
+    let writer = engine.clone();
+    let edit = tokio::spawn(async move {
+        writer
+            .edit_region(id, test_region_edit(id, FileId::random()))
+            .await
+    });
+    wait_until_region_is_in_editing(&region).await;
+
+    let removal = submit_control(&engine, id, drop_request()).await;
+    let close = submit_control(
+        &engine,
+        id,
+        DdlRequest::Close(RegionCloseRequest::default()),
+    )
+    .await;
+    let strict = submit_control(
+        &engine,
+        id,
+        DdlRequest::Close(RegionCloseRequest {
+            flush_on_close: true,
+        }),
+    )
+    .await;
+    drop(guard);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        edit.await.unwrap().unwrap();
+        removal.await.unwrap().unwrap_err();
+        close.await.unwrap().unwrap();
+        assert!(matches!(
+            strict.await.unwrap(),
+            Err(crate::error::Error::RegionPendingTails { .. })
+        ));
+    })
+    .await
+    .unwrap();
+}
+
+#[rstest::rstest]
+#[case::success(false)]
+#[case::marker_failure(true)]
+#[tokio::test]
+async fn test_drop_during_edit(#[case] fail_marker: bool) {
+    use super::staging_test::drop_marker_failure_layer;
+    use crate::request::DdlRequest;
+    use std::sync::atomic::AtomicBool;
+    use store_api::region_request::RegionFlushRequest;
+    let mut env = TestEnv::new()
+        .await
+        .with_mock_layer(drop_marker_failure_layer(Arc::new(AtomicBool::new(
+            fail_marker,
+        ))));
+    let engine = env
+        .create_engine(MitoConfig {
+            num_workers: 1,
+            schedule_compaction_after_edit: false,
+            ..Default::default()
+        })
+        .await;
+    let id = RegionId::new(1, 1);
+    let other = RegionId::new(1, 2);
+    for region_id in [id, other] {
+        engine
+            .handle_request(
+                region_id,
+                RegionRequest::Create(CreateRequestBuilder::new().build()),
+            )
+            .await
+            .unwrap();
+    }
+    let region = engine.get_region(id).unwrap();
+    let guard = region.manifest_ctx.manifest_manager.write().await;
+    let e = engine.clone();
+    let active = tokio::spawn(async move {
+        e.edit_region(id, test_region_edit(id, FileId::random()))
+            .await
+    });
+    wait_until_region_is_in_editing(&region).await;
+    let (tx, queued) = oneshot::channel();
+    engine
+        .inner
+        .workers
+        .submit_to_worker(
+            id,
+            WorkerRequest::EditRegion(RegionEditRequest::new(
+                id,
+                test_region_edit(id, FileId::random()),
+                false,
+                tx,
+            )),
+        )
+        .await
+        .unwrap();
+    let flush = submit_control(
+        &engine,
+        id,
+        DdlRequest::Flush(RegionFlushRequest::default()),
+    )
+    .await;
+    let mut removal = submit_control(&engine, id, drop_request()).await;
+    let duplicate = submit_control(&engine, id, drop_request()).await;
+    let close = if fail_marker {
+        None
+    } else {
+        Some(
+            submit_control(
+                &engine,
+                id,
+                DdlRequest::Close(RegionCloseRequest::default()),
+            )
+            .await,
+        )
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        crate::test_util::flush_region(&engine, other, None).await;
+        assert!(matches!(
+            removal.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert_eq!(
+            duplicate.await.unwrap().unwrap_err().status_code(),
+            StatusCode::RegionBusy
+        );
+        let err = engine
+            .edit_region(id, test_region_edit(id, FileId::random()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::RegionBusy);
+        let err = engine
+            .handle_request(
+                id,
+                RegionRequest::BulkInserts(build_bulk_insert_request(id, 0, 1)),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::RegionBusy);
+        drop(guard);
+        active.await.unwrap().unwrap();
+        let result = removal.await.unwrap();
+        let Some(close) = close else {
+            result.unwrap_err();
+            queued.await.unwrap().unwrap();
+            flush.await.unwrap().unwrap();
+            assert!(region.is_writable());
+            return;
+        };
+        result.unwrap();
+        close.await.unwrap().unwrap();
+        assert_eq!(
+            flush.await.unwrap().unwrap_err().status_code(),
+            StatusCode::RegionNotFound
+        );
+        assert_eq!(
+            queued.await.unwrap().unwrap_err().status_code(),
+            StatusCode::RegionNotFound
+        );
+        assert!(engine.get_region(id).is_none());
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -2314,6 +2582,78 @@ async fn test_staging_drains_accepted_edits_before_later_controls() {
     engine.stop().await.unwrap();
 }
 
+#[rstest::rstest]
+#[case::serial(false)]
+#[case::overlap(true)]
+#[tokio::test]
+async fn test_flush_manifest_during_edit(#[case] overlap: bool) {
+    use store_api::region_request::RegionFlushRequest;
+
+    use super::object_store_wal_test::wait_until;
+    use crate::request::DdlRequest;
+
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            num_workers: 1,
+            schedule_compaction_after_edit: false,
+            ..Default::default()
+        })
+        .await;
+    let id = RegionId::new(1, 1);
+    let create = CreateRequestBuilder::new().build();
+    let schema = rows_schema(&create);
+    engine
+        .handle_request(id, RegionRequest::Create(create))
+        .await
+        .unwrap();
+    put_rows(
+        &engine,
+        id,
+        Rows {
+            schema,
+            rows: build_rows(0, 3),
+        },
+    )
+    .await;
+    let region = engine.get_region(id).unwrap();
+    let manager = &region.manifest_ctx.manifest_manager;
+    let file_id = FileId::from_bytes([42; 16]);
+    let edit = || engine.edit_region(id, test_region_edit(id, file_id));
+    tokio::time::timeout(Duration::from_secs(15), async {
+        // Tokio's fair RwLock blocks new readers once the flush writer queues.
+        // An edit admitted now enters Editing but cannot publish before that flush.
+        let guard = manager.read().await;
+        let flush = submit_control(
+            &engine,
+            id,
+            DdlRequest::Flush(RegionFlushRequest::default()),
+        )
+        .await;
+        wait_until(|| manager.try_read().is_err()).await;
+        if overlap {
+            let (edited, flushed) = tokio::join!(edit(), async {
+                wait_until_region_is_in_editing(&region).await;
+                drop(guard);
+                flush.await.unwrap()
+            });
+            edited.unwrap();
+            flushed.unwrap();
+        } else {
+            drop(guard);
+            flush.await.unwrap().unwrap();
+            edit().await.unwrap();
+        }
+        let manifest = region.manifest_ctx.manifest().await;
+        assert_eq!(manifest.files.len(), 2);
+        assert!(manifest.files.contains_key(&file_id));
+        assert!(region.version().memtables.is_empty());
+        assert_eq!(manifest.flushed_sequence, 3);
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn test_merged_flush_allows_region_edits() {
     use crate::request::DdlRequest;
@@ -2495,7 +2835,7 @@ async fn test_deferred_flush_queue_is_bounded_and_drains_after_role_change() {
                 .is_err()
         );
     }
-    assert_eq!(RegionRoleState::Follower, region.state());
+    assert_eq!(RegionState::Follower, region.state());
     engine.stop().await.unwrap();
 }
 
@@ -2723,7 +3063,7 @@ async fn test_ingest_ssts_write_statistics() {
         .ingest_ssts(region_id, vec![stale.clone()], 1)
         .await
         .unwrap_err();
-    assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+    assert_eq!(err.status_code(), StatusCode::RequestOutdated);
     assert_eq!(err.retry_hint(), RetryHint::RetryAfterRouteRefresh);
     assert_eq!(statistic(), 0);
     assert!(
@@ -2955,7 +3295,6 @@ async fn test_retry_narthex_ingest_after_series_index_removal() {
 
 #[tokio::test]
 async fn test_ingest_ssts_counts_narthex_sample_bytes() {
-    use crate::sst::file::{FileFormat, NarthexSamplePartMeta, NarthexSamplesMeta};
     use crate::test_util::sparse_metric_create_request;
 
     let mut env = TestEnv::new().await;
@@ -2973,31 +3312,122 @@ async fn test_ingest_ssts_counts_narthex_sample_bytes() {
         )
         .await
         .unwrap();
-    let file = FileMeta {
-        region_id,
-        file_id: FileId::random(),
-        file_size: 10,
-        format: FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta {
-            parts: smallvec::smallvec![NarthexSamplePartMeta {
-                file_size: 10,
-                tail_size: 1,
-            }],
-        })),
-        ..Default::default()
-    };
+    // Samples enter only with the index that describes them.
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../tests/compatibility/manifest/narthex/delta.json"
+    ))
+    .unwrap();
+    let edit = &fixture["actions"][0]["Edit"];
+    let mut file: FileMeta = serde_json::from_value(edit["files_to_add"][0].clone()).unwrap();
+    let mut index: FileMeta =
+        serde_json::from_value(edit["series_indexes_to_add"][0].clone()).unwrap();
+    file.region_id = region_id;
+    index.region_id = region_id;
+    let sample_bytes = file.file_size;
     let file_id = file.file_id;
-    engine.ingest_ssts(region_id, vec![file], 0).await.unwrap();
+    engine
+        .ingest_samples_with_series_index(region_id, file, index, 0)
+        .await
+        .unwrap();
     assert_eq!(
         Some(1),
         region_file_sequence(&engine.get_region(region_id).unwrap(), file_id)
     );
     assert_eq!(
-        10,
+        sample_bytes,
         engine
             .get_region_statistic(region_id)
             .unwrap()
             .ingested_parquet_bytes
     );
+}
+
+/// Samples alone may only enter a region that already holds an index overlapping them.
+#[tokio::test]
+async fn test_ingest_narthex_samples_requires_a_covering_index() {
+    use crate::test_util::sparse_metric_create_request;
+
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            schedule_compaction_after_edit: false,
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Create(sparse_metric_create_request("narthex")),
+        )
+        .await
+        .unwrap();
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../tests/compatibility/manifest/narthex/delta.json"
+    ))
+    .unwrap();
+    let edit = &fixture["actions"][0]["Edit"];
+    let mut samples: FileMeta = serde_json::from_value(edit["files_to_add"][0].clone()).unwrap();
+    let mut index: FileMeta =
+        serde_json::from_value(edit["series_indexes_to_add"][0].clone()).unwrap();
+    samples.region_id = region_id;
+    index.region_id = region_id;
+
+    let error = engine
+        .ingest_narthex_samples(region_id, samples.clone(), None, 0)
+        .await
+        .unwrap_err();
+    assert_eq!(error.status_code(), StatusCode::InvalidArguments);
+
+    engine
+        .ingest_samples_with_series_index(region_id, samples.clone(), index.clone(), 0)
+        .await
+        .unwrap();
+
+    // A samples-only ingest is accepted while a published index overlaps the samples, and it
+    // publishes the samples without adding an index.
+    let mut next: FileMeta = samples.clone();
+    next.file_id = FileId::random();
+    engine
+        .ingest_narthex_samples(region_id, next.clone(), None, 0)
+        .await
+        .unwrap();
+    let version = engine.find_region(region_id).unwrap().version();
+    assert_eq!(1, version.ssts.series_indexes().len());
+    assert!(
+        version
+            .ssts
+            .levels()
+            .iter()
+            .flat_map(|level| level.files.values())
+            .any(|file| file.file_id().file_id() == next.file_id),
+        "the samples-only ingest publishes its file"
+    );
+
+    // A range no published index covers is still refused.
+    let mut uncovered: FileMeta = next.clone();
+    uncovered.file_id = FileId::random();
+    uncovered.time_range = (
+        common_time::Timestamp::new_millisecond(index.time_range.1.value() + 3_600_000),
+        common_time::Timestamp::new_millisecond(index.time_range.1.value() + 3_600_001),
+    );
+    let error = engine
+        .ingest_narthex_samples(region_id, uncovered, None, 0)
+        .await
+        .unwrap_err();
+    assert_eq!(error.status_code(), StatusCode::InvalidArguments);
+
+    // An index that does not contain its samples is rejected by the pairing rules.
+    let mut outside = index.clone();
+    outside.time_range = (
+        common_time::Timestamp::new_millisecond(index.time_range.0.value() + 1),
+        index.time_range.1,
+    );
+    let error = engine
+        .ingest_narthex_samples(region_id, samples, Some(outside), 0)
+        .await
+        .unwrap_err();
+    assert_eq!(error.status_code(), StatusCode::InvalidArguments);
 }
 
 #[tokio::test]
@@ -3147,4 +3577,67 @@ async fn test_narthex_queued_pairs_one_commit_distinct_sequences(#[case] invalid
         );
     }
     assert_eq!(reopened.version_control.current().last_sequence, 4);
+}
+
+#[tokio::test]
+async fn test_periodic_flush_during_edit() {
+    use super::object_store_wal_test::wait_until;
+    let now = current_time_millis();
+    let clock = Arc::new(MockTimeProvider::new(now));
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine_with_time(
+            MitoConfig {
+                num_workers: 1,
+                auto_flush_interval: Duration::from_secs(60),
+                schedule_compaction_after_edit: false,
+                ..Default::default()
+            },
+            None,
+            None,
+            clock.clone(),
+        )
+        .await;
+    let id = RegionId::new(1, 1);
+    let other = RegionId::new(1, 2);
+    let create = CreateRequestBuilder::new().build();
+    let schema = rows_schema(&create);
+    for target in [id, other] {
+        engine
+            .handle_request(target, RegionRequest::Create(create.clone()))
+            .await
+            .unwrap();
+    }
+    let rows = || Rows {
+        schema: schema.clone(),
+        rows: build_rows(0, 3),
+    };
+    put_rows(&engine, id, rows()).await;
+    let region = engine.get_region(id).unwrap();
+    let witness = engine.get_region(other).unwrap();
+    let manager = &region.manifest_ctx.manifest_manager;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let guard = manager.read().await;
+        let edit = engine.edit_region(id, test_region_edit(id, FileId::from_bytes([1; 16])));
+        let (result, ()) = tokio::join!(edit, async {
+            wait_until_region_is_in_editing(&region).await;
+            put_rows(&engine, other, rows()).await;
+            let at = now + 600_000;
+            clock.set_now(at);
+            clock.set_elapsed(600_000);
+            wait_until(|| witness.last_flush_millis() == at).await;
+            clock.set_elapsed(0);
+            // The edit still holds up publication. The worker must have frozen
+            // the target memtable at the same periodic check as the witness.
+            assert_eq!(region.version().memtables.immutables().len(), 1);
+            drop(guard);
+        });
+        result.unwrap();
+        wait_until(|| region.version().memtables.is_empty()).await;
+        let manifest = region.manifest_ctx.manifest().await;
+        assert_eq!(manifest.files.len(), 2);
+        assert!(manifest.flushed_entry_id > 0);
+    })
+    .await
+    .unwrap();
 }

@@ -70,6 +70,10 @@ use datatypes::timestamp::timestamp_array_to_primitive;
 use futures::{Stream, StreamExt};
 use store_api::region_engine::{RawLabelSource, RawSeriesStream};
 
+use crate::extension_plan::series_execution::{
+    HandedSeriesChunk, SendableSeriesStream, SeriesChunk, SeriesExecutionPlan,
+};
+
 /// Each output partition hands over one series after another. The key order is the sort's, which
 /// is not the order of any storage key, so nothing stronger is declared.
 const ORDERING: SeriesOrdering = SeriesOrdering::Contiguous;
@@ -365,6 +369,29 @@ impl RowSeriesSourceExec {
             properties,
         })
     }
+
+    fn row_series_stream(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> DataFusionResult<RowSeriesStream> {
+        let rows = self.input.execute(partition, context)?;
+        let tag_names = self
+            .tags
+            .iter()
+            .map(|tag| Arc::from(tag.as_str()))
+            .collect();
+        Ok(RowSeriesStream {
+            input: Some(rows),
+            columns: self.columns.clone(),
+            metric_name: Arc::clone(&self.metric_name),
+            tag_names,
+            schema: Arc::clone(&self.series_schema),
+            open: None,
+            ready: VecDeque::new(),
+            tail: None,
+        })
+    }
 }
 
 impl DisplayAs for RowSeriesSourceExec {
@@ -438,25 +465,23 @@ impl ExecutionPlan for RowSeriesSourceExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
-        let rows = self.input.execute(partition, context)?;
-        let tag_names = self
-            .tags
-            .iter()
-            .map(|tag| Arc::from(tag.as_str()))
-            .collect();
         pack_raw_series_with(
-            Box::pin(RowSeriesStream {
-                input: Some(rows),
-                columns: self.columns.clone(),
-                metric_name: Arc::clone(&self.metric_name),
-                tag_names,
-                schema: Arc::clone(&self.series_schema),
-                open: None,
-                ready: VecDeque::new(),
-                tail: None,
-            }),
+            Box::pin(self.row_series_stream(partition, context)?),
             PendingBatching::Immediate,
         )
+    }
+}
+
+impl SeriesExecutionPlan for RowSeriesSourceExec {
+    fn execute_series(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> DataFusionResult<SendableSeriesStream> {
+        Ok(self
+            .row_series_stream(partition, context)?
+            .map(|chunk| chunk.map(|chunk| HandedSeriesChunk::uncharged(SeriesChunk::Raw(chunk))))
+            .boxed())
     }
 }
 
@@ -819,6 +844,7 @@ mod tests {
     use futures::TryStreamExt;
 
     use super::*;
+    use crate::extension_plan::series_execution::{checked_series_stream, series_execution_plan};
 
     /// `(host, timestamp, field values)`.
     type Row<'a> = (&'a str, i64, Vec<Option<f64>>);
@@ -826,8 +852,7 @@ mod tests {
     /// `(labels, timestamps, values per field, is_last)` per chunk.
     type Chunk = (Vec<(String, String)>, Vec<i64>, Vec<Vec<Option<f64>>>, bool);
 
-    /// Cuts `batches`, already sorted by `(host, ts)`, with one `Float64` field per value column.
-    async fn cut(fields: usize, batches: Vec<Vec<Row<'_>>>) -> Vec<Chunk> {
+    fn input_exec(fields: usize, batches: Vec<Vec<Row<'_>>>) -> RowSeriesSourceExec {
         let field_names = (0..fields)
             .map(|index| format!("f{index}"))
             .collect::<Vec<_>>();
@@ -868,52 +893,117 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let input = MemorySourceConfig::try_new_exec(&[batches], schema, None).unwrap();
-        let exec = RowSeriesSourceExec::try_new(
+        RowSeriesSourceExec::try_new(
             input,
             Arc::from("cpu"),
             vec!["host".to_string()],
             "ts".to_string(),
             field_names,
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    /// Cuts `batches`, already sorted by `(host, ts)`, with one `Float64` field per value column.
+    async fn cut(fields: usize, batches: Vec<Vec<Row<'_>>>) -> Vec<Chunk> {
+        let exec = input_exec(fields, batches);
         let frames = exec.execute(0, SessionContext::new().task_ctx()).unwrap();
-        unpack_raw_series(frames, None)
+        let framed: Vec<Chunk> = unpack_raw_series(frames, None)
             .unwrap()
-            .map_ok(|chunk| {
-                let labels = chunk.metric.as_ref().unwrap();
-                assert_eq!(labels.name(), Some("cpu"));
-                let values = chunk
-                    .fields
-                    .iter()
-                    .map(|field| {
-                        field
-                            .iter()
-                            .map(|sample| match sample {
-                                SampleRef::Float(value) => Some(value),
-                                SampleRef::Missing => None,
-                                SampleRef::Histogram(_) => panic!("expected a float sample"),
-                            })
-                            .collect()
-                    })
-                    .collect();
-                (
-                    labels
-                        .tags()
-                        .iter()
-                        .map(|label| (label.name.to_string(), label.value.to_string()))
-                        .collect(),
-                    chunk.time.as_buffer().to_vec(),
-                    values,
-                    chunk.is_last,
-                )
+            .map_ok(normalize_chunk)
+            .try_collect()
+            .await
+            .unwrap();
+        let plan = series_execution_plan(&exec).expect("row source hands chunks over");
+        let typed = checked_series_stream(
+            plan.execute_series(0, SessionContext::new().task_ctx())
+                .unwrap(),
+            ORDERING,
+        );
+        let typed: Vec<Chunk> = typed
+            .map_ok(|handed| match handed.into_parts().0 {
+                SeriesChunk::Raw(chunk) => normalize_chunk(chunk),
+                other => panic!("expected raw chunk, got {other:?}"),
             })
             .try_collect()
             .await
-            .unwrap()
+            .unwrap();
+        assert_eq!(typed, framed);
+        framed
+    }
+
+    fn normalize_chunk(chunk: RawSeriesChunk) -> Chunk {
+        let labels = chunk.metric.as_ref().unwrap();
+        assert_eq!(labels.name(), Some("cpu"));
+        let values = chunk
+            .fields
+            .iter()
+            .map(|field| {
+                field
+                    .iter()
+                    .map(|sample| match sample {
+                        SampleRef::Float(value) => Some(value),
+                        SampleRef::Missing => None,
+                        SampleRef::Histogram(_) => panic!("expected a float sample"),
+                    })
+                    .collect()
+            })
+            .collect();
+        (
+            labels
+                .tags()
+                .iter()
+                .map(|label| (label.name.to_string(), label.value.to_string()))
+                .collect(),
+            chunk.time.as_buffer().to_vec(),
+            values,
+            chunk.is_last,
+        )
     }
 
     fn host(value: &str) -> Vec<(String, String)> {
         vec![("host".to_string(), value.to_string())]
+    }
+
+    #[tokio::test]
+    async fn typed_and_frame_report_unsorted_input_without_closing_series() {
+        let exec = input_exec(
+            1,
+            vec![
+                vec![("a", 1, vec![Some(1.0)]), ("a", 3, vec![Some(3.0)])],
+                vec![("a", 4, vec![Some(4.0)]), ("a", 5, vec![Some(5.0)])],
+                vec![("a", 2, vec![Some(2.0)]), ("a", 6, vec![Some(6.0)])],
+            ],
+        );
+        let mut typed = checked_series_stream(
+            series_execution_plan(&exec)
+                .unwrap()
+                .execute_series(0, SessionContext::new().task_ctx())
+                .unwrap(),
+            ORDERING,
+        );
+        let first = typed.next().await.unwrap().unwrap();
+        assert!(matches!(first.chunk(), SeriesChunk::Raw(chunk) if !chunk.is_last));
+        let mut typed_error = None;
+        while let Some(item) = typed.next().await {
+            match item {
+                Ok(handed) => {
+                    assert!(matches!(handed.chunk(), SeriesChunk::Raw(chunk) if !chunk.is_last))
+                }
+                Err(error) => typed_error = Some(error.to_string()),
+            }
+        }
+        let frames = exec.execute(0, SessionContext::new().task_ctx()).unwrap();
+        let mut frames = unpack_raw_series(frames, None).unwrap();
+        let mut frame_error = None;
+        while let Some(item) = frames.next().await {
+            match item {
+                Ok(chunk) => assert!(!chunk.is_last),
+                Err(error) => frame_error = Some(error.to_string()),
+            }
+        }
+        for error in [typed_error, frame_error] {
+            assert!(error.unwrap().contains("input is not sorted by time"));
+        }
     }
 
     /// A series that continues into the next batch closes only on its last chunk, and a duplicated

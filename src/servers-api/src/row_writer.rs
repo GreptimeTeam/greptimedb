@@ -285,11 +285,14 @@ where
 }
 
 /// Write data as fields into the table data.
-pub fn write_fields(
+pub fn write_fields<K>(
     table_data: &mut TableData,
-    fields: impl Iterator<Item = (String, ColumnDataType, Option<ValueData>)>,
+    fields: impl Iterator<Item = (K, ColumnDataType, Option<ValueData>)>,
     one_row: &mut Vec<Value>,
-) -> Result<()> {
+) -> Result<()>
+where
+    K: AsRef<str> + Into<String>,
+{
     write_by_semantic_type(table_data, SemanticType::Field, fields, one_row)
 }
 

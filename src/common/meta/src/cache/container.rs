@@ -12,9 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod cross_request;
+
 use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::hash::Hash;
+use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -24,6 +27,9 @@ use moka::future::Cache;
 use moka::ops::compute::Op;
 use snafu::{OptionExt, ResultExt};
 
+use crate::cache::container::cross_request::{
+    CrossRequestBatchInitializer, CrossRequestBatchLoader,
+};
 use crate::cache_invalidator::{CacheInvalidator, Context};
 use crate::error::{self, Error, Result};
 use crate::instruction::CacheIdent;
@@ -82,7 +88,7 @@ pub struct CacheContainer<K, V, CacheToken> {
     cache: Cache<(usize, K), V>,
     invalidation: Invalidation<K, V, CacheToken>,
     initializer: Initializer<K, V>,
-    batch_initializer: Option<BatchInitializer<K, V>>,
+    batch_initializer: Option<BatchLoader<K, V>>,
     epoch: AtomicUsize,
 }
 
@@ -121,9 +127,26 @@ where
         }
     }
 
-    /// Uses the supplied loader for [`get_many`](Self::get_many).
+    /// Batches misses within each [`get_many`](Self::get_many) call.
     pub fn with_batch_initializer(mut self, initializer: BatchInitializer<K, V>) -> Self {
-        self.batch_initializer = Some(initializer);
+        self.batch_initializer = Some(BatchLoader::RequestLocal(initializer));
+        self
+    }
+
+    /// Batches misses across single-key and multi-key requests. Moka still
+    /// coordinates initialization, invalidation and retries for each key.
+    pub(crate) fn with_cross_request_batch_initializer(
+        mut self,
+        initializer: CrossRequestBatchInitializer<K, V>,
+        concurrency: NonZeroU16,
+    ) -> Self {
+        let loader =
+            CrossRequestBatchLoader::new(self.initializer.clone(), initializer, concurrency);
+        self.batch_initializer = Some(BatchLoader::CrossRequest(loader.clone()));
+        self.initializer = Arc::new(move |key| {
+            let loader = loader.clone();
+            Box::pin(async move { loader.load(key).await })
+        });
         self
     }
 
@@ -259,6 +282,12 @@ where
         match result {
             Ok(result) => Ok(loaded.or_else(|| result.into_entry().map(|e| e.into_value()))),
             Err(Error::ValueNotExist { .. }) => Ok(None),
+            // Shared RPC failures already carry the cache error for each caller.
+            Err(err @ Error::GetCache { .. })
+                if matches!(self.batch_initializer, Some(BatchLoader::CrossRequest(_))) =>
+            {
+                Err(err)
+            }
             Err(err) => Err(Arc::new(err)).context(error::GetCacheSnafu),
         }
     }
@@ -295,27 +324,36 @@ where
             return Ok(values);
         }
 
-        let loads = |requests| {
-            let initializer = Self::queued_initializer(requests);
+        let loads = |initializer: Initializer<K, V>| {
             misses.into_values().map(move |index| {
                 let read = self.get_by_ref_with(&keys[index], initializer.clone());
                 async move { read.await.map(|value| (index, value)) }
             })
         };
-        batch::load(
-            loads,
-            |keys, replies| async move {
-                let values = batch_initializer(keys)
-                    .await
-                    .map(Arc::new)
-                    .map_err(Arc::new);
-                for reply in replies {
-                    let _ = reply.send(values.clone());
-                }
-            },
-            |(index, value)| values[index] = value,
-        )
-        .await?;
+        let on_loaded = |(index, value)| values[index] = value;
+        match batch_initializer {
+            BatchLoader::RequestLocal(load) => {
+                batch::load(
+                    |requests| loads(Self::queued_initializer(requests)),
+                    |keys, replies| async move {
+                        let values = load(keys).await.map(Arc::new).map_err(Arc::new);
+                        for reply in replies {
+                            let _ = reply.send(values.clone());
+                        }
+                    },
+                    on_loaded,
+                )
+                .await?
+            }
+            BatchLoader::CrossRequest(loader) => {
+                batch::load(
+                    |requests| loads(CrossRequestBatchLoader::queued_initializer(requests)),
+                    |keys, replies| loader.submit(keys, replies),
+                    on_loaded,
+                )
+                .await?
+            }
+        }
         for (index, first) in duplicates {
             values[index] = values[first].clone();
         }
@@ -340,6 +378,11 @@ where
 }
 
 type BatchResult<K, V> = std::result::Result<Arc<HashMap<K, V>>, Arc<Error>>;
+
+enum BatchLoader<K, V> {
+    RequestLocal(BatchInitializer<K, V>),
+    CrossRequest(Arc<CrossRequestBatchLoader<K, V>>),
+}
 
 #[cfg(test)]
 mod tests {
@@ -418,14 +461,12 @@ mod tests {
 
     type BatchGate = (Vec<u32>, tokio::sync::oneshot::Sender<Result<()>>);
 
-    fn gated_batch_cache() -> (
-        CacheContainer<u32, u32, CacheIdent>,
+    fn gated_batch_initializer() -> (
+        BatchInitializer<u32, u32>,
         tokio::sync::mpsc::UnboundedReceiver<BatchGate>,
     ) {
         let (observed, batches) = tokio::sync::mpsc::unbounded_channel();
-        let init: Initializer<u32, u32> =
-            Arc::new(|_| Box::pin(async { panic!("unexpected single load") }));
-        let cache = batch_test_cache(init).with_batch_initializer(Arc::new(move |mut keys| {
+        let batch: BatchInitializer<u32, u32> = Arc::new(move |mut keys| {
             let (resume, gate) = tokio::sync::oneshot::channel();
             keys.sort_unstable();
             observed.send((keys.clone(), resume)).unwrap();
@@ -433,8 +474,21 @@ mod tests {
                 gate.await.unwrap()?;
                 Ok(keys.into_iter().map(|key| (key, key)).collect())
             })
-        }));
-        (cache, batches)
+        });
+        (batch, batches)
+    }
+
+    fn gated_batch_cache() -> (
+        CacheContainer<u32, u32, CacheIdent>,
+        tokio::sync::mpsc::UnboundedReceiver<BatchGate>,
+    ) {
+        let (batch, batches) = gated_batch_initializer();
+        let init: Initializer<u32, u32> =
+            Arc::new(|_| Box::pin(async { panic!("unexpected single load") }));
+        (
+            batch_test_cache(init).with_batch_initializer(batch),
+            batches,
+        )
     }
 
     #[tokio::test]
@@ -496,8 +550,13 @@ mod tests {
         assert!(futures::poll!(&mut waiter).is_pending());
         assert!(batches.try_recv().is_err());
 
-        fail.send(error::GetLatestCacheRetryExceededSnafu { attempts: 1usize }.fail())
-            .unwrap();
+        fail.send(
+            error::UnexpectedSnafu {
+                err_msg: "injected load failure",
+            }
+            .fail(),
+        )
+        .unwrap();
         assert!(owner.await.is_err());
         assert!(futures::poll!(&mut waiter).is_pending());
         let (keys, resume) = batches.try_recv().unwrap();
@@ -567,7 +626,10 @@ mod tests {
             let loads = loads.clone();
             Box::pin(async move {
                 if loads.fetch_add(1, Ordering::SeqCst) == 0 {
-                    return error::GetLatestCacheRetryExceededSnafu { attempts: 1usize }.fail();
+                    return error::UnexpectedSnafu {
+                        err_msg: "injected load failure",
+                    }
+                    .fail();
                 }
                 Ok(keys.into_iter().map(|k| (k, k * 10)).collect())
             })
@@ -826,5 +888,161 @@ mod tests {
         first.send(10).unwrap();
         assert_eq!(old.await.unwrap(), Some(10));
         assert_eq!(cache.get_many(&[1]).await.unwrap(), [Some(20)]);
+    }
+
+    fn ordered_batch(batch: BatchInitializer<u32, u32>) -> CrossRequestBatchInitializer<u32, u32> {
+        Arc::new(move |keys| {
+            let load = batch(keys.clone());
+            Box::pin(async move {
+                let values = load.await?;
+                Ok(keys
+                    .iter()
+                    .map(|key| Ok(values.get(key).copied()))
+                    .collect())
+            })
+        })
+    }
+
+    fn cross_request_batch_cache(
+        concurrency: u16,
+    ) -> (
+        CacheContainer<u32, u32, CacheIdent>,
+        tokio::sync::mpsc::UnboundedReceiver<BatchGate>,
+    ) {
+        let (batch, batches) = gated_batch_initializer();
+        let point = batch.clone();
+        let cache = batch_test_cache(Arc::new(move |key| {
+            let key = *key;
+            let load = point(vec![key]);
+            Box::pin(async move { Ok(load.await?.remove(&key)) })
+        }))
+        .with_cross_request_batch_initializer(
+            ordered_batch(batch),
+            NonZeroU16::new(concurrency).unwrap(),
+        );
+        (cache, batches)
+    }
+
+    #[tokio::test]
+    async fn test_cross_request_batch_merges_waiters_and_limits_concurrency() {
+        let (cache, mut batches) = cross_request_batch_cache(1);
+        let mut first = Box::pin(cache.get(1));
+        assert!(futures::poll!(&mut first).is_pending());
+        let (keys, release) = batches.recv().await.unwrap();
+        assert_eq!(keys, [1]);
+        let mut second = Box::pin(cache.get_many(&[2, 1, 2]));
+        let mut third = Box::pin(cache.get(3));
+        assert!(futures::poll!(&mut second).is_pending());
+        assert!(futures::poll!(&mut third).is_pending());
+        assert!(batches.try_recv().is_err());
+        release.send(Ok(())).unwrap();
+        assert_eq!(first.await.unwrap(), Some(1));
+        let (keys, release) = batches.recv().await.unwrap();
+        assert_eq!(keys, [2, 3]);
+        release.send(Ok(())).unwrap();
+        assert_eq!(second.await.unwrap(), [Some(2), Some(1), Some(2)]);
+        assert_eq!(third.await.unwrap(), Some(3));
+        assert_eq!(cache.get(1).await.unwrap(), Some(1));
+        cache.invalidate(&[CacheIdent::TableId(1)]).await.unwrap();
+        assert!(!cache.contains_key(&1));
+    }
+
+    #[tokio::test]
+    async fn test_cross_request_batch_backpressure() {
+        let (cache, mut batches) = cross_request_batch_cache(1);
+        let mut first = Box::pin(cache.get(0));
+        assert!(futures::poll!(&mut first).is_pending());
+        let (_, release) = batches.recv().await.unwrap();
+        let keys = (1..=256).collect::<Vec<_>>();
+        let mut queued = Box::pin(cache.get_many(&keys));
+        assert!(futures::poll!(&mut queued).is_pending());
+        let mut blocked = Box::pin(cache.get(257));
+        assert!(futures::poll!(&mut blocked).is_pending());
+        // Keep the receiver alive without polling again. A mistakenly admitted
+        // key would otherwise be skipped as cancelled by the worker.
+        let mut duplicate = Box::pin(cache.get(0));
+        assert!(futures::poll!(&mut duplicate).is_pending());
+        release.send(Ok(())).unwrap();
+        assert_eq!(first.await.unwrap(), Some(0));
+        assert_eq!(duplicate.await.unwrap(), Some(0));
+        let (mut seen, release) = batches.recv().await.unwrap();
+        assert_eq!(seen.len(), 128);
+        release.send(Ok(())).unwrap();
+        let (batch, release) = batches.recv().await.unwrap();
+        assert_eq!(batch.len(), 128);
+        seen.extend(batch);
+        let mut sentinel = Box::pin(cache.get(258));
+        assert!(futures::poll!(&mut sentinel).is_pending());
+        release.send(Ok(())).unwrap();
+        let (batch, release) = tokio::time::timeout(Duration::from_secs(5), batches.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch, [258]);
+        drop(blocked);
+        release.send(Ok(())).unwrap();
+        assert_eq!(sentinel.await.unwrap(), Some(258));
+        seen.sort_unstable();
+        assert_eq!(seen, keys);
+        assert_eq!(
+            queued.await.unwrap(),
+            keys.into_iter().map(Some).collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cross_request_batch_error_and_epoch() {
+        let (cache, mut batches) = cross_request_batch_cache(2);
+        let mut old = Box::pin(cache.get(1));
+        assert!(futures::poll!(&mut old).is_pending());
+        let (_, release) = batches.recv().await.unwrap();
+        cache.invalidate_all().unwrap();
+        let mut new = Box::pin(cache.get_many(&[1, 2]));
+        assert!(futures::poll!(&mut new).is_pending());
+        let (keys, fail) = batches.recv().await.unwrap();
+        assert_eq!(keys, [1, 2]);
+        release.send(Ok(())).unwrap();
+        assert_eq!(old.await.unwrap(), Some(1));
+        let mut waiter = Box::pin(cache.get(1));
+        assert!(futures::poll!(&mut waiter).is_pending());
+        fail.send(
+            error::UnexpectedSnafu {
+                err_msg: "injected load failure",
+            }
+            .fail(),
+        )
+        .unwrap();
+        let Error::GetCache { source } = new.await.unwrap_err() else {
+            panic!("expected a cache load error");
+        };
+        assert!(matches!(*source, Error::Unexpected { .. }));
+        assert!(futures::poll!(&mut waiter).is_pending());
+        let (_, release) = batches.recv().await.unwrap();
+        release.send(Ok(())).unwrap();
+        assert_eq!(waiter.await.unwrap(), Some(1));
+    }
+
+    #[tokio::test]
+    async fn test_cross_request_batch_cancellation_and_invalidation() {
+        let (cache, mut batches) = cross_request_batch_cache(1);
+        let mut first = Box::pin(cache.get(1));
+        assert!(futures::poll!(&mut first).is_pending());
+        let (_, release) = batches.recv().await.unwrap();
+        let mut cancelled = Box::pin(cache.get(2));
+        assert!(futures::poll!(&mut cancelled).is_pending());
+        drop(cancelled);
+        let mut queued = Box::pin(cache.get(3));
+        assert!(futures::poll!(&mut queued).is_pending());
+        let tokens = [CacheIdent::TableId(3)];
+        let mut invalidate = Box::pin(cache.invalidate(&tokens));
+        assert!(futures::poll!(&mut invalidate).is_pending());
+        drop(first);
+        assert!(release.send(Ok(())).is_err());
+        let (keys, release) = batches.recv().await.unwrap();
+        assert_eq!(keys, [3]);
+        release.send(Ok(())).unwrap();
+        assert_eq!(queued.await.unwrap(), Some(3));
+        invalidate.await.unwrap();
+        assert!(!cache.contains_key(&3));
     }
 }

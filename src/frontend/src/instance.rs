@@ -81,7 +81,7 @@ use pipeline::pipeline_operator::PipelineOperator;
 use prometheus::HistogramTimer;
 // The absolute path names the `promql` crate, not this module's `promql` submodule.
 use promql_parser::label::{METRIC_NAME, MatchOp, Matcher};
-use promql_parser::util::{ExprVisitor, walk_expr};
+use promql_parser::util::ExprVisitor;
 use query::QueryEngineRef;
 use query::metrics::OnDone;
 use query::parser::{PromQuery, QueryStatement};
@@ -110,7 +110,7 @@ use sql::statements::statement::Statement;
 use sql::statements::tql::Tql;
 use sql::util::{
     StatementTables, extract_tables_from_prom_expr_checked, extract_tables_from_prom_expr_partial,
-    extract_tables_from_statement,
+    extract_tables_from_statement, walk_prom_expr,
 };
 use sqlparser::ast::{AnalyzeFormat, ObjectName};
 use tracing::Span;
@@ -386,7 +386,7 @@ impl Instance {
         let query_ctx = if matches!(&stmt, Statement::SetVariables(_)) {
             query_ctx
         } else {
-            Arc::new(
+            let snapshot = Arc::new(
                 query_ctx
                     .query_option_snapshot()
                     .map_err(|error| {
@@ -396,7 +396,19 @@ impl Instance {
                         .build()
                     })
                     .context(PlanStatementSnafu)?,
-            )
+            );
+            if !matches!(&stmt, Statement::Explain(e) if e.analyze)
+                && !matches!(&stmt, Statement::Tql(Tql::Analyze(_)))
+            {
+                snapshot.clear_explain_options();
+            }
+            if !matches!(
+                &stmt,
+                Statement::Explain(_) | Statement::Tql(Tql::Explain(_) | Tql::Analyze(_))
+            ) {
+                snapshot.clear_explain_format();
+            }
+            snapshot
         };
 
         let query_interceptor = self.plugins.get::<SqlQueryInterceptorRef<Error>>();
@@ -1140,6 +1152,28 @@ impl Instance {
     ) -> Result<Output> {
         ensure!(!self.is_suspended(), error::SuspendedSnafu);
         let query_ctx = self.attach_flow_memory_scope(query_ctx)?;
+        let query_ctx = Arc::new(
+            query_ctx
+                .query_option_snapshot()
+                .map_err(|error| {
+                    query::error::InvalidQueryContextExtensionSnafu {
+                        reason: error.to_string(),
+                    }
+                    .build()
+                })
+                .context(PlanStatementSnafu)?,
+        );
+        if !matches!(&plan, LogicalPlan::Analyze(_)) {
+            query_ctx.clear_explain_options();
+        }
+        if !matches!(&plan, LogicalPlan::Explain(_) | LogicalPlan::Analyze(_))
+            && !matches!(
+                &stmt,
+                Some(Statement::Explain(_) | Statement::Tql(Tql::Explain(_) | Tql::Analyze(_)))
+            )
+        {
+            query_ctx.clear_explain_format();
+        }
         if let Some(stmt) = &stmt {
             self.check_unselected_database(stmt, &query_ctx).await?;
         } else if matches!(
@@ -1158,20 +1192,28 @@ impl Instance {
 
         query_interceptor.pre_execute(stmt.as_ref(), Some(&plan), query_ctx.clone())?;
 
-        // TQL EXPLAIN/ANALYZE formats are consumed from the query context at
-        // execution time (see `optimize_physical_plan`); re-apply the side
-        // effect of `plan_tql` that was lost when the plan was built during
-        // Describe. `explain_format` is per-query state, so this never
-        // overwrites anything.
-        if let Some(Statement::Tql(tql)) = &stmt {
-            let format = match tql {
-                Tql::Explain(explain) => explain.format.as_ref(),
-                Tql::Analyze(analyze) => analyze.format.as_ref(),
-                Tql::Eval(_) => None,
-            };
-            if let Some(format) = format {
-                query_ctx.set_explain_format(format.to_string());
+        // SQL EXPLAIN and TQL EXPLAIN/ANALYZE formats are consumed from the
+        // query context at execution time (see `optimize_physical_plan`);
+        // re-apply the side effect of planning that was lost when the plan was
+        // built during Describe. `explain_format` is per-query state, so this
+        // never overwrites anything.
+        match &stmt {
+            Some(Statement::Explain(explain)) => {
+                if let Some(format) = explain.format() {
+                    query_ctx.set_explain_format(format.to_string());
+                }
             }
+            Some(Statement::Tql(tql)) => {
+                let format = match tql {
+                    Tql::Explain(explain) => explain.format.as_ref(),
+                    Tql::Analyze(analyze) => analyze.format.as_ref(),
+                    Tql::Eval(_) => None,
+                };
+                if let Some(format) = format {
+                    query_ctx.set_explain_format(format.to_string());
+                }
+            }
+            _ => {}
         }
 
         let query = stmt
@@ -1790,7 +1832,7 @@ impl MetricDiscoveryVisitor {
     fn walk(exprs: &[promql_parser::parser::Expr], current_schema: String) -> Self {
         let mut visitor = Self::new(current_schema);
         for expr in exprs {
-            let _ = walk_expr(&mut visitor, expr);
+            let _ = walk_prom_expr(&mut visitor, expr);
         }
         visitor
     }
@@ -1817,14 +1859,19 @@ impl MetricDiscoveryVisitor {
     /// The planner reads the info table this selector stands for and never discovers with it, so
     /// it must not authorize a schema here. A shape the table extractor leaves unresolved keeps
     /// the whole expression unresolved.
-    fn inspect_info_labels(&mut self, labels: &promql_parser::parser::VectorSelector) {
+    fn inspect_info_labels(&mut self, args: &[Box<promql_parser::parser::Expr>]) {
+        let Some(promql_parser::parser::Expr::VectorSelector(labels)) =
+            args.get(1).map(|labels| labels.as_ref())
+        else {
+            return;
+        };
         self.info_label_selectors
             .push(std::ptr::from_ref(labels) as usize);
         let names = labels.matchers.find_matchers(METRIC_NAME);
         let exact_name =
             labels.name.is_some() || (names.len() == 1 && names[0].op == MatchOp::Equal);
         self.all_unresolved_are_discoverable &=
-            exact_name || sql::util::reads_default_info_metric(labels);
+            exact_name || sql::util::reads_default_info_metric(args);
     }
 
     /// Whether this selector is answered by enumerating the schema's metric tables.
@@ -1871,11 +1918,7 @@ impl ExprVisitor for MetricDiscoveryVisitor {
     ) -> std::result::Result<bool, Self::Error> {
         match expr {
             promql_parser::parser::Expr::Call(call) if call.func.name == "info" => {
-                if let Some(promql_parser::parser::Expr::VectorSelector(labels)) =
-                    call.args.args.get(1).map(|labels| labels.as_ref())
-                {
-                    self.inspect_info_labels(labels);
-                }
+                self.inspect_info_labels(&call.args.args);
             }
             promql_parser::parser::Expr::VectorSelector(selector)
                 if !self
@@ -2006,7 +2049,7 @@ impl Instance {
         scope: &MetricDiscoveryScope,
     ) -> server_error::Result<()> {
         let mut visitor = MetricDiscoveryVisitor::new(String::new());
-        let _ = walk_expr(&mut visitor, expr);
+        let _ = walk_prom_expr(&mut visitor, expr);
         if visitor.needs_discovery && matches!(scope, MetricDiscoveryScope::Unavailable) {
             return Err(server_error::Error::Internal {
                 err_msg: "Metric discovery reached without an authorization scope".to_string(),
@@ -7130,19 +7173,159 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_exemplar_physical_target_and_missing_schema() -> TestResult<()> {
+        use servers::exemplar::query::Query as ExemplarQuery;
+
+        let plugins = Plugins::new();
+        plugins.insert::<PermissionCheckerRef>(Arc::new(RejectUnresolvedPermissionChecker));
+        let instance = test_instance_with_plugins(
+            test_physical_table(1024, "physical_metric")?,
+            test_table(1025, "target")?,
+            plugins,
+        )
+        .await?;
+        let query = async |schema: &str| {
+            let query = ExemplarQuery::parse("physical_metric".into(), "0", "1", schema).unwrap();
+            instance.query_exemplars(query, QueryContext::arc()).await
+        };
+        assert_eq!(
+            query("public").await.unwrap_err().status_code(),
+            StatusCode::PermissionDenied
+        );
+        assert!(query("missing").await.unwrap().is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_pre_write_exemplars_empty_physical_table() -> TestResult<()> {
+        use std::collections::BTreeMap;
+        use std::sync::Mutex;
+
+        use operator::insert::{Exemplar, ExemplarBatch};
+        use servers_api::http::prom_store::PHYSICAL_TABLE_PARAM;
+
+        struct RecordingChecker {
+            seen: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl PermissionChecker for RecordingChecker {
+            fn check_permission(
+                &self,
+                _user_info: UserInfoRef,
+                _req: PermissionReq,
+            ) -> auth::error::Result<PermissionResp> {
+                Ok(PermissionResp::Allow)
+            }
+
+            fn check_permission_with_table_targets(
+                &self,
+                _user_info: UserInfoRef,
+                _req: PermissionReq,
+                targets: PermissionTableTargets,
+                _current_schema: Option<&str>,
+            ) -> auth::error::Result<PermissionResp> {
+                let PermissionTableTargets::Resolved(targets) = targets else {
+                    return Ok(PermissionResp::Reject);
+                };
+                let mut seen = self.seen.lock().unwrap();
+                let mut denied = false;
+                for target in targets {
+                    if target.table == "denied" {
+                        denied = true;
+                    }
+                    seen.push(target.table);
+                }
+                Ok(if denied {
+                    PermissionResp::Reject
+                } else {
+                    PermissionResp::Allow
+                })
+            }
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let plugins = Plugins::new();
+        plugins.insert::<PermissionCheckerRef>(Arc::new(RecordingChecker { seen: seen.clone() }));
+        let instance = test_instance_with_plugins(
+            test_physical_table(1024, "physical_metric")?,
+            test_logical_table(1025, "target")?,
+            plugins,
+        )
+        .await?;
+
+        let mut ctx = QueryContext::with("greptime", "public");
+        ctx.set_extension(PHYSICAL_TABLE_PARAM, "");
+        let ctx = Arc::new(ctx);
+
+        let batch = |metric: &str| {
+            ExemplarBatch::try_new(vec![Exemplar {
+                metric: metric.into(),
+                series_labels: Arc::new(BTreeMap::new()),
+                timestamp: 1,
+                value: 1.0,
+                labels: BTreeMap::new(),
+            }])
+            .unwrap()
+        };
+
+        // Existing logical metric routes to its physical backing's exemplar table.
+        PromStoreProtocolHandler::pre_write_exemplars(&instance, &batch("target"), ctx.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            std::mem::take(&mut *seen.lock().unwrap()),
+            vec![
+                "target".to_string(),
+                "physical_metric_metrics_exemplar".to_string()
+            ]
+        );
+
+        // Unauthorized missing metric fails permission check without passing `_metrics_exemplar`.
+        let err =
+            PromStoreProtocolHandler::pre_write_exemplars(&instance, &batch("denied"), ctx.clone())
+                .await
+                .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::PermissionDenied);
+        assert_eq!(
+            std::mem::take(&mut *seen.lock().unwrap()),
+            vec!["denied".to_string()]
+        );
+
+        // Authorized missing metric fails with InvalidTableName without passing `_metrics_exemplar`.
+        let err = PromStoreProtocolHandler::pre_write_exemplars(
+            &instance,
+            &batch("missing"),
+            ctx.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+        assert!(
+            err.output_msg().contains("Invalid table name"),
+            "{}",
+            err.output_msg()
+        );
+        assert_eq!(
+            std::mem::take(&mut *seen.lock().unwrap()),
+            vec!["missing".to_string()]
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_exemplar_slow_query() -> TestResult<()> {
-        use common_catalog::consts::METRICS_EXEMPLARS_TABLE;
         use servers::exemplar::query::Query as ExemplarQuery;
 
         for invalid_destination in [false, true] {
             let table_name = if invalid_destination {
-                METRICS_EXEMPLARS_TABLE
+                "physical_metric_metrics_exemplar"
             } else {
                 "source"
             };
             let mut instance = test_instance_with_tables(
                 test_table(1024, table_name)?,
-                test_table(1025, "target")?,
+                test_logical_table(1025, "target")?,
             )
             .await?;
             let recorder = Arc::new(RecordingSlowQueryEventRecorder::default());
@@ -7158,17 +7341,20 @@ mod tests {
                 instance.slow_query_options.enable = enabled;
                 instance.slow_query_options.threshold = threshold;
                 let query =
-                    ExemplarQuery::parse("source".into(), "-0.001", "0.001", "public").unwrap();
+                    ExemplarQuery::parse("target".into(), "-0.001", "0.001", "public").unwrap();
                 let result = instance.query_exemplars(query, QueryContext::arc()).await;
                 if invalid_destination {
-                    assert!(result.is_err());
+                    assert_eq!(
+                        result.unwrap_err().status_code(),
+                        StatusCode::InvalidArguments
+                    );
                 } else {
                     assert!(result.unwrap().is_empty());
                 }
 
                 let queries = std::mem::take(&mut *recorder.queries.lock().unwrap());
                 let expected = if should_record {
-                    vec!["query_exemplars(source, start_ns=-1000000, end_ns=1999999)"]
+                    vec!["query_exemplars(target, start_ns=-1000000, end_ns=1999999)"]
                 } else {
                     vec![]
                 };
@@ -8528,6 +8714,61 @@ mod tests {
         Ok(())
     }
 
+    /// An ordinary Mito table discovery may read: a time index plus one numeric field, which is
+    /// the plain table branch of `is_tql_discoverable`. A logical metric table takes the
+    /// metric-engine branch instead, so only a table shaped like this one says anything about
+    /// bounding a discovered ordinary table.
+    fn test_discoverable_mito_table(table_id: u32, table_name: &str) -> TestResult<TableRef> {
+        let mut table_info = test_table_info(table_id, table_name)?;
+        let mut columns = table_info.meta.schema.column_schemas().to_vec();
+        columns.push(ColumnSchema::new(
+            "cpu",
+            ConcreteDataType::float64_datatype(),
+            false,
+        ));
+        table_info.meta.schema = Arc::new(GtSchema::new(columns));
+        table_info.meta.value_indices = vec![1, 2];
+        table_info.meta.engine = common_catalog::consts::MITO2_ENGINE.to_string();
+        let table = EmptyTable::from_table_info(&table_info);
+        assert!(
+            catalog::table_source::is_tql_discoverable(&table),
+            "the fixture has to be a table discovery reads"
+        );
+        Ok(table)
+    }
+
+    /// Bounding discovery covers ordinary Mito tables, not only logical metric tables: a selector
+    /// that names no metric keeps the table the caller may read and drops the one it may not.
+    #[tokio::test]
+    async fn test_discovery_scope_bounds_ordinary_mito_tables() -> TestResult<()> {
+        let plugins = Plugins::new();
+        plugins.insert::<PermissionCheckerRef>(Arc::new(RejectUnresolvedPermissionChecker));
+        let instance = test_instance_with_plugins_and_metric_names(
+            test_discoverable_mito_table(1024, "denied")?,
+            test_discoverable_mito_table(1025, "target")?,
+            plugins,
+            None,
+        )
+        .await?;
+        let mut ctx = test_query_ctx(1);
+        ctx.configuration_parameter()
+            .set_query_option(NATIVE_PROMQL_OPTION, "true")
+            .unwrap();
+        let expr = promql_parser::parser::parse(r#"{__name__=~".+"}"#).unwrap();
+
+        instance
+            .prepare_metric_discovery_scope(&expr, &mut ctx)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            vec!["target".to_string()],
+            allowed_tables(ctx.metric_discovery_scope())
+        );
+
+        Ok(())
+    }
+
     fn catalog_probe_plugins() -> Plugins {
         use datafusion::catalog::TableProvider;
         use datafusion::common::Result as DfResult;
@@ -8714,6 +8955,10 @@ mod tests {
             r#"TQL EVAL (0, 10, '5s') {__name__=~".+"}"#,
             r#"TQL EXPLAIN (0, 10, '5s') sum({__name__=~".+"})"#,
             r#"WITH t AS (TQL EVAL (0, 10, '5s') {__name__=~".+"}) SELECT * FROM t"#,
+            r#"TQL EVAL (0, 10, '5s') quantile(scalar({__name__=~".+"}), target)"#,
+            r#"TQL EVAL (0, 10, '5s') quantile(scalar(topk(scalar({__name__=~".+"}), target)), target)"#,
+            r#"TQL EXPLAIN (0, 10, '5s') quantile(scalar({__name__=~".+"}), target)"#,
+            r#"WITH t AS (TQL EVAL (0, 10, '5s') quantile(scalar({__name__=~".+"}), target)) SELECT * FROM t"#,
         ] {
             let planning_ctx = instance
                 .check_sql_permission(&parse_one_sql(sql), &ctx)
@@ -8726,14 +8971,121 @@ mod tests {
             );
         }
 
-        let err = instance
-            .check_sql_permission(
-                &parse_one_sql(r#"TQL EVAL (0, 10, '5s') {__name__=~".+"} + denied"#),
-                &ctx,
-            )
+        for sql in [
+            r#"TQL EVAL (0, 10, '5s') {__name__=~".+"} + denied"#,
+            r#"TQL EVAL (0, 10, '5s') quantile(scalar(denied), target)"#,
+            r#"TQL EVAL (0, 10, '5s') quantile(scalar(topk(scalar(target), denied)), target)"#,
+        ] {
+            let err = instance
+                .check_sql_permission(&parse_one_sql(sql), &ctx)
+                .await
+                .unwrap_err();
+            assert_eq!(StatusCode::PermissionDenied, err.status_code(), "{sql}");
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_promql_aggregate_parameter_checks_query_targets() -> TestResult<()> {
+        let plugins = Plugins::new();
+        plugins.insert::<PermissionCheckerRef>(Arc::new(RejectUnresolvedPermissionChecker));
+        let instance = test_instance_with_plugins_and_metric_names(
+            test_logical_table(1024, "denied")?,
+            test_logical_table(1025, "target")?,
+            plugins,
+            None,
+        )
+        .await?;
+        let ctx = test_query_ctx(1);
+
+        for promql in [
+            "topk(scalar(target), target)",
+            "topk(scalar(topk(scalar(target), target)), target)",
+        ] {
+            let query = PromQuery {
+                query: promql.to_string(),
+                ..Default::default()
+            };
+            PrometheusHandler::check_query_permission(&instance, &[query], &ctx)
+                .await
+                .unwrap();
+        }
+
+        for promql in [
+            "topk(scalar(denied), target)",
+            "topk(scalar(topk(scalar(target), denied)), target)",
+        ] {
+            let query = PromQuery {
+                query: promql.to_string(),
+                ..Default::default()
+            };
+            let err = PrometheusHandler::check_query_permission(&instance, &[query], &ctx)
+                .await
+                .unwrap_err();
+            assert_eq!(StatusCode::PermissionDenied, err.status_code(), "{promql}");
+        }
+
+        let query = PromQuery {
+            query: "topk(scalar(denied), target)".to_string(),
+            ..Default::default()
+        };
+        let err = PrometheusHandler::do_query(&instance, &query, ctx)
             .await
             .unwrap_err();
         assert_eq!(StatusCode::PermissionDenied, err.status_code());
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_aggregate_parameter_discovery_scope_is_bounded() -> TestResult<()> {
+        let plugins = Plugins::new();
+        plugins.insert::<PermissionCheckerRef>(Arc::new(RejectUnresolvedPermissionChecker));
+        let instance = test_instance_with_plugins_and_metric_names(
+            test_logical_table(1024, "denied")?,
+            test_logical_table(1025, "target")?,
+            plugins,
+            None,
+        )
+        .await?;
+        let ctx = test_query_ctx(1);
+        ctx.configuration_parameter()
+            .set_query_option(NATIVE_PROMQL_OPTION, "true")
+            .unwrap();
+
+        for promql in [
+            r#"quantile(scalar({__name__=~"target.*"}), target)"#,
+            r#"quantile(scalar(topk(scalar({__name__=~"target.*"}), target)), target)"#,
+        ] {
+            let expr = promql_parser::parser::parse(promql).unwrap();
+            let mut expression_ctx = ctx.clone();
+            instance
+                .prepare_metric_discovery_scope(&expr, &mut expression_ctx)
+                .await
+                .unwrap();
+            assert_eq!(
+                vec!["target".to_string()],
+                allowed_tables(expression_ctx.metric_discovery_scope()),
+                "{promql}"
+            );
+            assert!(
+                Instance::validate_metric_discovery_scope(
+                    &expr,
+                    &MetricDiscoveryScope::Unavailable
+                )
+                .is_err(),
+                "{promql}"
+            );
+            assert!(
+                Instance::validate_metric_discovery_scope(
+                    &expr,
+                    expression_ctx.metric_discovery_scope()
+                )
+                .is_ok(),
+                "{promql}"
+            );
+        }
 
         Ok(())
     }
@@ -8773,6 +9125,7 @@ mod tests {
             vec!["cpu_usage".to_string(), "target".to_string()],
             allowed_tables(planning_ctx.metric_discovery_scope())
         );
+
         Ok(())
     }
 

@@ -31,8 +31,8 @@ use tokio::time::sleep;
 use crate::cache::CacheManagerRef;
 use crate::engine::region_hook::RegionHookRef;
 use crate::error::{OpenDalSnafu, Result};
-use crate::region::{MitoRegionRef, RegionLeaderState, RegionMapRef};
-use crate::request::{DdlRequest, OptionOutputTx};
+use crate::region::{MitoRegionRef, RegionAction, RegionMapRef};
+use crate::request::OptionOutputTx;
 use crate::sst::index::intermediate::IntermediateManager;
 use crate::worker::{DROPPING_MARKER_FILE, RegionWorkerLoop};
 
@@ -49,25 +49,12 @@ where
         req: RegionDropRequest,
         sender: OptionOutputTx,
     ) {
-        let region = match self.regions.writable_region(region_id) {
+        let region = match self.get_region_for_action(region_id, RegionAction::Drop) {
             Ok(region) => region,
             Err(e) => {
                 sender.send(Err(e));
                 return;
             }
-        };
-
-        let (sender, req) = match self.flush_scheduler.try_cancel_and_add_ddl(
-            region_id,
-            sender,
-            req,
-            DdlRequest::Drop,
-        ) {
-            Ok(()) => {
-                self.listener.on_flush_cancel_requested(region_id);
-                return;
-            }
-            Err(request) => request,
         };
 
         let result = self.drop_region(region, req.partial_drop).await;
@@ -83,14 +70,7 @@ where
 
         info!("Try to drop region: {}, worker: {}", region_id, self.id);
 
-        let is_staging = region.is_staging();
-        let expect_state = if is_staging {
-            RegionLeaderState::Staging
-        } else {
-            RegionLeaderState::Writable
-        };
-        // Marks the region as dropping.
-        region.set_dropping(expect_state)?;
+        let dropping = region.begin_drop()?;
         // Writes dropping marker
         // We rarely drop a region so we still operate in the worker loop.
         let region_dir = region.access_layer.build_region_dir(region_id);
@@ -109,16 +89,17 @@ where
                 // Returns to the state the drop started from, so a retry can drop it again and a
                 // failed drop inside a staging session keeps the session. The marker file may
                 // have been written.
-                if is_staging {
-                    region.switch_state_to_staging(RegionLeaderState::Dropping);
-                } else {
-                    region.switch_state_to_writable(RegionLeaderState::Dropping);
-                }
+                region.finish_operation(dropping);
             })?;
 
         region.stop().await;
         // Removes this region from region map to prevent other requests from accessing this region
         self.regions.remove_region(region_id);
+        // A dropped region takes its index files with it, so no window of it may admit a skip,
+        // and the owner must not stay in the registry until the capacity runs out.
+        if let Some(cache) = &self.series_index_cache {
+            cache.invalidate_owner(crate::series_index::cache::region_owner(region_id));
+        }
         self.series_index_task_state.cancel_instance(&region);
         self.series_index_task_state.forget_wake(region_id);
         self.granted_leases.remove(region_id);
@@ -228,10 +209,11 @@ where
 
     /// Cleans runtime state for a region that is no longer available to serve requests.
     pub(crate) async fn cleanup_dropped_region_runtime_state(&mut self, region_id: RegionId) {
-        self.fail_region_stalled_requests_as_not_found(&region_id);
-        // A successful flush may hand off DROP before queued ALTERs and edits resume.
+        for close in self.request_queue.take_closes(region_id) {
+            close.sender.send(Ok(0));
+        }
         // Reject their waiters here because the removed region has no next turn.
-        self.reject_region_requests_as_not_found(region_id);
+        self.retire_region_requests(region_id);
         // Notifies flush scheduler.
         self.flush_scheduler.on_region_dropped(region_id);
         // Notifies compaction scheduler.

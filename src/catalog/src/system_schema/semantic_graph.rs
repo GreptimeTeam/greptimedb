@@ -57,10 +57,11 @@ use session::context::QueryContextRef;
 use snafu::ResultExt;
 use store_api::storage::{ScanRequest, TableId};
 use table::TableRef;
-use table::metadata::TableInfo;
+use table::metadata::{FilterPushDownType, TableInfo};
 
 use crate::CatalogManager;
 use crate::error::{InternalSnafu, Result};
+use crate::system_schema::visibility::{bind_caller_scan, project_listing};
 use crate::system_schema::{SystemSchemaProviderInner, SystemTable, SystemTableRef, utils};
 
 pub type EntityGraphProviderRef = Arc<dyn EntityGraphProvider>;
@@ -104,11 +105,10 @@ pub struct TableEntityDeclaration {
 /// needs the catalog manager — so this late binding breaks the
 /// `catalog -> query` dependency cycle.
 ///
-/// `query_ctx` is the outer query's context, captured when the computed table
-/// is resolved: the derivation must read only sources that context may read
-/// and execute under it, inheriting the caller's permissions, cancellation and
-/// deadline (the RFC's derivation contract). `None` (context-less internal
-/// resolution) keeps the provider's default behaviour.
+/// SQL scans use the execution-time caller via `bind_caller_scan`. Direct stream
+/// scans use the resolution-time context. Derivation must respect the caller's
+/// permissions, cancellation and deadline. Only scans without a permission
+/// checker may omit the context.
 #[async_trait::async_trait]
 pub trait EntityGraphProvider: Send + Sync {
     /// Produces the entity registry (`semantic_entities`) rows for `catalog`.
@@ -141,8 +141,7 @@ pub trait EntityGraphProvider: Send + Sync {
 pub(crate) struct SemanticGraphTableProvider {
     catalog_name: String,
     catalog_manager: Weak<dyn CatalogManager>,
-    /// The resolving query's context; captured per resolution (the provider is
-    /// built on demand, never cached), so it cannot leak across sessions.
+    /// Fallback for direct stream scans.
     query_ctx: Option<QueryContextRef>,
 }
 
@@ -167,11 +166,30 @@ impl SemanticGraphTableProvider {
     }
 
     pub(crate) fn table_exists(name: &str) -> bool {
-        name == SEMANTIC_ENTITIES || name == SEMANTIC_RELATIONSHIPS
+        GraphTableKind::from_table_name(name).is_some()
     }
 
     pub(crate) fn table(&self, name: &str) -> Option<TableRef> {
-        self.build_table(name)
+        let kind = GraphTableKind::from_table_name(name)?;
+        let table = self.build_table(name)?;
+        let catalog_name = self.catalog_name.clone();
+        let catalog_manager = self.catalog_manager.clone();
+        Some(bind_caller_scan(
+            table,
+            self.query_ctx.clone(),
+            FilterPushDownType::Inexact,
+            move |ctx, mut request| {
+                let projection = request.projection.take();
+                let rows = SemanticGraphTable::new(
+                    kind,
+                    catalog_name.clone(),
+                    catalog_manager.clone(),
+                    ctx,
+                )
+                .to_stream(request)?;
+                project_listing(rows, projection)
+            },
+        ))
     }
 }
 
@@ -185,11 +203,7 @@ impl SystemSchemaProviderInner for SemanticGraphTableProvider {
     }
 
     fn system_table(&self, name: &str) -> Option<SystemTableRef> {
-        let kind = match name {
-            SEMANTIC_ENTITIES => GraphTableKind::Entities,
-            SEMANTIC_RELATIONSHIPS => GraphTableKind::Relationships,
-            _ => return None,
-        };
+        let kind = GraphTableKind::from_table_name(name)?;
         Some(Arc::new(SemanticGraphTable::new(
             kind,
             self.catalog_name.clone(),
@@ -333,6 +347,16 @@ enum GraphTableKind {
     Relationships,
 }
 
+impl GraphTableKind {
+    fn from_table_name(name: &str) -> Option<Self> {
+        match name {
+            SEMANTIC_ENTITIES => Some(Self::Entities),
+            SEMANTIC_RELATIONSHIPS => Some(Self::Relationships),
+            _ => None,
+        }
+    }
+}
+
 /// Forwarder for a computed entity-graph table.
 struct SemanticGraphTable {
     kind: GraphTableKind,
@@ -455,8 +479,112 @@ impl SystemTable for SemanticGraphTable {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use session::context::QueryContext;
+
     use super::*;
+
+    pub(crate) struct CallerGraph;
+
+    #[async_trait::async_trait]
+    impl EntityGraphProvider for CallerGraph {
+        async fn scan_entities(
+            &self,
+            _: &str,
+            request: ScanRequest,
+            ctx: Option<QueryContextRef>,
+        ) -> std::result::Result<Option<SendableRecordBatchStream>, BoxedError> {
+            use arrow::array::{StringArray, TimestampMillisecondArray, new_null_array};
+            use common_recordbatch::RecordBatches;
+
+            assert!(request.projection.is_none());
+            let schema = ENTITIES_SCHEMA.clone();
+            let arrow_schema = schema.arrow_schema().clone();
+            let mut columns = arrow_schema
+                .fields()
+                .iter()
+                .map(|f| new_null_array(f.data_type(), 1))
+                .collect::<Vec<_>>();
+            columns[0] = Arc::new(TimestampMillisecondArray::from(vec![0]));
+            columns[4] = Arc::new(StringArray::from(vec!["service"]));
+            columns[5] = Arc::new(StringArray::from(vec![ctx.unwrap().current_schema()]));
+            let batch = DfRecordBatch::try_new(arrow_schema, columns).unwrap();
+            let batch = RecordBatch::from_df_record_batch(schema.clone(), batch);
+            Ok(Some(
+                RecordBatches::try_new(schema, vec![batch])
+                    .unwrap()
+                    .as_stream(),
+            ))
+        }
+
+        async fn scan_relationships(
+            &self,
+            _: &str,
+            _: ScanRequest,
+            _: Option<QueryContextRef>,
+        ) -> std::result::Result<Option<SendableRecordBatchStream>, BoxedError> {
+            unreachable!()
+        }
+
+        fn table_declarations(&self, _: &TableInfo) -> Vec<TableEntityDeclaration> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_semantic_graph_execution_context_and_projection() {
+        use common_catalog::consts::DEFAULT_CATALOG_NAME;
+        use common_meta::kv_backend::memory::MemoryKvBackend;
+        use datafusion::prelude::{SessionConfig, SessionContext};
+        use table::table::adapter::DfTableProviderAdapter;
+
+        let backend = Arc::new(MemoryKvBackend::default());
+        let registry = cache::build_datanode_layered_cache_registry(backend.clone());
+        let manager = crate::kvbackend::KvBackendCatalogManagerBuilder::new(
+            Arc::new(crate::information_schema::NoopInformationExtension),
+            backend,
+            Arc::new(registry),
+        )
+        .build();
+        manager.set_entity_graph_provider(Arc::new(CallerGraph));
+        let planning = QueryContext::with(DEFAULT_CATALOG_NAME, "planning");
+        let table = manager
+            .table(
+                DEFAULT_CATALOG_NAME,
+                DEFAULT_PRIVATE_SCHEMA_NAME,
+                SEMANTIC_ENTITIES,
+                Some(&planning),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(table.requires_frontend_scan());
+        let plan = SessionContext::new()
+            .read_table(Arc::new(DfTableProviderAdapter::new(table)))
+            .unwrap()
+            .select_columns(&[ENTITY_ID_COLUMN])
+            .unwrap()
+            .into_unoptimized_plan();
+        for execution in ["execution_a", "execution_b"] {
+            let mut config = SessionConfig::new();
+            config.set_extension(Arc::new(QueryContext::with(
+                DEFAULT_CATALOG_NAME,
+                execution,
+            )));
+            let df = SessionContext::new_with_config(config)
+                .execute_logical_plan(plan.clone())
+                .await
+                .unwrap();
+            let batches = df.clone().collect().await.unwrap();
+            assert_eq!(batches[0].num_columns(), 1);
+            assert_eq!(
+                datatypes::arrow_array::string_array_value_at_index(batches[0].column(0), 0)
+                    .unwrap(),
+                execution
+            );
+            assert_eq!(df.count().await.unwrap(), 1);
+        }
+    }
 
     #[test]
     fn graph_tables_use_observed_at_as_time_index() {

@@ -30,7 +30,7 @@ SELECT * FROM test_alter_append_mode ORDER BY host, ts;
 +-------+-------------------------+------+
 
 -- Alter append_mode from false to true
-ALTER TABLE test_alter_append_mode SET 'append_mode' = 'true';
+ALTER TABLE test_alter_append_mode SET 'APPEND_MODE' = 'True';
 
 Affected Rows: 0
 

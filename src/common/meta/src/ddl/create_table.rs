@@ -200,7 +200,8 @@ impl CreateTableProcedure {
     ///
     /// Abort(non-retry):
     /// - TableName exists and `create_if_not_exists` is false.
-    /// - Failed to allocate [TableMetadata].
+    /// - Failed to allocate [TableMetadata] with a non-retryable error. A retryable error, such
+    ///   as a Kafka timeout while allocating WAL options, retries this step.
     pub(crate) async fn on_prepare(&mut self) -> Result<Status> {
         let table_id = self
             .executor
@@ -354,19 +355,12 @@ impl CreateTableProcedure {
             return Ok(vec![]);
         }
 
-        let mut opening_region_guards = Vec::with_capacity(opening_regions.len());
-
-        for (region_id, datanode_id, role) in opening_regions {
-            let guard = context
-                .memory_region_keeper
-                .register_with_role(datanode_id, region_id, role)
-                .context(error::RegionOperatingRaceSnafu {
-                    region_id,
-                    peer_id: datanode_id,
-                })?;
-            opening_region_guards.push(guard);
-        }
-        Ok(opening_region_guards)
+        context
+            .memory_region_keeper
+            .register_regions(opening_regions)
+            .map_err(|(peer_id, region_id)| {
+                error::RegionOperatingRaceSnafu { peer_id, region_id }.build()
+            })
     }
 
     pub fn set_allocated_metadata(

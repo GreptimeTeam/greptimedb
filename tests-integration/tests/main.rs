@@ -15,6 +15,7 @@
 #![recursion_limit = "256"]
 
 mod admin_function_event;
+mod alter_table;
 mod build_series_index;
 mod copy_database_schema_evolution;
 mod database_ddl_event;
@@ -31,6 +32,7 @@ mod gc_event;
 mod json2;
 mod jsonbench;
 mod metadata_aggr;
+mod metric_column_ids;
 #[macro_use]
 mod sql;
 #[macro_use]

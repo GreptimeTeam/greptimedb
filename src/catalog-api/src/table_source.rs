@@ -238,9 +238,14 @@ pub fn is_tql_discoverable(table: &TableRef) -> bool {
     if schema.timestamp_column().is_none() {
         return false;
     }
-    // The route names each series by its table, so a key column called `__name__` has no label to
-    // be read as.
-    if meta.row_key_column_names().any(|name| name == "__name__") {
+    // Match the tag and field restrictions in `try_to_named_series_scan`. A refused
+    // source would fail the entire selector, including its other matching tables.
+    let reserved = |name: &str| {
+        name == "__name__"
+            || store_api::metric_engine_consts::is_metric_engine_internal_column(name)
+            || store_api::storage::consts::is_internal_column(name)
+    };
+    if meta.row_key_column_names().any(|name| reserved(name)) {
         return false;
     }
     // One value kind per statement: only numeric fields read as the `Float64` it folds.
@@ -249,7 +254,7 @@ pub fn is_tql_discoverable(table: &TableRef) -> bool {
         let Some(column) = schema.column_schema_by_name(name) else {
             return false;
         };
-        if !column.data_type.is_numeric() {
+        if reserved(name) || !column.data_type.is_numeric() {
             return false;
         }
         has_field = true;
