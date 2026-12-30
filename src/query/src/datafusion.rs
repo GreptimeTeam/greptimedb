@@ -362,56 +362,20 @@ impl DatafusionQueryEngine {
             })
         }
 
-        /// Whether `expr` holds a subquery anywhere: an uncorrelated scalar subquery, an
-        /// `IN (SELECT ...)`, an `EXISTS`, or a set comparison.
-        ///
-        /// The remote join runs once per probe region, so a subquery in its condition would run
-        /// once per region: every region would scan the subquery's tables again, and the regions
-        /// could compare against different values. `Expr::is_volatile` does not look into a
-        /// subquery's plan, so this is checked separately.
-        fn contains_subquery(expr: &datafusion_expr::Expr) -> bool {
-            let mut found = false;
-            let _ = expr.apply(|expr| {
-                if matches!(
+        // Subqueries would run once per probe region. Check every expression in the
+        // remote join and in each projection or aggregate added to it for codec loss too.
+        fn unsafe_regional_expr(expr: &datafusion_expr::Expr) -> bool {
+            use datafusion_expr::Expr;
+            expr.exists(|expr| {
+                Ok(matches!(
                     expr,
-                    datafusion_expr::Expr::ScalarSubquery(_)
-                        | datafusion_expr::Expr::InSubquery(_)
-                        | datafusion_expr::Expr::Exists(_)
-                        | datafusion_expr::Expr::SetComparison(_)
-                ) {
-                    found = true;
-                    Ok(datafusion_common::tree_node::TreeNodeRecursion::Stop)
-                } else {
-                    Ok(datafusion_common::tree_node::TreeNodeRecursion::Continue)
-                }
-            });
-            found
-        }
-
-        /// Whether any expression of `plan` holds a subquery, including the plans nested in its
-        /// subquery expressions.
-        ///
-        /// Every expression of a plan that crosses the distributed boundary runs once per probe
-        /// region, which is why the whole remote template is checked, not only its join
-        /// condition: a subquery in a probe projection or filter would run once per region too,
-        /// and the regions could compute different values for the same row.
-        fn plan_contains_subquery(plan: &LogicalPlan) -> bool {
-            let mut found = false;
-            let _ = plan.apply_with_subqueries(|node| {
-                if found {
-                    return Ok(datafusion_common::tree_node::TreeNodeRecursion::Stop);
-                }
-                let _ = node.apply_expressions(|expr| {
-                    if contains_subquery(expr) {
-                        found = true;
-                        Ok(datafusion_common::tree_node::TreeNodeRecursion::Stop)
-                    } else {
-                        Ok(datafusion_common::tree_node::TreeNodeRecursion::Continue)
-                    }
-                });
-                Ok(datafusion_common::tree_node::TreeNodeRecursion::Continue)
-            });
-            found
+                    Expr::ScalarSubquery(_)
+                        | Expr::InSubquery(_)
+                        | Expr::Exists(_)
+                        | Expr::SetComparison(_)
+                ) || unsafe_substrait_value(expr))
+            })
+            .unwrap_or(true)
         }
 
         /// Collects the joins of `plan` a broadcast stage can serve, in traversal order: every
@@ -452,8 +416,8 @@ impl DatafusionQueryEngine {
                 && !join
                     .on
                     .iter()
-                    .any(|(left, right)| contains_subquery(left) || contains_subquery(right))
-                && !join.filter.as_ref().is_some_and(contains_subquery)
+                    .any(|(left, right)| unsafe_regional_expr(left) || unsafe_regional_expr(right))
+                && !join.filter.as_ref().is_some_and(unsafe_regional_expr)
                 && !join.on.is_empty()
                 && let Some(left) = strip_merge_scan(&join.left)
                 && let Some(right) = strip_merge_scan(&join.right)
@@ -516,6 +480,40 @@ impl DatafusionQueryEngine {
                     ))
                 })
                 .collect()
+        }
+
+        // The codec restores scalar timestamp zones, not zones inside nested values. A folded
+        // container also hides interval values from the scalar seconds range check.
+        fn unsafe_substrait_value(expr: &datafusion_expr::Expr) -> bool {
+            use arrow_schema::{DataType, IntervalUnit};
+            use datafusion_common::ScalarValue;
+            use datafusion_expr::Expr;
+
+            fn unsafe_field(ty: &DataType) -> bool {
+                match ty {
+                    DataType::Timestamp(_, Some(zone)) => zone.as_ref() != "UTC",
+                    DataType::Interval(IntervalUnit::MonthDayNano) => true,
+                    DataType::List(f)
+                    | DataType::LargeList(f)
+                    | DataType::FixedSizeList(f, _)
+                    | DataType::ListView(f)
+                    | DataType::LargeListView(f)
+                    | DataType::Map(f, _) => unsafe_field(f.data_type()),
+                    DataType::Struct(fields) => fields.iter().any(|f| unsafe_field(f.data_type())),
+                    DataType::Dictionary(_, value) => unsafe_field(value),
+                    _ => ty.is_nested(),
+                }
+            }
+            let ty = match expr {
+                Expr::Literal(ScalarValue::IntervalMonthDayNano(Some(interval)), _) => {
+                    return i32::try_from(interval.nanoseconds / 1_000_000_000).is_err();
+                }
+                Expr::Literal(value, _) => value.data_type(),
+                Expr::Cast(cast) => cast.field.data_type().clone(),
+                Expr::TryCast(cast) => cast.field.data_type().clone(),
+                _ => return false,
+            };
+            (ty.is_nested() || matches!(ty, DataType::Dictionary(_, _))) && unsafe_field(&ty)
         }
 
         /// Whether the pinned Substrait consumer of the regions decodes `plan` into a join that
@@ -589,16 +587,25 @@ impl DatafusionQueryEngine {
             {
                 return false;
             }
-            if !matches!(plan, LogicalPlan::Aggregate(_)) {
-                return true;
-            }
             // The frontend merges state fields by name, so the decoded aggregate template has to
             // coerce into the schema the frontend expects.
             let Ok(analyzed) = TypeCoercion::new().analyze(decoded, ctx.state().config_options())
             else {
                 return false;
             };
+            if !matches!(plan, LogicalPlan::Aggregate(_)) {
+                return true;
+            }
+            // Decoding a renamed nested state can insert a CAST in the aggregate list.
+            // Its schema matches, but physical planning requires a bare aggregate or alias.
+            let LogicalPlan::Aggregate(aggregate) = &analyzed else {
+                return false;
+            };
             analyzed.schema().as_arrow() == plan.schema().as_arrow()
+                && aggregate
+                    .aggr_expr
+                    .iter()
+                    .all(|expr| common_function::aggrs::aggr_wrapper::get_aggr_func(expr).is_some())
         }
 
         if !ctx
@@ -628,39 +635,13 @@ impl DatafusionQueryEngine {
             use datafusion_expr::expr::NullTreatment;
             use datafusion_expr::{Aggregate, Projection};
 
-            /// Whether `expr` holds a value the pinned Substrait codec would change on its way
-            /// to the regions: an `IntervalMonthDayNano` literal whose
-            /// `nanoseconds / 1_000_000_000` does not fit the producer's `i32` seconds field.
-            fn uses_unsafe_substrait_expr(expr: &datafusion_expr::Expr) -> bool {
-                let mut found = false;
-                let _ = expr.apply(|node| {
-                    let unsafe_substrait = match node {
-                        datafusion_expr::Expr::Literal(value, _) => matches!(
-                            value,
-                            datafusion_common::ScalarValue::IntervalMonthDayNano(Some(
-                                interval
-                            )) if i32::try_from(interval.nanoseconds / 1_000_000_000).is_err()
-                        ),
-                        _ => false,
-                    };
-                    if unsafe_substrait {
-                        found = true;
-                        return Ok(datafusion_common::tree_node::TreeNodeRecursion::Stop);
-                    }
-                    Ok(datafusion_common::tree_node::TreeNodeRecursion::Continue)
-                });
-                found
-            }
-
             /// Whether `exprs` may run in the regions with the aggregate: no volatile function,
-            /// no subquery, no async UDF, whose side effect would be hidden from the broadcast
-            /// fallback, and nothing the pinned Substrait codec changes.
+            /// no subquery, no async UDF whose side effect would be hidden from the broadcast fallback.
             fn safe_regional_exprs(exprs: &[datafusion_expr::Expr]) -> bool {
                 exprs.iter().all(|expr| {
                     !expr.is_volatile()
-                        && !contains_subquery(expr)
+                        && !unsafe_regional_expr(expr)
                         && !calls_async_udf_in_expr(expr)
-                        && !uses_unsafe_substrait_expr(expr)
                 })
             }
 
@@ -689,14 +670,21 @@ impl DatafusionQueryEngine {
                 .group_expr
                 .iter()
                 .any(|expr| matches!(expr, datafusion_expr::Expr::GroupingSet(_)));
-            let ignores_nulls = aggregate.aggr_expr.iter().any(|expr| {
+            let unsupported_state = aggregate.aggr_expr.iter().any(|expr| {
                 get_aggr_func(expr).is_some_and(|func| {
+                    // Grouped corr and HLL states differ from the row-wise merger's format.
+                    // Percentile's merger consumes only the first state of a batch.
                     func.params.null_treatment == Some(NullTreatment::IgnoreNulls)
+                        || (!aggregate.group_expr.is_empty()
+                            && matches!(
+                                func.func.name(),
+                                "corr" | "approx_distinct" | "percentile_cont"
+                            ))
                 })
             });
             if aggregate.aggr_expr.is_empty()
                 || has_grouping_set
-                || ignores_nulls
+                || unsupported_state
                 || !is_all_aggr_exprs_steppable(&aggregate.aggr_expr)
                 || !orders_by_columns(&aggregate.aggr_expr)
                 || !safe_regional_exprs(&aggregate.group_expr)
@@ -885,7 +873,9 @@ impl DatafusionQueryEngine {
             // filter would run once per region too, and the regions could compute different values
             // for the same row. The build side is evaluated once, on the frontend, and is already
             // the data slot here.
-            if plan_contains_subquery(&remote_input) {
+            if remote_input
+                .exists(|node| Ok(node.expressions().iter().any(unsafe_regional_expr)))?
+            {
                 continue;
             }
             // The regions run `remote_input`; its only table scan is the probe fragment, so the
@@ -6516,6 +6506,16 @@ mod tests {
         });
         for (name, filter, rewritten) in [
             ("similar to", similar_to, false),
+            (
+                "overflowing interval",
+                lit(ScalarValue::new_interval_mdn(
+                    0,
+                    0,
+                    (1i64 << 32) * 1_000_000_000,
+                ))
+                .gt(lit(ScalarValue::new_interval_mdn(0, 0, 0))),
+                false,
+            ),
             ("plain comparison", col("probe.number").gt(lit(1i64)), true),
         ] {
             let plan = merge_scan_join_plan_with_filter(Some(filter));
@@ -6755,7 +6755,9 @@ mod tests {
             .downcast_ref::<DatafusionQueryEngine>()
             .unwrap();
 
-        use datafusion::functions_aggregate::expr_fn::{avg, count, count_distinct, last_value};
+        use datafusion::functions_aggregate::expr_fn::{
+            approx_distinct, avg, corr, count, count_distinct, last_value, min, percentile_cont,
+        };
         use datafusion_expr::expr::NullTreatment;
         use datafusion_expr::{Expr, GroupingSet};
 
@@ -6797,7 +6799,45 @@ mod tests {
             datafusion_functions::datetime::date_part().call(vec![lit("hour"), value])
         };
         let unary_log = |value: Expr| datafusion_functions::math::log().call(vec![value]);
+        let interval = ScalarValue::new_interval_mdn(0, 0, (1i64 << 32) * 1_000_000_000);
+        let list = |v: ScalarValue| {
+            lit(ScalarValue::List(ScalarValue::new_list_nullable(
+                std::slice::from_ref(&v),
+                &v.data_type(),
+            )))
+        };
+        let grouped = |expr| aggregate(vec![col("build.host")], vec![expr]);
         let cases = [
+            (
+                "corr",
+                grouped(corr(col("probe.number"), col("build.number"))),
+            ),
+            (
+                "approx_distinct",
+                grouped(approx_distinct(col("probe.number"))),
+            ),
+            (
+                "percentile_cont",
+                grouped(percentile_cont(
+                    col("probe.number").sort(true, false),
+                    lit(0.5f64),
+                )),
+            ),
+            ("nested interval", grouped(count(list(interval)))),
+            (
+                "nested timestamp",
+                grouped(count(list(ScalarValue::TimestampSecond(
+                    Some(1),
+                    Some("+08:00".into()),
+                )))),
+            ),
+            (
+                "renamed struct state",
+                grouped(min(lit(ScalarValue::from(vec![(
+                    "v",
+                    ScalarValue::Int32(Some(0)),
+                )])))),
+            ),
             (
                 "distinct",
                 aggregate(

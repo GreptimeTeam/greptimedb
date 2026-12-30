@@ -345,6 +345,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn values_roundtrip_keeps_timestamp_zone_and_local_hour() {
+        let context = SessionContext::new();
+        let ty = DataType::Timestamp(TimeUnit::Nanosecond, Some("+08:00".into()));
+        let local = lit("1970-01-01 08:00:01.002");
+        for ts in [
+            lit(ScalarValue::TimestampNanosecond(
+                Some(1_002_000_000),
+                Some("+08:00".into()),
+            )),
+            Expr::Cast(Cast::new(Box::new(local.clone()), ty.clone())),
+            datafusion::functions::core::arrow_cast().call(vec![local, lit(ty.to_string())]),
+        ] {
+            let hour = date_part().call(vec![lit("hour"), ts.clone()]);
+            let values = LogicalPlanBuilder::values(vec![vec![ts, hour]])
+                .unwrap()
+                .build()
+                .unwrap();
+            let decoded = substrait_roundtrip(&context, &values).await;
+            let twice = substrait_roundtrip(&context, &decoded).await;
+            for plan in [values, decoded, twice] {
+                assert_eq!(
+                    execute_single_row(&context, plan).await,
+                    (ty.clone(), 1_002_000_000, 8)
+                );
+            }
+        }
+        let invalid = Expr::TryCast(TryCast::new(Box::new(lit("not a timestamp")), ty.clone()));
+        let values = LogicalPlanBuilder::values(vec![vec![invalid]])
+            .unwrap()
+            .build()
+            .unwrap();
+        let decoded = substrait_roundtrip(&context, &values).await;
+        let batch = execute_single_batch(&context, decoded).await;
+        assert_eq!(batch.schema().field(0).data_type(), &ty);
+        assert!(batch.column(0).is_null(0));
+    }
+
+    #[tokio::test]
     async fn timestamp_timezone_cast_roundtrip_preserves_value_and_local_hour() {
         let table_name = "local_timestamp_input";
         // Wall clock 08:00:01.002: the +08:00 cast shifts the raw value to 1002 ms in nanoseconds.

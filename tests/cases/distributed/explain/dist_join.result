@@ -917,6 +917,100 @@ GROUP BY b.b_key;
 | 10    | 176.5   |
 +-------+---------+
 
+-- Both probe regions contribute to the same group. Their partial states are not
+-- interchangeable with the row-wise merger's inputs for these functions.
+-- SQLNESS PROTOCOL MYSQL
+SELECT b.b_key, ROUND(CORR(p.p_id, p.p_val), 5) AS r,
+       APPROX_DISTINCT(p.p_id) AS ids,
+       PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY p.p_id) AS p50,
+       PERCENTILE_CONT(0.9) WITHIN GROUP (ORDER BY p.p_id) AS p90
+FROM dist_join_probe p INNER JOIN dist_join_build b ON p.p_key = b.b_key
+WHERE p.p_id < 200 AND p.p_key = 10
+GROUP BY b.b_key;
+
++-------+---------+-----+-----+-----+
+| b_key | r       | ids | p50 | p90 |
++-------+---------+-----+-----+-----+
+| 10    | 0.27857 | 4   | 4   | 101 |
++-------+---------+-----+-----+-----+
+
+-- The dynamic index keeps the folded list in the plan. Reading the first
+-- element on key 1 must retain its +08:00 zone and the full interval seconds.
+-- SQLNESS PROTOCOL MYSQL
+SELECT b.b_key,
+       AVG(date_part('hour', (make_array(
+           arrow_cast('1970-01-01 08:00:01.002', 'Timestamp(Nanosecond, Some("+08:00"))'),
+           arrow_cast('1970-01-01 09:00:01.002', 'Timestamp(Nanosecond, Some("+08:00"))')
+       ))[b.b_id])) AS avg_hour,
+       MIN(p.ts + (make_array(INTERVAL '4294967296' SECOND, INTERVAL '1' SECOND))[b.b_id]) AS shifted_ts
+FROM dist_join_probe p INNER JOIN dist_join_build b ON p.p_key = b.b_key
+WHERE p.p_id < 200 AND p.p_key = 10
+GROUP BY b.b_key;
+
++-------+----------+-------------------------+
+| b_key | avg_hour | shifted_ts              |
++-------+----------+-------------------------+
+| 10    | 8.5      | 1970-01-01 00:00:02.001 |
++-------+----------+-------------------------+
+
+-- The interval belongs to the join itself, so retrying just the join remotely
+-- would still truncate its seconds to zero and lose all eight rows.
+-- SQLNESS PROTOCOL MYSQL
+SELECT COUNT(*) AS matches
+FROM dist_join_probe p INNER JOIN dist_join_build b
+ON p.p_key = b.b_key AND p.ts + INTERVAL '4294967296' SECOND > b.ts + INTERVAL '1000' SECOND
+WHERE p.p_id < 200 AND p.p_key = 10;
+
++---------+
+| matches |
++---------+
+| 8       |
++---------+
+
+-- Decoding the folded struct as {c0: 0} instead of {v: 0} would require an
+-- unsupported cast around the remote state function.
+-- SQLNESS PROTOCOL MYSQL
+SELECT b.b_key, MIN(named_struct('v', CAST(0 AS INT))) AS s
+FROM dist_join_probe p INNER JOIN dist_join_build b ON p.p_key = b.b_key
+WHERE p.p_id < 200 AND p.p_key = 10
+GROUP BY b.b_key;
+
++-------+-------+
+| b_key | s     |
++-------+-------+
+| 10    | {v:0} |
++-------+-------+
+
+-- A bare join must pass type coercion even after aggregate pushdown is rejected.
+-- SQLNESS PROTOCOL MYSQL
+SELECT AVG(p.p_val + b.b_val) AS avg_val
+FROM dist_join_probe p INNER JOIN dist_join_build b
+ON p.p_key = b.b_key AND (CASE WHEN p.p_val > 650 THEN named_struct('v', p.p_val)
+                              ELSE named_struct('v', CAST(0 AS INT)) END)['v'] > b.b_val
+WHERE p.p_id < 200 AND p.p_key = 10;
+
++---------+
+| avg_val |
++---------+
+| 701.5   |
++---------+
+
+-- The same filter also needs preflight when there is no aggregate to split.
+-- SQLNESS PROTOCOL MYSQL
+SELECT p.p_id, b.b_id
+FROM dist_join_probe p INNER JOIN dist_join_build b
+ON p.p_key = b.b_key AND (CASE WHEN p.p_val > 650 THEN named_struct('v', p.p_val)
+                              ELSE named_struct('v', CAST(0 AS INT)) END)['v'] > b.b_val
+WHERE p.p_id < 200 AND p.p_key = 10
+ORDER BY p.p_id, b.b_id;
+
++------+------+
+| p_id | b_id |
++------+------+
+| 6    | 1    |
+| 6    | 2    |
++------+------+
+
 DROP TABLE dist_join_probe;
 
 Affected Rows: 0

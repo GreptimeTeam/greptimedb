@@ -25,9 +25,9 @@ use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::execution::{FunctionRegistry, SessionStateBuilder};
 use datafusion::optimizer::AnalyzerRule;
 use datafusion::prelude::SessionConfig;
-use datafusion_common::ScalarValue;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion_expr::{Expr, LogicalPlan, lit};
+use datafusion_common::{DFSchema, ScalarValue};
+use datafusion_expr::{Cast, Expr, LogicalPlan, Projection, lit};
 use datafusion_substrait::logical_plan::consumer::{
     SubstraitConsumer, from_substrait_plan, from_substrait_plan_with_consumer,
 };
@@ -151,7 +151,7 @@ fn rewrite_timezone_casts(plan: LogicalPlan, state: &SessionState) -> Result<Log
     let arrow_cast = state.udf("arrow_cast").context(EncodeDfPlanSnafu)?;
     let arrow_try_cast = state.udf("arrow_try_cast").context(EncodeDfPlanSnafu)?;
     plan.transform_up_with_subqueries(|plan| {
-        plan.map_expressions(|expr| {
+        let rewritten = plan.map_expressions(|expr| {
             expr.transform_up(|expr| {
                 if !needs_timezone_rewrite(&expr) {
                     return Ok(Transformed::no(expr));
@@ -176,7 +176,58 @@ fn rewrite_timezone_casts(plan: LogicalPlan, state: &SessionState) -> Result<Log
                 };
                 Ok(Transformed::yes(rewritten))
             })
-        })
+        })?;
+        // VALUES carries both expressions and a schema. The wire schema decodes zoned
+        // timestamps as UTC, so make each cell emit UTC after evaluating it in its own
+        // zone. Restore the declared zone above the relation, keeping the same instant.
+        let LogicalPlan::Values(mut values) = rewritten.data else {
+            return Ok(rewritten);
+        };
+        if !has_zoned_fields(&values.schema) {
+            return Ok(Transformed::new(
+                LogicalPlan::Values(values),
+                rewritten.transformed,
+                rewritten.tnr,
+            ));
+        }
+        let original = Arc::clone(&values.schema);
+        let mut fields = Vec::new();
+        let mut projection = Vec::new();
+        for (i, (qualifier, field)) in original.iter().enumerate() {
+            let column = Expr::Column(datafusion_common::Column::new(
+                qualifier.cloned(),
+                field.name(),
+            ));
+            let mut output = Arc::clone(field);
+            if let DataType::Timestamp(unit, Some(zone)) = field.data_type()
+                && is_non_utc_timezone(zone)
+            {
+                let utc = DataType::Timestamp(*unit, Some("UTC".into()));
+                for row in &mut values.values {
+                    let cell = row.get_mut(i).ok_or_else(|| {
+                        datafusion_common::plan_datafusion_err!("VALUES row missing column {i}")
+                    })?;
+                    let expr = std::mem::replace(cell, lit(ScalarValue::Null));
+                    *cell = Expr::Cast(Cast::new(Box::new(expr), utc.clone()));
+                }
+                output = Arc::new(field.as_ref().clone().with_data_type(utc));
+                projection.push(arrow_cast.call(vec![column, lit(field.data_type().to_string())]));
+            } else {
+                projection.push(column);
+            }
+            fields.push((qualifier.cloned(), output));
+        }
+        values.schema = Arc::new(DFSchema::new_with_metadata(
+            fields,
+            original.metadata().clone(),
+        )?);
+        Ok(Transformed::yes(LogicalPlan::Projection(
+            Projection::try_new_with_schema(
+                projection,
+                Arc::new(LogicalPlan::Values(values)),
+                original,
+            )?,
+        )))
     })
     .map(|transformed| transformed.data)
     .context(EncodeDfPlanSnafu)
@@ -223,9 +274,22 @@ fn needs_timezone_rewrite(expr: &Expr) -> bool {
     }
 }
 
+fn has_zoned_fields(schema: &DFSchema) -> bool {
+    schema
+        .fields()
+        .iter()
+        .any(|f| is_non_utc_timestamp(f.data_type()))
+}
+
 fn has_timezone_rewrite(plan: &LogicalPlan) -> datafusion_common::Result<bool> {
     let mut found = false;
     plan.apply_with_subqueries(|node| {
+        if let LogicalPlan::Values(values) = node
+            && has_zoned_fields(&values.schema)
+        {
+            found = true;
+            return Ok(TreeNodeRecursion::Stop);
+        }
         node.apply_expressions(|expr| {
             expr.apply(|expr| {
                 if needs_timezone_rewrite(expr) {
