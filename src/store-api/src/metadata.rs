@@ -127,7 +127,7 @@ impl ColumnMetadata {
     }
 }
 
-#[cfg_attr(doc, aquamarine::aquamarine)]
+#[cfg_attr(all(doc, feature = "docs"), aquamarine::aquamarine)]
 /// General static metadata of a region.
 ///
 /// This struct implements [Serialize] and [Deserialize] traits.

@@ -6,13 +6,15 @@ license.workspace = true
 
 [features]
 enterprise = ["datatypes/enterprise"]
+# Renders the mermaid diagrams in rustdoc (aquamarine is only used under `cfg(doc)`).
+docs = ["dep:aquamarine"]
 
 [lints]
 workspace = true
 
 [dependencies]
 api.workspace = true
-aquamarine.workspace = true
+aquamarine = { workspace = true, optional = true }
 async-stream.workspace = true
 async-trait.workspace = true
 base64.workspace = true

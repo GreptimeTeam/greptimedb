@@ -319,7 +319,7 @@ pub(crate) enum ManifestTarget {
 /// }
 /// RegionCheckpoint o-- RegionManifest
 /// ```
-#[cfg_attr(doc, aquamarine::aquamarine)]
+#[cfg_attr(all(doc, feature = "docs"), aquamarine::aquamarine)]
 #[derive(Debug)]
 pub struct RegionManifestManager {
     file_metadata_interner: FileMetadataInternerRef,

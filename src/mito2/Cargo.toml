@@ -6,18 +6,20 @@ license.workspace = true
 
 [features]
 default = []
-test = ["common-test-util", "rstest_reuse", "rskafka"]
+test = ["common-test-util", "rstest_reuse", "rskafka", "dep:dotenv"]
 testing = ["test"]
 test-shared-fs-region-migration = []
 enterprise = ["datatypes/enterprise", "store-api/enterprise"]
 hdfs-object-store = ["object-store/hdfs-object-store"]
+# Renders the mermaid diagrams in rustdoc (aquamarine is only used under `cfg(doc)`).
+docs = ["dep:aquamarine"]
 
 [lints]
 workspace = true
 
 [dependencies]
 api.workspace = true
-aquamarine.workspace = true
+aquamarine = { workspace = true, optional = true }
 arrow-schema.workspace = true
 arrow-select.workspace = true
 async-channel = "1.9"
@@ -51,7 +53,7 @@ datafusion-common.workspace = true
 datafusion-expr.workspace = true
 datatypes.workspace = true
 derive_more.workspace = true
-dotenv.workspace = true
+dotenv = { workspace = true, optional = true }
 either.workspace = true
 futures.workspace = true
 greptime-proto.workspace = true

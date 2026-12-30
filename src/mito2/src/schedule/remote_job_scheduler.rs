@@ -38,7 +38,7 @@ use crate::series_index::{SeriesIndexMergeJob, SeriesIndexMergeOutput};
 
 pub type RemoteJobSchedulerRef = Arc<dyn RemoteJobScheduler>;
 
-#[cfg_attr(doc, aquamarine::aquamarine)]
+#[cfg_attr(all(doc, feature = "docs"), aquamarine::aquamarine)]
 /// RemoteJobScheduler is a trait that defines the API to schedule remote jobs.
 /// For example, a compaction job can be scheduled remotely as the following workflow:
 /// ```mermaid
