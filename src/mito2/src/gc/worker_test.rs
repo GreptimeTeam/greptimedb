@@ -27,7 +27,8 @@ use common_time::Timestamp;
 use futures::TryStreamExt;
 use object_store::layers::mock::{
     Buffer, Error as MockError, ErrorKind, Metadata, MockDeleterFactory, MockLayer,
-    MockLayerBuilder, MockWriterFactory, OpDelete, Result as MockResult, oio,
+    MockLayerBuilder, MockWriterFactory, OpDelete, Result as MockResult,
+    Timestamp as ObjectTimestamp, oio,
 };
 use object_store::{Entry, ObjectStore, services};
 use store_api::metadata::RegionMetadataRef;
@@ -337,7 +338,6 @@ async fn test_gc_keeps_sst_across_index_versions(
             .worker
             .list_to_be_deleted_files(
                 region_id,
-                false,
                 &HashMap::new(),
                 &tmp_refs,
                 env.removed_files.clone(),
@@ -381,7 +381,6 @@ async fn test_gc_reference_protects_parquet_and_only_its_index(
         .worker
         .list_to_be_deleted_files(
             env.meta.region_id,
-            false,
             &manifest_refs,
             &tmp_refs,
             env.removed_files.clone(),
@@ -1424,7 +1423,6 @@ async fn test_narthex_artifact_gc_inventory_and_references() {
     ] {
         let DeletableFiles { files: delete, .. } = env.worker.filter_deletable_files(
             region_id,
-            false,
             entries.clone(),
             &manifest,
             &readers,
@@ -1443,7 +1441,6 @@ async fn test_narthex_artifact_gc_inventory_and_references() {
         ..
     } = env.worker.filter_deletable_files(
         region_id,
-        false,
         entries,
         &HashMap::from([(id, None), (samples_id, None)]),
         &HashSet::new(),
@@ -1498,7 +1495,6 @@ async fn test_fast_gc_reclaims_narthex_generations_by_id() {
         .worker
         .list_to_be_deleted_files(
             region_id,
-            false,
             &HashMap::new(),
             &HashSet::new(),
             removed_files,
@@ -1927,7 +1923,6 @@ async fn test_narthex_artifact_gc_deletes_listed_parts_only() {
         .worker
         .list_to_be_deleted_files(
             region_id,
-            false,
             &HashMap::new(),
             &HashSet::new(),
             removed_files.clone(),
@@ -1972,7 +1967,6 @@ async fn test_narthex_artifact_gc_deletes_listed_parts_only() {
         .worker
         .list_to_be_deleted_files(
             region_id,
-            false,
             &HashMap::new(),
             &HashSet::new(),
             removed_files,
@@ -2043,7 +2037,6 @@ async fn test_narthex_pending_keeps_unjudged_parts_in_write_cache() {
     } = worker
         .list_to_be_deleted_files(
             region_id,
-            false,
             &HashMap::new(),
             &HashSet::new(),
             removed_files,
@@ -2136,7 +2129,6 @@ async fn test_narthex_artifact_gc_keeps_unreferenced_subdirectory_of_live_artifa
         deferred_unknown,
     } = env.worker.filter_deletable_files(
         region_id,
-        false,
         entries.clone(),
         &HashMap::from([(live_id, None)]),
         &HashSet::new(),
@@ -2165,7 +2157,6 @@ async fn test_narthex_artifact_gc_keeps_unreferenced_subdirectory_of_live_artifa
         ..
     } = env.worker.filter_deletable_files(
         region_id,
-        false,
         entries,
         &HashMap::new(),
         &HashSet::new(),
@@ -2217,11 +2208,10 @@ async fn test_narthex_artifact_gc_requires_age_for_every_object() {
     let unknown = write_and_list_entry(&memory, &second).await;
     let threshold = chrono::Utc::now() + chrono::Duration::days(1);
     assert!(should_delete_file(
-        false, false, false, false, false, &old, threshold
+        false, false, false, false, &old, threshold
     ));
     let DeletableFiles { files: delete, .. } = env.worker.filter_deletable_files(
         env.meta.region_id,
-        false,
         vec![old, unknown],
         &HashMap::new(),
         &HashSet::new(),
@@ -2581,10 +2571,12 @@ impl RegionHook for GcCountingHook {
 async fn test_gc_removes_dropped_region_dir_after_last_sst() {
     use store_api::region_request::RegionDropRequest;
 
-    let mut env = TestEnv::new().await;
-    env = env.with_file_ref_manager(Arc::new(
-        crate::sst::file_ref::FileReferenceManager::with_gc_enabled(None, true),
-    ));
+    let mut env = TestEnv::new()
+        .await
+        .with_mock_layer(aged_mock_layer(|_| true))
+        .with_file_ref_manager(Arc::new(
+            crate::sst::file_ref::FileReferenceManager::with_gc_enabled(None, true),
+        ));
     let engine = env
         .create_engine(MitoConfig {
             gc: GcConfig {
@@ -2669,6 +2661,184 @@ async fn test_gc_removes_dropped_region_dir_after_last_sst() {
     }
 }
 
+type AgePredicate = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// Reports matching objects' last-modified time as past the unknown-file TTL.
+struct AgingLister {
+    inner: oio::Lister,
+    is_old: AgePredicate,
+    old: ObjectTimestamp,
+}
+
+impl oio::List for AgingLister {
+    async fn next(&mut self) -> MockResult<Option<oio::Entry>> {
+        let Some(entry) = self.inner.next().await? else {
+            return Ok(None);
+        };
+        if !entry.metadata().is_file() || !(self.is_old)(entry.path()) {
+            return Ok(Some(entry));
+        }
+        let (path, metadata) = entry.into_parts();
+        let mut builder = metadata.into_builder();
+        builder.last_modified(self.old);
+        Ok(Some(oio::Entry::new(&path, builder.build())))
+    }
+}
+
+fn aged_timestamp() -> ObjectTimestamp {
+    ObjectTimestamp::from_millisecond(
+        (chrono::Utc::now() - chrono::Duration::hours(25)).timestamp_millis(),
+    )
+    .unwrap()
+}
+
+fn aged_mock_layer(is_old: impl Fn(&str) -> bool + Send + Sync + 'static) -> MockLayer {
+    let is_old: AgePredicate = Arc::new(is_old);
+    let old = aged_timestamp();
+    MockLayerBuilder::default()
+        .lister_factory(Arc::new(move |_, _, inner| -> oio::Lister {
+            Box::new(AgingLister {
+                inner,
+                is_old: is_old.clone(),
+                old,
+            })
+        }))
+        .build()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn test_gc_dropped_region_keeps_young_unknown_sst_and_index_until_default_ttl_expires() {
+    let expire = Arc::new(AtomicBool::new(false));
+    let expire_factory = expire.clone();
+    let old_parquet_id = FileId::random();
+    let old_parquet_name = location::sst_file_name(old_parquet_id);
+    let mock_layer = aged_mock_layer(move |path| {
+        path.ends_with(&old_parquet_name) || expire_factory.load(Ordering::Relaxed)
+    });
+    let mut env = TestEnv::new().await.with_mock_layer(mock_layer);
+    let engine = env
+        .create_engine(MitoConfig {
+            gc: GcConfig {
+                enable: true,
+                lingering_time: None,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1024, 1);
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Create(CreateRequestBuilder::new().build()),
+        )
+        .await
+        .unwrap();
+    let layer = engine.get_region(region_id).unwrap().access_layer.clone();
+    let store = layer.object_store();
+    let region_dir = layer.build_region_dir(region_id);
+    let young_sst = FileId::random();
+    let young_sst_path = location::sst_file_path(
+        layer.table_dir(),
+        RegionFileId::new(region_id, young_sst),
+        layer.path_type(),
+    );
+    let orphan_index = FileId::random();
+    let orphan_index_path = location::index_file_path(
+        layer.table_dir(),
+        RegionIndexId::new(RegionFileId::new(region_id, orphan_index), 0),
+        layer.path_type(),
+    );
+    let old_parquet_path = location::sst_file_path(
+        layer.table_dir(),
+        RegionFileId::new(region_id, old_parquet_id),
+        layer.path_type(),
+    );
+    let young_index_path = location::index_file_path(
+        layer.table_dir(),
+        RegionIndexId::new(RegionFileId::new(region_id, old_parquet_id), 0),
+        layer.path_type(),
+    );
+    for path in [
+        &young_sst_path,
+        &orphan_index_path,
+        &old_parquet_path,
+        &young_index_path,
+    ] {
+        store
+            .write(path, Bytes::from_static(b"object"))
+            .await
+            .unwrap();
+    }
+
+    let worker = LocalGcWorker::try_new(
+        layer.clone(),
+        Some(engine.cache_manager()),
+        BTreeMap::from([(region_id, None)]),
+        engine.mito_config().gc.clone(),
+        FileRefsManifest::default(),
+        &engine.gc_limiter(),
+        true,
+        engine.region_hook(),
+    )
+    .await
+    .unwrap();
+    let report = worker.run().await.unwrap();
+    assert!(report.need_retry_regions.contains(&region_id));
+    assert!(!report.processed_regions.contains(&region_id));
+    assert_eq!(
+        report.deleted_files.get(&region_id),
+        Some(&vec![old_parquet_id]),
+        "the deleted old Parquet file must be reported even though the region retries"
+    );
+    assert!(
+        report
+            .deleted_indexes
+            .get(&region_id)
+            .is_none_or(|indexes| indexes.is_empty())
+    );
+    assert!(!store.exists(&old_parquet_path).await.unwrap());
+    // Deleting the Parquet file also reclaims its Puffin index versions.
+    assert!(!store.exists(&young_index_path).await.unwrap());
+    assert!(store.exists(&young_sst_path).await.unwrap());
+    assert!(store.exists(&orphan_index_path).await.unwrap());
+    assert!(store.exists(&region_dir).await.unwrap());
+
+    expire.store(true, Ordering::Relaxed);
+    let worker = LocalGcWorker::try_new(
+        layer.clone(),
+        Some(engine.cache_manager()),
+        BTreeMap::from([(region_id, None)]),
+        engine.mito_config().gc.clone(),
+        FileRefsManifest::default(),
+        &engine.gc_limiter(),
+        true,
+        engine.region_hook(),
+    )
+    .await
+    .unwrap();
+    let report = worker.run().await.unwrap();
+    assert!(!report.need_retry_regions.contains(&region_id));
+    assert!(report.processed_regions.contains(&region_id));
+    assert_eq!(report.deleted_files[&region_id], vec![young_sst]);
+    assert!(
+        !report.deleted_files[&region_id].contains(&old_parquet_id),
+        "the old Parquet file reported last pass must not be reported again"
+    );
+    assert_eq!(
+        report.deleted_indexes[&region_id]
+            .iter()
+            .copied()
+            .collect::<HashSet<_>>(),
+        HashSet::from([(orphan_index, 0)])
+    );
+    assert!(!store.exists(&young_sst_path).await.unwrap());
+    assert!(!store.exists(&orphan_index_path).await.unwrap());
+    assert!(!store.exists(&young_index_path).await.unwrap());
+    assert!(!store.exists(&region_dir).await.unwrap());
+}
+
 /// Hides one object from the listings it wraps.
 struct HidingLister {
     inner: oio::Lister,
@@ -2686,22 +2856,45 @@ impl oio::List for HidingLister {
     }
 }
 
+#[rstest::rstest]
+#[case::parquet(false)]
+#[case::narthex(true)]
 #[tokio::test]
-async fn test_gc_retries_dropped_region_with_sst_written_after_listing() {
-    let sst = format!("{}.parquet", FileId::random());
+async fn test_gc_retries_dropped_region_with_sst_written_after_listing(#[case] narthex: bool) {
+    let file_id = FileId::random();
+    let artifact_id = FileId::random();
+    let name = if narthex {
+        location::narthex_part_path("", 1, "samples")
+    } else {
+        location::sst_file_name(file_id)
+    };
     let hide = Arc::new(AtomicBool::new(true));
-    let (hidden, hide_factory) = (sst.clone(), hide.clone());
-    // The full listing lists the region root non-recursively; removing the directory lists recursively.
+    let (hidden, hide_factory) = (name.clone(), hide.clone());
+    let old = aged_timestamp();
+    let is_old: AgePredicate = Arc::new(|_| true);
+    // Hide the late object only from the inventory, not the cleanup check.
     let mock_layer = MockLayerBuilder::default()
-        .lister_factory(Arc::new(move |_, args, inner| {
-            if hide_factory.load(Ordering::Relaxed) && !args.recursive() {
+        .lister_factory(Arc::new(move |path, args, inner| -> oio::Lister {
+            let hide_object = if narthex {
+                args.recursive()
+                    && path.contains(&artifact_id.to_string())
+                    && hide_factory.swap(false, Ordering::Relaxed)
+            } else {
+                hide_factory.load(Ordering::Relaxed) && !args.recursive()
+            };
+            let inner: oio::Lister = if hide_object {
                 Box::new(HidingLister {
                     inner,
                     hidden: hidden.clone(),
                 })
             } else {
                 inner
-            }
+            };
+            Box::new(AgingLister {
+                inner,
+                is_old: is_old.clone(),
+                old,
+            })
         }))
         .build()
         .unwrap();
@@ -2727,13 +2920,31 @@ async fn test_gc_retries_dropped_region_with_sst_written_after_listing() {
     let layer = engine.get_region(region_id).unwrap().access_layer.clone();
     let store = layer.object_store();
     let region_dir = layer.build_region_dir(region_id);
+    let path = location::sst_file_path(
+        layer.table_dir(),
+        RegionFileId::new(region_id, file_id),
+        layer.path_type(),
+    );
     store
-        .write(
-            &object_store::util::join_path(&region_dir, &sst),
-            Bytes::from_static(b"sst"),
-        )
+        .write(&path, Bytes::from_static(b"object"))
         .await
         .unwrap();
+
+    let path = if narthex {
+        let dir = location::narthex_samples_dir(&region_dir, artifact_id);
+        for i in 0..2 {
+            store
+                .write(
+                    &location::narthex_part_path(&dir, i, "samples"),
+                    Bytes::from_static(b"part"),
+                )
+                .await
+                .unwrap();
+        }
+        location::narthex_part_path(&dir, 1, "samples")
+    } else {
+        path
+    };
 
     for (hidden_from_listing, retry) in [(true, true), (false, false)] {
         hide.store(hidden_from_listing, Ordering::Relaxed);
@@ -2750,14 +2961,22 @@ async fn test_gc_retries_dropped_region_with_sst_written_after_listing() {
         .await
         .unwrap();
         let report = worker.run().await.unwrap();
+        if narthex {
+            let deleted = if retry { file_id } else { artifact_id };
+            assert_eq!(report.deleted_files[&region_id], vec![deleted]);
+        }
         assert_eq!(report.need_retry_regions.contains(&region_id), retry);
+        assert_eq!(report.processed_regions.contains(&region_id), !retry);
+        assert_eq!(store.exists(&path).await.unwrap(), retry);
         assert_eq!(store.exists(&region_dir).await.unwrap(), retry);
     }
 }
 
 #[tokio::test]
 async fn test_gc_does_not_retry_dropped_region_with_non_canonical_sst_name() {
-    let mut env = TestEnv::new().await;
+    let mut env = TestEnv::new()
+        .await
+        .with_mock_layer(aged_mock_layer(|_| true));
     let engine = env
         .create_engine(MitoConfig {
             gc: GcConfig {
@@ -2812,10 +3031,12 @@ async fn test_partial_drop_after_gc_removes_dropped_region_dir() {
 
     use crate::engine::listener::DropListener;
 
-    let mut env = TestEnv::new().await;
-    env = env.with_file_ref_manager(Arc::new(
-        crate::sst::file_ref::FileReferenceManager::with_gc_enabled(None, true),
-    ));
+    let mut env = TestEnv::new()
+        .await
+        .with_mock_layer(aged_mock_layer(|_| true))
+        .with_file_ref_manager(Arc::new(
+            crate::sst::file_ref::FileReferenceManager::with_gc_enabled(None, true),
+        ));
     let listener = Arc::new(DropListener::new(std::time::Duration::from_millis(100)));
     let engine = env
         .create_engine_with(

@@ -2221,12 +2221,12 @@ async fn merge_local_series(
     id: RegionFileId,
 ) -> Result<Vec<FileMeta>> {
     let layer = &attempt.region.access_layer;
-    let region_id = attempt.region.region_id;
     // A shared local cache belongs to the worker, not to a region, so this merge adds the
     // storage alias, window width and owner its own inputs and output route by. The width
     // is the one the installed version uses, as for its memtable partitioning.
     #[cfg(feature = "enterprise")]
     let (cache, remote_write) = {
+        let region_id = attempt.region.region_id;
         let time_window_size = window_seconds(attempt.region.version().compaction_time_window);
         let storage_name = attempt.options.storage.clone();
         (
