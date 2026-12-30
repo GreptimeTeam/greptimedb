@@ -103,6 +103,55 @@ if coverage is uncertain, validate candidates against H or require a fresh
 full scan when even candidate completeness is unknown. Do not substitute a
 compaction output that may have discarded deletes.
 
+## Measuring the cost
+
+```sh
+cargo nextest run -p mito2 --lib --run-ignored ignored-only --no-capture test_change_scan_cost
+```
+
+The diagnostic starts with 32,768 timestamps for one tag. After flushing
+that base, it advances through an empty interval, single overwrites at the
+first, middle and last timestamps, and a contiguous overwrite of the last
+1,024 timestamps. Each round inherits the previous round's sources.
+
+- `base_cursor` counts old rows yielded to the alignment loop, including
+  lookahead. `base_batches` and `delta_batches` count **rows** in whole
+  batches returned by the two deduplicating readers. Divide by the number
+  of changed keys, not the number of signed output rows. These counters do
+  not measure physical I/O, decoding inside the readers or prefetch.
+- Two independent captures of the same sources are dropped one at a time.
+  After flush, sample the worker group's write-buffer charge, not process
+  RSS. After compaction, sum input SST data sizes for file IDs still in
+  the engine's temporary reference snapshot, excluding index bytes and
+  the live output. Losing the last reference permits cleanup; it does not
+  prove that storage has completed deletion.
+
+One local run produced the following counts. Absolute sizes and batch
+boundaries are observations, not reader contracts.
+
+| Overwrite | Changed keys | Base cursor | Base batch rows | Delta batch rows | Base batch rows/key |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Empty | 0 | 0 | 0 | 0 | — |
+| First | 1 | 1 | 8,192 | 1 | 8,192 |
+| Middle | 1 | 16,385 | 24,576 | 1 | 24,576 |
+| Last | 1 | 32,768 | 32,768 | 1 | 32,768 |
+| Tail | 1,024 | 32,768 | 32,768 | 1,024 | 32 |
+
+The last changed key determines how far the base cursor advances. Reducing
+batch size alone cannot avoid traversing the prefix. The first-key case
+also shows why counting cursor steps alone understates the reader's work.
+
+| Retained bytes | Two readers | One reader | Neither |
+| --- | ---: | ---: | ---: |
+| Write buffer after flush | 1,119,272 | 1,119,272 | 0 |
+| Three retired SSTs after compaction | 188,504 | 188,504 | 0 |
+
+The write buffer was charged 1,119,272 bytes before flush. The live
+compaction output was 86,802 bytes, so the retired inputs alone added
+2.17 times the output size until the last reader released them. These are
+separate experiments. Readers sharing identical sources did not double
+these charges; readers at different boundaries can pin distinct sources.
+
 ## Questions before a production implementation
 
 - **Capture:** Can the region worker capture immutable parts and SST handles

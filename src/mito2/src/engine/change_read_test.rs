@@ -15,7 +15,9 @@
 //! Test-only change scans for a single last-row region with non-null string tags
 //! and finite float values. Writes and source capture are serialized by the fixture.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 use std::time::Duration;
 
 use api::v1::{OpType, Rows};
@@ -46,10 +48,17 @@ type Image = BTreeMap<Key, f64>;
 #[derive(Debug, PartialEq)]
 struct Change(Key, f64, i64);
 
+// Count what crosses the reader boundary, not physical I/O or prefetch.
+#[derive(Default)]
+struct Reads {
+    batch_rows: Cell<usize>,
+    yielded: Cell<usize>,
+}
+
 // Reuse the all-ranges merge reader for global key order. This only reads;
 // it neither schedules compaction nor changes any source. The fixture uses
 // single ASCII tags, whose order matches the encoded primary key order.
-fn rows(input: &ScanInput) -> impl Stream<Item = (Key, Option<f64>)> {
+fn rows(input: &ScanInput, reads: &Reads) -> impl Stream<Item = (Key, Option<f64>)> {
     async_stream::stream! {
         if input.files.is_empty() && input.memtables.is_empty() {
             return;
@@ -59,6 +68,7 @@ fn rows(input: &ScanInput) -> impl Stream<Item = (Key, Option<f64>)> {
         let scan = SeqScan::new(ordered);
         let mut stream = scan.build_flat_reader_for_compaction().await.unwrap();
         while let Some(batch) = stream.try_next().await.unwrap() {
+            reads.batch_rows.set(reads.batch_rows.get() + batch.num_rows());
             let col = |name| batch.column_by_name(name).unwrap();
             let tags = cast(col("tag_0"), &DataType::Utf8).unwrap();
             let times = col("ts").as_primitive::<TimestampMillisecondType>();
@@ -67,6 +77,7 @@ fn rows(input: &ScanInput) -> impl Stream<Item = (Key, Option<f64>)> {
             for i in 0..batch.num_rows() {
                 let key = (tags.as_string::<i32>().value(i).to_owned(), times.value(i));
                 let value = (types.value(i) != OpType::Delete as u8).then(|| fields.value(i));
+                reads.yielded.set(reads.yielded.get() + 1);
                 yield (key, value);
             }
         }
@@ -83,9 +94,13 @@ struct Round<'a> {
 
 impl Round<'_> {
     fn changes(&self) -> impl Stream<Item = Change> {
+        self.measured_changes(Default::default(), Default::default())
+    }
+
+    fn measured_changes(&self, base: Rc<Reads>, delta: Rc<Reads>) -> impl Stream<Item = Change> {
         async_stream::stream! {
-            let mut updates = std::pin::pin!(rows(&self.delta));
-            let mut old = std::pin::pin!(rows(self.previous).peekable());
+            let mut updates = std::pin::pin!(rows(&self.delta, &delta));
+            let mut old = std::pin::pin!(rows(self.previous, &base).peekable());
             while let Some((key, new)) = updates.next().await {
                 while old.as_mut().peek().await.is_some_and(|(k,_)| k < &key) {
                     old.next().await;
@@ -469,4 +484,103 @@ async fn test_flush_collapses_distinct_histories() {
         let error = f.engine.scanner(ID, bound).await.err().unwrap();
         assert_eq!(error.status_code(), StatusCode::RequestOutdated);
     }
+}
+
+// Run explicitly with --run-ignored ignored-only --no-capture. Keep the
+// full-read oracle and fixture writes outside the measured reader.
+#[tokio::test]
+#[ignore = "diagnostic for source retention and logical read amplification"]
+async fn test_change_scan_cost() {
+    const N: usize = 32_768;
+    let mut env = TestEnv::new().await;
+    let f = Fixture::new(&mut env).await;
+    let usage = || f.engine.inner.workers.write_buffer_usage();
+    let initial = usage();
+    f.put("a", N, 0).await;
+    let first = f.snapshot().await;
+    let second = f.snapshot().await;
+    let live = usage();
+    f.flush_one().await;
+    let both = usage();
+    drop(first);
+    let one = usage();
+    drop(second);
+    let released = usage();
+    eprintln!(
+        "buffer bytes: initial={initial} live={live} after_flush={both} one={one} released={released}"
+    );
+    assert!(one > initial);
+    assert_eq!(released, initial);
+
+    let mut previous = f.snapshot().await;
+    for (label, start, count) in [
+        ("empty", 0, 0),
+        ("first", 0, 1),
+        ("middle", N / 2, 1),
+        ("last", N - 1, 1),
+        ("tail", N - 1024, 1024),
+    ] {
+        if count != 0 {
+            test_util::put_rows(
+                &f.engine,
+                ID,
+                Rows {
+                    schema: test_util::rows_schema(&f.request),
+                    rows: test_util::build_rows_for_key("a", start, start + count, 2 * N),
+                },
+            )
+            .await;
+        }
+        let round = f.round(&previous, vec![]).await;
+        let base = Rc::new(Reads::default());
+        let delta = Rc::new(Reads::default());
+        let changes = round
+            .measured_changes(base.clone(), delta.clone())
+            .count()
+            .await;
+        eprintln!(
+            "{label}: keys={count} base_cursor={} base_batches={} delta_batches={} signed={changes}",
+            base.yielded.get(),
+            base.batch_rows.get(),
+            delta.batch_rows.get()
+        );
+        assert_eq!(changes, 2 * count);
+        assert_eq!(delta.batch_rows.get(), count);
+        assert_eq!(base.yielded.get(), start + count);
+        previous = round.end;
+    }
+    drop(previous);
+    f.flush_one().await;
+    f.put("a", N, 3 * N).await;
+    f.flush_one().await;
+    let sizes = f
+        .files()
+        .into_iter()
+        .map(|(id, file)| (id, file.size()))
+        .collect::<BTreeMap<_, _>>();
+    let retained = async || {
+        let snapshot = f
+            .engine
+            .get_snapshot_of_file_refs([ID], Default::default())
+            .await
+            .unwrap();
+        let refs = snapshot.file_refs.get(&ID).into_iter().flatten();
+        refs.filter_map(|r| sizes.get(&r.file_id)).sum::<u64>()
+    };
+    let first = f.snapshot().await;
+    let second = f.snapshot().await;
+    let output = f.rewrite().await;
+    let both = retained().await;
+    drop(first);
+    let one = retained().await;
+    drop(second);
+    let released = retained().await;
+    eprintln!(
+        "SST data bytes: inputs={:?} output={} both={both} one={one} released={released}",
+        sizes.values(),
+        output.size()
+    );
+    assert_eq!(both, sizes.values().copied().sum::<u64>());
+    assert_eq!(one, both);
+    assert_eq!(released, 0);
 }
