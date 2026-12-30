@@ -1311,6 +1311,21 @@ pub async fn show_flow_status(
             flow_statistics::UPTIME_SECONDS,
         ),
         (flow_statistics::STATE_SIZE, flow_statistics::STATE_SIZE),
+        // Runtime diagnostics are appended after the columns above, whose
+        // order and meaning stay unchanged.
+        (flow_statistics::STATUS, flow_statistics::STATUS),
+        (
+            flow_statistics::LAST_DURATION_MS,
+            flow_statistics::LAST_DURATION_MS,
+        ),
+        (
+            flow_statistics::LAST_AFFECTED_ROWS,
+            flow_statistics::LAST_AFFECTED_ROWS,
+        ),
+        (
+            flow_statistics::LAST_ERROR_CODE,
+            flow_statistics::LAST_ERROR_CODE,
+        ),
     ];
     let like_field = Some(flow_statistics::FLOW_NAME);
     let sort = vec![col(flow_statistics::FLOW_NAME).sort(true, true)];

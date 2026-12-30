@@ -332,8 +332,17 @@ impl FlowStateManager {
         let mut last_exec_time_map = BTreeMap::new();
         let mut start_time_map = BTreeMap::new();
         let mut execution = BTreeMap::<FlowId, FlowExecutionStat>::new();
+        let mut legacy_success = BTreeMap::new();
         for kv in resp.kvs {
             let state = FlowStateValue::try_from_raw_value(&kv.value)?;
+            for (&id, &time) in &state.last_exec_time_map {
+                if !state.execution.contains_key(&id) {
+                    legacy_success
+                        .entry(id)
+                        .and_modify(|t: &mut i64| *t = (*t).max(time))
+                        .or_insert(time);
+                }
+            }
             // A flow may appear on two nodes during migration. Keep one coherent
             // attempt, never sum process-local counters or mix fields across nodes.
             for (id, stat) in state.execution {
@@ -363,6 +372,12 @@ impl FlowStateManager {
                     .or_insert(ts);
             }
         }
+
+        // An older binary can take over a flow without reporting summaries.
+        // A newer success there invalidates the previous owner's diagnostics.
+        execution.retain(|id, stat| {
+            legacy_success.get(id).copied() <= stat.last_start_time.max(stat.last_finish_time)
+        });
 
         // 3. Write the aggregated value to the global key.
         let aggregated = FlowStateValue {
@@ -524,6 +539,31 @@ mod tests {
         manager.merge(1, FlowStateValue::default()).await.unwrap();
         manager.merge(2, FlowStateValue::default()).await.unwrap();
         assert!(manager.get().await.unwrap().unwrap().execution.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_newer_legacy_success_invalidates_stale_summary() {
+        let manager = FlowStateManager::new(Arc::new(MemoryKvBackend::default()));
+        let mut report = FlowStateValue::default();
+        report.execution.insert(
+            7,
+            FlowExecutionStat {
+                status: "FAILED".into(),
+                last_start_time: Some(200),
+                last_finish_time: Some(210),
+                ..Default::default()
+            },
+        );
+        manager.merge(2, report).await.unwrap();
+        for (time, present) in [(100, true), (300, false)] {
+            manager
+                .merge(1, state(BTreeMap::from([(7, time)])))
+                .await
+                .unwrap();
+            let value = manager.get().await.unwrap().unwrap();
+            assert_eq!(value.execution.contains_key(&7), present);
+            assert_eq!(value.last_exec_time_map[&7], time);
+        }
     }
 
     #[tokio::test]
