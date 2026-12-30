@@ -207,10 +207,21 @@ pub(super) fn prepare_trace_column_rewrites(
     pending_rewrites: Vec<PendingTraceColumnRewrite>,
     table_name: &str,
 ) -> Result<PreparedTraceColumnRewrites, TraceColumnRewriteError> {
+    prepare_trace_column_rewrites_with(rows, pending_rewrites, table_name, |row, index| {
+        row.values.get(index)
+    })
+}
+
+pub(super) fn prepare_trace_column_rewrites_with<R>(
+    rows: &[R],
+    pending_rewrites: Vec<PendingTraceColumnRewrite>,
+    table_name: &str,
+    cell: impl Fn(&R, usize) -> Option<&api::v1::Value>,
+) -> Result<PreparedTraceColumnRewrites, TraceColumnRewriteError> {
     let mut values = Vec::new();
     for (row_idx, row) in rows.iter().enumerate() {
         for pending_rewrite in &pending_rewrites {
-            let Some(value) = row.values.get(pending_rewrite.col_idx) else {
+            let Some(value) = cell(row, pending_rewrite.col_idx) else {
                 continue;
             };
             let Some(request_value) = value.value_data.as_ref() else {

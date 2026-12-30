@@ -33,10 +33,10 @@ use crate::error::{self, Result};
 use crate::metrics::OTLP_EXPONENTIAL_HISTOGRAM_REJECTED_DATA_POINTS;
 use crate::otlp::metrics::exemplars::RowExemplars;
 use crate::otlp::metrics::{
-    MetricMetadata, MetricsConversion, OTEL_RESOURCE_INFO_TABLE_NAME, ResourceInfoData,
-    add_accepted_data_points, encode_metrics, from_metric_type, has_no_recorded_value,
-    metric_attribute_label_names, process_resource_attrs, process_scope_attrs, reject_data_points,
-    validate_sample_kind,
+    AttributeType, MetricMetadata, MetricsConversion, OTEL_RESOURCE_INFO_TABLE_NAME,
+    ResolvedAttributes, ResourceInfoData, add_accepted_data_points, encode_metrics,
+    from_metric_type, has_no_recorded_value, metric_attribute_label_names, process_resource_attrs,
+    process_scope_attrs, reject_data_points, resolve_attributes, validate_sample_kind,
 };
 use crate::query_handler::MetricsIngestOutcome;
 use crate::row_writer::{MultiTableData, TableData};
@@ -82,17 +82,21 @@ pub fn prepare_metrics(
     };
     let mut schema_batches = AHashMap::<u64, Vec<usize>>::new();
     for resource in request.resource_metrics {
-        let raw_attrs = resource.resource.map(|r| r.attributes).unwrap_or_default();
-        let mut attrs = raw_attrs.clone();
-        process_resource_attrs(&mut attrs, metric_ctx);
         let resource_index = prepared.resources.len();
-        prepared.resources.push(if metric_ctx.resource_info {
-            raw_attrs
-        } else {
-            Vec::new()
-        });
+        let strategy = metric_ctx.metric_translation_strategy;
+        let attrs = {
+            let mut raw_attrs = resource.resource.map(|r| r.attributes).unwrap_or_default();
+            prepared.resources.push(if metric_ctx.resource_info {
+                raw_attrs.clone()
+            } else {
+                Vec::new()
+            });
+            process_resource_attrs(&mut raw_attrs, metric_ctx);
+            resolve_attributes(&raw_attrs, AttributeType::Resource, strategy)
+        };
         for scope in resource.scope_metrics {
-            let scope_attrs = process_scope_attrs(&scope, metric_ctx);
+            let scope_attrs = process_scope_attrs(&scope, metric_ctx)
+                .map(|attrs| resolve_attributes(&attrs, AttributeType::Scope, strategy));
             for mut metric in scope.metrics {
                 let Some(data) = metric.data.as_ref() else {
                     continue;
@@ -237,8 +241,8 @@ impl PreparedMetrics {
         metric_index: usize,
         timestamp: u64,
         start: u64,
-        resource_attrs: &Vec<KeyValue>,
-        scope_attrs: Option<&Vec<KeyValue>>,
+        resource_attrs: &ResolvedAttributes,
+        scope_attrs: Option<&ResolvedAttributes>,
         resource: usize,
         ctx: &OtlpMetricCtx,
         writer: &mut MetricWriter,

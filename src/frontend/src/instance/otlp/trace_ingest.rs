@@ -58,8 +58,8 @@ use crate::instance::otlp::trace_semconv::trace_semconv_fixed_type;
 use crate::instance::otlp::trace_types::{
     PendingTraceColumnRewrite, PreparedTraceColumnRewrites, TraceColumnRewriteError,
     choose_trace_reconcile_decision, enrich_trace_reconcile_error,
-    is_trace_reconcile_candidate_type, prepare_trace_column_rewrites, push_observed_trace_type,
-    truncate_for_diagnostics,
+    is_trace_reconcile_candidate_type, prepare_trace_column_rewrites,
+    prepare_trace_column_rewrites_with, push_observed_trace_type, truncate_for_diagnostics,
 };
 use crate::metrics::{
     OTLP_TRACE_AUX_CACHE_HIT, OTLP_TRACE_AUX_CACHE_MISS, OTLP_TRACES_FAILURE_COUNT,
@@ -487,25 +487,33 @@ impl TraceChunkRetry {
         })
     }
 
+    fn dense_row(
+        width: usize,
+        cells: impl Iterator<Item = (usize, Value)>,
+    ) -> ServerResult<api::v1::Row> {
+        let mut values = vec![Value::default(); width];
+        for (index, value) in cells {
+            let Some(slot) = values.get_mut(index) else {
+                return error::InternalSnafu {
+                    err_msg: format!("trace retry column index {index} is out of bounds"),
+                }
+                .fail();
+            };
+            *slot = value;
+        }
+        Ok(api::v1::Row { values })
+    }
+
     fn to_request(&self) -> ServerResult<RowInsertRequest> {
         let mut rows = Vec::with_capacity(self.rows.len());
-        for retry_row in &self.rows {
-            let mut values = vec![Value::default(); self.schema.len()];
-            for retry_value in &retry_row.values {
-                let Some(value) = values.get_mut(retry_value.column_index) else {
-                    return error::InternalSnafu {
-                        err_msg: format!(
-                            "trace retry column index {} is out of bounds",
-                            retry_value.column_index
-                        ),
-                    }
-                    .fail();
-                };
-                *value = retry_value.value.clone();
-            }
-            rows.push(api::v1::Row { values });
+        for row in &self.rows {
+            rows.push(Self::dense_row(
+                self.schema.len(),
+                row.values
+                    .iter()
+                    .map(|cell| (cell.column_index, cell.value.clone())),
+            )?);
         }
-
         Ok(RowInsertRequest {
             table_name: self.table_name.clone(),
             rows: Some(Rows {
@@ -513,6 +521,30 @@ impl TraceChunkRetry {
                 rows,
             }),
         })
+    }
+
+    fn into_request_and_metadata(self) -> ServerResult<(RowInsertRequest, Vec<TraceSpanMetadata>)> {
+        let mut rows = Vec::with_capacity(self.rows.len());
+        let mut metadata = Vec::with_capacity(self.rows.len());
+        for row in self.rows {
+            rows.push(Self::dense_row(
+                self.schema.len(),
+                row.values
+                    .into_iter()
+                    .map(|cell| (cell.column_index, cell.value)),
+            )?);
+            metadata.push(row.span_metadata);
+        }
+        Ok((
+            RowInsertRequest {
+                table_name: self.table_name,
+                rows: Some(Rows {
+                    schema: self.schema,
+                    rows,
+                }),
+            },
+            metadata,
+        ))
     }
 
     fn into_single_span_chunks(self) -> ServerResult<Vec<Self>> {
@@ -534,6 +566,7 @@ impl TraceChunkRetry {
             .collect()
     }
 
+    #[cfg(test)]
     fn add_to_aux_data(self, aux_data: &mut TraceAuxData) {
         for row in self.rows {
             row.span_metadata.add_to_aux_data(aux_data);
@@ -816,6 +849,26 @@ impl TraceRequestSchema {
         TraceRequestSchemaPlan::Ready(pre_alter)
     }
 
+    fn prepare_retry_rewrite(
+        &self,
+        batch_index: usize,
+        retry: &TraceChunkRetry,
+    ) -> Result<Option<PreparedTraceColumnRewrites>, TraceColumnRewriteError> {
+        let pending = self.pending_batch_rewrites(batch_index, &retry.schema);
+        if pending.is_empty() {
+            return Ok(None);
+        }
+        prepare_trace_column_rewrites_with(&retry.rows, pending, &retry.table_name, |row, index| {
+            // try_new stores selected cells in ascending schema order.
+            row.values
+                .binary_search_by_key(&index, |cell| cell.column_index)
+                .ok()
+                .map(|i| &row.values[i].value)
+        })
+        .map(Some)
+    }
+
+    #[cfg(test)]
     fn prepare_request_rewrite(
         &self,
         batch_index: usize,
@@ -824,7 +877,7 @@ impl TraceRequestSchema {
         let Some(rows) = request.rows.as_ref() else {
             return Ok(None);
         };
-        let pending_rewrites = self.pending_batch_rewrites(batch_index, rows);
+        let pending_rewrites = self.pending_batch_rewrites(batch_index, &rows.schema);
         if pending_rewrites.is_empty() {
             return Ok(None);
         }
@@ -843,10 +896,10 @@ impl TraceRequestSchema {
     fn pending_batch_rewrites(
         &self,
         batch_index: usize,
-        rows: &api::v1::Rows,
+        schema: &[ColumnSchema],
     ) -> Vec<PendingTraceColumnRewrite> {
         let mut pending_rewrites = Vec::new();
-        for (col_idx, col_schema) in rows.schema.iter().enumerate() {
+        for (col_idx, col_schema) in schema.iter().enumerate() {
             let Some(global_idx) = self.column_indexes.get(&col_schema.column_name).copied() else {
                 continue;
             };
@@ -1590,20 +1643,32 @@ impl Instance {
         ctx: QueryContextRef,
         ingest_state: &mut TraceIngestState,
     ) -> ServerResult<()> {
-        let mut request = retry.to_request()?;
-        let _ = Self::prepare_trace_v1_chunk_rewrite(
-            request_schema,
-            batch_index,
-            &mut request,
-            &mut schema_state,
-        )?;
+        // A plan without DDL can skip prevalidation. Keep the sparse retry intact
+        // until every coercion has succeeded.
+        let rewrite =
+            Self::plan_trace_v1_chunk(request_schema, batch_index, &retry, &mut schema_state)?;
+        if schema_state == TraceChunkSchemaState::Prepared {
+            let (mut request, metadata) = retry.into_request_and_metadata()?;
+            if let Some(rewrite) = rewrite {
+                TraceRequestSchema::apply_request_rewrite(&mut request, rewrite);
+            }
+            return self
+                .dispatch_trace_v1_chunk(
+                    RowInsertRequests {
+                        inserts: vec![request],
+                    },
+                    metadata.into_iter(),
+                    ctx,
+                    ingest_state,
+                )
+                .await;
+        }
+
         let span_count = retry.rows.len();
         let mut requests = RowInsertRequests {
-            inserts: vec![request],
+            inserts: vec![retry.to_request()?],
         };
-        if schema_state == TraceChunkSchemaState::ReconcilePerChunk
-            && let Err(err) = self.reconcile_trace_column_types(&mut requests, &ctx).await
-        {
+        if let Err(err) = self.reconcile_trace_column_types(&mut requests, &ctx).await {
             match Self::classify_trace_prewrite_failure(err.status_code(), err.is_retryable()) {
                 ChunkFailureReaction::RetryPerSpan => {
                     Self::push_trace_failure_message(
@@ -1650,6 +1715,23 @@ impl Instance {
             }
         }
 
+        self.dispatch_trace_v1_chunk(
+            requests,
+            retry.rows.into_iter().map(|row| row.span_metadata),
+            ctx,
+            ingest_state,
+        )
+        .await
+    }
+
+    async fn dispatch_trace_v1_chunk(
+        &self,
+        requests: RowInsertRequests,
+        metadata: impl ExactSizeIterator<Item = TraceSpanMetadata>,
+        ctx: QueryContextRef,
+        ingest_state: &mut TraceIngestState,
+    ) -> ServerResult<()> {
+        let span_count = metadata.len();
         let output = match self
             .handle_trace_inserts(requests, ctx)
             .await
@@ -1677,7 +1759,9 @@ impl Instance {
         ingest_state.outcome.accepted_spans += span_count;
         if ingest_state.needs_aux_write {
             let mut aux_data = TraceAuxData::default();
-            retry.add_to_aux_data(&mut aux_data);
+            for span in metadata {
+                span.add_to_aux_data(&mut aux_data);
+            }
             ingest_state.add_aux_data(aux_data, output.meta.write_completions);
         }
 
@@ -1965,13 +2049,8 @@ impl Instance {
             if *state != TraceChunkSchemaState::Prepared {
                 continue;
             }
-            let mut request = chunk.to_request()?;
-            if let Some(column_name) = Self::prepare_trace_v1_chunk_rewrite(
-                request_schema,
-                batch_index,
-                &mut request,
-                state,
-            )? {
+            if let Err(failure) = request_schema.prepare_retry_rewrite(batch_index, chunk) {
+                let column_name = Self::handle_trace_rewrite_failure(failure, state)?;
                 exclusions
                     .entry(column_name)
                     .or_default()
@@ -1981,6 +2060,42 @@ impl Instance {
         Ok(exclusions)
     }
 
+    fn plan_trace_v1_chunk(
+        request_schema: &TraceRequestSchema,
+        batch_index: usize,
+        retry: &TraceChunkRetry,
+        state: &mut TraceChunkSchemaState,
+    ) -> ServerResult<Option<PreparedTraceColumnRewrites>> {
+        if *state != TraceChunkSchemaState::Prepared {
+            return Ok(None);
+        }
+        match request_schema.prepare_retry_rewrite(batch_index, retry) {
+            Ok(plan) => Ok(plan),
+            Err(failure) => {
+                Self::handle_trace_rewrite_failure(failure, state)?;
+                Ok(None)
+            }
+        }
+    }
+
+    fn handle_trace_rewrite_failure(
+        failure: TraceColumnRewriteError,
+        state: &mut TraceChunkSchemaState,
+    ) -> ServerResult<String> {
+        if !matches!(
+            Self::classify_trace_prewrite_failure(
+                failure.error.status_code(),
+                failure.error.is_retryable()
+            ),
+            ChunkFailureReaction::RetryPerSpan
+        ) {
+            return Err(failure.error);
+        }
+        state.mark_for_reconcile();
+        Ok(failure.column_name)
+    }
+
+    #[cfg(test)]
     fn prepare_trace_v1_chunk_rewrite(
         request_schema: &TraceRequestSchema,
         batch_index: usize,
@@ -1990,26 +2105,13 @@ impl Instance {
         if *state != TraceChunkSchemaState::Prepared {
             return Ok(None);
         }
-
         match request_schema.prepare_request_rewrite(batch_index, request) {
             Ok(Some(rewrite)) => {
                 TraceRequestSchema::apply_request_rewrite(request, rewrite);
                 Ok(None)
             }
             Ok(None) => Ok(None),
-            Err(failure) => {
-                if !matches!(
-                    Self::classify_trace_prewrite_failure(
-                        failure.error.status_code(),
-                        failure.error.is_retryable(),
-                    ),
-                    ChunkFailureReaction::RetryPerSpan
-                ) {
-                    return Err(failure.error);
-                }
-                state.mark_for_reconcile();
-                Ok(Some(failure.column_name))
-            }
+            Err(failure) => Self::handle_trace_rewrite_failure(failure, state).map(Some),
         }
     }
 
@@ -2545,3 +2647,124 @@ pub(super) fn trace_conventions(request: &ExportTraceServiceRequest) -> String {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+    use api::v1::value::ValueData;
+    use prost::Message;
+
+    fn sparse_chunk(first: &str, second: &str) -> TraceChunkRetry {
+        let schema = ["span_attributes.a", "span_attributes.b"]
+            .map(|name| ColumnSchema {
+                column_name: name.into(),
+                datatype: ColumnDataType::String as i32,
+                ..Default::default()
+            })
+            .to_vec();
+        let rows = [first, second]
+            .into_iter()
+            .enumerate()
+            .map(|(i, value)| TraceRetryRow {
+                span_metadata: TraceSpanMetadata {
+                    trace_id: "trace".into(),
+                    span_id: i.to_string(),
+                    operation: Some(("svc".into(), format!("op{i}"), "server".into())),
+                },
+                values: vec![TraceRetryValue {
+                    column_index: 1 - i,
+                    value: Value {
+                        value_data: Some(ValueData::StringValue(value.into())),
+                    },
+                    schema_type: None,
+                }],
+            })
+            .collect();
+        TraceChunkRetry {
+            table_name: "traces".into(),
+            schema,
+            rows,
+        }
+    }
+
+    #[test]
+    fn test_retry_moves_request_and_metadata() {
+        let chunk = sparse_chunk("1", "2");
+        let expected = chunk.to_request().unwrap().encode_to_vec();
+        let mut expected_aux = TraceAuxData::default();
+        chunk.add_to_aux_data(&mut expected_aux);
+        let (request, metadata) = sparse_chunk("1", "2").into_request_and_metadata().unwrap();
+        assert_eq!(expected, request.encode_to_vec());
+        assert_eq!(metadata.len(), 2);
+        let mut aux = TraceAuxData::default();
+        for (i, span) in metadata.into_iter().enumerate() {
+            assert_eq!(span.trace_id, "trace");
+            assert_eq!(span.span_id, i.to_string());
+            span.add_to_aux_data(&mut aux);
+        }
+        assert_eq!(aux.services, expected_aux.services);
+        assert_eq!(aux.operations, expected_aux.operations);
+    }
+
+    #[test]
+    fn test_sparse_rewrite_parity_and_prepared_fallback() {
+        let chunk = sparse_chunk("1.5", "2.5");
+        let mut schema = TraceRequestSchema::default();
+        schema.observe_retry_chunk(0, &chunk).unwrap();
+        let existing = datatypes::schema::SchemaBuilder::try_from_columns(
+            chunk
+                .schema
+                .iter()
+                .map(|col| {
+                    datatypes::schema::ColumnSchema::new(
+                        &col.column_name,
+                        ConcreteDataType::float64_datatype(),
+                        true,
+                    )
+                })
+                .collect(),
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+        let TraceRequestSchemaPlan::Ready(plan) = schema.resolve_table_schema(Some(&existing))
+        else {
+            panic!("expected ready plan")
+        };
+        assert!(!plan.requires_ddl());
+        let mut dense = chunk.to_request().unwrap();
+        let mut sparse = chunk.to_request().unwrap();
+        let expected = schema.prepare_request_rewrite(0, &dense).unwrap().unwrap();
+        let actual = schema.prepare_retry_rewrite(0, &chunk).unwrap().unwrap();
+        TraceRequestSchema::apply_request_rewrite(&mut dense, expected);
+        TraceRequestSchema::apply_request_rewrite(&mut sparse, actual);
+        assert_eq!(dense, sparse);
+        let rows = &sparse.rows.as_ref().unwrap().rows;
+        assert_eq!(rows[0].values[0].value_data, None);
+        assert_eq!(rows[0].values[1].value_data, Some(ValueData::F64Value(1.5)));
+
+        let bad = sparse_chunk("bad-b", "bad-a");
+        let before = bad.to_request().unwrap();
+        let expected = schema.prepare_request_rewrite(0, &before).unwrap_err();
+        let actual = schema.prepare_retry_rewrite(0, &bad).unwrap_err();
+        assert_eq!(actual.column_name, "span_attributes.b");
+        assert_eq!(actual.column_name, expected.column_name);
+        assert_eq!(actual.error.to_string(), expected.error.to_string());
+        let mut state = TraceChunkSchemaState::Prepared;
+        assert!(
+            Instance::plan_trace_v1_chunk(&schema, 0, &bad, &mut state)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(state, TraceChunkSchemaState::ReconcilePerChunk);
+        assert_eq!(bad.to_request().unwrap(), before);
+        let mut states = [TraceChunkSchemaState::Prepared];
+        let exclusions =
+            Instance::prevalidate_trace_v1_chunk_rewrites(&schema, &[bad], &mut states).unwrap();
+        assert_eq!(states, [state]);
+        assert_eq!(
+            exclusions,
+            HashMap::from([(actual.column_name, HashSet::from([0]))])
+        );
+    }
+}

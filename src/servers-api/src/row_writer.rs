@@ -209,12 +209,19 @@ impl MultiTableData {
 
     pub fn get_or_default_table_data(
         &mut self,
-        table_name: impl ToString,
+        table_name: impl AsRef<str>,
         num_columns: usize,
         num_rows: usize,
     ) -> &mut TableData {
+        let table_name = table_name.as_ref();
+        if self.table_data_map.contains_key(table_name) {
+            let Some(table) = self.table_data_map.get_mut(table_name) else {
+                unreachable!("table was just found")
+            };
+            return table;
+        }
         self.table_data_map
-            .entry(table_name.to_string())
+            .entry(table_name.to_owned())
             .or_insert_with(|| TableData::new(num_columns, num_rows))
     }
 
@@ -299,7 +306,7 @@ where
 /// Write data as a tag into the table data.
 pub fn write_tag(
     table_data: &mut TableData,
-    name: impl ToString,
+    name: impl AsRef<str>,
     value: impl ToString,
     one_row: &mut Vec<Value>,
 ) -> Result<()> {
@@ -307,7 +314,7 @@ pub fn write_tag(
         table_data,
         SemanticType::Tag,
         std::iter::once((
-            name.to_string(),
+            name.as_ref(),
             ColumnDataType::String,
             Some(ValueData::StringValue(value.to_string())),
         )),
@@ -318,14 +325,14 @@ pub fn write_tag(
 /// Write float64 data as a field into the table data.
 pub fn write_f64(
     table_data: &mut TableData,
-    name: impl ToString,
+    name: impl AsRef<str>,
     value: f64,
     one_row: &mut Vec<Value>,
 ) -> Result<()> {
     write_fields(
         table_data,
         std::iter::once((
-            name.to_string(),
+            name.as_ref(),
             ColumnDataType::Float64,
             Some(ValueData::F64Value(value)),
         )),
@@ -480,7 +487,7 @@ where
 /// Write timestamp data as milliseconds into the table data.
 pub fn write_ts_to_millis(
     table_data: &mut TableData,
-    name: impl ToString,
+    name: impl AsRef<str>,
     ts: Option<i64>,
     precision: Precision,
     one_row: &mut Vec<Value>,
@@ -498,7 +505,7 @@ pub fn write_ts_to_millis(
 /// Write timestamp data as nanoseconds into the table data.
 pub fn write_ts_to_nanos(
     table_data: &mut TableData,
-    name: impl ToString,
+    name: impl AsRef<str>,
     ts: Option<i64>,
     precision: Precision,
     one_row: &mut Vec<Value>,
@@ -520,7 +527,7 @@ enum TimestampType {
 
 fn write_ts_to(
     table_data: &mut TableData,
-    name: impl ToString,
+    name: impl AsRef<str>,
     ts: Option<i64>,
     precision: Precision,
     ts_type: TimestampType,
@@ -531,7 +538,7 @@ fn write_ts_to(
         column_indexes,
         ..
     } = table_data;
-    let name = name.to_string();
+    let name = name.as_ref();
 
     let ts = match ts {
         Some(timestamp) => match ts_type {
@@ -577,14 +584,14 @@ fn write_ts_to(
         ),
     };
 
-    let index = column_indexes.get(&name);
+    let index = column_indexes.get(name);
     if let Some(index) = index {
         check_schema(datatype, SemanticType::Timestamp, &schema[*index])?;
         one_row[*index].value_data = Some(ts);
     } else {
         let index = schema.len();
-        schema.push(time_index_column_schema(&name, datatype));
-        column_indexes.insert(name, index);
+        schema.push(time_index_column_schema(name, datatype));
+        column_indexes.insert(name.to_owned(), index);
         one_row.push(ts.into())
     }
 

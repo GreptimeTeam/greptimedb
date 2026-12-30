@@ -12,10 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use ahash::HashMap as AHashMap;
 use api::v1::value::ValueData;
 use api::v1::{ColumnDataType, ColumnSchema, RowInsertRequests, SemanticType};
 
 use crate::error::Result;
+use crate::otlp::trace::attributes::Attributes;
 use crate::otlp::trace::span::TraceSpan;
 use crate::otlp::trace::v1::{FixedTraceColumnIndexes, span_duration_nano};
 use crate::otlp::trace::{
@@ -77,6 +79,37 @@ pub(super) fn v2_to_grpc_main_insert_requests(
     Ok(tables.into_row_insert_requests())
 }
 
+#[derive(Default)]
+struct Json2AttrCache {
+    scope: AttrSlot,
+    resource: AttrSlot,
+}
+
+#[derive(Default)]
+struct AttrSlot {
+    last: Option<(*const Attributes, ValueData)>,
+    others: Option<AHashMap<*const Attributes, ValueData>>,
+}
+
+impl AttrSlot {
+    fn encode(&mut self, attrs: &Attributes) -> Result<ValueData> {
+        let key = std::ptr::from_ref(attrs);
+        if let Some((previous, value)) = &self.last
+            && *previous == key
+        {
+            return Ok(value.clone());
+        }
+        let value = match self.others.as_mut().and_then(|map| map.remove(&key)) {
+            Some(value) => value,
+            None => row_writer::encode_json2(attrs)?,
+        };
+        if let Some((previous, old)) = self.last.replace((key, value.clone())) {
+            self.others.get_or_insert_default().insert(previous, old);
+        }
+        Ok(value)
+    }
+}
+
 /// Builds the fixed row-oriented payload for the main v2 trace table.
 fn build_trace_table_data(spans: &[TraceSpan]) -> Result<TableData> {
     let mut writer = TableData::new(APPROXIMATE_COLUMN_COUNT, spans.len());
@@ -84,8 +117,10 @@ fn build_trace_table_data(spans: &[TraceSpan]) -> Result<TableData> {
         return Ok(writer);
     }
     let columns = V2TraceColumnIndexes::resolve(&mut writer)?;
+    // The borrowed spans keep every attribute pointer (including static EMPTY) live.
+    let mut cache = (spans.len() > 1).then(Json2AttrCache::default);
     for span in spans {
-        write_span_to_row(&mut writer, span, &columns)?;
+        write_span_to_row(&mut writer, span, &columns, cache.as_mut())?;
     }
     Ok(writer)
 }
@@ -94,6 +129,7 @@ fn write_span_to_row(
     writer: &mut TableData,
     span: &TraceSpan,
     columns: &V2TraceColumnIndexes,
+    mut cache: Option<&mut Json2AttrCache>,
 ) -> Result<()> {
     let (start, end) = span.timestamps_nano()?;
     let mut row = writer.alloc_one_row();
@@ -161,11 +197,17 @@ fn write_span_to_row(
         ),
         (
             columns.scope_attributes,
-            Some(row_writer::encode_json2(span.scope_attributes.as_ref())?),
+            Some(match cache.as_deref_mut() {
+                Some(cache) => cache.scope.encode(span.scope_attributes.as_ref())?,
+                None => row_writer::encode_json2(span.scope_attributes.as_ref())?,
+            }),
         ),
         (
             columns.resource_attributes,
-            Some(row_writer::encode_json2(span.resource_attributes.as_ref())?),
+            Some(match cache {
+                Some(cache) => cache.resource.encode(span.resource_attributes.as_ref())?,
+                None => row_writer::encode_json2(span.resource_attributes.as_ref())?,
+            }),
         ),
         (
             columns.span_events,
@@ -185,4 +227,45 @@ fn write_span_to_row(
 
     writer.add_row(row);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::otlp::trace::span::parse_span;
+    use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value};
+
+    #[test]
+    fn test_shared_json2_attributes_match_uncached_rows() {
+        let attrs = |n| {
+            Attributes::from(vec![KeyValue {
+                key: "id".into(),
+                value: Some(AnyValue {
+                    value: Some(any_value::Value::IntValue(n)),
+                }),
+                ..Default::default()
+            }])
+            .into()
+        };
+        let a = attrs(1);
+        let b = attrs(2);
+        let empty = Attributes::from(Vec::new()).into();
+        let spans = [
+            (&a, &b),
+            (&a, &b),
+            (&a, &a),
+            (&b, &empty),
+            (&empty, &empty),
+            (&a, &b),
+        ]
+        .map(|(resource, scope)| parse_span(None, resource, "", "", scope, Default::default()));
+        let rows = build_trace_table_data(&spans).unwrap().into_rows();
+        for (span, row) in spans.iter().zip(&rows.rows) {
+            let single = build_trace_table_data(std::slice::from_ref(span))
+                .unwrap()
+                .into_rows();
+            assert_eq!(rows.schema, single.schema);
+            assert_eq!(row, &single.rows[0]);
+        }
+    }
 }
