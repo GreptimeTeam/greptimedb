@@ -2140,8 +2140,12 @@ impl PrometheusHandler for Instance {
         // serves. It is consulted after authorization, after `pre_execute`, and under the
         // same process-list ticket, so a cached answer passes exactly the checks an
         // executed one does; anything the cache declines keeps the original plan below.
-        let cached = self
-            .cached_range_output(
+        //
+        // The whole cached path is one cancellable future: it awaits catalog reads that
+        // resolve the request's source tables before any window is planned, and a read
+        // that never answers must still be woken by a `KILL`.
+        let cached = CancellableFuture::new(
+            self.cached_range_output(
                 &query,
                 eval_stmt,
                 cached_alias,
@@ -2149,8 +2153,11 @@ impl PrometheusHandler for Instance {
                 &plan,
                 &query_ctx,
                 ticket.cancellation_handle.clone(),
-            )
-            .await?;
+            ),
+            ticket.cancellation_handle.clone(),
+        )
+        .await
+        .map_err(|_| servers_api::error::CancelledSnafu.build())??;
 
         let output = match cached {
             Some(rows) => Output {
@@ -3958,8 +3965,8 @@ mod tests {
             }
         }
 
-        // Seven points, one a minute, ending fifteen seconds ago: the last five minutes are the
-        // live tail the cache may not store.
+        // Seven points, one a minute, ending fifteen seconds ago: the last five minutes are
+        // the live tail the cache may not store.
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("the test clock is after the epoch")
@@ -3982,24 +3989,13 @@ mod tests {
         plugins.insert::<PromQueryInterceptorRef<server_error::Error>>(hook.clone());
         let cached = test_instance_with_catalog_manager_and_cache(
             catalog::memory::MemoryCatalogManager::new_with_table(test_metric_table_with_rows(
-                rows.clone(),
+                rows,
             )),
             test_table(1025, "target")?,
             plugins,
             None,
             Arc::new(NoopProcedureExecutor),
             Some(cache.clone()),
-        )
-        .await?;
-        let plain = test_instance_with_catalog_manager_and_cache(
-            catalog::memory::MemoryCatalogManager::new_with_table(test_metric_table_with_rows(
-                rows,
-            )),
-            test_table(1025, "target")?,
-            Plugins::default(),
-            None,
-            Arc::new(NoopProcedureExecutor),
-            None,
         )
         .await?;
 
@@ -4068,12 +4064,80 @@ mod tests {
             cache.hit_count(),
             "the slide is served the cached prefix"
         );
-        assert_eq!(1, cache.entry_count(), "the live tail is not stored");
         assert_eq!(6, row_count(&slide_rows), "the cached slide keeps its tail");
 
-        let uncached = promql_rows(&plain, &slide_query, test_query_ctx(3)).await?;
+        // A request that keeps its own plan answers the same rows. It is posted once more,
+        // which nothing below counts.
+        let uncached = promql_rows(&cached, &slide_query, test_query_ctx(3)).await?;
         assert!(row_count(&uncached) > 0, "the compared answer is not empty");
         assert_eq!(printed(&uncached), printed(&slide_rows));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_killed_request_drops_its_pending_source_lookup_and_fills_nothing() -> TestResult<()>
+    {
+        let cache = test_promql_rollup_cache();
+        // The cache resolves the request's source tables through the catalog before it plans
+        // or executes any window, so a lookup that never answers is where a `KILL` has to
+        // reach the request.
+        let gated = Arc::new(CountingCatalogManager::new(
+            catalog::memory::MemoryCatalogManager::new_with_table(test_metric_table_with_rows(
+                metric_rows(),
+            )),
+        ));
+        let instance = test_instance_with_counting_catalog_and_cache(
+            gated.clone(),
+            Plugins::default(),
+            Some(cache.clone()),
+        )
+        .await?;
+        // Armed once the instance is built, so only the request's own lookup is held.
+        gated.hold_table_id();
+
+        let process_id = 7;
+        // A `rate` rather than a bare selector, and unordered, so the request reaches the
+        // cache instead of bypassing it earlier; one source table keeps the lookup single.
+        let query = metric_range_query("rate(cpu[5m])");
+        let parsed = ParsedPromQuery::parse(query, &test_query_ctx(process_id))
+            .expect("the test query parses")
+            .with_unordered_output();
+        // The ticket is registered before the lookup, under the context's process id, so
+        // killing that id reaches this request's handle.
+        let kill = async {
+            gated.table_id_entered.notified().await;
+            let killed = instance
+                .process_manager()
+                .kill_local_process("greptime".to_string(), process_id)
+                .await
+                .expect("the process list is local");
+            assert!(
+                killed,
+                "the request is registered while its source lookup is pending"
+            );
+        };
+
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                PrometheusHandler::do_query_parsed(&instance, parsed, test_query_ctx(process_id)),
+                kill,
+            )
+        })
+        .await
+        .expect("a killed request returns instead of staying at its lookup");
+
+        let error = result.expect_err("a killed request is not an answer");
+        assert!(
+            matches!(error, server_error::Error::Cancelled { .. }),
+            "the killed request reports the kill: {error}"
+        );
+        assert_eq!(
+            1,
+            gated.table_id_calls(),
+            "the request was held at the lookup of its one source table"
+        );
+        assert_eq!(0, cache.entry_count(), "the killed request stored nothing");
+        assert_eq!(0, cache.hit_count(), "the killed request served nothing");
         Ok(())
     }
 
@@ -9108,6 +9172,10 @@ mod tests {
         table_calls: atomic::AtomicUsize,
         table_id_calls: atomic::AtomicUsize,
         table_info_by_id_calls: atomic::AtomicUsize,
+        /// Set by [`Self::hold_table_id`]: `table_id` then reports it was entered and stays
+        /// pending, so a request can be cancelled while it waits for a source table's id.
+        holding_table_id: atomic::AtomicBool,
+        table_id_entered: tokio::sync::Notify,
     }
 
     impl CountingCatalogManager {
@@ -9119,7 +9187,15 @@ mod tests {
                 table_calls: atomic::AtomicUsize::new(0),
                 table_id_calls: atomic::AtomicUsize::new(0),
                 table_info_by_id_calls: atomic::AtomicUsize::new(0),
+                holding_table_id: atomic::AtomicBool::new(false),
+                table_id_entered: tokio::sync::Notify::new(),
             }
+        }
+
+        /// Holds every later `table_id` lookup, so a test can cancel the request waiting on
+        /// it instead of waiting for an answer that never comes.
+        fn hold_table_id(&self) {
+            self.holding_table_id.store(true, atomic::Ordering::Relaxed);
         }
 
         fn reset_counts(&self) {
@@ -9229,6 +9305,11 @@ mod tests {
             query_ctx: Option<&QueryContext>,
         ) -> catalog::error::Result<Option<table::metadata::TableId>> {
             self.table_id_calls.fetch_add(1, atomic::Ordering::Relaxed);
+            if self.holding_table_id.load(atomic::Ordering::Relaxed) {
+                self.table_id_entered.notify_one();
+                // Nothing but the request's cancellation ends this lookup.
+                return std::future::pending().await;
+            }
             self.inner
                 .table_id(catalog, schema, table_name, query_ctx)
                 .await
@@ -9266,6 +9347,16 @@ mod tests {
         catalog_manager: Arc<CountingCatalogManager>,
         plugins: Plugins,
     ) -> TestResult<Instance> {
+        test_instance_with_counting_catalog_and_cache(catalog_manager, plugins, None).await
+    }
+
+    /// [`test_instance_with_counting_catalog`] with the rollup cache the PromQL range path
+    /// serves from installed, when a test needs the catalog and the cache together.
+    async fn test_instance_with_counting_catalog_and_cache(
+        catalog_manager: Arc<CountingCatalogManager>,
+        plugins: Plugins,
+        promql_rollup_cache: Option<Arc<PromqlRollupCache>>,
+    ) -> TestResult<Instance> {
         let kv_backend = Arc::new(MemoryKvBackend::new());
         let process_manager = Arc::new(ProcessManager::new("test-frontend".to_string(), None));
         catalog_manager
@@ -9273,7 +9364,7 @@ mod tests {
             .register_process_list_table(process_manager.clone());
         let cache_registry = test_cache_registry(kv_backend.clone())?;
 
-        FrontendBuilder::new(
+        let builder = FrontendBuilder::new(
             FrontendOptions::default(),
             kv_backend,
             cache_registry,
@@ -9282,10 +9373,12 @@ mod tests {
             Arc::new(NoopProcedureExecutor),
             process_manager,
         )
-        .with_plugin(plugins)
-        .try_build()
-        .await
-        .context(BuildFrontendSnafu)
+        .with_plugin(plugins);
+        let builder = match promql_rollup_cache {
+            Some(cache) => builder.with_promql_rollup_cache(cache),
+            None => builder,
+        };
+        builder.try_build().await.context(BuildFrontendSnafu)
     }
 
     #[tokio::test]

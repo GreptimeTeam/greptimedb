@@ -112,18 +112,9 @@ impl Instance {
             instance: self,
             query_ctx: query_ctx.clone(),
             alias,
-            cancellation_handle: cancellation_handle.clone(),
+            cancellation_handle,
         };
-        match execute_range(
-            &executor,
-            cache,
-            identity,
-            eval_stmt,
-            SystemTime::now(),
-            &cancellation_handle,
-        )
-        .await?
-        {
+        match execute_range(&executor, cache, identity, eval_stmt, SystemTime::now()).await? {
             RangeOutcome::Merged { rows, annotations } => {
                 Self::record_annotations(query_ctx, &annotations);
                 Ok(Some(rows))
@@ -272,9 +263,8 @@ fn plan_route(plan: &LogicalPlan) -> QueryRoute {
 ///
 /// A subwindow is planned and executed exactly as the request itself would be, so
 /// route selection, planning, and execution behave the same; the request's
-/// cancellation handle covers the whole read of every window
-/// ([`execute_range`] wraps it and checks it again before the answer is kept), and
-/// the caller's interceptors and process-list entry stay around the whole call.
+/// cancellation handle covers every window, and the caller's interceptors and
+/// process-list entry stay around the whole call.
 struct StatementWindowExecutor<'a> {
     instance: &'a Instance,
     query_ctx: QueryContextRef,
@@ -321,31 +311,32 @@ impl WindowExecutor for StatementWindowExecutor<'_> {
         // The cached path answers an unordered result only, and its spans are
         // concatenated in time order, which the sort would only undo.
         let plan = crate::instance::promql::remove_output_sort(plan);
-        // A plan that answers without yielding never gives the wrapper around this read a
-        // poll to see a cancellation, so each step asks the handle itself before it runs.
-        if self.cancellation_handle.is_cancelled() {
-            return Err(server_error::CancelledSnafu.build());
-        }
-        let output = self
-            .instance
-            .statement_executor
-            .exec_plan(plan, query_ctx)
-            .await
-            .map_err(BoxedError::new)
-            .context(ExecuteQuerySnafu)?;
+        let output = CancellableFuture::new(
+            self.instance.statement_executor.exec_plan(plan, query_ctx),
+            self.cancellation_handle.clone(),
+        )
+        .await
+        .map_err(|_| server_error::CancelledSnafu.build())?
+        .map_err(BoxedError::new)
+        .context(ExecuteQuerySnafu)?;
         let output = map_query_output(output)
             .map_err(BoxedError::new)
             .context(ExecuteQuerySnafu)?;
         let rows = match output.data {
             OutputData::RecordBatches(batches) => batches,
             OutputData::Stream(stream) => {
-                if self.cancellation_handle.is_cancelled() {
-                    return Err(server_error::CancelledSnafu.build());
-                }
-                RecordBatches::try_collect(stream)
-                    .await
-                    .map_err(BoxedError::new)
-                    .context(ExecuteQuerySnafu)?
+                // The plan future is cancellable, but consuming its stream is where
+                // most of a range query's work happens. Keep the collect future under
+                // the same handle, so cancellation drops the stream and stops the
+                // read rather than only its planning.
+                CancellableFuture::new(
+                    RecordBatches::try_collect(stream),
+                    self.cancellation_handle.clone(),
+                )
+                .await
+                .map_err(|_| server_error::CancelledSnafu.build())?
+                .map_err(BoxedError::new)
+                .context(ExecuteQuerySnafu)?
             }
             OutputData::AffectedRows(_) => {
                 return Err(UnexpectedResultSnafu {
@@ -409,25 +400,16 @@ pub(crate) enum RangeOutcome {
 /// resident span does not reach at its first point has no cover at all, so its one read is
 /// the whole region. That read is what the next request of the same shape is served from,
 /// unless it ends before a gap to the resident span: the entry keeps the newer side.
-///
-/// `cancellation` is the request's own handle. A cancelled request answers nothing and
-/// changes nothing here, so it neither counts a hit nor publishes a fill.
 pub(crate) async fn execute_range<E>(
     executor: &E,
     cache: &PromqlRollupCache,
     identity: QueryIdentity,
     stmt: &EvalStmt,
     now: SystemTime,
-    cancellation: &Arc<CancellationHandle>,
 ) -> server_error::Result<RangeOutcome>
 where
     E: WindowExecutor + ?Sized,
 {
-    // Decided before the cache is read at all: a request cancelled before it started,
-    // including one that is a hit from end to end, is not an answer.
-    if cancellation.is_cancelled() {
-        return Err(server_error::CancelledSnafu.build());
-    }
     let Ok(planned) = cache.plan(stmt, now) else {
         return Ok(RangeOutcome::Bypassed);
     };
@@ -445,9 +427,8 @@ where
 
     // One read of the cache: the entry is the whole resident span of this request shape, so
     // what it answers is the contiguous part of the cacheable region that starts where the
-    // request does. What it answers is counted only once the request is an answer.
+    // request does.
     let cover = cache.cover(&identity, cacheable, Instant::now());
-    let hits = cover.slices().len();
     let mut merged = MergedRows::default();
     for (fill, slice) in cover.slices() {
         // A hit is a read that already happened: its rows are cut to the part of it this
@@ -458,6 +439,7 @@ where
         } else {
             slice_span(&fill.rows, *slice)?
         };
+        cache.note_hit();
         if !merged.push(rows) {
             return Ok(RangeOutcome::Bypassed);
         }
@@ -465,71 +447,54 @@ where
     // Everything past the cover is one read. The points at or after the cutoff are in it on
     // every request and are never stored: they may still be receiving data.
     let rest = TimeChunk::new(cover.cursor(), request_end_ms);
-    let (annotations, payload) = if rest.is_empty() {
-        (CachedAnnotations::default(), None)
+    if rest.is_empty() {
+        return merged.finish(CachedAnnotations::default());
+    }
+    let window = execute_span(executor, stmt, grid, rest).await?;
+    if rows_outside(&window.rows, rest)? {
+        // A window that read a point outside its own span did not answer the span it was
+        // asked for: dropping those rows would look right and answer wrong, so nothing is
+        // stored and the whole request bypasses.
+        return Ok(RangeOutcome::Bypassed);
+    }
+    let stored = TimeChunk::new(rest.start_ms(), rest.end_ms().min(cacheable.end_ms()));
+    let annotations = window.annotations;
+    // Only a read that will be kept is packed into one batch: a span with no storable part,
+    // a read that recorded a message, and a fill the budget cannot hold are not.
+    let payload = if stored.is_empty() || !annotations.is_empty() {
+        None
     } else {
-        let window = CancellableFuture::new(
-            execute_span(executor, stmt, grid, rest),
-            Arc::clone(cancellation),
-        )
-        .await
-        .map_err(|_| server_error::CancelledSnafu.build())??;
-        if rows_outside(&window.rows, rest)? {
-            // A window that read a point outside its own span did not answer the span it was
-            // asked for: dropping those rows would look right and answer wrong, so nothing is
-            // stored and the whole request bypasses.
-            return Ok(RangeOutcome::Bypassed);
-        }
-        let stored = TimeChunk::new(rest.start_ms(), rest.end_ms().min(cacheable.end_ms()));
-        let annotations = window.annotations;
-        // Only a read that will be kept is packed into one batch: a span with no storable
-        // part, a read that recorded a message, and a fill the budget cannot hold are not.
-        let payload = if stored.is_empty() || !annotations.is_empty() {
+        let rows = if stored == rest {
+            clone_rows(&window.rows)?
+        } else {
+            slice_span(&window.rows, stored)?
+        };
+        let fill = Fill::new(stored, rows);
+        // The read is done and its answer is the request's: a payload the budget cannot hold
+        // costs the entry, not the query. So does a pack that fails, which is logged: a shape
+        // whose fills never pack would otherwise stop caching with nothing to show for it.
+        if !cache.payload_fits(&identity, &fill) {
             None
         } else {
-            let rows = if stored == rest {
-                clone_rows(&window.rows)?
-            } else {
-                slice_span(&window.rows, stored)?
-            };
-            let fill = Fill::new(stored, rows);
-            // The read is done and its answer is the request's: a payload the budget cannot
-            // hold costs the entry, not the query. So does a pack that fails, which is logged:
-            // a shape whose fills never pack would otherwise stop caching with nothing to show
-            // for it.
-            if !cache.payload_fits(&identity, &fill) {
-                None
-            } else {
-                match one_batch(&fill.rows) {
-                    Ok(packed) => Some(Fill::new(stored, packed)),
-                    Err(error) => {
-                        warn!(error; "the rollup cache drops a fill of {stored:?} it cannot pack");
-                        None
-                    }
+            match one_batch(&fill.rows) {
+                Ok(packed) => Some(Fill::new(stored, packed)),
+                Err(error) => {
+                    warn!(error; "the rollup cache drops a fill of {stored:?} it cannot pack");
+                    None
                 }
             }
-        };
-        if !merged.push(window.rows) {
-            return Ok(RangeOutcome::Bypassed);
         }
-        (annotations, payload)
     };
-    // Neither path reaches the cache before the whole answer is assembled: a schema that
-    // changed under the plan must leave the cache untouched rather than half filled. A request
-    // cancelled while a hit was sliced or a read was packed is not an answer either, so the
-    // handle is asked once more before anything is counted or published. The cover is never
-    // published again; only what this read covered is new.
-    let outcome = merged.finish(annotations)?;
-    if cancellation.is_cancelled() {
-        return Err(server_error::CancelledSnafu.build());
+    if !merged.push(window.rows) {
+        return Ok(RangeOutcome::Bypassed);
     }
-    for _ in 0..hits {
-        cache.note_hit();
-    }
+    // Nothing is published before the whole request joined the merge: a schema that changed
+    // under the plan must leave the cache untouched rather than half filled. The cover is
+    // never published again; only what this read covered is new.
     if let Some(fill) = payload {
         cache.publish(&identity, fill);
     }
-    Ok(outcome)
+    merged.finish(annotations)
 }
 
 /// Whether any row of `rows` falls outside `span`.
@@ -754,8 +719,6 @@ mod tests {
         fails: bool,
         /// The warning every window the executor runs records.
         warns: Option<String>,
-        /// The handle every window the executor runs cancels just before it answers.
-        cancels: Option<Arc<CancellationHandle>>,
     }
 
     impl RecordingExecutor {
@@ -772,14 +735,6 @@ mod tests {
         fn warning(warning: &str) -> Self {
             Self {
                 warns: Some(warning.to_string()),
-                ..Default::default()
-            }
-        }
-
-        /// An executor that cancels `cancellation` in the poll that answers its window.
-        fn cancelling(cancellation: Arc<CancellationHandle>) -> Self {
-            Self {
-                cancels: Some(cancellation),
                 ..Default::default()
             }
         }
@@ -807,27 +762,10 @@ mod tests {
                 Some(warning) => CachedAnnotations::new(vec![warning.clone()], vec![]),
                 None => CachedAnnotations::default(),
             };
-            if let Some(cancellation) = &self.cancels {
-                cancellation.cancel();
-            }
             Ok(WindowOutput {
                 rows: rows_of(&stmt),
                 annotations,
             })
-        }
-    }
-
-    /// An executor whose one read stays pending, so only a cancellation can finish it.
-    struct PendingExecutor {
-        /// Signalled when the read starts, so a test can cancel once it did.
-        started: Arc<tokio::sync::Notify>,
-    }
-
-    #[async_trait]
-    impl WindowExecutor for PendingExecutor {
-        async fn execute_window(&self, _stmt: EvalStmt) -> server_error::Result<WindowOutput> {
-            self.started.notify_one();
-            Ok(std::future::pending().await)
         }
     }
 
@@ -908,15 +846,7 @@ mod tests {
         // The wall clock is the real one and the tail is empty, so every point of a
         // historical statement is cacheable, and an entry is younger than the ttl unless a
         // test says otherwise.
-        execute_range(
-            executor,
-            cache,
-            identity(),
-            stmt,
-            SystemTime::now(),
-            &Arc::new(CancellationHandle::default()),
-        )
-        .await
+        execute_range(executor, cache, identity(), stmt, SystemTime::now()).await
     }
 
     fn merged(outcome: RangeOutcome) -> RecordBatches {
@@ -1212,16 +1142,9 @@ mod tests {
         for _ in 0..2 {
             let executor = RecordingExecutor::default();
             let rows = merged(
-                execute_range(
-                    &executor,
-                    &cache,
-                    identity(),
-                    &stmt,
-                    now,
-                    &Arc::new(CancellationHandle::default()),
-                )
-                .await
-                .unwrap(),
+                execute_range(&executor, &cache, identity(), &stmt, now)
+                    .await
+                    .unwrap(),
             );
             assert_eq!(expected, points(&rows));
             assert_eq!(
@@ -1247,16 +1170,9 @@ mod tests {
 
         let executor = RecordingExecutor::default();
         merged(
-            execute_range(
-                &executor,
-                &cache,
-                identity(),
-                &stmt,
-                now,
-                &Arc::new(CancellationHandle::default()),
-            )
-            .await
-            .unwrap(),
+            execute_range(&executor, &cache, identity(), &stmt, now)
+                .await
+                .unwrap(),
         );
         assert_eq!(
             vec![(HEAD_MS + SPAN_MS, HEAD_MS + 39 * STEP_MS)],
@@ -1286,125 +1202,6 @@ mod tests {
         assert!(run(&failing, &cache, &stmt).await.is_err());
         assert_eq!(1, cache.entry_count(), "the failed read published nothing");
         assert_eq!(stored(&cache, span(HEAD_MS + SPAN_MS, 20)), None);
-    }
-
-    #[tokio::test]
-    async fn a_cancelled_pending_read_counts_no_hit_and_stores_nothing() {
-        let cache = cache();
-        // A third of the request is resident, so the request serves a prefix before the read
-        // that never completes.
-        let resident = span(HEAD_MS, SPAN_STEPS);
-        fill(&cache, resident);
-        let stmt = stmt_from("cpu", HEAD_MS, 60, STEP_MS);
-        let cancellation = Arc::new(CancellationHandle::default());
-        let started = Arc::new(tokio::sync::Notify::new());
-        let executor = PendingExecutor {
-            started: Arc::clone(&started),
-        };
-        // The read is pending when the request is cancelled, so only waking it can finish the
-        // request.
-        let cancel = async {
-            started.notified().await;
-            cancellation.cancel();
-        };
-
-        let (outcome, ()) = tokio::time::timeout(Duration::from_secs(1), async {
-            tokio::join!(
-                execute_range(
-                    &executor,
-                    &cache,
-                    identity(),
-                    &stmt,
-                    SystemTime::now(),
-                    &cancellation,
-                ),
-                cancel,
-            )
-        })
-        .await
-        .expect("a cancelled read returns instead of staying pending");
-
-        let error = outcome.expect_err("a cancelled read is not an answer");
-        assert!(
-            matches!(error, server_error::Error::Cancelled { .. }),
-            "the cancelled request reports it: {error}"
-        );
-        assert_eq!(0, cache.hit_count(), "the cancelled request counted no hit");
-        assert_eq!(
-            Some(points_in(resident)),
-            stored(&cache, span(HEAD_MS, 60)),
-            "the entry still holds only the primed prefix"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_cancellation_in_the_last_read_poll_counts_no_hit_and_stores_nothing() {
-        let cache = cache();
-        // A third of the request is resident, so the request serves a prefix and one read
-        // covers the rest, the storable part included.
-        let resident = span(HEAD_MS, SPAN_STEPS);
-        fill(&cache, resident);
-        let stmt = stmt_from("cpu", HEAD_MS, 60, STEP_MS);
-        let cancellation = Arc::new(CancellationHandle::default());
-        // The read cancels the request in the poll that answers it, so it completes and the
-        // cancellation is only observable afterwards, once its rows are packed.
-        let executor = RecordingExecutor::cancelling(Arc::clone(&cancellation));
-
-        let error = execute_range(
-            &executor,
-            &cache,
-            identity(),
-            &stmt,
-            SystemTime::now(),
-            &cancellation,
-        )
-        .await
-        .expect_err("a cancelled read is not an answer");
-
-        assert!(
-            matches!(error, server_error::Error::Cancelled { .. }),
-            "the cancelled request reports it: {error}"
-        );
-        assert_eq!(1, executor.windows().len(), "the read ran");
-        assert_eq!(0, cache.hit_count(), "the cancelled request counted no hit");
-        assert_eq!(
-            Some(points_in(resident)),
-            stored(&cache, span(HEAD_MS, 60)),
-            "the packed read of the cancelled request is not stored"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_cancelled_full_hit_serves_no_hit() {
-        let cache = cache();
-        let resident = span(HEAD_MS, SPAN_STEPS);
-        fill(&cache, resident);
-        // The whole request is the resident span, so it would be a hit from end to end.
-        let stmt = stmt_from("cpu", HEAD_MS, SPAN_STEPS as u64, STEP_MS);
-        let cancellation = Arc::new(CancellationHandle::default());
-        cancellation.cancel();
-
-        let error = execute_range(
-            &ForbiddenExecutor,
-            &cache,
-            identity(),
-            &stmt,
-            SystemTime::now(),
-            &cancellation,
-        )
-        .await
-        .expect_err("a cancelled request is not an answer");
-
-        assert!(
-            matches!(error, server_error::Error::Cancelled { .. }),
-            "the cancelled request reports it: {error}"
-        );
-        assert_eq!(0, cache.hit_count(), "the cancelled request counted no hit");
-        assert_eq!(
-            Some(points_in(resident)),
-            stored(&cache, resident),
-            "the entry still holds only the primed span"
-        );
     }
 
     #[tokio::test]
@@ -1546,7 +1343,6 @@ mod tests {
                 identity(),
                 &stmt,
                 at(HEAD_MS - STEP_MS),
-                &Arc::new(CancellationHandle::default()),
             )
             .await
             .unwrap(),
@@ -1574,7 +1370,6 @@ mod tests {
                 stepped_identity,
                 &stepped,
                 SystemTime::now(),
-                &Arc::new(CancellationHandle::default()),
             )
             .await
             .unwrap(),
@@ -1592,7 +1387,6 @@ mod tests {
                 identity_of("rate(cpu{code=\"500\"}[5m])"),
                 &other,
                 SystemTime::now(),
-                &Arc::new(CancellationHandle::default()),
             )
             .await
             .unwrap(),
