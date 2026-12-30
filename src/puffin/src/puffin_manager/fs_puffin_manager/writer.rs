@@ -12,26 +12,37 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(test)]
+mod tests;
+
 use std::collections::{HashMap, HashSet};
+use std::io;
 use std::path::PathBuf;
 
 use async_compression::futures::bufread::ZstdEncoder;
 use async_trait::async_trait;
+use common_base::range_read::RangeReader;
 use futures::io::BufReader;
-use futures::{AsyncRead, AsyncWrite, StreamExt};
+use futures::{AsyncRead, AsyncWrite, StreamExt, TryStreamExt};
 use snafu::{ResultExt, ensure};
 use tokio_util::compat::TokioAsyncReadCompatExt;
 use uuid::Uuid;
 
-use crate::blob_metadata::CompressionCodec;
+use crate::blob_metadata::{BlobMetadata, CompressionCodec};
 use crate::error::{
-    DuplicateBlobSnafu, MetadataSnafu, OpenSnafu, Result, SerializeJsonSnafu,
-    UnsupportedCompressionSnafu, WalkDirSnafu,
+    DuplicateBlobSnafu, InvalidBlobMetadataSnafu, MetadataSnafu, OpenSnafu, ReadSnafu, Result,
+    SerializeJsonSnafu, UnexpectedPuffinFileSizeSnafu, UnsupportedCompressionSnafu, WalkDirSnafu,
 };
+use crate::file_format::reader::PuffinFileFooterReader;
 use crate::file_format::writer::{AsyncWriter, Blob, PuffinFileWriter};
+use crate::file_format::{MAGIC_SIZE, MIN_FILE_SIZE};
+use crate::puffin_manager::file_accessor::PuffinFileAccessor;
 use crate::puffin_manager::fs_puffin_manager::dir_meta::{DirFileMetadata, DirMetadata};
 use crate::puffin_manager::stager::Stager;
 use crate::puffin_manager::{PuffinWriter, PutOptions};
+
+/// Maximum bytes requested per source range read while copying a blob.
+const MAX_BLOB_READ_SIZE: u64 = 8 * 1024 * 1024;
 
 /// `FsPuffinWriter` is a `PuffinWriter` that writes blobs and directories to a puffin file.
 pub struct FsPuffinWriter<S: Stager, W> {
@@ -75,6 +86,7 @@ where
     where
         R: AsyncRead + Send,
     {
+        self.puffin_file_writer.ensure_writable()?;
         ensure!(
             !self.blob_keys.contains(key),
             DuplicateBlobSnafu { blob: key }
@@ -95,6 +107,7 @@ where
         options: PutOptions,
         properties: HashMap<String, String>,
     ) -> Result<u64> {
+        self.puffin_file_writer.ensure_writable()?;
         ensure!(
             !self.blob_keys.contains(key),
             DuplicateBlobSnafu { blob: key }
@@ -185,6 +198,85 @@ where
     S: Stager,
     W: AsyncWrite + Unpin + Send,
 {
+    /// Copies every source blob whose key is not already in this writer.
+    ///
+    /// Blobs are streamed from `source_handle` as stored, so compression codecs are
+    /// never decoded or re-encoded. Each source read stays within the footer
+    /// `offset..offset + length` range. The copied footer entry preserves
+    /// `compression_codec`, `properties`, `input_fields`, `snapshot_id` and
+    /// `sequence_number`, while `offset` and `length` describe the new layout.
+    ///
+    /// Keys already written to this writer (including ones copied by a previous call)
+    /// are skipped, so callers can write new blobs first and retry safely. The first
+    /// occurrence wins when a source file repeats a key.
+    ///
+    /// Returns the number of bytes written. Any failure leaves this writer unusable,
+    /// so [`PuffinWriter::finish`] cannot publish a partial copy.
+    pub async fn copy_blobs_from<A>(
+        &mut self,
+        source_handle: &A::FileHandle,
+        source: &A,
+    ) -> Result<u64>
+    where
+        A: PuffinFileAccessor,
+        A::Reader: 'static,
+    {
+        let result = self.copy_missing_blobs(source_handle, source).await;
+        if let Err(error) = &result {
+            self.puffin_file_writer
+                .mark_failed(format!("failed to copy source blobs: {error}"));
+        }
+        result
+    }
+
+    async fn copy_missing_blobs<A>(
+        &mut self,
+        source_handle: &A::FileHandle,
+        source: &A,
+    ) -> Result<u64>
+    where
+        A: PuffinFileAccessor,
+        A::Reader: 'static,
+    {
+        self.puffin_file_writer.ensure_writable()?;
+
+        let source_reader = source.reader(source_handle).await?;
+        let file_size = source_reader
+            .metadata()
+            .await
+            .context(ReadSnafu)?
+            .content_length;
+        ensure!(
+            file_size >= MIN_FILE_SIZE,
+            UnexpectedPuffinFileSizeSnafu {
+                min_file_size: MIN_FILE_SIZE,
+                actual_file_size: file_size,
+            }
+        );
+        let (metadata, data_end) = {
+            let mut footer_reader = PuffinFileFooterReader::new(&source_reader, file_size);
+            footer_reader.metadata_with_data_end().await?
+        };
+
+        let mut written_bytes = 0;
+        for blob in &metadata.blobs {
+            if self.blob_keys.contains(&blob.blob_type) {
+                continue;
+            }
+            let key = blob.blob_type.clone();
+            let (offset, length) = source_blob_range(blob, data_end)?;
+            let reader = source.reader(source_handle).await?;
+            let raw_data = bounded_blob_reader(reader, offset, length);
+            let written = self
+                .puffin_file_writer
+                .add_raw_blob(blob, length, raw_data)
+                .await?;
+            written_bytes += written;
+            self.blob_keys.insert(key);
+        }
+        Ok(written_bytes)
+    }
+
     /// Compresses the raw data and writes it to the puffin file.
     async fn handle_compress(
         &mut self,
@@ -215,4 +307,73 @@ where
             }
         }
     }
+}
+
+/// Validates a source blob's footer range before any raw read starts.
+fn source_blob_range(metadata: &BlobMetadata, data_end: u64) -> Result<(u64, u64)> {
+    let offset = match u64::try_from(metadata.offset) {
+        Ok(offset) if offset >= MAGIC_SIZE => offset,
+        _ => {
+            return InvalidBlobMetadataSnafu {
+                blob: metadata.blob_type.clone(),
+                reason: format!(
+                    "offset {} is before the blob region starting at {MAGIC_SIZE}",
+                    metadata.offset
+                ),
+            }
+            .fail();
+        }
+    };
+    let length = match u64::try_from(metadata.length) {
+        Ok(length) => length,
+        Err(_) => {
+            return InvalidBlobMetadataSnafu {
+                blob: metadata.blob_type.clone(),
+                reason: format!("negative length {}", metadata.length),
+            }
+            .fail();
+        }
+    };
+    let Some(end) = offset.checked_add(length) else {
+        return InvalidBlobMetadataSnafu {
+            blob: metadata.blob_type.clone(),
+            reason: format!("range at {offset} overflows with length {length}"),
+        }
+        .fail();
+    };
+    ensure!(
+        end <= data_end,
+        InvalidBlobMetadataSnafu {
+            blob: metadata.blob_type.clone(),
+            reason: format!("range {offset}..{end} exceeds the data region ending at {data_end}"),
+        }
+    );
+    Ok((offset, length))
+}
+
+/// Copy stored bytes directly, keeping at most one range in flight.
+fn bounded_blob_reader<R: RangeReader>(
+    source: R,
+    offset: u64,
+    length: u64,
+) -> impl AsyncRead + Send {
+    let chunks = futures::stream::try_unfold(
+        (source, offset, length),
+        |(source, start, left)| async move {
+            if left == 0 {
+                return Ok(None);
+            }
+            let len = left.min(MAX_BLOB_READ_SIZE);
+            let bytes = source.read(start..start + len).await?;
+            let read = bytes.len() as u64;
+            if read == 0 {
+                return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+            }
+            if read > len {
+                return Err(io::Error::from(io::ErrorKind::InvalidData));
+            }
+            Ok(Some((bytes, (source, start + read, left - read))))
+        },
+    );
+    Box::pin(chunks).into_async_read()
 }

@@ -20,7 +20,9 @@ use futures::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use snafu::ResultExt;
 
 use crate::blob_metadata::{BlobMetadata, BlobMetadataBuilder, CompressionCodec};
-use crate::error::{CloseSnafu, FlushSnafu, Result, WriteSnafu};
+use crate::error::{
+    CloseSnafu, FlushSnafu, Result, UnexpectedBlobLengthSnafu, WriteSnafu, WriterFailedSnafu,
+};
 use crate::file_format::MAGIC;
 use crate::file_format::writer::footer::FooterWriter;
 use crate::file_format::writer::{AsyncWriter, Blob, SyncWriter};
@@ -41,6 +43,9 @@ pub struct PuffinFileWriter<W> {
 
     /// Whether the footer payload should be LZ4 compressed.
     footer_lz4_compressed: bool,
+
+    /// The first failure that may have left partial bytes in the output.
+    failed: Option<String>,
 }
 
 impl<W> PuffinFileWriter<W> {
@@ -51,6 +56,25 @@ impl<W> PuffinFileWriter<W> {
             blob_metadata: Vec::new(),
             written_bytes: 0,
             footer_lz4_compressed: false,
+            failed: None,
+        }
+    }
+
+    /// Returns an error after an earlier operation may have left partial output.
+    pub(crate) fn ensure_writable(&self) -> Result<()> {
+        if let Some(reason) = &self.failed {
+            return WriterFailedSnafu {
+                reason: reason.clone(),
+            }
+            .fail();
+        }
+        Ok(())
+    }
+
+    /// Records the first failure; later writes and `finish` fail closed.
+    pub(crate) fn mark_failed(&mut self, reason: impl Into<String>) {
+        if self.failed.is_none() {
+            self.failed = Some(reason.into());
         }
     }
 
@@ -78,6 +102,7 @@ impl<W: io::Write> SyncWriter for PuffinFileWriter<W> {
     }
 
     fn add_blob<R: io::Read>(&mut self, mut blob: Blob<R>) -> Result<u64> {
+        self.ensure_writable()?;
         self.write_header_if_needed_sync()?;
 
         let size = io::copy(&mut blob.compressed_data, &mut self.writer).context(WriteSnafu)?;
@@ -99,6 +124,7 @@ impl<W: io::Write> SyncWriter for PuffinFileWriter<W> {
     }
 
     fn finish(&mut self) -> Result<u64> {
+        self.ensure_writable()?;
         self.write_header_if_needed_sync()?;
         self.write_footer_sync()?;
         self.writer.flush().context(FlushSnafu)?;
@@ -114,11 +140,22 @@ impl<W: AsyncWrite + Unpin + Send> AsyncWriter for PuffinFileWriter<W> {
     }
 
     async fn add_blob<R: AsyncRead + Send>(&mut self, blob: Blob<R>) -> Result<u64> {
-        self.write_header_if_needed_async().await?;
+        self.ensure_writable()?;
+        if let Err(error) = self.write_header_if_needed_async().await {
+            self.mark_failed(error.to_string());
+            return Err(error);
+        }
 
-        let size = futures::io::copy(blob.compressed_data, &mut self.writer)
+        let size = match futures::io::copy(blob.compressed_data, &mut self.writer)
             .await
-            .context(WriteSnafu)?;
+            .context(WriteSnafu)
+        {
+            Ok(size) => size,
+            Err(error) => {
+                self.mark_failed(error.to_string());
+                return Err(error);
+            }
+        };
 
         let blob_metadata = self.create_blob_metadata(
             blob.blob_type,
@@ -137,12 +174,68 @@ impl<W: AsyncWrite + Unpin + Send> AsyncWriter for PuffinFileWriter<W> {
     }
 
     async fn finish(&mut self) -> Result<u64> {
+        self.ensure_writable()?;
         self.write_header_if_needed_async().await?;
         self.write_footer_async().await?;
         self.writer.flush().await.context(FlushSnafu)?;
         self.writer.close().await.context(CloseSnafu)?;
 
         Ok(self.written_bytes)
+    }
+}
+
+impl<W: AsyncWrite + Unpin + Send> PuffinFileWriter<W> {
+    /// Appends a blob whose stored bytes are already encoded.
+    ///
+    /// `source_metadata` supplies the preserved footer fields. The new `offset` and
+    /// `length` describe this file. The write fails and leaves this writer unusable if
+    /// the stream yields a number of bytes other than `expected_length`.
+    pub async fn add_raw_blob<R>(
+        &mut self,
+        source_metadata: &BlobMetadata,
+        expected_length: u64,
+        raw_data: R,
+    ) -> Result<u64>
+    where
+        R: AsyncRead + Send,
+    {
+        self.ensure_writable()?;
+        if let Err(error) = self.write_header_if_needed_async().await {
+            self.mark_failed(error.to_string());
+            return Err(error);
+        }
+
+        let size = match futures::io::copy(raw_data, &mut self.writer)
+            .await
+            .context(WriteSnafu)
+        {
+            Ok(size) => size,
+            Err(error) => {
+                self.mark_failed(error.to_string());
+                return Err(error);
+            }
+        };
+        if size != expected_length {
+            self.mark_failed(format!(
+                "copied {size} bytes for blob {}, expected {expected_length}",
+                source_metadata.blob_type
+            ));
+            return UnexpectedBlobLengthSnafu {
+                blob: source_metadata.blob_type.clone(),
+                expected: expected_length,
+                actual: size,
+            }
+            .fail();
+        }
+
+        let blob_metadata = BlobMetadata {
+            offset: self.written_bytes as i64,
+            length: size as i64,
+            ..source_metadata.clone()
+        };
+        self.blob_metadata.push(blob_metadata);
+        self.written_bytes += size;
+        Ok(size)
     }
 }
 

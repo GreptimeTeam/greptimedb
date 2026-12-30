@@ -310,6 +310,47 @@ impl IndexOutput {
     }
 }
 
+/// Background builds add to the immutable generation emitted by the SST writer.
+/// Preserve the other types even when both phases target the same column.
+fn merge_preserved_indexes(source: &FileMeta, updated: &mut FileMeta) {
+    updated
+        .available_indexes
+        .extend_from_slice(&source.available_indexes);
+    updated.available_indexes.sort_unstable();
+    updated.available_indexes.dedup();
+    updated
+        .json_path_set_bloom_columns
+        .extend_from_slice(&source.json_path_set_bloom_columns);
+    updated.json_path_set_bloom_columns.sort_unstable();
+    updated.json_path_set_bloom_columns.dedup();
+    let mut columns = BTreeMap::new();
+    for column in source.indexes.iter().chain(&updated.indexes) {
+        let key = (column.column_id, &column.json_path);
+        let entry = columns.entry(key).or_insert_with(|| column.clone());
+        entry
+            .created_indexes
+            .extend_from_slice(&column.created_indexes);
+        entry.created_indexes.sort_unstable();
+        entry.created_indexes.dedup();
+        if column.created_indexes.contains(&IndexType::FulltextIndex) {
+            entry.fulltext_bloom_version = column.fulltext_bloom_version;
+            entry.fulltext_positions = column.fulltext_positions;
+        }
+    }
+    updated.indexes = columns.into_values().collect();
+    for skip in &source.json_path_index_skips {
+        if !updated.json_path_index_skips.contains(skip)
+            && !updated.indexes.iter().any(|column| {
+                column.column_id == skip.column_id
+                    && column.json_path.as_deref().unwrap_or_default() == skip.path
+                    && column.created_indexes.contains(&skip.index_type)
+            })
+        {
+            updated.json_path_index_skips.push(skip.clone());
+        }
+    }
+}
+
 /// Executes planned creators through the existing Puffin lifecycle.
 #[derive(Default)]
 pub struct Indexer {
@@ -318,6 +359,7 @@ pub struct Indexer {
     physical_region_id: RegionId,
     index_version: u64,
     puffin_manager: Option<SstPuffinManager>,
+    preserve: Option<(SstPuffinManager, RegionIndexId)>,
     write_cache_enabled: bool,
     creators: Vec<ActiveIndex>,
     /// Shared retained-memory ceiling for all injected creators.
@@ -353,11 +395,6 @@ impl Indexer {
     /// Returns true if no index creator is active.
     pub(crate) fn is_empty(&self) -> bool {
         self.creators.is_empty()
-    }
-
-    /// Whether this output has an active extension creator.
-    pub(crate) fn has_extension_creators(&self) -> bool {
-        self.creators.iter().any(|active| !active.is_builtin())
     }
 
     #[cfg(test)]
@@ -1249,9 +1286,21 @@ impl IndexBuildTask {
             })
             .collect::<Vec<_>>();
 
-        // Publishing metadata alone retires any existing Puffin. This is safe when every
-        // planned target has a JSON path skip or the plan calls for removing all indexes.
-        if indexer.is_empty() {
+        // Even skip-only updates need a new generation: the in-memory version
+        // ignores metadata changes carrying the old Puffin version.
+        if self
+            .indexer_builder
+            .registry
+            .preserves_other_indexes(&self.reason)
+            && self.source.file_meta.exists_index()
+        {
+            indexer.puffin_manager = Some(self.indexer_builder.puffin_manager.clone());
+            indexer.preserve = Some((
+                self.access_layer.build_puffin_manager(),
+                self.source.file_meta.index_id(),
+            ));
+        }
+        if indexer.is_empty() && indexer.preserve.is_none() {
             let all_skipped = !json_path_index_skips.is_empty()
                 && plan.entries().all(|entry| entry.kind.is_builtin());
             if !all_skipped && !self.can_remove_all_indexes() {
@@ -1413,12 +1462,12 @@ impl IndexBuildTask {
         if !matches!(self.reason, IndexBuildType::Flush | IndexBuildType::Compact) {
             return None;
         }
-        // A flush retry may target a previously compacted file. Even a plan with
-        // ordinary Bloom filters would replace the whole Puffin file without its directory.
-        if self.reason == IndexBuildType::Flush
-            && !self.source.file_meta.json_path_set_bloom_columns.is_empty()
+        if self
+            .indexer_builder
+            .registry
+            .preserves_other_indexes(&self.reason)
         {
-            return Some(IndexKind::Bloom);
+            return None;
         }
         let plan = self.indexer_builder.plan();
         [IndexKind::Inverted, IndexKind::Fulltext, IndexKind::Bloom]
@@ -1661,6 +1710,13 @@ impl IndexBuildTask {
         } else {
             new_index_version
         };
+        if self
+            .indexer_builder
+            .registry
+            .preserves_other_indexes(&self.reason)
+        {
+            merge_preserved_indexes(&self.source.file_meta, &mut updated);
+        }
         let publication = self
             .manifest_ctx
             .update_manifest_for_index(&self.source, updated)
@@ -2107,7 +2163,7 @@ mod tests {
     use super::*;
     use crate::access_layer::{FilePathProvider, Metrics, SstWriteRequest, WriteType};
     use crate::cache::write_cache::WriteCache;
-    use crate::config::{FulltextIndexConfig, IndexBuildMode, MitoConfig, Mode};
+    use crate::config::{CreateMode, FulltextIndexConfig, IndexBuildMode, MitoConfig};
     use crate::manifest::action::{RegionEdit, RegionMetaAction, RegionMetaActionList};
     use crate::memtable::time_partition::TimePartitions;
     use crate::region::LeaderState;
@@ -2307,6 +2363,7 @@ mod tests {
             inverted_index_config: Default::default(),
             fulltext_index_config: Default::default(),
             bloom_filter_index_config: Default::default(),
+            json_path_index_config: Default::default(),
         };
         let mut metrics = Metrics::new(match op_type {
             OperationType::Flush => WriteType::Flush,
@@ -3607,7 +3664,7 @@ mod tests {
             index_options: IndexOptions::default(),
             registry: Arc::new(crate::sst::index::registry::IndexRegistry::new(
                 InvertedIndexConfig {
-                    create_on_flush: Mode::Disable,
+                    create_on_flush: CreateMode::Disable,
                     ..Default::default()
                 },
                 FulltextIndexConfig::default(),
@@ -3632,7 +3689,7 @@ mod tests {
             registry: Arc::new(crate::sst::index::registry::IndexRegistry::new(
                 InvertedIndexConfig::default(),
                 FulltextIndexConfig {
-                    create_on_compaction: Mode::Disable,
+                    create_on_compaction: CreateMode::Disable,
                     ..Default::default()
                 },
                 BloomFilterConfig::default(),
@@ -3657,7 +3714,7 @@ mod tests {
                 InvertedIndexConfig::default(),
                 FulltextIndexConfig::default(),
                 BloomFilterConfig {
-                    create_on_compaction: Mode::Disable,
+                    create_on_compaction: CreateMode::Disable,
                     ..Default::default()
                 },
             )),
@@ -4506,7 +4563,7 @@ mod tests {
         };
         let flush_plan = registry.plan(&flush);
         flush_plan.check_success().unwrap();
-        assert!(flush_plan.is_current(&file, &flush));
+        assert!(!flush_plan.is_current(&file, &flush));
         assert!(!plan.is_current(&file, &context));
         file.json_path_set_bloom_columns.push(0);
         assert!(plan.is_current(&file, &context));
@@ -4641,7 +4698,7 @@ mod tests {
         if background {
             Arc::make_mut(&mut builder).registry = Arc::new(registry::IndexRegistry::new(
                 InvertedIndexConfig {
-                    create_on_flush: Mode::Disable,
+                    create_on_flush: CreateMode::Disable,
                     ..Default::default()
                 },
                 Default::default(),
@@ -4793,6 +4850,37 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn test_async_skip_only_advances_sync_index_generation() {
+        let env = SchedulerEnv::new().await;
+        let (mut task, version, _rx) =
+            json_rebuild_task(&env, vec![fulltext_hint("missing")], IndexBuildType::Flush).await;
+        let original = task.source.file_meta.clone();
+        let registry = registry::IndexRegistry::new(
+            Default::default(),
+            crate::config::FulltextIndexConfig {
+                create_on_flush: CreateMode::Async,
+                ..Default::default()
+            },
+            Default::default(),
+        );
+        Arc::make_mut(&mut task.indexer_builder).registry = Arc::new(registry.background());
+        task.index_build(version).await.unwrap();
+        let after = task.manifest_ctx.manifest().await.files[&original.file_id].clone();
+        assert_eq!(after.index_version, original.index_version + 1);
+        assert!(after.exists_index());
+        assert_eq!(after.indexes, original.indexes);
+        assert!(
+            after
+                .json_path_index_skips
+                .contains(&skip("missing", IndexType::FulltextIndex))
+        );
+        assert_eq!(
+            task.file.with_updated_index(after.clone()).meta_ref(),
+            after.as_ref()
+        );
+    }
+
     #[rstest::rstest]
     #[case::all_skipped(false)]
     #[case::partially_buildable(true)]
@@ -4912,14 +5000,19 @@ mod tests {
             let mut builder = mock_indexer_builder(metadata.clone(), &env);
             let builder_mut = Arc::make_mut(&mut builder);
             builder_mut.build_type = reason.clone();
-            builder_mut.registry = Arc::new(registry::IndexRegistry::new(
+            builder_mut.registry = Arc::new(registry::IndexRegistry::new_with_modes(
                 Default::default(),
                 Default::default(),
                 BloomFilterConfig {
-                    create_on_flush: Mode::Disable,
-                    create_on_compaction: Mode::Disable,
+                    create_on_flush: CreateMode::Disable,
+                    create_on_compaction: CreateMode::Disable,
                     ..Default::default()
                 },
+                crate::config::JsonPathIndexConfig {
+                    create_on_flush: CreateMode::Disable,
+                    create_on_compaction: CreateMode::Disable,
+                },
+                IndexBuildMode::Sync,
             ));
             let (tx, _rx) = mpsc::channel(4);
             let mut task = IndexBuildTask {
@@ -4947,11 +5040,13 @@ mod tests {
             };
             let plan = task.indexer_builder.registry.plan(&context);
             plan.check_success().unwrap();
-            // Only a missing path set is optional on a flush retry.
-            assert_eq!(
-                plan.is_current(&original, &context),
-                reason == IndexBuildType::Flush && !path_set
-            );
+            // Only inverted is enabled for this pass. A missing Bloom target must
+            // not enqueue work, but a forced task must still protect the old blob.
+            assert!(plan.is_current(&original, &context));
+            assert!(!original.is_index_consistent_with_region(
+                &task.target_region_metadata.column_metadatas,
+                &task.index_options
+            ));
             assert!(
                 plan.entries()
                     .any(|entry| entry.kind == IndexKind::Inverted)
@@ -5065,7 +5160,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_flush_defers_only_json_path_set() {
+    async fn test_sync_builds_bloom_and_json_path_set() {
         let env = SchedulerEnv::new().await;
         let (mut metadata, batch) = crate::test_util::sst_util::new_json2_record_batch().unwrap();
         let columns = &mut Arc::make_mut(&mut metadata).column_metadatas;
@@ -5092,10 +5187,7 @@ mod tests {
             assert!(file.indexes.iter().any(|index| {
                 index.column_id == 1 && index.created_indexes.contains(&IndexType::BloomFilterIndex)
             }));
-            match op {
-                OperationType::Flush => assert!(file.json_path_set_bloom_columns.is_empty()),
-                OperationType::Compact => assert_eq!(file.json_path_set_bloom_columns, vec![0]),
-            }
+            assert_eq!(file.json_path_set_bloom_columns, vec![0]);
         }
     }
 

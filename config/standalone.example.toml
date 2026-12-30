@@ -1098,6 +1098,7 @@ staging_ttl = "7d"
 ## - `sync`: build indexes while writing SST files during flush and compaction.
 ## - `async`: build indexes in the background after the SST files are written. Queries read
 ##   these files without indexes until the build finishes.
+## Per-index-type `create_on_flush` and `create_on_compaction` settings can override it.
 build_mode = "sync"
 
 ## Cache size for inverted index metadata.
@@ -1116,12 +1117,16 @@ result_cache_size = "128MiB"
 [region_engine.mito.inverted_index]
 
 ## Whether to create the index on flush.
-## - `auto`: automatically (default)
+## - `auto`: follow `region_engine.mito.index.build_mode` (default)
+## - `sync`: build while writing the SST
+## - `async`: build in the background after the SST is written
 ## - `disable`: never
 create_on_flush = "auto"
 
 ## Whether to create the index on compaction.
-## - `auto`: automatically (default)
+## - `auto`: follow `region_engine.mito.index.build_mode` (default)
+## - `sync`: build while writing the SST
+## - `async`: build in the background after the SST is written
 ## - `disable`: never
 create_on_compaction = "auto"
 
@@ -1143,12 +1148,16 @@ intermediate_path = ""
 [region_engine.mito.fulltext_index]
 
 ## Whether to create the index on flush.
-## - `auto`: automatically (default)
+## - `auto`: follow `region_engine.mito.index.build_mode` (default)
+## - `sync`: build while writing the SST
+## - `async`: build in the background after the SST is written
 ## - `disable`: never
 create_on_flush = "auto"
 
 ## Whether to create the index on compaction.
-## - `auto`: automatically (default)
+## - `auto`: follow `region_engine.mito.index.build_mode` (default)
+## - `sync`: build while writing the SST
+## - `async`: build in the background after the SST is written
 ## - `disable`: never
 create_on_compaction = "auto"
 
@@ -1167,12 +1176,16 @@ mem_threshold_on_create = "auto"
 [region_engine.mito.bloom_filter_index]
 
 ## Whether to create the bloom filter on flush.
-## - `auto`: automatically (default)
+## - `auto`: follow `region_engine.mito.index.build_mode` (default)
+## - `sync`: build while writing the SST
+## - `async`: build in the background after the SST is written
 ## - `disable`: never
 create_on_flush = "auto"
 
 ## Whether to create the bloom filter on compaction.
-## - `auto`: automatically (default)
+## - `auto`: follow `region_engine.mito.index.build_mode` (default)
+## - `sync`: build while writing the SST
+## - `async`: build in the background after the SST is written
 ## - `disable`: never
 create_on_compaction = "auto"
 
@@ -1186,6 +1199,23 @@ apply_on_query = "auto"
 ## - `unlimited`: no memory limit
 ## - `[size]` e.g. `64MB`: fixed memory threshold
 mem_threshold_on_create = "auto"
+
+## The options for JSON path index in Mito engine.
+[region_engine.mito.json_path_index]
+
+## Whether to create the JSON path index on flush.
+## - `auto`: follow `region_engine.mito.index.build_mode` (default)
+## - `sync`: build while writing the SST
+## - `async`: build in the background after the SST is written
+## - `disable`: never
+create_on_flush = "auto"
+
+## Whether to create the JSON path index on compaction.
+## - `auto`: follow `region_engine.mito.index.build_mode` (default)
+## - `sync`: build while writing the SST
+## - `async`: build in the background after the SST is written
+## - `disable`: never
+create_on_compaction = "auto"
 
 [[region_engine]]
 ## Enable the file engine.

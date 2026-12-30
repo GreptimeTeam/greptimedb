@@ -39,7 +39,10 @@ use strum::IntoStaticStr;
 use crate::cache::file_cache::{FileCacheRef, FileType, IndexKey};
 use crate::cache::write_cache::SstUploadRequest;
 use crate::cache::{CacheManagerRef, SstMetaPreparation, prepare_sst_meta_sync};
-use crate::config::{BloomFilterConfig, FulltextIndexConfig, IndexConfig, InvertedIndexConfig};
+use crate::config::{
+    BloomFilterConfig, FulltextIndexConfig, IndexBuildMode, IndexConfig, InvertedIndexConfig,
+    JsonPathIndexConfig,
+};
 use crate::error::{
     CleanDirSnafu, DeleteIndexSnafu, DeleteIndexesSnafu, DeleteSstsSnafu, OpenDalSnafu, Result,
 };
@@ -519,10 +522,12 @@ impl AccessLayer {
                 write_cache_enabled: false,
                 intermediate_manager: self.intermediate_manager.clone(),
                 index_options: request.index_options,
-                registry: Arc::new(IndexRegistry::new(
+                registry: Arc::new(IndexRegistry::new_with_modes(
                     request.inverted_index_config,
                     request.fulltext_index_config,
                     request.bloom_filter_index_config,
+                    request.json_path_index_config,
+                    request.index_config.build_mode,
                 )),
             };
             // We disable write cache on file system but we still use atomic write.
@@ -824,6 +829,7 @@ pub struct SstWriteRequest {
     pub inverted_index_config: InvertedIndexConfig,
     pub fulltext_index_config: FulltextIndexConfig,
     pub bloom_filter_index_config: BloomFilterConfig,
+    pub json_path_index_config: JsonPathIndexConfig,
 }
 
 impl SstWriteRequest {
@@ -854,6 +860,8 @@ pub(crate) struct EncodedSstIndexBuildParams {
     pub(crate) inverted_index_config: InvertedIndexConfig,
     pub(crate) fulltext_index_config: FulltextIndexConfig,
     pub(crate) bloom_filter_index_config: BloomFilterConfig,
+    pub(crate) json_path_index_config: JsonPathIndexConfig,
+    pub(crate) build_mode: IndexBuildMode,
 }
 
 impl EncodedSstIndexBuildParams {
@@ -871,10 +879,12 @@ impl EncodedSstIndexBuildParams {
             write_cache_enabled,
             intermediate_manager,
             index_options: self.index_options,
-            registry: Arc::new(IndexRegistry::new(
+            registry: Arc::new(IndexRegistry::new_with_modes(
                 self.inverted_index_config,
                 self.fulltext_index_config,
                 self.bloom_filter_index_config,
+                self.json_path_index_config,
+                self.build_mode,
             )),
         }
     }
@@ -1296,6 +1306,7 @@ mod tests {
                         inverted_index_config: Default::default(),
                         fulltext_index_config: Default::default(),
                         bloom_filter_index_config: Default::default(),
+                        json_path_index_config: Default::default(),
                     },
                     &WriteOptions::default(),
                     &mut Metrics::new(WriteType::Compaction),
@@ -1420,6 +1431,7 @@ mod tests {
                     inverted_index_config: Default::default(),
                     fulltext_index_config: Default::default(),
                     bloom_filter_index_config: Default::default(),
+                    json_path_index_config: Default::default(),
                 },
                 &WriteOptions {
                     max_file_size: Some(1),

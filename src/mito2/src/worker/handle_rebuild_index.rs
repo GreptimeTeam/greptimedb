@@ -26,6 +26,7 @@ use store_api::storage::{FileId, RegionId};
 use tokio::sync::mpsc;
 
 use crate::cache::CacheStrategy;
+use crate::config::{CreateMode, IndexBuildMode, MitoConfig};
 use crate::error::{
     BuildIndexAsyncSnafu, ExternalSnafu, IndexBuildIncompleteSnafu, InvalidRequestSnafu,
     RegionStateSnafu, Result, WorkerStoppedSnafu,
@@ -45,7 +46,9 @@ use crate::sst::index::{
     IndexBuildOutcome, IndexBuildTask, IndexBuildType, IndexerBuilderImpl, ResultMpscSender,
     cleanup_stale_index_caches,
 };
-use crate::worker::{RegionWorkerLoop, index_registry};
+use crate::worker::RegionWorkerLoop;
+#[cfg(test)]
+use crate::worker::index_registry;
 
 /// Parts of a region version that index build tasks need.
 ///
@@ -69,13 +72,48 @@ pub(crate) fn needs_background_indexes(file: &FileMeta) -> bool {
     })
 }
 
+/// Returns whether `build_type` is a lifecycle event that builds indexes in the background.
+fn is_background_build(build_type: &IndexBuildType) -> bool {
+    matches!(build_type, IndexBuildType::Flush | IndexBuildType::Compact)
+}
+
+/// Whether a phase uses the legacy engine-wide async mode, which keeps
+/// scheduling background builds even when every index uses only `auto` or
+/// `disable`.
+fn phase_uses_legacy_async(config: &MitoConfig, compact: bool) -> bool {
+    config.index.build_mode == IndexBuildMode::Async
+        && config
+            .create_modes(compact)
+            .into_iter()
+            .all(|mode| matches!(mode, CreateMode::Auto | CreateMode::Disable))
+}
+
+/// Whether a flush or compaction build schedules background index builds.
+///
+/// The legacy engine-wide async mode keeps scheduling its background build even
+/// when every index uses only `auto` or `disable`, preserving the existing
+/// lifecycle semantics. Explicit per-index async modes schedule it as well.
+pub(crate) fn has_background_index_builds(config: &MitoConfig, compact: bool) -> bool {
+    phase_uses_legacy_async(config, compact) || config.has_async_indexes(compact)
+}
+
+/// Whether `build_type` uses the legacy engine-wide async scheduling, which
+/// still schedules background builds for files without an asynchronous target.
+fn uses_legacy_async_build(config: &MitoConfig, build_type: &IndexBuildType) -> bool {
+    match build_type {
+        IndexBuildType::Flush => phase_uses_legacy_async(config, false),
+        IndexBuildType::Compact => phase_uses_legacy_async(config, true),
+        IndexBuildType::Manual | IndexBuildType::SchemaChange => false,
+    }
+}
+
 /// Selects the files that a build of `build_type` for every file of a region builds, from the
 /// region's files that its manifest records (`candidates`, each with the manifest's file meta).
-/// A flush build, which the end of a wait for the Leader lease asks for, builds no extension
-/// index, so it leaves the files that have one. Of the others it builds those whose index in the
-/// version is not current for the plan of `build_type`: a publication committed to the manifest
-/// but not yet applied is still invisible to queries, and its build still holds the file, so a
-/// manual build waits for it.
+/// A background build (flush or compaction) builds no extension index, so it leaves the files
+/// that have one, and keeps only the files whose asynchronous indexes are missing. Of the others
+/// it builds those whose index in the version is not current for the plan of `build_type`: a
+/// publication committed to the manifest but not yet applied is still invisible to queries, and
+/// its build still holds the file, so a manual build waits for it.
 fn select_whole_region_builds(
     candidates: Vec<(FileHandle, FileMetaRef)>,
     registry: &IndexRegistry,
@@ -85,10 +123,28 @@ fn select_whole_region_builds(
     candidates
         .into_iter()
         .filter(|(_, file_meta)| {
-            *build_type != IndexBuildType::Flush || needs_background_indexes(file_meta)
+            !is_background_build(build_type) || needs_background_indexes(file_meta)
         })
         .filter(|(file, _)| {
             index_needs_rebuild(registry, snapshot, file.meta_ref(), build_type.clone())
+        })
+        .collect()
+}
+
+/// Keeps the listed files whose background indexes are missing. Explicit file lists skip the
+/// whole-region currency selection, so a background request must apply the same selection here
+/// to avoid scheduling tasks for files that have no asynchronous index to build.
+fn select_background_builds(
+    candidates: Vec<(FileHandle, FileMetaRef)>,
+    registry: &IndexRegistry,
+    snapshot: &IndexBuildSnapshot,
+    build_type: &IndexBuildType,
+) -> Vec<(FileHandle, FileMetaRef)> {
+    candidates
+        .into_iter()
+        .filter(|(_, file_meta)| needs_background_indexes(file_meta))
+        .filter(|(_, file_meta)| {
+            index_needs_rebuild(registry, snapshot, file_meta, build_type.clone())
         })
         .collect()
 }
@@ -162,7 +218,15 @@ impl<S> RegionWorkerLoop<S> {
                 self.plugins.get::<IndexKindProviderRef>()
             }
         };
-        let registry = index_registry(&self.config, provider)?;
+        let registry = IndexRegistry::from_config(&self.config, provider)?;
+        // Background builds only plan indexes configured to build asynchronously.
+        // Manual and schema-change rebuilds keep the default synchronous plan.
+        let registry = if is_background_build(&build_type) {
+            registry.background()
+        } else {
+            registry
+        };
+        let registry = Arc::new(registry);
         validate_rebuild_plan(&registry, snapshot, build_type)?;
         Ok(registry)
     }
@@ -368,6 +432,15 @@ impl<S> RegionWorkerLoop<S> {
         };
         let build_tasks = if request.file_metas.is_empty() {
             select_whole_region_builds(candidates, &registry, &snapshot, &request.build_type)
+        } else if is_background_build(&request.build_type) {
+            if uses_legacy_async_build(&self.config, &request.build_type) {
+                candidates
+                    .into_iter()
+                    .filter(|(_, file_meta)| needs_background_indexes(file_meta))
+                    .collect()
+            } else {
+                select_background_builds(candidates, &registry, &snapshot, &request.build_type)
+            }
         } else {
             candidates
         };
@@ -469,11 +542,7 @@ impl<S> RegionWorkerLoop<S> {
                 .into_iter()
                 .filter(|file_id| {
                     let file = &manifest.files[file_id];
-                    !file.indexes_match_build(
-                        &snapshot.metadata.column_metadatas,
-                        &snapshot.index_options,
-                        build_type != IndexBuildType::Flush,
-                    ) || index_needs_rebuild(&registry, &snapshot, file, build_type.clone())
+                    index_needs_rebuild(&registry, &snapshot, file, build_type.clone())
                 })
                 .collect::<Vec<_>>();
             let result = if incomplete.is_empty() {

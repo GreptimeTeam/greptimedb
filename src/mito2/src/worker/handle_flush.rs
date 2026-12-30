@@ -25,7 +25,7 @@ use store_api::logstore::LogStore;
 use store_api::region_request::{RegionFlushReason, RegionFlushRequest};
 use store_api::storage::RegionId;
 
-use crate::config::{IndexBuildMode, MitoConfig};
+use crate::config::MitoConfig;
 use crate::error::{FlushRegionSnafu, RegionBusySnafu, RegionNotFoundSnafu, Result};
 use crate::flush::{FlushReason, MemtableSstWriter, RegionFlushTask};
 use crate::manifest::action::cap_wal_release;
@@ -34,6 +34,7 @@ use crate::region::{MitoRegion, MitoRegionRef};
 use crate::request::{BuildIndexRequest, FlushFailed, FlushFinished, OnFailure, OptionOutputTx};
 use crate::sst::index::IndexBuildType;
 use crate::worker::RegionWorkerLoop;
+use crate::worker::handle_rebuild_index::has_background_index_builds;
 
 #[derive(Debug, Default)]
 pub(crate) struct RegionWriteBufferPressure {
@@ -590,7 +591,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         let flush_on_close = request.flush_reason == FlushReason::Closing;
 
         // Asynchronous built-in indexing must preserve sidecars produced by the writer.
-        if self.config.index.build_mode == IndexBuildMode::Async {
+        if has_background_index_builds(&self.config, false) {
             let mut files = std::mem::take(&mut request.edit.files_to_add);
             files
                 .retain(|file| crate::worker::handle_rebuild_index::needs_background_indexes(file));

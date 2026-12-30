@@ -275,7 +275,7 @@ async fn materialized_runs_match_legacy_index_bytes_and_bloom_lookups() {
                 Default::default(),
                 Default::default(),
                 crate::config::BloomFilterConfig {
-                    create_on_flush: crate::config::Mode::Disable,
+                    create_on_flush: crate::config::CreateMode::Disable,
                     ..Default::default()
                 },
             ));

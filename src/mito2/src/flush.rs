@@ -43,7 +43,7 @@ use crate::cache::CacheManagerRef;
 #[cfg(feature = "enterprise")]
 use crate::cache::remote_cache::RemoteWriteContext;
 use crate::compaction::{collect_json2_rewrite_plans, rewrite_json2_batch, rewrite_json2_schema};
-use crate::config::{IndexBuildMode, MitoConfig};
+use crate::config::MitoConfig;
 use crate::engine::region_hook::{RegionHookRef, SstFileInfo};
 use crate::error::{
     Error, FlushCancelledSnafu, FlushRegionSnafu, JoinSnafu, RegionBusySnafu, RegionClosedSnafu,
@@ -1284,7 +1284,7 @@ impl MemtableSstWriter {
             });
             tasks.push(task);
         }
-        let build_index = self.engine_config.index.build_mode == IndexBuildMode::Sync;
+        let build_index = self.engine_config.has_sync_indexes(false);
         for (mut encoded, max_sequence) in flat_sources.encoded {
             #[cfg(feature = "enterprise")]
             let context = SstWriteContext {
@@ -1307,6 +1307,8 @@ impl MemtableSstWriter {
                     inverted_index_config: self.engine_config.inverted_index.clone(),
                     fulltext_index_config: self.engine_config.fulltext_index.clone(),
                     bloom_filter_index_config: self.engine_config.bloom_filter_index.clone(),
+                    json_path_index_config: self.engine_config.json_path_index.clone(),
+                    build_mode: self.engine_config.index.build_mode,
                 });
             // A Parquet part is uploaded byte-for-byte, so it keeps the numbers the memtable's
             // encoder wrote. A Narthex part folds rows into sample blocks and has no such column.
@@ -1625,6 +1627,7 @@ impl MemtableSstWriter {
             inverted_index_config: self.engine_config.inverted_index.clone(),
             fulltext_index_config: self.engine_config.fulltext_index.clone(),
             bloom_filter_index_config: self.engine_config.bloom_filter_index.clone(),
+            json_path_index_config: self.engine_config.json_path_index.clone(),
         }
     }
 

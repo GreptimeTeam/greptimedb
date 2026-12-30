@@ -20,7 +20,6 @@ use store_api::region_request::RegionCompactRequest;
 use store_api::storage::RegionId;
 
 use crate::compaction::{CompactionPickFinished, CompactionTransition};
-use crate::config::IndexBuildMode;
 use crate::error::{RegionNotFoundSnafu, StaleCompactionExecutionSnafu};
 use crate::manifest::action::RegionEdit;
 use crate::metrics::{
@@ -35,7 +34,7 @@ use crate::request::{
 use crate::sst::file::{FileMeta, RegionFileId};
 use crate::sst::index::IndexBuildType;
 use crate::worker::RegionWorkerLoop;
-use crate::worker::handle_rebuild_index::needs_background_indexes;
+use crate::worker::handle_rebuild_index::{has_background_index_builds, needs_background_indexes};
 
 /// Counts L0 backlog retired by this published edit, including expired inputs.
 fn record_remote_l0_inputs(edit: &RegionEdit) {
@@ -106,7 +105,7 @@ impl<S> RegionWorkerLoop<S> {
                             .into_iter()
                             .filter(|file| needs_background_indexes(file))
                             .collect::<Vec<_>>();
-                        if self.config.index.build_mode == IndexBuildMode::Async
+                        if has_background_index_builds(&self.config, true)
                             && !files_to_index.is_empty()
                         {
                             self.handle_rebuild_index(
@@ -275,9 +274,7 @@ impl<S> RegionWorkerLoop<S> {
         self.listener.on_compaction_result_notified(region_id).await;
 
         // In async mode, create indexes after compact if new files are created.
-        if self.config.index.build_mode == IndexBuildMode::Async
-            && !index_build_file_metas.is_empty()
-        {
+        if has_background_index_builds(&self.config, true) && !index_build_file_metas.is_empty() {
             self.handle_rebuild_index(
                 BuildIndexRequest {
                     region_id,

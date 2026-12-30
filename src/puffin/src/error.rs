@@ -221,6 +221,32 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("Invalid blob metadata for {blob}: {reason}"))]
+    InvalidBlobMetadata {
+        blob: String,
+        reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display(
+        "Blob {blob} length mismatch while copying: expected {expected} bytes, copied {actual}"
+    ))]
+    UnexpectedBlobLength {
+        blob: String,
+        expected: u64,
+        actual: u64,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Puffin writer cannot continue after an earlier failure: {reason}"))]
+    WriterFailed {
+        reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Get value from cache"))]
     CacheGet { source: Arc<Error> },
 
@@ -268,7 +294,10 @@ impl ErrorExt for Error {
             | BlobIndexOutOfBound { .. }
             | FileKeyNotMatch { .. }
             | WalkDir { .. }
-            | InvalidPuffinFooter { .. } => StatusCode::Unexpected,
+            | InvalidPuffinFooter { .. }
+            | InvalidBlobMetadata { .. }
+            | UnexpectedBlobLength { .. }
+            | WriterFailed { .. } => StatusCode::Unexpected,
 
             UnsupportedCompression { .. } | UnsupportedDecompression { .. } => {
                 StatusCode::Unsupported

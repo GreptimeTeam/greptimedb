@@ -22,19 +22,19 @@ use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::schema::SkippingIndexOptions;
 use index::target::{IndexTarget, JsonPathTarget};
 
-use crate::config::BloomFilterConfig;
+use crate::config::{BloomFilterConfig, IndexBuildMode, JsonPathIndexConfig};
 use crate::read::Batch;
 use crate::sst::file::FileMeta;
+use crate::sst::index::CompletedEntry;
 use crate::sst::index::bloom_filter::creator::BloomFilterIndexer;
 use crate::sst::index::handler::builtin::{
-    builtin_is_current, normalize_entries, target_column_id,
+    builtin_is_current, created_in_scope, normalize_entries, target_column_id,
 };
 use crate::sst::index::handler::{
-    BuildContext, IndexCreator, PlanContext, PlanEntry, PlannedIndex,
+    BuildContext, IndexCreator, PlanContext, PlanEntry, PlanScope, PlannedIndex,
 };
 use crate::sst::index::kind::IndexKind;
 use crate::sst::index::puffin_manager::SstPuffinWriter;
-use crate::sst::index::{CompletedEntry, IndexBuildType};
 
 /// Resolved column targets and configuration shared across output files.
 #[derive(Debug)]
@@ -48,25 +48,37 @@ impl BloomPlan {
     /// Resolves targets without opening SST data or creating output files.
     pub(crate) fn plan(
         config: &BloomFilterConfig,
+        json_path_index: &JsonPathIndexConfig,
+        default_mode: IndexBuildMode,
+        scope: PlanScope,
         context: &PlanContext<'_>,
     ) -> Result<Option<Arc<dyn PlannedIndex>>, BoxedError> {
-        let create = match context.build_type {
-            IndexBuildType::Flush => config.create_on_flush.auto(),
-            IndexBuildType::Compact => config.create_on_compaction.auto(),
-            _ => true,
-        };
-        if !create {
+        let create_bloom = created_in_scope(
+            config.create_on_flush,
+            config.create_on_compaction,
+            &context.build_type,
+            default_mode,
+            scope,
+        );
+        let create_json_path = created_in_scope(
+            json_path_index.create_on_flush,
+            json_path_index.create_on_compaction,
+            &context.build_type,
+            default_mode,
+            scope,
+        );
+        if !create_bloom && !create_json_path {
             return Ok(None);
         }
         let mut targets = Vec::new();
         let mut entries = Vec::new();
         for column in &context.metadata.column_metadatas {
             for (target, options) in BloomFilterIndexer::targets(column).map_err(BoxedError::new)? {
-                // Short-lived flush files stay readable without a remainder directory.
-                // Defer only this target, not whole-column or materialized-path Bloom filters.
-                if context.build_type == IndexBuildType::Flush
-                    && matches!(target, IndexTarget::JsonPathSet(_))
-                {
+                let create = match target {
+                    IndexTarget::JsonPathSet(_) => create_json_path,
+                    IndexTarget::ColumnId(_) | IndexTarget::JsonPath(_) => create_bloom,
+                };
+                if !create {
                     continue;
                 }
                 entries.push(PlanEntry {
@@ -135,7 +147,12 @@ impl PlannedIndex for BloomPlan {
     }
 
     fn is_current(&self, file: &FileMeta, context: &PlanContext<'_>) -> bool {
-        builtin_is_current(file, context)
+        builtin_is_current(
+            file,
+            context,
+            IndexKind::Bloom,
+            self.targets.iter().map(|target| (&target.0, None)),
+        )
     }
 }
 

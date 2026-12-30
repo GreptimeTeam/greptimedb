@@ -23,7 +23,7 @@ use mito2::access_layer::{
     AccessLayer, AccessLayerRef, Metrics, OperationType, SstWriteRequest, WriteType,
 };
 use mito2::cache::{CacheManager, CacheManagerRef};
-use mito2::config::{FulltextIndexConfig, MitoConfig, Mode};
+use mito2::config::{CreateMode, FulltextIndexConfig, MitoConfig};
 use mito2::read::FlatSource;
 use mito2::sst::FormatType;
 use mito2::sst::file::{FileHandle, FileMeta, RegionFileId, RegionIndexId};
@@ -189,7 +189,7 @@ impl ObjbenchCommand {
 
         // Build write request
         let fulltext_index_config = FulltextIndexConfig {
-            create_on_compaction: Mode::Disable,
+            create_on_compaction: CreateMode::Disable,
             ..Default::default()
         };
 
@@ -208,6 +208,7 @@ impl ObjbenchCommand {
             inverted_index_config: MitoConfig::default().inverted_index,
             fulltext_index_config,
             bloom_filter_index_config: MitoConfig::default().bloom_filter_index,
+            json_path_index_config: Default::default(),
             preserve_row_sequence: false,
         };
 

@@ -22,7 +22,6 @@ use store_api::logstore::LogStore;
 use store_api::storage::RegionId;
 use tokio::sync::mpsc::Sender;
 
-use crate::config::IndexBuildMode;
 use crate::error::{RegionBusySnafu, RegionStateSnafu};
 use crate::manifest::action::{
     PendingTail, RegionEdit, RegionMetaAction, RegionMetaActionList, WalRecoveryEdit,
@@ -37,6 +36,7 @@ use crate::tail_replay::{
     TailReplayTask, notify_worker, release_wal_to_replay_start, should_replay_tails,
 };
 use crate::worker::RegionWorkerLoop;
+use crate::worker::handle_rebuild_index::has_background_index_builds;
 use crate::worker::handle_reload::notify_if_fenced;
 
 impl<S: LogStore> RegionWorkerLoop<S> {
@@ -244,7 +244,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         raise_last_entry_id(region, &edit);
         let file_metas = edit.files_to_add.clone();
         self.apply_published_edit(region, edit, &[]).await;
-        if self.config.index.build_mode == IndexBuildMode::Async && !file_metas.is_empty() {
+        if has_background_index_builds(&self.config, false) && !file_metas.is_empty() {
             self.handle_rebuild_index(
                 BuildIndexRequest {
                     region_id,

@@ -1061,6 +1061,7 @@ impl DefaultSstMerger {
         let inverted_index_config = context.engine_config.inverted_index.clone();
         let fulltext_index_config = context.engine_config.fulltext_index.clone();
         let bloom_filter_index_config = context.engine_config.bloom_filter_index.clone();
+        let json_path_index_config = context.engine_config.json_path_index.clone();
 
         let input_file_names = output
             .inputs
@@ -1116,7 +1117,7 @@ impl DefaultSstMerger {
             && flat_format
             && context.region_metadata.primary_key.is_empty()
             && append_mode
-            && matches!(index_config.build_mode, IndexBuildMode::Sync)
+            && context.engine_config.sync_json_path_index(true)
             && !output.filter_deleted
             && output.output_time_range.is_none()
             && output_matches_partition(&output, partition_expr.as_ref())
@@ -1187,6 +1188,7 @@ impl DefaultSstMerger {
             inverted_index_config,
             fulltext_index_config,
             bloom_filter_index_config,
+            json_path_index_config,
         };
         let sst_infos = context
             .access_layer
@@ -1945,8 +1947,13 @@ mod tests {
             .await
             .unwrap();
         assert!(context.existing_index_inputs.is_none());
-        let mut registry =
-            IndexRegistry::new(Default::default(), Default::default(), Default::default());
+        let mut registry = IndexRegistry::new_with_modes(
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            IndexBuildMode::Sync,
+        );
         registry.register(Arc::new(InputReusePlan)).unwrap();
         context.index_plan = Arc::new(registry.plan(&PlanContext {
             metadata: &context.region_metadata,
@@ -2420,6 +2427,7 @@ mod tests {
         };
         // Delete after selecting the inputs; a fresh cache avoids hiding the missing
         // footer behind the metadata populated by flush.
+        let registry = IndexRegistry::from_config(&config, None).unwrap();
         let context = CompactionContext {
             region_id,
             region_options: version.options.clone(),
@@ -2435,11 +2443,7 @@ mod tests {
             manifest_ctx: region.manifest_ctx.clone(),
             plugins: Plugins::new(),
             index_plan: Arc::default(),
-            index_registry: Arc::new(IndexRegistry::new(
-                Default::default(),
-                Default::default(),
-                Default::default(),
-            )),
+            index_registry: Arc::new(registry),
             existing_index_inputs: None,
             narthex: false,
             #[cfg(feature = "enterprise")]

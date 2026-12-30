@@ -5764,6 +5764,10 @@ create_on_compaction = "auto"
 apply_on_query = "auto"
 mem_threshold_on_create = "auto"
 
+[region_engine.mito.json_path_index]
+create_on_flush = "auto"
+create_on_compaction = "auto"
+
 [region_engine.mito.gc]
 enable = false
 lingering_time = "1h"

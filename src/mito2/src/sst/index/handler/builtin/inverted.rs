@@ -25,19 +25,19 @@ use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::extension::json::Json2ExtensionType;
 use index::target::{IndexTarget, JsonPathTarget};
 
-use crate::config::InvertedIndexConfig;
+use crate::config::{IndexBuildMode, InvertedIndexConfig};
 use crate::read::Batch;
 use crate::sst::file::FileMeta;
+use crate::sst::index::CompletedEntry;
 use crate::sst::index::handler::builtin::{
-    builtin_is_current, normalize_entries, target_column_id,
+    builtin_is_current, created_in_scope, normalize_entries, target_column_id,
 };
 use crate::sst::index::handler::{
-    BuildContext, IndexCreator, PlanContext, PlanEntry, PlannedIndex,
+    BuildContext, IndexCreator, PlanContext, PlanEntry, PlanScope, PlannedIndex,
 };
 use crate::sst::index::inverted_index::creator::InvertedIndexer;
 use crate::sst::index::kind::IndexKind;
 use crate::sst::index::puffin_manager::SstPuffinWriter;
-use crate::sst::index::{CompletedEntry, IndexBuildType};
 
 /// Resolved column targets and configuration shared across output files.
 #[derive(Debug)]
@@ -52,14 +52,17 @@ impl InvertedPlan {
     /// Resolves targets without opening SST data or creating output files.
     pub(crate) fn plan(
         config: &InvertedIndexConfig,
+        default_mode: IndexBuildMode,
+        scope: PlanScope,
         context: &PlanContext<'_>,
     ) -> Result<Option<Arc<Self>>, BoxedError> {
-        let create = match context.build_type {
-            IndexBuildType::Flush => config.create_on_flush.auto(),
-            IndexBuildType::Compact => config.create_on_compaction.auto(),
-            _ => true,
-        };
-        if !create {
+        if !created_in_scope(
+            config.create_on_flush,
+            config.create_on_compaction,
+            &context.build_type,
+            default_mode,
+            scope,
+        ) {
             return Ok(None);
         }
         let mut targets: Vec<_> = context
@@ -144,7 +147,12 @@ impl PlannedIndex for InvertedPlan {
     }
 
     fn is_current(&self, file: &FileMeta, context: &PlanContext<'_>) -> bool {
-        builtin_is_current(file, context)
+        builtin_is_current(
+            file,
+            context,
+            IndexKind::Inverted,
+            self.targets.iter().map(|target| (target, None)),
+        )
     }
 }
 
@@ -231,6 +239,7 @@ mod tests {
 
     use super::*;
     use crate::region::options::IndexOptions;
+    use crate::sst::index::IndexBuildType;
     use crate::test_util::sst_util;
 
     #[test]
@@ -271,7 +280,9 @@ mod tests {
                 build_type: build_type.clone(),
                 existing_indexes: &[],
             };
-            let plan = InvertedPlan::plan(&config, &context).unwrap().unwrap();
+            let plan = InvertedPlan::plan(&config, IndexBuildMode::Sync, PlanScope::All, &context)
+                .unwrap()
+                .unwrap();
             assert_eq!(plan.targets, expected, "{build_type:?}");
         }
     }

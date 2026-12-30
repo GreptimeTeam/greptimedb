@@ -27,6 +27,7 @@ use index::target::{IndexTarget, JsonPathTarget};
 use store_api::metadata::RegionMetadataRef;
 use store_api::storage::ColumnId;
 
+use crate::config::IndexBuildMode;
 use crate::read::Batch;
 use crate::region::options::IndexOptions;
 use crate::sst::file::{ColumnIndexMetadata, FileHandle, FileMeta, RegionIndexId};
@@ -107,6 +108,20 @@ impl BuildContext<'_> {
     }
 }
 
+/// Selects which indexes a handler plans in one planning pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanScope {
+    /// Plan indexes whose resolved create mode equals this build mode.
+    Mode(IndexBuildMode),
+    /// Plan every configured index regardless of create mode. Manual and
+    /// schema-change rebuilds always plan everything.
+    All,
+    /// Plan every index enabled in this phase, keeping the legacy synchronous
+    /// full build. Used when the same output file also carries extension
+    /// indexes, whose blobs a later background replacement would erase.
+    Enabled,
+}
+
 /// Shared plugin installed by the embedding application.
 pub type IndexKindProviderRef = Arc<dyn IndexKindProvider>;
 
@@ -130,6 +145,19 @@ pub trait IndexKindHandler: Send + Sync + Debug {
     /// Prepares typed parameters. `None` means no work; an empty entry list may
     /// still request removal of obsolete descriptors during maintenance.
     fn plan(&self, context: &PlanContext<'_>) -> Result<Option<Arc<dyn PlannedIndex>>, BoxedError>;
+
+    /// Prepares typed parameters for one side of a split build.
+    ///
+    /// Built-in handlers honor each index's resolved create mode and `scope`.
+    /// Extension handlers keep the legacy synchronous full build and ignore it.
+    fn plan_in_scope(
+        &self,
+        context: &PlanContext<'_>,
+        scope: PlanScope,
+    ) -> Result<Option<Arc<dyn PlannedIndex>>, BoxedError> {
+        let _ = scope;
+        self.plan(context)
+    }
 }
 
 /// An immutable typed plan shared by output files of an operation.

@@ -29,7 +29,6 @@ use store_api::metadata::RegionMetadataRef;
 use store_api::storage::{RegionId, SequenceNumber};
 
 use crate::cache::preload::{AddedPreloadFile, schedule_edit_preloads};
-use crate::config::IndexBuildMode;
 use crate::error::{
     EditRegionSnafu, RegionBusySnafu, RegionNotFoundSnafu, RegionStateSnafu,
     RejectWriteInStagingSnafu, Result,
@@ -55,6 +54,7 @@ use crate::sst::index::IndexBuildType;
 use crate::wal::EntryId;
 use crate::worker::RegionWorkerLoop;
 use crate::worker::handle_close;
+use crate::worker::handle_rebuild_index::has_background_index_builds;
 use crate::worker::pending::PendingRequest;
 
 /// Outcome of admitting a region edit, independent of subsequent region role changes.
@@ -101,7 +101,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         change_result.sender.send(change_result.result.map(|_| 0));
 
         // In async mode, rebuild index after index metadata changed.
-        if self.config.index.build_mode == IndexBuildMode::Async && change_result.need_index {
+        if (has_background_index_builds(&self.config, false)
+            || has_background_index_builds(&self.config, true))
+            && change_result.need_index
+        {
             self.handle_rebuild_index(
                 BuildIndexRequest {
                     region_id: region.region_id,

@@ -40,7 +40,7 @@ use meta_client::MetaClientOptions;
 use meta_srv::metasrv::{BackendImpl, MetasrvOptions};
 use meta_srv::selector::SelectorType;
 use metric_engine::config::EngineConfig as MetricEngineConfig;
-use mito2::config::MitoConfig;
+use mito2::config::{CreateMode, MitoConfig, Mode};
 use query::options::QueryOptions;
 use servers::grpc::GrpcOptions;
 use servers::http::HttpOptions;
@@ -1458,6 +1458,57 @@ fn test_load_region_engine_mito_field_from_env() {
             "the file engine config should survive an env override of the mito engine"
         );
     });
+}
+
+#[test]
+fn test_load_region_engine_mito_index_create_modes() {
+    let config = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(
+        config.path(),
+        r#"
+[[region_engine]]
+[region_engine.mito.inverted_index]
+create_on_flush = "sync"
+create_on_compaction = "disable"
+apply_on_query = "disable"
+
+[region_engine.mito.fulltext_index]
+create_on_flush = "async"
+create_on_compaction = "auto"
+
+[region_engine.mito.bloom_filter_index]
+create_on_flush = "auto"
+create_on_compaction = "sync"
+
+[region_engine.mito.json_path_index]
+create_on_flush = "disable"
+create_on_compaction = "async"
+"#,
+    )
+    .unwrap();
+
+    let env_prefix = "REGION_ENGINE_MITO_INDEX_MODES_UT";
+    let options = GreptimeOptions::<DatanodeOptions>::load_layered_options(
+        config.path().to_str(),
+        env_prefix,
+    )
+    .unwrap();
+    let mito = find_mito(&options.component.region_engine);
+    assert_eq!(mito.inverted_index.create_on_flush, CreateMode::Sync);
+    assert_eq!(
+        mito.inverted_index.create_on_compaction,
+        CreateMode::Disable
+    );
+    assert_eq!(mito.inverted_index.apply_on_query, Mode::Disable);
+    assert_eq!(mito.fulltext_index.create_on_flush, CreateMode::Async);
+    assert_eq!(mito.fulltext_index.create_on_compaction, CreateMode::Auto);
+    assert_eq!(mito.bloom_filter_index.create_on_flush, CreateMode::Auto);
+    assert_eq!(
+        mito.bloom_filter_index.create_on_compaction,
+        CreateMode::Sync
+    );
+    assert_eq!(mito.json_path_index.create_on_flush, CreateMode::Disable);
+    assert_eq!(mito.json_path_index.create_on_compaction, CreateMode::Async);
 }
 
 #[test]

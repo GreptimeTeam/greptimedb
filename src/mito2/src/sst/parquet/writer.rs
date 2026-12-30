@@ -53,7 +53,7 @@ use crate::access_layer::{FilePathProvider, Metrics, SstInfoArray, TempFileClean
 use crate::cache::remote_cache::RemoteWriteContext;
 #[cfg(feature = "enterprise")]
 use crate::cache::remote_write::RemoteSstBypass;
-use crate::config::{IndexBuildMode, IndexConfig};
+use crate::config::IndexConfig;
 use crate::error::{
     Error, InvalidMetadataSnafu, InvalidRecordBatchSnafu, OpenDalSnafu, Result, UnexpectedSnafu,
     WriteParquetSnafu,
@@ -228,8 +228,6 @@ pub struct ParquetWriter<'a, F: WriterFactory, I: IndexerBuilder, P: FilePathPro
     writer_factory: F,
     /// Region metadata of the source and the target SST.
     metadata: RegionMetadataRef,
-    /// Global index config.
-    index_config: IndexConfig,
     /// Indexer build that can create indexer for multiple files.
     indexer_builder: I,
     /// Current active indexer.
@@ -436,7 +434,7 @@ where
     pub async fn new(
         factory: F,
         metadata: RegionMetadataRef,
-        index_config: IndexConfig,
+        _index_config: IndexConfig,
         indexer_builder: I,
         path_provider: P,
         metrics: &'a mut Metrics,
@@ -449,7 +447,6 @@ where
             current_file: init_file,
             writer_factory: factory,
             metadata,
-            index_config,
             indexer_builder,
             // Build lazily with the actual row-group size, after the write guard.
             current_indexer: None,
@@ -918,7 +915,9 @@ where
             };
             self.writer = Some(arrow_writer);
 
-            let mut indexer = self
+            // The registry plans the synchronous side of the build, or the full
+            // build when this output also carries an extension index.
+            let indexer = self
                 .indexer_builder
                 .build(
                     RegionFileId::new(self.metadata.region_id, self.current_file),
@@ -926,14 +925,6 @@ where
                     Some(opts.row_group_size),
                 )
                 .await;
-            if matches!(self.index_config.build_mode, IndexBuildMode::Async)
-                && !indexer.has_extension_creators()
-            {
-                indexer.abort_builtin_creators().await;
-            }
-            // Extensions share one Puffin with built-in indexes. When an extension
-            // is active, finish all creators here instead of replacing its output
-            // with a built-in-only Puffin in the background.
             self.current_indexer = Some(indexer);
 
             // safety: self.writer is assigned above

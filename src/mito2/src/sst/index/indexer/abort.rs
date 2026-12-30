@@ -20,6 +20,7 @@ use crate::sst::index::Indexer;
 
 impl Indexer {
     /// Aborts builtin creators while retaining synchronous extension creators.
+    #[cfg(test)]
     pub(crate) async fn abort_builtin_creators(&mut self) {
         self.dense_pk_decoder = None;
         let mut position = 0;

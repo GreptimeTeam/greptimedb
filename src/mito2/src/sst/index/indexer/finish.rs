@@ -27,7 +27,7 @@ use crate::sst::index::{IndexOutput, Indexer};
 impl Indexer {
     pub(crate) async fn do_finish(&mut self) -> IndexOutput {
         self.dense_pk_decoder = None;
-        if self.is_empty() {
+        if self.is_empty() && self.preserve.is_none() {
             return IndexOutput::default();
         }
         let Some(mut writer) = self.build_puffin_writer().await else {
@@ -87,12 +87,20 @@ impl Indexer {
             .collect();
         // Rebuilds compare skip lists in order, and creators report targets unordered.
         skips.sort_unstable_by_key(|skip| (skip.column_id, skip.index_type));
-        if output.entries.is_empty() {
+        if output.entries.is_empty() && self.preserve.is_none() {
             // Every target was skipped: publish the skips without a Puffin file.
             drop(writer);
             self.do_abort().await;
             output.json_path_index_skips = skips;
             return output;
+        }
+        if let Some((source, id)) = self.preserve.take()
+            && let Err(err) = writer.copy_blobs_from(&id, source.file_accessor()).await
+        {
+            self.record_failure(BoxedError::new(err));
+            drop(writer);
+            self.do_abort().await;
+            return unfinished();
         }
         self.do_prune_intm_sst_dir().await;
         output.file_size = self.do_finish_puffin_writer(writer).await;

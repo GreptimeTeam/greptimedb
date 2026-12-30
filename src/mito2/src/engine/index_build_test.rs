@@ -53,7 +53,7 @@ use tokio::sync::{Notify, Semaphore};
 
 use crate::cache::file_cache::{FileType, IndexKey};
 use crate::cache::{CacheManager, CacheStrategy};
-use crate::config::{IndexBuildMode, MitoConfig, Mode};
+use crate::config::{CreateMode, IndexBuildMode, MitoConfig};
 use crate::engine::MitoEngine;
 use crate::engine::compaction_test::put_and_flush;
 use crate::engine::listener::{EventListener, GateIndexBuildListener, IndexBuildListener};
@@ -79,9 +79,9 @@ pub(crate) fn async_build_mode_config(is_create_on_flush: bool) -> MitoConfig {
     let mut config = MitoConfig::default();
     config.index.build_mode = IndexBuildMode::Async;
     if !is_create_on_flush {
-        config.inverted_index.create_on_flush = Mode::Disable;
-        config.fulltext_index.create_on_flush = Mode::Disable;
-        config.bloom_filter_index.create_on_flush = Mode::Disable;
+        config.inverted_index.create_on_flush = CreateMode::Disable;
+        config.fulltext_index.create_on_flush = CreateMode::Disable;
+        config.bloom_filter_index.create_on_flush = CreateMode::Disable;
     }
     config
 }
@@ -967,6 +967,73 @@ async fn test_index_build_uses_physical_file_region_and_logical_manifest_region(
         Some(&target_files[0])
     );
     assert!(!current_file_metas(&engine, source_region_id).await[0].exists_index());
+}
+
+#[tokio::test]
+async fn test_async_bloom_preserves_sync_inverted_on_same_column() {
+    let mut env = TestEnv::new().await;
+    let gate = Arc::new(GateIndexBuildListener::default());
+    let mut config = MitoConfig::default();
+    config.bloom_filter_index.create_on_flush = CreateMode::Async;
+    let engine = env
+        .create_engine_with(config, None, Some(gate.clone()), None)
+        .await;
+    let id = RegionId::new(1, 1);
+    let mut request = CreateRequestBuilder::new().build_with_index();
+    request.column_metadatas[0]
+        .column_schema
+        .set_skipping_options(&SkippingIndexOptions::new_unchecked(
+            1,
+            0.0001,
+            SkippingIndexType::BloomFilter,
+        ))
+        .unwrap();
+    let schema = rows_schema(&request);
+    engine
+        .handle_request(id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    put_rows(
+        &engine,
+        id,
+        Rows {
+            schema,
+            rows: build_rows(0, 4),
+        },
+    )
+    .await;
+    flush_region(&engine, id, None).await;
+    tokio::time::timeout(Duration::from_secs(5), gate.wait_begin(1))
+        .await
+        .unwrap();
+    let before = current_file_metas(&engine, id).await.remove(0);
+    assert_eq!(
+        before.available_indexes.as_slice(),
+        &[IndexType::InvertedIndex]
+    );
+    let region = engine.get_region(id).unwrap();
+    assert_tag_inverted_index(&region.access_layer, before.index_id()).await;
+    gate.release_begin();
+    tokio::time::timeout(Duration::from_secs(5), gate.wait_finish(1))
+        .await
+        .unwrap();
+    let after = current_file_metas(&engine, id).await.remove(0);
+    assert_eq!(before.file_id, after.file_id);
+    assert_eq!(after.index_version, before.index_version + 1);
+    assert_eq!(after.indexes.len(), 1);
+    assert_eq!(
+        after.indexes[0].created_indexes.as_slice(),
+        &[IndexType::InvertedIndex, IndexType::BloomFilterIndex]
+    );
+    assert_tag_inverted_index(&region.access_layer, after.index_id()).await;
+    let manager = region.access_layer.build_puffin_manager();
+    let reader = manager.reader(&after.index_id()).await.unwrap();
+    let key = format!(
+        "{}-{}",
+        crate::sst::index::bloom_filter::INDEX_BLOB_TYPE,
+        index::target::IndexTarget::ColumnId(0).encode()
+    );
+    reader.blob(&key).await.unwrap();
 }
 
 #[tokio::test]
@@ -2161,9 +2228,9 @@ async fn test_manual_build_treats_compacted_files_as_done() {
     let mut env = TestEnv::with_prefix("test_manual_build_treats_compacted_files_as_done_").await;
     let gate = Arc::new(GateIndexBuildListener::default());
     let mut config = async_build_mode_config(false);
-    config.inverted_index.create_on_compaction = Mode::Disable;
-    config.fulltext_index.create_on_compaction = Mode::Disable;
-    config.bloom_filter_index.create_on_compaction = Mode::Disable;
+    config.inverted_index.create_on_compaction = CreateMode::Disable;
+    config.fulltext_index.create_on_compaction = CreateMode::Disable;
+    config.bloom_filter_index.create_on_compaction = CreateMode::Disable;
     // The builds of both SSTs must block at the gate together; the default
     // limit depends on the CPU count and can be 1.
     config.max_background_index_builds = 2;
@@ -2600,7 +2667,7 @@ async fn test_flush_indexes_encoded_bulk_parts(
     assert_eq!(config.index.build_mode, IndexBuildMode::Sync);
     if async_without_flush_indexes {
         config.index.build_mode = IndexBuildMode::Async;
-        config.inverted_index.create_on_flush = Mode::Disable;
+        config.inverted_index.create_on_flush = CreateMode::Disable;
     }
     if write_cache {
         config = config.enable_write_cache(

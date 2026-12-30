@@ -67,6 +67,13 @@ impl<'a, R: RangeReader + 'a> PuffinFileFooterReader<R> {
     }
 
     pub async fn metadata(&'a mut self) -> Result<FileMetadata> {
+        self.metadata_with_data_end()
+            .await
+            .map(|(metadata, _)| metadata)
+    }
+
+    /// Returns the exclusive end of the blob area, before the footer's leading magic.
+    pub(crate) async fn metadata_with_data_end(&'a mut self) -> Result<(FileMetadata, u64)> {
         // Note: prefetch > content_len is allowed, since we're using saturating_sub.
         let footer_start = self.file_size.saturating_sub(self.prefetch_size());
         let suffix = self
@@ -87,7 +94,7 @@ impl<'a, R: RangeReader + 'a> PuffinFileFooterReader<R> {
         let footer_size = PAYLOAD_SIZE_SIZE + FLAGS_SIZE + MAGIC_SIZE;
 
         // Did not fetch the entire file metadata in the initial read, need to make a second request.
-        if length > suffix_len as u64 - footer_size {
+        let metadata = if length > suffix_len as u64 - footer_size {
             let metadata_start = self.file_size - length - footer_size;
             let meta = self
                 .source
@@ -99,7 +106,8 @@ impl<'a, R: RangeReader + 'a> PuffinFileFooterReader<R> {
             let metadata_start = self.file_size - length - footer_size - footer_start;
             let meta = &suffix[metadata_start as usize..suffix_len - footer_size as usize];
             self.parse_payload(&flags, meta)
-        }
+        }?;
+        Ok((metadata, self.file_size - length - footer_size - MAGIC_SIZE))
     }
 
     fn parse_payload(&self, flags: &Flags, bytes: &[u8]) -> Result<FileMetadata> {

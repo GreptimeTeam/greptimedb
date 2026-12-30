@@ -226,6 +226,8 @@ pub struct MitoConfig {
     pub fulltext_index: FulltextIndexConfig,
     /// Bloom filter index configs.
     pub bloom_filter_index: BloomFilterConfig,
+    /// JSON path index configs.
+    pub json_path_index: JsonPathIndexConfig,
 
     /// Minimum time interval between two compactions.
     /// To align with the old behavior, the default value is 0 (no restrictions).
@@ -307,6 +309,7 @@ impl Default for MitoConfig {
             inverted_index: InvertedIndexConfig::default(),
             fulltext_index: FulltextIndexConfig::default(),
             bloom_filter_index: BloomFilterConfig::default(),
+            json_path_index: JsonPathIndexConfig::default(),
             min_compaction_interval: Duration::from_secs(0),
             schedule_compaction_after_edit: true,
             default_flat_format: true,
@@ -324,6 +327,57 @@ impl Default for MitoConfig {
 }
 
 impl MitoConfig {
+    /// Returns the create mode of every index type for the selected phase.
+    pub(crate) fn create_modes(&self, compact: bool) -> [CreateMode; 4] {
+        if compact {
+            [
+                self.inverted_index.create_on_compaction,
+                self.fulltext_index.create_on_compaction,
+                self.bloom_filter_index.create_on_compaction,
+                self.json_path_index.create_on_compaction,
+            ]
+        } else {
+            [
+                self.inverted_index.create_on_flush,
+                self.fulltext_index.create_on_flush,
+                self.bloom_filter_index.create_on_flush,
+                self.json_path_index.create_on_flush,
+            ]
+        }
+    }
+
+    /// Whether any index type builds synchronously in the selected phase.
+    ///
+    /// `compact` selects compaction when true and flush when false. A
+    /// [`CreateMode::Auto`] index follows [`IndexConfig::build_mode`].
+    pub fn has_sync_indexes(&self, compact: bool) -> bool {
+        self.create_modes(compact)
+            .into_iter()
+            .any(|mode| mode.resolve(self.index.build_mode) == Some(IndexBuildMode::Sync))
+    }
+
+    /// Whether any index type builds asynchronously in the selected phase.
+    ///
+    /// `compact` selects compaction when true and flush when false. A
+    /// [`CreateMode::Auto`] index follows [`IndexConfig::build_mode`].
+    pub fn has_async_indexes(&self, compact: bool) -> bool {
+        self.create_modes(compact)
+            .into_iter()
+            .any(|mode| mode.resolve(self.index.build_mode) == Some(IndexBuildMode::Async))
+    }
+
+    /// Whether the JSON path index builds synchronously in the selected phase.
+    ///
+    /// `compact` selects compaction when true and flush when false.
+    pub fn sync_json_path_index(&self, compact: bool) -> bool {
+        let create = if compact {
+            self.json_path_index.create_on_compaction
+        } else {
+            self.json_path_index.create_on_flush
+        };
+        create.resolve(self.index.build_mode) == Some(IndexBuildMode::Sync)
+    }
+
     /// Sanitize incorrect configurations.
     ///
     /// Returns an error if there is a configuration that unable to sanitize.
@@ -681,10 +735,149 @@ mod tests {
             ReadableSize::kb(17)
         );
     }
+
+    #[test]
+    fn test_create_mode_resolve_and_compatibility() {
+        assert_eq!(
+            CreateMode::Auto.resolve(IndexBuildMode::Sync),
+            Some(IndexBuildMode::Sync)
+        );
+        assert_eq!(
+            CreateMode::Auto.resolve(IndexBuildMode::Async),
+            Some(IndexBuildMode::Async)
+        );
+        assert_eq!(
+            CreateMode::Sync.resolve(IndexBuildMode::Async),
+            Some(IndexBuildMode::Sync)
+        );
+        assert_eq!(
+            CreateMode::Async.resolve(IndexBuildMode::Sync),
+            Some(IndexBuildMode::Async)
+        );
+        assert_eq!(CreateMode::Disable.resolve(IndexBuildMode::Sync), None);
+
+        for mode in [CreateMode::Auto, CreateMode::Sync, CreateMode::Async] {
+            assert!(mode.auto(), "{mode:?}");
+            assert!(!mode.disabled(), "{mode:?}");
+        }
+        assert!(!CreateMode::Disable.auto());
+        assert!(CreateMode::Disable.disabled());
+    }
+
+    #[test]
+    fn test_index_create_mode_config() {
+        let defaults = MitoConfig::default();
+        assert_eq!(defaults.json_path_index, JsonPathIndexConfig::default());
+        assert_eq!(defaults.json_path_index.create_on_flush, CreateMode::Auto);
+        assert_eq!(
+            defaults.json_path_index.create_on_compaction,
+            CreateMode::Auto
+        );
+
+        // Existing `auto`/`disable` spellings stay accepted, while the new
+        // `sync`/`async` spellings select a concrete build mode per phase.
+        let config: MitoConfig = toml::from_str(
+            r#"
+            [inverted_index]
+            create_on_flush = "auto"
+            create_on_compaction = "disable"
+            apply_on_query = "disable"
+
+            [fulltext_index]
+            create_on_flush = "sync"
+            create_on_compaction = "async"
+
+            [bloom_filter_index]
+            create_on_flush = "disable"
+            create_on_compaction = "auto"
+
+            [json_path_index]
+            create_on_flush = "async"
+            create_on_compaction = "sync"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.inverted_index.create_on_flush, CreateMode::Auto);
+        assert_eq!(
+            config.inverted_index.create_on_compaction,
+            CreateMode::Disable
+        );
+        assert_eq!(config.inverted_index.apply_on_query, Mode::Disable);
+        assert_eq!(config.fulltext_index.create_on_flush, CreateMode::Sync);
+        assert_eq!(
+            config.fulltext_index.create_on_compaction,
+            CreateMode::Async
+        );
+        assert_eq!(config.fulltext_index.apply_on_query, Mode::Auto);
+        assert_eq!(
+            config.bloom_filter_index.create_on_flush,
+            CreateMode::Disable
+        );
+        assert_eq!(
+            config.bloom_filter_index.create_on_compaction,
+            CreateMode::Auto
+        );
+        assert_eq!(config.json_path_index.create_on_flush, CreateMode::Async);
+        assert_eq!(
+            config.json_path_index.create_on_compaction,
+            CreateMode::Sync
+        );
+
+        let serialized = toml::to_string(&config).unwrap();
+        let restored: MitoConfig = toml::from_str(&serialized).unwrap();
+        assert_eq!(config, restored);
+    }
+
+    #[test]
+    fn test_index_build_phase_modes() {
+        let mut config = MitoConfig::default();
+        // Auto follows the default Sync build mode.
+        assert!(config.has_sync_indexes(false));
+        assert!(config.has_sync_indexes(true));
+        assert!(!config.has_async_indexes(false));
+        assert!(!config.has_async_indexes(true));
+        assert!(config.sync_json_path_index(false));
+        assert!(config.sync_json_path_index(true));
+
+        config.index.build_mode = IndexBuildMode::Async;
+        assert!(!config.has_sync_indexes(false));
+        assert!(!config.has_sync_indexes(true));
+        assert!(config.has_async_indexes(false));
+        assert!(config.has_async_indexes(true));
+        assert!(!config.sync_json_path_index(false));
+        assert!(!config.sync_json_path_index(true));
+
+        // A phase-specific override changes only its phase.
+        config.inverted_index.create_on_flush = CreateMode::Sync;
+        assert!(config.has_sync_indexes(false));
+        assert!(!config.has_sync_indexes(true));
+        assert!(config.has_async_indexes(false));
+        assert!(config.has_async_indexes(true));
+
+        // The JSON path index has its own phase settings and contributes to
+        // both aggregate helpers.
+        config.inverted_index.create_on_flush = CreateMode::Disable;
+        config.fulltext_index.create_on_flush = CreateMode::Disable;
+        config.bloom_filter_index.create_on_flush = CreateMode::Disable;
+        config.json_path_index.create_on_flush = CreateMode::Sync;
+        assert!(config.has_sync_indexes(false));
+        assert!(!config.has_async_indexes(false));
+        assert!(config.sync_json_path_index(false));
+
+        config.json_path_index.create_on_compaction = CreateMode::Async;
+        assert!(!config.has_sync_indexes(true));
+        assert!(config.has_async_indexes(true));
+        assert!(!config.sync_json_path_index(true));
+
+        config.json_path_index.create_on_flush = CreateMode::Disable;
+        assert!(!config.has_sync_indexes(false));
+        assert!(!config.has_async_indexes(false));
+        assert!(!config.sync_json_path_index(false));
+    }
 }
 
 /// Index build mode.
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum IndexBuildMode {
     /// Build index synchronously.
@@ -692,6 +885,54 @@ pub enum IndexBuildMode {
     Sync,
     /// Build index asynchronously.
     Async,
+}
+
+/// When to create an index during a lifecycle phase.
+///
+/// Unlike [`Mode`], this selects whether the index is built synchronously with
+/// the SST, asynchronously after it is written, or not at all. [`CreateMode::Auto`]
+/// follows [`IndexConfig::build_mode`].
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CreateMode {
+    /// Follow the engine-wide [`IndexConfig::build_mode`].
+    #[default]
+    Auto,
+    /// Build the index synchronously with the SST.
+    Sync,
+    /// Build the index in the background after the SST is written.
+    Async,
+    /// Never build the index in this phase.
+    Disable,
+}
+
+impl CreateMode {
+    /// Resolves this mode to a concrete build mode for a lifecycle phase.
+    ///
+    /// `default` is the engine-wide [`IndexConfig::build_mode`] that
+    /// [`CreateMode::Auto`] follows. Returns `None` when creation is disabled.
+    pub fn resolve(&self, default: IndexBuildMode) -> Option<IndexBuildMode> {
+        match self {
+            Self::Auto => Some(default),
+            Self::Sync => Some(IndexBuildMode::Sync),
+            Self::Async => Some(IndexBuildMode::Async),
+            Self::Disable => None,
+        }
+    }
+
+    /// Whether the index is created in this phase.
+    ///
+    /// Kept compatible with [`Mode::auto`] so callers that only ask whether an
+    /// index is built keep working. [`CreateMode::Sync`] and [`CreateMode::Async`]
+    /// both build the index; only [`CreateMode::Disable`] does not.
+    pub fn auto(&self) -> bool {
+        !self.disabled()
+    }
+
+    /// Whether creation is disabled in this phase.
+    pub fn disabled(&self) -> bool {
+        matches!(self, Self::Disable)
+    }
 }
 
 #[serde_as]
@@ -839,10 +1080,10 @@ pub enum MemoryThreshold {
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 #[serde(default)]
 pub struct InvertedIndexConfig {
-    /// Whether to create the index on flush: automatically or never.
-    pub create_on_flush: Mode,
-    /// Whether to create the index on compaction: automatically or never.
-    pub create_on_compaction: Mode,
+    /// When to create the index on flush.
+    pub create_on_flush: CreateMode,
+    /// When to create the index on compaction.
+    pub create_on_compaction: CreateMode,
     /// Whether to apply the index on query: automatically or never.
     pub apply_on_query: Mode,
 
@@ -862,8 +1103,8 @@ impl Default for InvertedIndexConfig {
     #[allow(deprecated)]
     fn default() -> Self {
         Self {
-            create_on_flush: Mode::Auto,
-            create_on_compaction: Mode::Auto,
+            create_on_flush: CreateMode::Auto,
+            create_on_compaction: CreateMode::Auto,
             apply_on_query: Mode::Auto,
             mem_threshold_on_create: MemoryThreshold::Auto,
             write_buffer_size: ReadableSize::mb(8),
@@ -893,10 +1134,10 @@ impl InvertedIndexConfig {
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 #[serde(default)]
 pub struct FulltextIndexConfig {
-    /// Whether to create the index on flush: automatically or never.
-    pub create_on_flush: Mode,
-    /// Whether to create the index on compaction: automatically or never.
-    pub create_on_compaction: Mode,
+    /// When to create the index on flush.
+    pub create_on_flush: CreateMode,
+    /// When to create the index on compaction.
+    pub create_on_compaction: CreateMode,
     /// Whether to apply the index on query: automatically or never.
     pub apply_on_query: Mode,
     /// Memory threshold for creating the index.
@@ -908,8 +1149,8 @@ pub struct FulltextIndexConfig {
 impl Default for FulltextIndexConfig {
     fn default() -> Self {
         Self {
-            create_on_flush: Mode::Auto,
-            create_on_compaction: Mode::Auto,
+            create_on_flush: CreateMode::Auto,
+            create_on_compaction: CreateMode::Auto,
             apply_on_query: Mode::Auto,
             mem_threshold_on_create: MemoryThreshold::Auto,
             compress: true,
@@ -938,10 +1179,10 @@ impl FulltextIndexConfig {
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 #[serde(default)]
 pub struct BloomFilterConfig {
-    /// Whether to create the index on flush: automatically or never.
-    pub create_on_flush: Mode,
-    /// Whether to create the index on compaction: automatically or never.
-    pub create_on_compaction: Mode,
+    /// When to create the index on flush.
+    pub create_on_flush: CreateMode,
+    /// When to create the index on compaction.
+    pub create_on_compaction: CreateMode,
     /// Whether to apply the index on query: automatically or never.
     pub apply_on_query: Mode,
     /// Memory threshold for creating the index.
@@ -951,8 +1192,8 @@ pub struct BloomFilterConfig {
 impl Default for BloomFilterConfig {
     fn default() -> Self {
         Self {
-            create_on_flush: Mode::Auto,
-            create_on_compaction: Mode::Auto,
+            create_on_flush: CreateMode::Auto,
+            create_on_compaction: CreateMode::Auto,
             apply_on_query: Mode::Auto,
             mem_threshold_on_create: MemoryThreshold::Auto,
         }
@@ -971,6 +1212,26 @@ impl BloomFilterConfig {
             }
             MemoryThreshold::Unlimited => None,
             MemoryThreshold::Size(size) => Some(size.as_bytes() as usize),
+        }
+    }
+}
+
+/// Configuration options for the JSON path index.
+#[serde_as]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[serde(default)]
+pub struct JsonPathIndexConfig {
+    /// When to create the JSON path index on flush.
+    pub create_on_flush: CreateMode,
+    /// When to create the JSON path index on compaction.
+    pub create_on_compaction: CreateMode,
+}
+
+impl Default for JsonPathIndexConfig {
+    fn default() -> Self {
+        Self {
+            create_on_flush: CreateMode::Auto,
+            create_on_compaction: CreateMode::Auto,
         }
     }
 }

@@ -7229,6 +7229,7 @@ async fn write_compaction_sst(
                 inverted_index_config: Default::default(),
                 fulltext_index_config: Default::default(),
                 bloom_filter_index_config: Default::default(),
+                json_path_index_config: Default::default(),
             },
             &WriteOptions::default(),
             &mut Metrics::new(WriteType::Compaction),

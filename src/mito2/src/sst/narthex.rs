@@ -708,6 +708,8 @@ pub(crate) async fn write_samples(
                 inverted_index_config: request.inverted_index_config,
                 fulltext_index_config: request.fulltext_index_config,
                 bloom_filter_index_config: request.bloom_filter_index_config,
+                json_path_index_config: request.json_path_index_config,
+                build_mode: request.index_config.build_mode,
             },
         }),
         use_file_sequence: false,
@@ -1955,6 +1957,8 @@ mod sidecar_tests {
                         inverted_index_config: Default::default(),
                         fulltext_index_config: Default::default(),
                         bloom_filter_index_config: Default::default(),
+                        json_path_index_config: Default::default(),
+                        build_mode: Default::default(),
                     },
                     inputs: IndexBuildInputs {
                         plan: Arc::new(plan),
@@ -2032,6 +2036,8 @@ mod sidecar_tests {
                 inverted_index_config: Default::default(),
                 fulltext_index_config: Default::default(),
                 bloom_filter_index_config: Default::default(),
+                json_path_index_config: Default::default(),
+                build_mode: Default::default(),
             },
             IndexBuildInputs {
                 plan: Arc::new(plan),
