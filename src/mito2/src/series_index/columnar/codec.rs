@@ -16,6 +16,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::hash::BuildHasher;
+use std::ops::Range;
 use std::sync::Arc;
 
 use datatypes::arrow::array::{Array, StringArray, StringBuilder, UInt32Array};
@@ -459,9 +460,9 @@ pub(super) struct DictionaryBuilder {
     codes: Vec<u8>,
     rows: usize,
     present: usize,
-    distinct: u32,
-    min_entry: Option<(usize, usize)>,
-    max_entry: Option<(usize, usize)>,
+    distinct_count: u32,
+    min_range: Option<Range<usize>>,
+    max_range: Option<Range<usize>>,
 }
 
 impl DictionaryBuilder {
@@ -478,14 +479,14 @@ impl DictionaryBuilder {
                 }
             }
             if self.small.len() < SMALL_DICT_LIMIT {
-                self.distinct += 1;
-                let code = self.distinct;
+                self.distinct_count += 1;
+                let code = self.distinct_count;
                 self.entries.push(1);
                 put_string(&mut self.entries, value);
                 let start = self.entries.len() - value.len();
                 let end = self.entries.len();
                 self.small.push(DictionaryEntry { start, end, code });
-                self.update_bounds(start, end);
+                self.update_bounds(start..end);
                 self.append_code(row, code);
                 return code;
             }
@@ -505,7 +506,7 @@ impl DictionaryBuilder {
             self.append_code(row, code);
             return code;
         }
-        let next = self.distinct + 1;
+        let next = self.distinct_count + 1;
         let mut inserted = None;
         let code = self
             .lookup
@@ -515,7 +516,7 @@ impl DictionaryBuilder {
                 put_string(entries, value);
                 let start = entries.len() - value.len();
                 let end = entries.len();
-                inserted = Some((start, end));
+                inserted = Some(start..end);
                 DictionaryEntry {
                     start,
                     end,
@@ -524,9 +525,9 @@ impl DictionaryBuilder {
             })
             .get()
             .code;
-        if let Some((start, end)) = inserted {
-            self.distinct = next;
-            self.update_bounds(start, end);
+        if let Some(range) = inserted {
+            self.distinct_count = next;
+            self.update_bounds(range);
         }
         self.append_code(row, code);
         code
@@ -535,7 +536,7 @@ impl DictionaryBuilder {
     /// Appends a non-null code returned by `append` since the last `clear`.
     pub(crate) fn append_code(&mut self, row: usize, code: u32) {
         debug_assert!(row >= self.rows);
-        debug_assert!(code > 0 && code <= self.distinct);
+        debug_assert!(code > 0 && code <= self.distinct_count);
         self.codes.resize(self.codes.len() + row - self.rows, 0);
         put_varint(&mut self.codes, u64::from(code));
         self.rows = row + 1;
@@ -547,13 +548,13 @@ impl DictionaryBuilder {
     }
 
     pub(super) fn bounds(&self) -> Result<Option<(&str, &str)>> {
-        let (Some((min_s, min_e)), Some((max_s, max_e))) = (self.min_entry, self.max_entry) else {
+        let (Some(min), Some(max)) = (self.min_range.as_ref(), self.max_range.as_ref()) else {
             return Ok(None);
         };
         Ok(Some((
-            std::str::from_utf8(&self.entries[min_s..min_e])
+            std::str::from_utf8(&self.entries[min.clone()])
                 .map_err(|_| invalid("invalid series UTF-8"))?,
-            std::str::from_utf8(&self.entries[max_s..max_e])
+            std::str::from_utf8(&self.entries[max.clone()])
                 .map_err(|_| invalid("invalid series UTF-8"))?,
         )))
     }
@@ -568,7 +569,7 @@ impl DictionaryBuilder {
         )?;
         out.clear();
         put_varint(out, len as u64);
-        put_u64(out, u64::from(self.distinct) + 1);
+        put_u64(out, u64::from(self.distinct_count) + 1);
         out.push(0);
         out.extend_from_slice(&self.entries);
         out.extend_from_slice(&self.codes);
@@ -583,9 +584,9 @@ impl DictionaryBuilder {
         self.codes.clear();
         self.rows = 0;
         self.present = 0;
-        self.distinct = 0;
-        self.min_entry = None;
-        self.max_entry = None;
+        self.distinct_count = 0;
+        self.min_range = None;
+        self.max_range = None;
     }
 
     pub(super) fn capacity_bytes(&self) -> usize {
@@ -593,23 +594,18 @@ impl DictionaryBuilder {
     }
 
     #[inline]
-    fn update_bounds(&mut self, start: usize, end: usize) {
-        let value = &self.entries[start..end];
-        match self.min_entry {
-            None => {
-                self.min_entry = Some((start, end));
-                self.max_entry = Some((start, end));
-            }
-            Some((min_s, min_e)) => {
-                if value < &self.entries[min_s..min_e] {
-                    self.min_entry = Some((start, end));
-                }
-                if let Some((max_s, max_e)) = self.max_entry
-                    && value > &self.entries[max_s..max_e]
-                {
-                    self.max_entry = Some((start, end));
-                }
-            }
+    fn update_bounds(&mut self, range: Range<usize>) {
+        let Some((min, max)) = self.min_range.clone().zip(self.max_range.clone()) else {
+            self.min_range = Some(range.clone());
+            self.max_range = Some(range);
+            return;
+        };
+        let value = &self.entries[range.clone()];
+        if value < &self.entries[min] {
+            self.min_range = Some(range.clone());
+        }
+        if value > &self.entries[max] {
+            self.max_range = Some(range);
         }
     }
 
