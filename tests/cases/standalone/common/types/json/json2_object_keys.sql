@@ -32,6 +32,14 @@ FROM json2_object_keys
 WHERE j."tenant.id"::STRING = 'a' AND ts < 6
 ORDER BY nested_keys;
 
+-- Check that Mito receives both the nested key path and the literal dotted filter field.
+-- SQLNESS REPLACE (?m)^.*Scan:\sregion=.*?"projection":\s(\[[^\]]*\]).*?"json_target_types":\s(\S+?),\s.*$ projection=$1 json_target_types=$2
+-- SQLNESS REPLACE (?m)^[|+].*(?:\n|$)
+EXPLAIN ANALYZE VERBOSE
+SELECT json_object_keys(j.nested) AS nested_keys
+FROM json2_object_keys
+WHERE j."tenant.id"::STRING = 'a';
+
 SELECT ts, json_object_keys(j) AS keys, json_object_keys(hinted) AS hinted_keys
 FROM json2_object_keys ORDER BY ts;
 
