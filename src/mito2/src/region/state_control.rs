@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use common_telemetry::{info, warn};
+use common_telemetry::{error, info, warn};
 use snafu::ensure;
 use store_api::region_engine::RegionRole;
 use store_api::region_request::StagingPartitionDirective;
@@ -27,7 +27,9 @@ use store_api::storage::RegionId;
 use crate::error::{RegionLeaseNotReceivedSnafu, RegionStateSnafu, Result};
 use crate::lease::{Deadline, NodeLease, lease_nanos};
 use crate::region::state::{self, AtomicRegionState, RoleTransition};
-use crate::region::{LeaderState, PromotionFence, RegionState, SplitExport, StagingPartitionInfo};
+use crate::region::{
+    LeaderState, PromotionFence, RegionState, SplitExport, StagingPartitionInfo, StagingReentry,
+};
 
 /// Owns the state and promotion fence of one open region. Callers perform
 /// manifest I/O outside the fence and report its result to this instance.
@@ -47,9 +49,20 @@ pub(crate) struct RegionStateControl {
     /// Local write deadline extended by Leader and StagingLeader leases.
     leader_deadline: Deadline,
     /// The clock of [`Self::leader_deadline`].
-    pub(super) node_lease: Arc<NodeLease>,
+    node_lease: Arc<NodeLease>,
     /// Staged partition information. The committed metadata remains unchanged during staging.
     staging_partition_info: Mutex<Option<StagingPartitionInfo>>,
+}
+
+/// Effect of a staging commit on the region state.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum StagingCommitOutcome {
+    /// The staging changes were published.
+    Committed,
+    /// The commit failed. The session can resume unless a downgrade or lease expiry intervened.
+    MayResumeStaging,
+    /// A manifest conflict or an expired lease at commit time forces a return to Follower.
+    MustBecomeFollower,
 }
 
 /// Result of applying a role grant to this instance. The engine delivers worker notifications.
@@ -161,6 +174,22 @@ impl RegionStateControl {
         }
     }
 
+    /// Begins staging entry. A Leader lease from a heartbeat sent before this point
+    /// may have been granted before the route marked the region staging, so it no longer ends
+    /// staging, see [RegionStateControl::apply_leader_lease].
+    pub(crate) fn begin_staging_entry(&self) -> Result<()> {
+        self.compare_exchange_state(
+            LeaderState::NORMAL,
+            RegionState::Leader(LeaderState::ENTERING_STAGING),
+        )?;
+        // A Leader lease keeps EnteringStaging, so raising the fence after the switch still
+        // precedes the Staging state.
+        let mut fence = self.promotion_fence.lock().unwrap();
+        fence.staging_started_at = Instant::now();
+        fence.staging_session += 1;
+        Ok(())
+    }
+
     /// Publishes the directive before this entry becomes visible as Staging.
     /// Clears it if a concurrent role change prevented the transition.
     pub(crate) fn finish_staging_entry(&self, info: StagingPartitionInfo) -> Result<()> {
@@ -170,6 +199,49 @@ impl RegionStateControl {
             RegionState::Leader(LeaderState::STAGING),
         )
         .inspect_err(|_| self.clear_staging_partition_info())
+    }
+
+    /// Rolls back an unsuccessful staging entry.
+    pub(crate) fn cancel_staging_entry(&self) {
+        let expect = LeaderState::ENTERING_STAGING;
+        if let Err(e) =
+            self.compare_exchange_state(expect, RegionState::Leader(LeaderState::NORMAL))
+        {
+            error!(e; "failed to switch region state to writable, expect state is {:?}", expect);
+        }
+    }
+
+    /// Enters staging directly for a role change after the old staging manifest is cleared.
+    /// Unlike [Self::begin_staging_entry], this path has no partition directive to install.
+    pub(crate) fn enter_staging_directly(&self) -> Result<()> {
+        let mut fence = self.promotion_fence.lock().unwrap();
+        self.compare_exchange_state(
+            LeaderState::NORMAL,
+            RegionState::Leader(LeaderState::STAGING),
+        )?;
+        fence.staging_session += 1;
+        Ok(())
+    }
+
+    /// Raises the fence of [Self::begin_staging_entry] again for an EnterStaging repeated on a
+    /// staging region with the same directive: a Leader lease granted before the repeated request
+    /// marked the route staging must not end the session.
+    pub(crate) fn reenter_staging(
+        &self,
+        partition_directive: &StagingPartitionDirective,
+    ) -> StagingReentry {
+        // A Leader lease ends staging and clears the staging info under this lock.
+        let mut fence = self.promotion_fence.lock().unwrap();
+        if self.current_state() != RegionState::Leader(LeaderState::STAGING) {
+            return StagingReentry::NotStaging;
+        }
+        let info = self.staging_partition_info();
+        if info.as_ref().map(|info| &info.partition_directive) != Some(partition_directive) {
+            return StagingReentry::Conflicts(info);
+        }
+        fence.staging_started_at = Instant::now();
+        fence.staging_session += 1;
+        StagingReentry::Refreshed
     }
 
     /// Leaves staging without committing it, abandoning a staged edit in progress.
@@ -199,12 +271,48 @@ impl RegionStateControl {
         Ok(())
     }
 
-    pub(super) fn finish_staging_commit(&self, next_state: RegionState) {
+    /// Switches to [LeaderState::ENDING_STAGING] and returns the commit start time for
+    /// [Self::finish_staging_commit].
+    ///
+    /// It holds the lock of [Self::begin_downgrade], so a downgrade either has left staging
+    /// already, or begins after the returned instant.
+    pub(crate) fn begin_staging_commit(&self) -> Result<Instant> {
+        let _fence = self.promotion_fence.lock().unwrap();
+        self.compare_exchange_state(
+            LeaderState::STAGING,
+            RegionState::Leader(LeaderState::ENDING_STAGING),
+        )?;
+        Ok(Instant::now())
+    }
+
+    /// Resolves a staging commit under the promotion fence after manifest I/O completes.
+    /// The first matching rule determines the next state.
+    ///
+    /// 1. [RegionState::Follower] if the commit failed because of a manifest version conflict
+    ///    or an expired lease.
+    /// 2. [LeaderState::DOWNGRADING] if a downgrade began after `commit_started_at`.
+    /// 3. [RegionState::Follower] if the leader lease has expired.
+    /// 4. [LeaderState::NORMAL] (writable) if the commit succeeded.
+    /// 5. [LeaderState::STAGING] otherwise. Only this case retains the partition info for a retry.
+    pub(crate) fn finish_staging_commit(
+        &self,
+        commit_started_at: Instant,
+        outcome: StagingCommitOutcome,
+    ) -> RegionState {
+        let fence = self.promotion_fence.lock().unwrap();
+        let downgrade_started = fence.downgrade_started_at > commit_started_at;
+        let lease_expired = self.node_lease.is_enabled() && self.is_leader_lease_expired();
+        let next_state = outcome.next_state(downgrade_started, lease_expired);
         // Role changes leave a region that is ending staging alone.
         self.state.store(next_state);
         if next_state != RegionState::Leader(LeaderState::STAGING) {
             self.clear_staging_partition_info();
         }
+        info!(
+            "Region {} finished staging commit with {:?}, next state: {:?}",
+            self.region_id, outcome, next_state
+        );
+        next_state
     }
 
     /// Returns the partition information for the current staging session.
@@ -291,7 +399,7 @@ impl RegionStateControl {
     }
 
     /// Blocks lease and catchup promotions before requesting demotion.
-    /// An in-flight staging commit resolves the role after the manifest write.
+    /// An in-flight staging commit resolves the role in [Self::finish_staging_commit].
     pub(crate) fn fence_for_reload(&self) {
         self.promotion_fence.lock().unwrap().reload_pending = true;
         self.set_role(RegionRole::Follower);
@@ -478,11 +586,7 @@ impl RegionStateControl {
     }
 
     /// Changes the state only if the region still has the expected leader state.
-    pub(super) fn compare_exchange_state(
-        &self,
-        expect: LeaderState,
-        state: RegionState,
-    ) -> Result<()> {
+    fn compare_exchange_state(&self, expect: LeaderState, state: RegionState) -> Result<()> {
         let expected = RegionState::Leader(expect);
         self.state
             .compare_exchange(expected, state)
@@ -498,7 +602,7 @@ impl RegionStateControl {
     }
 
     /// Installs the partition information before publishing staging.
-    pub(super) fn set_staging_partition_info(&self, info: StagingPartitionInfo) {
+    fn set_staging_partition_info(&self, info: StagingPartitionInfo) {
         let mut current = self.lock_staging_partition_info();
         debug_assert!(current.is_none());
         *current = Some(info);
@@ -639,6 +743,18 @@ impl RegionStateControl {
     }
 }
 
+impl StagingCommitOutcome {
+    fn next_state(self, downgrade_started: bool, lease_expired: bool) -> RegionState {
+        match self {
+            Self::MustBecomeFollower => RegionState::Follower,
+            _ if downgrade_started => RegionState::Leader(LeaderState::DOWNGRADING),
+            _ if lease_expired => RegionState::Follower,
+            Self::Committed => RegionState::Leader(LeaderState::NORMAL),
+            Self::MayResumeStaging => RegionState::Leader(LeaderState::STAGING),
+        }
+    }
+}
+
 /// Result of a promotion attempt under the fence.
 struct PromotionOutcome {
     /// Whether the promotion passed the fence, even if the role was unchanged.
@@ -650,7 +766,9 @@ struct PromotionOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::Error;
+    use crate::error::{
+        Error, ManifestVersionConflictSnafu, RegionLeaseExpiredSnafu, UnexpectedSnafu,
+    };
     use crate::region::RegionOperation;
 
     #[rstest::rstest]
@@ -752,6 +870,38 @@ mod tests {
     }
 
     #[test]
+    fn test_staging_commit_precedence() {
+        let downgrading = RegionState::Leader(LeaderState::DOWNGRADING);
+        let follower = RegionState::Follower;
+        // Columns are (no race, expiry, downgrade, both).
+        for (outcome, expected) in [
+            (
+                StagingCommitOutcome::Committed,
+                [
+                    RegionState::Leader(LeaderState::NORMAL),
+                    follower,
+                    downgrading,
+                    downgrading,
+                ],
+            ),
+            (
+                StagingCommitOutcome::MayResumeStaging,
+                [
+                    RegionState::Leader(LeaderState::STAGING),
+                    follower,
+                    downgrading,
+                    downgrading,
+                ],
+            ),
+            (StagingCommitOutcome::MustBecomeFollower, [follower; 4]),
+        ] {
+            let actual = [(false, false), (false, true), (true, false), (true, true)]
+                .map(|(downgrade, expired)| outcome.next_state(downgrade, expired));
+            assert_eq!(actual, expected, "{outcome:?}");
+        }
+    }
+
+    #[test]
     fn test_follower_clears_staging_partition_info() {
         let state_control = normal_leader();
         let staged_edit = RegionState::Leader(LeaderState::EDITING_IN_STAGING);
@@ -777,6 +927,84 @@ mod tests {
                 "{state:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_ending_staging_holds_role_changes() {
+        let region_id = RegionId::new(1024, 0);
+        let lease = Arc::new(NodeLease::default());
+        let state_control = RegionStateControl::new(
+            region_id,
+            RegionState::Follower,
+            lease.clone(),
+            Default::default(),
+        );
+        let staging = RegionState::Leader(LeaderState::STAGING);
+        let committed: Result<()> = Ok(());
+        let unknown: Result<()> = UnexpectedSnafu { reason: "mock" }.fail();
+        let conflict: Result<()> = ManifestVersionConflictSnafu {
+            version: 1u64,
+            manifest_dir: "manifest/",
+            reason: "mock",
+        }
+        .fail();
+        // Ends staging with `result`, running `during` while the commit runs.
+        let end = |result: &Result<()>, during: &dyn Fn()| {
+            state_control.store_state_for_test(staging);
+            if state_control.staging_partition_info().is_none() {
+                state_control.set_staging_partition_info(
+                    StagingPartitionInfo::from_partition_directive(
+                        StagingPartitionDirective::RejectAllWrites,
+                    ),
+                );
+            }
+            let commit_started_at = state_control.begin_staging_commit().unwrap();
+            during();
+            assert_eq!(
+                state_control.current_state(),
+                RegionState::Leader(LeaderState::ENDING_STAGING)
+            );
+            let state = state_control.finish_staging_commit(
+                commit_started_at,
+                StagingCommitOutcome::from_result(result),
+            );
+            // Only a return to staging keeps the partition info for the retry.
+            assert_eq!(
+                state_control.staging_partition_info().is_some(),
+                state == staging
+            );
+            state
+        };
+        let set_roles = || {
+            for role in [
+                RegionRole::Follower,
+                RegionRole::Leader,
+                RegionRole::StagingLeader,
+                RegionRole::DowngradingLeader,
+            ] {
+                state_control.set_role(role);
+            }
+        };
+
+        assert_eq!(end(&unknown, &set_roles), staging);
+        assert_eq!(
+            end(&committed, &|| state_control.begin_downgrade()),
+            RegionState::Leader(LeaderState::DOWNGRADING)
+        );
+        assert_eq!(
+            end(&committed, &|| {}),
+            RegionState::Leader(LeaderState::NORMAL)
+        );
+        assert_eq!(end(&conflict, &|| {}), RegionState::Follower);
+        let expired: Result<()> = RegionLeaseExpiredSnafu { region_id }.fail();
+        assert_eq!(
+            end(&expired, &|| state_control.begin_downgrade()),
+            RegionState::Follower
+        );
+        // The Leader lease expired while the commit ran; no deadline counts as expired.
+        lease.enable();
+        assert_eq!(end(&committed, &|| {}), RegionState::Follower);
+        assert_eq!(end(&unknown, &|| {}), RegionState::Follower);
     }
 
     fn normal_leader() -> RegionStateControl {

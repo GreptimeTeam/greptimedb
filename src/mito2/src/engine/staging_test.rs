@@ -63,7 +63,7 @@ use crate::manifest::action::{
     RegionChange, RegionEdit, RegionManifest, RegionMetaAction, RegionMetaActionList,
     RegionPartitionExprChange,
 };
-use crate::region::{LeaderState, MitoRegionRef, RegionState};
+use crate::region::{LeaderState, MitoRegionRef, RegionState, StagingCommitOutcome};
 use crate::request::{BackgroundNotify, RegionEditRequest, WorkerRequest};
 use crate::sst::FormatType;
 use crate::sst::file::FileMeta;
@@ -2657,7 +2657,7 @@ async fn test_writes_wait_while_staging_ends(#[case] downgrade: bool) {
     let region_id = RegionId::new(1024, 0);
     let (schema, _) = create_staging_region(&engine, region_id).await;
     let region = engine.get_region(region_id).unwrap();
-    let started = region.manifest_ctx.begin_ending_staging().unwrap();
+    let commit_started_at = region.state_control().begin_staging_commit().unwrap();
 
     let put_engine = engine.clone();
     let put = tokio::spawn(async move {
@@ -2683,8 +2683,8 @@ async fn test_writes_wait_while_staging_ends(#[case] downgrade: bool) {
         region.state_control().begin_downgrade();
     }
     region
-        .manifest_ctx
-        .leave_ending_staging(region_id, started, &Ok::<(), Error>(()));
+        .state_control()
+        .finish_staging_commit(commit_started_at, StagingCommitOutcome::Committed);
     send_staging_ended(&engine, &region).await;
 
     // The drained write sees the state that the end of staging left: a downgrade refuses it.
@@ -2703,7 +2703,7 @@ async fn test_writes_after_staging_ends_wait_for_stalled_writes() {
     let region_id = RegionId::new(1024, 0);
     let (schema, _) = create_staging_region(&engine, region_id).await;
     let region = engine.get_region(region_id).unwrap();
-    let started = region.manifest_ctx.begin_ending_staging().unwrap();
+    let commit_started_at = region.state_control().begin_staging_commit().unwrap();
     let put_engine = engine.clone();
     let rows = Rows {
         schema,
@@ -2715,8 +2715,8 @@ async fn test_writes_after_staging_ends_wait_for_stalled_writes() {
     // A delete of the same rows that arrives after staging ended, before the worker drains the
     // stalled put, waits behind it.
     region
-        .manifest_ctx
-        .leave_ending_staging(region_id, started, &Ok::<(), Error>(()));
+        .state_control()
+        .finish_staging_commit(commit_started_at, StagingCommitOutcome::Committed);
     let delete_engine = engine.clone();
     let rows = Rows {
         schema: delete_rows_schema(&CreateRequestBuilder::new().build()),
@@ -2741,7 +2741,7 @@ async fn test_bulk_writes_after_staging_ends_wait_for_stalled_writes() {
     let region_id = RegionId::new(1024, 0);
     create_staging_region(&engine, region_id).await;
     let region = engine.get_region(region_id).unwrap();
-    let started = region.manifest_ctx.begin_ending_staging().unwrap();
+    let commit_started_at = region.state_control().begin_staging_commit().unwrap();
     let bulk_insert = |num_rows| {
         let engine = engine.clone();
         let request = RegionRequest::BulkInserts(build_bulk_insert_request(region_id, num_rows));
@@ -2753,8 +2753,8 @@ async fn test_bulk_writes_after_staging_ends_wait_for_stalled_writes() {
     // A bulk write that arrives after staging ended, before the worker drains the stalled one,
     // waits behind it.
     region
-        .manifest_ctx
-        .leave_ending_staging(region_id, started, &Ok::<(), Error>(()));
+        .state_control()
+        .finish_staging_commit(commit_started_at, StagingCommitOutcome::Committed);
     let second = bulk_insert(5);
     wait_for_stalls(&listener, 2).await;
     assert!(region.version().memtables.is_empty());
@@ -2775,19 +2775,19 @@ async fn test_staging_drain_is_scoped_to_region_instance() {
     let region_id = RegionId::new(1024, 0);
     let (schema, table_dir) = create_staging_region(&engine, region_id).await;
     let start_write = |region: &MitoRegionRef| {
-        let started = region.manifest_ctx.begin_ending_staging().unwrap();
+        let commit_started_at = region.state_control().begin_staging_commit().unwrap();
         let engine = engine.clone();
         let request = RegionRequest::BulkInserts(build_bulk_insert_request(region_id, 3));
         let write = tokio::spawn(async move { engine.handle_request(region_id, request).await });
-        (started, write)
+        (commit_started_at, write)
     };
 
     // Close after releasing the manifest lock but before notifying the worker.
     let old = engine.get_region(region_id).unwrap();
-    let (started, first) = start_write(&old);
+    let (commit_started_at, first) = start_write(&old);
     wait_for_stalls(&listener, 1).await;
-    old.manifest_ctx
-        .leave_ending_staging(region_id, started, &Ok::<(), Error>(()));
+    old.state_control()
+        .finish_staging_commit(commit_started_at, StagingCommitOutcome::Committed);
     reopen_region(&engine, region_id, table_dir, true, HashMap::new()).await;
     assert_eq!(
         StatusCode::RegionNotFound,
@@ -2802,11 +2802,11 @@ async fn test_staging_drain_is_scoped_to_region_instance() {
 
     enter_staging(&engine, region_id).await;
     let current = engine.get_region(region_id).unwrap();
-    let (started, second) = start_write(&current);
+    let (commit_started_at, second) = start_write(&current);
     wait_for_stalls(&listener, 2).await;
     current
-        .manifest_ctx
-        .leave_ending_staging(region_id, started, &Ok::<(), Error>(()));
+        .state_control()
+        .finish_staging_commit(commit_started_at, StagingCommitOutcome::Committed);
     send_staging_ended(&engine, &old).await;
     assert!(current.version().memtables.is_empty());
     send_staging_ended(&engine, &current).await;
@@ -2858,14 +2858,14 @@ async fn test_migration_flush_retries_while_staging_ends() {
         )
     };
 
-    let started = region.manifest_ctx.begin_ending_staging().unwrap();
+    let commit_started_at = region.state_control().begin_staging_commit().unwrap();
     assert_eq!(Some(RegionRole::StagingLeader), engine.role(region_id));
     let error = migration_flush().await.unwrap_err();
     assert_eq!(RetryHint::Retryable, error.retry_hint());
 
     region
-        .manifest_ctx
-        .leave_ending_staging(region_id, started, &Ok::<(), Error>(()));
+        .state_control()
+        .finish_staging_commit(commit_started_at, StagingCommitOutcome::Committed);
     assert_eq!(0, migration_flush().await.unwrap().affected_rows);
 }
 
