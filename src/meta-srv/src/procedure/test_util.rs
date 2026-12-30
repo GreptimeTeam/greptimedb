@@ -30,8 +30,8 @@ use api::v1::meta::mailbox_message::Payload;
 use api::v1::meta::{HeartbeatResponse, MailboxMessage};
 use common_meta::instruction::{
     DowngradeRegionReply, DowngradeRegionsReply, EnterStagingRegionReply, EnterStagingRegionsReply,
-    FlushRegionReply, InstructionError, InstructionReply, SimpleReply, SyncRegionReply,
-    SyncRegionsReply, UpgradeRegionReply, UpgradeRegionsReply,
+    FlushRegionReply, Instruction, InstructionError, InstructionReply, SimpleReply,
+    SyncRegionReply, SyncRegionsReply, UpgradeRegionReply, UpgradeRegionsReply,
 };
 use common_meta::key::TableMetadataManagerRef;
 use common_meta::key::table_route::TableRouteValue;
@@ -108,6 +108,71 @@ pub fn send_mock_reply(
             mailbox.on_recv(reply_id, msg(reply_id)).await.unwrap();
         }
     });
+}
+
+/// Returns the reply of a datanode that carries out `instruction`, or `None` if the instruction
+/// needs no reply.
+pub fn mock_instruction_reply(id: u64, instruction: Instruction) -> Option<MailboxMessage> {
+    let reply = match instruction {
+        Instruction::OpenRegions(_) => {
+            return Some(new_open_region_reply(id, true, None));
+        }
+        Instruction::CloseRegions(_) => InstructionReply::CloseRegions(SimpleReply {
+            result: true,
+            error: None,
+        }),
+        Instruction::FlushRegions(flush) => {
+            InstructionReply::FlushRegions(FlushRegionReply::from_results(
+                flush
+                    .region_ids
+                    .into_iter()
+                    .map(|region_id| (region_id, Ok(())))
+                    .collect(),
+            ))
+        }
+        Instruction::DowngradeRegions(regions) => {
+            InstructionReply::DowngradeRegions(DowngradeRegionsReply::new(
+                regions
+                    .into_iter()
+                    .map(|region| DowngradeRegionReply {
+                        region_id: region.region_id,
+                        last_entry_id: Some(1),
+                        metadata_last_entry_id: Some(1),
+                        exists: true,
+                        error: None,
+                        has_skip_wal_writes: false,
+                        write_fence_unconfirmed: false,
+                    })
+                    .collect(),
+            ))
+        }
+        Instruction::UpgradeRegions(regions) => {
+            InstructionReply::UpgradeRegions(UpgradeRegionsReply::new(
+                regions
+                    .into_iter()
+                    .map(|region| UpgradeRegionReply {
+                        region_id: region.region_id,
+                        ready: true,
+                        exists: true,
+                        error: None,
+                    })
+                    .collect(),
+            ))
+        }
+        // One-way instruction: the meta server does not await a reply.
+        Instruction::InvalidateCaches(_) => return None,
+        other => panic!("unexpected instruction: {other:?}"),
+    };
+
+    Some(MailboxMessage {
+        id,
+        subject: "mock".to_string(),
+        from: "datanode".to_string(),
+        to: "meta".to_string(),
+        timestamp_millis: current_time_millis(),
+        payload: Some(Payload::Json(serde_json::to_string(&reply).unwrap())),
+        header: None,
+    })
 }
 
 /// Generates a [InstructionReply::OpenRegion] reply.

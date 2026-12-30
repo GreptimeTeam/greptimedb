@@ -347,9 +347,7 @@ pub struct VolatileContext {
     leader_region_last_entry_ids: HashMap<RegionId, u64>,
     /// The last_entry_ids of leader metadata regions (Only used for metric engine).
     leader_region_metadata_last_entry_ids: HashMap<RegionId, u64>,
-    /// The terms in the routes after the migration marked them as downgrading, which issued a new
-    /// term for each region. The route switch keeps them, and no other procedure issues a term
-    /// for a region that the migration has locked. A region without a term is absent.
+    /// The owner terms that the migration issued when it marked the routes as downgrading.
     owner_terms: HashMap<RegionId, u64>,
     /// The regions whose upgrade reply from the candidate has been accepted. A retry of the
     /// upgrade does not send them again.
@@ -1078,16 +1076,16 @@ mod tests {
     use common_meta::key::{MetadataKey, MetadataValue};
     use common_meta::rpc::router::{LeaderState, Region, RegionOwnership, RegionRoute};
     use common_meta::rpc::store::PutRequest;
+    use tokio::task::JoinSet;
 
     use super::*;
     use crate::handler::HeartbeatMailbox;
-    use crate::procedure::drain_datanode::mock_instruction_reply;
     use crate::procedure::region_migration::open_candidate_region::OpenCandidateRegion;
     use crate::procedure::region_migration::test_util::*;
     use crate::procedure::region_migration::upgrade_candidate_region::UpgradeCandidateRegion;
     use crate::procedure::test_util::{
-        new_downgrade_region_reply, new_flush_region_reply_for_region, new_open_region_reply,
-        new_upgrade_region_reply,
+        mock_instruction_reply, new_downgrade_region_reply, new_flush_region_reply_for_region,
+        new_open_region_reply, new_upgrade_region_reply,
     };
     use crate::region::supervisor::{Event, RegionFailureDetectorControl};
     use crate::service::mailbox::Channel;
@@ -1579,11 +1577,10 @@ mod tests {
         assert!(procedure.state.as_any().is::<RegionMigrationStart>());
     }
 
-    /// The kind of an instruction and the owner terms it carries.
     type SentOwnerTerms = (&'static str, BTreeMap<RegionId, Option<u64>>);
 
-    /// Returns the owner terms of `instruction` if a migration sends them in its kind.
-    fn sent_owner_terms(instruction: Instruction) -> Option<SentOwnerTerms> {
+    /// Returns `None` for the flushes and cache invalidations of a migration.
+    fn sent_owner_terms(instruction: &Instruction) -> Option<SentOwnerTerms> {
         let (kind, owner_terms) = match instruction {
             Instruction::OpenRegions(regions) => (
                 "open",
@@ -1650,6 +1647,8 @@ mod tests {
         };
 
         let sent = Arc::new(Mutex::new(Vec::new()));
+        // Dropping the set stops the mock datanodes.
+        let mut datanodes = JoinSet::new();
         for datanode_id in [1, 2, 3] {
             let (tx, mut rx) = tokio::sync::mpsc::channel(8);
             let mailbox_ctx = env.mailbox_context();
@@ -1658,12 +1657,12 @@ mod tests {
                 .await;
             let mailbox = mailbox_ctx.mailbox().clone();
             let sent = sent.clone();
-            common_runtime::spawn_global(async move {
+            datanodes.spawn(async move {
                 while let Some(Ok(response)) = rx.recv().await {
                     let message = response.mailbox_message.unwrap();
                     let instruction = HeartbeatMailbox::json_instruction(&message).unwrap();
-                    sent.lock().unwrap().extend(sent_owner_terms(instruction));
-                    if let Some(reply) = mock_instruction_reply(&message) {
+                    sent.lock().unwrap().extend(sent_owner_terms(&instruction));
+                    if let Some(reply) = mock_instruction_reply(message.id, instruction) {
                         mailbox.on_recv(message.id, Ok(reply)).await.unwrap();
                     }
                 }

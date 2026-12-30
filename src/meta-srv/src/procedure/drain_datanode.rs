@@ -48,8 +48,6 @@ use crate::procedure::drain_datanode::drain_datanode_start::DrainDatanodeStart;
 use crate::procedure::drain_datanode::manager::{
     DrainDatanodeProcedureGuard, DrainDatanodeProcedureTracker,
 };
-#[cfg(test)]
-pub(crate) use crate::procedure::drain_datanode::test_util::mock_instruction_reply;
 use crate::procedure::region_migration::manager::RegionMigrationManagerRef;
 
 /// The default number of regions migrated concurrently.

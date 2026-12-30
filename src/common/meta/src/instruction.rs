@@ -335,13 +335,14 @@ impl OpenRegion {
     }
 }
 
-/// The instruction of closing a region.
+/// The instruction of closing a region. In JSON, the fields of `region_ident` and `owner_term` are
+/// on the same level.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CloseRegion {
     #[serde(flatten)]
     pub region_ident: RegionIdent,
-    /// The owner term in the region route when the instruction is built. `None` means that the
-    /// term is unknown.
+    /// The owner term that the migration issued to its candidate, when it closes the old leader.
+    /// `None` when a follower is closed, or if the term is unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_term: Option<u64>,
 }

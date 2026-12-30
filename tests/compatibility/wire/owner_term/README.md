@@ -32,7 +32,7 @@ printf '%s\n' \
 
 A generated JSON array, not a capture from a released binary: one `OpenRegions`, `CloseRegions`,
 `DowngradeRegions` and `UpgradeRegions` instruction, each for region `4398046511105`, in the layout
-that `common_meta::instruction` writes at GreptimeDB `v1.3.3`, before the `owner_term` field.
+before the `owner_term` field.
 
 SHA-256: `b865309a6df543b227cab692f7fa4944eb2dc43f6fba818f59a58cba5e9d72f6`.
 
@@ -43,5 +43,5 @@ cargo nextest run -p store-api -p common-meta -E 'test(test_granted_region_owner
 ```
 
 The instruction test checks that the fixture decodes to instructions without a term and encodes
-back to exactly the same bytes, and that a term only adds its own key to each region. The types of
-`v1.3.3` do not deny unknown fields, so a datanode of that release ignores the key.
+back to exactly the same bytes, and that a term only adds its own key to each region. It reads the
+close instruction with a term also as `RegionIdent`, the type of its regions before the field.

@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::any::Any;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use common_meta::instruction::{OpenRegion, OpenRegionReason, SimpleReply};
@@ -27,7 +27,7 @@ use tokio::time::Instant;
 
 use crate::error::{self, Result};
 use crate::procedure::region_migration::flush_leader_region::PreFlushRegion;
-use crate::procedure::region_migration::{Context, RegionMigrationTriggerReason, State, utils};
+use crate::procedure::region_migration::{Context, RegionMigrationTriggerReason, State};
 use crate::procedure::utils::{
     Deadline, MetadataCompactionLease, MetadataCompactionPause, RegionRequest,
     instruction_error_result, open_region,
@@ -150,6 +150,7 @@ impl OpenCandidateRegion {
         }
 
         let mut downgrading = HashSet::new();
+        let mut owner_terms = HashMap::new();
         // A follower can be added on the candidate after the submission checked the routes, so
         // every attempt checks them while it holds the candidate registrations.
         {
@@ -170,6 +171,9 @@ impl OpenCandidateRegion {
                     if region_route.is_leader_downgrading() {
                         downgrading.insert(region_route.region.id);
                     }
+                    if let Some(ownership) = region_route.ownership {
+                        owner_terms.insert(region_route.region.id, ownership.owner_term);
+                    }
                     ensure!(
                         !region_route.is_follower(candidate.id),
                         error::MigrationAbortSnafu {
@@ -181,11 +185,10 @@ impl OpenCandidateRegion {
                     );
                 }
             }
-            let owner_terms = utils::owner_terms(&table_routes, region_ids);
-            for region in &mut regions {
-                let region_id = region.region_ident.get_region_id();
-                region.owner_term = owner_terms.get(&region_id).copied();
-            }
+        }
+        for region in &mut regions {
+            let region_id = region.region_ident.get_region_id();
+            region.owner_term = owner_terms.get(&region_id).copied();
         }
 
         let (request, regions) =
@@ -313,9 +316,10 @@ mod tests {
     use common_meta::key::table_route::TableRouteValue;
     use common_meta::key::test_utils::new_test_table_info;
     use common_meta::peer::Peer;
-    use common_meta::rpc::router::{Region, RegionRoute};
+    use common_meta::rpc::router::{LeaderState, Region, RegionOwnership, RegionRoute};
     use store_api::region_engine::RegionRole;
     use store_api::region_request::RegionRequirements;
+    use tokio::task::JoinSet;
 
     use super::*;
     use crate::error::Error;
@@ -987,6 +991,10 @@ mod tests {
             RegionRoute {
                 region: Region::new_test(region_id),
                 leader_peer: Some(Peer::empty(from_peer_id)),
+                ownership: Some(RegionOwnership {
+                    owner_term: 5,
+                    leader_start_term: 5,
+                }),
                 ..Default::default()
             },
             // A region outside the migration may have a follower on the candidate.
@@ -1011,13 +1019,30 @@ mod tests {
         let mailbox_ctx = env.mailbox_context();
         let mailbox = mailbox_ctx.mailbox().clone();
 
-        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
 
         mailbox_ctx
             .insert_heartbeat_response_receiver(Channel::Datanode(to_peer_id), tx)
             .await;
 
-        send_mock_reply(mailbox, rx, |id| Ok(new_open_region_reply(id, true, None)));
+        let (sent_tx, mut sent_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut candidate = JoinSet::new();
+        candidate.spawn(async move {
+            while let Some(Ok(response)) = rx.recv().await {
+                let message = response.mailbox_message.unwrap();
+                let instruction = HeartbeatMailbox::json_instruction(&message).unwrap();
+                sent_tx
+                    .send(instruction.into_open_regions().unwrap()[0].owner_term)
+                    .unwrap();
+                mailbox
+                    .on_recv(
+                        message.id,
+                        Ok(new_open_region_reply(message.id, true, None)),
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
         let procedure_ctx = new_procedure_context();
         let (next, _) = state.next(&mut ctx, &procedure_ctx).await.unwrap();
         let candidate_lease_id = {
@@ -1033,11 +1058,23 @@ mod tests {
                 .candidate_lease_id
         };
         assert_eq!(registered(&ctx), candidate_lease_id);
+        assert_eq!(sent_rx.recv().await.unwrap(), Some(5));
 
-        // A retry of the step keeps the registration and its id.
+        let table_route = ctx.get_table_route_value(1024).await.unwrap();
+        let owner_terms = env
+            .table_metadata_manager()
+            .update_leader_region_status(1024, &table_route, |route| {
+                (route.region.id == region_id).then_some(Some(LeaderState::Downgrading))
+            })
+            .await
+            .unwrap();
+
+        // A retry of the step keeps the registration and its id, and sends the new term.
         state.next(&mut ctx, &procedure_ctx).await.unwrap();
         assert_eq!(ctx.volatile_ctx.opening_region_guards.len(), 1);
         assert_eq!(registered(&ctx), candidate_lease_id);
+        assert!(owner_terms[&region_id] > 5);
+        assert_eq!(sent_rx.recv().await.unwrap(), Some(owner_terms[&region_id]));
 
         let flush_leader_region = next.as_any().downcast_ref::<PreFlushRegion>().unwrap();
         assert_matches!(flush_leader_region, PreFlushRegion);
