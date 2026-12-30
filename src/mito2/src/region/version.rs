@@ -170,7 +170,7 @@ impl VersionControl {
     }
 
     /// Samples the role while the version is pinned by the read lock.
-    pub(super) fn current_with_state(
+    pub(crate) fn current_with_state(
         &self,
         state_control: &RegionStateControl,
     ) -> (VersionControlData, RegionState) {
