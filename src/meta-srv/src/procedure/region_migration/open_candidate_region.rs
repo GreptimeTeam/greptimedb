@@ -153,8 +153,10 @@ impl OpenCandidateRegion {
         // A follower can be added on the candidate after the submission checked the routes, so
         // every attempt checks them while it holds the candidate registrations.
         {
-            let region_id_set = region_ids.iter().collect::<HashSet<_>>();
-            let mut owner_terms = HashMap::new();
+            let mut open_regions = regions
+                .iter_mut()
+                .map(|region| (region.region_ident.get_region_id(), region))
+                .collect::<HashMap<_, _>>();
             let table_routes = ctx.get_table_route_values().await?;
             for (table_id, table_route) in &table_routes {
                 let region_routes = table_route.region_routes().with_context(|_| {
@@ -164,15 +166,14 @@ impl OpenCandidateRegion {
                         ),
                     }
                 })?;
-                for region_route in region_routes
-                    .iter()
-                    .filter(|region_route| region_id_set.contains(&region_route.region.id))
-                {
+                for region_route in region_routes {
+                    let Some(open_region) = open_regions.get_mut(&region_route.region.id) else {
+                        continue;
+                    };
+                    open_region.owner_term =
+                        region_route.ownership.map(|ownership| ownership.owner_term);
                     if region_route.is_leader_downgrading() {
                         downgrading.insert(region_route.region.id);
-                    }
-                    if let Some(ownership) = region_route.ownership {
-                        owner_terms.insert(region_route.region.id, ownership.owner_term);
                     }
                     ensure!(
                         !region_route.is_follower(candidate.id),
@@ -184,10 +185,6 @@ impl OpenCandidateRegion {
                         }
                     );
                 }
-            }
-            for region in &mut regions {
-                let region_id = region.region_ident.get_region_id();
-                region.owner_term = owner_terms.get(&region_id).copied();
             }
         }
 
@@ -1058,7 +1055,7 @@ mod tests {
                 .candidate_lease_id
         };
         assert_eq!(registered(&ctx), candidate_lease_id);
-        assert_eq!(sent_rx.recv().await.unwrap(), Some(5));
+        assert_eq!(sent_rx.try_recv().unwrap(), Some(5));
 
         let table_route = ctx.get_table_route_value(1024).await.unwrap();
         let owner_terms = env
@@ -1074,7 +1071,7 @@ mod tests {
         assert_eq!(ctx.volatile_ctx.opening_region_guards.len(), 1);
         assert_eq!(registered(&ctx), candidate_lease_id);
         assert!(owner_terms[&region_id] > 5);
-        assert_eq!(sent_rx.recv().await.unwrap(), Some(owner_terms[&region_id]));
+        assert_eq!(sent_rx.try_recv().unwrap(), Some(owner_terms[&region_id]));
 
         let flush_leader_region = next.as_any().downcast_ref::<PreFlushRegion>().unwrap();
         assert_matches!(flush_leader_region, PreFlushRegion);
