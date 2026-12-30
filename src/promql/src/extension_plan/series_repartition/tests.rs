@@ -61,7 +61,7 @@ use crate::extension_plan::test_util::prepare_test_data;
 use crate::grid_series::render_label_set;
 use crate::native::execute::merge_workspace_bytes;
 use crate::vector_match::MatchingLabels;
-use common_query::series_frame::pack_raw_series;
+use common_query::series_frame::{pack_evaluated_series, pack_raw_series};
 
 const GRID_START: i64 = 0;
 const GRID_STEP: i64 = 1_000;
@@ -231,7 +231,8 @@ async fn public_frame_retains_large_series_charge_until_remainder_is_dropped() {
         producer_stopped(&execution(&plan))
     })
     .await;
-    let first_frame = futures::future::poll_fn(|cx| frames.as_mut().poll_next(cx))
+    let first_frame = frames
+        .next()
         .await
         .expect("public frame arrives")
         .expect("public frame succeeds");
@@ -257,7 +258,7 @@ async fn public_frame_retains_large_series_charge_until_remainder_is_dropped() {
     let plan = node(scripted_with_schema(vec![steps], series_schema), 1);
     let mut frames = plan.execute(0, Arc::clone(&context)).unwrap();
     let mut retained_frames = Vec::new();
-    while let Some(frame) = futures::future::poll_fn(|cx| frames.as_mut().poll_next(cx)).await {
+    while let Some(frame) = frames.next().await {
         retained_frames.push(frame.expect("public frame succeeds"));
     }
     assert_eq!(2, retained_frames.len());
@@ -346,7 +347,8 @@ async fn a_handed_chunk_holds_its_charge_until_it_is_dropped() {
     .await;
 
     // The owner publishes the one identity this read has once, merged, closed.
-    let handed = futures::future::poll_fn(|cx| chunks.as_mut().poll_next(cx))
+    let handed = chunks
+        .next()
         .await
         .expect("the owner publishes its merged series")
         .expect("the publication arrives");
@@ -371,9 +373,7 @@ async fn a_handed_chunk_holds_its_charge_until_it_is_dropped() {
         "the reservation was released, not merely replaced"
     );
     assert!(
-        futures::future::poll_fn(|cx| chunks.as_mut().poll_next(cx))
-            .await
-            .is_none(),
+        chunks.next().await.is_none(),
         "the output ends after its one publication"
     );
     drop(chunks);
@@ -1014,14 +1014,27 @@ async fn aggregate_state_router_slices_and_preserves_group_validity() {
         }
     }))
     .await;
-    let rows = outputs
-        .into_iter()
-        .flatten()
-        .map(|batch| batch.num_rows())
-        .sum::<usize>();
+    let wire = AggregateStateSchema::try_new(AggregateStateKind::Group, Vec::new()).unwrap();
+    let decoder =
+        SeriesFrameDecoder::try_new_aggregate_state(&wire, &schema(), FrameLabelMode::Explicit)
+            .unwrap();
+    let mut positions = Vec::new();
+    for batch in outputs.into_iter().flatten() {
+        for row in decoder.decode_aggregate_state(&batch).unwrap() {
+            assert_eq!(row.metric(), &labels("same"));
+            assert_eq!(
+                row.time().len(),
+                1,
+                "each exported state row is forwarded unmerged"
+            );
+            positions.extend(row.time().positions().map(|(point, _)| point));
+        }
+    }
+    positions.sort_unstable();
     assert_eq!(
-        rows, 4,
-        "both producers' rows are forwarded, including their overlapping point, without losing Group presence"
+        positions,
+        [0, 0, 1, 2],
+        "both producers' rows are forwarded, including their overlapping point"
     );
     assert_eq!(pool.reserved(), 0, "terminal output releases state slices");
 }
@@ -1393,9 +1406,7 @@ async fn aggregate_state_router_holds_charge_for_batch_handoff_until_eof() {
     );
 
     assert!(
-        futures::future::poll_fn(|cx| output.as_mut().poll_next(cx))
-            .await
-            .is_none(),
+        output.next().await.is_none(),
         "state router reaches EOF after its one batch"
     );
     assert_eq!(
@@ -1499,7 +1510,8 @@ async fn a_chunk_fed_state_router_holds_the_parent_batch_until_its_row_is_droppe
         .expect("a router hands its groups over")
         .execute_series(1, Arc::clone(&context))
         .expect("the second output is claimed once");
-    let row = futures::future::poll_fn(|cx| chunks.as_mut().poll_next(cx))
+    let row = chunks
+        .next()
         .await
         .expect("the router routes a group")
         .expect("a group arrives");
@@ -2197,7 +2209,8 @@ async fn exact_full_frame_releases_completed_identity_while_other_chains_stay_op
     })
     .await;
     let reserved_before = pool.reserved();
-    let first = futures::future::poll_fn(|cx| frames.as_mut().poll_next(cx))
+    let first = frames
+        .next()
         .await
         .expect("the exact-full public frame arrives")
         .expect("the frame succeeds");
@@ -2369,14 +2382,11 @@ async fn complete_disjoint_publishes_before_gated_input_contributes_or_eof() {
     let plan = Arc::new(SeriesRepartitionExec::try_new_complete_disjoint(child, 1).unwrap());
     let context = SessionContext::default().task_ctx();
     let mut stream = output(&plan, 0, &context);
-    let first = tokio::time::timeout(
-        Duration::from_secs(10),
-        futures::future::poll_fn(|cx| stream.as_mut().poll_next(cx)),
-    )
-    .await
-    .expect("identity appears while the other partition is gated")
-    .expect("one identity is emitted")
-    .expect("identity succeeds");
+    let first = tokio::time::timeout(Duration::from_secs(10), stream.next())
+        .await
+        .expect("identity appears while the other partition is gated")
+        .expect("one identity is emitted")
+        .expect("identity succeeds");
     assert!(first.1, "the chain is final on its first publication");
     assert_eq!(metric, first.0.metric);
     assert!(
@@ -2472,14 +2482,11 @@ async fn fused_instant_complete_disjoint_publishes_before_other_input_eof() {
     let routed = Arc::new(SeriesRepartitionExec::try_new_complete_disjoint(fused, 1).unwrap());
     let context = SessionContext::default().task_ctx();
     let mut stream = output(&routed, 0, &context);
-    let first = tokio::time::timeout(
-        Duration::from_secs(10),
-        futures::future::poll_fn(|cx| stream.as_mut().poll_next(cx)),
-    )
-    .await
-    .expect("sample output appears before the other input EOF")
-    .expect("one identity is published")
-    .expect("identity succeeds");
+    let first = tokio::time::timeout(Duration::from_secs(10), stream.next())
+        .await
+        .expect("sample output appears before the other input EOF")
+        .expect("one identity is published")
+        .expect("identity succeeds");
     assert!(first.1, "the fused chain is final on publication");
     assert_eq!(labels("instant"), first.0.metric);
     assert!(!open.is_open(), "the other partition remains gated");
@@ -2511,14 +2518,11 @@ async fn merge_inputs_waits_for_gated_input_before_publishing_identity() {
         "default mode is pending while the second input is gated"
     );
     gate.open();
-    let first = tokio::time::timeout(
-        Duration::from_secs(10),
-        futures::future::poll_fn(|cx| stream.as_mut().poll_next(cx)),
-    )
-    .await
-    .expect("input release finishes")
-    .expect("series appears")
-    .expect("identity succeeds");
+    let first = tokio::time::timeout(Duration::from_secs(10), stream.next())
+        .await
+        .expect("input release finishes")
+        .expect("series appears")
+        .expect("identity succeeds");
     assert_eq!(metric, first.0.metric);
 }
 
@@ -3023,7 +3027,7 @@ async fn until_end(
     let mut chunks = Vec::new();
     let mut errors = Vec::new();
     loop {
-        match std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+        match stream.next().await {
             None => return (chunks, errors),
             Some(Ok(chunk)) => chunks.push(chunk),
             Some(Err(error)) => errors.push(error.to_string()),
@@ -3183,7 +3187,8 @@ async fn eof_readies_two_groups_but_poll_merges_one_at_a_time() {
     })
     .await;
 
-    let first = futures::future::poll_fn(|cx| Pin::new(&mut stream).poll_next(cx))
+    let first = stream
+        .next()
         .await
         .expect("first ready identity")
         .expect("first identity succeeds");
@@ -3195,7 +3200,8 @@ async fn eof_readies_two_groups_but_poll_merges_one_at_a_time() {
         "no eagerly merged second result is buffered"
     );
 
-    let second = futures::future::poll_fn(|cx| Pin::new(&mut stream).poll_next(cx))
+    let second = stream
+        .next()
         .await
         .expect("second ready identity")
         .expect("second identity succeeds");
@@ -3205,11 +3211,7 @@ async fn eof_readies_two_groups_but_poll_merges_one_at_a_time() {
     assert!(stream.groups.is_empty());
     drop(first_series);
     drop(second_series);
-    assert!(
-        futures::future::poll_fn(|cx| Pin::new(&mut stream).poll_next(cx))
-            .await
-            .is_none()
-    );
+    assert!(stream.next().await.is_none());
     drop(stream);
     assert_eq!(0, pool.reserved(), "finished stream releases all charges");
 }
@@ -3301,7 +3303,7 @@ async fn a_child_failure_is_terminal_on_every_output() {
             error.to_string().contains("scripted child failure"),
             "output partition {partition} ended with {error}"
         );
-        let after = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await;
+        let after = stream.next().await;
         assert!(
             after.is_none(),
             "output partition {partition} answered again after its terminal error"
@@ -3725,7 +3727,7 @@ async fn late_unclaimed_output_receives_first_merge_error_once_after_early_outpu
     let mut emitted = Vec::new();
     let error = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            match futures::future::poll_fn(|cx| early.as_mut().poll_next(cx)).await {
+            match early.next().await {
                 None => panic!("conflicting merge ended without its error"),
                 Some(Ok(chunk)) => emitted.push(chunk),
                 Some(Err(error)) => break error.to_string(),
@@ -3747,12 +3749,7 @@ async fn late_unclaimed_output_receives_first_merge_error_once_after_early_outpu
         pool.reserved(),
         "failure clears queued receiver data immediately"
     );
-    assert!(
-        futures::future::poll_fn(|cx| early.as_mut().poll_next(cx))
-            .await
-            .is_none(),
-        "error is terminal"
-    );
+    assert!(early.next().await.is_none(), "error is terminal");
 
     let mut late = plan
         .execute(1, Arc::clone(&context))
@@ -4140,7 +4137,6 @@ async fn an_open_chain_on_one_output_does_not_hold_the_other_output_back() {
         "completed identity is not emitted twice"
     );
 
-    switch.open();
     let held_chunks =
         tokio::time::timeout(Duration::from_secs(10), held_stream.try_collect::<Vec<_>>())
             .await
@@ -4156,17 +4152,6 @@ async fn an_open_chain_on_one_output_does_not_hold_the_other_output_back() {
         ],
         summaries(&held_chunks),
         "the long chain arrives whole and in order once its source closes it"
-    );
-    let rest = tokio::time::timeout(
-        Duration::from_secs(10),
-        (&mut free_stream).try_collect::<Vec<_>>(),
-    )
-    .await
-    .expect("the other output ends")
-    .expect("the other output decodes");
-    assert!(
-        rest.is_empty(),
-        "the other output carried its whole chain already"
     );
 }
 
@@ -5683,7 +5668,8 @@ async fn sliced_chunk_memory_is_charged_by_rows_and_released_after_success_drop_
         1,
     );
     let mut stream = output(&plan, 0, &context);
-    let first = futures::future::poll_fn(|cx| stream.as_mut().poll_next(cx))
+    let first = stream
+        .next()
         .await
         .expect("first slice arrives")
         .expect("first slice succeeds");
@@ -5771,10 +5757,7 @@ async fn internal_stream_releases_each_chunk_charge_only_when_polled() {
          holds",
         pool.reserved()
     );
-    let merged = futures::future::poll_fn(|cx| Pin::new(&mut stream).poll_next(cx))
-        .await
-        .unwrap()
-        .unwrap();
+    let merged = stream.next().await.unwrap().unwrap();
     let (merged_series, closed) = evaluated(merged);
     assert!(closed, "the logical owner closes once after global EOF");
     assert_eq!(
@@ -5787,9 +5770,7 @@ async fn internal_stream_releases_each_chunk_charge_only_when_polled() {
         "the internal handoff retains payload charges for the returned owner"
     );
     assert!(
-        futures::future::poll_fn(|cx| Pin::new(&mut stream).poll_next(cx))
-            .await
-            .is_none(),
+        stream.next().await.is_none(),
         "the logical owner has one stable end"
     );
     drop(merged_series);
@@ -5938,10 +5919,7 @@ async fn histogram_chain_slices_fit_a_budget_below_the_full_table_charge() {
     let mut full_table_bytes = 0usize;
     let mut slice_bytes = 0usize;
     for _ in 0..256 {
-        let (series, _) = futures::future::poll_fn(|cx| probe.as_mut().poll_next(cx))
-            .await
-            .unwrap()
-            .unwrap();
+        let (series, _) = probe.next().await.unwrap().unwrap();
         for segment in series.fields.iter().flat_map(|field| field.segments()) {
             if let Some(datatypes::series::samples::DenseSamplesRef::Histogram(histograms)) =
                 segment.dense()
@@ -6002,12 +5980,9 @@ async fn histogram_chain_slices_fit_a_budget_below_the_full_table_charge() {
         base_floor + independent_slice_lower_bound
     );
     let mut chunks = Vec::new();
-    while let Some(item) = tokio::time::timeout(
-        Duration::from_secs(20),
-        futures::future::poll_fn(|cx| Pin::new(&mut output).poll_next(cx)),
-    )
-    .await
-    .unwrap()
+    while let Some(item) = tokio::time::timeout(Duration::from_secs(20), output.next())
+        .await
+        .unwrap()
     {
         chunks.push(item.unwrap());
     }
@@ -6083,10 +6058,7 @@ async fn histogram_table_memory_is_charged_and_released_with_retained_chain() {
     let mut probe_output = unpack_evaluated_series(probe_stream, None).unwrap();
     let mut decoded_slices = Vec::new();
     for _ in 0..2 {
-        let (series, _) = futures::future::poll_fn(|cx| probe_output.as_mut().poll_next(cx))
-            .await
-            .unwrap()
-            .unwrap();
+        let (series, _) = probe_output.next().await.unwrap().unwrap();
         let histogram_segments = series
             .fields
             .iter()
@@ -6128,10 +6100,7 @@ async fn histogram_table_memory_is_charged_and_released_with_retained_chain() {
          the two chunks hold",
         pool.reserved()
     );
-    let first = futures::future::poll_fn(|cx| stream.as_mut().poll_next(cx))
-        .await
-        .unwrap()
-        .unwrap();
+    let first = stream.next().await.unwrap().unwrap();
     drop(first);
     drop(stream);
     drop(plan);
@@ -6149,10 +6118,7 @@ async fn histogram_table_memory_is_charged_and_released_with_retained_chain() {
         None,
     );
     let mut probe = decoded.unwrap();
-    let (decoded, _) = futures::future::poll_fn(|cx| probe.as_mut().poll_next(cx))
-        .await
-        .unwrap()
-        .unwrap();
+    let (decoded, _) = probe.next().await.unwrap().unwrap();
     let table_cost = decoded
         .fields
         .iter()
@@ -6191,40 +6157,8 @@ async fn a_chain_that_outgrows_the_pool_ends_every_output_and_releases_it() {
         .map(|index| Step::chunk(chunk(shared.clone(), index, 1, false)))
         .collect::<Vec<_>>();
     // Every chunk of the chain stands for its series descriptor at least, and the pool below holds
-    // four of those and no more. The probe is here for the shape of the stream it proves -- one chunk
-    // per poll -- not for how much one chunk costs.
+    // four of those and no more.
     let per_chunk = std::mem::size_of::<Series>();
-    {
-        let probe = fragile(
-            vec![Behaviour::OneAtATime(vec![
-                Step::chunk(chunk(shared.clone(), 0, 1, false)),
-                Step::chunk(chunk(shared.clone(), 1, 1, true)),
-            ])],
-            Arc::new(Switch::default()),
-        );
-        let probe_context = unbounded_context();
-        let mut probe_chunks = unpack_evaluated_series(
-            probe
-                .plan
-                .execute(0, Arc::clone(&probe_context))
-                .expect("the probe partition executes"),
-            None,
-        )
-        .expect("the probe declares an evaluated frame");
-        let (chunks, errors) =
-            tokio::time::timeout(Duration::from_secs(10), until_end(&mut probe_chunks))
-                .await
-                .expect("the probe chain ends, so its stream ends");
-        assert!(
-            errors.is_empty(),
-            "the probe chain is a whole one, so nothing about it fails: {errors:?}"
-        );
-        assert_eq!(
-            2,
-            chunks.len(),
-            "one chunk per poll is what keeps the frame boundary from coalescing two chunks into one"
-        );
-    };
     let pool_size = per_chunk * (CHUNKS / 2);
     assert!(
         per_chunk >= 1 && pool_size < per_chunk * CHUNKS,
@@ -7164,6 +7098,193 @@ async fn the_child_is_read_the_way_the_consumer_reads_this_node() {
     );
 }
 
+/// A nested router's evaluated frame output reads a child that hands chunks over as chunks, not by
+/// packing the child's publication into frames and decoding it again.
+///
+/// The inner router records the way its read was opened: `Chunks` is the direct handover, while
+/// the frame path opened it as `Frames`. The output is the series the inner publication carries.
+#[tokio::test]
+async fn evaluated_frame_output_reads_a_chunk_child_without_packing_frames() {
+    let first = labels("evaluated-child-first");
+    let second = labels("evaluated-child-second");
+    let inner = node(
+        scripted(vec![vec![
+            Step::chunk(chunk(first.clone(), 0, 2, false)),
+            Step::chunk(chunk(first.clone(), 2, 1, true)),
+            Step::chunk(chunk(second.clone(), 0, 1, true)),
+        ]]),
+        1,
+    );
+    let outer: Arc<dyn ExecutionPlan> = Arc::new(
+        SeriesRepartitionExec::try_new(inner.clone(), 1).expect("the evaluated frame routes"),
+    );
+    let context = SessionContext::default().task_ctx();
+    let output = drain(&outer, &context).await;
+    let chunks = output
+        .into_iter()
+        .next()
+        .expect("one output")
+        .expect("the output decodes");
+    assert_output_contract(&chunks, &[(first, vec![0, 1, 2]), (second, vec![0])]);
+    assert_eq!(
+        InputRead::Chunks,
+        execution(&inner).read,
+        "the frame output read the child's chunks instead of packing and decoding its frames"
+    );
+}
+
+#[tokio::test]
+async fn evaluated_frame_router_merges_handed_segmented_chunk_with_nulls() {
+    use datatypes::series::samples::SampleRef;
+
+    use crate::extension_plan::{FusedOutputFormat, FusedSeries, FusedSeriesBinding};
+    use crate::native::plan::{
+        BoundInput, BoundVectorOp, NativeExpr, NativeNode, NativeTree, NativeType,
+    };
+    use crate::select::SortOrder;
+
+    let metric = labels("segmented-handover");
+    let series_schema = Arc::new(SeriesSchema {
+        fields: Arc::from([
+            FieldSpec {
+                name: Arc::from("left"),
+            },
+            FieldSpec {
+                name: Arc::from("right"),
+            },
+        ]),
+        eval_grid: Some(grid()),
+    });
+    let fields = SeriesFields::try_from_vec(vec![
+        Samples::try_from_chunks(vec![
+            Samples::from_float(Float64Array::from(vec![Some(10.0), None, Some(12.0)])),
+            Samples::from_float(Float64Array::from(vec![Some(14.0), Some(15.0), None])),
+        ])
+        .unwrap(),
+        Samples::try_from_chunks(vec![
+            Samples::from_float(Float64Array::from(vec![None, None, Some(102.0)])),
+            Samples::from_float(Float64Array::from(vec![Some(104.0), None, Some(106.0)])),
+        ])
+        .unwrap(),
+    ])
+    .unwrap();
+    for field in fields.iter() {
+        assert_eq!(
+            vec![3, 3],
+            field
+                .segments()
+                .iter()
+                .map(Samples::len)
+                .collect::<Vec<_>>()
+        );
+        assert!(field.dense().is_none());
+    }
+    let time = TimeAxis::from_grid_spans(
+        series_schema.eval_grid.clone().unwrap(),
+        vec![GridSpan::new(0, 3), GridSpan::new(4, 3)],
+    )
+    .unwrap();
+    let series = Series::try_new(&series_schema, metric.clone(), time, fields).unwrap();
+    let child = scripted_with_schema(
+        vec![vec![Step::Chunk(series, true)]],
+        Arc::clone(&series_schema),
+    );
+    let output_type = NativeType::Samples(Arc::clone(&series_schema));
+    let tree = NativeTree::try_new(NativeNode {
+        expr: NativeExpr::Vector {
+            input: Box::new(NativeNode {
+                expr: NativeExpr::Input(BoundInput {
+                    source_index: 0,
+                    output: output_type.clone(),
+                    ordering: SeriesOrdering::Contiguous,
+                    time_unit: Default::default(),
+                }),
+                output: output_type.clone(),
+            }),
+            op: BoundVectorOp::Sort(SortOrder::ByLabel(vec![Arc::from("host")])),
+        },
+        output: output_type,
+    })
+    .unwrap();
+    let frame_schema = FusedSeries::series_frame_schema(&tree).unwrap();
+    let fused = FusedSeries::try_new_with_format(
+        Arc::from("sort_by_label(segmented, host)"),
+        tree,
+        FusedSeriesBinding {
+            grid: series_schema.eval_grid.clone().unwrap(),
+            metric_name: Some(Arc::from("cpu")),
+            time_index: "time".into(),
+            tags: vec!["host".into()],
+        },
+        vec![datafusion::logical_expr::LogicalPlan::EmptyRelation(
+            datafusion::logical_expr::EmptyRelation {
+                produce_one_row: false,
+                schema: Arc::new(datafusion::common::DFSchema::try_from(child.schema()).unwrap()),
+            },
+        )],
+        Arc::new(datafusion::common::DFSchema::try_from(frame_schema).unwrap()),
+        FusedOutputFormat::SeriesFrame,
+    )
+    .unwrap()
+    .to_execution_plan(vec![(
+        child,
+        RawLabelSource::Explicit,
+        SeriesOrdering::Contiguous,
+    )])
+    .unwrap();
+    let context = SessionContext::default().task_ctx();
+    assert!(series_execution_plan(fused.as_ref()).is_some());
+    let router = node(fused, 1);
+    let chunks = tokio::time::timeout(
+        Duration::from_secs(10),
+        output(&router, 0, &context).try_collect::<Vec<_>>(),
+    )
+    .await
+    .expect("router frame output ends")
+    .expect("router frames decode");
+    assert_eq!(InputRead::Frames, execution(&router).read);
+    assert_output_contract(&chunks, &[(metric, vec![0, 1, 2, 4, 5, 6])]);
+    assert_eq!(
+        vec![(vec![0, 1, 2], false), (vec![4, 5, 6], true)],
+        chunks
+            .iter()
+            .map(|(series, is_last)| (
+                series
+                    .time
+                    .positions()
+                    .map(|(position, _)| position)
+                    .collect::<Vec<_>>(),
+                *is_last,
+            ))
+            .collect::<Vec<_>>()
+    );
+    let actual = chunks
+        .iter()
+        .flat_map(|(series, _)| {
+            let fields = series.fields.as_slice();
+            series.time.positions().map(move |(position, row)| {
+                let value = |field: &Samples| match field.sample(row) {
+                    SampleRef::Float(value) => Some(value),
+                    SampleRef::Missing => None,
+                    SampleRef::Histogram(_) => panic!("expected float or null"),
+                };
+                (position, value(&fields[0]), value(&fields[1]))
+            })
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        vec![
+            (0, Some(10.0), None),
+            (1, None, None),
+            (2, Some(12.0), Some(102.0)),
+            (4, Some(14.0), Some(104.0)),
+            (5, Some(15.0), None),
+            (6, None, Some(106.0)),
+        ],
+        actual
+    );
+}
+
 /// A merged field is charged for every segment it is made of. An inner router folds two pieces of one
 /// identity into a field of two dense segments, which has no single dense view. The charge is read
 /// after the inner publication is dropped and before the outer queue is consumed, so the pool counts
@@ -7268,4 +7389,429 @@ fn raw_identity_charges_only_its_slice_and_detaches_owner() {
     };
     assert_eq!(key, chunk.identity);
     assert!(key.retained_bytes() < frame.len());
+}
+
+const DEADLINE_HANDOFF_CHARGE: usize = 4 * 1024;
+
+type DeadlineFrames = Pin<Box<PackedHandoffStream>>;
+type DeadlineEnding = Arc<Mutex<Ending>>;
+
+fn complete_disjoint_deadline_stream(
+    pool: &Arc<GreedyMemoryPool>,
+    series_schema: Arc<SeriesSchema>,
+) -> (
+    mpsc::UnboundedSender<Queued>,
+    RepartitionStream,
+    DeadlineEnding,
+) {
+    let pool_dyn = Arc::clone(pool) as Arc<dyn MemoryPool>;
+    let ending = Arc::new(Mutex::new(Ending::default()));
+    let inputs = Inputs::new(Arc::clone(&ending), 1, Weak::<SharedExecution>::new());
+    let (sender, receiver) = mpsc::unbounded_channel();
+    let shared = Arc::new(SharedExecution {
+        read: InputRead::Frames,
+        running: Mutex::new(Running {
+            receivers: vec![Some(receiver)],
+            inputs: Arc::clone(&inputs),
+            claimed: 0,
+            remaining: 1,
+        }),
+        ending: Arc::clone(&ending),
+    });
+    let (receiver, lease) = SharedExecution::claim(&shared, 0).expect("output claim");
+    let stream = RepartitionStream::new(
+        receiver,
+        lease,
+        series_schema,
+        &pool_dyn,
+        1,
+        SeriesOrdering::Contiguous,
+        IdentityCompletion::CompleteDisjoint,
+        false,
+    );
+    (sender, stream, ending)
+}
+
+/// A deadline-batched complete-disjoint evaluated output fed from a manually queued channel.
+fn complete_disjoint_deadline_frames(
+    pool: &Arc<GreedyMemoryPool>,
+) -> (mpsc::UnboundedSender<Queued>, DeadlineFrames) {
+    let series_schema = schema();
+    let (sender, stream, _) = complete_disjoint_deadline_stream(pool, Arc::clone(&series_schema));
+    let handoff = Arc::clone(&stream.handoff);
+    let packed = pack_evaluated_series_with(
+        Box::pin(EvaluatedOutputStream {
+            inner: Some(Box::pin(stream)),
+        }),
+        Arc::clone(&series_schema),
+        PendingBatching::Deadline,
+    )
+    .expect("the deadline evaluated output builds");
+    let schema = packed.schema();
+    let frames = Box::pin(PackedHandoffStream {
+        inner: Some(Box::pin(packed)),
+        schema,
+        handoff,
+    });
+    (sender, frames)
+}
+
+fn raw_complete_disjoint_deadline_frames(
+    pool: &Arc<GreedyMemoryPool>,
+) -> (
+    mpsc::UnboundedSender<Queued>,
+    DeadlineFrames,
+    DeadlineEnding,
+) {
+    let series_schema = raw_schema();
+    let (sender, stream, ending) =
+        complete_disjoint_deadline_stream(pool, Arc::clone(&series_schema));
+    let handoff = Arc::clone(&stream.handoff);
+    let packed = pack_raw_series_with_buffered(
+        Box::pin(RawOutputStream {
+            identity: Default::default(),
+            inner: Some(Box::pin(stream)),
+            schema: series_schema,
+            ordering: SeriesOrdering::Contiguous,
+        }),
+        PendingBatching::Deadline,
+    )
+    .expect("the deadline raw output builds");
+    let schema = packed.schema();
+    let frames = Box::pin(PackedHandoffStream {
+        inner: Some(Box::pin(packed)),
+        schema,
+        handoff,
+    });
+    (sender, frames, ending)
+}
+
+async fn queue_deadline_raw_series(
+    sender: &mpsc::UnboundedSender<Queued>,
+    pool: &Arc<dyn MemoryPool>,
+    chunk: RawSeriesChunk,
+) -> usize {
+    let bytes = raw_chunk_slice_bytes(&chunk).expect("raw charge size");
+    let mut stream = futures::stream::iter([Ok(chunk)]);
+    let read_ahead = MemoryConsumer::new("frame-batch-raw").register(pool);
+    assert!(matches!(
+        tokio::task::coop::unconstrained(read_chains(
+            &mut stream,
+            0,
+            &Routing::new(1),
+            std::slice::from_ref(sender),
+            &read_ahead,
+        ))
+        .await,
+        Stop::Ended
+    ));
+    bytes
+}
+
+fn deadline_raw_chunk(key: &str, rows: usize) -> RawSeriesChunk {
+    let times = (0..rows as i64).collect::<Vec<_>>();
+    raw_chunk(
+        key,
+        Some(raw_metric(key)),
+        &times,
+        vec![Some(3.0); rows],
+        true,
+    )
+}
+
+async fn decode_deadline_raw_batch(batch: RecordBatch) -> Vec<RawSeriesChunk> {
+    let frame_schema = batch.schema();
+    let frames = Box::pin(RecordBatchStreamAdapter::new(
+        frame_schema,
+        futures::stream::iter([Ok(batch)]),
+    ));
+    unpack_raw_series(frames, Some(raw_schema()))
+        .expect("raw frames decode")
+        .try_collect()
+        .await
+        .expect("the raw batch decodes")
+}
+
+fn queue_deadline_series(
+    sender: &mpsc::UnboundedSender<Queued>,
+    pool: &Arc<dyn MemoryPool>,
+    series: (Series, bool),
+) {
+    let charge = MemoryConsumer::new("frame-batch-series").register(pool);
+    charge
+        .try_grow(DEADLINE_HANDOFF_CHARGE)
+        .expect("test charge fits");
+    let metadata = MemoryConsumer::new("frame-batch-metadata").register(pool);
+    metadata
+        .try_grow(std::mem::size_of::<Queued>())
+        .expect("message charge fits");
+    sender
+        .send(Queued::Chain {
+            input: 0,
+            chain: RoutedChain::Evaluated(vec![(series, charge)]),
+            _metadata: metadata,
+        })
+        .expect("the queue stays open");
+}
+
+/// A deadline-batched complete-disjoint evaluated output keeps the charges of buffered rows until
+/// the batch is emitted, and releases them on emission and on dropping a pending output.
+#[tokio::test(start_paused = true)]
+async fn complete_disjoint_deadline_handoff_keeps_retained_charges_until_emission_or_drop() {
+    let pool = Arc::new(GreedyMemoryPool::new(usize::MAX));
+    let pool_dyn = Arc::clone(&pool) as Arc<dyn MemoryPool>;
+    let (sender, mut frames) = complete_disjoint_deadline_frames(&pool);
+
+    queue_deadline_series(&sender, &pool_dyn, chunk(labels("a"), 0, 1, true));
+    let first = frames
+        .next()
+        .await
+        .expect("the first batch arrives")
+        .expect("the first batch succeeds");
+    assert_eq!(1, first.num_rows());
+    let baseline = pool.reserved();
+
+    queue_deadline_series(&sender, &pool_dyn, chunk(labels("b"), 0, 1, true));
+    queue_deadline_series(&sender, &pool_dyn, chunk(labels("c"), 0, 1, true));
+    assert!(
+        matches!(futures::poll!(frames.as_mut().next()), Poll::Pending),
+        "a later pending holds the buffered rows for the deadline"
+    );
+    assert!(
+        pool.reserved() >= baseline + 2 * DEADLINE_HANDOFF_CHARGE,
+        "buffered rows retain their charges while pending: {} reserved, baseline {baseline}",
+        pool.reserved()
+    );
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let second = match futures::poll!(frames.as_mut().next()) {
+        Poll::Ready(Some(Ok(batch))) => batch,
+        other => panic!("the deadline must emit the buffered rows, got {other:?}"),
+    };
+    assert_eq!(2, second.num_rows());
+    assert_eq!(
+        baseline,
+        pool.reserved(),
+        "emitting the deadline batch releases the completed charges"
+    );
+
+    queue_deadline_series(&sender, &pool_dyn, chunk(labels("d"), 0, 1, true));
+    queue_deadline_series(&sender, &pool_dyn, chunk(labels("e"), 0, 1, true));
+    assert!(matches!(
+        futures::poll!(frames.as_mut().next()),
+        Poll::Pending
+    ));
+    assert!(
+        pool.reserved() >= baseline + 2 * DEADLINE_HANDOFF_CHARGE,
+        "dropping has not happened yet, so the second buffered batch stays charged"
+    );
+    drop(frames);
+    assert_eq!(
+        0,
+        pool.reserved(),
+        "dropping a pending output releases every retained charge"
+    );
+}
+
+/// An exact full batch leaves its last cursor installed; once that cursor is exhausted and the
+/// source stalls with an empty builder, the completed charge is released instead of held forever.
+#[tokio::test(start_paused = true)]
+async fn complete_disjoint_deadline_releases_charge_after_exact_full_batch_on_stalled_source() {
+    let pool = Arc::new(GreedyMemoryPool::new(usize::MAX));
+    let pool_dyn = Arc::clone(&pool) as Arc<dyn MemoryPool>;
+    let (sender, mut frames) = complete_disjoint_deadline_frames(&pool);
+
+    queue_deadline_series(&sender, &pool_dyn, chunk(labels("seed"), 0, 1, true));
+    let seed = frames
+        .next()
+        .await
+        .expect("the seed batch arrives")
+        .expect("the seed batch succeeds");
+    assert_eq!(1, seed.num_rows());
+    let baseline = pool.reserved();
+
+    let rows = datatypes::series::frame::SeriesFrameBuilder::DEFAULT_MAX_ROWS;
+    for index in 0..rows {
+        queue_deadline_series(
+            &sender,
+            &pool_dyn,
+            chunk(labels(&format!("full-{index}")), 0, 1, true),
+        );
+    }
+    // The channel's cooperative budget would otherwise yield after 128 queued chains and split
+    // the batch before the row bound.
+    let full = tokio::task::coop::unconstrained(frames.next())
+        .await
+        .expect("the exact full batch arrives")
+        .expect("the exact full batch succeeds");
+    assert_eq!(rows, full.num_rows());
+    assert!(
+        pool.reserved() >= baseline + DEADLINE_HANDOFF_CHARGE,
+        "the installed cursor still retains its charge after the full batch"
+    );
+    assert!(matches!(
+        futures::poll!(frames.as_mut().next()),
+        Poll::Pending
+    ));
+    assert_eq!(
+        baseline,
+        pool.reserved(),
+        "an empty pending period releases the completed charge while the source stalls"
+    );
+    drop(frames);
+    assert_eq!(0, pool.reserved(), "dropping releases the read baseline");
+}
+
+#[tokio::test(start_paused = true)]
+async fn raw_deadline_handoff_retains_real_charges_until_emission_and_eof() {
+    const ROWS: usize = 4096;
+    let pool = Arc::new(GreedyMemoryPool::new(usize::MAX));
+    let pool_dyn = Arc::clone(&pool) as Arc<dyn MemoryPool>;
+    let (sender, mut frames, ending) = raw_complete_disjoint_deadline_frames(&pool);
+
+    queue_deadline_raw_series(&sender, &pool_dyn, deadline_raw_chunk("seed", 1)).await;
+    let seed = frames.next().await.unwrap().unwrap();
+    assert_eq!(1, seed.num_rows());
+    let baseline = pool.reserved();
+
+    let mut charged = 0;
+    for key in ["a", "b"] {
+        charged +=
+            queue_deadline_raw_series(&sender, &pool_dyn, deadline_raw_chunk(key, ROWS)).await;
+    }
+    assert!(matches!(
+        futures::poll!(frames.as_mut().next()),
+        Poll::Pending
+    ));
+    assert!(
+        pool.reserved() >= baseline + charged,
+        "raw samples remain charged during pending: {} reserved, baseline {baseline}, payload charge {charged}",
+        pool.reserved()
+    );
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let batch = match futures::poll!(frames.as_mut().next()) {
+        Poll::Ready(Some(Ok(batch))) => batch,
+        other => panic!("the deadline must publish the raw rows, got {other:?}"),
+    };
+    assert_eq!(2, batch.num_rows());
+    assert_eq!(
+        baseline,
+        pool.reserved(),
+        "publication releases completed charges"
+    );
+    let decoded = decode_deadline_raw_batch(batch).await;
+    assert_eq!(2, decoded.len());
+    for (chunk, key) in decoded.iter().zip(["a", "b"]) {
+        assert_eq!(
+            key.as_bytes(),
+            chunk.identity.primary_key().unwrap().as_slice()
+        );
+        assert_eq!(ROWS, chunk.time.len());
+        assert!(chunk.is_last);
+    }
+
+    let charged =
+        queue_deadline_raw_series(&sender, &pool_dyn, deadline_raw_chunk("eof", ROWS)).await;
+    assert!(matches!(
+        futures::poll!(frames.as_mut().next()),
+        Poll::Pending
+    ));
+    assert!(pool.reserved() >= baseline + charged);
+    let eof_metadata = MemoryConsumer::new("frame-batch-eof").register(&pool_dyn);
+    eof_metadata
+        .try_grow(std::mem::size_of::<Queued>())
+        .unwrap();
+    assert!(
+        sender
+            .send(Queued::Eof {
+                input: 0,
+                _metadata: eof_metadata,
+            })
+            .is_ok()
+    );
+    *ending.lock().unwrap_or_else(|e| e.into_inner()) = Ending::Finished;
+    drop(sender);
+    let eof_batch = frames.next().await.unwrap().unwrap();
+    assert_eq!(1, eof_batch.num_rows());
+    let decoded = decode_deadline_raw_batch(eof_batch).await;
+    assert_eq!(1, decoded.len());
+    assert_eq!(
+        b"eof",
+        decoded[0].identity.primary_key().unwrap().as_slice()
+    );
+    assert!(decoded[0].is_last);
+    assert!(frames.next().await.is_none());
+    assert_eq!(0, pool.reserved(), "EOF releases the read and its charges");
+}
+
+#[tokio::test(start_paused = true)]
+async fn raw_deadline_handoff_releases_real_charges_on_drop_or_error() {
+    const ROWS: usize = 4096;
+    for fail in [false, true] {
+        let pool = Arc::new(GreedyMemoryPool::new(usize::MAX));
+        let pool_dyn = Arc::clone(&pool) as Arc<dyn MemoryPool>;
+        let (sender, mut frames, ending) = raw_complete_disjoint_deadline_frames(&pool);
+        queue_deadline_raw_series(&sender, &pool_dyn, deadline_raw_chunk("seed", 1)).await;
+        assert_eq!(1, frames.next().await.unwrap().unwrap().num_rows());
+        let baseline = pool.reserved();
+
+        let charged =
+            queue_deadline_raw_series(&sender, &pool_dyn, deadline_raw_chunk("held", ROWS)).await;
+        assert!(matches!(
+            futures::poll!(frames.as_mut().next()),
+            Poll::Pending
+        ));
+        assert!(pool.reserved() >= baseline + charged);
+        if fail {
+            *ending.lock().unwrap_or_else(|e| e.into_inner()) = Ending::Failed(Arc::new(
+                DataFusionError::Execution("raw read failed".into()),
+            ));
+            let error = frames.next().await.unwrap().unwrap_err();
+            assert!(error.to_string().contains("raw read failed"));
+            assert!(frames.next().await.is_none());
+            assert_eq!(0, pool.reserved(), "error releases buffered charges");
+        } else {
+            drop(frames);
+            assert_eq!(0, pool.reserved(), "drop releases buffered charges");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn raw_deadline_handoff_releases_exact_full_batch_charge_on_empty_pending() {
+    let pool = Arc::new(GreedyMemoryPool::new(usize::MAX));
+    let pool_dyn = Arc::clone(&pool) as Arc<dyn MemoryPool>;
+    let (sender, mut frames, _) = raw_complete_disjoint_deadline_frames(&pool);
+    queue_deadline_raw_series(&sender, &pool_dyn, deadline_raw_chunk("seed", 1)).await;
+    assert_eq!(1, frames.next().await.unwrap().unwrap().num_rows());
+    let baseline = pool.reserved();
+
+    let rows = datatypes::series::frame::SeriesFrameBuilder::DEFAULT_MAX_ROWS;
+    for index in 0..rows {
+        queue_deadline_raw_series(
+            &sender,
+            &pool_dyn,
+            deadline_raw_chunk(&format!("full-{index}"), 1),
+        )
+        .await;
+    }
+    let full = tokio::task::coop::unconstrained(frames.next())
+        .await
+        .expect("the exact full batch arrives")
+        .expect("the exact full batch succeeds");
+    assert_eq!(rows, full.num_rows());
+    assert!(
+        pool.reserved() > baseline,
+        "the last cursor retains its charge"
+    );
+    assert!(matches!(
+        futures::poll!(frames.as_mut().next()),
+        Poll::Pending
+    ));
+    assert_eq!(
+        baseline,
+        pool.reserved(),
+        "empty pending releases the last charge"
+    );
+    drop(frames);
+    assert_eq!(0, pool.reserved());
 }

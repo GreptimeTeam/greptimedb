@@ -23,6 +23,7 @@ use bytes::Bytes;
 use common_base::range_read::{Metadata, RangeReader};
 use common_base::term_token::{extract_like_probes, extract_regex_probes, extract_term_probes};
 use common_telemetry::{tracing, warn};
+use datatypes::data_type::ConcreteDataType;
 use datatypes::schema::{FulltextBackend, FulltextOptions};
 use index::bloom_filter::applier::{BloomFilterApplier, InListPredicate};
 use index::bloom_filter::reader::{BloomFilterReadMetrics, BloomFilterReaderImpl};
@@ -50,10 +51,12 @@ use crate::error::{
     PuffinReadBlobSnafu, Result,
 };
 use crate::metrics::INDEX_APPLY_ELAPSED;
-use crate::sst::file::RegionIndexId;
+use crate::sst::file::{FileMeta, IndexType, RegionIndexId};
 use crate::sst::index::column::fulltext_target_options;
 use crate::sst::index::fulltext_index::applier::builder::{FulltextRequest, OrBranchLeaf};
-use crate::sst::index::fulltext_index::{INDEX_BLOB_TYPE_BLOOM, INDEX_BLOB_TYPE_NATIVE};
+use crate::sst::index::fulltext_index::{
+    FULLTEXT_NATIVE_VERSION, INDEX_BLOB_TYPE_BLOOM, INDEX_BLOB_TYPE_NATIVE,
+};
 use crate::sst::index::puffin_manager::{
     PuffinManagerFactory, SstPuffinBlob, SstPuffinManager, SstPuffinReader,
 };
@@ -186,23 +189,25 @@ impl FulltextIndexApplier {
         }
     }
 
-    /// Keeps ordinary string columns and JSON paths with compatible saved fulltext settings.
+    /// Keeps the targets whose column in this SST has the type the index needs
+    /// and whose recorded index, if any, has the expected backend.
     /// Returns `None` when no compatible request remains for this SST.
     pub fn compatible_requests_for_sst(
         &self,
         metadata: &RegionMetadata,
+        file: &FileMeta,
     ) -> Option<Arc<BTreeMap<IndexTarget, FulltextRequest>>> {
         if self
             .requests
             .keys()
-            .all(|target| self.is_target_compatible(metadata, target))
+            .all(|target| self.is_target_compatible(metadata, file, target))
         {
             return Some(self.requests.clone());
         }
         let requests: BTreeMap<_, _> = self
             .requests
             .iter()
-            .filter(|(target, _)| self.is_target_compatible(metadata, target))
+            .filter(|(target, _)| self.is_target_compatible(metadata, file, target))
             .map(|(target, request)| (target.clone(), request.clone()))
             .collect();
         if requests.is_empty() {
@@ -241,27 +246,47 @@ impl FulltextIndexApplier {
         self
     }
 
-    fn is_target_compatible(&self, metadata: &RegionMetadata, target: &IndexTarget) -> bool {
+    fn is_target_compatible(
+        &self,
+        metadata: &RegionMetadata,
+        file: &FileMeta,
+        target: &IndexTarget,
+    ) -> bool {
         let Some(expected) = self.expected_options.get(target) else {
             return false;
         };
-        if let IndexTarget::ColumnId(id) = target {
-            // Rebuilding an ordinary column's index does not update Parquet metadata.
-            // Check only its type here; index readers use the actual blob's config.
-            return metadata
-                .column_by_id(*id)
-                .is_some_and(|column| column.column_schema.data_type.is_string());
-        }
-        let Some(actual) = fulltext_target_options(metadata, target)
-            .inspect_err(|err| warn!(err; "Failed to resolve SST fulltext options for {target:?}"))
-            .ok()
-            .flatten()
-        else {
-            return false;
+        // A rebuild doesn't update the Parquet metadata, so check only the
+        // column type here. The expected backend picks the blob, and index
+        // readers use that blob's own config.
+        let data_type = |id| {
+            metadata
+                .column_by_id(id)
+                .map(|column| &column.column_schema.data_type)
         };
-        // JSON path hints can change backend and case sensitivity. Neither index
-        // depends on the analyzer.
-        expected.backend == actual.backend && expected.case_sensitive == actual.case_sensitive
+        let (column_id, json_path, type_ok) = match target {
+            IndexTarget::ColumnId(id) => (
+                *id,
+                None,
+                data_type(*id).is_some_and(ConcreteDataType::is_string),
+            ),
+            IndexTarget::JsonPath(path) => (
+                path.column_id(),
+                Some(path.path()),
+                data_type(path.column_id()).is_some_and(ConcreteDataType::is_json2),
+            ),
+        };
+        // A recorded format version tells the blob type without reading the
+        // Puffin file, which a missing blob would download for nothing. Version
+        // 0 is not recorded, so the blob is probed.
+        let other_backend = file.indexes.iter().any(|index| {
+            index.column_id == column_id
+                && index.json_path.as_deref() == json_path
+                && index.created_indexes.contains(&IndexType::FulltextIndex)
+                && index.fulltext_bloom_version != 0
+                && (index.fulltext_bloom_version == FULLTEXT_NATIVE_VERSION)
+                    != (expected.backend == FulltextBackend::Tantivy)
+        });
+        type_ok && !other_backend
     }
 }
 
@@ -454,17 +479,18 @@ impl FulltextIndexApplier {
         Ok(true)
     }
 
-    /// Returns the rows of the file whose lowered text holds every positive
-    /// term and no negative one, or `None` when the file's postings can't
-    /// prove them.
+    /// Returns the rows of the file whose lowered text holds a term of every
+    /// clause and no negative term. Each term is a lowercase native token or
+    /// an ASCII phrase. Returns `None` when the file's postings can't prove
+    /// them, including a phrase in a file without positions.
     pub async fn exact_term_rows(
         &self,
         file_id: RegionIndexId,
         file_size_hint: Option<u64>,
         file_rows: usize,
         column_id: ColumnId,
-        positives: &[&str],
-        negatives: &[&str],
+        clauses: &[Vec<String>],
+        negatives: &[String],
     ) -> Result<Option<RoaringBitmap>> {
         let target = IndexTarget::ColumnId(column_id);
         let Some(source) = self
@@ -473,7 +499,7 @@ impl FulltextIndexApplier {
         else {
             return Ok(None);
         };
-        match Self::native_term_rows(&source, file_rows, positives, negatives).await {
+        match Self::native_term_rows(&source, file_rows, clauses, negatives).await {
             Ok(rows) => Ok(rows),
             Err(err) if is_invalid_native_index(&err) => {
                 warn!(err; "Ignore the invalid native fulltext index of {target:?} in {file_id}");
@@ -486,8 +512,8 @@ impl FulltextIndexApplier {
     async fn native_term_rows(
         source: &impl RangeReader,
         file_rows: usize,
-        positives: &[&str],
-        negatives: &[&str],
+        clauses: &[Vec<String>],
+        negatives: &[String],
     ) -> IndexResult<Option<RoaringBitmap>> {
         let reader = NativeIndexReader::open(source, file_rows).await?;
         // A case-sensitive file holds the original tokens; `lower(column)`
@@ -495,13 +521,25 @@ impl FulltextIndexApplier {
         if reader.case_sensitive() {
             return Ok(None);
         }
-        // An unindexed term may be in rows its lookup misses.
-        if !positives.iter().chain(negatives).all(is_indexed_term) {
+        // An unindexed term may be in rows its lookup misses. `phrase` checks
+        // the words of a phrase.
+        if clauses
+            .iter()
+            .flatten()
+            .chain(negatives)
+            .any(|term| is_native_token(term) && !is_indexed_term(term))
+        {
             return Ok(None);
         }
         let mut rows: Option<RoaringBitmap> = None;
-        for term in positives {
-            let hits = reader.find(term).await?;
+        for clause in clauses {
+            let mut hits = RoaringBitmap::new();
+            for term in clause {
+                let Some(term_rows) = Self::term_rows(&reader, term).await? else {
+                    return Ok(None);
+                };
+                hits |= term_rows;
+            }
             let hits = match rows.take() {
                 Some(rows) => rows & hits,
                 None => hits,
@@ -511,17 +549,33 @@ impl FulltextIndexApplier {
             }
             rows = Some(hits);
         }
-        // Without a positive term the complement would include NULL rows.
+        // Without a positive clause the complement would include NULL rows.
         let Some(mut rows) = rows else {
             return Ok(None);
         };
         for term in negatives {
-            rows -= reader.find(term).await?;
+            let Some(term_rows) = Self::term_rows(&reader, term).await? else {
+                return Ok(None);
+            };
+            rows -= term_rows;
             if rows.is_empty() {
                 break;
             }
         }
         Ok(Some(rows))
+    }
+
+    /// Returns the rows holding `term`, or `None` if it is a phrase the
+    /// file's positions can't decide.
+    async fn term_rows<R: RangeReader>(
+        reader: &NativeIndexReader<'_, R>,
+        term: &str,
+    ) -> IndexResult<Option<RoaringBitmap>> {
+        if is_native_token(term) {
+            Ok(Some(reader.find(term).await?))
+        } else {
+            reader.phrase(term).await
+        }
     }
 
     /// Opens the target's native blob, through the page cache when one is set.
@@ -993,6 +1047,12 @@ impl IndexSource {
     }
 }
 
+/// Whether `term`, a lowercase `matches_term` term, is one native token
+/// rather than a phrase.
+pub(crate) fn is_native_token(term: &str) -> bool {
+    term.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
 #[cfg(test)]
 mod tests {
     use api::v1::SemanticType;
@@ -1012,7 +1072,8 @@ mod tests {
     use store_api::storage::RegionId;
 
     use super::*;
-    use crate::cache::index::result_cache::PredicateKey;
+    use crate::sst::file::ColumnIndexMetadata;
+    use crate::sst::index::fulltext_index::FULLTEXT_BLOOM_VERSION;
     use crate::sst::index::fulltext_index::applier::builder::{
         FulltextLike, FulltextRegex, FulltextTerm, OrBranch,
     };
@@ -1071,40 +1132,87 @@ mod tests {
             "warn disk",
             "Error retry disk",
         ];
-        let blob = |case_sensitive| {
-            let mut writer = NativeIndexWriter::new(case_sensitive, MAX_TERM_BUDGET);
+        let blob = |case_sensitive, positions| {
+            let mut writer = if positions {
+                NativeIndexWriter::with_positions(case_sensitive, MAX_TERM_BUDGET)
+            } else {
+                NativeIndexWriter::new(case_sensitive, MAX_TERM_BUDGET)
+            };
             for text in rows {
                 writer.push(text).unwrap();
             }
             writer.finish().unwrap()
         };
-        let lowered = blob(false);
-        let term_rows = async |positives: &[&str], negatives: &[&str]| {
-            FulltextIndexApplier::native_term_rows(&lowered, rows.len(), positives, negatives)
+        let lowered = blob(false, false);
+        let positioned = blob(false, true);
+        let rows_of = async |blob: &Vec<u8>, clauses: &[&[&str]], negatives: &[&str]| {
+            let clauses: Vec<Vec<String>> = clauses
+                .iter()
+                .map(|clause| clause.iter().map(|term| term.to_string()).collect())
+                .collect();
+            let negatives: Vec<String> = negatives.iter().map(|term| term.to_string()).collect();
+            FulltextIndexApplier::native_term_rows(blob, rows.len(), &clauses, &negatives)
                 .await
                 .unwrap()
                 .map(|rows| rows.iter().collect::<Vec<_>>())
         };
-        assert_eq!(term_rows(&["error"], &[]).await, Some(vec![0, 1, 2, 5]));
-        assert_eq!(term_rows(&["error", "disk"], &[]).await, Some(vec![0, 5]));
-        assert_eq!(term_rows(&["error"], &["disk"]).await, Some(vec![1, 2]));
+        let term_rows = async |clauses: &[&[&str]], negatives: &[&str]| {
+            rows_of(&lowered, clauses, negatives).await
+        };
+        assert_eq!(term_rows(&[&["error"]], &[]).await, Some(vec![0, 1, 2, 5]));
         assert_eq!(
-            term_rows(&["error"], &["retry", "full"]).await,
+            term_rows(&[&["error"], &["disk"]], &[]).await,
+            Some(vec![0, 5])
+        );
+        assert_eq!(term_rows(&[&["error"]], &["disk"]).await, Some(vec![1, 2]));
+        assert_eq!(
+            term_rows(&[&["error"]], &["retry", "full"]).await,
             Some(vec![1, 2])
         );
-        assert_eq!(term_rows(&["error", "warn"], &[]).await, Some(vec![]));
-        assert_eq!(term_rows(&["missing"], &["error"]).await, Some(vec![]));
+        assert_eq!(term_rows(&[&["error"], &["warn"]], &[]).await, Some(vec![]));
+        assert_eq!(term_rows(&[&["missing"]], &["error"]).await, Some(vec![]));
+        assert_eq!(
+            term_rows(&[&["error"]], &["missing"]).await,
+            Some(vec![0, 1, 2, 5])
+        );
+        assert_eq!(term_rows(&[&["missing", "warn"]], &[]).await, Some(vec![4]));
+        assert_eq!(
+            term_rows(&[&["warn", "retry"], &["disk"]], &["full"]).await,
+            Some(vec![4, 5])
+        );
         // The complement of a posting would also hold rows without text.
         assert_eq!(term_rows(&[], &["error"]).await, None);
         let long = "x".repeat(MAX_TERM_BYTES + 1);
-        assert_eq!(term_rows(&[&long], &[]).await, None);
-        assert_eq!(term_rows(&["error"], &[&long]).await, None);
+        let long = long.as_str();
+        assert_eq!(term_rows(&[&[long]], &[]).await, None);
+        assert_eq!(term_rows(&[&["error"]], &[long]).await, None);
 
-        let sensitive = blob(true);
+        // Phrases are decided only from positions, in any clause or negation.
+        assert_eq!(term_rows(&[&["disk full"]], &[]).await, None);
+        assert_eq!(term_rows(&[&["error"]], &["disk full"]).await, None);
+        let phrase = async |clauses: &[&[&str]], negatives: &[&str]| {
+            rows_of(&positioned, clauses, negatives).await
+        };
+        assert_eq!(phrase(&[&["disk full"]], &[]).await, Some(vec![0]));
         assert_eq!(
-            FulltextIndexApplier::native_term_rows(&sensitive, rows.len(), &["error"], &[])
-                .await
-                .unwrap(),
+            phrase(&[&["retry disk", "error_code"]], &[]).await,
+            Some(vec![2, 5])
+        );
+        assert_eq!(
+            phrase(&[&["error"]], &["disk full", "code=7"]).await,
+            Some(vec![1, 5])
+        );
+
+        let sensitive = blob(true, false);
+        assert_eq!(
+            FulltextIndexApplier::native_term_rows(
+                &sensitive,
+                rows.len(),
+                &[vec!["error".to_string()]],
+                &[]
+            )
+            .await
+            .unwrap(),
             None
         );
     }
@@ -1171,7 +1279,9 @@ mod tests {
                 factory.clone(),
                 &metadata,
             );
-            let unchanged = applier.compatible_requests_for_sst(&metadata).unwrap();
+            let unchanged = applier
+                .compatible_requests_for_sst(&metadata, &FileMeta::default())
+                .unwrap();
             assert!(Arc::ptr_eq(&unchanged, &applier.requests));
             for name in [
                 "granularity",
@@ -1199,23 +1309,55 @@ mod tests {
                     "missing" => {}
                     _ => unreachable!(),
                 }
-                let compatible = matches!(name, "granularity" | "false_positive_rate" | "analyzer");
+                // A rebuild after the change leaves the SST's Parquet metadata
+                // as flushed, so its options don't decide which index applies.
                 let sst = json_metadata((name != "missing").then_some(changed));
-                let requests = applier.compatible_requests_for_sst(&sst).unwrap();
-                assert!(requests.contains_key(&ordinary));
-                assert!(requests.contains_key(&other));
-                assert_eq!(
-                    requests.contains_key(&path),
-                    compatible,
+                let requests = applier
+                    .compatible_requests_for_sst(&sst, &FileMeta::default())
+                    .unwrap();
+                assert!(
+                    Arc::ptr_eq(&requests, &applier.requests),
                     "{backend:?}, {name}"
                 );
-                assert_eq!(Arc::ptr_eq(&requests, &applier.requests), compatible);
-                assert_eq!(
-                    PredicateKey::new_fulltext(requests)
-                        == PredicateKey::new_fulltext(applier.requests.clone()),
-                    compatible,
-                );
             }
+            let mut not_json = metadata.clone();
+            not_json.column_metadatas[2].column_schema.data_type =
+                ConcreteDataType::string_datatype();
+            let requests = applier
+                .compatible_requests_for_sst(&not_json, &FileMeta::default())
+                .unwrap();
+            assert_eq!(requests.keys().collect::<Vec<_>>(), [&ordinary]);
+            // A path recorded with the other backend's format is skipped without
+            // probing its blob; an unrecorded version is still probed.
+            let recorded = |version| FileMeta {
+                indexes: vec![ColumnIndexMetadata {
+                    column_id: 3,
+                    json_path: Some(vec!["message".into()]),
+                    created_indexes: vec![IndexType::FulltextIndex].into(),
+                    fulltext_bloom_version: version,
+                    fulltext_positions: false,
+                }],
+                ..Default::default()
+            };
+            let (same, other_version) = if backend == FulltextBackend::Bloom {
+                (FULLTEXT_BLOOM_VERSION, FULLTEXT_NATIVE_VERSION)
+            } else {
+                (FULLTEXT_NATIVE_VERSION, FULLTEXT_BLOOM_VERSION)
+            };
+            for version in [0, same] {
+                let requests = applier
+                    .compatible_requests_for_sst(&metadata, &recorded(version))
+                    .unwrap();
+                assert!(Arc::ptr_eq(&requests, &applier.requests));
+            }
+            let requests = applier
+                .compatible_requests_for_sst(&metadata, &recorded(other_version))
+                .unwrap();
+            assert_eq!(
+                requests.keys().collect::<Vec<_>>(),
+                [&ordinary, &other],
+                "{backend:?}"
+            );
             // An unresolved query-side target must not become compatible merely
             // because the expected options map has no entry for it.
             let applier = FulltextIndexApplier::new(
@@ -1226,7 +1368,11 @@ mod tests {
                 factory.clone(),
                 &metadata,
             );
-            assert!(applier.compatible_requests_for_sst(&metadata).is_none());
+            assert!(
+                applier
+                    .compatible_requests_for_sst(&metadata, &FileMeta::default())
+                    .is_none()
+            );
             // Missing current options are also fail-closed even if the SST has them.
             let applier = FulltextIndexApplier::new(
                 "test".into(),
@@ -1236,7 +1382,11 @@ mod tests {
                 factory.clone(),
                 &json_metadata(None),
             );
-            assert!(applier.compatible_requests_for_sst(&metadata).is_none());
+            assert!(
+                applier
+                    .compatible_requests_for_sst(&metadata, &FileMeta::default())
+                    .is_none()
+            );
         }
     }
 
@@ -1252,18 +1402,32 @@ mod tests {
             factory,
             &metadata,
         );
-        assert!(applier.compatible_requests_for_sst(&metadata).is_some());
         assert!(
             applier
-                .compatible_requests_for_sst(&mock_metadata_with_fulltext(FulltextBackend::Tantivy))
+                .compatible_requests_for_sst(&metadata, &FileMeta::default())
+                .is_some()
+        );
+        assert!(
+            applier
+                .compatible_requests_for_sst(
+                    &mock_metadata_with_fulltext(FulltextBackend::Tantivy),
+                    &FileMeta::default()
+                )
                 .is_some()
         );
         let mut non_string = metadata.clone();
         non_string.column_metadatas[0].column_schema.data_type = ConcreteDataType::int64_datatype();
-        assert!(applier.compatible_requests_for_sst(&non_string).is_none());
         assert!(
             applier
-                .compatible_requests_for_sst(&mock_metadata_without_fulltext())
+                .compatible_requests_for_sst(&non_string, &FileMeta::default())
+                .is_none()
+        );
+        assert!(
+            applier
+                .compatible_requests_for_sst(
+                    &mock_metadata_without_fulltext(),
+                    &FileMeta::default()
+                )
                 .is_some()
         );
         let mut disabled = metadata.clone();
@@ -1274,7 +1438,11 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        assert!(applier.compatible_requests_for_sst(&disabled).is_some());
+        assert!(
+            applier
+                .compatible_requests_for_sst(&disabled, &FileMeta::default())
+                .is_some()
+        );
     }
 
     /// A `matches_term`, `LIKE` or `~` predicate on `col`, or on `lower(col)` when

@@ -307,19 +307,27 @@ impl VersionControl {
 
     /// Alter schema of the region.
     ///
-    /// It replaces existing mutable memtable with a memtable that uses the
-    /// new schema. Memtables of the version must be empty.
+    /// Only Narthex tag additions can reach here with buffered rows.
     pub(crate) fn alter_schema(&self, metadata: RegionMetadataRef) {
         let version = self.current().version;
-        let memtable_builder = version.memtables.mutable.memtable_builder().clone();
-        let new_mutable =
-            Self::new_mutable_from_version(&version, metadata.clone(), memtable_builder);
-        debug_assert!(version.memtables.mutable.is_empty());
-        debug_assert!(version.memtables.immutables().is_empty());
+        let memtables = if version.memtables.is_empty() {
+            let builder = version.memtables.mutable.memtable_builder().clone();
+            MemtableVersion::new(Self::new_mutable_from_version(
+                &version,
+                metadata.clone(),
+                builder,
+            ))
+        } else {
+            debug_assert_eq!(
+                version.options.sst_format,
+                Some(crate::sst::FormatType::Narthex)
+            );
+            version.memtables.with_added_tags(&metadata)
+        };
         let new_version = Arc::new(
             VersionBuilder::from_version(version)
                 .metadata(metadata)
-                .memtables(MemtableVersion::new(new_mutable))
+                .memtables(memtables)
                 .build(),
         );
 

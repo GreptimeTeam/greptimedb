@@ -589,12 +589,7 @@ impl SeriesScan {
             self.scan_batch_in_partition(ctx, partition, metrics.clone(), metrics_set)?;
 
         let input = &self.stream_ctx.input;
-        let record_batch_stream = ConvertBatchStream::new(
-            batch_stream,
-            input.mapper.clone(),
-            input.cache_strategy.clone(),
-            metrics,
-        );
+        let record_batch_stream = ConvertBatchStream::new(batch_stream, input, metrics);
 
         Ok(Box::pin(RecordBatchStreamWrapper::new(
             input.mapper.output_schema(),
@@ -1038,6 +1033,10 @@ impl RegionScanner for SeriesScan {
             self.clear_preflight_cache();
         }
         matched
+    }
+
+    fn dyn_filters(&self) -> Vec<Arc<dyn datafusion::physical_plan::PhysicalExpr>> {
+        self.stream_ctx.dyn_filters()
     }
 
     fn reset_state(&mut self) {

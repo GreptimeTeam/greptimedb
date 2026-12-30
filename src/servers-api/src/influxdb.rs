@@ -66,7 +66,7 @@ impl TryFrom<InfluxdbRequest> for RowInsertRequests {
 
             // tags
             if let Some(tags) = tags {
-                let kvs = tags.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+                let kvs = tags.iter().map(|(k, v)| (k.as_str(), v.to_string()));
                 row_writer::write_tags(table_data, kvs, &mut one_row)?;
             }
 
@@ -84,7 +84,7 @@ impl TryFrom<InfluxdbRequest> for RowInsertRequests {
                         (ColumnDataType::Boolean, Some(ValueData::BoolValue(*v)))
                     }
                 };
-                (k.to_string(), datatype, value)
+                (k.as_str(), datatype, value)
             });
             row_writer::write_fields(table_data, fields, &mut one_row)?;
 
@@ -140,7 +140,47 @@ mod tests {
     use api::v1::{ColumnDataType, RowInsertRequests, Rows, SemanticType};
     use common_query::prelude::greptime_timestamp;
 
+    use crate::error::Error;
     use crate::influxdb::InfluxdbRequest;
+
+    #[test]
+    fn test_reuse_escaped_column_names() {
+        let requests = RowInsertRequests::try_from(InfluxdbRequest {
+            precision: None,
+            lines: r"cpu,host\ name=a load\,avg=1i 10
+cpu,host\ name=b extra=true,load\,avg=2i 20"
+                .to_string(),
+        })
+        .unwrap();
+        let rows = requests.inserts[0].rows.as_ref().unwrap();
+        let names: Vec<_> = rows.schema.iter().map(|s| s.column_name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["host name", "load,avg", greptime_timestamp(), "extra"]
+        );
+        let values = &rows.rows[1].values;
+        assert_eq!(
+            extract_string_value(values[0].value_data.as_ref().unwrap()),
+            "b"
+        );
+        assert_eq!(values[1].value_data, Some(ValueData::I64Value(2)));
+        assert_eq!(rows.rows[0].values[3].value_data, None);
+        assert_eq!(values[3].value_data, Some(ValueData::BoolValue(true)));
+    }
+
+    #[test]
+    fn test_reject_conflicting_escaped_field_types() {
+        let result = RowInsertRequests::try_from(InfluxdbRequest {
+            precision: None,
+            lines: r"cpu load\,avg=1i 10
+cpu load\,avg=true 20"
+                .to_string(),
+        });
+        assert!(matches!(
+            result,
+            Err(Error::IncompatibleSchema { column_name, .. }) if column_name == "load,avg"
+        ));
+    }
 
     #[test]
     fn test_convert_influxdb_lines_to_rows() {

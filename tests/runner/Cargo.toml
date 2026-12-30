@@ -9,6 +9,7 @@ workspace = true
 
 [dependencies]
 async-trait.workspace = true
+chrono.workspace = true
 clap.workspace = true
 client.workspace = true
 common-error.workspace = true
@@ -30,7 +31,7 @@ tar = "0.4"
 tempfile.workspace = true
 tinytemplate = "1.2"
 tokio.workspace = true
-tokio-postgres = { workspace = true }
+tokio-postgres = { workspace = true, features = ["with-chrono-0_4"] }
 tokio-stream.workspace = true
 toml.workspace = true
 

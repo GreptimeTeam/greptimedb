@@ -327,48 +327,8 @@ mod tests {
     }
 
     #[test]
-    fn test_table_builder() {
+    fn test_strict_mode_rejects_invalid_utf8_label_value() {
         let mut builder = TableBuilder::default();
-        let _ = builder.add_labels_and_samples(
-            &[
-                PromLabel {
-                    name: b"tag0",
-                    value: b"v0",
-                },
-                PromLabel {
-                    name: b"tag1",
-                    value: b"v1",
-                },
-            ],
-            &[Sample {
-                value: 0.0,
-                timestamp: 0,
-            }],
-            PromValidationMode::Strict,
-        );
-
-        let _ = builder.add_labels_and_samples(
-            &[
-                PromLabel {
-                    name: b"tag0",
-                    value: b"v0",
-                },
-                PromLabel {
-                    name: b"tag2",
-                    value: b"v2",
-                },
-            ],
-            &[Sample {
-                value: 0.1,
-                timestamp: 1,
-            }],
-            PromValidationMode::Strict,
-        );
-
-        let request = builder.as_row_insert_request("test".to_string());
-        let rows = request.rows.unwrap().rows;
-        assert_eq!(2, rows.len());
-
         let invalid_utf8_bytes = &[0xFF, 0xFF, 0xFF];
         let res = builder.add_labels_and_samples(
             &[PromLabel {

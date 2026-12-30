@@ -47,8 +47,18 @@ of one request to several regions (one message per worker) → worker loop
 writes SSTs via `access_layer.rs` and appends a `RegionEdit` to the manifest
 (`manifest/manager.rs`).
 
+A log store may ask for a size of an append (`LogStore::max_append_bytes`). The worker then splits
+the row writes of a round that exceed it into several batches, in request order.
+
 The worker keeps a submitted batch in flight (`InFlightWrites` in `worker/handle_write.rs`) until
-its WAL append completes. A round applies the completed writes at the front of the queue: it answers
+its WAL append has completed and its conversion, if one started, has ended. With an object store WAL,
+up to four batches of a worker at a time convert their logged row writes to bulk parts while they
+are in flight (`RegionWriteCtx::start_conversion`), except in `last_non_null` regions and regions
+whose memtable takes no bulk parts. Small writes of a region that are next to each other in one
+append share a part there under the rules of `group_writes`. A batch whose append has completed when
+it is queued, which is every batch in the `enqueued` mode, starts no conversion. A conversion writes
+to no memtable.
+A round applies the ready batches at the front of the queue: it answers
 the waiters of the `RegionWriteCtx`s that failed, then merges the others of each region, including
 those that skip the WAL, into one. Each of its waiters gets the result of its own write after the
 memtable writes finish.
@@ -101,14 +111,25 @@ pending. DDL cancellation retains its existing scheduling fence and priority.
 ## When you change X, also touch Y
 
 - **Remote cache** (`cache/remote_cache.rs`, compiled with the `enterprise`
-  feature only): a plugin may install a `RemoteCacheRef`. Scans then read Parquet data ranges from it after the local
-  write cache misses, each range-read batch querying the cache once for one
-  physical object, and fall back to the object store for the ranges it cannot
-  answer. A merge output is shared only when the picker authorized a window:
+  feature only): a plugin may install a `RemoteCacheRef`. Scans read Parquet
+  data ranges and Narthex part ranges from it after local write-cache misses,
+  each range-read batch querying the cache once per physical object, and fall
+  back to the object store for remaining misses. With shared reads, the first
+  batch that misses both caches on all non-empty ranges triggers an eligible
+  whole-file refill once per scan. Narthex uses absolute part offsets and the
+  logical file's inclusive time upper bound for routing. A normal or pre-encoded
+  Parquet flush shares files ending in the natural window captured at flush
+  start, and Narthex flush, series-index merge, and frontend ingestion share
+  parts in the natural TWCS window captured at write start; tail replay does not
+  share. Staged writes mirror the upload, never the local close, and each
+  Narthex part needs an accepted upload, matching final file window, and
+  matching byte count before `Finish`. Samples and Parquet compaction require a
+  picker-authorized window:
   `PickerOutput.cache_window_start` reaches `CompactionUnit` and
   `CompactionJob`, and only the remote whole-plan entry (`merge_ssts`) turns it
-  into a `RemoteWriteContext` that bypasses each `ParquetWriter` file to the
-  cache. Local unit execution, including a fallback after a rejected remote
+  into a `RemoteWriteContext`. Parquet follows the picker's active window;
+  Narthex requires the planned natural window to still be current at write start.
+  Local unit execution, including a fallback after a rejected remote
   submission, authorizes nothing. Read routing may report an unknown window as
   `0`, but a write authorization only matches a successfully aligned window.
   The writer checks the bypass budget before splitting the upload into chunks.
@@ -130,8 +151,9 @@ pending. DDL cancellation retains its existing scheduling fence and priority.
   follower replay. `FileMeta::indexes` identifies whole columns and JSON paths.
   A missing `json_path` denotes a whole-column index. Keep it backward compatible.
   Compaction task state does not belong in the manifest. Compatibility fixtures:
-  `tests/compatibility/manifest/region_edit/` and
-  `tests/compatibility/manifest/pending_tails/`.
+  `tests/compatibility/manifest/region_edit/`,
+  `tests/compatibility/manifest/pending_tails/` and
+  `tests/compatibility/manifest/region_owner/`.
 - **SST layout** (`sst/`): readers must stay compatible with existing files.
 - **Narthex metadata**: the [samples](../../docs/formats/mito-samples.md) and
   [series](../../docs/formats/mito-series.md) descriptors live in part tails.
@@ -377,14 +399,18 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   bytes when grouping rows by series.
 - Staging regions, ending staging included, never flush: a flush would stage its SST and
   release the rows' WAL, losing them if staging does not end successfully. Every flush
-  trigger in `worker/handle_flush.rs` must skip them: background triggers test `is_writable()`
-  and `defers_background_flush()`, a flush request `is_flushable()` and `is_staging()` (`is_writable()` and
-  `is_flushable()` are false while ending staging). `handle_close` leaves staging first.
+  trigger in `worker/handle_flush.rs` must skip them. Use `RegionState::admission` for
+  operation compatibility and `validate_publication` under the manifest lock.
+  Background flushes may overlap ordinary edits. Keep lease checks and the staging
+  WAL fence. `handle_close` leaves staging first.
   Tail replays never run for them: entering staging fails while tails are pending.
 - Direct SST imports without a staging binding and direct SST ingestion are rejected in staging.
   Direct ingestion counts newly visible Parquet bytes once per open region instance.
-  `worker/handle_manifest.rs` seals edit admission while EnterStaging drains accepted
-  edits. Scheduler-owned DDLs resume through execution, bypassing initial admission.
+  `worker/pending.rs` owns admission and dispatch for conflicting DDLs and edits.
+  Keep FIFO across task waits. Drop takes the next turn and Alter precedes the
+  trailing edit backlog. Batch only adjacent compatible edits.
+  A close without a required flush can bypass ordinary waiters.
+  EnterStaging seals admission to unbound edits while accepted edits drain.
 - On a node whose writes need a lease, a region that a catchup made writable waits for a
   Leader or StagingLeader lease sent after the catchup (`awaits_leader_lease`). Until then
   `ManifestContext::update_locked` refuses its commits unless they are staged or the region is

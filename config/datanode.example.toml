@@ -215,7 +215,7 @@ broker_endpoints = ["127.0.0.1:9092"]
 ## Warning: Kafka has a default limit of 1MB per message in a topic.
 ## Defaults to `8MB` when the provider is `experimental_object_store`.
 ## **It's only used when the provider is `kafka` or `experimental_object_store`**.
-max_batch_bytes = "1MB"
+#+ max_batch_bytes = "1MB"
 
 ## The consumer wait timeout.
 ## **It's only used when the provider is `kafka`**.
@@ -244,10 +244,42 @@ overwrite_entry_start_id = false
 #+ prefix = "wal"
 
 ## The interval of flushing buffered entries to the object store, at least `10ms`, defaults to `100ms`.
-## Each non-empty timer-triggered flush creates one object, and a batch that reaches `max_batch_bytes` is flushed immediately, so the batch seals on size only when the admitted bytes reach `max_batch_bytes` before the next timer tick; otherwise it seals on the timer, whatever the load.
+## Each non-empty timer-triggered flush creates one object, and a batch that reaches `max_batch_bytes` is flushed immediately, so the batch seals on size only when the admitted bytes reach `max_batch_bytes` before the next timer tick; otherwise it seals on the timer, or in `durable` mode earlier, see `durable_batch_wait`.
 ## When writes are sparse, a shorter interval lowers the acknowledgement latency of `durable` appends and raises the number of object requests: timer-triggered sealing creates at most one object per interval per node, and in `enqueued` mode the backlog thresholds can seal earlier. An `enqueued` append does not wait for its batch to seal once it is admitted, but the backlog thresholds can delay admission.
 ## **It's only used when the provider is `experimental_object_store`**.
 #+ flush_interval = "100ms"
+
+## How long after its first append a batch may seal in `durable` mode, ahead of `flush_interval`, defaults to `6250us`.
+## It must be greater than 0 and at most `flush_interval`. At `flush_interval` no batch seals early, whatever `durable_batch_wait_adaptive` says.
+## A batch seals early only while the creates in flight and the sealed batches not indexed yet are each fewer than `max_in_flight_creates`, and only if neither its size nor the timer seals it first. Sealing early can raise the throughput of writers that wait for each acknowledgement, and it can create more objects, so more object requests.
+## **It's only used when the provider is `experimental_object_store` and `ack_mode` is `durable`**.
+#+ durable_batch_wait = "6250us"
+
+## Whether tests at run time decide if batches may seal after `durable_batch_wait`, defaults to `true`.
+## - `true`: the WAL compares the rate of appended bytes with and without early sealing in short tests. Batches may seal early during about half of each test. Each comparison uses two rates: both leave out the 100 ms with the most bytes on each side, and one also caps other large bursts, so they can differ from the total bytes per second. Early sealing switches on only after a test in which the same rate was more than 1.15 times as high with it in three comparisons, and then stays on for 8 to 64 seconds until the next test.
+## - `false`: batches may seal after `durable_batch_wait` at any time, within the limits described there, whether or not that raises the throughput.
+## The gauge `greptime_logstore_object_store_wal_early_seal_allowed` counts the WALs that currently allow batches to seal early, and `greptime_logstore_object_store_wal_early_seal_testing` the WALs that are running a test.
+## **It's only used when the provider is `experimental_object_store` and `ack_mode` is `durable`**.
+#+ durable_batch_wait_adaptive = true
+
+## Whether the segments of WAL objects are compressed with LZ4, defaults to `true`.
+## - `true`: objects are written in format version 2, and a segment of 8 KiB to 16 MiB is compressed if that leaves at most 85% of its length. The first start already writes an object of version 2. From then on, versions without this option do not open the WAL, even if nothing else was written.
+## - `false`: objects are written in format version 1, uncompressed. Of the versions without this option, v1.4.0 pre-releases from v1.4.0-beta.1 on and nightly builds from v1.4.0-nightly-20261012 on read it. Releases up to v1.3.3 do not run with this provider.
+## Objects of both format versions are read whatever this says.
+## Set it to `false` from the first start of an upgraded datanode while a datanode of a version without this option may still read its WAL.
+## To go back to a version without this option:
+## 1. Stop the instance cleanly and restart it with `false`. The log line `Opened object store WAL under <path> at epoch <epoch>, start object <sequence>` names the path of the WAL and the first object of version 1. The path is relative to the root of the storage that holds the WAL: its `root` option, or `data_home` for local files. A listing of the path without that root shows no objects, which does not mean that none are left.
+## 2. Flush every table, also those the server writes itself, such as `greptime_private.events`, and keep writing until every object below the start object is deleted. The objects are `<path>/objects/<sequence>.wal` under that root. An upload that a crash cut off can still arrive. If it lands below the start object, the running instance does not delete it: when an object stays there although every table is flushed, restart once more with `false` and repeat this step. If it lands above, a few writes fail with `was written by the earlier epoch` in `durable` mode and succeed on retry, and in `enqueued` mode the WAL stops with that error until the next restart.
+## 3. Stop the instance and check every object that is left, also those above the start object, since an upload from before a crash can arrive late. Bytes 8 and 9 of an object, counted from 0, are its format version: `00 01` or `00 02`. If one is `00 02`, start the newer version with `false` again and repeat from step 2.
+## 4. Remove this option if the older version starts with `--strict`, which rejects it, and start the older version.
+## A region that is never released keeps its objects for good, for example one whose table was dropped during a crash (#9577). No flush reaches it, so the older version cannot open this WAL.
+## **It's only used when the provider is `experimental_object_store`**.
+#+ compress_segments = true
+
+## The number of object creates that may be in flight at a time, from 2 to 64, defaults to `16`. The same limit applies to object deletes, and at most twice as many sealed batches wait to be indexed before new appends stall.
+## Lower it for an object store that throttles requests. In `durable` mode the pending appends are also limited to 128 MiB, so at most 16 full batches of 8 MiB upload at a time whatever this option says, and a larger value only helps with smaller objects. In `enqueued` mode `max_unpersisted_bytes` limits the batches that wait in the same way.
+## **It's only used when the provider is `experimental_object_store`**.
+#+ max_in_flight_creates = 16
 
 ## When an append to the object store WAL returns.
 ## - `durable`: an append returns after the object holding its entries is durable (the default).
@@ -255,7 +287,7 @@ overwrite_entry_start_id = false
 ## **It's only used when the provider is `experimental_object_store`**.
 #+ ack_mode = "durable"
 
-## The size of the unpersisted backlog at which new appends stall until an upload completes, in `enqueued` mode.
+## The estimated size of the unpersisted backlog, before compression, at which new appends stall until an upload completes, in `enqueued` mode.
 ## Nothing is dropped and nothing is rejected; the threshold does not bound what a crash during an outage can lose.
 ## **It's only used when the provider is `experimental_object_store` and `ack_mode` is `enqueued`**.
 #+ max_unpersisted_bytes = "64MB"
@@ -352,11 +384,11 @@ parallelism = 0
 ## Memory pool size for query execution operators (aggregation, sorting, join,
 ## and internal series merges during table scans).
 ## Supports absolute size (e.g., "2GB", "4GB") or percentage of system memory (e.g., "20%").
-## Setting it to 0 disables the limit. Defaults to 0 (unlimited); this example sets it to `50%`.
+## Setting it to 0 disables the limit, which is the default.
 ## When this limit is reached, queries will fail with ResourceExhausted error.
 ## Projected Parquet row groups and streamed scan batches use scan_memory_limit separately.
 ## @toml2docs:none-default="0"
-memory_pool_size = "50%"
+#+ memory_pool_size = "50%"
 
 ## Experimental memory pool allocation policy:
 ## - "greedy" (default): first-come-first-served allocation; preserves current behavior.
@@ -370,6 +402,8 @@ memory_pool_size = "50%"
 ## - "custom": explicitly configure spill path, quota, and compression.
 ## - "disabled": explicitly disable disk spilling.
 ## Set this to "custom" before using the path/quota/compression keys below.
+## Operators that can spill do so when the memory pool refuses a reservation, other queries fail.
+## Without a memory limit nothing spills.
 #+ experimental_spill_mode = "default"
 ## Spill directory path. Ignored unless mode is "custom".
 ## @toml2docs:none-default

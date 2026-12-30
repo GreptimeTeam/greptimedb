@@ -21,7 +21,9 @@ mod view_info;
 
 pub use schema::{SchemaCache, SchemaCacheRef, new_schema_cache};
 pub use table_info::{TableInfoCache, TableInfoCacheRef, new_table_info_cache};
-pub use table_name::{TableNameCache, TableNameCacheRef, new_table_name_cache};
+pub use table_name::{
+    TableNameCache, TableNameCacheRef, new_table_name_cache, new_table_name_cache_with_concurrency,
+};
 pub use table_route::{TableRoute, TableRouteCache, TableRouteCacheRef, new_table_route_cache};
 pub use table_schema::{TableSchemaCache, TableSchemaCacheRef, new_table_schema_cache};
 pub use view_info::{ViewInfoCache, ViewInfoCacheRef, new_view_info_cache};

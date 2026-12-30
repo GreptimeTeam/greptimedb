@@ -17,7 +17,7 @@ use std::time::Instant;
 
 use catalog::CatalogManagerRef;
 use common_error::ext::BoxedError;
-use common_query::{WriteProgress, prelude};
+use common_query::WriteProgress;
 use common_telemetry::debug;
 use mito_codec::tsid::TsidHash;
 use operator::write_dispatcher::TrackedWrite;
@@ -90,13 +90,9 @@ pub(crate) async fn flush_batch(
 
     // Physical-table-level flush: transform all logical table batches
     // into physical format and write them together.
-    let physical_table_name = ctx
-        .extension(logical_table::PHYSICAL_TABLE_KEY)
-        .unwrap_or(prelude::GREPTIME_PHYSICAL_TABLE)
-        .to_string();
     let result = flush_batch_physical_tracked(
         &table_batches,
-        &physical_table_name,
+        logical_table::physical_table_name(&ctx),
         &ctx,
         partition_manager,
         write_dispatcher,

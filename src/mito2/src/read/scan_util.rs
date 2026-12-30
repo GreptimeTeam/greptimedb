@@ -57,7 +57,9 @@ use crate::sst::index::inverted_index::applier::InvertedIndexApplyMetrics;
 use crate::sst::parquet::file_range::{FileRange, PreFilterMode};
 use crate::sst::parquet::flat_format::{sequence_column_index, time_index_column_index};
 use crate::sst::parquet::json_align;
-use crate::sst::parquet::reader::{MetadataCacheMetrics, ReaderFilterMetrics, ReaderMetrics};
+use crate::sst::parquet::reader::{
+    MetadataCacheMetrics, ReaderFilterMetrics, ReaderMetrics, TermFileMetrics,
+};
 use crate::sst::parquet::row_group::ParquetFetchMetrics;
 use crate::sst::parquet::{DEFAULT_READ_BATCH_SIZE, DEFAULT_ROW_GROUP_SIZE};
 
@@ -201,6 +203,8 @@ pub(crate) struct ScanMetricsSet {
     pruner_prune_cost: Duration,
     /// Number of files pruned by their manifest time range or primary key range.
     files_manifest_pruned: usize,
+    /// How native postings decided the term filters of the files.
+    term_files: TermFileMetrics,
     /// Number of record batches read from SST.
     num_sst_record_batches: usize,
     /// Number of batches decoded from SST.
@@ -332,6 +336,7 @@ impl fmt::Debug for ScanMetricsSet {
             pruner_cache_miss,
             pruner_prune_cost,
             files_manifest_pruned,
+            term_files,
             num_sst_record_batches,
             num_sst_batches,
             num_sst_rows,
@@ -401,6 +406,7 @@ impl fmt::Debug for ScanMetricsSet {
         if *files_manifest_pruned > 0 {
             write!(f, ", \"files_manifest_pruned\":{files_manifest_pruned}")?;
         }
+        term_files.fmt_fields(f)?;
         if *rg_fulltext_filtered > 0 {
             write!(f, ", \"rg_fulltext_filtered\":{rg_fulltext_filtered}")?;
         }
@@ -690,6 +696,7 @@ impl ScanMetricsSet {
                     pruner_cache_miss,
                     pruner_prune_cost,
                     files_manifest_pruned,
+                    term_files,
                     inverted_index_apply_metrics,
                     bloom_filter_apply_metrics,
                     fulltext_index_apply_metrics,
@@ -708,6 +715,7 @@ impl ScanMetricsSet {
         self.sst_scan_cost += *scan_cost;
 
         self.files_manifest_pruned += *files_manifest_pruned;
+        self.term_files.merge_from(term_files);
 
         self.rg_total += *rg_total;
         self.rg_fulltext_filtered += *rg_fulltext_filtered;
@@ -894,11 +902,48 @@ impl std::fmt::Debug for NarthexMetrics {
 
         f.write_str(r#","elapsed":"#)?;
         let mut elapsed = f.debug_map();
+        fmt_columnar_elapsed(
+            &mut elapsed,
+            "columnar_prepare_discovery_wall",
+            self.preparation.discovery_wall(),
+        );
         self.preparation.fmt_elapsed(&mut elapsed);
         self.series.fmt_elapsed(&mut elapsed);
         self.samples.fmt_elapsed(&mut elapsed);
         elapsed.finish()?;
         f.write_str("}")
+    }
+}
+
+/// Foreground reads initiated by one stream, including part metadata and aligned
+/// pages. Ranges and bytes count nonempty buffers returned to the reader, before
+/// reassembly. They exclude internal coalescing gaps, retries and background refills.
+/// Elapsed time sums individual fetches (including cache misses), which can overlap.
+#[derive(Default)]
+pub(crate) struct SourceIo {
+    pub(crate) write_cache_hit: u64,
+    pub(crate) write_cache_miss: u64,
+    pub(crate) write_cache: FetchIo,
+    pub(crate) shared_cache: FetchIo,
+    pub(crate) store: FetchIo,
+    pub(crate) page_hits: u64,
+    pub(crate) page_misses: u64,
+}
+
+/// Work served by one tier, measured at the range reader boundary.
+#[derive(Default)]
+pub(crate) struct FetchIo {
+    pub(crate) ranges: u64,
+    pub(crate) bytes: u64,
+    pub(crate) elapsed: Duration,
+}
+
+/// Cloned into page and metadata loaders only for verbose scans.
+pub(crate) type SourceIoRef = Arc<Mutex<SourceIo>>;
+
+fn fmt_columnar_elapsed(map: &mut std::fmt::DebugMap<'_, '_>, name: &str, elapsed: Duration) {
+    if !elapsed.is_zero() {
+        map.entry(&name, &format_args!(r#""{elapsed:?}""#));
     }
 }
 
@@ -909,6 +954,7 @@ macro_rules! columnar_metrics {
         counts: [$($count:ident),* $(,)?],
         bytes: [$($bytes:ident => $label:literal),* $(,)?],
         elapsed: [$($time:ident),* $(,)?],
+        $(io: $io:ident,)?
     }) => {
         #[doc = concat!("Accumulates Narthex ", stringify!($group), " measurements. Verbose output omits zeros.")]
         #[derive(Default)]
@@ -924,6 +970,7 @@ macro_rules! columnar_metrics {
                 $reporter {
                     data: Self::default(),
                     partition: metrics.filter(|m| m.explain_verbose()).cloned(),
+                    $($io: None,)?
                 }
             }
 
@@ -946,9 +993,7 @@ macro_rules! columnar_metrics {
             }
 
             fn fmt_elapsed(&self, map: &mut std::fmt::DebugMap<'_, '_>) {
-                $(if !self.$time.is_zero() {
-                    map.entry(&stringify!($time), &format_args!(r#""{:?}""#, self.$time));
-                })*
+                $(fmt_columnar_elapsed(map, stringify!($time), self.$time);)*
             }
         }
 
@@ -957,11 +1002,23 @@ macro_rules! columnar_metrics {
             /// Measurements accumulated by this reader.
             pub(crate) data: $name,
             partition: Option<PartitionMetrics>,
+            $($io: Option<SourceIoRef>,)?
         }
+
+        $(impl $reporter {
+            /// Allocates once for streams that actually open an instrumented reader.
+            pub(crate) fn $io(&mut self) -> Option<SourceIoRef> {
+                self.partition.as_ref()?;
+                Some(self.$io.get_or_insert_with(Default::default).clone())
+            }
+        })?
 
         impl Drop for $reporter {
             fn drop(&mut self) {
                 if let Some(partition) = &self.partition {
+                    $(if let Some(io) = &self.$io {
+                        self.data.add_io(&io.lock().unwrap());
+                    })?
                     partition.report_columnar(|totals| totals.$group.merge(&self.data));
                 }
                 self.data.observe();
@@ -1004,7 +1061,8 @@ columnar_metrics! {
             columnar_prepare_candidates,
             columnar_prepare_compile,
             columnar_prepare_coverage,
-            columnar_prepare_discovery_wall,
+            columnar_prepare_index_discovery_wall,
+            columnar_prepare_mem_discovery_wall,
             columnar_prepare_merge,
             columnar_prepare_residual,
             columnar_prepare_schema,
@@ -1015,6 +1073,10 @@ columnar_metrics! {
 }
 
 impl PreparationMetrics {
+    fn discovery_wall(&self) -> Duration {
+        self.columnar_prepare_index_discovery_wall + self.columnar_prepare_mem_discovery_wall
+    }
+
     fn observe(&self) {
         observe_count("prepare_executions", self.prepare_executions);
         observe_count(
@@ -1026,10 +1088,7 @@ impl PreparationMetrics {
             "columnar_prepare_acquire_wall",
             self.columnar_prepare_acquire_wall,
         );
-        observe_elapsed(
-            "columnar_prepare_discovery_wall",
-            self.columnar_prepare_discovery_wall,
-        );
+        observe_elapsed("columnar_prepare_discovery_wall", self.discovery_wall());
         observe_elapsed("columnar_prepare_wall", self.columnar_prepare_wall);
     }
 }
@@ -1037,6 +1096,13 @@ impl PreparationMetrics {
 columnar_metrics! {
     SeriesReadMetrics, SeriesReadReporter, series {
         counts: [
+            series_write_cache_hit,
+            series_write_cache_miss,
+            series_payload_cache_hits,
+            series_payload_cache_misses,
+            series_write_cache_ranges,
+            series_shared_cache_ranges,
+            series_store_ranges,
             series_block_projection,
             series_blocks_considered,
             series_blocks_read,
@@ -1051,6 +1117,9 @@ columnar_metrics! {
             series_time_pruned,
         ],
         bytes: [
+            series_write_cache_bytes => "series_write_cache",
+            series_shared_cache_bytes => "series_shared_cache",
+            series_store_bytes => "series_store",
             series_payload_fetched_bytes => "series_payload_fetched",
         ],
         elapsed: [
@@ -1059,11 +1128,31 @@ columnar_metrics! {
             columnar_series_filter,
             columnar_series_materialize,
             columnar_series_metadata_wall,
+            series_write_cache_fetch_elapsed,
+            series_shared_cache_fetch_elapsed,
+            series_store_fetch_elapsed,
         ],
+        io: source_io,
     }
 }
 
 impl SeriesReadMetrics {
+    fn add_io(&mut self, io: &SourceIo) {
+        self.series_write_cache_hit += io.write_cache_hit;
+        self.series_write_cache_miss += io.write_cache_miss;
+        self.series_payload_cache_hits += io.page_hits;
+        self.series_payload_cache_misses += io.page_misses;
+        self.series_write_cache_ranges += io.write_cache.ranges;
+        self.series_shared_cache_ranges += io.shared_cache.ranges;
+        self.series_store_ranges += io.store.ranges;
+        self.series_write_cache_bytes += io.write_cache.bytes;
+        self.series_write_cache_fetch_elapsed += io.write_cache.elapsed;
+        self.series_shared_cache_bytes += io.shared_cache.bytes;
+        self.series_shared_cache_fetch_elapsed += io.shared_cache.elapsed;
+        self.series_store_bytes += io.store.bytes;
+        self.series_store_fetch_elapsed += io.store.elapsed;
+    }
+
     fn observe(&self) {
         observe_count("series_rows_examined", self.series_rows_examined);
         observe_count("series_rows_output", self.series_rows_output);
@@ -1079,6 +1168,11 @@ impl SeriesReadMetrics {
 columnar_metrics! {
     SamplesReadMetrics, SamplesReadReporter, samples {
         counts: [
+            samples_write_cache_hit,
+            samples_write_cache_miss,
+            samples_write_cache_ranges,
+            samples_shared_cache_ranges,
+            samples_store_ranges,
             batches,
             blocks,
             column_ranges,
@@ -1096,6 +1190,9 @@ columnar_metrics! {
             shared_times_reused,
         ],
         bytes: [
+            samples_write_cache_bytes => "samples_write_cache",
+            samples_shared_cache_bytes => "samples_shared_cache",
+            samples_store_bytes => "samples_store",
             fetched_bytes => "fetched",
             ipc_group_read_bytes => "ipc_group_read",
             requested_bytes => "requested",
@@ -1113,11 +1210,29 @@ columnar_metrics! {
             samples_part_footer_read,
             samples_part_index_decode,
             samples_part_reader,
+            samples_write_cache_fetch_elapsed,
+            samples_shared_cache_fetch_elapsed,
+            samples_store_fetch_elapsed,
         ],
+        io: source_io,
     }
 }
 
 impl SamplesReadMetrics {
+    fn add_io(&mut self, io: &SourceIo) {
+        self.samples_write_cache_hit += io.write_cache_hit;
+        self.samples_write_cache_miss += io.write_cache_miss;
+        self.samples_write_cache_ranges += io.write_cache.ranges;
+        self.samples_shared_cache_ranges += io.shared_cache.ranges;
+        self.samples_store_ranges += io.store.ranges;
+        self.samples_write_cache_bytes += io.write_cache.bytes;
+        self.samples_write_cache_fetch_elapsed += io.write_cache.elapsed;
+        self.samples_shared_cache_bytes += io.shared_cache.bytes;
+        self.samples_shared_cache_fetch_elapsed += io.shared_cache.elapsed;
+        self.samples_store_bytes += io.store.bytes;
+        self.samples_store_fetch_elapsed += io.store.elapsed;
+    }
+
     fn observe(&self) {
         observe_count("decoded_rows", self.decoded_rows);
         observe_count("output_rows", self.output_rows);

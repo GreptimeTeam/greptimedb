@@ -489,12 +489,7 @@ impl SeqScan {
         let input = &self.stream_ctx.input;
 
         let batch_stream = self.scan_flat_batch_in_partition(partition, metrics.clone(), ctx)?;
-        let record_batch_stream = ConvertBatchStream::new(
-            batch_stream,
-            input.mapper.clone(),
-            input.cache_strategy.clone(),
-            metrics,
-        );
+        let record_batch_stream = ConvertBatchStream::new(batch_stream, input, metrics);
 
         Ok(Box::pin(RecordBatchStreamWrapper::new(
             input.mapper.output_schema(),
@@ -798,6 +793,10 @@ impl RegionScanner for SeqScan {
             self.split = None;
         }
         matched
+    }
+
+    fn dyn_filters(&self) -> Vec<Arc<dyn datafusion::physical_plan::PhysicalExpr>> {
+        self.stream_ctx.dyn_filters()
     }
 
     fn reset_state(&mut self) {

@@ -74,6 +74,18 @@ pub(crate) const CONSTRAINT_NAME_FULLTEXT_INDEX: &str = "FULLTEXT INDEX";
 /// Skipping index name
 pub(crate) const CONSTRAINT_NAME_SKIPPING_INDEX: &str = "SKIPPING INDEX";
 
+/// HLL index name.
+#[cfg(feature = "enterprise")]
+pub(crate) const CONSTRAINT_NAME_HLL_INDEX: &str = "HLL INDEX";
+
+/// KLL index name.
+#[cfg(feature = "enterprise")]
+pub(crate) const CONSTRAINT_NAME_KLL_INDEX: &str = "KLL INDEX";
+
+/// MG index name.
+#[cfg(feature = "enterprise")]
+pub(crate) const CONSTRAINT_NAME_MG_INDEX: &str = "MG INDEX";
+
 /// The virtual table implementation for `information_schema.KEY_COLUMN_USAGE`.
 ///
 /// Provides an extra column `greptime_index_type` for the index type of the key column.

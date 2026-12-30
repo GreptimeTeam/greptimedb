@@ -41,6 +41,7 @@ use tokio::sync::OnceCell;
 
 use crate::cache::columnar::{
     self as metadata_cache, MetadataIdentity, NarthexCache, NarthexPartKey, ObjectReader, PartArea,
+    SliceKind, SliceSpans,
 };
 use crate::error::{ComputeArrowSnafu, NewRecordBatchSnafu, OpenDalSnafu, Result};
 use crate::read::scan_util::SamplesReadMetrics;
@@ -442,6 +443,7 @@ impl SamplesReader {
         let mut directories = Vec::with_capacity(samples.parts.len());
         let mut readers = Vec::with_capacity(samples.parts.len());
         let mut reporter = SamplesReadMetrics::for_scan(reporter);
+        let io = reporter.source_io();
         let metrics = &mut reporter.data;
         for (index, part) in samples.parts.iter().enumerate() {
             let tail_size = part.tail_size;
@@ -468,11 +470,12 @@ impl SamplesReader {
                 &path,
                 part.file_size,
             )
-            .await?;
+            .await?
+            .with_io(io.clone());
             metrics.samples_part_reader += started.elapsed();
             let started = Instant::now();
             let tail = reader
-                .read(start..part.file_size)
+                .read(SliceKind::Metadata, start..part.file_size)
                 .await
                 .context(OpenDalSnafu)?;
             metrics.samples_part_footer_read += started.elapsed();
@@ -482,7 +485,6 @@ impl SamplesReader {
             )?;
             let started = Instant::now();
             let (directory, descriptor) = metadata::decode_part_tail(&tail)?;
-            let directory_len = directory.len();
             let descriptor: PartDescriptor<SamplesSchema> = serde_json::from_slice(descriptor)
                 .map_err(|error| invalid(format!("invalid sample tail descriptor: {error}")))?;
             // Copies retain the immutable file ID and may change the owning region.
@@ -496,8 +498,12 @@ impl SamplesReader {
                 part.part_id == part_id && part.min_timestamp <= part.max_timestamp,
                 "sample tail part inventory mismatch",
             )?;
-            let directory =
-                metadata::PartTailIndex::new(tail.slice(..directory_len), start, &part)?;
+            // Detach from `tail` so cached descriptors never retain a larger backing buffer.
+            let directory = metadata::PartTailIndex::new(
+                bytes::Bytes::copy_from_slice(directory),
+                start,
+                &part,
+            )?;
             if let Some(manifest) = &mut manifest {
                 require(
                     manifest.schema == descriptor.schema
@@ -518,7 +524,7 @@ impl SamplesReader {
                 manifest = Some(descriptor);
             }
             directories.push(directory);
-            readers.push(OnceCell::new_with(Some(reader)));
+            readers.push(OnceCell::new_with(Some(reader.with_io(None))));
             metrics.samples_part_index_decode += started.elapsed();
         }
         let manifest = manifest.ok_or_else(|| invalid("missing sample part tail"))?;
@@ -613,6 +619,7 @@ impl SamplesFormatReader for SamplesReader {
                     request.memory_pool.as_ref().map(|pool| MemoryConsumer::new(name).register(pool))
                 };
                 let mut reporter = SamplesReadMetrics::for_scan(request.metrics.as_ref());
+                let io = reporter.source_io();
                 let metrics = &mut reporter.data;
                 for part in &manifest.files {
                     let bounds = Bounds { first: part.first, last: part.last, min: part.min_timestamp, max: part.max_timestamp };
@@ -625,12 +632,17 @@ impl SamplesFormatReader for SamplesReader {
                         metrics.samples_part_reader += part_open_started.elapsed();
                         result
                     }).await?;
-                    let reader = reader.clone().with_refill();
+                    let reader = reader.clone().with_io(io.clone()).with_refill();
                     let object = NarthexPartKey { samples_location: Some((handle.region_id(), prefix.clone())), generation: manifest.file_id, part_id: part.part_id };
                     let descriptor = part.clone();
+                    let meta = &samples.parts[part.part_id as usize];
+                    let directory = &tail_groups[part.part_id as usize];
                     let point = ids.filter(|ids| ids.len() == 1).and_then(|ids| ids.first()).copied();
+                    // A single-ID read keeps only the groups that hold the ID. An aligned
+                    // page can still reach a neighbouring group, so a shared route then
+                    // classifies each range it reads from the directory by byte position.
                     let groups = if let Some(id) = point {
-                        Arc::new(tail_groups[part.part_id as usize].point(id)?)
+                        Arc::new(directory.point(id)?)
                     } else {
                         let tail_groups = tail_groups.clone();
                         metadata_cache::load(
@@ -639,7 +651,22 @@ impl SamplesFormatReader for SamplesReader {
                             move || async move { tail_groups[descriptor.part_id as usize].all(&descriptor) },
                         ).await?
                     };
-                    let area = PartArea::new(reader.clone(), cache.clone(), object, 0..samples.parts[part.part_id as usize].file_size);
+                    let spans = if !reader.has_shared_cache() {
+                        SliceSpans::Uniform(SliceKind::Data)
+                    } else if point.is_some() {
+                        SliceSpans::Directory(directory.clone())
+                    } else {
+                        // Every stream of a multi-ID scan sees the same groups, so it
+                        // classifies against the shared list instead of building a table.
+                        SliceSpans::Groups(groups.clone())
+                    };
+                    let area = PartArea::with_spans(
+                        reader.clone(),
+                        cache.clone(),
+                        object,
+                        0..meta.file_size,
+                        spans,
+                    );
                     // A full sample scan can stream adjacent groups with one bounded read.
                     let read_ahead = complete
                         && projection.iter().any(|&column| column >= 2);
@@ -671,7 +698,10 @@ impl SamplesFormatReader for SamplesReader {
                                     && reserve_scan(window_reservation.as_ref(), (end - start) as usize).is_ok()
                                 {
                                     let started = Instant::now();
-                                    let bytes = reader.read(start..end).await.context(OpenDalSnafu)?;
+                                    let bytes = area
+                                        .read_reserved(start..end, window_reservation.as_ref())
+                                        .await
+                                        .context(OpenDalSnafu)?;
                                     require(bytes.len() as u64 == end - start, "truncated IPC group window")?;
                                     ipc_pages::record_group_io(metrics, 1, bytes.len(), started);
                                     metrics.payload_reads += 1;
@@ -701,6 +731,7 @@ impl SamplesFormatReader for SamplesReader {
         }
         Ok(Box::pin(async_stream::try_stream! {
             let mut reporter = SamplesReadMetrics::for_scan(request.metrics.as_ref());
+            let io = reporter.source_io();
             let metrics = &mut reporter.data;
             if empty { return; }
             let ids = request.selection.ids();
@@ -721,10 +752,10 @@ impl SamplesFormatReader for SamplesReader {
             let mut tail_block = Block::empty();
             let current_reservation = request.memory_pool.as_ref()
                 .map(|pool| MemoryConsumer::new("ColumnarSamplesBlock").register(pool));
-            // Only the consumer identity is hoisted: a reservation still belongs to one block's
-            // batch, so it is registered per block and released with that batch.
-            let buffers_consumer = request.memory_pool.as_ref()
-                .map(|_| MemoryConsumer::new("ColumnarSamplesBuffers"));
+            // Stays empty. Each block takes its own reservation from this registration and
+            // releases it with its batch.
+            let buffers_reservation = request.memory_pool.as_ref()
+                .map(|pool| MemoryConsumer::new("ColumnarSamplesBuffers").register(pool));
             // Traversal state: the last block this stream visited, whatever it selected, and
             // whether it is the block immediately before the next one in the artifact.
             let mut previous: Option<BlockOrder> = None;
@@ -751,6 +782,7 @@ impl SamplesFormatReader for SamplesReader {
                 let reader = parts[part.part_id as usize].get_or_try_init(|| async {
                     ObjectReader::open(cache.as_ref(), Some(&handle), crate::cache::file_cache::FileType::Samples(part.part_id), &store, &path, samples.parts[part.part_id as usize].file_size).await
                 }).await?;
+                let reader = &reader.clone().with_io(io.clone());
                 let object = NarthexPartKey { samples_location: Some((handle.region_id(), prefix.clone())), generation: manifest.file_id, part_id: part.part_id };
                 let metadata_started = Instant::now();
                 let directories = tail_groups.clone();
@@ -780,8 +812,20 @@ impl SamplesFormatReader for SamplesReader {
                     group_id = group_id.checked_add(1).ok_or_else(|| invalid("too many sample groups"))?;
                     metrics.columnar_metadata_wall += elapsed;
                     let group = &groups[index];
-                    let payload = PartArea::new(reader.clone(), cache.clone(), object.clone(), group.start..group.payload_end);
-                    let keys = PartArea::new(reader.clone(), cache.clone(), object.clone(), group.payload_end..group.key_end);
+                    let payload = PartArea::new(
+                        reader.clone(),
+                        cache.clone(),
+                        object.clone(),
+                        group.start..group.payload_end,
+                        SliceKind::Data,
+                    );
+                    let keys = PartArea::new(
+                        reader.clone(),
+                        cache.clone(),
+                        object.clone(),
+                        group.payload_end..group.key_end,
+                        SliceKind::Index,
+                    );
                     let (mut active, children) = match root.children() { None => (Some(root.clone()), Vec::new()), Some(children) => (None, children.to_vec()) };
                     let leaves = futures::stream::iter(
                         (0..children.len()).filter(|&i| matches(children[i].bounds, &request, ids)),
@@ -871,7 +915,7 @@ impl SamplesFormatReader for SamplesReader {
                                     &manifest,
                                     &request,
                                     allow_float_put,
-                                    buffers_consumer.as_ref(),
+                                    buffers_reservation.as_ref(),
                                     &projection,
                                     &payload_projection,
                                     projected.clone(),
@@ -979,7 +1023,7 @@ impl SamplesFormatReader for SamplesReader {
                                     metrics.blocks += 1;
                                     metrics.decoded_rows += u64::from(block.rows);
                                     let prepared = if protected_tail_run { None } else { prefetched.plan(block_index) };
-                                    read_block(&payload, block, prepared, &manifest, &request, allow_float_put, buffers_consumer.as_ref(), &projection, &payload_projection, projected.clone(), &mut prefetched, &mut scratch, &mut decoder, metrics).await?.map(|(batch, reservation, _)| (batch, reservation))
+                                    read_block(&payload, block, prepared, &manifest, &request, allow_float_put, buffers_reservation.as_ref(), &projection, &payload_projection, projected.clone(), &mut prefetched, &mut scratch, &mut decoder, metrics).await?.map(|(batch, reservation, _)| (batch, reservation))
                                 }
                             } else { None };
                             // The block's payload slices are shared with the read-ahead window and
@@ -1473,7 +1517,10 @@ async fn load_metadata_page(
                 return Err(unsupported("sample metadata codec"));
             }
             let bytes = reader
-                .read(reference.payload.offset..reference.payload.end()?)
+                .read(
+                    SliceKind::Index,
+                    reference.payload.offset..reference.payload.end()?,
+                )
                 .await
                 .context(OpenDalSnafu)?;
             let page = Page::decode(
@@ -1492,9 +1539,14 @@ async fn load_metadata_page(
     )
     .await
 }
+/// Payload slices of one block, keyed by their stored offset.
+///
+/// Refilled for every block, so it avoids the slower hash of the std map.
+type ColumnBuffers = hashbrown::HashMap<u64, bytes::Bytes>;
+
 /// Keep column loads separate from metadata for future Mito cache integration.
 fn load_column_chunk<'a>(
-    buffers: &'a HashMap<u64, bytes::Bytes>,
+    buffers: &'a ColumnBuffers,
     column: &Column,
     decoder: &'a mut codec::PayloadDecoder,
 ) -> Result<&'a [u8]> {
@@ -1555,7 +1607,7 @@ struct ReadScratch {
     /// [`Self::ranges`] after bounded gap coalescing.
     merged: Vec<Range<u64>>,
     /// This block's payload slices, keyed by their stored offset.
-    buffers: HashMap<u64, bytes::Bytes>,
+    buffers: ColumnBuffers,
     /// Projection indices in physical order.
     sorted: Vec<usize>,
     /// Projected arrays waiting for the batch's column order.
@@ -1789,7 +1841,7 @@ async fn read_block(
     manifest: &Manifest,
     request: &SamplesReadRequest,
     allow_float_put: bool,
-    buffers_consumer: Option<&MemoryConsumer>,
+    buffers_reservation: Option<&MemoryReservation>,
     projection: &[usize],
     payload_projection: &PayloadProjection<'_>,
     schema: SchemaRef,
@@ -1807,9 +1859,7 @@ async fn read_block(
     let group_time = shared_time
         .then(|| scratch.times.get(&time_payload))
         .flatten();
-    let reservation = buffers_consumer
-        .zip(request.memory_pool.as_ref())
-        .map(|(consumer, pool)| consumer.clone_with_new_id().register(pool));
+    let reservation = buffers_reservation.map(MemoryReservation::new_empty);
     // Stored buffers, decompression, typed values, selection, and Arrow output coexist.
     // Reserve before any payload I/O/allocation. The reservation survives the yield.
     let mut columns = Vec::new();
@@ -2250,7 +2300,7 @@ async fn fetch_columns(
     reader: &PartArea,
     columns: &[&Column],
     shared_time: Option<&Column>,
-    buffers: &mut HashMap<u64, bytes::Bytes>,
+    buffers: &mut ColumnBuffers,
     reservation: Option<&MemoryReservation>,
     metrics: &mut SamplesReadMetrics,
 ) -> Result<()> {
@@ -2352,11 +2402,7 @@ async fn fetch_merged_ranges(
     // every range lies inside exactly one merged read.
     let merged = merge();
     metrics.payload_reads += 1;
-    let fetched = reader
-        .reader
-        .fetch(merged.clone())
-        .await
-        .context(OpenDalSnafu)?;
+    let fetched = reader.fetch(merged.clone()).await.context(OpenDalSnafu)?;
     metrics.columnar_payload_fetch_wall += started.elapsed();
     require(
         fetched.len() == merged.len(),
@@ -2495,7 +2541,7 @@ fn payload_reservation_bytes(
 /// block's slices are copied out first. The block's own reservation already covers them.
 fn release_read_ahead(
     prefetched: &mut PrefetchedBlocks,
-    buffers: &mut HashMap<u64, bytes::Bytes>,
+    buffers: &mut ColumnBuffers,
     metrics: &mut SamplesReadMetrics,
 ) {
     metrics.prefetch_released += u64::from(!prefetched.buffers.is_empty());
@@ -2766,7 +2812,7 @@ mod tests {
         let plan = prefetched.plan(10).unwrap();
         assert_eq!(plan.payload_bytes, 23);
         let (_, bytes) = &mut prefetched.buffers[plan.ranges][0];
-        let mut current = HashMap::from([(3, bytes.take().unwrap())]);
+        let mut current = ColumnBuffers::from([(3, bytes.take().unwrap())]);
         assert!(prefetched.take(3).is_none());
         release_read_ahead(&mut prefetched, &mut current, &mut Default::default());
         assert_eq!(prefetched.end, 11);

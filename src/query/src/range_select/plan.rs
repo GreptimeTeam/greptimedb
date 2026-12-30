@@ -901,7 +901,7 @@ impl ExecutionPlan for RangeSelectExec {
     }
 
     fn name(&self) -> &str {
-        "RanegSelectExec"
+        "RangeSelectExec"
     }
 }
 
