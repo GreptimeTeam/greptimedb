@@ -25,6 +25,9 @@ use crate::json_path::format::{NODE_ARRAY, NODE_FIELD, NODE_ROOT};
 /// key and value.
 const MAP_ENTRY_OVERHEAD: usize = 16;
 
+/// First non-zero capacity a `Vec<u32>` allocates when it grows from empty.
+const MIN_POSTING_CAPACITY: usize = 4;
+
 /// Why a build was abandoned.
 ///
 /// An abandoned build produces no blob, so the caller must fall back to a full
@@ -35,7 +38,8 @@ pub enum AbandonReason {
     BudgetExceeded,
     /// The build state plus the peak of the serialization grew past the budget.
     SerializeBudgetExceeded,
-    /// A child was requested from a parent id that does not exist.
+    /// A child was requested from a parent id that does not exist or was not
+    /// reported in the current segment.
     InvalidParent,
     /// The row or segment count does not fit the format.
     RowOverflow,
@@ -102,7 +106,8 @@ struct EdgeKey {
 ///
 /// The trie, the field dictionary and the postings live in memory; the build is
 /// abandoned as soon as they grow past `budget`, and the memory needed to
-/// serialize the blob is charged to the same budget.
+/// serialize the blob is charged to the same budget. An abandoned build
+/// releases its buffers immediately.
 pub struct Builder {
     column_id: u32,
     granularity: u32,
@@ -160,13 +165,20 @@ impl Builder {
     /// records the current segment in its posting, so the caller only reports
     /// edges, never whole paths.
     ///
-    /// Returns `None` when the parent id is unknown or when the build has been
-    /// abandoned; an abandoned build never emits a blob.
+    /// Returns `None` when the parent id is unknown, was not reported in the
+    /// current segment, or when the build has been abandoned; an abandoned
+    /// build never emits a blob.
     pub fn child(&mut self, parent: u32, edge: Edge<'_>) -> Option<u32> {
         if self.abandoned.is_some() {
             return None;
         }
         if parent as usize >= self.nodes.len() {
+            return self.abandon(AbandonReason::InvalidParent);
+        }
+        let Ok(segment) = u32::try_from(self.rows / self.granularity as u64) else {
+            return self.abandon(AbandonReason::RowOverflow);
+        };
+        if parent != 0 && self.nodes[parent as usize].last_segment != segment {
             return self.abandon(AbandonReason::InvalidParent);
         }
         let (kind, key) = match edge {
@@ -193,10 +205,9 @@ impl Builder {
                 node
             }
         };
-        let Ok(segment) = u32::try_from(self.rows / self.granularity as u64) else {
-            return self.abandon(AbandonReason::RowOverflow);
-        };
-        self.touch(node, segment);
+        if let Err(reason) = self.touch(node, segment) {
+            return self.abandon(reason);
+        }
         if !self.charge() {
             return None;
         }
@@ -231,7 +242,8 @@ impl Builder {
     }
 
     /// Estimated bytes held by the build: the trie, the edge and field maps and
-    /// the segment lists at their allocated capacity.
+    /// the segment lists at their allocated capacity. An abandoned build has
+    /// released its buffers.
     pub fn memory_usage(&self) -> usize {
         let mut usage = std::mem::size_of::<Builder>();
         usage = usage.saturating_add(
@@ -409,28 +421,53 @@ impl Builder {
     }
 
     /// Records `segment` in the posting of `node`, at most once per segment.
-    fn touch(&mut self, node: u32, segment: u32) {
-        let (pushed, capacity) = {
-            let node = &mut self.nodes[node as usize];
-            if node.last_segment == segment || node.segments.last() == Some(&segment) {
-                node.last_segment = segment;
-                (false, 0)
-            } else {
-                let capacity = node.segments.capacity();
-                node.segments.push(segment);
-                node.last_segment = segment;
-                (true, node.segments.capacity() - capacity)
+    ///
+    /// The capacity the segment list would grow to is budgeted before the
+    /// allocation, so an over-budget grow is abandoned without taking place.
+    fn touch(&mut self, node: u32, segment: u32) -> Result<(), AbandonReason> {
+        let (len, capacity) = {
+            let entry = &mut self.nodes[node as usize];
+            if entry.last_segment == segment || entry.segments.last() == Some(&segment) {
+                entry.last_segment = segment;
+                return Ok(());
             }
+            (entry.segments.len(), entry.segments.capacity())
         };
-        if pushed {
-            self.posting_slots = self.posting_slots.saturating_add(capacity);
+        if len == capacity {
+            // Mirrors the amortized growth of `Vec::push`, including the first
+            // non-zero capacity of a four-byte element.
+            let grown = capacity
+                .saturating_mul(2)
+                .max(len.saturating_add(1))
+                .max(MIN_POSTING_CAPACITY);
+            let added = grown
+                .saturating_sub(capacity)
+                .saturating_mul(std::mem::size_of::<u32>());
+            self.ensure_budget(added)?;
         }
+        let entry = &mut self.nodes[node as usize];
+        entry.segments.push(segment);
+        entry.last_segment = segment;
+        self.posting_slots = self
+            .posting_slots
+            .saturating_add(entry.segments.capacity().saturating_sub(capacity));
+        Ok(())
     }
 
     fn set_abandoned(&mut self, reason: AbandonReason) {
         if self.abandoned.is_none() {
             self.abandoned = Some(reason);
+            self.release_buffers();
         }
+    }
+
+    /// Drops the build state so an abandoned builder retains no large buffers.
+    fn release_buffers(&mut self) {
+        self.nodes = Vec::new();
+        self.edges = HashMap::new();
+        self.fields = HashMap::new();
+        self.field_bytes = 0;
+        self.posting_slots = 0;
     }
 
     fn abandon<T>(&mut self, reason: AbandonReason) -> Option<T> {
@@ -438,18 +475,28 @@ impl Builder {
         None
     }
 
-    /// Stops the build when the current usage exceeds the budget.
-    fn charge(&mut self) -> bool {
-        let usage = self.memory_usage();
+    /// Checks that the current usage plus `extra` fits the budget.
+    fn ensure_budget(&mut self, extra: usize) -> Result<(), AbandonReason> {
+        let usage = self.memory_usage().saturating_add(extra);
         #[cfg(test)]
         {
             self.peak_memory = self.peak_memory.max(usage);
         }
         if usage > self.budget {
-            self.set_abandoned(AbandonReason::BudgetExceeded);
-            return false;
+            return Err(AbandonReason::BudgetExceeded);
         }
-        true
+        Ok(())
+    }
+
+    /// Stops the build when the current usage exceeds the budget.
+    fn charge(&mut self) -> bool {
+        match self.ensure_budget(0) {
+            Ok(()) => true,
+            Err(reason) => {
+                self.set_abandoned(reason);
+                false
+            }
+        }
     }
 }
 
@@ -563,6 +610,28 @@ mod tests {
         );
         assert!(outcome.blob.is_none());
         assert_eq!(outcome.stats.fields, 1);
+        assert!(outcome.stats.peak_memory > outcome.stats.budget);
+    }
+
+    #[test]
+    fn a_posting_capacity_growth_is_charged_before_it_is_allocated() {
+        const BUDGET: usize = 600 * 1024;
+        let mut builder = Builder::new(1, 1, BUDGET).expect("builder");
+        // The posting vector fills to 131,072 slots; the next segment doubles
+        // its capacity and would retain over a megabyte past the budget.
+        for _ in 0..131_072 {
+            assert!(builder.child(0, Edge::Field("a")).is_some());
+            assert!(builder.finish_row());
+        }
+        assert!(builder.memory_usage() <= BUDGET);
+        assert!(builder.child(0, Edge::Field("a")).is_none());
+        assert_eq!(builder.abandoned(), Some(AbandonReason::BudgetExceeded));
+        // Only the fixed builder fields remain; the posting and trie buffers
+        // were released on abandonment.
+        assert_eq!(builder.memory_usage(), std::mem::size_of::<Builder>());
+        let outcome = builder.into_outcome();
+        assert_eq!(outcome.stats.abandoned, Some(AbandonReason::BudgetExceeded));
+        assert!(outcome.blob.is_none());
         assert!(outcome.stats.peak_memory > outcome.stats.budget);
     }
 

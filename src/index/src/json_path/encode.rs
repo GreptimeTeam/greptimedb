@@ -54,7 +54,9 @@ pub(crate) struct OutBlob<'a> {
 /// nodes, where `node` reports the kind and the segment count of one node.
 ///
 /// The trie can be charged before its serialization description is
-/// materialized, so field names are rejected before they are copied.
+/// materialized, so field names are rejected before they are copied. The final
+/// blob buffer is allocated only after the posting scratch space is released,
+/// so the peak is the larger of the two phases.
 pub(crate) fn estimate_peak(
     dict_key_bytes: usize,
     field_count: usize,
@@ -91,10 +93,11 @@ pub(crate) fn estimate_peak(
         .saturating_add(postings);
     // The posting store grows by doubling while the bodies are appended.
     let store = postings.saturating_mul(2);
-    out.saturating_add(store)
-        .saturating_add(node_count.saturating_mul(std::mem::size_of::<(u8, u64, u64)>()))
+    let encodings = node_count.saturating_mul(std::mem::size_of::<(u8, u64, u64)>());
+    encodings
+        .saturating_add(store)
         .saturating_add(dedup_len(bodies))
-        .saturating_add(scratch)
+        .saturating_add(out.max(scratch))
 }
 
 /// Whether a node holding `segments` segments stores its posting as a body.
@@ -109,7 +112,7 @@ fn posting_len(segments: usize, segment_count: usize) -> usize {
         return 0;
     }
     let bitset = bitset_len(segment_count);
-    POSTING_OVERHEAD.saturating_add(bitset.min(roaring_len_bound(segments)))
+    POSTING_OVERHEAD.saturating_add(bitset.min(roaring_len_bound(segments, segment_count)))
 }
 
 /// Bytes of the bitset encoding of a posting over `segment_count` segments.
@@ -117,9 +120,29 @@ fn bitset_len(segment_count: usize) -> usize {
     segment_count.div_ceil(8)
 }
 
-/// Upper bound of [`roaring_len`] for a posting of `segments` segments.
-fn roaring_len_bound(segments: usize) -> usize {
-    ROARING_HEADER.saturating_add(ROARING_VALUE_MAX.saturating_mul(segments))
+/// Number of roaring containers a posting of `segments` segments over
+/// `segment_count` segments can occupy.
+///
+/// A container needs a distinct high 16-bit key, and the segment id space
+/// offers at most one such key per `ROARING_CONTAINERS` segments.
+fn roaring_container_count(segments: usize, segment_count: usize) -> usize {
+    segments.min(segment_count.div_ceil(ROARING_CONTAINERS))
+}
+
+/// Upper bound of [`roaring_len`] for a posting of `segments` segments over
+/// `segment_count` segments.
+///
+/// Each container costs its description plus at most an array of two bytes per
+/// value or a bitmap, and the container count is bounded by the segment id
+/// space.
+fn roaring_len_bound(segments: usize, segment_count: usize) -> usize {
+    let containers = roaring_container_count(segments, segment_count);
+    let data = ROARING_VALUE_MIN
+        .saturating_mul(segments)
+        .min(ROARING_BITMAP_DATA.saturating_mul(containers));
+    ROARING_HEADER
+        .saturating_add(ROARING_CONTAINER.saturating_mul(containers))
+        .saturating_add(data)
 }
 
 /// Bytes the scratch space of one posting reaches on top of the body it leaves
@@ -132,14 +155,20 @@ fn posting_scratch(segments: usize, segment_count: usize) -> usize {
     let bitset = bitset_len(segment_count);
     // A bitset that already fits the lower bound of a roaring bitmap wins
     // without any container being built.
-    let roaring_floor = ROARING_HEADER.saturating_add(ROARING_VALUE_MIN.saturating_mul(segments));
+    let roaring_floor = ROARING_HEADER
+        .saturating_add(ROARING_CONTAINER)
+        .saturating_add(
+            ROARING_VALUE_MIN
+                .saturating_mul(segments)
+                .min(ROARING_BITMAP_DATA),
+        );
     if bitset <= roaring_floor {
         return bitset;
     }
     let containers = ROARING_CONTAINER_OVERHEAD
-        .saturating_mul(segments.min(ROARING_CONTAINERS))
+        .saturating_mul(roaring_container_count(segments, segment_count))
         .saturating_add(ROARING_VALUE_IN_MEMORY.saturating_mul(segments));
-    containers.saturating_add(roaring_len_bound(segments))
+    containers.saturating_add(roaring_len_bound(segments, segment_count))
 }
 
 /// Bytes the posting deduplication table reaches at its peak for `bodies`
@@ -192,13 +221,8 @@ const ROARING_BITMAP_DATA: usize = 8 * 1024;
 /// descriptions excluded.
 const ROARING_VALUE_MIN: usize = 2;
 
-/// Bytes one value adds to a serialized roaring bitmap at most, its container
-/// description included. Thirty-two single-value containers of distinct high
-/// bits therefore take `8 + 10 * 32` bytes: the description is charged per
-/// container, never per value.
-const ROARING_VALUE_MAX: usize = 10;
-
-/// Largest number of roaring containers a posting can occupy.
+/// Largest number of roaring containers a posting can occupy, and the number
+/// of segment ids that share one high 16-bit key.
 const ROARING_CONTAINERS: usize = 1 << 16;
 
 /// Bytes a roaring container holds in memory on top of its values.
@@ -626,6 +650,21 @@ mod tests {
         assert_eq!(
             super::posting_len(32, 32 * (1 << 16) + 1),
             POSTING_CRC_LEN as usize + 8 + 10 * 32
+        );
+    }
+
+    #[test]
+    fn a_sparse_roaring_posting_is_bounded_by_the_segment_id_space() {
+        let segment_count = 2_097_152;
+        let segments = segment_count / 32;
+        assert_eq!(super::roaring_container_count(segments, segment_count), 32);
+        let bound = super::roaring_len_bound(segments, segment_count);
+        assert_eq!(bound, 8 + 8 * 32 + 2 * segments);
+        assert_eq!(
+            super::posting_scratch(segments, segment_count),
+            super::ROARING_CONTAINER_OVERHEAD * 32
+                + super::ROARING_VALUE_IN_MEMORY * segments
+                + bound
         );
     }
 
