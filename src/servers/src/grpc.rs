@@ -53,6 +53,10 @@ use crate::otel_arrow::{HeaderInterceptor, OtelArrowServiceHandler};
 use crate::query_handler::OpenTelemetryProtocolHandlerRef;
 use crate::server::{Server, drain_serve_task};
 
+/// Matches hyper's default limit (RUSTSEC-2024-0003). tonic 0.14.3+ passes its own
+/// default of `None` to hyper, which removes the limit unless it is set explicitly.
+pub const HTTP2_MAX_LOCAL_ERROR_RESET_STREAMS: usize = 1024;
+
 /// The wrapped OTLP Arrow service type used by [`GrpcServer`].
 type OtelArrowService = MemoryLimiterExtensionService<
     InterceptedService<
@@ -185,6 +189,7 @@ impl Server for GrpcServer {
 
         let mut builder = tonic::transport::Server::builder()
             .accept_http1(true)
+            .http2_max_local_error_reset_streams(Some(HTTP2_MAX_LOCAL_ERROR_RESET_STREAMS))
             .layer(middleware_layer)
             .layer(tonic_web::GrpcWebLayer::new());
 
