@@ -239,6 +239,12 @@ async fn test_staging_write_partition_expr_version_with_format(flat_format: bool
 
     let expected_version = partition_expr_version(Some(&partition_expr));
     let origin_version = partition_expr_version(Some(&origin_partition_expr));
+    let region = engine.get_region(region_id).unwrap();
+    #[cfg(feature = "enterprise")]
+    assert!(matches!(
+        region.leader_partition_expr_version(),
+        Err(Error::StaleLeaderView { .. })
+    ));
     common_telemetry::info!(
         "expected_version: {}, origin_version: {}",
         expected_version,
@@ -364,12 +370,12 @@ async fn test_staging_write_partition_expr_version_with_format(flat_format: bool
         .unwrap();
     assert_eq!(result.affected_rows, 3);
 
-    let committed_version = engine
-        .get_region(region_id)
-        .unwrap()
-        .version()
-        .metadata
-        .partition_expr_version;
+    let committed_version = region.version().metadata.partition_expr_version;
+    #[cfg(feature = "enterprise")]
+    assert_eq!(
+        region.leader_partition_expr_version().unwrap(),
+        committed_version
+    );
     assert_ne!(0, committed_version);
     assert_eq!(committed_version, expected_version,);
 
