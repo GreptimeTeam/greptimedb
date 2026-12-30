@@ -38,7 +38,7 @@ use datafusion_common::ScalarValue;
 use futures::stream::BoxStream;
 use partition::expr::PartitionExpr;
 use snafu::{OptionExt, ResultExt, ensure};
-pub(crate) use state::{LeaderMode, RegionOperation, WriteAdmission};
+pub(crate) use state::{Admission, LeaderMode, RegionAction, RegionOperation, WriteAdmission};
 pub use state::{LeaderState, RegionState};
 use store_api::ManifestVersion;
 use store_api::codec::PrimaryKeyEncoding;
@@ -64,11 +64,11 @@ use crate::compaction::{CompactionGuard, CompactionStateRef, progress};
 use crate::engine::region_hook::{PendingManifestHook, RegionHookRef};
 use crate::error::{
     CatchupAbandonedSnafu, CompactionCancelledSnafu, EndStagingSnafu, Error,
-    FlushableRegionStateSnafu, InvalidPartitionExprSnafu, InvalidRequestSnafu, JoinSnafu,
-    PartitionExprVersionMismatchSnafu, RegionBusySnafu, RegionLeaseExpiredSnafu,
-    RegionLeaseNotReceivedSnafu, RegionNotFoundSnafu, RegionStateSnafu, RegionStoppedSnafu,
-    RegionTruncatedSnafu, Result, SeriesIndexMergeExpiredSnafu,
-    SeriesIndexPublicationRejectedSnafu, UnexpectedSnafu, UpdateManifestSnafu,
+    InvalidPartitionExprSnafu, InvalidRequestSnafu, JoinSnafu, PartitionExprVersionMismatchSnafu,
+    RegionBusySnafu, RegionLeaseExpiredSnafu, RegionLeaseNotReceivedSnafu, RegionNotFoundSnafu,
+    RegionStateSnafu, RegionStoppedSnafu, RegionTruncatedSnafu, Result,
+    SeriesIndexMergeExpiredSnafu, SeriesIndexPublicationRejectedSnafu, UnexpectedSnafu,
+    UpdateManifestSnafu,
 };
 use crate::lease::{Deadline, NodeLease, lease_nanos};
 use crate::manifest::action::{
@@ -80,7 +80,7 @@ use crate::memtable::MemtableId;
 use crate::memtable::version::MemtableVersion;
 use crate::metrics::manifest_size::RegionManifestSizeMetric;
 use crate::region::options::RegionOptions;
-use crate::region::state::{AtomicRegionState, RoleTransition};
+use crate::region::state::{AtomicRegionState, Publication, RoleTransition};
 use crate::region::version::{NEW_REGION_IMPORT_SEQUENCE, VersionControlRef, VersionRef};
 use crate::request::{OnFailure, OptionOutputTx};
 use crate::sst::file::{
@@ -610,14 +610,9 @@ impl MitoRegion {
         self.path_type() == PathType::Metadata
     }
 
-    /// Returns whether the region is writable.
+    #[cfg(test)]
     pub(crate) fn is_writable(&self) -> bool {
-        self.state().is_writable()
-    }
-
-    /// Returns whether the region is flushable.
-    pub(crate) fn is_flushable(&self) -> bool {
-        self.state().is_flushable()
+        self.state().is_normal_or_staging()
     }
 
     /// Returns whether the region should abort index building.
@@ -647,7 +642,11 @@ impl MitoRegion {
     /// Identifies the staging session on this instance, even without a partition directive.
     pub(crate) fn staging_session(&self) -> Option<u64> {
         let fence = self.manifest_ctx.promotion_fence.lock().unwrap();
-        (self.is_staging() && !fence.stopped).then_some(fence.staging_session)
+        (matches!(
+            self.state().admission(self.region_id, RegionAction::Remap),
+            Admission::Proceed
+        ) && !fence.stopped)
+            .then_some(fence.staging_session)
     }
 
     /// Starts the base of a split export if the region can run one. The region holds `guard` and
@@ -823,7 +822,7 @@ impl MitoRegion {
     /// Returns whether series-index maintenance may run or publish while the region is
     /// Writable or processing an ordinary (non-staging) edit.
     pub(crate) fn can_run_series_index_maintenance(&self) -> bool {
-        self.state().can_run_series_index_maintenance()
+        self.state().is_normal_or_editing()
     }
 
     /// Returns whether the region is entering staging mode.
@@ -1507,7 +1506,7 @@ impl MitoRegion {
             region_sequence: region_id.region_sequence(),
             state: state.as_str().to_string(),
             role: role.to_string(),
-            writable: self.is_writable(),
+            writable: state.is_normal_or_staging(),
             committed_sequence: self.find_committed_sequence(),
             flushed_sequence: Some(self.flushed_sequence()).filter(|sequence| *sequence > 0),
             manifest_version: self.stats.manifest_version(),
@@ -2012,6 +2011,8 @@ pub(crate) enum TailsEditor {
 /// Why an index publication became stale.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum IndexPublicationStale {
+    /// The pending schema change has not yet reached the worker.
+    Altering,
     /// The source SST or region incarnation is no longer publishable.
     SourceChanged,
     /// The SST still matches, but the schema generation changed.
@@ -2400,12 +2401,18 @@ impl ManifestContext {
         reason: crate::flush::FlushReason,
         actions: RegionMetaActionList,
     ) -> Result<ManifestVersion> {
-        let expected = if reason == crate::flush::FlushReason::Downgrading {
-            LeaderState::DOWNGRADING
+        let publication = if reason == crate::flush::FlushReason::Downgrading {
+            Publication::Operation(LeaderState::DOWNGRADING)
         } else {
-            LeaderState::NORMAL
+            Publication::Flush
         };
-        self.update_committed(expected, actions).await
+        self.update_manifest_with_state_check(
+            actions,
+            ManifestTarget::Committed,
+            false,
+            |state, id| state.validate_publication(id, publication),
+        )
+        .await
     }
 
     /// Publishes directly to the visible manifest (copy, alter, truncate or flush).
@@ -2425,39 +2432,12 @@ impl ManifestContext {
         action_list: RegionMetaActionList,
         target: ManifestTarget,
     ) -> Result<ManifestVersion> {
-        self.update_manifest_with_state_check(action_list, target, expect_state.operation() == Some(RegionOperation::Edit), |current_state, region_id| {
-            // If expect_state is not downgrading, the current state must be either `expect_state` or downgrading.
-            //
-            // A downgrading leader rejects user writes but still allows
-            // flushing the memtable and updating the manifest.
-            if expect_state != LeaderState::DOWNGRADING {
-                if current_state == RegionState::Leader(LeaderState::DOWNGRADING) {
-                    info!(
-                        "Region {} is in downgrading leader state, updating manifest. Expect state is {:?}",
-                        region_id, expect_state
-                    );
-                }
-                ensure!(
-                    current_state == RegionState::Leader(expect_state)
-                        || current_state == RegionState::Leader(LeaderState::DOWNGRADING),
-                    UpdateManifestSnafu {
-                        region_id,
-                        state: current_state,
-                    }
-                );
-            } else {
-                ensure!(
-                    current_state == RegionState::Leader(expect_state),
-                    RegionStateSnafu {
-                        region_id,
-                        state: current_state,
-                        expect: RegionState::Leader(expect_state),
-                    }
-                );
-            }
-
-            Ok(())
-        })
+        self.update_manifest_with_state_check(
+            action_list,
+            target,
+            expect_state.operation() == Some(RegionOperation::Edit),
+            |state, id| state.validate_publication(id, Publication::Operation(expect_state)),
+        )
         .await
     }
 
@@ -2681,7 +2661,7 @@ impl ManifestContext {
                 }
             );
             ensure!(
-                self.state.load().can_run_series_index_maintenance(),
+                self.state.load().is_normal_or_editing(),
                 SeriesIndexPublicationRejectedSnafu {
                     region_id,
                     reason: "region state blocks maintenance"
@@ -2819,15 +2799,23 @@ impl ManifestContext {
         let manager = self.manifest_manager.write().await;
         let manifest = manager.manifest();
         let current_state = self.current_state();
-        if !matches!(
-            current_state,
-            RegionState::Leader(LeaderState::NORMAL)
-                | RegionState::Leader(LeaderState::DOWNGRADING)
-        ) || manager.is_stopped()
-        {
+        if manager.is_stopped() {
             return Ok(IndexPublication::Stale(
                 IndexPublicationStale::SourceChanged,
             ));
+        }
+        if current_state
+            .validate_publication(manifest.metadata.region_id, Publication::Index)
+            .is_err()
+        {
+            // An ALTER can change the schema after this check. Rebuild from its final
+            // generation through the same retry path as an observed schema change.
+            let stale = if current_state == RegionState::Leader(LeaderState::ALTERING) {
+                IndexPublicationStale::Altering
+            } else {
+                IndexPublicationStale::SourceChanged
+            };
+            return Ok(IndexPublication::Stale(stale));
         }
 
         if manifest
@@ -3422,7 +3410,7 @@ impl ManifestContext {
     }
 
     /// Begins a catchup with `candidate_lease_id` unless the region is writable (a writable or
-    /// staging leader, as [MitoRegion::is_writable]) and does not
+    /// staging leader, as [RegionState::is_normal_or_staging]) and does not
     /// [await its Leader lease](Self::awaits_leader_lease), and returns whether the region awaits
     /// its Leader lease and, if so, whether the catchup repeats the catchup that promoted it
     /// ([AwaitedPromotion]), None if it begins none. Until the catchup ends, Leader leases do not
@@ -3436,10 +3424,7 @@ impl ManifestContext {
         candidate_lease_id: Option<u64>,
     ) -> Option<AwaitedPromotion> {
         let mut fence = self.promotion_fence.lock().unwrap();
-        let writable = matches!(
-            self.current_state(),
-            RegionState::Leader(LeaderState::NORMAL | LeaderState::STAGING)
-        );
+        let writable = self.current_state().is_normal_or_staging();
         let awaits_leader_lease = self.awaits_leader_lease();
         if writable && !awaits_leader_lease {
             return None;
@@ -3760,22 +3745,10 @@ impl RegionMap {
         regions.get(&region_id).cloned()
     }
 
-    /// Gets writable region by region id.
-    ///
-    /// Returns error if the region does not exist or is readonly.
-    pub(crate) fn writable_region(&self, region_id: RegionId) -> Result<MitoRegionRef> {
-        let region = self
-            .get_region(region_id)
-            .context(RegionNotFoundSnafu { region_id })?;
-        ensure!(
-            region.is_writable(),
-            RegionStateSnafu {
-                region_id,
-                state: region.state(),
-                expect: RegionState::Leader(LeaderState::NORMAL),
-            }
-        );
-        Ok(region)
+    /// Gets a region or reports a missing instance.
+    pub(crate) fn get_region_or_not_found(&self, region_id: RegionId) -> Result<MitoRegionRef> {
+        self.get_region(region_id)
+            .context(RegionNotFoundSnafu { region_id })
     }
 
     /// Gets readonly region by region id.
@@ -3815,74 +3788,6 @@ impl RegionMap {
                 None
             }
         }
-    }
-
-    /// Gets writable region by region id.
-    ///
-    /// Calls the callback if the region does not exist or is readonly.
-    pub(crate) fn writable_region_or<F: OnFailure>(
-        &self,
-        region_id: RegionId,
-        cb: &mut F,
-    ) -> Option<MitoRegionRef> {
-        match self.writable_region(region_id) {
-            Ok(region) => Some(region),
-            Err(e) => {
-                cb.on_failure(e);
-                None
-            }
-        }
-    }
-
-    /// Gets writable non-staging region by region id.
-    ///
-    /// Returns error if the region does not exist, is readonly, or is in staging mode.
-    pub(crate) fn writable_non_staging_region(&self, region_id: RegionId) -> Result<MitoRegionRef> {
-        let region = self.writable_region(region_id)?;
-        if region.is_staging() {
-            return Err(crate::error::RegionStateSnafu {
-                region_id,
-                state: region.state(),
-                expect: RegionState::Leader(LeaderState::NORMAL),
-            }
-            .build());
-        }
-        Ok(region)
-    }
-
-    /// Gets staging region by region id.
-    ///
-    /// Returns error if the region does not exist or is not in staging state.
-    pub(crate) fn staging_region(&self, region_id: RegionId) -> Result<MitoRegionRef> {
-        let region = self
-            .get_region(region_id)
-            .context(RegionNotFoundSnafu { region_id })?;
-        ensure!(
-            region.is_staging(),
-            RegionStateSnafu {
-                region_id,
-                state: region.state(),
-                expect: RegionState::Leader(LeaderState::STAGING),
-            }
-        );
-        Ok(region)
-    }
-
-    /// Gets flushable region by region id.
-    ///
-    /// Returns error if the region does not exist or not flushable.
-    pub(crate) fn flushable_region(&self, region_id: RegionId) -> Result<MitoRegionRef> {
-        let region = self
-            .get_region(region_id)
-            .context(RegionNotFoundSnafu { region_id })?;
-        ensure!(
-            region.is_flushable(),
-            FlushableRegionStateSnafu {
-                region_id,
-                state: region.state(),
-            }
-        );
-        Ok(region)
     }
 
     /// Remove region by id.

@@ -21,8 +21,10 @@ use store_api::storage::RegionId;
 
 use crate::error::RegionNotFoundSnafu;
 use crate::manifest::action::{RegionTruncate, TruncateKind};
-use crate::region::LeaderState;
-use crate::request::{DdlRequest, DiscardUnflushedResult, OptionOutputTx, TruncateResult};
+use crate::region::{LeaderState, RegionAction};
+use crate::request::{
+    DdlRequest, DiscardUnflushedResult, OptionOutputTx, SenderDdlRequest, TruncateResult,
+};
 use crate::worker::RegionWorkerLoop;
 
 impl<S: LogStore> RegionWorkerLoop<S> {
@@ -32,7 +34,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         req: RegionTruncateRequest,
         sender: OptionOutputTx,
     ) {
-        let region = match self.regions.writable_non_staging_region(region_id) {
+        let region = match self.get_region_for_action(region_id, RegionAction::Truncate) {
             Ok(region) => region,
             Err(e) => {
                 sender.send(Err(e));
@@ -46,31 +48,23 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         }
 
         // Fence compaction before any later flush wait so handed-off DDLs keep admission paused.
-        let (sender, req) = match self.compaction_scheduler.try_cancel_and_add_ddl(
-            region_id,
-            sender,
-            req,
-            DdlRequest::Truncate,
-        ) {
-            Ok(()) => {
-                self.listener.on_compaction_cancel_requested(region_id);
-                return;
-            }
-            Err(request) => request,
-        };
-
-        let (sender, req) = match self.flush_scheduler.try_cancel_and_add_ddl(
-            region_id,
-            sender,
-            req,
-            DdlRequest::Truncate,
-        ) {
-            Ok(()) => {
-                self.listener.on_flush_cancel_requested(region_id);
-                return;
-            }
-            Err(request) => request,
-        };
+        if self.compaction_scheduler.is_compacting(region_id) {
+            self.wait_for_compaction(SenderDdlRequest {
+                region_id,
+                sender,
+                request: DdlRequest::Truncate(req),
+            });
+            return;
+        }
+        if self.flush_scheduler.is_flush_requested(region_id) {
+            self.wait_for_flush(SenderDdlRequest {
+                region_id,
+                sender,
+                request: DdlRequest::Truncate(req),
+            });
+            self.listener.on_flush_cancel_requested(region_id);
+            return;
+        }
 
         let version_data = region.version_control.current();
 

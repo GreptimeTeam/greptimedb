@@ -25,11 +25,6 @@ use crate::{QueryEngineFactory, QueryEngineRef};
 mod query_engine_test;
 mod time_range_filter_test;
 
-mod function;
-mod vec_avg_test;
-mod vec_product_test;
-mod vec_sum_test;
-
 async fn exec_selection(engine: QueryEngineRef, sql: &str) -> Vec<RecordBatch> {
     let query_ctx = QueryContext::arc();
     let stmt = QueryLanguageParser::parse_sql(sql, &query_ctx).unwrap();

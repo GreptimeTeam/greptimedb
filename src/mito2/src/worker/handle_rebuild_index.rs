@@ -33,7 +33,7 @@ use crate::error::{
 use crate::manifest::action::RegionEdit;
 use crate::metrics::INDEX_PUBLICATION_STALE_TOTAL;
 use crate::region::options::IndexOptions;
-use crate::region::{IndexBuildSource, LeaderState, MitoRegionRef, RegionState};
+use crate::region::{IndexBuildSource, LeaderState, MitoRegionRef, RegionAction, RegionState};
 use crate::request::{BuildIndexRequest, IndexBuildFinished, IndexBuildStopped, OptionOutputTx};
 use crate::sst::file::{
     FileFormat, FileHandle, FileMeta, FileMetaRef, RegionFileId, RegionIndexId,
@@ -194,9 +194,13 @@ impl<S> RegionWorkerLoop<S> {
     }
 
     /// Submits manual reconciliation without blocking the region worker on index I/O.
-    fn handle_build_series_index_request(&self, region_id: RegionId, mut sender: OptionOutputTx) {
-        let Some(region) = self.regions.writable_region_or(region_id, &mut sender) else {
-            return;
+    fn handle_build_series_index_request(&self, region_id: RegionId, sender: OptionOutputTx) {
+        let region = match self.get_region_for_action(region_id, RegionAction::SeriesIndex) {
+            Ok(region) => region,
+            Err(error) => {
+                sender.send(Err(error));
+                return;
+            }
         };
         if region.version().options.sst_format != Some(crate::sst::FormatType::Narthex) {
             sender.send(
@@ -224,34 +228,15 @@ impl<S> RegionWorkerLoop<S> {
         });
     }
 
-    /// Handles an index build request that is not a retry. Returns true if the state of the
-    /// registered region stopped it before it scheduled every build.
-    pub(crate) async fn handle_rebuild_index(
+    /// Schedules the admitted build against the current files and schema.
+    pub(crate) async fn execute_index_build(
         &mut self,
+        region: MitoRegionRef,
         request: BuildIndexRequest,
         sender: OptionOutputTx,
-    ) -> bool {
-        self.handle_rebuild_index_inner(request, sender, false)
-            .await
-    }
-
-    /// Handles an index build request, a retry if `is_retry`. Returns true if the state of the
-    /// registered region stopped it before it scheduled every build.
-    pub(crate) async fn handle_rebuild_index_inner(
-        &mut self,
-        request: BuildIndexRequest,
-        mut sender: OptionOutputTx,
         is_retry: bool,
     ) -> bool {
         let region_id = request.region_id;
-        // A retry has no caller to try again, so each check of the region's state below that
-        // refuses one keeps it until the region is a writable leader with its Leader lease.
-        let Some(region) = self.regions.writable_region_or(region_id, &mut sender) else {
-            if is_retry {
-                self.keep_index_build_retry(request);
-            }
-            return self.regions.get_region(region_id).is_some();
-        };
         // Staging regions are writable but must not publish indexes.
         if region.should_abort_index() {
             if is_retry {
@@ -381,13 +366,15 @@ impl<S> RegionWorkerLoop<S> {
             return false;
         }
 
-        let file_ids = build_tasks
-            .iter()
-            .map(|(file, _)| file.meta_ref().file_id)
-            .collect::<Vec<_>>();
-        let build_type = request.build_type.clone();
-        // Each task holds a sender and reports at most once, so sends never block.
-        let (tx, mut rx) = mpsc::channel::<Result<IndexBuildOutcome>>(build_tasks.len());
+        // A retry already carries the original waiters. Each task reports at most once.
+        let results = (!is_retry).then(|| {
+            let file_ids = build_tasks
+                .iter()
+                .map(|(file, _)| file.meta_ref().file_id)
+                .collect::<Vec<_>>();
+            let (tx, rx) = mpsc::channel(build_tasks.len());
+            (tx, rx, file_ids)
+        });
         let mut stopped = false;
         for (file_handle, file_meta) in build_tasks {
             debug!(
@@ -408,13 +395,18 @@ impl<S> RegionWorkerLoop<S> {
                 // which the region keeps until it is a writable leader again.
                 if is_retry {
                     self.keep_index_build_retry(request);
+                    return true;
                 }
                 stopped = true;
                 break;
             }
 
             let mut result_senders = request.result_senders.clone();
-            result_senders.push(tx.clone());
+            if let Some((tx, ..)) = &results {
+                result_senders.push(tx.clone());
+            }
+            #[cfg(test)]
+            self.listener.on_index_build_scheduled(result_senders.len());
             let task = self.new_index_build_task(
                 &region,
                 &snapshot,
@@ -433,7 +425,11 @@ impl<S> RegionWorkerLoop<S> {
                     .await;
             }
         }
+        let Some((tx, mut rx, file_ids)) = results else {
+            return stopped;
+        };
         drop(tx);
+        let build_type = request.build_type;
 
         // Wait for all index build tasks to finish and notify the caller.
         common_runtime::spawn_global(async move {
@@ -500,7 +496,7 @@ impl<S> RegionWorkerLoop<S> {
     /// Keeps an index build retry that the state of its region refused until the region is a
     /// writable leader with its Leader lease. Its callers learn now that the build stopped,
     /// rather than wait for the region.
-    fn keep_index_build_retry(&mut self, mut request: BuildIndexRequest) {
+    pub(crate) fn keep_index_build_retry(&mut self, mut request: BuildIndexRequest) {
         for sender in std::mem::take(&mut request.result_senders) {
             let reason = "the region's state refused the retry".to_string();
             let _ = sender.try_send(Ok(IndexBuildOutcome::Aborted(reason)));

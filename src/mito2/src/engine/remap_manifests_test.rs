@@ -1565,3 +1565,50 @@ async fn test_remap_manifests_retry_after_failed_upload() {
         assert_eq!(RegionManifest::decode(&bytes).unwrap(), manifest);
     }
 }
+
+#[rstest::rstest]
+#[case::idle(false)]
+#[case::staged_edit(true)]
+#[tokio::test]
+async fn test_remap_reads_committed_manifest_during_staged_edit(#[case] editing: bool) {
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let source = RegionId::new(1, 1);
+    let target = RegionId::new(1, 2);
+    let create = CreateRequestBuilder::new()
+        .partition_expr_json(Some(range_expr("tag_0", 0, 100).as_json_str().unwrap()))
+        .build();
+    let schema = rows_schema(&create);
+    engine
+        .handle_request(source, RegionRequest::Create(create))
+        .await
+        .unwrap();
+    super::compaction_test::put_and_flush(&engine, source, &schema, 0..3).await;
+    let region = engine.get_region(source).unwrap();
+    let left = range_expr("tag_0", 0, 50).as_json_str().unwrap();
+    let right = range_expr("tag_0", 50, 100).as_json_str().unwrap();
+    let request = RemapManifestsRequest {
+        validate_only: false,
+        use_remap_staging_blob: false,
+        split_phase: None,
+        region_id: source,
+        input_regions: vec![source],
+        region_mapping: [(source, vec![source, target])].into(),
+        new_partition_exprs: [(source, left.clone()), (target, right)].into(),
+    };
+    engine
+        .handle_request(
+            source,
+            RegionRequest::EnterStaging(EnterStagingRequest {
+                partition_directive: StagingPartitionDirective::UpdatePartitionExpr(left),
+            }),
+        )
+        .await
+        .unwrap();
+    let state = editing.then(|| region.begin_edit(true).unwrap());
+    let result = engine.remap_manifests(request).await.unwrap();
+    assert_eq!(result.manifest_paths.len(), 2);
+    if let Some(state) = state {
+        region.finish_operation(state);
+    }
+}

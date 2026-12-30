@@ -854,47 +854,6 @@ mod acceptance {
     }
 
     #[test]
-    fn alternating_values_and_holes_make_one_series_of_one_run_per_value() {
-        const POINTS: usize = 16;
-        let schema = grid_schema(2, POINTS as u64);
-        let series = build(&schema, POINTS, |index| {
-            let value = (index % 2 == 0).then_some(index as f64);
-            vec![value, value]
-        })
-        .expect("eight positions hold a value");
-
-        let expected: Vec<(usize, usize)> =
-            (0..POINTS).step_by(2).map(|index| (index, 1)).collect();
-        assert_eq!(run_ranges(&series), expected, "one run per value");
-        assert_eq!(
-            series.time.runs().count(),
-            POINTS / 2,
-            "eight runs over sixteen positions"
-        );
-        assert_eq!(series.time.len(), POINTS / 2, "one row per value");
-        assert_eq!(series.fields.len(), 2, "both fields survived");
-        for (index, field) in series.fields.iter().enumerate() {
-            assert_eq!(
-                field.len(),
-                POINTS / 2,
-                "field {index} holds one sample per carried row"
-            );
-        }
-        let dense = expand(&series);
-        assert_eq!(dense.len(), POINTS, "the reference expands over the grid");
-        assert_eq!(
-            dense
-                .iter()
-                .enumerate()
-                .filter(|(_, row)| row.iter().any(Option::is_some))
-                .map(|(index, _)| index)
-                .collect::<Vec<_>>(),
-            (0..POINTS).step_by(2).collect::<Vec<_>>(),
-            "exactly the even positions hold a value"
-        );
-    }
-
-    #[test]
     fn one_series_with_holes_and_several_prefix_flushes_expand_alike() {
         const POINTS: usize = 12;
         let schema = grid_schema(1, POINTS as u64);

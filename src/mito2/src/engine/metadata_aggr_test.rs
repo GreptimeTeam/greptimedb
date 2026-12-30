@@ -2356,6 +2356,10 @@ impl RegionScanner for CountingScanner {
         self.inner.add_dyn_filter_to_predicate(filter_exprs)
     }
 
+    fn dyn_filters(&self) -> Vec<Arc<dyn datafusion::physical_plan::PhysicalExpr>> {
+        self.inner.dyn_filters()
+    }
+
     fn reset_state(&mut self) {
         self.inner.reset_state();
     }
@@ -4236,6 +4240,45 @@ async fn test_metadata_aggr_counts_term_postings() {
         .await
         .unwrap();
     let key = IndexKey::new(region_id, file.file_id().file_id(), FileType::Parquet);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !write_cache.file_cache().contains_key(&key) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // A footer read for metadata only, such as the evidence of a count, warms
+    // the metadata cache too; the next read of the file downloads it.
+    let write_cache = env
+        .create_write_cache_from_path(
+            &env.data_home().join("refill_footer").display().to_string(),
+            ReadableSize::mb(32),
+        )
+        .await;
+    let cold = CacheStrategy::EnableAll(Arc::new(
+        CacheManager::builder()
+            .sst_meta_cache_size(1 << 20)
+            .write_cache(Some(write_cache.clone()))
+            .build(),
+    ));
+    let fresh = FileHandle::new(file.meta_ref().clone(), file.file_purger());
+    region
+        .access_layer
+        .read_sst(fresh.clone())
+        .cache(cold.clone())
+        .read_statistics()
+        .await
+        .unwrap();
+    assert!(!write_cache.file_cache().contains_key(&key));
+    region
+        .access_layer
+        .read_sst(fresh)
+        .cache(cold)
+        .build()
+        .await
+        .unwrap()
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         while !write_cache.file_cache().contains_key(&key) {
             tokio::time::sleep(Duration::from_millis(10)).await;

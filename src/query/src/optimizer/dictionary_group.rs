@@ -43,6 +43,7 @@ use datafusion_physical_expr::expressions::{CastExpr, Column as PhysicalColumn, 
 use datafusion_physical_expr::{EquivalenceProperties, PhysicalExpr, ScalarFunctionExpr};
 use datatypes::extension::json::is_json2_extension_type;
 use datatypes::schema::STRING_DICTIONARY_TYPE;
+use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use store_api::region_engine::DictionaryCountBatch;
 use table::table::scan::RegionScanExec;
@@ -369,8 +370,6 @@ impl ExecutionPlan for PositionCountExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
-        let key = self.key.expr.clone();
-        let schema = self.schema();
         let reservation = MemoryConsumer::new(format!("PositionCountExec[{partition}]"))
             .register(context.memory_pool());
         let counts = self
@@ -379,7 +378,7 @@ impl ExecutionPlan for PositionCountExec {
             .and_then(|scan| {
                 scan.scan_dictionary_counts(self.key.path.clone(), partition, &context)
             });
-        let mut input = match counts {
+        let input = match counts {
             Some(stream) => stream
                 .map_err(|e| datafusion_common::DataFusionError::External(Box::new(e)))
                 .boxed(),
@@ -389,6 +388,23 @@ impl ExecutionPlan for PositionCountExec {
                 .map_ok(DictionaryCountBatch::Rows)
                 .boxed(),
         };
+        Ok(Self::count_stream(
+            input,
+            self.key.expr.clone(),
+            self.schema(),
+            reservation,
+        ))
+    }
+}
+
+impl PositionCountExec {
+    fn count_stream(
+        mut input: BoxStream<'static, Result<DictionaryCountBatch>>,
+        key: Arc<dyn PhysicalExpr>,
+        schema: SchemaRef,
+        reservation: MemoryReservation,
+    ) -> SendableRecordBatchStream {
+        let output_schema = schema.clone();
         let stream = try_stream! {
             let mut totals = Totals::new();
             while let Some(item) = input.try_next().await? {
@@ -412,8 +428,11 @@ impl ExecutionPlan for PositionCountExec {
                     DictionaryCountBatch::Counts(counts) => {
                         let bytes = counts.iter().filter_map(|(key, _)| key.as_ref()).map(String::len).sum();
                         if !reserve_groups(counts.len(), bytes, &totals, &reservation) {
-                            // These counts already fit in one storage batch. Forward them
-                            // to the final aggregate without growing the partition tree.
+                            // Make room for later batches to aggregate locally.
+                            if !totals.is_empty() {
+                                yield emit_counts(&schema, &mut totals)?;
+                                reservation.free();
+                            }
                             yield count_batch(&schema, counts.iter().map(|(k, n)| (k.as_deref(), *n)))?;
                             continue;
                         }
@@ -431,10 +450,7 @@ impl ExecutionPlan for PositionCountExec {
                 yield emit_counts(&schema, &mut totals)?;
             }
         };
-        Ok(Box::pin(RecordBatchStreamAdapter::new(
-            self.schema(),
-            stream,
-        )))
+        Box::pin(RecordBatchStreamAdapter::new(output_schema, stream))
     }
 }
 
@@ -781,6 +797,36 @@ mod tests {
         assert_eq!(rows.num_rows(), 1);
         assert_eq!(rows.column(0).as_string::<i32>().value(0), value);
         assert_eq!(rows.column(1).as_ref(), &Int64Array::from(vec![8192]));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_counts_resume_aggregation_after_flush() -> Result<()> {
+        // Each batch fits alone, but the first two exceed the key budget together.
+        let large = "a".repeat(200 * 1024);
+        let repeated = "b".repeat(64 * 1024);
+        let input = [&large, &repeated, &repeated, &repeated]
+            .map(|key| Ok(DictionaryCountBatch::Counts(vec![(Some(key.clone()), 1)])));
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+        let mut stream = PositionCountExec::count_stream(
+            futures::stream::iter(input).boxed(),
+            Arc::new(PhysicalColumn::new("key", 0)),
+            output_schema(DataType::Utf8),
+            MemoryConsumer::new("test").register(&pool),
+        );
+
+        let mut partials = Vec::new();
+        while let Some(batch) = stream.try_next().await? {
+            let keys = batch.column(0).as_string::<i32>();
+            let counts = batch.column(1).as_primitive::<Int64Type>();
+            for row in 0..batch.num_rows() {
+                partials.push((keys.value(row).len(), counts.value(row)));
+            }
+        }
+        assert_eq!(
+            partials,
+            [(large.len(), 1), (repeated.len(), 1), (repeated.len(), 2)]
+        );
         Ok(())
     }
 

@@ -354,8 +354,6 @@ pub struct ParquetReaderBuilder {
     /// internal columns. See [Self::skip_fixed_columns].
     fixed_columns_mapper: Option<Arc<FlatProjectionMapper>>,
     proven_rows: Option<ProvenRows>,
-    /// Whether an earlier read of the footer missed the metadata cache.
-    footer_cache_miss: bool,
     /// Remote-cache settings of the scan that opened this reader.
     #[cfg(feature = "enterprise")]
     remote_read: Option<Arc<RemoteReadContext>>,
@@ -398,7 +396,6 @@ impl ParquetReaderBuilder {
             batch_size: DEFAULT_READ_BATCH_SIZE,
             fixed_columns_mapper: None,
             proven_rows: None,
-            footer_cache_miss: false,
             #[cfg(feature = "enterprise")]
             remote_read: None,
         }
@@ -408,15 +405,6 @@ impl ParquetReaderBuilder {
     #[must_use]
     pub(crate) fn proven_rows(mut self, rows: Option<ProvenRows>) -> Self {
         self.proven_rows = rows;
-        self
-    }
-
-    /// Downloads the file in the background, as a miss of the reader's own
-    /// footer read would, if an earlier footer read that warmed the metadata
-    /// cache missed it.
-    #[must_use]
-    pub(crate) fn footer_cache_miss(mut self, miss: bool) -> Self {
-        self.footer_cache_miss = miss;
         self
     }
 
@@ -621,7 +609,7 @@ impl ParquetReaderBuilder {
         } else {
             self.page_index_policy
         };
-        let (sst_meta, mut cache_miss) = self
+        let sst_meta = self
             .read_parquet_metadata_with_footer(
                 &file_path,
                 file_size,
@@ -630,7 +618,6 @@ impl ParquetReaderBuilder {
                 footer.as_mut(),
             )
             .await?;
-        cache_miss |= self.footer_cache_miss;
         let mut parquet_meta = sst_meta.parquet_metadata();
         let mut parquet_metadata_size = sst_meta.parquet_metadata_size();
         let region_meta = sst_meta.region_metadata();
@@ -824,7 +811,7 @@ impl ParquetReaderBuilder {
                 || matches!(self.proven_rows, Some(ProvenRows::TimeTopK(_)))
                 || has_row_level_selection(&selection, &parquet_meta))
         {
-            let (sst_meta, page_index_cache_miss) = self
+            let sst_meta = self
                 .read_parquet_metadata_with_footer(
                     &file_path,
                     file_size,
@@ -835,7 +822,6 @@ impl ParquetReaderBuilder {
                 .await?;
             parquet_meta = sst_meta.parquet_metadata();
             parquet_metadata_size = sst_meta.parquet_metadata_size();
-            cache_miss |= page_index_cache_miss;
         }
 
         drop(footer);
@@ -859,10 +845,11 @@ impl ParquetReaderBuilder {
         } else {
             None
         };
-        let refill_on_metadata_miss = cache_miss && !selection.is_empty();
+        let refill_on_metadata_miss =
+            !selection.is_empty() && self.cache_strategy.downloads_in_background();
         #[cfg(feature = "enterprise")]
         let refill_on_metadata_miss = refill_on_metadata_miss && local_refill.is_none();
-        if refill_on_metadata_miss {
+        if refill_on_metadata_miss && self.file_handle.take_metadata_miss() {
             use crate::cache::file_cache::{FileType, IndexKey};
             let index_key = IndexKey::new(
                 self.file_handle.region_id(),
@@ -1080,12 +1067,6 @@ impl ParquetReaderBuilder {
     /// row group statistics. Uses the same metadata caches as scans and skips
     /// the page index unless `page_index_policy` asks for it.
     pub(crate) async fn read_statistics(&self) -> Result<Arc<CachedSstMeta>> {
-        Ok(self.read_statistics_with_miss().await?.0)
-    }
-
-    /// Like [Self::read_statistics], also returning whether the read missed
-    /// the metadata cache.
-    pub(crate) async fn read_statistics_with_miss(&self) -> Result<(Arc<CachedSstMeta>, bool)> {
         let file_path = self.file_handle.file_path(&self.table_dir, self.path_type);
         let file_size = self.file_handle.meta_ref().file_size;
         let mut metrics = MetadataCacheMetrics::default();
@@ -1094,14 +1075,13 @@ impl ParquetReaderBuilder {
     }
 
     /// Reads parquet metadata of specific file.
-    /// Returns (fused metadata, cache_miss_flag).
     pub(crate) async fn read_parquet_metadata(
         &self,
         file_path: &str,
         file_size: u64,
         cache_metrics: &mut MetadataCacheMetrics,
         page_index_policy: PageIndexPolicy,
-    ) -> Result<(Arc<CachedSstMeta>, bool)> {
+    ) -> Result<Arc<CachedSstMeta>> {
         self.read_parquet_metadata_with_footer(
             file_path,
             file_size,
@@ -1119,7 +1099,7 @@ impl ParquetReaderBuilder {
         cache_metrics: &mut MetadataCacheMetrics,
         page_index_policy: PageIndexPolicy,
         footer: Option<&mut FooterReads>,
-    ) -> Result<(Arc<CachedSstMeta>, bool)> {
+    ) -> Result<Arc<CachedSstMeta>> {
         let start = Instant::now();
         let _t = READ_STAGE_ELAPSED
             .with_label_values(&["read_parquet_metadata"])
@@ -1131,7 +1111,7 @@ impl ParquetReaderBuilder {
             .await;
         if let SstMetaObservation::Decoded(metadata) = observation {
             cache_metrics.metadata_load_cost += start.elapsed();
-            return Ok((metadata, false));
+            return Ok(metadata);
         }
 
         let mut loader_metrics = MetadataCacheMetrics::default();
@@ -1168,7 +1148,14 @@ impl ParquetReaderBuilder {
         cache_metrics.num_reads += loader_metrics.num_reads;
         cache_metrics.bytes_read += loader_metrics.bytes_read;
         cache_metrics.metadata_load_cost += start.elapsed();
-        result
+        // Index builds read with caches disabled, so their misses say nothing
+        // about the metadata cache.
+        if let Ok((_, true)) = &result
+            && !matches!(self.cache_strategy, CacheStrategy::Disabled)
+        {
+            self.file_handle.mark_metadata_miss();
+        }
+        result.map(|(metadata, _)| metadata)
     }
 
     async fn read_parquet_metadata_inner(
@@ -1566,7 +1553,9 @@ impl ParquetReaderBuilder {
         };
         for index_applier in appliers.iter().flatten() {
             // Filter out index requests incompatible with this SST.
-            let Some(requests) = index_applier.compatible_requests_for_sst(sst_metadata) else {
+            let Some(requests) = index_applier
+                .compatible_requests_for_sst(sst_metadata, self.file_handle.meta_ref())
+            else {
                 continue;
             };
             let predicate_key = PredicateKey::new_fulltext(requests.clone());
@@ -3673,8 +3662,9 @@ mod tests {
                 .map(|(_, metrics)| metrics.num_reads)
                 .sum::<usize>()
         );
+        assert!(!handle.take_metadata_miss());
         for (result, metrics) in results {
-            assert!(!result.unwrap().1);
+            result.unwrap();
             assert_eq!(0, metrics.mem_cache_hit);
             assert_eq!(1, metrics.file_cache_hit);
             assert_eq!(0, metrics.cache_miss);
@@ -3769,6 +3759,7 @@ mod tests {
                                         None,
                                     )
                                     .await
+                                    .map(|(metadata, _)| metadata)
                             };
                             (result.unwrap(), metrics)
                         })
@@ -3791,21 +3782,19 @@ mod tests {
                     expected_reads,
                     results.iter().map(|(_, m)| m.num_reads).sum::<usize>()
                 );
-                for ((value, miss), request_metrics) in &results {
+                // Only the coalesced path marks the file; the baseline reads below it.
+                assert_eq!(coalesce, file_handle.take_metadata_miss());
+                for (value, request_metrics) in &results {
                     assert_eq!(1, request_metrics.cache_miss);
                     assert_eq!(0, request_metrics.mem_cache_hit);
                     assert_eq!(0, request_metrics.file_cache_hit);
-                    assert!(
-                        *miss,
-                        "each request must preserve background-download eligibility"
-                    );
                     assert_eq!(3, value.parquet_metadata().file_metadata().num_rows());
                     if coalesce {
-                        assert!(Arc::ptr_eq(value, &results[0].0.0));
+                        assert!(Arc::ptr_eq(value, &results[0].0));
                     }
                 }
                 let mut warm_metrics = MetadataCacheMetrics::default();
-                let (_, miss) = tokio::time::timeout(
+                tokio::time::timeout(
                     Duration::from_secs(5),
                     builder.read_parquet_metadata(
                         &file_path,
@@ -3817,7 +3806,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-                assert!(!miss);
+                assert!(!file_handle.take_metadata_miss());
                 assert_eq!(1, warm_metrics.mem_cache_hit);
                 assert_eq!(0, warm_metrics.cache_miss);
                 assert_eq!(0, warm_metrics.num_reads);

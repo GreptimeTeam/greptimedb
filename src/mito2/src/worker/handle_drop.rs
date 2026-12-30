@@ -31,8 +31,8 @@ use tokio::time::sleep;
 use crate::cache::CacheManagerRef;
 use crate::engine::region_hook::RegionHookRef;
 use crate::error::{OpenDalSnafu, Result};
-use crate::region::{MitoRegionRef, RegionMapRef};
-use crate::request::{DdlRequest, OptionOutputTx};
+use crate::region::{MitoRegionRef, RegionAction, RegionMapRef};
+use crate::request::OptionOutputTx;
 use crate::sst::index::intermediate::IntermediateManager;
 use crate::worker::{DROPPING_MARKER_FILE, RegionWorkerLoop};
 
@@ -49,25 +49,12 @@ where
         req: RegionDropRequest,
         sender: OptionOutputTx,
     ) {
-        let region = match self.regions.writable_region(region_id) {
+        let region = match self.get_region_for_action(region_id, RegionAction::Drop) {
             Ok(region) => region,
             Err(e) => {
                 sender.send(Err(e));
                 return;
             }
-        };
-
-        let (sender, req) = match self.flush_scheduler.try_cancel_and_add_ddl(
-            region_id,
-            sender,
-            req,
-            DdlRequest::Drop,
-        ) {
-            Ok(()) => {
-                self.listener.on_flush_cancel_requested(region_id);
-                return;
-            }
-            Err(request) => request,
         };
 
         let result = self.drop_region(region, req.partial_drop).await;
@@ -222,9 +209,11 @@ where
 
     /// Cleans runtime state for a region that is no longer available to serve requests.
     pub(crate) async fn cleanup_dropped_region_runtime_state(&mut self, region_id: RegionId) {
-        // A successful flush may hand off DROP before queued ALTERs and edits resume.
+        for close in self.request_queue.take_closes(region_id) {
+            close.sender.send(Ok(0));
+        }
         // Reject their waiters here because the removed region has no next turn.
-        self.reject_region_requests_as_not_found(region_id);
+        self.retire_region_requests(region_id);
         // Notifies flush scheduler.
         self.flush_scheduler.on_region_dropped(region_id);
         // Notifies compaction scheduler.

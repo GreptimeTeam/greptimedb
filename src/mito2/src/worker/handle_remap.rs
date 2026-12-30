@@ -36,7 +36,7 @@ use crate::manifest::manager::RegionManifestManager;
 use crate::manifest::storage::manifest_dir;
 use crate::manifest::storage::staging::{StagingBlobStorage, staging_blob_path};
 use crate::manifest::storage::utils::CHUNK_SIZE;
-use crate::region::{MitoRegionRef, RegionMetadataLoader, SplitBase, SplitExport};
+use crate::region::{MitoRegionRef, RegionAction, RegionMetadataLoader, SplitBase, SplitExport};
 use crate::remap_manifest::{
     RemapManifest, StagingManifests, ensure_split_source, is_split_target_set, split_delta,
     split_targets,
@@ -113,7 +113,7 @@ impl<S> RegionWorkerLoop<S> {
             return;
         }
 
-        let region = match self.regions.staging_region(region_id) {
+        let region = match self.get_region_for_action(region_id, RegionAction::Remap) {
             Ok(region) => region,
             Err(e) => {
                 let _ = sender.send(Err(e));
@@ -192,7 +192,7 @@ impl<S> RegionWorkerLoop<S> {
         region_id: RegionId,
         targets: HashMap<RegionId, PartitionExpr>,
     ) -> Result<SplitExportFuture> {
-        let region = self.regions.writable_non_staging_region(region_id)?;
+        let region = self.get_region_for_action(region_id, RegionAction::SplitBase)?;
         ensure!(
             region.version().options.sst_format != Some(FormatType::Narthex),
             InvalidRequestSnafu {
@@ -222,7 +222,7 @@ impl<S> RegionWorkerLoop<S> {
         region_id: RegionId,
         targets: &HashMap<RegionId, PartitionExpr>,
     ) -> Result<SplitExportFuture> {
-        let region = self.regions.staging_region(region_id)?;
+        let region = self.get_region_for_action(region_id, RegionAction::SplitDelta)?;
         let (export, base) = region.split_export_for_delta(targets)?;
         // Like a base, a delta that still runs answers no other request.
         let delta = export.delta_paths.clone().try_lock_owned();

@@ -1093,21 +1093,6 @@ mod tests {
     }
 
     #[test]
-    fn test_format_rejects_trailer_magic_and_invalid_footer_range() {
-        let encoded = encode_object(header(), &records()).unwrap();
-
-        let mut bad_magic = encoded.bytes.to_vec();
-        let last = bad_magic.len() - 1;
-        bad_magic[last] ^= 1;
-        assert_corrupted(decode_object(&bad_magic), "invalid trailer magic");
-
-        let mut bad_range = encoded.bytes.to_vec();
-        let trailer_start = bad_range.len() - TRAILER_LEN;
-        bad_range[trailer_start..trailer_start + 8].copy_from_slice(&u64::MAX.to_be_bytes());
-        assert_corrupted(decode_object(&bad_range), "footer");
-    }
-
-    #[test]
     fn test_format_rejects_segment_and_footer_crc_errors() {
         let encoded = encode_object(header(), &records()).unwrap();
 

@@ -1512,11 +1512,9 @@ impl Write for SuffixFailWriter {
     }
 }
 
-#[tokio::test]
-async fn test_failed_drop_keeps_staging_session() {
-    let fail = Arc::new(AtomicBool::new(true));
-    let writer_flag = fail.clone();
-    let mock_layer = MockLayerBuilder::default()
+/// Injects failures only for drop marker writes while the flag is set.
+pub(crate) fn drop_marker_failure_layer(writer_flag: Arc<AtomicBool>) -> MockLayer {
+    MockLayerBuilder::default()
         .writer_factory(Arc::new(move |path, _args, inner| {
             Box::new(SuffixFailWriter {
                 path: path.to_string(),
@@ -1526,7 +1524,13 @@ async fn test_failed_drop_keeps_staging_session() {
             })
         }))
         .build()
-        .unwrap();
+        .unwrap()
+}
+
+#[tokio::test]
+async fn test_failed_drop_keeps_staging_session() {
+    let fail = Arc::new(AtomicBool::new(true));
+    let mock_layer = drop_marker_failure_layer(fail.clone());
     let mut env = TestEnv::new().await.with_mock_layer(mock_layer);
     let engine = env.create_engine(MitoConfig::default()).await;
     let region_id = RegionId::new(1024, 2);
@@ -2683,7 +2687,7 @@ async fn test_writes_wait_while_staging_ends(#[case] downgrade: bool) {
     region
         .manifest_ctx
         .leave_ending_staging(region_id, started, &Ok::<(), Error>(()));
-    send_staging_ended(&engine, region_id).await;
+    send_staging_ended(&engine, &region).await;
 
     // The drained write sees the state that the end of staging left: a downgrade refuses it.
     let result = put.await.unwrap();
@@ -2722,7 +2726,7 @@ async fn test_writes_after_staging_ends_wait_for_stalled_writes() {
     };
     let delete = tokio::spawn(async move { delete_rows(&delete_engine, region_id, rows).await });
     wait_for_stalls(&listener, 2).await;
-    send_staging_ended(&engine, region_id).await;
+    send_staging_ended(&engine, &region).await;
     put.await.unwrap();
     delete.await.unwrap();
 
@@ -2756,11 +2760,60 @@ async fn test_bulk_writes_after_staging_ends_wait_for_stalled_writes() {
     let second = bulk_insert(5);
     wait_for_stalls(&listener, 2).await;
     assert!(region.version().memtables.is_empty());
-    send_staging_ended(&engine, region_id).await;
+    send_staging_ended(&engine, &region).await;
     first.await.unwrap().unwrap();
     second.await.unwrap().unwrap();
 
     assert_eq!(5, count_rows(&engine, region_id).await);
+}
+
+#[tokio::test]
+async fn test_staging_drain_is_scoped_to_region_instance() {
+    let mut env = TestEnv::new().await;
+    let listener = Arc::new(CountingStallListener::default());
+    let engine = env
+        .create_engine_with(MitoConfig::default(), None, Some(listener.clone()), None)
+        .await;
+    let region_id = RegionId::new(1024, 0);
+    let (schema, table_dir) = create_staging_region(&engine, region_id).await;
+    let start_write = |region: &MitoRegionRef| {
+        let started = region.manifest_ctx.begin_ending_staging(region_id).unwrap();
+        let engine = engine.clone();
+        let request = RegionRequest::BulkInserts(build_bulk_insert_request(region_id, 3));
+        let write = tokio::spawn(async move { engine.handle_request(region_id, request).await });
+        (started, write)
+    };
+
+    // Close after releasing the manifest lock but before notifying the worker.
+    let old = engine.get_region(region_id).unwrap();
+    let (started, first) = start_write(&old);
+    wait_for_stalls(&listener, 1).await;
+    old.manifest_ctx
+        .leave_ending_staging(region_id, started, &Ok::<(), Error>(()));
+    reopen_region(&engine, region_id, table_dir, true, HashMap::new()).await;
+    assert_eq!(
+        StatusCode::RegionNotFound,
+        first.await.unwrap().unwrap_err().status_code()
+    );
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        put_range(&engine, region_id, &schema, (3, 6)),
+    )
+    .await
+    .expect("the reopened region inherited the old staging drain");
+
+    enter_staging(&engine, region_id).await;
+    let current = engine.get_region(region_id).unwrap();
+    let (started, second) = start_write(&current);
+    wait_for_stalls(&listener, 2).await;
+    current
+        .manifest_ctx
+        .leave_ending_staging(region_id, started, &Ok::<(), Error>(()));
+    send_staging_ended(&engine, &old).await;
+    assert!(current.version().memtables.is_empty());
+    send_staging_ended(&engine, &current).await;
+    second.await.unwrap().unwrap();
+    assert_eq!(6, count_rows(&engine, region_id).await);
 }
 
 /// Waits until the engine of `listener` has stalled writes `n` times.
@@ -2771,7 +2824,8 @@ async fn wait_for_stalls(listener: &CountingStallListener, n: usize) {
 }
 
 /// Has the worker handle the writes it stalled while the region was ending staging.
-async fn send_staging_ended(engine: &MitoEngine, region_id: RegionId) {
+async fn send_staging_ended(engine: &MitoEngine, region: &MitoRegionRef) {
+    let region_id = region.region_id;
     let (drained, wait) = tokio::sync::oneshot::channel();
     engine
         .inner
@@ -2780,7 +2834,7 @@ async fn send_staging_ended(engine: &MitoEngine, region_id: RegionId) {
             region_id,
             WorkerRequest::Background {
                 region_id,
-                notify: BackgroundNotify::StagingEnded(drained),
+                notify: BackgroundNotify::StagingEnded(region.manifest_ctx.clone(), drained),
             },
         )
         .await

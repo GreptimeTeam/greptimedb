@@ -2,12 +2,12 @@
 -- SQLNESS PROTOCOL MYSQL
 SELECT procedure_state();
 
-Failed to parse query result, err: MySqlError { ERROR 1815 (HY000): (EngineExecuteQuery): Execution error: Invalid function args: No procedure ID has been returned in this session; pass an explicit procedure ID }
+Failed to parse query result, err: MySqlError { ERROR 1210 (HY000): (InvalidArguments): Invalid function args: No procedure ID has been returned in this session; pass an explicit procedure ID }
 
 -- SQLNESS PROTOCOL POSTGRES
 SELECT procedure_state();
 
-Failed to execute query, encountered: Error { kind: Db, cause: Some(DbError { severity: "ERROR", parsed_severity: None, code: SqlState(EP0000), message: "Execution error: Invalid function args: No procedure ID has been returned in this session; pass an explicit procedure ID", detail: None, hint: None, position: None, where_: None, schema: None, table: None, column: None, datatype: None, constraint: None, file: None, line: None, routine: None }) }
+Failed to execute query, encountered: Error { kind: Db, cause: Some(DbError { severity: "ERROR", parsed_severity: None, code: SqlState(E22023), message: "Invalid function args: No procedure ID has been returned in this session; pass an explicit procedure ID", detail: None, hint: None, position: None, where_: None, schema: None, table: None, column: None, datatype: None, constraint: None, file: None, line: None, routine: None }) }
 
 CREATE TABLE procedure_state_session (ts TIMESTAMP TIME INDEX);
 
@@ -22,7 +22,7 @@ affected_rows: 0
 -- SQLNESS PROTOCOL MYSQL
 SELECT procedure_state();
 
-Failed to parse query result, err: MySqlError { ERROR 1815 (HY000): (EngineExecuteQuery): Execution error: Invalid function args: No procedure ID has been returned in this session; pass an explicit procedure ID }
+Failed to parse query result, err: MySqlError { ERROR 1210 (HY000): (InvalidArguments): Invalid function args: No procedure ID has been returned in this session; pass an explicit procedure ID }
 
 -- SQLNESS PROTOCOL POSTGRES
 TRUNCATE TABLE procedure_state_session WITH (wait=true);
@@ -32,7 +32,7 @@ Affected Rows: 0
 -- SQLNESS PROTOCOL POSTGRES
 SELECT procedure_state();
 
-Failed to execute query, encountered: Error { kind: Db, cause: Some(DbError { severity: "ERROR", parsed_severity: None, code: SqlState(EP0000), message: "Execution error: Invalid function args: No procedure ID has been returned in this session; pass an explicit procedure ID", detail: None, hint: None, position: None, where_: None, schema: None, table: None, column: None, datatype: None, constraint: None, file: None, line: None, routine: None }) }
+Failed to execute query, encountered: Error { kind: Db, cause: Some(DbError { severity: "ERROR", parsed_severity: None, code: SqlState(E22023), message: "Invalid function args: No procedure ID has been returned in this session; pass an explicit procedure ID", detail: None, hint: None, position: None, where_: None, schema: None, table: None, column: None, datatype: None, constraint: None, file: None, line: None, routine: None }) }
 
 -- Synchronous DDL preserves the ID returned by the previous request.
 -- SQLNESS PROTOCOL MYSQL
@@ -63,7 +63,7 @@ SELECT procedure_state() IN ('{"status":"Running"}', '{"status":"Done"}') AS has
 -- SQLNESS PROTOCOL POSTGRES
 SELECT procedure_state();
 
-Failed to execute query, encountered: Error { kind: Db, cause: Some(DbError { severity: "ERROR", parsed_severity: None, code: SqlState(EP0000), message: "Execution error: Invalid function args: No procedure ID has been returned in this session; pass an explicit procedure ID", detail: None, hint: None, position: None, where_: None, schema: None, table: None, column: None, datatype: None, constraint: None, file: None, line: None, routine: None }) }
+Failed to execute query, encountered: Error { kind: Db, cause: Some(DbError { severity: "ERROR", parsed_severity: None, code: SqlState(E22023), message: "Invalid function args: No procedure ID has been returned in this session; pass an explicit procedure ID", detail: None, hint: None, position: None, where_: None, schema: None, table: None, column: None, datatype: None, constraint: None, file: None, line: None, routine: None }) }
 
 -- SQLNESS PROTOCOL POSTGRES
 -- SQLNESS REPLACE [0-9a-f]{8}-[0-9a-f-]{27} PROC_ID

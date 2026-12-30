@@ -66,8 +66,8 @@ use crate::region::options::{IndexOptions, MergeMode, RegionOptions};
 use crate::region::version::{VersionControlData, VersionControlRef, VersionRef};
 use crate::region::{ManifestContextRef, MitoRegion, parse_partition_expr};
 use crate::request::{
-    BackgroundNotify, DdlRequest, FlushFailed, FlushFinished, OnFailure, OptionOutputTx, OutputTx,
-    SenderBulkRequest, SenderDdlRequest, SenderWriteRequest, WorkerRequest, WorkerRequestWithTime,
+    BackgroundNotify, DdlWaiter, FlushFailed, FlushFinished, OnFailure, OptionOutputTx, OutputTx,
+    SenderBulkRequest, SenderWriteRequest, WorkerRequest, WorkerRequestWithTime,
 };
 use crate::schedule::CancellableTaskState;
 use crate::schedule::scheduler::{Job, SchedulerRef};
@@ -513,6 +513,7 @@ impl RegionFlushTask {
                     .map(|(mem, _)| mem.id())
                     .collect();
                 let flush_finished = FlushFinished {
+                    origin: self.manifest_ctx.clone(),
                     region_id: self.region_id,
                     flush_reason: self.reason,
                     // The last entry has been flushed.
@@ -531,6 +532,7 @@ impl RegionFlushTask {
             Err(e) => {
                 let err = Arc::new(e);
                 let failed = FlushFailed {
+                    origin: self.manifest_ctx.clone(),
                     err: err.clone(),
                     senders: std::mem::take(&mut self.senders),
                 };
@@ -2073,7 +2075,7 @@ impl FlushScheduler {
 
         // If current region has flush status, merge the task.
         if let Some(flush_status) = self.region_status.get_mut(&region_id) {
-            if flush_status.has_pending_lifecycle_ddl() {
+            if flush_status.drop_pending || flush_status.has_pending_lifecycle_ddl() {
                 task.on_failure(Arc::new(FlushCancelledSnafu.build()));
                 return Ok(());
             }
@@ -2102,7 +2104,7 @@ impl FlushScheduler {
         &mut self,
         region_id: RegionId,
     ) -> Option<(
-        Vec<SenderDdlRequest>,
+        Vec<DdlWaiter>,
         Vec<SenderWriteRequest>,
         Vec<SenderBulkRequest>,
     )> {
@@ -2117,7 +2119,7 @@ impl FlushScheduler {
             );
             let flush_status = self.region_status.remove(&region_id).unwrap();
             return Some((
-                flush_status.pending_ddls,
+                flush_status.ddl_waiters,
                 flush_status.pending_writes,
                 flush_status.pending_bulk_writes,
             ));
@@ -2138,7 +2140,7 @@ impl FlushScheduler {
             // Safety: The flush status must exist.
             let flush_status = self.region_status.remove(&region_id).unwrap();
             return Some((
-                flush_status.pending_ddls,
+                flush_status.ddl_waiters,
                 flush_status.pending_writes,
                 flush_status.pending_bulk_writes,
             ));
@@ -2169,13 +2171,12 @@ impl FlushScheduler {
 
     /// Notifies the scheduler that the flush job failed.
     ///
-    /// Returns pending drop and truncate requests in their original order. All other pending
-    /// requests are failed with `err`.
+    /// Returns waiters that must revalidate their operation after a cancellation.
     pub(crate) fn on_flush_failed(
         &mut self,
         region_id: RegionId,
         err: Arc<Error>,
-    ) -> Vec<SenderDdlRequest> {
+    ) -> Vec<DdlWaiter> {
         if matches!(err.as_ref(), Error::FlushCancelled { .. }) {
             info!("Region {} flush was cancelled", region_id);
         } else {
@@ -2191,29 +2192,20 @@ impl FlushScheduler {
         flush_status.on_failure(err)
     }
 
-    /// Cancels the running flush and queues its dependent lifecycle DDL atomically.
-    pub(crate) fn try_cancel_and_add_ddl<T>(
-        &mut self,
-        region_id: RegionId,
-        sender: OptionOutputTx,
-        request: T,
-        into_ddl_request: impl FnOnce(T) -> DdlRequest,
-    ) -> std::result::Result<(), (OptionOutputTx, T)> {
+    /// A drop stays with the worker while this flush crosses its terminal boundary.
+    pub(crate) fn cancel_for_drop(&mut self, region_id: RegionId) -> bool {
         let Some(status) = self.region_status.get_mut(&region_id) else {
-            return Err((sender, request));
+            return false;
         };
-
-        let cancel_result = status.state.request_cancel();
-        debug!(
-            "Requested flush cancellation for region {}, result: {:?}",
-            region_id, cancel_result
-        );
-        status.pending_ddls.push(SenderDdlRequest {
-            region_id,
-            sender,
-            request: into_ddl_request(request),
-        });
-        Ok(())
+        if status.drop_pending {
+            return false;
+        }
+        status.drop_pending = true;
+        status.state.request_cancel();
+        if let Some(mut task) = status.pending_task.take() {
+            task.on_failure(Arc::new(FlushCancelledSnafu.build()));
+        }
+        true
     }
 
     /// Notifies the scheduler that the region is dropped.
@@ -2251,13 +2243,16 @@ impl FlushScheduler {
         flush_status.fail_all(err);
     }
 
-    /// Add ddl request to pending queue.
-    ///
-    /// # Panics
-    /// Panics if region didn't request flush.
-    pub(crate) fn add_ddl_request_to_pending(&mut self, request: SenderDdlRequest) {
-        let status = self.region_status.get_mut(&request.region_id).unwrap();
-        status.pending_ddls.push(request);
+    /// Truncate cancels the flush. Other DDLs wait for it to complete.
+    pub(crate) fn add_ddl_waiter(&mut self, waiter: DdlWaiter) {
+        let Some(status) = self.region_status.get_mut(&waiter.region_id) else {
+            waiter.resume();
+            return;
+        };
+        if waiter.cancels_flush() {
+            status.state.request_cancel();
+        }
+        status.ddl_waiters.push(waiter);
     }
 
     /// Add write request to pending queue.
@@ -2281,16 +2276,6 @@ impl FlushScheduler {
         status.pending_bulk_writes.push(request);
     }
 
-    /// Whether staging is waiting for its memtables to flush.
-    pub(crate) fn has_pending_enter_staging(&self, region_id: RegionId) -> bool {
-        self.region_status.get(&region_id).is_some_and(|status| {
-            status
-                .pending_ddls
-                .iter()
-                .any(|ddl| matches!(ddl.request, DdlRequest::EnterStaging(_)))
-        })
-    }
-
     /// Returns true if the region has a close-time flush.
     pub(crate) fn has_close_time_flush(&self, region_id: RegionId) -> bool {
         self.region_status
@@ -2299,10 +2284,10 @@ impl FlushScheduler {
     }
 
     /// Returns true if the region has pending DDLs or a close-time flush.
-    pub(crate) fn has_pending_ddls(&self, region_id: RegionId) -> bool {
+    pub(crate) fn has_ddl_waiters(&self, region_id: RegionId) -> bool {
         self.region_status
             .get(&region_id)
-            .map(|status| !status.pending_ddls.is_empty() || status.closing)
+            .map(|status| !status.ddl_waiters.is_empty() || status.closing)
             .unwrap_or(false)
     }
 }
@@ -2328,10 +2313,12 @@ struct FlushStatus {
     state: CancellableTaskState,
     /// Task waiting for next flush.
     pending_task: Option<RegionFlushTask>,
+    /// Whether a pending drop prevents another flush.
+    drop_pending: bool,
     /// Whether a close-time flush is in progress or pending.
     closing: bool,
-    /// Pending ddl requests.
-    pending_ddls: Vec<SenderDdlRequest>,
+    /// Reply handles for worker requests that depend on this flush.
+    ddl_waiters: Vec<DdlWaiter>,
     /// Requests waiting to write after altering the region.
     pending_writes: Vec<SenderWriteRequest>,
     /// Bulk requests waiting to write after altering the region.
@@ -2350,8 +2337,9 @@ impl FlushStatus {
             version_control,
             state,
             pending_task: None,
+            drop_pending: false,
             closing: reason == FlushReason::Closing,
-            pending_ddls: Vec::new(),
+            ddl_waiters: Vec::new(),
             pending_writes: Vec::new(),
             pending_bulk_writes: Vec::new(),
         }
@@ -2368,19 +2356,19 @@ impl FlushStatus {
     }
 
     fn has_pending_lifecycle_ddl(&self) -> bool {
-        self.pending_ddls
-            .iter()
-            .any(|ddl| matches!(ddl.request, DdlRequest::Drop(_) | DdlRequest::Truncate(_)))
+        self.ddl_waiters.iter().any(DdlWaiter::cancels_flush)
     }
 
-    /// Fails pending requests except drop and truncate, which the worker must revalidate.
-    fn on_failure(self, err: Arc<Error>) -> Vec<SenderDdlRequest> {
+    /// A drop cancelling the flush must not fail earlier operations before the marker is written.
+    fn on_failure(self, err: Arc<Error>) -> Vec<DdlWaiter> {
         if let Some(mut task) = self.pending_task {
             task.on_failure(err.clone());
         }
+        let cancelled_by_drop =
+            self.drop_pending && matches!(err.as_ref(), Error::FlushCancelled { .. });
         let mut lifecycle_ddls = Vec::new();
-        for ddl in self.pending_ddls {
-            if matches!(ddl.request, DdlRequest::Drop(_) | DdlRequest::Truncate(_)) {
+        for ddl in self.ddl_waiters {
+            if ddl.resume_after_flush_failure(cancelled_by_drop) {
                 lifecycle_ddls.push(ddl);
             } else {
                 ddl.sender.send(Err(err.clone()).context(FlushRegionSnafu {
@@ -2419,8 +2407,8 @@ impl FlushStatus {
             task.on_failure(err.clone());
         }
 
-        for ddl in self.pending_ddls {
-            if matches!(ddl.request, DdlRequest::Close(_)) {
+        for ddl in self.ddl_waiters {
+            if ddl.succeeds_on_close() {
                 ddl.sender.send(Ok(0));
             } else {
                 ddl.sender.send(Err(err.clone()).context(FlushRegionSnafu {
@@ -2476,7 +2464,7 @@ mod tests {
     use crate::memtable::{
         IterBuilder, Memtable, MemtableRange, MemtableRangeContext, MemtableStats, RangesOptions,
     };
-    use crate::request::WriteRequest;
+    use crate::request::{DdlWaitKind, WriteRequest};
     use crate::schedule::scheduler::Scheduler;
     use crate::sst::{FlatSchemaOptions, to_flat_sst_arrow_schema};
     use crate::test_util::memtable_util::{build_key_values_with_ts_seq_values, metadata_for_test};
@@ -2792,6 +2780,7 @@ mod tests {
         let request = WorkerRequest::Background {
             region_id: builder.region_id(),
             notify: BackgroundNotify::FlushFinished(FlushFinished {
+                origin: task.manifest_ctx.clone(),
                 region_id: builder.region_id(),
                 flush_reason: FlushReason::Manual,
                 flushed_entry_id: 0,
@@ -2875,6 +2864,7 @@ mod tests {
         let request = WorkerRequest::Background {
             region_id: builder.region_id(),
             notify: BackgroundNotify::FlushFailed(FlushFailed {
+                origin: task.manifest_ctx.clone(),
                 err: Arc::new(
                     RegionBusySnafu {
                         region_id: builder.region_id(),
@@ -2919,14 +2909,15 @@ mod tests {
             version_control,
             state: CancellableTaskState::new(),
             pending_task: None,
+            drop_pending: false,
             closing: false,
-            pending_ddls: Vec::new(),
+            ddl_waiters: Vec::new(),
             pending_writes: Vec::new(),
             pending_bulk_writes: vec![bulk_req],
         };
 
-        let pending_ddls = status.on_failure(Arc::new(RegionClosedSnafu { region_id }.build()));
-        assert!(pending_ddls.is_empty());
+        let ddl_waiters = status.on_failure(Arc::new(RegionClosedSnafu { region_id }.build()));
+        assert!(ddl_waiters.is_empty());
 
         let err = output_rx
             .await
@@ -2942,39 +2933,31 @@ mod tests {
         let (write_req, write_rx) = new_test_write_request(region_id);
         let (bulk_req, bulk_rx) = new_test_bulk_request(region_id);
         let (truncate_tx, mut truncate_rx) = oneshot::channel();
-        let (drop_tx, mut drop_rx) = oneshot::channel();
+
         let status = FlushStatus {
             region_id,
             version_control,
             state: CancellableTaskState::new(),
             pending_task: None,
+            drop_pending: false,
             closing: false,
-            pending_ddls: vec![
-                SenderDdlRequest {
+            ddl_waiters: vec![
+                DdlWaiter::split(crate::request::SenderDdlRequest {
                     region_id,
                     sender: OptionOutputTx::from(truncate_tx),
-                    request: DdlRequest::Truncate(
+                    request: crate::request::DdlRequest::Truncate(
                         store_api::region_request::RegionTruncateRequest::All,
                     ),
-                },
-                SenderDdlRequest {
-                    region_id,
-                    sender: OptionOutputTx::from(drop_tx),
-                    request: DdlRequest::Drop(store_api::region_request::RegionDropRequest {
-                        fast_path: false,
-                        force: false,
-                        partial_drop: false,
-                    }),
-                },
+                })
+                .0,
             ],
             pending_writes: vec![write_req],
             pending_bulk_writes: vec![bulk_req],
         };
 
         let ddls = status.on_failure(Arc::new(RegionBusySnafu { region_id }.build()));
-        assert_eq!(2, ddls.len());
-        assert!(matches!(ddls[0].request, DdlRequest::Truncate(_)));
-        assert!(matches!(ddls[1].request, DdlRequest::Drop(_)));
+        assert_eq!(1, ddls.len());
+        assert!(matches!(ddls[0].kind(), DdlWaitKind::Truncate));
 
         let write_err = write_rx
             .await
@@ -2988,12 +2971,11 @@ mod tests {
         assert_eq!(bulk_err.status_code(), StatusCode::RegionBusy);
 
         assert!(truncate_rx.try_recv().is_err());
-        assert!(drop_rx.try_recv().is_err());
+
         for ddl in ddls {
             ddl.sender.send(Ok(0));
         }
         assert_eq!(0, truncate_rx.await.unwrap().unwrap());
-        assert_eq!(0, drop_rx.await.unwrap().unwrap());
     }
 
     fn access_layer_on(env: &SchedulerEnv, table_dir: &str, store: ObjectStore) -> AccessLayerRef {
@@ -3459,14 +3441,18 @@ mod tests {
             version_control,
             state: CancellableTaskState::new(),
             pending_task: None,
+            drop_pending: false,
             closing: false,
-            pending_ddls: vec![SenderDdlRequest {
-                region_id,
-                sender: OptionOutputTx::from(ddl_tx),
-                request: DdlRequest::Truncate(
-                    store_api::region_request::RegionTruncateRequest::All,
-                ),
-            }],
+            ddl_waiters: vec![
+                DdlWaiter::split(crate::request::SenderDdlRequest {
+                    region_id,
+                    sender: OptionOutputTx::from(ddl_tx),
+                    request: crate::request::DdlRequest::Truncate(
+                        store_api::region_request::RegionTruncateRequest::All,
+                    ),
+                })
+                .0,
+            ],
             pending_writes: vec![write_req],
             pending_bulk_writes: vec![bulk_req],
         };
@@ -4034,7 +4020,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_schedule_pending_request_failure_drains_pending_ddls() {
+    async fn test_schedule_pending_request_failure_drains_ddl_waiters() {
         common_telemetry::init_default_ut_logging();
         let job_scheduler = Arc::new(VecScheduler::default());
         let env = SchedulerEnv::new().await.scheduler(job_scheduler.clone());
@@ -4073,11 +4059,16 @@ mod tests {
             .unwrap();
 
         let (sender, receiver) = oneshot::channel();
-        scheduler.add_ddl_request_to_pending(SenderDdlRequest {
-            sender: OptionOutputTx::from(sender),
-            region_id: builder.region_id(),
-            request: DdlRequest::Close(store_api::region_request::RegionCloseRequest::default()),
-        });
+        scheduler.add_ddl_waiter(
+            DdlWaiter::split(crate::request::SenderDdlRequest {
+                sender: OptionOutputTx::from(sender),
+                region_id: builder.region_id(),
+                request: crate::request::DdlRequest::Close(
+                    store_api::region_request::RegionCloseRequest::default(),
+                ),
+            })
+            .0,
+        );
 
         let version_data = version_control.current();
         version_control.apply_edit(
