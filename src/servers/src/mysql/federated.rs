@@ -382,7 +382,7 @@ fn check_others(query: &str) -> Option<Output> {
 /// DataGrip and DBeaver prefix every statement they send with a `/* ApplicationName=... */`
 /// comment. Without stripping it first, those statements miss every pattern and reach the
 /// query engine, which rejects the ones this module exists to absorb.
-fn strip_leading_comments(query: &str) -> &str {
+pub(crate) fn strip_leading_comments(query: &str) -> &str {
     let mut rest = query.trim_start();
     loop {
         // A MySQL executable comment carries the statement itself — mysqldump emits its
@@ -392,9 +392,9 @@ fn strip_leading_comments(query: &str) -> &str {
             return rest;
         }
         if let Some(tail) = rest.strip_prefix("/*") {
-            // An unterminated block comment leaves no statement to match against.
+            // Preserve an unterminated block comment so the query still reaches the parser.
             let Some(end) = tail.find("*/") else {
-                return "";
+                return rest;
             };
             rest = tail[end + 2..].trim_start();
         } else if rest.starts_with('#')
@@ -970,8 +970,9 @@ mod test {
         assert_eq!(strip_leading_comments("# a comment\nCOMMIT"), "COMMIT");
         // `--` without trailing whitespace is not a comment.
         assert_eq!(strip_leading_comments("--x\nCOMMIT"), "--x\nCOMMIT");
+        // Unterminated block comments stay intact so the parser rejects them.
+        assert_eq!(strip_leading_comments("/* unterminated"), "/* unterminated");
         // Nothing left to match against.
-        assert_eq!(strip_leading_comments("/* unterminated"), "");
         assert_eq!(strip_leading_comments("-- trailing"), "");
         // Executable comments carry the statement and must survive.
         assert_eq!(
