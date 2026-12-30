@@ -1,0 +1,28 @@
+src/meta-srv/src/error.rs
+  s_c46c7c7f917381::t_f138ef1ab2be69 610
+  s_c46c7c7f917381::t_bd2146bd0c1ef3 1101
+src/meta-srv/src/procedure/region_migration/downgrade_leader_region.rs
+  s_c46c7c7f917381::t_d75d017e6e0c07 578,1029,1384
+src/meta-srv/src/handler.rs
+  s_c46c7c7f917381::t_f3ef0b02e9f6ce 51,268,658,668,675-681,1055-1067
+src/meta-srv/src/service/heartbeat.rs
+  s_c46c7c7f917381::t_7c38da598419dd 1258-1298
+  s_c46c7c7f917381::t_1fe55acf965402 25-26,336-341,790-792,814-816
+  s_c46c7c7f917381::t_f3f18ffdac8545 1299-1300
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "43f35c196b997013e2f89a51cbddd62cc2ed339e",
+  "prompts": {},
+  "sessions": {
+    "s_c46c7c7f917381": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2bb49-02de-79f3-a7d9-13d226c38c38",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
