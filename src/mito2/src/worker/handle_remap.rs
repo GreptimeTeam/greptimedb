@@ -104,7 +104,7 @@ impl<S> RegionWorkerLoop<S> {
                 return;
             };
             common_runtime::spawn_global(async move {
-                let manifest = region.manifest_ctx.manifest().await;
+                let manifest = region.region_ctx.manifest().await;
                 let result =
                     crate::remap_manifest::ensure_region_owns_its_files(region_id, &manifest)
                         .map(|()| HashMap::new());
@@ -303,7 +303,7 @@ impl<S> RegionWorkerLoop<S> {
 
         // Cleanup and retries take the same lock. No upload may outlive the guard.
         let waiting = Instant::now();
-        let manifest_manager = region.manifest_ctx.manifest_manager.write().await;
+        let manifest_manager = region.region_ctx.manifest_manager.write().await;
         let lock_wait = waiting.elapsed();
         // Staging may have ended while the mapper was building the targets.
         ensure!(
@@ -356,7 +356,7 @@ async fn export_split_base(
     }
     // An update that did not see the pause holds this lock until it registered its checkpoint, so
     // the barrier covers that one. Later updates start none.
-    let manager = region.manifest_ctx.manifest_manager.read().await;
+    let manager = region.region_ctx.manifest_manager.read().await;
     let checkpoint = region
         .state_control()
         .split_checkpoint_barrier(export, &manager)?;
@@ -386,10 +386,10 @@ async fn export_split_delta(
     base: Arc<RegionManifest>,
     loader: &RegionMetadataLoader,
 ) -> Result<HashMap<RegionId, String>> {
-    let installed_version = region.manifest_ctx.manifest().await.manifest_version;
+    let installed_version = region.region_ctx.manifest().await.manifest_version;
     let source = split_source_manifest(region, loader).await?;
     let paths = stage_split(region, export, source, Some(base)).await?;
-    let manifest = region.manifest_ctx.manifest().await;
+    let manifest = region.region_ctx.manifest().await;
     if !region.state_control().can_finish_split_delta(export)
         || manifest.manifest_version != installed_version
     {
@@ -412,7 +412,7 @@ async fn split_source_manifest(
     region: &MitoRegionRef,
     loader: &RegionMetadataLoader,
 ) -> Result<Arc<RegionManifest>> {
-    let manager = region.manifest_ctx.manifest_manager.read().await;
+    let manager = region.region_ctx.manifest_manager.read().await;
     if let Some(manifest) = manager.manifest_if_uncertain() {
         return Ok(manifest);
     }
@@ -424,7 +424,7 @@ async fn split_source_manifest(
     let options = region.version().options.clone();
     let stored = loader.load_manifest(&dir, &options).await;
     // A flush can fail while the manifest loads.
-    let manager = region.manifest_ctx.manifest_manager.read().await;
+    let manager = region.region_ctx.manifest_manager.read().await;
     if let Some(manifest) = manager.manifest_if_uncertain() {
         return Ok(manifest);
     }
@@ -524,7 +524,7 @@ async fn local_remap_manifest(
         return None;
     }
 
-    let manager = region.manifest_ctx.manifest_manager.read().await;
+    let manager = region.region_ctx.manifest_manager.read().await;
     let snapshot = current_manifest(region, manager).await?;
     (region.state_control().staging_session_id_for_remap() == Some(staging_session_id))
         .then_some(snapshot)

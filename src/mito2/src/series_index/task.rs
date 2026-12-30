@@ -1930,9 +1930,9 @@ async fn fence_after_commit_panic(
     region: &MitoRegionRef,
     worker: Option<Sender<WorkerRequestWithTime>>,
 ) {
-    let mut manager = region.manifest_ctx.manifest_manager.write().await;
+    let mut manager = region.region_ctx.manifest_manager.write().await;
     region
-        .manifest_ctx
+        .region_ctx
         .fence_for_reload(&mut manager, region.region_id)
         .await;
     drop(manager);
@@ -2325,7 +2325,7 @@ async fn publish_series_index_edit(
     deadline: Option<Instant>,
     task_state: Option<&CancellableTaskState>,
 ) -> Result<()> {
-    region.manifest_ctx.intern_edit_partition_exprs(&mut edit);
+    region.region_ctx.intern_edit_partition_exprs(&mut edit);
     let cleanup_handles: Vec<FileHandle> = if cleanup_local {
         edit.series_indexes_to_add
             .iter()
@@ -2350,7 +2350,7 @@ async fn publish_series_index_edit(
     };
     let region_id = region.region_id;
     let result = region
-        .manifest_ctx
+        .region_ctx
         .publish_series_indexes(
             &edit,
             truncated,
@@ -3263,7 +3263,7 @@ mod tests {
             ..Default::default()
         };
         region
-            .manifest_ctx
+            .region_ctx
             .update_committed(
                 LeaderState::NORMAL,
                 RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone())),
@@ -3952,7 +3952,7 @@ mod tests {
         update.waiters.reply_with(|| Ok(()));
         let completion = task.drivers.next().await.unwrap().unwrap();
         assert!(matches!(completion.outcome, AttemptOutcome::Published));
-        let manifest = region.manifest_ctx.manifest().await;
+        let manifest = region.region_ctx.manifest().await;
         assert_eq!(manifest.series_indexes.len(), 1);
         let merged = manifest.series_indexes.values().next().unwrap();
         let version = region.version();
@@ -4149,9 +4149,9 @@ mod tests {
             series_indexes_to_remove: inputs.iter().map(FileHandle::file_id).collect(),
             ..Default::default()
         };
-        let guard = region.manifest_ctx.manifest_manager.write().await;
+        let guard = region.region_ctx.manifest_manager.write().await;
         let result = region
-            .manifest_ctx
+            .region_ctx
             .publish_series_indexes(
                 &edit,
                 truncated,
@@ -4171,7 +4171,7 @@ mod tests {
             ))
         ));
         assert_eq!(region.version().ssts.series_indexes().len(), 2);
-        let manifest = region.manifest_ctx.manifest().await;
+        let manifest = region.region_ctx.manifest().await;
         assert_eq!(manifest.series_indexes.len(), 2);
         engine.stop().await.unwrap();
     }
@@ -4212,7 +4212,7 @@ mod tests {
             ..Default::default()
         };
         let result = region
-            .manifest_ctx
+            .region_ctx
             .publish_series_indexes(&edit, truncated, &stale, &inputs, false, None, None, None)
             .await;
         let Err(SeriesIndexPublishFailure::Rejected(error)) = result else {
@@ -4289,7 +4289,7 @@ mod tests {
             .collect();
         assert_eq!(old_inputs.len(), 4);
 
-        let guard = region.manifest_ctx.manifest_manager.write().await;
+        let guard = region.region_ctx.manifest_manager.write().await;
         let output = SeriesIndexMergeOutput {
             new_index: crate::sst::file::FileMeta {
                 region_id,
@@ -4378,7 +4378,7 @@ mod tests {
 
     /// Publishes one series-index entry per `(start, end, size)` in seconds and bytes.
     ///
-    /// The edit goes through the manifest context directly, so the worker never wakes
+    /// The edit goes through the region context directly, so the worker never wakes
     /// its own maintenance task and the seeded indexes stay untouched.
     async fn seed_series_indexes(
         region: &MitoRegionRef,
@@ -4405,7 +4405,7 @@ mod tests {
             ..Default::default()
         };
         region
-            .manifest_ctx
+            .region_ctx
             .update_committed(
                 LeaderState::NORMAL,
                 RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone())),
@@ -5061,7 +5061,7 @@ mod tests {
         create_series_region(&engine, region_id, None).await;
         let region = engine.get_region(region_id).unwrap();
         flush_sample(&engine, &region, "x", 7, 1_000).await;
-        let manifest = (*region.manifest_ctx.manifest().await).clone();
+        let manifest = (*region.region_ctx.manifest().await).clone();
         let base: crate::sst::file::FileMeta = manifest
             .series_indexes
             .values()

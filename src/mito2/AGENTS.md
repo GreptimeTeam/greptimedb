@@ -265,11 +265,11 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   before fetching deltas, allowing recovery of legacy histories with gaps when no checkpoint
   covers the replay start. Cleanup may only delete deltas below a checkpoint.
 - In those regions a commit after the region's Leader deadline sends nothing, and a version
-  conflict fences the region (`ManifestContext::fence_for_reload`): no lease or catchup promotes
+  conflict fences the region (`RegionContext::fence_for_reload`): no lease or catchup promotes
   it until the worker swaps in an instance reloaded from the new manifest
   (`worker/handle_reload.rs`). A tail replay round that fails while the storage holds a newer
   manifest fences a writable leader the same way. Never await a worker sender while holding a
-  manifest guard. The catchup commit (`ManifestContext::commit_catchup_locked`, which
+  manifest guard. The catchup commit (`RegionContext::commit_catchup_locked`, which
   `commit_catchup` wraps) is the exception: it commits as a Follower without the deadline
   check, and a conflict fails the catchup retryably without fencing the region; a retry reopens
   it from the newer manifest.
@@ -323,7 +323,7 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   role change makes the region writable, or when it registers a region created or opened
   as a writable leader. Each tail goes into its own SSTs, since an
   SST can give all its rows its largest sequence. The task commits outside the edit queue
-  (`ManifestContext::update_manifest_for_tails`) and always reports its end, which
+  (`RegionContext::update_manifest_for_tails`) and always reports its end, which
   lets the worker start the next replay or reload a fenced region. The edit that records
   tails must raise the committed sequence to theirs, or writes accepted during the replay
   lose to replayed rows. This node's later entry ids must be above every tail's `upto`, and
@@ -412,10 +412,10 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   EnterStaging seals admission to unbound edits while accepted edits drain.
 - On a node whose writes need a lease, a region that a catchup made writable waits for a
   Leader or StagingLeader lease sent after the catchup (`awaits_leader_lease`). Until then
-  `ManifestContext::update_locked` refuses its commits unless they are staged or the region is
+  `RegionContext::update_locked` refuses its commits unless they are staged or the region is
   downgrading (a close that must flush downgrades first); only a replay of tails
   (`TailsEditor::Replay`) skips the check, a discard does not, and ending staging checks it
-  before `commit_staged_locked`. `ManifestContext::commit_catchup` commits an empty edit (a
+  before `commit_staged_locked`. `RegionContext::commit_catchup` commits an empty edit (a
   handover's edit through `commit_catchup_locked`) as a Follower; fire its hook only after
   every manifest guard is dropped, including the old instance's read guard held by
   `handle_caught_up_again`. Both observe the catchup's reply receiver once, under the

@@ -5018,7 +5018,7 @@ async fn test_compaction_output_non_preserve_not_laundered_from_legacy_input(
     } else {
         7
     };
-    let manifest = region.manifest_ctx.manifest().await;
+    let manifest = region.region_ctx.manifest().await;
     assert_eq!(Some(7), manifest.committed_sequence);
     assert_eq!(
         if flush_after_edit { 10 } else { 6 },

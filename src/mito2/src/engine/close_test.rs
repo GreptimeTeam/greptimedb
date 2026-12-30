@@ -422,7 +422,7 @@ async fn test_default_close_waits_for_flush_on_close(#[case] late_close: bool) {
         put_rows(&engine, id, rows(3, 6)).await;
 
         let region = engine.get_region(id).unwrap();
-        let guard = region.manifest_ctx.manifest_manager.write().await;
+        let guard = region.region_ctx.manifest_manager.write().await;
         let e = engine.clone();
         let edit = tokio::spawn(async move {
             e.edit_region(
@@ -545,7 +545,7 @@ async fn test_repeated_close_during_edit_preserves_flush_requirement(
         .await
         .unwrap();
     let region = engine.get_region(region_id).unwrap();
-    let guard = region.manifest_ctx.manifest_manager.write().await;
+    let guard = region.region_ctx.manifest_manager.write().await;
     // A removal of a nonexistent file exercises manifest serialization without fake SSTs.
     let e = engine.clone();
     let edit = tokio::spawn(async move {
@@ -617,7 +617,7 @@ async fn test_repeated_close_during_edit_preserves_flush_requirement(
     }
     assert!(!engine.is_region_exists(region_id));
     // WAL replay could hide a skipped flush after reopening. Check the committed SST first.
-    assert!(!region.manifest_ctx.manifest().await.files.is_empty());
+    assert!(!region.region_ctx.manifest().await.files.is_empty());
     crate::test_util::reopen_region(&engine, region_id, create.table_dir, true, create.options)
         .await;
     let stream = engine
@@ -667,7 +667,7 @@ async fn test_engine_stop_waits_for_checkpoint() {
     let wait_started = engine
         .get_region(region_id)
         .unwrap()
-        .manifest_ctx
+        .region_ctx
         .manifest_manager
         .read()
         .await

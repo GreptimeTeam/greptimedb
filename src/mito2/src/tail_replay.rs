@@ -81,7 +81,7 @@ pub(crate) async fn release_wal_to_replay_start<S: LogStore>(
     node_id: Option<u64>,
 ) {
     let release = {
-        let manifest = region.manifest_ctx.manifest().await;
+        let manifest = region.region_ctx.manifest().await;
         WalRelease::keeping_tails(
             &manifest.pending_tails,
             node_id,
@@ -170,9 +170,9 @@ impl<S: LogStore> TailReplayTask<S> {
     /// still a Writable leader at its installed version. Returns whether it fenced the region.
     /// Cancellation ends it until it holds the manifest write lock.
     async fn fence_if_manifest_updated(&self) -> Result<bool> {
-        let manifest_ctx = &self.region.manifest_ctx;
+        let region_ctx = &self.region.region_ctx;
         let Some(installed) = self
-            .unless_cancelled(manifest_ctx.installed_version_if_updated())
+            .unless_cancelled(region_ctx.installed_version_if_updated())
             .await?
         else {
             return Ok(false);
@@ -183,9 +183,9 @@ impl<S: LogStore> TailReplayTask<S> {
         );
         self.listener.on_tail_fence_begin(region_id);
         let mut manager = self
-            .unless_cancelled(async { Ok(manifest_ctx.manifest_manager.write().await) })
+            .unless_cancelled(async { Ok(region_ctx.manifest_manager.write().await) })
             .await?;
-        Ok(manifest_ctx
+        Ok(region_ctx
             .fence_for_reload_if_unchanged(&mut manager, region_id, installed)
             .await)
     }
@@ -481,7 +481,7 @@ impl<S: LogStore> TailReplayTask<S> {
     ) -> Result<bool> {
         let region_id = self.region.region_id;
         self.region
-            .manifest_ctx
+            .region_ctx
             .intern_edit_partition_exprs(&mut edit);
         let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
         let mut backoff = MIN_BACKOFF;
@@ -496,7 +496,7 @@ impl<S: LogStore> TailReplayTask<S> {
             }
             match self
                 .region
-                .manifest_ctx
+                .region_ctx
                 .update_manifest_for_tails(tails, action_list.clone(), TailsEditor::Replay)
                 .await
             {

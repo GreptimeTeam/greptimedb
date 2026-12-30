@@ -129,7 +129,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         let now = Instant::now();
         // First step: clear all staging manifest files.
         {
-            let mut manager = region.manifest_ctx.manifest_manager.write().await;
+            let mut manager = region.region_ctx.manifest_manager.write().await;
             // EnteringStaging fences new checkpoints. An older one that started publication
             // must finish cleanup before remap can list and fetch its deltas.
             manager.cancel_pending_checkpoint().await;
@@ -172,7 +172,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         let action_list =
             RegionMetaActionList::with_action(RegionMetaAction::PartitionExprChange(change));
         region
-            .manifest_ctx
+            .region_ctx
             .update_manifest_for_enter_staging(action_list)
             .await?;
 
@@ -206,7 +206,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 Err(ref e) => {
                     // Unset the staging manifest
                     region
-                        .manifest_ctx
+                        .region_ctx
                         .manifest_manager
                         .write()
                         .await
@@ -223,7 +223,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             let notify = WorkerRequest::Background {
                 region_id: region.region_id,
                 notify: BackgroundNotify::EnterStaging(EnterStagingResult {
-                    origin: region.manifest_ctx.clone(),
+                    origin: region.region_ctx.clone(),
                     region_id: region.region_id,
                     sender,
                     result,

@@ -232,9 +232,9 @@ impl RemoteUnitScheduler {
     /// include it; reloading the region from the manifest restores that state
     /// instead of trusting a failed callback.
     async fn fence_claimed_publication(&self) {
-        let mut manager = self.region.manifest_ctx.manifest_manager.write().await;
+        let mut manager = self.region.region_ctx.manifest_manager.write().await;
         self.region
-            .manifest_ctx
+            .region_ctx
             .fence_for_reload(&mut manager, self.region.region_id)
             .await;
     }
@@ -396,7 +396,7 @@ mod tests {
         };
         // The proposed removal is otherwise valid: only revocation can reject it.
         region
-            .manifest_ctx
+            .region_ctx
             .update_manifest_for_compaction(RegionMetaActionList::with_action(
                 RegionMetaAction::Edit(RegionEdit {
                     files_to_add: vec![meta.clone().into()],
@@ -461,7 +461,7 @@ mod tests {
             "unexpected terminal notification"
         );
         assert!(
-            !late.manifest_ctx.state_control.is_reload_pending(),
+            !late.region_ctx.state_control.is_reload_pending(),
             "a submission without a claim must not fence"
         );
         let output = MergeOutput {
@@ -582,7 +582,7 @@ mod tests {
             ..Default::default()
         };
         region
-            .manifest_ctx
+            .region_ctx
             .update_manifest_for_compaction(RegionMetaActionList::with_action(
                 RegionMetaAction::Edit(RegionEdit {
                     files_to_add: vec![a.clone().into(), b.clone().into()],
@@ -660,13 +660,13 @@ mod tests {
         assert!(
             matches!(err.as_ref(), Error::RemoteCompaction { reason, .. } if reason.contains("notifier dropped"))
         );
-        assert!(region.manifest_ctx.state_control.is_reload_pending());
+        assert!(region.region_ctx.state_control.is_reload_pending());
 
         if blocked {
             hook.resume.notify_one();
             assert!(publish.take().unwrap().await.unwrap().is_err());
         }
-        let manifest = region.manifest_ctx.manifest().await;
+        let manifest = region.region_ctx.manifest().await;
         assert_eq!(
             blocked,
             manifest.files.keys().all(|id| *id != output_meta.file_id)

@@ -542,7 +542,7 @@ impl LocalGcWorker {
         );
 
         let manifest = if let Some(region) = &region {
-            let manager = region.manifest_ctx.manifest_manager.read().await;
+            let manager = region.region_ctx.manifest_manager.read().await;
             let manifest = manager.manifest();
             // If the manifest version does not match, skip GC for this region to avoid deleting files that are still in use.
             let file_ref_manifest_version = self
@@ -819,7 +819,7 @@ impl LocalGcWorker {
     }
 
     async fn snapshot_changed(region: &MitoRegionRef, version: ManifestVersion) -> bool {
-        let manager = region.manifest_ctx.manifest_manager.read().await;
+        let manager = region.region_ctx.manifest_manager.read().await;
         manager.is_stopped()
             || manager.manifest().manifest_version != version
             || !matches!(region.state(), RegionState::Leader(_))
@@ -1107,7 +1107,7 @@ impl LocalGcWorker {
             region.region_id()
         );
 
-        let mut manager = region.manifest_ctx.manifest_manager.write().await;
+        let mut manager = region.region_ctx.manifest_manager.write().await;
         let cnt = deleted_files.len();
         manager.clear_deleted_files(deleted_files);
         debug!(

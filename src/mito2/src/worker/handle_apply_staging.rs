@@ -131,7 +131,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             }
             .build()
         })??;
-        let manager = region.manifest_ctx.manifest_manager.write().await;
+        let manager = region.region_ctx.manifest_manager.write().await;
         let drain = drain_ended_staging(worker_sender, region);
         match region.end_staging(manager, drain).await {
             Ok(Some(payload)) => payload.fire().await,

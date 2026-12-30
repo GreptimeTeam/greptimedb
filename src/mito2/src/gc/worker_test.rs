@@ -317,7 +317,7 @@ async fn test_gc_reclaims_obsolete_index_after_readers_and_linger_release(
     };
     for meta in [env.meta.clone(), current_meta] {
         env.region
-            .manifest_ctx
+            .region_ctx
             .update_committed(
                 LeaderState::NORMAL,
                 RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
@@ -420,7 +420,7 @@ async fn test_gc_worker_ignores_dropping_marker_file() {
         .unwrap();
 
     let region = engine.get_region(region_id).unwrap();
-    let manifest = region.manifest_ctx.manifest().await;
+    let manifest = region.region_ctx.manifest().await;
     let marker_path = object_store::util::join_path(
         &region.access_layer.build_region_dir(region_id),
         DROPPING_MARKER_FILE,
@@ -511,7 +511,7 @@ async fn test_on_region_gc_fires_on_full_listing_without_deleted_files() {
 
     // No truncate: there are no removed files to reclaim this pass.
     let region = engine.get_region(region_id).unwrap();
-    let version = region.manifest_ctx.manifest().await.manifest_version;
+    let version = region.region_ctx.manifest().await.manifest_version;
     let regions = BTreeMap::from([(region_id, Some(region.clone()))]);
     let file_ref_manifest = FileRefsManifest {
         file_refs: Default::default(),
@@ -601,7 +601,7 @@ async fn test_on_region_gc_failure_routes_region_to_retry() {
         .unwrap();
 
     let region = engine.get_region(region_id).unwrap();
-    let version = region.manifest_ctx.manifest().await.manifest_version;
+    let version = region.region_ctx.manifest().await.manifest_version;
     let regions = BTreeMap::from([(region_id, Some(region.clone()))]);
     let file_ref_manifest = FileRefsManifest {
         file_refs: Default::default(),
@@ -701,11 +701,11 @@ async fn test_full_listing_gc_skips_region(#[case] cause: &str) {
     let run_gc = async |full_file_listing, mismatch| {
         let mut file_ref_manifest = FileRefsManifest {
             file_refs: Default::default(),
-            manifest_version: [(region_id, region.manifest_ctx.manifest_version().await)].into(),
+            manifest_version: [(region_id, region.region_ctx.manifest_version().await)].into(),
             cross_region_refs: HashMap::new(),
         };
         if mismatch {
-            let version = region.manifest_ctx.manifest_version().await;
+            let version = region.region_ctx.manifest_version().await;
             file_ref_manifest
                 .manifest_version
                 .insert(region_id, version + 1);
@@ -727,8 +727,8 @@ async fn test_full_listing_gc_skips_region(#[case] cause: &str) {
     match cause {
         "pending_tails" => set_pending_tails(&engine, region_id, vec![tail(1, 0, 1)]).await,
         "newer_manifest" => {
-            let store = region.manifest_ctx.manifest_manager.read().await.store();
-            let version = region.manifest_ctx.manifest_version().await;
+            let store = region.region_ctx.manifest_manager.read().await.store();
+            let version = region.region_ctx.manifest_version().await;
             let path = gen_path(
                 store.manifest_dir(),
                 &delta_file(version + 1),
@@ -859,7 +859,7 @@ async fn test_gc_defers_deletion_when_manifest_changes_during_listing() {
         .await
         .unwrap();
 
-    let version = region.manifest_ctx.manifest_version().await;
+    let version = region.region_ctx.manifest_version().await;
     let file_ref_manifest = FileRefsManifest {
         manifest_version: [(region_id, version)].into(),
         file_refs: Default::default(),
@@ -1062,7 +1062,7 @@ async fn narthex_gc_candidates(
     }
 
     let protected = RemovedFile::Narthex(FileId::random());
-    let mut manager = region.manifest_ctx.manifest_manager.write().await;
+    let mut manager = region.region_ctx.manifest_manager.write().await;
     let mut manifest = (*manager.manifest()).clone();
     manifest.removed_files.add_removed_files(files.clone(), 0);
     manifest
@@ -1075,7 +1075,7 @@ async fn narthex_gc_candidates(
 
 async fn narthex_gc_run_candidates(region: &MitoRegionRef) -> (Vec<RemovedFile>, Vec<String>) {
     let (files, paths, protected) = narthex_gc_candidates(region).await;
-    let mut manager = region.manifest_ctx.manifest_manager.write().await;
+    let mut manager = region.region_ctx.manifest_manager.write().await;
     let mut manifest = (*manager.manifest()).clone();
     manifest.removed_files.clear_deleted_files(vec![protected]);
     manager.set_manifest(Arc::new(manifest));
@@ -1120,7 +1120,7 @@ impl RegionHook for ChangeOnFirstBatch {
                     ..Default::default()
                 };
                 self.region
-                    .manifest_ctx
+                    .region_ctx
                     .update_committed(
                         LeaderState::NORMAL,
                         RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
@@ -1135,7 +1135,7 @@ impl RegionHook for ChangeOnFirstBatch {
             }
             BetweenBatches::Stop => {
                 self.region
-                    .manifest_ctx
+                    .region_ctx
                     .manifest_manager
                     .write()
                     .await
@@ -1160,7 +1160,7 @@ async fn test_narthex_gc_rechecks_each_batch(
     let mut env = IndexGcTestEnv::new(false).await;
     let region = &env.region;
     let (files, paths, _) = narthex_gc_candidates(region).await;
-    let version = region.manifest_ctx.manifest_version().await;
+    let version = region.region_ctx.manifest_version().await;
     let later = files[2].file_id();
     env.worker.hook = Some(Arc::new(ChangeOnFirstBatch {
         region: region.clone(),
@@ -1176,7 +1176,7 @@ async fn test_narthex_gc_rechecks_each_batch(
     assert!(!result.completed);
     assert!(!result.extension_cleanup_failed);
     assert_eq!(result.removed_files, files[..2]);
-    let current = region.manifest_ctx.manifest().await;
+    let current = region.region_ctx.manifest().await;
     if matches!(change, BetweenBatches::Republish) {
         assert!(current.series_indexes.contains_key(&later));
     }
@@ -1206,7 +1206,7 @@ async fn test_narthex_gc_batch_progress_on_late_failure() {
     let region = &env.region;
     let layer = &region.access_layer;
     let (files, paths, protected) = narthex_gc_candidates(region).await;
-    let version = region.manifest_ctx.manifest_version().await;
+    let version = region.region_ctx.manifest_version().await;
     let hook = Arc::new(GcCountingHook {
         fail_on_call: 2,
         ..Default::default()
@@ -1221,7 +1221,7 @@ async fn test_narthex_gc_batch_progress_on_late_failure() {
     assert!(result.extension_cleanup_failed);
     assert!(!result.completed);
     assert_eq!(result.removed_files, files[..2]);
-    let current = region.manifest_ctx.manifest_manager.read().await.manifest();
+    let current = region.region_ctx.manifest_manager.read().await.manifest();
     assert_eq!(
         current.removed_files.removed_files[0].files,
         files[2..].iter().cloned().collect::<HashSet<_>>()
@@ -1240,7 +1240,7 @@ async fn test_narthex_gc_batch_progress_on_late_failure() {
     assert_eq!(result.removed_files, files[2..]);
     assert_eq!(hook.gc_calls.load(Ordering::Relaxed), 4);
     assert!(!layer.object_store().exists(&paths[4]).await.unwrap());
-    let current = region.manifest_ctx.manifest_manager.read().await.manifest();
+    let current = region.region_ctx.manifest_manager.read().await.manifest();
     assert_eq!(current.removed_files.removed_files.len(), 1);
     assert_eq!(
         current.removed_files.removed_files[0].files,
@@ -1264,7 +1264,7 @@ async fn setup_fast_narthex_gc_run(
     let region_id = region.region_id();
     let layer = region.access_layer.clone();
     let (files, paths) = narthex_gc_run_candidates(&region).await;
-    let version = region.manifest_ctx.manifest_version().await;
+    let version = region.region_ctx.manifest_version().await;
     env.worker
         .file_ref_manifest
         .manifest_version
@@ -1309,7 +1309,7 @@ async fn assert_fast_narthex_gc_run_prefix(
 
     let current = run
         .region
-        .manifest_ctx
+        .region_ctx
         .manifest_manager
         .read()
         .await
@@ -1353,7 +1353,7 @@ async fn test_fast_narthex_gc_run_reports_acknowledged_prefix_and_retries() {
     let report = env.worker.run().await.unwrap();
     let (_, expected_remaining, _) = assert_fast_narthex_gc_run_prefix(&run, report, 1).await;
 
-    let version = run.region.manifest_ctx.manifest_version().await;
+    let version = run.region.region_ctx.manifest_version().await;
     let refs = FileRefsManifest {
         manifest_version: [(run.region_id, version)].into(),
         ..Default::default()
@@ -1389,7 +1389,7 @@ async fn test_fast_narthex_gc_run_reports_acknowledged_prefix_and_retries() {
     }
     let current = run
         .region
-        .manifest_ctx
+        .region_ctx
         .manifest_manager
         .read()
         .await

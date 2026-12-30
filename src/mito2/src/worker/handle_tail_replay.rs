@@ -102,7 +102,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     /// a replay or a sync that changed them first makes it fail as busy, and a running replay
     /// of the region is left to find the tails changed. Without conditional publication it also
     /// fails as busy while a replay's update has an uncertain result, see
-    /// [ManifestContext::update_manifest_for_tails](crate::region::ManifestContext::update_manifest_for_tails).
+    /// [RegionContext::update_manifest_for_tails](crate::region::RegionContext::update_manifest_for_tails).
     pub(crate) fn handle_discard_pending_tails(
         &mut self,
         region_id: RegionId,
@@ -149,7 +149,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             let action_list =
                 RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
             match region
-                .manifest_ctx
+                .region_ctx
                 .update_manifest_for_tails(&tails, action_list, TailsEditor::Discard)
                 .await
             {
@@ -288,7 +288,7 @@ pub(crate) fn raise_last_entry_id(region: &MitoRegion, edit: &RegionEdit) {
 pub(crate) fn notify_writable(sender: &Sender<WorkerRequestWithTime>, region: &MitoRegionRef) {
     #[cfg(test)]
     region
-        .manifest_ctx
+        .region_ctx
         .writable_notifications
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let sender = sender.clone();

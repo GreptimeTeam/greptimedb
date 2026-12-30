@@ -152,7 +152,7 @@ where
         // prepare a payload for the background GC task to fire the terminal
         // `on_region_files_removed`. When no hook is registered this allocates
         // nothing — no metadata snapshot is taken and no payload is built.
-        let hook_payload = match region.manifest_ctx.hook() {
+        let hook_payload = match region.region_ctx.hook() {
             Some(hook) => {
                 let region_metadata = region.metadata();
                 hook.on_region_dropped(region_id, &region_metadata).await;

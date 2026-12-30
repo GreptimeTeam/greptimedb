@@ -70,8 +70,8 @@ use crate::metrics::{CACHE_FILL_DOWNLOADED_FILES, CACHE_FILL_PENDING_FILES};
 use crate::region::options::RegionOptions;
 use crate::region::version::{Version, VersionBuilder, VersionControl, VersionControlRef};
 use crate::region::{
-    LeaderState, ManifestContext, ManifestStats, MitoRegion, MitoRegionRef, RegionState,
-    RegionStats, StorageStatsSnapshot,
+    LeaderState, ManifestStats, MitoRegion, MitoRegionRef, RegionContext, RegionState, RegionStats,
+    StorageStatsSnapshot,
 };
 use crate::region_write_ctx::{RegionWriteCtx, WriteSource};
 use crate::request::OptionOutputTx;
@@ -475,7 +475,7 @@ impl RegionOpener {
             version_control,
             access_layer: access_layer.clone(),
             // Region is writable after it is created.
-            manifest_ctx: Arc::new(ManifestContext::new(
+            region_ctx: Arc::new(RegionContext::new(
                 manifest_manager,
                 RegionState::Leader(LeaderState::NORMAL),
                 self.hook.clone(),
@@ -732,7 +732,7 @@ impl RegionOpener {
             version_control: version_control.clone(),
             access_layer: access_layer.clone(),
             // Region is always opened in read only mode.
-            manifest_ctx: Arc::new(ManifestContext::new(
+            region_ctx: Arc::new(RegionContext::new(
                 manifest_manager,
                 RegionState::Follower,
                 self.hook.clone(),

@@ -4490,7 +4490,7 @@ async fn narthex_copy_keeps_imported_rows_above_compacted_ones(#[case] foreign: 
         let manifest = engine
             .find_region(other)
             .unwrap()
-            .manifest_ctx
+            .region_ctx
             .manifest()
             .await;
         let edit = RegionEdit {

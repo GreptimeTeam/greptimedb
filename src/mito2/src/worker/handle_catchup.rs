@@ -80,7 +80,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     ///
     /// A catchup that nobody waits for any more when it would commit fails instead: the
     /// migration may have rolled back since. Without conditional manifest publication the check
-    /// runs once in [`crate::region::ManifestContext::commit_catchup`], before the steps that
+    /// runs once in [`crate::region::RegionContext::commit_catchup`], before the steps that
     /// make the region writable.
     pub(crate) async fn handle_catchup_request(
         &mut self,
@@ -175,7 +175,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // region was reopened without those rows. A takeover is a handover whose source reported no
         // entry: the engine prepared it, and it commits after the manifest version it began from
         // once its candidate lease arrives.
-        let conditional = request.set_writable && region.manifest_ctx.is_conditional_publication();
+        let conditional = request.set_writable && region.region_ctx.is_conditional_publication();
         let handover = match (request.entry_id, takeover) {
             (_, Some(prepared)) => Some((prepared.bound, Some(prepared))),
             (Some(entry_id), None) if conditional => Some((entry_id, None)),
@@ -252,7 +252,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         let replay = (handover.is_some() && region.replays_source_before_writable()).then(|| {
             self.tail_replay_task(
                 region.clone(),
-                CancellableTaskState::child_of(&region.manifest_ctx.stopped),
+                CancellableTaskState::child_of(&region.region_ctx.stopped),
             )
         });
         let wal = self.wal.clone();
@@ -308,7 +308,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                     match task.run().await {
                         Ok(_) if request.set_writable => {
                             region
-                                .manifest_ctx
+                                .region_ctx
                                 .commit_catchup(|| finish.sender.is_closed())
                                 .await
                         }
@@ -382,7 +382,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 return;
             }
         };
-        let manifest_version = region.manifest_ctx.manifest_version().await;
+        let manifest_version = region.region_ctx.manifest_version().await;
         self.catchup_regions.insert_region(region_id);
         let wal = self.wal.clone();
         let node_id = self.file_ref_manager.node_id();
@@ -452,7 +452,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         } = caught_up;
         let registered = self.regions.is_registered(&old);
         // Commits of the old instance wait until the replacement is registered.
-        let manager = old.manifest_ctx.manifest_manager.read().await;
+        let manager = old.region_ctx.manifest_manager.read().await;
         let unchanged = !old.state_control().is_reload_pending()
             // Its own commits only: a version that only storage has is the replacement's.
             && manager.manifest().manifest_version == manifest_version
@@ -482,7 +482,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                                 leases: &self.granted_leases,
                                 node_lease: &self.node_lease,
                             };
-                            let ctx = &replacement.manifest_ctx;
+                            let ctx = &replacement.region_ctx;
                             let mut manager = ctx.manifest_manager.write().await;
                             candidate.check(region_id, &manager)?;
                             ctx.commit_catchup_locked(&mut manager, RegionEdit::default(), || {
@@ -495,7 +495,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                     }
                     None => {
                         replacement
-                            .manifest_ctx
+                            .region_ctx
                             .commit_catchup(|| sender.is_closed())
                             .await
                     }
@@ -646,7 +646,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         self.listener.on_catchup_reopen_begin(region_id).await;
         // Commits of the old instance wait until the reopened one is registered, so a conflict
         // either fenced the old instance before the check below or happens after it is replaced.
-        let manager = region.manifest_ctx.manifest_manager.read().await;
+        let manager = region.region_ctx.manifest_manager.read().await;
         if region.state_control().is_reload_pending() {
             warn!("Region {region_id} waits for a reload, refusing to reopen it");
             return error::RegionBusySnafu { region_id }.fail();
@@ -666,7 +666,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         if reopen_for != ReopenFor::Catchup && !region.version().memtables.is_empty() {
             let current = region.version_control.current();
             debug_assert!(!region.skip_wal() && !current.version.memtables.has_skip_wal_writes());
-            let manifest = reopened_region.manifest_ctx.manifest().await;
+            let manifest = reopened_region.region_ctx.manifest().await;
             let replay_start = manifest.wal_replay_start(self.file_ref_manager.node_id());
             if replay_start < current.last_entry_id {
                 warn!(
@@ -735,7 +735,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         version: ManifestVersion,
     ) -> Result<Arc<MitoRegion>> {
         let region_id = region.region_id;
-        let installed = region.manifest_ctx.manifest_version().await;
+        let installed = region.region_ctx.manifest_version().await;
         if installed > version {
             warn!(
                 "Region {region_id} has manifest version {installed}, past the version {version} its takeover began from, refusing to take it over"
@@ -750,7 +750,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             .await?;
         // Only a reopen without rows gets here at another version: with rows, reopen_region
         // refuses a version mismatch before it registers the reopened instance.
-        let reopened_version = reopened.manifest_ctx.manifest_version().await;
+        let reopened_version = reopened.region_ctx.manifest_version().await;
         if reopened_version != version {
             warn!(
                 "Region {region_id} reopened at manifest version {reopened_version}, not the version {version} its takeover began from, refusing to take it over"
@@ -772,12 +772,12 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         let is_empty_memtable = version.memtables.is_empty();
 
         // Utilizes the short circuit evaluation.
-        let region = if !is_empty_memtable || region.manifest_ctx.has_update().await? {
+        let region = if !is_empty_memtable || region.region_ctx.has_update().await? {
             if !is_empty_memtable {
                 warn!(
                     "Region {} memtables is not empty, which should not happen, manifest version: {}, last entry id: {}",
                     region.region_id,
-                    region.manifest_ctx.manifest_version().await,
+                    region.region_ctx.manifest_version().await,
                     region.version_control.current().last_entry_id
                 );
             }
