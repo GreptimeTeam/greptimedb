@@ -1474,7 +1474,7 @@ impl TableMetadataManager {
     }
 
     /// Rebuilds region WAL options from tombstoned datanode-table entries.
-    async fn dropped_region_wal_options(
+    pub(crate) async fn dropped_region_wal_options(
         &self,
         table_id: TableId,
         table_route_value: &TableRouteValue,

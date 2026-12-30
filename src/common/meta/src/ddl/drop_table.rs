@@ -187,8 +187,8 @@ impl DropTableProcedure {
             dropped_table_manager
                 .record(
                     table_info,
-                    self.data.physical_region_routes.clone(),
-                    self.data.region_wal_options.clone(),
+                    &self.data.physical_region_routes,
+                    &self.data.region_wal_options,
                 )
                 .await?;
         }

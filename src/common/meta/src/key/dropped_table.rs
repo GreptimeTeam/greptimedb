@@ -13,14 +13,14 @@
 // limitations under the License.
 
 use common_catalog::consts::{METRIC_ENGINE, MITO_ENGINE};
+use common_telemetry::warn;
 use common_time::util::current_time_millis;
-use futures::TryStreamExt;
+use futures::{TryStreamExt, future};
 use serde::{Deserialize, Serialize};
-use snafu::OptionExt;
 use table::metadata::{TableId, TableInfo};
 use table::table_name::TableName;
 
-use crate::error::{InvalidMetadataSnafu, Result};
+use crate::error::Result;
 use crate::key::datanode_table::RegionInfo;
 use crate::key::table_name::{TableNameKey, TableNameValue};
 use crate::key::table_route::{PhysicalTableRouteValue, TableRouteValue};
@@ -88,20 +88,23 @@ impl DroppedTableManager {
     }
 
     /// Returns the ids of all recorded tables. Doesn't read the records, so that a broken one fails
-    /// only the cleanup of its own table.
+    /// only the cleanup of its own table. Skips keys without a valid id.
     pub async fn table_ids(&self) -> Result<Vec<TableId>> {
         let request = RangeRequest::new()
             .with_prefix(format!("{DROPPED_TABLE_KEY_PREFIX}/"))
             .with_keys_only();
         PaginationStream::new(self.kv_backend.clone(), request, DEFAULT_PAGE_SIZE, |kv| {
             let key = String::from_utf8_lossy(&kv.key);
-            key.strip_prefix(DROPPED_TABLE_KEY_PREFIX)
-                .and_then(|key| key.strip_prefix('/')?.parse::<TableId>().ok())
-                .with_context(|| InvalidMetadataSnafu {
-                    err_msg: format!("Invalid dropped table key: {key}"),
-                })
+            let table_id = key
+                .strip_prefix(DROPPED_TABLE_KEY_PREFIX)
+                .and_then(|key| key.strip_prefix('/')?.parse::<TableId>().ok());
+            if table_id.is_none() {
+                warn!("Invalid dropped table key: {key}");
+            }
+            Ok(table_id)
         })
         .into_stream()
+        .try_filter_map(future::ok)
         .try_collect()
         .await
     }
@@ -113,8 +116,8 @@ impl DroppedTableManager {
     pub async fn record(
         &self,
         table_info: &TableInfo,
-        region_routes: Vec<RegionRoute>,
-        region_wal_options: RegionWalOptions,
+        region_routes: &[RegionRoute],
+        region_wal_options: &RegionWalOptions,
     ) -> Result<()> {
         if !matches!(table_info.meta.engine.as_str(), MITO_ENGINE | METRIC_ENGINE) {
             return Ok(());
@@ -126,8 +129,8 @@ impl DroppedTableManager {
                 &table_info.schema_name,
                 &table_info.name,
             ),
-            table_route: PhysicalTableRouteValue::new(region_routes),
-            region_info: RegionInfo::new(table_info, region_wal_options),
+            table_route: PhysicalTableRouteValue::new(region_routes.to_vec()),
+            region_info: RegionInfo::new(table_info, region_wal_options.clone()),
             dropped_at: current_time_millis(),
         })
         .await
@@ -138,8 +141,14 @@ impl TableMetadataManager {
     /// Returns whether a recorded table still exists, because its drop failed, or can be restored,
     /// because a version that doesn't know the record dropped it again.
     pub(crate) async fn is_dropped_table_kept(&self, table_id: TableId) -> Result<bool> {
-        // A drop that failed halfway may have moved the name but not the table info.
-        if let Some(table_info) = self.table_info_manager.get(table_id).await? {
+        // A drop or its rollback that failed halfway may have moved only some of these.
+        let table_info = self.table_info_manager.get(table_id).await?;
+        let table_route = self
+            .table_route_manager
+            .table_route_storage()
+            .get(table_id)
+            .await?;
+        if let (Some(table_info), Some(_)) = (table_info, table_route) {
             let table_name = table_info.table_name();
             let owner = self
                 .table_name_manager

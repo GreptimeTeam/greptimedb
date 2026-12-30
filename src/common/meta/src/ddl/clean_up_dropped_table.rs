@@ -32,8 +32,8 @@ use crate::lock_key::TableLock;
 /// Deletes everything that a table recorded by
 /// [`DroppedTableManager::record`](crate::key::dropped_table::DroppedTableManager::record) left.
 ///
-/// It has a single step, which isn't retried. Every run starts over from the record, which is deleted
-/// last.
+/// It has a single step, which starts over from the record every time. The record is deleted last, so
+/// the next round of the GC tries again if anything fails.
 pub(crate) struct CleanUpDroppedTableProcedure {
     context: DdlContext,
     data: CleanUpDroppedTableData,
