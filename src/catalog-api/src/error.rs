@@ -385,7 +385,11 @@ impl ErrorExt for Error {
 
     fn retry_hint(&self) -> RetryHint {
         match self {
-            Error::ListNodes { source, .. }
+            Error::ListCatalogs { source, .. }
+            | Error::ListSchemas { source, .. }
+            | Error::ListTables { source, .. }
+            | Error::ListFlows { source, .. }
+            | Error::ListNodes { source, .. }
             | Error::ListProcedures { source, .. }
             | Error::ListRegionStats { source, .. }
             | Error::ListFlowStats { source, .. } => source.retry_hint(),
@@ -393,7 +397,9 @@ impl ErrorExt for Error {
             Error::GetTableCache { source, .. }
             | Error::GetViewCache { source, .. }
             | Error::TableMetadataManager {
-                source: source @ common_meta::error::Error::GetKvCache { .. },
+                source:
+                    source @ (common_meta::error::Error::GetKvCache { .. }
+                    | common_meta::error::Error::GetCache { .. }),
                 ..
             } => source.retry_hint(),
             _ => RetryHint::NonRetryable,
@@ -419,7 +425,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_cluster_info_read_retry_hint() {
+    fn test_catalog_read_retry_hint() {
         use common_error::mock::MockError;
 
         for hint in [RetryHint::NonRetryable, RetryHint::Retryable] {
@@ -429,6 +435,14 @@ mod tests {
                 )
             };
             for read in [
+                ListCatalogsSnafu.into_error(source()),
+                ListSchemasSnafu { catalog: "c" }.into_error(source()),
+                ListTablesSnafu {
+                    catalog: "c",
+                    schema: "s",
+                }
+                .into_error(source()),
+                ListFlowsSnafu { catalog: "c" }.into_error(source()),
                 ListNodesSnafu.into_error(source()),
                 ListProceduresSnafu.into_error(source()),
                 ListRegionStatsSnafu.into_error(source()),
@@ -452,6 +466,7 @@ mod tests {
             TableMetadataManagerSnafu.into_error(MetaError::GetKvCache {
                 error: source().into(),
             }),
+            TableMetadataManagerSnafu.into_error(cache()),
             GetTableCacheSnafu.into_error(cache()),
             GetViewCacheSnafu.into_error(cache()),
         ] {
