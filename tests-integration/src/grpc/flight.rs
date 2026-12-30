@@ -1255,6 +1255,179 @@ mod test {
         );
     }
 
+    /// Capture a real Mito watermark from a chunked scan, then flush past it and
+    /// verify the next request rejects that bound when the original scan opens.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_distributed_aggregate_time_chunks_bind_real_mito_snapshot() {
+        use datatypes::arrow::util::display::array_value_to_string;
+
+        common_telemetry::init_default_ut_logging();
+
+        let db = GreptimeDbClusterBuilder::new(
+            "test_distributed_aggregate_time_chunks_bind_real_mito_snapshot",
+        )
+        .await
+        .build(false)
+        .await;
+
+        let runtime = common_runtime::global_runtime().clone();
+        let greptime_request_handler = GreptimeRequestHandler::new(
+            db.frontend.instance.clone(),
+            user_provider_from_option("static_user_provider:cmd:greptime_user=greptime_pwd").ok(),
+            Some(runtime.clone()),
+            FlightCompression::default(),
+        );
+        let mut grpc_server = GrpcServerBuilder::new(GrpcServerConfig::default(), runtime)
+            .flight_handler(Arc::new(greptime_request_handler))
+            .build();
+        grpc_server
+            .start("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+            .await
+            .unwrap();
+
+        let client = Client::with_urls(vec![grpc_server.bind_addr().unwrap().to_string()]);
+        let mut client = Database::new(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, client);
+        client.set_auth(AuthScheme::Basic(Basic {
+            username: "greptime_user".to_string(),
+            password: "greptime_pwd".to_string(),
+        }));
+
+        create_table(&client).await;
+        test_put_record_batches(&client, create_hourly_record_batches()).await;
+        client.sql("admin flush_table('foo')").await.unwrap();
+
+        let regions = db.list_all_regions().await;
+        assert_eq!(regions.len(), 1);
+        let (region_id, region) = regions.into_iter().next().unwrap();
+        let expected_snapshot = region.find_committed_sequence();
+
+        let query = "SELECT ts, count(*) FROM foo \
+            WHERE ts >= '1970-01-01T00:00:00+00:00' AND ts < '1970-01-01T03:00:00+00:00' \
+            GROUP BY ts";
+        // `query.parallelism` keeps the datanode aggregate split into
+        // partial/final partitions, so the time-range chunk rule sees its shape.
+        let hints = [
+            ("flow.return_region_seq", "true"),
+            ("query.experimental_time_range_aggregate_chunk", "true"),
+            ("query.parallelism", "2"),
+        ];
+
+        let explain = client
+            .sql_with_hint(&format!("EXPLAIN ANALYZE VERBOSE {query}"), &hints)
+            .await
+            .unwrap();
+        let OutputData::Stream(stream) = explain.data else {
+            panic!("expected stream output");
+        };
+        let explain_text = RecordBatches::try_collect(stream)
+            .await
+            .unwrap()
+            .pretty_print()
+            .unwrap();
+        assert!(
+            explain_text.contains("TimeRangeChunkSourceExec: segments=3"),
+            "expected the datanode to plan three time-range aggregate chunks, got:\n{explain_text}"
+        );
+        assert!(
+            explain_text.contains("chunk_segments: 3"),
+            "expected all three chunks to start, got:\n{explain_text}"
+        );
+
+        // Control: the same distributed aggregate without the option keeps the
+        // ordinary plan, so the chunk line above comes from the option alone.
+        let unchunked = client
+            .sql_with_hint(
+                &format!("EXPLAIN ANALYZE VERBOSE {query}"),
+                &[
+                    ("flow.return_region_seq", "true"),
+                    ("query.parallelism", "2"),
+                ],
+            )
+            .await
+            .unwrap();
+        let OutputData::Stream(stream) = unchunked.data else {
+            panic!("expected stream output");
+        };
+        let unchunked_text = RecordBatches::try_collect(stream)
+            .await
+            .unwrap()
+            .pretty_print()
+            .unwrap();
+        assert!(
+            !unchunked_text.contains("TimeRangeChunkSourceExec"),
+            "the aggregate must not be chunked without the option, got:\n{unchunked_text}"
+        );
+
+        let result = client
+            .sql_with_terminal_metrics(query, &hints)
+            .await
+            .unwrap();
+        let terminal_metrics = result.metrics.clone();
+        let OutputData::Stream(stream) = result.output.data else {
+            panic!("expected stream output");
+        };
+        let batches = RecordBatches::try_collect(stream).await.unwrap();
+        terminal_metrics.wait_ready().await;
+        let snapshot = terminal_metrics.region_watermark_map().unwrap();
+        assert_eq!(
+            snapshot,
+            HashMap::from([(region_id.as_u64(), expected_snapshot)])
+        );
+
+        let mut rows = Vec::new();
+        for batch in batches.iter() {
+            for row in 0..batch.num_rows() {
+                rows.push((
+                    array_value_to_string(batch.column(0), row).unwrap(),
+                    array_value_to_string(batch.column(1), row).unwrap(),
+                ));
+            }
+        }
+        rows.sort();
+        assert_eq!(
+            rows,
+            vec![
+                ("1970-01-01T00:00:00".to_string(), "1".to_string()),
+                ("1970-01-01T01:00:00".to_string(), "1".to_string()),
+                ("1970-01-01T02:00:00".to_string(), "1".to_string()),
+            ]
+        );
+
+        test_put_record_batches(&client, create_record_batches(10)).await;
+        client.sql("admin flush_table('foo')").await.unwrap();
+        assert!(region.find_committed_sequence() > expected_snapshot);
+
+        let result = client
+            .flight_request()
+            .with_hints(&hints)
+            .with_snapshot_seqs(&snapshot)
+            .sql_with_terminal_metrics(query)
+            .await
+            .unwrap();
+
+        let OutputData::Stream(mut stream) = result.output.data else {
+            panic!("expected stream output");
+        };
+
+        let mut stale_fence_error = None;
+        while let Some(batch) = stream.next().await {
+            if let Err(err) = batch {
+                stale_fence_error = Some(err);
+                break;
+            }
+        }
+
+        let stale_fence_error = stale_fence_error.expect("expected stale snapshot fence rejection");
+        assert_eq!(stale_fence_error.status_code(), StatusCode::RequestOutdated);
+        let err_msg = format!("{stale_fence_error:?}");
+        assert!(
+            err_msg.contains("STALE_SNAPSHOT_FENCE")
+                || err_msg.contains("RequestOutdated")
+                || err_msg.contains("snapshot upper bound stale"),
+            "expected stale snapshot fence rejection, got: {err_msg}"
+        );
+    }
+
     async fn test_put_record_batches(client: &Database, record_batches: Vec<RecordBatch>) {
         test_put_record_batches_with_hints(client, record_batches, &[]).await;
     }
@@ -1416,6 +1589,40 @@ mod test {
             );
         }
         record_batches
+    }
+
+    /// One row in each of three consecutive one-hour segments, so a grouped
+    /// aggregate over `[0, 3h)` is eligible for time-range chunking and has a
+    /// small, exact expected result.
+    fn create_hourly_record_batches() -> Vec<RecordBatch> {
+        let schema = Arc::new(Schema::new(vec![
+            ColumnSchema::new(
+                "ts",
+                ConcreteDataType::timestamp_millisecond_datatype(),
+                false,
+            )
+            .with_time_index(true),
+            ColumnSchema::new("a", ConcreteDataType::int32_datatype(), false),
+            ColumnSchema::new("B", ConcreteDataType::string_datatype(), true),
+        ]));
+
+        vec![
+            RecordBatch::new(
+                schema,
+                vec![
+                    Arc::new(TimestampMillisecondVector::from_vec(vec![
+                        0, 3_600_000, 7_200_000,
+                    ])) as VectorRef,
+                    Arc::new(Int32Vector::from_vec(vec![-1, -2, -3])),
+                    Arc::new(StringVector::from_vec(vec![
+                        "s0".to_string(),
+                        "s1".to_string(),
+                        "s2".to_string(),
+                    ])),
+                ],
+            )
+            .unwrap(),
+        ]
     }
 
     async fn create_table(client: &Database) {

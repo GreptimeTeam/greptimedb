@@ -435,6 +435,8 @@ parallelism = 0
 # --- Experimental: time-range aggregate chunk ---
 ## Enable experimental time-range chunking for aggregates locally on this node.
 ## A per-request query.experimental_time_range_aggregate_chunk option overrides it.
+## Outside Flow snapshot-bound full scans, if any one-hour window overlaps a memtable range,
+## the whole query runs unchunked. This commonly affects queries up to now() during ingestion.
 #+ experimental_time_range_aggregate_chunk = false
 # --- End time-range aggregate chunk ---
 

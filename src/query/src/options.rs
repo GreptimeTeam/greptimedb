@@ -192,6 +192,11 @@ pub struct QueryOptions {
     pub experimental_slice_agg_cache_idle_timeout: Duration,
     /// Experimental: enables time-range chunking for aggregates locally on this node. A per-request
     /// `query.experimental_time_range_aggregate_chunk` option overrides it. Default: `false`.
+    ///
+    /// Outside Flow's snapshot-bound full scans, every one-hour window must have a known row
+    /// fingerprint matching the original scan. If any window overlaps a memtable range, its
+    /// fingerprint is unknown and the whole query runs unchunked. This commonly affects queries
+    /// up to `now()` on tables under active ingestion.
     pub experimental_time_range_aggregate_chunk: bool,
     /// Hosts that object stores built from SQL statements (`COPY`, `COPY DATABASE`,
     /// `EXPORT/IMPORT DATABASE` and external tables) may connect to. Empty means no restriction.

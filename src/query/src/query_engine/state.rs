@@ -884,6 +884,21 @@ impl QueryPlanner for DfQueryPlanner {
             Some(scoped_state) => scoped_state,
             None => session,
         };
+        // `EXPLAIN` is rendered while the plan is planned, so a rewrite that runs
+        // afterwards has to be reported separately; otherwise the report would
+        // describe the plan before the rewrite while the query runs the rewritten
+        // one.
+        if let DfLogicalPlan::Explain(explain) = logical_plan {
+            let explained = time_range_chunk::maybe_explain_wrapped_plan(
+                explain,
+                effective_session,
+                &self.physical_planner,
+            )
+            .await?;
+            if let Some(explained) = explained {
+                return Ok(explained);
+            }
+        }
         let physical_plan = self
             .physical_planner
             .create_physical_plan(logical_plan, effective_session)

@@ -29,10 +29,16 @@
 //! is the one exception: its original request has no fingerprint, so the
 //! provider's automatic `snapshot_on_scan` to `memtable_max_sequence` binding
 //! is accepted without fingerprints while every other check stays. Any
-//! `Unknown`, mismatch, or unsupported shape keeps the original plan. The
-//! rewritten [`TimeRangeChunkSourceExec`] exposes one partition per segment;
+//! `Unknown`, mismatch, or unsupported shape keeps the original plan. Outside
+//! Flow, a window that overlaps a memtable range has no fingerprint, so one such
+//! window rejects the rewrite for the whole query. The rewritten
+//! [`TimeRangeChunkSourceExec`] exposes one partition per segment;
 //! a shared throttle drains those partitions sequentially while each segment
 //! rebuilds and drains the aggregate template.
+//!
+//! The rewrite runs after physical planning, so [`maybe_explain_wrapped_plan`]
+//! rebuilds the physical rows of an `EXPLAIN` report from the rewritten plan:
+//! the report then describes the plan the query runs.
 //!
 //! The rule is enabled by the `query.experimental_time_range_aggregate_chunk`
 //! session option; it defaults off.
@@ -45,7 +51,7 @@ use std::time::Duration;
 
 use arrow::datatypes::{DataType, SchemaRef};
 use common_function::function::FunctionContext;
-use common_telemetry::info;
+use common_telemetry::debug;
 use common_time::Timestamp;
 use common_time::timestamp::TimeUnit;
 use datafusion::catalog::Session;
@@ -56,6 +62,7 @@ use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_optimizer::sanity_checker::SanityCheckPlan;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 use datafusion::physical_plan::coop::CooperativeExec;
+use datafusion::physical_plan::explain::ExplainExec;
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::metrics::{
     ExecutionPlanMetricsSet, MetricBuilder, MetricsSet, Time,
@@ -65,12 +72,15 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties,
     InputOrderMode, Partitioning, PlanProperties, ReplaceChildrenOptions,
-    SendableRecordBatchStream, execute_stream,
+    SendableRecordBatchStream, displayable, execute_stream,
 };
 use datafusion::physical_planner::{DefaultPhysicalPlanner, PhysicalPlanner};
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, Result as DfResult, ScalarValue, internal_err};
-use datafusion_expr::{Expr, Filter, LogicalPlan, Operator, TableScan, Volatility, binary_expr};
+use datafusion_expr::{
+    Explain, ExplainFormat, Expr, Filter, LogicalPlan, Operator, PlanType, StringifiedPlan,
+    TableScan, Volatility, binary_expr,
+};
 use datafusion_optimizer::optimizer::{Optimizer, OptimizerContext};
 use datafusion_optimizer::push_down_filter::PushDownFilter;
 use futures::StreamExt;
@@ -85,7 +95,7 @@ const MAX_SEGMENTS: usize = 256;
 const AGGREGATE_EXEC_NAME: &str = "TimeRangeChunkSourceExec";
 
 fn log_reject(step: &str, line: u32) {
-    info!("{AGGREGATE_EXEC_NAME} reject step={} line={}", step, line);
+    debug!("{AGGREGATE_EXEC_NAME} reject step={} line={}", step, line);
 }
 
 fn reject_none<T>(step: &str, line: u32) -> DfResult<Option<T>> {
@@ -106,6 +116,14 @@ macro_rules! reject_false {
     }};
 }
 
+fn chunking_enabled(session: &dyn Session) -> bool {
+    session
+        .config_options()
+        .extensions
+        .get::<TimeRangeChunkOptions>()
+        .is_some_and(|options| options.aggregate)
+}
+
 /// Wraps `physical_plan` when the experimental time-range chunk shape and scan
 /// safety checks succeed; otherwise returns the original plan unchanged.
 pub(crate) async fn maybe_wrap_physical_plan(
@@ -114,11 +132,7 @@ pub(crate) async fn maybe_wrap_physical_plan(
     session: &dyn Session,
     planner: &DefaultPhysicalPlanner,
 ) -> DfResult<Arc<dyn ExecutionPlan>> {
-    let options = session
-        .config_options()
-        .extensions
-        .get::<TimeRangeChunkOptions>();
-    if options.is_some_and(|options| options.aggregate) {
+    if chunking_enabled(session) {
         match try_wrap(logical_plan, &physical_plan, session, planner).await {
             Ok(Some(wrapped)) => return Ok(wrapped),
             Ok(None) => {}
@@ -126,6 +140,112 @@ pub(crate) async fn maybe_wrap_physical_plan(
         }
     }
     Ok(physical_plan)
+}
+
+/// Reports the rewritten plan in `EXPLAIN` output.
+///
+/// `EXPLAIN` renders its physical plan while planning it, before
+/// [`maybe_wrap_physical_plan`] runs, so the report would describe the unchunked
+/// plan while the query runs chunked. When the rewrite applies, the physical
+/// rows of the report are rebuilt from the rewritten plan; every other row
+/// (logical plans, the initial physical plan and the per-rule plans) stays as
+/// planning rendered it. Returns `None` when the rewrite does not apply, so the
+/// report DataFusion produced is kept unchanged.
+///
+/// Planning cost: the plan is only planned for the rewrite when the option is on
+/// and the logical shape can hold it, so the default setting pays nothing. Once
+/// that check passes the plan may be planned twice, both when the rewrite applies
+/// and when it does not: the outcome of the scan safety checks is only known
+/// after planning, and `ExplainExec` keeps the rendered strings of the plan
+/// DataFusion planned, so its rows cannot be reused for a rewritten plan.
+pub(crate) async fn maybe_explain_wrapped_plan(
+    explain: &Explain,
+    session: &dyn Session,
+    planner: &DefaultPhysicalPlanner,
+) -> DfResult<Option<Arc<dyn ExecutionPlan>>> {
+    let config = session.config_options();
+    if !chunking_enabled(session) || !explain.logical_optimization_succeeded {
+        return Ok(None);
+    }
+    // DataFusion renders a physical tree even when logical_plan_only is set.
+    match explain.explain_format {
+        ExplainFormat::Tree => {}
+        ExplainFormat::Indent if !config.explain.logical_plan_only => {}
+        _ => return Ok(None),
+    }
+    if !explain
+        .plan
+        .exists(|node| Ok(matches!(node, LogicalPlan::Aggregate(_))))?
+        || !matches!(unique_logical_table_scan(&explain.plan), Ok(Some(_)))
+    {
+        return Ok(None);
+    }
+
+    // A planning error is reported by DataFusion itself, as an error row.
+    let Ok(physical_plan) = planner.create_physical_plan(&explain.plan, session).await else {
+        return Ok(None);
+    };
+    let wrapped =
+        maybe_wrap_physical_plan(&explain.plan, Arc::clone(&physical_plan), session, planner)
+            .await?;
+    if Arc::ptr_eq(&wrapped, &physical_plan) {
+        return Ok(None);
+    }
+
+    let Ok(explained) = planner
+        .create_physical_plan(&LogicalPlan::Explain(explain.clone()), session)
+        .await
+    else {
+        return Ok(None);
+    };
+    let Some(explained) = explained.downcast_ref::<ExplainExec>() else {
+        return Ok(None);
+    };
+
+    let show_statistics = explain
+        .show_statistics
+        .unwrap_or(config.explain.show_statistics);
+    let rows: Vec<StringifiedPlan> = explained
+        .stringified_plans()
+        .iter()
+        .map(|row| match &row.plan_type {
+            PlanType::FinalPhysicalPlan => StringifiedPlan::new(
+                PlanType::FinalPhysicalPlan,
+                match &explain.explain_format {
+                    ExplainFormat::Tree => displayable(wrapped.as_ref())
+                        .set_tree_maximum_render_width(config.explain.tree_maximum_render_width)
+                        .tree_render()
+                        .to_string(),
+                    _ => displayable(wrapped.as_ref())
+                        .set_show_statistics(show_statistics)
+                        .set_show_schema(config.explain.show_schema)
+                        .indent(explain.verbose)
+                        .to_string(),
+                },
+            ),
+            PlanType::FinalPhysicalPlanWithStats => StringifiedPlan::new(
+                PlanType::FinalPhysicalPlanWithStats,
+                displayable(wrapped.as_ref())
+                    .set_show_statistics(true)
+                    .indent(explain.verbose)
+                    .to_string(),
+            ),
+            PlanType::FinalPhysicalPlanWithSchema => StringifiedPlan::new(
+                PlanType::FinalPhysicalPlanWithSchema,
+                displayable(wrapped.as_ref())
+                    .set_show_schema(true)
+                    .indent(explain.verbose)
+                    .to_string(),
+            ),
+            _ => row.clone(),
+        })
+        .collect();
+
+    Ok(Some(Arc::new(ExplainExec::new(
+        Arc::clone(explain.schema.inner()),
+        rows,
+        explained.verbose(),
+    ))))
 }
 
 async fn try_wrap(
@@ -695,9 +815,6 @@ fn validate_segment_leaf(
         reject_false!("leaf_scanner_type");
     }
     let derived = scan.request();
-    if flow_snapshot_binding && !full_flow_auto_bound_pair(original_request, derived) {
-        reject_false!("leaf_flow_snapshot_binding");
-    }
     if !segment_requests_match(original_request, derived, flow_snapshot_binding) {
         reject_false!("leaf_request_changed");
     }
@@ -999,7 +1116,7 @@ impl AggregateChunks {
         let stream = async_stream::try_stream! {
             let memory_pool_before = context.memory_pool().reserved();
             segments_total.add(1);
-            info!(
+            debug!(
                 "TimeRangeChunkSourceExec segment {}/{} span=[{}, {}) start memory_pool_reserved={}",
                 partition + 1,
                 segment_count,
@@ -1031,7 +1148,7 @@ impl AggregateChunks {
             drop(leaf);
             scan_rows_total.add(scan_rows);
             segments_released.add(1);
-            info!(
+            debug!(
                 "TimeRangeChunkSourceExec segment {}/{} span=[{}, {}) released streams_dropped=1 memory_pool_reserved={} scan_output_rows={} output_rows={}",
                 partition + 1,
                 segment_count,
@@ -1089,6 +1206,8 @@ mod tests {
     use datafusion::functions_aggregate::expr_fn::count;
     use datafusion::physical_expr::PhysicalExpr;
     use datafusion::physical_expr::expressions::{BinaryExpr, Column as PhysicalColumn, Literal};
+    use datafusion::physical_plan::displayable;
+    use datafusion::physical_plan::explain::ExplainExec;
     use datafusion::physical_plan::filter::FilterExec;
     use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, Time};
     use datafusion::physical_plan::{
@@ -1098,7 +1217,7 @@ mod tests {
     use datafusion::physical_planner::{DefaultPhysicalPlanner, PhysicalPlanner};
     use datafusion_common::{Column, Result as DfResult, ScalarValue};
     use datafusion_expr::{
-        Expr, LogicalPlan, LogicalPlanBuilder, LogicalTableSource, Operator,
+        Explain, Expr, LogicalPlan, LogicalPlanBuilder, LogicalTableSource, Operator,
         TableProviderFilterPushDown, TableType, binary_expr, lit,
     };
     use datatypes::arrow::datatypes::{
@@ -1125,8 +1244,9 @@ mod tests {
     use super::{
         TimeRangeChunkSourceExec, accumulate_internal_elapsed_compute, full_flow_auto_bound_pair,
         full_flow_query_context, full_flow_snapshot_binding, hour_segments,
-        maybe_wrap_physical_plan, optimize_segment_leaf, scan_sequence_ineligible,
-        segment_logical_plan, segment_requests_match, timestamp_literal_expr,
+        maybe_explain_wrapped_plan, maybe_wrap_physical_plan, optimize_segment_leaf,
+        scan_sequence_ineligible, segment_logical_plan, segment_requests_match,
+        timestamp_literal_expr,
     };
     use common_time::timestamp::TimeUnit;
 
@@ -1758,6 +1878,161 @@ mod tests {
             .await
             .unwrap();
         assert!(Arc::ptr_eq(&wrapped, &physical));
+    }
+
+    /// The explain of an already optimized plan, as the planner passes it on.
+    fn explain_plan(inner: &LogicalPlan) -> Explain {
+        let LogicalPlan::Explain(mut explain) = LogicalPlanBuilder::from(inner.clone())
+            .explain(false, false)
+            .unwrap()
+            .build()
+            .unwrap()
+        else {
+            panic!("expected an explain plan");
+        };
+        explain.logical_optimization_succeeded = true;
+        explain
+    }
+
+    /// The rows an `EXPLAIN` reports, i.e. those its verbosity displays.
+    fn explain_rows(plan: &Arc<dyn ExecutionPlan>) -> Vec<(String, String)> {
+        let explain = plan.downcast_ref::<ExplainExec>().expect("explain exec");
+        explain
+            .stringified_plans()
+            .iter()
+            .filter(|row| row.should_display(explain.verbose()))
+            .map(|row| (row.plan_type.to_string(), row.plan.as_str().to_string()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_explain_reports_the_wrapped_plan() {
+        let planner = DefaultPhysicalPlanner::default();
+        let fixture = wrap_fixture(false, ScanRequest::default(), (0, 7_200_000), 1).await;
+        let explain = explain_plan(&fixture.logical);
+
+        let explained = maybe_explain_wrapped_plan(&explain, &fixture.session, &planner)
+            .await
+            .unwrap()
+            .expect("explain of a chunked plan");
+        let rows = explain_rows(&explained);
+        assert_eq!(
+            rows.iter()
+                .map(|(plan_type, _)| plan_type.as_str())
+                .collect::<Vec<_>>(),
+            vec!["logical_plan", "physical_plan"]
+        );
+        assert_eq!(rows[0].1, explain.plan.display_indent().to_string());
+
+        // The reported plan is the one the query runs, segment for segment.
+        let wrapped = fixture.wrapped(&fixture.session, &planner).await;
+        assert_eq!(
+            rows[1].1,
+            displayable(wrapped.as_ref()).indent(false).to_string()
+        );
+        assert!(
+            rows[1].1.contains(
+                "TimeRangeChunkSourceExec: segments=2, spans=[[0, 3600000), [3600000, 7200000)]"
+            ),
+            "{}",
+            rows[1].1
+        );
+        assert!(rows[1].1.contains("ThrottleExec: limit=1"), "{}", rows[1].1);
+
+        // A verbose report replaces every physical row that carries the final plan.
+        let mut verbose = explain_plan(&fixture.logical);
+        verbose.verbose = true;
+        let verbose_rows = explain_rows(
+            &maybe_explain_wrapped_plan(&verbose, &fixture.session, &planner)
+                .await
+                .unwrap()
+                .expect("verbose explain of a chunked plan"),
+        );
+        let row = |plan_type: &str| {
+            verbose_rows
+                .iter()
+                .find(|(name, _)| name == plan_type)
+                .unwrap_or_else(|| panic!("missing {plan_type} row: {verbose_rows:?}"))
+                .1
+                .clone()
+        };
+        assert_eq!(
+            row("physical_plan"),
+            displayable(wrapped.as_ref()).indent(true).to_string()
+        );
+        assert_eq!(
+            row("physical_plan_with_schema"),
+            displayable(wrapped.as_ref())
+                .set_show_schema(true)
+                .indent(true)
+                .to_string()
+        );
+        assert_eq!(
+            row("physical_plan_with_stats"),
+            displayable(wrapped.as_ref())
+                .set_show_statistics(true)
+                .indent(true)
+                .to_string()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_explain_is_left_to_planning_without_a_rewrite() {
+        let planner = DefaultPhysicalPlanner::default();
+
+        // With the option off the shape is not even looked at: planning the explain
+        // for the rewrite would double the only planning pass `EXPLAIN` makes.
+        let fixture = wrap_fixture(false, ScanRequest::default(), (0, 7_200_000), 2).await;
+        fixture.provider.scans.lock().unwrap().clear();
+        for options in [None, Some(TimeRangeChunkOptions { aggregate: false })] {
+            let disabled = test_session(options);
+            assert!(
+                maybe_explain_wrapped_plan(&explain_plan(&fixture.logical), &disabled, &planner)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert!(
+            fixture.provider.scans.lock().unwrap().is_empty(),
+            "an option that is off must not plan the explain"
+        );
+
+        // A plan without an aggregate cannot hold the chunk shape either, so it is
+        // not planned for the rewrite: the provider is never scanned.
+        let enabled = test_session(Some(TimeRangeChunkOptions { aggregate: true }));
+        let provider = Arc::new(TestTableProvider::new(
+            TEST_ROWS.to_vec(),
+            false,
+            ScanRequest::default(),
+        ));
+        let scans = Arc::clone(&provider.scans);
+        let provider: Arc<dyn TableProvider> = provider;
+        let source = Arc::new(DefaultTableSource::new(provider));
+        let logical = LogicalPlanBuilder::scan_with_filters("t", source, Some(vec![0]), vec![])
+            .unwrap()
+            .build()
+            .unwrap();
+        assert!(
+            maybe_explain_wrapped_plan(&explain_plan(&logical), &enabled, &planner)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            scans.lock().unwrap().is_empty(),
+            "a plan without an aggregate must not be planned"
+        );
+
+        // A single window has the candidate shape but is not chunked, so the report
+        // DataFusion built is kept.
+        let fixture = wrap_fixture(false, ScanRequest::default(), (0, 3_600_000), 2).await;
+        assert!(
+            maybe_explain_wrapped_plan(&explain_plan(&fixture.logical), &fixture.session, &planner)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
