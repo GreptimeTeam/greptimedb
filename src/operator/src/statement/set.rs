@@ -28,7 +28,18 @@ use sql::ast::{Expr, Ident, Value};
 use sql::statements::set_variables::SetVariables;
 use sqlparser::ast::ValueWithSpan;
 
-use crate::error::{InvalidConfigValueSnafu, InvalidSqlSnafu, NotSupportedSnafu, Result};
+use crate::error::{Error, InvalidConfigValueSnafu, InvalidSqlSnafu, NotSupportedSnafu, Result};
+
+fn invalid_config_value(name: &str, value: impl Into<String>, hint: impl Into<String>) -> Error {
+    InvalidConfigValueSnafu.into_error(
+        session::session_config::InvalidConfigValueSnafu {
+            name,
+            value: value.into(),
+            hint: hint.into(),
+        }
+        .build(),
+    )
+}
 
 lazy_static! {
     // Regex rules:
@@ -49,14 +60,9 @@ pub fn set_skip_wal(exprs: Vec<Expr>, ctx: QueryContextRef) -> Result<()> {
     };
     let skip_wal = match &value.value {
         Value::Boolean(value) => *value,
-        Value::SingleQuotedString(value) | Value::DoubleQuotedString(value) => {
-            value.parse::<bool>().map_err(|_| {
-                NotSupportedSnafu {
-                    feat: format!("Invalid skip_wal value {value:?}: expected true or false"),
-                }
-                .build()
-            })?
-        }
+        Value::SingleQuotedString(value) | Value::DoubleQuotedString(value) => value
+            .parse::<bool>()
+            .map_err(|_| invalid_config_value("skip_wal", value, "Expected true or false"))?,
         _ => {
             return NotSupportedSnafu {
                 feat: "SET skip_wal requires true or false",
@@ -85,13 +91,11 @@ pub fn set_read_preference(exprs: Vec<Expr>, ctx: QueryContextRef) -> Result<()>
             match ReadPreference::from_str(expr.as_str().to_lowercase().as_str()) {
                 Ok(read_preference) => ctx.set_read_preference(read_preference),
                 Err(_) => {
-                    return NotSupportedSnafu {
-                        feat: format!(
-                            "Invalid read preference expr {} in set variable statement",
-                            expr,
-                        ),
-                    }
-                    .fail();
+                    return Err(invalid_config_value(
+                        "read_preference",
+                        expr,
+                        "Expected a supported read preference",
+                    ));
                 }
             }
             Ok(())
@@ -122,10 +126,11 @@ pub fn set_timezone(exprs: Vec<Expr>, ctx: QueryContextRef) -> Result<()> {
             match Timezone::from_tz_string(tz.as_str()) {
                 Ok(timezone) => ctx.set_timezone(timezone),
                 Err(_) => {
-                    return NotSupportedSnafu {
-                        feat: format!("Invalid timezone expr {} in set variable statement", tz),
-                    }
-                    .fail();
+                    return Err(invalid_config_value(
+                        "timezone",
+                        tz,
+                        "Expected a valid timezone",
+                    ));
                 }
             }
             Ok(())
@@ -391,10 +396,16 @@ pub fn set_query_timeout(exprs: Vec<Expr>, ctx: QueryContextRef) -> Result<()> {
             match timeout.parse::<u64>() {
                 Ok(timeout) => ctx.set_query_timeout(Duration::from_millis(timeout)),
                 Err(_) => {
-                    return NotSupportedSnafu {
-                        feat: format!("Invalid timeout expr {} in set variable statement", timeout),
-                    }
-                    .fail();
+                    let name = if ctx.channel() == Postgres {
+                        "statement_timeout"
+                    } else {
+                        "max_execution_time"
+                    };
+                    return Err(invalid_config_value(
+                        name,
+                        timeout,
+                        format!("Timeout must be an integer between 0 and {}", u64::MAX),
+                    ));
                 }
             }
             Ok(())
@@ -434,22 +445,28 @@ fn parse_pg_query_timeout_input(input: &str) -> Result<u64> {
     match input.parse::<u64>() {
         Ok(timeout) => Ok(timeout),
         Err(_) => {
-            let unsupported = || NotSupportedSnafu {
-                feat: format!(
-                    "Unsupported timeout expr {} in set variable statement",
-                    input
-                ),
+            if !input.is_empty() && input.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(invalid_config_value(
+                    "statement_timeout",
+                    input,
+                    format!("Timeout must not exceed {} milliseconds", u64::MAX),
+                ));
+            }
+            let invalid = || {
+                invalid_config_value(
+                    "statement_timeout",
+                    input,
+                    "Expected a non-negative integer optionally followed by ms, s, min, h, or d",
+                )
             };
-            let captures = PG_TIME_INPUT_REGEX
-                .captures(input)
-                .with_context(unsupported)?;
+            let captures = PG_TIME_INPUT_REGEX.captures(input).ok_or_else(invalid)?;
             let unit_millis: u64 = match &captures[2] {
                 "ms" => 1,
                 "s" => 1000,
                 "min" => 60 * 1000,
                 "h" => 60 * 60 * 1000,
                 "d" => 24 * 60 * 60 * 1000,
-                _ => return unsupported().fail(),
+                _ => return Err(invalid()),
             };
             captures[1]
                 .parse::<u64>()
@@ -552,11 +569,11 @@ mod test {
         assert!(parse_pg_query_timeout_input("5s 1ms").is_err());
         assert!(matches!(
             parse_pg_query_timeout_input("3a"),
-            Err(Error::NotSupported { .. })
+            Err(Error::InvalidConfigValue { .. })
         ));
         assert!(matches!(
             parse_pg_query_timeout_input("１ms"),
-            Err(Error::NotSupported { .. })
+            Err(Error::InvalidConfigValue { .. })
         ));
         assert!(parse_pg_query_timeout_input("1.5min").is_err());
         assert!(parse_pg_query_timeout_input("ms").is_err());
@@ -594,6 +611,75 @@ mod test {
         assert!(matches!(
             parse_pg_query_timeout_input(&format!("{}d", max_days + 1)),
             Err(Error::InvalidConfigValue { .. })
+        ));
+    }
+
+    #[test]
+    fn test_invalid_set_values_return_invalid_arguments() {
+        use common_error::ext::ErrorExt;
+        use common_error::status_code::StatusCode;
+
+        use super::{set_query_timeout, set_read_preference, set_timezone};
+
+        let pg_ctx =
+            Session::new(None, Channel::Postgres, Default::default(), 0).new_query_context();
+        let cases = [
+            set_skip_wal(
+                vec![Expr::Value(
+                    Value::SingleQuotedString("maybe".into()).into(),
+                )],
+                pg_ctx.clone(),
+            ),
+            set_read_preference(
+                vec![Expr::Value(
+                    Value::SingleQuotedString("unknown_pref".into()).into(),
+                )],
+                pg_ctx.clone(),
+            ),
+            set_timezone(
+                vec![Expr::Value(
+                    Value::SingleQuotedString("Invalid/Zone".into()).into(),
+                )],
+                pg_ctx.clone(),
+            ),
+            set_query_timeout(
+                vec![Expr::Value(
+                    Value::Number("99999999999999999999999".into(), false).into(),
+                )],
+                pg_ctx.clone(),
+            ),
+            set_query_timeout(
+                vec![Expr::Value(Value::SingleQuotedString("3a".into()).into())],
+                pg_ctx.clone(),
+            ),
+        ];
+        for err in cases.into_iter().map(Result::unwrap_err) {
+            assert!(matches!(err, Error::InvalidConfigValue { .. }), "{err:?}");
+            assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+        }
+        let mysql_ctx =
+            Session::new(None, Channel::Mysql, Default::default(), 1).new_query_context();
+        let mysql_overflow = set_query_timeout(
+            vec![Expr::Value(
+                Value::Number("18446744073709551616".into(), false).into(),
+            )],
+            mysql_ctx.clone(),
+        )
+        .unwrap_err();
+        assert_eq!(mysql_overflow.status_code(), StatusCode::InvalidArguments);
+        assert!(
+            mysql_overflow
+                .output_msg()
+                .contains("\"max_execution_time\""),
+            "{}",
+            mysql_overflow.output_msg()
+        );
+        assert!(matches!(
+            set_query_timeout(
+                vec![Expr::Value(Value::SingleQuotedString("50ms".into()).into())],
+                mysql_ctx,
+            ),
+            Err(Error::NotSupported { .. })
         ));
     }
 }
