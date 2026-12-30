@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use snafu::OptionExt;
 
 use crate::error::{self, Error, Result};
+use crate::extension::json::json2_item;
 use crate::type_id::LogicalTypeId;
 use crate::types::json_type::JsonNativeType;
 use crate::types::{
@@ -283,6 +284,12 @@ impl ConcreteDataType {
         matches!(self, ConcreteDataType::Null(NullType))
     }
 
+    /// Whether this type represents ARRAY(JSON2).
+    pub fn is_json2_list(&self) -> bool {
+        self.as_list()
+            .is_some_and(|list| list.item_type().is_json2())
+    }
+
     /// Try to cast the type as a [`ListType`].
     pub fn as_list(&self) -> Option<&ListType> {
         match self {
@@ -477,6 +484,10 @@ impl TryFrom<&ArrowDataType> for ConcreteDataType {
             ArrowDataType::Utf8 => Self::String(StringType::utf8()),
             ArrowDataType::Utf8View => Self::String(StringType::utf8_view()),
             ArrowDataType::LargeUtf8 => Self::String(StringType::large_utf8()),
+            // A batch's inferred fields are not the declared JSON2 schema.
+            ArrowDataType::List(_) if json2_item(dt).is_some() => {
+                Self::list_datatype(Arc::new(Self::json2(JsonNativeType::Null)))
+            }
             ArrowDataType::List(field) => Self::List(ListType::new(Arc::new(
                 ConcreteDataType::try_from(field.data_type())?,
             ))),

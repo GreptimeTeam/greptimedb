@@ -18,6 +18,7 @@ use arrow::datatypes::{DataType as ArrowDataType, Field};
 use serde::{Deserialize, Serialize};
 
 use crate::data_type::{ConcreteDataType, DataType};
+use crate::extension::json::Json2ExtensionType;
 use crate::type_id::LogicalTypeId;
 use crate::value::{ListValue, Value};
 use crate::vectors::{ListVectorBuilder, MutableVector};
@@ -26,7 +27,7 @@ use crate::vectors::{ListVectorBuilder, MutableVector};
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ListType {
     /// The type of List's item.
-    item_type: Arc<ConcreteDataType>,
+    pub(crate) item_type: Arc<ConcreteDataType>,
 }
 
 impl Default for ListType {
@@ -62,6 +63,9 @@ impl DataType for ListType {
     }
 
     fn as_arrow_type(&self) -> ArrowDataType {
+        if self.item_type.is_json2() {
+            return Json2ExtensionType::new_v2().list_type(ArrowDataType::Binary);
+        }
         let field = Arc::new(Field::new(
             Field::LIST_FIELD_DEFAULT_NAME,
             self.item_type.as_arrow_type(),
