@@ -206,21 +206,27 @@ impl OutputMetrics {
         )
     }
 
-    /// Returns proved watermarks per scan position and region.
-    ///
-    /// The map is `scan_id -> region_id -> watermark`. A missing region means
-    /// that scan did not prove it finished reading its bound range there; it is
-    /// not the same as another scan of the same region being proved, because
-    /// scans of one region are bound to different sequence ranges.
+    /// Returns `scan_id -> region_id -> watermark` only after successful completion.
+    /// Missing entries and explicit `None` are both unproved. A later snapshot
+    /// must not turn conflicting evidence for the same key into a proof.
     pub fn scan_region_watermark_map(
         &self,
     ) -> Option<std::collections::BTreeMap<u32, std::collections::BTreeMap<u64, Option<u64>>>> {
+        if !self.is_ready() || self.completion_error().is_some() {
+            return None;
+        }
         let mut by_scan = std::collections::BTreeMap::new();
         for entry in self.get()?.scan_region_watermarks {
             by_scan
                 .entry(entry.scan_id)
                 .or_insert_with(std::collections::BTreeMap::new)
-                .insert(entry.region_id, entry.watermark);
+                .entry(entry.region_id)
+                .and_modify(|existing| {
+                    if *existing != entry.watermark {
+                        *existing = None;
+                    }
+                })
+                .or_insert(entry.watermark);
         }
         Some(by_scan)
     }
@@ -1451,6 +1457,57 @@ mod tests {
             terminal_metrics.region_watermark_map(),
             Some(std::collections::HashMap::from([(7_u64, 42_u64)]))
         );
+    }
+
+    #[test]
+    fn test_scan_region_watermark_map_requires_successful_completion() {
+        let metrics = OutputMetrics::default();
+        metrics.update(Some(RecordBatchMetrics {
+            scan_region_watermarks: vec![common_recordbatch::adapter::ScanRegionWatermarkEntry {
+                scan_id: 1,
+                region_id: 7,
+                watermark: Some(42),
+            }],
+            ..Default::default()
+        }));
+        assert_eq!(metrics.scan_region_watermark_map(), None);
+        metrics.set_completion_error("stream failed");
+        metrics.mark_ready();
+        assert_eq!(metrics.scan_region_watermark_map(), None);
+    }
+
+    #[tokio::test]
+    async fn test_affected_rows_scan_region_watermarks_never_overwrite_conflicts() {
+        let entry = |scan_id, watermark| common_recordbatch::adapter::ScanRegionWatermarkEntry {
+            scan_id,
+            region_id: 7,
+            watermark,
+        };
+        let metrics = RecordBatchMetrics {
+            scan_region_watermarks: vec![
+                entry(0, None),
+                entry(0, Some(42)),
+                entry(1, Some(12)),
+                entry(1, Some(42)),
+                entry(1, Some(42)),
+                entry(2, Some(12)),
+                entry(2, Some(12)),
+            ],
+            ..Default::default()
+        };
+        let output = output_from_flight_message_stream(
+            "test-peer".to_string(),
+            futures_util::stream::iter(vec![Ok(FlightMessage::AffectedRows {
+                rows: 3,
+                metrics: Some(serde_json::to_string(&metrics).unwrap()),
+            })] as Vec<Result<FlightMessage>>),
+        )
+        .await
+        .unwrap();
+        let proofs = output.scan_region_watermark_map().unwrap();
+        assert_eq!(proofs[&0][&7], None);
+        assert_eq!(proofs[&1][&7], None);
+        assert_eq!(proofs[&2][&7], Some(12));
     }
 
     #[tokio::test]

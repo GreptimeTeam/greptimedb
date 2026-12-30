@@ -1553,6 +1553,18 @@ impl ExecutionPlan for MergeScanExec {
         )
     }
 
+    fn reset_state(self: Arc<Self>) -> Result<Arc<dyn ExecutionPlan>> {
+        // An old stream may still publish a terminal snapshot after reset.
+        // Give the new execution its own map rather than clearing the shared one.
+        let mut next = (*self).clone();
+        next.sub_stage_metrics = Arc::default();
+        let children = self.children().into_iter().cloned().collect();
+        Arc::new(next).replace_children(
+            children,
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Keep),
+        )
+    }
+
     fn replace_children(
         self: Arc<Self>,
         mut children: Vec<Arc<dyn ExecutionPlan>>,
@@ -3094,6 +3106,54 @@ mod tests {
         assert_eq!(
             exec.scan_region_watermarks(),
             vec![entry(a, Some(17)), entry(b, None)]
+        );
+    }
+
+    #[test]
+    fn reset_isolates_remote_scan_region_watermarks() {
+        use datafusion_expr::logical_plan::{LogicalTableSource, TableScanBuilder};
+
+        let scan = TableScanBuilder::new(
+            "t",
+            Arc::new(LogicalTableSource::new(Arc::new(ArrowSchema::empty()))),
+        )
+        .build()
+        .unwrap();
+        let plan = ScanSequenceBinding::new(3, Default::default(), scan).into_logical_plan();
+        let a = RegionId::new(1024, 1);
+        let b = RegionId::new(1024, 2);
+        let old = Arc::new(merge_scan_exec_with_plan(vec![a, b], plan, 1));
+        let entry = |region: RegionId, watermark| ScanRegionWatermarkEntry {
+            scan_id: 3,
+            region_id: region.as_u64(),
+            watermark,
+        };
+        let report = |exec: &MergeScanExec, region, seq| {
+            exec.sub_stage_metrics.lock().unwrap().insert(
+                region,
+                RecordBatchMetrics {
+                    scan_region_watermarks: vec![entry(region, Some(seq))],
+                    ..Default::default()
+                },
+            );
+        };
+        report(&old, a, 17);
+        let reset = old.clone().reset_state().unwrap();
+        let next = reset.downcast_ref::<MergeScanExec>().unwrap();
+        assert_eq!(
+            next.scan_region_watermarks(),
+            vec![entry(a, None), entry(b, None)]
+        );
+        report(next, a, 20);
+        report(&old, b, 19);
+        assert_eq!(
+            old.scan_region_watermarks(),
+            vec![entry(a, Some(17)), entry(b, Some(19))]
+        );
+        let terminal = crate::metrics::terminal_recordbatch_metrics_from_plan(reset).unwrap();
+        assert_eq!(
+            terminal.scan_region_watermarks,
+            vec![entry(a, Some(20)), entry(b, None)]
         );
     }
 

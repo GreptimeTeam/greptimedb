@@ -206,7 +206,7 @@ fn lower_scan_sequence_bindings(
 /// of a [`MergeScanLogicalPlan`], which is not a child of the node holding it, so
 /// such a position is not lowered here: it is lowered on the region server when
 /// the decoded fragment is planned there.
-fn contains_scan_sequence_binding(plan: &LogicalPlan) -> bool {
+pub(crate) fn contains_scan_sequence_binding(plan: &LogicalPlan) -> bool {
     let mut has_binding = false;
     // The visitor always succeeds, so the walk cannot fail either.
     let _ = plan.apply_with_subqueries(|plan| {

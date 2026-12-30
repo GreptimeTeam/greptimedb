@@ -419,6 +419,13 @@ impl ExtensionPlanner for DistExtensionPlanner {
 
         let input_plan = merge_scan.input();
         let fallback = |logical_plan| async move {
+            // A remote binding is hidden from frontend lowering. Only the
+            // region planner can resolve its bounds against a region provider.
+            if crate::datafusion::contains_scan_sequence_binding(logical_plan) {
+                return Err(DataFusionError::Plan(
+                    "a sequence-bound scan cannot fall back to frontend execution".into(),
+                ));
+            }
             let optimized_plan = self.optimize_input_logical_plan(session, logical_plan)?;
             planner
                 .create_physical_plan(&optimized_plan, session)
@@ -2552,6 +2559,38 @@ mod tests {
             ]
         );
         assert!(!disjoint);
+    }
+
+    #[tokio::test]
+    async fn missing_route_rejects_sequence_bound_frontend_fallback() {
+        use crate::dist_plan::MergeScanLogicalPlan;
+        use crate::scan_sequence_binding::ScanSequenceBinding;
+        use datafusion_expr::logical_plan::{LogicalTableSource, TableScanBuilder};
+
+        let (planner, _, _) = planner_and_plan(vec![0], vec![None]).await;
+        let scan = TableScanBuilder::new(
+            "missing_route_table",
+            Arc::new(LogicalTableSource::new(Arc::new(
+                datafusion::arrow::datatypes::Schema::empty(),
+            ))),
+        )
+        .build()
+        .unwrap();
+        let input = ScanSequenceBinding::new(0, Default::default(), scan).into_logical_plan();
+        let plan = MergeScanLogicalPlan::new(input, false).into_logical_plan();
+        let session = SessionStateBuilder::new().with_default_features().build();
+        let physical_planner =
+            DefaultPhysicalPlanner::with_extension_planners(vec![Arc::new(planner)]);
+        let error = physical_planner
+            .create_physical_plan(&plan, &session)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("sequence-bound scan cannot fall back"),
+            "{error}"
+        );
     }
 
     #[tokio::test]
