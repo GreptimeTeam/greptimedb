@@ -713,10 +713,23 @@ class BenchmarkImagePullTest(unittest.TestCase):
                          {("report/inputs/" + n if n.startswith(("corpora/", "expected/")) else n): n for n in files})
 
     def test_general_logs_plan_before_provisioning(self):
-        text = (SCRIPTS.parent / "workflows/general-logs.yml").read_text()
-        self.assertIn("  workflow_dispatch:", text)
+        workflows = SCRIPTS.parent / "workflows"
+        for name, workload, scales in (
+            ("logbench", "logbench-lite", "smoke, standard, full"),
+            ("searchbench", "searchbench", "smoke, standard, full"),
+            ("logbench-hdfs", "logbench-hdfs", "smoke, standard"),
+        ):
+            with self.subTest(workflow=name):
+                entry = (workflows / f"{name}.yml").read_text()
+                self.assertIn("  workflow_dispatch:", entry)
+                self.assertNotIn("pull_request:", entry)
+                self.assertIn(f"options: [{scales}]\n        default: standard", entry)
+                self.assertIn("uses: ./.github/workflows/general-logs.yml", entry)
+                self.assertIn(f"workload: {workload}", entry)
+
+        text = (workflows / "general-logs.yml").read_text()
+        self.assertIn("  workflow_call:", text)
         self.assertNotIn("pull_request:", text)
-        self.assertIn("options: [quick, smoke, standard, large]\n        default: smoke", text)
         checkouts = [step for step in text.split("\n    - ") if "repository: GreptimeTeam/o11ybench" in step]
         self.assertEqual(len(checkouts), 2)
         for checkout in checkouts:
@@ -725,7 +738,8 @@ class BenchmarkImagePullTest(unittest.TestCase):
         self.assertLess(text.index("scripts/run_general_logs.py"), text.index("  provision:"))
         self.assertLess(text.index("pull-benchmark-image.sh"), text.index("Load and check selected workloads"))
         self.assertIn('cmp "$ARTIFACT_ROOT/results/report.json" "$ARTIFACT_ROOT/report.json"', text)
-        self.env.update(O11YBENCH_REF="main", GREPTIMEDB_TAG="latest", SYSTEM_DISK_GIB="auto",
+        self.env.update(WORKLOAD="searchbench", SCALE="standard", O11YBENCH_REF="main",
+                        GREPTIMEDB_TAG="latest", SYSTEM_DISK_GIB="auto",
                         BENCHMARK_TIMEOUT_MINUTES="360", JANITOR_TTL_HOURS="8", GITHUB_OUTPUT=str(self.root / "output"))
         for override in ({}, {"O11YBENCH_REF": "b" * 40}, {"O11YBENCH_REF": "unresolved"},
                          {"BENCHMARK_TIMEOUT_MINUTES": "361"}, {"JANITOR_TTL_HOURS": "7"}):
