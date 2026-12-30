@@ -793,7 +793,7 @@ async fn check_metric_name_tag_declines(instance: &Arc<Instance>, observer: &Pla
         panic!("a `__name__` tag column is refused: {answer:?}");
     };
     assert!(
-        error.contains("declined this expression: tag_named_metric_name"),
+        error.contains("declined this expression: a tag column is named __name__, which conflicts with the metric name label"),
         "the refusal names the tag column it cannot read: {error}"
     );
 }

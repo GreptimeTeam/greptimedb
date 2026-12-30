@@ -116,8 +116,8 @@ use crate::native::execute::{InputId, NativeExecutionState, NativeExecutor};
 use crate::native::metrics::{NodeMetric, NodeMetricsSnapshot, is_node_metric};
 use crate::native::plan::{
     AggregateKind, AggregateStage, AggregateStateSchema, BoundAggregate, BoundInput, BoundInstant,
-    BoundMap, BoundScalar, BoundVectorOp, BoundWindow, Grouping, InstantValue, MapOp, NativeExpr,
-    NativeNode, NativeTree, NativeType, ParameterizedOp,
+    BoundMap, BoundScalar, BoundVectorOp, BoundWindow, Grouping, InstantValue, MapOp,
+    MixedInputOutput, NativeExpr, NativeNode, NativeTree, NativeType, ParameterizedOp,
 };
 use crate::native::state::{StateChunk, state_bytes};
 use crate::range_eval::{RangeFunction, RangeWindow};
@@ -4014,6 +4014,50 @@ fn is_node_figure(name: &str) -> bool {
     })
 }
 
+#[tokio::test]
+async fn raw_matrix_rows_preserve_submillisecond_samples_without_materializing_grid() {
+    // Window (1ms, 3ms]. The first two retained ticks have the same payload timestamp.
+    let grid = Arc::new(EvalGrid::try_deferred(GridSpec::try_new(2, 1, 2).unwrap()).unwrap());
+    let tree = NativeTree::try_new(
+        instant_selecting(0, &grid, 0, InstantValue::MatrixRows)
+            .with_input_time_units(&[RawTimeUnit::Microsecond]),
+    )
+    .unwrap();
+    let stale = f64::from_bits(common_query::prometheus::PROMETHEUS_STALE_NAN_BITS);
+    let first = series_chunk("web", &[(1000, 0.0), (1001, 1.0)], false);
+    let last = chunk_of(
+        &raw_schema(),
+        "web",
+        metric(&[(HOST, "web")], Some(METRIC)),
+        &[1999, 2000, 2500, 3000, 3001],
+        vec![vec![
+            None,
+            Some(stale),
+            Some(f64::NAN),
+            Some(3.0),
+            Some(4.0),
+        ]],
+        true,
+    );
+    let exec = plan(tree, memory_exec(frames(&[first, last]))).unwrap();
+    let batches = collect(Arc::clone(&exec), SessionContext::default().task_ctx())
+        .await
+        .unwrap();
+    let metrics = node_metric_set(&exec);
+    assert_eq!(1, count(&metrics, "native.root.input.completed_series"));
+    assert_eq!(1, count(&metrics, "native.root.completed_series"));
+    let result = rows(&batches);
+    assert_eq!(
+        result.iter().map(|row| row.0).collect::<Vec<_>>(),
+        [1, 1, 2, 3]
+    );
+    assert_eq!(result[0].1, Some(1.0));
+    assert_eq!(result[1].1, None);
+    assert!(result[2].1.unwrap().is_nan());
+    assert_eq!(result[3].1, Some(3.0));
+    assert!(!grid.is_materialized());
+}
+
 /// An instant selection over `source_index` that reads `lookback_ms` back and reports `value`.
 fn instant_selecting(
     source_index: usize,
@@ -4043,6 +4087,84 @@ fn instant_selecting(
         },
         output: evaluated_of(&raw_schema(), grid),
     }
+}
+
+/// A field whose rows may carry either kind is published as two mutually exclusive value columns,
+/// by the sink alone: every operator above it keeps one field.
+#[test]
+fn a_mixed_field_splits_into_two_columns_only_at_the_plain_sink() {
+    let expr = "mixed";
+    // A window and a merge report the tags they publish, and a mixed layout needs no name column
+    // among them.
+    let tags = vec![JOB.to_string()];
+    let schema = crate::native::segment::mixed_selector_schema(expr, &tags, TIME).unwrap();
+    let samples = Samples::try_from_chunks(vec![
+        Samples::from_float(Float64Array::from(vec![Some(2.0), None])),
+        Samples::try_from_histogram(UInt32Array::from(vec![0]), histogram_batch(&[10.5])).unwrap(),
+    ])
+    .unwrap();
+    let fields = SeriesFields::one(samples);
+    let mixed_trees = [
+        // A discovery's rows: the selection reports the sample it selected.
+        NativeTree::try_new(instant_selecting(0, &grid(), 0, InstantValue::Row)).unwrap(),
+        NativeTree::try_new(instant_selecting(0, &grid(), 0, InstantValue::MatrixRows)).unwrap(),
+        // A window that answers with a histogram keeps each row's kind.
+        window_tree_of(RangeFunction::SumOverTime),
+        // So does collecting the fragments of those rows.
+        canonical_rate_tree_of(raw_schema()),
+    ];
+    for tree in &mixed_trees {
+        let output = super::classify_plain_output(schema.inner(), tree, &tags, TIME, expr)
+            .expect("a mixed field has two value columns to publish");
+        let batch = super::samples_to_record_batch(
+            &output,
+            &tags,
+            schema.inner(),
+            ScalarBuffer::from(vec![0, 1, 2]),
+            &metric(&[(JOB, "api")], Some(METRIC)),
+            &fields,
+        )
+        .unwrap();
+        assert_eq!(
+            &Float64Array::from(vec![Some(2.0), None, None]),
+            batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .unwrap()
+        );
+        // The histogram row is the other projection, so it leaves one null per row it misses.
+        assert_eq!(batch.column(2).null_count(), 2);
+        assert!(batch.column(2).is_valid(2));
+        let job = batch
+            .column(3)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!("api", job.value(2));
+    }
+
+    let counted = window_tree_of(RangeFunction::CountOverTime);
+    assert_eq!(
+        Some(MixedInputOutput::Float),
+        counted.root().mixed_input_output()
+    );
+    assert!(super::classify_plain_output(schema.inner(), &counted, &tags, TIME, expr).is_err());
+
+    // A float output cannot hide a sum that requires a single input kind.
+    let sum = aggregate_tree();
+    let timestamp = NativeNode {
+        expr: NativeExpr::Timestamp {
+            input: Box::new(sum.root().clone()),
+        },
+        output: sum.root().output.clone(),
+    };
+    assert_eq!(None, timestamp.mixed_input_output());
+    // The layout names its value columns after the expression, so another expression's is no match.
+    assert!(
+        super::classify_plain_output(schema.inner(), &mixed_trees[0], &tags, TIME, "other")
+            .is_err()
+    );
 }
 
 /// `info(up, {version}) + clamp_min(up, scalar(threshold))`.

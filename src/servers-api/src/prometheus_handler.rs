@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use async_trait::async_trait;
-use auth::PermissionTableTargets;
+use auth::{PermissionTableTarget, PermissionTableTargets};
 use catalog::CatalogManagerRef;
 use common_query::Output;
 use promql_parser::label::{MatchOp, Matcher};
@@ -202,8 +202,8 @@ pub trait PrometheusHandler {
         Ok(())
     }
 
-    /// Whether `query_ctx`'s statement is planned on the fused-series route. `false` keeps
-    /// per-metric evaluation.
+    /// Whether discovery may use the fused-series route. When the option is unset,
+    /// the authorized inputs determine whether a native aggregate is needed.
     async fn uses_fused_series_planner(&self, _query_ctx: &QueryContextRef) -> Result<bool> {
         Ok(false)
     }
@@ -264,6 +264,18 @@ pub trait PrometheusHandler {
         schema: &str,
         ctx: &QueryContextRef,
     ) -> Result<Vec<String>>;
+
+    /// Checks authorized named inputs when legacy discovery matches no metrics.
+    /// Named metrics may be absent, but existing metrics must have valid bindings.
+    async fn discovery_narthex_table(
+        &self,
+        _static_targets: &[PermissionTableTarget],
+    ) -> Result<Option<String>> {
+        crate::error::NotSupportedSnafu {
+            feat: "discovery storage routing",
+        }
+        .fail()
+    }
 
     /// Query metric table names that carry data matching `matchers` in the time
     /// range. `matchers` must hold only ordinary label matchers: `__name__`

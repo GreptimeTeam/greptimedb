@@ -321,7 +321,7 @@ tql eval (5, 5, '1s', '1m')
     / on(status)
     count by(status) (pr9202_b{status="ready"});
 
-Error: 1001(Unsupported), Native PromQL route declined this expression: text_field_is_not_a_table_key
+Error: 1001(Unsupported), Native PromQL route declined this expression: the selected text column is not part of the primary key and cannot be used as a sample field
 
 drop table pr9202_a;
 

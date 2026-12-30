@@ -108,14 +108,18 @@ TQL EVAL (0, 10, '5s') {__name__="test", __field__="i"};
 | 2.0 | a | 1970-01-01T00:00:10 |
 +-----+---+---------------------+
 
--- NOT SUPPORTED: `__name__` matcher without equal condition
+-- Negative-only matchers that match the empty string are invalid
 TQL EVAL (0, 10, '5s') {__name__!="test"};
 
 Error: 2000(InvalidSyntax), vector selector must contain at least one non-empty matcher
 
+-- Regex matching discovers logical metrics only; ordinary tables are ignored
 TQL EVAL (0, 10, '5s') {__name__=~"test"};
 
-Error: 1004(InvalidArguments), Matcher operator =~ is not supported for __name__
++------+--------------------+----------+
+| time | {__name__=~"test"} | __name__ |
++------+--------------------+----------+
++------+--------------------+----------+
 
 -- the point at 1ms will be shadowed by the point at 2ms
 TQL EVAL (0, 10, '5s') test{k="a"};

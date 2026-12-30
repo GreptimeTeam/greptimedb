@@ -1219,6 +1219,11 @@ TQL EVAL (now() - '15s'::interval, now(), '5s') count_values("status_code", {__n
                 vec!["cpu"],
             ),
             (
+                r#"quantile(scalar(info(secret_metric, {version="v1"})), some_metric)"#,
+                true,
+                vec!["secret_metric", "some_metric", "target_info"],
+            ),
+            (
                 "topk(scalar(limit_metric), requests)",
                 true,
                 vec!["limit_metric", "requests"],

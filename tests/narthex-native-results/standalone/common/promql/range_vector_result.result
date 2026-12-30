@@ -88,7 +88,7 @@ tql eval (35, 35, '1s') range_vector_result[4s:10s];
 
 tql eval (0, 30, '10s') range_vector_result[20s];
 
-Error: 1001(Unsupported), Native PromQL route declined this expression: matrix_root_without_a_grid
+Error: 1001(Unsupported), Native PromQL route declined this expression: a range vector can only be returned by an instant query with a range selector or subquery
 
 -- SQLNESS SORT_RESULT 3 1
 tql eval (30, 30, '1s') range_vector_result[20s] as v;

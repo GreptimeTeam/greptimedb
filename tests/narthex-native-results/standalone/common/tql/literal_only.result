@@ -20,7 +20,7 @@ TQL EVAL (0, 10, '5s') 1+1;
 
 TQL EVAL (0, 10, '5s') "1+1";
 
-Error: 1001(Unsupported), Native PromQL route declined this expression: no_kernel_for_the_statement_shape
+Error: 1001(Unsupported), Native PromQL route declined this expression: no native kernel supports this statement shape
 
 TQL EVAL (0, 10, '5s') 1 * 2 + 4 / 6 - 10 % 2 ^ 2;
 
