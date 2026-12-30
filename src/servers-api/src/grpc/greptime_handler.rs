@@ -36,6 +36,7 @@ use common_runtime::runtime::RuntimeTrait;
 use common_session::ReadPreference;
 use common_telemetry::tracing_context::{FutureExt, TracingContext};
 use common_telemetry::{debug, error, tracing, warn};
+use common_time::Timezone;
 use common_time::timezone::parse_timezone;
 use futures_util::{FutureExt as _, Stream, StreamExt, future, stream};
 use session::context::{Channel, QueryContextBuilder, QueryContextRef};
@@ -47,7 +48,8 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::Status;
 
 use crate::error::{
-    AuthSnafu, InvalidQuerySnafu, Result, UnknownHintSnafu, UnreadPutResponsesSnafu,
+    AuthSnafu, InvalidParameterSnafu, InvalidQuerySnafu, Result, UnknownHintSnafu,
+    UnreadPutResponsesSnafu,
 };
 use crate::grpc::cancellation::{TaskDropPolicy, await_request_task};
 use crate::grpc::flight::PutRecordBatchRequestStream;
@@ -337,7 +339,15 @@ pub fn create_query_context(
         }
         None => (DEFAULT_CATALOG_NAME.to_string(), String::new()),
     };
-    let timezone = parse_timezone(header.map(|h| h.timezone.as_str()));
+    let timezone = match header.map(|h| h.timezone.as_str()) {
+        None | Some("") => parse_timezone(None),
+        Some(timezone) => Timezone::from_tz_string(timezone).map_err(|e| {
+            InvalidParameterSnafu {
+                reason: format!("invalid timezone in request header: {}", e.output_msg()),
+            }
+            .build()
+        })?,
+    };
     let mut ctx_builder = QueryContextBuilder::default()
         .current_catalog(catalog)
         .current_schema(schema)
@@ -431,7 +441,6 @@ mod tests {
     use chrono::FixedOffset;
     use common_error::ext::BoxedError;
     use common_error::{GREPTIME_DB_HEADER_ERROR_CODE, GREPTIME_DB_HEADER_ERROR_RETRY_HINT};
-    use common_time::Timezone;
     use futures::future::BoxFuture;
     use futures::stream::{self, BoxStream};
     use query::options::FLOW_SCHEDULED_TIME_MILLIS;
@@ -1174,6 +1183,27 @@ mod tests {
             query_context.extension(FLOW_SCHEDULED_TIME_MILLIS),
             Some("1700000000000")
         );
+    }
+
+    #[test]
+    fn test_create_query_context_rejects_invalid_timezone() {
+        let header = |timezone: &str| RequestHeader {
+            timezone: timezone.to_string(),
+            ..Default::default()
+        };
+        let ctx =
+            create_query_context(Channel::Grpc, Some(&header("")), vec![], HashMap::new()).unwrap();
+        assert_eq!(ctx.timezone(), parse_timezone(None));
+
+        let err = create_query_context(
+            Channel::Grpc,
+            Some(&header("Mars/Olympus")),
+            vec![],
+            HashMap::new(),
+        )
+        .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+        assert!(err.output_msg().contains("Mars/Olympus"), "{err}");
     }
 
     #[test]
