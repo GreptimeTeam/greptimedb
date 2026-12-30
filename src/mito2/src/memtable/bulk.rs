@@ -500,6 +500,12 @@ pub struct BulkMemtable {
     narthex_format: bool,
 }
 
+impl Drop for BulkMemtable {
+    fn drop(&mut self) {
+        self.alloc_tracker.retire();
+    }
+}
+
 impl std::fmt::Debug for BulkMemtable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BulkMemtable")
@@ -833,6 +839,10 @@ impl Memtable for BulkMemtable {
     fn freeze(&self) -> Result<()> {
         self.alloc_tracker.done_allocating();
         Ok(())
+    }
+
+    fn mark_flushed(&self) {
+        self.alloc_tracker.mark_flushed();
     }
 
     fn decoded_bytes(&self) -> usize {

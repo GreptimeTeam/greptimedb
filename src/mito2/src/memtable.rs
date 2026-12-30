@@ -526,6 +526,9 @@ pub trait Memtable: Send + Sync + fmt::Debug {
     /// Turns a mutable memtable into an immutable memtable.
     fn freeze(&self) -> Result<()>;
 
+    /// Marks the memtable's remaining charges after its flush commits to the manifest.
+    fn mark_flushed(&self) {}
+
     /// Records that rows with deletes are about to be written. Writers call it before the
     /// write, so a range that reads the deletes also sees the mark.
     fn mark_delete(&self) {}
@@ -607,9 +610,9 @@ pub struct AllocTracker {
     bytes_allocated: AtomicUsize,
     /// Whether allocating is done.
     is_done_allocating: AtomicBool,
-    /// Serializes [Self::done_allocating] with charging and releasing, which all decide how
-    /// much of the allocated memory counts as mutable memory of the write buffer.
-    release: std::sync::Mutex<()>,
+    /// Whether this tracker's charges are retained after a flush or drop.
+    /// The lock also serializes freezing with changes to the charges.
+    retained: std::sync::Mutex<bool>,
 }
 
 impl fmt::Debug for AllocTracker {
@@ -628,7 +631,7 @@ impl AllocTracker {
             write_buffer_manager,
             bytes_allocated: AtomicUsize::new(0),
             is_done_allocating: AtomicBool::new(false),
-            release: std::sync::Mutex::new(()),
+            retained: std::sync::Mutex::new(false),
         }
     }
 
@@ -641,12 +644,11 @@ impl AllocTracker {
         }
     }
 
-    /// Marks we have finished allocating memory so we can free it from
-    /// the write buffer's limit.
+    /// Removes the frozen memtable from mutable usage.
     ///
     /// The region MUST ensure that it calls this method inside the region writer's write lock.
     pub(crate) fn done_allocating(&self) {
-        let _release = self.release.lock().unwrap();
+        let _retained = self.retained.lock().unwrap();
         if self
             .is_done_allocating
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -654,6 +656,45 @@ impl AllocTracker {
             && let Some(write_buffer_manager) = &self.write_buffer_manager
         {
             write_buffer_manager.schedule_free_mem(self.bytes_allocated.load(Ordering::Relaxed));
+        }
+    }
+
+    /// Reclassifies the remaining charges once the manifest update succeeds.
+    fn mark_flushed(&self) {
+        let mut retained = self.retained.lock().unwrap();
+        if *retained {
+            return;
+        }
+        *retained = true;
+        let bytes = self.bytes_allocated();
+        if bytes > 0
+            && let Some(manager) = &self.write_buffer_manager
+        {
+            manager.retain_mem(bytes);
+        }
+    }
+
+    /// Retires a dropped memtable so charges still pinned by readers no longer
+    /// count as mutable or unflushed write pressure.
+    fn retire(&self) {
+        let mut retained = self.retained.lock().unwrap();
+        let bytes = self.bytes_allocated();
+        if self
+            .is_done_allocating
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+            && let Some(manager) = &self.write_buffer_manager
+        {
+            manager.schedule_free_mem(bytes);
+        }
+        if *retained {
+            return;
+        }
+        *retained = true;
+        if bytes > 0
+            && let Some(manager) = &self.write_buffer_manager
+        {
+            manager.retire_mem(bytes);
         }
     }
 
@@ -667,10 +708,15 @@ impl AllocTracker {
     /// Memtables that replace their data, or hand it to readers, keep a charge with the data so
     /// the write buffer stays charged until the last holder releases it.
     pub(crate) fn charge(self: &Arc<Self>, bytes: usize) -> MemoryCharge {
-        let _release = self.release.lock().unwrap();
+        let retained = self.retained.lock().unwrap();
         self.bytes_allocated.fetch_add(bytes, Ordering::Relaxed);
         WRITE_BUFFER_BYTES.add(bytes as i64);
         if let Some(write_buffer_manager) = &self.write_buffer_manager {
+            // A background merge can outlive the memtable. Count its retained bytes
+            // first so the new buffers do not appear as unflushed data.
+            if *retained {
+                write_buffer_manager.retain_mem(bytes);
+            }
             write_buffer_manager.reserve_mem(bytes);
             // Frozen memory no longer counts as mutable memory.
             if self.is_done_allocating.load(Ordering::Acquire) {
@@ -684,7 +730,7 @@ impl AllocTracker {
     }
 
     fn release(&self, bytes: usize) {
-        let _release = self.release.lock().unwrap();
+        let retained = self.retained.lock().unwrap();
         self.bytes_allocated.fetch_sub(bytes, Ordering::Relaxed);
         WRITE_BUFFER_BYTES.sub(bytes as i64);
         if let Some(write_buffer_manager) = &self.write_buffer_manager {
@@ -692,7 +738,11 @@ impl AllocTracker {
             if !self.is_done_allocating.load(Ordering::Acquire) {
                 write_buffer_manager.schedule_free_mem(bytes);
             }
-            write_buffer_manager.release_mem(bytes);
+            if *retained {
+                write_buffer_manager.release_retained_mem(bytes);
+            } else {
+                write_buffer_manager.release_mem(bytes);
+            }
         }
     }
 
@@ -714,6 +764,8 @@ impl Drop for AllocTracker {
         }
 
         let bytes_allocated = self.bytes_allocated.load(Ordering::Relaxed);
+        // Each retained charge keeps this tracker alive until it releases its bytes.
+        debug_assert!(!*self.retained.get_mut().unwrap() || bytes_allocated == 0);
         WRITE_BUFFER_BYTES.sub(bytes_allocated as i64);
 
         // Memory tracked by this tracker is freed.
@@ -1425,6 +1477,84 @@ mod tests {
         drop(frozen);
         assert_eq!(0, manager.memory_usage());
         assert_eq!(0, manager.mutable_usage());
+    }
+
+    #[test]
+    fn test_flushed_charges_leave_room_for_writes() {
+        let manager = Arc::new(WriteBufferManagerImpl::from_config(&MitoConfig {
+            global_write_buffer_size: ReadableSize(1000),
+            global_write_buffer_reject_size: ReadableSize(1500),
+            ..Default::default()
+        }));
+        let tracker = Arc::new(AllocTracker::new(Some(manager.clone())));
+        let scan = tracker.charge(1100);
+        tracker.done_allocating();
+        // Freezing alone cannot relieve pressure from a slow or failed flush.
+        assert!(manager.should_stall());
+        tracker.mark_flushed();
+        assert_eq!(1100, manager.memory_usage());
+        assert!(!manager.should_flush_engine());
+        assert!(!manager.should_stall());
+
+        // Half of the remaining 400 bytes (200) is available before stalling, and
+        // background flushes start halfway through that window (100).
+        manager.reserve_mem(99);
+        assert!(!manager.should_flush_engine());
+        assert!(!manager.should_stall());
+        manager.reserve_mem(1);
+        assert!(manager.should_flush_engine());
+        assert!(!manager.should_stall());
+
+        manager.reserve_mem(99);
+        assert!(manager.should_flush_engine());
+        assert!(!manager.should_stall());
+        manager.reserve_mem(1);
+        assert!(manager.should_stall());
+        assert!(manager.should_flush_engine());
+
+        // A merge can replace buffers after publication. The scan keeps the old ones.
+        let merged = tracker.charge(100);
+        drop(scan);
+        assert_eq!(300, manager.memory_usage());
+        assert_eq!(550, manager.flush_target());
+        drop(merged);
+        assert_eq!(manager.flush_limit(), manager.flush_target());
+    }
+
+    #[test]
+    fn test_retire_unflushed_charges_clears_mutable_and_wakes_waiters() {
+        let (tx, rx) = tokio::sync::watch::channel(());
+        let manager = Arc::new(
+            WriteBufferManagerImpl::from_config(&MitoConfig {
+                global_write_buffer_size: ReadableSize(1000),
+                global_write_buffer_reject_size: ReadableSize(1500),
+                ..Default::default()
+            })
+            .with_notifier(tx),
+        );
+        let tracker = Arc::new(AllocTracker::new(Some(manager.clone())));
+        let scan = tracker.charge(1100);
+        assert_eq!(1100, manager.mutable_usage());
+        assert!(manager.should_stall());
+        assert!(!rx.has_changed().unwrap());
+
+        // Dropping an unflushed bulk memtable (e.g. truncate/drop/close) retires
+        // reader-pinned charges and notifies stalled workers.
+        tracker.retire();
+        assert_eq!(0, manager.mutable_usage());
+        assert_eq!(1100, manager.memory_usage());
+        assert!(!manager.should_flush_engine());
+        assert!(!manager.should_stall());
+        assert!(rx.has_changed().unwrap());
+
+        // While another region holds 100 unflushed bytes, releasing the retired scan
+        // charge must not spuriously stall or leave stale retained bytes behind.
+        manager.reserve_mem(100);
+        assert!(!manager.should_stall());
+        drop(scan);
+        assert_eq!(100, manager.memory_usage());
+        assert!(!manager.should_stall());
+        assert_eq!(manager.flush_limit(), manager.flush_target());
     }
 
     #[test]

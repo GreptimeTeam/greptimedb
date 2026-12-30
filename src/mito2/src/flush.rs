@@ -109,9 +109,9 @@ fn allows_coverage(ttl: TimeToLive, bucket: CoverageBucketConfig) -> bool {
 
 /// Global write buffer (memtable) manager.
 ///
-/// Tracks write buffer (memtable) usages and decide whether the engine needs to flush.
+/// Tracks memtable memory and decides when to flush or stall writes.
 pub trait WriteBufferManager: Send + Sync + std::fmt::Debug {
-    /// Returns whether to trigger the engine.
+    /// Returns whether the engine should schedule background flushes.
     fn should_flush_engine(&self) -> bool;
 
     /// Returns whether to stall write requests.
@@ -120,11 +120,19 @@ pub trait WriteBufferManager: Send + Sync + std::fmt::Debug {
     /// Reserves `mem` bytes.
     fn reserve_mem(&self, mem: usize);
 
-    /// Tells the manager we are freeing `mem` bytes.
-    ///
-    /// We are in the process of freeing `mem` bytes, so it is not considered
-    /// when checking the soft limit.
+    /// Removes `mem` bytes from mutable usage. Frozen data still counts toward write stalls.
     fn schedule_free_mem(&self, mem: usize);
+
+    /// Counts bytes still held after a flush as retained. They remain charged to the
+    /// hard limit until the last owner releases them.
+    fn retain_mem(&self, _bytes: usize) {}
+
+    /// Accounts for bytes retained after an unflushed memtable is dropped.
+    /// Without a flush completion to wake workers, the default manager notifies
+    /// them if total usage has reached the global write buffer size.
+    fn retire_mem(&self, bytes: usize) {
+        self.retain_mem(bytes);
+    }
 
     /// We have freed `mem` bytes.
     fn free_mem(&self, mem: usize);
@@ -136,6 +144,11 @@ pub trait WriteBufferManager: Send + Sync + std::fmt::Debug {
         self.free_mem(mem);
     }
 
+    /// Releases `mem` bytes from both retained and total usage.
+    fn release_retained_mem(&self, mem: usize) {
+        self.release_mem(mem);
+    }
+
     /// Returns the total memory used by memtables.
     fn memory_usage(&self) -> usize;
 
@@ -144,6 +157,11 @@ pub trait WriteBufferManager: Send + Sync + std::fmt::Debug {
     /// The write buffer manager should flush memtables when the mutable memory usage
     /// exceeds this limit.
     fn flush_limit(&self) -> usize;
+
+    /// Target for total memory usage when choosing regions to flush.
+    fn flush_target(&self) -> usize {
+        self.flush_limit()
+    }
 }
 
 pub type WriteBufferManagerRef = Arc<dyn WriteBufferManager>;
@@ -156,12 +174,16 @@ pub type WriteBufferManagerRef = Arc<dyn WriteBufferManager>;
 pub struct WriteBufferManagerImpl {
     /// Write buffer size for the engine.
     global_write_buffer_size: usize,
+    /// Total usage threshold for rejecting writes, including retained bytes.
+    reject_size: usize,
     /// Mutable memtable memory size limit.
     mutable_limit: usize,
-    /// Memory in used (e.g. used by mutable and immutable memtables).
+    /// Total charged memory, including retained bytes.
     memory_used: AtomicUsize,
     /// Memory that hasn't been scheduled to free (e.g. used by mutable memtables).
     memory_active: AtomicUsize,
+    /// Part of `memory_used` still held after a memtable is flushed or dropped.
+    retained_bytes: AtomicUsize,
     /// Optional notifier.
     /// The manager can wake up the worker once we free the write buffer.
     notifier: Option<watch::Sender<()>>,
@@ -172,10 +194,20 @@ impl WriteBufferManagerImpl {
     pub fn new(global_write_buffer_size: usize) -> Self {
         Self {
             global_write_buffer_size,
+            reject_size: global_write_buffer_size.saturating_mul(2),
             mutable_limit: Self::get_mutable_limit(global_write_buffer_size),
             memory_used: AtomicUsize::new(0),
             memory_active: AtomicUsize::new(0),
+            retained_bytes: AtomicUsize::new(0),
             notifier: None,
+        }
+    }
+
+    /// Uses the engine's configured soft and rejection thresholds.
+    pub(crate) fn from_config(config: &MitoConfig) -> Self {
+        Self {
+            reject_size: config.global_write_buffer_reject_size.as_bytes() as usize,
+            ..Self::new(config.global_write_buffer_size.as_bytes() as usize)
         }
     }
 
@@ -195,28 +227,79 @@ impl WriteBufferManagerImpl {
         // Reserves half of the write buffer for mutable memtable.
         global_write_buffer_size / 2
     }
+
+    /// Allowance for new writes when retained bytes would otherwise stall them.
+    ///
+    /// A scan may need destination writes to finish before it can release flushed data.
+    /// Limit the allowance to half the buffer or half the remaining headroom,
+    /// whichever is smaller. This leaves room for writes already in flight.
+    fn write_allowance(&self, retained: usize) -> usize {
+        if self.global_write_buffer_size == 0 {
+            return 0;
+        }
+        let headroom = self.reject_size.saturating_sub(retained);
+        self.mutable_limit.max(1).min(headroom.div_ceil(2))
+    }
+
+    fn stall_limit(&self, retained: usize) -> usize {
+        self.global_write_buffer_size
+            .max(retained.saturating_add(self.write_allowance(retained)))
+    }
+
+    /// Starts background flushes halfway through the available unflushed stall window.
+    fn active_flush_limit(&self, retained: usize) -> usize {
+        if retained == 0 {
+            return self.mutable_limit;
+        }
+        let window = self.stall_limit(retained).saturating_sub(retained);
+        if window == 0 { 0 } else { (window / 2).max(1) }
+    }
 }
 
 impl WriteBufferManager for WriteBufferManagerImpl {
     fn should_flush_engine(&self) -> bool {
+        let retained = self.retained_bytes.load(Ordering::Acquire);
+        let used = self.memory_usage();
+        if retained > 0 && used <= retained {
+            return false;
+        }
+
         let mutable_memtable_memory_usage = self.memory_active.load(Ordering::Relaxed);
-        if mutable_memtable_memory_usage >= self.mutable_limit {
+        let active_limit = self.active_flush_limit(retained);
+        if mutable_memtable_memory_usage >= active_limit {
             debug!(
-                "Engine should flush (over mutable limit), mutable_usage: {}, memory_usage: {}, mutable_limit: {}, global_limit: {}",
-                mutable_memtable_memory_usage,
-                self.memory_usage(),
-                self.mutable_limit,
-                self.global_write_buffer_size,
+                "Engine should flush (over mutable limit), mutable_usage: {}, memory_usage: {}, active_limit: {}, global_limit: {}",
+                mutable_memtable_memory_usage, used, active_limit, self.global_write_buffer_size,
             );
             return true;
         }
 
-        let memory_usage = self.memory_used.load(Ordering::Relaxed);
-        memory_usage >= self.global_write_buffer_size
+        used >= self.stall_limit(retained)
     }
 
     fn should_stall(&self) -> bool {
-        self.memory_usage() >= self.global_write_buffer_size
+        let retained = self.retained_bytes.load(Ordering::Acquire);
+        self.memory_usage() >= self.stall_limit(retained)
+    }
+
+    fn flush_target(&self) -> usize {
+        let retained = self.retained_bytes.load(Ordering::Acquire);
+        retained.saturating_add(self.active_flush_limit(retained))
+    }
+
+    fn retain_mem(&self, bytes: usize) {
+        self.retained_bytes.fetch_add(bytes, Ordering::Release);
+    }
+
+    fn retire_mem(&self, bytes: usize) {
+        let previous = self.memory_used.load(Ordering::Acquire);
+        self.retained_bytes.fetch_add(bytes, Ordering::Release);
+        if bytes > 0
+            && previous >= self.global_write_buffer_size
+            && let Some(notifier) = &self.notifier
+        {
+            let _ = notifier.send(());
+        }
     }
 
     fn reserve_mem(&self, mem: usize) {
@@ -240,6 +323,18 @@ impl WriteBufferManager for WriteBufferManagerImpl {
 
     fn release_mem(&self, mem: usize) {
         let previous = self.memory_used.fetch_sub(mem, Ordering::Relaxed);
+        if previous >= self.global_write_buffer_size
+            && let Some(notifier) = &self.notifier
+        {
+            let _ = notifier.send(());
+        }
+    }
+
+    fn release_retained_mem(&self, mem: usize) {
+        // Reduce total usage first so the released bytes do not appear as unflushed
+        // data. Wake workers only after updating both counters.
+        let previous = self.memory_used.fetch_sub(mem, Ordering::AcqRel);
+        self.retained_bytes.fetch_sub(mem, Ordering::Release);
         if previous >= self.global_write_buffer_size
             && let Some(notifier) = &self.notifier
         {
@@ -510,7 +605,10 @@ impl RegionFlushTask {
                     .memtables
                     .immutables()
                     .iter()
-                    .map(|(mem, _)| mem.id())
+                    .map(|(mem, _)| {
+                        mem.mark_flushed();
+                        mem.id()
+                    })
                     .collect();
                 let flush_finished = FlushFinished {
                     origin: self.manifest_ctx.clone(),

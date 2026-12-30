@@ -216,8 +216,7 @@ impl WorkerGroup {
     ) -> Result<WorkerGroup> {
         let (flush_sender, flush_receiver) = watch::channel(());
         let write_buffer_manager = Arc::new(
-            WriteBufferManagerImpl::new(config.global_write_buffer_size.as_bytes() as usize)
-                .with_notifier(flush_sender.clone()),
+            WriteBufferManagerImpl::from_config(&config).with_notifier(flush_sender.clone()),
         );
         let puffin_manager_factory = PuffinManagerFactory::new(
             &config.index.aux_path,
@@ -565,8 +564,7 @@ impl WorkerGroup {
         let (flush_sender, flush_receiver) = watch::channel(());
         let write_buffer_manager = write_buffer_manager.unwrap_or_else(|| {
             Arc::new(
-                WriteBufferManagerImpl::new(config.global_write_buffer_size.as_bytes() as usize)
-                    .with_notifier(flush_sender.clone()),
+                WriteBufferManagerImpl::from_config(&config).with_notifier(flush_sender.clone()),
             )
         });
         let index_build_job_pool =

@@ -4167,8 +4167,121 @@ fn build_bulk_insert_request(
     }
 }
 
+#[rstest::rstest]
+#[case::allows_rolling_writes(ReadableSize::mb(4), false)]
+#[case::rejects_write(ReadableSize::kb(128), true)]
 #[tokio::test]
-async fn test_drop_bulk_scan_resumes_stalled_write_after_flush() {
+async fn test_flushed_bulk_scan_write_pressure(
+    #[case] reject_size: ReadableSize,
+    #[case] reject: bool,
+) {
+    use tokio::time::timeout;
+
+    let mut env = TestEnv::new().await;
+    let config = MitoConfig {
+        num_workers: 1,
+        global_write_buffer_size: ReadableSize::kb(64),
+        global_write_buffer_reject_size: reject_size,
+        ..Default::default()
+    };
+    let stall_threshold = config.global_write_buffer_size.as_bytes() as usize;
+    let engine = env.create_engine_with(config, None, None, None).await;
+    let src = RegionId::new(1, 1);
+    let dst = RegionId::new(2, 1);
+    let source = CreateRequestBuilder::new()
+        .insert_option("memtable.type", "bulk")
+        .build();
+    let target = CreateRequestBuilder::new()
+        .table_dir("dst/")
+        .insert_option("memtable.type", "bulk")
+        .build();
+    for (id, request) in [(src, source), (dst, target)] {
+        engine
+            .handle_request(id, RegionRequest::Create(request))
+            .await
+            .unwrap();
+    }
+
+    // Keep the first part small so only the second write crosses the stall threshold.
+    const ROWS: usize = 32_768;
+    for range in [0..128, 128..ROWS] {
+        let bulk = build_bulk_insert_request(src, range.start, range.end);
+        engine
+            .handle_request(src, RegionRequest::BulkInserts(bulk))
+            .await
+            .unwrap();
+    }
+    let mut scan = engine
+        .scan_to_stream(src, ScanRequest::default())
+        .await
+        .unwrap();
+    let first_rows = scan.try_next().await.unwrap().unwrap().num_rows();
+    assert!(first_rows < ROWS);
+
+    // Finish the flush before submitting the write so its notification cannot resume it.
+    test_util::flush_region(&engine, src, None).await;
+    let workers = &engine.inner.workers;
+    let retained = workers.write_buffer_usage();
+    assert!(
+        retained >= stall_threshold,
+        "scan retained only {retained} bytes"
+    );
+
+    if reject {
+        let bulk = build_bulk_insert_request(dst, 0, 1);
+        let result = timeout(
+            Duration::from_secs(10),
+            engine.handle_request(dst, RegionRequest::BulkInserts(bulk)),
+        )
+        .await
+        .expect("write stalled instead of rejecting at the hard limit");
+        assert!(matches!(
+            result
+                .unwrap_err()
+                .into_inner()
+                .as_any()
+                .downcast_ref::<Error>(),
+            Some(Error::RejectWrite { .. })
+        ));
+    } else {
+        assert!(
+            retained < reject_size.as_bytes() as usize,
+            "retained bytes ({retained}) already reached reject threshold ({reject_size})"
+        );
+        // Stream enough batches into `dst` to exceed the write allowance multiple times,
+        // exercising proactive background flushes while `src`'s scan stays open.
+        const BATCH_ROWS: usize = 4_096;
+        for batch_idx in 0..(ROWS / BATCH_ROWS) {
+            let start = batch_idx * BATCH_ROWS;
+            let bulk = build_bulk_insert_request(dst, start, start + BATCH_ROWS);
+            let resp = timeout(
+                Duration::from_secs(10),
+                engine.handle_request(dst, RegionRequest::BulkInserts(bulk)),
+            )
+            .await
+            .expect("destination write stalled on memory retained by the flushed scan")
+            .unwrap();
+            assert_eq!(BATCH_ROWS, resp.affected_rows);
+        }
+        assert!(
+            engine.region_statistic(dst).unwrap().sst_num >= 1,
+            "proactive flushes never ran on dst under retained scan pressure"
+        );
+    }
+    assert!(workers.write_buffer_usage() >= retained);
+
+    drop(scan);
+    // Flush `dst`'s final batch and wait for background scan tasks to release buffers.
+    if !reject {
+        test_util::flush_region(&engine, dst, None).await;
+    }
+    super::object_store_wal_test::wait_until(|| workers.write_buffer_usage() < stall_threshold)
+        .await;
+}
+
+#[tokio::test]
+async fn test_truncate_with_open_bulk_scan_resumes_stalled_write() {
+    use store_api::region_request::RegionTruncateRequest;
     use tokio::time::timeout;
 
     use crate::engine::listener::StallListener;
@@ -4202,7 +4315,6 @@ async fn test_drop_bulk_scan_resumes_stalled_write_after_flush() {
             .unwrap();
     }
 
-    // Keep the first part small so only the second write crosses the stall threshold.
     const ROWS: usize = 32_768;
     for range in [0..128, 128..ROWS] {
         let bulk = build_bulk_insert_request(src, range.start, range.end);
@@ -4218,32 +4330,33 @@ async fn test_drop_bulk_scan_resumes_stalled_write_after_flush() {
     let first_rows = scan.try_next().await.unwrap().unwrap().num_rows();
     assert!(first_rows < ROWS);
 
-    // Finish the flush before submitting the write so its notification cannot resume it.
-    test_util::flush_region(&engine, src, None).await;
-    let workers = &engine.inner.workers;
-    let retained = workers.write_buffer_usage();
-    assert!(
-        retained >= stall_threshold,
-        "scan retained only {retained} bytes"
-    );
-
+    // `src` is still unflushed, so a destination write must stall on pressure.
     let write = test_util::put_rows(&engine, dst, rows);
     tokio::pin!(write);
     let limit = Duration::from_secs(10);
     tokio::select! {
-        _ = &mut write => panic!("write completed while the scan held the flushed data"),
+        _ = &mut write => panic!("write completed while unflushed memtable exceeded stall limit"),
         result = timeout(limit, listener.wait()) => result.expect("write did not stall"),
     }
 
-    drop(scan);
+    // Truncating `src` drops its unflushed bulk memtable while `scan` keeps the buffers pinned.
+    // Retiring the dropped memtable's charges must wake and admit the stalled write.
+    engine
+        .handle_request(src, RegionRequest::Truncate(RegionTruncateRequest::All))
+        .await
+        .unwrap();
     timeout(limit, write)
         .await
-        .expect("dropping the scan did not resume the write");
-    let remaining = workers.write_buffer_usage();
+        .expect("truncating the scanned region did not resume the stalled write");
+
+    let workers = &engine.inner.workers;
     assert!(
-        remaining < stall_threshold,
-        "{remaining} bytes still charged after dropping the scan"
+        workers.write_buffer_usage() >= stall_threshold,
+        "open scan lost its memory charge after truncate"
     );
+    drop(scan);
+    super::object_store_wal_test::wait_until(|| workers.write_buffer_usage() < stall_threshold)
+        .await;
 }
 
 #[tokio::test]
