@@ -2238,7 +2238,7 @@ mod tests {
                 }
             }
             let elected_at = Instant::now();
-            // Blocks the next round, due half a TTL after the election, on its lease read.
+            // The campaign is not polled until the lock is held, so it blocks the next round.
             sqlx::raw_sql(AssertSqlSafe(format!("LOCK TABLES `{table_name}` WRITE")))
                 .execute(&mut blocker)
                 .await
