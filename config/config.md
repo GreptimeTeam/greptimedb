@@ -44,7 +44,7 @@
 | `http.tls.mode` | String | `disable` | TLS mode. `disable` and `prefer` serve plaintext; `require`, `verify_ca`, and<br/>`verify_full` serve HTTPS only. As with gRPC, ca_cert_path is unused and client certificates are not verified. |
 | `http.tls.cert_path` | String | Unset | Certificate file path. |
 | `http.tls.key_path` | String | Unset | Private key file path. |
-| `grpc` | -- | -- | The gRPC server options. |
+| `grpc` | -- | -- | The gRPC server options.<br/>Set the HTTP/2 receive windows at startup with the environment variables<br/>`GREPTIME_GRPC_INITIAL_STREAM_WINDOW_SIZE` (default `8MiB`) and<br/>`GREPTIME_GRPC_INITIAL_CONNECTION_WINDOW_SIZE` (default `32MiB`).<br/>The server advertises the stream window in `SETTINGS_INITIAL_WINDOW_SIZE`.<br/>Each connection starts with 65,535 bytes of credit. A smaller connection target<br/>delays `WINDOW_UPDATE` frames without reducing that initial credit.<br/>Use bytes (1 to 2147483647) or a size such as `16MiB`. Each invalid value falls<br/>back to its own default. |
 | `grpc.bind_addr` | String | `127.0.0.1:4001` | The address to bind the gRPC server. |
 | `grpc.runtime_size` | Integer | `8` | The number of server worker threads. |
 | `grpc.enable_cors` | Bool | `false` | Enable CORS for gRPC-Web clients in browsers. Disabled by default. |
@@ -332,7 +332,7 @@
 | `http.tls.mode` | String | `disable` | TLS mode. `disable` and `prefer` serve plaintext; `require`, `verify_ca`, and<br/>`verify_full` serve HTTPS only. As with gRPC, ca_cert_path is unused and client certificates are not verified. |
 | `http.tls.cert_path` | String | Unset | Certificate file path. |
 | `http.tls.key_path` | String | Unset | Private key file path. |
-| `grpc` | -- | -- | The gRPC server options. |
+| `grpc` | -- | -- | The gRPC server options.<br/>Set the HTTP/2 receive windows at startup for both public and internal gRPC servers with<br/>`GREPTIME_GRPC_INITIAL_STREAM_WINDOW_SIZE` (default `8MiB`) and<br/>`GREPTIME_GRPC_INITIAL_CONNECTION_WINDOW_SIZE` (default `32MiB`) in the environment.<br/>The server advertises the stream window in `SETTINGS_INITIAL_WINDOW_SIZE`.<br/>Each connection starts with 65,535 bytes of credit. A smaller connection target<br/>delays `WINDOW_UPDATE` frames without reducing that initial credit.<br/>Use bytes (1 to 2147483647) or a size such as `16MiB`. Each invalid value falls<br/>back to its own default. |
 | `grpc.bind_addr` | String | `127.0.0.1:4001` | The address to bind the gRPC server. |
 | `grpc.server_addr` | String | Unset | The address advertised to the metasrv, and used for connections from outside the host.<br/>If left empty or unset, the server will automatically use the IP address of the first network interface<br/>on the host, with the same port number as the one specified in `grpc.bind_addr`. |
 | `grpc.runtime_size` | Integer | `8` | The number of server worker threads. |
@@ -621,7 +621,7 @@
 | `http.tls.mode` | String | `disable` | TLS mode. `disable` and `prefer` serve plaintext; `require`, `verify_ca`, and<br/>`verify_full` serve HTTPS only. As with gRPC, ca_cert_path is unused and client certificates are not verified. |
 | `http.tls.cert_path` | String | Unset | Certificate file path. |
 | `http.tls.key_path` | String | Unset | Private key file path. |
-| `grpc` | -- | -- | The gRPC server options. |
+| `grpc` | -- | -- | The gRPC server options.<br/>Set the HTTP/2 receive windows at startup with the environment variables<br/>`GREPTIME_GRPC_INITIAL_STREAM_WINDOW_SIZE` (default `8MiB`) and<br/>`GREPTIME_GRPC_INITIAL_CONNECTION_WINDOW_SIZE` (default `32MiB`).<br/>The server advertises the stream window in `SETTINGS_INITIAL_WINDOW_SIZE`.<br/>Each connection starts with 65,535 bytes of credit. A smaller connection target<br/>delays `WINDOW_UPDATE` frames without reducing that initial credit.<br/>Use bytes (1 to 2147483647) or a size such as `16MiB`. Each invalid value falls<br/>back to its own default. |
 | `grpc.bind_addr` | String | `127.0.0.1:3001` | The address to bind the gRPC server. |
 | `grpc.server_addr` | String | Unset | The address advertised to the metasrv, and used for connections from outside the host.<br/>If left empty or unset, the server will automatically use the IP address of the first network interface<br/>on the host, with the same port number as the one specified in `grpc.bind_addr`. |
 | `grpc.runtime_size` | Integer | `8` | The number of server worker threads. |
@@ -834,7 +834,7 @@
 | `flow.batching_mode.frontend_tls.server_ca_cert_path` | String | Unset | Server Certificate file path. |
 | `flow.batching_mode.frontend_tls.client_cert_path` | String | Unset | Client Certificate file path. |
 | `flow.batching_mode.frontend_tls.client_key_path` | String | Unset | Client Private key file path. |
-| `grpc` | -- | -- | The gRPC server options. |
+| `grpc` | -- | -- | The gRPC server options.<br/>Set the HTTP/2 receive windows at startup with the environment variables<br/>`GREPTIME_GRPC_INITIAL_STREAM_WINDOW_SIZE` (default `8MiB`) and<br/>`GREPTIME_GRPC_INITIAL_CONNECTION_WINDOW_SIZE` (default `32MiB`).<br/>The server advertises the stream window in `SETTINGS_INITIAL_WINDOW_SIZE`.<br/>Each connection starts with 65,535 bytes of credit. A smaller connection target<br/>delays `WINDOW_UPDATE` frames without reducing that initial credit.<br/>Use bytes (1 to 2147483647) or a size such as `16MiB`. Each invalid value falls<br/>back to its own default. |
 | `grpc.bind_addr` | String | 127.0.0.1:3004 | The address to bind the gRPC server. Defaults to `127.0.0.1:3004`; this example sets it to `127.0.0.1:6800`. |
 | `grpc.server_addr` | String | Unset | The address advertised to the metasrv, and used for connections from outside the host.<br/>If left empty or unset, the server will automatically use the IP address of the first network interface<br/>on the host, with the same port number as the one specified in `grpc.bind_addr`. |
 | `grpc.runtime_size` | Integer | 8 | The number of server worker threads. Defaults to 8; this example sets it to 2. |

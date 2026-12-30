@@ -105,6 +105,20 @@ impl PayloadReference {
     }
 }
 
+/// Tiny column payloads cost more CPU and frame bytes in Zstd than storing raw.
+/// `PayloadReference` carries per-column compression, so readers decode mixed
+/// raw/Zstd blocks seamlessly without a format change.
+pub(crate) const MIN_ZSTD_COLUMN_BYTES: usize = 192;
+
+#[inline]
+fn effective_compression(bytes_len: usize, compression: Compression, page: bool) -> Compression {
+    if !page && matches!(compression, Compression::Zstd) && bytes_len < MIN_ZSTD_COLUMN_BYTES {
+        Compression::None
+    } else {
+        compression
+    }
+}
+
 pub(crate) fn pack(
     bytes: &[u8],
     offset: u64,
@@ -113,6 +127,29 @@ pub(crate) fn pack(
     level: i32,
     page: bool,
 ) -> Result<(PayloadReference, Vec<u8>)> {
+    let mut stored = Vec::new();
+    let reference = pack_into(
+        bytes,
+        offset,
+        encoding,
+        compression,
+        level,
+        page,
+        &mut stored,
+    )?;
+    Ok((reference, stored))
+}
+
+/// Appends one raw or compressed payload to the block's storage.
+pub(crate) fn pack_into(
+    bytes: &[u8],
+    offset: u64,
+    encoding: u16,
+    compression: Compression,
+    level: i32,
+    page: bool,
+    out: &mut Vec<u8>,
+) -> Result<PayloadReference> {
     let limit = if page {
         PAGE_LIMIT
     } else {
@@ -122,17 +159,19 @@ pub(crate) fn pack(
         !bytes.is_empty() && bytes.len() <= limit,
         "series decoded payload exceeds size limit",
     )?;
-    let stored = codec::compress(bytes, compression, level)?;
+    let effective = effective_compression(bytes.len(), compression, page);
+    let start = out.len();
+    codec::compress_into(bytes, effective, level, out)?;
+    let stored_len = out.len() - start;
     let reference = PayloadReference {
         offset,
-        stored: u32::try_from(stored.len())
-            .map_err(|_| invalid("series stored length overflow"))?,
+        stored: u32::try_from(stored_len).map_err(|_| invalid("series stored length overflow"))?,
         decoded: bytes.len() as u32,
         encoding,
-        compression: compression as u16,
+        compression: effective as u16,
     };
     reference.validate(offset, reference.end()?, page)?;
-    Ok((reference, stored))
+    Ok(reference)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

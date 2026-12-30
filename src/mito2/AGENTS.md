@@ -205,7 +205,7 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   publication. Readers and compaction select storage from region options, not
   by inspecting individual files. Parquet flat/primary-key layouts may coexist.
 
-- Narthex L0 flush publishes samples and their series indexes in one edit. Sample compaction and series merging rewrite separate files. Keep the samples and series format specs focused on persisted layout, field semantics, and compatibility. Narthex index selection and scheduling policy lives in `series_index/task.rs`.
+- Narthex L0 flush publishes samples and their series indexes in one edit. Each writer must register its parts with the flush guard before waiting for its peer. Direct writes guard both directories until the caller receives the pair. Sample compaction and series merging rewrite separate files. Keep the samples and series format specs focused on persisted layout, field semantics, and compatibility. Narthex index selection and scheduling policy lives in `series_index/task.rs`.
 
 - A Narthex flush may omit an index row when a published index already covers it
   (`series_index/cache.rs`). Readers discover persisted series only through the
