@@ -72,11 +72,11 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     /// A catchup that makes such a region writable and names its source but no reported entry is a
     /// takeover. `preparation` carries what the engine prepared for it (see [TakeoverPrepared]): the
     /// manifest version it began from, when that read returned, the listed bound of the source's
-    /// WAL and the candidate lease id; or the error of the preparation, which the worker answers
-    /// unless it skips the catchup of a region that is writable and awaits no Leader lease. The
-    /// takeover waits for a lease of its candidate, while it replays or hands the region over up
-    /// to that bound, before it commits (see [hand_over]). A takeover that the engine did not
-    /// prepare, as one sent to the worker directly, fails.
+    /// WAL and the candidate lease id; or the error of the preparation. The worker answers that
+    /// error, or `InvalidRequest` if the engine prepared nothing, as for a takeover sent to the
+    /// worker directly, unless it skips the catchup of a region that is writable and awaits no
+    /// Leader lease. The takeover waits for a lease of its candidate, while it replays or hands
+    /// the region over up to that bound, before it commits (see [hand_over]).
     ///
     /// A catchup that nobody waits for any more when it would commit fails instead: the
     /// migration may have rolled back since. Without conditional manifest publication the check
