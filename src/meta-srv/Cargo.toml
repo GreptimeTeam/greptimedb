@@ -85,6 +85,7 @@ url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 chrono.workspace = true
 client = { workspace = true, features = ["testing"] }
 common-event-recorder = { workspace = true, features = ["testing"] }
