@@ -12,15 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! A cache for whole immutable Parquet data files on one local directory.
+//! A cache for whole immutable data files on one local directory.
 //!
-//! Only `FileType::Parquet` is served; a write of any other file type fails with
-//! [`LocalFileError::UnsupportedType`] before a byte is staged. The cache keeps the write cache's
-//! layout: staged bytes live under `<root>/tmp/` and published files under
-//! `<root>/cache/object/write/<region>.<file>.parquet`. A published file name is reversible, so
-//! [`LocalFileCache::new`] rebuilds the index from names and file lengths without reading any file
-//! content. The cache owns its directory: it refuses a second instance on the same root, removes
-//! abandoned staging files on startup, and never writes outside the root.
+//! It serves the data objects of the read path: a Parquet data file and every part of a Narthex
+//! samples or series index artifact, all in one budget. A `FileType::Puffin` index is not a data
+//! object, so a write of one fails with [`LocalFileError::UnsupportedType`] before a byte is
+//! staged. The cache keeps the write cache's layout: staged bytes live under `<root>/tmp/` and
+//! published files under `<root>/cache/object/write/<region>.<file>.<type>`. A published file name
+//! is reversible, so [`LocalFileCache::new`] rebuilds the index from names and file lengths without
+//! reading any file content. The cache owns its directory: it refuses a second instance on the same
+//! root, removes abandoned staging files on startup, and never writes outside the root.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Debug};
@@ -143,11 +144,12 @@ pub struct LocalFileUsage {
     pub writers: usize,
 }
 
-/// A cache of whole immutable Parquet data files over one local directory.
+/// A cache of whole immutable data files over one local directory.
 ///
 /// Files are keyed by [`FileCacheKey`] alone: the physical region, the file id and the file type,
-/// which together identify one immutable object. Other file types are rejected, and the bytes on
-/// disk are exactly the object bytes, so a file written here reads as the object it came from.
+/// which together identify one immutable object. A Parquet data file and each part of a Narthex
+/// samples or series index artifact are served; a Puffin index is rejected, and the bytes on disk
+/// are exactly the object bytes, so a file written here reads as the object it came from.
 ///
 /// Clones share the index, the disk budget and the directory lock.
 #[derive(Clone, Debug)]
@@ -276,7 +278,7 @@ impl LocalFileCache {
     /// The returned writer owns the name until it publishes, discards or is dropped. An evicted
     /// file that a reader still holds releases its name immediately and keeps charging its bytes.
     ///
-    /// A key of any type other than `FileType::Parquet` fails with
+    /// A key of a `FileType::Puffin` index, which is not a data object, fails with
     /// [`LocalFileError::UnsupportedType`]. A key whose file exists, is being written, or is being
     /// invalidated fails with [`LocalFileError::Exists`], and a size hint the cache cannot hold
     /// fails with [`LocalFileError::TooLarge`].
@@ -2096,23 +2098,101 @@ mod tests {
         assert_eq!(ledger.usage(1024).occupied_bytes, 5);
     }
 
+    fn key_of(byte: u8, file_type: FileType) -> FileCacheKey {
+        FileCacheKey::new(
+            RegionId::new(1, 0),
+            FileId::from_bytes([byte; 16]),
+            file_type,
+        )
+    }
+
     #[tokio::test]
-    async fn serves_parquet_only() {
+    async fn serves_every_data_object_and_rejects_a_puffin_index() {
         let dir = create_temp_dir("local-file-cache-types");
         let cache = open_cache(dir.path(), 1024 * 1024).await;
         for file_type in [
-            FileType::Puffin(0),
+            FileType::Parquet,
             FileType::Samples(0),
+            FileType::Samples(7),
             FileType::Series(0),
         ] {
-            let object =
-                FileCacheKey::new(RegionId::new(1, 0), FileId::from_bytes([8; 16]), file_type);
+            write_file(&cache, key_of(8, file_type), b"part")
+                .await
+                .unwrap();
+        }
+        for file_type in [FileType::Puffin(0), FileType::Puffin(42)] {
+            let object = key_of(9, file_type);
             assert!(matches!(
                 cache.writer(object, None).await,
                 Err(LocalFileError::UnsupportedType { .. })
             ));
         }
         write_file(&cache, key(1, 9), b"parquet").await.unwrap();
+        assert_eq!(cache.usage().files, 5);
+    }
+
+    #[tokio::test]
+    async fn parts_and_parquet_files_share_one_budget() {
+        let dir = create_temp_dir("local-file-cache-shared-budget");
+        // Two 600-byte objects do not fit the 1 KiB budget, whatever their types.
+        let cache = open_cache(dir.path(), 1024).await;
+        let parquet = key(1, 12);
+        let samples = key_of(13, FileType::Samples(0));
+
+        write_file(&cache, parquet, &[1; 600]).await.unwrap();
+        write_file(&cache, samples, &[2; 600]).await.unwrap();
+
+        wait_until(|| cache.usage().files == 1).await;
+        assert!(cache.open(parquet).await.unwrap().is_none());
+        let mut reader = cache.open(samples).await.unwrap().unwrap();
+        assert_eq!(
+            reader.read_range(0..600).await.unwrap().as_ref(),
+            &[2u8; 600][..]
+        );
+
+        // A single part may not exceed the budget either.
+        let oversized = key_of(14, FileType::Series(0));
+        assert!(matches!(
+            cache.writer(oversized, Some(2048)).await,
+            Err(LocalFileError::TooLarge { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn recovery_indexes_every_part_and_ignores_a_puffin_index() {
+        let dir = create_temp_dir("local-file-cache-part-recovery");
+        let objects = [
+            (key(1, 31), &b"parquet"[..]),
+            (key_of(31, FileType::Samples(0)), &b"tail"[..]),
+            (key_of(31, FileType::Samples(1)), &b"more"[..]),
+            (key_of(31, FileType::Series(0)), &b"catalog"[..]),
+        ];
+        {
+            let cache = open_cache(dir.path(), 1024 * 1024).await;
+            for (object, bytes) in objects {
+                write_file(&cache, object, bytes).await.unwrap();
+            }
+        }
+        // A Puffin index that outlived the restart is not a data object.
+        let puffin = key_of(31, FileType::Puffin(0));
+        std::fs::write(path(dir.path(), puffin), b"index").unwrap();
+
+        let cache = open_cache(dir.path(), 1024 * 1024).await;
+
+        assert_eq!(cache.usage().files, objects.len() as u64);
+        assert!(path(dir.path(), puffin).exists());
+        for (object, bytes) in objects {
+            let mut reader = cache.open(object).await.unwrap().unwrap();
+            assert_eq!(
+                reader
+                    .read_range(0..bytes.len() as u64)
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                bytes,
+                "{object}"
+            );
+        }
     }
 
     #[tokio::test]

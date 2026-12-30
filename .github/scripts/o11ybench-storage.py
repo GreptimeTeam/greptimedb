@@ -20,6 +20,7 @@ import json
 from pathlib import Path
 import sys
 import os
+import re
 import subprocess
 
 
@@ -166,9 +167,13 @@ def overview(path):
         labels = {p['id']: p['label'] for p in workload['participants']}
         for scenario in workload['scenarios']:
             lines += ['## ' + workload['title'] + ' / ' + scenario['label'], '']
+            if 'common_queries' in scenario:
+                lines += [f"Common passing queries: {len(scenario['common_queries'])}", '']
             rows = []
             for result in scenario['results']:
-                lines += [labels[result['participant']] + ': ' + str(result.get('classification')), '']
+                passed = sum(q['status'] == 'passed' for q in result['queries'].values())
+                lines += [f"{labels[result['participant']]}: {passed}/{len(result['queries'])} passed "
+                          f"({result.get('classification')})", '']
                 for query_id, query in result['queries'].items():
                     m = query['metrics']
                     rows.append([query_id, labels[result['participant']], query['status'],
@@ -176,6 +181,15 @@ def overview(path):
                                  renderer.duration(m.get('p95_ms')), renderer.duration(m.get('p99_ms'))])
             lines.append(renderer.table(['Query', 'DB / storage', 'Status', 'P50 / median', 'P95', 'P99'], rows))
     return '\n'.join(lines)
+
+
+def oracle_exclusion(query):
+    """Only the recorded pre-measurement oracle can exclude an extended PromQL query."""
+    evidence = query.get('evidence', {})
+    return (query['status'] in ('failed', 'incorrect', 'unsupported') and query.get('reason')
+            and evidence.get('stage') == 'prometheus_oracle'
+            and all(re.fullmatch('[0-9a-f]{64}', evidence.get(key, ''))
+                    for key in ('response_sha256', 'comparison_sha256')))
 
 
 def audit(root, report, targets, mode, baseline=False, allow_trace_query_failures=False):
@@ -190,6 +204,7 @@ def audit(root, report, targets, mode, baseline=False, allow_trace_query_failure
     if actual != expected:
         raise ValueError(f'participant mismatch: expected {sorted(map(str, expected))}, got {sorted(map(str, actual))}')
     query_failures = []
+    exclusions = []
     for w in data['workloads']:
         partial = allow_trace_query_failures and w.get('id') == 'traces'
         if partial and not w['scenarios']:
@@ -197,10 +212,23 @@ def audit(root, report, targets, mode, baseline=False, allow_trace_query_failure
         for scenario in w['scenarios']:
             if partial and {r['participant'] for r in scenario['results']} != {p['id'] for p in w['participants']}:
                 raise ValueError('missing trace participant results')
+            context = scenario.get('context', {})
+            oracle = (w.get('id') == 'metrics' and context.get('oracle_id') and context.get('dataset_id'))
             for result in scenario['results']:
                 if partial and result.get('health') != 'recorded healthy snapshots':
                     raise ValueError('missing or unhealthy trace evidence: ' + result['participant'])
                 queries = result['queries']
+                if oracle:
+                    if result.get('health') != 'recorded healthy snapshots' or not queries:
+                        raise ValueError('missing or unhealthy metrics evidence: ' + result['participant'])
+                    for qid, query in queries.items():
+                        if query['status'] == 'passed':
+                            continue
+                        if not oracle_exclusion(query):
+                            raise ValueError('missing measurement or oracle evidence: ' + qid)
+                        exclusions.append(dict(scenario=scenario['id'], participant=result['participant'],
+                                               query=qid, status=query['status'], reason=query['reason']))
+                    continue
                 if not any(q['status'] == 'passed' for q in queries.values()):
                     raise ValueError('no successful measured queries: ' + result['participant'])
                 if any(q['status'] == 'unavailable' or (q['status'] == 'failed' and not partial)
@@ -230,6 +258,8 @@ def audit(root, report, targets, mode, baseline=False, allow_trace_query_failure
             raise ValueError('storage mode missing from saved summary: ' + m)
     result = dict(passed=True, participants=[dict(target=t, storage=m, role=role)
                   for t, m, role in sorted(expected, key=str)], s3_arms=len(probes), query_failures=query_failures)
+    if exclusions:
+        result['oracle_exclusions'] = exclusions
     (root / 'artifact-audit.json').write_text(json.dumps(result, indent=2) + '\n')
     lines = ['## Artifact validation', '', '- Selected participants: ' + str(len(expected)) + '; all present.',
              '- Query result coverage and S3 probe/inventory/cleanup: passed.', '']
@@ -237,6 +267,10 @@ def audit(root, report, targets, mode, baseline=False, allow_trace_query_failure
         lines += ['- Collection completed with query failures; this is not an all-pass query run.', '']
         lines += [f"- {f['participant']} / {f['query']}: failed (excluded from comparison)."
                   for f in query_failures]
+        lines.append('')
+    if exclusions:
+        lines += ['- Recorded oracle exclusions are outside the common timing set.', '']
+        lines += [f"- {e['scenario']} / {e['participant']} / {e['query']}: {e['status']}." for e in exclusions]
         lines.append('')
     renderer = module(Path(__file__).with_name('agent-observability-summary.py'))
     rows = []

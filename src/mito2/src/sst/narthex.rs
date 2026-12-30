@@ -41,6 +41,10 @@ use crate::access_layer::{
     AccessLayer, EncodedSstIndexBuildParams, OperationType, SstInfoArray, SstWriteRequest,
 };
 use crate::cache::columnar::NarthexCache;
+#[cfg(feature = "enterprise")]
+use crate::cache::remote_cache::{ObjectKind, RemoteWriteContext};
+#[cfg(feature = "enterprise")]
+use crate::cache::remote_write::RemoteParts;
 use crate::cache::write_cache::{NarthexUpload, WriteCacheRef};
 use crate::error::{
     ComputeArrowSnafu, InvalidRecordBatchSnafu, InvalidRequestSnafu, NewRecordBatchSnafu, Result,
@@ -544,8 +548,7 @@ pub async fn write_narthex_pair_with_observer_and_cache(
     row_observer: Option<&mut dyn SamplesRowObserver>,
     cache: Option<NarthexSeriesCacheOptions>,
 ) -> Result<NarthexPairWriteOutput> {
-    let region_id = metadata.region_id;
-    let mut output = write_pair(
+    write_narthex_pair_with_remote_cache(
         store,
         region_dir,
         metadata,
@@ -553,20 +556,10 @@ pub async fn write_narthex_pair_with_observer_and_cache(
         use_file_sequence,
         row_observer,
         cache,
+        #[cfg(feature = "enterprise")]
+        None,
     )
-    .await?;
-    if output.samples.len() != 1 {
-        return InvalidRequestSnafu {
-            region_id,
-            reason: "expected a single Narthex sample file",
-        }
-        .fail();
-    }
-    Ok(NarthexPairWriteOutput {
-        samples: output.samples.remove(0),
-        series: output.series,
-        delta: output.delta,
-    })
+    .await
 }
 
 /// Writes a sample file and the series index that covers it.
@@ -597,8 +590,10 @@ pub async fn write_narthex_pair_with_cache(
     .await
 }
 
-/// Writes one pair with an optional caller-owned row observer and an optional cache.
-async fn write_pair(
+/// Like [`write_narthex_pair_with_observer_and_cache`], with optional write-through
+/// of immutable parts. The caller still publishes the edit before applying the delta.
+#[allow(clippy::too_many_arguments)]
+pub async fn write_narthex_pair_with_remote_cache(
     store: &ObjectStore,
     region_dir: &str,
     metadata: RegionMetadataRef,
@@ -606,7 +601,8 @@ async fn write_pair(
     use_file_sequence: bool,
     row_observer: Option<&mut dyn SamplesRowObserver>,
     cache: Option<NarthexSeriesCacheOptions>,
-) -> Result<NarthexSamplesOutput> {
+    #[cfg(feature = "enterprise")] remote_write: Option<Arc<RemoteWriteContext>>,
+) -> Result<NarthexPairWriteOutput> {
     let region_id = metadata.region_id;
     ensure!(
         use_file_sequence,
@@ -632,36 +628,75 @@ async fn write_pair(
         op_type: OperationType::Flush,
         override_sequence: None,
         use_file_sequence,
-        context: SstWriteContext::default(),
+        context: SstWriteContext {
+            #[cfg(feature = "enterprise")]
+            remote_write,
+            ..Default::default()
+        },
         cache,
     };
-    let cleanup = async {
-        for dir in [
-            location::narthex_samples_dir(region_dir, samples_id),
-            location::narthex_series_index_dir(region_dir, series_id),
-        ] {
-            if let Err(cleanup) = delete_narthex_dir(store, &dir).await {
-                common_telemetry::warn!(cleanup; "Failed to clean unpublished Narthex directory {dir}");
-            }
-        }
+    let mut pair = UnpublishedPair {
+        store,
+        region_dir,
+        samples_id,
+        series_id,
+        armed: true,
     };
     let start = Instant::now();
     let result = write_samples_inner(target, metadata, source, options).await;
     metrics.observe(start.elapsed());
-    match result {
-        Ok(output) if output.samples.len() == 1 => Ok(output),
-        Ok(_) => {
-            cleanup.await;
+    let result = result.and_then(|mut output| {
+        ensure!(
+            output.samples.len() == 1,
             InvalidRequestSnafu {
                 region_id,
                 reason: "expected a nonempty Narthex sample/index pair",
             }
-            .fail()
+        );
+        Ok(NarthexPairWriteOutput {
+            samples: output.samples.remove(0),
+            series: output.series,
+            delta: output.delta,
+        })
+    });
+    if result.is_err() {
+        pair.cleanup().await;
+    }
+    pair.armed = false;
+    result
+}
+
+/// Direct writes have no flush guard. A finished writer no longer owns its files,
+/// so the pair owns both directories until it hands them to the caller.
+struct UnpublishedPair<'a> {
+    store: &'a ObjectStore,
+    region_dir: &'a str,
+    samples_id: FileId,
+    series_id: FileId,
+    armed: bool,
+}
+
+impl UnpublishedPair<'_> {
+    fn cleanup(&self) -> impl Future<Output = ()> + Send + use<> {
+        let store = self.store.clone();
+        let dirs = [
+            location::narthex_samples_dir(self.region_dir, self.samples_id),
+            location::narthex_series_index_dir(self.region_dir, self.series_id),
+        ];
+        async move {
+            for dir in dirs {
+                if let Err(cleanup) = delete_narthex_dir(&store, &dir).await {
+                    warn!(cleanup; "Failed to clean unpublished Narthex directory {dir}");
+                }
+            }
         }
-        Err(error) => {
-            // The samples may already be finalized when the series writer fails.
-            cleanup.await;
-            Err(error)
+    }
+}
+
+impl Drop for UnpublishedPair<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            common_runtime::spawn_compact(self.cleanup());
         }
     }
 }
@@ -722,9 +757,8 @@ async fn write_samples_inner(
     let SstWriteContext {
         guard,
         cancellation,
-        // Narthex parts are written directly; the bypass hook covers Parquet.
         #[cfg(feature = "enterprise")]
-            remote_write: _,
+        remote_write,
     } = options.context;
     if options.op_type == OperationType::Compact {
         source = crate::series_index::samples::writer::coalesce_compaction_batches(source);
@@ -782,6 +816,15 @@ async fn write_samples_inner(
             cancellation.clone(),
         ));
     }
+    #[cfg(feature = "enterprise")]
+    if let Some(context) = &remote_write {
+        writer.set_remote_write(RemoteParts::new(
+            context.clone(),
+            region_id,
+            ObjectKind::NarthexSamples,
+            cancellation.clone(),
+        ));
+    }
     let time_column = metadata.time_index_column().column_schema.name.clone();
     let selection = match &cache {
         Some(wiring) => {
@@ -813,6 +856,10 @@ async fn write_samples_inner(
     } else {
         None
     };
+    #[cfg(feature = "enterprise")]
+    if let Some(index) = &mut index {
+        index.set_remote_write(remote_write, cancellation.clone());
+    }
     if let Some(metrics) = &options.pair_metrics {
         writer.set_pair_metrics(metrics.clone());
         if let Some(index) = &mut index {
@@ -911,45 +958,73 @@ async fn write_samples_inner(
     let series = writer.num_series();
     let index_rows = writer.index_rows();
     let selection = writer.take_selection();
-    let finished = {
-        let _timer = options.pair_metrics.as_ref().map(|m| m.samples());
-        writer.finish().await
-    };
-    let (file_size, meta) = match finished {
-        Ok(result) => result,
-        Err(error) => {
-            sample_indexes.abort().await;
-            if let Some(index) = index {
-                let _ = index.writer.abort().await;
-            }
-            return Err(error);
-        }
-    };
     let unit = metadata.time_index_type().unit();
     let time_range = (
         common_time::Timestamp::new(lower, unit),
         common_time::Timestamp::new(upper, unit),
     );
-    let mut info = SstInfo {
-        file_id: id,
-        time_range,
-        file_size,
-        num_rows: rows,
-        num_series: series,
-        num_row_groups: 0,
-        max_row_group_uncompressed_size: 0,
-        max_row_group_decoded_size: 0,
-        file_metadata: None,
-        index_metadata: Default::default(),
-        format: FileFormat::NarthexSamples(Box::new(meta)),
-    };
-    // Register the parts before waiting on the sidecar: an abort during index
-    // finalization must still find the samples write-cache entries to remove. The
-    // cleanup record only needs the part inventory, not the index metadata.
-    if let Some(guard) = guard {
-        guard.narthex_samples_written(&info);
-    }
+    #[cfg(feature = "enterprise")]
+    writer.set_time_end(time_range.1);
     let selection_role = selection.role();
+    let pair_metrics = options.pair_metrics.as_ref();
+
+    // Transfer each part inventory before the other close or the sidecar can suspend.
+    // Once finish succeeds, dropping the writer no longer removes its write-cache entries.
+    let finish_samples = async {
+        let _timer = pair_metrics.map(|m| m.samples());
+        let (file_size, meta) = writer.finish().await?;
+        let info = SstInfo {
+            file_id: id,
+            time_range,
+            file_size,
+            num_rows: rows,
+            num_series: series,
+            num_row_groups: 0,
+            max_row_group_uncompressed_size: 0,
+            max_row_group_decoded_size: 0,
+            file_metadata: None,
+            index_metadata: Default::default(),
+            format: FileFormat::NarthexSamples(Box::new(meta)),
+        };
+        if let Some(guard) = &guard {
+            guard.narthex_samples_written(&info);
+        }
+        Ok::<_, crate::error::Error>(info)
+    };
+    let finish_series_index = async {
+        let Some(index) = index else {
+            return Ok(None);
+        };
+        if index_rows == 0 {
+            // Every row is already covered by a published index.
+            if let Err(err) = index.writer.abort().await {
+                warn!(err; "Failed to abort empty Narthex series writer");
+            }
+            return Ok(None);
+        }
+        // A covering row stands for the whole bucket, so the file has to span it too.
+        let range = if selection.covers_bucket() {
+            selection
+                .bounds()
+                .map_or(time_range, |bounds| bounds.union(time_range))
+        } else {
+            time_range
+        };
+        let _timer = pair_metrics.map(|m| m.series());
+        let file = index.finish(range).await?;
+        if let Some(guard) = &guard {
+            guard.narthex_series_index_written(&file);
+        }
+        Ok(Some(file))
+    };
+    let (mut info, series_index) = match futures::join!(finish_samples, finish_series_index) {
+        (Ok(info), Ok(index)) => (info, index),
+        (Err(error), _) | (_, Err(error)) => {
+            sample_indexes.abort().await;
+            return Err(error);
+        }
+    };
+    let delta = series_index.as_ref().and_then(|_| selection.into_delta());
     // The samples file owns its sidecar, so the descriptors are published with the data and no
     // longer depend on the series writer that may accompany this write.
     if let Some(layer) = index_layer {
@@ -957,30 +1032,6 @@ async fn write_samples_inner(
             finalize_sample_index(layer, RegionFileId::new(region_id, id), &mut sample_indexes)
                 .await;
     }
-    let (series_index, delta) = match index {
-        Some(index) if index_rows > 0 => {
-            // A covering row stands for the whole bucket, so the file has to span it too; the
-            // rows written with their actual range still bound the file from both sides.
-            let range = if selection.covers_bucket() {
-                selection
-                    .bounds()
-                    .map_or(time_range, |bounds| bounds.union(time_range))
-            } else {
-                time_range
-            };
-            let file = {
-                let _timer = options.pair_metrics.as_ref().map(|m| m.series());
-                index.finish(range).await?
-            };
-            (Some(file), selection.into_delta())
-        }
-        Some(index) => {
-            // Every row of the file is already covered by a published index.
-            index.writer.abort().await?;
-            (None, None)
-        }
-        None => (None, None),
-    };
     // One terminal action per index file: written, or omitted because a published row covers it.
     // A file the cache could not admit at all counts as bypassed.
     if let Some(role) = cache.as_ref().map(|wiring| wiring.cache.role()) {
@@ -1084,8 +1135,26 @@ impl SeriesSstWriter {
         Ok(Self { file, writer })
     }
 
+    #[cfg(feature = "enterprise")]
+    fn set_remote_write(
+        &mut self,
+        context: Option<Arc<RemoteWriteContext>>,
+        cancellation: Option<tokio_util::sync::CancellationToken>,
+    ) {
+        if let Some(context) = context {
+            self.writer.set_remote_write(RemoteParts::new(
+                context,
+                self.file.region_id,
+                ObjectKind::NarthexSeriesIndex,
+                cancellation,
+            ));
+        }
+    }
+
     async fn finish(mut self, time_range: FileTimeRange) -> Result<FileMeta> {
         self.file.time_range = time_range;
+        #[cfg(feature = "enterprise")]
+        self.writer.set_time_end(time_range.1);
         let output = self.writer.finish().await?;
         self.file.file_size = output.file_size;
         // Each index row represents one distinct series, regardless of its sample count.
@@ -1107,6 +1176,7 @@ pub(crate) struct NarthexBulkOutput {
 /// The encoded blocks stay intact for memtable queries and retries; the filter only decides
 /// which rows reach the new index. A block whose rows are all skipped is not copied, and the
 /// file is omitted when nothing has to be written.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn write_bulk_series(
     layer: &AccessLayer,
     cache: Option<&WriteCacheRef>,
@@ -1115,12 +1185,23 @@ pub(crate) async fn write_bulk_series(
     time_range: FileTimeRange,
     guard: &dyn SstWriteGuard,
     mut selection: SeriesSelection,
+    #[cfg(feature = "enterprise")] remote_write: Option<Arc<RemoteWriteContext>>,
 ) -> Result<NarthexBulkOutput> {
     let series = part.series();
     if selection.bounds().is_none() {
         // Nothing decides anything, so the compressed blocks are written as they are. This is the
         // default path while the cache is disabled.
-        return write_bulk_series_blocks(layer, cache, metadata, part, time_range, guard).await;
+        return write_bulk_series_blocks(
+            layer,
+            cache,
+            metadata,
+            part,
+            time_range,
+            guard,
+            #[cfg(feature = "enterprise")]
+            remote_write,
+        )
+        .await;
     }
     let mut decisions = Vec::with_capacity(series.block_count());
     let (mut any_tight, mut any_cover) = (false, false);
@@ -1177,6 +1258,18 @@ pub(crate) async fn write_bulk_series(
         Some(guard),
     )
     .await?;
+    // Every write decision is made, so the final file range is known before the
+    // index opens a write stream: a stream that could not publish would only
+    // reserve staging slots. `finish` still checks the range as a backstop.
+    let range = if selection.covers_bucket() {
+        selection
+            .bounds()
+            .map_or(time_range, |bounds| bounds.union(time_range))
+    } else {
+        time_range
+    };
+    #[cfg(feature = "enterprise")]
+    index.set_remote_write(remote_write.filter(|ctx| ctx.matches_window(range.1)), None);
     let written = if all_tight {
         index.writer.append_blocks(series).await
     } else if all_cover {
@@ -1190,13 +1283,6 @@ pub(crate) async fn write_bulk_series(
     if let Err(error) = written {
         return Err(abort_narthex_write(index.writer, error).await);
     }
-    let range = if selection.covers_bucket() {
-        selection
-            .bounds()
-            .map_or(time_range, |bounds| bounds.union(time_range))
-    } else {
-        time_range
-    };
     let series_index = index.finish(range).await?;
     if let Some(role) = role {
         crate::metrics::NARTHEX_SERIES_CACHE_FILES_TOTAL
@@ -1217,6 +1303,7 @@ async fn write_bulk_series_blocks(
     part: &NarthexBulkPart,
     time_range: FileTimeRange,
     guard: &dyn SstWriteGuard,
+    #[cfg(feature = "enterprise")] remote_write: Option<Arc<RemoteWriteContext>>,
 ) -> Result<NarthexBulkOutput> {
     let mut index = SeriesSstWriter::new(
         NarthexTarget {
@@ -1231,6 +1318,11 @@ async fn write_bulk_series_blocks(
         Some(guard),
     )
     .await?;
+    #[cfg(feature = "enterprise")]
+    index.set_remote_write(
+        remote_write.filter(|ctx| ctx.matches_window(time_range.1)),
+        None,
+    );
     if let Err(error) = index.writer.append_blocks(part.series()).await {
         return Err(abort_narthex_write(index.writer, error).await);
     }
@@ -1295,6 +1387,8 @@ pub(crate) async fn write_series(
         sources,
         FileId::random(),
         scope.as_ref(),
+        #[cfg(feature = "enterprise")]
+        None,
     )
     .await?
     .ok_or_else(|| invalid("empty series output"))
@@ -1307,6 +1401,7 @@ pub(crate) async fn merge_series(
     sources: &[FileHandle],
     id: FileId,
     scope: Option<&crate::sst::file::PartitionExprRef>,
+    #[cfg(feature = "enterprise")] remote_write: Option<Arc<RemoteWriteContext>>,
 ) -> Result<Option<FileMeta>> {
     require(!sources.is_empty(), "narthex series index requires inputs")?;
     require(
@@ -1343,6 +1438,13 @@ pub(crate) async fn merge_series(
             .iter()
             .any(|file| file.meta_ref().partition_expr.as_ref() != Some(*rule))
     });
+    // A re-partitioned merge may discard the newest row. Only unfiltered
+    // merges can use the input union for early admission.
+    #[cfg(feature = "enterprise")]
+    index.set_remote_write(
+        remote_write.filter(|ctx| filter.is_some() || ctx.matches_window(time_range.1)),
+        None,
+    );
     let mut retained: Option<FileTimeRange> = None;
     let write_result: Result<()> = async {
         let open_sources = Instant::now();
@@ -1753,6 +1855,7 @@ mod sidecar_tests {
                 .await
                 .map_err(BoxedError::new)?;
             Ok(vec![CompletedEntry {
+                fulltext_positions: false,
                 target: index::target::IndexTarget::ColumnId(ORDER_TARGET),
                 kind: IndexKind::Extension(ExtensionIndexKind::Hll),
                 format_version: 1,
@@ -1833,6 +1936,111 @@ mod sidecar_tests {
             ),
         ])
         .unwrap()
+    }
+
+    #[rstest::rstest]
+    #[case::samples_fail(".samples")]
+    #[case::series_fail(".series")]
+    #[tokio::test]
+    async fn flush_removes_cached_parts_when_peer_upload_fails(#[case] failed: &'static str) {
+        use common_base::readable_size::ReadableSize;
+        use object_store::layers::mock::MockLayerBuilder;
+
+        use crate::cache::CacheManager;
+        use crate::cache::file_cache::{FileType, IndexKey};
+        use crate::sst::file::UncommittedSsts;
+        use crate::test_util::FailedWriter;
+
+        let env = TestEnv::new().await;
+        let fault = MockLayerBuilder::default()
+            .writer_factory(Arc::new(move |path, _, inner| {
+                if path.ends_with(failed) {
+                    Box::new(FailedWriter(ErrorKind::Unexpected))
+                } else {
+                    inner
+                }
+            }))
+            .build()
+            .unwrap();
+        let store = ObjectStore::new(Memory::default()).unwrap().layer(fault);
+        let layer = Arc::new(AccessLayer::new(
+            "test/",
+            PathType::Bare,
+            store.clone(),
+            env.get_puffin_manager(),
+            env.get_intermediate_manager(),
+        ));
+        let local = env.data_home().join("write-cache");
+        let cache = env
+            .create_write_cache_from_path(local.to_str().unwrap(), ReadableSize::mb(8))
+            .await;
+        let manager = CacheManager::builder()
+            .write_cache(Some(cache.clone()))
+            .build();
+        let metadata = sparse_sample_metadata();
+        let region_id = metadata.region_id;
+        let dir = layer.build_region_dir(region_id);
+        let guard = Arc::new(UncommittedSsts::new(
+            region_id,
+            layer,
+            Some(Arc::new(manager)),
+        ));
+        let samples = FileId::random();
+        let series = FileId::random();
+        let batch = sparse_sample_batch(42, 7, &[1000, 2000]);
+        let source = FlatSource::new_iter(batch.schema(), Box::new(std::iter::once(Ok(batch))));
+        let result = write_samples_inner(
+            NarthexTarget {
+                store: &store,
+                region_dir: &dir,
+                cache: Some(&cache),
+            },
+            metadata,
+            source,
+            SamplesWriteOptions {
+                pair_metrics: None,
+                samples_id: samples,
+                series_id: Some(series),
+                index_build: None,
+                row_observer: None,
+                op_type: OperationType::Flush,
+                override_sequence: None,
+                use_file_sequence: false,
+                context: SstWriteContext {
+                    guard: Some(guard.clone()),
+                    ..Default::default()
+                },
+                cache: None,
+            },
+        )
+        .await;
+        assert!(matches!(result, Err(crate::error::Error::Upload { .. })));
+
+        // The successful writer has committed its cache entry. Only the flush guard owns it now.
+        let disk = cache.file_cache();
+        let sample_key = IndexKey::new(region_id, samples, FileType::Samples(0));
+        let series_key = IndexKey::new(region_id, series, FileType::Series(0));
+        assert!(disk.contains_key(if failed == ".samples" {
+            &series_key
+        } else {
+            &sample_key
+        }));
+        guard.cleanup_for_test().await.unwrap();
+        for key in [sample_key, series_key] {
+            assert!(!disk.contains_key(&key));
+            assert!(
+                !disk
+                    .local_store()
+                    .exists(&disk.cache_file_path(key))
+                    .await
+                    .unwrap()
+            );
+        }
+        let objects = store.list_with(&dir).recursive(true).await.unwrap();
+        assert!(
+            objects.iter().all(|entry| entry.metadata().is_dir()),
+            "{objects:?}"
+        );
     }
 
     /// An abort during sidecar finalization must still find the samples write-cache

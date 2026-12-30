@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use arrow::array::{Array, AsArray, ListBuilder, StringViewBuilder};
 use arrow::compute;
-use arrow::datatypes::{DataType, Field};
+use arrow::datatypes::{DataType, Field, Fields};
 use datafusion_common::DataFusionError;
 use datafusion_expr::{ColumnarValue, ScalarFunctionArgs, Signature, Volatility};
 
@@ -39,6 +39,9 @@ impl Default for JsonObjectKeysFunction {
                     DataType::LargeBinary,
                     DataType::BinaryView,
                     DataType::Null,
+                    // JSON2 starts as an empty Struct during planning. A whole-column
+                    // read produces Binary (JSONB) before this function executes.
+                    DataType::Struct(Fields::empty()),
                 ],
                 Volatility::Immutable,
             ),

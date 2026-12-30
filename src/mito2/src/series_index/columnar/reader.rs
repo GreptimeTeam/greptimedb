@@ -36,10 +36,11 @@ use tokio::sync::Semaphore;
 
 use crate::cache::columnar::{
     self as metadata_cache, MetadataIdentity, NarthexCache, NarthexPartKey, ObjectReader, PartArea,
+    SliceKind,
 };
 use crate::error::{JoinSnafu, NewRecordBatchSnafu, OpenDalSnafu, RecordBatchSnafu, Result};
 use crate::metrics::columnar_timer;
-use crate::read::scan_util::SeriesReadMetrics;
+use crate::read::scan_util::{PartitionMetrics, SeriesReadMetrics, SourceIoRef};
 use crate::read::stream::AbortOnDrop;
 use crate::series_index::columnar::codec::{self, Dictionary};
 use crate::series_index::columnar::metadata::{self, Block, Column, Page, PageReference, Trailer};
@@ -102,6 +103,17 @@ impl ColumnarReader {
         region_dir: &str,
         cache: Option<NarthexCache>,
     ) -> Result<Self> {
+        Self::open_for_scan(store, handle, region_dir, cache, None).await
+    }
+
+    /// Attributes catalog reads to the scan that initializes the descriptor.
+    pub(crate) async fn open_for_scan(
+        store: ObjectStore,
+        handle: FileHandle,
+        region_dir: &str,
+        cache: Option<NarthexCache>,
+        metrics: Option<PartitionMetrics>,
+    ) -> Result<Self> {
         let identity = MetadataIdentity::SeriesCatalog(handle.meta_ref().file_id);
         let prefix = location::narthex_series_index_dir(region_dir, handle.meta_ref().file_id);
         let loader_store = store.clone();
@@ -122,11 +134,13 @@ impl ColumnarReader {
                         .sum::<usize>()
             },
             move || async move {
+                let mut reporter = SeriesReadMetrics::for_scan(metrics.as_ref());
                 let reader = Self::open_descriptor(
                     loader_store,
                     loader_handle,
                     &region_dir,
                     loader_cache.as_ref(),
+                    reporter.source_io(),
                 )
                 .await?;
                 Ok((reader.manifest, reader.schema))
@@ -189,6 +203,7 @@ impl ColumnarReader {
         handle: FileHandle,
         region_dir: &str,
         cache: Option<&NarthexCache>,
+        io: Option<SourceIoRef>,
     ) -> Result<Self> {
         let file = handle.meta_ref();
         let FileFormat::NarthexSeriesIndex(index) = &file.format else {
@@ -219,14 +234,21 @@ impl ColumnarReader {
             &path,
             size,
         )
-        .await?;
-        let (header, tail) = futures::try_join!(object.read(0..metadata::HEADER_SIZE), async {
-            if index.catalog_tail_size <= catalog::IO_CHUNK {
-                object.read(start..size).await.map(Some)
-            } else {
-                Ok(None)
+        .await?
+        .with_io(io);
+        let (header, tail) = futures::try_join!(
+            object.read(SliceKind::Metadata, 0..metadata::HEADER_SIZE),
+            async {
+                if index.catalog_tail_size <= catalog::IO_CHUNK {
+                    object
+                        .read(SliceKind::Metadata, start..size)
+                        .await
+                        .map(Some)
+                } else {
+                    Ok(None)
+                }
             }
-        })
+        )
         .context(OpenDalSnafu)?;
         let version = metadata::validate_header(&header)?;
         let tail = tail.map(|tail| (start, tail));
@@ -362,6 +384,7 @@ impl FormatReader for ColumnarReader {
                             .map(|t| t.value()),
                     )
                 });
+        let projection = Arc::new(projection);
         let request = Arc::new(request);
         let mut pages = self.leaf_pages(LeafRead::Query(request.clone()));
         Ok(Box::pin(async_stream::try_stream! {
@@ -392,7 +415,8 @@ impl FormatReader for ColumnarReader {
                         };
                         let Some(i) = selected.next() else { break; };
                         let (area, page) = (area.clone(), page.clone());
-                        let (request, projected) = (request.clone(), projected.clone());
+                        let (request, projected, projection) =
+                            (request.clone(), projected.clone(), projection.clone());
                         // A block load can hold a cache initializer that other queries wait on.
                         // It runs in a task so that a paused stream cannot stall them.
                         let task = common_runtime::spawn_query(async move {
@@ -401,7 +425,7 @@ impl FormatReader for ColumnarReader {
                             let block = &page.blocks()?[i];
                             metrics.series_blocks_read += 1;
                             metrics.series_rows_examined += u64::from(block.rows);
-                            read_block(&area, block, &request, time_range, projected, metrics).await
+                            read_block(&area, block, &request, &projection, time_range, projected, metrics).await
                         });
                         let abort = AbortOnDrop(task.abort_handle());
                         blocks.push_back((task, abort, permit));
@@ -654,6 +678,7 @@ impl ColumnarReader {
                 LeafRead::Query(request) => request.metrics.as_ref(),
                 LeafRead::Merge => None,
             });
+            let io = reporter.source_io();
             let metrics = &mut reporter.data;
             for part in &reader.manifest.files {
                 if part.num_series == 0 || !read.includes(part) {
@@ -661,7 +686,7 @@ impl ColumnarReader {
                 }
                 metrics.series_parts += 1;
                 let timer = columnar_timer(&mut metrics.columnar_series_metadata_wall);
-                let opened = reader.open_part(part).await?;
+                let opened = reader.open_part(part, io.clone()).await?;
                 drop(timer);
                 let mut pages = read.cursor(&opened.root);
                 let mut validator = LeafValidator::new(opened.area.bounds().end);
@@ -680,7 +705,7 @@ impl ColumnarReader {
     }
 
     /// Resolves this handle's location even if the catalog was cached from another store.
-    async fn open_part(&self, part: &Part) -> Result<OpenedPart> {
+    async fn open_part(&self, part: &Part, io: Option<SourceIoRef>) -> Result<OpenedPart> {
         let cache = &self.cache;
         let manifest = &self.manifest;
         let time_bounds = manifest.time_bounds.is_some();
@@ -699,7 +724,8 @@ impl ColumnarReader {
             &path,
             size,
         )
-        .await?;
+        .await?
+        .with_io(io);
         let trailer = if manifest.final_trailer.part_id == part.part_id {
             Arc::new(manifest.final_trailer)
         } else {
@@ -723,6 +749,7 @@ impl ColumnarReader {
             cache.clone(),
             object.clone(),
             metadata::HEADER_SIZE..trailer.payload_end,
+            SliceKind::Index,
         );
         let root = load_metadata_page(
             cache.as_ref(),
@@ -755,7 +782,10 @@ async fn read_nonfinal_trailer(
         .filter(|&start| start >= metadata::HEADER_SIZE)
         .ok_or_else(|| invalid("series part is too small for its header and trailer"))?;
     let framing = reader
-        .fetch(vec![0..metadata::HEADER_SIZE, trailer_start..size])
+        .fetch(
+            SliceKind::Metadata,
+            vec![0..metadata::HEADER_SIZE, trailer_start..size],
+        )
         .await
         .context(OpenDalSnafu)?;
     require(
@@ -930,7 +960,10 @@ async fn fetch_leaf_pages(
         .iter()
         .map(|child| Ok(child.payload.offset..child.payload.end()?))
         .collect::<Result<Vec<_>>>()?;
-    reader.fetch(ranges).await.context(OpenDalSnafu)
+    reader
+        .fetch(SliceKind::Index, ranges)
+        .await
+        .context(OpenDalSnafu)
 }
 
 fn matches_range(first: MetricSeriesId, last: MetricSeriesId, request: &SeriesReadRequest) -> bool {
@@ -1000,7 +1033,10 @@ async fn load_metadata_page(
         move || async move {
             check_metadata_encoding(&reference)?;
             let bytes = reader
-                .read(reference.payload.offset..reference.payload.end()?)
+                .read(
+                    SliceKind::Index,
+                    reference.payload.offset..reference.payload.end()?,
+                )
                 .await
                 .context(OpenDalSnafu)?;
             decode_metadata_page(&reference, &bytes, depth, payload_end, &catalog)
@@ -1178,12 +1214,7 @@ impl PayloadWindow {
         // A single oversized chunk can span arbitrarily many pages. Keep its
         // original contiguous read instead of staging a second copy in pages.
         let (fetched, loaded) = if length > MERGE_READ_WINDOW {
-            let bytes = self
-                .area
-                .reader
-                .read(window.clone())
-                .await
-                .context(OpenDalSnafu)?;
+            let bytes = self.area.read(window.clone()).await.context(OpenDalSnafu)?;
             (bytes, length)
         } else {
             self.area.read_payload(window.clone()).await?
@@ -1364,35 +1395,22 @@ pub(super) fn decode_column_bytes(
     }
 }
 
-async fn get_column(
-    area: &PartArea,
-    block: &Block,
-    name: &str,
-    metrics: &mut SeriesReadMetrics,
-) -> Result<Decoded> {
-    if name == TABLE_ID_COLUMN {
-        return Ok(Decoded::Table(block.table_id));
-    }
-    match block.columns.iter().find(|c| c.name.as_ref() == name) {
-        Some(column) => load_column_chunk(area, column, block, metrics).await,
-        None => Ok(Decoded::Null(block.rows as usize)),
-    }
-}
-
 pub(crate) type DecodedProjection = HashMap<Arc<str>, Arc<Decoded>>;
 
 async fn get_query_column(
     area: &PartArea,
     block: &Block,
     name: &str,
+    column: Option<&Column>,
     metrics: &mut SeriesReadMetrics,
 ) -> Result<Arc<Decoded>> {
-    if let Some(column) = block
-        .columns
-        .iter()
-        .find(|column| column.name.as_ref() == name)
-        && let Some((cache, key)) = area.series_index(column.payload.offset)
-    {
+    if name == TABLE_ID_COLUMN {
+        return Ok(Arc::new(Decoded::Table(block.table_id)));
+    }
+    let Some(column) = column else {
+        return Ok(Arc::new(Decoded::Null(block.rows as usize)));
+    };
+    if let Some((cache, key)) = area.series_index(column.payload.offset) {
         let (rows, first, last) = (block.rows as usize, block.first, block.last);
         return cache
             .load_series_column(
@@ -1401,7 +1419,9 @@ async fn get_query_column(
             )
             .await;
     }
-    get_column(area, block, name, metrics).await.map(Arc::new)
+    load_column_chunk(area, column, block, metrics)
+        .await
+        .map(Arc::new)
 }
 
 /// Blocks of one leaf page whose columns are read before the query consumes them.
@@ -1451,7 +1471,7 @@ async fn prefetch_projection(
             stats.loaded_bytes(),
         ),
         None => {
-            let payloads = area.reader.fetch(ranges).await.context(OpenDalSnafu)?;
+            let payloads = area.fetch(ranges).await.context(OpenDalSnafu)?;
             let fetched = payloads.iter().map(|bytes| bytes.len() as u64).sum();
             (payloads, 1, fetched)
         }
@@ -1559,6 +1579,7 @@ async fn read_block(
     area: &PartArea,
     block: &Block,
     request: &SeriesReadRequest,
+    projection: &[usize],
     time_range: Option<(TimeBounds, Option<i64>, Option<i64>)>,
     schema: SchemaRef,
     metrics: &mut SeriesReadMetrics,
@@ -1566,7 +1587,8 @@ async fn read_block(
     let mut decoded = HashMap::new();
     let mut selected: Vec<_> = (0..block.rows as usize).collect();
     if let Some(ids) = &request.ids {
-        let column = get_query_column(area, block, TSID_COLUMN, metrics).await?;
+        let column =
+            get_query_column(area, block, TSID_COLUMN, block.column(TSID_COLUMN), metrics).await?;
         if let Decoded::Integers(values) = column.as_ref() {
             selected.retain(|&i| {
                 ids.contains(&MetricSeriesId {
@@ -1602,9 +1624,11 @@ async fn read_block(
             let name = filter.column_name();
             if !decoded.contains_key(name) {
                 metrics.series_filter_columns += 1;
+                let column = block.column(name);
+                let key = column.map_or_else(|| Arc::from(name), |column| column.name.clone());
                 decoded.insert(
-                    block.column_name(name),
-                    get_query_column(area, block, name, metrics).await?,
+                    key,
+                    get_query_column(area, block, name, column, metrics).await?,
                 );
             }
             let started = Instant::now();
@@ -1627,8 +1651,22 @@ async fn read_block(
     if let Some((bounds, start, end)) = time_range
         && !selected.is_empty()
     {
-        let min = get_query_column(area, block, MIN_TS_COLUMN, metrics).await?;
-        let max = get_query_column(area, block, MAX_TS_COLUMN, metrics).await?;
+        let min = get_query_column(
+            area,
+            block,
+            MIN_TS_COLUMN,
+            block.column(MIN_TS_COLUMN),
+            metrics,
+        )
+        .await?;
+        let max = get_query_column(
+            area,
+            block,
+            MAX_TS_COLUMN,
+            block.column(MAX_TS_COLUMN),
+            metrics,
+        )
+        .await?;
         let (Decoded::Integers(min), Decoded::Integers(max)) = (min.as_ref(), max.as_ref()) else {
             return Err(invalid("missing series time bound columns"));
         };
@@ -1647,13 +1685,22 @@ async fn read_block(
         cached_block_projection(area, block, &request.projection, &mut decoded, metrics).await?;
     metrics.series_block_projection += u64::from(used);
     let mut columns = Vec::with_capacity(request.projection.len());
-    for name in &request.projection {
+    // Catalog tags start at schema index 3; adaptation only appends missing tags.
+    for (name, &index) in request.projection.iter().zip(projection) {
         let name = name.as_str();
         if !decoded.contains_key(name) {
             metrics.series_projection_columns += 1;
+            let column = if name == TABLE_ID_COLUMN {
+                None
+            } else if index >= 3 {
+                block.tag_column(index - 3)
+            } else {
+                block.column(name)
+            };
+            let key = column.map_or_else(|| Arc::from(name), |column| column.name.clone());
             decoded.insert(
-                block.column_name(name),
-                get_query_column(area, block, name, metrics).await?,
+                key,
+                get_query_column(area, block, name, column, metrics).await?,
             );
         }
         columns.push(

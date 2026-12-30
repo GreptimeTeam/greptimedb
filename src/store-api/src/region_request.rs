@@ -50,6 +50,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use snafu::{OptionExt, ResultExt, ensure};
 use strum::{AsRefStr, IntoStaticStr};
 
+use crate::codec::PrimaryKeyEncoding;
 use crate::logstore::entry;
 use crate::metadata::{
     ColumnMetadata, ConvertTimeRangesSnafu, DecodeProtoSnafu, FlightCodecSnafu,
@@ -880,6 +881,8 @@ pub enum AlterKind {
     /// Sync column metadatas.
     SyncColumns {
         column_metadatas: Vec<ColumnMetadata>,
+        /// Primary key IDs in encoding order. Legacy requests use tag order.
+        primary_key: Vec<ColumnId>,
     },
 }
 #[derive(Debug, PartialEq, Eq, Clone)]
@@ -1053,6 +1056,7 @@ impl TryFrom<v1::SetIndex> for SetIndexOption {
                     x.granularity as u32,
                     x.false_positive_rate,
                 )
+                .and_then(|options| options.with_positions(x.positions))
                 .context(InvalidIndexOptionSnafu)?,
             },
             #[cfg(not(feature = "enterprise"))]
@@ -1245,7 +1249,22 @@ impl AlterKind {
                     .iter()
                     .try_for_each(|col| Self::validate_column_existence(&col.name, metadata))?;
             }
-            AlterKind::SyncColumns { column_metadatas } => {
+            AlterKind::SyncColumns {
+                column_metadatas,
+                primary_key,
+            } => {
+                // Dense keys in existing SSTs must remain a prefix of the new encoding.
+                if metadata.primary_key_encoding == PrimaryKeyEncoding::Dense
+                    && !primary_key.is_empty()
+                {
+                    ensure!(
+                        primary_key.starts_with(&metadata.primary_key),
+                        InvalidRegionRequestSnafu {
+                            region_id: metadata.region_id,
+                            err: "SyncColumns must preserve the existing dense primary key prefix",
+                        }
+                    );
+                }
                 let new_primary_keys = column_metadatas
                     .iter()
                     .filter(|c| c.semantic_type == SemanticType::Tag)
@@ -1351,8 +1370,12 @@ impl AlterKind {
             AlterKind::SetDefaults { columns } => columns
                 .iter()
                 .any(|x| metadata.column_by_name(&x.name).is_some()),
-            AlterKind::SyncColumns { column_metadatas } => {
+            AlterKind::SyncColumns {
+                column_metadatas,
+                primary_key,
+            } => {
                 metadata.column_metadatas != *column_metadatas
+                    || (!primary_key.is_empty() && metadata.primary_key != *primary_key)
             }
         }
     }
@@ -1526,6 +1549,7 @@ impl TryFrom<alter_request::Kind> for AlterKind {
                     .collect::<Result<Vec<_>>>()?,
             },
             alter_request::Kind::SyncColumns(x) => AlterKind::SyncColumns {
+                primary_key: x.primary_key,
                 column_metadatas: x
                     .column_defs
                     .into_iter()
@@ -2569,6 +2593,41 @@ mod tests {
                 ))
                 .is_err()
             );
+        }
+    }
+
+    #[test]
+    fn test_sync_columns_wire() {
+        use api::v1::region::{SyncColumns, alter_request};
+        use prost::Message;
+
+        let legacy = include_bytes!("../../../tests/compatibility/wire/sync_columns/legacy.pb");
+        let explicit = include_bytes!("../../../tests/compatibility/wire/sync_columns/explicit.pb");
+        for (bytes, columns, key) in [
+            (legacy.as_slice(), vec![("host", 2)], vec![]),
+            (
+                explicit.as_slice(),
+                vec![("host", 2), ("rack", 3)],
+                vec![3, 2],
+            ),
+        ] {
+            let request = SyncColumns::decode(bytes).unwrap();
+            assert_eq!(request.encode_to_vec(), bytes);
+            let kind = AlterKind::try_from(alter_request::Kind::SyncColumns(request)).unwrap();
+            let AlterKind::SyncColumns {
+                column_metadatas,
+                primary_key,
+            } = kind
+            else {
+                panic!("expected SyncColumns")
+            };
+            assert_eq!(primary_key, key);
+            assert_eq!(column_metadatas.len(), columns.len());
+            for (column, (name, id)) in column_metadatas.iter().zip(columns) {
+                assert_eq!(column.column_schema.name, name);
+                assert_eq!(column.column_id, id);
+                assert_eq!(column.semantic_type, SemanticType::Tag);
+            }
         }
     }
 
@@ -3742,9 +3801,27 @@ mod tests {
     }
 
     #[test]
+    fn test_sync_columns_dense_key_prefix() {
+        let metadata = new_metadata();
+        let mut columns = metadata.column_metadatas.clone();
+        let mut tag = metadata.column_by_name("tag_0").unwrap().clone();
+        tag.column_id = 5;
+        tag.column_schema.name = "tag_1".into();
+        columns.push(tag);
+        for (primary_key, valid) in [(vec![], true), (vec![2, 5], true), (vec![5, 2], false)] {
+            let kind = AlterKind::SyncColumns {
+                column_metadatas: columns.clone(),
+                primary_key,
+            };
+            assert_eq!(kind.validate(&metadata).is_ok(), valid);
+        }
+    }
+
+    #[test]
     fn test_validate_sync_columns() {
         let metadata = new_metadata();
         let kind = AlterKind::SyncColumns {
+            primary_key: vec![],
             column_metadatas: vec![
                 ColumnMetadata {
                     column_schema: ColumnSchema::new(
@@ -3778,6 +3855,7 @@ mod tests {
         ts_column.column_schema.name = "ts1".to_string();
 
         let kind = AlterKind::SyncColumns {
+            primary_key: vec![],
             column_metadatas: column_metadatas_with_different_ts_column,
         };
         let err = kind.validate(&metadata).unwrap_err();
@@ -3794,6 +3872,7 @@ mod tests {
             .unwrap();
         pk_column.column_id = 100;
         let kind = AlterKind::SyncColumns {
+            primary_key: vec![],
             column_metadatas: column_metadatas_with_different_pk_column,
         };
         let err = kind.validate(&metadata).unwrap_err();
@@ -3810,6 +3889,7 @@ mod tests {
             column_id: 4,
         });
         let kind = AlterKind::SyncColumns {
+            primary_key: vec![],
             column_metadatas: column_metadatas_with_new_field_column,
         };
         kind.validate(&metadata).unwrap();

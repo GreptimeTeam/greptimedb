@@ -114,6 +114,40 @@ async fn build_set_operator_test_planner() -> PromPlanner {
     }
 }
 
+#[tokio::test]
+async fn binary_join_pairs_differently_named_time_columns() {
+    let planner = build_set_operator_test_planner().await;
+    let left = LogicalPlanBuilder::from(scan(&job_source("a", DirectOrValue::Float64(1.0))))
+        .project([col("ts").alias("event_ts"), col("job"), col("v")])
+        .unwrap()
+        .build()
+        .unwrap();
+    let right = scan(&job_source("b", DirectOrValue::Float64(2.0)));
+    let mut lhs = direct_or_context("a", &["job"], "v");
+    lhs.time_index_column = Some("event_ts".to_string());
+    let rhs = direct_or_context("b", &["job"], "v");
+    let plan = planner
+        .join_on_non_field_columns(
+            left,
+            right,
+            "lhs".into(),
+            "rhs".into(),
+            lhs.time_index_column.clone(),
+            rhs.time_index_column.clone(),
+            false,
+            &None,
+            &lhs,
+            &rhs,
+        )
+        .unwrap();
+    let LogicalPlan::Join(join) = plan else {
+        panic!("expected an inner join");
+    };
+    assert_eq!(join.on.len(), 2);
+    assert!(join.on.contains(&(col("lhs.event_ts"), col("rhs.ts"))));
+    assert!(join.on.contains(&(col("lhs.job"), col("rhs.job"))));
+}
+
 fn build_query_engine_state() -> QueryEngineState {
     QueryEngineState::new(
         new_memory_catalog_manager().unwrap(),
@@ -16988,6 +17022,69 @@ async fn run_subquery_offset_probe(
     }
     rows.sort_by_key(|(timestamp, _)| *timestamp);
     rows
+}
+
+#[tokio::test]
+async fn selector_alternatives_filter_instant_and_range_samples() {
+    // Only host "a" is present. At 10s its value is 2.
+    for query in [
+        r#"on_grid{host="b" or host="c"}"#,
+        r#"on_grid{host="b" or host="c"} @ 0"#,
+        r#"on_grid{host="b" or host="c"}[15s]"#,
+        r#"sum_over_time(on_grid{host="b" or host="c"}[15s])"#,
+        r#"sum_over_time(on_grid{host="b" or host="c"}[15s] @ 0)"#,
+        r#"on_grid{host="a", missing="x" or host="b"}"#,
+    ] {
+        let rows = run_subquery_offset_probe(query, 10, 10, 1).await;
+        assert!(rows.is_empty(), "{query} returned {rows:?}");
+    }
+
+    for query in [
+        r#"on_grid{host="b" or host="a"}"#,
+        r#"on_grid{host="a" or host=~"a|b"}"#,
+        r#"on_grid{host="b" or host=~".*"}"#,
+        r#"on_grid{__field__="val", host="a" or __field__="val", host="b"}"#,
+    ] {
+        assert_eq!(
+            run_subquery_offset_probe(query, 10, 10, 1).await,
+            vec![(10_000, 2.0)],
+            "{query}"
+        );
+    }
+
+    let query = r#"on_grid{host="b" or host="a"}[15s]"#;
+    assert_eq!(
+        run_subquery_offset_probe(query, 10, 10, 1).await,
+        vec![(0, 1.0), (10_000, 2.0)]
+    );
+}
+
+#[tokio::test]
+async fn absent_does_not_publish_branch_local_labels() {
+    let query = r#"absent(on_grid{host="b" or host="c"})"#;
+    let plan = plan_subquery_offset_probe(query, 10, 10, 1).await.unwrap();
+    assert!(!plan.schema().has_column_with_unqualified_name("host"));
+    assert_eq!(
+        run_subquery_offset_probe(query, 10, 10, 1).await,
+        vec![(10_000, 1.0)]
+    );
+}
+
+#[tokio::test]
+async fn selector_alternatives_must_agree_on_the_scan() {
+    for query in [
+        r#"on_grid{__field__="val", host="a" or host="b"}"#,
+        r#"on_grid{__schema__="public", host="a" or host="b"}"#,
+        r#"{__name__="on_grid" or __name__="off_grid"}"#,
+    ] {
+        let error = plan_subquery_offset_probe(query, 10, 10, 1)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, crate::promql::error::Error::UnsupportedExpr { .. }),
+            "{query}: {error}"
+        );
+    }
 }
 
 /// Subquery windows that `subquery.sql` and `subquery_at_modifier.sql` do not pin.

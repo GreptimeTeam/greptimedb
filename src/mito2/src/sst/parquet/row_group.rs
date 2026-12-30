@@ -52,6 +52,8 @@ pub struct ParquetFetchMetricsData {
     pub prefilter_cost: std::time::Duration,
     /// Number of rows filtered out by prefiltering.
     pub prefilter_filtered_rows: usize,
+    /// Number of proven rows a time-index Top-K excluded from the full projection.
+    pub time_topk_filtered_rows: usize,
 }
 
 impl ParquetFetchMetricsData {
@@ -90,6 +92,7 @@ impl std::fmt::Debug for ParquetFetchMetrics {
             total_fetch_elapsed,
             prefilter_cost,
             prefilter_filtered_rows,
+            time_topk_filtered_rows,
         } = *data;
 
         write!(f, "{{")?;
@@ -158,6 +161,13 @@ impl std::fmt::Debug for ParquetFetchMetrics {
                 prefilter_filtered_rows
             )?;
         }
+        if time_topk_filtered_rows > 0 {
+            write!(
+                f,
+                ", \"time_topk_filtered_rows\":{}",
+                time_topk_filtered_rows
+            )?;
+        }
 
         write!(f, "}}")
     }
@@ -187,6 +197,7 @@ impl ParquetFetchMetrics {
             total_fetch_elapsed,
             prefilter_cost,
             prefilter_filtered_rows,
+            time_topk_filtered_rows,
         } = *other.data.lock().unwrap();
 
         let mut data = self.data.lock().unwrap();
@@ -205,6 +216,7 @@ impl ParquetFetchMetrics {
         data.total_fetch_elapsed += total_fetch_elapsed;
         data.prefilter_cost += prefilter_cost;
         data.prefilter_filtered_rows += prefilter_filtered_rows;
+        data.time_topk_filtered_rows += time_topk_filtered_rows;
     }
 }
 
@@ -214,11 +226,16 @@ impl ParquetFetchMetrics {
 /// - unaligned_size: actual total size without alignment
 // See https://github.com/apache/opendal/blob/v0.54.0/core/src/types/read/reader.rs#L166-L192
 pub(crate) fn compute_total_range_size(ranges: &[Range<u64>]) -> (u64, u64) {
+    compute_total_range_size_with_gap(ranges, byte_range::MERGE_GAP)
+}
+
+/// Account for the same gaps the object-store reader is allowed to merge.
+pub(crate) fn compute_total_range_size_with_gap(ranges: &[Range<u64>], gap: usize) -> (u64, u64) {
     if ranges.is_empty() {
         return (0, 0);
     }
 
-    let gap = byte_range::MERGE_GAP as u64;
+    let gap = gap as u64;
     let mut sorted_ranges = ranges.to_vec();
     sorted_ranges.sort_unstable_by_key(|a| a.start);
 
@@ -251,7 +268,7 @@ pub(crate) fn compute_total_range_size(ranges: &[Range<u64>]) -> (u64, u64) {
 // See:
 // - https://github.com/apache/opendal/blob/v0.54.0/core/src/services/fs/backend.rs#L178
 // - https://github.com/apache/opendal/blob/v0.54.0/core/src/services/fs/reader.rs#L36-L46
-fn align_to_pooled_buf_size(size: u64) -> u64 {
+pub(crate) fn align_to_pooled_buf_size(size: u64) -> u64 {
     const POOLED_BUF_SIZE: u64 = 2 * 1024 * 1024;
     size.div_ceil(POOLED_BUF_SIZE) * POOLED_BUF_SIZE
 }

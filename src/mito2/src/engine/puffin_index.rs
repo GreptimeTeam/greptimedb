@@ -28,21 +28,22 @@ use puffin::puffin_manager::file_key::PuffinFileKey;
 use puffin::puffin_manager::{PuffinManager, PuffinReader};
 use serde_json::{Map, Value, json};
 use store_api::sst_entry::{
-    PUFFIN_INDEX_TYPE_BLOOM_FILTER, PUFFIN_INDEX_TYPE_FULLTEXT_BLOOM,
+    IndexMetaEntry, PUFFIN_INDEX_TYPE_BLOOM_FILTER, PUFFIN_INDEX_TYPE_FULLTEXT_BLOOM,
     PUFFIN_INDEX_TYPE_FULLTEXT_INVERTED, PUFFIN_INDEX_TYPE_FULLTEXT_TANTIVY,
-    PUFFIN_INDEX_TYPE_INVERTED, PuffinIndexMetaEntry,
+    PUFFIN_INDEX_TYPE_INVERTED,
 };
-use store_api::storage::{ColumnId, RegionGroup, RegionId, RegionNumber, RegionSeq, TableId};
+use store_api::storage::{ColumnId, RegionId};
 
 use crate::cache::index::bloom_filter_index::{
     BloomFilterIndexCacheRef, CachedBloomFilterIndexBlobReader, Tag,
 };
 use crate::cache::index::inverted_index::{CachedInvertedIndexBlobReader, InvertedIndexCacheRef};
-use crate::sst::file::RegionIndexId;
+use crate::sst::file::{FileMeta, RegionIndexId};
 use crate::sst::index::bloom_filter::INDEX_BLOB_TYPE as BLOOM_BLOB_TYPE;
 use crate::sst::index::fulltext_index::{
     FULLTEXT_BLOOM_VERSION, INDEX_BLOB_TYPE_BLOOM as FULLTEXT_BLOOM_BLOB_TYPE,
     INDEX_BLOB_TYPE_BLOOM_V1 as FULLTEXT_BLOOM_V1_BLOB_TYPE,
+    INDEX_BLOB_TYPE_BLOOM_V2 as FULLTEXT_BLOOM_V2_BLOB_TYPE,
     INDEX_BLOB_TYPE_NATIVE as FULLTEXT_NATIVE_BLOB_TYPE,
     INDEX_BLOB_TYPE_TANTIVY as FULLTEXT_TANTIVY_BLOB_TYPE,
 };
@@ -59,12 +60,7 @@ pub(crate) struct IndexEntryContext<'a> {
     pub(crate) table_dir: &'a str,
     pub(crate) index_file_path: &'a str,
     pub(crate) region_id: RegionId,
-    pub(crate) table_id: TableId,
-    pub(crate) region_number: RegionNumber,
-    pub(crate) region_group: RegionGroup,
-    pub(crate) region_sequence: RegionSeq,
-    pub(crate) file_id: &'a str,
-    pub(crate) index_file_size: Option<u64>,
+    pub(crate) file: &'a FileMeta,
     pub(crate) node_id: Option<u64>,
 }
 
@@ -75,7 +71,7 @@ pub(crate) async fn collect_index_entries_from_puffin(
     context: IndexEntryContext<'_>,
     bloom_filter_cache: Option<BloomFilterIndexCacheRef>,
     inverted_index_cache: Option<InvertedIndexCacheRef>,
-) -> Vec<PuffinIndexMetaEntry> {
+) -> Vec<IndexMetaEntry> {
     let mut entries = Vec::new();
 
     let file_key = manager.file_key(&region_index_id);
@@ -86,7 +82,7 @@ pub(crate) async fn collect_index_entries_from_puffin(
                 err;
                 "Failed to open puffin index file, table_dir: {}, file_id: {}",
                 context.table_dir,
-                context.file_id
+                context.file.file_id
             );
             return entries;
         }
@@ -99,7 +95,7 @@ pub(crate) async fn collect_index_entries_from_puffin(
                 err;
                 "Failed to read puffin file metadata, table_dir: {}, file_id: {}",
                 context.table_dir,
-                context.file_id
+                context.file.file_id
             );
             return entries;
         }
@@ -197,7 +193,7 @@ async fn collect_inverted_entries(
     file_key: &PuffinFileKey<RegionIndexId>,
     cache: Option<&InvertedIndexCacheRef>,
     context: &IndexEntryContext<'_>,
-) -> Vec<PuffinIndexMetaEntry> {
+) -> Vec<IndexMetaEntry> {
     // Read the inverted index blob and surface its per-column metadata entries.
     let guard = match reader.blob(INVERTED_BLOB_TYPE).await {
         Ok(guard) => guard,
@@ -206,7 +202,7 @@ async fn collect_inverted_entries(
                 err;
                 "Failed to open inverted index blob, table_dir: {}, file_id: {}",
                 context.table_dir,
-                context.file_id
+                context.file.file_id
             );
             return Vec::new();
         }
@@ -219,7 +215,7 @@ async fn collect_inverted_entries(
                 err;
                 "Failed to build inverted index blob reader, table_dir: {}, file_id: {}",
                 context.table_dir,
-                context.file_id
+                context.file.file_id
             );
             return Vec::new();
         }
@@ -244,7 +240,7 @@ async fn collect_inverted_entries(
                     err;
                     "Failed to read inverted index metadata, table_dir: {}, file_id: {}",
                     context.table_dir,
-                    context.file_id
+                    context.file.file_id
                 );
                 return Vec::new();
             }
@@ -258,7 +254,7 @@ async fn collect_inverted_entries(
                     err;
                     "Failed to read inverted index metadata, table_dir: {}, file_id: {}",
                     context.table_dir,
-                    context.file_id
+                    context.file.file_id
                 );
                 return Vec::new();
             }
@@ -271,7 +267,7 @@ async fn collect_inverted_entries(
 fn build_inverted_entries(
     context: &IndexEntryContext<'_>,
     metas: &InvertedIndexMetas,
-) -> Vec<PuffinIndexMetaEntry> {
+) -> Vec<IndexMetaEntry> {
     let mut entries = Vec::new();
     for (name, meta) in &metas.metas {
         let (target_type, target_json) = decode_target_info(name);
@@ -335,7 +331,7 @@ async fn try_read_bloom_meta(
                             err;
                             "Failed to read index metadata, table_dir: {}, file_id: {}, blob: {}",
                             context.table_dir,
-                            context.file_id,
+                            context.file.file_id,
                             blob_type
                         );
                         None
@@ -347,7 +343,7 @@ async fn try_read_bloom_meta(
                     err;
                     "Failed to open index blob reader, table_dir: {}, file_id: {}, blob: {}",
                     context.table_dir,
-                    context.file_id,
+                    context.file.file_id,
                     blob_type
                 );
                 None
@@ -358,7 +354,7 @@ async fn try_read_bloom_meta(
                 err;
                 "Failed to open index blob, table_dir: {}, file_id: {}, blob: {}",
                 context.table_dir,
-                context.file_id,
+                context.file.file_id,
                 blob_type
             );
             None
@@ -465,13 +461,17 @@ impl<'a> BlobIndexTypeTargetKey<'a> {
         if let Some(target_key) = Self::target_key_from_blob(blob_type, BLOOM_BLOB_TYPE) {
             Some(BlobIndexTypeTargetKey::BloomFilter(target_key))
         } else if let Some(target_key) =
-            // v2 goes first: the v1 type is a prefix of it.
+            // v3 and v2 go first: the v1 type is a prefix of both.
             Self::target_key_from_blob(blob_type, FULLTEXT_BLOOM_BLOB_TYPE)
         {
             Some(BlobIndexTypeTargetKey::FulltextBloom(
                 target_key,
                 FULLTEXT_BLOOM_VERSION,
             ))
+        } else if let Some(target_key) =
+            Self::target_key_from_blob(blob_type, FULLTEXT_BLOOM_V2_BLOB_TYPE)
+        {
+            Some(BlobIndexTypeTargetKey::FulltextBloom(target_key, 2))
         } else if let Some(target_key) =
             Self::target_key_from_blob(blob_type, FULLTEXT_BLOOM_V1_BLOB_TYPE)
         {
@@ -513,23 +513,27 @@ fn build_index_entry(
     target_json: String,
     blob_size: u64,
     meta_json: Option<String>,
-) -> PuffinIndexMetaEntry {
-    PuffinIndexMetaEntry {
+) -> IndexMetaEntry {
+    IndexMetaEntry {
         table_dir: context.table_dir.to_string(),
         index_file_path: context.index_file_path.to_string(),
         region_id: context.region_id,
-        table_id: context.table_id,
-        region_number: context.region_number,
-        region_group: context.region_group,
-        region_sequence: context.region_sequence,
-        file_id: context.file_id.to_string(),
-        index_file_size: context.index_file_size,
+        table_id: context.region_id.table_id(),
+        region_number: context.region_id.region_number(),
+        region_group: context.region_id.region_group(),
+        region_sequence: context.region_id.region_sequence(),
+        file_id: context.file.file_id.to_string(),
+        index_file_size: Some(context.file.index_file_size),
         index_type: index_type.to_string(),
         target_type,
         target_key,
         target_json,
-        blob_size,
+        blob_size: Some(blob_size),
         meta_json,
         node_id: context.node_id,
+        min_ts: context.file.time_range.0,
+        max_ts: context.file.time_range.1,
+        num_parts: 1,
+        num_series: None,
     }
 }

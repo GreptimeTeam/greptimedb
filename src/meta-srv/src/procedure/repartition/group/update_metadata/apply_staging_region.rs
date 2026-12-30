@@ -126,7 +126,7 @@ impl UpdateMetadata {
 #[cfg(test)]
 mod tests {
     use common_meta::peer::Peer;
-    use common_meta::rpc::router::{Region, RegionRoute};
+    use common_meta::rpc::router::{LeaderState, Region, RegionOwnership, RegionRoute};
     use store_api::storage::RegionId;
     use uuid::Uuid;
 
@@ -138,6 +138,10 @@ mod tests {
     fn test_generate_region_routes() {
         let group_id = Uuid::new_v4();
         let table_id = 1024;
+        let ownership = RegionOwnership {
+            owner_term: 1 << 60,
+            leader_start_term: 5,
+        };
         let region_routes = vec![
             RegionRoute {
                 region: Region {
@@ -146,6 +150,8 @@ mod tests {
                     ..Default::default()
                 },
                 leader_peer: Some(Peer::empty(1)),
+                leader_state: Some(LeaderState::Downgrading),
+                ownership: Some(ownership),
                 ..Default::default()
             },
             RegionRoute {
@@ -155,6 +161,7 @@ mod tests {
                     ..Default::default()
                 },
                 leader_peer: Some(Peer::empty(1)),
+                ownership: Some(ownership),
                 ..Default::default()
             },
             RegionRoute {
@@ -195,6 +202,14 @@ mod tests {
         );
         assert!(new_region_routes[1].is_leader_staging());
         assert!(!new_region_routes[2].is_leader_staging());
+        assert_eq!(
+            new_region_routes[0].ownership,
+            Some(RegionOwnership {
+                owner_term: ownership.owner_term + 1,
+                ..ownership
+            })
+        );
+        assert_eq!(new_region_routes[1].ownership, Some(ownership));
     }
 
     #[test]
