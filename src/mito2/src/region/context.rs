@@ -867,7 +867,7 @@ impl RegionContext {
     /// validate state or edit applicability — the caller must do so while still
     /// holding the lock (see `update_manifest_with_state_check` and
     /// `MitoRegion::persist_backfilled_metadata_locked`).
-    pub(super) async fn update_locked(
+    pub(crate) async fn update_locked(
         &self,
         manager: &mut RegionManifestManager,
         action_list: RegionMetaActionList,
