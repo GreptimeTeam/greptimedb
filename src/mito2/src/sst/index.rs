@@ -1413,13 +1413,6 @@ impl IndexBuildTask {
         if !matches!(self.reason, IndexBuildType::Flush | IndexBuildType::Compact) {
             return None;
         }
-        // A flush retry may target a previously compacted file. Even a plan with
-        // ordinary Bloom filters would replace the whole Puffin file without its directory.
-        if self.reason == IndexBuildType::Flush
-            && !self.source.file_meta.json_path_set_bloom_columns.is_empty()
-        {
-            return Some(IndexKind::Bloom);
-        }
         let plan = self.indexer_builder.plan();
         [IndexKind::Inverted, IndexKind::Fulltext, IndexKind::Bloom]
             .into_iter()
@@ -2271,7 +2264,6 @@ mod tests {
             metadata,
             env,
             build_mode,
-            OperationType::Flush,
             Default::default(),
             vec![
                 new_record_batch_by_range(&["a", "d"], 0, 60),
@@ -2286,7 +2278,6 @@ mod tests {
         metadata: RegionMetadataRef,
         env: &SchedulerEnv,
         build_mode: IndexBuildMode,
-        op_type: OperationType,
         sst_write_format: crate::sst::FormatType,
         batches: Vec<RecordBatch>,
     ) -> SstInfo {
@@ -2295,7 +2286,7 @@ mod tests {
         index_config.build_mode = build_mode;
         let write_request = SstWriteRequest {
             index_build_inputs: None,
-            op_type,
+            op_type: OperationType::Flush,
             metadata: metadata.clone(),
             source,
             max_sequence: None,
@@ -2308,10 +2299,7 @@ mod tests {
             fulltext_index_config: Default::default(),
             bloom_filter_index_config: Default::default(),
         };
-        let mut metrics = Metrics::new(match op_type {
-            OperationType::Flush => WriteType::Flush,
-            OperationType::Compact => WriteType::Compaction,
-        });
+        let mut metrics = Metrics::new(WriteType::Flush);
         env.access_layer
             .write_sst(write_request, &WriteOptions::default(), &mut metrics)
             .await
@@ -4500,13 +4488,6 @@ mod tests {
             }],
             ..Default::default()
         };
-        let flush = handler::PlanContext {
-            build_type: IndexBuildType::Flush,
-            ..context
-        };
-        let flush_plan = registry.plan(&flush);
-        flush_plan.check_success().unwrap();
-        assert!(flush_plan.is_current(&file, &flush));
         assert!(!plan.is_current(&file, &context));
         file.json_path_set_bloom_columns.push(0);
         assert!(plan.is_current(&file, &context));
@@ -4592,7 +4573,6 @@ mod tests {
             metadata.clone(),
             env,
             IndexBuildMode::Sync,
-            OperationType::Flush,
             crate::sst::FormatType::Flat,
             vec![batch],
         )
@@ -4850,7 +4830,6 @@ mod tests {
                 metadata.clone(),
                 &env,
                 IndexBuildMode::Sync,
-                OperationType::Compact,
                 crate::sst::FormatType::Flat,
                 vec![batch],
             )
@@ -4947,11 +4926,7 @@ mod tests {
             };
             let plan = task.indexer_builder.registry.plan(&context);
             plan.check_success().unwrap();
-            // Only a missing path set is optional on a flush retry.
-            assert_eq!(
-                plan.is_current(&original, &context),
-                reason == IndexBuildType::Flush && !path_set
-            );
+            assert!(!plan.is_current(&original, &context));
             assert!(
                 plan.entries()
                     .any(|entry| entry.kind == IndexKind::Inverted)
@@ -5062,41 +5037,6 @@ mod tests {
             0,
         );
         assert!(task.check_rebuild_indexer(&indexer).is_err());
-    }
-
-    #[tokio::test]
-    async fn test_flush_defers_only_json_path_set() {
-        let env = SchedulerEnv::new().await;
-        let (mut metadata, batch) = crate::test_util::sst_util::new_json2_record_batch().unwrap();
-        let columns = &mut Arc::make_mut(&mut metadata).column_metadatas;
-        columns[0]
-            .column_schema
-            .set_path_index_options(&SkippingIndexOptions::default())
-            .unwrap();
-        columns[1]
-            .column_schema
-            .set_skipping_options(&json_rebuild_bloom_options())
-            .unwrap();
-        for op in [OperationType::Flush, OperationType::Compact] {
-            let info = write_mock_sst(
-                metadata.clone(),
-                &env,
-                IndexBuildMode::Sync,
-                op,
-                crate::sst::FormatType::Flat,
-                vec![batch.clone()],
-            )
-            .await;
-            let mut file = FileMeta::default();
-            info.index_metadata.apply_to(&mut file).unwrap();
-            assert!(file.indexes.iter().any(|index| {
-                index.column_id == 1 && index.created_indexes.contains(&IndexType::BloomFilterIndex)
-            }));
-            match op {
-                OperationType::Flush => assert!(file.json_path_set_bloom_columns.is_empty()),
-                OperationType::Compact => assert_eq!(file.json_path_set_bloom_columns, vec![0]),
-            }
-        }
     }
 
     #[tokio::test]

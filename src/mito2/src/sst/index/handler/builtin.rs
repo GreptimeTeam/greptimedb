@@ -95,11 +95,7 @@ fn normalize_entries(entries: &mut Vec<PlanEntry>) {
 
 fn builtin_is_current(file: &FileMeta, context: &PlanContext<'_>) -> bool {
     // Preserve the established schema/version policy, including its JSON rebuild scope.
-    file.indexes_match_build(
-        &context.metadata.column_metadatas,
-        context.index_options,
-        context.build_type != crate::sst::index::IndexBuildType::Flush,
-    )
+    file.is_index_consistent_with_region(&context.metadata.column_metadatas, context.index_options)
 }
 
 #[cfg(test)]
