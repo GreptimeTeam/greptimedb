@@ -4362,7 +4362,12 @@ mod tests {
             .state_control()
             .start_leader_lease_wait_for_test(None);
         let now = std::time::Instant::now();
-        let outcome = region.state_control().apply_leader_lease(now);
+        let outcome = region.state_control().apply_lease(
+            RegionRole::Leader,
+            now,
+            now + std::time::Duration::from_secs(60),
+            None,
+        );
         assert!(outcome.wait_duration.is_some());
         assert!(!region.state_control().awaits_leader_lease());
         assert_eq!(region.state_control().begin_catchup(None), None);

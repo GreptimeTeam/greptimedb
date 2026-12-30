@@ -75,7 +75,7 @@ pub(crate) enum StagingCommitOutcome {
 
 /// Result of applying a role grant to this instance. The engine delivers worker notifications.
 pub(crate) struct LeaseOutcome {
-    /// Whether the Leader grant passed the promotion fence.
+    /// Whether [RegionStateControl::apply_lease] accepted the grant.
     /// An accepted grant may leave the region's role unchanged.
     pub(crate) applied: bool,
     /// Time spent waiting for the Leader lease if this grant ended the wait.
@@ -359,6 +359,60 @@ impl RegionStateControl {
             Admission::Proceed
         ) && !fence.stopped)
             .then_some(fence.staging_session_id)
+    }
+
+    /// Applies a direct role change without checking the reload or catchup fence.
+    /// Returns the state replaced by the change and the duration of any lease wait it ended.
+    pub(crate) fn apply_direct_role_change(
+        &self,
+        role: RegionRole,
+    ) -> (Option<RegionState>, Option<Duration>) {
+        // A direct promotion counts as a Leader lease. Repeating Leader on a region
+        // that already reported it must not confirm a pending catchup promotion.
+        let was_leader = self.current_state().reported_role() == RegionRole::Leader;
+        let replaced_state = self.set_role(role);
+        let wait_duration = if role == RegionRole::Leader && !was_leader {
+            self.record_leader_lease(Instant::now())
+        } else {
+            None
+        };
+        (replaced_state, wait_duration)
+    }
+
+    /// Applies a heartbeat grant to this instance. The engine records the grant across
+    /// reopens before calling this method, even if a fence prevents promotion.
+    pub(crate) fn apply_lease(
+        &self,
+        role: RegionRole,
+        sent_at: Instant,
+        deadline: Instant,
+        candidate_lease_id: Option<u64>,
+    ) -> LeaseOutcome {
+        // Even an ignored promotion extends the deadline before the role is checked.
+        if role.writable() {
+            self.extend_leader_deadline(deadline);
+        }
+        if role == RegionRole::Leader {
+            return self.apply_leader_lease(sent_at);
+        }
+
+        // A staging route still grants a lease to its leader.
+        let wait_duration = if role == RegionRole::StagingLeader && self.awaits_leader_lease() {
+            self.record_staging_leader_lease(sent_at)
+        } else {
+            None
+        };
+        // A candidate's Follower grant skips demotion while the region awaits its Leader lease.
+        let replaced_state = if role == RegionRole::Follower && candidate_lease_id.is_some() {
+            self.demote_candidate()
+        } else {
+            self.set_role(role)
+        };
+        LeaseOutcome {
+            applied: true,
+            wait_duration,
+            replaced_state,
+        }
     }
 
     /// Sets the [`RegionRole`] following [state::next_state]. Leaving staging or becoming a follower
@@ -753,7 +807,7 @@ impl RegionStateControl {
 
     /// A grant predating a downgrade or staging entry, or received during catchup,
     /// cannot promote the region or end its wait.
-    pub(crate) fn apply_leader_lease(&self, sent_at: Instant) -> LeaseOutcome {
+    fn apply_leader_lease(&self, sent_at: Instant) -> LeaseOutcome {
         // A heartbeat sent before the export started says nothing about it.
         if self.end_split_export(|export| sent_at >= export.started_at) {
             info!(
@@ -794,7 +848,7 @@ impl RegionStateControl {
 
     /// Records a StagingLeader lease as [Self::record_leader_lease] does, unless a catchup runs on
     /// the region.
-    pub(crate) fn record_staging_leader_lease(&self, sent_at: Instant) -> Option<Duration> {
+    fn record_staging_leader_lease(&self, sent_at: Instant) -> Option<Duration> {
         let fence = self.promotion_fence.lock().unwrap();
         if fence.catching_up {
             return None;
@@ -807,7 +861,7 @@ impl RegionStateControl {
     ///
     /// A heartbeat sent before the last catchup promotion cannot confirm it. Only the lease
     /// that ends a [wait](Self::awaits_leader_lease) returns its duration.
-    pub(crate) fn record_leader_lease(&self, sent_at: Instant) -> Option<Duration> {
+    fn record_leader_lease(&self, sent_at: Instant) -> Option<Duration> {
         let promoted_at = self.catchup_promoted_at.load(Ordering::Relaxed);
         if promoted_at == 0 || lease_nanos(sent_at) < promoted_at {
             return None;
@@ -835,7 +889,7 @@ impl RegionStateControl {
     ///
     /// It holds the lock of [Self::promote_after_catchup], so a promotion is either seen or
     /// happens after the demotion.
-    pub(crate) fn demote_candidate(&self) -> Option<RegionState> {
+    fn demote_candidate(&self) -> Option<RegionState> {
         let _fence = self.promotion_fence.lock().unwrap();
         if self.awaits_leader_lease() {
             return None;

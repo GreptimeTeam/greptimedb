@@ -778,11 +778,12 @@ async fn assert_split_rejected(engine: &MitoEngine, request: RemapManifestsReque
 
 /// Applies a Leader lease that was sent just now.
 fn end_split_with_lease(engine: &MitoEngine) {
+    let now = Instant::now();
     engine
         .get_region(SPLIT_SOURCE)
         .unwrap()
         .state_control()
-        .apply_leader_lease(Instant::now());
+        .apply_lease(RegionRole::Leader, now, now + Duration::from_secs(60), None);
 }
 
 /// Every target stages its own manifest, so that dropping the target also removes it.
@@ -1199,7 +1200,9 @@ async fn test_split_that_ended_fails_running_delta(#[case] expired: bool) {
         if expired {
             engine.freeze_lease_clock(deadline);
         } else {
-            region.state_control().apply_leader_lease(sent);
+            region
+                .state_control()
+                .apply_lease(RegionRole::Leader, sent, deadline, None);
         }
         blocker.release();
     });

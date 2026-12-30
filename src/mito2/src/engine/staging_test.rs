@@ -1427,7 +1427,12 @@ async fn test_split_base_pauses_checkpoints(
     assert_eq!(publishing, checkpoint != 0);
 
     let promote = |sent_at| {
-        region.state_control().apply_leader_lease(sent_at);
+        region.state_control().apply_lease(
+            RegionRole::Leader,
+            sent_at,
+            sent_at + Duration::from_secs(60),
+            None,
+        );
     };
     promote(sent_before_base);
     let now = std::time::Instant::now();

@@ -2076,43 +2076,35 @@ impl EngineInner {
         .await
     }
 
-    /// Converts the [`RegionRole`]. Unlike lease and catchup promotions, a conversion to Leader
-    /// does not check whether the region waits for a reload, and unlike a lease it is not held
-    /// back while a catchup runs on the region.
+    /// Applies a direct role change and notifies the worker of its effects.
     fn set_region_role(&self, region_id: RegionId, role: RegionRole) -> Result<()> {
         let region = self.find_region(region_id)?;
-        let was_leader = region.region_role() == RegionRole::Leader;
-        let previous = region.set_role(role);
-        let mut ended_wait = None;
-        if role == RegionRole::Leader && !was_leader {
-            // No lease comes for a direct promotion, so it counts as one. A leader is not promoted.
-            ended_wait = region.state_control().record_leader_lease(Instant::now());
-        }
-        self.notify_if_can_no_longer_replay(&region, previous);
-        self.notify_if_became_writable(&region, previous);
-        self.notify_if_leader_lease_wait_ended(&region, ended_wait);
+        let (replaced_state, wait_duration) = region.state_control().apply_direct_role_change(role);
+        self.notify_if_can_no_longer_replay(&region, replaced_state);
+        self.notify_if_became_writable(&region, replaced_state);
+        self.notify_if_leader_lease_wait_ended(&region, wait_duration);
         Ok(())
     }
 
-    /// Asks the worker to cancel the tail replay of `region` if a role change left it unable to
-    /// replay. `previous` is the state the change replaced; a later state could come from a
-    /// concurrent promotion. A change to Leader only replaces states that cannot replay. A replay
-    /// may wait on I/O that never notices the role change.
+    /// Cancels tail replay when the old state allowed it and this role change ended it.
+    /// Use the state replaced by the atomic update. A later read could see a new promotion.
     fn notify_if_can_no_longer_replay(
         &self,
         region: &MitoRegionRef,
-        previous: Option<RegionState>,
+        replaced_state: Option<RegionState>,
     ) {
-        if previous.is_some_and(RegionState::can_replay_tails) {
+        if replaced_state.is_some_and(RegionState::can_replay_tails) {
             self.workers.notify_cannot_replay(region);
         }
     }
 
-    /// Logs the end of the wait of `region` for its Leader lease, which lasted `waited`, and
-    /// tells its worker to start what the wait deferred. Does nothing if the lease ended no wait
-    /// or the region waits again, so a wait ends with one notification.
-    fn notify_if_leader_lease_wait_ended(&self, region: &MitoRegionRef, waited: Option<Duration>) {
-        let Some(waited) = waited else {
+    /// Resumes deferred work if this grant ended a wait and no new wait has started.
+    fn notify_if_leader_lease_wait_ended(
+        &self,
+        region: &MitoRegionRef,
+        wait_duration: Option<Duration>,
+    ) {
+        let Some(wait_duration) = wait_duration else {
             return;
         };
         if region.state_control().awaits_leader_lease() {
@@ -2120,19 +2112,21 @@ impl EngineInner {
         }
         info!(
             "Region {} received its Leader lease {:?} after a catchup made it writable",
-            region.region_id, waited
+            region.region_id, wait_duration
         );
         self.workers.notify_leader_lease_wait_ended(region);
     }
 
-    /// Tells the worker that a role change outside it made `region` a writable leader from the
-    /// state `replaced`, so it replays the pending tails and runs the work due once the region is
-    /// a writable leader with its Leader lease. The worker may already have started an ALTER or
-    /// an edit of the region. Only a change that replaced a state that cannot replay tails (a
-    /// staging, downgrading or follower region) sends it, so the Leader lease a writable leader
-    /// receives with every heartbeat, which changes no state, sends none.
-    fn notify_if_became_writable(&self, region: &MitoRegionRef, replaced: Option<RegionState>) {
-        if replaced.is_some_and(|state| !state.can_replay_tails()) && region.can_replay_tails() {
+    /// Notifies the worker when a role change enables tail replay. Repeated Leader
+    /// grants replace no state and need no notification.
+    fn notify_if_became_writable(
+        &self,
+        region: &MitoRegionRef,
+        replaced_state: Option<RegionState>,
+    ) {
+        if replaced_state.is_some_and(|state| !state.can_replay_tails())
+            && region.can_replay_tails()
+        {
             self.workers.notify_writable(region);
         }
     }
@@ -2497,36 +2491,21 @@ impl RegionEngine for MitoEngine {
         // Before the role, so a lease the region ignores still counts.
         self.record_granted_lease(region_id, sent_at, candidate_lease_id);
         let region = self.inner.find_region(region_id).map_err(BoxedError::new)?;
-        // Before the role, and even if the role leaves the region's state unchanged.
-        if role.writable() {
-            region.state_control().extend_leader_deadline(deadline);
-        }
+        let outcome =
+            region
+                .state_control()
+                .apply_lease(role, sent_at, deadline, candidate_lease_id);
         if role == RegionRole::Leader {
-            let promotion = region.state_control().apply_leader_lease(sent_at);
             self.inner
-                .notify_if_became_writable(&region, promotion.replaced_state);
-            self.inner
-                .notify_if_leader_lease_wait_ended(&region, promotion.wait_duration);
-            return Ok(promotion.applied);
+                .notify_if_became_writable(&region, outcome.replaced_state);
         }
-        // The metasrv grants it to the leader of a region whose route is in staging, and unless a
-        // catchup runs on the region it ends the wait for a Leader lease too.
-        if role == RegionRole::StagingLeader && region.state_control().awaits_leader_lease() {
-            let ended_wait = region.state_control().record_staging_leader_lease(sent_at);
+        self.inner
+            .notify_if_leader_lease_wait_ended(&region, outcome.wait_duration);
+        if role != RegionRole::Leader {
             self.inner
-                .notify_if_leader_lease_wait_ended(&region, ended_wait);
+                .notify_if_can_no_longer_replay(&region, outcome.replaced_state);
         }
-        // A Follower lease carrying a candidate lease id goes to a migration's target. It leaves
-        // the state of a region that awaits its Leader lease unchanged instead of demoting it, and
-        // still counts as applied. Keep this out of `MitoRegion::set_role`, whose other callers
-        // must demote such a region.
-        let previous = if role == RegionRole::Follower && candidate_lease_id.is_some() {
-            region.state_control().demote_candidate()
-        } else {
-            region.set_role(role)
-        };
-        self.inner.notify_if_can_no_longer_replay(&region, previous);
-        Ok(true)
+        Ok(outcome.applied)
     }
 
     async fn persist_backfilled_metadata(&self, region_id: RegionId) -> Result<(), BoxedError> {
