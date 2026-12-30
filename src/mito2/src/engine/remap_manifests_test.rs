@@ -778,11 +778,12 @@ async fn assert_split_rejected(engine: &MitoEngine, request: RemapManifestsReque
 
 /// Applies a Leader lease that was sent just now.
 fn end_split_with_lease(engine: &MitoEngine) {
+    let now = Instant::now();
     engine
         .get_region(SPLIT_SOURCE)
         .unwrap()
-        .manifest_ctx
-        .promote_unless_downgrade_started_after(Instant::now(), SPLIT_SOURCE);
+        .state_control()
+        .apply_lease(RegionRole::Leader, now, now + Duration::from_secs(60), None);
 }
 
 /// Every target stages its own manifest, so that dropping the target also removes it.
@@ -1200,8 +1201,8 @@ async fn test_split_that_ended_fails_running_delta(#[case] expired: bool) {
             engine.freeze_lease_clock(deadline);
         } else {
             region
-                .manifest_ctx
-                .promote_unless_downgrade_started_after(sent, SPLIT_SOURCE);
+                .state_control()
+                .apply_lease(RegionRole::Leader, sent, deadline, None);
         }
         blocker.release();
     });
@@ -1563,5 +1564,52 @@ async fn test_remap_manifests_retry_after_failed_upload() {
     for (id, manifest) in expected.new_manifests {
         let bytes = blobs.get(&paths[&id]).await.unwrap();
         assert_eq!(RegionManifest::decode(&bytes).unwrap(), manifest);
+    }
+}
+
+#[rstest::rstest]
+#[case::idle(false)]
+#[case::staged_edit(true)]
+#[tokio::test]
+async fn test_remap_reads_committed_manifest_during_staged_edit(#[case] editing: bool) {
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let source = RegionId::new(1, 1);
+    let target = RegionId::new(1, 2);
+    let create = CreateRequestBuilder::new()
+        .partition_expr_json(Some(range_expr("tag_0", 0, 100).as_json_str().unwrap()))
+        .build();
+    let schema = rows_schema(&create);
+    engine
+        .handle_request(source, RegionRequest::Create(create))
+        .await
+        .unwrap();
+    super::compaction_test::put_and_flush(&engine, source, &schema, 0..3).await;
+    let region = engine.get_region(source).unwrap();
+    let left = range_expr("tag_0", 0, 50).as_json_str().unwrap();
+    let right = range_expr("tag_0", 50, 100).as_json_str().unwrap();
+    let request = RemapManifestsRequest {
+        validate_only: false,
+        use_remap_staging_blob: false,
+        split_phase: None,
+        region_id: source,
+        input_regions: vec![source],
+        region_mapping: [(source, vec![source, target])].into(),
+        new_partition_exprs: [(source, left.clone()), (target, right)].into(),
+    };
+    engine
+        .handle_request(
+            source,
+            RegionRequest::EnterStaging(EnterStagingRequest {
+                partition_directive: StagingPartitionDirective::UpdatePartitionExpr(left),
+            }),
+        )
+        .await
+        .unwrap();
+    let state = editing.then(|| region.state_control().begin_edit(true).unwrap());
+    let result = engine.remap_manifests(request).await.unwrap();
+    assert_eq!(result.manifest_paths.len(), 2);
+    if let Some(state) = state {
+        region.state_control().finish_operation(state);
     }
 }

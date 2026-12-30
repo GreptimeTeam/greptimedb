@@ -13,10 +13,10 @@
 // limitations under the License.
 
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
-use common_error::ext::BoxedError;
 use common_meta::ddl::utils::get_region_wal_options;
-use common_meta::key::datanode_table::{DatanodeTableKey, DatanodeTableValue, RegionInfo};
+use common_meta::key::datanode_table::RegionInfo;
 use common_meta::key::table_route::TableRouteValue;
 use common_meta::key::{DeserializedValueWithBytes, TableMetadataManagerRef};
 use common_meta::rpc::router::RegionRoute;
@@ -28,33 +28,11 @@ use store_api::storage::{RegionId, RegionNumber, TableId};
 use crate::error::{self, Result};
 use crate::procedure::repartition::group::GroupId;
 use crate::procedure::repartition::plan::SourceRegionDescriptor;
+pub use crate::procedure::utils::get_datanode_table_value;
 
-/// Returns the `datanode_table_value`
-///
-/// Retry:
-/// - Failed to retrieve the metadata of datanode table.
-pub async fn get_datanode_table_value(
-    table_metadata_manager: &TableMetadataManagerRef,
-    table_id: TableId,
-    datanode_id: u64,
-) -> Result<DatanodeTableValue> {
-    let datanode_table_value = table_metadata_manager
-        .datanode_table_manager()
-        .get(&DatanodeTableKey {
-            datanode_id,
-            table_id,
-        })
-        .await
-        .context(error::TableMetadataManagerSnafu)
-        .map_err(BoxedError::new)
-        .with_context(|_| error::RetryLaterWithSourceSnafu {
-            reason: format!("Failed to get DatanodeTable: {table_id}"),
-        })?
-        .context(error::DatanodeTableNotFoundSnafu {
-            table_id,
-            datanode_id,
-        })?;
-    Ok(datanode_table_value)
+/// Repartition allows a zero budget at the exact deadline.
+pub(crate) fn remaining_timeout(start: Instant, timeout: Duration) -> Option<Duration> {
+    timeout.checked_sub(start.elapsed())
 }
 
 /// Replaces the region routes of `table_id` with `new_region_routes`, keeping the WAL options
@@ -268,7 +246,7 @@ mod tests {
     use std::collections::HashSet;
 
     use common_meta::peer::Peer;
-    use common_meta::rpc::router::{LeaderState, Region, RegionRoute};
+    use common_meta::rpc::router::{LeaderState, Region, RegionOwnership, RegionRoute};
     use common_wal::options::{KafkaWalOptions, WalOptions};
     use store_api::storage::RegionId;
     use uuid::Uuid;
@@ -294,6 +272,7 @@ mod tests {
             leader_state: None,
             leader_down_since: None,
             write_route_policy: None,
+            ..Default::default()
         }
     }
 
@@ -444,7 +423,7 @@ mod tests {
     fn test_rollback_group_metadata_routes_split_case() {
         let group_id = Uuid::new_v4();
         let table_id = 1024;
-        let original_region_routes = vec![
+        let mut original_region_routes = vec![
             new_staged_region_route(
                 RegionId::new(table_id, 1),
                 &range_expr("x", 0, 100).as_json_str().unwrap(),
@@ -459,6 +438,12 @@ mod tests {
             ),
             new_staged_region_route(RegionId::new(table_id, 3), "", None, false),
         ];
+        for route in &mut original_region_routes {
+            route.ownership = Some(RegionOwnership {
+                owner_term: 6,
+                leader_start_term: 5,
+            });
+        }
         let sources = vec![SourceRegionDescriptor::partitioned(
             RegionId::new(table_id, 1),
             range_expr("x", 0, 100),
@@ -482,6 +467,13 @@ mod tests {
         )
         .unwrap();
         let target_routes = original_target_routes(&original_region_routes, &targets);
+        // The term advances after the target routes were captured.
+        let latest_ownership = Some(RegionOwnership {
+            owner_term: 7,
+            leader_start_term: 7,
+        });
+        applied_region_routes[0].ownership = latest_ownership;
+        original_region_routes[0].ownership = latest_ownership;
 
         rollback_group_metadata_routes(
             group_id,

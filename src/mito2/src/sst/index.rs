@@ -1551,7 +1551,7 @@ impl IndexBuildTask {
             )
             .await;
         }
-        if stale != IndexPublicationStale::SchemaChanged {
+        if stale == IndexPublicationStale::SourceChanged {
             return self
                 .abort_and_notify(
                     region_file_id,

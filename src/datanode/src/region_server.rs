@@ -81,6 +81,7 @@ use snafu::{IntoError, OptionExt, ResultExt, ensure};
 use store_api::logstore::EntryId;
 use store_api::metric_engine_consts::{
     FILE_ENGINE_NAME, LOGICAL_TABLE_METADATA_KEY, METRIC_ENGINE_NAME, RELATIONAL_ENGINE_NAME,
+    SYNC_COLUMNS_PRIMARY_KEY_EXTENSION_KEY,
 };
 use store_api::region_engine::{
     RegionEngineRef, RegionManifestInfo, RegionRole, RegionStatistic, RemapManifestsRequest,
@@ -1083,6 +1084,9 @@ impl RegionServer {
         let json_result = serde_json::to_vec(&region_metadatas).context(SerializeJsonSnafu)?;
 
         let mut response = RegionResponse::from_metadata(json_result);
+        response
+            .extensions
+            .insert(SYNC_COLUMNS_PRIMARY_KEY_EXTENSION_KEY.to_string(), vec![]);
         response.extensions.insert(
             store_api::metric_engine_consts::METRIC_ASSIGNED_COLUMN_IDS_KEY.to_string(),
             vec![],
@@ -4066,6 +4070,11 @@ mod tests {
             .unwrap();
         let decoded_metadata: Vec<Option<RegionMetadata>> =
             serde_json::from_slice(&response.metadata).unwrap();
+        assert!(
+            response
+                .extensions
+                .contains_key(SYNC_COLUMNS_PRIMARY_KEY_EXTENSION_KEY)
+        );
         assert_eq!(metadatas, decoded_metadata);
     }
 

@@ -30,6 +30,7 @@ use common_datasource::object_store::{
 use common_datasource::packed_writer::PackedTableWriter;
 use common_datasource::parquet_writer::ParquetFileWriter;
 use common_query::Output;
+use common_query::native_histogram::encode_native_histogram_columns;
 use common_recordbatch::adapter::DfRecordBatchStreamAdapter;
 use common_recordbatch::{
     SendableRecordBatchMapper, SendableRecordBatchStream, map_json_type_to_string,
@@ -80,9 +81,10 @@ impl StatementExecutor {
             map_json_type_to_string,
             map_json_type_to_string_schema,
         ));
+        let stream = Box::pin(DfRecordBatchStreamAdapter::new(stream));
         match format {
             Format::Csv(format) => stream_to_csv(
-                Box::pin(DfRecordBatchStreamAdapter::new(stream)),
+                encode_native_histogram_columns(stream),
                 object_store,
                 path,
                 threshold,
@@ -92,7 +94,7 @@ impl StatementExecutor {
             .await
             .context(error::WriteStreamToFileSnafu { path }),
             Format::Json(format) => stream_to_json(
-                Box::pin(DfRecordBatchStreamAdapter::new(stream)),
+                encode_native_histogram_columns(stream),
                 object_store,
                 path,
                 threshold,
@@ -101,14 +103,9 @@ impl StatementExecutor {
             )
             .await
             .context(error::WriteStreamToFileSnafu { path }),
-            Format::Parquet(_) => stream_to_parquet(
-                Box::pin(DfRecordBatchStreamAdapter::new(stream)),
-                object_store,
-                path,
-                WRITE_CONCURRENCY,
-            )
-            .await
-            .context(error::WriteStreamToFileSnafu { path }),
+            Format::Parquet(_) => stream_to_parquet(stream, object_store, path, WRITE_CONCURRENCY)
+                .await
+                .context(error::WriteStreamToFileSnafu { path }),
             _ => error::UnsupportedFormatSnafu {
                 format: format.clone(),
             }

@@ -127,11 +127,11 @@ pub(crate) async fn flush_batch(
             let affected_rows = progress.iter().map(|result| result.affected_rows).sum();
             metrics::FLUSH_DROPPED_ROWS
                 .inc_by(total_row_count.saturating_sub(affected_rows) as u64);
+            // Owners index the dispatch results, including failed submissions.
             let successful = progress
                 .iter()
-                .enumerate()
-                .filter_map(|(owner, result)| result.error.is_none().then_some(owner))
-                .collect::<HashSet<_>>();
+                .map(|result| result.error.is_none())
+                .collect::<Vec<_>>();
             for (waiter, result) in waiters.into_iter().zip(progress) {
                 operator::metrics::DIST_INGEST_ROW_COUNT
                     .with_label_values(&[db_string.as_str()])
@@ -143,7 +143,7 @@ pub(crate) async fn flush_batch(
                 .filter_map(|mut table| {
                     table
                         .batches
-                        .retain(|batch| successful.contains(&batch.owner));
+                        .retain(|batch| successful.get(batch.owner) == Some(&true));
                     table.row_count = table
                         .batches
                         .iter()
@@ -579,6 +579,7 @@ mod tests {
         for (expected_progress, successful_flush, expected_timestamps) in [
             ([(1, false), (2, false)], true, vec![1000; 3]),
             ([(1, false), (1, true)], false, vec![1000]),
+            ([(0, true), (2, false)], false, vec![1000; 2]),
             ([(0, true), (0, true)], false, vec![]),
         ] {
             let limiter = RequestLimiter::try_new(2).unwrap();
