@@ -27,7 +27,7 @@ use servers::prom_remote_write::v2::test_util as remote_write_v2;
 #[test]
 fn test_decode_remote_write_v2_native_histogram_dump() {
     const BODY: &[u8] = include_bytes!(
-        "testdata/prom_remote_write/remote_write_v2_native_hist_1782358162264510000.raw.snappy"
+        "../testdata/prom_remote_write/remote_write_v2_native_hist_1782358162264510000.raw.snappy"
     );
 
     let decoded = remote_write_v2::decode_request(false, Bytes::from_static(BODY)).unwrap();

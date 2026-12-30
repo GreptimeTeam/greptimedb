@@ -1340,13 +1340,13 @@ mod tests {
             .read_sst(file)
             .cache(CacheStrategy::Compaction(cache));
         let mut cold = MetadataCacheMetrics::default();
-        let (first, _) = reader
+        let first = reader
             .read_parquet_metadata(&path, info.file_size, &mut cold, PageIndexPolicy::Skip)
             .await
             .unwrap();
         assert_eq!(input_only, cold.num_reads > 0);
         let mut warm = MetadataCacheMetrics::default();
-        let (second, _) = reader
+        let second = reader
             .read_parquet_metadata(&path, info.file_size, &mut warm, PageIndexPolicy::Skip)
             .await
             .unwrap();

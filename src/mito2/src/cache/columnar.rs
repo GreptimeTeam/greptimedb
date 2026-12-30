@@ -17,6 +17,7 @@
 use std::num::NonZeroU64;
 use std::ops::Range;
 use std::sync::Arc;
+use std::time::Instant;
 
 use common_cache::page::PageLayout;
 use datatypes::arrow::datatypes::SchemaRef;
@@ -35,6 +36,7 @@ use crate::cache::{
 };
 use crate::error::Result;
 use crate::metrics::{CACHE_HIT, CACHE_MISS};
+use crate::read::scan_util::{FetchIo, SourceIoRef};
 use crate::series_index::columnar as series;
 use crate::series_index::samples;
 use crate::sst::byte_range;
@@ -462,6 +464,7 @@ const READ_CHUNK: usize = 256 * 1024;
 /// store, and only what the store serves queues a refill.
 #[derive(Clone)]
 pub(crate) struct ObjectReader {
+    io: Option<SourceIoRef>,
     remote: object_store::Reader,
     refill_on_read: bool,
     coalesce_local_ranges: bool,
@@ -491,7 +494,33 @@ struct NarthexRefill {
     queued: std::sync::atomic::AtomicBool,
 }
 
+impl FetchIo {
+    fn record<'a>(
+        &mut self,
+        elapsed: std::time::Duration,
+        buffers: impl IntoIterator<Item = &'a bytes::Bytes>,
+    ) {
+        self.elapsed += elapsed;
+        for bytes in buffers {
+            if !bytes.is_empty() {
+                self.ranges += 1;
+                self.bytes += bytes.len() as u64;
+            }
+        }
+    }
+}
+
 impl ObjectReader {
+    /// Binds only the stream's copy. Shared part readers remain uninstrumented.
+    pub(crate) fn with_io(mut self, io: Option<SourceIoRef>) -> Self {
+        self.io = io;
+        self
+    }
+
+    fn start_fetch(&self) -> Option<(&SourceIoRef, Instant)> {
+        self.io.as_ref().map(|io| (io, Instant::now()))
+    }
+
     pub(crate) async fn open(
         cache: Option<&NarthexCache>,
         file: Option<&crate::sst::file::FileHandle>,
@@ -545,6 +574,7 @@ impl ObjectReader {
                 })
             });
         Ok(Self {
+            io: None,
             remote,
             refill_on_read: false,
             coalesce_local_ranges: false,
@@ -673,7 +703,24 @@ impl ObjectReader {
             return Ok(vec![bytes::Bytes::new(); ranges.len()]);
         }
         self.queue_refill();
-        byte_range::fetch_from_reader(&self.remote, ranges).await
+        self.fetch_store(&self.remote, ranges).await
+    }
+
+    async fn fetch_store(
+        &self,
+        reader: &object_store::Reader,
+        ranges: Vec<Range<u64>>,
+    ) -> object_store::Result<Vec<bytes::Bytes>> {
+        let timer = self.start_fetch();
+        let result = byte_range::fetch_from_reader(reader, ranges).await;
+        if let Some((io, started)) = timer {
+            let elapsed = started.elapsed();
+            io.lock()
+                .unwrap()
+                .store
+                .record(elapsed, result.iter().flatten());
+        }
+        result
     }
 
     /// Fetches one buffer per piece, in request order. A piece carries its own
@@ -727,10 +774,10 @@ impl ObjectReader {
             }
             // The ordinary reader would merge a gap across the bytes the cache already
             // answered, so the disjoint misses of a genuine partial hit stay separate.
-            let fetched = match self.miss_reader(cached, missing.len()).await? {
-                Some(reader) => byte_range::fetch_from_reader(&reader, missing).await?,
-                None => byte_range::fetch_from_reader(&self.remote, missing).await?,
-            };
+            let reader = self.miss_reader(cached, missing.len()).await?;
+            let fetched = self
+                .fetch_store(reader.as_ref().unwrap_or(&self.remote), missing)
+                .await?;
             let mut fetched = fetched.into_iter();
             for slot in slots.iter_mut().filter(|slot| slot.is_none()) {
                 *slot = fetched.next();
@@ -754,10 +801,18 @@ impl ObjectReader {
     ) -> Option<SharedSlots> {
         #[cfg(feature = "enterprise")]
         if let Some(shared) = &self.shared {
-            return Some(
+            let timer = self.start_fetch();
+            let slots =
                 crate::cache::remote_cache::read_slices(&shared.cache, &shared.object, pieces)
-                    .await,
-            );
+                    .await;
+            if let Some((io, started)) = timer {
+                let elapsed = started.elapsed();
+                io.lock()
+                    .unwrap()
+                    .shared_cache
+                    .record(elapsed, slots.iter().flatten());
+            }
+            return Some(slots);
         }
         let _ = pieces;
         None
@@ -800,7 +855,13 @@ impl ObjectReader {
             return Ok(bytes);
         }
         self.queue_refill();
-        self.remote.read(range).await.map(|b| b.to_bytes())
+        let timer = self.start_fetch();
+        let result = self.remote.read(range).await.map(|b| b.to_bytes());
+        if let Some((io, started)) = timer {
+            let elapsed = started.elapsed();
+            io.lock().unwrap().store.record(elapsed, &result);
+        }
+        result
     }
 
     fn has_local_file(&self) -> bool {
@@ -812,21 +873,29 @@ impl ObjectReader {
     /// Reads every range from the file cache when the object is resident there.
     async fn fetch_local(&self, ranges: &[std::ops::Range<u64>]) -> Option<Vec<bytes::Bytes>> {
         let (cache, key) = self.local.as_ref()?;
-        if self.coalesce_local_ranges {
+        let timer = self.start_fetch();
+        let result = if self.coalesce_local_ranges {
             // Local reads aren't chunked. Keep a merge window to one read,
             // even if the first and last missing pages are far apart.
             cache.read_ranges_with_gap(*key, ranges, usize::MAX).await
         } else {
             cache.read_ranges(*key, ranges).await
+        };
+        if let Some((io, started)) = timer {
+            let elapsed = started.elapsed();
+            let mut io = io.lock().unwrap();
+            if result.is_some() {
+                io.write_cache_hit += 1;
+            } else {
+                io.write_cache_miss += 1;
+            }
+            io.write_cache.record(elapsed, result.iter().flatten());
         }
+        result
     }
 
     async fn read_local(&self, range: &Range<u64>) -> Option<bytes::Bytes> {
-        let (cache, key) = self.local.as_ref()?;
-        cache
-            .read_ranges(*key, std::slice::from_ref(range))
-            .await?
-            .pop()
+        self.fetch_local(std::slice::from_ref(range)).await?.pop()
     }
 }
 
@@ -1187,6 +1256,14 @@ impl PartArea {
             .fetch_narthex(mode, &self.part, &self.bounds, &relative, reader)
             .await
             .map(|(buffers, mut stats)| {
+                // Samples already account for page lookups in their payload reporters.
+                if self.part.samples_location.is_none()
+                    && let Some(io) = &self.reader.io
+                {
+                    let mut io = io.lock().unwrap();
+                    io.page_hits += stats.cache_hit as u64;
+                    io.page_misses += stats.cache_miss as u64;
+                }
                 for range in &mut stats.loaded_ranges {
                     range.start += self.bounds.start;
                     range.end += self.bounds.start;
@@ -1408,7 +1485,6 @@ mod tests {
     use crate::sst::file::{FileHandle, FileMeta};
     #[cfg(feature = "enterprise")]
     use crate::test_util::new_noop_file_purger;
-    #[cfg(feature = "enterprise")]
     use crate::test_util::sst_util::record_reads;
     use common_cache::LoadPool;
     #[cfg(feature = "enterprise")]
@@ -1429,7 +1505,39 @@ mod tests {
         )
     }
 
-    #[cfg(feature = "enterprise")]
+    #[tokio::test]
+    async fn concurrent_readers_keep_foreground_io_separate() {
+        for kind in [FileType::Series(0), FileType::Samples(0)] {
+            let store = memory_store();
+            store.write("part", "0123456789").await.unwrap();
+            let (store, reads) = record_reads(store);
+            let reader = ObjectReader::open(None, None, kind, &store, "part", 10)
+                .await
+                .unwrap();
+            let first = SourceIoRef::default();
+            let second = SourceIoRef::default();
+            let a = reader.clone().with_io(Some(first.clone()));
+            let b = reader.clone().with_io(Some(second.clone()));
+            let (single, vector) = tokio::try_join!(
+                a.read(SliceKind::Metadata, 0..2),
+                b.fetch(SliceKind::Data, vec![2..5, 5..5, 5..10]),
+            )
+            .unwrap();
+            assert_eq!(single, "01");
+            assert_eq!(vector, ["234", "", "56789"]);
+            assert_eq!(reads.take().len(), 2);
+            assert!(reader.io.is_none());
+            let first = first.lock().unwrap();
+            let second = second.lock().unwrap();
+            assert_eq!((first.store.ranges, first.store.bytes), (1, 2));
+            assert_eq!((second.store.ranges, second.store.bytes), (2, 8));
+            for io in [&first, &second] {
+                assert_eq!(io.write_cache_hit + io.write_cache_miss, 0);
+                assert_eq!(io.shared_cache.bytes, 0);
+            }
+        }
+    }
+
     fn memory_store() -> object_store::ObjectStore {
         object_store::ObjectStore::new(object_store::services::Memory::default()).unwrap()
     }
@@ -1516,12 +1624,17 @@ mod tests {
         )
         .await
         .unwrap();
+        let io = SourceIoRef::default();
+        let reader = reader.with_io(Some(io.clone()));
         let ranges = vec![4..6, 8..10, 4..6, 0..0, 1..3];
         let bytes = reader.fetch(SliceKind::Data, ranges).await.unwrap();
         assert_eq!(
             bytes.iter().map(|b| b.as_ref()).collect::<Vec<_>>(),
             [b"XY".as_slice(), b"89", b"XY", b"", b"12"]
         );
+        let io = io.lock().unwrap();
+        assert_eq!((io.shared_cache.ranges, io.shared_cache.bytes), (2, 4));
+        assert_eq!((io.store.ranges, io.store.bytes), (2, 4));
     }
 
     /// A genuine partial hit must not fetch the bytes it already holds: the remaining
@@ -1557,6 +1670,8 @@ mod tests {
         .await
         .unwrap();
 
+        let io = SourceIoRef::default();
+        let reader = reader.with_io(Some(io.clone()));
         let ranges = vec![0..CHUNK, CHUNK..2 * CHUNK, 2 * CHUNK..3 * CHUNK];
         let bytes = reader.fetch(SliceKind::Index, ranges).await.unwrap();
         let joined = bytes
@@ -1572,6 +1687,11 @@ mod tests {
         origin.sort_unstable();
         assert_eq!(origin, vec![(0, CHUNK), (2 * CHUNK, CHUNK)]);
 
+        {
+            let io = io.lock().unwrap();
+            assert_eq!((io.shared_cache.ranges, io.shared_cache.bytes), (1, CHUNK));
+            assert_eq!((io.store.ranges, io.store.bytes), (2, 2 * CHUNK));
+        }
         // The same span with an unavailable cache and an empty range: nothing is a hit,
         // so the small gap between the misses keeps merging as before.
         remote.stop_answering();
@@ -1588,6 +1708,8 @@ mod tests {
         assert_eq!(&bytes[2][..], &data[2 * CHUNK as usize..]);
         let origin = reads.take();
         assert_eq!(origin.len(), 1, "the misses must still coalesce");
+        let io = io.lock().unwrap();
+        assert_eq!((io.store.ranges, io.store.bytes), (4, 4 * CHUNK));
         assert_eq!(
             (origin[0].1.offset(), origin[0].1.size().unwrap()),
             (0, 3 * CHUNK)
@@ -1767,6 +1889,8 @@ mod tests {
         )
         .await
         .unwrap();
+        let io = SourceIoRef::default();
+        let reader = reader.with_io(Some(io.clone()));
         // Empty groups still split `0..SIZE` at the header boundary (`0..16`, `16..128`).
         let spans = SliceSpans::Groups(Arc::new(Vec::new()));
         let mut pieces = Vec::new();
@@ -1838,6 +1962,12 @@ mod tests {
         assert!(remote.queries().is_empty());
         assert!(origin_reads.take().is_empty());
 
+        {
+            let io = io.lock().unwrap();
+            assert_eq!((io.write_cache_hit, io.write_cache_miss), (2, 0));
+            assert_eq!(io.write_cache.bytes, 2 * SIZE);
+            assert_eq!(io.store.bytes + io.shared_cache.bytes, 0);
+        }
         // After eviction, both `read` and `fetch` check the local cache at most once.
         disk.remove(key).await;
         assert!(!disk.contains_key(&key));
@@ -1868,6 +1998,10 @@ mod tests {
         );
         assert_eq!(remote.reads().len(), 2);
         assert_eq!(remote.reads()[1].slices.len(), 2);
+        let io = io.lock().unwrap();
+        assert_eq!((io.write_cache_hit, io.write_cache_miss), (2, 2));
+        assert_eq!(io.shared_cache.bytes, 2 * SIZE);
+        assert_eq!(io.store.bytes, 0);
         assert!(origin_reads.take().is_empty());
     }
 

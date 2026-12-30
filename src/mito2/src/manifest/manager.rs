@@ -366,6 +366,7 @@ impl StagedActions {
             && action_list.actions.iter().all(|action| {
                 matches!(action, RegionMetaAction::Edit(edit)
                     if edit.files_to_remove.is_empty()
+                        && edit.owner.is_none()
                         && edit.files_to_add.iter().all(|meta| staged.contains(&meta.file_id)))
             })
     }

@@ -27,7 +27,7 @@ use crate::metrics::{
     COMPACTION_REQUEST_COUNT, REMOTE_COMPACTION_L0_INPUT_BYTES, REMOTE_COMPACTION_L0_INPUT_FILES,
     REMOTE_COMPACTION_L0_INPUT_ROWS,
 };
-use crate::region::MitoRegionRef;
+use crate::region::{MitoRegionRef, RegionAction};
 use crate::request::{
     BuildIndexRequest, CompactionFailed, CompactionFinished, CompactionUnitNotification, OnFailure,
     OptionOutputTx,
@@ -147,9 +147,7 @@ impl<S> RegionWorkerLoop<S> {
                     CompactionTransition::AutomaticFollowupScheduled => {
                         region.update_schedule_compaction_millis()
                     }
-                    CompactionTransition::DdlReady(mut ddls) => {
-                        self.handle_ddl_requests(&mut ddls).await
-                    }
+                    CompactionTransition::DdlReady(ddls) => Self::resume_ddls(ddls),
                     CompactionTransition::NoAction => {}
                 }
             }
@@ -185,12 +183,12 @@ impl<S> RegionWorkerLoop<S> {
                 region.update_schedule_compaction_millis();
             }
             CompactionTransition::NoAction => {}
-            CompactionTransition::DdlReady(mut pending_ddls) => {
+            CompactionTransition::DdlReady(pending_ddls) => {
                 if !pending_ddls.is_empty() {
                     // Preserve the lifecycle order observed by listeners: compaction
                     // termination is visible before its dependent DDLs are dispatched.
                     self.listener.on_compaction_result_notified(region_id).await;
-                    self.handle_ddl_requests(&mut pending_ddls).await;
+                    Self::resume_ddls(pending_ddls);
                 }
             }
         }
@@ -201,10 +199,14 @@ impl<S> RegionWorkerLoop<S> {
         &mut self,
         region_id: RegionId,
         req: RegionCompactRequest,
-        mut sender: OptionOutputTx,
+        sender: OptionOutputTx,
     ) {
-        let Some(region) = self.regions.writable_region_or(region_id, &mut sender) else {
-            return;
+        let region = match self.get_region_for_action(region_id, RegionAction::Compact) {
+            Ok(region) => region,
+            Err(error) => {
+                sender.send(Err(error));
+                return;
+            }
         };
         COMPACTION_REQUEST_COUNT.inc();
         let parallelism = req.parallelism.unwrap_or(1) as usize;
@@ -308,8 +310,8 @@ impl<S> RegionWorkerLoop<S> {
                 region.update_schedule_compaction_millis();
             }
             CompactionTransition::NoAction => {}
-            CompactionTransition::DdlReady(mut pending_ddls) => {
-                self.handle_ddl_requests(&mut pending_ddls).await;
+            CompactionTransition::DdlReady(pending_ddls) => {
+                Self::resume_ddls(pending_ddls);
             }
         }
     }
@@ -337,6 +339,9 @@ impl<S> RegionWorkerLoop<S> {
 
     /// Schedule compaction for the region if necessary.
     pub(crate) async fn schedule_compaction(&mut self, region: &MitoRegionRef) {
+        if self.request_queue.has_drop(region.region_id) || !self.regions.is_registered(region) {
+            return;
+        }
         if region.in_staging_session() || region.is_enter_staging() || region.is_truncating() {
             info!(
                 "Region {} is staging, entering staging, or truncating, skip compaction",

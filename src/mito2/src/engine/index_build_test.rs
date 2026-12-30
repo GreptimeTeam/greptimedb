@@ -546,6 +546,7 @@ enum IndexPublicationPhase {
 }
 
 struct IndexPublicationGate {
+    waiter_count: AtomicUsize,
     phase: IndexPublicationPhase,
     entered: AtomicUsize,
     entered_notify: Notify,
@@ -559,6 +560,7 @@ impl IndexPublicationGate {
     fn new(phase: IndexPublicationPhase) -> Self {
         Self {
             phase,
+            waiter_count: AtomicUsize::new(0),
             entered: AtomicUsize::new(0),
             entered_notify: Notify::new(),
             permits: Semaphore::new(0),
@@ -605,6 +607,10 @@ impl IndexPublicationGate {
 
 #[async_trait]
 impl EventListener for IndexPublicationGate {
+    fn on_index_build_scheduled(&self, waiters: usize) {
+        self.waiter_count.store(waiters, Ordering::Relaxed);
+    }
+
     async fn on_index_build_before_manifest_commit(&self, _region_file_id: RegionFileId) {
         if self.phase == IndexPublicationPhase::BeforeManifestCommit {
             self.enter().await;
@@ -2001,6 +2007,7 @@ async fn test_index_build_type_manual_consistency() {
     altered_metadata[1].column_schema.set_inverted_index(true);
     let sync_columns_request = RegionAlterRequest {
         kind: AlterKind::SyncColumns {
+            primary_key: vec![],
             column_metadatas: altered_metadata,
         },
     };
@@ -5213,4 +5220,241 @@ async fn test_bulk_once_scan_reads_cached_indexes_without_downloading() {
     // A default scan downloads it.
     scan(ScanReadPolicy::Default).await;
     wait_until_cached(index).await;
+}
+
+#[rstest::rstest]
+#[case::writable(false)]
+#[case::editing(true)]
+#[tokio::test]
+async fn test_flush_index_during_edit(#[case] editing: bool) {
+    use crate::engine::region_hook::{RegionHook, RegionHookRef};
+    use crate::manifest::action::{RegionMetaAction, RegionMetaActionList};
+    use crate::region::{LeaderState, RegionState};
+    use store_api::ManifestVersion;
+
+    #[derive(Default, Debug)]
+    struct Hooks {
+        armed: AtomicBool,
+        flushed: Notify,
+        edited: Notify,
+        resume_flush: Notify,
+        resume_edit: Notify,
+    }
+
+    #[async_trait]
+    impl RegionHook for Hooks {
+        async fn on_manifest_updated(
+            &self,
+            _: RegionId,
+            actions: &RegionMetaActionList,
+            _: ManifestVersion,
+        ) {
+            if !self.armed.load(Ordering::Relaxed) {
+                return;
+            }
+            for action in &actions.actions {
+                let RegionMetaAction::Edit(edit) = action else {
+                    continue;
+                };
+                if edit.flushed_entry_id.is_some() {
+                    self.flushed.notify_one();
+                    self.resume_flush.notified().await;
+                } else if !edit.files_to_remove.is_empty() && edit.files_to_add.is_empty() {
+                    self.edited.notify_one();
+                    self.resume_edit.notified().await;
+                }
+            }
+        }
+    }
+
+    async fn wait_for_index(engine: &MitoEngine, id: RegionId) -> bool {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let files = current_file_metas(engine, id).await;
+                if files.len() == 1 && files[0].exists_index() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let mut env = TestEnv::new().await;
+        let hooks = Arc::new(Hooks::default());
+        let plugins = Plugins::new();
+        plugins.insert::<RegionHookRef>(hooks.clone());
+        let mut config = async_build_mode_config(true);
+        config.schedule_compaction_after_edit = false;
+        config.num_workers = 1;
+        let engine = env.create_engine_with_plugins(config, plugins).await;
+        let id = RegionId::new(1, 1);
+        env.get_schema_metadata_manager()
+            .register_region_table_info(
+                id.table_id(),
+                "test_table",
+                "test_catalog",
+                "test_schema",
+                None,
+                env.get_kv_backend(),
+            )
+            .await;
+        let create = CreateRequestBuilder::new().build_with_index();
+        let schema = rows_schema(&create);
+        engine
+            .handle_request(id, RegionRequest::Create(create))
+            .await
+            .unwrap();
+        put_and_flush(&engine, id, &schema, 0..10).await;
+        assert!(wait_for_index(&engine, id).await);
+        let old = current_file_metas(&engine, id).await.pop().unwrap();
+        hooks.armed.store(true, Ordering::Relaxed);
+        let flush = tokio::spawn({
+            let engine = engine.clone();
+            async move { put_and_flush(&engine, id, &schema, 10..20).await }
+        });
+        hooks.flushed.notified().await;
+        let edit = tokio::spawn({
+            let engine = engine.clone();
+            async move {
+                engine
+                    .edit_region(
+                        id,
+                        RegionEdit {
+                            files_to_remove: vec![old],
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+        hooks.edited.notified().await;
+        // Both manifest commits are durable. Vary only which completion the worker sees first.
+        let region = engine.get_region(id).unwrap();
+        assert_eq!(region.state(), RegionState::Leader(LeaderState::EDITING));
+        if editing {
+            hooks.resume_flush.notify_one();
+            flush.await.unwrap();
+            assert_eq!(region.state(), RegionState::Leader(LeaderState::EDITING));
+            hooks.resume_edit.notify_one();
+            edit.await.unwrap();
+        } else {
+            hooks.resume_edit.notify_one();
+            edit.await.unwrap();
+            assert!(region.is_writable());
+            hooks.resume_flush.notify_one();
+            flush.await.unwrap();
+        }
+        assert!(region.is_writable());
+        let files = current_file_metas(&engine, id).await;
+        assert_eq!(files.len(), 1);
+        let id_before = files[0].file_id;
+        assert!(wait_for_index(&engine, id).await);
+        assert_eq!(current_file_metas(&engine, id).await[0].file_id, id_before);
+    })
+    .await
+    .unwrap();
+}
+
+#[rstest::rstest]
+#[case::edit(0)]
+#[case::alter(1)]
+#[case::repeated_alter(2)]
+#[tokio::test]
+async fn test_index_publication_during_region_change(#[case] alters: usize) {
+    use super::edit_region_test::{test_region_edit, wait_until_region_is_in_editing};
+    use super::object_store_wal_test::wait_until;
+    use crate::region::{LeaderState, RegionState};
+
+    let mut env = TestEnv::with_prefix("index_publication_during_edit").await;
+    let gate = Arc::new(IndexPublicationGate::new(
+        IndexPublicationPhase::BeforeManifestCommit,
+    ));
+    let mut config = async_build_mode_config(true);
+    config.num_workers = 1;
+    config.schedule_compaction_after_edit = false;
+    let engine = env
+        .create_engine_with(config, None, Some(gate.clone()), None)
+        .await;
+    let id = RegionId::new(1, 1);
+    env.get_schema_metadata_manager()
+        .register_region_table_info(
+            id.table_id(),
+            "test_table",
+            "test_catalog",
+            "test_schema",
+            None,
+            env.get_kv_backend(),
+        )
+        .await;
+    let request = CreateRequestBuilder::new().build_with_index();
+    let schema = rows_schema(&request);
+    engine
+        .handle_request(id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        put_and_flush(&engine, id, &schema, 0..20).await;
+        gate.wait_entered(1).await;
+        let region = engine.get_region(id).unwrap();
+        let source = *region
+            .manifest_ctx
+            .manifest()
+            .await
+            .files
+            .keys()
+            .next()
+            .unwrap();
+        let manager = &region.manifest_ctx.manifest_manager;
+        let start_publication = || async {
+            let guard = manager.read().await;
+            gate.release(1);
+            wait_until(|| manager.try_read().is_err()).await;
+            guard
+        };
+        if alters > 0 {
+            let changes = [
+                super::pending_tail_test::add_field(None),
+                AlterKind::DropColumns {
+                    names: vec!["field_1".to_string()],
+                },
+            ];
+            for (i, kind) in changes.into_iter().take(alters).enumerate() {
+                let guard = start_publication().await;
+                let request = RegionRequest::Alter(RegionAlterRequest { kind });
+                let (result, ()) = tokio::join!(engine.handle_request(id, request), async {
+                    wait_until(|| region.state() == RegionState::Leader(LeaderState::ALTERING))
+                        .await;
+                    drop(guard);
+                });
+                result.unwrap();
+                gate.wait_entered(i + 2).await;
+                // Each retry reports to the original waiter only.
+                assert_eq!(1, gate.waiter_count.load(Ordering::Relaxed));
+            }
+            gate.release(1);
+        } else {
+            let guard = start_publication().await;
+            let edit = engine.edit_region(id, test_region_edit(id, FileId::from_bytes([42; 16])));
+            let (result, ()) = tokio::join!(edit, async {
+                wait_until_region_is_in_editing(&region).await;
+                drop(guard);
+            });
+            result.unwrap();
+        }
+        gate.wait_finished(1).await;
+        let manifest = region.manifest_ctx.manifest().await;
+        let indexed = manifest.files[&source]
+            .available_indexes
+            .contains(&IndexType::InvertedIndex);
+        let aborted = gate.abort_count.load(Ordering::Relaxed);
+        assert_eq!(aborted, alters);
+        assert_eq!(1, gate.finish_count.load(Ordering::Relaxed));
+        assert!(indexed);
+    })
+    .await
+    .unwrap();
 }

@@ -96,6 +96,15 @@ the versioned Protobuf envelope, the Arrow IPC schema and DataFusion predicates 
 cargo nextest run -p common-query -E 'test(scan_bounds)'
 ```
 
+The [`RecordBatchMetrics` estimated-rows fixtures](wire/record_batch_metrics_estimated_rows/README.md)
+check that Flight Stage 1 metrics payloads without `PlanMetrics::estimated_rows` decode and
+re-encode byte-for-byte unchanged, and that payloads carrying `Exact`/`Inexact` row estimates
+remain readable by older Frontends:
+
+```shell
+cargo nextest run -p common-recordbatch -E 'test(test_record_batch_metrics_estimated_rows_wire)'
+```
+
 ### Schema mismatch status metadata
 
 The status encoder test checks that a schema mismatch sends code 1011 in
@@ -122,6 +131,15 @@ not affect HTTP clients querying the upgraded metasrv directly.
 The [legacy TWCS options](meta/twcs_options/compaction.json) are checked by mito2's
 `test_legacy_twcs_options_default_to_one_group`: an absent per-window group limit
 keeps the previous one-group behavior and encoding.
+
+## Region route fixtures
+
+The [region route with an ownership](meta/region_route/ownership.json) checks that the shape
+before the field existed ignores it, and that a route without it encodes as before:
+
+```shell
+cargo nextest run -p common-meta -E 'test(test_region_route_ownership_compatibility)'
+```
 
 ## Object store WAL fixtures
 
@@ -173,6 +191,9 @@ the current version.
 
 Frozen region manifests that carry pending WAL tails are checked by the manifest tests of `mito2`.
 No SQL statement records a pending tail. See the [fixture notes](manifest/pending_tails/README.md).
+
+Frozen region manifests that carry the owner of the region are checked by the manifest tests of
+`mito2`. No SQL statement records an owner. See the [fixture notes](manifest/region_owner/README.md).
 
 ## Quick Start
 
