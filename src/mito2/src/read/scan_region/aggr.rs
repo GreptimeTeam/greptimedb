@@ -21,6 +21,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
+use common_base::term_token::has_whole_edge_tokens;
 use common_telemetry::{debug, warn};
 use common_time::Timestamp;
 use common_time::range::TimestampRange;
@@ -56,7 +57,6 @@ use crate::sst::parquet::metadata::{
     extract_primary_key_range, extract_time_range, has_deduped_sst_marker, has_only_puts,
 };
 use crate::sst::parquet::reader::{ProvenRows, TermFileMetrics, TimeTopKSelection};
-use index::fulltext_index::native::has_whole_edge_tokens;
 
 /// Maximum SST footers missing from the decoded and compact memory caches
 /// that one metadata aggregation pass can fetch during planning.

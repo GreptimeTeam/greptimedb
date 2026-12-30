@@ -22,8 +22,8 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use common_base::range_read::{Metadata, RangeReader};
 use common_base::term_token::{
-    extract_like_probes, extract_regex_probes, extract_term_probes, is_token_before_cjk_bigrams,
-    tokenize,
+    extract_like_probes, extract_regex_probes, extract_term_probes, has_whole_edge_tokens,
+    is_token_before_cjk_bigrams, tokenize,
 };
 use common_telemetry::{tracing, warn};
 use datatypes::schema::{FulltextBackend, FulltextOptions};
@@ -31,7 +31,7 @@ use index::bloom_filter::applier::{BloomFilterApplier, InListPredicate};
 use index::bloom_filter::reader::{BloomFilterReadMetrics, BloomFilterReaderImpl};
 use index::fulltext_index::Config;
 use index::fulltext_index::error::{Error as IndexError, Result as IndexResult};
-use index::fulltext_index::native::{NativeIndexReader, has_whole_edge_tokens, is_indexed_term};
+use index::fulltext_index::native::{NativeIndexReader, is_indexed_term};
 use index::target::IndexTarget;
 use object_store::ObjectStore;
 use puffin::puffin_manager::cache::PuffinMetadataCacheRef;
@@ -56,7 +56,9 @@ use crate::metrics::INDEX_APPLY_ELAPSED;
 use crate::sst::file::RegionIndexId;
 use crate::sst::index::column::fulltext_target_options;
 use crate::sst::index::fulltext_index::applier::builder::{FulltextRequest, OrBranchLeaf};
-use crate::sst::index::fulltext_index::{INDEX_BLOB_TYPE_BLOOM, INDEX_BLOB_TYPE_NATIVE};
+use crate::sst::index::fulltext_index::{
+    INDEX_BLOB_TYPE_BLOOM, INDEX_BLOB_TYPE_BLOOM_V2, INDEX_BLOB_TYPE_NATIVE,
+};
 use crate::sst::index::puffin_manager::{
     PuffinManagerFactory, SstPuffinBlob, SstPuffinManager, SstPuffinReader,
 };
@@ -367,18 +369,28 @@ impl FulltextIndexApplier {
         mut metrics: Option<&mut FulltextIndexApplyMetrics>,
     ) -> Result<bool> {
         let target_key = target.encode();
-        let blob_key = format!("{INDEX_BLOB_TYPE_BLOOM}-{target_key}");
-        let Some((file_key, reader)) = self
-            .index_source
-            .blob(file_id, &blob_key, file_size_hint, metrics.as_deref_mut())
-            .await?
-        else {
+        let mut found = None;
+        for (blob_type, before_cjk_bigrams) in [
+            (INDEX_BLOB_TYPE_BLOOM, false),
+            (INDEX_BLOB_TYPE_BLOOM_V2, true),
+        ] {
+            let blob_key = format!("{blob_type}-{target_key}");
+            if let Some(blob) = self
+                .index_source
+                .blob(file_id, &blob_key, file_size_hint, metrics.as_deref_mut())
+                .await?
+            {
+                found = Some((blob, before_cjk_bigrams));
+                break;
+            }
+        }
+        let Some(((file_key, reader), before_cjk_bigrams)) = found else {
             return Ok(false);
         };
         let config =
             Config::from_blob_metadata(reader.metadata()).context(ApplyFulltextIndexSnafu)?;
 
-        let predicates = Self::request_to_predicates(request, &config);
+        let predicates = Self::request_to_predicates(request, &config, before_cjk_bigrams);
         if predicates.is_empty() {
             // Nothing to prune with, so skip the bloom filter read of this column.
             return Ok(false);
@@ -621,10 +633,9 @@ impl FulltextIndexApplier {
         });
         let config = Config {
             case_sensitive: reader.case_sensitive(),
-            cjk_bigrams: true,
             ..Default::default()
         };
-        let predicates = Self::request_to_predicates(&request, &config);
+        let predicates = Self::request_to_predicates(&request, &config, false);
         if predicates.is_empty() {
             return Ok(None);
         }
@@ -705,14 +716,20 @@ impl FulltextIndexApplier {
     /// An `OR` group is distributed into CNF. A branch of several probes needs all of
     /// them, so `(a AND b) OR c` becomes `(a OR c) AND (b OR c)`: each clause holds one
     /// probe of every branch, which the bloom filter applier reads as a disjunction.
-    fn request_to_predicates(request: &FulltextRequest, config: &Config) -> Vec<InListPredicate> {
+    ///
+    /// `before_cjk_bigrams` keeps only the probes that blobs written before kana and
+    /// Hangul runs were split into bigrams also store.
+    fn request_to_predicates(
+        request: &FulltextRequest,
+        config: &Config,
+        before_cjk_bigrams: bool,
+    ) -> Vec<InListPredicate> {
         // Probes of a lowercased column come from lowercased text and are indexed as is;
         // a case-sensitive index has no tokens of the lowercased text.
-        // A blob without CJK bigrams has its own tokens for kana and Hangul.
         let probes = |col_lowered: bool, probes: Vec<String>| -> Vec<Vec<u8>> {
             let probes = probes
                 .into_iter()
-                .filter(|p| config.cjk_bigrams || is_token_before_cjk_bigrams(p));
+                .filter(|p| !before_cjk_bigrams || is_token_before_cjk_bigrams(p));
             match (col_lowered, config.case_sensitive) {
                 (true, true) => vec![],
                 (false, false) => probes.map(|p| p.to_lowercase().into_bytes()).collect(),
@@ -1499,7 +1516,6 @@ mod tests {
                 let config = Config {
                     analyzer: Analyzer::English,
                     case_sensitive,
-                    cjk_bigrams: true,
                 };
                 let tokens = tokenizer::Analyzer::new(Box::new(ScriptTokenizer), case_sensitive)
                     .analyze_text(text)
@@ -1507,7 +1523,7 @@ mod tests {
                     .into_iter()
                     .collect::<HashSet<_>>();
                 let predicates =
-                    FulltextIndexApplier::request_to_predicates(&self.request(), &config);
+                    FulltextIndexApplier::request_to_predicates(&self.request(), &config, false);
                 for predicate in &predicates {
                     assert!(
                         predicate.list.iter().any(|probe| tokens.contains(probe)),
@@ -1924,7 +1940,6 @@ mod tests {
         Config {
             analyzer: Analyzer::English,
             case_sensitive,
-            cjk_bigrams: true,
         }
     }
 
@@ -1939,7 +1954,7 @@ mod tests {
 
     /// Returns the probe lists of the predicates for `request`, sorted.
     fn predicate_lists(request: &FulltextRequest, config: &Config) -> Vec<BTreeSet<Vec<u8>>> {
-        let mut lists = FulltextIndexApplier::request_to_predicates(request, config)
+        let mut lists = FulltextIndexApplier::request_to_predicates(request, config, false)
             .into_iter()
             .map(|predicate| predicate.list)
             .collect::<Vec<_>>();
@@ -1948,7 +1963,7 @@ mod tests {
     }
 
     #[test]
-    fn test_request_to_predicates_keeps_tokens_of_blobs_without_cjk_bigrams() {
+    fn test_request_to_predicates_keeps_tokens_of_blobs_before_cjk_bigrams() {
         let term = |term: &str| FulltextTerm {
             col_lowered: true,
             term: term.into(),
@@ -1959,29 +1974,31 @@ mod tests {
             or_groups: vec![vec![term_branch("오류", true), term_branch("warn", true)]],
             ..Default::default()
         };
-        let probes = |cjk_bigrams| {
-            let config = Config {
-                cjk_bigrams,
-                ..test_config(false)
-            };
-            predicate_lists(&request, &config)
-                .into_iter()
-                .map(|list| {
-                    list.into_iter()
-                        .map(|probe| String::from_utf8(probe).unwrap())
-                        .collect::<Vec<_>>()
-                        .join("|")
-                })
-                .collect::<BTreeSet<_>>()
+        let probes = |before_cjk_bigrams| {
+            FulltextIndexApplier::request_to_predicates(
+                &request,
+                &test_config(false),
+                before_cjk_bigrams,
+            )
+            .into_iter()
+            .map(|predicate| {
+                predicate
+                    .list
+                    .into_iter()
+                    .map(|probe| String::from_utf8(probe).unwrap())
+                    .collect::<Vec<_>>()
+                    .join("|")
+            })
+            .collect::<BTreeSet<_>>()
         };
         assert_eq!(
-            probes(true),
+            probes(false),
             ["error", "jos", "é", "エラ", "ラー", "错误", "warn|오류"]
                 .map(String::from)
                 .into()
         );
         assert_eq!(
-            probes(false),
+            probes(true),
             ["error", "jos", "错误"].map(String::from).into()
         );
     }
@@ -2117,7 +2134,7 @@ mod tests {
             ..Default::default()
         };
         let and_predicates =
-            FulltextIndexApplier::request_to_predicates(&and_request, &test_config(false));
+            FulltextIndexApplier::request_to_predicates(&and_request, &test_config(false), false);
         let mut and_lists = and_predicates
             .iter()
             .map(|p| p.list.clone())
@@ -2145,11 +2162,11 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            FulltextIndexApplier::request_to_predicates(&lowered_chain, &test_config(true))
+            FulltextIndexApplier::request_to_predicates(&lowered_chain, &test_config(true), false)
                 .is_empty()
         );
         let case_insensitive =
-            FulltextIndexApplier::request_to_predicates(&lowered_chain, &test_config(false));
+            FulltextIndexApplier::request_to_predicates(&lowered_chain, &test_config(false), false);
         assert_eq!(case_insensitive.len(), 1);
         assert_eq!(
             case_insensitive[0].list,
@@ -2166,7 +2183,7 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            FulltextIndexApplier::request_to_predicates(&empty_branch, &test_config(false))
+            FulltextIndexApplier::request_to_predicates(&empty_branch, &test_config(false), false)
                 .is_empty()
         );
 
@@ -2183,7 +2200,8 @@ mod tests {
             ]],
             ..Default::default()
         };
-        let predicates = FulltextIndexApplier::request_to_predicates(&usable, &test_config(false));
+        let predicates =
+            FulltextIndexApplier::request_to_predicates(&usable, &test_config(false), false);
         assert_eq!(predicates.len(), 1);
         assert_eq!(
             predicates[0].list,

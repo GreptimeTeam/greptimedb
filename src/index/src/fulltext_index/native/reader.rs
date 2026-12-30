@@ -19,7 +19,7 @@ use std::sync::OnceLock;
 
 use bytes::Bytes;
 use common_base::range_read::RangeReader;
-use common_base::term_token::{CharClass, classify_char, tokenize};
+use common_base::term_token::{has_whole_edge_tokens, tokenize};
 use fst::{IntoStreamer, Map, Streamer};
 use roaring::RoaringBitmap;
 use snafu::ResultExt;
@@ -165,24 +165,25 @@ impl<'p> Phrase<'p> {
         for pair in words.windows(2) {
             let (end, next) = (offset(pair[0]) + pair[0].len(), offset(pair[1]));
             let (gap, id) = if next < end {
-                ("", SEPARATOR_OVERLAP)
+                ("", Some(SEPARATOR_OVERLAP))
             } else {
                 let gap = &phrase[end..next];
                 match separator_ids.get(gap.as_bytes()) {
-                    Some(&id) => (gap, id),
+                    Some(&id) => (gap, Some(id)),
                     // A separator that was dropped may be one missing from the
                     // dictionary.
-                    None if index.has_unknown => {
-                        gaps.push(gap);
-                        separators = None;
-                        continue;
-                    }
+                    None if index.has_unknown => (gap, None),
                     None => return Ok(Parsed::NoRows),
                 }
             };
             gaps.push(gap);
-            if let Some(separators) = &mut separators {
-                separators.push(id);
+            match id {
+                Some(id) => {
+                    if let Some(separators) = &mut separators {
+                        separators.push(id);
+                    }
+                }
+                None => separators = None,
             }
         }
         let mut distinct = Vec::with_capacity(words.len());
@@ -204,20 +205,6 @@ impl<'p> Phrase<'p> {
             slots,
         }))
     }
-}
-
-/// Whether the edges of `phrase` are whole tokens of every text `matches_term`
-/// finds it in. An ASCII phrase matches between word boundaries, so its edges
-/// must be alphanumeric. A phrase with CJK characters matches as a substring,
-/// so it must start and end with two CJK characters, whose bigrams are tokens.
-pub fn has_whole_edge_tokens(phrase: &str) -> bool {
-    if phrase.is_ascii() {
-        let alphanumeric = |c: Option<u8>| c.is_some_and(|c| c.is_ascii_alphanumeric());
-        return alphanumeric(phrase.bytes().next()) && alphanumeric(phrase.bytes().last());
-    }
-    let cjk = |c: Option<char>| c.is_some_and(|c| classify_char(c) == CharClass::Cjk);
-    let (mut head, mut tail) = (phrase.chars(), phrase.chars().rev());
-    cjk(head.next()) && cjk(head.next()) && cjk(tail.next()) && cjk(tail.next())
 }
 
 /// The candidate rows of a phrase, by how they are decided.

@@ -41,10 +41,11 @@ use crate::cache::index::inverted_index::{CachedInvertedIndexBlobReader, Inverte
 use crate::sst::file::{FileMeta, RegionIndexId};
 use crate::sst::index::bloom_filter::INDEX_BLOB_TYPE as BLOOM_BLOB_TYPE;
 use crate::sst::index::fulltext_index::{
-    INDEX_BLOB_TYPE_BLOOM as FULLTEXT_BLOOM_BLOB_TYPE,
+    FULLTEXT_BLOOM_VERSION, INDEX_BLOB_TYPE_BLOOM as FULLTEXT_BLOOM_BLOB_TYPE,
     INDEX_BLOB_TYPE_BLOOM_V1 as FULLTEXT_BLOOM_V1_BLOB_TYPE,
+    INDEX_BLOB_TYPE_BLOOM_V2 as FULLTEXT_BLOOM_V2_BLOB_TYPE,
     INDEX_BLOB_TYPE_NATIVE as FULLTEXT_NATIVE_BLOB_TYPE,
-    INDEX_BLOB_TYPE_TANTIVY as FULLTEXT_TANTIVY_BLOB_TYPE, bloom_blob_version,
+    INDEX_BLOB_TYPE_TANTIVY as FULLTEXT_TANTIVY_BLOB_TYPE,
 };
 use crate::sst::index::inverted_index::INDEX_BLOB_TYPE as INVERTED_BLOB_TYPE;
 use crate::sst::index::puffin_manager::{SstPuffinManager, SstPuffinReader};
@@ -141,11 +142,6 @@ pub(crate) async fn collect_index_entries_from_puffin(
                 .await;
 
                 let bloom_value = bloom_meta.as_deref().map(bloom_meta_value);
-                let bloom_version = bloom_version.unwrap_or_else(|| {
-                    bloom_blob_version(
-                        &FulltextConfig::from_blob_metadata(blob).unwrap_or_default(),
-                    )
-                });
                 let fulltext_value = Some(fulltext_meta_value(blob, Some(bloom_version)));
                 let (target_type, target_json) = decode_target_info(target_key);
                 let meta_json = build_meta_json(bloom_value, fulltext_value, None);
@@ -453,8 +449,8 @@ fn build_meta_json(
 
 enum BlobIndexTypeTargetKey<'a> {
     BloomFilter(&'a str),
-    /// Target key of a fulltext bloom blob, and its version if the key tells it.
-    FulltextBloom(&'a str, Option<u8>),
+    /// Target key and version of a fulltext bloom blob.
+    FulltextBloom(&'a str, u8),
     /// Target key and index type of a fulltext blob without bloom metadata.
     FulltextOther(&'a str, &'static str),
     Inverted,
@@ -465,14 +461,21 @@ impl<'a> BlobIndexTypeTargetKey<'a> {
         if let Some(target_key) = Self::target_key_from_blob(blob_type, BLOOM_BLOB_TYPE) {
             Some(BlobIndexTypeTargetKey::BloomFilter(target_key))
         } else if let Some(target_key) =
-            // v2 goes first: the v1 type is a prefix of it.
+            // v3 and v2 go first: the v1 type is a prefix of both.
             Self::target_key_from_blob(blob_type, FULLTEXT_BLOOM_BLOB_TYPE)
         {
-            Some(BlobIndexTypeTargetKey::FulltextBloom(target_key, None))
+            Some(BlobIndexTypeTargetKey::FulltextBloom(
+                target_key,
+                FULLTEXT_BLOOM_VERSION,
+            ))
+        } else if let Some(target_key) =
+            Self::target_key_from_blob(blob_type, FULLTEXT_BLOOM_V2_BLOB_TYPE)
+        {
+            Some(BlobIndexTypeTargetKey::FulltextBloom(target_key, 2))
         } else if let Some(target_key) =
             Self::target_key_from_blob(blob_type, FULLTEXT_BLOOM_V1_BLOB_TYPE)
         {
-            Some(BlobIndexTypeTargetKey::FulltextBloom(target_key, Some(1)))
+            Some(BlobIndexTypeTargetKey::FulltextBloom(target_key, 1))
         } else if let Some(target_key) =
             Self::target_key_from_blob(blob_type, FULLTEXT_TANTIVY_BLOB_TYPE)
         {

@@ -4309,8 +4309,8 @@ mod tests {
             .unwrap();
         let footer = reader.metadata().await.unwrap();
         for key in [
-            "greptime-fulltext-index-bloom-v2-1",
-            "greptime-fulltext-index-native-v1-2",
+            "greptime-fulltext-index-bloom-v3-1",
+            "greptime-fulltext-index-native-v2-2",
         ] {
             assert!(
                 footer
@@ -4320,7 +4320,7 @@ mod tests {
             );
         }
         let blob = reader
-            .blob("greptime-fulltext-index-bloom-v2-1")
+            .blob("greptime-fulltext-index-bloom-v3-1")
             .await
             .unwrap();
         let bloom = BloomFilterReaderImpl::new(blob.reader().await.unwrap());

@@ -81,7 +81,7 @@
 mod reader;
 mod writer;
 
-pub use reader::{NativeIndexReader, has_whole_edge_tokens};
+pub use reader::NativeIndexReader;
 pub use writer::NativeIndexWriter;
 
 use crate::fulltext_index::error::{InvalidNativeIndexSnafu, NativeIndexTooLargeSnafu, Result};

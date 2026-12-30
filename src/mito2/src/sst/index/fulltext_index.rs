@@ -22,30 +22,25 @@ mod native;
 pub(crate) const INDEX_BLOB_TYPE_TANTIVY: &str = "greptime-fulltext-index-v1";
 /// Term postings written for `backend = 'tantivy'` columns in place of Tantivy
 /// blobs; see `index::fulltext_index::native` for the layout.
-pub(crate) const INDEX_BLOB_TYPE_NATIVE: &str = "greptime-fulltext-index-native-v1";
+/// Version 2 splits kana and Hangul runs into bigrams. A new key so that files written
+/// before by nightly builds, whose tokens would drop rows, are scanned instead.
+pub(crate) const INDEX_BLOB_TYPE_NATIVE: &str = "greptime-fulltext-index-native-v2";
 /// Recorded in the manifest's bloom version field for native postings, so that
 /// `ADMIN BUILD_INDEX` rebuilds SSTs whose `tantivy` columns still hold Tantivy
 /// blobs, which record 0. It shares that field with Bloom versions, so native
 /// format changes go into their own fields instead of bumping it.
 pub(crate) const FULLTEXT_NATIVE_VERSION: u8 = 1;
-/// Bloom blobs tokenized by `ScriptTokenizer`. A new key instead of a config field so that
-/// older versions, which would probe these tokens with their own rules and drop rows,
-/// don't find the blob and scan without pruning.
-pub(crate) const INDEX_BLOB_TYPE_BLOOM: &str = "greptime-fulltext-index-bloom-v2";
+/// Bloom blobs tokenized by `ScriptTokenizer`, with kana and Hangul runs split into
+/// bigrams. Each tokenizer change gets a new key, not a config field, so that older
+/// versions, which would probe these tokens with their own rules and drop rows, don't
+/// find the blob and scan without pruning.
+pub(crate) const INDEX_BLOB_TYPE_BLOOM: &str = "greptime-fulltext-index-bloom-v3";
 /// Version of the bloom blobs stored under [`INDEX_BLOB_TYPE_BLOOM`], recorded in the
-/// manifest so that `ADMIN BUILD_INDEX` can find SSTs with older blobs. Version 3
-/// splits kana and Hangul runs into bigrams. Queries tell version 2 blobs apart by
-/// their `Config::cjk_bigrams` and only probe the tokens both versions store.
+/// manifest so that `ADMIN BUILD_INDEX` can find SSTs with older blobs.
 pub(crate) const FULLTEXT_BLOOM_VERSION: u8 = 3;
-/// Version of a blob stored under [`INDEX_BLOB_TYPE_BLOOM`]. Versions 2 and 3
-/// share the key; only version 3 records `cjk_bigrams` in its config.
-pub(crate) fn bloom_blob_version(config: &Config) -> u8 {
-    if config.cjk_bigrams {
-        FULLTEXT_BLOOM_VERSION
-    } else {
-        2
-    }
-}
+/// Bloom blobs written before kana and Hangul runs were split into bigrams. Queries
+/// probe them only with the tokens both versions store.
+pub(crate) const INDEX_BLOB_TYPE_BLOOM_V2: &str = "greptime-fulltext-index-bloom-v2";
 
 // `is_index_consistent_with_region` accepts a newer Bloom version but needs the
 // exact native one, so every Bloom version must stay above it.
@@ -61,6 +56,5 @@ fn fulltext_config(options: &FulltextOptions) -> Config {
             FulltextAnalyzer::Chinese => Analyzer::Chinese,
         },
         case_sensitive: options.case_sensitive,
-        cjk_bigrams: true,
     }
 }

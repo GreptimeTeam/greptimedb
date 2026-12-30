@@ -164,6 +164,20 @@ fn push_cjk_tokens<'a>(run: &'a str, tokens: &mut Vec<&'a str>) {
     }
 }
 
+/// Whether the edges of `phrase` are whole tokens of every text `matches_term`
+/// finds it in. An ASCII phrase matches between word boundaries, so its edges
+/// must be alphanumeric. A phrase with CJK characters matches as a substring,
+/// so it must start and end with two CJK characters, whose bigrams are tokens.
+pub fn has_whole_edge_tokens(phrase: &str) -> bool {
+    if phrase.is_ascii() {
+        let alphanumeric = |c: Option<u8>| c.is_some_and(|c| c.is_ascii_alphanumeric());
+        return alphanumeric(phrase.bytes().next()) && alphanumeric(phrase.bytes().last());
+    }
+    let cjk = |c: Option<char>| c.is_some_and(|c| classify_char(c) == CharClass::Cjk);
+    let (mut head, mut tail) = (phrase.chars(), phrase.chars().rev());
+    cjk(head.next()) && cjk(head.next()) && cjk(tail.next()) && cjk(tail.next())
+}
+
 /// Returns tokens that every text satisfying `matches_term(text, term)` contains,
 /// as produced by [`tokenize`].
 pub fn extract_term_probes(term: &str) -> Vec<String> {
@@ -507,7 +521,7 @@ mod tests {
             ("hello world", &["hello", "world"]),
             ("/start", &["start"]),
             ("naïve", &["na", "ï", "ve"]),
-            // Han terms match as substrings: only bigrams and runs enclosed by
+            // CJK terms match as substrings: only bigrams and runs enclosed by
             // other characters of the term are safe.
             ("农业", &["农业"]),
             ("农", &[]),
