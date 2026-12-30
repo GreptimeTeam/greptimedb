@@ -12,10 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::Arc;
+
 use cap_std::ambient_authority;
 use cap_std::fs::Dir;
 use opendal_core::{BytesRange, ErrorKind, Operator};
-use opendal_secure_fs::SecureFsBuilder;
+use opendal_secure_fs::{SecureFsBuilder, build_operator};
 use tempfile::TempDir;
 
 fn setup() -> (TempDir, Operator) {
@@ -29,6 +31,24 @@ fn setup() -> (TempDir, Operator) {
 fn test_building_requires_a_directory() {
     let error = Operator::new(SecureFsBuilder::default()).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::ConfigInvalid);
+    assert_eq!(
+        error.message(),
+        "SecureFsBuilder requires an open directory"
+    );
+}
+
+#[test]
+fn test_constructor_metadata() {
+    let (directory, operator) = setup();
+    let info = operator.info();
+    assert_eq!(info.scheme(), "fs");
+    assert_eq!(info.root(), "/");
+
+    let root = Dir::open_ambient_dir(directory.path(), ambient_authority()).unwrap();
+    let operator = build_operator(Arc::new(root), "/data/secure-fs/");
+    let info = operator.info();
+    assert_eq!(info.scheme(), "fs");
+    assert_eq!(info.root(), "/data/secure-fs/");
 }
 
 #[tokio::test]

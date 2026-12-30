@@ -39,6 +39,8 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 const LIST_BATCH_SIZE: usize = 128;
 
 /// Builds an OpenDAL filesystem service with an explicitly supplied directory handle.
+///
+/// Operators created with [`Operator::new`] report the `fs` scheme and the root label `/`.
 #[derive(Default)]
 pub struct SecureFsBuilder {
     dir: Option<Dir>,
@@ -58,20 +60,21 @@ impl Builder for SecureFsBuilder {
         let dir = self.dir.ok_or_else(|| {
             Error::new(
                 ErrorKind::ConfigInvalid,
-                "SecureFs requires an open directory",
+                "SecureFsBuilder requires an open directory",
             )
         })?;
-        Ok(SecureFsBackend::new(Arc::new(dir), "secure-fs", "/"))
+        Ok(SecureFsBackend::new(Arc::new(dir), "/"))
     }
 }
 
 /// Builds the filesystem operator for an already shared directory handle.
 ///
-/// The directory handle controls filesystem access. `root_label` is operator metadata.
+/// The operator reports the `fs` scheme and uses `root_label` as its root metadata.
+/// The directory handle controls filesystem access.
 pub fn build_operator(dir: Arc<Dir>, root_label: &str) -> Operator {
     Operator::from_parts(
         OperationContext::default(),
-        Arc::new(SecureFsBackend::new(dir, "fs", root_label)) as Servicer,
+        Arc::new(SecureFsBackend::new(dir, root_label)) as Servicer,
     )
     .layer(SimulateLayer::default())
 }
@@ -154,8 +157,8 @@ struct SecureFsBackend {
 }
 
 impl SecureFsBackend {
-    fn new(root: Arc<Dir>, scheme: &'static str, root_label: &str) -> Self {
-        let info = ServiceInfo::new(scheme, root_label, "");
+    fn new(root: Arc<Dir>, root_label: &str) -> Self {
+        let info = ServiceInfo::new("fs", root_label, "");
         Self { root, info }
     }
 }
@@ -761,7 +764,7 @@ mod tests {
         }
 
         let root = open_dir(temp_dir.path());
-        let backend = SecureFsBackend::new(root, "fs", "/");
+        let backend = SecureFsBackend::new(root, "/");
         let ctx = OperationContext::default();
         let mut lister = backend.list(&ctx, "/", OpList::new()).unwrap();
 

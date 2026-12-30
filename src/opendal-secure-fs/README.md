@@ -17,6 +17,12 @@ fn operator(root: Dir) -> opendal_core::Result<Operator> {
 }
 ```
 
+Both constructors report the `fs` scheme so callers can identify them as local
+storage. `Operator::new(SecureFsBuilder::from_dir(root))` reports `/` as its root
+label and installs OpenDAL's default layers. `build_operator` accepts a shared
+directory handle and a caller-supplied root label, and installs the simulation
+layer. The directory handle determines where file operations run.
+
 ## Security boundary
 
 The caller chooses and opens the trusted directory. The service stores the
