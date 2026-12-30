@@ -15179,6 +15179,120 @@ async fn test_json_logs_skip_wal(distributed: bool) {
     check_http_skip_wal("json_logs", &cases, distributed).await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn test_rejected_pipeline_write_preserves_schema() {
+    let (app, mut guard) = setup_test_http_app_with_frontend(
+        StorageType::File,
+        "test_rejected_pipeline_write_preserves_schema",
+    )
+    .await;
+    let client = TestClient::new(app).await;
+    let create_pipeline = async |name: &str, yaml: &'static str| {
+        let response = client
+            .post(&format!("/v1/events/pipelines/{name}"))
+            .header("Content-Type", "application/x-yaml")
+            .body(yaml)
+            .send()
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+    };
+    let ingest = async |table: &str, pipeline: &str, body: &'static str, status: StatusCode| {
+        let response = client
+            .post(&format!(
+                "/v1/ingest?db=public&table={table}&pipeline_name={pipeline}"
+            ))
+            .header("Content-Type", "application/json")
+            .body(body)
+            .send()
+            .await;
+        assert_eq!(response.status(), status, "{}", response.text().await);
+    };
+    let query = async |sql: &str| {
+        let response = execute_sql(&client, sql).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        get_rows_from_output(&response.text().await)
+    };
+    let identity = "greptime_identity";
+    let custom = r#"{"t":1700000000000000000,"newtag":"east","newfield":42}"#;
+    let ok = StatusCode::OK;
+    let bad = StatusCode::BAD_REQUEST;
+
+    ingest("bug_t", identity, r#"{"t":"original"}"#, ok).await;
+    let bug_pipeline = r#"
+version: 2
+transform:
+  - field: t
+    type: epoch, ns
+    index: timestamp
+  - field: newtag
+    type: string
+    index: tag
+  - field: newfield
+    type: int64
+"#;
+    create_pipeline("bug_p", bug_pipeline).await;
+    let before_identity = query("desc bug_t").await;
+    ingest("bug_t", "bug_p", custom, bad).await;
+    assert_eq!(query("desc bug_t").await, before_identity);
+
+    ingest("bug_custom_ts", "bug_p", custom, ok).await;
+    let before = query("desc bug_custom_ts").await;
+    ingest("bug_custom_ts", identity, r#"{"extra":1}"#, bad).await;
+    assert_eq!(query("desc bug_custom_ts").await, before);
+
+    // A sibling context can fail independently after the pipeline has inferred its columns.
+    for body in [
+        r#"[{"t":"first"},{"greptime_auto_create_table":"invalid","leaked":1}]"#,
+        r#"[{"t":"second"},{"greptime_auto_create_table":"false","leaked":2}]"#,
+    ] {
+        ingest("bug_t", identity, body, bad).await;
+    }
+    let conflict = r#"[
+        {"t":"conflict","leaked":"text"},
+        {"greptime_auto_create_table":"false","leaked":3}
+    ]"#;
+    ingest("bug_t", identity, conflict, bad).await;
+    assert_eq!(
+        query("select t from bug_t order by t").await,
+        r#"[["first"],["original"],["second"]]"#
+    );
+    assert_eq!(query("desc bug_t").await, before_identity);
+
+    let split_pipeline = r#"
+version: 2
+transform:
+  - field: ts
+    type: epoch, ms
+    index: timestamp
+  - field: declared
+    type: string
+table_suffix: _${kind}
+"#;
+    create_pipeline("v2_split", split_pipeline).await;
+    let events = r#"[
+        {"kind":"a","ts":1,"only_a":10},
+        {"kind":"b","ts":2,"only_b":20},
+        {"kind":"a","ts":3,"greptime_auto_create_table":"invalid","leaked":30}
+    ]"#;
+    ingest("v2_events", "v2_split", events, bad).await;
+    let schema = query("desc v2_events_a").await;
+    assert!(
+        !schema.contains("leaked") && !schema.contains("only_b"),
+        "{schema}"
+    );
+    assert_eq!(
+        query("select declared, only_a from v2_events_a").await,
+        "[[null,10]]"
+    );
+    assert_eq!(query("select only_b from v2_events_b").await, "[[20]]");
+
+    let mixed = r#"[{"kind":"a","ts":10,"should_not_add":1},{"kind":"c","ts":null}]"#;
+    ingest("v2_events", "v2_split", mixed, bad).await;
+    assert_eq!(query("desc v2_events_a").await, schema);
+    assert_eq!(query("show tables like 'v2_events_c'").await, "[]");
+    guard.remove_all().await;
+}
+
 pub async fn test_identity_pipeline(store_type: StorageType) {
     common_telemetry::init_default_ut_logging();
     let (app, mut guard) =

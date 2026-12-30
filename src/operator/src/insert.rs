@@ -14,6 +14,7 @@
 
 pub(crate) mod exemplar;
 mod otlp;
+mod validate;
 
 pub use exemplar::{Exemplar, ExemplarBatch, TsidHash, is_reserved_exemplar_tag};
 pub use otlp::MetricInsertPreflight;
@@ -122,7 +123,7 @@ use crate::req_convert::insert::{
     sparse_rows_to_record_batch,
 };
 use crate::statement::StatementExecutor;
-use crate::statement::ddl::is_retention_ttl;
+use crate::statement::ddl::{self, is_retention_ttl};
 use crate::write_dispatcher::{WriteDispatcher, WriteDispatcherRef};
 
 pub struct Inserter {
@@ -2196,6 +2197,8 @@ impl Inserter {
         targets: Option<&LogicalCreateTargets>,
     ) -> Result<CreateAlterTableResult> {
         let is_exemplar = matches!(&auto_create_table_type, AutoCreateTableType::Exemplar);
+        let align_timestamp =
+            is_exemplar || matches!(auto_create_table_type, AutoCreateTableType::Logical(_));
         let _timer = crate::metrics::CREATE_ALTER_ON_DEMAND
             .with_label_values(&[auto_create_table_type.as_str()])
             .start_timer();
@@ -2205,14 +2208,17 @@ impl Inserter {
         let auto_create_disabled_reason = self.auto_create_disabled_reason(ctx)?;
         let mut table_infos = HashMap::new();
         let mut create_tables = vec![];
-        let mut queued_creates = HashSet::new();
+        let mut queued_creates = HashMap::<&str, usize>::new();
         let mut alter_tables = vec![];
+        let mut alter_infos = HashMap::new();
+        let mut existing_table_requests = vec![];
+        let can_alter = |name: &str| {
+            auto_create_table_type.alter_existing() && !is_ddl_reserved_table(&schema, name)
+        };
         let mut need_refresh_table_infos = HashSet::new();
         let mut instant_table_ids = HashSet::new();
         let mut per_table_semantics: Option<Option<PerTableSemanticIndex>> = None;
-        // Requests whose tables are created below, by index. They are checked
-        // against the table that exists after the CREATE.
-        let mut created_table_requests = vec![];
+        let mut pending_create_requests = vec![];
 
         for (index, req) in requests.inserts.iter_mut().enumerate() {
             // Mixed batches need a per-table decision so an exempt table cannot authorize others.
@@ -2235,7 +2241,7 @@ impl Inserter {
                     if targets.is_some() {
                         ensure_logical_destination(!table_info.is_physical_table())?;
                     }
-                    if matches!(auto_create_table_type, AutoCreateTableType::Exemplar) {
+                    if is_exemplar {
                         validate_exemplar_table(&table_info)?;
                     }
                     if matches!(auto_create_table_type, AutoCreateTableType::Trace { .. }) {
@@ -2250,9 +2256,7 @@ impl Inserter {
                     // Metric path: an existing destination table keeps its
                     // own time index unit (it may be bound to another
                     // physical table than the one selected by this request).
-                    if matches!(auto_create_table_type, AutoCreateTableType::Logical(_))
-                        && let Some(target_unit) = table_time_index_unit(&table)
-                    {
+                    if align_timestamp && let Some(target_unit) = table_time_index_unit(&table) {
                         convert_rows_time_unit(rows, target_unit)?;
                     }
                     accommodate_existing_table_schema(
@@ -2269,7 +2273,8 @@ impl Inserter {
                             auto_create_table_type.alter_existing(),
                         )?
                     {
-                        merge_alter_table_expr(&mut alter_tables, alter_expr);
+                        validate::merge_alter_table_expr(&mut alter_tables, alter_expr)?;
+                        alter_infos.insert(req.table_name.clone(), table_info);
                         need_refresh_table_infos.insert((
                             catalog.to_string(),
                             schema.clone(),
@@ -2278,6 +2283,11 @@ impl Inserter {
                     } else {
                         table_infos.insert(table_info.table_id(), table_info);
                     }
+                    existing_table_requests.push((
+                        index,
+                        table,
+                        auto_create_allowed && can_alter(&req.table_name),
+                    ));
                 }
                 // A DDL-reserved table's definition never derives from the
                 // write request; the system creates it canonically, below the
@@ -2291,6 +2301,7 @@ impl Inserter {
                         instant_table_ids.insert(table_info.table_id());
                     }
                     table_infos.insert(table_info.table_id(), table_info);
+                    existing_table_requests.push((index, table, false));
                 }
                 None if !auto_create_allowed
                     && let Some(disabled_reason) = auto_create_disabled_reason =>
@@ -2305,7 +2316,11 @@ impl Inserter {
                 }
                 None => {
                     // The first request for a missing table defines its CREATE.
-                    if queued_creates.insert(req.table_name.as_str()) {
+                    let create_idx = *queued_creates
+                        .entry(&req.table_name)
+                        .or_insert(create_tables.len());
+                    let is_first = create_idx == create_tables.len();
+                    if is_first {
                         let semantic_index = per_table_semantics
                             .get_or_insert_with(|| parse_per_table_semantic_index(ctx))
                             .as_ref();
@@ -2343,10 +2358,36 @@ impl Inserter {
                         }
                         create_tables.push(create_expr);
                     }
-                    created_table_requests.push(index);
+                    pending_create_requests.push((index, create_idx, is_first));
                 }
             }
         }
+
+        // A rejected write must not leave behind additions on another table in the batch.
+        if !create_tables.is_empty() || !alter_tables.is_empty() {
+            validate_pending_ddl(
+                requests,
+                &existing_table_requests,
+                &alter_tables,
+                &alter_infos,
+            )?;
+            let mut pending_create_extras = vec![HashMap::new(); create_tables.len()];
+            for &(index, create_idx, is_first) in &pending_create_requests {
+                let req = &requests.inserts[index];
+                let rows = req.rows.as_ref().context(InvalidInsertRequestSnafu {
+                    reason: "missing insert rows",
+                })?;
+                validate::validate_rows_for_pending_create(
+                    rows,
+                    &create_tables[create_idx],
+                    &mut pending_create_extras[create_idx],
+                    can_alter(&req.table_name),
+                    align_timestamp,
+                    is_first || (!accommodate_existing_schema && !is_single_value),
+                )?;
+            }
+        }
+        existing_table_requests.clear();
 
         let mut created_tables = HashMap::with_capacity(create_tables.len());
         match auto_create_table_type {
@@ -2528,7 +2569,8 @@ impl Inserter {
             AutoCreateTableType::Trace { .. } => {}
         }
 
-        for index in created_table_requests {
+        // Only auto-create eligible requests enter this loop.
+        for (index, _, _) in pending_create_requests {
             let req = &mut requests.inserts[index];
             let table = created_tables
                 .get(&req.table_name)
@@ -2543,9 +2585,7 @@ impl Inserter {
             }
             // Metric path: convert the rows once, to the unit of the table that
             // exists after the CREATE.
-            if matches!(auto_create_table_type, AutoCreateTableType::Logical(_))
-                && let Some(target_unit) = table_time_index_unit(table)
-            {
+            if align_timestamp && let Some(target_unit) = table_time_index_unit(table) {
                 convert_rows_time_unit(rows, target_unit)?;
             }
             accommodate_existing_table_schema(
@@ -2560,13 +2600,23 @@ impl Inserter {
                 ctx,
                 auto_create_table_type.alter_existing(),
             )? {
-                merge_alter_table_expr(&mut alter_tables, alter_expr);
+                validate::merge_alter_table_expr(&mut alter_tables, alter_expr)?;
+                alter_infos.insert(req.table_name.clone(), table.table_info());
                 need_refresh_table_infos.insert((
                     catalog.to_string(),
                     schema.clone(),
                     req.table_name.clone(),
                 ));
             }
+            existing_table_requests.push((index, table.clone(), can_alter(&req.table_name)));
+        }
+        if !alter_tables.is_empty() && !existing_table_requests.is_empty() {
+            validate_pending_ddl(
+                requests,
+                &existing_table_requests,
+                &alter_tables,
+                &alter_infos,
+            )?;
         }
         for table in created_tables.into_values() {
             let table_info = table.table_info();
@@ -3246,30 +3296,30 @@ fn accommodate_existing_table_schema(
     Ok(())
 }
 
-/// Merges `alter_expr` into the pending ALTER of the same table, so each table
-/// gets one `AddColumns`. An ALTER LOGICAL TABLES procedure reads the metadata
-/// of each table once and fails on a second ALTER of the same table.
-fn merge_alter_table_expr(alter_tables: &mut Vec<AlterTableExpr>, alter_expr: AlterTableExpr) {
-    let pending = alter_tables
-        .iter_mut()
-        .find(|pending| pending.table_name == alter_expr.table_name)
-        .and_then(|pending| pending.kind.as_mut());
-    if let Some(Kind::AddColumns(pending)) = pending
-        && let Some(Kind::AddColumns(add_columns)) = alter_expr.kind
-    {
-        for add_column in add_columns.add_columns {
-            let name = add_column.column_def.as_ref().map(|def| &def.name);
-            if !pending
-                .add_columns
-                .iter()
-                .any(|column| column.column_def.as_ref().map(|def| &def.name) == name)
-            {
-                pending.add_columns.push(add_column);
-            }
-        }
-    } else {
-        alter_tables.push(alter_expr);
+fn validate_pending_ddl(
+    requests: &RowInsertRequests,
+    existing_table_requests: &[(usize, TableRef, bool)],
+    alters: &[AlterTableExpr],
+    alter_infos: &HashMap<String, TableInfoRef>,
+) -> Result<()> {
+    for (index, table, can_alter) in existing_table_requests {
+        let rows = requests.inserts[*index]
+            .rows
+            .as_ref()
+            .context(InvalidInsertRequestSnafu {
+                reason: "missing insert rows",
+            })?;
+        validate::validate_rows_for_existing_table(rows, &table.table_info(), *can_alter)?;
     }
+    for alter in alters {
+        let info = alter_infos
+            .get(&alter.table_name)
+            .context(TableNotFoundSnafu {
+                table_name: &alter.table_name,
+            })?;
+        ddl::verify_alter(info.table_id(), info.clone(), alter.clone())?;
+    }
+    Ok(())
 }
 
 fn single_request_field_column(request_schema: &[ColumnSchema]) -> Option<&ColumnSchema> {

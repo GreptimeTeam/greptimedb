@@ -505,47 +505,57 @@ fn resolve_schema(
     schema_info: &mut SchemaInfo,
 ) -> Result<()> {
     if let Some(index) = index {
-        let column_type = &mut schema_info.schema[index].column_schema.data_type;
-        match (column_type, value_type) {
-            (column_type, value_type) if column_type == value_type => Ok(()),
-            // Auto-transformed arrays and objects use JSONB-encoded binary values.
-            (ConcreteDataType::Json(json_type), ConcreteDataType::Binary(_))
-                if !json_type.is_json2() =>
-            {
-                Ok(())
-            }
-            (ConcreteDataType::Json(column_type), ConcreteDataType::Json(value_type))
-                if column_type.is_json2() && value_type.is_json2() =>
-            {
-                Ok(())
-            }
-            (column_type, value_type) => IdentifyPipelineColumnTypeMismatchSnafu {
-                column,
-                expected: column_type.to_string(),
-                actual: value_type.to_string(),
-            }
-            .fail(),
-        }
+        let column_type = &schema_info.schema[index].column_schema.data_type;
+        return ensure_column_type_compatible(column, column_type, value_type);
+    }
+
+    let metadata = if let Some(existing) = schema_info.find_column_schema_in_table(column) {
+        ensure_column_type_compatible(column, &existing.column_schema.data_type, value_type)?;
+        existing
     } else {
-        let column_schema = schema_info
-            .find_column_schema_in_table(column)
-            .unwrap_or_else(|| {
-                let semantic_type = decide_semantic(pipeline_context, column);
-                let column_schema = datatypes::schema::ColumnSchema::new(
-                    column,
-                    value_type.clone(),
-                    semantic_type != SemanticType::Timestamp,
-                );
-                ColumnMetadata {
-                    column_schema,
-                    semantic_type,
-                    json_settings: OnceCell::new(),
-                }
-            });
-        let key = column.to_string();
-        schema_info.schema.push(column_schema);
-        schema_info.index.insert(key, schema_info.schema.len() - 1);
-        Ok(())
+        let semantic_type = decide_semantic(pipeline_context, column);
+        let column_schema = datatypes::schema::ColumnSchema::new(
+            column,
+            value_type.clone(),
+            semantic_type != SemanticType::Timestamp,
+        );
+        ColumnMetadata {
+            column_schema,
+            semantic_type,
+            json_settings: OnceCell::new(),
+        }
+    };
+    schema_info
+        .index
+        .insert(column.to_string(), schema_info.schema.len());
+    schema_info.schema.push(metadata);
+    Ok(())
+}
+
+fn ensure_column_type_compatible(
+    column: &str,
+    column_type: &ConcreteDataType,
+    value_type: &ConcreteDataType,
+) -> Result<()> {
+    match (column_type, value_type) {
+        (column_type, value_type) if column_type == value_type => Ok(()),
+        // Auto-transformed arrays and objects use JSONB-encoded binary values.
+        (ConcreteDataType::Json(json_type), ConcreteDataType::Binary(_))
+            if !json_type.is_json2() =>
+        {
+            Ok(())
+        }
+        (ConcreteDataType::Json(column_type), ConcreteDataType::Json(value_type))
+            if column_type.is_json2() && value_type.is_json2() =>
+        {
+            Ok(())
+        }
+        (column_type, value_type) => IdentifyPipelineColumnTypeMismatchSnafu {
+            column,
+            expected: column_type.to_string(),
+            actual: value_type.to_string(),
+        }
+        .fail(),
     }
 }
 
@@ -673,18 +683,25 @@ pub(crate) fn values_to_row(
 
     let values = values.into_object().context(ValueMustBeMapSnafu)?;
 
+    let prev_schema_len = schema_info.schema.len();
     for (column_name, value) in values {
         if need_calc_ts && column_name.as_str() == ts_column_name {
             continue;
         }
 
-        resolve_value(
+        if let Err(err) = resolve_value(
             value,
             column_name.into(),
             &mut row,
             schema_info,
             pipeline_ctx,
-        )?;
+        ) {
+            // A skipped row must not contribute columns to subsequent rows.
+            for column in schema_info.schema.drain(prev_schema_len..) {
+                schema_info.index.remove(&column.column_schema.name);
+            }
+            return Err(err);
+        }
     }
     Ok(Row { values: row })
 }
@@ -871,11 +888,13 @@ fn vrl_value_to_jsonb_value<'a>(value: &'a VrlValue) -> jsonb::Value<'a> {
 
 fn identity_pipeline_inner(
     pipeline_maps: Vec<VrlValue>,
+    table: Option<Arc<table::Table>>,
     pipeline_ctx: &PipelineContext<'_>,
     max_nested_levels: usize,
 ) -> Result<(SchemaInfo, HashMap<ContextOpt, Vec<Row>>)> {
     let skip_error = pipeline_ctx.pipeline_param.skip_error();
     let mut schema_info = SchemaInfo::default();
+    schema_info.set_table(table);
     let custom_ts = pipeline_ctx.pipeline_definition.get_custom_ts();
 
     // set time index column schema first
@@ -941,7 +960,7 @@ fn identity_pipeline_inner(
 
 /// Identity pipeline for Greptime
 /// This pipeline will convert the input JSON array to Greptime Rows
-/// params table is used to set the semantic type of the row key column to Tag
+/// Existing columns use the catalog datatype and semantic type during row conversion.
 /// 1. The pipeline will add a default timestamp column to the schema
 /// 2. The pipeline not resolve NULL value
 /// 3. The pipeline assumes that the json format is fixed
@@ -954,29 +973,73 @@ pub fn identity_pipeline(
 ) -> Result<HashMap<ContextOpt, Rows>> {
     let max_nested_levels = pipeline_ctx.pipeline_param.max_nested_levels();
 
-    let (mut schema, opt_map) = identity_pipeline_inner(array, pipeline_ctx, max_nested_levels)?;
-    if let Some(table) = table {
-        let table_info = table.table_info();
-        for tag_name in table_info.meta.row_key_column_names() {
-            if let Some(index) = schema.index.get(tag_name) {
-                schema.schema[*index].semantic_type = SemanticType::Tag;
-            }
+    let (schema, opt_map) = identity_pipeline_inner(array, table, pipeline_ctx, max_nested_levels)?;
+    let column_schemas = schema.column_schemas()?;
+    if opt_map.len() <= 1 {
+        let mut result = HashMap::new();
+        if let Some((opt, rows)) = opt_map.into_iter().next() {
+            result.insert(
+                opt,
+                Rows {
+                    schema: column_schemas,
+                    rows,
+                },
+            );
         }
+        return Ok(result);
     }
 
-    let column_schemas = schema.column_schemas()?;
     Ok(opt_map
         .into_iter()
         .map(|(opt, rows)| {
             (
                 opt,
-                Rows {
-                    schema: column_schemas.clone(),
-                    rows,
-                },
+                project_rows_to_populated_columns(&column_schemas, rows, 1),
             )
         })
-        .collect::<HashMap<ContextOpt, Rows>>())
+        .collect())
+}
+
+/// Keeps declared columns and inferred columns populated in this destination group.
+/// Short rows are padded to account for columns inferred from later rows.
+pub fn project_rows_to_populated_columns(
+    column_schemas: &[ColumnSchema],
+    mut rows: Vec<Row>,
+    base_column_count: usize,
+) -> Rows {
+    let column_count = column_schemas.len();
+    for row in &mut rows {
+        assert!(
+            column_count >= row.values.len(),
+            "column_count: {}, row.values.len(): {}",
+            column_count,
+            row.values.len()
+        );
+        row.values.resize(column_count, GreptimeValue::default());
+    }
+
+    let mut schema = Vec::with_capacity(column_count);
+    for (index, column) in column_schemas.iter().enumerate() {
+        if index >= base_column_count
+            && !rows
+                .iter()
+                .any(|row| row.values[index].value_data.is_some())
+        {
+            continue;
+        }
+        if index != schema.len() {
+            for row in &mut rows {
+                row.values[schema.len()] = std::mem::take(&mut row.values[index]);
+            }
+        }
+        schema.push(column.clone());
+    }
+    if schema.len() < column_count {
+        for row in &mut rows {
+            row.values.truncate(schema.len());
+        }
+    }
+    Rows { schema, rows }
 }
 
 /// Consumes the JSON object and consumes it into a single-level object.
@@ -1393,6 +1456,7 @@ table_suffix: _${device}
 
             let rows = identity_pipeline_inner(
                 array.iter().map(|v| v.into()).collect(),
+                None,
                 &pipeline_ctx,
                 pipeline_ctx.pipeline_param.max_nested_levels(),
             )
@@ -1518,6 +1582,136 @@ table_suffix: _${device}
             let flattened_object = flatten_object(input, max_depth).ok();
             assert_eq!(flattened_object, expected);
         }
+    }
+
+    #[test]
+    fn test_skipped_rows_do_not_extend_schema() {
+        let params = GreptimePipelineParams::from_params(Some("skip_error=true"));
+        let definition = PipelineDefinition::GreptimeIdentityPipeline(None);
+        let ctx = PipelineContext::new(&definition, &params, Channel::Unknown);
+        let input = vec![
+            serde_json::json!({"status": "ok"}).into(),
+            serde_json::json!({"leaked": 1, "status": 500}).into(),
+            serde_json::json!({"status": "done"}).into(),
+        ];
+        let rows = identity_pipeline(input, None, &ctx).unwrap();
+        let rows = &rows[&ContextOpt::default()];
+        assert_eq!(rows.rows.len(), 2);
+        assert_eq!(rows.schema.len(), 2);
+        assert_eq!(rows.schema[1].column_name, "status");
+
+        let string =
+            |name| DatatypeColumnSchema::new(name, ConcreteDataType::string_datatype(), true);
+        let schema = Schema::new(vec![string("host"), string("status")]);
+        let table = MemTable::table("events", RecordBatch::new_empty(Arc::new(schema)));
+        let input = vec![
+            serde_json::json!({"status":"ok","fresh":1}).into(),
+            serde_json::json!({"host":"a","status":500}).into(),
+            serde_json::json!({"host":42}).into(),
+            serde_json::json!({"host":"b"}).into(),
+        ];
+        let groups = identity_pipeline(input, Some(table.clone()), &ctx).unwrap();
+        let rows = &groups[&ContextOpt::default()];
+        assert_eq!(rows.rows.len(), 2);
+        let check = |row: usize, name, datatype, value: ValueData| {
+            let idx = rows
+                .schema
+                .iter()
+                .position(|c| c.column_name == name)
+                .unwrap();
+            assert_eq!(rows.schema[idx].datatype(), datatype);
+            assert_eq!(rows.rows[row].values[idx].value_data, Some(value));
+        };
+        check(0, "fresh", ColumnDataType::Int64, ValueData::I64Value(1));
+        check(
+            1,
+            "host",
+            ColumnDataType::String,
+            ValueData::StringValue("b".into()),
+        );
+
+        let pipeline = parse(&Content::Yaml(
+            r#"
+version: 2
+transform:
+  - field: ts
+    type: epoch, ms
+    index: timestamp
+"#,
+        ))
+        .unwrap();
+        let (pipeline, mut schema, definition, _) = setup_pipeline!(pipeline);
+        let ctx = PipelineContext::new(&definition, &params, Channel::Unknown);
+        schema.set_table(Some(table));
+        let input = serde_json::json!([
+            {"ts": 1, "leaked": 1, "status": 500},
+            {"ts": 2, "status": "ok"}
+        ]);
+        let output = pipeline
+            .exec_mut(input.into(), &ctx, &mut schema)
+            .unwrap()
+            .into_transformed()
+            .unwrap();
+        assert_eq!(output.len(), 1);
+        assert_eq!(schema.schema.len(), 2);
+        assert!(!schema.index.contains_key("leaked"));
+        assert_eq!(schema.index["status"], 1);
+    }
+
+    #[test]
+    fn test_identity_pipeline_projects_contexts() {
+        use table::dist_table::DistTable;
+        use table::metadata::{TableInfoBuilder, TableMetaBuilder};
+
+        let meta = TableMetaBuilder::empty()
+            .schema(Arc::new(Schema::new(vec![DatatypeColumnSchema::new(
+                "host",
+                ConcreteDataType::string_datatype(),
+                true,
+            )])))
+            .primary_key_indices(vec![0])
+            .engine("mito")
+            .next_column_id(1)
+            .build()
+            .unwrap();
+        let info = TableInfoBuilder::default()
+            .name("events")
+            .meta(meta)
+            .build()
+            .unwrap();
+        let table = DistTable::table(Arc::new(info));
+        let params = GreptimePipelineParams::default();
+        let definition = PipelineDefinition::GreptimeIdentityPipeline(None);
+        let ctx = PipelineContext::new(&definition, &params, Channel::Unknown);
+        let input = vec![
+            serde_json::json!({"host": "a"}).into(),
+            serde_json::json!({"greptime_auto_create_table": "false", "other": 7}).into(),
+            serde_json::json!({"host": "b", "late": 42}).into(),
+        ];
+        let mut groups = identity_pipeline(input, Some(table), &ctx).unwrap();
+        let main = groups.remove(&ContextOpt::default()).unwrap();
+        assert_eq!(main.schema.len(), 3);
+        assert_eq!(main.schema[1].column_name, "host");
+        assert_eq!(main.schema[1].semantic_type(), SemanticType::Tag);
+        assert_eq!(main.schema[2].column_name, "late");
+        assert_eq!(main.rows[0].values[2].value_data, None);
+        assert_eq!(
+            main.rows[1].values[2].value_data,
+            Some(ValueData::I64Value(42))
+        );
+        let other = groups.into_values().next().unwrap();
+        assert_eq!(other.schema.len(), 2);
+        assert_eq!(other.schema[1].column_name, "other");
+        assert_eq!(
+            other.rows[0].values[1].value_data,
+            Some(ValueData::I64Value(7))
+        );
+
+        let conflict = vec![
+            serde_json::json!({"host": "a"}).into(),
+            serde_json::json!({"greptime_auto_create_table": "false", "host": 1}).into(),
+        ];
+        assert!(identity_pipeline(conflict, None, &ctx).is_err());
     }
 
     #[test]
