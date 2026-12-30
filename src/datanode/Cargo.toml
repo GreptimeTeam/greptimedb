@@ -79,6 +79,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 cache.workspace = true
+catalog = { workspace = true, features = ["testing"] }
 common-meta = { workspace = true, features = ["testing"] }
 common-query.workspace = true
 common-test-util.workspace = true

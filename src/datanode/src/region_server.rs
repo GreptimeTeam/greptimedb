@@ -2867,6 +2867,133 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_mito_scan_sequence_binding_splits_one_region() {
+        use datafusion::arrow::array::{Float64Array, Int64Array};
+        use datafusion::datasource::DefaultTableSource;
+        use datafusion_expr::{LogicalPlanBuilder, col, lit};
+        use mito2::test_util::{flush_region, put_rows};
+        use query::QueryEngineFactory;
+        use query::options::QueryOptions;
+        use query::scan_sequence_binding::{
+            RegionSeqs, ScanSequenceParams, bind_sequence_scans, identify_sequence_scans,
+        };
+        use store_api::storage::ReplicaRequirement;
+
+        let mut env = TestEnv::with_prefix("mito_scan_sequence_binding").await;
+        let mito = Arc::new(env.create_engine(MitoConfig::default()).await);
+        let region = RegionId::new(1024, 1);
+        let create = CreateRequestBuilder::new()
+            .insert_option("append_mode", "true")
+            .insert_option("preserve_row_sequence", "true")
+            .build();
+        let schema = rows_schema(&create);
+        mito.handle_request(region, RegionRequest::Create(create))
+            .await
+            .unwrap();
+        // Sequence i + 1 carries field value i. Both sides of C=3 occur in
+        // the SST, and the memtable straddles the frozen snapshot H=7.
+        for (start, end) in [(0, 5), (5, 9)] {
+            put_rows(
+                &mito,
+                region,
+                Rows {
+                    schema: schema.clone(),
+                    rows: build_rows(start, end),
+                },
+            )
+            .await;
+            if end == 5 {
+                flush_region(&mito, region, None).await;
+            }
+        }
+        let ctx = Arc::new(
+            QueryContextBuilder::default()
+                .set_extension(FLOW_RETURN_REGION_SEQ.to_string(), "true".into())
+                .build(),
+        );
+        ctx.set_snapshot(region.as_u64(), 7);
+        let provider = DummyTableProviderFactory
+            .create_table_provider(
+                region,
+                mito.clone(),
+                Some(ctx.clone()),
+                ReplicaRequirement::Leader,
+            )
+            .await
+            .unwrap();
+        let source = Arc::new(DefaultTableSource::new(Arc::new(provider)));
+        let branch = |role: i64| {
+            LogicalPlanBuilder::scan("source", source.clone(), None)
+                .unwrap()
+                .project(vec![lit(role).alias("role"), col("field_0")])
+                .unwrap()
+        };
+        let plan = branch(0)
+            .union(branch(1).build().unwrap())
+            .unwrap()
+            .build()
+            .unwrap();
+        let (plan, layout) = identify_sequence_scans(plan).unwrap();
+        assert_eq!(layout.len(), 2);
+        let bounds = |seq| RegionSeqs::from([(region.as_u64(), seq)]);
+        let mut prefix = ScanSequenceParams::new(layout[0].scan_id(), bounds(0));
+        prefix.upper_seqs = Some(bounds(3));
+        let delta = ScanSequenceParams::new(layout[1].scan_id(), bounds(3));
+        let plan = bind_sequence_scans(plan, vec![prefix, delta]).unwrap();
+        let engine = QueryEngineFactory::new(
+            ::catalog::memory::new_memory_catalog_manager().unwrap(),
+            None,
+            None,
+            None,
+            None,
+            false,
+            QueryOptions::default(),
+        )
+        .query_engine();
+        let output = engine.execute(plan, ctx).await.unwrap();
+        let OutputData::Stream(mut stream) = output.data else {
+            panic!("expected a stream")
+        };
+        let mut actual = Vec::new();
+        while let Some(batch) = stream.next().await {
+            let batch = batch.unwrap();
+            let roles = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            let values = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .unwrap();
+            for i in 0..batch.num_rows() {
+                actual.push((roles.value(i), values.value(i)));
+            }
+        }
+        actual.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!(
+            actual,
+            vec![
+                (0, 0.),
+                (0, 1.),
+                (0, 2.),
+                (1, 3.),
+                (1, 4.),
+                (1, 5.),
+                (1, 6.)
+            ]
+        );
+        let proofs = stream.metrics().unwrap().scan_region_watermarks;
+        assert_eq!(proofs.len(), 2);
+        for (proof, (scan, upper)) in proofs.iter().zip(layout.iter().zip([3, 7])) {
+            assert_eq!(proof.scan_id, scan.scan_id());
+            assert_eq!(proof.region_id, region.as_u64());
+            assert_eq!(proof.watermark, Some(upper));
+        }
+    }
+
+    #[tokio::test]
     async fn test_region_watermark_stream_only_sets_terminal_metrics() {
         let schema = Arc::new(Schema::new(vec![ColumnSchema::new(
             "v",
