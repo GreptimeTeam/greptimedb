@@ -296,6 +296,7 @@ impl WriteRequest {
                     ValueData::TimestampSecondValue(value)
                     | ValueData::TimestampMillisecondValue(value)
                     | ValueData::TimestampMicrosecondValue(value)
+                    | ValueData::DatetimeValue(value)
                     | ValueData::TimestampNanosecondValue(value),
                 ) if !fits_time_partition(value) => Some(value),
                 _ => None,
