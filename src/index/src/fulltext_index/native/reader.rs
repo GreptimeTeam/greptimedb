@@ -157,39 +157,32 @@ impl<'p> Phrase<'p> {
             return Ok(Parsed::Undecided);
         }
         let offset = |word: &str| word.as_ptr() as usize - phrase.as_ptr() as usize;
-        let overlaps: Vec<bool> = words
-            .windows(2)
-            .map(|pair| offset(pair[1]) < offset(pair[0]) + pair[0].len())
-            .collect();
-        let gaps: Vec<&str> = words
-            .windows(2)
-            .zip(&overlaps)
-            .map(|(pair, &overlap)| match overlap {
-                true => "",
-                false => &phrase[offset(pair[0]) + pair[0].len()..offset(pair[1])],
-            })
-            .collect();
         let separator_ids = index
             .separator_ids()
             .ok_or_else(|| invalid("duplicate separator"))?;
-        let mut separators = Some(Vec::with_capacity(gaps.len()));
-        for (gap, overlap) in gaps.iter().zip(overlaps) {
-            if overlap {
-                if let Some(separators) = &mut separators {
-                    separators.push(SEPARATOR_OVERLAP);
-                }
-                continue;
-            }
-            match separator_ids.get(gap.as_bytes()) {
-                Some(&id) => {
-                    if let Some(separators) = &mut separators {
-                        separators.push(id);
+        let mut gaps = Vec::with_capacity(words.len() - 1);
+        let mut separators = Some(Vec::with_capacity(words.len() - 1));
+        for pair in words.windows(2) {
+            let (end, next) = (offset(pair[0]) + pair[0].len(), offset(pair[1]));
+            let (gap, id) = if next < end {
+                ("", SEPARATOR_OVERLAP)
+            } else {
+                let gap = &phrase[end..next];
+                match separator_ids.get(gap.as_bytes()) {
+                    Some(&id) => (gap, id),
+                    // A separator that was dropped may be one missing from the
+                    // dictionary.
+                    None if index.has_unknown => {
+                        gaps.push(gap);
+                        separators = None;
+                        continue;
                     }
+                    None => return Ok(Parsed::NoRows),
                 }
-                // A separator that was dropped may be one missing from the
-                // dictionary.
-                None if index.has_unknown => separators = None,
-                None => return Ok(Parsed::NoRows),
+            };
+            gaps.push(gap);
+            if let Some(separators) = &mut separators {
+                separators.push(id);
             }
         }
         let mut distinct = Vec::with_capacity(words.len());

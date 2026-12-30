@@ -22,7 +22,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use common_base::range_read::{Metadata, RangeReader};
 use common_base::term_token::{
-    CharClass, classify_char, extract_like_probes, extract_regex_probes, extract_term_probes,
+    extract_like_probes, extract_regex_probes, extract_term_probes, tokenize,
 };
 use common_telemetry::{tracing, warn};
 use datatypes::schema::{FulltextBackend, FulltextOptions};
@@ -30,7 +30,7 @@ use index::bloom_filter::applier::{BloomFilterApplier, InListPredicate};
 use index::bloom_filter::reader::{BloomFilterReadMetrics, BloomFilterReaderImpl};
 use index::fulltext_index::Config;
 use index::fulltext_index::error::{Error as IndexError, Result as IndexResult};
-use index::fulltext_index::native::{NativeIndexReader, is_indexed_term};
+use index::fulltext_index::native::{NativeIndexReader, has_whole_edge_tokens, is_indexed_term};
 use index::target::IndexTarget;
 use object_store::ObjectStore;
 use puffin::puffin_manager::cache::PuffinMetadataCacheRef;
@@ -1028,12 +1028,7 @@ impl IndexSource {
 /// rather than a phrase: ASCII alphanumerics, or two Han characters, which
 /// `matches_term` finds as a substring wherever the index has their bigram.
 pub(crate) fn is_native_token(term: &str) -> bool {
-    let han = |c: Option<char>| c.is_some_and(|c| classify_char(c) == CharClass::Han);
-    let mut chars = term.chars();
-    if han(chars.next()) && han(chars.next()) && chars.next().is_none() {
-        return true;
-    }
-    term.bytes().all(|b| b.is_ascii_alphanumeric())
+    has_whole_edge_tokens(term) && tokenize(term).len() == 1
 }
 
 #[cfg(test)]
