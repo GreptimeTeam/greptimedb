@@ -30,7 +30,6 @@ use common_query::prelude::{GREPTIME_TEMPORALITY_DELTA, OTLP_AGGREGATION_TEMPORA
 use common_query::prometheus::PROMETHEUS_STALE_NAN_BITS;
 use common_query::{Output, OutputData};
 use common_recordbatch::util::collect_batches;
-use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::physical_plan::coop::CooperativeExec;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datatypes::arrow::array::{
@@ -3335,7 +3334,12 @@ async fn native_promql_tql_flow_matches_the_sink_table_impl() {
                 })
                 .collect::<Vec<_>>();
             // Rows are compared as a set: a sink table returns them in no fixed order.
-            let mut lines = canonical_rows(&batches);
+            let mut lines = datatypes::arrow::util::pretty::pretty_format_batches(&batches)
+                .unwrap()
+                .to_string()
+                .lines()
+                .map(str::to_string)
+                .collect::<Vec<_>>();
             lines.sort();
             lines.join("\n")
         }
@@ -3448,19 +3452,9 @@ async fn native_promql_tql_flow_matches_the_sink_table_impl() {
             execute_all(&instance, &format!("DROP FLOW {flow}"), QueryContext::arc()).await;
         }
         let rows = &sinks[0].1;
-        assert!(
-            rows.lines()
-                .any(|row| row.split('|').any(|cell| cell == "sensor=s1")),
-            "{name}: {rows}"
-        );
+        assert!(rows.contains("| s1 "), "{name}: {rows}");
         if ["avg", "ratio", "partitioned"].contains(&name) {
-            assert!(
-                rows.lines()
-                    .filter_map(|row| row.rsplit_once("value="))
-                    .filter_map(|(_, value)| value.parse::<f64>().ok())
-                    .any(|value| (value - 10.0).abs() < 1e-9),
-                "{name}: {rows}"
-            );
+            assert!(rows.contains("| 10.0 "), "{name}: {rows}");
         }
         let (legacy_desc, legacy_rows) = &sinks[0];
         let (native_desc, native_rows) = &sinks[1];
@@ -3470,11 +3464,11 @@ async fn native_promql_tql_flow_matches_the_sink_table_impl() {
         );
         assert_eq!(
             legacy_desc, native_desc,
-            "{name}: the native sink must use the existing relation schema"
+            "{name}: the native sink must declare the existing relation's columns, in its order"
         );
         assert_eq!(
             legacy_rows, native_rows,
-            "{name}: the two routes answer the same labels and values\nlegacy:\n{legacy_rows}\nnative:\n{native_rows}"
+            "{name}: the two routes answer the same rows\nlegacy:\n{legacy_rows}\nnative:\n{native_rows}"
         );
     }
     standalone
@@ -3482,46 +3476,6 @@ async fn native_promql_tql_flow_matches_the_sink_table_impl() {
         .stop_flow_consistent_check_task()
         .await
         .unwrap();
-}
-
-fn canonical_rows(batches: &[datatypes::arrow::array::RecordBatch]) -> Vec<String> {
-    batches
-        .iter()
-        .flat_map(|batch| {
-            let schema = batch.schema();
-            let keep: Vec<usize> = (0..batch.num_columns())
-                .filter(|index| {
-                    let field = schema.field(*index);
-                    field.name() != "__name__" && !field.data_type().is_numeric()
-                })
-                .collect();
-            let value: Vec<usize> = (0..batch.num_columns())
-                .filter(|index| schema.field(*index).data_type().is_numeric())
-                .collect();
-            (0..batch.num_rows()).map(move |row| {
-                let mut parts: Vec<String> = keep
-                    .iter()
-                    .map(|index| {
-                        let column = batch.column(*index);
-                        format!(
-                            "{}={}",
-                            schema.field(*index).name(),
-                            array_value_to_string(column, row).unwrap_or_default()
-                        )
-                    })
-                    .collect();
-                parts.sort();
-                parts.extend(value.iter().map(|index| {
-                    let column = batch.column(*index);
-                    format!(
-                        "value={}",
-                        array_value_to_string(column, row).unwrap_or_default()
-                    )
-                }));
-                parts.join("|")
-            })
-        })
-        .collect()
 }
 
 #[test]
@@ -3582,6 +3536,27 @@ async fn native_promql_tql_flow_sink_takes_the_route_it_was_created_with_impl() 
              TQL EVAL (now() - '1m'::interval, now(), '5s') count_values(\"code\", route_src)"
         )
     };
+    // The rows a flush wrote: without the time index, since each flush evaluates at its own
+    // `now()` and so lands on its own steps.
+    let sink_rows = |table: &str| {
+        let instance = instance.clone();
+        let table = table.to_string();
+        async move {
+            let output = instance
+                .do_query(&format!("SELECT * FROM {table}"), QueryContext::arc())
+                .await
+                .remove(0)
+                .unwrap();
+            let (_, rows) = native_labelled_rows(output).await;
+            let mut rows = rows
+                .into_iter()
+                .map(|(_, labels, value)| (labels, value))
+                .collect::<Vec<_>>();
+            rows.sort_by(|left, right| left.0.cmp(&right.0).then(left.1.total_cmp(&right.1)));
+            rows.dedup();
+            rows
+        }
+    };
 
     execute_all(
         &instance,
@@ -3597,8 +3572,8 @@ async fn native_promql_tql_flow_sink_takes_the_route_it_was_created_with_impl() 
         .collect::<Vec<_>>();
     let value = columns
         .iter()
-        .find(|columns| columns.get(1) == Some(&"count_values(\"code\", route_src)"))
-        .expect("native expression is the sink value column");
+        .find(|columns| columns.get(1) == Some(&"count(route_src.val)"))
+        .expect("the sink publishes the existing count column");
     assert_eq!(value.get(2), Some(&"Float64"), "{native_desc}");
     assert_eq!(value.get(6), Some(&"FIELD"), "{native_desc}");
     assert!(
@@ -3621,18 +3596,11 @@ async fn native_promql_tql_flow_sink_takes_the_route_it_was_created_with_impl() 
             .any(|node| node.name() == "FusedSeriesExec"),
         "count_values flow must run on the native route"
     );
-    let output = instance
-        .do_query("SELECT * FROM route_native_sink", QueryContext::arc())
-        .await
-        .remove(0)
-        .unwrap();
-    let (_, rows) = native_labelled_rows(output).await;
-    assert!(!rows.is_empty(), "the flow must write to its sink");
-    assert!(
-        rows.iter().all(|(_, labels, value)| {
-            labels == &BTreeMap::from([("code".to_string(), "1".to_string())]) && *value == 2.0
-        }),
-        "the flow counts both source series as code=1: {rows:?}"
+    let native_rows = sink_rows("route_native_sink").await;
+    assert_eq!(
+        vec![(BTreeMap::from([("code".to_string(), "1".to_string())]), 2.0)],
+        native_rows,
+        "the flow counts both source series as code=1"
     );
 
     for native in [false, true] {
@@ -3692,7 +3660,7 @@ async fn native_promql_tql_flow_sink_takes_the_route_it_was_created_with_impl() 
         );
     }
 
-    // Re-creating the same flow finds the sink it created and plans the same way.
+    // Re-creating the same flow finds the sink it created, plans the same way and keeps writing it.
     execute_all(
         &instance,
         "CREATE OR REPLACE FLOW route_native SINK TO route_native_sink EVAL INTERVAL '1m' AS \
@@ -3705,17 +3673,58 @@ async fn native_promql_tql_flow_sink_takes_the_route_it_was_created_with_impl() 
         native_desc, recreated_desc,
         "OR REPLACE keeps the sink the flow was created with"
     );
+    execute_all(
+        &instance,
+        "ADMIN FLUSH_FLOW('route_native')",
+        QueryContext::arc(),
+    )
+    .await;
+    assert_eq!(
+        native_rows,
+        sink_rows("route_native_sink").await,
+        "OR REPLACE keeps writing the existing sink"
+    );
 
+    // The same flow created on the existing route keeps its sink and flushes it from the existing
+    // plan: the flush runs, yet no fused node does.
     execute_all(
         &instance,
         &create("route_legacy", "route_legacy_sink"),
         native_query_context(false, 4),
     )
     .await;
+    observer.clear();
+    execute_all(
+        &instance,
+        "ADMIN FLUSH_FLOW('route_legacy')",
+        QueryContext::arc(),
+    )
+    .await;
+    let legacy_nodes = observed_physical_nodes(&observer);
+    assert!(
+        !legacy_nodes.is_empty(),
+        "the flush of a flow created on the existing route plans it"
+    );
+    assert!(
+        legacy_nodes
+            .iter()
+            .all(|node| node.name() != "FusedSeriesExec"),
+        "a flow created on the existing route keeps the existing plan:\n{}",
+        cte_native_observed_plan_trees(&observer)
+    );
     let legacy_desc = sql_output("DESC TABLE route_legacy_sink".to_string()).await;
     assert!(
         !legacy_desc.contains("__name__"),
         "a flow created on the existing route keeps its sink: {legacy_desc}"
+    );
+    assert_eq!(
+        native_desc, legacy_desc,
+        "both routes declare the sink's columns, names and order"
+    );
+    assert_eq!(
+        native_rows,
+        sink_rows("route_legacy_sink").await,
+        "both routes write the same labels and values"
     );
 
     standalone

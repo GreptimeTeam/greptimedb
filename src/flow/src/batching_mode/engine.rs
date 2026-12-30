@@ -52,9 +52,8 @@ use crate::batching_mode::frontend_client::FrontendClient;
 use crate::batching_mode::state::{DRAIN_ALL_WINDOWS, DirtyTimeWindows};
 use crate::batching_mode::task::{BatchingTask, TaskArgs};
 use crate::batching_mode::time_window::{TimeWindowExpr, find_time_window_expr};
-use crate::batching_mode::utils::{
-    METRIC_NAME_COLUMN, sql_to_df_plan_for_flow, sql_to_df_plan_for_sink,
-};
+use crate::batching_mode::utils::{sql_to_df_plan, sql_to_df_plan_for_sink};
+use crate::df_optimizer::apply_df_optimizer;
 use crate::engine::{FlowEngine, FlowStatProvider};
 use crate::error::{
     CreateFlowSnafu, DatafusionSnafu, ExternalSnafu, FlowAlreadyExistSnafu, FlowNotFoundSnafu,
@@ -639,7 +638,7 @@ impl BatchingEngine {
                 reason: "Query context is None".to_string(),
             }
         })?;
-        let mut query_ctx = Arc::new(query_ctx);
+        let query_ctx = Arc::new(query_ctx);
         let is_tql = is_tql(query_ctx.sql_dialect(), &sql)
             .map_err(BoxedError::new)
             .context(CreateFlowSnafu { sql: &sql })?;
@@ -678,7 +677,6 @@ impl BatchingEngine {
         let max_memory_bytes = Self::max_memory_bytes_for_flow_options(&flow_options)?;
 
         let mut source_table_names = Vec::with_capacity(2);
-        let mut source_has_metric_name_tag = false;
         for src_id in source_table_ids {
             // also check table option to see if ttl!=instant
             let table_name = get_table_name(self.table_meta.table_info_manager(), &src_id).await?;
@@ -699,13 +697,6 @@ impl BatchingEngine {
                 &table_info.table_info.meta.options.extra_options,
             )?;
 
-            let meta = &table_info.table_info.meta;
-            source_has_metric_name_tag |= meta.primary_key_indices.iter().any(|index| {
-                meta.schema
-                    .column_schemas()
-                    .get(*index)
-                    .is_some_and(|column| column.name == METRIC_NAME_COLUMN)
-            });
             source_table_names.push(table_name);
         }
 
@@ -725,37 +716,22 @@ impl BatchingEngine {
         } else {
             None
         };
-        if query_ctx
-            .extension(query::promql::planner::NATIVE_PROMQL_EXTENSION_KEY)
-            .is_none()
-            && let Some(sink) = &sink
-        {
-            let native = !source_has_metric_name_tag
-                && sink
-                    .schema()
-                    .column_schema_by_name(METRIC_NAME_COLUMN)
-                    .is_some();
-            let mut flow_ctx = query_ctx.as_ref().clone();
-            flow_ctx.set_extension(
-                query::promql::planner::NATIVE_PROMQL_EXTENSION_KEY,
-                native.to_string(),
-            );
-            query_ctx = Arc::new(flow_ctx);
-        }
-
+        // A flow created before its route was recorded carries no extension. Do not infer the
+        // route from the sink: a legacy `count_values("__name__", ...)` sink carries that column
+        // while a native `count_values("code", ...)` sink does not. Leaving the context untouched
+        // keeps an explicit route and otherwise lets the planner resolve the flownode default.
         let plan = if let Some(sink) = sink {
             sql_to_df_plan_for_sink(
                 query_ctx.clone(),
                 self.query_engine.clone(),
                 &sql,
                 &sink.schema(),
-                true,
             )
             .await?
         } else {
-            sql_to_df_plan_for_flow(query_ctx.clone(), self.query_engine.clone(), &sql, true)
-                .await?
+            sql_to_df_plan(query_ctx.clone(), self.query_engine.clone(), &sql, false).await?
         };
+        let plan = apply_df_optimizer(plan, &query_ctx).await?;
 
         if is_tql {
             self.check_is_tql_table(&plan, &query_ctx).await?;
@@ -1333,11 +1309,30 @@ mod tests {
     async fn new_test_engine_with_execution(
         execution_factory: Option<Arc<dyn crate::BatchingExecutionFactory>>,
     ) -> BatchingEngine {
+        new_test_engine_with_execution_and_options(execution_factory, None).await
+    }
+
+    async fn new_test_engine_with_execution_and_options(
+        execution_factory: Option<Arc<dyn crate::BatchingExecutionFactory>>,
+        query_options: Option<QueryOptions>,
+    ) -> BatchingEngine {
         let kv_backend = Arc::new(MemoryKvBackend::new());
         let table_meta = Arc::new(TableMetadataManager::new(kv_backend.clone()));
         table_meta.init().await.unwrap();
         let flow_meta = Arc::new(FlowMetadataManager::new(kv_backend));
-        let query_engine = create_test_query_engine();
+        let query_engine = match query_options {
+            Some(query_options) => query::QueryEngineFactory::new(
+                new_memory_catalog_manager().unwrap(),
+                None,
+                None,
+                None,
+                None,
+                false,
+                query_options,
+            )
+            .query_engine(),
+            None => create_test_query_engine(),
+        };
         let catalog_manager = query_engine.engine_state().catalog_manager().clone();
         let (frontend_client, _handler) =
             FrontendClient::from_empty_grpc_handler(QueryOptions::default());
@@ -2258,6 +2253,54 @@ GROUP BY l.number, time_window
         assert!(!engine.runtime.read().await.shutdown_txs.contains_key(&42));
     }
 
+    fn tql_ts_column() -> ColumnSchema {
+        ColumnSchema::new(
+            "ts",
+            ConcreteDataType::timestamp_millisecond_datatype(),
+            false,
+        )
+        .with_time_index(true)
+    }
+
+    fn tql_string_column(name: &str) -> ColumnSchema {
+        ColumnSchema::new(name, ConcreteDataType::string_datatype(), true)
+    }
+
+    fn tql_f64_column(name: &str) -> ColumnSchema {
+        ColumnSchema::new(name, ConcreteDataType::float64_datatype(), true)
+    }
+
+    fn test_execution_factory() -> Option<Arc<dyn crate::BatchingExecutionFactory>> {
+        Some(Arc::new(TestExecutionFactory {
+            entered: None,
+            release: None,
+            result: std::sync::Mutex::new(Some(Ok(Some(Arc::new(TestExecution {
+                manual_calls: Default::default(),
+                stops: Default::default(),
+            }))))),
+        }))
+    }
+
+    fn register_tql_table(
+        engine: &BatchingEngine,
+        table_id: TableId,
+        info: &table::metadata::TableInfo,
+    ) {
+        engine
+            .catalog_manager
+            .as_any()
+            .downcast_ref::<MemoryCatalogManager>()
+            .unwrap()
+            .register_table_sync(RegisterTableRequest {
+                catalog: "greptime".to_string(),
+                schema: "public".to_string(),
+                table_name: info.name.clone(),
+                table_id,
+                table: table::test_util::EmptyTable::from_table_info(info),
+            })
+            .unwrap();
+    }
+
     fn tql_flow_test_table_info(
         table_id: TableId,
         name: &str,
@@ -2284,21 +2327,23 @@ GROUP BY l.number, time_window
             .unwrap()
     }
 
+    /// A sink created by an older native flow carries `__name__`, but the flow recorded no route.
+    /// Recovery keeps the persisted context and lets the native engine default plan it instead of
+    /// rewriting a route into the task.
     #[tokio::test]
     async fn test_legacy_tql_flow_without_route_extension_recovers_against_native_sink() {
         const QUERY: &str = r#"label_replace(some_metric, "__name__", "same", "__name__", "(.*)")"#;
 
-        let engine = new_test_engine_with_execution(Some(Arc::new(TestExecutionFactory {
-            entered: None,
-            release: None,
-            result: std::sync::Mutex::new(Some(Ok(Some(Arc::new(TestExecution {
-                manual_calls: Default::default(),
-                stops: Default::default(),
-            }))))),
-        })))
+        let engine = new_test_engine_with_execution_and_options(
+            test_execution_factory(),
+            Some(QueryOptions {
+                experimental_native_promql: true,
+                ..Default::default()
+            }),
+        )
         .await;
         assert!(
-            !engine
+            engine
                 .query_engine()
                 .engine_state()
                 .experimental_native_promql()
@@ -2308,12 +2353,7 @@ GROUP BY l.number, time_window
             2048,
             "some_metric",
             vec![
-                ColumnSchema::new(
-                    "ts",
-                    ConcreteDataType::timestamp_millisecond_datatype(),
-                    false,
-                )
-                .with_time_index(true),
+                tql_ts_column(),
                 ColumnSchema::new("host", ConcreteDataType::string_datatype(), true),
                 ColumnSchema::new("val", ConcreteDataType::float64_datatype(), true),
             ],
@@ -2334,12 +2374,7 @@ GROUP BY l.number, time_window
             2049,
             "some_metric_sink",
             vec![
-                ColumnSchema::new(
-                    "ts",
-                    ConcreteDataType::timestamp_millisecond_datatype(),
-                    false,
-                )
-                .with_time_index(true),
+                tql_ts_column(),
                 ColumnSchema::new(QUERY, ConcreteDataType::float64_datatype(), true),
                 ColumnSchema::new("host", ConcreteDataType::string_datatype(), true),
                 ColumnSchema::new("__name__", ConcreteDataType::string_datatype(), true),
@@ -2348,22 +2383,8 @@ GROUP BY l.number, time_window
             vec![1],
         );
 
-        let catalog = engine
-            .catalog_manager
-            .as_any()
-            .downcast_ref::<MemoryCatalogManager>()
-            .unwrap();
-        for (table_id, info) in [(2048, source_info), (2049, sink_info)] {
-            catalog
-                .register_table_sync(RegisterTableRequest {
-                    catalog: "greptime".to_string(),
-                    schema: "public".to_string(),
-                    table_name: info.name.clone(),
-                    table_id,
-                    table: table::test_util::EmptyTable::from_table_info(&info),
-                })
-                .unwrap();
-        }
+        register_tql_table(&engine, 2048, &source_info);
+        register_tql_table(&engine, 2049, &sink_info);
 
         let query_ctx = QueryContext::arc();
         assert!(
@@ -2383,7 +2404,8 @@ GROUP BY l.number, time_window
         assert_eq!(
             task.query_context_snapshot()
                 .extension(query::promql::planner::NATIVE_PROMQL_EXTENSION_KEY),
-            Some("true")
+            None,
+            "recovery must not guess a route for a flow that recorded none"
         );
         task.validate_sink_table_schema(&engine.query_engine())
             .await
@@ -2391,6 +2413,119 @@ GROUP BY l.number, time_window
         engine.remove_flow_inner(12).await.unwrap();
     }
 
+    /// A restored flow with no recorded route keeps the persisted context: it must not guess one
+    /// from the sink. A legacy `count_values("__name__", ...)` sink carries `__name__`, while a
+    /// native `count_values("code", ...)` sink does not, so neither column decides the route. The
+    /// native case is the legacy-column sink this branch publishes; an older native sink with
+    /// expression-named columns has no marker and stays indistinguishable without a recorded route.
+    #[tokio::test]
+    async fn test_tql_flow_without_route_does_not_guess_the_route() {
+        struct Case {
+            native_default: bool,
+            sink: &'static str,
+            sink_columns: Vec<ColumnSchema>,
+            query: &'static str,
+        }
+
+        let cases = [
+            Case {
+                native_default: false,
+                sink: "named_label_sink",
+                sink_columns: vec![
+                    tql_f64_column("count(code_metric.val)"),
+                    tql_ts_column(),
+                    tql_string_column("__name__"),
+                ],
+                query: r#"TQL EVAL (0, 15, '5s') count_values("__name__", code_metric)"#,
+            },
+            Case {
+                native_default: true,
+                sink: "code_sink",
+                sink_columns: vec![
+                    tql_f64_column("count(code_metric.val)"),
+                    tql_ts_column(),
+                    tql_string_column("code"),
+                ],
+                query: r#"TQL EVAL (0, 15, '5s') count_values("code", code_metric)"#,
+            },
+        ];
+
+        for (index, case) in cases.into_iter().enumerate() {
+            let query_options = case.native_default.then(|| QueryOptions {
+                experimental_native_promql: true,
+                ..Default::default()
+            });
+            let engine =
+                new_test_engine_with_execution_and_options(test_execution_factory(), query_options)
+                    .await;
+            assert_eq!(
+                case.native_default,
+                engine
+                    .query_engine()
+                    .engine_state()
+                    .experimental_native_promql()
+            );
+
+            let source_id = 2050 + 2 * index as TableId;
+            let sink_id = source_id + 1;
+            let source_info = tql_flow_test_table_info(
+                source_id,
+                "code_metric",
+                vec![
+                    tql_ts_column(),
+                    tql_f64_column("val"),
+                    tql_string_column("code"),
+                ],
+                vec![2],
+                vec![1],
+            );
+            engine
+                .table_meta
+                .create_table_metadata(
+                    source_info.clone(),
+                    TableRouteValue::physical(vec![]),
+                    HashMap::new(),
+                )
+                .await
+                .unwrap();
+            let sink_info =
+                tql_flow_test_table_info(sink_id, case.sink, case.sink_columns, vec![2], vec![0]);
+            register_tql_table(&engine, source_id, &source_info);
+            register_tql_table(&engine, sink_id, &sink_info);
+
+            let flow_id = 20 + index as FlowId;
+            let mut args = flow_create_args(flow_id, case.sink);
+            args.sql = case.query.to_string();
+            args.source_table_ids = vec![source_id];
+            args.eval_interval = Some(300);
+            args.query_ctx = Some(QueryContext::arc().as_ref().clone());
+
+            assert_eq!(Some(flow_id), engine.create_flow_inner(args).await.unwrap());
+            let task = engine
+                .runtime
+                .read()
+                .await
+                .tasks
+                .get(&flow_id)
+                .cloned()
+                .unwrap();
+            assert_eq!(
+                task.query_context_snapshot()
+                    .extension(query::promql::planner::NATIVE_PROMQL_EXTENSION_KEY),
+                None,
+                "{}: the sink must not select a route",
+                case.sink
+            );
+            task.validate_sink_table_schema(&engine.query_engine())
+                .await
+                .unwrap();
+            engine.remove_flow_inner(flow_id).await.unwrap();
+        }
+    }
+
+    /// Recovery keeps the route already recorded in the persisted context and writes nothing when
+    /// none is recorded; an explicit request route still wins, even when the native planner refuses
+    /// the statement.
     #[tokio::test]
     async fn test_legacy_tql_flow_without_route_extension_recovers_against_existing_sink() {
         let engine = new_test_engine_with_execution(None).await;
@@ -2398,12 +2533,7 @@ GROUP BY l.number, time_window
             2048,
             "old_metric",
             vec![
-                ColumnSchema::new(
-                    "ts",
-                    ConcreteDataType::timestamp_millisecond_datatype(),
-                    false,
-                )
-                .with_time_index(true),
+                tql_ts_column(),
                 ColumnSchema::new("host", ConcreteDataType::string_datatype(), true),
                 ColumnSchema::new("val", ConcreteDataType::float64_datatype(), true),
             ],
@@ -2428,33 +2558,14 @@ GROUP BY l.number, time_window
                     ConcreteDataType::float64_datatype(),
                     true,
                 ),
-                ColumnSchema::new(
-                    "ts",
-                    ConcreteDataType::timestamp_millisecond_datatype(),
-                    false,
-                )
-                .with_time_index(true),
+                tql_ts_column(),
                 ColumnSchema::new("status_code", ConcreteDataType::string_datatype(), true),
             ],
             vec![2],
             vec![0],
         );
-        let catalog = engine
-            .catalog_manager
-            .as_any()
-            .downcast_ref::<MemoryCatalogManager>()
-            .unwrap();
-        for (table_id, info) in [(2048, source_info), (2049, sink_info)] {
-            catalog
-                .register_table_sync(RegisterTableRequest {
-                    catalog: "greptime".to_string(),
-                    schema: "public".to_string(),
-                    table_name: info.name.clone(),
-                    table_id,
-                    table: table::test_util::EmptyTable::from_table_info(&info),
-                })
-                .unwrap();
-        }
+        register_tql_table(&engine, 2048, &source_info);
+        register_tql_table(&engine, 2049, &sink_info);
         let query_ctx = QueryContext::arc();
         query_ctx
             .configuration_parameter()
@@ -2470,7 +2581,8 @@ GROUP BY l.number, time_window
         assert_eq!(
             task.query_context_snapshot()
                 .extension(query::promql::planner::NATIVE_PROMQL_EXTENSION_KEY),
-            Some("false")
+            None,
+            "the recorded session route must not be rewritten"
         );
         task.validate_sink_table_schema(&engine.query_engine())
             .await
@@ -2481,12 +2593,7 @@ GROUP BY l.number, time_window
             2050,
             "named_source",
             vec![
-                ColumnSchema::new(
-                    "ts",
-                    ConcreteDataType::timestamp_millisecond_datatype(),
-                    false,
-                )
-                .with_time_index(true),
+                tql_ts_column(),
                 ColumnSchema::new("__name__", ConcreteDataType::string_datatype(), true),
                 ColumnSchema::new("val", ConcreteDataType::float64_datatype(), true),
             ],
@@ -2507,39 +2614,29 @@ GROUP BY l.number, time_window
             "named_sink",
             vec![
                 ColumnSchema::new("__name__", ConcreteDataType::string_datatype(), true),
-                ColumnSchema::new(
-                    "ts",
-                    ConcreteDataType::timestamp_millisecond_datatype(),
-                    false,
-                )
-                .with_time_index(true),
+                tql_ts_column(),
                 ColumnSchema::new("val", ConcreteDataType::float64_datatype(), true),
             ],
             vec![0],
             vec![2],
         );
-        for (table_id, info) in [(2050, source_info), (2051, sink_info)] {
-            catalog
-                .register_table_sync(RegisterTableRequest {
-                    catalog: "greptime".to_string(),
-                    schema: "public".to_string(),
-                    table_name: info.name.clone(),
-                    table_id,
-                    table: table::test_util::EmptyTable::from_table_info(&info),
-                })
-                .unwrap();
-        }
+        register_tql_table(&engine, 2050, &source_info);
+        register_tql_table(&engine, 2051, &sink_info);
+        // No route at all: the flownode default (legacy here) plans the plain selector. A sink
+        // with `__name__` must not be read as a native request, and a source tag named `__name__`
+        // makes the native route refuse the statement, so this also guards against a false.
+        let no_route_ctx = QueryContext::arc();
         let mut args = flow_create_args(14, "named_sink");
         args.sql = "TQL EVAL (0, 15, '5s') named_source".to_string();
         args.source_table_ids = vec![2050];
         args.eval_interval = Some(300);
-        args.query_ctx = Some(query_ctx.as_ref().clone());
+        args.query_ctx = Some(no_route_ctx.as_ref().clone());
         assert_eq!(Some(14), engine.create_flow_inner(args).await.unwrap());
         let task = engine.runtime.read().await.tasks.get(&14).cloned().unwrap();
         assert_eq!(
             task.query_context_snapshot()
                 .extension(query::promql::planner::NATIVE_PROMQL_EXTENSION_KEY),
-            Some("false")
+            None
         );
         task.validate_sink_table_schema(&engine.query_engine())
             .await

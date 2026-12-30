@@ -39,7 +39,6 @@ use datafusion_expr::{
 };
 use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::{ColumnSchema, SchemaRef};
-use promql_parser::parser::{Expr as PromExpr, LabelModifier, token};
 use query::QueryEngineRef;
 use query::parser::{DEFAULT_LOOKBACK_STRING, PromQuery, QueryLanguageParser, QueryStatement};
 use session::context::QueryContextRef;
@@ -1043,145 +1042,35 @@ pub async fn sql_to_df_plan(
     }
 }
 
-/// Plans a flow's output with the relation schema whenever it can be published.
-pub async fn sql_to_df_plan_for_flow(
-    query_ctx: QueryContextRef,
-    engine: QueryEngineRef,
-    sql: &str,
-    optimize: bool,
-) -> Result<LogicalPlan, Error> {
-    let query_stmt = parse_flow_query(&query_ctx, sql)?;
-    let planner = engine.planner();
-    let plan = match planner.plan_relation(&query_stmt, query_ctx.clone()).await {
-        Ok(plan) => plan,
-        Err(err @ query::error::Error::NativeColumnsNotPublishable { .. }) => {
-            if !can_drop_metric_name(&query_stmt) {
-                return Err(BoxedError::new(err)).context(ExternalSnafu);
-            }
-            let plan = planner
-                .plan(&query_stmt, query_ctx.clone())
-                .await
-                .map_err(BoxedError::new)
-                .context(ExternalSnafu)?;
-            if !query::promql::planner::plan_is_native(&plan)
-                || !plan.schema().fields().iter().any(|field| {
-                    field.name() == METRIC_NAME_COLUMN
-                        && datatypes::schema::is_metric_name_field(field)
-                })
-            {
-                return Err(BoxedError::new(err)).context(ExternalSnafu);
-            }
-            let exprs = plan
-                .schema()
-                .iter()
-                .filter(|(_, field)| field.name() != METRIC_NAME_COLUMN)
-                .map(|(qualifier, field)| {
-                    Expr::Column(Column::new(qualifier.cloned(), field.name()))
-                })
-                .collect::<Vec<_>>();
-            LogicalPlanBuilder::from(plan)
-                .project(exprs)
-                .and_then(LogicalPlanBuilder::build)
-                .context(DatafusionSnafu {
-                    context: "Failed to remove the native PromQL metric-name column".to_string(),
-                })?
-        }
-        Err(err) => return Err(BoxedError::new(err)).context(ExternalSnafu),
-    };
-    if optimize {
-        apply_df_optimizer(plan, &query_ctx).await
-    } else {
-        Ok(plan)
-    }
-}
-
+/// The column the native PromQL route publishes each row's metric name under.
 pub(crate) const METRIC_NAME_COLUMN: &str = "__name__";
 
-fn can_drop_metric_name(query_stmt: &QueryStatement) -> bool {
-    let QueryStatement::Promql(eval, _) = query_stmt else {
-        return false;
-    };
-    let expr = strip_parens(&eval.expr);
-    let Some(tables) = sql::util::extract_tables_from_prom_expr_checked(expr) else {
-        return false;
-    };
-    if tables.count() != 1 {
-        return false;
-    }
-    is_count_values_without_metric_name(expr) || is_histogram_quantile_over_sum_by_le(expr)
-}
-
-fn strip_parens(mut expr: &PromExpr) -> &PromExpr {
-    while let PromExpr::Paren(paren) = expr {
-        expr = paren.expr.as_ref();
-    }
-    expr
-}
-
-fn is_count_values_without_metric_name(expr: &PromExpr) -> bool {
-    let PromExpr::Aggregate(aggregate) = expr else {
-        return false;
-    };
-    aggregate.op.id() == token::T_COUNT_VALUES
-        && matches!(
-            aggregate.param.as_deref(),
-            Some(PromExpr::StringLiteral(label)) if label.val != METRIC_NAME_COLUMN
-        )
-        && !matches!(
-            &aggregate.modifier,
-            Some(LabelModifier::Include(labels))
-                if labels.labels.iter().any(|label| label == METRIC_NAME_COLUMN)
-        )
-}
-
-/// The proven classic-histogram shape: `histogram_quantile(..., sum by (le, ...) (...))`.
+/// Plans `sql` unoptimized, to be written into a sink table with `sink_schema`.
 ///
-/// `sum by` can keep only the listed labels, and the list names `le` while excluding `__name__`.
-/// Aggregates that preserve input labels, such as `topk`, are not covered.
-fn is_histogram_quantile_over_sum_by_le(expr: &PromExpr) -> bool {
-    let PromExpr::Call(call) = expr else {
-        return false;
-    };
-    if call.func.name != "histogram_quantile" || call.args.args.len() != 2 {
-        return false;
-    }
-    let PromExpr::Aggregate(aggregate) = strip_parens(call.args.args[1].as_ref()) else {
-        return false;
-    };
-    aggregate.op.id() == token::T_SUM
-        && matches!(
-            &aggregate.modifier,
-            Some(LabelModifier::Include(labels))
-                if labels.labels.iter().any(|label| label == "le")
-                    && !labels.labels.iter().any(|label| label == METRIC_NAME_COLUMN)
-        )
-}
-
+/// Before TQL flows were planned with `plan_relation`, a flow on the native PromQL route
+/// auto-created its sink from the native plan's own columns: the value named by that route, the
+/// labels, and `__name__` as a primary key column. A sink with `__name__` is still written from the
+/// statement's own plan, so such a flow keeps writing the same columns and the same series keys.
+/// `plan_relation` and `plan` only differ for a PromQL statement on the native route.
 pub(crate) async fn sql_to_df_plan_for_sink(
     query_ctx: QueryContextRef,
     engine: QueryEngineRef,
     sql: &str,
     sink_schema: &datatypes::schema::Schema,
-    optimize: bool,
 ) -> Result<LogicalPlan, Error> {
     if sink_schema
         .column_schema_by_name(METRIC_NAME_COLUMN)
         .is_none()
     {
-        return sql_to_df_plan_for_flow(query_ctx, engine, sql, optimize).await;
+        return sql_to_df_plan(query_ctx, engine, sql, false).await;
     }
     let query_stmt = parse_flow_query(&query_ctx, sql)?;
-    let plan = engine
+    engine
         .planner()
-        .plan(&query_stmt, query_ctx.clone())
+        .plan(&query_stmt, query_ctx)
         .await
         .map_err(BoxedError::new)
-        .context(ExternalSnafu)?;
-    if optimize {
-        apply_df_optimizer(plan, &query_ctx).await
-    } else {
-        Ok(plan)
-    }
+        .context(ExternalSnafu)
 }
 
 fn parse_flow_query(query_ctx: &QueryContextRef, sql: &str) -> Result<QueryStatement, Error> {
@@ -1264,7 +1153,7 @@ pub(crate) async fn gen_plan_with_matching_schema_and_values(
     allow_partial: bool,
     values: &BTreeMap<String, ScalarValue>,
 ) -> Result<LogicalPlan, Error> {
-    let plan = sql_to_df_plan_for_sink(query_ctx, engine, sql, &sink_table_schema, false).await?;
+    let plan = sql_to_df_plan_for_sink(query_ctx, engine, sql, &sink_table_schema).await?;
 
     let mut add_auto_column = ColumnMatcherRewriter::new_with_values(
         sink_table_schema,
@@ -2104,6 +1993,12 @@ mod native_flow_tests {
         Arc::new(ctx)
     }
 
+    fn existing_context() -> QueryContextRef {
+        let mut ctx = QueryContext::arc().as_ref().clone();
+        ctx.set_extension(query::promql::planner::NATIVE_PROMQL_EXTENSION_KEY, "false");
+        Arc::new(ctx)
+    }
+
     fn sink_schema(plan: &LogicalPlan) -> (Arc<Schema>, Vec<usize>) {
         let create = create_table_with_expr(
             plan,
@@ -2129,146 +2024,63 @@ mod native_flow_tests {
         (Arc::new(Schema::new(columns)), primary_keys)
     }
 
-    fn field_names(plan: &LogicalPlan) -> Vec<&str> {
+    fn field_names(plan: &LogicalPlan) -> Vec<String> {
         plan.schema()
             .fields()
             .iter()
-            .map(|field| field.name().as_str())
+            .map(|field| field.name().clone())
             .collect()
     }
 
+    /// A flow plans its output with the relation, so a TQL answer publishes the columns the existing
+    /// planner answers the same statement with - in its order, and without the native route's
+    /// per-row `__name__`. Both plans stay native, including when targeting a legacy sink.
     #[tokio::test]
-    async fn test_native_flow_relation_schema_and_count_values_fallback() {
+    async fn test_tql_flow_publishes_existing_columns_and_stays_native() {
         let engine = native_engine();
         let ctx = native_context();
-        let planner = engine.planner();
-        let rate = "TQL EVAL (0, 15, '5s') rate(http_requests[5m])";
-        let stmt = parse_flow_query(&ctx, rate).unwrap();
-        let expected = planner.plan_relation(&stmt, ctx.clone()).await.unwrap();
-        let plan = sql_to_df_plan_for_flow(ctx.clone(), engine.clone(), rate, false)
-            .await
-            .unwrap();
-        assert_eq!(plan.schema(), expected.schema());
-        assert!(query::promql::planner::plan_is_native(&plan));
-        let (rate_schema, rate_primary_keys) = sink_schema(&plan);
-        let rate_matched = gen_plan_with_matching_schema(
-            rate,
-            ctx.clone(),
-            engine.clone(),
-            rate_schema,
-            &rate_primary_keys,
-            false,
-        )
-        .await
-        .unwrap();
-        assert!(query::promql::planner::plan_is_native(&rate_matched));
-        assert_eq!(field_names(&plan), field_names(&rate_matched));
-        assert!(
-            plan.schema()
-                .fields()
-                .iter()
-                .all(|field| field.name() != METRIC_NAME_COLUMN)
-        );
-
-        for count in [
-            r#"TQL EVAL (0, 15, '5s') count_values("status_code", http_requests)"#,
-            r#"TQL EVAL (0, 15, '5s') ((count_values("status_code", http_requests)))"#,
+        for query in [
+            "rate(http_requests[5m])",
+            "count(http_requests)",
+            "count(http_requests) * 1000",
+            r#"count_values("status_code", http_requests)"#,
+            r#"count_values("status_code", http_requests) * 1000"#,
+            "sum by (le, tag4, tag5) (avg_over_time(histogram_requests[30m]))",
+            "histogram_quantile(0.5, rate(histogram_requests[5m]))",
+            "histogram_quantile(0.5, sum by (le) (rate(histogram_requests[5m]))) * 1000",
+            "histogram_quantile(0.5, sum by (le, tag4, tag5) (avg_over_time(histogram_requests[30m])))",
+            "histogram_quantile(0.5, sum by (le, tag4, tag5) (avg_over_time(histogram_requests[30m]))) * 1000",
         ] {
-            let stmt = parse_flow_query(&ctx, count).unwrap();
-            assert!(matches!(
-                planner.plan_relation(&stmt, ctx.clone()).await,
-                Err(query::error::Error::NativeColumnsNotPublishable { .. })
-            ));
-            let native = planner.plan(&stmt, ctx.clone()).await.unwrap();
-            let native_float_columns = native
-                .schema()
-                .fields()
-                .iter()
-                .filter(|field| field.data_type() == &ArrowDataType::Float64)
-                .map(|field| field.name().as_str())
-                .collect::<Vec<_>>();
-            assert_eq!(native_float_columns.len(), 1);
-            for optimize in [false, true] {
-                let plan = sql_to_df_plan_for_flow(ctx.clone(), engine.clone(), count, optimize)
-                    .await
-                    .unwrap();
-                assert!(query::promql::planner::plan_is_native(&plan));
-                assert_eq!(
-                    field_names(&plan),
-                    field_names(&native)
-                        .into_iter()
-                        .filter(|name| *name != METRIC_NAME_COLUMN)
-                        .collect::<Vec<_>>()
-                );
-                assert_eq!(
-                    plan.schema()
-                        .fields()
-                        .iter()
-                        .filter(|field| field.data_type() == &ArrowDataType::Float64)
-                        .map(|field| field.name().as_str())
-                        .collect::<Vec<_>>(),
-                    native_float_columns
-                );
-                let (schema, primary_keys) = sink_schema(&plan);
-                assert_eq!(primary_keys.len(), 1);
-                assert_eq!(schema.column_schemas()[primary_keys[0]].name, "status_code");
-                let matched = gen_plan_with_matching_schema(
-                    count,
-                    ctx.clone(),
-                    engine.clone(),
-                    schema,
-                    &primary_keys,
-                    false,
-                )
+            let sql = format!("TQL EVAL (0, 15, '5s') {query}");
+            let legacy = sql_to_df_plan(existing_context(), engine.clone(), &sql, false)
                 .await
                 .unwrap();
-                assert!(query::promql::planner::plan_is_native(&matched));
-                assert_eq!(field_names(&plan), field_names(&matched));
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn test_histogram_quantile_fallback_drops_only_synthetic_metric_name() {
-        let engine = native_engine();
-        let ctx = native_context();
-        let planner = engine.planner();
-        let histogram = r#"TQL EVAL (0, 15, '5s') histogram_quantile(0.5, sum by (le, tag4, tag5) (avg_over_time(histogram_requests[30m])))"#;
-        let stmt = parse_flow_query(&ctx, histogram).unwrap();
-        assert!(matches!(
-            planner.plan_relation(&stmt, ctx.clone()).await,
-            Err(query::error::Error::NativeColumnsNotPublishable { .. })
-        ));
-        let native = planner.plan(&stmt, ctx.clone()).await.unwrap();
-        let native_names = field_names(&native)
-            .into_iter()
-            .filter(|name| *name != METRIC_NAME_COLUMN)
-            .collect::<Vec<_>>();
-
-        for optimize in [false, true] {
-            let plan = sql_to_df_plan_for_flow(ctx.clone(), engine.clone(), histogram, optimize)
-                .await
-                .unwrap();
-            assert!(query::promql::planner::plan_is_native(&plan));
-            assert_eq!(field_names(&plan), native_names);
-            assert!(field_names(&plan).contains(&"tag4"));
-            assert!(field_names(&plan).contains(&"tag5"));
-            assert!(!field_names(&plan).contains(&"le"));
+            let expected = field_names(&legacy);
             assert!(
-                plan.schema()
-                    .fields()
+                !expected
                     .iter()
-                    .all(|field| field.name() != METRIC_NAME_COLUMN)
+                    .any(|name| name.as_str() == METRIC_NAME_COLUMN),
+                "{query}: the existing planner publishes no metric name"
             );
 
-            let (schema, primary_keys) = sink_schema(&plan);
-            let primary_key_names = primary_keys
-                .iter()
-                .map(|index| schema.column_schemas()[*index].name.as_str())
-                .collect::<Vec<_>>();
-            assert_eq!(primary_key_names, vec!["tag4", "tag5"]);
+            for optimize in [false, true] {
+                let plan = sql_to_df_plan(ctx.clone(), engine.clone(), &sql, optimize)
+                    .await
+                    .unwrap_or_else(|err| panic!("{query} (optimize={optimize}): {err}"));
+                assert!(
+                    query::promql::planner::plan_is_native(&plan),
+                    "{query} (optimize={optimize}) left the native route"
+                );
+                assert_eq!(
+                    field_names(&plan),
+                    expected,
+                    "{query} (optimize={optimize})"
+                );
+            }
+
+            let (schema, primary_keys) = sink_schema(&legacy);
             let matched = gen_plan_with_matching_schema(
-                histogram,
+                &sql,
                 ctx.clone(),
                 engine.clone(),
                 schema,
@@ -2276,99 +2088,37 @@ mod native_flow_tests {
                 false,
             )
             .await
-            .unwrap();
-            assert!(query::promql::planner::plan_is_native(&matched));
-            assert_eq!(field_names(&plan), field_names(&matched));
+            .unwrap_or_else(|err| panic!("{query}: {err}"));
+            assert!(
+                query::promql::planner::plan_is_native(&matched),
+                "{query} lost the native plan"
+            );
+            assert_eq!(field_names(&matched), expected, "{query}");
         }
     }
 
-    #[test]
-    fn test_metric_name_fallback_rejects_series_identity_loss() {
-        let ctx = native_context();
-        for (query, allowed) in [
-            (r#"count_values("sample", http_requests)"#, true),
-            (r#"((count_values("sample", http_requests)))"#, true),
-            (r#"count_values by (host) ("sample", http_requests)"#, true),
-            (
-                r#"count_values by (__name__) ("sample", http_requests)"#,
-                false,
-            ),
-            (r#"count_values("__name__", http_requests)"#, false),
-            (
-                r#"count_values("sample", http_requests or other_requests)"#,
-                false,
-            ),
-            (r#"count_values("sample", {__name__=~"http_.*"})"#, false),
-            (r#"rate(http_requests[5m])"#, false),
-            (
-                r#"histogram_quantile(0.5, sum by (le, tag4, tag5) (avg_over_time(histogram_requests[30m])))"#,
-                true,
-            ),
-            (
-                r#"histogram_quantile(0.5, (sum by (le, tag4, tag5) (avg_over_time(histogram_requests[30m]))))"#,
-                true,
-            ),
-            (
-                r#"histogram_quantile(0.5, sum without (le) (avg_over_time(histogram_requests[30m])))"#,
-                false,
-            ),
-            (
-                r#"histogram_quantile(0.5, sum by (tag4, tag5) (avg_over_time(histogram_requests[30m])))"#,
-                false,
-            ),
-            (
-                r#"histogram_quantile(0.5, topk(1, histogram_requests))"#,
-                false,
-            ),
-            (
-                r#"histogram_quantile(0.5, sum by (__name__, le, tag4, tag5) (avg_over_time(histogram_requests[30m])))"#,
-                false,
-            ),
-            (r#"histogram_quantile(0.5, histogram_requests)"#, false),
-            (
-                r#"histogram_quantile(0.5, sum by (le) (avg_over_time({__name__=~"histogram_.*"}[30m])))"#,
-                false,
-            ),
-            (
-                r#"histogram_quantile(0.5, count_values("__name__", histogram_requests))"#,
-                false,
-            ),
-        ] {
-            let sql = format!("TQL EVAL (0, 15, '5s') {query}");
-            let stmt = parse_flow_query(&ctx, &sql).unwrap();
-            assert_eq!(allowed, can_drop_metric_name(&stmt), "{query}");
-        }
-    }
-
+    /// A sink created before flows planned their output with the relation holds the native plan's
+    /// own columns, `__name__` included, and is still written from the statement's own plan.
     #[tokio::test]
-    async fn test_native_flow_keeps_existing_metric_name_sink_and_other_errors() {
+    async fn test_metric_name_sink_keeps_the_statements_own_plan() {
         let engine = native_engine();
         let ctx = native_context();
+        // The statement's own plan under the native route, which is what such a sink holds.
         let sql = r#"TQL EVAL (0, 15, '5s') label_replace(http_requests, "__name__", "same", "__name__", "(.*)")"#;
         let stmt = parse_flow_query(&ctx, sql).unwrap();
-        assert!(
-            engine
-                .planner()
-                .plan_relation(&stmt, ctx.clone())
-                .await
-                .is_err()
-        );
-        assert!(
-            sql_to_df_plan_for_flow(ctx.clone(), engine.clone(), sql, false)
-                .await
-                .is_err()
-        );
-        let native = engine.planner().plan(&stmt, ctx.clone()).await.unwrap();
-        let (schema, primary_keys) = sink_schema(&native);
+        let own = engine.planner().plan(&stmt, ctx.clone()).await.unwrap();
+        let (schema, primary_keys) = sink_schema(&own);
         assert!(
             primary_keys
                 .iter()
                 .any(|index| schema.column_schemas()[*index].name == METRIC_NAME_COLUMN)
         );
-        let planned = sql_to_df_plan_for_sink(ctx.clone(), engine.clone(), sql, &schema, false)
+
+        let planned = sql_to_df_plan_for_sink(ctx.clone(), engine.clone(), sql, &schema)
             .await
             .unwrap();
-        assert_eq!(native.schema(), planned.schema());
+        assert_eq!(own.schema(), planned.schema());
+
         let matched = gen_plan_with_matching_schema(
             sql,
             ctx.clone(),
@@ -2385,14 +2135,6 @@ mod native_flow_tests {
                 .fields()
                 .iter()
                 .any(|field| field.name() == METRIC_NAME_COLUMN)
-        );
-
-        let invalid = "TQL EVAL (0, 15, '5s') rate(http_requests[5m], http_requests[5m])";
-        assert!(parse_flow_query(&ctx, invalid).is_err());
-        assert!(
-            sql_to_df_plan_for_flow(ctx, engine, invalid, false)
-                .await
-                .is_err()
         );
     }
 }

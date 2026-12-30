@@ -70,10 +70,11 @@ use crate::{DfContextProviderAdapter, QueryEngineContext};
 pub trait LogicalPlanner: Send + Sync {
     async fn plan(&self, stmt: &QueryStatement, query_ctx: QueryContextRef) -> Result<LogicalPlan>;
 
-    /// Plans a statement whose output columns are read by SQL rather than returned to a client, such
-    /// as a flow's sink rows. A PromQL statement may still run on the native route, but publishes the
-    /// existing planner's columns on either route, as a TQL CTE does. A selector that names no metric
-    /// has no existing columns and publishes the native route's own.
+    /// Plans a flow's statement: its output columns are written to the sink rather than returned to
+    /// a client. A PromQL statement may still run on the native route, but publishes the existing
+    /// planner's column names and order on either route, as a TQL CTE does - and, unlike a CTE,
+    /// publishes a count as the native `Float64` its `DOUBLE` sink column holds. A selector that
+    /// names no metric has no existing columns and publishes the native route's own.
     async fn plan_relation(
         &self,
         stmt: &QueryStatement,
@@ -161,22 +162,34 @@ fn publishes_series_frame(schema: &DFSchema) -> bool {
         .any(|key| key.starts_with("greptime.series."))
 }
 
-/// Whether `published` publishes `wanted`'s columns: the same names, in the same order, with the
-/// same types, nullability, per-column metadata and schema metadata.
-///
+/// SQL sees a CTE's exact schema. Flow sinks use the same column names and order, but
+/// discard schema-level metadata and store counts in nullable DOUBLE columns.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RelationReader {
+    Cte,
+    Flow,
+}
+
+fn publishes_flow_value(published: &DataType, wanted: &DataType, reader: RelationReader) -> bool {
+    reader == RelationReader::Flow
+        && published == &DataType::Float64
+        && matches!(wanted, DataType::Int64 | DataType::Float64)
+}
+
 /// Qualifiers are not compared: a CTE's plan is read through the alias the CTE registers, which
 /// names every column after the CTE on both routes.
-fn publishes_columns(published: &DFSchema, wanted: &DFSchema) -> bool {
+fn publishes_columns(published: &DFSchema, wanted: &DFSchema, reader: RelationReader) -> bool {
     published.fields().len() == wanted.fields().len()
-        && published.metadata() == wanted.metadata()
+        && (reader == RelationReader::Flow || published.metadata() == wanted.metadata())
         && published
             .iter()
             .zip(wanted.iter())
             .all(|((_, published), (_, wanted))| {
                 published.name() == wanted.name()
-                    && published.data_type() == wanted.data_type()
-                    && published.is_nullable() == wanted.is_nullable()
                     && published.metadata() == wanted.metadata()
+                    && ((published.data_type() == wanted.data_type()
+                        && published.is_nullable() == wanted.is_nullable())
+                        || publishes_flow_value(published.data_type(), wanted.data_type(), reader))
             })
 }
 
@@ -224,11 +237,17 @@ fn unwrap_dictionary(data_type: &DataType) -> &DataType {
 ///   label the native answer keeps;
 /// - the value columns are what is left on each side, paired in order, of the same type.
 ///
+/// Flow sinks also accept native floating-point counts; see [`RelationReader`].
+///
 /// `None` says the plans admit no such pairing - the value columns differ in number or in type, a
 /// label of one plan is missing from the other, or the result does not publish exactly the existing
 /// columns - and the caller then refuses the statement rather than publish a column it cannot fill
 /// faithfully.
-fn publish_legacy_schema(native: LogicalPlan, legacy: &LogicalPlan) -> Option<LogicalPlan> {
+fn publish_legacy_schema(
+    native: LogicalPlan,
+    legacy: &LogicalPlan,
+    reader: RelationReader,
+) -> Option<LogicalPlan> {
     let native_schema = native.schema().clone();
     let legacy_schema = legacy.schema();
 
@@ -238,13 +257,13 @@ fn publish_legacy_schema(native: LogicalPlan, legacy: &LogicalPlan) -> Option<Lo
     if publishes_series_frame(native_schema.as_ref()) {
         return None;
     }
-    if publishes_columns(native_schema.as_ref(), legacy_schema.as_ref()) {
+    if publishes_columns(native_schema.as_ref(), legacy_schema.as_ref(), reader) {
         return Some(native);
     }
     // A statement that reads no data publishes two columns the routes mark and name differently;
     // that one shape is published here, and nothing wider.
     if let Some(published) = publish_empty_time_columns(&native, legacy) {
-        return publishes_columns(published.schema().as_ref(), legacy_schema.as_ref())
+        return publishes_columns(published.schema().as_ref(), legacy_schema.as_ref(), reader)
             .then_some(published);
     }
 
@@ -311,19 +330,22 @@ fn publish_legacy_schema(native: LogicalPlan, legacy: &LogicalPlan) -> Option<Lo
     let mut exprs = Vec::with_capacity(source.len());
     for ((_, legacy_field), native_index) in legacy_schema.iter().zip(source) {
         let (native_qualifier, native_field) = &native_fields[native_index?];
-        if unwrap_dictionary(native_field.data_type())
-            != unwrap_dictionary(legacy_field.data_type())
-        {
+        let same_value_type = unwrap_dictionary(native_field.data_type())
+            == unwrap_dictionary(legacy_field.data_type());
+        let flow_value =
+            publishes_flow_value(native_field.data_type(), legacy_field.data_type(), reader);
+        if !same_value_type && !flow_value {
             return None;
         }
         let column = DfExpr::Column(datafusion_common::Column::new(
             native_qualifier.clone(),
             native_field.name().clone(),
         ));
-        // A cast only adds or removes the dictionary encoding, so the values stay the same strings.
-        let value = if native_field.data_type() == legacy_field.data_type() {
+        let value = if native_field.data_type() == legacy_field.data_type() || flow_value {
             column
         } else {
+            // A cast only adds or removes the dictionary encoding, so the values stay the same
+            // strings.
             DfExpr::Cast(datafusion_expr::Cast::new(
                 Box::new(column),
                 legacy_field.data_type().clone(),
@@ -338,7 +360,7 @@ fn publish_legacy_schema(native: LogicalPlan, legacy: &LogicalPlan) -> Option<Lo
         .ok()?;
     // The published columns are the ones this set out to publish, or the native plan is not used at
     // all: what a CTE exposes may not change for a reason this did not predict.
-    publishes_columns(plan.schema().as_ref(), legacy_schema.as_ref()).then_some(plan)
+    publishes_columns(plan.schema().as_ref(), legacy_schema.as_ref(), reader).then_some(plan)
 }
 
 /// Whether `native` and `legacy` are the two columns a no-input `time()` answer publishes: a
@@ -851,10 +873,13 @@ impl DfLogicalPlanner {
     }
 
     /// Plans a PromQL statement whose output is read by SQL: a hybrid CTE or a flow's sink rows.
+    /// `reader` decides how exactly the existing planner's columns are published over the native
+    /// route; see [`RelationReader`].
     async fn plan_pql_relation(
         &self,
         eval: &EvalStmt,
         query_ctx: QueryContextRef,
+        reader: RelationReader,
     ) -> Result<LogicalPlan> {
         let plan = self.plan_pql(eval, query_ctx.clone(), true).await?;
         if !contains_native_fused(&plan) {
@@ -868,9 +893,9 @@ impl DfLogicalPlanner {
         if discovers_any_metric(&eval.expr) && !publishes_series_frame(plan.schema()) {
             return Ok(plan);
         }
-        // The relation's columns are SQL-visible, and this route names and orders its output its own
-        // way, so its own schema cannot stand in for the existing planner's: plan the statement for
-        // that schema and publish it over the native answer. A statement whose columns that
+        // The relation's columns are read elsewhere, and this route names and orders its output its
+        // own way, so its own schema cannot stand in for the existing planner's: plan the statement
+        // for that schema and publish it over the native answer. A statement whose columns that
         // projection cannot fill faithfully is refused: publishing the existing plan instead would
         // answer a statement this route was asked to plan.
         let existing = self.plan_pql(eval, query_ctx, false).await?;
@@ -886,7 +911,7 @@ impl DfLogicalPlanner {
             .iter()
             .map(|field| field.name().clone())
             .collect();
-        publish_legacy_schema(plan, &existing)
+        publish_legacy_schema(plan, &existing, reader)
             .ok_or_else(|| NativeColumnsNotPublishableSnafu { native, expected }.build())
     }
 
@@ -922,7 +947,8 @@ impl DfLogicalPlanner {
                 let QueryStatement::Promql(eval, _alias) = &stmt else {
                     unreachable!("a TQL eval parses to a PromQL statement");
                 };
-                self.plan_pql_relation(eval, query_ctx).await
+                self.plan_pql_relation(eval, query_ctx, RelationReader::Cte)
+                    .await
             }
             Tql::Explain(_) => UnimplementedSnafu {
                 operation: "TQL EXPLAIN in CTEs",
@@ -1212,7 +1238,12 @@ impl LogicalPlanner for DfLogicalPlanner {
     ) -> Result<LogicalPlan> {
         match stmt {
             QueryStatement::Sql(stmt) => self.plan_sql(stmt, query_ctx).await,
-            QueryStatement::Promql(stmt, _alias) => self.plan_pql_relation(stmt, query_ctx).await,
+            // Only a flow plans a statement as a relation (`sql_to_df_plan`), so this is the flow's
+            // entry: the sink is written through the existing planner's columns.
+            QueryStatement::Promql(stmt, _alias) => {
+                self.plan_pql_relation(stmt, query_ctx, RelationReader::Flow)
+                    .await
+            }
         }
     }
 
@@ -4093,6 +4124,23 @@ mod tests {
     /// [`plan_publishing`], declaring what a plan of either route declares: the time index marked as
     /// one, and the schema version GreptimeDB's schemas carry.
     fn plan_publishing_marked(columns: &[(&str, ScalarValue)], time_index: &str) -> LogicalPlan {
+        plan_publishing_with_metadata(
+            columns,
+            time_index,
+            std::collections::HashMap::from([(
+                datatypes::schema::VERSION_KEY.to_string(),
+                datatypes::schema::Schema::INITIAL_VERSION.to_string(),
+            )]),
+        )
+    }
+
+    /// [`plan_publishing_marked`], declaring `metadata` as the schema metadata. The existing
+    /// planner's histogram fold rebuilds its schema with none.
+    fn plan_publishing_with_metadata(
+        columns: &[(&str, ScalarValue)],
+        time_index: &str,
+        metadata: std::collections::HashMap<String, String>,
+    ) -> LogicalPlan {
         let plan = plan_publishing(columns);
         let LogicalPlan::Projection(projection) = plan else {
             unreachable!("plan_publishing builds a projection")
@@ -4123,16 +4171,7 @@ mod tests {
                 (None, field)
             })
             .collect::<Vec<_>>();
-        let schema = Arc::new(
-            DFSchema::new_with_metadata(
-                fields,
-                std::collections::HashMap::from([(
-                    datatypes::schema::VERSION_KEY.to_string(),
-                    datatypes::schema::Schema::INITIAL_VERSION.to_string(),
-                )]),
-            )
-            .unwrap(),
-        );
+        let schema = Arc::new(DFSchema::new_with_metadata(fields, metadata).unwrap());
         LogicalPlan::Projection(
             datafusion_expr::Projection::try_new_with_schema(
                 projection.expr.clone(),
@@ -4202,7 +4241,7 @@ mod tests {
         let native = native_answer();
         let existing = existing_answer();
 
-        let published = publish_legacy_schema(native, &existing)
+        let published = publish_legacy_schema(native, &existing, RelationReader::Cte)
             .expect("every column has one answer in the other plan");
 
         assert_eq!(
@@ -4211,7 +4250,11 @@ mod tests {
             "the CTE publishes the existing planner's column order and names"
         );
         assert!(
-            publishes_columns(published.schema().as_ref(), existing.schema().as_ref()),
+            publishes_columns(
+                published.schema().as_ref(),
+                existing.schema().as_ref(),
+                RelationReader::Cte,
+            ),
             "and every column it publishes: name, order, type, nullability and metadata: {}",
             published.schema()
         );
@@ -4254,11 +4297,15 @@ mod tests {
         );
         let existing = existing_answer();
 
-        let published = publish_legacy_schema(native, &existing)
+        let published = publish_legacy_schema(native, &existing, RelationReader::Cte)
             .expect("the name column does not compete with a label");
 
         assert!(
-            publishes_columns(published.schema().as_ref(), existing.schema().as_ref()),
+            publishes_columns(
+                published.schema().as_ref(),
+                existing.schema().as_ref(),
+                RelationReader::Cte,
+            ),
             "the CTE publishes exactly the existing planner's columns: {}",
             published.schema()
         );
@@ -4274,7 +4321,8 @@ mod tests {
     #[test]
     fn what_a_cte_publishes_survives_the_analyzer_rebuilding_the_projection() {
         let existing = existing_answer();
-        let published = publish_legacy_schema(native_answer(), &existing).unwrap();
+        let published =
+            publish_legacy_schema(native_answer(), &existing, RelationReader::Cte).unwrap();
 
         // The rebuild `DistPlannerAnalyzer` performs on every projection it visits.
         let rebuilt = published
@@ -4285,7 +4333,11 @@ mod tests {
             .unwrap();
 
         assert!(
-            publishes_columns(rebuilt.schema().as_ref(), existing.schema().as_ref()),
+            publishes_columns(
+                rebuilt.schema().as_ref(),
+                existing.schema().as_ref(),
+                RelationReader::Cte,
+            ),
             "the rebuilt projection publishes the same columns: {}",
             rebuilt.schema()
         );
@@ -4688,6 +4740,8 @@ mod tests {
     ///
     /// Publishing a column this cannot fill would change what the CTE means, so such a shape maps
     /// to `None` and the caller refuses the statement rather than publish another route's answer.
+    /// A flow's sink relaxes only the count's type and the schema metadata, so the other shapes stay
+    /// unpublishable for it too.
     #[test]
     fn a_shape_with_no_faithful_column_mapping_publishes_nothing() {
         // One native value column cannot fill two of the existing plan's value columns.
@@ -4700,7 +4754,9 @@ mod tests {
             ],
             "ts",
         );
-        assert!(publish_legacy_schema(native_answer(), &two_values).is_none());
+        for reader in [RelationReader::Cte, RelationReader::Flow] {
+            assert!(publish_legacy_schema(native_answer(), &two_values, reader).is_none());
+        }
 
         // A label the native answer keeps and the existing answer does not publish has nothing to
         // be published under.
@@ -4713,9 +4769,14 @@ mod tests {
             ],
             "ts",
         );
-        assert!(publish_legacy_schema(extra_label, &existing_answer()).is_none());
+        for reader in [RelationReader::Cte, RelationReader::Flow] {
+            assert!(
+                publish_legacy_schema(extra_label.clone(), &existing_answer(), reader).is_none()
+            );
+        }
 
-        // A value the existing planner publishes as an integer is not the native float column.
+        // A value the existing planner publishes as an integer is the CTE's own column, not the
+        // native float; a flow's sink value column is the `DOUBLE` one either way.
         let integer_value = plan_publishing_marked(
             &[
                 ("host", dictionary_label("a")),
@@ -4724,7 +4785,125 @@ mod tests {
             ],
             "ts",
         );
-        assert!(publish_legacy_schema(native_answer(), &integer_value).is_none());
+        assert!(
+            publish_legacy_schema(native_answer(), &integer_value, RelationReader::Cte).is_none()
+        );
+        // Other numeric type changes still fail for a flow.
+        let int32_value = plan_publishing_marked(
+            &[
+                ("host", dictionary_label("a")),
+                ("ts", time_value()),
+                ("val", ScalarValue::Int32(Some(2))),
+            ],
+            "ts",
+        );
+        assert!(
+            publish_legacy_schema(native_answer(), &int32_value, RelationReader::Flow).is_none()
+        );
+    }
+
+    #[test]
+    fn a_flow_accepts_nullable_native_values_for_non_nullable_expressions() {
+        // Arithmetic over a count can produce a non-nullable Float64 on the existing route.
+        let answer = |value| {
+            plan_publishing_marked(
+                &[("ts", time_value()), ("val", ScalarValue::Float64(value))],
+                "ts",
+            )
+        };
+        let existing = answer(Some(2.0));
+        assert!(publish_legacy_schema(answer(None), &existing, RelationReader::Cte).is_none());
+        assert!(publish_legacy_schema(answer(None), &existing, RelationReader::Flow).is_some());
+    }
+
+    #[test]
+    fn a_flow_publishes_the_existing_planners_columns_and_the_natives_value() {
+        let native = plan_publishing_marked(
+            &[
+                ("ts", time_value()),
+                ("count(m.val)", ScalarValue::Float64(None)),
+                ("code", ScalarValue::Utf8(Some("500".to_string()))),
+                ("__name__", ScalarValue::Utf8(Some("m".to_string()))),
+            ],
+            "ts",
+        );
+        let existing = plan_publishing_marked(
+            &[
+                ("code", dictionary_label("500")),
+                ("ts", time_value()),
+                ("count(m.val)", ScalarValue::Int64(Some(2))),
+            ],
+            "ts",
+        );
+
+        assert!(
+            publish_legacy_schema(native.clone(), &existing, RelationReader::Cte).is_none(),
+            "a CTE reads the count's integer and the native float as different columns"
+        );
+        let published = publish_legacy_schema(native, &existing, RelationReader::Flow)
+            .expect("the sink's value column is DOUBLE on either route");
+        assert_eq!(
+            column_names(&published),
+            vec!["code", "ts", "count(m.val)"],
+            "the sink keeps the existing planner's column order and names"
+        );
+        assert!(
+            publishes_columns(
+                published.schema().as_ref(),
+                existing.schema().as_ref(),
+                RelationReader::Flow
+            ),
+            "and every column it publishes: {}",
+            published.schema()
+        );
+        assert_eq!(
+            published
+                .schema()
+                .field_with_name(None, "count(m.val)")
+                .unwrap()
+                .data_type(),
+            &DataType::Float64,
+            "the sink keeps the native value type: {}",
+            published.schema()
+        );
+        let LogicalPlan::Projection(projection) = &published else {
+            panic!("the native plan is wrapped in a projection: {published}");
+        };
+        assert!(
+            matches!(
+                &projection.expr[2],
+                DfExpr::Alias(alias) if matches!(alias.expr.as_ref(), DfExpr::Column(_))
+            ),
+            "the count is published as it is, not cast: {published}"
+        );
+    }
+
+    #[test]
+    fn a_flow_publishes_columns_across_a_schema_metadata_difference() {
+        let columns = [
+            ("ts", time_value()),
+            ("val", ScalarValue::Float64(Some(2.0))),
+        ];
+        let native = plan_publishing_marked(&columns, "ts");
+        let existing =
+            plan_publishing_with_metadata(&columns, "ts", std::collections::HashMap::new());
+
+        assert!(
+            publish_legacy_schema(native.clone(), &existing, RelationReader::Cte).is_none(),
+            "a CTE's schema metadata is the statement's"
+        );
+        let published = publish_legacy_schema(native, &existing, RelationReader::Flow)
+            .expect("the sink keeps no schema metadata");
+        assert_eq!(column_names(&published), vec!["ts", "val"]);
+        assert!(
+            publishes_columns(
+                published.schema().as_ref(),
+                existing.schema().as_ref(),
+                RelationReader::Flow
+            ),
+            "{}",
+            published.schema()
+        );
     }
 
     /// Labels are paired by name, so a series with several labels of the same type still pairs, and
@@ -4754,11 +4933,15 @@ mod tests {
             "ts",
         );
 
-        let published = publish_legacy_schema(native, &existing)
+        let published = publish_legacy_schema(native, &existing, RelationReader::Cte)
             .expect("each label has one native column of its name");
 
         assert!(
-            publishes_columns(published.schema().as_ref(), existing.schema().as_ref()),
+            publishes_columns(
+                published.schema().as_ref(),
+                existing.schema().as_ref(),
+                RelationReader::Cte,
+            ),
             "{}",
             published.schema()
         );
@@ -4798,10 +4981,12 @@ mod tests {
             ],
             "ts",
         );
-        let published = publish_legacy_schema(renamed_time, &existing).unwrap();
+        let published =
+            publish_legacy_schema(renamed_time, &existing, RelationReader::Cte).unwrap();
         assert!(publishes_columns(
             published.schema().as_ref(),
-            existing.schema().as_ref()
+            existing.schema().as_ref(),
+            RelationReader::Cte,
         ));
     }
 
