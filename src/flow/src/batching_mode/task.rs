@@ -21,6 +21,7 @@ use catalog::CatalogManagerRef;
 use catalog::kvbackend::KvBackendCatalogManager;
 use client::OutputWithMetrics;
 use common_error::ext::BoxedError;
+use common_meta::key::flow::flow_state::FlowExecutionStat;
 use common_meta::key::schema_name::SchemaNameKey;
 use common_query::OutputData;
 use common_query::logical_plan::breakup_insert_plan;
@@ -58,7 +59,8 @@ use crate::batching_mode::checkpoint::checkpoint_mode_label;
 use crate::batching_mode::eval_schedule::{EvalSchedule, select_due_scheduled_times};
 use crate::batching_mode::frontend_client::{FrontendClient, PeerDesc};
 use crate::batching_mode::state::{
-    CheckpointMode, DirtyTimeWindows, FilterExprInfo, TaskState, to_df_literal,
+    CheckpointMode, DirtyTimeWindows, ExecutionFailureStage, ExecutionRound, ExecutionTrigger,
+    FilterExprInfo, ROUND_STATUS_RUNNING, ROUND_STATUS_UNKNOWN, TaskState, to_df_literal,
 };
 use crate::batching_mode::table_creator::{QueryType, create_table_with_expr};
 use crate::batching_mode::time_window::TimeWindowExpr;
@@ -509,6 +511,27 @@ impl BatchingTask {
 
     pub fn start_time_millis(&self) -> Option<i64> {
         self.state.read().unwrap().start_time_millis()
+    }
+
+    /// Fixed-size execution summary of this task, or `None` when it never ran a
+    /// round: a task without a round has no status to report.
+    ///
+    /// `RUNNING` is only reported while a round actually holds the execution
+    /// lock. A round whose caller was cancelled leaves `RUNNING` behind, and
+    /// that stale status is reported as `UNKNOWN` instead of a run that is not
+    /// happening.
+    pub fn execution_stat(&self) -> Option<FlowExecutionStat> {
+        let state = self.state.read().unwrap();
+        let summary = state.execution_stat();
+        if summary.execution_count == 0 {
+            return None;
+        }
+        let mut stat = summary.clone();
+        drop(state);
+        if stat.status == ROUND_STATUS_RUNNING && self.execution_lock.try_lock().is_ok() {
+            stat.status = ROUND_STATUS_UNKNOWN.to_string();
+        }
+        Some(stat)
     }
 
     /// Collect flow-related extensions from the task's query context that should be
@@ -1071,7 +1094,12 @@ impl BatchingTask {
         max_window_cnt: Option<usize>,
     ) -> Result<Option<(usize, Duration)>, Error> {
         let outcome = self
-            .execute_once_serialized_with_outcome(engine, frontend_client, max_window_cnt)
+            .execute_once_serialized_with_outcome(
+                engine,
+                frontend_client,
+                max_window_cnt,
+                ExecutionTrigger::Manual,
+            )
             .await;
         outcome.result
     }
@@ -1083,27 +1111,62 @@ impl BatchingTask {
         engine: &QueryEngineRef,
         frontend_client: &Arc<FrontendClient>,
         max_window_cnt: Option<usize>,
+        trigger: ExecutionTrigger,
     ) -> ExecuteOnceOutcome {
         let guard = BatchingExecutionGuard::new(self.execution_lock.clone().lock_owned().await);
-        self.execute_once_with_guard(guard, engine, frontend_client, max_window_cnt)
+        // The round starts once the lock is held, so a wakeup that only waits
+        // behind another round is not counted.
+        let round = self
+            .state
+            .write()
+            .unwrap()
+            .begin_execution_round(trigger, None);
+        self.execute_once_with_guard(guard, round, engine, frontend_client, max_window_cnt)
             .await
     }
 
     async fn execute_once_with_guard(
         &self,
         guard: BatchingExecutionGuard,
+        round: ExecutionRound,
         engine: &QueryEngineRef,
         frontend_client: &Arc<FrontendClient>,
         max_window_cnt: Option<usize>,
     ) -> ExecuteOnceOutcome {
-        if let Some(execution) = &self.execution {
-            return execution
+        let outcome = if let Some(execution) = &self.execution {
+            execution
                 .clone()
                 .execute_once(guard, self, engine, frontend_client, max_window_cnt)
-                .await;
+                .await
+        } else {
+            self.execute_once_default_unlocked(engine, frontend_client, max_window_cnt)
+                .await
+        };
+        self.finish_execution_round(round, &outcome);
+        outcome
+    }
+
+    /// Attributes a finished round to the task's execution summary. A round
+    /// that ran no query is a skip; a query that wrote zero rows is a success.
+    fn finish_execution_round(&self, round: ExecutionRound, outcome: &ExecuteOnceOutcome) {
+        let mut state = self.state.write().unwrap();
+        match &outcome.result {
+            Ok(None) => state.finish_execution_round_skipped(round),
+            Ok(Some((affected_rows, _))) => {
+                state.finish_execution_round_succeeded(round, *affected_rows)
+            }
+            Err(err) => {
+                // A round that reports no plan failed before it had one; a
+                // round that reports a plan failed while preparing or
+                // executing that plan.
+                let stage = if outcome.new_query.is_some() {
+                    ExecutionFailureStage::PlanExecution
+                } else {
+                    ExecutionFailureStage::PlanGeneration
+                };
+                state.finish_execution_round_failed(round, err, stage);
+            }
         }
-        self.execute_once_default_unlocked(engine, frontend_client, max_window_cnt)
-            .await
     }
 
     /// Executes the default flow evaluation. Caller owns the execution guard.
@@ -1990,7 +2053,12 @@ impl BatchingTask {
             let min_refresh = self.config.batch_opts.experimental_min_refresh_duration;
 
             let outcome = self
-                .execute_once_serialized_with_outcome(&engine, &frontend_client, max_window_cnt)
+                .execute_once_serialized_with_outcome(
+                    &engine,
+                    &frontend_client,
+                    max_window_cnt,
+                    ExecutionTrigger::DirtyWindow,
+                )
                 .await;
 
             match outcome.result {
@@ -2077,13 +2145,20 @@ impl BatchingTask {
         // Convert to milliseconds before touching the task state so an
         // unrepresentable scheduled time fails as an explicit error without
         // ever installing a saturated (off-phase) extension value.
-        let scheduled_time_millis = match scheduled_time_millis(scheduled_time_secs) {
+        let scheduled_time_millis = scheduled_time_millis(scheduled_time_secs);
+        let round = self.state.write().unwrap().begin_execution_round(
+            ExecutionTrigger::Scheduled,
+            scheduled_time_millis.as_ref().ok().copied(),
+        );
+        let scheduled_time_millis = match scheduled_time_millis {
             Ok(millis) => millis,
             Err(e) => {
-                return ExecuteOnceOutcome {
+                let outcome = ExecuteOnceOutcome {
                     new_query: None,
                     result: Err(e),
                 };
+                self.finish_execution_round(round, &outcome);
+                return outcome;
             }
         };
 
@@ -2104,7 +2179,7 @@ impl BatchingTask {
 
         // A collaborator may retain the guard in an owned child task. Its Drop
         // restores the scheduled context before releasing serialization.
-        self.execute_once_with_guard(guard, engine, frontend_client, None)
+        self.execute_once_with_guard(guard, round, engine, frontend_client, None)
             .await
     }
 

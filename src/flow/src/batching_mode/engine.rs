@@ -444,6 +444,7 @@ impl FlowStatProvider for BatchingEngine {
         let runtime = self.runtime.read().await;
         let mut last_exec_time_map = BTreeMap::new();
         let mut start_time_map = BTreeMap::new();
+        let mut execution = BTreeMap::new();
 
         for (flow_id, task) in runtime.tasks.iter() {
             let id = *flow_id as u32;
@@ -453,12 +454,17 @@ impl FlowStatProvider for BatchingEngine {
             if let Some(ts) = task.start_time_millis() {
                 start_time_map.insert(id, ts);
             }
+            // A task that never ran a round has no status to report.
+            if let Some(stat) = task.execution_stat() {
+                execution.insert(id, stat);
+            }
         }
 
         FlowStat {
             state_size: BTreeMap::new(),
             last_exec_time_map,
             start_time_map,
+            execution,
         }
     }
 }

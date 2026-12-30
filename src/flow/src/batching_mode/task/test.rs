@@ -181,6 +181,57 @@ impl crate::BatchingExecution for PlanRecordingExecution {
     }
 }
 
+/// Terminal outcome returned by [`CannedOutcomeExecution`].
+enum CannedOutcome {
+    Skipped,
+    Succeeded(usize),
+    /// A failure that either never produced a plan or failed after dispatch.
+    Failed {
+        dispatched_plan: bool,
+    },
+}
+
+/// Returns a fixed outcome for every round, so the task's execution summary can
+/// be checked without a frontend.
+struct CannedOutcomeExecution {
+    outcome: CannedOutcome,
+    plan: LogicalPlan,
+}
+
+#[async_trait::async_trait]
+impl crate::BatchingExecution for CannedOutcomeExecution {
+    async fn execute_once(
+        self: Arc<Self>,
+        _guard: BatchingExecutionGuard,
+        _task: &BatchingTask,
+        _engine: &QueryEngineRef,
+        _frontend: &Arc<FrontendClient>,
+        _max_window_cnt: Option<usize>,
+    ) -> ExecuteOnceOutcome {
+        match &self.outcome {
+            CannedOutcome::Skipped => ExecuteOnceOutcome {
+                new_query: None,
+                result: Ok(None),
+            },
+            CannedOutcome::Succeeded(rows) => ExecuteOnceOutcome {
+                new_query: None,
+                result: Ok(Some((*rows, Duration::from_millis(1)))),
+            },
+            CannedOutcome::Failed { dispatched_plan } => ExecuteOnceOutcome {
+                new_query: dispatched_plan.then(|| PlanInfo {
+                    plan: self.plan.clone(),
+                    dirty_restore: DirtyRestore::Unscoped(dirty_range(10, 15)),
+                    coverage: QueryCoverage::UnfilteredFull,
+                }),
+                result: Err(Error::InvalidQuery {
+                    reason: "SELECT secret FROM t".to_string(),
+                    location: snafu::location!(),
+                }),
+            },
+        }
+    }
+}
+
 #[tokio::test]
 async fn test_execution_hook_receives_the_completed_incremental_plan() {
     let sink_table = "hook_sink";
@@ -274,6 +325,112 @@ async fn test_execution_delegate_dispatch_is_serialized() {
         1,
         "the existing execution_lock must span delegate execution"
     );
+}
+
+#[tokio::test]
+async fn test_round_summary_marks_manual_failure_stage() {
+    let TestTaskParts {
+        task,
+        query_engine,
+        plan,
+    } = new_test_task_engine_and_plan_with_query("SELECT number, ts FROM numbers_with_ts", "sink")
+        .await;
+    let (frontend, _handler) = FrontendClient::from_empty_grpc_handler(QueryOptions::default());
+    let frontend = Arc::new(frontend);
+
+    assert!(
+        task.execution_stat().is_none(),
+        "a never-run task has no summary"
+    );
+
+    let task = task.with_execution(Some(Arc::new(CannedOutcomeExecution {
+        outcome: CannedOutcome::Failed {
+            dispatched_plan: false,
+        },
+        plan: plan.clone(),
+    })));
+    let res = task
+        .execute_once_serialized(&query_engine, &frontend, None)
+        .await;
+    assert!(res.is_err());
+
+    let stat = task.execution_stat().expect("a failed round is reported");
+    assert_eq!("FAILED", stat.status);
+    assert_eq!(Some("MANUAL"), stat.trigger_type.as_deref());
+    assert_eq!(1, stat.execution_count);
+    assert_eq!(1, stat.failure_count);
+    assert_eq!(Some("PLAN_GENERATION"), stat.last_error_stage.as_deref());
+    // Only the payload-free status code text reaches the report.
+    assert_eq!(
+        Some(StatusCode::InvalidArguments as u32),
+        stat.last_error_code
+    );
+    assert_eq!(Some("InvalidArguments"), stat.last_error_message.as_deref());
+    assert_eq!(0, stat.success_count);
+
+    // A failure after the plan was dispatched is attributed to execution.
+    let task = task.with_execution(Some(Arc::new(CannedOutcomeExecution {
+        outcome: CannedOutcome::Failed {
+            dispatched_plan: true,
+        },
+        plan,
+    })));
+    let _ = task
+        .execute_once_serialized(&query_engine, &frontend, None)
+        .await;
+    let stat = task.execution_stat().unwrap();
+    assert_eq!(2, stat.execution_count);
+    assert_eq!(2, stat.failure_count);
+    assert_eq!(Some("PLAN_EXECUTION"), stat.last_error_stage.as_deref());
+}
+
+#[tokio::test]
+async fn test_round_summary_marks_scheduled_skip_and_zero_row_success() {
+    let TestTaskParts {
+        task,
+        query_engine,
+        plan,
+    } = new_test_task_engine_and_plan_with_query("SELECT number, ts FROM numbers_with_ts", "sink")
+        .await;
+    let (frontend, _handler) = FrontendClient::from_empty_grpc_handler(QueryOptions::default());
+    let frontend = Arc::new(frontend);
+
+    let task = task.with_execution(Some(Arc::new(CannedOutcomeExecution {
+        outcome: CannedOutcome::Skipped,
+        plan: plan.clone(),
+    })));
+    let outcome = task
+        .execute_once_serialized_at_scheduled_time(&query_engine, &frontend, 1_700_000_000)
+        .await;
+    assert_eq!(None, outcome.result.unwrap());
+
+    let stat = task.execution_stat().unwrap();
+    assert_eq!("SKIPPED", stat.status);
+    assert_eq!(Some("SCHEDULED"), stat.trigger_type.as_deref());
+    assert_eq!(Some(1_700_000_000_000), stat.last_scheduled_time);
+    assert_eq!(1, stat.skipped_count);
+    assert_eq!(None, stat.last_affected_rows);
+
+    // A manual round is not a scheduled one and a zero-row query still succeeds.
+    let task = task.with_execution(Some(Arc::new(CannedOutcomeExecution {
+        outcome: CannedOutcome::Succeeded(0),
+        plan,
+    })));
+    let outcome = task
+        .execute_once_serialized(&query_engine, &frontend, None)
+        .await
+        .unwrap()
+        .expect("a zero-row query is still executed");
+    assert_eq!(0, outcome.0);
+    let stat = task.execution_stat().unwrap();
+    assert_eq!("SUCCEEDED", stat.status);
+    assert_eq!(Some("MANUAL"), stat.trigger_type.as_deref());
+    assert_eq!(None, stat.last_scheduled_time);
+    assert_eq!(2, stat.execution_count);
+    assert_eq!(1, stat.success_count);
+    assert_eq!(1, stat.skipped_count);
+    assert_eq!(Some(0), stat.last_affected_rows);
+    assert!(stat.last_success_time.is_some());
 }
 
 #[tokio::test]
@@ -469,6 +626,13 @@ async fn test_default_execution_remains_inline_and_cancellable() {
         .await
         .expect("default execution did not dispatch a frontend query")
         .expect("default execution handler entry notification dropped");
+    // The round holds the execution lock, so the summary reports it running.
+    assert_eq!(
+        ROUND_STATUS_RUNNING,
+        task.execution_stat()
+            .expect("the running round was counted")
+            .status
+    );
     caller.abort();
     match caller.await {
         Err(error) => assert!(error.is_cancelled()),
@@ -484,6 +648,19 @@ async fn test_default_execution_remains_inline_and_cancellable() {
     )
     .await
     .expect("default execution must not leave an owned child holding the lock");
+
+    // The cancelled round never reported a result, so its stale `RUNNING` must
+    // not be kept while nothing holds the execution lock.
+    let stat = task
+        .execution_stat()
+        .expect("the cancelled round was counted");
+    assert_eq!(1, stat.execution_count);
+    assert_eq!(ROUND_STATUS_UNKNOWN, stat.status);
+    assert_eq!(
+        0,
+        stat.success_count + stat.failure_count + stat.skipped_count
+    );
+    assert_eq!(None, stat.last_finish_time);
 }
 
 async fn new_test_task_and_plan_with_missing_sink() -> (BatchingTask, LogicalPlan) {
