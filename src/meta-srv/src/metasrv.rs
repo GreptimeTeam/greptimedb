@@ -997,6 +997,12 @@ impl Metasrv {
             self.add_leader_only_listeners(&mut leadership_change_notifier);
             leadership_change_notifier.notify_on_leader_start().await;
             *self.leadership_change_notifier.lock().unwrap() = Some(leadership_change_notifier);
+
+            // Enable reporting before starting so the first, immediate tick reports.
+            self.greptimedb_telemetry_task.should_report(true);
+            self.greptimedb_telemetry_task
+                .start()
+                .context(StartTelemetryTaskSnafu)?;
         }
 
         info!("Metasrv started");
@@ -1037,6 +1043,9 @@ impl Metasrv {
             leadership_change_notifier.notify_on_leader_stop().await;
         }
 
+        if let Err(e) = self.greptimedb_telemetry_task.stop().await {
+            error!(e; "Failed to stop telemetry task");
+        }
         self.node_expiry_listener.stop();
         self.procedure_manager
             .stop()
