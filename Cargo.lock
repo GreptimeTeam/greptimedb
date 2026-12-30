@@ -7497,7 +7497,7 @@ dependencies = [
 [[package]]
 name = "jsonb"
 version = "0.5.6"
-source = "git+https://github.com/GreptimeTeam/jsonb?rev=ae1ca9a26c65902dac9b53864bf502843c312ea5#ae1ca9a26c65902dac9b53864bf502843c312ea5"
+source = "git+https://github.com/GreptimeTeam/jsonb?rev=5baf922aafcb0596aa52579b972b4b68549240d2#5baf922aafcb0596aa52579b972b4b68549240d2"
 dependencies = [
  "byteorder",
  "ethnum",
