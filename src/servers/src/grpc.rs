@@ -58,6 +58,9 @@ use crate::server::{Server, drain_serve_task};
 /// default of `None` to hyper, which removes the limit unless it is set explicitly.
 pub const HTTP2_MAX_LOCAL_ERROR_RESET_STREAMS: usize = 1024;
 
+const HTTP2_STREAM_WINDOW_ENV: &str = "GREPTIME_GRPC_INITIAL_STREAM_WINDOW_SIZE";
+const HTTP2_CONNECTION_WINDOW_ENV: &str = "GREPTIME_GRPC_INITIAL_CONNECTION_WINDOW_SIZE";
+
 /// The wrapped OTLP Arrow service type used by [`GrpcServer`].
 type OtelArrowService = MemoryLimiterExtensionService<
     InterceptedService<
@@ -133,26 +136,12 @@ impl HealthCheck for HealthCheckHandler {
     }
 }
 
-pub const GRPC_SERVER: &str = "GRPC_SERVER";
-
-#[async_trait]
-impl Server for GrpcServer {
-    async fn shutdown(&self) -> Result<()> {
-        if let Some(tx) = self.shutdown_tx.lock().await.take()
-            && tx.send(()).is_err()
-        {
-            info!("Receiver dropped, the grpc server has already exited");
-        }
-        let serve_task = self.serve_task.lock().await.take();
-        if let Some(serve_task) = serve_task {
-            drain_serve_task(self.name(), serve_task).await;
-        }
-        info!("Shutdown grpc server");
-
-        Ok(())
-    }
-
-    async fn start(&mut self, addr: SocketAddr) -> Result<()> {
+impl GrpcServer {
+    async fn start_with_http2_env(
+        &mut self,
+        addr: SocketAddr,
+        get_env: impl Fn(&str) -> Option<String>,
+    ) -> Result<()> {
         let routes = {
             let mut routes = self.routes.lock().await;
             let Some(routes) = routes.take() else {
@@ -188,13 +177,12 @@ impl Server for GrpcServer {
             .option_layer(cors_layer)
             .into_inner();
 
-        // Keep adaptive flow control off: hyper would reset both windows to 65,535 bytes.
+        // Adaptive flow control would reset both values to 65,535. The connection
+        // target controls WINDOW_UPDATE; it cannot revoke the initial 65,535 bytes.
         let stream_window =
-            http2_window_size_from_env("GREPTIME_GRPC_INITIAL_STREAM_WINDOW_SIZE", 8 * 1024 * 1024);
-        let connection_window = http2_window_size_from_env(
-            "GREPTIME_GRPC_INITIAL_CONNECTION_WINDOW_SIZE",
-            32 * 1024 * 1024,
-        );
+            http2_window_size_from_env(&get_env, HTTP2_STREAM_WINDOW_ENV, 8 * 1024 * 1024);
+        let connection_window =
+            http2_window_size_from_env(&get_env, HTTP2_CONNECTION_WINDOW_ENV, 32 * 1024 * 1024);
         let mut builder = tonic::transport::Server::builder()
             .accept_http1(true)
             .initial_stream_window_size(stream_window)
@@ -252,6 +240,31 @@ impl Server for GrpcServer {
         self.bind_addr = Some(addr);
         Ok(())
     }
+}
+
+pub const GRPC_SERVER: &str = "GRPC_SERVER";
+
+#[async_trait]
+impl Server for GrpcServer {
+    async fn shutdown(&self) -> Result<()> {
+        if let Some(tx) = self.shutdown_tx.lock().await.take()
+            && tx.send(()).is_err()
+        {
+            info!("Receiver dropped, the grpc server has already exited");
+        }
+        let serve_task = self.serve_task.lock().await.take();
+        if let Some(serve_task) = serve_task {
+            drain_serve_task(self.name(), serve_task).await;
+        }
+        info!("Shutdown grpc server");
+
+        Ok(())
+    }
+
+    async fn start(&mut self, addr: SocketAddr) -> Result<()> {
+        self.start_with_http2_env(addr, |name| std::env::var(name).ok())
+            .await
+    }
 
     fn name(&self) -> &str {
         if let Some(name) = &self.name {
@@ -270,8 +283,12 @@ impl Server for GrpcServer {
     }
 }
 
-fn http2_window_size_from_env(name: &str, default: u32) -> u32 {
-    let Ok(value) = std::env::var(name) else {
+fn http2_window_size_from_env(
+    get_env: &impl Fn(&str) -> Option<String>,
+    name: &str,
+    default: u32,
+) -> u32 {
+    let Some(value) = get_env(name) else {
         return default;
     };
     parse_http2_window_size(&value).unwrap_or_else(|| {
@@ -291,6 +308,7 @@ fn parse_http2_window_size(value: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use std::net::{Ipv4Addr, SocketAddr};
+    use std::time::Duration;
 
     use common_runtime::Runtime;
     use common_runtime::runtime::{BuilderBuild, RuntimeTrait};
@@ -300,8 +318,12 @@ mod tests {
         ACCESS_CONTROL_REQUEST_METHOD, CONTENT_TYPE, ORIGIN,
     };
     use http::{HeaderName, Method, StatusCode};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    use super::{GrpcServer, GrpcServerConfig, parse_http2_window_size};
+    use super::{
+        GrpcServer, GrpcServerConfig, HTTP2_CONNECTION_WINDOW_ENV, HTTP2_STREAM_WINDOW_ENV,
+        parse_http2_window_size,
+    };
     use crate::grpc::builder::GrpcServerBuilder;
     use crate::server::Server;
 
@@ -318,6 +340,87 @@ mod tests {
             ("invalid", None),
         ] {
             assert_eq!(parse_http2_window_size(value), expected, "{value}");
+        }
+    }
+
+    /// Reads the server's advertised windows from the HTTP/2 handshake.
+    async fn probe_http2_windows(addr: SocketAddr) -> (u32, u32) {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        // Client preface and an empty SETTINGS frame (RFC 9113 §3.4).
+        stream
+            .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00")
+            .await
+            .unwrap();
+        let mut stream_window = None;
+        let mut connection_window = None;
+        loop {
+            let mut header = [0; 9];
+            stream.read_exact(&mut header).await.unwrap();
+            let len = u32::from_be_bytes([0, header[0], header[1], header[2]]);
+            let mut payload = vec![0; len as usize];
+            stream.read_exact(&mut payload).await.unwrap();
+            assert_eq!(&header[5..], &[0; 4]);
+            match header[3] {
+                0x04 => {
+                    let (settings, remainder) = payload.as_chunks::<6>();
+                    assert!(remainder.is_empty(), "truncated HTTP/2 setting");
+                    for setting in settings {
+                        // SETTINGS_INITIAL_WINDOW_SIZE (RFC 9113 §6.5.2).
+                        if setting[..2] == [0, 4] {
+                            stream_window =
+                                Some(u32::from_be_bytes(setting[2..].try_into().unwrap()));
+                        }
+                    }
+                }
+                // All cases request a target large enough for an initial WINDOW_UPDATE.
+                0x08 => {
+                    connection_window =
+                        Some(65_535 + u32::from_be_bytes(payload.try_into().unwrap()))
+                }
+                _ => {}
+            }
+            if let (Some(stream), Some(connection)) = (stream_window, connection_window) {
+                return (stream, connection);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_http2_receive_windows_on_the_wire() {
+        const MIB: u32 = 1024 * 1024;
+        for (stream, connection, expected) in [
+            (None, None, (8 * MIB, 32 * MIB)),
+            (Some("4M"), None, (4 * MIB, 32 * MIB)),
+            (None, Some("16777216"), (8 * MIB, 16 * MIB)),
+            (Some("16MiB"), Some("64MB"), (16 * MIB, 64 * MIB)),
+            (Some("0"), Some("16M"), (8 * MIB, 16 * MIB)),
+            (Some("4M"), Some("2GiB"), (4 * MIB, 32 * MIB)),
+        ] {
+            let mut server = GrpcServerBuilder::new(
+                GrpcServerConfig::default(),
+                common_runtime::global_runtime(),
+            )
+            .build();
+            let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+            server
+                .start_with_http2_env(addr, |name| match name {
+                    HTTP2_STREAM_WINDOW_ENV => stream.map(str::to_owned),
+                    HTTP2_CONNECTION_WINDOW_ENV => connection.map(str::to_owned),
+                    _ => panic!("unexpected environment variable {name}"),
+                })
+                .await
+                .unwrap();
+            let observed = tokio::time::timeout(
+                Duration::from_secs(5),
+                probe_http2_windows(server.bind_addr().unwrap()),
+            )
+            .await;
+            server.shutdown().await.unwrap();
+            assert_eq!(
+                observed.expect("HTTP/2 handshake timed out"),
+                expected,
+                "stream={stream:?}, connection={connection:?}"
+            );
         }
     }
 
