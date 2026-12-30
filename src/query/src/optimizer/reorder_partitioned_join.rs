@@ -20,12 +20,16 @@ use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::expressions::Column;
 use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
 use datafusion::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
-use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
+use datafusion::physical_plan::projection::{
+    ProjectionExec, ProjectionExpr, remove_unnecessary_projections,
+};
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
-use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
+use datafusion::physical_plan::{
+    ChildrenPropertiesMode, ExecutionPlan, ExecutionPlanProperties, ReplaceChildrenOptions,
+};
 use datafusion_common::Result;
-use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
+use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 
 use crate::dist_plan::{JoinScanBoundsOptions, MergeScanExec, MergeSortExec};
 
@@ -48,7 +52,7 @@ impl PhysicalOptimizerRule for ReorderPartitionedJoin {
         {
             return Ok(plan);
         }
-        plan.transform_up(reorder_join).data()
+        plan.transform_down(reorder_join).data()
     }
 
     fn name(&self) -> &str {
@@ -60,19 +64,103 @@ impl PhysicalOptimizerRule for ReorderPartitionedJoin {
     }
 }
 
-fn reorder_join(plan: Arc<dyn ExecutionPlan>) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
-    if let Some(join) = plan.downcast_ref::<HashJoinExec>()
-        && *join.partition_mode() == PartitionMode::Partitioned
+fn is_swappable_partitioned_join(join: &HashJoinExec) -> bool {
+    *join.partition_mode() == PartitionMode::Partitioned
         && join.join_type().supports_swap()
         && !join.null_aware
         && join.dynamic_expressions_produced().is_empty()
-        && let (Some(left), Some(right)) = (row_bound(join.left()), row_bound(join.right()))
-        && right < left
+        && matches!(
+            (row_bound(join.left()), row_bound(join.right())),
+            (Some(left), Some(right)) if right < left
+        )
+}
+
+fn projection_overrides_metadata(proj: &ProjectionExec) -> Result<bool> {
+    let input_schema = proj.input().schema();
+    let output_schema = proj.schema();
+    if input_schema.metadata() != output_schema.metadata() {
+        return Ok(true);
+    }
+    for (expr, output_field) in proj.expr().iter().zip(output_schema.fields()) {
+        if expr.expr.return_field(input_schema.as_ref())?.metadata() != output_field.metadata() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Peels a contiguous chain of non-metadata-overriding `ProjectionExec`s directly above a
+/// `HashJoinExec`.
+fn peel_parent_projections(
+    plan: &Arc<dyn ExecutionPlan>,
+) -> Result<Option<(Vec<&ProjectionExec>, &HashJoinExec)>> {
+    let mut projections = Vec::new();
+    let mut current = plan;
+    while let Some(proj) = current.downcast_ref::<ProjectionExec>() {
+        if projection_overrides_metadata(proj)? {
+            return Ok(None);
+        }
+        projections.push(proj);
+        current = proj.input();
+    }
+    if projections.is_empty() {
+        return Ok(None);
+    }
+    Ok(current
+        .downcast_ref::<HashJoinExec>()
+        .map(|join| (projections, join)))
+}
+
+fn reorder_join(plan: Arc<dyn ExecutionPlan>) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
+    if let Some((projections, join)) = peel_parent_projections(&plan)?
+        && is_swappable_partitioned_join(join)
+        && join.left().schema().metadata() != join.right().schema().metadata()
+    {
+        let original_join_schema = join.schema();
+        let swapped = join.swap_inputs(PartitionMode::Partitioned)?;
+        if swapped.schema().as_ref() != original_join_schema.as_ref() {
+            // Schema metadata changed across the swap (e.g. `greptime:version` on an altered
+            // table). Collapse and embed parent projections into the swapped join before
+            // installing the metadata override, otherwise `ProjectionExec::overrides_metadata`
+            // blocks DataFusion's `ProjectionPushdown` from embedding output pruning.
+            let expected_schema = plan.schema();
+            let mut current = swapped;
+            for proj in projections.into_iter().rev() {
+                current = Arc::new(ProjectionExec::try_new(
+                    proj.expr().iter().cloned(),
+                    current,
+                )?);
+            }
+            while current.is::<ProjectionExec>() {
+                let transformed = remove_unnecessary_projections(current)?;
+                current = transformed.data;
+                if !transformed.transformed {
+                    break;
+                }
+            }
+            let preserved = preserve_join_schema(current, &expected_schema)?;
+            return Ok(Transformed::new(preserved, true, TreeNodeRecursion::Jump));
+        }
+
+        // Metadata stayed unchanged (e.g. Left <-> Right), so keep the parent projections
+        // intact for DataFusion's normal `ProjectionPushdown` pass without re-swapping.
+        let mut current = swapped;
+        for proj in projections.into_iter().rev() {
+            current = Arc::new(proj.clone()).replace_children(
+                vec![current],
+                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+            )?;
+        }
+        return Ok(Transformed::new(current, true, TreeNodeRecursion::Jump));
+    }
+
+    if let Some(join) = plan.downcast_ref::<HashJoinExec>()
+        && is_swappable_partitioned_join(join)
     {
         let original_schema = join.schema();
         let swapped = join.swap_inputs(PartitionMode::Partitioned)?;
         let preserved = preserve_join_schema(swapped, &original_schema)?;
-        return Ok(Transformed::yes(preserved));
+        return Ok(Transformed::new(preserved, true, TreeNodeRecursion::Jump));
     }
     Ok(Transformed::no(plan))
 }
@@ -563,5 +651,135 @@ mod tests {
         let swapped_small_merge_join = swapped_small_merge.downcast_ref::<HashJoinExec>().unwrap();
         assert_eq!(row_bound(swapped_small_merge_join.left()), Some(4));
         assert!(swapped_small_merge_join.left().is::<MergeSortExec>());
+    }
+
+    #[tokio::test]
+    async fn test_join_selection_preserves_output_pruning_across_unequal_versions() {
+        let engine = QueryEngineState::new(
+            catalog::memory::new_memory_catalog_manager().unwrap(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            true,
+            Default::default(),
+            Default::default(),
+        );
+        let mut state = engine.session_state();
+        enable_bounds(state.config_mut().options_mut());
+        state.config_mut().options_mut().execution.target_partitions = 4;
+
+        let left_meta = HashMap::from([(VERSION_KEY.to_string(), "0".to_string())]);
+        let right_meta = HashMap::from([(VERSION_KEY.to_string(), "1".to_string())]);
+        // `left` has 4 fields (`__tsid`, `ts`, `value`, `host`), `right` has 3 fields.
+        let left = scan_with_metadata(Some(500_000), true, left_meta);
+        let right = scan_with_metadata(Some(4), false, right_meta);
+
+        let on: JoinOn = vec![
+            (
+                Arc::new(Column::new(DATA_SCHEMA_TSID_COLUMN_NAME, 0)),
+                Arc::new(Column::new(DATA_SCHEMA_TSID_COLUMN_NAME, 0)),
+            ),
+            (
+                Arc::new(Column::new("ts", 1)),
+                Arc::new(Column::new("ts", 1)),
+            ),
+        ];
+
+        // After swapping (`right` 3 cols then `left` 4 cols), original `left.host` (index 3)
+        // moves to index 6 and `left.value` (index 2) moves to index 5.
+        let cases = [
+            ("empty_projection_count_star", vec![vec![]], vec![]),
+            (
+                "single_column_projection",
+                vec![vec![ProjectionExpr {
+                    expr: Arc::new(Column::new("host", 3)),
+                    alias: "host".to_string(),
+                }]],
+                vec![6],
+            ),
+            (
+                "chained_projections",
+                vec![
+                    vec![
+                        ProjectionExpr {
+                            expr: Arc::new(Column::new("value", 2)),
+                            alias: "value".to_string(),
+                        },
+                        ProjectionExpr {
+                            expr: Arc::new(Column::new("host", 3)),
+                            alias: "host".to_string(),
+                        },
+                    ],
+                    vec![ProjectionExpr {
+                        expr: Arc::new(Column::new("host", 1)),
+                        alias: "host".to_string(),
+                    }],
+                ],
+                vec![6],
+            ),
+        ];
+
+        for (name, layers, expected_join_proj) in cases {
+            let mut plan: Arc<dyn ExecutionPlan> = Arc::new(
+                HashJoinExec::try_new(
+                    left.clone(),
+                    right.clone(),
+                    on.clone(),
+                    None,
+                    &JoinType::Inner,
+                    None,
+                    PartitionMode::Partitioned,
+                    NullEquality::NullEqualsNothing,
+                    false,
+                )
+                .unwrap(),
+            );
+            for exprs in layers {
+                plan = Arc::new(ProjectionExec::try_new(exprs, plan).unwrap());
+            }
+            let original_schema = plan.schema();
+            assert_eq!(
+                original_schema
+                    .metadata()
+                    .get(VERSION_KEY)
+                    .map(String::as_str),
+                Some("0"),
+                "{name}"
+            );
+
+            for rule in state.physical_optimizers() {
+                let before_schema = plan.schema();
+                plan = rule.optimize(plan, state.config_options()).unwrap();
+                if rule.schema_check() {
+                    assert_eq!(
+                        plan.schema(),
+                        before_schema,
+                        "rule {} changed schema for {name}",
+                        rule.name()
+                    );
+                }
+            }
+
+            assert_eq!(plan.schema(), original_schema, "{name}");
+            let mut found_join = false;
+            plan.apply(|node| {
+                if let Some(join) = node.downcast_ref::<HashJoinExec>() {
+                    assert_eq!(join.partition_mode(), &PartitionMode::Partitioned, "{name}");
+                    assert_eq!(join.left().schema().fields().len(), 3, "{name}");
+                    assert_eq!(join.right().schema().fields().len(), 4, "{name}");
+                    assert_eq!(
+                        join.projection.as_deref(),
+                        Some(expected_join_proj.as_slice()),
+                        "expected pruned embedded projection on swapped HashJoinExec for {name}"
+                    );
+                    found_join = true;
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+            .unwrap();
+            assert!(found_join, "expected HashJoinExec in {name}");
+        }
     }
 }

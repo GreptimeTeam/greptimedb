@@ -443,6 +443,37 @@ async fn test_distributed_join_selection_heterogeneous_and_self_join_flip() {
         query_pretty_rows(fe, star_sql, star_off_ctx).await,
     );
 
+    // 3b. Unequal schema versions with `COUNT(*)` must keep the empty embedded projection
+    // (`projection=[]`) on the swapped `HashJoinExec` instead of materializing all columns
+    // behind a metadata-overriding wrapper projection.
+    let count_star_sql = "SELECT COUNT(*)
+        FROM fact_wide
+        JOIN dim_narrow ON fact_wide.host = dim_narrow.host
+        WHERE fact_wide.ts >= 1000 AND fact_wide.ts < 20000
+          AND dim_narrow.ts >= 50000 AND dim_narrow.ts < 60000";
+    let count_off_ctx = join_context(&[(BOUNDS, "false")]);
+    let count_on_ctx = join_context(&[(BOUNDS, "true")]);
+    let count_on_plan = build_physical_plan(fe, count_star_sql, count_on_ctx.clone()).await;
+    let count_join = find_hash_join(&count_on_plan).expect("expected HashJoinExec");
+    assert_eq!(count_join.partition_mode(), &PartitionMode::Partitioned);
+    assert_eq!(
+        count_join.projection.as_deref(),
+        Some(&[][..]),
+        "swapped unequal-version COUNT(*) join must keep empty embedded projection"
+    );
+    let mut count_left = Vec::new();
+    let mut count_right = Vec::new();
+    collect_merge_scans(count_join.left(), &mut count_left);
+    collect_merge_scans(count_join.right(), &mut count_right);
+    assert_eq!(count_left.len(), 1);
+    assert_eq!(count_right.len(), 1);
+    assert_eq!(count_left[0].table().table_name, "dim_narrow");
+    assert_eq!(count_right[0].table().table_name, "fact_wide");
+    assert_eq!(
+        query_pretty_rows(fe, count_star_sql, count_on_ctx).await,
+        query_pretty_rows(fe, count_star_sql, count_off_ctx).await,
+    );
+
     // 4. Partitioned RIGHT JOIN with a distributed `MergeSortExec` (`ORDER BY ... LIMIT`):
     // `find_side_merge_scan` admits `MergeSortLogicalPlan` for scan bounds and
     // `ReorderPartitionedJoin` must traverse `MergeSortExec` so the smaller sorted
@@ -733,7 +764,7 @@ async fn test_distributed_join_selection_asof_limit_alias_and_read_fence_safety(
     assert!(asof_rows.contains("222"), "{asof_rows}");
 
     // 2. `Filter -> Limit -> Projection(alias)` safety:
-    // Outer `WHERE sub.aliased_ts >= 9000` sits ABOVE `LIMIT 1` on `quotes`, leaving a local
+    // Outer `WHERE sub.aliased_ts >= 9000` sits ABOVE `LIMIT 200000` on `quotes`, leaving a local
     // `FilterExec` above `MergeScanExec`. `find_side_merge_scan` does not walk through local
     // `Filter` nodes, so this join skips scan_bounds RPCs completely (`resolved_scan_bounds == None`).
     let limit_alias_sql = "SELECT sub.sym, sub.price, t.qty
@@ -741,7 +772,7 @@ async fn test_distributed_join_selection_asof_limit_alias_and_read_fence_safety(
             SELECT sym, ts AS aliased_ts, price
             FROM quotes
             ORDER BY ts ASC
-            LIMIT 1
+            LIMIT 200000
         ) sub
         JOIN trades t ON sub.sym = t.sym
         WHERE sub.aliased_ts >= 9000";
@@ -751,7 +782,7 @@ async fn test_distributed_join_selection_asof_limit_alias_and_read_fence_safety(
     assert_eq!(
         flight_info_calls(&cluster),
         before,
-        "local Filter above LIMIT 1 must skip scan_bounds RPCs"
+        "local Filter above LIMIT must skip scan_bounds RPCs"
     );
     let mut limit_scans = Vec::new();
     collect_merge_scans(&limit_plan, &mut limit_scans);
@@ -759,26 +790,25 @@ async fn test_distributed_join_selection_asof_limit_alias_and_read_fence_safety(
         limit_scans
             .iter()
             .all(|s| s.resolved_scan_bounds().is_none()),
-        "local Filter above LIMIT 1 must leave resolved_scan_bounds unset"
+        "local Filter above LIMIT must leave resolved_scan_bounds unset"
     );
     let quotes_limit_scan = limit_scans
         .iter()
         .find(|s| s.table().table_name == "quotes")
         .expect("expected quotes MergeScanExec");
-    // And MergeScanExec's published statistics remain capped by structural `LIMIT 1 * 2 regions = 2`!
+    // And MergeScanExec's published statistics remain capped by structural `LIMIT 200000 * 2 regions = 400000`!
     assert_eq!(
         StatisticsContext::new()
             .compute(*quotes_limit_scan, &StatisticsArgs::new())
             .unwrap()
             .num_rows,
-        datafusion::common::stats::Precision::Inexact(2)
+        datafusion::common::stats::Precision::Inexact(400_000)
     );
 
-    // 3. Read-fence guard on real 2-Datanode TCP cluster: first confirm an unfenced `LIMIT 1`
-    // join issues `GetFlightInfo` RPCs and populates bounds, then verify attaching `snapshot_seqs`
-    // sends zero RPCs (`flight_info_calls` unchanged, `resolved_scan_bounds == None`) while
-    // preserving structural `LIMIT` bounds.
-    let limit_sql = "SELECT sub.sym, sub.price, t.qty
+    // 3. CollectLeft-guaranteed TopK cap (`LIMIT 1`) must send zero `GetFlightInfo` RPCs:
+    // DataFusion's `JoinSelection` chooses `CollectLeft` from the structural fetch cap alone, so
+    // `ReorderPartitionedJoin` cannot consume scan bounds on this join.
+    let small_limit_sql = "SELECT sub.sym, sub.price, t.qty
         FROM (
             SELECT sym, ts, price
             FROM quotes
@@ -786,10 +816,46 @@ async fn test_distributed_join_selection_asof_limit_alias_and_read_fence_safety(
             LIMIT 1
         ) sub
         LEFT JOIN trades t ON sub.sym = t.sym";
+    let small_limit_ctx = join_context(&[(BOUNDS, "true")]);
+    let before = flight_info_calls(&cluster);
+    let small_limit_plan = build_physical_plan(fe, small_limit_sql, small_limit_ctx).await;
+    assert_eq!(
+        flight_info_calls(&cluster),
+        before,
+        "CollectLeft-guaranteed LIMIT 1 join must issue zero GetFlightInfo RPCs"
+    );
+    let small_limit_join = find_hash_join(&small_limit_plan).expect("expected HashJoinExec");
+    assert_eq!(
+        small_limit_join.partition_mode(),
+        &PartitionMode::CollectLeft
+    );
+    let mut small_limit_scans = Vec::new();
+    collect_merge_scans(&small_limit_plan, &mut small_limit_scans);
+    assert!(
+        small_limit_scans
+            .iter()
+            .all(|s| s.resolved_scan_bounds().is_none()),
+        "CollectLeft-guaranteed LIMIT 1 join must leave resolved_scan_bounds unset"
+    );
+
+    // 4. Read-fence guard on real 2-Datanode TCP cluster: first confirm an unfenced partitioned
+    // TopK join (`LIMIT 200000`, above the CollectLeft threshold) issues `GetFlightInfo` RPCs and
+    // populates bounds, then verify attaching `snapshot_seqs` sends zero RPCs (`flight_info_calls`
+    // unchanged, `resolved_scan_bounds == None`) while preserving structural `LIMIT` bounds.
+    let limit_sql = "SELECT sub.sym, sub.price, t.qty
+        FROM (
+            SELECT sym, ts, price
+            FROM quotes
+            ORDER BY ts ASC
+            LIMIT 200000
+        ) sub
+        LEFT JOIN trades t ON sub.sym = t.sym";
     let unfenced_ctx = join_context(&[(BOUNDS, "true")]);
     let before = flight_info_calls(&cluster);
     let unfenced_plan = build_physical_plan(fe, limit_sql, unfenced_ctx).await;
     assert!(flight_info_calls(&cluster) > before);
+    let unfenced_join = find_hash_join(&unfenced_plan).expect("expected HashJoinExec");
+    assert_eq!(unfenced_join.partition_mode(), &PartitionMode::Partitioned);
     let mut unfenced_scans = Vec::new();
     collect_merge_scans(&unfenced_plan, &mut unfenced_scans);
     let unfenced_quotes = unfenced_scans
@@ -828,6 +894,6 @@ async fn test_distributed_join_selection_asof_limit_alias_and_read_fence_safety(
             .compute(*fenced_quotes, &StatisticsArgs::new())
             .unwrap()
             .num_rows,
-        datafusion::common::stats::Precision::Inexact(2)
+        datafusion::common::stats::Precision::Inexact(400_000)
     );
 }

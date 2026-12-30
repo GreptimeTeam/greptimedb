@@ -82,6 +82,43 @@ ON lk = rk WHERE rts >= 9000;
 SELECT * FROM bound_ver_l JOIN bound_ver_r
 ON lk = rk WHERE rts >= 9000 ORDER BY lv;
 
+-- Swapping an unequal-version `COUNT(*)` join must preserve the empty embedded join projection.
+-- SQLNESS PROTOCOL MYSQL
+-- SQLNESS REPLACE (peers=.*) peers=REDACTED
+-- SQLNESS REPLACE (partitioning=.*) partitioning=REDACTED
+EXPLAIN SELECT COUNT(*) FROM bound_ver_l JOIN bound_ver_r
+ON lk = rk WHERE rts >= 9000;
+
+-- SQLNESS PROTOCOL MYSQL
+SELECT COUNT(*) FROM bound_ver_l JOIN bound_ver_r
+ON lk = rk WHERE rts >= 9000;
+
+-- A larger TopK limit above the CollectLeft threshold stays Partitioned and still reorders.
+-- SQLNESS PROTOCOL MYSQL
+-- SQLNESS REPLACE (peers=.*) peers=REDACTED
+-- SQLNESS REPLACE (partitioning=.*) partitioning=REDACTED
+EXPLAIN SELECT f.v, d.weight
+FROM bound_fact f
+RIGHT JOIN (
+    SELECT dim_key, ts, weight
+    FROM bound_dim
+    WHERE ts >= 9000
+    ORDER BY ts ASC
+    LIMIT 200000
+) d ON f.fact_key = d.dim_key;
+
+-- SQLNESS PROTOCOL MYSQL
+SELECT f.v, d.weight
+FROM bound_fact f
+RIGHT JOIN (
+    SELECT dim_key, ts, weight
+    FROM bound_dim
+    WHERE ts >= 9000
+    ORDER BY ts ASC
+    LIMIT 200000
+) d ON f.fact_key = d.dim_key
+ORDER BY f.v;
+
 -- SQLNESS PROTOCOL MYSQL
 SET query.experimental_enable_join_scan_bounds = false;
 

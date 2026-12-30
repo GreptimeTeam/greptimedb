@@ -248,6 +248,114 @@ ON lk = rk WHERE rts >= 9000 ORDER BY lv;
 | b  | 1970-01-01 00:00:01.002 | 30 | b  | 1970-01-01 00:00:09 | 7  |       |
 +----+-------------------------+----+----+---------------------+----+-------+
 
+-- Swapping an unequal-version `COUNT(*)` join must preserve the empty embedded join projection.
+-- SQLNESS PROTOCOL MYSQL
+-- SQLNESS REPLACE (peers=.*) peers=REDACTED
+-- SQLNESS REPLACE (partitioning=.*) partitioning=REDACTED
+EXPLAIN SELECT COUNT(*) FROM bound_ver_l JOIN bound_ver_r
+ON lk = rk WHERE rts >= 9000;
+
++---------------+-------------------------------------------------------------------------------------------------------------------------------+
+| plan_type     | plan                                                                                                                          |
++---------------+-------------------------------------------------------------------------------------------------------------------------------+
+| logical_plan  | Projection: count(Int64(1)) AS count(*)                                                                                       |
+|               |   Aggregate: groupBy=[[]], aggr=[[count(Int64(1))]]                                                                           |
+|               |     Projection:                                                                                                               |
+|               |       Inner Join: bound_ver_l.lk = bound_ver_r.rk                                                                             |
+|               |         MergeScan [is_placeholder=false, remote_input=[                                                                       |
+|               | Projection: bound_ver_l.lk                                                                                                    |
+|               |   Filter: bound_ver_l.lk IS NOT NULL                                                                                          |
+|               |     TableScan: bound_ver_l, partial_filters=[bound_ver_l.lk IS NOT NULL]                                                      |
+|               | ]]                                                                                                                            |
+|               |         MergeScan [is_placeholder=false, remote_input=[                                                                       |
+|               | Projection: bound_ver_r.rk                                                                                                    |
+|               |   Filter: bound_ver_r.rk IS NOT NULL AND bound_ver_r.rts >= TimestampMillisecond(9000, None)                                  |
+|               |     TableScan: bound_ver_r, partial_filters=[bound_ver_r.rk IS NOT NULL, bound_ver_r.rts >= TimestampMillisecond(9000, None)] |
+|               | ]]                                                                                                                            |
+| physical_plan | ProjectionExec: expr=[count(Int64(1))@0 as count(*)]                                                                          |
+|               |   AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1))]                                                                   |
+|               |     CoalescePartitionsExec                                                                                                    |
+|               |       AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1))]                                                             |
+|               |         ProjectionExec: expr=[]                                                                                               |
+|               |           HashJoinExec: mode=Partitioned, join_type=Inner, on=[(rk@0, lk@0)], projection=[]                                   |
+|               |             RepartitionExec: partitioning=REDACTED
+|               |               MergeScanExec: peers=REDACTED
+|               |             RepartitionExec: partitioning=REDACTED
+|               |               MergeScanExec: peers=REDACTED
+|               |                                                                                                                               |
++---------------+-------------------------------------------------------------------------------------------------------------------------------+
+
+-- SQLNESS PROTOCOL MYSQL
+SELECT COUNT(*) FROM bound_ver_l JOIN bound_ver_r
+ON lk = rk WHERE rts >= 9000;
+
++----------+
+| count(*) |
++----------+
+| 2        |
++----------+
+
+-- A larger TopK limit above the CollectLeft threshold stays Partitioned and still reorders.
+-- SQLNESS PROTOCOL MYSQL
+-- SQLNESS REPLACE (peers=.*) peers=REDACTED
+-- SQLNESS REPLACE (partitioning=.*) partitioning=REDACTED
+EXPLAIN SELECT f.v, d.weight
+FROM bound_fact f
+RIGHT JOIN (
+    SELECT dim_key, ts, weight
+    FROM bound_dim
+    WHERE ts >= 9000
+    ORDER BY ts ASC
+    LIMIT 200000
+) d ON f.fact_key = d.dim_key;
+
++---------------+----------------------------------------------------------------------------------------------------------+
+| plan_type     | plan                                                                                                     |
++---------------+----------------------------------------------------------------------------------------------------------+
+| logical_plan  | Projection: f.v, d.weight                                                                                |
+|               |   Right Join: f.fact_key = d.dim_key                                                                     |
+|               |     MergeScan [is_placeholder=false, remote_input=[                                                      |
+|               | Projection: f.fact_key, f.v                                                                              |
+|               |   SubqueryAlias: f                                                                                       |
+|               |     Filter: bound_fact.fact_key IS NOT NULL                                                              |
+|               |       TableScan: bound_fact, partial_filters=[bound_fact.fact_key IS NOT NULL]                           |
+|               | ]]                                                                                                       |
+|               |     MergeScan [is_placeholder=false, remote_input=[                                                      |
+|               | Projection: d.dim_key, d.weight                                                                          |
+|               |   SubqueryAlias: d                                                                                       |
+|               |     Limit: skip=0, fetch=200000                                                                          |
+|               |       Sort: bound_dim.ts ASC NULLS LAST                                                                  |
+|               |         Projection: bound_dim.dim_key, bound_dim.ts, bound_dim.weight                                    |
+|               |           Filter: bound_dim.ts >= TimestampMillisecond(9000, None)                                       |
+|               |             TableScan: bound_dim, partial_filters=[bound_dim.ts >= TimestampMillisecond(9000, None)]     |
+|               | ]]                                                                                                       |
+| physical_plan | HashJoinExec: mode=Partitioned, join_type=Left, on=[(dim_key@0, fact_key@0)], projection=[v@3, weight@1] |
+|               |   RepartitionExec: partitioning=REDACTED
+|               |     MergeScanExec: peers=REDACTED
+|               |   RepartitionExec: partitioning=REDACTED
+|               |     MergeScanExec: peers=REDACTED
+|               |                                                                                                          |
++---------------+----------------------------------------------------------------------------------------------------------+
+
+-- SQLNESS PROTOCOL MYSQL
+SELECT f.v, d.weight
+FROM bound_fact f
+RIGHT JOIN (
+    SELECT dim_key, ts, weight
+    FROM bound_dim
+    WHERE ts >= 9000
+    ORDER BY ts ASC
+    LIMIT 200000
+) d ON f.fact_key = d.dim_key
+ORDER BY f.v;
+
++----+--------+
+| v  | weight |
++----+--------+
+| 20 | 7      |
+| 30 | 7      |
++----+--------+
+
 -- SQLNESS PROTOCOL MYSQL
 SET query.experimental_enable_join_scan_bounds = false;
 
