@@ -106,6 +106,14 @@ impl VersionState {
     }
 }
 
+const PRODUCT_VERSION_PATH: [&str; 4] = ["workspace", "metadata", "greptime", "product_version"];
+
+#[derive(Debug, PartialEq, Eq)]
+struct ProductVersionLookup {
+    version: Option<String>,
+    saw_greptime_metadata: bool,
+}
+
 /// Reads `[workspace.metadata.greptime] product_version = "..."` from the root `Cargo.toml`
 /// without pulling TOML parser crates into build-dependencies.
 fn load_product_version(workspace_root: &Path) -> String {
@@ -113,66 +121,442 @@ fn load_product_version(workspace_root: &Path) -> String {
     let content = fs::read_to_string(&manifest_path)
         .unwrap_or_else(|err| panic!("Failed to read {}: {err}", manifest_path.display()));
 
-    parse_product_version(&content).unwrap_or_else(|| env::var("CARGO_PKG_VERSION").unwrap())
+    let lookup = parse_product_version(&content);
+    if let Some(version) = lookup.version {
+        return version;
+    }
+    if lookup.saw_greptime_metadata {
+        cargo_warning(format!(
+            "{} defines workspace.metadata.greptime but no valid string product_version was parsed; falling back to CARGO_PKG_VERSION.",
+            manifest_path.display()
+        ));
+    }
+    env::var("CARGO_PKG_VERSION").unwrap()
 }
 
-fn parse_product_version(content: &str) -> Option<String> {
-    let mut in_greptime_metadata = false;
-    for raw_line in content.lines() {
-        let line = strip_toml_comment(raw_line).trim();
-        if line.is_empty() {
+fn parse_product_version(content: &str) -> ProductVersionLookup {
+    let mut scanner = TomlScanner::new(content);
+    let mut current_table: Vec<String> = Vec::new();
+    let mut result = ProductVersionLookup {
+        version: None,
+        saw_greptime_metadata: false,
+    };
+
+    while !scanner.is_eof() {
+        scanner.skip_ws_and_comments();
+        if scanner.is_eof() {
+            break;
+        }
+        let start_pos = scanner.pos;
+        if scanner.peek() == Some(b'[') {
+            if let Some(table) = scanner.parse_table_header() {
+                if table.len() == 3 && is_path_prefix(&table) {
+                    result.saw_greptime_metadata = true;
+                }
+                current_table = table;
+            } else {
+                scanner.skip_to_eol();
+            }
             continue;
         }
-        if line.starts_with('[') && line.ends_with(']') {
-            let header = line[1..line.len() - 1].trim();
-            in_greptime_metadata = header == "workspace.metadata.greptime";
-            continue;
+
+        if let Some(key) = scanner.parse_dotted_key() {
+            scanner.skip_inline_ws();
+            if scanner.consume_byte(b'=') {
+                scanner.skip_inline_ws();
+                let mut full_path = current_table.clone();
+                full_path.extend(key);
+                scanner.visit_value(&full_path, &mut result);
+                continue;
+            }
         }
-        if in_greptime_metadata
-            && let Some((key, value)) = line.split_once('=')
-            && key.trim() == "product_version"
-        {
-            return parse_toml_string(value.trim());
+        if scanner.pos == start_pos {
+            scanner.skip_to_eol();
         }
     }
-    None
+
+    result
 }
 
-fn strip_toml_comment(line: &str) -> &str {
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    for (idx, ch) in line.char_indices() {
-        if in_double {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_double = false;
-            }
-        } else if in_single {
-            if ch == '\'' {
-                in_single = false;
-            }
+fn is_path_prefix(path: &[String]) -> bool {
+    path.len() <= PRODUCT_VERSION_PATH.len()
+        && path
+            .iter()
+            .zip(PRODUCT_VERSION_PATH)
+            .all(|(segment, expected)| segment == expected)
+}
+
+struct TomlScanner<'a> {
+    src: &'a str,
+    pos: usize,
+}
+
+impl<'a> TomlScanner<'a> {
+    fn new(src: &'a str) -> Self {
+        Self { src, pos: 0 }
+    }
+
+    fn is_eof(&self) -> bool {
+        self.pos >= self.src.len()
+    }
+
+    fn rest(&self) -> &'a str {
+        &self.src[self.pos..]
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.src.as_bytes().get(self.pos).copied()
+    }
+
+    fn starts_with(&self, prefix: &str) -> bool {
+        self.rest().starts_with(prefix)
+    }
+
+    fn consume_byte(&mut self, expected: u8) -> bool {
+        if self.peek() == Some(expected) {
+            self.pos += 1;
+            true
         } else {
+            false
+        }
+    }
+
+    fn skip_inline_ws(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t')) {
+            self.pos += 1;
+        }
+    }
+
+    fn skip_to_eol(&mut self) {
+        while let Some(b) = self.peek() {
+            self.pos += 1;
+            if b == b'\n' {
+                break;
+            }
+        }
+    }
+
+    fn skip_ws_and_comments(&mut self) {
+        loop {
+            while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+                self.pos += 1;
+            }
+            if self.peek() == Some(b'#') {
+                self.skip_to_eol();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn parse_table_header(&mut self) -> Option<Vec<String>> {
+        let is_array = self.starts_with("[[");
+        self.pos += if is_array { 2 } else { 1 };
+        self.skip_inline_ws();
+        let path = self.parse_dotted_key()?;
+        self.skip_inline_ws();
+        if is_array {
+            if !self.starts_with("]]") {
+                return None;
+            }
+            self.pos += 2;
+        } else if !self.consume_byte(b']') {
+            return None;
+        }
+        Some(path)
+    }
+
+    fn parse_dotted_key(&mut self) -> Option<Vec<String>> {
+        let mut segments = vec![self.parse_key_segment()?];
+        loop {
+            self.skip_inline_ws();
+            if !self.consume_byte(b'.') {
+                break;
+            }
+            self.skip_inline_ws();
+            segments.push(self.parse_key_segment()?);
+        }
+        Some(segments)
+    }
+
+    fn parse_key_segment(&mut self) -> Option<String> {
+        match self.peek()? {
+            b'"' => self.parse_basic_string(),
+            b'\'' => self.parse_literal_string(),
+            _ => {
+                let start = self.pos;
+                while let Some(b) = self.peek() {
+                    if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' {
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                (self.pos > start).then(|| self.src[start..self.pos].to_string())
+            }
+        }
+    }
+
+    fn visit_value(&mut self, full_path: &[String], result: &mut ProductVersionLookup) {
+        if full_path.len() >= 3 && is_path_prefix(&full_path[..3]) {
+            result.saw_greptime_metadata = true;
+        }
+        if full_path == PRODUCT_VERSION_PATH {
+            if let Some(value) = self.parse_string() {
+                result.version = Some(value);
+            } else {
+                self.skip_value();
+            }
+            return;
+        }
+        if full_path.len() < PRODUCT_VERSION_PATH.len()
+            && is_path_prefix(full_path)
+            && self.peek() == Some(b'{')
+        {
+            self.parse_inline_table(full_path, result);
+            return;
+        }
+        self.skip_value();
+    }
+
+    fn parse_inline_table(&mut self, prefix: &[String], result: &mut ProductVersionLookup) {
+        if !self.consume_byte(b'{') {
+            return;
+        }
+        loop {
+            self.skip_inline_ws();
+            if self.is_eof() || self.consume_byte(b'}') {
+                break;
+            }
+            let start_pos = self.pos;
+            if let Some(key) = self.parse_dotted_key() {
+                self.skip_inline_ws();
+                if self.consume_byte(b'=') {
+                    self.skip_inline_ws();
+                    let mut full_path = prefix.to_vec();
+                    full_path.extend(key);
+                    self.visit_value(&full_path, result);
+                }
+            }
+            self.skip_inline_ws();
+            if self.consume_byte(b',') {
+                continue;
+            }
+            if self.consume_byte(b'}') || self.pos == start_pos {
+                break;
+            }
+        }
+    }
+
+    fn skip_value(&mut self) {
+        match self.peek() {
+            Some(b'"' | b'\'') => {
+                let _ = self.parse_string();
+            }
+            Some(b'[') => self.skip_array(),
+            Some(b'{') => self.skip_inline_table(),
+            _ => {
+                while let Some(b) = self.peek() {
+                    if matches!(b, b'\n' | b'\r' | b'#' | b',' | b']' | b'}') {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+            }
+        }
+    }
+
+    fn skip_array(&mut self) {
+        self.pos += 1;
+        loop {
+            self.skip_ws_and_comments();
+            if self.is_eof() || self.consume_byte(b']') {
+                break;
+            }
+            let start_pos = self.pos;
+            self.skip_value();
+            self.skip_ws_and_comments();
+            let _ = self.consume_byte(b',');
+            if self.pos == start_pos {
+                self.pos += 1;
+            }
+        }
+    }
+
+    fn skip_inline_table(&mut self) {
+        self.pos += 1;
+        loop {
+            self.skip_inline_ws();
+            if self.is_eof() || self.consume_byte(b'}') {
+                break;
+            }
+            let start_pos = self.pos;
+            if self.parse_dotted_key().is_some() {
+                self.skip_inline_ws();
+                if self.consume_byte(b'=') {
+                    self.skip_inline_ws();
+                    self.skip_value();
+                }
+            }
+            self.skip_inline_ws();
+            if self.consume_byte(b',') {
+                continue;
+            }
+            if self.consume_byte(b'}') || self.pos == start_pos {
+                break;
+            }
+        }
+    }
+
+    fn parse_string(&mut self) -> Option<String> {
+        if self.starts_with("\"\"\"") {
+            self.parse_multiline_basic_string()
+        } else if self.starts_with("'''") {
+            self.parse_multiline_literal_string()
+        } else if self.peek() == Some(b'"') {
+            self.parse_basic_string()
+        } else if self.peek() == Some(b'\'') {
+            self.parse_literal_string()
+        } else {
+            None
+        }
+    }
+
+    fn parse_basic_string(&mut self) -> Option<String> {
+        if !self.consume_byte(b'"') {
+            return None;
+        }
+        let mut out = String::new();
+        while let Some(ch) = self.next_char() {
             match ch {
-                '"' => in_double = true,
-                '\'' => in_single = true,
-                '#' => return &line[..idx],
+                '"' => return Some(out),
+                '\\' => out.push(self.parse_escape()?),
+                '\n' | '\r' => return None,
+                other => out.push(other),
+            }
+        }
+        None
+    }
+
+    fn parse_literal_string(&mut self) -> Option<String> {
+        if !self.consume_byte(b'\'') {
+            return None;
+        }
+        let start = self.pos;
+        while let Some(ch) = self.next_char() {
+            match ch {
+                '\'' => return Some(self.src[start..self.pos - 1].to_string()),
+                '\n' | '\r' => return None,
                 _ => {}
             }
         }
+        None
     }
-    line
-}
 
-fn parse_toml_string(value: &str) -> Option<String> {
-    value
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .or_else(|| value.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
-        .map(str::to_string)
+    fn parse_multiline_basic_string(&mut self) -> Option<String> {
+        if !self.starts_with("\"\"\"") {
+            return None;
+        }
+        self.pos += 3;
+        self.trim_leading_newline();
+        let mut out = String::new();
+        while !self.is_eof() {
+            if self.starts_with("\"\"\"") {
+                self.pos += 3;
+                // TOML allows one or two extra quotes immediately before closing delimiter.
+                while self.consume_byte(b'"') {
+                    out.push('"');
+                }
+                return Some(out);
+            }
+            match self.next_char()? {
+                '\\' => {
+                    if self.skip_line_ending_backslash() {
+                        continue;
+                    }
+                    out.push(self.parse_escape()?);
+                }
+                other => out.push(other),
+            }
+        }
+        None
+    }
+
+    fn parse_multiline_literal_string(&mut self) -> Option<String> {
+        if !self.starts_with("'''") {
+            return None;
+        }
+        self.pos += 3;
+        self.trim_leading_newline();
+        let start = self.pos;
+        while !self.is_eof() {
+            if self.starts_with("'''") {
+                let end = self.pos;
+                self.pos += 3;
+                let mut out = self.src[start..end].to_string();
+                while self.consume_byte(b'\'') {
+                    out.push('\'');
+                }
+                return Some(out);
+            }
+            self.next_char()?;
+        }
+        None
+    }
+
+    fn trim_leading_newline(&mut self) {
+        if self.starts_with("\r\n") {
+            self.pos += 2;
+        } else {
+            let _ = self.consume_byte(b'\n');
+        }
+    }
+
+    fn skip_line_ending_backslash(&mut self) -> bool {
+        let saved = self.pos;
+        while matches!(self.peek(), Some(b' ' | b'\t')) {
+            self.pos += 1;
+        }
+        if matches!(self.peek(), Some(b'\r' | b'\n')) {
+            while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+                self.pos += 1;
+            }
+            true
+        } else {
+            self.pos = saved;
+            false
+        }
+    }
+
+    fn parse_escape(&mut self) -> Option<char> {
+        match self.next_char()? {
+            'b' => Some('\u{0008}'),
+            't' => Some('\t'),
+            'n' => Some('\n'),
+            'f' => Some('\u{000C}'),
+            'r' => Some('\r'),
+            '"' => Some('"'),
+            '\\' => Some('\\'),
+            'u' => self.parse_unicode_escape(4),
+            'U' => self.parse_unicode_escape(8),
+            _ => None,
+        }
+    }
+
+    fn parse_unicode_escape(&mut self, digits: usize) -> Option<char> {
+        let hex = self.rest().get(..digits)?;
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        self.pos += digits;
+        u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+    }
+
+    fn next_char(&mut self) -> Option<char> {
+        let ch = self.rest().chars().next()?;
+        self.pos += ch.len_utf8();
+        Some(ch)
+    }
 }
 
 fn load_product_name() -> String {
@@ -406,4 +790,128 @@ fn rustc_version() -> String {
 
 fn cargo_warning(message: impl AsRef<str>) {
     println!("cargo:warning={}", message.as_ref());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_standard_table_and_literal_string() {
+        let toml = r#"
+[workspace]
+members = ["src/a"]
+
+[workspace.metadata.greptime]
+product_version = '1.2.3-ent' # trailing comment
+"#;
+        assert_eq!(
+            parse_product_version(toml),
+            ProductVersionLookup {
+                version: Some("1.2.3-ent".to_string()),
+                saw_greptime_metadata: true,
+            }
+        );
+    }
+
+    #[test]
+    fn test_dotted_keys_and_inline_tables() {
+        let dotted = r#"
+[workspace.metadata]
+greptime.product_version = "2.0.0"
+"#;
+        assert_eq!(
+            parse_product_version(dotted).version.as_deref(),
+            Some("2.0.0")
+        );
+
+        let inline = r#"
+[workspace.metadata]
+greptime = { other = [1, 2], product_version = "2.1.0" }
+"#;
+        assert_eq!(
+            parse_product_version(inline).version.as_deref(),
+            Some("2.1.0")
+        );
+
+        let nested_inline = r#"
+[workspace]
+metadata = { greptime = { product_version = "2.2.0" } }
+"#;
+        assert_eq!(
+            parse_product_version(nested_inline).version.as_deref(),
+            Some("2.2.0")
+        );
+
+        let top_level = r#"
+workspace.metadata.greptime.product_version = "2.3.0"
+"#;
+        assert_eq!(
+            parse_product_version(top_level).version.as_deref(),
+            Some("2.3.0")
+        );
+    }
+
+    #[test]
+    fn test_escaped_and_multiline_strings() {
+        let escaped = r#"
+[workspace.metadata.greptime]
+product_version = "1.0.0-\"beta\"\\1\u002B"
+"#;
+        assert_eq!(
+            parse_product_version(escaped).version.as_deref(),
+            Some("1.0.0-\"beta\"\\1+")
+        );
+
+        let ml_basic = r#"
+[workspace.metadata.greptime]
+product_version = """
+1.0.0-\
+rc1"""
+"#;
+        assert_eq!(
+            parse_product_version(ml_basic).version.as_deref(),
+            Some("1.0.0-rc1")
+        );
+
+        let ml_literal = r#"
+[workspace.metadata.greptime]
+product_version = '''
+1.0.0-lit'''
+"#;
+        assert_eq!(
+            parse_product_version(ml_literal).version.as_deref(),
+            Some("1.0.0-lit")
+        );
+    }
+
+    #[test]
+    fn test_ignores_fake_headers_in_strings_and_warns_on_missing_version() {
+        let fake_header = r#"
+[package]
+description = """
+[workspace.metadata.greptime]
+product_version = "9.9.9"
+"""
+"#;
+        assert_eq!(
+            parse_product_version(fake_header),
+            ProductVersionLookup {
+                version: None,
+                saw_greptime_metadata: false,
+            }
+        );
+
+        let malformed = r#"
+[workspace.metadata.greptime]
+product_version = 123
+"#;
+        assert_eq!(
+            parse_product_version(malformed),
+            ProductVersionLookup {
+                version: None,
+                saw_greptime_metadata: true,
+            }
+        );
+    }
 }
