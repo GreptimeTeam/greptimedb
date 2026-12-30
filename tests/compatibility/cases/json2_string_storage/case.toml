@@ -1,0 +1,8 @@
+name = "json2_string_storage"
+reason = "Read nested JSON2 strings longer than the inline view limit from an old SST and an unflushed batch after upgrade."
+introduced_by = "PR #11404"
+topologies = ["distributed", "standalone"]
+from_range = [">=v1.3.0"]
+to_range = [">=v1.3.0"]
+features = ["json2", "table", "read", "wal"]
+owner = "mito2"

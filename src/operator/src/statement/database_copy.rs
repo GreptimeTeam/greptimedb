@@ -32,21 +32,16 @@ use crate::error::{self, Result};
 use crate::statement::StatementExecutor;
 
 fn is_directory_location(location: &str) -> bool {
-    if location.ends_with('/') {
-        return true;
-    }
-
+    let is_directory = location.ends_with('/');
     #[cfg(windows)]
-    {
-        location.ends_with(std::path::MAIN_SEPARATOR)
+    let is_directory = is_directory
+        || (location.ends_with(std::path::MAIN_SEPARATOR)
             && matches!(
                 parse_url(location),
                 Ok((schema, _, _)) if schema.eq_ignore_ascii_case(FS_SCHEMA)
-            )
-    }
+            ));
 
-    #[cfg(not(windows))]
-    false
+    is_directory
 }
 
 /// Get parallelism from options, default to total CPU cores.

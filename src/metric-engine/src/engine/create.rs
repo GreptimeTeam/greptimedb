@@ -253,7 +253,17 @@ impl MetricEngineInner {
             let mut skipped = Vec::with_capacity(requests.len());
             let mut kept_requests = Vec::with_capacity(requests.len());
 
-            for (region_id, request) in requests {
+            for (region_id, mut request) in requests {
+                // Legacy CREATE carries logical ordinals. Normalize these to the
+                // same unassigned ID used by legacy logical ALTER.
+                if !request
+                    .options
+                    .contains_key(store_api::metric_engine_consts::METRIC_ASSIGNED_COLUMN_IDS_KEY)
+                {
+                    for column in &mut request.column_metadatas {
+                        column.column_id = 0;
+                    }
+                }
                 if state.is_logical_region_exist(region_id) {
                     skipped.push(region_id);
                 } else {

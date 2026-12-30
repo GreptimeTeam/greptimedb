@@ -82,6 +82,38 @@ use crate::test_util::{
 };
 
 #[tokio::test]
+async fn test_scan_replica_requirement() -> WhateverResult<()> {
+    use common_error::ext::RetryHint;
+    use store_api::region_engine::RegionRole;
+    use store_api::storage::ReplicaRequirement;
+
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1024, 0);
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Create(sparse_metric_create_request("flat")),
+        )
+        .await?;
+    let request = ScanRequest {
+        replica_requirement: ReplicaRequirement::Leader,
+        ..Default::default()
+    };
+    let scan = engine.scan_region(region_id, request.clone())?;
+    engine.set_region_role(region_id, RegionRole::Follower)?;
+    // Demotion affects new snapshots only.
+    scan.scanner().await?;
+    engine.scan_region(region_id, ScanRequest::default())?;
+    let Err(err) = engine.scan_region(region_id, request) else {
+        panic!("follower accepted a leader scan");
+    };
+    assert_eq!(err.status_code(), StatusCode::RegionNotReady);
+    assert_eq!(err.retry_hint(), RetryHint::RetryAfterRouteRefresh);
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_sparse_upsert_after_adding_nullable_tag() -> WhateverResult<()> {
     check_sparse_upsert_after_adding_nullable_tag("flat").await
 }
@@ -549,6 +581,194 @@ async fn check_sparse_upsert_after_adding_nullable_tag(format: &str) -> Whatever
     Ok(())
 }
 
+/// The series index cache only omits a row a published index already covers.
+///
+/// The first flush writes the actual sample range, the second widens that row to the whole
+/// coverage bucket, and the third writes no index at all because the published one covers it.
+/// Every row stays visible, which is the invariant the cache exists to preserve.
+#[tokio::test]
+async fn test_narthex_series_cache_skips_covered_rows() -> WhateverResult<()> {
+    let mut env = TestEnv::new().await;
+    // The cache is off by default, so a case that exercises it turns it on.
+    let engine = env
+        .create_engine(MitoConfig {
+            experimental_series_index_cache_size: ReadableSize::mb(128),
+            ..Default::default()
+        })
+        .await;
+    let id = RegionId::new(1024, 0);
+    let mut create = sparse_metric_create_request("narthex");
+    // A window is cached only while TTL reclamation cannot reach it.
+    create.options.insert("ttl".into(), "1d".into());
+    engine
+        .handle_request(id, RegionRequest::Create(create))
+        .await?;
+    let region = engine.find_region(id).unwrap();
+    let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
+    // Start of the current hour keeps every sample in one coverage bucket.
+    let now = common_time::util::current_time_millis();
+    let base = now.div_euclid(3_600_000) * 3_600_000;
+    for offset in [1_000, 2_000, 3_000] {
+        engine
+            .handle_request(
+                id,
+                test_util::sparse_metric_put(key.clone(), base + offset, Some(1.0)),
+            )
+            .await?;
+        test_util::flush_region(&engine, id, None).await;
+    }
+
+    let version = region.version();
+    // Every flush wrote samples; only the first two wrote an index.
+    assert_eq!(version.ssts.levels()[0].files.len(), 3);
+    assert_eq!(version.ssts.series_indexes().len(), 2);
+    let bucket = base.div_euclid(6 * 3_600_000) * 6 * 3_600_000;
+    let covered = version
+        .ssts
+        .series_indexes()
+        .values()
+        .find(|file| file.meta_ref().num_series == 1 && file.time_range().0.value() == bucket)
+        .expect("the second flush covers the whole bucket");
+    assert_eq!(
+        covered.time_range().1,
+        Timestamp::new_millisecond(bucket + 6 * 3_600_000 - 1)
+    );
+
+    let rows = RecordBatches::try_collect(engine.scan_to_stream(id, ScanRequest::default()).await?)
+        .await?;
+    assert_eq!(3, rows.iter().map(|b| b.num_rows()).sum::<usize>());
+    engine.stop().await?;
+    Ok(())
+}
+
+/// A sample in the last index granularity of a bucket still covers the whole bucket.
+///
+/// The index stores bounds at 60 s granularity, so such a sample stores the bucket end as its
+/// upper bound. Treating that bound as "outside the bucket" would leave every series that ends
+/// near a bucket boundary on tight rows forever.
+#[tokio::test]
+async fn test_narthex_series_cache_covers_the_end_of_a_bucket() -> WhateverResult<()> {
+    let mut env = TestEnv::new().await;
+    // The cache is off by default, so a case that exercises it turns it on.
+    let engine = env
+        .create_engine(MitoConfig {
+            experimental_series_index_cache_size: ReadableSize::mb(128),
+            ..Default::default()
+        })
+        .await;
+    let id = RegionId::new(1024, 0);
+    let mut create = sparse_metric_create_request("narthex");
+    create.options.insert("ttl".into(), "1d".into());
+    engine
+        .handle_request(id, RegionRequest::Create(create))
+        .await?;
+    let region = engine.find_region(id).unwrap();
+    let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
+    let now = common_time::util::current_time_millis();
+    let bucket = now.div_euclid(6 * 3_600_000) * 6 * 3_600_000;
+    let last = bucket + 6 * 3_600_000 - 1;
+    for ts in [last - 2, last - 1, last] {
+        engine
+            .handle_request(id, test_util::sparse_metric_put(key.clone(), ts, Some(1.0)))
+            .await?;
+        test_util::flush_region(&engine, id, None).await;
+    }
+
+    let version = region.version();
+    assert_eq!(version.ssts.levels()[0].files.len(), 3);
+    assert_eq!(version.ssts.series_indexes().len(), 2);
+    let covered = version
+        .ssts
+        .series_indexes()
+        .values()
+        .find(|file| file.time_range().0.value() == bucket)
+        .expect("the second flush covers the whole bucket");
+    assert_eq!(
+        covered.time_range().1,
+        Timestamp::new_millisecond(bucket + 6 * 3_600_000 - 1)
+    );
+
+    let rows = RecordBatches::try_collect(engine.scan_to_stream(id, ScanRequest::default()).await?)
+        .await?;
+    assert_eq!(3, rows.iter().map(|b| b.num_rows()).sum::<usize>());
+    engine.stop().await?;
+    Ok(())
+}
+
+/// A covering row stands for the whole bucket, so a narrow query still finds a later write.
+///
+/// The second flush widens the series row from its own sample range to the bucket, and the third
+/// only writes samples. Reading `[05:00, 05:02)` of the same bucket after a restart therefore
+/// succeeds only while the persisted row, not just the file, spans the bucket: with a full-range
+/// scan the reader would skip the per-series pruning that this asserts.
+#[tokio::test]
+async fn test_narthex_covering_row_serves_a_narrow_query_after_reopen() -> WhateverResult<()> {
+    let mut env = TestEnv::new().await;
+    // The cache is off by default, so a case that exercises it turns it on.
+    let engine = env
+        .create_engine(MitoConfig {
+            experimental_series_index_cache_size: ReadableSize::mb(128),
+            ..Default::default()
+        })
+        .await;
+    let id = RegionId::new(1024, 0);
+    let mut request = sparse_metric_create_request("narthex");
+    let table_dir = request.table_dir.clone();
+    // A window is cached only while TTL reclamation cannot reach it.
+    request.options.insert("ttl".into(), "1d".into());
+    engine
+        .handle_request(id, RegionRequest::Create(request))
+        .await?;
+    let region = engine.find_region(id).unwrap();
+    let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
+
+    let now = common_time::util::current_time_millis();
+    let base = now.div_euclid(6 * 3_600_000) * 6 * 3_600_000;
+    let narrow = base + 5 * 3_600_000;
+    for (offset, value) in [
+        (60_000, 1.0),
+        (3_660_000, 2.0),
+        (5 * 3_600_000 + 1_000, 3.0),
+    ] {
+        engine
+            .handle_request(
+                id,
+                test_util::sparse_metric_put(key.clone(), base + offset, Some(value)),
+            )
+            .await?;
+        test_util::flush_region(&engine, id, None).await;
+    }
+
+    let version = region.version();
+    assert_eq!(version.ssts.levels()[0].files.len(), 3);
+    assert_eq!(version.ssts.series_indexes().len(), 2);
+
+    reopen_region(&engine, id, table_dir, true, HashMap::new()).await;
+    let batches = RecordBatches::try_collect(
+        engine
+            .scan_to_stream(
+                id,
+                ScanRequest {
+                    filters: vec![
+                        col("ts").gt_eq(lit(ScalarValue::TimestampMillisecond(Some(narrow), None))),
+                    ],
+                    ..Default::default()
+                },
+            )
+            .await?,
+    )
+    .await?;
+    assert_eq!(
+        1,
+        batches.iter().map(|batch| batch.num_rows()).sum::<usize>()
+    );
+    let output = batches.pretty_print()?;
+    assert!(output.contains("api"), "{output}");
+    assert!(output.contains("3.0"), "{output}");
+    engine.stop().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_narthex_index_counts_rows_across_flushes() -> WhateverResult<()> {
     let mut env = TestEnv::new().await;
@@ -671,7 +891,7 @@ async fn test_narthex_index_counts_rows_across_flushes() -> WhateverResult<()> {
         region.access_layer.object_store().clone(),
         file.clone(),
         &region_dir,
-        crate::cache::columnar::MetadataCache::maintenance(engine.cache_manager().write_cache()),
+        crate::cache::columnar::NarthexCache::maintenance(engine.cache_manager().write_cache()),
     )
     .await;
     let error = result
@@ -3948,6 +4168,85 @@ fn build_bulk_insert_request(
 }
 
 #[tokio::test]
+async fn test_drop_bulk_scan_resumes_stalled_write_after_flush() {
+    use tokio::time::timeout;
+
+    use crate::engine::listener::StallListener;
+
+    let mut env = TestEnv::new().await;
+    let listener = Arc::new(StallListener::default());
+    let config = MitoConfig {
+        num_workers: 1,
+        global_write_buffer_size: ReadableSize::kb(64),
+        global_write_buffer_reject_size: ReadableSize::mb(16),
+        ..Default::default()
+    };
+    let stall_threshold = config.global_write_buffer_size.as_bytes() as usize;
+    let engine = env
+        .create_engine_with(config, None, Some(listener.clone()), None)
+        .await;
+    let src = RegionId::new(1, 1);
+    let dst = RegionId::new(2, 1);
+    let source = CreateRequestBuilder::new()
+        .insert_option("memtable.type", "bulk")
+        .build();
+    let target = CreateRequestBuilder::new().table_dir("dst/").build();
+    let rows = Rows {
+        schema: test_util::rows_schema(&target),
+        rows: test_util::build_rows(0, 1),
+    };
+    for (id, request) in [(src, source), (dst, target)] {
+        engine
+            .handle_request(id, RegionRequest::Create(request))
+            .await
+            .unwrap();
+    }
+
+    // Keep the first part small so only the second write crosses the stall threshold.
+    const ROWS: usize = 32_768;
+    for range in [0..128, 128..ROWS] {
+        let bulk = build_bulk_insert_request(src, range.start, range.end);
+        engine
+            .handle_request(src, RegionRequest::BulkInserts(bulk))
+            .await
+            .unwrap();
+    }
+    let mut scan = engine
+        .scan_to_stream(src, ScanRequest::default())
+        .await
+        .unwrap();
+    let first_rows = scan.try_next().await.unwrap().unwrap().num_rows();
+    assert!(first_rows < ROWS);
+
+    // Finish the flush before submitting the write so its notification cannot resume it.
+    test_util::flush_region(&engine, src, None).await;
+    let workers = &engine.inner.workers;
+    let retained = workers.write_buffer_usage();
+    assert!(
+        retained >= stall_threshold,
+        "scan retained only {retained} bytes"
+    );
+
+    let write = test_util::put_rows(&engine, dst, rows);
+    tokio::pin!(write);
+    let limit = Duration::from_secs(10);
+    tokio::select! {
+        _ = &mut write => panic!("write completed while the scan held the flushed data"),
+        result = timeout(limit, listener.wait()) => result.expect("write did not stall"),
+    }
+
+    drop(scan);
+    timeout(limit, write)
+        .await
+        .expect("dropping the scan did not resume the write");
+    let remaining = workers.write_buffer_usage();
+    assert!(
+        remaining < stall_threshold,
+        "{remaining} bytes still charged after dropping the scan"
+    );
+}
+
+#[tokio::test]
 async fn test_bulk_skip_wal_recovery() {
     check_bulk_skip_wal_recovery(false, false, false).await;
     check_bulk_skip_wal_recovery(false, true, false).await;
@@ -5483,12 +5782,12 @@ async fn check_bulk_once_scan_leaves_range_and_page_caches_untouched(
         assert!(!matches!(scanner, Scanner::Unordered(_)));
         let stream = scanner.scan().await.unwrap();
         let batches = RecordBatches::try_collect(stream).await.unwrap();
-        let pages = cache.parquet_page_cache().unwrap();
+        let pages = cache.sst_page_cache().unwrap();
         (
             batches.pretty_print().unwrap(),
             cache.range_result_cache().unwrap().generation(),
             pages
-                .known_file_size(file_id, std::slice::from_ref(&first_page))
+                .known_parquet_file_size(file_id, std::slice::from_ref(&first_page))
                 .await
                 .is_some(),
         )
@@ -5503,8 +5802,11 @@ async fn check_bulk_once_scan_leaves_range_and_page_caches_untouched(
     assert_eq!(rows, bulk_rows);
 }
 
+#[rstest::rstest]
 #[tokio::test]
-async fn test_single_source_ranges_preserve_batches() {
+async fn test_single_source_ranges_preserve_batches(
+    #[values("last_row", "last_non_null")] merge_mode: &str,
+) {
     for (file_count, row_group_size) in [(1, 64), (1, 16), (2, 16)] {
         let mut env = TestEnv::new().await;
         let engine = env
@@ -5516,6 +5818,7 @@ async fn test_single_source_ranges_preserve_batches() {
         let region_id = RegionId::new(1, 1);
         let request = CreateRequestBuilder::new()
             .insert_option("memtable.type", "bulk")
+            .insert_option("merge_mode", merge_mode)
             .insert_option("max_row_group_row_count", &row_group_size.to_string())
             .build();
         let schema = test_util::rows_schema(&request);
@@ -7521,4 +7824,179 @@ async fn test_time_windowed_seq_scan_keeps_files_with_disjoint_keys_together() {
     }
     // Rows come out in `(ts, primary key)` order without sorting them.
     assert_eq!(vec!["a", "b", "c"], keys);
+}
+
+#[tokio::test]
+async fn test_stage1_mid_stream_metrics_refresh_mito_dyn_filters_before_eof() {
+    use common_recordbatch::RecordBatchStream;
+    use common_recordbatch::adapter::{RecordBatchStreamAdapter, collect_plan_estimated_rows};
+    use datafusion::execution::TaskContext;
+    use datafusion::physical_plan::ExecutionPlan;
+    use datafusion::physical_plan::filter::FilterExec;
+    use datafusion::physical_plan::filter_pushdown::{
+        ChildFilterPushdownResult, ChildPushdownResult, FilterPushdownPhase, PushedDown,
+    };
+    use datafusion::physical_plan::projection::ProjectionExec;
+    use futures::StreamExt;
+
+    let mut env = TestEnv::with_prefix("test_stage1_mid_stream_dyn_filters").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1, 1);
+    let request = CreateRequestBuilder::new().build();
+    let column_schemas = test_util::rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+
+    // Flush 3 SSTs in distinct 2-hour TWCS windows so sequential scan yields separate
+    // PartitionRange batches before EOF.
+    for (idx, key) in ["k1", "k2", "k3"].into_iter().enumerate() {
+        let start = idx * 7200;
+        let rows = Rows {
+            schema: column_schemas.clone(),
+            rows: test_util::build_rows_for_key(key, start, start + 2, idx * 10),
+        };
+        test_util::put_rows(&engine, region_id, rows).await;
+        test_util::flush_region(&engine, region_id, None).await;
+    }
+
+    // Exercise both DataFusion `handle_child_pushdown_result` and direct
+    // `RegionScanExec::add_dyn_filters_to_predicate`.
+    for use_pushdown_hook in [true, false] {
+        let scanner = engine
+            .handle_query(region_id, ScanRequest::default())
+            .await
+            .unwrap();
+        let region_scan =
+            Arc::new(RegionScanExec::new(scanner, ScanRequest::default(), None).unwrap());
+        let field_col: Arc<dyn datafusion::physical_plan::PhysicalExpr> =
+            Arc::new(Column::new("field_0", 1));
+        let dyn_filter = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![Arc::clone(&field_col)],
+            physical_lit(true),
+        ));
+
+        let scan_plan: Arc<dyn ExecutionPlan> = if use_pushdown_hook {
+            let propagation = region_scan
+                .handle_child_pushdown_result(
+                    FilterPushdownPhase::Post,
+                    ChildPushdownResult {
+                        parent_filters: vec![ChildFilterPushdownResult {
+                            filter: dyn_filter.clone(),
+                            child_results: vec![PushedDown::No],
+                        }],
+                        self_filters: vec![],
+                    },
+                    &datafusion::config::ConfigOptions::default(),
+                )
+                .unwrap();
+            assert!(matches!(propagation.filters.as_slice(), [PushedDown::Yes]));
+            propagation.updated_node.unwrap()
+        } else {
+            assert_eq!(
+                region_scan.add_dyn_filters_to_predicate(vec![dyn_filter.clone()]),
+                vec![true]
+            );
+            region_scan
+        };
+
+        // Nest the Mito `RegionScanExec` under static parent operators (`ProjectionExec` ->
+        // static `FilterExec` with batch_size = 2) so batches stream incrementally without
+        // `FilterExec` coalescing all 3 SST ranges into one 8192-row batch.
+        let static_filter: Arc<dyn ExecutionPlan> = Arc::new(
+            FilterExec::try_new(
+                Arc::new(BinaryExpr::new(
+                    Arc::clone(&field_col),
+                    Operator::GtEq,
+                    physical_lit(0.0_f64),
+                )),
+                scan_plan,
+            )
+            .unwrap()
+            .with_batch_size(2)
+            .unwrap(),
+        );
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(
+            ProjectionExec::try_new(
+                vec![(Arc::clone(&field_col), "field_0".to_string())],
+                static_filter,
+            )
+            .unwrap(),
+        );
+
+        let estimated = Arc::from(collect_plan_estimated_rows(plan.as_ref()));
+        let df_stream = plan.execute(0, Arc::new(TaskContext::default())).unwrap();
+        let mut adapter = RecordBatchStreamAdapter::try_new(df_stream).unwrap();
+        adapter.set_metrics2(Arc::clone(&plan));
+        adapter.set_estimated_rows(Some(estimated));
+
+        // 1. Poll the first batch and take a mid-stream Stage 1 snapshot while the dynamic
+        //    filter is still in its initial `empty` generation.
+        let first_batch = adapter.next().await.expect("first batch").unwrap();
+        assert!(first_batch.num_rows() > 0);
+        let first_snapshot = adapter.metrics().unwrap();
+        let first_scan_metric = first_snapshot
+            .plan_metrics
+            .iter()
+            .find(|m| m.plan_name == "RegionScanExec")
+            .expect("RegionScanExec metrics");
+        assert!(
+            first_scan_metric
+                .plan
+                .contains(r#""dyn_filters": ["DynamicFilter [ empty ]"]"#),
+            "expected initial empty dyn_filter in Mito compact scan plan, got: {}",
+            first_scan_metric.plan
+        );
+        let first_rows = first_scan_metric
+            .metrics
+            .iter()
+            .find_map(|(name, val)| (name == "output_rows").then_some(*val))
+            .unwrap_or(0);
+        assert!(first_rows >= first_batch.num_rows());
+
+        // 2. Tighten the dynamic filter after the first snapshot.
+        dyn_filter
+            .update(Arc::new(BinaryExpr::new(
+                Arc::clone(&field_col),
+                Operator::GtEq,
+                physical_lit(10.0_f64),
+            )))
+            .unwrap();
+
+        // 3. Poll the next batch and take the next Stage 1 snapshot BEFORE EOF (simulating a
+        //    parent LIMIT stopping polling before the scan reaches EOF).
+        let second_batch = adapter.next().await.expect("second batch").unwrap();
+        assert!(second_batch.num_rows() > 0);
+        let second_snapshot = adapter.metrics().unwrap();
+        let second_scan_metric = second_snapshot
+            .plan_metrics
+            .iter()
+            .find(|m| m.plan_name == "RegionScanExec")
+            .expect("RegionScanExec metrics");
+        assert!(
+            second_scan_metric
+                .plan
+                .contains(r#""dyn_filters": ["DynamicFilter [ field_0@1 >= 10 ]"]"#),
+            "expected tightened Mito dyn_filter before EOF (use_pushdown_hook={use_pushdown_hook}), got: {}",
+            second_scan_metric.plan
+        );
+        let second_rows = second_scan_metric
+            .metrics
+            .iter()
+            .find_map(|(name, val)| (name == "output_rows").then_some(*val))
+            .unwrap_or(0);
+        assert!(
+            second_rows > first_rows,
+            "expected refreshed live output_rows ({second_rows} > {first_rows})"
+        );
+
+        // Confirm the stream had not yet reached EOF when `second_snapshot` was taken,
+        // then drop early like a parent LIMIT.
+        assert!(
+            adapter.next().await.is_some(),
+            "stream must still have remaining data so second_snapshot was genuinely pre-EOF"
+        );
+        drop(adapter);
+    }
 }

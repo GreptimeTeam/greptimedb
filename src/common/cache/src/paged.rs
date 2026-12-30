@@ -54,8 +54,9 @@ pub struct PageCacheObserver {
 /// Byte accounting for one successful fetch. Hits are initial lookups, not waiters.
 #[derive(Debug, Default)]
 pub struct PageFetchStats {
-    /// Bytes physically read by this request for missing pages.
-    pub loaded_bytes: u64,
+    /// Ranges loaded by this request, excluding pages loaded by other tasks.
+    /// A reader may also fetch gaps when coalescing these ranges.
+    pub loaded_ranges: Vec<Range<u64>>,
     pub cache_hit: usize,
     pub cache_miss: usize,
     /// Requested intersections already cached; overlapping requests count repeatedly.
@@ -69,9 +70,16 @@ pub struct PageFetchStats {
     pub unique_requested_bytes: u64,
 }
 
+impl PageFetchStats {
+    /// Bytes physically read by this request for missing pages.
+    pub fn loaded_bytes(&self) -> u64 {
+        self.loaded_ranges.iter().map(|r| r.end - r.start).sum()
+    }
+}
+
 /// Caches fixed-size byte pages of immutable content identified by `K`.
 /// File identity must include any version needed to distinguish different contents.
-/// Missing pages elected by this fetch are submitted through [`RangeReader::read_vec`].
+/// Cache fills submit missing pages through [`RangeReader::read_vec`].
 pub struct PagedCache<K> {
     cache: Cache<(K, u64), Arc<CachedPage>>,
     page_size: u64,
@@ -123,6 +131,11 @@ impl<K: Hash + Eq + Clone + Send + Sync + 'static> PagedCache<K> {
         }
     }
 
+    /// Returns the logical page size in bytes.
+    pub fn page_size(&self) -> u64 {
+        self.page_size
+    }
+
     /// Invalidates completed pages. Concurrent loads are not fenced.
     pub fn invalidate_if(
         &self,
@@ -155,8 +168,9 @@ impl<K: Hash + Eq + Clone + Send + Sync + 'static> PagedCache<K> {
         self.cache.run_pending_tasks().await;
     }
 
-    /// Fetches bytes in input order. The reader must address the same immutable
-    /// content as `file`. Each successful loader reads one complete missing page.
+    /// Fetches ranges in input order, driving cache fills on the calling task.
+    /// Concurrent requests for the same page share a load. The reader must
+    /// address the immutable content identified by `file`.
     pub async fn fetch<R: RangeReader + ?Sized>(
         &self,
         file: K,
@@ -164,14 +178,44 @@ impl<K: Hash + Eq + Clone + Send + Sync + 'static> PagedCache<K> {
         ranges: &[Range<u64>],
         reader: &R,
     ) -> Result<(Vec<Bytes>, PageFetchStats), Arc<io::Error>> {
-        self.fetch_inner(&file, file_size, ranges, |layout, missing| {
+        self.fetch_inner(&file, file_size, ranges, |layout, missing, _| {
             self.load_missing(&file, layout, file_size, missing, reader)
         })
         .await
     }
 
-    /// Looks up resident pages inline and drives all missing pages as one
-    /// worker job, preserving vector reads and sharing concurrent page loads.
+    /// Returns ranges in input order using completed pages and direct reads on misses.
+    /// Skips in-flight loads and leaves missing pages out of the cache. A single
+    /// range with no hits is read as requested, without rounding to page boundaries.
+    pub async fn fetch_lookup_only<R: RangeReader + ?Sized>(
+        &self,
+        file: K,
+        file_size: u64,
+        ranges: &[Range<u64>],
+        reader: &R,
+    ) -> Result<(Vec<Bytes>, PageFetchStats), Arc<io::Error>> {
+        // TODO(weny): Share in-flight reads with queries without admitting scan-only pages (#11541).
+        self.fetch_inner(
+            &file,
+            file_size,
+            ranges,
+            |layout, missing, cold| async move {
+                // A cold sequential read needs neither page alignment nor a second
+                // buffer to assemble the original range.
+                if cold && let [range] = ranges {
+                    let bytes = reader.read(range.clone()).await?;
+                    check_response_length(range, &bytes)?;
+                    return Ok(PageRead::Range(range.clone(), bytes));
+                }
+                read_missing(layout, missing, reader).await
+            },
+        )
+        .await
+    }
+
+    /// Looks up resident pages on the calling task and submits misses as one
+    /// job to the supplied [`LoadPool`]. Cache fills are shared with [`Self::fetch`].
+    /// A lost worker reply falls back to a direct read without filling the cache.
     pub async fn fetch_in_pool<R: RangeReader + 'static>(
         self: &Arc<Self>,
         pool: &LoadPool,
@@ -185,7 +229,7 @@ impl<K: Hash + Eq + Clone + Send + Sync + 'static> PagedCache<K> {
             file_key,
             file_size,
             ranges,
-            move |layout, missing| async move {
+            move |layout, missing, _| async move {
                 let cache = self.clone();
                 let key = file_key.clone();
                 let worker_reader = reader.clone();
@@ -202,32 +246,18 @@ impl<K: Hash + Eq + Clone + Send + Sync + 'static> PagedCache<K> {
                 }
                 // No worker can deliver this result. Read directly, without taking
                 // a Moka initializer on the query stream.
-                let spans = missing
-                    .iter()
-                    .map(|id| layout.page_range(*id).ok_or_else(invalid_request))
-                    .collect::<Result<Vec<_>, _>>()?;
-                let buffers = reader.read_vec(&spans).await?;
-                if buffers.len() != spans.len()
-                    || buffers
-                        .iter()
-                        .zip(&spans)
-                        .any(|(buf, r)| buf.len() as u64 != r.end - r.start)
-                {
-                    return Err(invalid_request());
-                }
-                let bytes = buffers.iter().map(|buf| buf.len() as u64).sum();
-                Ok((missing.into_iter().zip(buffers).collect(), bytes))
+                read_missing(layout, missing, &*reader).await
             },
         )
         .await
     }
 
-    async fn fetch_inner<F: Future<Output = Result<(Vec<(u64, Bytes)>, u64), Arc<io::Error>>>>(
+    async fn fetch_inner<F: Future<Output = Result<PageRead, Arc<io::Error>>>>(
         &self,
         file: &K,
         file_size: u64,
         ranges: &[Range<u64>],
-        load: impl FnOnce(PageLayout, Vec<u64>) -> F,
+        load: impl FnOnce(PageLayout, Vec<u64>, bool) -> F,
     ) -> Result<(Vec<Bytes>, PageFetchStats), Arc<io::Error>> {
         if ranges.iter().any(|r| r.start > r.end || r.end > file_size) {
             return Err(invalid_request());
@@ -235,18 +265,28 @@ impl<K: Hash + Eq + Clone + Send + Sync + 'static> PagedCache<K> {
         let page_size = NonZeroU64::new(self.page_size).ok_or_else(invalid_request)?;
         let layout = PageLayout::new(page_size, file_size);
         let mut stats = PageFetchStats::default();
+        let mut contiguous = 0..0;
         let mut ids = BTreeSet::new();
+        let mut fragments = 0;
         for range in ranges {
             stats.requested_bytes = stats
                 .requested_bytes
                 .checked_add(range.end - range.start)
                 .ok_or_else(invalid_request)?;
-            ids.extend(layout.page_ids(range.clone()).map_err(Arc::new)?);
+            let page_ids = layout.page_ids(range.clone()).map_err(Arc::new)?;
+            // Overlapping ranges can request the same page more than once.
+            fragments += (page_ids.end - page_ids.start) as usize;
+            if ranges.len() == 1 {
+                // A single range already names distinct pages in order.
+                contiguous = page_ids;
+            } else {
+                ids.extend(page_ids);
+            }
         }
         stats.unique_requested_bytes = unique_requested_bytes(ranges);
         let mut pages = BTreeMap::new();
         let mut missing = Vec::new();
-        for id in ids {
+        for id in contiguous.chain(ids) {
             let range = layout.page_range(id).ok_or_else(invalid_request)?;
             stats.aligned_bytes += range.end - range.start;
             if let Some(page) = self.cache.get(&(file.clone(), id)).await {
@@ -256,15 +296,20 @@ impl<K: Hash + Eq + Clone + Send + Sync + 'static> PagedCache<K> {
                 missing.push(id);
             }
         }
-        for range in ranges {
-            for id in layout.page_ids(range.clone()).map_err(Arc::new)? {
-                if pages.contains_key(&id) {
-                    let slice = layout
-                        .request_slice(id, range.clone())
-                        .map_err(Arc::new)?
-                        .ok_or_else(invalid_request)?;
-                    stats.cached_bytes += slice.len() as u64;
-                    stats.cached_fragments += 1;
+        if missing.is_empty() {
+            stats.cached_bytes = stats.requested_bytes;
+            stats.cached_fragments = fragments;
+        } else if !pages.is_empty() {
+            for range in ranges {
+                for id in layout.page_ids(range.clone()).map_err(Arc::new)? {
+                    if pages.contains_key(&id) {
+                        let slice = layout
+                            .request_slice(id, range.clone())
+                            .map_err(Arc::new)?
+                            .ok_or_else(invalid_request)?;
+                        stats.cached_bytes += slice.len() as u64;
+                        stats.cached_fragments += 1;
+                    }
                 }
             }
         }
@@ -275,9 +320,16 @@ impl<K: Hash + Eq + Clone + Send + Sync + 'static> PagedCache<K> {
             misses: stats.cache_miss,
         });
         if !missing.is_empty() {
-            let (loaded, bytes) = load(layout, missing).await?;
-            pages.extend(loaded);
-            stats.loaded_bytes = bytes;
+            match load(layout, missing, pages.is_empty()).await? {
+                PageRead::Range(range, bytes) => {
+                    stats.loaded_ranges.push(range);
+                    return Ok((vec![bytes], stats));
+                }
+                PageRead::Pages(loaded, ranges) => {
+                    pages.extend(loaded);
+                    stats.loaded_ranges = ranges;
+                }
+            }
         }
         let mut output = Vec::with_capacity(ranges.len());
         for range in ranges {
@@ -326,9 +378,9 @@ impl<K: Hash + Eq + Clone + Send + Sync + 'static> PagedCache<K> {
         file_size: u64,
         missing: Vec<u64>,
         reader: &R,
-    ) -> Result<(Vec<(u64, Bytes)>, u64), Arc<io::Error>> {
+    ) -> Result<PageRead, Arc<io::Error>> {
         let mut pages = Vec::with_capacity(missing.len());
-        let mut loaded_bytes = 0;
+        let mut loaded = Vec::new();
         let loads = |requests: batch::BatchSender<_, _>| {
             missing.into_iter().map(move |id| {
                 self.load_page((file.clone(), id), layout, file_size, requests.clone())
@@ -337,7 +389,7 @@ impl<K: Hash + Eq + Clone + Send + Sync + 'static> PagedCache<K> {
         batch::load(
             loads,
             |ranges, replies| {
-                loaded_bytes += ranges.iter().map(|r| r.end - r.start).sum::<u64>();
+                loaded.extend_from_slice(&ranges);
                 async move {
                     let result = reader.read_vec(&ranges).await.and_then(|bytes| {
                         if bytes.len() == ranges.len() {
@@ -367,7 +419,7 @@ impl<K: Hash + Eq + Clone + Send + Sync + 'static> PagedCache<K> {
             |page| pages.push(page),
         )
         .await?;
-        Ok((pages, loaded_bytes))
+        Ok(PageRead::Pages(pages, loaded))
     }
 
     async fn load_page(
@@ -386,12 +438,7 @@ impl<K: Hash + Eq + Clone + Send + Sync + 'static> PagedCache<K> {
                     .await
                     .ok_or_else(|| io::Error::other("Page read batch cancelled"))?
                     .map_err(|error: Arc<io::Error>| io::Error::new(error.kind(), error))?;
-                if bytes.len() as u64 != range.end - range.start {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "Invalid page response length",
-                    ));
-                }
+                check_response_length(&range, &bytes)?;
                 // Detach readers' shared backing buffers from cache accounting.
                 Ok(self.create_cached_page(file_size, Bytes::copy_from_slice(&bytes)))
             })
@@ -408,6 +455,36 @@ impl<K: Hash + Eq + Clone + Send + Sync + 'static> PagedCache<K> {
     }
 }
 
+enum PageRead {
+    /// The complete result of a single uncached range read.
+    Range(Range<u64>, Bytes),
+    /// Pages to combine with cache hits and ranges loaded by this request.
+    Pages(Vec<(u64, Bytes)>, Vec<Range<u64>>),
+}
+
+/// Reads a batch without registering cache initializers or retaining the results.
+async fn read_missing<R: RangeReader + ?Sized>(
+    layout: PageLayout,
+    missing: Vec<u64>,
+    reader: &R,
+) -> Result<PageRead, Arc<io::Error>> {
+    let spans = missing
+        .iter()
+        .map(|id| layout.page_range(*id).ok_or_else(invalid_request))
+        .collect::<Result<Vec<_>, _>>()?;
+    let buffers = reader.read_vec(&spans).await?;
+    if buffers.len() != spans.len() {
+        return Err(invalid_request());
+    }
+    for (span, buffer) in spans.iter().zip(&buffers) {
+        check_response_length(span, buffer)?;
+    }
+    Ok(PageRead::Pages(
+        missing.into_iter().zip(buffers).collect(),
+        spans,
+    ))
+}
+
 struct CachedPage {
     file_size: u64,
     bytes: Bytes,
@@ -418,6 +495,16 @@ fn invalid_request() -> Arc<io::Error> {
         io::ErrorKind::InvalidInput,
         "Invalid cached page range",
     ))
+}
+
+fn check_response_length(range: &Range<u64>, bytes: &Bytes) -> io::Result<()> {
+    if bytes.len() as u64 != range.end - range.start {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "Invalid page response length",
+        ));
+    }
+    Ok(())
 }
 
 fn check_file_size(page: &CachedPage, expected: u64) -> Result<(), Arc<io::Error>> {
@@ -432,6 +519,9 @@ fn check_file_size(page: &CachedPage, expected: u64) -> Result<(), Arc<io::Error
 
 /// Counts the union of request ranges already validated by fetch.
 pub fn unique_requested_bytes(ranges: &[Range<u64>]) -> u64 {
+    if let [range] = ranges {
+        return range.end.saturating_sub(range.start);
+    }
     let mut ranges = ranges.to_vec();
     ranges.sort_unstable_by_key(|range| range.start);
     let mut end = 0;

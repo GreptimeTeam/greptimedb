@@ -37,6 +37,7 @@ pub enum PartitionEvalContext {
     FromPayload,
     /// Supplies one table id for every row, overriding any payload `__table_id` value.
     /// Used for single-logical-table writes whose payload omits internal columns.
+    /// When referenced, `__tsid` is computed from the logical table's tags.
     /// Other partition values still come from the payload; omitted columns declared
     /// in the logical schema are evaluated as NULL. Already-converted physical metric
     /// batches carry per-row identities and use [`Self::FromPayload`] instead.
@@ -58,8 +59,8 @@ pub trait PartitionRule: Sync + Send {
     /// Finds the target region by the partition values.
     ///
     /// Note that the `values` should have the same length as the `partition_columns`.
-    /// With [`PartitionEvalContext::WithTableId`], the context supplies `__table_id`;
-    /// the value in its payload slot is ignored.
+    /// With [`PartitionEvalContext::WithTableId`], routing supplies `__table_id` and
+    /// derives `__tsid` from tags, ignoring payload values in those slots.
     fn find_region(&self, values: &[Value]) -> Result<RegionNumber>;
 
     /// Split the record batch into multiple regions by the partition values.
