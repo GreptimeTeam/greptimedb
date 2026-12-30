@@ -12,12 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::{Display, Formatter};
+use std::sync::Arc;
 
 use common_recordbatch::OrderOption;
 use datafusion_expr::expr::Expr;
+use datatypes::arrow::datatypes::DataType as ArrowDataType;
+use datatypes::prelude::ConcreteDataType;
 use datatypes::types::json_type::JsonNativeType;
+use datatypes::types::{StructField, StructType};
 use itertools::Itertools;
 use strum::Display;
 
@@ -153,6 +157,13 @@ impl MetadataAggrHint {
     }
 }
 
+/// The first `fetch` rows by the time index, in one direction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimeTopK {
+    pub fetch: usize,
+    pub descending: bool,
+}
+
 /// Requests a metadata-only tag projection from live series metadata.
 ///
 /// The engine derives the tag column ids from the scan's transformed
@@ -182,6 +193,40 @@ pub enum ReplicaRequirement {
     Leader,
 }
 
+/// Query-time projection of one JSON2 object and optional root predicates.
+#[derive(Default, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct JsonKeyProjection {
+    /// Literal object field names relative to the JSON2 column. Empty selects the root.
+    pub path: Vec<String>,
+    /// Top-level STRING fields needed independently of the selected object.
+    pub strings: BTreeSet<String>,
+}
+
+impl JsonKeyProjection {
+    /// Scan result shared by the region planner and Mito.
+    pub fn output_type(&self) -> ConcreteDataType {
+        let string = ConcreteDataType::utf8_view_datatype();
+        let mut fields = vec![StructField::new(
+            "keys",
+            ConcreteDataType::list_datatype(Arc::new(string.clone())),
+            true,
+        )];
+        if !self.strings.is_empty() {
+            let paths = self
+                .strings
+                .iter()
+                .map(|name| StructField::new(name, string.clone(), true))
+                .collect();
+            fields.push(StructField::new(
+                "paths",
+                ConcreteDataType::struct_datatype(StructType::new(Arc::new(paths))),
+                true,
+            ));
+        }
+        ConcreteDataType::struct_datatype(StructType::new(Arc::new(fields)))
+    }
+}
+
 #[derive(Default, Clone, Debug, PartialEq)]
 pub struct ScanRequest {
     /// Constrains replica selection at the scan snapshot. Internal reads default to [`ReplicaRequirement::Any`].
@@ -191,6 +236,14 @@ pub struct ScanRequest {
     /// Requests bounded asynchronous statistics preparation for metadata
     /// aggregation. Unsupported scans retain normal execution.
     pub metadata_aggr_hint: Option<MetadataAggrHint>,
+    /// Asks the engine to prepare, for the files whose fulltext postings prove
+    /// the `matches_term` filters, a separate scan of only the matching rows
+    /// without the filtered text column. Unsupported scans ignore it.
+    pub select_term_rows: bool,
+    /// Asks the engine, when the caller keeps only these first rows by the time
+    /// index of the filtered scan, to skip reading the other columns of rows
+    /// that can't be among them. Unsupported scans ignore it.
+    pub time_topk: Option<TimeTopK>,
     /// Optional projection information for the scan. `None` reads all root
     /// columns.
     pub projection: Option<Vec<usize>>,
@@ -235,10 +288,37 @@ pub struct ScanRequest {
     pub distribution: Option<TimeSeriesDistribution>,
     /// Optional hint from query-driven JSON type concretization.
     pub json_type_hint: HashMap<String, JsonNativeType>,
+    /// Project JSON2 roots to a struct containing `keys` and, when requested,
+    /// `paths` with the named top-level strings. An empty set requests only keys.
+    /// A root cannot also have a `json_type_hint`.
+    pub json_key_projections: HashMap<String, JsonKeyProjection>,
+    /// Preferred Arrow layouts by root column. Engines may decline hints and
+    /// must preserve the logical values and nullability of every column.
+    pub physical_type_hints: HashMap<String, ArrowDataType>,
     /// Whether Mito should keep string primary-key columns dictionary encoded in its output.
     pub preserve_pk_dictionary_encoding: bool,
     /// Optional hint on how the scan uses result caches. It never changes the returned rows.
     pub read_policy: ScanReadPolicy,
+}
+
+impl ScanRequest {
+    /// Replace the inferred JSON types, returning whether the scan changed.
+    pub fn set_json_type_hint(&mut self, types: HashMap<String, JsonNativeType>) -> bool {
+        if self.json_type_hint == types {
+            return false;
+        }
+        self.json_type_hint = types;
+        true
+    }
+
+    /// Update one physical override without changing other columns or logical types.
+    pub fn set_physical_type_hint(&mut self, name: String, ty: ArrowDataType) -> bool {
+        if self.physical_type_hints.get(&name) == Some(&ty) {
+            return false;
+        }
+        self.physical_type_hints.insert(name, ty);
+        true
+    }
 }
 
 impl Display for ScanRequest {
@@ -364,6 +444,22 @@ impl Display for ScanRequest {
                     .join(", ")
             )?;
         }
+        if !self.json_key_projections.is_empty() {
+            write!(
+                f,
+                "{}json_key_projections: {:?}",
+                delimiter.as_str(),
+                self.json_key_projections.iter().collect::<BTreeMap<_, _>>()
+            )?;
+        }
+        if !self.physical_type_hints.is_empty() {
+            write!(
+                f,
+                "{}physical_type_hints: {:?}",
+                delimiter.as_str(),
+                self.physical_type_hints.iter().collect::<BTreeMap<_, _>>()
+            )?;
+        }
         write!(f, " }}")
     }
 }
@@ -373,6 +469,22 @@ mod tests {
     use datafusion_expr::{Operator, binary_expr, col, lit};
 
     use super::*;
+
+    #[test]
+    fn test_scan_type_hints_are_independent() {
+        let mut request = ScanRequest::default();
+        let types = HashMap::from([("j".to_string(), JsonNativeType::String)]);
+        assert!(request.set_json_type_hint(types.clone()));
+        assert!(request.set_physical_type_hint("j".into(), ArrowDataType::Utf8));
+        assert!(!request.set_json_type_hint(types));
+        assert!(!request.set_physical_type_hint("j".into(), ArrowDataType::Utf8));
+
+        assert!(request.set_physical_type_hint("k".into(), ArrowDataType::Utf8));
+        assert!(request.set_physical_type_hint("j".into(), ArrowDataType::Utf8View));
+        assert!(request.set_json_type_hint(HashMap::new()));
+        assert_eq!(request.physical_type_hints["k"], ArrowDataType::Utf8);
+        assert_eq!(request.physical_type_hints["j"], ArrowDataType::Utf8View);
+    }
 
     #[test]
     fn test_display_scan_request() {

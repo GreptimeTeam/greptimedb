@@ -64,7 +64,7 @@ use crate::manifest::action::{PendingTail, RegionEdit, TruncateKind};
 use crate::memtable::MemtableId;
 use crate::memtable::bulk::part::BulkPart;
 use crate::metrics::COMPACTION_ELAPSED_TOTAL;
-use crate::region::catchup::TakeoverPrepared;
+use crate::region::catchup::{CatchupPreparation, TakeoverPrepared};
 use crate::region::options::RegionOptions;
 use crate::region::{LeaderState, MitoRegionRef};
 use crate::sst::file::{FileMeta, FileMetaRef};
@@ -211,6 +211,33 @@ impl WriteRequest {
                 }
             );
         }
+        Ok(())
+    }
+
+    /// Rejects a sparse write whose rows do not carry a non-null time index in the second
+    /// column, where the sparse row codec reads it. [`Self::check_schema`] validates dense writes;
+    /// sparse writes skip that check.
+    pub(crate) fn check_sparse_time_index(&self, metadata: &RegionMetadata) -> Result<()> {
+        if self.primary_key_encoding() != PrimaryKeyEncoding::Sparse || self.rows.rows.is_empty() {
+            return Ok(());
+        }
+        let name = &metadata.time_index_column().column_schema.name;
+        ensure!(
+            self.column_index_by_name(name) == Some(1),
+            InvalidRequestSnafu {
+                region_id: self.region_id,
+                reason: format!(
+                    "sparse rows require time index column {name} in the second column"
+                ),
+            }
+        );
+        ensure!(
+            !self.has_null[1],
+            InvalidRequestSnafu {
+                region_id: self.region_id,
+                reason: format!("column {name} is not null but input has null"),
+            }
+        );
         Ok(())
     }
 
@@ -864,6 +891,21 @@ pub(crate) struct WorkerRequestWithTime {
     pub(crate) created_at: Instant,
 }
 
+const _: fn(&WorkerRequestWithTime) = |this| {
+    fn assert_send<T: Send>(_: &T) {}
+    let WorkerRequestWithTime {
+        request,
+        created_at,
+    } = this;
+    assert_send(request);
+    assert_send(created_at);
+};
+
+// SAFETY: The exhaustive destructuring above verifies at compile time that every field of
+// `WorkerRequestWithTime` is `Send`. Explicit `Send` prevents rustc from re-traversing
+// every `WorkerRequest` variant on each `mpsc::Sender<WorkerRequestWithTime>` auto-trait check.
+unsafe impl Send for WorkerRequestWithTime {}
+
 impl WorkerRequestWithTime {
     pub(crate) fn new(request: WorkerRequest) -> Self {
         Self {
@@ -986,14 +1028,13 @@ impl WorkerRequest {
     pub(crate) fn new_catchup_region_request(
         region_id: RegionId,
         request: RegionCatchupRequest,
-        entry_receiver: Option<WalEntryReceiver>,
-        takeover: Option<Result<TakeoverPrepared>>,
+        preparation: CatchupPreparation,
     ) -> (WorkerRequest, Receiver<Result<AffectedRows>>) {
         let (sender, receiver) = oneshot::channel();
         let worker_request = WorkerRequest::Ddl(SenderDdlRequest {
             region_id,
             sender: sender.into(),
-            request: DdlRequest::Catchup((request, entry_receiver, takeover)),
+            request: DdlRequest::Catchup((request, preparation)),
         });
         (worker_request, receiver)
     }
@@ -1100,7 +1141,7 @@ impl WorkerRequest {
             RegionRequest::Catchup(v) => WorkerRequest::Ddl(SenderDdlRequest {
                 region_id,
                 sender: sender.into(),
-                request: DdlRequest::Catchup((v, None, None)),
+                request: DdlRequest::Catchup((v, CatchupPreparation::Nothing)),
             }),
             RegionRequest::EnterStaging(v) => WorkerRequest::Ddl(SenderDdlRequest {
                 region_id,
@@ -1181,6 +1222,7 @@ impl WorkerRequest {
             new_partition_exprs,
             validate_only,
             use_remap_staging_blob,
+            split_phase,
         }: store_api::region_engine::RemapManifestsRequest,
     ) -> Result<(WorkerRequest, Receiver<Result<HashMap<RegionId, String>>>)> {
         let (sender, receiver) = oneshot::channel();
@@ -1203,6 +1245,7 @@ impl WorkerRequest {
             new_partition_exprs,
             validate_only,
             use_remap_staging_blob,
+            split_phase,
             sender,
         };
 
@@ -1241,13 +1284,7 @@ pub(crate) enum DdlRequest {
     Compact(RegionCompactRequest),
     BuildIndex(RegionBuildIndexRequest),
     Truncate(RegionTruncateRequest),
-    Catchup(
-        (
-            RegionCatchupRequest,
-            Option<WalEntryReceiver>,
-            Option<Result<TakeoverPrepared>>,
-        ),
-    ),
+    Catchup((RegionCatchupRequest, CatchupPreparation)),
     EnterStaging(EnterStagingRequest),
     ApplyStagingManifest(ApplyStagingManifestRequest),
 }
@@ -1261,6 +1298,90 @@ pub(crate) struct SenderDdlRequest {
     pub(crate) sender: OptionOutputTx,
     /// Ddl request.
     pub(crate) request: DdlRequest,
+}
+
+/// What a task must do with its waiter if it fails or the region closes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DdlWaitKind {
+    Alter,
+    Close,
+    Truncate,
+    EnterStaging,
+}
+
+/// A task can fail the caller or return its reply handle to the worker. The
+/// operation itself never leaves the worker queue. Compaction may wrap the
+/// handle to keep its scheduling fence until the final DDL result.
+#[derive(Debug)]
+pub(crate) struct DdlWaiter {
+    pub(crate) region_id: RegionId,
+    kind: DdlWaitKind,
+    pub(crate) sender: OptionOutputTx,
+    ready: Sender<OptionOutputTx>,
+}
+
+impl DdlWaiter {
+    /// Leaves the request in the worker and gives its reply handle to the task.
+    pub(crate) fn split(ddl: SenderDdlRequest) -> (Self, DdlRequest, Receiver<OptionOutputTx>) {
+        let SenderDdlRequest {
+            region_id,
+            request,
+            sender,
+        } = ddl;
+        let kind = match request {
+            DdlRequest::Truncate(_) => DdlWaitKind::Truncate,
+            DdlRequest::EnterStaging(_) => DdlWaitKind::EnterStaging,
+            DdlRequest::Close(_) => DdlWaitKind::Close,
+            DdlRequest::Alter(_) => DdlWaitKind::Alter,
+            _ => unreachable!("only DDLs with prerequisites can register waiters"),
+        };
+        let (ready, rx) = oneshot::channel();
+        (
+            Self {
+                region_id,
+                kind,
+                sender,
+                ready,
+            },
+            request,
+            rx,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn kind(&self) -> DdlWaitKind {
+        self.kind
+    }
+
+    pub(crate) fn cancels_flush(&self) -> bool {
+        self.kind == DdlWaitKind::Truncate
+    }
+
+    /// Truncate does not need a successful flush. A Drop cancellation must
+    /// also preserve earlier waiters until the drop marker commits.
+    pub(crate) fn resume_after_flush_failure(&self, cancelled_by_drop: bool) -> bool {
+        self.kind == DdlWaitKind::Truncate || cancelled_by_drop
+    }
+
+    pub(crate) fn succeeds_on_close(&self) -> bool {
+        self.kind == DdlWaitKind::Close
+    }
+
+    pub(crate) fn cancels_uncommitted_units(&self) -> bool {
+        self.kind == DdlWaitKind::EnterStaging
+    }
+
+    /// Returns the reply handle unless the region has already been retired.
+    pub(crate) fn resume(self) {
+        if let Err(sender) = self.ready.send(self.sender) {
+            sender.send(
+                crate::error::RegionNotFoundSnafu {
+                    region_id: self.region_id,
+                }
+                .fail(),
+            );
+        }
+    }
 }
 
 /// Notification from a background job.
@@ -1304,9 +1425,13 @@ pub(crate) enum BackgroundNotify {
     RegionEdit(RegionEditResult),
     /// Enter staging result.
     EnterStaging(EnterStagingResult),
+    /// A child step of the active ApplyStagingManifest, not a new import.
+    StagingEditReady(MitoRegionRef, RegionEditRequest),
+    /// Releases the parent position even when fetching or committing failed.
+    ApplyStagingFinished(MitoRegionRef),
     /// The region left [LeaderState::ENDING_STAGING](crate::region::LeaderState::ENDING_STAGING),
     /// so writes stalled meanwhile can be handled. The sender is notified once they are.
-    StagingEnded(oneshot::Sender<()>),
+    StagingEnded(crate::region::RegionContextRef, oneshot::Sender<()>),
     /// Copy region result.
     CopyRegionFromFinished(CopyRegionFromFinished),
     /// A commit outside the worker fenced the region until it is reloaded.
@@ -1370,10 +1495,7 @@ pub(crate) enum BackgroundNotify {
 impl BackgroundNotify {
     /// Whether the worker dispatches pending requests after handling this notification.
     ///
-    /// Dispatch consumes queued requests and can determine their terminal errors. A fenced
-    /// region must let reload reject its old requests as not found, rather than dispatching
-    /// them against the fenced instance and returning busy.
-    /// Keep this exhaustive so new notifications must declare their scheduling effect.
+    /// This match is exhaustive so each notification declares its scheduling effect.
     pub(crate) fn should_dispatch_pending(&self) -> bool {
         match self {
             Self::CompactionUnit(_)
@@ -1383,18 +1505,19 @@ impl BackgroundNotify {
             | Self::FlushFailed(_)
             | Self::CompactionFinished(_)
             | Self::CompactionFailed(_)
+            | Self::Truncate(_)
+            | Self::DiscardUnflushed(_)
             | Self::RegionChange(_)
-            | Self::StagingEnded(_)
+            | Self::ApplyStagingFinished(_)
+            | Self::StagingEnded(..)
             | Self::EnterStaging(_) => true,
             // Edit completion dispatches before scheduling compaction, after stalled writes.
             // A completion from an old instance must not dispatch the new instance's queue.
-            Self::RegionEdit(_) => false,
+            Self::RegionEdit(_) | Self::StagingEditReady(..) => false,
             Self::RegionOpened { .. }
             | Self::IndexBuildFinished(_)
             | Self::IndexBuildStopped(_)
             | Self::IndexBuildRetry(_)
-            | Self::Truncate(_)
-            | Self::DiscardUnflushed(_)
             | Self::CopyRegionFromFinished(_)
             | Self::RegionFenced
             | Self::RegionReloaded { .. }
@@ -1414,6 +1537,7 @@ impl BackgroundNotify {
 /// Notifies a flush job is finished.
 #[derive(Debug)]
 pub(crate) struct FlushFinished {
+    pub(crate) origin: crate::region::RegionContextRef,
     /// Region id.
     pub(crate) region_id: RegionId,
     /// Reason to flush.
@@ -1459,6 +1583,7 @@ impl OnFailure for FlushFinished {
 /// Notifies a flush job is failed.
 #[derive(Debug)]
 pub(crate) struct FlushFailed {
+    pub(crate) origin: crate::region::RegionContextRef,
     /// The error source of the failure.
     pub(crate) err: Arc<Error>,
     /// Flush result senders.
@@ -1557,6 +1682,7 @@ pub(crate) struct CompactionFailed {
 /// Notifies the truncate result of a region.
 #[derive(Debug)]
 pub(crate) struct TruncateResult {
+    pub(crate) origin: crate::region::RegionContextRef,
     /// Region id.
     pub(crate) region_id: RegionId,
     /// Result sender.
@@ -1569,6 +1695,7 @@ pub(crate) struct TruncateResult {
 /// Notifies the result of discarding unflushed data from a region.
 #[derive(Debug)]
 pub(crate) struct DiscardUnflushedResult {
+    pub(crate) origin: crate::region::RegionContextRef,
     /// Region id.
     pub(crate) region_id: RegionId,
     /// Result sender.
@@ -1588,6 +1715,7 @@ pub(crate) struct DiscardUnflushedResult {
 /// Notifies the region the result of writing region change action.
 #[derive(Debug)]
 pub(crate) struct RegionChangeResult {
+    pub(crate) origin: crate::region::RegionContextRef,
     /// Region id.
     pub(crate) region_id: RegionId,
     /// The new region metadata to apply.
@@ -1605,6 +1733,7 @@ pub(crate) struct RegionChangeResult {
 /// Notifies the region the result of entering staging.
 #[derive(Debug)]
 pub(crate) struct EnterStagingResult {
+    pub(crate) origin: crate::region::RegionContextRef,
     /// Region id.
     pub(crate) region_id: RegionId,
     /// The new staging partition directive to apply.
@@ -1791,6 +1920,8 @@ pub(crate) struct RemapManifestsRequest {
     /// Only verify the ownership rule of [`Self::region_id`] instead of remapping.
     pub(crate) validate_only: bool,
     pub(crate) use_remap_staging_blob: bool,
+    /// Exports the region to new regions only, one phase at a time.
+    pub(crate) split_phase: Option<store_api::region_engine::SplitPhase>,
     /// Sender for the result of the remap operation.
     ///
     /// The result is a map from region IDs to their corresponding staging manifest paths.
@@ -1855,6 +1986,7 @@ mod tests {
                     primary_key_encoding: api::v1::PrimaryKeyEncoding::Sparse.into(),
                 });
                 request.check_primary_key_encoding(&metadata).unwrap();
+                request.check_sparse_time_index(&metadata).unwrap();
             }
         }
         let empty = RecordBatch::new_empty(Arc::new(datatypes::arrow::datatypes::Schema::empty()));

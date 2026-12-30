@@ -2467,6 +2467,79 @@ fn decode_raw_explicit_reuses_previous_row_label_strings() {
 }
 
 #[test]
+fn decode_evaluated_reuses_previous_row_label_strings() {
+    let base = test_schema(&["value"]);
+    let schema = SeriesSchema {
+        fields: base.fields,
+        eval_grid: Some(Arc::new(
+            crate::series::time::EvalGrid::try_new(
+                crate::series::time::GridSpec::try_new(0, 1, 4).unwrap(),
+            )
+            .unwrap(),
+        )),
+    };
+    let expected = [
+        metric(Some("cpu"), &[("host", "a"), ("zone", "west")]),
+        metric(Some("cpu"), &[("host", "a"), ("zone", "west")]),
+        metric(Some("mem"), &[("host", "a"), ("region", "east")]),
+        metric(Some("mem"), &[("host", "b"), ("region", "east")]),
+    ];
+    let mut builder =
+        SeriesFrameBuilder::try_new(&schema, FrameLabelMode::Explicit, None, 8, 4096).unwrap();
+    for (index, metric) in expected.iter().enumerate() {
+        let series = Series::try_new(
+            &schema,
+            metric.clone(),
+            TimeAxis::from_grid_spans(schema.eval_grid.clone().unwrap(), vec![GridSpan::new(0, 1)])
+                .unwrap(),
+            SeriesFields::one(Samples::from_float(Float64Array::from(vec![Some(
+                1.0 + index as f64,
+            )]))),
+        )
+        .unwrap();
+        let mut cursor = SeriesFrameCursor::try_new_evaluated(&schema, series, index == 3).unwrap();
+        assert!(cursor.append_to(&mut builder).unwrap().is_none());
+    }
+    let batch = builder.flush().unwrap().unwrap();
+    assert_eq!(batch.num_rows(), expected.len());
+    let decoded = SeriesFrameDecoder::try_new(&schema, FrameLabelMode::Explicit, None)
+        .unwrap()
+        .decode_evaluated(&batch)
+        .unwrap();
+    assert_eq!(decoded.len(), expected.len());
+    let labels: Vec<_> = decoded.iter().map(|(series, _)| &series.metric).collect();
+    assert!(labels.iter().copied().eq(expected.iter()));
+    for (index, (series, is_last)) in decoded.iter().enumerate() {
+        assert_eq!(*is_last, index + 1 == expected.len());
+        assert_float_bits(series.fields.get(0).unwrap(), &[Some(1.0 + index as f64)]);
+    }
+    let (a, b, c, d) = (labels[0], labels[1], labels[2], labels[3]);
+    let (a_name, b_name, c_name, d_name) = (
+        a.name.as_ref().unwrap(),
+        b.name.as_ref().unwrap(),
+        c.name.as_ref().unwrap(),
+        d.name.as_ref().unwrap(),
+    );
+    assert!(Arc::ptr_eq(a_name, b_name));
+    assert!(Arc::ptr_eq(&a.tags()[0].name, &b.tags()[0].name));
+    assert!(Arc::ptr_eq(&a.tags()[0].value, &b.tags()[0].value));
+    assert!(Arc::ptr_eq(&a.tags()[1].name, &b.tags()[1].name));
+    assert!(Arc::ptr_eq(&a.tags()[1].value, &b.tags()[1].value));
+    assert!(!Arc::ptr_eq(b_name, c_name));
+    assert!(Arc::ptr_eq(&b.tags()[0].name, &c.tags()[0].name));
+    assert!(Arc::ptr_eq(&b.tags()[0].value, &c.tags()[0].value));
+    assert!(!Arc::ptr_eq(&b.tags()[1].name, &c.tags()[1].name));
+    assert!(!Arc::ptr_eq(&b.tags()[1].value, &c.tags()[1].value));
+    assert!(Arc::ptr_eq(c_name, d_name));
+    assert!(Arc::ptr_eq(&c.tags()[0].name, &d.tags()[0].name));
+    assert!(!Arc::ptr_eq(&c.tags()[0].value, &d.tags()[0].value));
+    assert!(Arc::ptr_eq(&c.tags()[1].name, &d.tags()[1].name));
+    assert!(Arc::ptr_eq(&c.tags()[1].value, &d.tags()[1].value));
+    assert_eq!(c.get("host"), Some("a"));
+    assert_eq!(d.get("host"), Some("b"));
+}
+
+#[test]
 fn rejects_malformed_histogram_and_payload_encodings() {
     let hist_schema = test_schema(&["hist"]);
     let valid_hist = pack_raw_series_chunk(

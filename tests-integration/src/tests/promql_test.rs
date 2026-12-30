@@ -11523,14 +11523,19 @@ async fn native_promql_binary_join_uses_two_independent_scans() {
             .sum::<usize>();
         assert_eq!(actual, expected, "{metric_name}: {sql}");
     }
-    for child in plan.children() {
-        let scan = through_native_edge(child);
-        assert_eq!(
-            scan.metrics().and_then(|metrics| metrics.output_rows()),
-            Some(HOSTS),
-            "each independent scan outputs one row per host: {sql}"
-        );
-    }
+    let scan_output_rows = plan
+        .children()
+        .into_iter()
+        .map(|child| {
+            let scan = through_native_edge(child);
+            scan.metrics().and_then(|metrics| metrics.output_rows())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        scan_output_rows,
+        [Some(HOSTS * 4), Some(HOSTS * 2)],
+        "independent scans output raw samples: {sql}"
+    );
     let expected = (0..HOSTS)
         .map(|host| (5_000, format!("h{host:04}"), -3.0))
         .collect::<Vec<_>>();

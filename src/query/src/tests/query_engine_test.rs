@@ -19,7 +19,8 @@ use catalog::RegisterTableRequest;
 use catalog::memory::MemoryCatalogManager;
 use common_base::Plugins;
 use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, NUMBERS_TABLE_ID};
-use common_error::ext::BoxedError;
+use common_error::ext::{BoxedError, ErrorExt};
+use common_error::status_code::StatusCode;
 use common_query::OutputData;
 use common_recordbatch::{RecordBatch, util};
 use datafusion::datasource::DefaultTableSource;
@@ -157,17 +158,16 @@ async fn test_query_validate() -> Result<()> {
     );
 
     let stmt = QueryLanguageParser::parse_sql(
-        "select number from wrongschema.numbers",
+        "select number from other_catalog.public.numbers",
         &QueryContext::arc(),
     )
     .unwrap();
-    assert!(
-        engine
-            .planner()
-            .plan(&stmt, QueryContext::arc())
-            .await
-            .is_err()
-    );
+    let err = engine
+        .planner()
+        .plan(&stmt, QueryContext::arc())
+        .await
+        .unwrap_err();
+    assert_eq!(StatusCode::AccessDenied, err.status_code(), "{err:?}");
     Ok(())
 }
 

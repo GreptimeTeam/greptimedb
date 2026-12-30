@@ -19,6 +19,7 @@ use std::slice;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use api::v1::OpType;
 use common_telemetry::debug;
 use common_time::Timestamp;
 use common_time::timestamp::TimeUnit;
@@ -62,6 +63,9 @@ impl TimePartition {
 
     /// Write rows to the part.
     fn write(&self, kvs: &KeyValues) -> Result<()> {
+        if has_delete(kvs) {
+            self.memtable.mark_delete();
+        }
         self.memtable.write(kvs)
     }
 
@@ -75,6 +79,7 @@ impl TimePartition {
         &self,
         part: &'a BulkPart,
         source: &mut Option<Derivation<'a>>,
+        has_delete: bool,
     ) -> Result<()> {
         let Some(filtered) = filter_record_batch(
             part,
@@ -84,6 +89,9 @@ impl TimePartition {
         else {
             return Ok(());
         };
+        if has_delete {
+            self.memtable.mark_delete();
+        }
         if filtered.num_rows() < part.num_rows() {
             return self.memtable.write_bulk_partition(
                 filtered,
@@ -92,6 +100,11 @@ impl TimePartition {
         }
         self.write_record_batch(filtered)
     }
+}
+
+/// Returns whether the mutation may write deletes.
+pub(crate) fn has_delete(kvs: &KeyValues) -> bool {
+    kvs.mutation.op_type != OpType::Put as i32
 }
 
 macro_rules! create_filter_buffer {
@@ -256,13 +269,32 @@ impl TimePartitions {
         }
     }
 
+    /// Rebuild the sparse write codec but share the buffered parts with old snapshots.
+    pub(crate) fn with_added_tags(&self, metadata: &RegionMetadataRef) -> Self {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for part in &inner.parts {
+            part.memtable.update_narthex_tags(metadata);
+        }
+        Self {
+            inner: Mutex::new(inner.clone()),
+            metadata: metadata.clone(),
+            primary_key_codec: build_primary_key_codec(metadata),
+            part_duration: self.part_duration,
+            builder: self.builder.clone(),
+            bulk_schema: self.bulk_schema.clone(),
+        }
+    }
+
     /// Write key values to memtables.
     ///
     /// It creates new partitions if necessary.
     pub fn write(&self, kvs: &KeyValues) -> Result<()> {
-        if let Some(bulk_schema) = &self.bulk_schema {
-            let part = self.convert_mutations(slice::from_ref(kvs), bulk_schema)?;
-            return self.write_bulk_inner(part);
+        if self.uses_bulk_parts() {
+            let part = self.convert_mutations(slice::from_ref(kvs))?;
+            return self.write_converted(part, has_delete(kvs));
         }
 
         // Get all parts.
@@ -292,12 +324,17 @@ impl TimePartitions {
         self.write_multi_parts(kvs, &parts)
     }
 
-    /// Converts mutations into one bulk part.
-    fn convert_mutations(
-        &self,
-        mutations: &[KeyValues],
-        bulk_schema: &SchemaRef,
-    ) -> Result<BulkPart> {
+    /// Returns whether the memtables store rows as bulk parts, so that
+    /// [Self::convert_mutations] can build them.
+    pub(crate) fn uses_bulk_parts(&self) -> bool {
+        self.bulk_schema.is_some()
+    }
+
+    /// Converts mutations into one bulk part without reading or changing any partition. See
+    /// [Self::uses_bulk_parts].
+    pub(crate) fn convert_mutations(&self, mutations: &[KeyValues]) -> Result<BulkPart> {
+        // Safety: Memtables that use bulk parts have a bulk schema.
+        let bulk_schema = self.bulk_schema.as_ref().unwrap();
         let mut converter = BulkPartConverter::new(
             &self.metadata,
             bulk_schema.clone(),
@@ -316,8 +353,7 @@ impl TimePartitions {
     pub(crate) fn can_share_parts(&self) -> bool {
         // JSON2 columns take their type from the rows, so each mutation needs its own part.
         let mut columns = self.metadata.column_metadatas.iter();
-        self.bulk_schema.is_some()
-            && !columns.any(|column| column.column_schema.data_type.is_json2())
+        self.uses_bulk_parts() && !columns.any(|column| column.column_schema.data_type.is_json2())
     }
 
     /// Returns the start of the time partition that all rows of the mutation belong to, or `None`
@@ -334,10 +370,8 @@ impl TimePartitions {
     /// Writes several mutations as one bulk part, see [Self::can_share_parts]. Returns `None` if
     /// they can't be converted together, and writes nothing then.
     pub(crate) fn write_shared(&self, mutations: &[KeyValues]) -> Option<Result<()>> {
-        // Safety: Mutations can only share a part if there is a bulk schema.
-        let bulk_schema = self.bulk_schema.as_ref().unwrap();
-        match self.convert_mutations(mutations, bulk_schema) {
-            Ok(part) => Some(self.write_bulk_inner(part)),
+        match self.convert_mutations(mutations) {
+            Ok(part) => Some(self.write_converted(part, mutations.iter().any(has_delete))),
             Err(err) => {
                 debug!(
                     "Failed to convert {} mutations of region {} together: {err:?}",
@@ -369,11 +403,12 @@ impl TimePartitions {
             part
         };
 
-        self.write_bulk_inner(part)
+        // Bulk inserts only carry puts.
+        self.write_converted(part, false)
     }
 
-    /// Writes a bulk part without converting.
-    fn write_bulk_inner(&self, part: BulkPart) -> Result<()> {
+    /// Writes a bulk part without converting. `has_delete` marks the memtables it writes to.
+    pub(crate) fn write_converted(&self, part: BulkPart, has_delete: bool) -> Result<()> {
         let time_type = self
             .metadata
             .time_index_column()
@@ -393,12 +428,15 @@ impl TimePartitions {
 
         if matching_parts.len() == 1 && missing_parts.is_empty() {
             // fast path: all timestamps fall in one time partition.
+            if has_delete {
+                matching_parts[0].memtable.mark_delete();
+            }
             return matching_parts[0].write_record_batch(part);
         }
 
         let mut source = None;
         for matching in matching_parts {
-            matching.write_record_batch_partial(&part, &mut source)?
+            matching.write_record_batch_partial(&part, &mut source, has_delete)?
         }
 
         for missing in missing_parts {
@@ -406,7 +444,7 @@ impl TimePartitions {
                 let mut inner = self.inner.lock().unwrap();
                 self.get_or_create_time_partition(missing, &mut inner)?
             };
-            new_part.write_record_batch_partial(&part, &mut source)?;
+            new_part.write_record_batch_partial(&part, &mut source, has_delete)?;
         }
         Ok(())
     }
@@ -770,8 +808,12 @@ impl TimePartitions {
             }
         }
 
+        let has_delete = has_delete(kvs);
         // Writes rows to existing parts.
         for part_to_write in parts_to_write.into_values() {
+            if has_delete {
+                part_to_write.partition.memtable.mark_delete();
+            }
             for kv in part_to_write.key_values {
                 part_to_write.partition.memtable.write_one(kv)?;
             }
@@ -782,6 +824,9 @@ impl TimePartitions {
         let mut inner = self.inner.lock().unwrap();
         for (part_start, key_values) in missing_parts {
             let partition = self.get_or_create_time_partition(part_start, &mut inner)?;
+            if has_delete {
+                partition.memtable.mark_delete();
+            }
             for kv in key_values {
                 partition.memtable.write_one(kv)?;
             }
@@ -801,7 +846,7 @@ fn partition_start_timestamp(ts: Timestamp, bucket: Duration) -> Option<Timestam
     PartTimeRange::containing(ts, bucket).map(|range| range.min_timestamp)
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct PartitionsInner {
     /// All partitions.
     parts: PartitionVec,

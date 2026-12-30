@@ -37,7 +37,7 @@ use datatypes::arrow::array::{
     Array, ArrayRef, BinaryArray, DictionaryArray, UInt32Array, UInt64Array,
 };
 use datatypes::arrow::compute::kernels::take::take;
-use datatypes::arrow::datatypes::{DataType as ArrowDataType, Schema, SchemaRef};
+use datatypes::arrow::datatypes::{DataType as ArrowDataType, FieldRef, Fields, Schema, SchemaRef};
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::prelude::{ConcreteDataType, DataType};
 use datatypes::value::ValueRef;
@@ -46,9 +46,10 @@ use mito_codec::row_converter::sparse::{
     RESERVED_COLUMN_ID_TABLE_ID, RESERVED_COLUMN_ID_TSID, SparsePrimaryKeyView,
 };
 use mito_codec::row_converter::{
-    DensePrimaryKeyCodec, PrimaryKeyCodec, SparseOffsetsCache, build_primary_key_codec,
+    DensePrimaryKeyCodec, PrimaryKeyCodec, SparseOffsetsCache, build_primary_key_read_codec,
 };
 use parquet::file::metadata::RowGroupMetaData;
+use parquet::schema::types::SchemaDescriptor;
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::metadata::{RegionMetadata, RegionMetadataRef};
@@ -281,6 +282,11 @@ impl FlatReadFormat {
         self.override_sequence = sequence;
     }
 
+    /// Returns the sequence that replaces the sequence column of read batches.
+    pub(crate) fn override_sequence(&self) -> Option<SequenceNumber> {
+        self.override_sequence
+    }
+
     /// Enables wrapping binary `__primary_key` batches back to a dictionary in [`Self::convert_batch`].
     pub(crate) fn set_pk_as_binary(&mut self, output_schema: SchemaRef) {
         self.pk_dict_wrap_schema = Some(output_schema);
@@ -338,6 +344,40 @@ impl FlatReadFormat {
         }
     }
 
+    /// Apply validated scan overrides to the full file schema, preserving unprojected siblings.
+    pub(crate) fn dictionary_read_schema(
+        &self,
+        file: &Schema,
+        output: &Schema,
+        parquet: &SchemaDescriptor,
+    ) -> Option<SchemaRef> {
+        let requested = self
+            .read_cols
+            .physical_field_overrides
+            .keys()
+            .filter_map(|id| {
+                let index = self.parquet_projected_index_by_id(*id)?;
+                let root = *self.parquet_read_columns().root_indices().get(index)?;
+                let stored = parquet
+                    .root_schema()
+                    .get_fields()
+                    .get(root)?
+                    .get_basic_info();
+                let field = output.fields().get(index)?;
+                if stored.name() != field.name()
+                    || (stored.has_id() && stored.id() as ColumnId != *id)
+                {
+                    return None;
+                }
+                Some(field)
+            });
+        let fields = dictionary_fields(file.fields(), requested)?;
+        Some(Arc::new(Schema::new_with_metadata(
+            fields,
+            file.metadata.clone(),
+        )))
+    }
+
     /// Gets the projected output schema expected by the scan.
     pub(crate) fn output_arrow_schema(&self) -> Result<SchemaRef> {
         let projection = self.parquet_read_columns().root_indices();
@@ -345,17 +385,23 @@ impl FlatReadFormat {
             .arrow_schema()
             .project(projection)
             .context(ComputeArrowSnafu)?;
-        let mut fields = schema.fields().iter().cloned().collect::<Vec<_>>();
-        for (column_id, target) in self.json_target_types().iter() {
-            let Some(index) = self.parquet_projected_index_by_id(*column_id) else {
-                continue;
-            };
-            let Some(field) = schema.fields().get(index) else {
-                continue;
-            };
-            let mut field = field.as_ref().clone();
-            field.set_data_type(ConcreteDataType::json2(target.clone()).as_arrow_type());
-            fields[index] = Arc::new(field);
+        let mut fields = schema.fields.to_vec();
+        for (&id, target) in self.json_target_types().iter() {
+            if !self.read_cols.physical_field_overrides.contains_key(&id)
+                && let Some(index) = self.parquet_projected_index_by_id(id)
+                && let Some(field) = fields.get_mut(index)
+            {
+                let field = Arc::make_mut(field);
+                field.set_data_type(target.output_type().as_arrow_type());
+                target.mark_projection(field);
+            }
+        }
+        for (&id, override_field) in self.read_cols.physical_field_overrides.iter() {
+            if let Some(index) = self.parquet_projected_index_by_id(id)
+                && let Some(field) = fields.get_mut(index)
+            {
+                Arc::make_mut(field).set_data_type(override_field.data_type().clone());
+            }
         }
         schema.fields = fields.into();
         Ok(Arc::new(schema))
@@ -584,7 +630,7 @@ impl ParquetPrimaryKeyToFlat {
         let sst_column_num =
             flat_sst_arrow_schema_column_num(&metadata, &FlatSchemaOptions::default());
 
-        let codec = build_primary_key_codec(&metadata);
+        let codec = build_primary_key_read_codec(&metadata);
         let format = PrimaryKeyReadFormat::new(metadata.clone(), read_cols.clone());
         let (convert_format, format_projection) = if skip_auto_convert {
             (
@@ -1177,6 +1223,32 @@ impl FlatReadFormat {
         )
         .unwrap()
     }
+}
+
+/// Preserve unprojected siblings while requesting dictionary output for a stored string leaf.
+fn dictionary_fields<'a>(
+    source: &Fields,
+    requested: impl Iterator<Item = &'a FieldRef>,
+) -> Option<Fields> {
+    let mut updated = None;
+    for target in requested {
+        let Some((index, field)) = source.find(target.name()) else {
+            continue;
+        };
+        let ty = match (field.data_type(), target.data_type()) {
+            (ty, dict @ ArrowDataType::Dictionary(_, _)) if ty.is_string() => dict.clone(),
+            (ArrowDataType::Struct(children), ArrowDataType::Struct(targets)) => {
+                let Some(children) = dictionary_fields(children, targets.iter()) else {
+                    continue;
+                };
+                ArrowDataType::Struct(children)
+            }
+            _ => continue,
+        };
+        let fields = updated.get_or_insert_with(|| source.to_vec());
+        Arc::make_mut(&mut fields[index]).set_data_type(ty);
+    }
+    updated.map(Fields::from)
 }
 
 #[cfg(test)]
@@ -1837,6 +1909,34 @@ mod tests {
         assert_eq!(values.value(0), b"alpha");
         assert_eq!(values.value(1), b"beta");
         assert_eq!(values.value(2), b"beta");
+    }
+
+    #[test]
+    fn dictionary_hint_preserves_unprojected_siblings()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let sibling = Arc::new(Field::new("extra", ArrowDataType::Binary, true));
+        let leaf = Field::new("kind", ArrowDataType::Utf8View, false);
+        let root = |children: Fields| {
+            Arc::new(Field::new("payload", ArrowDataType::Struct(children), true))
+        };
+        let source = Fields::from(vec![root(
+            vec![Arc::clone(&sibling), Arc::new(leaf.clone())].into(),
+        )]);
+        let ty = ArrowDataType::Dictionary(
+            Box::new(ArrowDataType::Int32),
+            Box::new(ArrowDataType::Utf8),
+        );
+        let requested = [root(vec![leaf.with_data_type(ty.clone())].into())];
+
+        let fields =
+            dictionary_fields(&source, requested.iter()).ok_or("missing dictionary hint")?;
+        let ArrowDataType::Struct(children) = fields[0].data_type() else {
+            return Err("expected a struct".into());
+        };
+        assert!(Arc::ptr_eq(&children[0], &sibling));
+        assert_eq!(children[1].data_type(), &ty);
+        assert!(!children[1].is_nullable());
+        Ok(())
     }
 
     #[test]

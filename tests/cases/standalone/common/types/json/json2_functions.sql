@@ -65,3 +65,60 @@ from json2_function_table
 order by ts;
 
 drop table json2_function_table;
+
+-- Resolve column types before choosing an overload for an untyped JSON2 path.
+create table json2_overloads (
+    ts timestamp time index,
+    j json2,
+    d double,
+    b boolean,
+    s string,
+    f float
+);
+
+insert into json2_overloads values
+    (1, '{"x":2.5,"y":true}', 3, false, 'a', 3),
+    (2, '{}', 4, false, 'b', 4);
+
+select nvl(j.x, d) as numeric_value,
+       ifnull(json_get(j, 'x'), d + 1.0) as expression_value,
+       nvl(j.x, s) as string_value,
+       coalesce(json_get(j, 'y'), b) as boolean_value,
+       nullif(j.y, b) as different
+from json2_overloads order by ts;
+
+select arrow_typeof(nvl(j.x, d)) as numeric_type,
+       arrow_typeof(nvl(j.x, s)) as string_type,
+       arrow_typeof(coalesce(j.y, b)) as boolean_type,
+       arrow_typeof(coalesce(j.x, f)) as float_type
+from json2_overloads limit 1;
+
+drop table json2_overloads;
+
+-- Preserve integers beyond the signed range and beyond Float64's exact precision.
+create table json2_numeric_overloads (
+    ts timestamp time index,
+    j json2,
+    legacy json,
+    u bigint unsigned,
+    i int,
+    amount decimal(30, 2)
+);
+
+insert into json2_numeric_overloads values
+    (1, '{"u":9223372036854775808,"n":9007199254740993}', '{"u":9223372036854775808}', 1, 2, 3.25),
+    (2, '{"n":"invalid"}', '{}', 4, 5, 6.25),
+    (3, '{"u":-1}', '{"u":-1}', 7, 8, 9.25);
+
+select coalesce(j.u, u) as unsigned_value,
+       coalesce(legacy.u, u) as legacy_value,
+       coalesce(j.n, i) as signed_value,
+       coalesce(json_get(j, 'n'), amount) as decimal_value
+from json2_numeric_overloads order by ts;
+
+select arrow_typeof(coalesce(j.u, u)) as unsigned_type,
+       arrow_typeof(coalesce(j.n, i)) as signed_type,
+       arrow_typeof(coalesce(j.n, amount)) as decimal_type
+from json2_numeric_overloads limit 1;
+
+drop table json2_numeric_overloads;

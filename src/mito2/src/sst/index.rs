@@ -75,9 +75,7 @@ use crate::metrics::{
 use crate::read::Batch;
 use crate::region::options::IndexOptions;
 use crate::region::version::VersionControlRef;
-use crate::region::{
-    IndexBuildSource, IndexPublication, IndexPublicationStale, ManifestContextRef,
-};
+use crate::region::{IndexBuildSource, IndexPublication, IndexPublicationStale, RegionContextRef};
 use crate::request::{
     BackgroundNotify, BuildIndexRequest, IndexBuildFinished, IndexBuildStopped, WorkerRequest,
     WorkerRequestWithTime,
@@ -162,7 +160,7 @@ pub(crate) fn trigger_index_background_download(
             file_id.file_id(),
             FileType::Puffin(file_id.version),
         );
-        let remote_path = path_factory.build_index_file_path(file_id.file_id);
+        let remote_path = path_factory.build_index_file_path_with_version(*file_id);
         file_cache.maybe_download_background(
             index_key,
             remote_path,
@@ -182,6 +180,8 @@ pub struct CompletedEntry {
     /// Fulltext index format version published in column metadata. Extension format
     /// versions belong to their Puffin blob properties and are not published here.
     pub format_version: u32,
+    /// Whether the fulltext index records term positions.
+    pub fulltext_positions: bool,
 }
 
 impl CompletedEntry {
@@ -274,6 +274,7 @@ impl IndexOutput {
                 }
                 if kind == IndexType::FulltextIndex {
                     metadata.fulltext_bloom_version = entry.fulltext_bloom_version()?;
+                    metadata.fulltext_positions = entry.fulltext_positions;
                 }
             }
         }
@@ -852,7 +853,7 @@ pub struct IndexBuildTask {
     pub reason: IndexBuildType,
     pub access_layer: AccessLayerRef,
     pub(crate) listener: WorkerListener,
-    pub(crate) manifest_ctx: ManifestContextRef,
+    pub(crate) region_ctx: RegionContextRef,
     pub write_cache: Option<WriteCacheRef>,
     pub cache_manager: Option<CacheManagerRef>,
     pub file_purger: FilePurgerRef,
@@ -1071,7 +1072,7 @@ impl IndexBuildTask {
         // A task may have waited behind another build of the same SST. Build on
         // the index that build published, otherwise this publication is stale.
         let current_file_meta = self
-            .manifest_ctx
+            .region_ctx
             .manifest()
             .await
             .files
@@ -1514,7 +1515,7 @@ impl IndexBuildTask {
             )
             .await;
         }
-        if stale != IndexPublicationStale::SchemaChanged {
+        if stale == IndexPublicationStale::SourceChanged {
             return self
                 .abort_and_notify(
                     region_file_id,
@@ -1571,6 +1572,7 @@ impl IndexBuildTask {
                     UploadOptions {
                         op_type: OperationType::Compact,
                         write_buffer_size: crate::sst::DEFAULT_WRITE_BUFFER_SIZE,
+                        expected_size: None,
                     },
                 )
                 .await
@@ -1616,7 +1618,7 @@ impl IndexBuildTask {
             new_index_version
         };
         let publication = self
-            .manifest_ctx
+            .region_ctx
             .update_manifest_for_index(&self.source, updated)
             .await?;
         if let IndexPublication::Committed {
@@ -2096,8 +2098,8 @@ mod tests {
         }
     }
 
-    async fn seed_manifest_file(manifest_ctx: &ManifestContextRef, file_meta: &FileMeta) {
-        manifest_ctx
+    async fn seed_manifest_file(region_ctx: &RegionContextRef, file_meta: &FileMeta) {
+        region_ctx
             .update_committed(
                 LeaderState::NORMAL,
                 RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
@@ -2773,6 +2775,7 @@ mod tests {
                 return Err(provider_test_error());
             }
             let mut entries = vec![CompletedEntry {
+                fulltext_positions: false,
                 target: IndexTarget::ColumnId(0),
                 kind: kind::IndexKind::Extension(kind::ExtensionIndexKind::Hll),
                 format_version: 2,
@@ -3182,6 +3185,7 @@ mod tests {
         let path = vec!["name".to_string()];
         let output = IndexOutput {
             entries: vec![CompletedEntry {
+                fulltext_positions: false,
                 target: IndexTarget::new_json_path(1, path.clone()).unwrap(),
                 kind: kind::IndexKind::Inverted,
                 format_version: 0,
@@ -3220,6 +3224,7 @@ mod tests {
             .into_iter()
             .enumerate()
             .map(|(position, kind)| CompletedEntry {
+                fulltext_positions: false,
                 target: IndexTarget::ColumnId(if position == 6 { 2 } else { 1 }),
                 kind,
                 format_version: 0,
@@ -3255,21 +3260,25 @@ mod tests {
         let output = IndexOutput {
             entries: vec![
                 CompletedEntry {
+                    fulltext_positions: false,
                     target: IndexTarget::ColumnId(2),
                     kind: IndexKind::Bloom,
                     format_version: 0,
                 },
                 CompletedEntry {
+                    fulltext_positions: false,
                     target: IndexTarget::ColumnId(2),
                     kind: IndexKind::Fulltext,
                     format_version: u32::from(FULLTEXT_BLOOM_VERSION),
                 },
                 CompletedEntry {
+                    fulltext_positions: false,
                     target: IndexTarget::ColumnId(2),
                     kind: IndexKind::Inverted,
                     format_version: 0,
                 },
                 CompletedEntry {
+                    fulltext_positions: false,
                     target: IndexTarget::ColumnId(3),
                     kind: IndexKind::Fulltext,
                     format_version: 0,
@@ -3291,12 +3300,14 @@ mod tests {
             actual,
             vec![
                 ColumnIndexMetadata {
+                    fulltext_positions: false,
                     column_id: 2,
                     json_path: None,
                     created_indexes: expected_kinds.into(),
                     fulltext_bloom_version: FULLTEXT_BLOOM_VERSION,
                 },
                 ColumnIndexMetadata {
+                    fulltext_positions: false,
                     column_id: 3,
                     json_path: None,
                     created_indexes: vec![IndexType::FulltextIndex].into(),
@@ -3310,6 +3321,7 @@ mod tests {
     fn test_build_indexes_rejects_unrepresentable_fulltext_version() {
         let mut output = IndexOutput {
             entries: vec![CompletedEntry {
+                fulltext_positions: false,
                 target: IndexTarget::ColumnId(7),
                 kind: kind::IndexKind::Fulltext,
                 format_version: u8::MAX.into(),
@@ -3332,6 +3344,7 @@ mod tests {
     #[test]
     fn test_completed_entry_validation() {
         let mut entry = CompletedEntry {
+            fulltext_positions: false,
             target: IndexTarget::ColumnId(1),
             kind: kind::IndexKind::Fulltext,
             format_version: u8::MAX.into(),
@@ -3674,7 +3687,7 @@ mod tests {
         let (result_tx, mut result_rx) = mpsc::channel::<Result<IndexBuildOutcome>>(4);
         let mut scheduler = env.mock_index_build_scheduler(4);
         let metadata = Arc::new(sst_region_metadata());
-        let manifest_ctx = env.mock_manifest_context(metadata.clone()).await;
+        let region_ctx = env.mock_region_context(metadata.clone()).await;
         let file_purger = Arc::new(NoopFilePurger {});
         let files = HashMap::new();
         let version_control =
@@ -3703,7 +3716,7 @@ mod tests {
             reason: IndexBuildType::Flush,
             access_layer: env.access_layer.clone(),
             listener: WorkerListener::default(),
-            manifest_ctx,
+            region_ctx,
             write_cache: None,
             cache_manager: None,
             file_purger,
@@ -3748,7 +3761,7 @@ mod tests {
             .partition_expr_json(Some(partition_expr.as_json_str().unwrap()))
             .bump_version();
         let target_metadata = Arc::new(target_builder.build().unwrap());
-        let manifest_ctx = env.mock_manifest_context(target_metadata.clone()).await;
+        let region_ctx = env.mock_region_context(target_metadata.clone()).await;
         let region_id = target_metadata.region_id;
         let file_purger = Arc::new(NoopFilePurger {});
         let sst_info = mock_sst_file(source_metadata.clone(), &env, IndexBuildMode::Async).await;
@@ -3770,7 +3783,7 @@ mod tests {
             num_row_groups: sst_info.num_row_groups,
             ..Default::default()
         };
-        seed_manifest_file(&manifest_ctx, &file_meta).await;
+        seed_manifest_file(&region_ctx, &file_meta).await;
         let files = HashMap::from([(file_meta.file_id, file_meta.clone())]);
         let version_control =
             mock_version_control(target_metadata.clone(), file_purger.clone(), files).await;
@@ -3792,7 +3805,7 @@ mod tests {
             reason: IndexBuildType::Flush,
             access_layer: env.access_layer.clone(),
             listener: WorkerListener::default(),
-            manifest_ctx,
+            region_ctx,
             write_cache: None,
             cache_manager: None,
             file_purger,
@@ -3871,7 +3884,7 @@ mod tests {
         let env = SchedulerEnv::new().await;
         let mut scheduler = env.mock_index_build_scheduler(4);
         let metadata = Arc::new(sst_region_metadata());
-        let manifest_ctx = env.mock_manifest_context(metadata.clone()).await;
+        let region_ctx = env.mock_region_context(metadata.clone()).await;
         let file_purger = Arc::new(NoopFilePurger {});
         let region_id = metadata.region_id;
         let sst_info = mock_sst_file(metadata.clone(), &env, build_mode.clone()).await;
@@ -3885,7 +3898,7 @@ mod tests {
             num_row_groups: sst_info.num_row_groups,
             ..Default::default()
         };
-        seed_manifest_file(&manifest_ctx, &file_meta).await;
+        seed_manifest_file(&region_ctx, &file_meta).await;
         let files = HashMap::from([(file_meta.file_id, file_meta.clone())]);
         let version_control =
             mock_version_control(metadata.clone(), file_purger.clone(), files).await;
@@ -3907,7 +3920,7 @@ mod tests {
             reason: IndexBuildType::Flush,
             access_layer: env.access_layer.clone(),
             listener: WorkerListener::default(),
-            manifest_ctx,
+            region_ctx,
             write_cache: None,
             cache_manager: None,
             file_purger,
@@ -3980,7 +3993,7 @@ mod tests {
     async fn test_rebuild_metadata_refresh_retains_sst_lifetime(#[case] unknown_rows: bool) {
         let env = SchedulerEnv::new().await;
         let metadata = Arc::new(sst_region_metadata());
-        let manifest_ctx = env.mock_manifest_context(metadata.clone()).await;
+        let region_ctx = env.mock_region_context(metadata.clone()).await;
         let purger = Arc::new(RecordingRebuildPurger::default());
         let info = mock_sst_file(metadata.clone(), &env, IndexBuildMode::Async).await;
         let meta = FileMeta {
@@ -3997,7 +4010,7 @@ mod tests {
         };
         let mut refreshed = meta.clone();
         refreshed.index_version = 1;
-        seed_manifest_file(&manifest_ctx, &refreshed).await;
+        seed_manifest_file(&region_ctx, &refreshed).await;
         let version = mock_version_control(
             metadata.clone(),
             Arc::new(NoopFilePurger),
@@ -4015,7 +4028,7 @@ mod tests {
             reason: IndexBuildType::SchemaChange,
             access_layer: env.access_layer.clone(),
             listener: WorkerListener::default(),
-            manifest_ctx,
+            region_ctx,
             write_cache: None,
             cache_manager: None,
             file_purger: purger.clone(),
@@ -4066,7 +4079,7 @@ mod tests {
                 }
             }
             let metadata = Arc::new(metadata);
-            let manifest_ctx = env.mock_manifest_context(metadata.clone()).await;
+            let region_ctx = env.mock_region_context(metadata.clone()).await;
             let file_purger = Arc::new(NoopFilePurger {});
             let info = mock_sst_file(metadata.clone(), &env, IndexBuildMode::Async).await;
             let file_meta = FileMeta {
@@ -4078,7 +4091,7 @@ mod tests {
                 num_row_groups: info.num_row_groups,
                 ..Default::default()
             };
-            seed_manifest_file(&manifest_ctx, &file_meta).await;
+            seed_manifest_file(&region_ctx, &file_meta).await;
             let version = mock_version_control(
                 metadata.clone(),
                 file_purger.clone(),
@@ -4100,7 +4113,7 @@ mod tests {
                 reason: IndexBuildType::Manual,
                 access_layer: env.access_layer.clone(),
                 listener: WorkerListener::default(),
-                manifest_ctx: manifest_ctx.clone(),
+                region_ctx: region_ctx.clone(),
                 write_cache: None,
                 cache_manager: None,
                 file_purger,
@@ -4123,7 +4136,7 @@ mod tests {
             }
             // The reused creator rejects row updates, even when built-in creators need a scan.
             task.index_build(version).await.unwrap();
-            let published = manifest_ctx.manifest().await.files[&file_meta.file_id].clone();
+            let published = region_ctx.manifest().await.files[&file_meta.file_id].clone();
             assert!(published.available_indexes.contains(&IndexType::HllIndex));
             assert!(published.index_file_size > 0);
             let reader = env
@@ -4245,6 +4258,7 @@ mod tests {
             );
         }
         file.indexes.push(ColumnIndexMetadata {
+            fulltext_positions: false,
             column_id: 0,
             json_path: Some(vec!["message".into()]),
             created_indexes: smallvec![IndexType::FulltextIndex],
@@ -4360,8 +4374,8 @@ mod tests {
         }
 
         set_json_hints(&mut metadata, target_hints);
-        let manifest_ctx = env.mock_manifest_context(metadata.clone()).await;
-        seed_manifest_file(&manifest_ctx, &file).await;
+        let region_ctx = env.mock_region_context(metadata.clone()).await;
+        seed_manifest_file(&region_ctx, &file).await;
         let purger = Arc::new(NoopFilePurger);
         let version = mock_version_control(
             metadata.clone(),
@@ -4390,7 +4404,7 @@ mod tests {
             reason,
             access_layer: env.access_layer.clone(),
             listener: WorkerListener::default(),
-            manifest_ctx,
+            region_ctx,
             write_cache: None,
             cache_manager: None,
             file_purger: purger,
@@ -4434,7 +4448,7 @@ mod tests {
         let (mut task, version, _rx) = json_rebuild_task(&env, hints, reason).await;
         let original = task.file.meta_ref().clone();
         task.index_build(version.clone()).await.unwrap();
-        let after = task.manifest_ctx.manifest().await.files[&original.file_id].clone();
+        let after = task.region_ctx.manifest().await.files[&original.file_id].clone();
         assert_eq!(after.index_version, original.index_version + 1);
         assert_eq!(after.exists_index(), keep_path_indexes);
         if keep_path_indexes {
@@ -4521,7 +4535,7 @@ mod tests {
         )) if reason.contains("up to date"))
         );
         assert_eq!(
-            task.manifest_ctx.manifest().await.files[&original.file_id],
+            task.region_ctx.manifest().await.files[&original.file_id],
             after
         );
     }
@@ -4545,7 +4559,7 @@ mod tests {
             matches!(task.index_build(version).await.unwrap(), IndexBuildReport::Done(IndexBuildOutcome::Aborted(reason)) if reason.contains("Background plan omits existing"))
         );
         assert_eq!(
-            task.manifest_ctx.manifest().await.files[&original.file_id].as_ref(),
+            task.region_ctx.manifest().await.files[&original.file_id].as_ref(),
             &original
         );
     }
@@ -4580,6 +4594,7 @@ mod tests {
             json_path,
             created_indexes: smallvec![IndexType::FulltextIndex],
             fulltext_bloom_version: version,
+            fulltext_positions: false,
         };
         let indexed = |json_path| indexed_as(json_path, FULLTEXT_NATIVE_VERSION);
         let mut indexer = Indexer {
@@ -4650,7 +4665,7 @@ mod tests {
             }
             let metadata = Arc::new(metadata);
             let region_id = metadata.region_id;
-            let manifest_ctx = env.mock_manifest_context(metadata.clone()).await;
+            let region_ctx = env.mock_region_context(metadata.clone()).await;
             let file_purger = Arc::new(NoopFilePurger {});
             let info = mock_sst_file(metadata.clone(), &env, IndexBuildMode::Async).await;
             let initial = FileMeta {
@@ -4662,7 +4677,7 @@ mod tests {
                 num_row_groups: info.num_row_groups,
                 ..Default::default()
             };
-            seed_manifest_file(&manifest_ctx, &initial).await;
+            seed_manifest_file(&region_ctx, &initial).await;
             let version = mock_version_control(
                 metadata.clone(),
                 file_purger.clone(),
@@ -4694,7 +4709,7 @@ mod tests {
                 reason: IndexBuildType::Manual,
                 access_layer: env.access_layer.clone(),
                 listener: WorkerListener::default(),
-                manifest_ctx: manifest_ctx.clone(),
+                region_ctx: region_ctx.clone(),
                 write_cache: None,
                 cache_manager: None,
                 file_purger: file_purger.clone(),
@@ -4705,7 +4720,7 @@ mod tests {
             };
             // First publish real built-in blobs and the test provider's HLL blob.
             task.index_build(version).await.unwrap();
-            let mut old = manifest_ctx.manifest().await.files[&initial.file_id].clone();
+            let mut old = region_ctx.manifest().await.files[&initial.file_id].clone();
             if failure == Some(ProviderFailure::Finish) {
                 let mut source = old.as_ref().clone();
                 source.json_path_index_skips.push(JsonPathIndexSkip {
@@ -4714,7 +4729,7 @@ mod tests {
                     index_type: IndexType::InvertedIndex,
                 });
                 old = source.into();
-                seed_manifest_file(&manifest_ctx, old.as_ref()).await;
+                seed_manifest_file(&region_ctx, old.as_ref()).await;
             }
             if legacy {
                 let mut legacy_meta = old.as_ref().clone();
@@ -4724,7 +4739,7 @@ mod tests {
                         .retain(|kind| *kind != IndexType::HllIndex);
                 }
                 old = legacy_meta.into();
-                seed_manifest_file(&manifest_ctx, old.as_ref()).await;
+                seed_manifest_file(&region_ctx, old.as_ref()).await;
             }
             assert_eq!(
                 old.available_indexes.contains(&IndexType::HllIndex),
@@ -4788,7 +4803,7 @@ mod tests {
             task.source = IndexBuildSource::new(old.as_ref().clone(), metadata.schema_version);
             task.indexer_builder = builder;
             let result = task.index_build(version).await;
-            let published = manifest_ctx.manifest().await.files[&old.file_id].clone();
+            let published = region_ctx.manifest().await.files[&old.file_id].clone();
             if !with_builtin {
                 // No creator means no publication; the requested plan is not a removal plan.
                 assert!(matches!(
@@ -4928,7 +4943,7 @@ mod tests {
         });
         let region_id = metadata.region_id;
         let metadata = Arc::new(metadata);
-        let manifest_ctx = env.mock_manifest_context(metadata.clone()).await;
+        let region_ctx = env.mock_region_context(metadata.clone()).await;
         let file_purger = Arc::new(NoopFilePurger {});
         let sst_info = mock_sst_file(metadata.clone(), &env, IndexBuildMode::Async).await;
         let mut file_meta = FileMeta {
@@ -4945,6 +4960,7 @@ mod tests {
             file_meta
                 .indexes
                 .push(crate::sst::file::ColumnIndexMetadata {
+                    fulltext_positions: false,
                     column_id: metadata.column_metadatas[0].column_id,
                     json_path: None,
                     created_indexes: smallvec::smallvec![crate::sst::file::IndexType::HllIndex],
@@ -4952,7 +4968,7 @@ mod tests {
                 });
             file_meta.index_file_size = 123;
         }
-        seed_manifest_file(&manifest_ctx, &file_meta).await;
+        seed_manifest_file(&region_ctx, &file_meta).await;
         let files = HashMap::from([(file_meta.file_id, file_meta.clone())]);
         let version_control =
             mock_version_control(metadata.clone(), file_purger.clone(), files).await;
@@ -5002,7 +5018,7 @@ mod tests {
             },
             access_layer: env.access_layer.clone(),
             listener: WorkerListener::default(),
-            manifest_ctx: manifest_ctx.clone(),
+            region_ctx: region_ctx.clone(),
             write_cache: None,
             cache_manager: None,
             file_purger,
@@ -5042,7 +5058,7 @@ mod tests {
             assert_eq!(finished.file_meta.index_file_size, 0);
             assert_eq!(finished.file_meta.index_version, 1);
             assert!(
-                manifest_ctx.manifest().await.files[&file_meta.file_id]
+                region_ctx.manifest().await.files[&file_meta.file_id]
                     .indexes
                     .is_empty()
             );
@@ -5102,7 +5118,7 @@ mod tests {
         let env = SchedulerEnv::new().await;
         let mut scheduler = env.mock_index_build_scheduler(4);
         let metadata = Arc::new(sst_region_metadata());
-        let manifest_ctx = env.mock_manifest_context(metadata.clone()).await;
+        let region_ctx = env.mock_region_context(metadata.clone()).await;
         let file_purger = Arc::new(NoopFilePurger {});
         let region_id = metadata.region_id;
 
@@ -5150,7 +5166,7 @@ mod tests {
             num_row_groups: sst_info.num_row_groups,
             ..Default::default()
         };
-        seed_manifest_file(&manifest_ctx, &file_meta).await;
+        seed_manifest_file(&region_ctx, &file_meta).await;
         let files = HashMap::from([(file_meta.file_id, file_meta.clone())]);
         let version_control =
             mock_version_control(metadata.clone(), file_purger.clone(), files).await;
@@ -5171,7 +5187,7 @@ mod tests {
             reason: IndexBuildType::Flush,
             access_layer: env.access_layer.clone(),
             listener: WorkerListener::default(),
-            manifest_ctx,
+            region_ctx,
             write_cache: Some(write_cache.clone()),
             cache_manager: None,
             file_purger,
@@ -5215,7 +5231,7 @@ mod tests {
     ) -> (IndexBuildTask, mpsc::Receiver<Result<IndexBuildOutcome>>) {
         let metadata = Arc::new(sst_region_metadata());
         let schema_version = metadata.schema_version;
-        let manifest_ctx = env.mock_manifest_context(metadata.clone()).await;
+        let region_ctx = env.mock_region_context(metadata.clone()).await;
         let file_purger = Arc::new(NoopFilePurger {});
         let indexer_builder = mock_indexer_builder(metadata.clone(), env);
         let (tx, _rx) = mpsc::channel(4);
@@ -5238,7 +5254,7 @@ mod tests {
             reason,
             access_layer: env.access_layer.clone(),
             listener: WorkerListener::default(),
-            manifest_ctx,
+            region_ctx,
             write_cache: None,
             cache_manager: None,
             file_purger,
@@ -5690,5 +5706,61 @@ mod tests {
             scheduler.on_task_stopped(region_id, building_file_id);
             assert!(!scheduler.region_status.contains_key(&region_id));
         }
+    }
+
+    #[tokio::test]
+    async fn test_background_download_fetches_the_versioned_index() {
+        let local = common_test_util::temp_dir::create_temp_dir("");
+        let file_cache = Arc::new(crate::cache::file_cache::FileCache::new(
+            crate::cache::test_util::new_fs_store(local.path().to_str().unwrap()),
+            ReadableSize::mb(16),
+            None,
+            None,
+            true,
+        ));
+        let store = ObjectStore::new(Memory::default()).unwrap();
+        let path_factory = RegionFilePathFactory::new(
+            "table".to_string(),
+            store_api::region_request::PathType::Bare,
+        );
+        let index_id =
+            RegionIndexId::new(RegionFileId::new(RegionId::new(1, 1), FileId::random()), 2);
+        let v0 = vec![0u8; 64];
+        let v2 = vec![2u8; 32];
+        store
+            .write(&path_factory.build_index_file_path(index_id.file_id), v0)
+            .await
+            .unwrap();
+        store
+            .write(
+                &path_factory.build_index_file_path_with_version(index_id),
+                v2.clone(),
+            )
+            .await
+            .unwrap();
+
+        trigger_index_background_download(
+            Some(&file_cache),
+            &index_id,
+            Some(v2.len() as u64),
+            &path_factory,
+            &store,
+        );
+        let key = IndexKey::new(
+            index_id.region_id(),
+            index_id.file_id(),
+            FileType::Puffin(2),
+        );
+        let reader = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Some(reader) = file_cache.reader(key).await {
+                    break reader;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(v2, reader.read(..).await.unwrap().to_vec());
     }
 }

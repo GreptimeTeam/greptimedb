@@ -1,0 +1,418 @@
+-- Rows and counts of `matches_term` filters on a native full-text column must
+-- equal those of the same table without an index. The indexed table holds a
+-- file written before `msg` had an index, two indexed files and a memtable;
+-- `msg2` is indexed from the start.
+CREATE TABLE ft_sel_idx (
+    host STRING PRIMARY KEY, ts TIMESTAMP TIME INDEX, msg STRING, msg2 STRING FULLTEXT INDEX WITH (analyzer = 'English', case_sensitive = 'false', backend = 'inverted'), code INT
+) PARTITION ON COLUMNS (host) (host < 'm', host >= 'm')
+ENGINE=mito WITH (append_mode = 'true');
+
+Affected Rows: 0
+
+CREATE TABLE ft_sel_plain (
+    host STRING PRIMARY KEY, ts TIMESTAMP TIME INDEX, msg STRING, msg2 STRING, code INT
+) PARTITION ON COLUMNS (host) (host < 'm', host >= 'm')
+ENGINE=mito WITH (append_mode = 'true');
+
+Affected Rows: 0
+
+INSERT INTO ft_sel_idx VALUES ('a', 1000, 'error early', 'disk ok', 1), ('z', 1000, 'fine', 'disk full', 2), ('b', 1500, NULL, 'error', 3);
+
+Affected Rows: 3
+
+ADMIN FLUSH_TABLE('ft_sel_idx');
+
++---------------------------------+
+| ADMIN FLUSH_TABLE('ft_sel_idx') |
++---------------------------------+
+| 0                               |
++---------------------------------+
+
+INSERT INTO ft_sel_plain VALUES ('a', 1000, 'error early', 'disk ok', 1), ('z', 1000, 'fine', 'disk full', 2), ('b', 1500, NULL, 'error', 3);
+
+Affected Rows: 3
+
+ADMIN FLUSH_TABLE('ft_sel_plain');
+
++-----------------------------------+
+| ADMIN FLUSH_TABLE('ft_sel_plain') |
++-----------------------------------+
+| 0                                 |
++-----------------------------------+
+
+ALTER TABLE ft_sel_idx MODIFY COLUMN msg SET FULLTEXT INDEX WITH (analyzer = 'English', case_sensitive = 'false', backend = 'inverted');
+
+Affected Rows: 0
+
+INSERT INTO ft_sel_idx VALUES ('a', 2000, 'ERROR disk full', 'net', 4), ('a', 3000, NULL, NULL, 5), ('b', 2000, 'error: terror', 'disk', 6), ('z', 2000, 'Error retry disk', NULL, 7), ('z', 3000, 'warn disk', 'warn', 8), ('z', 3500, 'error', 'error disk', NULL);
+
+Affected Rows: 6
+
+ADMIN FLUSH_TABLE('ft_sel_idx');
+
++---------------------------------+
+| ADMIN FLUSH_TABLE('ft_sel_idx') |
++---------------------------------+
+| 0                               |
++---------------------------------+
+
+INSERT INTO ft_sel_idx VALUES ('a', 4000, 'error disk', 'disk', 9), ('z', 4000, 'terror', NULL, 10), ('b', 4500, 'retry later', 'disk', 11);
+
+Affected Rows: 3
+
+INSERT INTO ft_sel_plain VALUES ('a', 2000, 'ERROR disk full', 'net', 4), ('a', 3000, NULL, NULL, 5), ('b', 2000, 'error: terror', 'disk', 6), ('z', 2000, 'Error retry disk', NULL, 7), ('z', 3000, 'warn disk', 'warn', 8), ('z', 3500, 'error', 'error disk', NULL);
+
+Affected Rows: 6
+
+ADMIN FLUSH_TABLE('ft_sel_plain');
+
++-----------------------------------+
+| ADMIN FLUSH_TABLE('ft_sel_plain') |
++-----------------------------------+
+| 0                                 |
++-----------------------------------+
+
+INSERT INTO ft_sel_plain VALUES ('a', 4000, 'error disk', 'disk', 9), ('z', 4000, 'terror', NULL, 10), ('b', 4500, 'retry later', 'disk', 11);
+
+Affected Rows: 3
+
+-- Rows of one term.
+SELECT host, ts, code FROM ft_sel_idx WHERE matches_term(lower(msg), 'error') ORDER BY host, ts;
+
++------+-------------------------+------+
+| host | ts                      | code |
++------+-------------------------+------+
+| a    | 1970-01-01T00:00:01     | 1    |
+| a    | 1970-01-01T00:00:02     | 4    |
+| a    | 1970-01-01T00:00:04     | 9    |
+| b    | 1970-01-01T00:00:02     | 6    |
+| z    | 1970-01-01T00:00:02     | 7    |
+| z    | 1970-01-01T00:00:03.500 |      |
++------+-------------------------+------+
+
+SELECT host, ts, code FROM ft_sel_plain WHERE matches_term(lower(msg), 'error') ORDER BY host, ts;
+
++------+-------------------------+------+
+| host | ts                      | code |
++------+-------------------------+------+
+| a    | 1970-01-01T00:00:01     | 1    |
+| a    | 1970-01-01T00:00:02     | 4    |
+| a    | 1970-01-01T00:00:04     | 9    |
+| b    | 1970-01-01T00:00:02     | 6    |
+| z    | 1970-01-01T00:00:02     | 7    |
+| z    | 1970-01-01T00:00:03.500 |      |
++------+-------------------------+------+
+
+-- Terms ORed on one column, with a negated term.
+SELECT host, ts FROM ft_sel_idx WHERE (matches_term(lower(msg), 'warn') OR matches_term(lower(msg), 'retry')) AND NOT matches_term(lower(msg), 'disk') ORDER BY host, ts;
+
++------+-------------------------+
+| host | ts                      |
++------+-------------------------+
+| b    | 1970-01-01T00:00:04.500 |
++------+-------------------------+
+
+SELECT host, ts FROM ft_sel_plain WHERE (matches_term(lower(msg), 'warn') OR matches_term(lower(msg), 'retry')) AND NOT matches_term(lower(msg), 'disk') ORDER BY host, ts;
+
++------+-------------------------+
+| host | ts                      |
++------+-------------------------+
+| b    | 1970-01-01T00:00:04.500 |
++------+-------------------------+
+
+-- A term beside conditions on other columns.
+SELECT host, ts, code FROM ft_sel_idx WHERE matches_term(lower(msg), 'error') AND code > 4 AND host <> 'b' ORDER BY host, ts;
+
++------+---------------------+------+
+| host | ts                  | code |
++------+---------------------+------+
+| a    | 1970-01-01T00:00:04 | 9    |
+| z    | 1970-01-01T00:00:02 | 7    |
++------+---------------------+------+
+
+SELECT host, ts, code FROM ft_sel_plain WHERE matches_term(lower(msg), 'error') AND code > 4 AND host <> 'b' ORDER BY host, ts;
+
++------+---------------------+------+
+| host | ts                  | code |
++------+---------------------+------+
+| a    | 1970-01-01T00:00:04 | 9    |
+| z    | 1970-01-01T00:00:02 | 7    |
++------+---------------------+------+
+
+-- A term ORed with a condition on another column.
+SELECT host, ts FROM ft_sel_idx WHERE matches_term(lower(msg), 'error') OR code = 3 ORDER BY host, ts;
+
++------+-------------------------+
+| host | ts                      |
++------+-------------------------+
+| a    | 1970-01-01T00:00:01     |
+| a    | 1970-01-01T00:00:02     |
+| a    | 1970-01-01T00:00:04     |
+| b    | 1970-01-01T00:00:01.500 |
+| b    | 1970-01-01T00:00:02     |
+| z    | 1970-01-01T00:00:02     |
+| z    | 1970-01-01T00:00:03.500 |
++------+-------------------------+
+
+SELECT host, ts FROM ft_sel_plain WHERE matches_term(lower(msg), 'error') OR code = 3 ORDER BY host, ts;
+
++------+-------------------------+
+| host | ts                      |
++------+-------------------------+
+| a    | 1970-01-01T00:00:01     |
+| a    | 1970-01-01T00:00:02     |
+| a    | 1970-01-01T00:00:04     |
+| b    | 1970-01-01T00:00:01.500 |
+| b    | 1970-01-01T00:00:02     |
+| z    | 1970-01-01T00:00:02     |
+| z    | 1970-01-01T00:00:03.500 |
++------+-------------------------+
+
+-- Terms on two text columns, ANDed.
+SELECT host, ts FROM ft_sel_idx WHERE matches_term(lower(msg), 'error') AND matches_term(lower(msg2), 'disk') ORDER BY host, ts;
+
++------+-------------------------+
+| host | ts                      |
++------+-------------------------+
+| a    | 1970-01-01T00:00:01     |
+| a    | 1970-01-01T00:00:04     |
+| b    | 1970-01-01T00:00:02     |
+| z    | 1970-01-01T00:00:03.500 |
++------+-------------------------+
+
+SELECT host, ts FROM ft_sel_plain WHERE matches_term(lower(msg), 'error') AND matches_term(lower(msg2), 'disk') ORDER BY host, ts;
+
++------+-------------------------+
+| host | ts                      |
++------+-------------------------+
+| a    | 1970-01-01T00:00:01     |
+| a    | 1970-01-01T00:00:04     |
+| b    | 1970-01-01T00:00:02     |
+| z    | 1970-01-01T00:00:03.500 |
++------+-------------------------+
+
+-- Terms on two text columns, ORed.
+SELECT host, ts FROM ft_sel_idx WHERE matches_term(lower(msg), 'error') OR matches_term(lower(msg2), 'disk') ORDER BY host, ts;
+
++------+-------------------------+
+| host | ts                      |
++------+-------------------------+
+| a    | 1970-01-01T00:00:01     |
+| a    | 1970-01-01T00:00:02     |
+| a    | 1970-01-01T00:00:04     |
+| b    | 1970-01-01T00:00:02     |
+| b    | 1970-01-01T00:00:04.500 |
+| z    | 1970-01-01T00:00:01     |
+| z    | 1970-01-01T00:00:02     |
+| z    | 1970-01-01T00:00:03.500 |
++------+-------------------------+
+
+SELECT host, ts FROM ft_sel_plain WHERE matches_term(lower(msg), 'error') OR matches_term(lower(msg2), 'disk') ORDER BY host, ts;
+
++------+-------------------------+
+| host | ts                      |
++------+-------------------------+
+| a    | 1970-01-01T00:00:01     |
+| a    | 1970-01-01T00:00:02     |
+| a    | 1970-01-01T00:00:04     |
+| b    | 1970-01-01T00:00:02     |
+| b    | 1970-01-01T00:00:04.500 |
+| z    | 1970-01-01T00:00:01     |
+| z    | 1970-01-01T00:00:02     |
+| z    | 1970-01-01T00:00:03.500 |
++------+-------------------------+
+
+-- A negated term alone keeps no NULL text.
+SELECT host, ts FROM ft_sel_idx WHERE NOT matches_term(lower(msg), 'error') ORDER BY host, ts;
+
++------+-------------------------+
+| host | ts                      |
++------+-------------------------+
+| b    | 1970-01-01T00:00:04.500 |
+| z    | 1970-01-01T00:00:01     |
+| z    | 1970-01-01T00:00:03     |
+| z    | 1970-01-01T00:00:04     |
++------+-------------------------+
+
+SELECT host, ts FROM ft_sel_plain WHERE NOT matches_term(lower(msg), 'error') ORDER BY host, ts;
+
++------+-------------------------+
+| host | ts                      |
++------+-------------------------+
+| b    | 1970-01-01T00:00:04.500 |
+| z    | 1970-01-01T00:00:01     |
+| z    | 1970-01-01T00:00:03     |
+| z    | 1970-01-01T00:00:04     |
++------+-------------------------+
+
+-- Counts of an OR and of a term in a time range.
+SELECT count(*) FROM ft_sel_idx WHERE matches_term(lower(msg), 'warn') OR matches_term(lower(msg), 'terror');
+
++----------+
+| count(*) |
++----------+
+| 3        |
++----------+
+
+SELECT count(*) FROM ft_sel_plain WHERE matches_term(lower(msg), 'warn') OR matches_term(lower(msg), 'terror');
+
++----------+
+| count(*) |
++----------+
+| 3        |
++----------+
+
+SELECT count(*) FROM ft_sel_idx WHERE matches_term(lower(msg), 'error') AND ts >= 2500;
+
++----------+
+| count(*) |
++----------+
+| 2        |
++----------+
+
+SELECT count(*) FROM ft_sel_plain WHERE matches_term(lower(msg), 'error') AND ts >= 2500;
+
++----------+
+| count(*) |
++----------+
+| 2        |
++----------+
+
+-- Counts per host of an OR.
+SELECT host, count(*) AS c FROM ft_sel_idx WHERE matches_term(lower(msg), 'disk') OR matches_term(lower(msg), 'retry') GROUP BY host ORDER BY host;
+
++------+---+
+| host | c |
++------+---+
+| a    | 2 |
+| b    | 1 |
+| z    | 2 |
++------+---+
+
+SELECT host, count(*) AS c FROM ft_sel_plain WHERE matches_term(lower(msg), 'disk') OR matches_term(lower(msg), 'retry') GROUP BY host ORDER BY host;
+
++------+---+
+| host | c |
++------+---+
+| a    | 2 |
+| b    | 1 |
+| z    | 2 |
++------+---+
+
+-- The latest rows of a term.
+SELECT host, ts FROM ft_sel_idx WHERE matches_term(lower(msg), 'error') ORDER BY ts DESC, host LIMIT 3;
+
++------+-------------------------+
+| host | ts                      |
++------+-------------------------+
+| a    | 1970-01-01T00:00:04     |
+| z    | 1970-01-01T00:00:03.500 |
+| a    | 1970-01-01T00:00:02     |
++------+-------------------------+
+
+SELECT host, ts FROM ft_sel_plain WHERE matches_term(lower(msg), 'error') ORDER BY ts DESC, host LIMIT 3;
+
++------+-------------------------+
+| host | ts                      |
++------+-------------------------+
+| a    | 1970-01-01T00:00:04     |
+| z    | 1970-01-01T00:00:03.500 |
+| a    | 1970-01-01T00:00:02     |
++------+-------------------------+
+
+-- Rows of a term that read the text column.
+SELECT host, msg FROM ft_sel_idx WHERE matches_term(lower(msg), 'error') ORDER BY host, ts;
+
++------+------------------+
+| host | msg              |
++------+------------------+
+| a    | error early      |
+| a    | ERROR disk full  |
+| a    | error disk       |
+| b    | error: terror    |
+| z    | Error retry disk |
+| z    | error            |
++------+------------------+
+
+SELECT host, msg FROM ft_sel_plain WHERE matches_term(lower(msg), 'error') ORDER BY host, ts;
+
++------+------------------+
+| host | msg              |
++------+------------------+
+| a    | error early      |
+| a    | ERROR disk full  |
+| a    | error disk       |
+| b    | error: terror    |
+| z    | Error retry disk |
+| z    | error            |
++------+------------------+
+
+-- A table that deduplicates rows reads its files without the postings: an
+-- overwritten or deleted row that matched a term must not come back.
+CREATE TABLE ft_sel_upsert (
+    host STRING PRIMARY KEY, ts TIMESTAMP TIME INDEX,
+    msg STRING FULLTEXT INDEX WITH (analyzer = 'English', case_sensitive = 'false', backend = 'inverted')
+) ENGINE=mito WITH (append_mode = 'false');
+
+Affected Rows: 0
+
+INSERT INTO ft_sel_upsert VALUES ('a', 1000, 'error one'), ('a', 2000, 'error two'), ('b', 1000, 'ok');
+
+Affected Rows: 3
+
+ADMIN FLUSH_TABLE('ft_sel_upsert');
+
++------------------------------------+
+| ADMIN FLUSH_TABLE('ft_sel_upsert') |
++------------------------------------+
+| 0                                  |
++------------------------------------+
+
+INSERT INTO ft_sel_upsert VALUES ('a', 1000, 'fine now'), ('a', 3000, 'error three'), ('b', 1000, 'error late');
+
+Affected Rows: 3
+
+ADMIN FLUSH_TABLE('ft_sel_upsert');
+
++------------------------------------+
+| ADMIN FLUSH_TABLE('ft_sel_upsert') |
++------------------------------------+
+| 0                                  |
++------------------------------------+
+
+DELETE FROM ft_sel_upsert WHERE host = 'a' AND ts = 2000;
+
+Affected Rows: 1
+
+INSERT INTO ft_sel_upsert VALUES ('a', 3000, 'ok');
+
+Affected Rows: 1
+
+SELECT host, ts, msg FROM ft_sel_upsert WHERE matches_term(lower(msg), 'error') ORDER BY host, ts;
+
++------+---------------------+------------+
+| host | ts                  | msg        |
++------+---------------------+------------+
+| b    | 1970-01-01T00:00:01 | error late |
++------+---------------------+------------+
+
+SELECT count(*) FROM ft_sel_upsert WHERE matches_term(lower(msg), 'error');
+
++----------+
+| count(*) |
++----------+
+| 1        |
++----------+
+
+DROP TABLE ft_sel_idx;
+
+Affected Rows: 0
+
+DROP TABLE ft_sel_plain;
+
+Affected Rows: 0
+
+DROP TABLE ft_sel_upsert;
+
+Affected Rows: 0
+

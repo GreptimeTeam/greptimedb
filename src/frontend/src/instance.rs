@@ -171,6 +171,63 @@ pub struct Instance {
     promql_rollup_cache: Option<Arc<PromqlRollupCache>>,
 }
 
+const _: fn(&Instance) = |this| {
+    fn assert_send_sync<T: Send + Sync>(_: &T) {}
+    let Instance {
+        server_memory_limiter,
+        frontend_peer_addr,
+        catalog_manager,
+        pipeline_operator,
+        statement_executor,
+        query_engine,
+        plugins,
+        inserter,
+        logical_batcher,
+        deleter,
+        table_metadata_manager,
+        event_recorder,
+        slow_query_recorder,
+        process_manager,
+        slow_query_options,
+        influxdb_default_merge_mode,
+        trace_ingest_chunk_size,
+        trace_aux_cache,
+        trace_aux_limiter,
+        otlp_resource_info,
+        otlp_store_exemplars,
+        suspend,
+        promql_rollup_cache,
+    } = this;
+    assert_send_sync(server_memory_limiter);
+    assert_send_sync(frontend_peer_addr);
+    assert_send_sync(catalog_manager);
+    assert_send_sync(pipeline_operator);
+    assert_send_sync(statement_executor);
+    assert_send_sync(query_engine);
+    assert_send_sync(plugins);
+    assert_send_sync(inserter);
+    assert_send_sync(logical_batcher);
+    assert_send_sync(deleter);
+    assert_send_sync(table_metadata_manager);
+    assert_send_sync(event_recorder);
+    assert_send_sync(slow_query_recorder);
+    assert_send_sync(process_manager);
+    assert_send_sync(slow_query_options);
+    assert_send_sync(influxdb_default_merge_mode);
+    assert_send_sync(trace_ingest_chunk_size);
+    assert_send_sync(trace_aux_cache);
+    assert_send_sync(trace_aux_limiter);
+    assert_send_sync(otlp_resource_info);
+    assert_send_sync(otlp_store_exemplars);
+    assert_send_sync(suspend);
+    assert_send_sync(promql_rollup_cache);
+};
+
+// SAFETY: Every field of `Instance` is verified `Send + Sync` by the exhaustive
+// destructuring above.
+unsafe impl Send for Instance {}
+unsafe impl Sync for Instance {}
+
 impl Instance {
     /// Returns the memory pool shared by protocol admission and table-batch conversion.
     pub fn server_memory_limiter(&self) -> &ServerMemoryLimiter {
@@ -386,7 +443,7 @@ impl Instance {
         let query_ctx = if matches!(&stmt, Statement::SetVariables(_)) {
             query_ctx
         } else {
-            Arc::new(
+            let snapshot = Arc::new(
                 query_ctx
                     .query_option_snapshot()
                     .map_err(|error| {
@@ -396,7 +453,19 @@ impl Instance {
                         .build()
                     })
                     .context(PlanStatementSnafu)?,
-            )
+            );
+            if !matches!(&stmt, Statement::Explain(e) if e.analyze)
+                && !matches!(&stmt, Statement::Tql(Tql::Analyze(_)))
+            {
+                snapshot.clear_explain_options();
+            }
+            if !matches!(
+                &stmt,
+                Statement::Explain(_) | Statement::Tql(Tql::Explain(_) | Tql::Analyze(_))
+            ) {
+                snapshot.clear_explain_format();
+            }
+            snapshot
         };
 
         let query_interceptor = self.plugins.get::<SqlQueryInterceptorRef<Error>>();
@@ -1140,6 +1209,28 @@ impl Instance {
     ) -> Result<Output> {
         ensure!(!self.is_suspended(), error::SuspendedSnafu);
         let query_ctx = self.attach_flow_memory_scope(query_ctx)?;
+        let query_ctx = Arc::new(
+            query_ctx
+                .query_option_snapshot()
+                .map_err(|error| {
+                    query::error::InvalidQueryContextExtensionSnafu {
+                        reason: error.to_string(),
+                    }
+                    .build()
+                })
+                .context(PlanStatementSnafu)?,
+        );
+        if !matches!(&plan, LogicalPlan::Analyze(_)) {
+            query_ctx.clear_explain_options();
+        }
+        if !matches!(&plan, LogicalPlan::Explain(_) | LogicalPlan::Analyze(_))
+            && !matches!(
+                &stmt,
+                Some(Statement::Explain(_) | Statement::Tql(Tql::Explain(_) | Tql::Analyze(_)))
+            )
+        {
+            query_ctx.clear_explain_format();
+        }
         if let Some(stmt) = &stmt {
             self.check_unselected_database(stmt, &query_ctx).await?;
         } else if matches!(
@@ -1158,20 +1249,28 @@ impl Instance {
 
         query_interceptor.pre_execute(stmt.as_ref(), Some(&plan), query_ctx.clone())?;
 
-        // TQL EXPLAIN/ANALYZE formats are consumed from the query context at
-        // execution time (see `optimize_physical_plan`); re-apply the side
-        // effect of `plan_tql` that was lost when the plan was built during
-        // Describe. `explain_format` is per-query state, so this never
-        // overwrites anything.
-        if let Some(Statement::Tql(tql)) = &stmt {
-            let format = match tql {
-                Tql::Explain(explain) => explain.format.as_ref(),
-                Tql::Analyze(analyze) => analyze.format.as_ref(),
-                Tql::Eval(_) => None,
-            };
-            if let Some(format) = format {
-                query_ctx.set_explain_format(format.to_string());
+        // SQL EXPLAIN and TQL EXPLAIN/ANALYZE formats are consumed from the
+        // query context at execution time (see `optimize_physical_plan`);
+        // re-apply the side effect of planning that was lost when the plan was
+        // built during Describe. `explain_format` is per-query state, so this
+        // never overwrites anything.
+        match &stmt {
+            Some(Statement::Explain(explain)) => {
+                if let Some(format) = explain.format() {
+                    query_ctx.set_explain_format(format.to_string());
+                }
             }
+            Some(Statement::Tql(tql)) => {
+                let format = match tql {
+                    Tql::Explain(explain) => explain.format.as_ref(),
+                    Tql::Analyze(analyze) => analyze.format.as_ref(),
+                    Tql::Eval(_) => None,
+                };
+                if let Some(format) = format {
+                    query_ctx.set_explain_format(format.to_string());
+                }
+            }
+            _ => {}
         }
 
         let query = stmt
@@ -2140,8 +2239,12 @@ impl PrometheusHandler for Instance {
         // serves. It is consulted after authorization, after `pre_execute`, and under the
         // same process-list ticket, so a cached answer passes exactly the checks an
         // executed one does; anything the cache declines keeps the original plan below.
-        let cached = self
-            .cached_range_output(
+        //
+        // The whole cached path is one cancellable future: it awaits catalog reads that
+        // resolve the request's source tables before any window is planned, and a read
+        // that never answers must still be woken by a `KILL`.
+        let cached = CancellableFuture::new(
+            self.cached_range_output(
                 &query,
                 eval_stmt,
                 cached_alias,
@@ -2149,8 +2252,11 @@ impl PrometheusHandler for Instance {
                 &plan,
                 &query_ctx,
                 ticket.cancellation_handle.clone(),
-            )
-            .await?;
+            ),
+            ticket.cancellation_handle.clone(),
+        )
+        .await
+        .map_err(|_| servers_api::error::CancelledSnafu.build())??;
 
         let output = match cached {
             Some(rows) => Output {
@@ -3930,6 +4036,73 @@ mod tests {
         assert_eq!(printed(&uncached), printed(&cold));
         assert_eq!(printed(&uncached), printed(&warm));
         assert_eq!(1, cache.hit_count(), "the warm request was served the span");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_killed_request_drops_its_pending_source_lookup_and_fills_nothing() -> TestResult<()>
+    {
+        let cache = test_promql_rollup_cache();
+        // The cache resolves the request's source tables through the catalog before it plans
+        // or executes any window, so a lookup that never answers is where a `KILL` has to
+        // reach the request.
+        let gated = Arc::new(CountingCatalogManager::new(
+            catalog::memory::MemoryCatalogManager::new_with_table(test_metric_table_with_rows(
+                metric_rows(),
+            )),
+        ));
+        let instance = test_instance_with_counting_catalog_and_cache(
+            gated.clone(),
+            Plugins::default(),
+            Some(cache.clone()),
+        )
+        .await?;
+        // Armed once the instance is built, so only the request's own lookup is held.
+        gated.hold_table_id();
+
+        let process_id = 7;
+        // A `rate` rather than a bare selector, and unordered, so the request reaches the
+        // cache instead of bypassing it earlier; one source table keeps the lookup single.
+        let query = metric_range_query("rate(cpu[5m])");
+        let parsed = ParsedPromQuery::parse(query, &test_query_ctx(process_id))
+            .expect("the test query parses")
+            .with_unordered_output();
+        // The ticket is registered before the lookup, under the context's process id, so
+        // killing that id reaches this request's handle.
+        let kill = async {
+            gated.table_id_entered.notified().await;
+            let killed = instance
+                .process_manager()
+                .kill_local_process("greptime".to_string(), process_id)
+                .await
+                .expect("the process list is local");
+            assert!(
+                killed,
+                "the request is registered while its source lookup is pending"
+            );
+        };
+
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                PrometheusHandler::do_query_parsed(&instance, parsed, test_query_ctx(process_id)),
+                kill,
+            )
+        })
+        .await
+        .expect("a killed request returns instead of staying at its lookup");
+
+        let error = result.expect_err("a killed request is not an answer");
+        assert!(
+            matches!(error, server_error::Error::Cancelled { .. }),
+            "the killed request reports the kill: {error}"
+        );
+        assert_eq!(
+            1,
+            gated.table_id_calls(),
+            "the request was held at the lookup of its one source table"
+        );
+        assert_eq!(0, cache.entry_count(), "the killed request stored nothing");
+        assert_eq!(0, cache.hit_count(), "the killed request served nothing");
         Ok(())
     }
 
@@ -7133,19 +7306,159 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_exemplar_physical_target_and_missing_schema() -> TestResult<()> {
+        use servers::exemplar::query::Query as ExemplarQuery;
+
+        let plugins = Plugins::new();
+        plugins.insert::<PermissionCheckerRef>(Arc::new(RejectUnresolvedPermissionChecker));
+        let instance = test_instance_with_plugins(
+            test_physical_table(1024, "physical_metric")?,
+            test_table(1025, "target")?,
+            plugins,
+        )
+        .await?;
+        let query = async |schema: &str| {
+            let query = ExemplarQuery::parse("physical_metric".into(), "0", "1", schema).unwrap();
+            instance.query_exemplars(query, QueryContext::arc()).await
+        };
+        assert_eq!(
+            query("public").await.unwrap_err().status_code(),
+            StatusCode::PermissionDenied
+        );
+        assert!(query("missing").await.unwrap().is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_pre_write_exemplars_empty_physical_table() -> TestResult<()> {
+        use std::collections::BTreeMap;
+        use std::sync::Mutex;
+
+        use operator::insert::{Exemplar, ExemplarBatch};
+        use servers_api::http::prom_store::PHYSICAL_TABLE_PARAM;
+
+        struct RecordingChecker {
+            seen: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl PermissionChecker for RecordingChecker {
+            fn check_permission(
+                &self,
+                _user_info: UserInfoRef,
+                _req: PermissionReq,
+            ) -> auth::error::Result<PermissionResp> {
+                Ok(PermissionResp::Allow)
+            }
+
+            fn check_permission_with_table_targets(
+                &self,
+                _user_info: UserInfoRef,
+                _req: PermissionReq,
+                targets: PermissionTableTargets,
+                _current_schema: Option<&str>,
+            ) -> auth::error::Result<PermissionResp> {
+                let PermissionTableTargets::Resolved(targets) = targets else {
+                    return Ok(PermissionResp::Reject);
+                };
+                let mut seen = self.seen.lock().unwrap();
+                let mut denied = false;
+                for target in targets {
+                    if target.table == "denied" {
+                        denied = true;
+                    }
+                    seen.push(target.table);
+                }
+                Ok(if denied {
+                    PermissionResp::Reject
+                } else {
+                    PermissionResp::Allow
+                })
+            }
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let plugins = Plugins::new();
+        plugins.insert::<PermissionCheckerRef>(Arc::new(RecordingChecker { seen: seen.clone() }));
+        let instance = test_instance_with_plugins(
+            test_physical_table(1024, "physical_metric")?,
+            test_logical_table(1025, "target")?,
+            plugins,
+        )
+        .await?;
+
+        let mut ctx = QueryContext::with("greptime", "public");
+        ctx.set_extension(PHYSICAL_TABLE_PARAM, "");
+        let ctx = Arc::new(ctx);
+
+        let batch = |metric: &str| {
+            ExemplarBatch::try_new(vec![Exemplar {
+                metric: metric.into(),
+                series_labels: Arc::new(BTreeMap::new()),
+                timestamp: 1,
+                value: 1.0,
+                labels: BTreeMap::new(),
+            }])
+            .unwrap()
+        };
+
+        // Existing logical metric routes to its physical backing's exemplar table.
+        PromStoreProtocolHandler::pre_write_exemplars(&instance, &batch("target"), ctx.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            std::mem::take(&mut *seen.lock().unwrap()),
+            vec![
+                "target".to_string(),
+                "physical_metric_metrics_exemplar".to_string()
+            ]
+        );
+
+        // Unauthorized missing metric fails permission check without passing `_metrics_exemplar`.
+        let err =
+            PromStoreProtocolHandler::pre_write_exemplars(&instance, &batch("denied"), ctx.clone())
+                .await
+                .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::PermissionDenied);
+        assert_eq!(
+            std::mem::take(&mut *seen.lock().unwrap()),
+            vec!["denied".to_string()]
+        );
+
+        // Authorized missing metric fails with InvalidTableName without passing `_metrics_exemplar`.
+        let err = PromStoreProtocolHandler::pre_write_exemplars(
+            &instance,
+            &batch("missing"),
+            ctx.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+        assert!(
+            err.output_msg().contains("Invalid table name"),
+            "{}",
+            err.output_msg()
+        );
+        assert_eq!(
+            std::mem::take(&mut *seen.lock().unwrap()),
+            vec!["missing".to_string()]
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_exemplar_slow_query() -> TestResult<()> {
-        use common_catalog::consts::METRICS_EXEMPLARS_TABLE;
         use servers::exemplar::query::Query as ExemplarQuery;
 
         for invalid_destination in [false, true] {
             let table_name = if invalid_destination {
-                METRICS_EXEMPLARS_TABLE
+                "physical_metric_metrics_exemplar"
             } else {
                 "source"
             };
             let mut instance = test_instance_with_tables(
                 test_table(1024, table_name)?,
-                test_table(1025, "target")?,
+                test_logical_table(1025, "target")?,
             )
             .await?;
             let recorder = Arc::new(RecordingSlowQueryEventRecorder::default());
@@ -7161,17 +7474,20 @@ mod tests {
                 instance.slow_query_options.enable = enabled;
                 instance.slow_query_options.threshold = threshold;
                 let query =
-                    ExemplarQuery::parse("source".into(), "-0.001", "0.001", "public").unwrap();
+                    ExemplarQuery::parse("target".into(), "-0.001", "0.001", "public").unwrap();
                 let result = instance.query_exemplars(query, QueryContext::arc()).await;
                 if invalid_destination {
-                    assert!(result.is_err());
+                    assert_eq!(
+                        result.unwrap_err().status_code(),
+                        StatusCode::InvalidArguments
+                    );
                 } else {
                     assert!(result.unwrap().is_empty());
                 }
 
                 let queries = std::mem::take(&mut *recorder.queries.lock().unwrap());
                 let expected = if should_record {
-                    vec!["query_exemplars(source, start_ns=-1000000, end_ns=1999999)"]
+                    vec!["query_exemplars(target, start_ns=-1000000, end_ns=1999999)"]
                 } else {
                     vec![]
                 };
@@ -8964,6 +9280,10 @@ mod tests {
         table_calls: atomic::AtomicUsize,
         table_id_calls: atomic::AtomicUsize,
         table_info_by_id_calls: atomic::AtomicUsize,
+        /// Set by [`Self::hold_table_id`]: `table_id` then reports it was entered and stays
+        /// pending, so a request can be cancelled while it waits for a source table's id.
+        holding_table_id: atomic::AtomicBool,
+        table_id_entered: tokio::sync::Notify,
     }
 
     impl CountingCatalogManager {
@@ -8975,7 +9295,15 @@ mod tests {
                 table_calls: atomic::AtomicUsize::new(0),
                 table_id_calls: atomic::AtomicUsize::new(0),
                 table_info_by_id_calls: atomic::AtomicUsize::new(0),
+                holding_table_id: atomic::AtomicBool::new(false),
+                table_id_entered: tokio::sync::Notify::new(),
             }
+        }
+
+        /// Holds every later `table_id` lookup, so a test can cancel the request waiting on
+        /// it instead of waiting for an answer that never comes.
+        fn hold_table_id(&self) {
+            self.holding_table_id.store(true, atomic::Ordering::Relaxed);
         }
 
         fn reset_counts(&self) {
@@ -9085,6 +9413,11 @@ mod tests {
             query_ctx: Option<&QueryContext>,
         ) -> catalog::error::Result<Option<table::metadata::TableId>> {
             self.table_id_calls.fetch_add(1, atomic::Ordering::Relaxed);
+            if self.holding_table_id.load(atomic::Ordering::Relaxed) {
+                self.table_id_entered.notify_one();
+                // Nothing but the request's cancellation ends this lookup.
+                return std::future::pending().await;
+            }
             self.inner
                 .table_id(catalog, schema, table_name, query_ctx)
                 .await
@@ -9122,6 +9455,16 @@ mod tests {
         catalog_manager: Arc<CountingCatalogManager>,
         plugins: Plugins,
     ) -> TestResult<Instance> {
+        test_instance_with_counting_catalog_and_cache(catalog_manager, plugins, None).await
+    }
+
+    /// [`test_instance_with_counting_catalog`] with the rollup cache the PromQL range path
+    /// serves from installed, when a test needs the catalog and the cache together.
+    async fn test_instance_with_counting_catalog_and_cache(
+        catalog_manager: Arc<CountingCatalogManager>,
+        plugins: Plugins,
+        promql_rollup_cache: Option<Arc<PromqlRollupCache>>,
+    ) -> TestResult<Instance> {
         let kv_backend = Arc::new(MemoryKvBackend::new());
         let process_manager = Arc::new(ProcessManager::new("test-frontend".to_string(), None));
         catalog_manager
@@ -9129,7 +9472,7 @@ mod tests {
             .register_process_list_table(process_manager.clone());
         let cache_registry = test_cache_registry(kv_backend.clone())?;
 
-        FrontendBuilder::new(
+        let builder = FrontendBuilder::new(
             FrontendOptions::default(),
             kv_backend,
             cache_registry,
@@ -9138,10 +9481,12 @@ mod tests {
             Arc::new(NoopProcedureExecutor),
             process_manager,
         )
-        .with_plugin(plugins)
-        .try_build()
-        .await
-        .context(BuildFrontendSnafu)
+        .with_plugin(plugins);
+        let builder = match promql_rollup_cache {
+            Some(cache) => builder.with_promql_rollup_cache(cache),
+            None => builder,
+        };
+        builder.try_build().await.context(BuildFrontendSnafu)
     }
 
     #[tokio::test]

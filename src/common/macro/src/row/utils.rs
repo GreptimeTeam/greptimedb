@@ -12,11 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
-
-use greptime_proto::v1::column_data_type_extension::TypeExt;
-use greptime_proto::v1::{ColumnDataType, ColumnDataTypeExtension, JsonTypeExtension};
-use once_cell::sync::Lazy;
 use quote::format_ident;
 use syn::{
     AngleBracketedGenericArguments, Data, DataStruct, Fields, FieldsNamed, GenericArgument, Ident,
@@ -25,62 +20,57 @@ use syn::{
 
 use crate::row::attribute::{ColumnAttribute, find_column_attribute, parse_column_attribute};
 
-static SEMANTIC_TYPES: Lazy<HashMap<&'static str, SemanticType>> = Lazy::new(|| {
-    HashMap::from([
-        ("field", SemanticType::Field),
-        ("tag", SemanticType::Tag),
-        ("timestamp", SemanticType::Timestamp),
-    ])
-});
+/// Wire-frozen protobuf discriminants mirroring `greptime_proto::v1::ColumnDataType`.
+///
+/// Keeping this local enum avoids depending on `greptime-proto` (and transitively
+/// `tonic`/`axum`/`tokio`/`hyper`) inside the `common-macro` proc-macro crate.
+/// Discriminant parity is checked by `tests/test_derive.rs`.
+#[derive(Debug, Clone, Copy)]
+#[repr(i32)]
+pub(crate) enum ColumnDataType {
+    Boolean = 0,
+    Int8 = 1,
+    Int16 = 2,
+    Int32 = 3,
+    Int64 = 4,
+    Uint8 = 5,
+    Uint16 = 6,
+    Uint32 = 7,
+    Uint64 = 8,
+    Float32 = 9,
+    Float64 = 10,
+    String = 12,
+    Date = 13,
+    Datetime = 14,
+    TimestampSecond = 15,
+    TimestampMillisecond = 16,
+    TimestampMicrosecond = 17,
+    TimestampNanosecond = 18,
+    TimeSecond = 19,
+    TimeMillisecond = 20,
+    TimeMicrosecond = 21,
+    TimeNanosecond = 22,
+    Json = 31,
+}
 
-static DATATYPE_TO_COLUMN_DATA_TYPE: Lazy<HashMap<&'static str, ColumnDataTypeWithExtension>> =
-    Lazy::new(|| {
-        HashMap::from([
-            // Timestamp
-            ("timestampsecond", ColumnDataType::TimestampSecond.into()),
-            (
-                "timestampmillisecond",
-                ColumnDataType::TimestampMillisecond.into(),
-            ),
-            (
-                "timestampmicrosecond",
-                ColumnDataType::TimestampMicrosecond.into(),
-            ),
-            (
-                "timestampnanosecond",
-                ColumnDataType::TimestampNanosecond.into(),
-            ),
-            // Date
-            ("date", ColumnDataType::Date.into()),
-            ("datetime", ColumnDataType::Datetime.into()),
-            // Time
-            ("timesecond", ColumnDataType::TimeSecond.into()),
-            ("timemillisecond", ColumnDataType::TimeMillisecond.into()),
-            ("timemicrosecond", ColumnDataType::TimeMicrosecond.into()),
-            ("timenanosecond", ColumnDataType::TimeNanosecond.into()),
-            // Others
-            ("string", ColumnDataType::String.into()),
-            ("json", ColumnDataTypeWithExtension::json()),
-            // TODO(weny): support vector and decimal128.
-        ])
-    });
+/// Wire-frozen protobuf discriminants mirroring `greptime_proto::v1::SemanticType`.
+#[derive(Default, Clone, Copy)]
+#[repr(i32)]
+pub(crate) enum SemanticType {
+    Tag = 0,
+    #[default]
+    Field = 1,
+    Timestamp = 2,
+}
 
-static PRIMITIVE_TYPE_TO_COLUMN_DATA_TYPE: Lazy<HashMap<&'static str, ColumnDataType>> =
-    Lazy::new(|| {
-        HashMap::from([
-            ("i8", ColumnDataType::Int8),
-            ("i16", ColumnDataType::Int16),
-            ("i32", ColumnDataType::Int32),
-            ("i64", ColumnDataType::Int64),
-            ("u8", ColumnDataType::Uint8),
-            ("u16", ColumnDataType::Uint16),
-            ("u32", ColumnDataType::Uint32),
-            ("u64", ColumnDataType::Uint64),
-            ("f32", ColumnDataType::Float32),
-            ("f64", ColumnDataType::Float64),
-            ("bool", ColumnDataType::Boolean),
-        ])
-    });
+/// Wire-frozen protobuf discriminant mirroring `greptime_proto::v1::JsonTypeExtension::JsonBinary`.
+pub(crate) const JSON_TYPE_EXTENSION_JSON_BINARY: i32 = 0;
+
+/// Column datatype extension emitted by `#[derive(Schema)]`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ColumnDataTypeExtension {
+    JsonBinary,
+}
 
 /// Extract the fields of a struct.
 pub(crate) fn extract_struct_fields(data: &Data) -> Option<&FieldsNamed> {
@@ -98,25 +88,37 @@ pub(crate) fn extract_struct_fields(data: &Data) -> Option<&FieldsNamed> {
 /// Convert an identifier to a semantic type.
 pub(crate) fn semantic_type_from_str(ident: &str) -> Option<SemanticType> {
     // Ignores the case of the identifier.
-    let lowercase = ident.to_lowercase();
-    let lowercase_str = lowercase.as_str();
-    SEMANTIC_TYPES.get(lowercase_str).cloned()
+    match ident.to_ascii_lowercase().as_str() {
+        "field" => Some(SemanticType::Field),
+        "tag" => Some(SemanticType::Tag),
+        "timestamp" => Some(SemanticType::Timestamp),
+        _ => None,
+    }
 }
 
 /// Convert a field type to a column data type.
 pub(crate) fn column_data_type_from_str(ident: &str) -> Option<ColumnDataTypeWithExtension> {
     // Ignores the case of the identifier.
-    let lowercase = ident.to_lowercase();
-    let lowercase_str = lowercase.as_str();
-    DATATYPE_TO_COLUMN_DATA_TYPE.get(lowercase_str).cloned()
-}
-
-#[derive(Default, Clone, Copy)]
-pub(crate) enum SemanticType {
-    #[default]
-    Field,
-    Tag,
-    Timestamp,
+    match ident.to_ascii_lowercase().as_str() {
+        // Timestamp
+        "timestampsecond" => Some(ColumnDataType::TimestampSecond.into()),
+        "timestampmillisecond" => Some(ColumnDataType::TimestampMillisecond.into()),
+        "timestampmicrosecond" => Some(ColumnDataType::TimestampMicrosecond.into()),
+        "timestampnanosecond" => Some(ColumnDataType::TimestampNanosecond.into()),
+        // Date
+        "date" => Some(ColumnDataType::Date.into()),
+        "datetime" => Some(ColumnDataType::Datetime.into()),
+        // Time
+        "timesecond" => Some(ColumnDataType::TimeSecond.into()),
+        "timemillisecond" => Some(ColumnDataType::TimeMillisecond.into()),
+        "timemicrosecond" => Some(ColumnDataType::TimeMicrosecond.into()),
+        "timenanosecond" => Some(ColumnDataType::TimeNanosecond.into()),
+        // Others
+        "string" => Some(ColumnDataType::String.into()),
+        "json" => Some(ColumnDataTypeWithExtension::json()),
+        // TODO(weny): support vector and decimal128.
+        _ => None,
+    }
 }
 
 pub(crate) enum FieldType<'a> {
@@ -173,18 +175,7 @@ fn extract_ident_from_type(ty: &Type) -> Option<&Ident> {
     }
 }
 
-/// Convert a semantic type to a proto semantic type.
-pub(crate) fn convert_semantic_type_to_proto_semantic_type(
-    semantic_type: SemanticType,
-) -> greptime_proto::v1::SemanticType {
-    match semantic_type {
-        SemanticType::Field => greptime_proto::v1::SemanticType::Field,
-        SemanticType::Tag => greptime_proto::v1::SemanticType::Tag,
-        SemanticType::Timestamp => greptime_proto::v1::SemanticType::Timestamp,
-    }
-}
-
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct ColumnDataTypeWithExtension {
     pub(crate) data_type: ColumnDataType,
     pub(crate) extension: Option<ColumnDataTypeExtension>,
@@ -194,9 +185,7 @@ impl ColumnDataTypeWithExtension {
     pub(crate) fn json() -> Self {
         Self {
             data_type: ColumnDataType::Json,
-            extension: Some(ColumnDataTypeExtension {
-                type_ext: Some(TypeExt::JsonType(JsonTypeExtension::JsonBinary.into())),
-            }),
+            extension: Some(ColumnDataTypeExtension::JsonBinary),
         }
     }
 }
@@ -249,10 +238,21 @@ pub(crate) fn parse_fields_from_fields_named(named: &FieldsNamed) -> Result<Vec<
 fn convert_primitive_type_to_column_data_type(
     ident: &Ident,
 ) -> Option<ColumnDataTypeWithExtension> {
-    PRIMITIVE_TYPE_TO_COLUMN_DATA_TYPE
-        .get(ident.to_string().as_str())
-        .cloned()
-        .map(ColumnDataTypeWithExtension::from)
+    let data_type = match ident.to_string().as_str() {
+        "i8" => ColumnDataType::Int8,
+        "i16" => ColumnDataType::Int16,
+        "i32" => ColumnDataType::Int32,
+        "i64" => ColumnDataType::Int64,
+        "u8" => ColumnDataType::Uint8,
+        "u16" => ColumnDataType::Uint16,
+        "u32" => ColumnDataType::Uint32,
+        "u64" => ColumnDataType::Uint64,
+        "f32" => ColumnDataType::Float32,
+        "f64" => ColumnDataType::Float64,
+        "bool" => ColumnDataType::Boolean,
+        _ => return None,
+    };
+    Some(ColumnDataTypeWithExtension::from(data_type))
 }
 
 /// Get the column data type from the attribute or the inferred column data type.
@@ -260,10 +260,7 @@ pub(crate) fn get_column_data_type(
     infer_column_data_type: &Option<ColumnDataTypeWithExtension>,
     attribute: &ColumnAttribute,
 ) -> Option<ColumnDataTypeWithExtension> {
-    attribute
-        .datatype
-        .clone()
-        .or_else(|| infer_column_data_type.clone())
+    attribute.datatype.or(*infer_column_data_type)
 }
 
 /// Convert a column data type to a value data ident.
@@ -282,7 +279,6 @@ pub(crate) fn convert_column_data_type_to_value_data_ident(
         ColumnDataType::Uint64 => format_ident!("U64Value"),
         ColumnDataType::Float32 => format_ident!("F32Value"),
         ColumnDataType::Float64 => format_ident!("F64Value"),
-        ColumnDataType::Binary => format_ident!("BinaryValue"),
         ColumnDataType::String => format_ident!("StringValue"),
         ColumnDataType::Date => format_ident!("DateValue"),
         ColumnDataType::Datetime => format_ident!("DatetimeValue"),
@@ -298,19 +294,7 @@ pub(crate) fn convert_column_data_type_to_value_data_ident(
         ColumnDataType::TimeMillisecond => format_ident!("TimeMillisecondValue"),
         ColumnDataType::TimeMicrosecond => format_ident!("TimeMicrosecondValue"),
         ColumnDataType::TimeNanosecond => format_ident!("TimeNanosecondValue"),
-        ColumnDataType::IntervalYearMonth => format_ident!("IntervalYearMonthValue"),
-        ColumnDataType::IntervalDayTime => format_ident!("IntervalDayTimeValue"),
-        ColumnDataType::IntervalMonthDayNano => {
-            format_ident!("IntervalMonthDayNanoValue")
-        }
-        ColumnDataType::Decimal128 => format_ident!("Decimal128Value"),
         // Json is a special case, it is actually a string column.
         ColumnDataType::Json => format_ident!("StringValue"),
-        ColumnDataType::Vector => format_ident!("VectorValue"),
-        ColumnDataType::List => format_ident!("ListValue"),
-        ColumnDataType::Struct => format_ident!("StructValue"),
-        ColumnDataType::Dictionary => {
-            panic!("Dictionary data type is not supported in row macros yet")
-        }
     }
 }

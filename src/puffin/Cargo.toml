@@ -21,7 +21,6 @@ common-error.workspace = true
 common-macro.workspace = true
 common-runtime.workspace = true
 common-telemetry.workspace = true
-common-test-util.workspace = true
 derive_builder.workspace = true
 futures.workspace = true
 lz4_flex = "0.11"
@@ -36,3 +35,6 @@ tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+common-test-util.workspace = true
