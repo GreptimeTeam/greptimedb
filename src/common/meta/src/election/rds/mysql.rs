@@ -718,9 +718,10 @@ impl Election for MySqlElection {
             let mut executor = Executor::Default(client);
             if let Some(lease) = self.get_value_with_lease(&key, &mut executor).await? {
                 ensure!(lease.expire_time > lease.current, ElectionNoLeaderSnafu);
-                // Our own lease outlives our local deadline; we cannot serve as the leader.
+                // Our own lease outlives our local deadline; we cannot serve as the leader
+                // unless we were elected while reading it.
                 ensure!(
-                    lease.leader_value != self.leader_value,
+                    lease.leader_value != self.leader_value || self.is_leader(),
                     ElectionNoLeaderSnafu
                 );
                 Ok(lease.leader_value.as_bytes().into())
@@ -2104,30 +2105,47 @@ mod tests {
         drop_table(&election.client, table_name).await;
     }
 
-    #[tokio::test]
-    async fn test_leader_skips_own_lease_after_stepping_down() {
-        maybe_skip_mysql_integration_test!();
-        let table_name = "test_leader_own_lease_greptime-metakv";
+    async fn election_for_test(
+        table_name: &str,
+        leader_value: &str,
+        store_key_prefix: &str,
+        meta_lease_ttl: Duration,
+        sql_set: ElectionSqlSet,
+    ) -> MySqlElection {
         let candidate_lease_ttl = Duration::from_secs(10);
-        let meta_lease_ttl = Duration::from_secs(10);
         let execution_timeout = Duration::from_secs(10);
         let idle_session_timeout = Duration::ZERO;
         let client = create_mysql_client(Some(table_name), execution_timeout, idle_session_timeout)
             .await
             .unwrap();
         let (tx, _) = broadcast::channel(100);
-        let election = MySqlElection {
-            leader_value: "a".to_string(),
+        MySqlElection {
+            leader_value: leader_value.to_string(),
             client,
             is_leader: AtomicBool::new(false),
             leader_deadline: LeaderDeadline::new(),
             leader_infancy: AtomicBool::new(true),
             leader_watcher: tx,
-            store_key_prefix: uuid::Uuid::new_v4().to_string(),
+            store_key_prefix: store_key_prefix.to_string(),
             candidate_lease_ttl,
             meta_lease_ttl,
-            sql_set: ElectionSqlFactory::new(table_name).build(),
-        };
+            sql_set,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_leader_skips_own_lease_after_stepping_down() {
+        maybe_skip_mysql_integration_test!();
+        let table_name = "test_leader_own_lease_greptime-metakv";
+        let prefix = uuid::Uuid::new_v4().to_string();
+        let election = election_for_test(
+            table_name,
+            "a",
+            &prefix,
+            Duration::from_secs(10),
+            ElectionSqlFactory::new(table_name).build(),
+        )
+        .await;
         election.elect_for_test(None).await.unwrap();
         assert!(election.is_leader());
 
@@ -2139,5 +2157,109 @@ mod tests {
         ));
 
         drop_table(&election.client, table_name).await;
+    }
+
+    #[tokio::test]
+    async fn test_late_lease_write_hands_over_to_another_candidate() {
+        maybe_skip_mysql_integration_test!();
+        let table_name = "test_late_lease_write_greptime-metakv";
+        let prefix = uuid::Uuid::new_v4().to_string();
+        let meta_lease_ttl = Duration::from_secs(2);
+        let mut late_sql_set = ElectionSqlFactory::new(table_name).build();
+        // A's renewals finish 2.5s after they are sent, past their 1.9s deadline.
+        late_sql_set
+            .update_value_with_lease
+            .push_str(" AND SLEEP(2.5) = 0");
+        let a = election_for_test(table_name, "a", &prefix, meta_lease_ttl, late_sql_set).await;
+        let b = election_for_test(
+            table_name,
+            "b",
+            &prefix,
+            meta_lease_ttl,
+            ElectionSqlFactory::new(table_name).build(),
+        )
+        .await;
+        let mut a_changes = a.subscribe_leader_change();
+        let mut b_changes = b.subscribe_leader_change();
+        a.elect_for_test(None).await.unwrap();
+        assert_matches!(a_changes.recv().await, Ok(LeaderChangeMessage::Elected(_)));
+
+        let renewal = async {
+            let started = Instant::now();
+            a.do_campaign().await.unwrap();
+            started.elapsed()
+        };
+        let take_over = async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !b.is_leader.load(Ordering::Acquire) {
+                    // A round that read the lease before A's renewal committed fails with
+                    // `ElectionLeaderLeaseChanged`; the campaign retries it.
+                    let _ = b.do_campaign().await;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .expect("B is elected once A's lease expires");
+        };
+        let (a_round, ()) = tokio::join!(renewal, take_over);
+
+        assert_matches!(a_changes.try_recv(), Ok(LeaderChangeMessage::StepDown(_)));
+        assert!(a_round >= late_lease_write_backoff(meta_lease_ttl));
+        assert_matches!(b_changes.try_recv(), Ok(LeaderChangeMessage::Elected(_)));
+
+        drop_table(&b.client, table_name).await;
+    }
+
+    #[tokio::test]
+    async fn test_campaign_steps_down_while_a_round_is_blocked() {
+        maybe_skip_mysql_integration_test!();
+        let table_name = "test_blocked_round_greptime-metakv";
+        let prefix = uuid::Uuid::new_v4().to_string();
+        let meta_lease_ttl = Duration::from_secs(2);
+        let election = election_for_test(
+            table_name,
+            "a",
+            &prefix,
+            meta_lease_ttl,
+            ElectionSqlFactory::new(table_name).build(),
+        )
+        .await;
+        let mut changes = election.subscribe_leader_change();
+        let mut blocker = MySqlConnection::connect(&env::var("GT_MYSQL_ENDPOINTS").unwrap())
+            .await
+            .unwrap();
+        {
+            let campaign = election.campaign();
+            tokio::pin!(campaign);
+            tokio::select! {
+                result = &mut campaign => panic!("campaign ended: {result:?}"),
+                change = changes.recv() => {
+                    assert_matches!(change, Ok(LeaderChangeMessage::Elected(_)));
+                }
+            }
+            let elected_at = Instant::now();
+            // Blocks the next round, due half a TTL after the election, on its lease read.
+            sqlx::raw_sql(AssertSqlSafe(format!("LOCK TABLES `{table_name}` WRITE")))
+                .execute(&mut blocker)
+                .await
+                .unwrap();
+            tokio::select! {
+                result = &mut campaign => panic!("campaign ended: {result:?}"),
+                change = changes.recv() => {
+                    assert_matches!(change, Ok(LeaderChangeMessage::StepDown(_)));
+                }
+            }
+            assert!(elected_at.elapsed() < meta_lease_ttl);
+        }
+        sqlx::raw_sql("UNLOCK TABLES")
+            .execute(&mut blocker)
+            .await
+            .unwrap();
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "DROP TABLE IF EXISTS `{table_name}`"
+        )))
+        .execute(&mut blocker)
+        .await
+        .unwrap();
     }
 }

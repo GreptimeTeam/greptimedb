@@ -246,6 +246,12 @@ impl ElectionPgClient {
         self.maybe_init_client().await
     }
 
+    fn session(&self) -> Result<&deadpool::managed::Object<Manager>> {
+        self.current.as_ref().context(UnexpectedSnafu {
+            err_msg: "The PostgreSQL election session is closed",
+        })
+    }
+
     /// Ends the session, which releases its advisory locks.
     fn close_session(&mut self) {
         if let Some(client) = self.current.take() {
@@ -271,44 +277,35 @@ impl ElectionPgClient {
         Ok(())
     }
 
-    /// Returns the result of the query.
-    ///
-    /// # Panics
-    /// if `current` is `None`.
+    /// Fails if no session is open: another task may close it between its own
+    /// `maybe_init_client` and this call.
     async fn execute(&self, sql: &str, params: &[&(dyn ToSql + Sync)]) -> Result<u64> {
-        let result = tokio::time::timeout(
-            self.execution_timeout,
-            self.current.as_ref().unwrap().execute(sql, params),
-        )
-        .await
-        .map_err(|_| {
-            SqlExecutionTimeoutSnafu {
-                sql: sql.to_string(),
-                duration: self.execution_timeout,
-            }
-            .build()
-        })?;
+        let result =
+            tokio::time::timeout(self.execution_timeout, self.session()?.execute(sql, params))
+                .await
+                .map_err(|_| {
+                    SqlExecutionTimeoutSnafu {
+                        sql: sql.to_string(),
+                        duration: self.execution_timeout,
+                    }
+                    .build()
+                })?;
 
         result.context(PostgresExecutionSnafu { sql })
     }
 
-    /// Returns the result of the query.
-    ///
-    /// # Panics
-    /// if `current` is `None`.
+    /// Fails if no session is open, see [Self::execute].
     async fn query(&self, sql: &str, params: &[&(dyn ToSql + Sync)]) -> Result<Vec<Row>> {
-        let result = tokio::time::timeout(
-            self.execution_timeout,
-            self.current.as_ref().unwrap().query(sql, params),
-        )
-        .await
-        .map_err(|_| {
-            SqlExecutionTimeoutSnafu {
-                sql: sql.to_string(),
-                duration: self.execution_timeout,
-            }
-            .build()
-        })?;
+        let result =
+            tokio::time::timeout(self.execution_timeout, self.session()?.query(sql, params))
+                .await
+                .map_err(|_| {
+                    SqlExecutionTimeoutSnafu {
+                        sql: sql.to_string(),
+                        duration: self.execution_timeout,
+                    }
+                    .build()
+                })?;
 
         result.context(PostgresExecutionSnafu { sql })
     }
@@ -485,9 +482,10 @@ impl Election for PgElection {
             let key = self.election_key();
             if let Some(lease) = self.get_value_with_lease(&key).await? {
                 ensure!(lease.expire_time > lease.current, ElectionNoLeaderSnafu);
-                // Our own lease outlives our local deadline; we cannot serve as the leader.
+                // Our own lease outlives our local deadline; we cannot serve as the leader
+                // unless we were elected while reading it.
                 ensure!(
-                    lease.leader_value != self.leader_value,
+                    lease.leader_value != self.leader_value || self.is_leader(),
                     ElectionNoLeaderSnafu
                 );
                 Ok(lease.leader_value.as_bytes().into())
@@ -804,25 +802,15 @@ impl PgElection {
     /// ## Caution:
     /// Should only step down while holding the advisory lock.
     async fn step_down(&self) -> Result<()> {
-        let key = self.election_key();
-        let leader_key = RdsLeaderKey {
-            name: self.leader_value.clone().into_bytes(),
-            key: key.clone().into_bytes(),
-            ..Default::default()
-        };
-        self.delete_value(&key).await?;
+        // Stop acting as the leader before another node can take over.
+        self.notify_step_down();
+        self.delete_value(&self.election_key()).await?;
         self.maybe_init_client().await?;
         self.pg_client
             .read()
             .await
             .query(&self.sql_set.step_down, &[])
             .await?;
-        send_leader_change_and_set_flags(
-            &self.is_leader,
-            &self.leader_infancy,
-            &self.leader_watcher,
-            LeaderChangeMessage::StepDown(Arc::new(leader_key)),
-        );
         Ok(())
     }
 
@@ -2235,5 +2223,53 @@ mod tests {
         ));
 
         drop_table(&election, table_name).await;
+    }
+
+    #[tokio::test]
+    async fn test_campaign_steps_down_while_a_round_is_blocked() {
+        maybe_skip_postgres_integration_test!();
+        let table_name = "test_blocked_round_greptime_metakv";
+        let prefix = uuid::Uuid::new_v4().to_string();
+        let meta_lease_ttl = Duration::from_secs(2);
+        let election = election_for_test(table_name, 28330, "a", &prefix, meta_lease_ttl).await;
+        let mut changes = election.subscribe_leader_change();
+        let mut cfg = Config::new();
+        cfg.url = Some(env::var("GT_POSTGRES_ENDPOINTS").unwrap());
+        let blocker = cfg
+            .create_pool(Some(Runtime::Tokio1), NoTls)
+            .unwrap()
+            .get()
+            .await
+            .unwrap();
+        {
+            let campaign = election.campaign();
+            tokio::pin!(campaign);
+            tokio::select! {
+                result = &mut campaign => panic!("campaign ended: {result:?}"),
+                change = changes.recv() => {
+                    assert_matches!(change, Ok(LeaderChangeMessage::Elected(_)));
+                }
+            }
+            let elected_at = Instant::now();
+            // Blocks the next round, due half a TTL after the election, on its lease read.
+            blocker
+                .batch_execute(&format!(
+                    "BEGIN; LOCK TABLE \"{table_name}\" IN ACCESS EXCLUSIVE MODE"
+                ))
+                .await
+                .unwrap();
+            tokio::select! {
+                result = &mut campaign => panic!("campaign ended: {result:?}"),
+                change = changes.recv() => {
+                    assert_matches!(change, Ok(LeaderChangeMessage::StepDown(_)));
+                }
+            }
+            assert!(elected_at.elapsed() < meta_lease_ttl);
+        }
+        blocker.batch_execute("COMMIT").await.unwrap();
+        blocker
+            .batch_execute(&format!("DROP TABLE IF EXISTS \"{table_name}\""))
+            .await
+            .unwrap();
     }
 }
