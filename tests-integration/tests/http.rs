@@ -16436,7 +16436,7 @@ pub async fn test_pipeline_ignore_errors_config(storage_type: StorageType) {
                 if effective {
                     StatusCode::OK
                 } else {
-                    StatusCode::INTERNAL_SERVER_ERROR
+                    StatusCode::BAD_REQUEST
                 }
             );
             if effective {
@@ -21607,7 +21607,7 @@ pub async fn test_elasticsearch_custom_time_index(store_type: StorageType) {
         false,
     )
     .await;
-    assert_ne!(StatusCode::OK, res.status());
+    assert_eq!(StatusCode::BAD_REQUEST, res.status());
     let response: Value = serde_json::from_str(&res.text().await).unwrap();
     assert_eq!(response["errors"], json!(true), "{response}");
 
@@ -21625,15 +21625,27 @@ pub async fn test_elasticsearch_custom_time_index(store_type: StorageType) {
     .await;
     assert_eq!(StatusCode::BAD_REQUEST, res.status());
 
+    // With `msg_field`, the time field is read from the JSON the message holds.
+    let wrapped = r#"
+        {"create":{"_index":"es_wrapped_time"}}
+        {"message":"{\"@timestamp\":\"2001-09-09T01:46:40.000Z\",\"msg\":\"wrapped\"}"}
+    "#;
     let res = send_req(
         &client,
         headers(),
-        "/v1/elasticsearch/_bulk?msg_field=msg&custom_time_index=%40timestamp%3Bdatestr%3B%25%2B",
-        body.as_bytes().to_vec(),
+        "/v1/elasticsearch/_bulk?msg_field=message&custom_time_index=%40timestamp%3Bdatestr%3B%25%2B",
+        wrapped.as_bytes().to_vec(),
         false,
     )
     .await;
-    assert_eq!(StatusCode::BAD_REQUEST, res.status());
+    assert_eq!(StatusCode::OK, res.status());
+    validate_data(
+        "test_elasticsearch_custom_time_index_msg_field",
+        &client,
+        "select \"@timestamp\", msg from es_wrapped_time;",
+        r#"[[1000000000000000000,"wrapped"]]"#,
+    )
+    .await;
 
     guard.remove_all().await;
 }

@@ -186,21 +186,6 @@ async fn do_handle_bulk_api(
     };
     let pipeline_version = params.version.as_deref().or(header_version.as_deref());
 
-    // `msg_field` replaces each document with that field's value, so the time field the
-    // index names is gone unless the message itself carries it.
-    if params.msg_field.is_some() && params.custom_time_index.is_some() {
-        return (
-            StatusCode::BAD_REQUEST,
-            elasticsearch_headers(),
-            axum::Json(write_bulk_response(
-                start.elapsed().as_millis() as i64,
-                0,
-                StatusCode::BAD_REQUEST.as_u16() as u32,
-                "custom_time_index cannot be combined with msg_field",
-            )),
-        );
-    }
-
     // Read the ndjson payload and convert it to a vector of Value.
     let requests = match parse_bulk_request(&payload, &index, &params.msg_field) {
         Ok(requests) => requests,
