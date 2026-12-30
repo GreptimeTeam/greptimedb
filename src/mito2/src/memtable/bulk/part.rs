@@ -31,14 +31,16 @@ use datafusion_common::pruning::PruningStatistics;
 use datafusion_expr::utils::expr_to_columns;
 use datatypes::arrow;
 use datatypes::arrow::array::{
-    Array, ArrayData, ArrayRef, BinaryArray, BooleanArray, DictionaryArray, MAX_INLINE_VIEW_LEN,
-    OffsetSizeTrait, StringDictionaryBuilder, TimestampMicrosecondArray, TimestampMillisecondArray,
-    TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt32Array, UInt64Array,
+    Array, ArrayBuilder, ArrayData, ArrayRef, BinaryArray, BinaryBuilder, BooleanArray,
+    DictionaryArray, MAX_INLINE_VIEW_LEN, OffsetSizeTrait, StringDictionaryBuilder,
+    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+    TimestampSecondArray, UInt8Array, UInt32Array, UInt64Array,
 };
 use datatypes::arrow::compute::{SortColumn, SortOptions, concat_batches};
 use datatypes::arrow::datatypes::{
     DataType as ArrowDataType, Field, Schema, SchemaRef, TimeUnit, UInt32Type,
 };
+use datatypes::arrow::error::ArrowError;
 use datatypes::data_type::DataType;
 use datatypes::extension::json::align_schema_with_json_array;
 use datatypes::prelude::{MutableVector, Vector};
@@ -909,6 +911,79 @@ impl PrimaryKeyColumnBuilder {
     }
 }
 
+/// Builds the dictionary of encoded sparse primary keys. A key is looked up by its table id and
+/// TSID and then compared in full, so a repeated key is not hashed in full. The output equals
+/// [PrimaryKeyArrayBuilder]'s for the same keys.
+#[derive(Default)]
+struct SparseKeyArrayBuilder {
+    /// Index of the first key with each table id and TSID.
+    first_by_series: hashbrown::HashMap<Option<(u32, u64)>, u32>,
+    /// Indices of the keys that differ from the first key with the same ids.
+    others: hashbrown::HashMap<Vec<u8>, u32>,
+    values: BinaryBuilder,
+    indices: Vec<u32>,
+}
+
+impl SparseKeyArrayBuilder {
+    fn append(&mut self, key: &[u8]) -> std::result::Result<(), ArrowError> {
+        let next =
+            u32::try_from(self.values.len()).map_err(|_| ArrowError::DictionaryKeyOverflowError)?;
+        let series = mito_codec::row_converter::sparse::read_prevalidated_series_ids(key);
+        let mut index = *self.first_by_series.entry(series).or_insert(next);
+        if index != next && self.value(index) != key {
+            index = *self.others.entry_ref(key).or_insert(next);
+        }
+        if index == next {
+            self.values.append_value(key);
+        }
+        self.indices.push(index);
+        Ok(())
+    }
+
+    /// Returns the bytes of the key at `index` in `values`.
+    fn value(&self, index: u32) -> &[u8] {
+        let offsets = self.values.offsets_slice();
+        let index = index as usize;
+        &self.values.values_slice()[offsets[index] as usize..offsets[index + 1] as usize]
+    }
+
+    fn finish(&mut self) -> PrimaryKeyArray {
+        let keys = UInt32Array::from(std::mem::take(&mut self.indices));
+        // Every index points at a key appended to `values`.
+        PrimaryKeyArray::try_new(keys, Arc::new(self.values.finish()))
+            .expect("sparse key indices are within the dictionary")
+    }
+}
+
+/// Builds the primary key column: sparse regions look keys up by their series ids.
+enum KeyArrayBuilder {
+    Dense(PrimaryKeyArrayBuilder),
+    Sparse(SparseKeyArrayBuilder),
+}
+
+impl KeyArrayBuilder {
+    fn new(encoding: PrimaryKeyEncoding) -> Self {
+        match encoding {
+            PrimaryKeyEncoding::Dense => KeyArrayBuilder::Dense(PrimaryKeyArrayBuilder::new()),
+            PrimaryKeyEncoding::Sparse => KeyArrayBuilder::Sparse(SparseKeyArrayBuilder::default()),
+        }
+    }
+
+    fn append(&mut self, key: &[u8]) -> std::result::Result<(), ArrowError> {
+        match self {
+            KeyArrayBuilder::Dense(builder) => builder.append(key).map(|_| ()),
+            KeyArrayBuilder::Sparse(builder) => builder.append(key),
+        }
+    }
+
+    fn finish(&mut self) -> PrimaryKeyArray {
+        match self {
+            KeyArrayBuilder::Dense(builder) => builder.finish(),
+            KeyArrayBuilder::Sparse(builder) => builder.finish(),
+        }
+    }
+}
+
 /// Converter that converts structs into [BulkPart].
 pub struct BulkPartConverter {
     /// Schema of the converted batch.
@@ -918,7 +993,7 @@ pub struct BulkPartConverter {
     /// Buffer for encoding primary key.
     key_buf: Vec<u8>,
     /// Primary key array builder.
-    key_array_builder: PrimaryKeyArrayBuilder,
+    key_array_builder: KeyArrayBuilder,
     /// Builders for non-primary key columns.
     value_builder: ValueBuilder,
     /// Builders for individual primary key columns.
@@ -964,7 +1039,7 @@ impl BulkPartConverter {
             schema,
             primary_key_codec,
             key_buf: Vec::new(),
-            key_array_builder: PrimaryKeyArrayBuilder::new(),
+            key_array_builder: KeyArrayBuilder::new(region_metadata.primary_key_encoding),
             value_builder: ValueBuilder::new(region_metadata, capacity),
             primary_key_column_builders,
             min_ts: i64::MAX,
@@ -2615,6 +2690,51 @@ mod tests {
     use crate::memtable::bulk::context::BulkIterContext;
     use crate::sst::{FlatSchemaOptions, to_flat_sst_arrow_schema};
     use crate::test_util::memtable_util::{build_key_values_with_ts_seq_values, metadata_for_test};
+
+    #[test]
+    fn test_sparse_key_array_builder_matches_primary_key_array_builder() {
+        const NUM_TABLES: u32 = 3;
+        const NUM_TSIDS: u64 = 4;
+        const NUM_HOSTS: usize = 3;
+        let codec = mito_codec::row_converter::SparsePrimaryKeyCodec::schemaless();
+        let mut rng = StdRng::seed_from_u64(8809);
+        for _ in 0..64 {
+            let num_keys = rng.random_range(0..256);
+            let keys: Vec<Vec<u8>> = (0..num_keys)
+                .map(|_| {
+                    let mut key = Vec::new();
+                    codec
+                        .encode_internal(
+                            rng.random_range(0..NUM_TABLES),
+                            rng.random_range(0..NUM_TSIDS),
+                            &mut key,
+                        )
+                        .unwrap();
+                    // Keys with the same ids may differ in their labels, and keys too short to
+                    // hold the ids share no ids.
+                    match rng.random_range(0..NUM_HOSTS + 2) {
+                        0 => {}
+                        1 => key.truncate(rng.random_range(0..key.len())),
+                        host => codec
+                            .encode_raw_tag_value(
+                                [(5, format!("host-{host}").as_bytes())].into_iter(),
+                                &mut key,
+                            )
+                            .unwrap(),
+                    }
+                    key
+                })
+                .collect();
+
+            let mut expected = PrimaryKeyArrayBuilder::new();
+            let mut sparse = SparseKeyArrayBuilder::default();
+            for key in &keys {
+                expected.append(key).unwrap();
+                sparse.append(key).unwrap();
+            }
+            assert_eq!(expected.finish(), sparse.finish(), "keys: {keys:?}");
+        }
+    }
 
     struct MutationInput<'a> {
         k0: &'a str,
