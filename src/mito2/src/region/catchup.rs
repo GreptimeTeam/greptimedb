@@ -28,7 +28,6 @@ use crate::error::{self, Result};
 use crate::lease::{GrantedLeases, NodeLease};
 use crate::manifest::action::{
     HandoffFloor, PendingTail, RegionEdit, RegionManifest, UptoKind, WalRecoveryEdit,
-    cap_wal_release,
 };
 use crate::manifest::manager::RegionManifestManager;
 use crate::region::MitoRegion;
@@ -36,7 +35,7 @@ use crate::region::opener::{check_wal_history, replay_memtable};
 use crate::sst::file::UncommittedSsts;
 use crate::tail_replay::{ReplayedSource, TailReplayTask, max_sequence};
 use crate::wal::entry_distributor::WalEntryReceiver;
-use crate::wal::{EntryId, Wal};
+use crate::wal::{EntryId, Wal, WalRelease};
 
 /// How far a handover raises the committed sequence above the largest sequence this node knows
 /// the region used, in the manifest or on this node, so that writes accepted while the recorded
@@ -48,6 +47,17 @@ const HANDOVER_SEQUENCE_GAP: SequenceNumber = 1 << 40;
 /// handovers that record a tail. A handover that would pass it fails, leaving the sequences above
 /// it to the region's writes, which allocate them without checking for overflow.
 const MAX_HANDOVER_SEQUENCE: SequenceNumber = 1 << 62;
+
+/// What the engine prepared for a catchup before it sent the request to the worker.
+#[derive(Debug)]
+pub(crate) enum CatchupPreparation {
+    /// Nothing: the catchup reads the WAL itself if it replays entries.
+    Nothing,
+    /// Receives the entries of the region from a read of the WAL it shares with other regions.
+    SharedRead(WalEntryReceiver),
+    /// What a takeover needs, or why the engine failed to prepare it.
+    Takeover(Result<TakeoverPrepared>),
+}
 
 /// What a takeover, a catchup that carries no entry its source reported, prepares before the
 /// worker checks the region.
@@ -82,7 +92,7 @@ impl CandidateLease<'_> {
                 region_id,
                 self.prepared.candidate_lease_id,
                 self.prepared.read_at,
-                || region.manifest_ctx.is_stopped(),
+                || region.state_control().is_stopped(),
             )
             .await
             .map_err(|reason| error::CandidateLeaseNotReceivedSnafu { region_id, reason }.build())
@@ -422,16 +432,19 @@ impl<S: LogStore> RegionCatchupTask<S> {
         let flushed_entry_id = self.region.version_control.current().last_entry_id;
         // Entries up to where the manifest recovers this node's WAL from are flushed, left to
         // the pending tails or below this node's handoff floor.
-        let (replay_from_entry_id, release_entry_id) = {
+        let (replay_from_entry_id, release) = {
             let manifest = self.region.manifest_ctx.manifest().await;
             let replay_from_entry_id = self
                 .replay_checkpoint_entry_id
                 .unwrap_or(flushed_entry_id)
                 .max(flushed_entry_id)
                 .max(manifest.wal_replay_start(self.node_id));
-            let release_entry_id =
-                cap_wal_release(&manifest.pending_tails, self.node_id, replay_from_entry_id);
-            (replay_from_entry_id, release_entry_id)
+            let release = WalRelease::keeping_tails(
+                &manifest.pending_tails,
+                self.node_id,
+                replay_from_entry_id,
+            );
+            (replay_from_entry_id, release)
         };
         let region_id = self.region.region_id;
         info!(
@@ -479,7 +492,7 @@ impl<S: LogStore> RegionCatchupTask<S> {
             wal_entry_reader,
             region_id,
             replay_from_entry_id,
-            release_entry_id,
+            release,
             &self.region.version_control,
             self.allow_stale_entries,
             on_region_opened,
@@ -539,7 +552,12 @@ impl<S: LogStore> RegionCatchupTask<S> {
             self.region.version_control.set_entry_id(flushed_entry_id);
         }
         let on_region_opened = self.wal.on_region_opened();
-        on_region_opened(region_id, flushed_entry_id, &self.region.provider).await?;
+        let release = WalRelease::keeping_tails(
+            &version.version.pending_tails,
+            self.node_id,
+            flushed_entry_id,
+        );
+        on_region_opened(region_id, release, &self.region.provider).await?;
         Ok(())
     }
 }

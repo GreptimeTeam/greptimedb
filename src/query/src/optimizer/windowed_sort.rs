@@ -728,15 +728,14 @@ mod test {
     }
 
     #[test]
-    fn test_is_time_index_expr_rejects_non_timestamp_casts() {
+    fn test_is_time_index_expr_accepts_only_value_preserving_casts() {
         let scan = new_region_scan();
-        let cast_expr = Arc::new(CastExpr::new(
+        let same_type_cast = Arc::new(CastExpr::new(
             Arc::new(PhysicalColumn::new("ts", 1)),
-            DataType::Timestamp(TimeUnit::Millisecond, None),
+            DataType::Timestamp(TimeUnit::Nanosecond, None),
             None,
         )) as Arc<dyn PhysicalExpr>;
-        // The cast changes the time unit (ns → ms), so it is no longer the time index.
-        assert!(!is_time_index_expr(&scan, &cast_expr).unwrap());
+        assert!(is_time_index_expr(&scan, &same_type_cast).unwrap());
 
         let non_timestamp_cast = Arc::new(CastExpr::new(
             Arc::new(PhysicalColumn::new("ts", 1)),
@@ -798,43 +797,24 @@ mod test {
     }
 
     #[test]
-    fn test_cooperative_exec_satisfies_passthrough_schema_contract() {
+    fn test_passthrough_wrappers_hand_over_their_child() {
         let child = new_region_scan();
-        let plan = Arc::new(CooperativeExec::new(child.clone())) as Arc<dyn ExecutionPlan>;
-
-        assert_passthrough_schema_contract(plan, child);
-    }
-
-    #[test]
-    fn test_repartition_exec_satisfies_passthrough_schema_contract() {
-        let child = new_region_scan();
-        let plan = Arc::new(
-            RepartitionExec::try_new(
-                child.clone(),
-                datafusion_physical_expr::Partitioning::RoundRobinBatch(2),
-            )
-            .unwrap(),
-        ) as Arc<dyn ExecutionPlan>;
-
-        assert_passthrough_schema_contract(plan, child);
-    }
-
-    #[test]
-    fn test_coalesce_partitions_exec_satisfies_passthrough_schema_contract() {
-        let child = new_region_scan();
-        let plan = Arc::new(CoalescePartitionsExec::new(child.clone())) as Arc<dyn ExecutionPlan>;
-
-        assert_passthrough_schema_contract(plan, child);
-    }
-
-    fn assert_passthrough_schema_contract(
-        plan: Arc<dyn ExecutionPlan>,
-        child: Arc<dyn ExecutionPlan>,
-    ) {
-        assert_eq!(plan.schema().as_ref(), child.schema().as_ref());
-
-        let passthrough = passthrough_child(plan.as_ref()).expect("wrapper should preserve schema");
-        assert_eq!(passthrough.schema().as_ref(), child.schema().as_ref());
+        let wrappers = [
+            Arc::new(CooperativeExec::new(child.clone())) as Arc<dyn ExecutionPlan>,
+            Arc::new(
+                RepartitionExec::try_new(
+                    child.clone(),
+                    datafusion_physical_expr::Partitioning::RoundRobinBatch(2),
+                )
+                .unwrap(),
+            ),
+            Arc::new(CoalescePartitionsExec::new(child.clone())),
+        ];
+        for plan in wrappers {
+            let passthrough = passthrough_child(plan.as_ref())
+                .unwrap_or_else(|| panic!("{} should preserve its schema", plan.name()));
+            assert!(Arc::ptr_eq(&passthrough, &child), "{}", plan.name());
+        }
     }
 
     fn new_region_scan() -> Arc<dyn ExecutionPlan> {

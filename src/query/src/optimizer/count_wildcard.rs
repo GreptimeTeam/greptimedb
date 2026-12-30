@@ -313,9 +313,7 @@ mod test {
     use std::sync::Arc;
 
     use common_catalog::consts::DEFAULT_CATALOG_NAME;
-    use common_error::ext::{BoxedError, ErrorExt, StackError};
-    use common_error::status_code::StatusCode;
-    use common_recordbatch::{RecordBatch, SendableRecordBatchStream};
+    use common_recordbatch::RecordBatch;
     use datafusion::functions_aggregate::count::count_all;
     use datafusion::functions_aggregate::min_max::max;
     use datafusion_common::{Column, TableReference};
@@ -324,12 +322,10 @@ mod test {
     use datatypes::data_type::ConcreteDataType;
     use datatypes::schema::{ColumnSchema, Schema, SchemaBuilder};
     use datatypes::vectors::{Int64Vector, TimestampMillisecondVector, VectorRef};
-    use store_api::data_source::DataSource;
-    use store_api::storage::ScanRequest;
-    use table::metadata::{FilterPushDownType, TableInfoBuilder, TableMetaBuilder, TableType};
+    use table::TableRef;
+    use table::metadata::{TableInfoBuilder, TableMetaBuilder, TableType};
     use table::table::numbers::NumbersTable;
-    use table::test_util::MemTable;
-    use table::{Table, TableRef};
+    use table::test_util::{EmptyTable, MemTable};
 
     use super::*;
 
@@ -357,85 +353,45 @@ mod test {
     }
 
     #[test]
-    fn bare_table_name_time_index() {
-        let table_ref = TableReference::bare("multi_partitioned_test_1");
-        let table =
-            build_time_index_table("multi_partitioned_test_1", "public", DEFAULT_CATALOG_NAME);
-        let table_source = Arc::new(DefaultTableSource::new(Arc::new(
-            DfTableProviderAdapter::new(table),
-        )));
+    fn qualified_table_names_time_index() {
+        let table_refs = [
+            TableReference::bare("multi_partitioned_test_1"),
+            TableReference::partial("telemetry_events", "multi_partitioned_test_1"),
+            TableReference::full(
+                "telemetry_catalog",
+                "telemetry_events",
+                "multi_partitioned_test_1",
+            ),
+        ];
+        for table_ref in table_refs {
+            let table = build_time_index_table(
+                table_ref.table(),
+                table_ref.schema().unwrap_or("public"),
+                table_ref.catalog().unwrap_or(DEFAULT_CATALOG_NAME),
+            );
+            let table_source = Arc::new(DefaultTableSource::new(Arc::new(
+                DfTableProviderAdapter::new(table),
+            )));
 
-        let plan =
-            LogicalPlanBuilder::scan_with_filters(table_ref.clone(), table_source, None, vec![])
-                .unwrap()
-                .aggregate(Vec::<Expr>::new(), vec![count_all()])
-                .unwrap()
-                .build()
-                .unwrap();
+            let plan = LogicalPlanBuilder::scan_with_filters(
+                table_ref.clone(),
+                table_source,
+                None,
+                vec![],
+            )
+            .unwrap()
+            .aggregate(Vec::<Expr>::new(), vec![count_all()])
+            .unwrap()
+            .build()
+            .unwrap();
 
-        let (time_index, _) = CountWildcardToTimeIndexRule::try_find_time_index_col(&plan);
-        assert_eq!(
-            time_index,
-            Some(Column::new(Some(table_ref), "greptime_timestamp"))
-        );
-    }
-
-    #[test]
-    fn schema_qualified_table_name_time_index() {
-        let table_ref = TableReference::partial("telemetry_events", "multi_partitioned_test_1");
-        let table = build_time_index_table(
-            "multi_partitioned_test_1",
-            "telemetry_events",
-            DEFAULT_CATALOG_NAME,
-        );
-        let table_source = Arc::new(DefaultTableSource::new(Arc::new(
-            DfTableProviderAdapter::new(table),
-        )));
-
-        let plan =
-            LogicalPlanBuilder::scan_with_filters(table_ref.clone(), table_source, None, vec![])
-                .unwrap()
-                .aggregate(Vec::<Expr>::new(), vec![count_all()])
-                .unwrap()
-                .build()
-                .unwrap();
-
-        let (time_index, _) = CountWildcardToTimeIndexRule::try_find_time_index_col(&plan);
-        assert_eq!(
-            time_index,
-            Some(Column::new(Some(table_ref), "greptime_timestamp"))
-        );
-    }
-
-    #[test]
-    fn fully_qualified_table_name_time_index() {
-        let table_ref = TableReference::full(
-            "telemetry_catalog",
-            "telemetry_events",
-            "multi_partitioned_test_1",
-        );
-        let table = build_time_index_table(
-            "multi_partitioned_test_1",
-            "telemetry_events",
-            "telemetry_catalog",
-        );
-        let table_source = Arc::new(DefaultTableSource::new(Arc::new(
-            DfTableProviderAdapter::new(table),
-        )));
-
-        let plan =
-            LogicalPlanBuilder::scan_with_filters(table_ref.clone(), table_source, None, vec![])
-                .unwrap()
-                .aggregate(Vec::<Expr>::new(), vec![count_all()])
-                .unwrap()
-                .build()
-                .unwrap();
-
-        let (time_index, _) = CountWildcardToTimeIndexRule::try_find_time_index_col(&plan);
-        assert_eq!(
-            time_index,
-            Some(Column::new(Some(table_ref), "greptime_timestamp"))
-        );
+            let (time_index, _) = CountWildcardToTimeIndexRule::try_find_time_index_col(&plan);
+            assert_eq!(
+                time_index,
+                Some(Column::new(Some(table_ref.clone()), "greptime_timestamp")),
+                "{table_ref}"
+            );
+        }
     }
 
     #[test]
@@ -817,51 +773,6 @@ mod test {
             .table_type(TableType::Base)
             .build()
             .unwrap();
-        let data_source = Arc::new(DummyDataSource);
-        Arc::new(Table::new(
-            Arc::new(info),
-            FilterPushDownType::Unsupported,
-            data_source,
-        ))
-    }
-
-    struct DummyDataSource;
-
-    impl DataSource for DummyDataSource {
-        fn get_stream(
-            &self,
-            _request: ScanRequest,
-        ) -> Result<SendableRecordBatchStream, BoxedError> {
-            Err(BoxedError::new(DummyDataSourceError))
-        }
-    }
-
-    #[derive(Debug)]
-    struct DummyDataSourceError;
-
-    impl std::fmt::Display for DummyDataSourceError {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(f, "dummy data source error")
-        }
-    }
-
-    impl std::error::Error for DummyDataSourceError {}
-
-    impl StackError for DummyDataSourceError {
-        fn debug_fmt(&self, _: usize, _: &mut Vec<String>) {}
-
-        fn next(&self) -> Option<&dyn StackError> {
-            None
-        }
-    }
-
-    impl ErrorExt for DummyDataSourceError {
-        fn status_code(&self) -> StatusCode {
-            StatusCode::Internal
-        }
-
-        fn as_any(&self) -> &dyn std::any::Any {
-            self
-        }
+        EmptyTable::from_table_info(&info)
     }
 }

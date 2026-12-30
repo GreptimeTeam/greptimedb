@@ -278,9 +278,10 @@ impl ColumnarWriter {
     }
 
     /// Reuse the compressed column payloads. File offsets and pages belong to the destination.
+    /// ADD appends tag ordinals; absent columns in older blocks are null.
     pub(crate) async fn append_blocks(&mut self, series: &EncodedSeries) -> Result<()> {
         require(
-            series.tags == self.tags && series.bounds == self.time_bounds,
+            self.tags.starts_with(&series.tags) && series.bounds == self.time_bounds,
             "bulk series schema changed",
         )?;
         for (block, chunks) in &series.blocks {
@@ -296,7 +297,7 @@ impl ColumnarWriter {
         bounds: BucketBounds,
     ) -> Result<()> {
         require(
-            series.tags == self.tags && series.bounds == self.time_bounds,
+            self.tags.starts_with(&series.tags) && series.bounds == self.time_bounds,
             "bulk series schema changed",
         )?;
         for (block, chunks) in &series.blocks {
