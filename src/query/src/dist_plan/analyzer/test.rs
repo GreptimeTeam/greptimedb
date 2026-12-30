@@ -3682,3 +3682,155 @@ fn expand_nested_scalar_subquery() {
         })
         .unwrap();
 }
+
+/// The probe bound of `hist_t` must be restated on the history side of a
+/// left-deep join chain before `MergeScan` hides the remote scans, while the
+/// join conditions that justify it stay in place.
+#[test]
+fn join_time_bounds_reach_history_scans_before_merge_scan() {
+    init_default_ut_logging();
+    let scan = |id: TableId, name: &str, alias: &str| {
+        let table = TestTable::table_with_filter_pushdown(
+            id,
+            name.to_string(),
+            FilterPushDownType::Inexact,
+        );
+        let source = Arc::new(DefaultTableSource::new(Arc::new(
+            DfTableProviderAdapter::new(table),
+        )));
+        LogicalPlanBuilder::scan_with_filters(name, source, None, vec![])
+            .unwrap()
+            .alias(TableReference::bare(alias))
+            .unwrap()
+            .build()
+            .unwrap()
+    };
+    let probe = LogicalPlanBuilder::from(scan(0, "hist_t", "t"))
+        .filter(col("t.ts").eq(lit(ScalarValue::TimestampMillisecond(Some(409), None))))
+        .unwrap()
+        .build()
+        .unwrap();
+    let chain = LogicalPlanBuilder::from(probe)
+        .join_on(
+            scan(1, "hist_d", "d"),
+            JoinType::Inner,
+            vec![col("d.ts").lt_eq(col("t.ts"))],
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+    let chain = LogicalPlanBuilder::from(chain)
+        .join_on(
+            scan(2, "hist_n", "n"),
+            JoinType::Inner,
+            vec![col("n.ts").lt_eq(col("d.ts"))],
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+    let chain = LogicalPlanBuilder::from(chain)
+        .join_on(
+            scan(3, "hist_newer", "newer"),
+            JoinType::Left,
+            vec![
+                col("newer.ts").gt(col("n.ts")),
+                col("newer.ts").lt_eq(col("t.ts")),
+            ],
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+    let chain = LogicalPlanBuilder::from(chain)
+        .join_on(
+            scan(4, "hist_newer_d", "newer_d"),
+            JoinType::Left,
+            vec![
+                col("newer_d.ts").gt(col("d.ts")),
+                col("newer_d.ts").lt_eq(col("t.ts")),
+            ],
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+    let plan = LogicalPlanBuilder::from(chain)
+        .join_on(
+            scan(5, "hist_h", "h"),
+            JoinType::LeftAnti,
+            vec![
+                col("h.pk1").eq(col("t.pk1")),
+                col("h.ts").lt_eq(col("t.ts")),
+            ],
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+
+    let config = ConfigOptions::default();
+    let planned = analyzer().analyze(plan, &config).unwrap();
+    assert_remote_table_scan_filters_are_safe(&planned);
+
+    let bound = |table: &str| {
+        col(Column::new(Some(TableReference::bare(table)), "ts"))
+            .lt_eq(lit(ScalarValue::TimestampMillisecond(Some(409), None)))
+    };
+    for table in ["hist_d", "hist_n", "hist_newer", "hist_newer_d", "hist_h"] {
+        let remote_input = find_merge_scan_for_table(&planned, table)
+            .unwrap_or_else(|| panic!("expected MergeScan for {table}:\n{planned}"))
+            .input();
+        let scan = find_table_scan(remote_input, table)
+            .unwrap_or_else(|| panic!("expected {table} TableScan:\n{remote_input}"));
+        assert!(
+            scan.filters
+                .iter()
+                .flat_map(|filter| split_conjunction(filter))
+                .any(|filter| filter == &bound(table)),
+            "expected {table} TableScan to carry the inferred bound:\n{remote_input}"
+        );
+    }
+    let probe_scan = find_table_scan(
+        find_merge_scan_for_table(&planned, "hist_t")
+            .expect("expected MergeScan for hist_t")
+            .input(),
+        "hist_t",
+    )
+    .expect("expected hist_t TableScan");
+    assert_eq!(
+        vec![col("hist_t.ts").eq(lit(ScalarValue::TimestampMillisecond(Some(409), None)))],
+        probe_scan
+            .filters
+            .iter()
+            .flat_map(|filter| split_conjunction(filter))
+            .cloned()
+            .collect::<Vec<_>>(),
+        "the preserved probe input must not be pruned:\n{planned}"
+    );
+
+    let plan_str = planned.to_string();
+    for predicate in [
+        "d.ts <= t.ts",
+        "n.ts <= d.ts",
+        "newer.ts > n.ts",
+        "newer.ts <= t.ts",
+        "newer_d.ts > d.ts",
+        "newer_d.ts <= t.ts",
+        "h.ts <= t.ts",
+    ] {
+        assert!(
+            plan_str.contains(predicate),
+            "join condition {predicate} must be kept:\n{plan_str}"
+        );
+    }
+    assert_eq!(2, plan_str.matches("Left Join").count(), "{plan_str}");
+    assert_eq!(1, plan_str.matches("LeftAnti Join").count(), "{plan_str}");
+
+    // MergeScan hides remote inputs, so the same rule on the planned shape must
+    // not add another frontend filter.
+    let config = datafusion_optimizer::OptimizerContext::new();
+    let rule_only = Optimizer::with_rules(vec![Arc::new(InferJoinTimeBoundsRule)]);
+    assert_eq!(
+        planned,
+        rule_only
+            .optimize(planned.clone(), &config, |_, _| {})
+            .unwrap()
+    );
+}

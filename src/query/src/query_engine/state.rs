@@ -75,6 +75,7 @@ use crate::optimizer::factorized_join_agg::FactorizedJoinAggRule;
 use crate::optimizer::global_limit::EnsureGlobalLimitForFetch;
 use crate::optimizer::global_topk::GlobalTopKOverFilteredScan;
 use crate::optimizer::infer_aggregate_input_bounds::InferAggregateInputBoundsRule;
+use crate::optimizer::infer_join_time_bounds::InferJoinTimeBoundsRule;
 use crate::optimizer::json_schema_concretize::JsonSchemaConcretizeRule;
 use crate::optimizer::json_type_concretize::JsonTypeConcretizeRule;
 use crate::optimizer::merge_scan_projection::MergeScanProjection;
@@ -278,17 +279,7 @@ impl QueryEngineState {
         let mut optimizer = Optimizer::new();
         // Constants must be simplified, but CASE arguments must not yet be
         // hidden by common-subexpression extraction.
-        let filter_pushdown_index = optimizer
-            .rules
-            .iter()
-            .position(|rule| rule.name() == "push_down_filter")
-            .ok_or_else(|| {
-                datafusion_common::internal_datafusion_err!("Missing PushDownFilter rule")
-            })?;
-        optimizer.rules.insert(
-            filter_pushdown_index,
-            Arc::new(InferAggregateInputBoundsRule),
-        );
+        insert_input_bounds_rules(&mut optimizer)?;
         if with_dist_planner {
             optimizer.rules.push(Arc::new(MergeScanProjection));
         }
@@ -764,6 +755,29 @@ impl QueryEngineState {
         self.df_context
             .read_table(Arc::new(DfTableProviderAdapter::new(table)))
     }
+}
+
+/// Registers the bound-inference rules around `PushDownFilter`: the aggregate
+/// rule inserts filters that pushdown lands in scans during this pass, the join
+/// rule reads those scans and gets its own filters pushed down on the next pass.
+fn insert_input_bounds_rules(optimizer: &mut Optimizer) -> DfResult<()> {
+    let push_down_filter_index = optimizer
+        .rules
+        .iter()
+        .position(|rule| rule.name() == "push_down_filter")
+        .ok_or_else(|| {
+            datafusion_common::internal_datafusion_err!("Missing PushDownFilter rule")
+        })?;
+    // Inserted first, so the aggregate insert below shifts it after `PushDownFilter`.
+    optimizer.rules.insert(
+        push_down_filter_index + 1,
+        Arc::new(InferJoinTimeBoundsRule),
+    );
+    optimizer.rules.insert(
+        push_down_filter_index,
+        Arc::new(InferAggregateInputBoundsRule),
+    );
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -3161,6 +3175,27 @@ mod tests {
                 .iter()
                 .any(|partitioning| matches!(partitioning, Partitioning::RoundRobinBatch(8))),
             "{repartitions:?}"
+        );
+    }
+
+    #[test]
+    fn input_bounds_rules_bracket_push_down_filter() {
+        let mut optimizer = Optimizer::new();
+        insert_input_bounds_rules(&mut optimizer).unwrap();
+        let index = |name: &str| {
+            optimizer
+                .rules
+                .iter()
+                .position(|rule| rule.name() == name)
+                .unwrap_or_else(|| panic!("{name} is not registered"))
+        };
+        assert_eq!(
+            index("infer_aggregate_input_bounds") + 1,
+            index("push_down_filter")
+        );
+        assert_eq!(
+            index("push_down_filter") + 1,
+            index("infer_join_time_bounds")
         );
     }
 }

@@ -23,6 +23,7 @@ pub(crate) mod factorized_join_agg;
 pub mod global_limit;
 pub mod global_topk;
 pub(crate) mod infer_aggregate_input_bounds;
+pub(crate) mod infer_join_time_bounds;
 pub(crate) mod insert_assignment;
 pub(crate) mod json_schema_concretize;
 pub(crate) mod json_type_concretize;
