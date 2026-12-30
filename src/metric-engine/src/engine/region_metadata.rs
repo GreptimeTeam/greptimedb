@@ -137,7 +137,7 @@ impl MetricEngineInner {
             .metadata_region
             .logical_columns(physical_region_id, logical_region_id)
             .await?;
-        let mut by_id = self.intern_logical_columns(
+        let mut by_id = self.intern_logical_columns_by_id(
             physical_region_id,
             columns.into_iter().map(|(_, column)| column),
         )?;
@@ -147,29 +147,28 @@ impl MetricEngineInner {
         if let Some(existing) = state.logical_columns().get(&logical_region_id) {
             by_id.extend(existing.iter().map(|c| (c.column_id, c.clone())));
         }
-        let columns = Self::sorted_logical_columns(by_id);
+        let columns = Self::build_sorted_logical_columns(by_id);
         state.set_logical_columns(logical_region_id, columns.clone());
         Ok(columns)
     }
 
-    /// Interns the columns a metadata write just stored for a logical region, ordered by name.
+    /// Interns the logical column definitions a metadata write will store, ordered by name.
     ///
-    /// A DDL that knows the definitions the metadata region now holds can publish them with
-    /// [`MetricEngineState`](crate::engine::MetricEngineState) instead of reading the metadata
-    /// region back. The result has the same shape as the one [`Self::load_logical_columns`]
-    /// publishes.
-    pub(crate) fn intern_written_logical_columns(
+    /// A DDL can publish the result with [`MetricEngineState`](crate::engine::MetricEngineState)
+    /// after the write succeeds instead of reading the metadata region back. The result has
+    /// the same shape as the one [`Self::load_logical_columns`] publishes.
+    pub(crate) fn intern_logical_columns_to_write(
         &self,
         physical_region_id: RegionId,
         columns: impl IntoIterator<Item = ColumnMetadata>,
     ) -> Result<LogicalColumns> {
-        Ok(Self::sorted_logical_columns(
-            self.intern_logical_columns(physical_region_id, columns)?,
+        Ok(Self::build_sorted_logical_columns(
+            self.intern_logical_columns_by_id(physical_region_id, columns)?,
         ))
     }
 
     /// Interns column definitions by column id, keeping the last definition of an id.
-    fn intern_logical_columns(
+    fn intern_logical_columns_by_id(
         &self,
         physical_region_id: RegionId,
         columns: impl IntoIterator<Item = ColumnMetadata>,
@@ -186,7 +185,7 @@ impl MetricEngineInner {
     }
 
     /// Orders logical columns by column name.
-    fn sorted_logical_columns(
+    fn build_sorted_logical_columns(
         by_id: HashMap<ColumnId, InternedHash<ScopedColumnMetadata>>,
     ) -> LogicalColumns {
         let mut columns: Vec<_> = by_id.into_values().collect();

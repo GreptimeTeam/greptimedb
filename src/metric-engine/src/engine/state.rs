@@ -37,16 +37,17 @@ pub struct PhysicalRegionState {
     /// paths (e.g. write request verification) can hold a cheap snapshot
     /// instead of deep-cloning the whole map on every row batch.
     physical_columns: Arc<HashMap<String, ColumnMetadata>>,
-    /// Encoding of `physical_columns` for the current immutable metadata
+    /// Encoding of [`Self::physical_columns`] for the current immutable metadata
     /// snapshot, reused by repeated logical CREATEs on this physical region.
     /// One entry per active physical region; removed with the region state.
-    encoded_physical_columns: Option<PhysicalColumnsEncodingCache>,
+    physical_columns_encoding: Option<PhysicalColumnsEncodingCache>,
     /// Name of the time index column, cached at region load so that the write
     /// path doesn't have to scan `physical_columns` for the timestamp on every
     /// row batch. The time index is fixed at region creation and never
     /// changes, so this stays in sync with `physical_columns`.
     time_index_column_name: String,
-    /// Only fields need default filling. Keep them separate from potentially thousands of tags.
+    /// Physical field columns, kept separate from potentially thousands of tags
+    /// because only fields need default filling.
     physical_fields: Arc<Vec<ColumnMetadata>>,
     primary_key_encoding: PrimaryKeyEncoding,
     options: PhysicalRegionOptions,
@@ -85,7 +86,7 @@ impl PhysicalRegionState {
         Self {
             logical_regions: HashSet::new(),
             physical_columns: Arc::new(physical_columns),
-            encoded_physical_columns: None,
+            physical_columns_encoding: None,
             time_index_column_name,
             physical_fields: Arc::new(physical_fields),
             primary_key_encoding,
@@ -260,13 +261,14 @@ impl MetricEngineState {
     ) -> Option<Arc<Vec<u8>>> {
         self.physical_regions
             .get(&to_data_region_id(physical_region_id))?
-            .encoded_physical_columns
+            .physical_columns_encoding
             .as_ref()?
             .get(metadata)
     }
 
     /// Caches the column metadata encoding of the active physical region. Does
-    /// nothing if the physical region is no longer active.
+    /// nothing if the physical region is no longer active or the cache already
+    /// holds an encoding from a newer live metadata snapshot.
     pub fn cache_physical_columns_encoding(
         &mut self,
         physical_region_id: RegionId,
@@ -277,11 +279,11 @@ impl MetricEngineState {
             .physical_regions
             .get_mut(&to_data_region_id(physical_region_id))
             && !state
-                .encoded_physical_columns
+                .physical_columns_encoding
                 .as_ref()
                 .is_some_and(|cache| cache.is_newer_than(metadata))
         {
-            state.encoded_physical_columns =
+            state.physical_columns_encoding =
                 Some(PhysicalColumnsEncodingCache::new(metadata, encoded));
         }
     }

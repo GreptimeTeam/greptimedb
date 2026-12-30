@@ -23,7 +23,7 @@ use store_api::storage::RegionId;
 use crate::engine::MetricEngineInner;
 use crate::error::{Result, SerializeColumnMetadataSnafu};
 
-/// Caches the `ColumnMetadata::encode_list` response of one immutable physical
+/// Caches the [`ColumnMetadata::encode_list`] output of one immutable physical
 /// metadata snapshot.
 ///
 /// The snapshot is held weakly so replacing a physical region's schema does not
@@ -109,7 +109,7 @@ mod tests {
     use crate::utils::to_data_region_id;
 
     #[tokio::test]
-    async fn repeated_logical_create_reuses_the_encoded_columns() {
+    async fn test_repeated_logical_create_reuses_the_encoded_columns() {
         let env = TestEnv::new().await;
         let engine = env.metric();
         let inner = engine.inner.clone();

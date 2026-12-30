@@ -332,7 +332,7 @@ impl MetricEngineInner {
         // hold exactly these columns for the new logical regions, see the state update below.
         let mut created_logical_columns = Vec::with_capacity(logical_region_columns.len());
         for (region_id, columns) in &logical_region_columns {
-            let columns = self.intern_written_logical_columns(
+            let columns = self.intern_logical_columns_to_write(
                 physical_region_id,
                 columns.values().map(|column| (*column).clone()),
             )?;
