@@ -694,7 +694,7 @@ async fn test_bearer_token_auth_over_cleartext() -> Result<()> {
 
 // #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_shutdown_pg_server(with_pwd: bool) -> Result<()> {
-    let (mut postgres_server, _) = create_postgres_server(
+    let (postgres_server, _) = create_postgres_server(
         MemTable::default_numbers_table(),
         Default::default(),
         if with_pwd { password_provider() } else { None },
