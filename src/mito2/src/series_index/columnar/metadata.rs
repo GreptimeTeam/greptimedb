@@ -127,31 +127,20 @@ pub(crate) fn pack(
     level: i32,
     page: bool,
 ) -> Result<(PayloadReference, Vec<u8>)> {
-    let limit = if page {
-        PAGE_LIMIT
-    } else {
-        codec::COLUMN_LIMIT
-    };
-    require(
-        !bytes.is_empty() && bytes.len() <= limit,
-        "series decoded payload exceeds size limit",
-    )?;
-    let effective = effective_compression(bytes.len(), compression, page);
-    let stored = codec::compress(bytes, effective, level)?;
-    let reference = PayloadReference {
+    let mut stored = Vec::new();
+    let reference = pack_into(
+        bytes,
         offset,
-        stored: u32::try_from(stored.len())
-            .map_err(|_| invalid("series stored length overflow"))?,
-        decoded: bytes.len() as u32,
         encoding,
-        compression: effective as u16,
-    };
-    reference.validate(offset, reference.end()?, page)?;
+        compression,
+        level,
+        page,
+        &mut stored,
+    )?;
     Ok((reference, stored))
 }
 
-/// Packs one column or page directly into `out` without allocating an owned
-/// per-column `Vec<u8>` on uncompressed payloads.
+/// Appends one raw or compressed payload to the block's storage.
 pub(crate) fn pack_into(
     bytes: &[u8],
     offset: u64,
@@ -172,13 +161,7 @@ pub(crate) fn pack_into(
     )?;
     let effective = effective_compression(bytes.len(), compression, page);
     let start = out.len();
-    match effective {
-        Compression::None => out.extend_from_slice(bytes),
-        Compression::Zstd => {
-            let compressed = codec::compress(bytes, effective, level)?;
-            out.extend_from_slice(&compressed);
-        }
-    }
+    codec::compress_into(bytes, effective, level, out)?;
     let stored_len = out.len() - start;
     let reference = PayloadReference {
         offset,

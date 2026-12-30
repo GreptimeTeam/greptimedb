@@ -364,10 +364,12 @@ fn dictionary_rejects_malformed_entries() {
 #[test]
 fn references_beyond_four_gib_and_bounded_decode() {
     let offset = (1u64 << 32) + 19;
+    let decoded = [42u8; metadata::MIN_ZSTD_COLUMN_BYTES];
     for compression in [Compression::None, Compression::Zstd] {
         let (reference, bytes) =
-            metadata::pack(&[2, 4, 1], offset, 1, compression, 9, false).unwrap();
-        assert_eq!(reference.unpack(&bytes).unwrap(), [2, 4, 1]);
+            metadata::pack(&decoded, offset, 1, compression, 9, false).unwrap();
+        assert_eq!(reference.compression, compression as u16);
+        assert_eq!(reference.unpack(&bytes).unwrap(), decoded);
         reference
             .validate(metadata::HEADER_SIZE, reference.end().unwrap(), false)
             .unwrap();
@@ -393,9 +395,30 @@ fn references_beyond_four_gib_and_bounded_decode() {
         invalid.compression = 42;
         assert!(invalid.unpack(&bytes).is_err());
     }
+
     let bomb = codec::compress(&vec![0; 1024 * 1024], Compression::Zstd, 3).unwrap();
     assert_eq!(bomb[4] & 4, 0, "Zstd frame content checksum flag");
     assert!(codec::decompress(&bomb, 1, 16).is_err());
+}
+
+#[test]
+fn zstd_threshold_applies_to_columns_but_not_pages() {
+    for (len, expected) in [
+        (191, Compression::None),
+        (192, Compression::Zstd),
+        (193, Compression::Zstd),
+    ] {
+        let decoded = vec![7; len];
+        for (page, compression) in [(false, expected), (true, Compression::Zstd)] {
+            let (reference, bytes) =
+                metadata::pack(&decoded, 0, 1, Compression::Zstd, 1, page).unwrap();
+            assert_eq!(
+                reference.compression, compression as u16,
+                "len {len}, page {page}"
+            );
+            assert_eq!(reference.unpack(&bytes).unwrap(), decoded);
+        }
+    }
 }
 
 #[tokio::test]
@@ -3820,7 +3843,7 @@ async fn small_multi_table_blocks_use_uncompressed_columns_and_round_trip() {
     let store = store();
     let format = ColumnarSeriesFormat::default();
     let file = entry();
-    let dir = "region/";
+    let dir = &region_dir();
     let ts = Timestamp::new_millisecond(1_000);
     let mut writer = format
         .narthex_writer(meta.clone(), store.clone(), file.file_id, dir)
@@ -3850,6 +3873,40 @@ async fn small_multi_table_blocks_use_uncompressed_columns_and_round_trip() {
     let reader = super::reader::ColumnarReader::open(store.clone(), handle.clone(), dir)
         .await
         .unwrap();
+
+    // Tiny per-table blocks keep raw columns; the 200-series block crosses
+    // MIN_ZSTD_COLUMN_BYTES and keeps Zstd. Both are decoded from the same leaf.
+    let catalog = reader.catalog();
+    let bytes = store.read(&part_path(&handle, 0)).await.unwrap().to_bytes();
+    let trailer = catalog.final_trailer;
+    let root = trailer.root.payload;
+    let page = metadata::Page::decode(
+        &root
+            .unpack(&bytes[root.offset as usize..root.end().unwrap() as usize])
+            .unwrap(),
+        &trailer.root,
+        trailer.depth,
+        trailer.payload_end,
+        &catalog.tags,
+        catalog.time_bounds.is_some(),
+    )
+    .unwrap();
+    let blocks = page.blocks().unwrap();
+    assert_eq!(blocks.len(), 41);
+    for block in blocks {
+        let expected = if block.table_id == 100 {
+            Compression::Zstd
+        } else {
+            Compression::None
+        };
+        for column in &block.columns {
+            assert_eq!(
+                column.payload.compression, expected as u16,
+                "table {} column {}",
+                block.table_id, column.name
+            );
+        }
+    }
 
     let mut actual_rows = Vec::new();
     let mut stream = reader

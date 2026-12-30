@@ -39,39 +39,55 @@ pub(crate) enum Compression {
 }
 
 pub(crate) fn compress(bytes: &[u8], compression: Compression, level: i32) -> Result<Vec<u8>> {
-    match compression {
-        Compression::None => Ok(bytes.to_vec()),
-        Compression::Zstd => {
-            let encode = || -> std::io::Result<Vec<u8>> {
-                // Level 1 matches ColumnarSeriesFormat::default().zstd_level.
-                // Other levels must not reuse a compressor configured for level 1.
-                if level != 1 || bytes.len() > REUSABLE_INPUT_BYTES {
-                    let mut encoder = zstd::stream::Encoder::new(Vec::new(), level)?;
-                    encoder.include_checksum(false)?;
-                    encoder.set_pledged_src_size(Some(bytes.len() as u64))?;
-                    std::io::copy(&mut &bytes[..], &mut encoder)?;
-                    return encoder.finish();
-                }
+    let mut frame = Vec::new();
+    compress_into(bytes, compression, level, &mut frame)?;
+    frame.shrink_to_fit();
+    Ok(frame)
+}
 
-                let mut encoder = match ENCODER.take() {
-                    Some(encoder) => encoder,
-                    None => {
-                        let encoder = zstd::bulk::Compressor::new(level)?;
-                        #[cfg(test)]
-                        ENCODERS_BUILT.set(ENCODERS_BUILT.get() + 1);
-                        encoder
-                    }
-                };
-                let frame = encoder.compress(bytes)?;
-                ENCODER.set(Some(encoder));
-                Ok(frame)
-            };
-            let mut frame = encode().map_err(|e| invalid(format!("series compression: {e}")))?;
-            // Queued frames can outlive the block. Release unused compression capacity.
-            frame.shrink_to_fit();
-            Ok(frame)
-        }
+/// Appends one column or page without copying a temporary compressed frame.
+pub(super) fn compress_into(
+    bytes: &[u8],
+    compression: Compression,
+    level: i32,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    match compression {
+        Compression::None => out.extend_from_slice(bytes),
+        Compression::Zstd => encode_zstd(bytes, level, out)
+            .map_err(|e| invalid(format!("series compression: {e}")))?,
     }
+    Ok(())
+}
+
+fn encode_zstd(bytes: &[u8], level: i32, out: &mut Vec<u8>) -> std::io::Result<()> {
+    // Only small frames at the default level use the thread-local compressor.
+    if level != 1 || bytes.len() > REUSABLE_INPUT_BYTES {
+        let mut encoder = zstd::stream::Encoder::new(out, level)?;
+        encoder.include_checksum(false)?;
+        encoder.set_pledged_src_size(Some(bytes.len() as u64))?;
+        std::io::copy(&mut &bytes[..], &mut encoder)?;
+        encoder.finish()?;
+        return Ok(());
+    }
+
+    let mut encoder = match ENCODER.take() {
+        Some(encoder) => encoder,
+        None => {
+            let encoder = zstd::bulk::Compressor::new(level)?;
+            #[cfg(test)]
+            ENCODERS_BUILT.set(ENCODERS_BUILT.get() + 1);
+            encoder
+        }
+    };
+    // WriteBuf for Cursor appends after the prefix of already packed columns.
+    out.reserve(zstd::zstd_safe::compress_bound(bytes.len()));
+    let start = out.len();
+    let mut cursor = std::io::Cursor::new(out);
+    cursor.set_position(start as u64);
+    encoder.compress_to_buffer(bytes, &mut cursor)?;
+    ENCODER.set(Some(encoder));
+    Ok(())
 }
 
 /// Returns an owned payload while sharing the thread's decompression context.
@@ -340,13 +356,19 @@ impl<'a> Cursor<'a> {
 
 pub(crate) fn encode_integers(values: &[u64]) -> Vec<u8> {
     let mut out = Vec::new();
+    encode_integers_into(values, &mut out);
+    out
+}
+
+pub(super) fn encode_integers_into(values: &[u64], out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve(values.len());
     let mut previous = 0u64;
     for &value in values {
         let delta = value.wrapping_sub(previous) as i64;
-        put_varint(&mut out, ((delta as u64) << 1) ^ ((delta >> 63) as u64));
+        put_varint(out, ((delta as u64) << 1) ^ ((delta >> 63) as u64));
         previous = value;
     }
-    out
 }
 
 pub(crate) fn decode_integers(bytes: &[u8], count: usize) -> Result<Vec<u64>> {

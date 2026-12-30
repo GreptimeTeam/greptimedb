@@ -56,7 +56,30 @@ const BLOCK_BYTE_BUDGET: usize = 8 * 1024 * 1024;
 /// Coalesces tiny per-table series blocks before handing chunks to OpenDAL.
 const SERIES_WRITE_BUFFER_BYTES: usize = 512 * 1024;
 
-type EncodedBlock = (Block, Vec<Vec<u8>>);
+type EncodedBlock = (Block, Vec<Bytes>);
+
+/// A fresh block or page can surrender its allocation. Bulk columns are shared
+/// with the memtable and only need new handles when passed through to OpenDAL.
+enum Payload<'a> {
+    Packed(&'a mut Vec<u8>),
+    Columns(&'a [Bytes]),
+}
+
+impl Payload<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Packed(bytes) => bytes.len(),
+            Self::Columns(chunks) => chunks.iter().map(Bytes::len).sum(),
+        }
+    }
+
+    fn into_buffer(self) -> Buffer {
+        match self {
+            Self::Packed(bytes) => std::mem::take(bytes).into(),
+            Self::Columns(chunks) => chunks.iter().cloned().collect(),
+        }
+    }
+}
 
 /// Bounds are normalized before aggregation, including for files with different units.
 struct SeriesStats {
@@ -90,6 +113,9 @@ struct SeriesBlock {
     slots: Vec<usize>,
     active: Vec<usize>,
     builders: Vec<DictionaryBuilder>,
+    encode_scratch: Vec<u8>,
+    // Returned by the streaming writer after it coalesces a small block.
+    spare_payload: Vec<u8>,
     // Decoded values and per-row statistics, excluding codes and null entries.
     value_bytes: usize,
 }
@@ -112,8 +138,6 @@ pub(crate) struct ColumnarWriter {
     tags: Vec<(u32, std::sync::Arc<str>)>,
     offsets: SparseOffsetsCache,
     buffer: Vec<u8>,
-    encode_scratch: Vec<u8>,
-    block_payload: Vec<u8>,
     descriptor_scratch: Vec<u8>,
     write_buf: Vec<u8>,
     ordinals: TagOrdinals,
@@ -183,8 +207,6 @@ impl ColumnarWriter {
             tags,
             offsets: SparseOffsetsCache::new(),
             buffer: Vec::new(),
-            encode_scratch: Vec::new(),
-            block_payload: Vec::new(),
             descriptor_scratch: Vec::new(),
             write_buf: Vec::new(),
             leaves: Vec::new(),
@@ -263,23 +285,12 @@ impl ColumnarWriter {
             }
         }
 
-        let (values, projected) = self.block.row_bytes(key.len());
-        let needs_flush = !self.block.counts.is_empty()
-            && (self.block.table_id != id.table_id
-                || self.block.counts.len() >= self.options.block_rows
-                || projected > BLOCK_BYTE_BUDGET);
-        if needs_flush {
-            self.block_payload.clear();
-            let pending = self.block.encode_into(
-                &self.tags,
-                &self.options,
-                &mut self.encode_scratch,
-                &mut self.block_payload,
-            )?;
-            self.write_encoded_block(pending).await?;
+        if let Some((block, payload)) =
+            self.block
+                .prepare_row(&self.tags, &self.options, id.table_id, key.len())?
+        {
+            self.write_encoded_block(block, payload).await?;
         }
-        self.block.table_id = id.table_id;
-        self.block.value_bytes = self.block.value_bytes.saturating_add(values);
 
         // Only the first row of a new series needs its labels decoded.
         let mut view = SparsePrimaryKeyView::new(key, &mut self.offsets).context(DecodeSnafu)?;
@@ -324,7 +335,8 @@ impl ColumnarWriter {
             "bulk series schema changed",
         )?;
         for (block, chunks) in &series.blocks {
-            self.write_block(block.clone(), chunks.clone()).await?;
+            self.write_block(block.clone(), Payload::Columns(chunks))
+                .await?;
         }
         Ok(())
     }
@@ -370,9 +382,9 @@ impl ColumnarWriter {
                 let column = &mut block.columns[position];
                 column.payload = payload;
                 column.null_count = 0;
-                chunks[position] = bytes;
+                chunks[position] = bytes.into();
             }
-            self.write_block(block, chunks).await?;
+            self.write_block(block, Payload::Columns(&chunks)).await?;
         }
         Ok(())
     }
@@ -405,26 +417,37 @@ impl ColumnarWriter {
         self.outputs.write(bytes.into()).await
     }
 
-    async fn write_buffered(&mut self, data: &[u8]) -> Result<()> {
-        if self.write_buf.is_empty() && data.len() >= SERIES_WRITE_BUFFER_BYTES {
-            return self
-                .outputs
-                .write(Bytes::copy_from_slice(data).into())
-                .await;
-        }
-        if self.write_buf.len() + data.len() > SERIES_WRITE_BUFFER_BYTES {
+    async fn write_buffered(&mut self, payload: Payload<'_>) -> Result<()> {
+        let len = payload.len();
+        if self.write_buf.len() + len > SERIES_WRITE_BUFFER_BYTES {
             self.flush_write_buf().await?;
         }
-        self.write_buf.extend_from_slice(data);
-        if self.write_buf.len() >= SERIES_WRITE_BUFFER_BYTES {
+        if len >= SERIES_WRITE_BUFFER_BYTES {
+            return self.outputs.write(payload.into_buffer()).await;
+        }
+        match payload {
+            Payload::Packed(bytes) => self.write_buf.extend_from_slice(bytes),
+            Payload::Columns(chunks) => {
+                self.write_buf.reserve(len);
+                for chunk in chunks {
+                    self.write_buf.extend_from_slice(chunk);
+                }
+            }
+        }
+        if self.write_buf.len() == SERIES_WRITE_BUFFER_BYTES {
             self.flush_write_buf().await?;
         }
         Ok(())
     }
 
-    /// Writes a block whose column payloads have already been packed consecutively
-    /// into `self.block_payload`.
-    async fn write_encoded_block(&mut self, mut block: Block) -> Result<()> {
+    async fn write_encoded_block(&mut self, block: Block, mut bytes: Vec<u8>) -> Result<()> {
+        self.write_block(block, Payload::Packed(&mut bytes)).await?;
+        bytes.clear();
+        self.block.spare_payload = bytes;
+        Ok(())
+    }
+
+    async fn write_block(&mut self, mut block: Block, payload: Payload<'_>) -> Result<()> {
         self.descriptor_scratch.clear();
         block.encode(&mut self.descriptor_scratch);
         let descriptor_len = self.descriptor_scratch.len();
@@ -446,71 +469,7 @@ impl ColumnarWriter {
             column.payload.offset = self.position;
             self.position = column.payload.end()?;
         }
-        if self.write_buf.len() + self.block_payload.len() > SERIES_WRITE_BUFFER_BYTES {
-            self.flush_write_buf().await?;
-        }
-        if self.write_buf.is_empty() && self.block_payload.len() >= SERIES_WRITE_BUFFER_BYTES {
-            let bytes = Bytes::from(std::mem::take(&mut self.block_payload));
-            self.outputs.write(bytes.into()).await?;
-        } else {
-            self.write_buf.extend_from_slice(&self.block_payload);
-            self.block_payload.clear();
-            if self.write_buf.len() >= SERIES_WRITE_BUFFER_BYTES {
-                self.flush_write_buf().await?;
-            }
-        }
-        if self.leaves.is_empty() || self.leaf_bytes + descriptor_len > self.options.page_bytes {
-            self.leaves.push(Vec::new());
-            self.leaf_bytes = 12;
-        }
-        self.leaf_bytes += descriptor_len;
-        self.descriptor_bytes += descriptor_len;
-        self.part_rows += u64::from(block.rows);
-        self.leaves
-            .last_mut()
-            .ok_or_else(|| invalid("missing series leaf"))?
-            .push(block);
-        Ok(())
-    }
-
-    async fn write_block(&mut self, mut block: Block, chunks: Vec<Vec<u8>>) -> Result<()> {
-        self.descriptor_scratch.clear();
-        block.encode(&mut self.descriptor_scratch);
-        let descriptor_len = self.descriptor_scratch.len();
-        require(
-            descriptor_len + 12 <= metadata::PAGE_LIMIT,
-            "series descriptor exceeds leaf limit",
-        )?;
-        let needs_leaf =
-            !self.leaves.is_empty() && self.leaf_bytes + descriptor_len > self.options.page_bytes;
-        if self.outputs.active.is_some()
-            && (self.position >= self.options.part_bytes
-                || self.descriptor_bytes >= self.options.metadata_bytes
-                || needs_leaf && self.leaves.len() == self.options.root_capacity)
-        {
-            self.finish_part(false).await?;
-        }
-        self.ensure_part().await?;
-        debug_assert_eq!(block.columns.len(), chunks.len());
-        for column in &mut block.columns {
-            column.payload.offset = self.position;
-            self.position = column.payload.end()?;
-        }
-        let total_len: usize = chunks.iter().map(Vec::len).sum();
-        if self.write_buf.len() + total_len > SERIES_WRITE_BUFFER_BYTES {
-            self.flush_write_buf().await?;
-        }
-        if self.write_buf.is_empty() && total_len >= SERIES_WRITE_BUFFER_BYTES {
-            let payload = chunks.into_iter().map(Bytes::from).collect::<Buffer>();
-            self.outputs.write(payload).await?;
-        } else {
-            for chunk in chunks {
-                self.write_buf.extend_from_slice(&chunk);
-            }
-            if self.write_buf.len() >= SERIES_WRITE_BUFFER_BYTES {
-                self.flush_write_buf().await?;
-            }
-        }
+        self.write_buffered(payload).await?;
         if self.leaves.is_empty() || self.leaf_bytes + descriptor_len > self.options.page_bytes {
             self.leaves.push(Vec::new());
             self.leaf_bytes = 12;
@@ -549,7 +508,7 @@ impl ColumnarWriter {
         last: MetricSeriesId,
     ) -> Result<PageReference> {
         let position = self.position;
-        let (payload, bytes) = pack(
+        let (payload, mut bytes) = pack(
             &page.encode(),
             position,
             1,
@@ -558,7 +517,7 @@ impl ColumnarWriter {
             true,
         )?;
         self.position = payload.end()?;
-        self.write_buffered(&bytes).await?;
+        self.write_buffered(Payload::Packed(&mut bytes)).await?;
         Ok(PageReference {
             first,
             last,
@@ -654,14 +613,8 @@ impl ColumnarWriter {
     async fn complete(&mut self) -> Result<ColumnarWriterOutput> {
         require(!self.failed, "series writer failed previously")?;
         if !self.block.counts.is_empty() {
-            self.block_payload.clear();
-            let pending = self.block.encode_into(
-                &self.tags,
-                &self.options,
-                &mut self.encode_scratch,
-                &mut self.block_payload,
-            )?;
-            self.write_encoded_block(pending).await?;
+            let (block, payload) = self.block.encode(&self.tags, &self.options)?;
+            self.write_encoded_block(block, payload).await?;
         }
         let trailer = self.finish_part(true).await?;
         let mut file_size = 0u64;
@@ -770,7 +723,7 @@ impl SeriesBlock {
         options: &ColumnarSeriesFormat,
         table_id: u32,
         key_len: usize,
-    ) -> Result<Option<EncodedBlock>> {
+    ) -> Result<Option<(Block, Vec<u8>)>> {
         let (values, projected) = self.row_bytes(key_len);
         let pending = if !self.counts.is_empty()
             && (self.table_id != table_id
@@ -802,13 +755,13 @@ impl SeriesBlock {
         Ok(())
     }
 
-    fn encode_into(
+    fn encode(
         &mut self,
         tags: &[(u32, std::sync::Arc<str>)],
         options: &ColumnarSeriesFormat,
-        scratch: &mut Vec<u8>,
-        payload_buf: &mut Vec<u8>,
-    ) -> Result<Block> {
+    ) -> Result<(Block, Vec<u8>)> {
+        let mut payload_buf = std::mem::take(&mut self.spare_payload);
+        let scratch = &mut self.encode_scratch;
         let mut block = Block {
             table_id: self.table_id,
             first: *self
@@ -828,15 +781,15 @@ impl SeriesBlock {
             (MIN_TS_COLUMN, &self.mins),
             (MAX_TS_COLUMN, &self.maxs),
         ] {
-            let encoded = encode_integers(values);
+            codec::encode_integers_into(values, scratch);
             let payload = pack_into(
-                &encoded,
+                scratch,
                 0,
                 codec::INTEGER,
                 options.compression,
                 options.zstd_level,
                 false,
-                payload_buf,
+                &mut payload_buf,
             )?;
             block.columns.push(Column {
                 name: name.into(),
@@ -864,7 +817,7 @@ impl SeriesBlock {
                 options.compression,
                 options.zstd_level,
                 false,
-                payload_buf,
+                &mut payload_buf,
             )?;
             block.columns.push(Column {
                 name: name.clone(),
@@ -888,95 +841,7 @@ impl SeriesBlock {
             }
         }
         self.reset_after_encode();
-        Ok(block)
-    }
-
-    fn encode(
-        &mut self,
-        tags: &[(u32, std::sync::Arc<str>)],
-        options: &ColumnarSeriesFormat,
-    ) -> Result<EncodedBlock> {
-        let mut block = Block {
-            table_id: self.table_id,
-            first: *self
-                .tsids
-                .first()
-                .ok_or_else(|| invalid("empty series block"))?,
-            last: *self
-                .tsids
-                .last()
-                .ok_or_else(|| invalid("empty series block"))?,
-            rows: self.tsids.len() as u32,
-            columns: Vec::new(),
-        };
-        let mut chunks = Vec::new();
-        for (name, values) in [
-            (TSID_COLUMN, &self.tsids),
-            (ROW_COUNT_COLUMN, &self.counts),
-            (MIN_TS_COLUMN, &self.mins),
-            (MAX_TS_COLUMN, &self.maxs),
-        ] {
-            let (payload, bytes) = pack(
-                &encode_integers(values),
-                0,
-                codec::INTEGER,
-                options.compression,
-                options.zstd_level,
-                false,
-            )?;
-            block.columns.push(Column {
-                name: name.into(),
-                ordinal: None,
-                payload,
-                null_count: 0,
-                bounds: None,
-            });
-            chunks.push(bytes);
-        }
-        let mut tag_bounds = Vec::new();
-        let mut scratch = Vec::new();
-        // Column descriptors must remain in schema order.
-        self.active.sort_unstable();
-        for &index in &self.active {
-            let name = &tags[index].1;
-            let column = &self.builders[self.slots[index]];
-            let Some((min, max)) = column.bounds()? else {
-                continue;
-            };
-            let null_count = column.null_count(self.tsids.len()) as u32;
-            column.encode(self.tsids.len(), &mut scratch)?;
-            let (payload, bytes) = pack(
-                &scratch,
-                0,
-                codec::DICTIONARY,
-                options.compression,
-                options.zstd_level,
-                false,
-            )?;
-            block.columns.push(Column {
-                name: name.clone(),
-                ordinal: Some(
-                    u32::try_from(index).map_err(|_| invalid("series ordinal overflow"))?,
-                ),
-                payload,
-                null_count,
-                bounds: None,
-            });
-            tag_bounds.push((min, max));
-            chunks.push(bytes);
-        }
-        // Bounds are optional. Keep them only when the descriptor fits in a metadata page.
-        let bounds_size: usize = tag_bounds
-            .iter()
-            .map(|(min, max)| 2 * size_of::<u64>() + min.len() + max.len())
-            .sum();
-        if 12 + block.encoded_size_without_bounds() + bounds_size <= metadata::PAGE_LIMIT {
-            for (column, (min, max)) in block.columns.iter_mut().skip(4).zip(tag_bounds) {
-                column.bounds = Some((min.to_owned(), max.to_owned()));
-            }
-        }
-        self.reset_after_encode();
-        Ok((block, chunks))
+        Ok((block, payload_buf))
     }
 
     fn reset_after_encode(&mut self) {
@@ -1012,6 +877,18 @@ pub(crate) struct EncodedSeries {
 }
 
 impl EncodedSeries {
+    /// Share one payload allocation across columns so a covering write can replace just the bounds.
+    fn push_block(&mut self, block: Block, payload: Vec<u8>) {
+        let mut bytes = Bytes::from(payload.into_boxed_slice());
+        let chunks = block
+            .columns
+            .iter()
+            .map(|column| bytes.split_to(column.payload.stored as usize))
+            .collect();
+        debug_assert!(bytes.is_empty());
+        self.blocks.push((block, chunks));
+    }
+
     /// Number of encoded blocks, in row order.
     pub(crate) fn block_count(&self) -> usize {
         self.blocks.len()
@@ -1031,8 +908,8 @@ impl EncodedSeries {
                             .filter_map(|c| c.bounds.as_ref())
                             .map(|(a, b)| a.capacity() + b.capacity())
                             .sum::<usize>()
-                        + chunks.capacity() * size_of::<Vec<u8>>()
-                        + chunks.iter().map(Vec::capacity).sum::<usize>()
+                        + chunks.capacity() * size_of::<Bytes>()
+                        + chunks.iter().map(Bytes::len).sum::<usize>()
                 })
                 .sum::<usize>()
     }
@@ -1078,10 +955,10 @@ impl BulkSeriesEncoder {
         if block.table_id == id.table_id && block.tsids.last() == Some(&id.tsid) {
             return block.aggregate(block.tsids.len() - 1, stats);
         }
-        if let Some(encoded) =
+        if let Some((encoded, payload)) =
             block.prepare_row(&self.output.tags, &self.options, id.table_id, key.len())?
         {
-            self.output.blocks.push(encoded);
+            self.output.push_block(encoded, payload);
         }
         let mut view = SparsePrimaryKeyView::new(key, &mut self.offsets).context(DecodeSnafu)?;
         let row = block.tsids.len();
@@ -1099,9 +976,8 @@ impl BulkSeriesEncoder {
 
     pub(crate) fn finish(mut self) -> Result<EncodedSeries> {
         if !self.block.tsids.is_empty() {
-            self.output
-                .blocks
-                .push(self.block.encode(&self.output.tags, &self.options)?);
+            let (block, payload) = self.block.encode(&self.output.tags, &self.options)?;
+            self.output.push_block(block, payload);
         }
         Ok(self.output)
     }
@@ -1110,6 +986,63 @@ impl BulkSeriesEncoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn buffered_and_direct_payloads_keep_byte_order_at_the_write_limit() {
+        use store_api::codec::PrimaryKeyEncoding;
+
+        use crate::test_util::sst_util::sst_region_metadata_with_encoding;
+
+        let store = ObjectStore::new(object_store::services::Memory::default()).unwrap();
+        let metadata = sst_region_metadata_with_encoding(PrimaryKeyEncoding::Sparse);
+        let mut writer = ColumnarWriter::new(
+            ColumnarSeriesFormat::default(),
+            metadata.into(),
+            store.clone(),
+            FileId::random(),
+            "region/",
+        )
+        .unwrap();
+        writer.outputs.open("part.series".into()).await.unwrap();
+        let limit = SERIES_WRITE_BUFFER_BYTES;
+        let mut expected = Vec::new();
+        // Fill the buffer exactly, overflow a partial buffer, then bypass it with
+        // both packed bytes and shared columns while smaller writes are pending.
+        for (i, len) in [limit - 1, 1, limit - 1, 2, limit, 3, limit + 1, 4]
+            .into_iter()
+            .enumerate()
+        {
+            let mut bytes = vec![i as u8; len];
+            bytes[len - 1] |= 0x80;
+            expected.extend_from_slice(&bytes);
+            if i % 3 == 0 {
+                let mut first = Bytes::from(bytes);
+                let last = first.split_off(len - 1);
+                writer
+                    .write_buffered(Payload::Columns(&[first, last]))
+                    .await
+                    .unwrap();
+            } else {
+                writer
+                    .write_buffered(Payload::Packed(&mut bytes))
+                    .await
+                    .unwrap();
+            }
+        }
+        writer.flush_write_buf().await.unwrap();
+        writer
+            .outputs
+            .close(FileType::Series(0), expected.len() as u64)
+            .await
+            .unwrap();
+        writer.outputs.commit().await;
+        let actual = store.read("part.series").await.unwrap().to_bytes();
+        assert_eq!(actual.len(), expected.len());
+        assert!(
+            actual.as_ref() == expected.as_slice(),
+            "payloads reordered at a buffer boundary"
+        );
+    }
 
     #[test]
     fn sparse_block_charges_late_columns_for_prior_rows() {

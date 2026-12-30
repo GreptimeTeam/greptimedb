@@ -53,6 +53,9 @@ pub(crate) const MIN_CACHE_BYTES: usize = 2 * SHARDS * size_of::<Set>();
 /// Buckets an owner may keep cached: the current one and the previous one.
 pub(crate) const MAX_ACTIVE_BUCKETS: usize = 2;
 
+/// Keep small batches off the shard grouping path to avoid allocating scratch buffers.
+const BATCH_PROBE_THRESHOLD: usize = 16;
+
 /// What one series row of the index being written has to carry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SeriesWriteDecision {
@@ -431,9 +434,8 @@ impl SeriesIndexCache {
         )
     }
 
-    /// Probes a batch of series under one registry read guard per chunk and one
-    /// shard read guard per touched shard, reducing lock contention and amortizing
-    /// scope checks across many series.
+    /// Checks the scope once per chunk. Large chunks group probes by shard so each
+    /// touched shard needs only one read lock.
     pub fn probe_batch(
         &self,
         scope: CacheScope,
@@ -442,15 +444,10 @@ impl SeriesIndexCache {
     ) {
         out.clear();
         out.resize(ids.len(), SeriesWriteDecision::WriteTight);
-        if ids.is_empty() {
-            return;
-        }
-        // Reuse one flat scratch buffer across chunks to group probes by shard.
+        // Allocate scratch only for chunks large enough to group, then reuse it.
         const PROBE_CHUNK: usize = 1024;
-        let mut counts = [0usize; SHARDS];
-        let mut offsets = [0usize; SHARDS];
-        let mut grouped = Vec::<(usize, usize)>::with_capacity(ids.len().min(PROBE_CHUNK));
-        let mut keyed = Vec::<(usize, usize)>::with_capacity(ids.len().min(PROBE_CHUNK));
+        let mut grouped = Vec::new();
+        let mut keyed = Vec::new();
 
         for (chunk_idx, chunk) in ids.chunks(PROBE_CHUNK).enumerate() {
             let base = chunk_idx * PROBE_CHUNK;
@@ -461,7 +458,7 @@ impl SeriesIndexCache {
             if !registry.active.contains(&scope.id) {
                 return;
             }
-            if chunk.len() < 16 {
+            if chunk.len() < BATCH_PROBE_THRESHOLD {
                 for (i, &id) in chunk.iter().enumerate() {
                     out[base + i] = probe_sets(
                         &self.shards,
@@ -473,8 +470,10 @@ impl SeriesIndexCache {
                 }
                 continue;
             }
-            counts.fill(0);
+            let mut counts = [0usize; SHARDS];
+            let mut offsets = [0usize; SHARDS];
             keyed.clear();
+            keyed.reserve(chunk.len());
             for &id in chunk {
                 let hash = hash_key(scope, id);
                 let shard = (hash & (SHARDS as u64 - 1)) as usize;
@@ -1007,37 +1006,6 @@ impl SeriesWriteFilter {
         self.cache.probe(self.scope, id)
     }
 
-    /// Batch decision for `(id, range)` items. Rows outside the bucket keep
-    /// `WriteTight`; in-bucket rows are probed via [`SeriesIndexCache::probe_batch`].
-    pub fn decide_batch(
-        &self,
-        items: &[(MetricSeriesId, FileTimeRange)],
-        out: &mut Vec<SeriesWriteDecision>,
-    ) {
-        out.clear();
-        out.resize(items.len(), SeriesWriteDecision::WriteTight);
-        if items.is_empty() {
-            return;
-        }
-        let mut probe_ids = Vec::with_capacity(items.len());
-        let mut probe_indices = Vec::with_capacity(items.len());
-        for (idx, &(id, range)) in items.iter().enumerate() {
-            if self.bounds.contains(range) {
-                probe_ids.push(id);
-                probe_indices.push(idx);
-            }
-        }
-        if probe_ids.is_empty() {
-            return;
-        }
-        let mut probe_out = Vec::with_capacity(probe_ids.len());
-        self.cache
-            .probe_batch(self.scope, &probe_ids, &mut probe_out);
-        for (idx, decision) in probe_indices.into_iter().zip(probe_out) {
-            out[idx] = decision;
-        }
-    }
-
     /// Decision for a series whose bounds the writer already rounded outward.
     pub fn decide_rounded(&self, id: MetricSeriesId, range: FileTimeRange) -> SeriesWriteDecision {
         if !self.bounds.contains_rounded(range) {
@@ -1148,7 +1116,10 @@ impl SeriesSelection {
         let Some(filter) = &self.filter else {
             return;
         };
-        if items.is_empty() {
+        if items.len() < BATCH_PROBE_THRESHOLD {
+            for (decision, &(id, range)) in out.iter_mut().zip(items) {
+                *decision = self.decide(id, range);
+            }
             return;
         }
         let bounds = filter.bounds();
@@ -1700,7 +1671,7 @@ mod tests {
     }
 
     #[test]
-    fn probe_batch_and_selection_decide_batch_match_single_item_semantics() {
+    fn probe_batch_matches_individual_probes() {
         let cache = SeriesIndexCache::new(1024 * 1024, HOUR, "datanode").unwrap();
         let filter = filter(&cache, 0);
         // Mix states across >1024 distinct series (crossing PROBE_CHUNK and all 64 shards):
@@ -1714,46 +1685,13 @@ mod tests {
 
         let ids: Vec<MetricSeriesId> = (0..1300).map(id).collect();
         let mut batched = Vec::new();
-        cache.probe_batch(filter.scope(), &ids, &mut batched);
-        for (i, &series_id) in ids.iter().enumerate() {
-            assert_eq!(
-                batched[i],
-                cache.probe(filter.scope(), series_id),
-                "mismatch at series {i}"
-            );
+        for count in [0, 15, 16, 1025, ids.len()] {
+            cache.probe_batch(filter.scope(), &ids[..count], &mut batched);
+            assert_eq!(batched.len(), count);
+            for (i, &decision) in batched.iter().enumerate() {
+                assert_eq!(decision, cache.probe(filter.scope(), ids[i]), "series {i}");
+            }
         }
-
-        // SeriesSelection::decide_batch preserves consecutive-series dedup and out-of-bucket rules.
-        let in_bucket = (ts(1_000), ts(2_000));
-        let out_of_bucket = (ts(HOUR * 1_000 + 1_000), ts(HOUR * 1_000 + 2_000));
-        let items = vec![
-            (id(5), in_bucket),      // Skip
-            (id(5), in_bucket),      // duplicate Skip
-            (id(450), in_bucket),    // WriteCover
-            (id(450), in_bucket),    // duplicate WriteCover (recorded once)
-            (id(900), in_bucket),    // WriteTight
-            (id(900), in_bucket),    // duplicate WriteTight (recorded once)
-            (id(10), out_of_bucket), // outside bucket -> WriteTight, not recorded
-        ];
-        let mut selection = SeriesSelection::new(filter.clone());
-        let mut decisions = Vec::new();
-        selection.decide_batch(&items, &mut decisions);
-        assert_eq!(
-            decisions,
-            vec![
-                SeriesWriteDecision::Skip,
-                SeriesWriteDecision::Skip,
-                SeriesWriteDecision::WriteCover,
-                SeriesWriteDecision::WriteCover,
-                SeriesWriteDecision::WriteTight,
-                SeriesWriteDecision::WriteTight,
-                SeriesWriteDecision::WriteTight,
-            ]
-        );
-        assert!(selection.covers_bucket());
-        let delta = selection.into_delta().unwrap();
-        assert_eq!(delta.covered(), &[id(450)]);
-        assert_eq!(delta.tight(), &[id(900)]);
 
         // Invalidating the owner forces probe_batch to return all WriteTight.
         cache.invalidate_owner(1);
@@ -1763,6 +1701,71 @@ mod tests {
                 .iter()
                 .all(|&d| d == SeriesWriteDecision::WriteTight)
         );
+    }
+
+    #[test]
+    fn selection_records_each_run_once_across_batch_sizes() {
+        use SeriesWriteDecision::{Skip, WriteCover, WriteTight};
+
+        let cache = cache();
+        let filter = filter(&cache, 0);
+        commit(&cache, &filter, &[(1, true), (2, false)]);
+        let inside = (ts(1_000), ts(2_000));
+        let outside = (ts(HOUR * 1_000 + 1), ts(HOUR * 1_000 + 2));
+        let mut rows = vec![
+            (id(1), inside),
+            (id(1), inside),
+            (id(2), inside),
+            (id(2), inside),
+            (id(2), outside),
+        ];
+        rows.extend((3..40).map(|i| (id(i), inside)));
+        // A three-row batch splits the run of series 2 across calls.
+        let mut expected = vec![Skip, Skip, WriteCover, WriteCover];
+        expected.resize(rows.len(), WriteTight);
+        for chunk_size in [3, 15, 16, rows.len()] {
+            let mut selection = SeriesSelection::new(filter.clone());
+            let mut decisions = Vec::new();
+            let mut actual = Vec::new();
+            for chunk in rows.chunks(chunk_size) {
+                selection.decide_batch(chunk, &mut decisions);
+                actual.extend_from_slice(&decisions);
+            }
+            assert_eq!(actual, expected, "chunk size {chunk_size}");
+            assert!(selection.covers_bucket());
+            let delta = selection.into_delta().unwrap();
+            assert_eq!(delta.covered(), &[id(2)]);
+            assert_eq!(delta.tight(), (3..40).map(id).collect::<Vec<_>>());
+        }
+    }
+
+    /// A large batch whose whole size cannot be reserved falls back per row and
+    /// stops at the budget ceiling.
+    #[test]
+    fn large_selection_batch_over_budget_falls_back_per_row() {
+        let cache = SeriesIndexCache::new(MIN_CACHE_BYTES, HOUR, "datanode").unwrap();
+        let per_id = size_of::<MetricSeriesId>();
+        let capacity = cache.pending_limit / per_id;
+        let rows = capacity + 1;
+        let items: Vec<(MetricSeriesId, FileTimeRange)> = (0..rows as u64)
+            .map(|i| (id(i), (ts(1_000), ts(2_000))))
+            .collect();
+
+        let mut selection = SeriesSelection::new(filter(&cache, 0));
+        let mut decisions = Vec::new();
+        selection.decide_batch(&items, &mut decisions);
+        assert!(
+            decisions
+                .iter()
+                .all(|&d| d == SeriesWriteDecision::WriteTight)
+        );
+
+        let delta = selection.into_delta().unwrap();
+        assert!(delta.overflowed());
+        assert_eq!(delta.tight().len(), capacity);
+        assert_eq!(cache.pending_bytes(), capacity * per_id);
+        drop(delta);
+        assert_eq!(cache.pending_bytes(), 0);
     }
 
     fn ts(value: i64) -> Timestamp {
