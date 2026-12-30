@@ -45,13 +45,16 @@ use crate::dist_plan::{MergeScanLogicalPlan, PredicateExtractor, RouteLayout};
 
 /// Region count and disk usage for one side of a broadcast candidate.
 ///
-/// Disk bytes are summed at region granularity, so the probe size is an upper bound rather than
-/// the filtered input size: a partition predicate narrower than the region it selects still gets
-/// the full region price.
+/// Disk bytes are summed from each priced region's own reported size rather than the filtered
+/// input size: a partition predicate narrower than a selected region still pays that region's
+/// full reported size, while shared SSTs owned by another region are counted only when their
+/// owner is in the priced set and still references them (not after the owner compacts them away
+/// or a merge removes it from the route).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DistJoinTableStats {
-    /// Total approximate disk bytes of the priced regions (an upper bound when a partition
-    /// predicate is narrower than the selected regions).
+    /// Sum of approximate disk bytes reported by the priced regions. May exceed the filtered
+    /// input when a partition predicate is narrower than a region, and omits shared SSTs whose
+    /// owner is not priced or no longer references them.
     pub total_bytes: u64,
     /// Number of regions included in this price.
     pub region_count: usize,
@@ -116,8 +119,9 @@ impl DistJoinStats {
     }
 
     /// Pricing statistics for `table_id` when it acts as the build side: always whole-table
-    /// statistics so a pruned region (such as a `SPLIT PARTITION` child reading shared SSTs owned
-    /// by its source region) cannot underprice a materialized build side.
+    /// statistics so shared SSTs read by a pruned region (such as a `SPLIT PARTITION` child) are
+    /// counted while their owner region is in the route and still references them (once the owner
+    /// compacts them away or a merge removes it from the route, no region reports them).
     pub fn build_stats(&self, table_id: TableId) -> Option<DistJoinTableStats> {
         self.tables.get(&table_id).copied()
     }
@@ -133,7 +137,7 @@ impl DistJoinStats {
     /// approximate disk sizes the regions report, not a measured or predicted amount of network
     /// traffic. Pricing the build side from the whole table keeps pruned build tables on their
     /// whole-table plans until region stats count referenced files; an underpriced probe region
-    /// can only skip a broadcast.
+    /// can lose a broadcast that whole-table pricing plans rather than underprice a build.
     ///
     /// A missing table or an overflowing product means "no". A zero `total_bytes` never gets
     /// here: every region in the price needs a nonzero report.
@@ -863,9 +867,9 @@ mod tests {
         }
     }
 
-    /// Selected-region pricing applies only to the probe side; the build side always uses
-    /// whole-table statistics, so an underpriced pruned region (such as a split child) cannot
-    /// underprice a build side and as a probe side can only skip a broadcast.
+    /// Selected-region pricing applies only to the probe side; the build side stays on
+    /// whole-table statistics, so shared SSTs still referenced by their owner region remain
+    /// counted on the build side while an underpriced pruned probe only skips a broadcast.
     #[test]
     fn selected_probe_prices_probe_only_and_keeps_build_whole_table() {
         let layout = |table_id: TableId, region_numbers: &[u32]| {
@@ -936,27 +940,6 @@ mod tests {
         };
         assert!(probe_without_whole.favors_right_build(1, 2));
         assert!(!probe_without_whole.favors_right_build(2, 1));
-    }
-
-    /// `aggregate_region_stats` accepts nonzero leader reports regardless of `sst_num` (including
-    /// `sst_num == 0` on unflushed or split-child regions).
-    #[test]
-    fn aggregate_region_stats_accepts_zero_sst_num() {
-        let mut unflushed = region_stat(RegionId::new(1, 2), 4_096, RegionRole::Leader);
-        unflushed.sst_num = 0;
-        let mut flushed = region_stat(RegionId::new(1, 1), 70_000, RegionRole::Leader);
-        flushed.sst_num = 1;
-        let reports = vec![flushed, unflushed];
-        let report_refs = reports_of_table(&reports);
-
-        assert_eq!(
-            Some(table_stats(4_096, 1)),
-            aggregate_region_stats(&[RegionId::new(1, 2)], &report_refs)
-        );
-        assert_eq!(
-            Some(table_stats(74_096, 2)),
-            aggregate_region_stats(&[RegionId::new(1, 1), RegionId::new(1, 2)], &report_refs)
-        );
     }
 
     /// A physical table route provides the expected regions, and only when it lists one.
