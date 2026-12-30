@@ -25,8 +25,11 @@ use store_api::region_request::{RegionFlushRequest, RegionRequest};
 use store_api::storage::{RegionId, ScanRequest};
 
 use crate::config::MitoConfig;
+use crate::engine::pending_tail_test::commit_edit;
 use crate::error::Error;
-use crate::test_util::{CreateRequestBuilder, TestEnv, build_rows, put_rows, rows_schema};
+use crate::test_util::{
+    CreateRequestBuilder, TestEnv, build_rows, owner_edit, put_rows, rows_schema,
+};
 
 /// A physical copy relabels the bytes under a new creator, so the target inherits no proof of the
 /// numbers inside them: the copy states nothing about the numbering it carries.
@@ -278,6 +281,7 @@ async fn test_engine_copy_region_from_with_format(flat_format: bool, with_index:
         )
         .await
         .unwrap();
+    commit_edit(&engine, source_region_id, owner_edit()).await;
 
     // Creates a target region and enters staging mode
     let target_region_id = RegionId::new(1, 2);
@@ -303,6 +307,7 @@ async fn test_engine_copy_region_from_with_format(flat_format: bool, with_index:
         .manifest_ctx
         .manifest()
         .await;
+    assert_eq!(manifest.owner, None);
     assert!(!manifest.files.is_empty());
     for meta in manifest.files.values() {
         assert_eq!(meta.region_id, target_region_id);
@@ -469,6 +474,106 @@ fn collect_filename_in_dir(dir: &str) -> Vec<String> {
     files.sort_unstable();
 
     files
+}
+
+/// A downgrading leader still commits the copy edit to the manifest, so the version must
+/// install it too.
+#[tokio::test]
+async fn test_copy_region_from_installs_edit_after_downgrade() {
+    use std::sync::Mutex;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use store_api::region_engine::SettableRegionRoleState;
+
+    let (started_tx, started_rx) = mpsc::channel::<()>();
+    let (resume_tx, resume_rx) = mpsc::channel::<()>();
+    let started_tx = Mutex::new(Some(started_tx));
+    let resume_rx = Mutex::new(resume_rx);
+    let mock_layer = MockLayerBuilder::default()
+        .copy_interceptor(Arc::new(move |_, _, _| {
+            // Holds the first copy until the test has downgraded the target.
+            if let Some(started_tx) = started_tx.lock().unwrap().take() {
+                started_tx.send(()).unwrap();
+                resume_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(30))
+                    .expect("the test did not resume the copy");
+            }
+            None
+        }))
+        .build()
+        .unwrap();
+    let mut env = TestEnv::new().await.with_mock_layer(mock_layer);
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let source_region_id = RegionId::new(1, 1);
+    let target_region_id = RegionId::new(1, 2);
+    let request = CreateRequestBuilder::new().build();
+    for region_id in [source_region_id, target_region_id] {
+        engine
+            .handle_request(region_id, RegionRequest::Create(request.clone()))
+            .await
+            .unwrap();
+    }
+    put_rows(
+        &engine,
+        source_region_id,
+        Rows {
+            schema: rows_schema(&request),
+            rows: build_rows(0, 42),
+        },
+    )
+    .await;
+    engine
+        .handle_request(
+            source_region_id,
+            RegionRequest::Flush(RegionFlushRequest::default()),
+        )
+        .await
+        .unwrap();
+
+    let copy = tokio::spawn({
+        let engine = engine.clone();
+        async move {
+            engine
+                .copy_region_from(
+                    target_region_id,
+                    MitoCopyRegionFromRequest {
+                        source_region_id,
+                        parallelism: 1,
+                    },
+                )
+                .await
+        }
+    });
+    // Bounded so a copy that fails before the interceptor fails the test.
+    tokio::task::spawn_blocking(move || {
+        started_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the copy did not reach the interceptor")
+    })
+    .await
+    .unwrap();
+    engine
+        .set_region_role_state_gracefully(
+            target_region_id,
+            SettableRegionRoleState::DowngradingLeader,
+        )
+        .await
+        .unwrap();
+    resume_tx.send(()).unwrap();
+
+    let copied = copy.await.unwrap().unwrap();
+    assert_eq!(1, copied.copied_file_ids.len());
+    let target = engine.get_region(target_region_id).unwrap();
+    let manifest = target.manifest_ctx.manifest().await;
+    assert!(manifest.files.contains_key(&copied.copied_file_ids[0]));
+    assert!(
+        target.version().ssts.levels()[0]
+            .files
+            .contains_key(&copied.copied_file_ids[0])
+    );
 }
 
 #[tokio::test]
@@ -858,6 +963,7 @@ async fn test_narthex_copy_and_remap(#[case] remap: bool, #[case] fail_copy: boo
             .remap_manifests(RemapManifestsRequest {
                 validate_only: false,
                 use_remap_staging_blob: false,
+                split_phase: None,
                 region_id: source,
                 input_regions: vec![source],
                 region_mapping: HashMap::from([(source, vec![target, peer])]),

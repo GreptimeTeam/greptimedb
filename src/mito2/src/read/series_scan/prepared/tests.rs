@@ -655,6 +655,8 @@ async fn last_row_overlapping_ssts_skip_only_strictly_newer_series() {
 
 #[tokio::test]
 async fn witness_soft_cap_replays_in_order_and_releases_on_drop() {
+    use datafusion::execution::memory_pool::UnboundedMemoryPool;
+
     let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
     for early_drop in [false, true] {
         let inputs = [1, 2, 3].map(|tsid| RawInput::FloatPut {
@@ -1695,6 +1697,17 @@ fn series_pushdown_preserves_predicate_semantics() {
             .clone()
             .eq(lit(10u32))
             .and(table.clone().eq(lit(20u32))),
+        // A literal list past the mask-cache limit still selects its rows exactly.
+        col("tag").in_list(
+            ["alpha", "beta"]
+                .into_iter()
+                .map(lit)
+                .chain(
+                    (0..PREFILTER_CACHE_MAX_LIST_LITERALS - 1).map(|i| lit(format!("filler-{i}"))),
+                )
+                .collect::<Vec<_>>(),
+            false,
+        ),
     ];
     for expr in cases {
         let expected = common_recordbatch::filter::batch_filter(
@@ -1869,6 +1882,88 @@ fn table_id_in_list_does_not_widen_equality_in_either_order() {
         assert!(request.filter_exprs.contains(&equality));
         assert!(request.filter_exprs.contains(&in_list));
     }
+}
+
+#[test]
+fn long_in_list_drops_only_the_mask_cache_identity() {
+    let schema = series_schema();
+    let list = |count: usize| {
+        col("tag").in_list(
+            (0..count).map(|i| lit(format!("v{i}"))).collect::<Vec<_>>(),
+            false,
+        )
+    };
+
+    // A list of exactly the limit still has an identity; one more literal has none.
+    let at_limit = list(PREFILTER_CACHE_MAX_LIST_LITERALS);
+    let (request, accepted) = series_read_request(&schema, &[&at_limit]);
+    assert_eq!(vec![true], accepted);
+    assert_eq!(vec![at_limit], request.filter_exprs.to_vec());
+
+    let over = list(PREFILTER_CACHE_MAX_LIST_LITERALS + 1);
+    let (request, accepted) = series_read_request(&schema, &[&over]);
+    assert_eq!(vec![true], accepted);
+    assert_eq!(1, request.filters.len());
+    assert!(request.filter_exprs.is_empty());
+
+    // One long list drops the identity of the whole request, and no filter is lost.
+    let table = col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME);
+    let table_ids = table.in_list(vec![lit(7u32), lit(9u32)], false);
+    let (request, accepted) = series_read_request(&schema, &[&table_ids, &over]);
+    assert_eq!(vec![true, true], accepted);
+    assert_eq!(
+        vec![
+            DATA_SCHEMA_TABLE_ID_COLUMN_NAME.to_owned(),
+            "tag".to_owned()
+        ],
+        request
+            .filters
+            .iter()
+            .map(|filter| filter.column_name().to_owned())
+            .collect::<Vec<_>>()
+    );
+    assert!(request.filter_exprs.is_empty());
+    assert!(request.table_ids.contains(9));
+    assert!(!request.table_ids.contains(8));
+}
+
+#[test]
+fn nested_long_in_list_drops_only_the_mask_cache_identity() {
+    let schema = series_schema();
+    let nullable = |count: usize| {
+        col("tag")
+            .in_list(
+                (0..count).map(|i| lit(format!("v{i}"))).collect::<Vec<_>>(),
+                false,
+            )
+            .or(col("tag").is_null())
+    };
+
+    // A list at the limit keeps the identity even below the filter's top level.
+    let at_limit = nullable(PREFILTER_CACHE_MAX_LIST_LITERALS);
+    let (request, accepted) = series_read_request(&schema, &[&at_limit]);
+    assert_eq!(vec![true], accepted);
+    assert_eq!(vec![at_limit], request.filter_exprs.to_vec());
+
+    // One more literal drops it: the mask-cache key and weight walk the whole tree, so a nested
+    // list is hashed and weighed again for every stored block. The filter itself stays accepted.
+    let over = nullable(PREFILTER_CACHE_MAX_LIST_LITERALS + 1);
+    let (request, accepted) = series_read_request(&schema, &[&over]);
+    assert_eq!(vec![true], accepted);
+    assert_eq!(1, request.filters.len());
+    assert_eq!("tag", request.filters[0].column_name());
+    assert!(request.filter_exprs.is_empty());
+
+    // Any depth counts, and a dropped identity keeps every filter and the table restriction.
+    let deeper = over.and(col("tag").not_eq(lit("v0")));
+    let table_ids =
+        col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME).in_list(vec![lit(7u32), lit(9u32)], false);
+    let (request, accepted) = series_read_request(&schema, &[&table_ids, &deeper]);
+    assert_eq!(vec![true, true], accepted);
+    assert_eq!(2, request.filters.len());
+    assert!(request.filter_exprs.is_empty());
+    assert!(request.table_ids.contains(9));
+    assert!(!request.table_ids.contains(8));
 }
 
 #[tokio::test]
@@ -2909,6 +3004,25 @@ async fn preflight_runs_once_for_every_partition_of_one_execution() {
         }
     }
     assert_eq!(1, preparations);
+    for role in ["series", "samples"] {
+        assert!(narthex_count(&reported, &format!("{role}_store_ranges")) > 0);
+        assert!(narthex_bytes(&reported, &format!("{role}_store")) > 0);
+        assert_eq!(
+            0,
+            narthex_count(&reported, &format!("{role}_write_cache_miss"))
+        );
+    }
+    assert!(narthex_bytes(&reported, "series_payload_fetched") > 0);
+    assert_eq!(
+        1,
+        reported
+            .iter()
+            .filter(|p| {
+                p["metrics"]["narthex_metrics"]["elapsed"]["columnar_prepare_index_discovery_wall"]
+                    .is_string()
+            })
+            .count()
+    );
     engine.stop().await.unwrap();
 }
 
@@ -3261,6 +3375,34 @@ async fn authoritative_narthex_preparation_without_sidecars(
         };
         assert_eq!(rows as u64, sum("num_rows"));
         assert_eq!(stage != 1, sum("num_mem_ranges") > 0);
+        assert_eq!(1, narthex_count(&reported, "prepare_executions"));
+        let owner = reported
+            .iter()
+            .find(|p| p["metrics"]["narthex_metrics"]["counts"]["prepare_executions"] == 1)
+            .unwrap();
+        let elapsed = &owner["metrics"]["narthex_metrics"]["elapsed"];
+        let wait = |key: &str| {
+            elapsed[key].as_str().map(|s| {
+                // Duration's Debug format includes fractional values and a Unicode µs suffix.
+                let (value, unit) = s.split_at(s.find(char::is_alphabetic).unwrap());
+                let scale = match unit {
+                    "ns" => Duration::from_nanos(1),
+                    "µs" => Duration::from_micros(1),
+                    "ms" => Duration::from_millis(1),
+                    "s" => Duration::from_secs(1),
+                    _ => panic!("unexpected duration {s}"),
+                };
+                scale.mul_f64(value.parse().unwrap())
+            })
+        };
+        let index = wait("columnar_prepare_index_discovery_wall");
+        let mem = wait("columnar_prepare_mem_discovery_wall");
+        assert_eq!(stage != 0, index.is_some());
+        assert_eq!(stage != 1, mem.is_some());
+        assert_eq!(
+            wait("columnar_prepare_discovery_wall").unwrap(),
+            index.unwrap_or_default() + mem.unwrap_or_default()
+        );
         if stage == 0 {
             assert_eq!(sum("mem_rows"), 2);
             assert!(sum("mem_batches") > 0);

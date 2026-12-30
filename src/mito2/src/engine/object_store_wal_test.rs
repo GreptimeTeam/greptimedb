@@ -2124,6 +2124,92 @@ async fn test_conflicting_backfill_asks_for_reload() {
     ));
 }
 
+/// A fenced instance replies to queued requests even when its reload waits
+/// indefinitely. Close still checks whether the caller requires a flush.
+#[rstest]
+#[case::drop(RegionRequest::Drop(RegionDropRequest {
+    fast_path: false,
+    force: false,
+    partial_drop: false,
+}), StatusCode::RegionBusy)]
+#[case::close(RegionRequest::Close(RegionCloseRequest { flush_on_close: true }), StatusCode::RegionNotReady)]
+#[case::flush(
+    RegionRequest::Flush(RegionFlushRequest::default()),
+    StatusCode::RegionNotFound
+)]
+#[tokio::test]
+async fn test_fenced_region_replies_before_reload(
+    #[case] request: RegionRequest,
+    #[case] expected: StatusCode,
+) {
+    use super::edit_region_test::{test_region_edit, wait_until_region_is_in_editing};
+
+    let mut env = TestEnv::with_prefix("fenced-region-requests").await;
+    let (engine, log_store) = env
+        .create_engine_with_object_store_wal(
+            MitoConfig {
+                num_workers: 1,
+                ..Default::default()
+            },
+            &held_wal_config(),
+        )
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let (table_dir, schema, _) = create_leased_region_on(&engine, region_id).await;
+    put_range(&engine, region_id, &schema, 0, 3).await;
+    let region = engine.get_region(region_id).unwrap();
+    let region_dir = region_dir_from_table_dir(&table_dir, region_id, PathType::Bare);
+    publish_delta(
+        &env.get_object_store().unwrap(),
+        &region_dir,
+        next_manifest_version(&region).await,
+        encode_delta(nop_action()).await,
+    )
+    .await;
+
+    let guard = region.manifest_ctx.manifest_manager.write().await;
+    let edit = {
+        let engine = engine.clone();
+        tokio::spawn(async move {
+            engine
+                .edit_region(region_id, test_region_edit(region_id, FileId::random()))
+                .await
+        })
+    };
+    wait_until_region_is_in_editing(&region).await;
+    let (request, mut reply) =
+        WorkerRequest::try_from_region_request(region_id, request, None).unwrap();
+    engine
+        .inner
+        .workers
+        .submit_to_worker(region_id, request)
+        .await
+        .unwrap();
+    // A close of an absent region on the same worker acknowledges receipt.
+    close_region(&engine, RegionId::new(1, 2)).await;
+    assert!(matches!(
+        reply.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    drop(guard);
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        edit.await.unwrap().unwrap_err();
+        log_store.wait_for_durability_waits(1).await.unwrap();
+        assert!(region.manifest_ctx.is_reload_pending());
+        let error = reply.await.unwrap().unwrap_err();
+        assert_eq!(expected, error.status_code(), "{error:?}");
+        assert!(engine.is_region_exists(region_id));
+        close_region(&engine, region_id).await;
+        assert!(!engine.is_region_exists(region_id));
+    })
+    .await
+    .unwrap();
+    log_store.seal_open_batch().await.unwrap();
+    wait_until(|| !engine.is_region_catching_up(region_id)).await;
+    assert!(!engine.is_region_exists(region_id));
+}
+
 /// A manifest sync and a follower's skip-WAL change are refused while the reload runs, which
 /// reopens the region with the options it read when it began, and the reloaded instance accepts
 /// the change.
@@ -2658,7 +2744,7 @@ async fn test_reload_ignores_edit_of_replaced_instance() {
     fence(&old).await;
     notify_fenced(&engine, region_id).await;
     wait_until(|| is_replaced(&engine, &old)).await;
-    // The swap rejects it as a close does, not as an edit sent to a Follower.
+    // The fenced instance rejects the queued edit with the same error as a close.
     let error = queued.await.unwrap().unwrap_err();
     assert_eq!(StatusCode::RegionNotFound, error.status_code());
 

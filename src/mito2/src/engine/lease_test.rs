@@ -34,7 +34,7 @@ use rstest::rstest;
 use rstest_reuse::apply;
 use store_api::region_engine::{
     RegionEngine, RegionRole, RemapManifestsRequest, SetRegionRoleStateResponse,
-    SettableRegionRoleState,
+    SettableRegionRoleState, SplitPhase,
 };
 use store_api::region_request::{
     EnterStagingRequest, RegionAlterRequest, RegionBuildIndexRequest, RegionCatchupRequest,
@@ -49,14 +49,14 @@ use crate::engine::MitoEngine;
 use crate::engine::basic_test::build_bulk_insert_request;
 use crate::engine::index_build_test::async_build_mode_config;
 use crate::engine::listener::{
-    CountingStallListener, EventListener, EventListenerRef, FlushCancellationListener,
-    WriteWalListener,
+    CompactionListener, CountingStallListener, EventListener, EventListenerRef,
+    FlushCancellationListener, WriteWalListener,
 };
 use crate::engine::object_store_wal_test::{CANDIDATE_LEASE_ID, wait_until};
 use crate::engine::open_test::open_region_with_backfilled_partition_expr;
 use crate::engine::pending_tail_test::add_field;
 use crate::engine::staging_test::{
-    enter_staging, first_file, float_range_expr, submit_staging_edit,
+    enter_staging, first_file, float_range_expr, split_export_request, submit_staging_edit,
 };
 use crate::error::Error;
 use crate::flush::FlushReason;
@@ -449,6 +449,7 @@ async fn test_local_remap_rechecks_lease_before_upload(#[case] expire: bool) {
     let request = RemapManifestsRequest {
         validate_only: false,
         use_remap_staging_blob: false,
+        split_phase: None,
         region_id: REGION_ID,
         input_regions: vec![REGION_ID],
         region_mapping: [(REGION_ID, vec![REGION_ID])].into(),
@@ -478,6 +479,45 @@ async fn test_local_remap_rechecks_lease_before_upload(#[case] expire: bool) {
         result.unwrap();
         assert_eq!(1, uploads.load(Ordering::Relaxed));
     }
+}
+
+/// A source whose Leader lease expired refuses the base of a split and keeps its compaction and
+/// checkpoints.
+#[tokio::test]
+async fn test_split_base_needs_leader_lease() {
+    let mut env = TestEnv::new().await;
+    let listener = Arc::new(CompactionListener::default());
+    let (engine, schema) =
+        create_region_with_config(&mut env, None, MitoConfig::default(), listener.clone()).await;
+    let deadline = Instant::now() + LEASE;
+    grant(&engine, RegionRole::Leader, deadline);
+    for start in [0, 3] {
+        put(&engine, REGION_ID, &schema, start)
+            .await
+            .unwrap()
+            .unwrap();
+        flush(&engine).await.unwrap();
+    }
+    let split = || engine.remap_manifests(split_export_request(REGION_ID, SplitPhase::Base));
+    let request = RegionRequest::Compact(Default::default());
+    let (compacted, ()) = tokio::join!(engine.handle_request(REGION_ID, request), async {
+        tokio::time::timeout(Duration::from_secs(5), listener.wait_handle_finished())
+            .await
+            .expect("no compaction ran");
+        engine.freeze_lease_clock(deadline);
+        let err = tokio::time::timeout(Duration::from_secs(5), split())
+            .await
+            .expect("the base was not refused")
+            .unwrap_err();
+        assert_eq!(StatusCode::RegionBusy, err.status_code(), "{err:?}");
+        let region = engine.get_region(REGION_ID).unwrap();
+        let manager = region.manifest_ctx.manifest_manager.read().await;
+        assert!(!manager.checkpointer().paused().load(Ordering::Relaxed));
+        grant(&engine, RegionRole::Leader, deadline + LEASE);
+        listener.wake();
+    });
+    compacted.unwrap();
+    split().await.unwrap();
 }
 
 #[tokio::test]
@@ -1755,7 +1795,9 @@ async fn test_lease_end_work_runs_after_change_in_same_batch() {
     listener.park_rebuild_admitted.release();
     build.await.unwrap().unwrap();
     listener.park_change_result.wait_entered().await;
-    worker_barrier(&engine).await;
+    // A BuildIndex on REGION_ID would wait for the ALTER held by this test.
+    // The other region shares the worker and can acknowledge the batch independently.
+    crate::test_util::flush_region(&engine, other, None).await;
     assert_eq!(listener.backfill_persists(), 0);
 
     listener.park_change_result.release();
@@ -2012,13 +2054,9 @@ async fn test_full_write_buffer_waits_for_leader_lease_to_flush(#[case] reason: 
             .unwrap()
             .unwrap();
     } else {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while manifest_files(&engine).await.is_empty() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
+        // The manifest can be visible before the worker removes the flushed memtables.
+        let region = engine.get_region(REGION_ID).unwrap();
+        wait_until(|| region.version().flushed_entry_id > 0).await;
         put(&engine, REGION_ID, &schema, 3).await.unwrap().unwrap();
     }
     // The released write may fill the buffer and start another flush.

@@ -360,6 +360,20 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display(
+        "Oversized WAL entry of region {}, payload: {} bytes, limit: {} bytes",
+        region_id,
+        payload_len,
+        max_payload_len
+    ))]
+    OversizedWalEntry {
+        region_id: RegionId,
+        payload_len: usize,
+        max_payload_len: usize,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("WAL object sequence is exhausted, last sequence: {}", last_object_seq))]
     WalObjectSequenceExhausted {
         last_object_seq: u64,
@@ -568,6 +582,7 @@ impl ErrorExt for Error {
             | MissingSourceWalHistory { .. }
             | MismatchedWalRegion { .. }
             | IncompleteWalEntry { .. }
+            | OversizedWalEntry { .. }
             | InvalidWalEntryRange { .. } => StatusCode::InvalidArguments,
             StartWalTask { .. }
             | StopWalTask { .. }

@@ -41,7 +41,7 @@ use rand::{Rng, SeedableRng};
 use super::{
     CounterReset, FieldSamples, FloatWindow, POSITION_COMPARISONS, PendingBatch, RangeEvaluator,
     RangeFunction, RangeModifier, RangeWindow, WindowKernel, accumulate, expired_float_samples,
-    subquery_grid,
+    predict_boundary, subquery_grid,
 };
 use crate::evaluated::EvaluatedChunk;
 use crate::functions::{
@@ -61,6 +61,28 @@ use crate::select::{LabelMatcher, MatchOp, absent, absent_labels};
 
 /// One raw row: source timestamp and a value per field, `None` when missing.
 type Row = (i64, Vec<Option<f64>>);
+
+#[test]
+fn predicted_boundary_is_the_first_timestamp_after_the_bound() {
+    // The scrape at 40 is missing.
+    let timestamps = [10, 20, 30, 50, 60];
+    for from in 0..timestamps.len() {
+        for stride in 0..=timestamps.len() {
+            // Everything before `from` is at or below the bound.
+            let lowest = if from == 0 { 0 } else { timestamps[from - 1] };
+            for bound in lowest..=70 {
+                let expected =
+                    from + timestamps[from..].partition_point(|&timestamp| timestamp <= bound);
+                let hit = expected == from + stride && expected < timestamps.len();
+                assert_eq!(
+                    hit.then_some(expected),
+                    predict_boundary(&timestamps, from, stride, i128::from(bound)),
+                    "from {from}, stride {stride}, bound {bound}"
+                );
+            }
+        }
+    }
+}
 
 #[test]
 fn expiration_probe_matches_full_search() {

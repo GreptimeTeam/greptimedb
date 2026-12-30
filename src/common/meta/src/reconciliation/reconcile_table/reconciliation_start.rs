@@ -70,13 +70,16 @@ impl State for ReconciliationStart {
         // TODO(weny): Repairs the table route if needed.
         let region_metadata_lister = RegionMetadataLister::new(ctx.node_manager.clone());
 
-        let region_metadatas = {
+        let (region_metadatas, supports_sync_columns_primary_key) = {
             let _timer = metrics::METRIC_META_RECONCILIATION_LIST_REGION_METADATA_DURATION
                 .with_label_values(&[metrics::TABLE_TYPE_PHYSICAL])
                 .start_timer();
             // Always list region metadatas for the physical table.
             region_metadata_lister
-                .list(physical_table_id, &physical_table_route.region_routes)
+                .list_with_sync_columns_primary_key_support(
+                    physical_table_id,
+                    &physical_table_route.region_routes,
+                )
                 .await?
         };
         ctx.volatile_ctx
@@ -119,6 +122,8 @@ impl State for ReconciliationStart {
             }
         });
 
+        ctx.volatile_ctx.supports_sync_columns_primary_key =
+            Some(supports_sync_columns_primary_key);
         ctx.volatile_ctx.result_summary.mark_start_completed();
 
         // Persist the physical table route.

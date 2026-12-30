@@ -36,7 +36,7 @@ use auth::user_provider_from_option;
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use catalog::process_manager::{ProcessManager, ProcessManagerRef};
 use client::{Client, DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, Database, OutputData};
-use common_catalog::consts::{DEFAULT_PRIVATE_SCHEMA_NAME, METRICS_EXEMPLARS_TABLE, MITO_ENGINE};
+use common_catalog::consts::{DEFAULT_PRIVATE_SCHEMA_NAME, MITO_ENGINE};
 use common_event_recorder::DEFAULT_EVENTS_TABLE_NAME;
 use common_frontend::slow_query_event::SLOW_QUERY_TABLE_NAME;
 use common_grpc::channel_manager::ClientTlsOption;
@@ -160,6 +160,7 @@ macro_rules! grpc_tests {
                 test_grpc_tls_config,
                 test_grpc_memory_limit,
                 test_grpc_compressed_memory_reservation,
+                test_grpc_decompressed_message_size_limit,
             );
         )*
     };
@@ -477,6 +478,70 @@ pub async fn test_grpc_compressed_memory_reservation(store_type: StorageType) {
         .unwrap()
         .send_compressed(CompressionEncoding::Zstd);
     compressed.handle(insert_request()).await.unwrap();
+    let _ = fe_grpc_server.shutdown().await;
+}
+
+/// The receive limit also bounds the decompressed size of a request that fits on the wire.
+pub async fn test_grpc_decompressed_message_size_limit(store_type: StorageType) {
+    use api::v1::query_request::Query;
+    use api::v1::{GreptimeRequest, QueryRequest};
+
+    let max_recv_message_size = 1024 * 1024;
+    let config = GrpcServerConfig {
+        max_recv_message_size,
+        ..Default::default()
+    };
+    let (_db, fe_grpc_server) = setup_grpc_server_with(
+        store_type,
+        "test_grpc_decompressed_message_size_limit",
+        None,
+        Some(config),
+        None,
+    )
+    .await;
+    let addr = fe_grpc_server.bind_addr().unwrap().to_string();
+    let db = Database::new_with_dbname(
+        format!("{}-{}", DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME),
+        Client::with_urls(vec![addr.clone()]),
+    );
+    db.sql("CREATE TABLE grpc_decompress(ts TIMESTAMP TIME INDEX, v DOUBLE)")
+        .await
+        .unwrap();
+
+    let insert_request = |comment_len: usize| {
+        let sql = format!(
+            "INSERT INTO grpc_decompress VALUES (1000, 1.0) -- {}",
+            "a".repeat(comment_len)
+        );
+        tonic::Request::new(GreptimeRequest {
+            header: Some(RequestHeader {
+                catalog: DEFAULT_CATALOG_NAME.to_string(),
+                schema: DEFAULT_SCHEMA_NAME.to_string(),
+                ..Default::default()
+            }),
+            request: Some(RequestBody::Query(QueryRequest {
+                query: Some(Query::Sql(sql)),
+            })),
+        })
+    };
+
+    for encoding in [CompressionEncoding::Gzip, CompressionEncoding::Zstd] {
+        let mut client = GreptimeDatabaseClient::connect(format!("http://{addr}"))
+            .await
+            .unwrap()
+            .send_compressed(encoding);
+        client.handle(insert_request(1024)).await.unwrap();
+        let status = client
+            .handle(insert_request(2 * max_recv_message_size))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            status.code(),
+            tonic::Code::ResourceExhausted,
+            "{encoding:?}: {status}"
+        );
+    }
+
     let _ = fe_grpc_server.shutdown().await;
 }
 
@@ -1968,6 +2033,22 @@ async fn test_grpc_json2_row_inserts(distributed: bool) {
     env.shutdown().await;
 }
 
+#[tokio::test]
+async fn test_grpc_rejects_metric_column_ids_marker() {
+    use store_api::metric_engine_consts::METRIC_ASSIGNED_COLUMN_IDS_KEY;
+
+    let (_instance, server) = setup_grpc_server(StorageType::File, "grpc_metric_column_ids").await;
+    let client = Client::with_urls(vec![server.bind_addr().unwrap().to_string()]);
+    let db = Database::new(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, client);
+    let mut create = testing_create_expr();
+    create
+        .table_options
+        .insert(METRIC_ASSIGNED_COLUMN_IDS_KEY.into(), "true".into());
+    let err = db.create(create).await.unwrap_err().to_string();
+    assert!(err.contains(METRIC_ASSIGNED_COLUMN_IDS_KEY), "{err}");
+    server.shutdown().await.unwrap();
+}
+
 #[cfg(not(feature = "enterprise"))]
 #[tokio::test]
 async fn test_grpc_sketch_options_in_default_build() {
@@ -3229,7 +3310,12 @@ async fn test_exemplar_otel_arrow_skips_non_metric_source(distributed: bool) {
     assert!(
         frontend
             .catalog_manager()
-            .table("greptime", "public", METRICS_EXEMPLARS_TABLE, None)
+            .table(
+                "greptime",
+                "public",
+                "greptime_physical_table_metrics_exemplar",
+                None
+            )
             .await
             .unwrap()
             .is_none()

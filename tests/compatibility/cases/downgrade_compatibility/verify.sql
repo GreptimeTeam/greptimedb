@@ -19,6 +19,14 @@ SELECT ts, msg FROM t_fulltext_native_downgrade WHERE matches_term(lower(msg), '
 
 SELECT ts, msg FROM t_fulltext_native_downgrade WHERE matches_term(msg, 'Error') ORDER BY ts;
 
+SHOW CREATE TABLE t_fulltext_positions_downgrade;
+
+SELECT ts FROM t_fulltext_positions_downgrade WHERE matches_term(lower(msg), 'could not') ORDER BY ts;
+
+SELECT ts FROM t_fulltext_positions_downgrade WHERE matches_term(lower(msg), 'could') ORDER BY ts;
+
+SELECT count(*) FROM t_fulltext_positions_downgrade WHERE matches_term(lower(msg), 'absent');
+
 SELECT ts, span_id, ts_end FROM t_column_encoding_downgrade ORDER BY ts;
 
 SELECT ts, label FROM t_inverted_segment_downgrade WHERE label = 'hit' ORDER BY ts;

@@ -16,9 +16,11 @@
 import importlib.util
 import copy
 import json
+import os
 import tempfile
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location('storage', ROOT / '.github/scripts/o11ybench-storage.py')
@@ -27,6 +29,12 @@ spec.loader.exec_module(storage)
 
 
 class StorageTests(unittest.TestCase):
+    def setUp(self):
+        env = patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop('GITHUB_STEP_SUMMARY', None)
+
     def test_trace_partial_query_audit(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -110,15 +118,18 @@ class StorageTests(unittest.TestCase):
                     data=dict(generate=True, data_home='/tmp/o11ybench-test/data'),
                     targets=[dict(name='greptimedb', storage=dict(type='file')),
                              dict(name='greptimedb-s3', storage=dict(type='s3', root='owned/prefix/')),
-                             dict(name='prometheus', kind='prometheus')],
+                             dict(name='prometheus', kind='prometheus'),
+                             dict(name='openobserve', kind='openobserve')],
+                    vmbench_oracle=dict(target='prometheus', directory='/tmp/o11ybench-test/prometheus-oracle'),
                     report=dict(root='old', index_html='old/index.html'),
                     artifacts=dict(run_manifest='old/run-manifest.json'),
                     query=dict(modes=['serial'], serial_tries=5))
         original = copy.deepcopy(plan)
         children = storage.split_metrics(plan)
         self.assertEqual(plan, original)
-        self.assertEqual(set(children), {'greptimedb', 'greptimedb-s3', 'prometheus'})
+        self.assertEqual(set(children), {'greptimedb', 'greptimedb-s3', 'prometheus', 'openobserve'})
         for name, child in children.items():
+            self.assertEqual(child['vmbench_oracle'], plan['vmbench_oracle'])
             self.assertEqual(child['query'], plan['query'])
             self.assertEqual(child['data'], dict(plan['data'], generate=False))
             self.assertEqual(len(child['targets']), 1)
@@ -134,7 +145,61 @@ class StorageTests(unittest.TestCase):
         self.assertIn('metrics-run --target prometheus', step)
         self.assertIn('for target in greptimedb victoriametrics prometheus;', text)
         cleanup = text.split('    - name: Clean up owned containers', 1)[1].split('    - name:', 1)[0]
-        self.assertIn('greptimedb-s3-baseline victoriametrics prometheus; do', cleanup)
+        self.assertIn("'.targets[].name'", cleanup)
+        self.assertIn('label=o11ybench.run-id=$run_id', cleanup)
+        generate = text.split('    - name: Generate shared dataset and split target plans', 1)[1].split('    - name:', 1)[0]
+        self.assertNotIn('metrics-run', generate)
+        reference = text.split('    - name: Record Prometheus reference and benchmark it', 1)[1].split('    - name:', 1)[0]
+        self.assertIn("env.EXTENDED_METRICS == 'true'", reference)
+        self.assertIn('metrics-run --target prometheus', reference)
+        self.assertLess(text.index('Record Prometheus reference'), text.index('Load and benchmark Baseline GreptimeDB'))
+        self.assertIn("env.EXTENDED_METRICS != 'true'", step)
+        for target in ('clickhouse', 'openobserve', 'm3db'):
+            self.assertIn('metrics-run --target ' + target, text)
+            self.assertIn(f'{target}:name={target},image=', text)
+
+    def test_failure_summary_survives_an_incomplete_benchmark(self):
+        for name, root in (('vmbench-long-range', '$ARTIFACT_ROOT-warm'), ('tracesbench', '$RUN_ROOT'),
+                           ('general-logs', '$ARTIFACT_ROOT'), ('agent-observability', '$ARTIFACT_ROOT')):
+            with self.subTest(name=name):
+                text = (ROOT / '.github/workflows' / (name + '.yml')).read_text()
+                step = text.split('- name: Report query failures', 1)[1].split('- name:', 1)[0]
+                self.assertIn('if: always()', step)
+                self.assertIn('shell: bash', step)
+                self.assertIn(f'query_failures.py "{root}" | tee -a "{root}/ci-summary.md" >> "$GITHUB_STEP_SUMMARY"', step)
+
+    def test_metrics_oracle_exclusions_require_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            report = root / 'report.json'
+            (root / 'ci-summary.md').write_text('')
+            evidence = dict(stage='prometheus_oracle', response_sha256='a' * 64, comparison_sha256='b' * 64)
+            participant = dict(id='m3db', target='m3db', role='comparison')
+            query = dict(status='failed', reason='HTTP 400', evidence=evidence)
+            result = dict(participant='m3db', health='recorded healthy snapshots', queries={'Q05': query})
+            scenario = dict(id='serial', context=dict(oracle_id='a' * 64, dataset_id='b' * 64), results=[result])
+            workload = dict(id='metrics', participants=[participant], scenarios=[scenario])
+
+            def run():
+                report.write_text(json.dumps(dict(workloads=[workload])))
+                return storage.audit(root, report, ['m3db'], 'file')
+
+            for status in ('unsupported', 'incorrect', 'failed'):
+                query['status'] = status
+                self.assertEqual(run()['oracle_exclusions'], [dict(scenario='serial', participant='m3db',
+                                 query='Q05', status=status, reason='HTTP 400')])
+            for field in tuple(evidence):
+                saved = evidence.pop(field)
+                with self.subTest(missing=field), self.assertRaisesRegex(ValueError, 'missing measurement'):
+                    run()
+                evidence[field] = saved
+            query['status'] = 'unavailable'
+            with self.assertRaisesRegex(ValueError, 'missing measurement'):
+                run()
+            query['status'] = 'failed'
+            del scenario['context']['oracle_id']
+            with self.assertRaisesRegex(ValueError, 'no successful'):
+                run()
 
     def test_missing_s3_arm_is_not_a_success(self):
         with tempfile.TemporaryDirectory() as tmp:

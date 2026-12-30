@@ -72,6 +72,20 @@ INSERT INTO t_fulltext_native_downgrade VALUES
 
 ADMIN FLUSH_TABLE('t_fulltext_native_downgrade');
 
+-- The native index also records term positions.
+CREATE TABLE t_fulltext_positions_downgrade (
+    ts TIMESTAMP TIME INDEX,
+    msg STRING FULLTEXT INDEX WITH(backend = 'inverted', positions = 'true')
+);
+
+INSERT INTO t_fulltext_positions_downgrade VALUES
+    (1, 'could not connect'),
+    (2, 'not could'),
+    (3, NULL),
+    (4, 'Could  Not open');
+
+ADMIN FLUSH_TABLE('t_fulltext_positions_downgrade');
+
 CREATE TABLE t_column_encoding_downgrade (
     ts TIMESTAMP TIME INDEX,
     span_id STRING COMPRESSION WITH (encoding = 'plain', page_size = '64KiB'),

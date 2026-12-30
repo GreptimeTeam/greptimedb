@@ -31,7 +31,7 @@ use common_recordbatch::adapter::RegionQueryStatCounters;
 use common_recordbatch::{EmptyRecordBatchStream, QueryMemoryTracker, SendableRecordBatchStream};
 use common_time::Timestamp;
 use datafusion_common::ScalarValue;
-use datafusion_execution::memory_pool::{MemoryPool, UnboundedMemoryPool};
+use datafusion_execution::memory_pool::MemoryPool;
 use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion_physical_plan::{DisplayAs, DisplayFormatType, PhysicalExpr};
 use datatypes::schema::SchemaRef;
@@ -46,6 +46,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
 use crate::logstore::entry;
+use crate::memory_pool::StripedUnboundedPool;
 use crate::metadata::RegionMetadataRef;
 use crate::region_request::{
     BatchRegionDdlRequest, RegionCatchupRequest, RegionOpenRequest, RegionPutRequest, RegionRequest,
@@ -725,7 +726,7 @@ impl Default for QueryScanContext {
     fn default() -> Self {
         Self {
             explain_verbose: false,
-            memory_pool: Arc::new(UnboundedMemoryPool::default()),
+            memory_pool: Arc::new(StripedUnboundedPool::default()),
         }
     }
 }
@@ -894,6 +895,17 @@ impl TimeRangeFingerprint {
     }
 }
 
+/// A scan of the rows matching term filters split into two source-disjoint
+/// scans.
+#[derive(Debug)]
+pub struct TermRowsSplit {
+    /// Scan of the sources whose term filter rows are proven, without the
+    /// filtered column and already restricted to the matching rows.
+    pub proven: RegionScannerRef,
+    /// Scan of the remaining sources with the original output and filters.
+    pub residual: RegionScannerRef,
+}
+
 /// A scan split into sources answered from metadata and a residual scan.
 ///
 /// The two parts are source-disjoint when row-set equivalence holds: no row
@@ -924,25 +936,45 @@ impl StatisticsSplit {
     }
 }
 
+/// Which kind of [`ScanSplit`] an optimizer rule takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanSplitKind {
+    Statistics,
+    TermRows,
+}
+
+/// Sources of a scan an engine split off for an optimizer rule to rewrite the
+/// plan with. An engine prepares at most one split per scan.
+#[derive(Debug)]
+pub enum ScanSplit {
+    Statistics(StatisticsSplit),
+    TermRows(TermRowsSplit),
+}
+
 /// A scanner that provides a way to scan the region concurrently.
 ///
 /// The scanner splits the region into partitions so that each partition can be scanned concurrently.
 /// You can use this trait to implement an [`ExecutionPlan`](datafusion_physical_plan::ExecutionPlan).
-pub trait RegionScanner: Debug + DisplayAs + Send {
+pub trait RegionScanner: Debug + DisplayAs + Send + Sync {
     fn name(&self) -> &str;
 
     /// Borrows the metadata statistics of a prepared split without consuming
     /// it, allowing an optimizer rule to validate all aggregate expressions
-    /// before committing to [`Self::take_statistics_split`].
+    /// before taking it with [`Self::take_split`].
     fn statistics_split_stats(&self) -> Option<&MetadataAggrStats> {
         None
     }
 
-    /// Takes the source split an engine prepared for a scan hinted with
-    /// `metadata_aggr_hint`. On success the caller must replace this scanner
-    /// with the residual scan and merge `stats` once. Partition assignments
-    /// must use the residual scanner's ranges.
-    fn take_statistics_split(&mut self) -> Option<StatisticsSplit> {
+    /// Takes the split of `kind` an engine prepared for this scan, if any.
+    ///
+    /// A [`ScanSplit::Statistics`] answers a scan hinted with
+    /// `metadata_aggr_hint`: the caller must replace this scanner with the
+    /// residual scan and merge `stats` once, and partition assignments must use
+    /// the residual scanner's ranges. A [`ScanSplit::TermRows`] answers a scan
+    /// hinted with `select_term_rows`: the caller must replace this scan with
+    /// the union of both scans, applying the term filters to the residual scan
+    /// only.
+    fn take_split(&mut self, _kind: ScanSplitKind) -> Option<ScanSplit> {
         None
     }
 
@@ -1087,6 +1119,11 @@ pub trait RegionScanner: Debug + DisplayAs + Send {
         &mut self,
         filter_exprs: Vec<Arc<dyn PhysicalExpr>>,
     ) -> Vec<bool>;
+
+    /// Returns dynamic filter expressions installed on this scanner.
+    fn dyn_filters(&self) -> Vec<Arc<dyn PhysicalExpr>> {
+        Vec::new()
+    }
 
     /// Resets execution state after streams from the previous execution have been dropped.
     ///
@@ -1820,13 +1857,38 @@ pub fn every_target_has_a_single_source(mapping: &HashMap<RegionId, Vec<RegionId
     sources_sharing_a_target(mapping).is_empty()
 }
 
+/// The part of a split source to export to new regions that are not in the route yet.
+///
+/// The caller sends `Base`, makes the source enter staging once with
+/// [`StagingPartitionDirective::RejectAllWrites`](crate::region_request::StagingPartitionDirective::RejectAllWrites),
+/// then sends `Delta`. Entering staging again invalidates the base.
+///
+/// Repeating a completed phase returns the same paths while the export lasts and the source has a
+/// valid lease: a `Base` until the source enters staging, a `Delta` in the staging session in which
+/// it ran. Repeating a phase that still runs fails as busy. A `Base` for other new regions replaces
+/// the current export, even while its base runs. The `Delta` of the replaced one then fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SplitPhase {
+    /// Exports every file while the source keeps serving writes and flushes.
+    ///
+    /// Once admitted, the source starts no compaction and publishes no new checkpoint; the export
+    /// waits for one that is past cancellation. Both pauses and the export end when the request
+    /// fails, when the region instance goes away, or with a Leader lease from a heartbeat sent at or
+    /// after the admission. The route must therefore already grant only StagingLeader.
+    Base,
+    /// Exports the files that the source added after the base, and the base files whose index was
+    /// rebuilt since.
+    Delta,
+}
+
 /// Request to remap manifests from old regions to new regions.
 #[derive(Debug, Clone, Default)]
 pub struct RemapManifestsRequest {
     /// The [`RegionId`] of a staging region used to obtain table directory and storage configuration for the remap operation.
     ///
     /// For a [`Self::validate_only`] request this is the region the check reads, which is an
-    /// ordinary (not staging) region.
+    /// ordinary (not staging) region. For [`SplitPhase::Base`] it is the source of the split, a
+    /// writable region.
     pub region_id: RegionId,
     /// Regions to remap manifests from.
     pub input_regions: Vec<RegionId>,
@@ -1843,6 +1905,9 @@ pub struct RemapManifestsRequest {
     pub validate_only: bool,
     /// All staging peers can apply `RemapStagingBlob` instead of a full region manifest.
     pub use_remap_staging_blob: bool,
+    /// Exports [`Self::region_id`] to new regions only, as full manifests. `None` for other remaps,
+    /// including a [`Self::validate_only`] request.
+    pub split_phase: Option<SplitPhase>,
 }
 
 /// Response to remap manifests from old regions to new regions.
@@ -1850,8 +1915,13 @@ pub struct RemapManifestsRequest {
 pub struct RemapManifestsResponse {
     /// Maps region id to its staging manifest path.
     ///
-    /// These paths are relative paths within the central region's staging blob storage,
-    /// and should be passed to [`ApplyStagingManifestRequest`](RegionRequest::ApplyStagingManifest) to finalize the repartition.
+    /// Without [`RemapManifestsRequest::split_phase`], these paths are relative paths within the
+    /// central region's staging blob storage, and should be passed to
+    /// [`ApplyStagingManifestRequest`](RegionRequest::ApplyStagingManifest) to finalize the repartition.
+    ///
+    /// With a split phase, each path is relative to the staging blob storage of its new region. Do
+    /// not import these manifests with `ApplyStagingManifestRequest`: it would end the staging of
+    /// the new region and drop the committed sequence.
     pub manifest_paths: HashMap<RegionId, String>,
 }
 

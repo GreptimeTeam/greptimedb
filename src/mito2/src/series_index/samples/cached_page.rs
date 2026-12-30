@@ -155,6 +155,13 @@ pub(crate) struct PackedLeaf {
     kinds: Box<[ColumnKind]>,
 }
 
+/// Marks a block whose timestamps are its first payload.
+const OWN_TIME: u32 = u32::MAX;
+
+fn own_columns(block: &Block) -> &[Column] {
+    &block.columns[usize::from(block.shares_time())..]
+}
+
 #[derive(Debug)]
 struct PackedBlock {
     tsid: u64,
@@ -163,8 +170,10 @@ struct PackedBlock {
     table_id: u32,
     key_offset: u32,
     key_length: u32,
-    /// Offset of the first column. The other columns follow it without gaps.
+    /// Offset of the first column outside the shared timestamps. The others follow without gaps.
     payload: u32,
+    /// Offset of shared timestamps, or [`OWN_TIME`].
+    shared_time: u32,
     ordinal: u32,
     first_column: u32,
     rows: u16,
@@ -200,7 +209,7 @@ struct ColumnKind {
 impl PackedLeaf {
     fn pack(blocks: &[Block]) -> Option<Self> {
         let first = blocks.first()?;
-        let payload_base = first.columns.first()?.payload.offset;
+        let payload_base = own_columns(first).first()?.payload.offset;
         let key_base = first.key.offset;
         let mut packed = Vec::with_capacity(blocks.len());
         let mut columns = Vec::with_capacity(blocks.iter().map(|b| b.columns.len()).sum());
@@ -210,14 +219,23 @@ impl PackedLeaf {
             if block.columns.len() > MAX_KINDS {
                 return None;
             }
-            let payload = block.columns.first()?.payload.offset;
+            let own = own_columns(block);
+            let payload = own.first()?.payload.offset;
+            let shared_time = if block.shares_time() {
+                let offset = block.columns[0].payload.offset.checked_sub(payload_base)?;
+                narrow(offset).filter(|&offset| offset != OWN_TIME)?
+            } else {
+                OWN_TIME
+            };
             let first_column = narrow(columns.len())?;
             let mut next = payload;
-            for column in &block.columns {
+            for column in own {
                 if column.payload.offset != next {
                     return None;
                 }
                 next = next.checked_add(u64::from(column.payload.stored))?;
+            }
+            for column in &block.columns {
                 columns.push(pack_column(column, &mut kinds)?);
             }
             packed.push(PackedBlock {
@@ -228,6 +246,7 @@ impl PackedLeaf {
                 key_offset: narrow(block.key.offset.checked_sub(key_base)?)?,
                 key_length: block.key.length,
                 payload: narrow(payload.checked_sub(payload_base)?)?,
+                shared_time,
                 ordinal: narrow(block.ordinal)?,
                 first_column,
                 rows: narrow(block.rows)?,
@@ -260,7 +279,12 @@ impl PackedLeaf {
         block.columns.extend(
             self.columns[start..start + usize::from(packed.columns)]
                 .iter()
-                .map(|&column| {
+                .enumerate()
+                .map(|(index, &column)| {
+                    if index == 0 && packed.shared_time != OWN_TIME {
+                        let time = self.payload_base + u64::from(packed.shared_time);
+                        return self.unpack_column(column, time);
+                    }
                     let column = self.unpack_column(column, offset);
                     offset += u64::from(column.payload.stored);
                     column
@@ -398,6 +422,17 @@ mod tests {
         let page = CachedPage::new(Page::Leaf(blocks()));
         assert!(matches!(page, CachedPage::Packed(_)));
         assert_eq!(read_all(&page), blocks());
+    }
+
+    #[test]
+    fn packed_leaf_restores_shared_timestamps() {
+        let mut expected = blocks();
+        for index in [0, 1, 3] {
+            expected[index].columns[0].payload.offset = (1 << 40) + (1 << 30);
+        }
+        let page = CachedPage::new(Page::Leaf(expected.clone()));
+        assert!(matches!(page, CachedPage::Packed(_)));
+        assert_eq!(read_all(&page), expected);
     }
 
     #[test]

@@ -1134,11 +1134,47 @@ mod test {
         CopyEncoder, CopyTextOptions, DataRowEncoder, FieldFormat, FieldInfo,
     };
     use pgwire::api::stmt::StoredStatement;
+    use pgwire::messages::data::DataRow;
     use pgwire::messages::extendedquery::Bind;
 
     use super::*;
     use crate::SqlPlan;
     use crate::postgres::handler::PgSqlPlan;
+
+    fn encode_batch<E: Encoder + Unpin>(
+        pg_schema: Arc<Vec<FieldInfo>>,
+        record_batch: RecordBatch,
+        encoder: E,
+    ) -> PgWireResult<Vec<E::Item>> {
+        let schema = record_batch.schema.clone();
+        let row_stream = RecordBatchRowStream::new(
+            pg_schema,
+            schema,
+            stream::once(async { Ok(record_batch) }),
+            encoder,
+        );
+        futures::executor::block_on(row_stream.into_future())
+            .0
+            .unwrap()
+    }
+
+    /// Decodes the text-format fields of a data row: an i32 BE length, -1 for
+    /// NULL, followed by that many bytes.
+    fn text_fields(row: &DataRow) -> Vec<Option<String>> {
+        let mut data = &row.data[..];
+        (0..row.field_count)
+            .map(|_| {
+                let len = i32::from_be_bytes(data[..4].try_into().unwrap());
+                data = &data[4..];
+                if len < 0 {
+                    return None;
+                }
+                let (value, rest) = data.split_at(len as usize);
+                data = rest;
+                Some(String::from_utf8(value.to_vec()).unwrap())
+            })
+            .collect()
+    }
 
     #[test]
     fn test_null_array_maps_to_text_array() {
@@ -1558,27 +1594,74 @@ mod test {
         let record_batch =
             RecordBatch::new(Arc::new(arrow_schema.try_into().unwrap()), values).unwrap();
 
-        let schema = record_batch.schema.clone();
-        let pg_schema_ref = Arc::new(pg_schema);
+        let pg_schema = Arc::new(pg_schema);
+        let rows = encode_batch(
+            pg_schema.clone(),
+            record_batch,
+            DataRowEncoder::new(pg_schema.clone()),
+        )
+        .unwrap();
+        for row in &rows {
+            assert_eq!(row.field_count, pg_schema.len() as i16);
+        }
+        let rows = rows.iter().map(text_fields).collect::<Vec<_>>();
 
-        let encoder = DataRowEncoder::new(pg_schema_ref.clone());
-
-        let row_stream = RecordBatchRowStream::new(
-            pg_schema_ref.clone(),
-            schema,
-            stream::once(async { Ok(record_batch) }),
-            encoder,
-        );
-
-        let rows: Vec<_> = futures::executor::block_on(
-            row_stream
-                .filter_map(|x: PgWireResult<_>| async move { x.ok() })
-                .flat_map(stream::iter)
-                .collect::<Vec<_>>(),
-        );
+        // The PostgreSQL text form of each column, one entry per row. The
+        // encoder writes `e38` for `e+38` and keeps trailing zeros in
+        // fractions (`.000000`, `.001000`, `1.0`), which PostgreSQL trims;
+        // both parse to the same values.
+        let expected: [[Option<&str>; 3]; 24] = [
+            [None, None, None],
+            [Some("t"), Some("f"), None],
+            [Some("255"), Some("0"), None],
+            [Some("65535"), Some("0"), None],
+            [Some("4294967295"), Some("0"), None],
+            [Some("18446744073709551615"), Some("0"), None],
+            [Some("127"), Some("-128"), None],
+            [Some("32767"), Some("-32768"), None],
+            [Some("2147483647"), Some("-2147483648"), None],
+            [
+                Some("9223372036854775807"),
+                Some("-9223372036854775808"),
+                None,
+            ],
+            [None, Some("3.4028235e38"), Some("-3.4028235e38")],
+            [
+                None,
+                Some("1.7976931348623157e308"),
+                Some("-1.7976931348623157e308"),
+            ],
+            [None, Some("hello"), Some("greptime")],
+            [None, Some("\\x68656c6c6f"), Some("\\x776f726c64")],
+            [Some("1972-09-28"), None, Some("1970-01-02")],
+            [Some("00:16:41.000000"), None, Some("00:00:01.000000")],
+            [
+                Some("1970-01-12 13:46:41.000000"),
+                None,
+                Some("1970-01-01 00:00:01.000000"),
+            ],
+            [Some("1 mon"), None, Some("2 mons")],
+            [
+                Some("1 day 00:00:00.001000"),
+                None,
+                Some("2 days 00:00:00.002000"),
+            ],
+            [Some("1 mon 1 day"), None, Some("2 mons 2 days")],
+            [Some("{1,NULL,2}"), None, Some("{-1,NULL,-2}")],
+            [Some("{1.0,NULL,2.0}"), None, Some("{-1.0,NULL,-2.0}")],
+            [Some("{a,NULL,b}"), None, Some("{c,NULL,d}")],
+            // PostgreSQL would double-quote these elements since they contain
+            // a space.
+            [
+                Some("{1970-01-01 00:00:01.000000,NULL,1970-01-01 00:00:02.000000}"),
+                None,
+                Some("{1970-01-01 00:00:03.000000,NULL,1970-01-01 00:00:04.000000}"),
+            ],
+        ];
         assert_eq!(rows.len(), 3);
-        for row in rows {
-            assert_eq!(row.field_count, pg_schema_ref.len() as i16);
+        for (j, expected) in expected.into_iter().enumerate() {
+            let actual = rows.iter().map(|row| row[j].as_deref()).collect::<Vec<_>>();
+            assert_eq!(actual, expected, "{}", pg_schema[j].name());
         }
     }
 
@@ -1587,7 +1670,6 @@ mod test {
         use datatypes::types::{StructField, StructType};
         use datatypes::value::{ListValue, StructValue};
         use datatypes::vectors::Helper;
-        use pgwire::messages::data::DataRow;
 
         // struct type: {a: int32, b: float64}
         let fields = vec![
@@ -1619,7 +1701,7 @@ mod test {
             list_type.clone(),
             true,
         )]));
-        let record_batch = RecordBatch::new(schema.clone(), vec![vector]).unwrap();
+        let record_batch = RecordBatch::new(schema, vec![vector]).unwrap();
 
         // The list-of-struct column is declared as a single json value.
         let pg_schema = Arc::new(vec![FieldInfo::new(
@@ -1631,34 +1713,20 @@ mod test {
         )]);
         assert_eq!(pg_schema[0].datatype(), &Type::JSON);
 
-        let encoder = DataRowEncoder::new(pg_schema.clone());
-        let row_stream = RecordBatchRowStream::new(
+        let data_rows = encode_batch(
             pg_schema.clone(),
-            schema,
-            stream::once(async { Ok(record_batch) }),
-            encoder,
-        );
-
-        let data_rows: Vec<DataRow> = futures::executor::block_on(
-            row_stream
-                .filter_map(|x: PgWireResult<_>| async move { x.ok() })
-                .flat_map(stream::iter)
-                .collect(),
-        );
+            record_batch,
+            DataRowEncoder::new(pg_schema),
+        )
+        .unwrap();
         assert_eq!(data_rows.len(), 3);
-
-        // Decode text-format fields: [i32 BE length][bytes], -1 for NULL.
-        let decoded: Vec<Option<String>> = data_rows
+        let decoded = data_rows
             .iter()
             .map(|row| {
                 assert_eq!(row.field_count, 1);
-                let len = i32::from_be_bytes(row.data[0..4].try_into().unwrap());
-                if len < 0 {
-                    return None;
-                }
-                Some(String::from_utf8(row.data[4..4 + len as usize].to_vec()).unwrap())
+                text_fields(row).pop().unwrap()
             })
-            .collect();
+            .collect::<Vec<_>>();
 
         // A NULL list row stays NULL.
         assert_eq!(decoded[2], None);
@@ -1689,7 +1757,6 @@ mod test {
             encode_native_histogram, native_histogram_column_schema, native_histogram_value_type,
         };
         use datatypes::vectors::Helper;
-        use pgwire::messages::data::DataRow;
 
         fn histogram_value(histogram: &Histogram) -> Value {
             let value_data = encode_native_histogram(histogram).unwrap();
@@ -1755,7 +1822,7 @@ mod test {
             native_histogram_value_type().clone(),
             true,
         )]));
-        let record_batch = RecordBatch::new(schema.clone(), vec![vector]).unwrap();
+        let record_batch = RecordBatch::new(schema, vec![vector]).unwrap();
 
         let pg_schema = Arc::new(vec![FieldInfo::new(
             "greptime_native_histogram".into(),
@@ -1765,34 +1832,20 @@ mod test {
             FieldFormat::Text,
         )]);
 
-        let encoder = DataRowEncoder::new(pg_schema.clone());
-        let row_stream = RecordBatchRowStream::new(
+        let data_rows = encode_batch(
             pg_schema.clone(),
-            schema,
-            stream::once(async { Ok(record_batch) }),
-            encoder,
-        );
-
-        let data_rows: Vec<DataRow> = futures::executor::block_on(
-            row_stream
-                .filter_map(|x: PgWireResult<_>| async move { x.ok() })
-                .flat_map(stream::iter)
-                .collect(),
-        );
+            record_batch,
+            DataRowEncoder::new(pg_schema),
+        )
+        .unwrap();
         assert_eq!(data_rows.len(), 3);
-
-        // Decode text-format fields: [i32 BE length][bytes], -1 for NULL.
-        let decoded: Vec<Option<String>> = data_rows
+        let decoded = data_rows
             .iter()
             .map(|row| {
                 assert_eq!(row.field_count, 1);
-                let len = i32::from_be_bytes(row.data[0..4].try_into().unwrap());
-                if len < 0 {
-                    return None;
-                }
-                Some(String::from_utf8(row.data[4..4 + len as usize].to_vec()).unwrap())
+                text_fields(row).pop().unwrap()
             })
-            .collect();
+            .collect::<Vec<_>>();
 
         // A NULL struct row stays NULL.
         assert_eq!(decoded[2], None);
@@ -1889,20 +1942,15 @@ mod test {
         let schema = Arc::new(Schema::new(columns));
         let pg_schema =
             Arc::new(schema_to_pg(&schema, &Format::Individual(formats), None).unwrap());
-        let record_batch = RecordBatch::new(schema.clone(), values).unwrap();
-        let row_stream = RecordBatchRowStream::new(
+        let record_batch = RecordBatch::new(schema, values).unwrap();
+        let row = encode_batch(
             pg_schema.clone(),
-            schema,
-            stream::once(async { Ok(record_batch) }),
+            record_batch,
             DataRowEncoder::new(pg_schema),
-        );
-
-        let row = futures::executor::block_on(row_stream.into_future())
-            .0
-            .unwrap()
-            .unwrap()
-            .pop()
-            .unwrap();
+        )
+        .unwrap()
+        .pop()
+        .unwrap();
         assert_eq!(row.field_count, 8);
         assert_eq!(
             &row.data[..],
@@ -1948,20 +1996,15 @@ mod test {
 
         let schema = Arc::new(Schema::new(columns));
         let pg_schema = Arc::new(schema_to_pg(&schema, &Format::UnifiedBinary, None).unwrap());
-        let record_batch = RecordBatch::new(schema.clone(), values).unwrap();
-        let row_stream = RecordBatchRowStream::new(
+        let record_batch = RecordBatch::new(schema, values).unwrap();
+        let row = encode_batch(
             pg_schema.clone(),
-            schema,
-            stream::once(async { Ok(record_batch) }),
+            record_batch,
             DataRowEncoder::new(pg_schema),
-        );
-
-        let row = futures::executor::block_on(row_stream.into_future())
-            .0
-            .unwrap()
-            .unwrap()
-            .pop()
-            .unwrap();
+        )
+        .unwrap()
+        .pop()
+        .unwrap();
         assert_eq!(row.field_count, aliases.len() as i16);
         assert_eq!(
             &row.data[..],
@@ -1971,7 +2014,10 @@ mod test {
 
     #[test]
     fn test_encode_utf8_oid_alias_binary_errors() {
-        for value in ["unknown", "int4"] {
+        for (value, message) in [
+            ("unknown", "unknown regproc name: unknown"),
+            ("int4", "ambiguous regproc name: int4"),
+        ] {
             let mut column =
                 ColumnSchema::new("regproc", ConcreteDataType::string_datatype(), false);
             column.mut_metadata().insert(
@@ -1981,23 +2027,18 @@ mod test {
             let schema = Arc::new(Schema::new(vec![column]));
             let pg_schema = Arc::new(schema_to_pg(&schema, &Format::UnifiedBinary, None).unwrap());
             let record_batch = RecordBatch::new(
-                schema.clone(),
+                schema,
                 vec![Arc::new(StringVector::from(vec![Some(value)])) as VectorRef],
             )
             .unwrap();
-            let row_stream = RecordBatchRowStream::new(
-                pg_schema.clone(),
-                schema,
-                stream::once(async { Ok(record_batch) }),
-                DataRowEncoder::new(pg_schema),
-            );
 
-            assert!(
-                futures::executor::block_on(row_stream.into_future())
-                    .0
-                    .unwrap()
-                    .is_err()
-            );
+            let err = encode_batch(
+                pg_schema.clone(),
+                record_batch,
+                DataRowEncoder::new(pg_schema),
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains(message), "{value}: {err}");
         }
     }
 
@@ -2011,23 +2052,19 @@ mod test {
         let schema = Arc::new(Schema::new(vec![column]));
         let pg_schema = Arc::new(schema_to_pg(&schema, &Format::UnifiedBinary, None).unwrap());
         let record_batch = RecordBatch::new(
-            schema.clone(),
+            schema,
             vec![Arc::new(StringVector::from(vec![Some("unknown")])) as VectorRef],
         )
         .unwrap();
-        let row_stream = RecordBatchRowStream::new(
-            pg_schema.clone(),
-            schema,
-            stream::once(async { Ok(record_batch) }),
-            CopyEncoder::new_text(pg_schema, CopyTextOptions::default()),
-        );
 
-        let row = futures::executor::block_on(row_stream.into_future())
-            .0
-            .unwrap()
-            .unwrap()
-            .pop()
-            .unwrap();
+        let row = encode_batch(
+            pg_schema.clone(),
+            record_batch,
+            CopyEncoder::new_text(pg_schema, CopyTextOptions::default()),
+        )
+        .unwrap()
+        .pop()
+        .unwrap();
         assert_eq!(row.data.as_ref(), b"unknown\n");
     }
 
