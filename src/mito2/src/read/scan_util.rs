@@ -1854,30 +1854,28 @@ impl FlatFileRanges {
     /// Count eligible groups and project fallback rows through the ordinary mapper.
     pub(crate) fn into_dictionary_stream<'a>(
         self,
-        ctx: &'a Arc<StreamContext>,
+        ctx: &'a StreamContext,
         metrics: &'a PartitionMetrics,
         path: &'a [String],
     ) -> impl Stream<Item = Result<DictionaryCountBatch>> + 'a {
-        scan_file_ranges(
-            self,
-            ctx.clone(),
-            metrics.clone(),
-            ctx.input.append_mode,
-            Some(DictionaryOutput {
-                path,
-                emit: DictionaryCountBatch::Counts,
-            }),
-            move |batch| {
-                let start = Instant::now();
-                let rows = ctx
-                    .input
-                    .mapper
-                    .convert(&batch, &ctx.input.cache_strategy)
-                    .context(crate::error::RecordBatchSnafu)?;
-                metrics.inc_convert_batch_cost(start.elapsed());
-                Ok(DictionaryCountBatch::Rows(rows.into_df_record_batch()))
-            },
-        )
+        try_stream! {
+            let mut scan = FileRangeScan::new(self, ctx, metrics);
+            while let Some((range, mut first)) = scan.next_range() {
+                if let Some(counts) = scan.try_count(&range, path, &mut first).await? {
+                    yield DictionaryCountBatch::Counts(counts);
+                    continue;
+                }
+                for await batch in scan.rows(&range, first, ctx.input.append_mode) {
+                    let batch = batch?;
+                    let start = Instant::now();
+                    let rows = ctx.input.mapper.convert(&batch, &ctx.input.cache_strategy)
+                        .context(crate::error::RecordBatchSnafu)?;
+                    metrics.inc_convert_batch_cost(start.elapsed());
+                    yield DictionaryCountBatch::Rows(rows.into_df_record_batch());
+                }
+            }
+            scan.finish();
+        }
     }
 
     /// Reads the ranges. `pre_merge_last_row` allows a `LastRow { after_merge: false }`
@@ -1888,14 +1886,15 @@ impl FlatFileRanges {
         part_metrics: PartitionMetrics,
         pre_merge_last_row: bool,
     ) -> BoxedRecordBatchStream {
-        Box::pin(scan_file_ranges(
-            self,
-            stream_ctx,
-            part_metrics,
-            pre_merge_last_row,
-            None,
-            Ok,
-        ))
+        Box::pin(try_stream! {
+            let mut scan = FileRangeScan::new(self, &stream_ctx, &part_metrics);
+            while let Some((range, first)) = scan.next_range() {
+                for await batch in scan.rows(&range, first, pre_merge_last_row) {
+                    yield batch?;
+                }
+            }
+            scan.finish();
+        })
     }
 }
 
@@ -2052,70 +2051,93 @@ pub fn build_flat_file_range_scan_stream(
     .into_stream(stream_ctx, part_metrics, pre_merge_last_row)
 }
 
-/// Row-only scans need neither a count variant nor a conversion of their batches.
-struct DictionaryOutput<'a, T> {
-    path: &'a [String],
-    emit: fn(DictionaryCounts) -> T,
+/// Read-ahead and metrics shared by all row groups in one file scan.
+struct FileRangeScan<'a> {
+    ctx: &'a StreamContext,
+    metrics: &'a PartitionMetrics,
+    ranges: smallvec::IntoIter<[FileRange; 2]>,
+    read_type: &'static str,
+    per_file_metrics: Option<HashMap<RegionFileId, FileScanMetrics>>,
+    next: usize,
+    ahead: Option<ReadAhead>,
+    reader: ReaderMetrics,
 }
 
-#[tracing::instrument(skip_all, fields(read_type = files.read_type, range_count = files.ranges.len()))]
-fn scan_file_ranges<T>(
-    files: FlatFileRanges,
-    stream_ctx: Arc<StreamContext>,
-    part_metrics: PartitionMetrics,
-    pre_merge_last_row: bool,
-    dictionary: Option<DictionaryOutput<'_, T>>,
-    emit_rows: impl Fn(RecordBatch) -> Result<T>,
-) -> impl Stream<Item = Result<T>> {
-    let FlatFileRanges {
-        ranges,
-        read_type,
-        mut per_file_metrics,
-    } = files;
-    try_stream! {
-        let fetch_metrics = if part_metrics.explain_verbose() {
-            Some(Arc::new(ParquetFetchMetrics::default()))
-        } else {
-            None
-        };
-        let reader_metrics = &mut ReaderMetrics {
-            fetch_metrics: fetch_metrics.clone(),
+impl<'a> FileRangeScan<'a> {
+    #[tracing::instrument(skip_all, fields(read_type = files.read_type, range_count = files.ranges.len()))]
+    fn new(files: FlatFileRanges, ctx: &'a StreamContext, metrics: &'a PartitionMetrics) -> Self {
+        let ahead =
+            (files.ranges.len() > 1 && read_ahead_enabled(&ctx.input)).then(ReadAhead::default);
+        let reader = ReaderMetrics {
+            fetch_metrics: metrics
+                .explain_verbose()
+                .then(|| Arc::new(ParquetFetchMetrics::default())),
             ..Default::default()
         };
-        let mut ranges = ranges;
-        let mut read_ahead = (ranges.len() > 1 && read_ahead_enabled(&stream_ctx.input))
-            .then(ReadAhead::default);
-        for i in 0..ranges.len() {
-            let mut prefetched = ranges[i].take_prefetched();
-            if let Some(read_ahead) = read_ahead.as_mut() {
-                prefetched = read_ahead.take(i as u64).or(prefetched);
-                for (j, next) in ranges.iter().enumerate().skip(i + 1).take(MAX_ROW_GROUPS) {
-                    if !read_ahead.try_read(j as u64, next) {
-                        break;
-                    }
+        Self {
+            ctx,
+            metrics,
+            ranges: files.ranges.into_iter(),
+            read_type: files.read_type,
+            per_file_metrics: files.per_file_metrics,
+            next: 0,
+            ahead,
+            reader,
+        }
+    }
+
+    fn next_range(&mut self) -> Option<(FileRange, Option<FirstFetch>)> {
+        let i = self.next;
+        let mut range = self.ranges.next()?;
+        self.next += 1;
+        let mut prefetched = range.take_prefetched();
+        if let Some(ahead) = &mut self.ahead {
+            prefetched = ahead.take(i as u64).or(prefetched);
+            for (offset, next) in self
+                .ranges
+                .as_slice()
+                .iter()
+                .take(MAX_ROW_GROUPS)
+                .enumerate()
+            {
+                if !ahead.try_read((self.next + offset) as u64, next) {
+                    break;
                 }
             }
-            let range = &ranges[i];
-            let mut prefetched = prefetched.map(FirstFetch::Ahead);
-            if let Some(output) = &dictionary {
-                let start = Instant::now();
-                let counts = range.dictionary_counts(output.path, fetch_metrics.as_deref(), &mut prefetched).await?;
-                let elapsed = start.elapsed();
-                reader_metrics.scan_cost += elapsed;
-                if let Some(counts) = counts {
-                    let rows = counts.iter().map(|(_, n)| *n as usize).sum::<usize>();
-                    reader_metrics.num_rows += rows;
-                    reader_metrics.num_batches += 1;
-                    if let Some(files) = &mut per_file_metrics {
-                        let file = files.entry(range.file_handle().file_id()).or_default();
-                        file.num_rows += rows;
-                        file.num_ranges += 1;
-                        file.scan_cost += elapsed;
-                    }
-                    yield (output.emit)(counts);
-                    continue;
-                }
-            }
+        }
+        Some((range, prefetched.map(FirstFetch::Ahead)))
+    }
+
+    /// On a miss, `first` carries the probe's bytes and reservation into `rows`.
+    async fn try_count(
+        &mut self,
+        range: &FileRange,
+        path: &[String],
+        first: &mut Option<FirstFetch>,
+    ) -> Result<Option<DictionaryCounts>> {
+        let start = Instant::now();
+        let counts = range
+            .dictionary_counts(path, self.reader.fetch_metrics.as_deref(), first)
+            .await?;
+        let elapsed = start.elapsed();
+        self.reader.scan_cost += elapsed;
+        if let Some(counts) = &counts {
+            let rows = counts.iter().map(|(_, n)| *n as usize).sum::<usize>();
+            self.reader.num_rows += rows;
+            self.reader.num_batches += 1;
+            self.record_range(range, rows, Duration::ZERO, elapsed);
+        }
+        Ok(counts)
+    }
+
+    fn rows(
+        &mut self,
+        range: &FileRange,
+        prefetched: Option<FirstFetch>,
+        pre_merge_last_row: bool,
+    ) -> impl Stream<Item = Result<RecordBatch>> {
+        let stream_ctx = self.ctx;
+        try_stream! {
             let build_reader_start = Instant::now();
             let Some(mut reader) = range
                 .flat_reader_with_prefetched(
@@ -2127,15 +2149,15 @@ fn scan_file_ranges<T>(
                         }
                         _ => None,
                     },
-                    fetch_metrics.as_deref(),
+                    self.reader.fetch_metrics.as_deref(),
                     prefetched,
                 )
                 .await?
             else {
-                continue;
+                return;
             };
             let build_cost = build_reader_start.elapsed();
-            part_metrics.inc_build_reader_cost(build_cost);
+            self.metrics.inc_build_reader_cost(build_cost);
 
             let file_sequence_trusted = range
                 .file_handle()
@@ -2144,30 +2166,28 @@ fn scan_file_ranges<T>(
             while let Some(batch) = next_aligned_file_batch(
                 range, &mut reader, stream_ctx.input.sequence_range, file_sequence_trusted,
             ).await? {
-                yield emit_rows(batch)?;
+                yield batch;
             }
-
             let prune_metrics = reader.metrics();
-
-            // Update per-file metrics if tracking is enabled
-            if let Some(file_metrics_map) = per_file_metrics.as_mut() {
-                let file_id = range.file_handle().file_id();
-                let file_metrics = file_metrics_map
-                    .entry(file_id)
-                    .or_insert_with(FileScanMetrics::default);
-
-                file_metrics.num_ranges += 1;
-                file_metrics.num_rows += prune_metrics.num_rows;
-                file_metrics.build_reader_cost += build_cost;
-                file_metrics.scan_cost += prune_metrics.scan_cost;
-            }
-
-            reader_metrics.merge_from(&prune_metrics);
+            self.record_range(range, prune_metrics.num_rows, build_cost, prune_metrics.scan_cost);
+            self.reader.merge_from(&prune_metrics);
         }
+    }
 
-        // Reports metrics.
-        reader_metrics.observe_rows(read_type);
-        part_metrics.merge_reader_metrics(reader_metrics, per_file_metrics.as_ref());
+    fn record_range(&mut self, range: &FileRange, rows: usize, build: Duration, scan: Duration) {
+        if let Some(files) = &mut self.per_file_metrics {
+            let file = files.entry(range.file_handle().file_id()).or_default();
+            file.num_ranges += 1;
+            file.num_rows += rows;
+            file.build_reader_cost += build;
+            file.scan_cost += scan;
+        }
+    }
+
+    fn finish(self) {
+        self.reader.observe_rows(self.read_type);
+        self.metrics
+            .merge_reader_metrics(&self.reader, self.per_file_metrics.as_ref());
     }
 }
 
