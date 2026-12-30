@@ -14,6 +14,10 @@
 
 use super::*;
 
+async fn unpersisted_bytes(store: &ObjectStoreLogStore) -> i64 {
+    inspect_actor(store, |actor| actor.unpersisted_bytes() as i64).await
+}
+
 fn queue_gauges() -> QueueGauges {
     QueueGauges {
         creates_in_flight: METRIC_OBJECT_STORE_WAL_CREATES_IN_FLIGHT.get(),

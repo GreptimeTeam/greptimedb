@@ -14,6 +14,20 @@
 
 use super::*;
 
+async fn keys(object_store: &ObjectStore) -> Vec<String> {
+    let mut keys = object_store
+        .list_with(&format!("{PREFIX}/"))
+        .recursive(true)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|entry| entry.metadata().is_file())
+        .map(|entry| entry.path().to_string())
+        .collect::<Vec<_>>();
+    keys.sort_unstable();
+    keys
+}
+
 #[tokio::test]
 async fn test_store_rejects_invalid_config() {
     let _serialized = SERIALIZED.lock().await;

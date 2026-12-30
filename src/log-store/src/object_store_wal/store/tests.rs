@@ -68,7 +68,7 @@ const MAX_IN_FLIGHT_CREATES: usize = DEFAULT_LIMITS.creates;
 
 const MAX_SEALED_BATCHES: usize = DEFAULT_LIMITS.sealed_batches;
 
-/// Held by every test of the module: the metrics of the store are
+/// Held by every test that opens a store: the metrics of the store are
 /// process-wide, so tests running in one process would otherwise move the
 /// counters and gauges that another test asserts on.
 static SERIALIZED: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -381,20 +381,6 @@ impl oio::Write for LosingWriter {
     }
 }
 
-async fn keys(object_store: &ObjectStore) -> Vec<String> {
-    let mut keys = object_store
-        .list_with(&format!("{PREFIX}/"))
-        .recursive(true)
-        .await
-        .unwrap()
-        .into_iter()
-        .filter(|entry| entry.metadata().is_file())
-        .map(|entry| entry.path().to_string())
-        .collect::<Vec<_>>();
-    keys.sort_unstable();
-    keys
-}
-
 async fn put_records(object_store: &ObjectStore, object_seq: u64, records: &[Record]) {
     let io = ObjectStoreIo::new(object_store.clone(), PREFIX).unwrap();
     put_fixture(&io, object_seq, records).await;
@@ -576,10 +562,6 @@ async fn open_intercepting_commands() -> (Arc<ObjectStoreLogStore>, mpsc::Receiv
     (store, command_rx)
 }
 
-fn listing(objects: Vec<ListedObject>) -> impl Stream<Item = Result<ListedObject>> {
-    futures::stream::iter(objects.into_iter().map(Ok))
-}
-
 async fn read_entries(
     store: &ObjectStoreLogStore,
     region_id: RegionId,
@@ -657,31 +639,6 @@ async fn write_corrupted_segment(object_store: &ObjectStore) -> (String, Vec<Foo
     (path, footer)
 }
 
-/// The entries of region 1 that [`put_object_per_entry`] wrote to the
-/// objects `object_seqs`.
-fn object_entries(object_seqs: impl IntoIterator<Item = u64>) -> Vec<Entry> {
-    object_seqs
-        .into_iter()
-        .map(|object_seq| {
-            let entry_id = object_seq + 1;
-            Entry::Naive(NaiveEntry {
-                provider: provider(region(1)),
-                region_id: region(1),
-                entry_id,
-                data: format!("e{entry_id}").into_bytes(),
-            })
-        })
-        .collect()
-}
-
-/// Writes objects 0 to `objects - 1`, object `n` with entry `n + 1` of
-/// region 1.
-async fn put_object_per_entry(object_store: &ObjectStore, objects: u64) {
-    for object_seq in 0..objects {
-        put_object(object_store, object_seq, region(1), &[object_seq + 1]).await;
-    }
-}
-
 /// Polls until `settled` holds.
 async fn wait_until(settled: impl Fn() -> bool) {
     let deadline = Instant::now() + WAIT;
@@ -734,10 +691,6 @@ async fn block_next_encoding(
     })
     .await;
     (running, finish_tx)
-}
-
-async fn unpersisted_bytes(store: &ObjectStoreLogStore) -> i64 {
-    inspect_actor(store, |actor| actor.unpersisted_bytes() as i64).await
 }
 
 /// Starts `stop` and waits until it has set the stopped flag.

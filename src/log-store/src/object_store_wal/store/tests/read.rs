@@ -14,6 +14,31 @@
 
 use super::*;
 
+/// The entries of region 1 that [`put_object_per_entry`] wrote to the
+/// objects `object_seqs`.
+fn object_entries(object_seqs: impl IntoIterator<Item = u64>) -> Vec<Entry> {
+    object_seqs
+        .into_iter()
+        .map(|object_seq| {
+            let entry_id = object_seq + 1;
+            Entry::Naive(NaiveEntry {
+                provider: provider(region(1)),
+                region_id: region(1),
+                entry_id,
+                data: format!("e{entry_id}").into_bytes(),
+            })
+        })
+        .collect()
+}
+
+/// Writes objects 0 to `objects - 1`, object `n` with entry `n + 1` of
+/// region 1.
+async fn put_object_per_entry(object_store: &ObjectStore, objects: u64) {
+    for object_seq in 0..objects {
+        put_object(object_store, object_seq, region(1), &[object_seq + 1]).await;
+    }
+}
+
 #[tokio::test]
 async fn test_store_reads_only_region_segments_in_entry_order() {
     let _serialized = SERIALIZED.lock().await;

@@ -14,6 +14,10 @@
 
 use super::*;
 
+fn listing(objects: Vec<ListedObject>) -> impl Stream<Item = Result<ListedObject>> {
+    futures::stream::iter(objects.into_iter().map(Ok))
+}
+
 /// Rebuilds the catalog by decoding whole objects as a recovery oracle.
 async fn recover_by_decoding(io: &dyn WalObjectIo) -> Result<Recovered> {
     let mut objects = Vec::new();
