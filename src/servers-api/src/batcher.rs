@@ -54,7 +54,7 @@ pub fn pending_rows_batch_sync_enabled() -> bool {
 const WORKER_IDLE_TIMEOUT_MULTIPLIER: u32 = 3;
 
 /// How long a batching worker waits without submissions before it retires.
-pub(crate) fn worker_idle_timeout(flush_interval: Duration) -> Duration {
+fn worker_idle_timeout(flush_interval: Duration) -> Duration {
     flush_interval
         .checked_mul(WORKER_IDLE_TIMEOUT_MULTIPLIER)
         .unwrap_or(flush_interval)
@@ -63,7 +63,7 @@ pub(crate) fn worker_idle_timeout(flush_interval: Duration) -> Duration {
 /// Builds the response of an admitted submission. With `wait_for_flush` it
 /// returns after storage; otherwise the request is acknowledged at admission
 /// and the output carries the completion.
-pub(crate) async fn submission_output(
+async fn submission_output(
     total_rows: usize,
     completion: impl Future<Output = WriteProgress> + Send + 'static,
     progress: Option<Arc<session::write_progress::WriteProgress>>,
@@ -89,7 +89,7 @@ pub(crate) async fn submission_output(
 /// During shutdown a flush runs inline instead of waiting behind in-flight
 /// flushes, including when shutdown arrives while waiting; that also closes
 /// `rx` so the worker drains what was already admitted.
-pub(crate) async fn acquire_flush_permit<T>(
+async fn acquire_flush_permit<T>(
     limiter: &FlushLimiter,
     shutting_down: &mut bool,
     shutdown_rx: &mut broadcast::Receiver<()>,

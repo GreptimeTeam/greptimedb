@@ -870,7 +870,6 @@ mod tests {
         workers: Arc<PendingWorkers>,
         table: TableInfoRef,
         entered: mpsc::UnboundedReceiver<oneshot::Sender<()>>,
-        flush_limiter: FlushLimiter,
     }
 
     impl Drop for WorkerTest {
@@ -923,7 +922,6 @@ mod tests {
             let (tx, rx) = mpsc::channel(capacity);
             workers.get_or_insert_with(key.clone(), || tx.clone()).await;
             let (shutdown, _) = broadcast::channel(1);
-            let flush_limiter = FlushLimiter::try_new(max_flushes).unwrap();
             start_worker(
                 key,
                 tx.clone(),
@@ -931,7 +929,7 @@ mod tests {
                 rx,
                 shutdown.clone(),
                 TimingFlushPolicy::try_new(Duration::from_secs(3600), max_rows).unwrap(),
-                flush_limiter.clone(),
+                FlushLimiter::try_new(max_flushes).unwrap(),
                 inserter,
                 notifier,
                 idle_timeout,
@@ -942,7 +940,6 @@ mod tests {
                 workers,
                 table,
                 entered,
-                flush_limiter,
             }
         }
 
@@ -1218,22 +1215,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_idle_close_flushes_late_submission_under_the_limiter() {
-        // Long enough that the reservation below is taken before the idle close.
-        let mut worker = WorkerTest::start(2, 1, 1, Duration::from_secs(1)).await;
-        let held = worker.flush_limiter.acquire().await.unwrap();
-        // A send permit taken before the idle close can still deliver afterwards.
+    async fn test_idle_worker_stays_open_while_a_send_is_reserved() {
+        let idle_timeout = Duration::from_secs(1);
+        let mut worker = WorkerTest::start(1, 1, 1, idle_timeout).await;
         let reserved = worker.tx.reserve().await.unwrap();
-        timeout(WORKER_TIMEOUT, worker.tx.closed()).await.unwrap();
+        tokio::time::sleep(idle_timeout + idle_timeout / 2).await;
+        assert!(
+            !worker.tx.is_closed(),
+            "worker retired while a send was reserved"
+        );
         let (command, response) = worker.command(1, false, worker.table.clone()).await;
         reserved.send(command);
-        assert!(
-            timeout(Duration::from_millis(300), worker.entered.recv())
-                .await
-                .is_err(),
-            "the final flush of an idle worker bypassed the flush limiter"
-        );
-        drop(held);
         worker.entered().await.send(()).unwrap();
         timeout(WORKER_TIMEOUT, response)
             .await

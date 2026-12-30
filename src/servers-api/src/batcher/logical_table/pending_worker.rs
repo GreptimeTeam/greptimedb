@@ -207,7 +207,9 @@ pub(crate) fn start_worker(
             }
         }
 
-        remove_worker_if_same_channel(workers.as_ref(), &key, &worker_tx).await;
+        if workers.remove_if_same(&key, &worker_tx).await {
+            PENDING_WORKERS.set(workers.len().await as i64);
+        }
     })
 }
 
@@ -238,19 +240,6 @@ async fn dispatch_flush(
             });
         }
         None => flush_task.await,
-    }
-}
-
-pub(in crate::batcher::logical_table) async fn remove_worker_if_same_channel(
-    workers: &WorkerRegistry<BatchKey, WorkerCommand>,
-    key: &BatchKey,
-    worker_tx: &mpsc::Sender<WorkerCommand>,
-) -> bool {
-    if workers.remove_if_same(key, worker_tx).await {
-        PENDING_WORKERS.set(workers.len().await as i64);
-        true
-    } else {
-        false
     }
 }
 
@@ -321,8 +310,8 @@ mod tests {
     use crate::batcher::logical_table::BatchKey;
     use crate::batcher::logical_table::batch_convert::TableBatch;
     use crate::batcher::logical_table::pending_worker::{
-        FlushWaiter, PendingBatch, WorkerCommand, drain_batch, remove_worker_if_same_channel,
-        should_close_worker_on_idle_timeout, start_worker,
+        FlushWaiter, PendingBatch, WorkerCommand, drain_batch, should_close_worker_on_idle_timeout,
+        start_worker,
     };
     use crate::batcher::logical_table::test_util::{
         ConcurrentMockNodeManager, mock_aligned_tag_batch,
@@ -448,44 +437,6 @@ mod tests {
         assert_eq!(43, pending_batch.tables[&43].table_id);
         assert_eq!("cpu", pending_batch.tables[&42].table_name);
         assert_eq!("cpu", pending_batch.tables[&43].table_name);
-    }
-
-    #[tokio::test]
-    async fn test_remove_worker_if_same_channel_removes_matching_entry() {
-        let workers = WorkerRegistry::new();
-        let key = BatchKey {
-            catalog: "greptime".to_string(),
-            schema: "public".to_string(),
-            physical_table: "phy".to_string(),
-            skip_wal: false,
-        };
-
-        let (tx, _rx) = mpsc::channel::<WorkerCommand>(1);
-        workers.get_or_insert_with(key.clone(), || tx.clone()).await;
-
-        assert!(remove_worker_if_same_channel(&workers, &key, &tx).await);
-        assert!(workers.is_empty().await);
-    }
-
-    #[tokio::test]
-    async fn test_remove_worker_if_same_channel_keeps_newer_entry() {
-        let workers = WorkerRegistry::new();
-        let key = BatchKey {
-            catalog: "greptime".to_string(),
-            schema: "public".to_string(),
-            physical_table: "phy".to_string(),
-            skip_wal: false,
-        };
-
-        let (stale_tx, _stale_rx) = mpsc::channel::<WorkerCommand>(1);
-        let (fresh_tx, _fresh_rx) = mpsc::channel::<WorkerCommand>(1);
-        workers
-            .get_or_insert_with(key.clone(), || fresh_tx.clone())
-            .await;
-
-        assert!(!remove_worker_if_same_channel(&workers, &key, &stale_tx).await);
-        assert!(workers.get(&key).await.is_some());
-        assert!(workers.get(&key).await.unwrap().same_channel(&fresh_tx));
     }
 
     #[test]

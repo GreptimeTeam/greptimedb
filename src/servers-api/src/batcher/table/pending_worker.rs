@@ -107,8 +107,7 @@ pub(in crate::batcher::table) fn start_worker(
                         }
                         None => {
                             if let Some(batch) = drain_batch(&mut pending, None) {
-                                // The flush detaches, as every in-flight flush does once the worker exits.
-                                let _ = dispatch_flush(batch, &mut shutting_down, &mut shutdown_rx, &mut rx, &flush_limiter, inserter.clone(), notifier.clone()).await;
+                                flush_batch(batch, inserter.clone(), notifier.clone()).await;
                             }
                             break;
                         }
@@ -116,9 +115,13 @@ pub(in crate::batcher::table) fn start_worker(
                 }
                 _ = pending.wait_flush() => drain_batch(&mut pending, Some(FlushTrigger::Deadline)),
                 _ = &mut idle_timer, if !closing => {
-                    if pending.is_empty() && rx.is_empty() && flushes.iter().all(JoinHandle::is_finished) {
-                        // Keep table identity while writes are in flight. Closing
-                        // still allows previously reserved sends to be received.
+                    // Keep table identity while writes are in flight. Holding the whole
+                    // channel excludes queued batches and reserved sends, so no batch of
+                    // the old definition can arrive after a replacement worker starts.
+                    if pending.is_empty()
+                        && flushes.iter().all(JoinHandle::is_finished)
+                        && let Ok(_reservation) = worker_tx.try_reserve_many(worker_tx.max_capacity())
+                    {
                         rx.close();
                         closing = true;
                     }
