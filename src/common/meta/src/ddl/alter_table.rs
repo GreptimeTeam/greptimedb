@@ -77,6 +77,9 @@ pub struct AlterTableProcedure {
     /// But we already validated it in the prepare step.
     new_table_info: Option<TableInfo>,
     /// A later failed attempt cannot rule out a write from an earlier attempt.
+    /// While this flag is `false`, we assume that an attempt with no successful
+    /// replies wrote nothing. A datanode could still have applied the ALTER
+    /// before its reply was lost.
     regions_may_have_changed: bool,
     /// The alter table executor.
     executor: AlterTableExecutor,
