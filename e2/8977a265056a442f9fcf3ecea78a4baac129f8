@@ -1,0 +1,51 @@
+src/datanode/src/region_server/scan_bounds.rs
+  s_c46c7c7f917381::t_cd1517333fc517 28,32,169-170,174,178,237-242,247,252
+  s_c46c7c7f917381::t_1dfae14a101fb5 253
+  s_c46c7c7f917381::t_f3c0c4c5049c94 171-173,243-246,248-251
+  s_c46c7c7f917381::t_241d5093b929dd 254
+src/servers-api/src/grpc.rs
+  s_c46c7c7f917381::t_a262a09032406b 28-29
+  s_4032a06b2dd919::t_50e75db9aec512 228-235
+src/servers-api/src/grpc/flight.rs
+  s_c46c7c7f917381::t_76993597546129 999,1001-1002
+  s_c46c7c7f917381::t_18b24e11dcdab6 893-907,909-910,939,964,1000
+  s_c46c7c7f917381::t_f3986a2b63a97a 30-31,456-457,479,564-567,569-572,589
+  s_c46c7c7f917381::t_a262a09032406b 76,89,135,144,158,165,189,195,204,218
+  s_c46c7c7f917381::t_240c7190fc7523 946,951-955,961-963,965
+  s_c46c7c7f917381::t_053fffac55bac4 947-950
+  s_c46c7c7f917381::t_6409140d5f58a5 52,450,568,891-892,911-914,923,928-932,936-938,940
+  s_c46c7c7f917381::t_832a2eda918699 244-245,695,861,872,885,890,941-945,956-960,966-976
+  s_c46c7c7f917381::t_91d768d79bab17 629-636
+  s_c46c7c7f917381::t_b372d0f84b09be 451-455,472-475,477-478,489-492,514-515,577-578,587-588,915-922,924-927,933-935
+src/servers-api/src/grpc/database.rs
+  s_c46c7c7f917381::t_5d3f904372a647 92,157
+src/frontend/src/instance/grpc.rs
+  s_c46c7c7f917381::t_f3986a2b63a97a 33,50,480-484
+src/frontend/src/instance.rs
+  s_c46c7c7f917381::t_b372d0f84b09be 3601-3608,3611-3612,3619-3620
+  s_c46c7c7f917381::t_6409140d5f58a5 3609-3610,3613-3618
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "e28977a265056a442f9fcf3ecea78a4baac129f8",
+  "prompts": {},
+  "sessions": {
+    "s_4032a06b2dd919": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c1c8-102f-7621-a32d-77fe1addd3b0",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    },
+    "s_c46c7c7f917381": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2bb49-02de-79f3-a7d9-13d226c38c38",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
