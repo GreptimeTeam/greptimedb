@@ -46,6 +46,7 @@ const CREATE_CPU: &str =
     ENGINE=metric WITH (on_physical_table='phy')";
 const ADD_AZ: &str = "ALTER TABLE cpu ADD COLUMN az STRING PRIMARY KEY";
 const ADD_DC: &str = "ALTER TABLE cpu ADD COLUMN dc STRING PRIMARY KEY";
+const ADD_RACK: &str = "ALTER TABLE cpu ADD COLUMN rack STRING PRIMARY KEY";
 
 fn assert_root_error_contains(err: &servers::error::Error, reason: &str) {
     let root = common_error::root_source(err).unwrap_or(err);
@@ -376,15 +377,12 @@ async fn test_retry_partial_alter() {
     let (result, ()) = tokio::join!(alter, recover);
     result.unwrap();
     table.assert_columns(5, &[("az", 3), ("dc", 4)]).await;
-    execute_sql(&fe, "ALTER TABLE cpu ADD COLUMN rack STRING PRIMARY KEY").await;
+    execute_sql(&fe, ADD_RACK).await;
     table.assert_columns(6, &[("dc", 4), ("rack", 5)]).await;
 }
 
-#[rstest]
-#[case::manual_cleanup(false)]
-#[case::reconciled(true)]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_retry_exhaustion_blocks_following_ddl(#[case] reconcile: bool) {
+async fn test_recover_after_retry_exhaustion() {
     let mut table = MetricTable::with_cpu_and_az("retry_exhaustion").await;
     let fe = table.cluster.fe_instance().clone();
     let offline = table.disconnect_leader(1).await;
@@ -420,20 +418,19 @@ async fn test_retry_exhaustion_blocks_following_ddl(#[case] reconcile: bool) {
     );
     let key = table_poison_key(table.id).to_string();
     let token = store.get_poison(&key).await.unwrap().unwrap();
-    let sql = "ALTER TABLE cpu ADD COLUMN rack STRING PRIMARY KEY";
-    if reconcile {
-        table.reconcile().await;
-        table.assert_columns(5, &[("dc", 4)]).await;
-        table
-            .assert_rejected_without_schema_change(sql, "poison")
-            .await;
-    } else {
-        // Simulate manual cleanup without first reconciling the regions.
-        store.delete_poison(key, token).await.unwrap();
-        table
-            .assert_rejected_without_schema_change(sql, "Inconsistent physical regions")
-            .await;
-    }
+
+    table
+        .assert_rejected_without_schema_change(ADD_RACK, "Inconsistent physical regions")
+        .await;
+    table.reconcile().await;
+    table.assert_columns(5, &[("dc", 4)]).await;
+    table
+        .assert_rejected_without_schema_change(ADD_RACK, "poison")
+        .await;
+
+    store.delete_poison(key, token).await.unwrap();
+    execute_sql(&fe, ADD_RACK).await;
+    table.assert_columns(6, &[("dc", 4), ("rack", 5)]).await;
 }
 
 #[rstest]
