@@ -1214,12 +1214,12 @@ async fn test_small_writes_share_parts_by_load() {
         memtables.push(memtable);
     }
 
-    let put = || put_request(rows_of(&schema, build_rows(0, 1)), false);
-    let requests = (0..8).map(|_| put()).collect();
+    let put = |num_rows| put_request(rows_of(&schema, build_rows(0, num_rows)), false);
+    let requests = (0..8).map(|_| put(50)).collect();
     let (mut writes, start) = queue_round(&engine, busy, requests).await;
     let region = engine.get_region(light).unwrap();
-    for _ in 0..2 {
-        writes.push(send_to_worker(&engine, &region, put()).await);
+    for _ in 0..8 {
+        writes.push(send_to_worker(&engine, &region, put(1)).await);
     }
     start.send(()).unwrap();
     for write in writes {
