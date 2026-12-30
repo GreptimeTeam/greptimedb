@@ -46,7 +46,8 @@ use crate::function_registry::FunctionRegistry;
 /// contains an exact match of the term, following these rules:
 /// 1. Exact substring match found (case-sensitive)
 /// 2. For ASCII-only terms, adjacent ASCII word characters block the match
-/// 3. For Han-containing terms, contiguous substring match is sufficient
+/// 3. For other terms without Han characters, adjacent non-Han letters or digits block the match
+/// 4. For Han-containing terms, contiguous substring match is sufficient
 ///
 /// # Examples
 /// ```
@@ -209,7 +210,8 @@ impl Function for MatchesTermFunction {
 /// A term is considered matched when:
 /// 1. The exact sequence appears in the text
 /// 2. ASCII-only terms are not adjacent to ASCII word characters
-/// 3. Han-containing terms match as contiguous substrings
+/// 3. Other terms without Han characters are not adjacent to non-Han letters or digits
+/// 4. Han-containing terms match as contiguous substrings
 ///
 /// # Examples
 /// ```
@@ -267,7 +269,7 @@ fn boundary_ok(term_kind: TermKind, neighbor: Option<char>, term_has_other_bound
         TermKind::AsciiLike => !matches!(neighbor.map(classify_char), Some(CharClass::AsciiWord)),
         TermKind::UnicodeWord => !matches!(
             neighbor.map(classify_char),
-            Some(CharClass::AsciiWord | CharClass::UnicodeWord | CharClass::Han)
+            Some(CharClass::AsciiWord | CharClass::UnicodeWord)
         ),
         TermKind::HanContaining => true,
     }
@@ -399,8 +401,6 @@ mod tests {
     #[test]
     fn different_unicode_boundaries() {
         assert!(MatchesTermFinder::new("café").find("café>"));
-        assert!(!MatchesTermFinder::new("café").find("口café>"));
-        assert!(!MatchesTermFinder::new("café").find("café口"));
         assert!(!MatchesTermFinder::new("café").find("cafémore"));
         assert!(MatchesTermFinder::new("русский").find("русский!"));
         assert!(MatchesTermFinder::new("русский").find("русский！"));
@@ -428,6 +428,10 @@ mod tests {
         assert!(MatchesTermFinder::new("机号1888").find(text));
         assert!(MatchesTermFinder::new("农业").find("中国农业银行"));
         assert!(MatchesTermFinder::new("error").find("错误error日志"));
+        assert!(MatchesTermFinder::new("José").find("用户José登录"));
+        assert!(MatchesTermFinder::new("Ошибка").find("错误Ошибка日志"));
+        assert!(!MatchesTermFinder::new("José").find("用户Josée登录"));
+        assert!(!MatchesTermFinder::new("Ошибка").find("错误Ошибкая日志"));
     }
 
     #[test]

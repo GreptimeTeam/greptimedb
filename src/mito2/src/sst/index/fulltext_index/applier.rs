@@ -1590,6 +1590,7 @@ mod tests {
             ("a\u{212A}b", Predicate::LowerTerm("akb"), true),
             ("\u{130}stanbul", Predicate::LowerTerm("stanbul"), true),
             ("ΟΔΟΣ.x", Predicate::LowerTerm("οδοσ"), true),
+            ("错误Ошибка日志", Predicate::LowerTerm("ошибка"), true),
         ];
         for (text, predicate, has_probes) in cases.into_iter().chain(lowered_cases) {
             assert!(predicate.eval(text), "case doesn't match: {text:?}");
