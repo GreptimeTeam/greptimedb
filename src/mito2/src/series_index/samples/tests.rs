@@ -5843,6 +5843,17 @@ async fn concurrent_ipc_reads_share_cached_pages() {
         assert_eq!(expected_reads, reads.take().len());
         // One directory read loads the page with every sample, so the payload only hits it.
         let report = format!("{round:?}");
+        let json: serde_json::Value = serde_json::from_str(&report).unwrap();
+        let io = &json["metrics"]["narthex_metrics"];
+        assert_eq!(
+            io["counts"]["samples_store_ranges"].as_u64(),
+            (expected_reads == 1).then_some(1)
+        );
+        assert_eq!(
+            io["bytes"]["samples_store"].as_u64(),
+            (expected_reads == 1).then_some(bytes.len() as u64)
+        );
+        assert!(io["bytes"]["series_store"].is_null());
         let directory = group.root.payload.end().unwrap() - group.root.payload.offset;
         let fetched = format!("\"fetched\": {}", bytes.len() as u64 - directory);
         assert_eq!(expected_reads == 1, report.contains(&fetched), "{report}");
