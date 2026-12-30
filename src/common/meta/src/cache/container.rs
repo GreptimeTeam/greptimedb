@@ -240,6 +240,15 @@ where
         self.get_by_ref_with(key, self.initializer.clone()).await
     }
 
+    /// Returns the current cached value without loading a missing key.
+    pub async fn get_cached<Q>(&self, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+        Q: ToOwned<Owned = K> + Hash + Eq + ?Sized,
+    {
+        self.cached(key).await
+    }
+
     async fn cached<Q>(&self, key: &Q) -> Option<V>
     where
         K: Borrow<Q>,
@@ -445,6 +454,21 @@ mod tests {
         // Missing values are batch-local, so a subsequent request loads them again.
         assert_eq!(cache.get_many(&[3]).await.unwrap(), vec![None]);
         assert_eq!(batches.lock().unwrap().last().unwrap(), &vec![3]);
+    }
+
+    #[tokio::test]
+    async fn test_get_cached_never_loads() {
+        let loads = Arc::new(AtomicI32::new(0));
+        let counter = loads.clone();
+        let cache = batch_test_cache(Arc::new(move |&key| {
+            counter.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async move { Ok(Some(key)) })
+        }));
+        assert_eq!(cache.get_cached(&1).await, None);
+        assert_eq!(loads.load(Ordering::Relaxed), 0);
+        assert_eq!(cache.get(1).await.unwrap(), Some(1));
+        assert_eq!(cache.get_cached(&1).await, Some(1));
+        assert_eq!(loads.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]

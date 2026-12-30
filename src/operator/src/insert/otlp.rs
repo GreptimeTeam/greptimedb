@@ -43,6 +43,8 @@ use crate::insert::{
 use crate::req_convert::insert::{ImpureDefaultFiller, value_matches_type};
 
 pub struct MetricInsertPreflight {
+    /// Destination and backing table observations for this request only.
+    pub tables: insert::MetricTables,
     /// Rejections in batch order, then row order.
     pub rejections: Vec<Vec<Option<String>>>,
     /// Backing tables for existing or newly created logical metric-engine destinations.
@@ -87,7 +89,9 @@ impl Inserter {
         physical_table: &str,
     ) -> Result<MetricInsertPreflight> {
         let disabled = self.auto_create_disabled_reason(ctx)?;
-        let mut tables = AHashMap::new();
+        let mut tables = self
+            .lookup_metric_tables(insert::metric_table_names(ctx, batches.iter()))
+            .await?;
         let requested = insert::narthex_requested(ctx);
         let mut float_target = None;
         let mut histogram_target = None;
@@ -99,12 +103,6 @@ impl Inserter {
         let catalog = ctx.current_catalog();
         let schema = ctx.current_schema();
         for request in batches.iter() {
-            if !tables.contains_key(&request.table_name) {
-                let table = self
-                    .get_table(catalog, &schema, &request.table_name)
-                    .await?;
-                tables.insert(request.table_name.clone(), table);
-            }
             let mut kind = MetricPhysicalSchemaKind::ParquetBoth;
             let mut unit = self.auto_create_physical_table_timestamp_unit;
             let mut companion = false;
@@ -423,6 +421,7 @@ impl Inserter {
             }
         }
         Ok(MetricInsertPreflight {
+            tables,
             rejections,
             physical_tables,
         })

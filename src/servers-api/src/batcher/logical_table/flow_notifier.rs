@@ -46,16 +46,31 @@ pub(in crate::batcher::logical_table) fn extract_timestamps(
     timestamps.into()
 }
 
-pub(in crate::batcher::logical_table) fn enqueue_flow_notifications(
+pub(in crate::batcher::logical_table) async fn enqueue_flow_notifications(
     table_batches: Vec<TableBatch>,
+    successful: &[bool],
     tx: &FlowNotifier,
 ) {
-    for table_batch in table_batches {
+    for mut table_batch in table_batches {
+        if !tx.may_have_flow(table_batch.table_id).await {
+            continue;
+        }
+        table_batch
+            .batches
+            .retain(|batch| successful.get(batch.owner) == Some(&true));
+        if table_batch.batches.is_empty() {
+            continue;
+        }
         // An empty payload is not a drop, even if the queue is full.
         if table_batch.batches.iter().any(|batch| {
             let column = batch.batch.column(batch.timestamp_index);
             column.null_count() < column.len()
         }) {
+            table_batch.row_count = table_batch
+                .batches
+                .iter()
+                .map(|batch| batch.batch.num_rows())
+                .sum();
             tx.try_notify(table_batch.table_id, || extract_timestamps(&table_batch));
         }
     }
@@ -117,7 +132,7 @@ mod tests {
         assert_eq!(timestamps.inner().capacity(), size_of::<i64>());
     }
 
-    fn notify_flow_dirty_windows_after_flush(
+    async fn notify_flow_dirty_windows_after_flush(
         table_batches: Vec<TableBatch>,
         table_flownode_set_cache: TableFlownodeSetCacheRef,
         node_manager: NodeManagerRef,
@@ -127,8 +142,55 @@ mod tests {
             FLOW_NOTIFICATION_DROPPED.clone(),
         )
         .unwrap();
+        let tx = tx.with_cache(table_flownode_set_cache.clone());
         start_flow_notification_worker(rx, table_flownode_set_cache, node_manager);
-        enqueue_flow_notifications(table_batches, &tx);
+        enqueue_flow_notifications(table_batches, &[true], &tx).await;
+    }
+
+    #[tokio::test]
+    async fn test_warm_empty_tables_leave_queue_free_for_new_flow() {
+        use common_meta::kv_backend::memory::MemoryKvBackend;
+        use prometheus::{IntCounterVec, Opts};
+
+        let cache = Arc::new(new_table_flownode_set_cache(
+            "test".to_string(),
+            CacheBuilder::new(2048).build(),
+            Arc::new(MemoryKvBackend::default()),
+        ));
+        let dropped = IntCounterVec::new(
+            Opts::new("test_dropped", "Dropped notifications"),
+            &["reason"],
+        )
+        .unwrap();
+        let (tx, mut rx) = FlowNotifier::try_new(1, dropped.clone()).unwrap();
+        let tx = tx.with_cache(cache.clone());
+        let batch = mock_aligned_tag_batch("host", "host-1", 1000, 1.0);
+        let mut tables = Vec::new();
+        for table_id in 1..=1026 {
+            cache.get(table_id).await.unwrap();
+            tables.push(TableBatch {
+                table_name: format!("metric_{table_id}"),
+                table_id,
+                batches: vec![batch.clone()],
+                row_count: 1,
+            });
+        }
+        enqueue_flow_notifications(vec![tables.last().unwrap().clone()], &[true], &tx).await;
+        assert!(rx.is_empty());
+        cache
+            .invalidate(&[CacheIdent::CreateFlow(CreateFlow {
+                flow_id: 1,
+                source_table_ids: vec![1026],
+                partition_to_peer_mapping: vec![(0, Peer::default())],
+            })])
+            .await
+            .unwrap();
+        enqueue_flow_notifications(tables, &[true], &tx).await;
+        let notification = rx.try_recv().unwrap();
+        assert_eq!(notification.table_id, 1026);
+        assert_eq!(notification.timestamps, [1000]);
+        assert_eq!(dropped.with_label_values(&["full"]).get(), 0);
+        assert!(rx.is_empty());
     }
 
     #[tokio::test]
@@ -180,7 +242,7 @@ mod tests {
             },
         ];
 
-        notify_flow_dirty_windows_after_flush(table_batches, cache, node_manager);
+        notify_flow_dirty_windows_after_flush(table_batches, cache, node_manager).await;
 
         tokio::time::timeout(Duration::from_secs(1), range_started_rx)
             .await
@@ -217,7 +279,7 @@ mod tests {
             row_count: 2,
         }];
 
-        notify_flow_dirty_windows_after_flush(table_batches, cache, node_manager);
+        notify_flow_dirty_windows_after_flush(table_batches, cache, node_manager).await;
 
         let requests = tokio::time::timeout(Duration::from_secs(1), requests_rx.recv())
             .await

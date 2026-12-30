@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use arrow::array::{UInt32Array, UInt64Array};
 use arrow::compute::concat_batches;
-use arrow::datatypes::{DataType as ArrowDataType, Field, Schema as ArrowSchema};
+use arrow::datatypes::{DataType as ArrowDataType, Field, Schema as ArrowSchema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use common_query::prelude::{greptime_timestamp, greptime_value};
 use mito_codec::batch_modifier::{TagColumnInfo, modify_batch_sparse_with_tsids};
@@ -107,7 +107,7 @@ pub(in crate::batcher::logical_table) fn columns_taxonomy(
     name_to_ids: &HashMap<String, u32>,
     partition_columns: &HashSet<&str>,
 ) -> Result<(Vec<TagColumnInfo>, SmallVec<[usize; 3]>)> {
-    let mut tag_columns = Vec::new();
+    let mut tag_columns = Vec::with_capacity(batch_schema.fields().len().saturating_sub(2));
     let mut essential_column_indices =
         SmallVec::<[usize; 3]>::with_capacity(2 + partition_columns.len());
     // Placeholder for greptime_timestamp and greptime_value
@@ -222,20 +222,26 @@ pub(in crate::batcher::logical_table) fn transform_logical_batches_to_physical(
     let mut modify_elapsed = Duration::ZERO;
     let mut columns_taxonomy_elapsed = Duration::ZERO;
 
+    let mut cached_taxonomy: Option<(&SchemaRef, _)> = None;
     for table_batch in table_batches {
         let table_id = table_batch.table_id;
 
         for batch in &table_batch.batches {
             let batch = &batch.batch;
-            let batch_schema = batch.schema();
+            let batch_schema = batch.schema_ref();
             let start = Instant::now();
-            let (tag_columns, essential_col_indices) = columns_taxonomy(
-                &batch_schema,
-                &table_batch.table_name,
-                name_to_ids,
-                partition_columns_set,
-            )?;
-
+            let (_, (tag_columns, essential_col_indices)) = match cached_taxonomy.as_ref() {
+                Some(entry) if Arc::ptr_eq(entry.0, batch_schema) => entry,
+                _ => {
+                    let taxonomy = columns_taxonomy(
+                        batch_schema,
+                        &table_batch.table_name,
+                        name_to_ids,
+                        partition_columns_set,
+                    )?;
+                    cached_taxonomy.insert((batch_schema, taxonomy))
+                }
+            };
             columns_taxonomy_elapsed += start.elapsed();
             let (modified, tsids, _) = {
                 let start = Instant::now();
@@ -243,8 +249,8 @@ pub(in crate::batcher::logical_table) fn transform_logical_batches_to_physical(
                 let batch = modify_batch_sparse_with_tsids(
                     batch.clone(),
                     table_id,
-                    &tag_columns,
-                    &essential_col_indices,
+                    tag_columns,
+                    essential_col_indices,
                     tsid_hash,
                 )?;
                 modify_elapsed += start.elapsed();
@@ -519,18 +525,25 @@ mod tests {
         )
         .unwrap();
 
-        // Simulate the new loop logic in flush_batch_physical:
-        // Resolve taxonomy FOR EACH BATCH.
-        let (tag_columns2, indices2) =
-            columns_taxonomy(&batch2.schema(), "table", &name_to_ids, &partition_columns).unwrap();
-        let modified2 =
-            modify_batch_sparse(batch2, 123, &tag_columns2, &indices2, TsidHash::Fxhash).unwrap();
-
-        let (tag_columns3, indices3) =
-            columns_taxonomy(&batch3.schema(), "table", &name_to_ids, &partition_columns).unwrap();
-        let modified3 =
-            modify_batch_sparse(batch3, 123, &tag_columns3, &indices3, TsidHash::Fxhash).unwrap();
-
+        let table = TableBatch {
+            table_name: "table".to_string(),
+            table_id: 123,
+            batches: vec![
+                super::RecordBatchWithTsIdx::try_new(batch2, 0).unwrap(),
+                super::RecordBatchWithTsIdx::try_new(batch3, 0).unwrap(),
+            ],
+            row_count: 2,
+        };
+        let (modified, _) = transform_logical_batches_to_physical(
+            &[table],
+            &name_to_ids,
+            &partition_columns,
+            TsidHash::Fxhash,
+        )
+        .unwrap();
+        let [modified2, modified3] = modified.as_slice() else {
+            panic!("expected two batches")
+        };
         let pk2 = modified2
             .column(0)
             .as_any()
@@ -607,6 +620,57 @@ mod tests {
     }
 
     #[test]
+    fn test_shared_and_evolving_schemas_match_uncached_conversion() {
+        let host = mock_aligned_tag_batch("host", "a", 1000, 1.0);
+        let zone = mock_aligned_tag_batch("zone", "b", 2000, 2.0);
+        let tables = [
+            TableBatch {
+                table_name: "t1".to_string(),
+                table_id: 1,
+                batches: vec![host.clone(), host, zone],
+                row_count: 3,
+            },
+            TableBatch {
+                table_name: "t2".to_string(),
+                table_id: 2,
+                batches: vec![mock_aligned_tag_batch("rack", "c", 3000, 3.0)],
+                row_count: 1,
+            },
+        ];
+        let schema = |i: usize| tables[0].batches[i].batch.schema_ref();
+        assert!(Arc::ptr_eq(schema(0), schema(1)));
+        assert!(!Arc::ptr_eq(schema(1), schema(2)));
+        let ids = HashMap::from([("host".into(), 1), ("zone".into(), 2), ("rack".into(), 3)]);
+        let partitions = HashSet::from(["host"]);
+        let (actual, _) =
+            transform_logical_batches_to_physical(&tables, &ids, &partitions, TsidHash::Fxhash)
+                .unwrap();
+        let mut expected = Vec::new();
+        for table in tables {
+            for batch in table.batches {
+                let (tags, indices) = columns_taxonomy(
+                    batch.batch.schema_ref(),
+                    &table.table_name,
+                    &ids,
+                    &partitions,
+                )
+                .unwrap();
+                expected.push(
+                    modify_batch_sparse(
+                        batch.batch,
+                        table.table_id,
+                        &tags,
+                        &indices,
+                        TsidHash::Fxhash,
+                    )
+                    .unwrap(),
+                );
+            }
+        }
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
     fn test_transform_logical_batches_to_physical_multiple_batches() {
         let batch1 = mock_aligned_tag_batch("tag1", "v1", 1000, 1.0);
         let batch2 = mock_aligned_tag_batch("tag2", "v2", 2000, 2.0);
@@ -666,8 +730,7 @@ mod tests {
             },
         ];
 
-        // tag1 is missing from name_to_ids, causing batch1 to fail.
-        let name_to_ids = HashMap::from([("tag2".to_string(), 2)]);
+        let name_to_ids = HashMap::from([("tag1".to_string(), 1)]);
         let partition_columns = HashSet::new();
         let err = transform_logical_batches_to_physical(
             &table_batches,
@@ -677,6 +740,10 @@ mod tests {
         )
         .unwrap_err();
 
-        assert!(err.to_string().contains("tag1"));
+        assert!(
+            err.to_string()
+                .contains("Column 'tag2' from logical table 't2'"),
+            "{err}"
+        );
     }
 }

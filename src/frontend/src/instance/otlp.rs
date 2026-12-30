@@ -33,7 +33,7 @@ use common_error::ext::BoxedError;
 use common_telemetry::{tracing, warn};
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
-use operator::insert::{self, Inserter, admit_row_insert_batches, admit_write};
+use operator::insert::{Inserter, MetricTables, admit_row_insert_batches, admit_write};
 use otel_arrow_rust::proto::opentelemetry::collector::metrics::v1::ExportMetricsServiceRequest;
 use pipeline::{GreptimePipelineParams, PipelineWay};
 use servers_api::error::{self, AuthSnafu, Result as ServerResult};
@@ -323,10 +323,11 @@ impl OpenTelemetryProtocolHandler for Instance {
                     if other.is_empty() {
                         Ok(Output::new_with_affected_rows(0))
                     } else {
-                        self.handle_otlp_metric_row_inserts(
+                        self.handle_otlp_metric_row_inserts_with_tables(
                             RowInsertRequests { inserts: other },
                             confirmed.clone(),
                             &metric_ctx,
+                            Some(&preflight.tables),
                         )
                         .await
                     }
@@ -352,7 +353,12 @@ impl OpenTelemetryProtocolHandler for Instance {
                 .context(error::ExecuteGrpcQuerySnafu)?;
         } else {
             let output = self
-                .handle_otlp_metric_row_inserts(requests, ctx.clone(), &metric_ctx)
+                .handle_otlp_metric_row_inserts_with_tables(
+                    requests,
+                    ctx.clone(),
+                    &metric_ctx,
+                    Some(&preflight.tables),
+                )
                 .await?;
             outcome.write_cost = output.meta.cost;
         }
@@ -519,6 +525,17 @@ impl Instance {
         ctx: QueryContextRef,
         metric_ctx: &OtlpMetricCtx,
     ) -> ServerResult<Output> {
+        self.handle_otlp_metric_row_inserts_with_tables(requests, ctx, metric_ctx, None)
+            .await
+    }
+
+    async fn handle_otlp_metric_row_inserts_with_tables(
+        &self,
+        requests: RowInsertRequests,
+        ctx: QueryContextRef,
+        metric_ctx: &OtlpMetricCtx,
+        prefetched: Option<&MetricTables>,
+    ) -> ServerResult<Output> {
         let physical_table = physical_table_name(&ctx);
         if !metric_ctx.with_metric_engine {
             return self
@@ -539,16 +556,16 @@ impl Instance {
         else {
             return direct(requests).await;
         };
-        let scalars = async |requests: RowInsertRequests| {
-            if !self
-                .inserter
-                .can_batch_metric_rows(&requests, &ctx, physical_table)
-                .await
-                .map_err(BoxedError::new)
-                .context(error::ExecuteGrpcQuerySnafu)?
-            {
-                return direct(requests).await;
-            }
+        let (batched, direct_reqs) = self
+            .inserter
+            .partition_batchable_metric_rows(requests, &ctx, physical_table, prefetched)
+            .await
+            .map_err(BoxedError::new)
+            .context(error::ExecuteGrpcQuerySnafu)?;
+        if batched.inserts.is_empty() {
+            return direct(direct_reqs).await;
+        }
+        let submit = async |requests: RowInsertRequests| {
             let (mut output, cost) = batcher
                 .submit_output_with(requests, ctx.clone(), |mut requests| {
                     let ctx = ctx.clone();
@@ -563,28 +580,10 @@ impl Instance {
             output.meta.cost = cost as _;
             Ok(output)
         };
-        if !requests
-            .inserts
-            .iter()
-            .any(insert::is_native_histogram_row_insert_request)
-        {
-            return scalars(requests).await;
+        if direct_reqs.inserts.is_empty() {
+            return submit(batched).await;
         }
-        if requests
-            .inserts
-            .iter()
-            .all(insert::is_native_histogram_row_insert_request)
-        {
-            return direct(requests).await;
-        }
-        let (histogram, float) = requests
-            .inserts
-            .into_iter()
-            .partition(insert::is_native_histogram_row_insert_request);
-        let (left, right) = tokio::join!(
-            scalars(RowInsertRequests { inserts: float }),
-            direct(RowInsertRequests { inserts: histogram })
-        );
+        let (left, right) = tokio::join!(submit(batched), direct(direct_reqs));
         merge_metric_outputs(left, right).await
     }
 }

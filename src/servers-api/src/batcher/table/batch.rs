@@ -53,15 +53,17 @@ pub(in crate::batcher::table) async fn flush_batch(
                 FLUSH_ROWS.observe(batch.total_rows as f64);
             }
             if let Some(first) = batch.submissions.first() {
-                notifier.notify(
-                    first.table_info.clone(),
-                    batch
-                        .submissions
-                        .iter()
-                        .zip(&progress)
-                        .filter(|(_, result)| result.error.is_none())
-                        .map(|(pending, _)| &pending.batch),
-                );
+                notifier
+                    .notify(
+                        first.table_info.clone(),
+                        batch
+                            .submissions
+                            .iter()
+                            .zip(&progress)
+                            .filter(|(_, result)| result.error.is_none())
+                            .map(|(pending, _)| &pending.batch),
+                    )
+                    .await;
             }
             for (pending, result) in batch.submissions.into_iter().zip(progress) {
                 if let Some(counter) = pending.ctx.write_progress() {
