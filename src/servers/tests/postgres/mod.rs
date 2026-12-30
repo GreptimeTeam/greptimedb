@@ -422,6 +422,40 @@ async fn test_database_existence_is_checked_after_authentication_and_authorizati
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_startup_lowercase_timezone_invalid_returns_error() -> Result<()> {
+    common_telemetry::init_default_ut_logging();
+    let _ = install_default_crypto_provider();
+
+    let table = MemTable::default_numbers_table();
+    let mut server = create_postgres_server(table, false, Default::default(), None)?;
+    let listening = "127.0.0.1:0".parse::<SocketAddr>().unwrap();
+    server.start(listening).await.unwrap();
+    let port = server.bind_addr().unwrap().port();
+
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut startup = 196608i32.to_be_bytes().to_vec();
+    startup.extend_from_slice(
+        format!("user\0greptime\0database\0{DEFAULT_SCHEMA_NAME}\0timezone\0Invalid/Zone\0\0")
+            .as_bytes(),
+    );
+    stream
+        .write_all(&((startup.len() + 4) as i32).to_be_bytes())
+        .await
+        .unwrap();
+    stream.write_all(&startup).await.unwrap();
+
+    let mut header = [0; 5];
+    stream.read_exact(&mut header).await.unwrap();
+    assert_eq!(b'E', header[0]);
+    let mut body = vec![0; i32::from_be_bytes(header[1..].try_into().unwrap()) as usize - 4];
+    stream.read_exact(&mut body).await.unwrap();
+    assert!(body.windows(7).any(|part| part == b"C22023\0"));
+
+    server.shutdown().await.unwrap();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_startup_database_backend_error_closes_connection() -> Result<()> {
     let provider = Arc::new(MixedAuthProvider {
         scram_verifier: PgScramSha256Verifier::from_password(
