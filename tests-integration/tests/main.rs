@@ -32,6 +32,7 @@ mod gc_event;
 mod json2;
 mod jsonbench;
 mod metadata_aggr;
+mod metric_column_ids;
 #[macro_use]
 mod sql;
 #[macro_use]
