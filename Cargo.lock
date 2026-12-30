@@ -468,7 +468,7 @@ dependencies = [
  "futures",
  "prost 0.14.1",
  "prost-types 0.14.1",
- "tonic 0.14.2",
+ "tonic 0.14.4",
  "tonic-prost",
 ]
 
@@ -1983,7 +1983,7 @@ dependencies = [
  "substrait 1.4.0-beta.3",
  "tokio",
  "tokio-stream",
- "tonic 0.14.2",
+ "tonic 0.14.4",
  "tonic-prost",
 ]
 
@@ -2313,7 +2313,7 @@ dependencies = [
  "serde",
  "snafu 0.8.6",
  "strum 0.27.1",
- "tonic 0.14.2",
+ "tonic 0.14.4",
 ]
 
 [[package]]
@@ -2359,7 +2359,7 @@ dependencies = [
  "serde",
  "serde_json",
  "snafu 0.8.6",
- "tonic 0.14.2",
+ "tonic 0.14.4",
 ]
 
 [[package]]
@@ -2473,7 +2473,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
- "tonic 0.14.2",
+ "tonic 0.14.4",
  "tower 0.5.2",
  "vec1",
 ]
@@ -2602,7 +2602,7 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "tokio-postgres-rustls",
- "tonic 0.14.2",
+ "tonic 0.14.4",
  "tracing",
  "typetag",
  "url",
@@ -4500,7 +4500,7 @@ dependencies = [
  "table",
  "tokio",
  "toml 0.8.23",
- "tonic 0.14.2",
+ "tonic 0.14.4",
  "tracing",
 ]
 
@@ -5190,7 +5190,7 @@ dependencies = [
  "prost 0.14.1",
  "tokio",
  "tokio-stream",
- "tonic 0.14.2",
+ "tonic 0.14.4",
  "tonic-build",
  "tonic-prost",
  "tonic-prost-build",
@@ -5525,7 +5525,7 @@ dependencies = [
  "table",
  "tokio",
  "tokio-stream",
- "tonic 0.14.2",
+ "tonic 0.14.4",
 ]
 
 [[package]]
@@ -5689,7 +5689,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "toml 0.8.23",
- "tonic 0.14.2",
+ "tonic 0.14.4",
  "tower 0.5.2",
  "tracing",
 ]
@@ -5723,7 +5723,7 @@ dependencies = [
  "session",
  "snafu 0.8.6",
  "tokio",
- "tonic 0.14.2",
+ "tonic 0.14.4",
  "tower 0.5.2",
 ]
 
@@ -6200,7 +6200,7 @@ dependencies = [
  "serde_json",
  "strum 0.25.0",
  "strum_macros 0.25.3",
- "tonic 0.14.2",
+ "tonic 0.14.4",
  "tonic-prost",
 ]
 
@@ -8348,7 +8348,7 @@ source = "git+https://github.com/GreptimeTeam/loki-proto.git?rev=f69c8924c4babe5
 dependencies = [
  "prost 0.14.1",
  "prost-types 0.14.1",
- "tonic 0.14.2",
+ "tonic 0.14.4",
  "tonic-prost",
  "tonic-prost-build",
 ]
@@ -8683,7 +8683,7 @@ dependencies = [
  "snafu 0.8.6",
  "tokio",
  "tokio-stream",
- "tonic 0.14.2",
+ "tonic 0.14.4",
  "tracing",
  "tracing-subscriber",
 ]
@@ -8751,7 +8751,7 @@ dependencies = [
  "tokio-postgres",
  "tokio-stream",
  "toml 0.8.23",
- "tonic 0.14.2",
+ "tonic 0.14.4",
  "tower 0.5.2",
  "tracing",
  "tracing-subscriber",
@@ -10260,7 +10260,7 @@ dependencies = [
  "reqwest 0.13.4",
  "thiserror 2.0.21",
  "tokio",
- "tonic 0.14.2",
+ "tonic 0.14.4",
  "tonic-types",
 ]
 
@@ -10276,7 +10276,7 @@ dependencies = [
  "opentelemetry_sdk",
  "prost 0.14.1",
  "serde",
- "tonic 0.14.2",
+ "tonic 0.14.4",
  "tonic-prost",
 ]
 
@@ -10389,7 +10389,7 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tokio-util",
- "tonic 0.14.2",
+ "tonic 0.14.4",
  "tracing",
  "url",
 ]
@@ -10505,7 +10505,7 @@ dependencies = [
  "smallvec",
  "snafu 0.8.6",
  "tokio",
- "tonic 0.14.2",
+ "tonic 0.14.4",
  "tonic-prost",
  "tonic-prost-build",
 ]
@@ -13989,7 +13989,7 @@ dependencies = [
  "tokio-stream",
  "tokio-util",
  "toml 0.8.23",
- "tonic 0.14.2",
+ "tonic 0.14.4",
  "tonic-reflection",
  "tonic-web",
  "tower 0.5.2",
@@ -14088,7 +14088,7 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tokio-util",
- "tonic 0.14.2",
+ "tonic 0.14.4",
  "tower 0.5.2",
  "tracing",
  "vrl",
@@ -15626,7 +15626,7 @@ dependencies = [
  "tokio-postgres",
  "tokio-stream",
  "tokio-util",
- "tonic 0.14.2",
+ "tonic 0.14.4",
  "tower 0.5.2",
  "url",
  "urlencoding",
@@ -16070,9 +16070,9 @@ dependencies = [
 
 [[package]]
 name = "tonic"
-version = "0.14.2"
+version = "0.14.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eb7613188ce9f7df5bfe185db26c5814347d110db17920415cf2fbcad85e7203"
+checksum = "7f32a6f80051a4111560201420c7885d0082ba9efe2ab61875c587bb6b18b9a0"
 dependencies = [
  "async-trait",
  "axum 0.8.4",
@@ -16121,7 +16121,7 @@ checksum = "66bd50ad6ce1252d87ef024b3d64fe4c3cf54a86fb9ef4c631fdd0ded7aeaa67"
 dependencies = [
  "bytes",
  "prost 0.14.1",
- "tonic 0.14.2",
+ "tonic 0.14.4",
 ]
 
 [[package]]
@@ -16150,7 +16150,7 @@ dependencies = [
  "prost-types 0.14.1",
  "tokio",
  "tokio-stream",
- "tonic 0.14.2",
+ "tonic 0.14.4",
  "tonic-prost",
 ]
 
@@ -16162,7 +16162,7 @@ checksum = "2a875a902255423d34c1f20838ab374126db8eb41625b7947a1d54113b0b7399"
 dependencies = [
  "prost 0.14.1",
  "prost-types 0.14.1",
- "tonic 0.14.2",
+ "tonic 0.14.4",
 ]
 
 [[package]]
@@ -16177,7 +16177,7 @@ dependencies = [
  "http-body 1.0.1",
  "pin-project",
  "tokio-stream",
- "tonic 0.14.2",
+ "tonic 0.14.4",
  "tower-layer",
  "tower-service",
  "tracing",
