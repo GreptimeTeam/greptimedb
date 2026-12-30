@@ -45,12 +45,34 @@ fn is_directory_location(location: &str) -> bool {
 }
 
 /// Get parallelism from options, default to total CPU cores.
-pub(crate) fn parse_parallelism_from_option_map(options: &HashMap<String, String>) -> usize {
-    options
-        .get("parallelism")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or_else(get_total_cpu_cores)
-        .clamp(1, Semaphore::MAX_PERMITS)
+pub(crate) fn parse_parallelism_from_option_map(
+    options: &HashMap<String, String>,
+) -> Result<usize> {
+    let key = "parallelism";
+    let parallelism = match options.get(key) {
+        Some(value) => value
+            .parse::<usize>()
+            .map_err(|_| error::InvalidCopyParameterSnafu { key, value }.build())?,
+        None => get_total_cpu_cores(),
+    };
+    Ok(parallelism.clamp(1, Semaphore::MAX_PERMITS))
+}
+
+/// Parses a boolean `COPY` option, ignoring ASCII case. An absent option is `false`.
+pub(crate) fn parse_bool_from_option_map(
+    options: &HashMap<String, String>,
+    key: &str,
+) -> Result<bool> {
+    let Some(value) = options.get(key) else {
+        return Ok(false);
+    };
+    if value.eq_ignore_ascii_case("true") {
+        Ok(true)
+    } else if value.eq_ignore_ascii_case("false") {
+        Ok(false)
+    } else {
+        error::InvalidCopyParameterSnafu { key, value }.fail()
+    }
 }
 
 /// Rejects layouts unsupported by the per-table export path.
@@ -260,7 +282,13 @@ impl StatementExecutor {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
+    use common_test_util::temp_dir::create_temp_dir;
+    use session::context::QueryContext;
+
     use super::*;
+    use crate::statement::ddl::tests::database_ddl_fixture;
 
     #[test]
     fn database_export_file_names_are_distinct() {
@@ -410,17 +438,130 @@ mod tests {
     fn test_parse_parallelism_from_option_map() {
         let options = HashMap::new();
         assert_eq!(
-            parse_parallelism_from_option_map(&options),
+            parse_parallelism_from_option_map(&options).unwrap(),
             get_total_cpu_cores()
         );
 
         let options = HashMap::from([("parallelism".to_string(), "0".to_string())]);
-        assert_eq!(parse_parallelism_from_option_map(&options), 1);
+        assert_eq!(parse_parallelism_from_option_map(&options).unwrap(), 1);
 
         let options = HashMap::from([("parallelism".to_string(), usize::MAX.to_string())]);
         assert_eq!(
-            parse_parallelism_from_option_map(&options),
+            parse_parallelism_from_option_map(&options).unwrap(),
             Semaphore::MAX_PERMITS
         );
+
+        for value in ["", "abc", "-1", "1.5"] {
+            let options = HashMap::from([("parallelism".to_string(), value.to_string())]);
+            assert_invalid_copy_parameter(
+                parse_parallelism_from_option_map(&options),
+                "parallelism",
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_bool_from_option_map() {
+        let key = "continue_on_error";
+        assert!(!parse_bool_from_option_map(&HashMap::new(), key).unwrap());
+
+        for (value, expected) in [
+            ("true", true),
+            ("TRUE", true),
+            ("True", true),
+            ("false", false),
+            ("FALSE", false),
+        ] {
+            let options = HashMap::from([(key.to_string(), value.to_string())]);
+            assert_eq!(parse_bool_from_option_map(&options, key).unwrap(), expected);
+        }
+
+        for value in ["", "1", "yes", " true"] {
+            let options = HashMap::from([(key.to_string(), value.to_string())]);
+            assert_invalid_copy_parameter(parse_bool_from_option_map(&options, key), key);
+        }
+    }
+
+    /// A `COPY DATABASE` request on an empty directory with one extra option.
+    fn copy_database_request(dir: &Path, key: &str, value: &str) -> CopyDatabaseRequest {
+        CopyDatabaseRequest {
+            catalog_name: "greptime".to_string(),
+            schema_name: "mydb".to_string(),
+            location: format!("{}/", dir.display()),
+            with: HashMap::from([
+                ("format".to_string(), "parquet".to_string()),
+                (key.to_string(), value.to_string()),
+            ]),
+            connection: HashMap::new(),
+            time_range: None,
+        }
+    }
+
+    fn assert_invalid_copy_parameter<T>(result: Result<T>, expected_key: &str) {
+        match result {
+            Err(error::Error::InvalidCopyParameter { key, .. }) => assert_eq!(key, expected_key),
+            Err(err) => panic!("expected an invalid {expected_key}, got: {err:?}"),
+            Ok(_) => panic!("expected an invalid {expected_key}, got success"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_copy_database_to_rejects_invalid_parallelism() {
+        let dir = create_temp_dir("copy_database_to_options");
+        let (executor, _, _) = database_ddl_fixture().await;
+        let request = copy_database_request(dir.path(), "parallelism", "abc");
+
+        let result = executor
+            .copy_database_to_tables(request, vec![], QueryContext::arc())
+            .await;
+
+        assert_invalid_copy_parameter(result, "parallelism");
+    }
+
+    #[tokio::test]
+    async fn test_copy_database_from_rejects_invalid_options() {
+        let dir = create_temp_dir("copy_database_from_options");
+        let (executor, _, _) = database_ddl_fixture().await;
+
+        let request = copy_database_request(dir.path(), "continue_on_error", "yes");
+        let result = executor.prepare_database_import(&request).await;
+        assert_invalid_copy_parameter(result, "continue_on_error");
+
+        for (key, value) in [("continue_on_error", "yes"), ("parallelism", "abc")] {
+            let request = copy_database_request(dir.path(), key, value);
+            let result = executor
+                .copy_database_from_requests(request, vec![], QueryContext::arc())
+                .await;
+            assert_invalid_copy_parameter(result, key);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_packed_import_parses_options() {
+        let dir = create_temp_dir("packed_import_options");
+        let (executor, _, _) = database_ddl_fixture().await;
+        let packed_request = |key: &str, value: &str| {
+            let mut request = copy_database_request(dir.path(), key, value);
+            request
+                .with
+                .insert("metric_data_layout".to_string(), "packed".to_string());
+            request
+        };
+
+        for (key, value) in [("continue_on_error", "yes"), ("parallelism", "abc")] {
+            let request = packed_request(key, value);
+            let result = executor
+                .prepare_packed_import(request, &QueryContext::arc())
+                .await;
+            assert_invalid_copy_parameter(result, key);
+        }
+
+        // `FALSE` passes option validation, so preparation gets as far as opening the source,
+        // which the fixture's local file access policy rejects.
+        let request = packed_request("continue_on_error", "FALSE");
+        let result = executor
+            .prepare_packed_import(request, &QueryContext::arc())
+            .await;
+        assert!(matches!(result, Err(error::Error::BuildBackend { .. })));
     }
 }
