@@ -431,9 +431,7 @@ fn collect_scan_region_watermarks(plan: Arc<dyn ExecutionPlan>) -> Vec<ScanRegio
         }
 
         if let Some(merge_scan) = plan.downcast_ref::<MergeScanExec>() {
-            for metrics in merge_scan.sub_stage_metrics() {
-                collected.extend(metrics.scan_region_watermarks);
-            }
+            collected.extend(merge_scan.scan_region_watermarks());
         }
 
         stack.extend(plan.children().into_iter().cloned());

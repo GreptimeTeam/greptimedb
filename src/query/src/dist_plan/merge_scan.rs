@@ -29,8 +29,11 @@ use common_error::ext::{BoxedError, ErrorExt, RetryHint};
 use common_error::status_code::StatusCode;
 use common_meta::rpc::router::RegionRoute;
 use common_plugins::GREPTIME_EXEC_READ_COST;
+use common_query::logical_plan::ScanSequenceBinding;
 use common_query::request::QueryRequest;
-use common_recordbatch::adapter::{RecordBatchMetrics, region_scan_output_bytes};
+use common_recordbatch::adapter::{
+    RecordBatchMetrics, ScanRegionWatermarkEntry, region_scan_output_bytes,
+};
 use common_telemetry::tracing_context::TracingContext;
 use datafusion::execution::{SessionState, TaskContext};
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
@@ -1323,6 +1326,39 @@ impl MergeScanExec {
             .into_iter()
             .map(|(_, metrics)| metrics.clone())
             .collect()
+    }
+
+    /// Match evidence to the dispatched fragment and the responding region, not
+    /// just to whatever entries happened to arrive in terminal metrics.
+    pub(crate) fn scan_region_watermarks(&self) -> Vec<ScanRegionWatermarkEntry> {
+        let mut result = Vec::new();
+        let _ = self.plan.apply_with_subqueries(|node| {
+            if let LogicalPlan::Extension(ext) = node
+                && let Some(binding) = ext.node.as_any().downcast_ref::<ScanSequenceBinding>()
+            {
+                let metrics = self.sub_stage_metrics.lock().unwrap();
+                for region in &self.regions {
+                    let region_id = region.as_u64();
+                    let scan_id = binding.scan_id();
+                    let mut matching = metrics
+                        .get(region)
+                        .into_iter()
+                        .flat_map(|m| &m.scan_region_watermarks)
+                        .filter(|e| e.scan_id == scan_id && e.region_id == region_id);
+                    let watermark = match (matching.next(), matching.next()) {
+                        (Some(entry), None) => entry.watermark,
+                        _ => None,
+                    };
+                    result.push(ScanRegionWatermarkEntry {
+                        scan_id,
+                        region_id,
+                        watermark,
+                    });
+                }
+            }
+            Ok(TreeNodeRecursion::Continue)
+        });
+        result
     }
 
     pub fn regions(&self) -> &[RegionId] {
@@ -3027,6 +3063,37 @@ mod tests {
         assert_eq!(
             merge_scan_statistics(&merge_scan_exec_with_plan(regions, grouping_sets, 10)).num_rows,
             Precision::Absent
+        );
+    }
+
+    #[test]
+    fn missing_remote_scan_region_watermarks_stay_unproved() {
+        use datafusion_expr::logical_plan::{LogicalTableSource, TableScanBuilder};
+        let scan = TableScanBuilder::new(
+            "t",
+            Arc::new(LogicalTableSource::new(Arc::new(ArrowSchema::empty()))),
+        )
+        .build()
+        .unwrap();
+        let binding = ScanSequenceBinding::new(3, Default::default(), scan);
+        let a = RegionId::new(1024, 1);
+        let b = RegionId::new(1024, 2);
+        let exec = merge_scan_exec_with_plan(vec![a, b], binding.into_logical_plan(), 1);
+        let entry = |region: RegionId, watermark| ScanRegionWatermarkEntry {
+            scan_id: 3,
+            region_id: region.as_u64(),
+            watermark,
+        };
+        exec.sub_stage_metrics.lock().unwrap().insert(
+            a,
+            RecordBatchMetrics {
+                scan_region_watermarks: vec![entry(a, Some(17)), entry(b, Some(19))],
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            exec.scan_region_watermarks(),
+            vec![entry(a, Some(17)), entry(b, None)]
         );
     }
 
