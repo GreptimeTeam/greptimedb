@@ -1417,7 +1417,7 @@ impl LogStore for ObjectStoreLogStore {
 
     /// Moves the obsolete watermark of the region up to `entry_id`. In the
     /// `enqueued` acknowledgement mode the watermark never passes the durable
-    /// entry id, see `release_watermark`.
+    /// entry id, see [`release_watermark`].
     ///
     /// Every id the region is assigned from now on is greater than
     /// `entry_id`, whatever watermark is recorded: the sequence of the next
@@ -3455,8 +3455,9 @@ impl Actor {
             return Ok(());
         }
         self.raise_sequence_floor(region_id, entry_id)?;
-        // The watermark may stop below `entry_id`. The floor does not, so no
-        // later append is assigned an id in between.
+        // The watermark may stop below `entry_id`. While the store runs, every
+        // later append of the region still takes an id above `entry_id`, so
+        // none is assigned in between.
         let watermark = release_watermark(self.ack_mode, &self.catalog, region_id, entry_id);
         record_obsolete(&self.catalog, region_id, watermark);
         self.keep_release(Release {
