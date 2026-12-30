@@ -27,7 +27,7 @@ use tokio::sync::watch::Receiver;
 use uuid::Uuid;
 
 use crate::error::{self, Error, Result};
-use crate::local::DynamicKeyLockGuard;
+use crate::local::{DynamicKeyLockGuard, StalePoison};
 use crate::watcher::Watcher;
 
 pub type Output = Arc<dyn Any + Send + Sync>;
@@ -215,6 +215,13 @@ pub trait ContextProvider: Send + Sync {
     /// This method is used to mark a resource as being operated on by a procedure.
     /// If the poison key already exists with a different value, the operation will fail.
     async fn try_put_poison(&self, key: &PoisonKey, procedure_id: ProcedureId) -> Result<()>;
+
+    /// Returns the poison to clear after repair, or fails if owner cleanup is unconfirmed.
+    /// The caller holds the resource's exclusive lock throughout the repair.
+    /// Providers without poison recovery leave the key untouched.
+    async fn get_stale_poison(&self, _key: &PoisonKey) -> Result<Option<StalePoison>> {
+        Ok(None)
+    }
 
     /// Acquires a key lock for the procedure.
     async fn acquire_lock(&self, key: &StringKey) -> DynamicKeyLockGuard;
