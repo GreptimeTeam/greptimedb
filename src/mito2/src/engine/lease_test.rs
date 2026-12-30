@@ -1646,6 +1646,7 @@ async fn submit_index_build_retry(
     result_senders: Vec<ResultMpscSender>,
 ) {
     let notify = BackgroundNotify::IndexBuildRetry(BuildIndexRequest {
+        flush_indexes: Default::default(),
         region_id: REGION_ID,
         build_type: IndexBuildType::Manual,
         file_metas: files.into_iter().map(Into::into).collect(),

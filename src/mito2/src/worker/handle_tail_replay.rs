@@ -247,6 +247,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         if self.config.index.build_mode == IndexBuildMode::Async && !file_metas.is_empty() {
             self.handle_rebuild_index(
                 BuildIndexRequest {
+                    flush_indexes: Default::default(),
                     region_id,
                     build_type: IndexBuildType::Flush,
                     file_metas,

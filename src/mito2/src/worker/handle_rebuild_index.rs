@@ -130,6 +130,7 @@ impl<S> RegionWorkerLoop<S> {
         });
 
         IndexBuildTask {
+            flush_indexes: Default::default(),
             region_id: region.region_id,
             file: file.clone(),
             target_region_metadata: snapshot.metadata.clone(),
@@ -181,6 +182,7 @@ impl<S> RegionWorkerLoop<S> {
             None | Some(build_index_request::Options::SstIndex(_)) => {
                 self.handle_rebuild_index(
                     BuildIndexRequest {
+                        flush_indexes: Default::default(),
                         region_id,
                         build_type: IndexBuildType::Manual,
                         file_metas: Vec::new(),
@@ -415,7 +417,7 @@ impl<S> RegionWorkerLoop<S> {
 
             let mut result_senders = request.result_senders.clone();
             result_senders.push(tx.clone());
-            let task = self.new_index_build_task(
+            let mut task = self.new_index_build_task(
                 &region,
                 &snapshot,
                 registry.clone(),
@@ -423,6 +425,7 @@ impl<S> RegionWorkerLoop<S> {
                 request.build_type.clone(),
                 result_senders,
             );
+            task.flush_indexes = request.flush_indexes.split_off(file_meta.file_id());
             if is_retry {
                 self.index_build_scheduler
                     .schedule_retry(&region.version_control, task)
@@ -501,6 +504,7 @@ impl<S> RegionWorkerLoop<S> {
     /// writable leader with its Leader lease. Its callers learn now that the build stopped,
     /// rather than wait for the region.
     fn keep_index_build_retry(&mut self, mut request: BuildIndexRequest) {
+        request.flush_indexes = Default::default();
         for sender in std::mem::take(&mut request.result_senders) {
             let reason = "the region's state refused the retry".to_string();
             let _ = sender.try_send(Ok(IndexBuildOutcome::Aborted(reason)));

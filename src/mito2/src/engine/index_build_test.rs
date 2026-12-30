@@ -970,6 +970,51 @@ async fn test_index_build_uses_physical_file_region_and_logical_manifest_region(
 }
 
 #[tokio::test]
+async fn test_async_flush_publishes_from_batches_without_reading_parquet() {
+    let (mut env, bytes_read) = flush_env_with_read_counter().await;
+    let gate = Arc::new(GateIndexBuildListener::default());
+    let engine = env
+        .create_engine_with(
+            async_build_mode_config(true),
+            None,
+            Some(gate.clone()),
+            None,
+        )
+        .await;
+    let id = RegionId::new(1, 1);
+    let request = CreateRequestBuilder::new().build_with_index();
+    let schema = rows_schema(&request);
+    engine
+        .handle_request(id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    put_rows(
+        &engine,
+        id,
+        Rows {
+            schema,
+            rows: build_rows(0, 4),
+        },
+    )
+    .await;
+    flush_region(&engine, id, None).await;
+    tokio::time::timeout(Duration::from_secs(5), gate.wait_begin(1))
+        .await
+        .unwrap();
+    let before = current_file_metas(&engine, id).await.remove(0);
+    assert!(!before.exists_index());
+    gate.release_begin();
+    tokio::time::timeout(Duration::from_secs(5), gate.wait_finish(1))
+        .await
+        .unwrap();
+    assert_eq!(0, bytes_read.load(Ordering::Relaxed));
+    let region = engine.get_region(id).unwrap();
+    let after = current_file_metas(&engine, id).await.remove(0);
+    assert_eq!(before.file_id, after.file_id);
+    assert_tag_inverted_index(&region.access_layer, after.index_id()).await;
+}
+
+#[tokio::test]
 async fn test_index_build_type_flush() {
     let mut env = TestEnv::with_prefix("test_index_build_type_flush_").await;
     let listener = Arc::new(IndexBuildListener::default());
@@ -2571,12 +2616,7 @@ impl SstReadCounter {
     }
 }
 
-#[rstest::rstest]
-#[tokio::test]
-async fn test_flush_indexes_encoded_bulk_parts(
-    #[values(false, true)] async_without_flush_indexes: bool,
-    #[values(false, true)] write_cache: bool,
-) {
+async fn flush_env_with_read_counter() -> (TestEnv, Arc<AtomicUsize>) {
     let sst_bytes_read = Arc::new(AtomicUsize::new(0));
     let counter = sst_bytes_read.clone();
     let layer = object_store::layers::mock::MockLayerBuilder::default()
@@ -2589,9 +2629,19 @@ async fn test_flush_indexes_encoded_bulk_parts(
         }))
         .build()
         .unwrap();
-    let mut env = TestEnv::with_prefix("test_flush_indexes_encoded_bulk_parts_")
+    let env = TestEnv::with_prefix("flush_index_reads_")
         .await
         .with_mock_layer(layer);
+    (env, sst_bytes_read)
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn test_flush_indexes_encoded_bulk_parts(
+    #[values(false, true)] async_without_flush_indexes: bool,
+    #[values(false, true)] write_cache: bool,
+) {
+    let (mut env, sst_bytes_read) = flush_env_with_read_counter().await;
     let mut config = MitoConfig {
         default_flat_format: true,
         min_compaction_interval: Duration::from_secs(3600),
@@ -4752,6 +4802,7 @@ async fn test_targeted_rebuild_drops_unconfigured_sketch_metadata() {
                     region_id,
                     notify: crate::request::BackgroundNotify::IndexBuildRetry(
                         crate::request::BuildIndexRequest {
+                            flush_indexes: Default::default(),
                             region_id,
                             build_type: IndexBuildType::SchemaChange,
                             file_metas: vec![file.clone().into()],

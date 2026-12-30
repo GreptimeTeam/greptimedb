@@ -1197,6 +1197,7 @@ impl DefaultSstMerger {
                 SstWriteContext {
                     guard: Some(Arc::new(uncommitted.clone())),
                     cancellation: Some(cancellation),
+                    flush_indexes: Default::default(),
                     #[cfg(feature = "enterprise")]
                     remote_write: context.remote_write_context(),
                 },

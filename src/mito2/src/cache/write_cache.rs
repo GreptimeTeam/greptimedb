@@ -368,7 +368,8 @@ impl WriteCache {
         .await
         .with_file_cleaner(cleaner)
         .with_write_guard(context.guard)
-        .with_cancellation(context.cancellation.clone());
+        .with_cancellation(context.cancellation.clone())
+        .with_flush_indexes(context.flush_indexes.clone());
 
         let sst_info = match write_request.sst_write_format {
             crate::sst::FormatType::PrimaryKey => {

@@ -597,6 +597,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             if !files.is_empty() {
                 self.handle_rebuild_index(
                     BuildIndexRequest {
+                        flush_indexes: std::mem::take(&mut request.flush_indexes),
                         region_id,
                         build_type: IndexBuildType::Flush,
                         file_metas: files,
