@@ -931,7 +931,12 @@ struct NarthexPlan {
 }
 
 /// Series index figures summed over the readers of one partition.
+///
+/// Leaf validation counts blocks before read tasks run. Early termination can also leave blocks
+/// unread, so the difference is not a count of blocks rejected by predicates.
 struct NarthexSeriesSummary {
+    considered: Count,
+    read: Count,
     /// Rows a reader examined.
     examined: Count,
     /// Rows a reader returned.
@@ -953,6 +958,8 @@ impl NarthexSeriesSummary {
     fn register(metrics_set: &ExecutionPlanMetricsSet, partition: usize) -> Self {
         let counter = |name: &'static str| MetricBuilder::new(metrics_set).counter(name, partition);
         Self {
+            considered: counter("narthex_series_blocks_considered"),
+            read: counter("narthex_series_blocks_read"),
             examined: counter("narthex_series_rows_examined"),
             output: counter("narthex_series_rows_output"),
             loaded_bytes: counter("narthex_series_payload_fetched_bytes"),
@@ -1064,7 +1071,8 @@ macro_rules! columnar_metrics {
         $(impl $reporter {
             /// Allocates once for a verbose stream that actually opens an instrumented reader.
             ///
-            /// A non-verbose scan keeps a reporter as well, and collects no IO.
+            /// A non-verbose scan keeps a reporter as well, but does not allocate detailed source
+            /// I/O metrics.
             pub(crate) fn $io(&mut self) -> Option<SourceIoRef> {
                 if !self.partition.as_ref()?.explain_verbose() {
                     return None;
@@ -1238,13 +1246,19 @@ impl SeriesReadMetrics {
     /// Reports the series index figures of one reader. A reader that measured none of them
     /// registers nothing, so a partition with no series work shows no series figure.
     fn report_summary(&self, partition: &PartitionMetrics) {
-        if self.series_rows_examined == 0
+        if self.series_blocks_considered == 0
+            && self.series_blocks_read == 0
+            && self.series_rows_examined == 0
             && self.series_rows_output == 0
             && self.series_payload_fetched_bytes == 0
         {
             return;
         }
         partition.report_narthex_series(|summary| {
+            summary
+                .considered
+                .add(self.series_blocks_considered as usize);
+            summary.read.add(self.series_blocks_read as usize);
             summary.examined.add(self.series_rows_examined as usize);
             summary.output.add(self.series_rows_output as usize);
             summary
@@ -2596,11 +2610,12 @@ mod tests {
         let mut series = SeriesReadMetrics::for_scan(Some(&metrics));
         series.data.series_rows_examined = 10;
         series.data.series_payload_fetched_bytes = 512;
-        // A non-verbose scan collects no IO, so the reporter allocates no slot for it.
+        // A non-verbose scan does not allocate detailed source I/O metrics.
         assert!(series.source_io().is_none());
         drop(series);
         assert_eq!(
-            "narthex_series_payload_fetched_bytes=512,narthex_series_rows_examined=10,\
+            "narthex_series_blocks_considered=0,narthex_series_blocks_read=0,\
+             narthex_series_payload_fetched_bytes=512,narthex_series_rows_examined=10,\
              narthex_series_rows_output=0",
             narthex_summary(&set)
         );
@@ -2611,9 +2626,24 @@ mod tests {
         drop(samples);
         assert_eq!(
             "narthex_samples_decoded_rows=8,narthex_samples_output_rows=0,\
+             narthex_series_blocks_considered=0,narthex_series_blocks_read=0,\
              narthex_series_payload_fetched_bytes=512,narthex_series_rows_examined=10,\
              narthex_series_rows_output=0",
             narthex_summary(&set)
+        );
+
+        // A fully pruned scan considered blocks and read none: both figures are visible without
+        // any sample group, and neither is derived from the other.
+        let pruned_set = ExecutionPlanMetricsSet::new();
+        let pruned = narthex_partition(2, false, &pruned_set);
+        let mut series = SeriesReadMetrics::for_scan(Some(&pruned));
+        series.data.series_blocks_considered = 2;
+        drop(series);
+        assert_eq!(
+            "narthex_series_blocks_considered=2,narthex_series_blocks_read=0,\
+             narthex_series_payload_fetched_bytes=0,narthex_series_rows_examined=0,\
+             narthex_series_rows_output=0",
+            narthex_summary(&pruned_set)
         );
 
         // A verbose partition keeps its own totals and reports the summary as well.
@@ -2629,7 +2659,8 @@ mod tests {
                 .contains(r#""narthex_metrics":{"counts":{"series_rows_output": 7"#)
         );
         assert_eq!(
-            "narthex_series_payload_fetched_bytes=0,narthex_series_rows_examined=0,\
+            "narthex_series_blocks_considered=0,narthex_series_blocks_read=0,\
+             narthex_series_payload_fetched_bytes=0,narthex_series_rows_examined=0,\
              narthex_series_rows_output=7",
             narthex_summary(&verbose_set)
         );
@@ -2639,9 +2670,11 @@ mod tests {
     fn test_narthex_summary_sums_partitions_and_counts_a_preparation_once() {
         // The partitions of an exec share one metrics set, and the node's line sums them.
         let set = ExecutionPlanMetricsSet::new();
-        for (partition, rows) in [(0, 10_u64), (1, 15)] {
+        for (partition, considered, read, rows) in [(0, 4_u64, 1_u64, 10_u64), (1, 6, 3, 15)] {
             let metrics = narthex_partition(partition, false, &set);
             let mut series = SeriesReadMetrics::for_scan(Some(&metrics));
+            series.data.series_blocks_considered = considered;
+            series.data.series_blocks_read = read;
             series.data.series_rows_examined = rows;
             series.data.series_rows_output = rows;
             series.data.series_payload_fetched_bytes = rows * 100;
@@ -2651,6 +2684,7 @@ mod tests {
         }
         assert_eq!(
             "narthex_samples_decoded_rows=25,narthex_samples_output_rows=25,\
+             narthex_series_blocks_considered=10,narthex_series_blocks_read=4,\
              narthex_series_payload_fetched_bytes=2500,narthex_series_rows_examined=25,\
              narthex_series_rows_output=25",
             narthex_summary(&set)
@@ -2671,6 +2705,7 @@ mod tests {
         assert_eq!(
             "narthex_discovery_elapsed=5000000,narthex_prepare_discovered_rows=40,\
              narthex_samples_decoded_rows=25,narthex_samples_output_rows=25,\
+             narthex_series_blocks_considered=10,narthex_series_blocks_read=4,\
              narthex_series_payload_fetched_bytes=2500,narthex_series_rows_examined=25,\
              narthex_series_rows_output=25",
             narthex_summary(&set)
