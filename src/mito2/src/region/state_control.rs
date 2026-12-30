@@ -28,7 +28,7 @@ use store_api::storage::RegionId;
 
 use crate::compaction::CompactionGuard;
 use crate::error::{
-    InvalidRequestSnafu, RegionBusySnafu, RegionLeaseNotReceivedSnafu, RegionStateSnafu,
+    Error, InvalidRequestSnafu, RegionBusySnafu, RegionLeaseNotReceivedSnafu, RegionStateSnafu,
     RegionStoppedSnafu, Result,
 };
 use crate::lease::{Deadline, NodeLease, lease_nanos};
@@ -991,6 +991,17 @@ impl RegionStateControl {
 }
 
 impl StagingCommitOutcome {
+    /// Classifies the manifest result without consuming the error returned to the caller.
+    pub(crate) fn from_result<T>(result: &Result<T>) -> Self {
+        match result {
+            Ok(_) => Self::Committed,
+            Err(Error::ManifestVersionConflict { .. } | Error::RegionLeaseExpired { .. }) => {
+                Self::MustBecomeFollower
+            }
+            Err(_) => Self::MayResumeStaging,
+        }
+    }
+
     fn next_state(self, downgrade_started: bool, lease_expired: bool) -> RegionState {
         match self {
             Self::MustBecomeFollower => RegionState::Follower,

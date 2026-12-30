@@ -364,19 +364,6 @@ impl SplitExport {
     }
 }
 
-impl StagingCommitOutcome {
-    /// Classifies the manifest result without consuming the error returned to the caller.
-    fn from_result<T>(result: &Result<T>) -> Self {
-        match result {
-            Ok(_) => Self::Committed,
-            Err(Error::ManifestVersionConflict { .. } | Error::RegionLeaseExpired { .. }) => {
-                Self::MustBecomeFollower
-            }
-            Err(_) => Self::MayResumeStaging,
-        }
-    }
-}
-
 /// Outcome of [RegionStateControl::reenter_staging].
 pub(crate) enum StagingReentry {
     /// The region stays staging with the same directive and a raised fence.
