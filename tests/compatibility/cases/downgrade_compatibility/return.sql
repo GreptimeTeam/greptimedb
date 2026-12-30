@@ -18,8 +18,12 @@ SELECT count(*) FROM information_schema.ssts_manifest WHERE table_id = (SELECT t
 
 ADMIN BUILD_INDEX('t_fulltext_rollback');
 
-SELECT DISTINCT index_type FROM information_schema.ssts_index_meta WHERE table_id = (SELECT table_id FROM information_schema.tables WHERE table_name = 't_fulltext_rollback');
+SELECT index_type, count(DISTINCT file_id) FROM information_schema.ssts_index_meta WHERE table_id = (SELECT table_id FROM information_schema.tables WHERE table_name = 't_fulltext_rollback') GROUP BY index_type;
 
 SELECT ts FROM t_fulltext_rollback WHERE matches_term(lower(msg), 'could not') ORDER BY ts;
 
 SELECT count(*) FROM t_fulltext_rollback WHERE matches_term(lower(msg), 'could');
+
+-- Every file is counted from its native postings.
+-- SQLNESS REPLACE (?s).*("term_count":\{[^}]*\}).* ${1}
+EXPLAIN ANALYZE VERBOSE SELECT count(*) FROM t_fulltext_rollback WHERE matches_term(lower(msg), 'could');
