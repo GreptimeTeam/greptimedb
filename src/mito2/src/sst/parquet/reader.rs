@@ -10566,6 +10566,7 @@ mod tests {
         let rewrite = Arc::new(BTreeMap::from([(
             0,
             Json2TargetLayout {
+                capture_shape: false,
                 extension_metadata: serde_json::to_string(&JsonMetadata::new(
                     JsonSettings::default(),
                 ))
