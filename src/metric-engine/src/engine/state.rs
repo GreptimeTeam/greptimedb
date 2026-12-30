@@ -37,8 +37,8 @@ pub struct PhysicalRegionState {
     /// paths (e.g. write request verification) can hold a cheap snapshot
     /// instead of deep-cloning the whole map on every row batch.
     physical_columns: Arc<HashMap<String, ColumnMetadata>>,
-    /// Encoding of [`Self::physical_columns`] for the current immutable metadata
-    /// snapshot, reused by repeated logical CREATEs on this physical region.
+    /// Encoding of [`physical_columns`](#structfield.physical_columns) for the current
+    /// immutable metadata snapshot, reused by repeated logical CREATEs on this physical region.
     /// One entry per active physical region; removed with the region state.
     physical_columns_encoding: Option<PhysicalColumnsEncodingCache>,
     /// Name of the time index column, cached at region load so that the write
