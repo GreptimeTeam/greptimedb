@@ -26,8 +26,8 @@ use tokio_postgres::Row;
 use tokio_postgres::types::ToSql;
 
 use crate::election::rds::{
-    LEASE_SEP, LeaderDeadline, Lease, RdsLeaderKey, parse_value_and_expire_time,
-    watch_leader_deadline,
+    LEASE_SEP, LeaderDeadline, Lease, RdsLeaderKey, late_lease_write_backoff,
+    parse_value_and_expire_time, watch_leader_deadline,
 };
 use crate::election::{
     Election, ElectionRef, LeaderChangeMessage, LeaderValue, MetasrvNodeInfo, listen_leader_change,
@@ -480,6 +480,11 @@ impl Election for PgElection {
             let key = self.election_key();
             if let Some(lease) = self.get_value_with_lease(&key).await? {
                 ensure!(lease.expire_time > lease.current, ElectionNoLeaderSnafu);
+                // Our own lease outlives our local deadline; we cannot serve as the leader.
+                ensure!(
+                    lease.leader_value != self.leader_value,
+                    ElectionNoLeaderSnafu
+                );
                 Ok(lease.leader_value.as_bytes().into())
             } else {
                 ElectionNoLeaderSnafu.fail()
@@ -725,12 +730,14 @@ impl PgElection {
                                 self.meta_lease_ttl,
                             )
                             .await?;
-                            self.leader_deadline.record_lease_write(
+                            if !self.leader_deadline.record_lease_write(
                                 sent_at,
                                 self.meta_lease_ttl.as_secs(),
                                 &self.is_leader,
                                 || self.notify_elected(),
-                            );
+                            ) {
+                                self.yield_after_late_lease_write().await?;
+                            }
                         }
                         // Case 1.2
                         (true, false) => {
@@ -851,12 +858,25 @@ impl PgElection {
         let sent_at = Instant::now();
         self.put_value_with_lease(&key, &self.leader_value, self.meta_lease_ttl)
             .await?;
-        self.leader_deadline.record_lease_write(
+        if !self.leader_deadline.record_lease_write(
             sent_at,
             self.meta_lease_ttl.as_secs(),
             &self.is_leader,
             || self.notify_elected(),
-        );
+        ) {
+            self.yield_after_late_lease_write().await?;
+        }
+        Ok(())
+    }
+
+    /// Releases the lock after a lease write finished past its deadline, so another
+    /// candidate can take over, and stays out of the campaign meanwhile.
+    ///
+    /// Deleting the key is safe: holding the lock, the lease is our own, and its deadline
+    /// has passed, so we do not act on it.
+    async fn yield_after_late_lease_write(&self) -> Result<()> {
+        self.step_down().await?;
+        tokio::time::sleep(late_lease_write_backoff(self.meta_lease_ttl)).await;
         Ok(())
     }
 
@@ -2078,6 +2098,131 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(lease.leader_value, leader_value);
+
+        drop_table(&election, table_name).await;
+    }
+
+    async fn election_for_test(
+        table_name: &str,
+        lock_id: u64,
+        leader_value: &str,
+        store_key_prefix: &str,
+        meta_lease_ttl: Duration,
+    ) -> PgElection {
+        let candidate_lease_ttl = Duration::from_secs(10);
+        let execution_timeout = Duration::from_secs(10);
+        let idle_session_timeout = Duration::ZERO;
+        let statement_timeout = Duration::from_secs(10);
+        let client = create_postgres_client(
+            Some(table_name),
+            execution_timeout,
+            idle_session_timeout,
+            statement_timeout,
+        )
+        .await
+        .unwrap();
+        let (tx, _) = broadcast::channel(100);
+        PgElection {
+            leader_value: leader_value.to_string(),
+            pg_client: RwLock::new(client),
+            is_leader: AtomicBool::new(false),
+            leader_deadline: LeaderDeadline::new(),
+            leader_infancy: AtomicBool::new(true),
+            leader_watcher: tx,
+            store_key_prefix: store_key_prefix.to_string(),
+            candidate_lease_ttl,
+            meta_lease_ttl,
+            sql_set: ElectionSqlFactory::new(lock_id, None, table_name).build(),
+        }
+    }
+
+    async fn try_lock(election: &PgElection) -> bool {
+        let rows = election
+            .pg_client
+            .read()
+            .await
+            .query(&election.sql_set.campaign, &[])
+            .await
+            .unwrap();
+        rows[0].get(0)
+    }
+
+    #[tokio::test]
+    async fn test_late_lease_write_hands_over_to_another_candidate() {
+        maybe_skip_postgres_integration_test!();
+        let table_name = "test_late_lease_write_greptime_metakv";
+        let prefix = uuid::Uuid::new_v4().to_string();
+        let meta_lease_ttl = Duration::from_secs(2);
+        let a = election_for_test(table_name, 28328, "a", &prefix, meta_lease_ttl).await;
+        let b = election_for_test(table_name, 28328, "b", &prefix, meta_lease_ttl).await;
+        let mut a_changes = a.subscribe_leader_change();
+        let mut b_changes = b.subscribe_leader_change();
+        assert!(try_lock(&a).await);
+        a.leader_action().await.unwrap();
+        assert_matches!(a_changes.recv().await, Ok(LeaderChangeMessage::Elected(_)));
+        assert!(!try_lock(&b).await);
+
+        // A row lock held by another session holds A's renewal past its 1.9s deadline.
+        let mut cfg = Config::new();
+        cfg.url = Some(env::var("GT_POSTGRES_ENDPOINTS").unwrap());
+        let blocker = cfg
+            .create_pool(Some(Runtime::Tokio1), NoTls)
+            .unwrap()
+            .get()
+            .await
+            .unwrap();
+        blocker.batch_execute("BEGIN").await.unwrap();
+        blocker
+            .query(
+                &format!("SELECT 1 FROM \"{table_name}\" WHERE k = $1 FOR UPDATE"),
+                &[&a.election_key().as_bytes()],
+            )
+            .await
+            .unwrap();
+        let release = async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            blocker.batch_execute("COMMIT").await.unwrap();
+        };
+        let take_over = async {
+            tokio::time::timeout(Duration::from_secs(4), async {
+                while !try_lock(&b).await {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .expect("B acquires the lock A gave up");
+            b.leader_action().await.unwrap();
+        };
+        let (renewal, (), ()) = tokio::join!(a.leader_action(), release, take_over);
+        renewal.unwrap();
+
+        assert_matches!(a_changes.try_recv(), Ok(LeaderChangeMessage::StepDown(_)));
+        assert!(!a.is_leader.load(Ordering::Acquire));
+        // B's own 2s term has passed by the time A wakes, so check the election itself.
+        assert_matches!(b_changes.try_recv(), Ok(LeaderChangeMessage::Elected(_)));
+        assert!(b.is_leader.load(Ordering::Acquire));
+        assert!(!try_lock(&a).await);
+
+        drop_table(&a, table_name).await;
+    }
+
+    #[tokio::test]
+    async fn test_leader_skips_own_lease_after_stepping_down() {
+        maybe_skip_postgres_integration_test!();
+        let table_name = "test_leader_own_lease_greptime_metakv";
+        let prefix = uuid::Uuid::new_v4().to_string();
+        let election =
+            election_for_test(table_name, 28329, "a", &prefix, Duration::from_secs(10)).await;
+        assert!(try_lock(&election).await);
+        election.leader_action().await.unwrap();
+        assert!(election.is_leader());
+
+        // The lease stays valid in the database after the local step-down.
+        election.notify_step_down();
+        assert!(matches!(
+            election.leader().await,
+            Err(error::Error::ElectionNoLeader { .. })
+        ));
 
         drop_table(&election, table_name).await;
     }

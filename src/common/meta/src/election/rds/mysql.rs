@@ -27,8 +27,8 @@ use tokio::sync::{Mutex, MutexGuard, broadcast};
 use tokio::time::{Instant, MissedTickBehavior};
 
 use crate::election::rds::{
-    LEASE_SEP, LeaderDeadline, Lease, RdsLeaderKey, parse_value_and_expire_time,
-    watch_leader_deadline,
+    LEASE_SEP, LeaderDeadline, Lease, RdsLeaderKey, late_lease_write_backoff,
+    parse_value_and_expire_time, watch_leader_deadline,
 };
 use crate::election::{
     Election, ElectionRef, LeaderChangeMessage, LeaderValue, MetasrvNodeInfo, listen_leader_change,
@@ -718,6 +718,11 @@ impl Election for MySqlElection {
             let mut executor = Executor::Default(client);
             if let Some(lease) = self.get_value_with_lease(&key, &mut executor).await? {
                 ensure!(lease.expire_time > lease.current, ElectionNoLeaderSnafu);
+                // Our own lease outlives our local deadline; we cannot serve as the leader.
+                ensure!(
+                    lease.leader_value != self.leader_value,
+                    ElectionNoLeaderSnafu
+                );
                 Ok(lease.leader_value.as_bytes().into())
             } else {
                 ElectionNoLeaderSnafu.fail()
@@ -899,25 +904,28 @@ impl MySqlElection {
             .as_ref()
             .map(|lease| lease.leader_value == self.leader_value)
             .unwrap_or(false);
-        match (self.lease_check(&lease), is_leader, is_current_leader) {
+        let on_time = match (self.lease_check(&lease), is_leader, is_current_leader) {
             // If the leader lease is valid and I'm the leader, renew the lease.
             (Ok(_), true, true) => {
                 let mut client = self.client.lock().await;
                 let mut session = client.session().await?;
                 let executor = session.locked_executor(&self.sql_set.campaign).await?;
                 // Safety: Checked if lease is not None above.
-                self.renew_lease(executor, lease.unwrap()).await?;
+                let on_time = self.renew_lease(executor, lease.unwrap()).await?;
                 session.restore();
+                on_time
             }
             // If the leader lease expires and I'm the leader, notify the leader watcher and step down.
             // Another instance should be elected as the leader in this case.
             (Err(err), true, _) => {
                 warn!(err; "Leader lease expired, step down...");
                 self.notify_step_down();
+                true
             }
             (Ok(_), true, false) => {
                 warn!("Leader lease expired, step down...");
                 self.notify_step_down();
+                true
             }
             // If the leader lease expires and I'm not the leader, elect myself.
             (Err(err), false, _) => {
@@ -925,8 +933,9 @@ impl MySqlElection {
                 let mut client = self.client.lock().await;
                 let mut session = client.session().await?;
                 let executor = session.locked_executor(&self.sql_set.campaign).await?;
-                self.elected(executor, lease).await?;
+                let on_time = self.elected(executor, lease).await?;
                 session.restore();
+                on_time
             }
             // If the leader lease is valid and I'm the leader, but I don't think I'm the leader.
             // Just re-elect myself.
@@ -936,17 +945,23 @@ impl MySqlElection {
                 let mut session = client.session().await?;
                 let executor = session.locked_executor(&self.sql_set.campaign).await?;
                 // Safety: Checked if lease is not None above.
-                self.renew_lease(executor, lease.unwrap()).await?;
+                let on_time = self.renew_lease(executor, lease.unwrap()).await?;
                 session.restore();
+                on_time
             }
             // If the leader lease is valid and I'm not the leader, do nothing.
-            (Ok(_), false, false) => {}
+            (Ok(_), false, false) => true,
+        };
+        if !on_time {
+            // Stop renewing so another candidate can take over once our lease expires.
+            self.notify_step_down();
+            tokio::time::sleep(late_lease_write_backoff(self.meta_lease_ttl)).await;
         }
         Ok(())
     }
 
-    /// Renew the lease
-    async fn renew_lease(&self, mut executor: Executor<'_>, lease: Lease) -> Result<()> {
+    /// Renews the lease. Returns false if the write finished after its deadline.
+    async fn renew_lease(&self, mut executor: Executor<'_>, lease: Lease) -> Result<bool> {
         let key = self.election_key();
         let sent_at = Instant::now();
         self.update_value_with_lease(
@@ -958,13 +973,12 @@ impl MySqlElection {
         )
         .await?;
         executor.commit().await?;
-        self.leader_deadline.record_lease_write(
+        Ok(self.leader_deadline.record_lease_write(
             sent_at,
             self.meta_lease_ttl.as_secs(),
             &self.is_leader,
             || self.notify_elected(),
-        );
-        Ok(())
+        ))
     }
 
     /// Performs a lease check during the election process.
@@ -1004,12 +1018,13 @@ impl MySqlElection {
     }
 
     /// Elected as leader. The leader should put the key and notify the leader watcher.
+    /// Returns false if the write finished after its deadline.
     /// Caution: Should only elected while holding the lock.
     async fn elected(
         &self,
         mut executor: Executor<'_>,
         expected_lease: Option<Lease>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let key = self.election_key();
         let remote_lease = self.get_value_with_lease(&key, &mut executor).await?;
         ensure!(
@@ -1026,13 +1041,12 @@ impl MySqlElection {
         )
         .await?;
         executor.commit().await?;
-        self.leader_deadline.record_lease_write(
+        Ok(self.leader_deadline.record_lease_write(
             sent_at,
             self.meta_lease_ttl.as_secs(),
             &self.is_leader,
             || self.notify_elected(),
-        );
-        Ok(())
+        ))
     }
 
     fn notify_elected(&self) {
@@ -2086,6 +2100,43 @@ mod tests {
         election.do_campaign().await.unwrap();
         assert_matches!(rx.recv().await, Ok(LeaderChangeMessage::StepDown(_)));
         assert!(!election.is_leader.load(Ordering::Acquire));
+
+        drop_table(&election.client, table_name).await;
+    }
+
+    #[tokio::test]
+    async fn test_leader_skips_own_lease_after_stepping_down() {
+        maybe_skip_mysql_integration_test!();
+        let table_name = "test_leader_own_lease_greptime-metakv";
+        let candidate_lease_ttl = Duration::from_secs(10);
+        let meta_lease_ttl = Duration::from_secs(10);
+        let execution_timeout = Duration::from_secs(10);
+        let idle_session_timeout = Duration::ZERO;
+        let client = create_mysql_client(Some(table_name), execution_timeout, idle_session_timeout)
+            .await
+            .unwrap();
+        let (tx, _) = broadcast::channel(100);
+        let election = MySqlElection {
+            leader_value: "a".to_string(),
+            client,
+            is_leader: AtomicBool::new(false),
+            leader_deadline: LeaderDeadline::new(),
+            leader_infancy: AtomicBool::new(true),
+            leader_watcher: tx,
+            store_key_prefix: uuid::Uuid::new_v4().to_string(),
+            candidate_lease_ttl,
+            meta_lease_ttl,
+            sql_set: ElectionSqlFactory::new(table_name).build(),
+        };
+        election.elect_for_test(None).await.unwrap();
+        assert!(election.is_leader());
+
+        // The lease stays valid in the database after the local step-down.
+        election.notify_step_down();
+        assert!(matches!(
+            election.leader().await,
+            Err(error::Error::ElectionNoLeader { .. })
+        ));
 
         drop_table(&election.client, table_name).await;
     }

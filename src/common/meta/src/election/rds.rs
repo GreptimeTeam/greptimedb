@@ -110,6 +110,11 @@ const LEADER_DEADLINE_MARGIN: Duration = Duration::from_millis(100);
 /// The leader flag and leader change events are written only by the campaign task: the
 /// campaign rounds, [watch_leader_deadline] polled next to them, and `reset_campaign` after
 /// them. Readers use [LeaderDeadline::holds], which has no side effects.
+///
+/// A renewal sent before the deadline and finished after it continues the term: the write
+/// compares against the previous lease value, so no other candidate took over meanwhile.
+/// Readers see `holds` return false until the renewal is recorded, and subscribers may or
+/// may not see a `StepDown` and `Elected` pair for that interval.
 struct LeaderDeadline {
     base: Instant,
     /// Nanoseconds after `base`.
@@ -134,15 +139,17 @@ impl LeaderDeadline {
     /// Moves the deadline after a lease write sent at `sent_at` with `lease_ttl_secs`
     /// succeeded, and calls `elect` if this node is not the leader yet.
     ///
-    /// A write that finished after its own deadline elects nobody: another candidate may
-    /// already have taken over. If this node is still the leader, the watcher steps it down.
+    /// Returns false for a write that finished after its own deadline. Such a write elects
+    /// nobody, since the lease may expire before this node could act on it, and the caller
+    /// must leave the campaign for [late_lease_write_backoff].
+    #[must_use]
     fn record_lease_write(
         &self,
         sent_at: Instant,
         lease_ttl_secs: u64,
         is_leader: &AtomicBool,
         elect: impl FnOnce(),
-    ) {
+    ) -> bool {
         let deadline = (sent_at.saturating_duration_since(self.base)
             + Duration::from_secs(lease_ttl_secs))
         .saturating_sub(LEADER_DEADLINE_MARGIN);
@@ -152,11 +159,12 @@ impl LeaderDeadline {
         self.renewed.notify_one();
         if self.expired() {
             warn!("The lease write finished after the leader deadline");
-            return;
+            return false;
         }
         if !is_leader.load(Ordering::Acquire) {
             elect();
         }
+        true
     }
 
     fn expired(&self) -> bool {
@@ -167,6 +175,15 @@ impl LeaderDeadline {
         Duration::from_nanos(self.deadline.load(Ordering::Acquire))
             .saturating_sub(self.base.elapsed())
     }
+}
+
+/// How long a node stays out of the campaign after a late lease write: its last lease
+/// expires, then every other candidate runs a campaign round.
+///
+/// A node whose writes keep finishing late never acts as the leader, but its valid lease
+/// (and the PostgreSQL lock) would keep a healthy candidate from taking over.
+fn late_lease_write_backoff(meta_lease_ttl: Duration) -> Duration {
+    meta_lease_ttl + meta_lease_ttl / 2
 }
 
 /// Calls `step_down` when the leader deadline passes, even while the campaign round is
@@ -204,9 +221,11 @@ mod tests {
     async fn test_leader_deadline_ends_before_the_lease_without_side_effects() {
         let deadline = LeaderDeadline::new();
         let is_leader = AtomicBool::new(false);
-        deadline.record_lease_write(Instant::now(), 2, &is_leader, || {
-            is_leader.store(true, Ordering::Release)
-        });
+        assert!(
+            deadline.record_lease_write(Instant::now(), 2, &is_leader, || {
+                is_leader.store(true, Ordering::Release)
+            })
+        );
         assert!(deadline.holds(&is_leader));
 
         tokio::time::advance(Duration::from_millis(1899)).await;
@@ -231,12 +250,12 @@ mod tests {
 
         // A write sent 4s ago with a 5s lease leaves 900ms of the new term, less than
         // half a TTL.
-        deadline.record_lease_write(
+        assert!(deadline.record_lease_write(
             Instant::now() - Duration::from_secs(4),
             5,
             &is_leader,
             || is_leader.store(true, Ordering::Release),
-        );
+        ));
         let _ = tokio::time::timeout(Duration::from_millis(899), &mut watch).await;
         assert_eq!(step_downs.load(Ordering::Relaxed), 0);
         let _ = tokio::time::timeout(Duration::from_millis(2), &mut watch).await;
@@ -252,9 +271,9 @@ mod tests {
         let sent_at = Instant::now();
         tokio::time::advance(Duration::from_millis(4950)).await;
 
-        deadline.record_lease_write(sent_at, 5, &is_leader, || {
+        assert!(!deadline.record_lease_write(sent_at, 5, &is_leader, || {
             panic!("a late lease write must not elect")
-        });
+        }));
         assert!(!deadline.holds(&is_leader));
     }
 }
