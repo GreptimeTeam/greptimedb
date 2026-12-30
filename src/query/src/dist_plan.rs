@@ -37,9 +37,8 @@ pub(crate) use commutativity::{Categorizer, Commutativity};
 #[cfg(test)]
 pub(crate) use dist_join_planner::DistJoinTableStats;
 pub(crate) use dist_join_planner::{
-    DistJoinStats, MAX_BROADCAST_BUILD_BYTES, PricedJoinRegions, aggregate_region_stats,
-    aggregate_selected_region_stats, candidate_joins, expected_region_ids, restore_join_schema,
-    side_base_table_id,
+    DistJoinStats, MAX_BROADCAST_BUILD_BYTES, SelectedProbeStats, aggregate_region_stats,
+    candidate_joins, expected_region_ids, restore_join_schema, side_base_table_id,
 };
 #[cfg(test)]
 pub(crate) use filter_id::FilterFingerprint;

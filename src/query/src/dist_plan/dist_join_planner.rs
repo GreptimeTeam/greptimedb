@@ -57,9 +57,21 @@ pub(crate) struct DistJoinTableStats {
     pub region_count: usize,
 }
 
-/// The sorted region selection and route layout that selected-region costing priced for one table.
+/// The sorted region selection and route layout that pruning selected for one candidate table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PricedJoinRegions {
+    pub regions: Vec<RegionId>,
+    pub route_layout: RouteLayout,
+}
+
+/// Selected-region probe price and physical routing snapshot for one pruned table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SelectedProbeStats {
+    /// Selected-region disk bytes and region count, consulted only when this table is priced as
+    /// the probe side.
+    pub stats: DistJoinTableStats,
+    /// Sorted region IDs and route layout that `stats` priced, revalidated against the broadcast
+    /// `MergeScanExec` after physical planning.
     pub regions: Vec<RegionId>,
     pub route_layout: RouteLayout,
 }
@@ -72,11 +84,13 @@ pub(crate) struct PricedJoinRegions {
 /// and passed to the rewrite of the same call.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct DistJoinStats {
-    /// Statistics per table id of the candidate tables of the query. A table is only usable as
-    /// a probe or build side when its statistics are present here.
+    /// Whole-table statistics per table id of the candidate tables of the query. Always used to
+    /// price the build side (and check [`MAX_BROADCAST_BUILD_BYTES`]), and used to price the
+    /// probe side when no entry is recorded in [`Self::selected_probes`].
     pub tables: BTreeMap<TableId, DistJoinTableStats>,
-    /// Region selection and route layout per table when selected-region costing was used.
-    pub selected: Option<BTreeMap<TableId, PricedJoinRegions>>,
+    /// Selected-region probe statistics and route layout per pruned table when selected-region
+    /// costing was used.
+    pub selected_probes: BTreeMap<TableId, SelectedProbeStats>,
 }
 
 /// Upper bound on the disk bytes of a broadcast build table, checked while the rewrite is
@@ -92,20 +106,39 @@ pub(crate) struct DistJoinStats {
 pub(crate) const MAX_BROADCAST_BUILD_BYTES: u64 = 64 * 1024 * 1024;
 
 impl DistJoinStats {
+    /// Pricing statistics for `table_id` when it acts as the probe side: uses selected-region
+    /// statistics when available, otherwise falls back to whole-table statistics.
+    pub fn probe_stats(&self, table_id: TableId) -> Option<DistJoinTableStats> {
+        self.selected_probes
+            .get(&table_id)
+            .map(|selected| selected.stats)
+            .or_else(|| self.tables.get(&table_id).copied())
+    }
+
+    /// Pricing statistics for `table_id` when it acts as the build side: always whole-table
+    /// statistics so a pruned region (such as a `SPLIT PARTITION` child reading shared SSTs owned
+    /// by its source region) cannot underprice a materialized build side.
+    pub fn build_stats(&self, table_id: TableId) -> Option<DistJoinTableStats> {
+        self.tables.get(&table_id).copied()
+    }
+
     /// Whether `build` should be the build side of a materialized broadcast join whose probe side
     /// is `probe`.
     ///
     /// The probe side selects the regions the join runs on, and the build side is read from
-    /// every one of them. The heuristic compares the disk bytes of the build table per probe
-    /// region, `N_probe * B_build`, with the disk bytes of the probe table itself, `P_probe`, and
+    /// every one of them. The heuristic compares the whole-table disk bytes of the build table
+    /// per probe region, `N_probe * B_build`, with the disk bytes of the probe side, `P_probe`
+    /// (selected regions when pruned by a partition-only filter, otherwise the whole table), and
     /// only takes the rewrite when the product is strictly smaller. Those sizes are the
     /// approximate disk sizes the regions report, not a measured or predicted amount of network
-    /// traffic.
+    /// traffic. Pricing the build side from the whole table keeps pruned build tables on their
+    /// whole-table plans until region stats count referenced files; an underpriced probe region
+    /// can only skip a broadcast.
     ///
     /// A missing table or an overflowing product means "no". A zero `total_bytes` never gets
     /// here: every region in the price needs a nonzero report.
     pub fn favors_right_build(&self, probe: TableId, build: TableId) -> bool {
-        let (Some(probe), Some(build)) = (self.tables.get(&probe), self.tables.get(&build)) else {
+        let (Some(probe), Some(build)) = (self.probe_stats(probe), self.build_stats(build)) else {
             return false;
         };
         let Some(per_probe_region_bytes) =
@@ -368,30 +401,6 @@ pub(crate) fn aggregate_region_stats(
     expected_regions: &[RegionId],
     reports: &[&RegionStat],
 ) -> Option<DistJoinTableStats> {
-    aggregate_region_stats_inner(expected_regions, reports, false)
-}
-
-/// Totals the `approximate_bytes` of the selected `expected_regions` for selected-region join
-/// pricing.
-///
-/// Applies the same checks as [`aggregate_region_stats`] and additionally requires every selected
-/// leader region to own at least one SST (`sst_num > 0`). A region created by `SPLIT PARTITION`
-/// can reference SSTs still owned by its source region until compaction rewrites them, so its own
-/// report carries `sst_num == 0` and little more than its manifest size while the source region
-/// still accounts for those bytes; returning `None` lets the caller fall back to whole-table
-/// pricing.
-pub(crate) fn aggregate_selected_region_stats(
-    expected_regions: &[RegionId],
-    reports: &[&RegionStat],
-) -> Option<DistJoinTableStats> {
-    aggregate_region_stats_inner(expected_regions, reports, true)
-}
-
-fn aggregate_region_stats_inner(
-    expected_regions: &[RegionId],
-    reports: &[&RegionStat],
-    require_sst: bool,
-) -> Option<DistJoinTableStats> {
     let expected = expected_regions.iter().copied().collect::<BTreeSet<_>>();
     if expected.is_empty() {
         return None;
@@ -406,7 +415,7 @@ fn aggregate_region_stats_inner(
         if sizes.insert(report.id, report.approximate_bytes).is_some() {
             return None;
         }
-        if report.approximate_bytes == 0 || (require_sst && report.sst_num == 0) {
+        if report.approximate_bytes == 0 {
             return None;
         }
     }
@@ -667,7 +676,7 @@ mod tests {
             memtable_size: 0,
             manifest_size: 0,
             sst_size: 0,
-            sst_num: 1,
+            sst_num: 0,
             index_size: 0,
             region_manifest: RegionManifestInfo::Mito {
                 manifest_version: 0,
@@ -699,7 +708,7 @@ mod tests {
     fn stats(tables: &[(TableId, DistJoinTableStats)]) -> DistJoinStats {
         DistJoinStats {
             tables: tables.iter().copied().collect(),
-            selected: None,
+            selected_probes: BTreeMap::new(),
         }
     }
 
@@ -759,7 +768,7 @@ mod tests {
                 expected,
                 DistJoinStats {
                     tables,
-                    selected: None,
+                    selected_probes: BTreeMap::new(),
                 }
                 .favors_right_build(1, 2),
                 "probe: {probe:?}, build: {build:?}"
@@ -854,35 +863,99 @@ mod tests {
         }
     }
 
-    /// Selected-region pricing rejects a selected leader with `sst_num == 0` (e.g., a
-    /// `SPLIT PARTITION` region whose SSTs are still owned by its source region), while
-    /// whole-table pricing still aggregates all regions and unselected/non-leader `sst_num == 0`
-    /// reports are ignored.
+    /// Selected-region pricing applies only to the probe side; the build side always uses
+    /// whole-table statistics, so an underpriced pruned region (such as a split child) cannot
+    /// underprice a build side and as a probe side can only skip a broadcast.
     #[test]
-    fn aggregate_selected_region_stats_rejects_zero_sst_num() {
-        let mut split_child = region_stat(RegionId::new(1, 2), 4_096, RegionRole::Leader);
-        split_child.sst_num = 0;
-        let source = region_stat(RegionId::new(1, 1), 70_000, RegionRole::Leader);
-        let mut follower = region_stat(RegionId::new(1, 1), 70_000, RegionRole::Follower);
-        follower.sst_num = 0;
-        let reports = vec![source, split_child, follower];
+    fn selected_probe_prices_probe_only_and_keeps_build_whole_table() {
+        let layout = |table_id: TableId, region_numbers: &[u32]| {
+            let routes = region_numbers
+                .iter()
+                .map(|&n| region_route(RegionId::new(table_id, n)))
+                .collect::<Vec<_>>();
+            RouteLayout::new(table_id, table_id, &routes)
+        };
+
+        // Pruned hot probe (1 region, 6_000) vs whole-table build (5_500): broadcast build to
+        // probe, while whole-table pricing (2 * 5_500 >= 10_000) would not.
+        let hot_probe = DistJoinStats {
+            tables: BTreeMap::from([(1, table_stats(10_000, 2)), (2, table_stats(5_500, 1))]),
+            selected_probes: BTreeMap::from([(
+                1,
+                SelectedProbeStats {
+                    stats: table_stats(6_000, 1),
+                    regions: vec![RegionId::new(1, 2)],
+                    route_layout: layout(1, &[1, 2]),
+                },
+            )]),
+        };
+        assert_eq!(hot_probe.probe_stats(1), Some(table_stats(6_000, 1)));
+        assert_eq!(hot_probe.build_stats(1), Some(table_stats(10_000, 2)));
+        assert!(hot_probe.favors_right_build(1, 2));
+        assert!(!hot_probe.favors_right_build(2, 1));
+
+        // Pruned small/split-child build (selected 4_096, whole 70 MiB + 4 KiB) must be priced
+        // from the whole table when evaluated as the build side, even against a 10 MiB probe.
+        let mib = 1024 * 1024;
+        let pruned_build = DistJoinStats {
+            tables: BTreeMap::from([
+                (1, table_stats(10 * mib, 1)),
+                (2, table_stats(70 * mib + 4_096, 2)),
+            ]),
+            selected_probes: BTreeMap::from([(
+                2,
+                SelectedProbeStats {
+                    stats: table_stats(4_096, 1),
+                    regions: vec![RegionId::new(2, 2)],
+                    route_layout: layout(2, &[1, 2]),
+                },
+            )]),
+        };
+        assert_eq!(
+            pruned_build.build_stats(2),
+            Some(table_stats(70 * mib + 4_096, 2))
+        );
+        assert_eq!(pruned_build.probe_stats(2), Some(table_stats(4_096, 1)));
+        // Neither orientation favors broadcast: table 2 as build uses whole-table 70+ MiB, and
+        // table 2 as probe is underpriced at 4 KiB which only skips a broadcast.
+        assert!(!pruned_build.favors_right_build(1, 2));
+        assert!(!pruned_build.favors_right_build(2, 1));
+
+        // A pruned probe whose unselected region lacks a report has no whole-table entry, so it
+        // can still act as the probe side but never as the build side.
+        let probe_without_whole = DistJoinStats {
+            tables: BTreeMap::from([(2, table_stats(1_000, 1))]),
+            selected_probes: BTreeMap::from([(
+                1,
+                SelectedProbeStats {
+                    stats: table_stats(6_000, 1),
+                    regions: vec![RegionId::new(1, 2)],
+                    route_layout: layout(1, &[1, 2]),
+                },
+            )]),
+        };
+        assert!(probe_without_whole.favors_right_build(1, 2));
+        assert!(!probe_without_whole.favors_right_build(2, 1));
+    }
+
+    /// `aggregate_region_stats` accepts nonzero leader reports regardless of `sst_num` (including
+    /// `sst_num == 0` on unflushed or split-child regions).
+    #[test]
+    fn aggregate_region_stats_accepts_zero_sst_num() {
+        let mut unflushed = region_stat(RegionId::new(1, 2), 4_096, RegionRole::Leader);
+        unflushed.sst_num = 0;
+        let mut flushed = region_stat(RegionId::new(1, 1), 70_000, RegionRole::Leader);
+        flushed.sst_num = 1;
+        let reports = vec![flushed, unflushed];
         let report_refs = reports_of_table(&reports);
 
-        // Selecting the split child (`sst_num == 0`) fails selected-region pricing...
         assert_eq!(
-            None,
-            aggregate_selected_region_stats(&[RegionId::new(1, 2)], &report_refs)
+            Some(table_stats(4_096, 1)),
+            aggregate_region_stats(&[RegionId::new(1, 2)], &report_refs)
         );
-        // ...while whole-table pricing still counts the shared bytes under the source region.
         assert_eq!(
             Some(table_stats(74_096, 2)),
             aggregate_region_stats(&[RegionId::new(1, 1), RegionId::new(1, 2)], &report_refs)
-        );
-        // Selecting only the source region (`sst_num == 1`) succeeds despite the unselected child
-        // and non-leader reports having `sst_num == 0`.
-        assert_eq!(
-            Some(table_stats(70_000, 1)),
-            aggregate_selected_region_stats(&[RegionId::new(1, 1)], &report_refs)
         );
     }
 
