@@ -138,8 +138,7 @@ pub(crate) async fn get_offsets_for_topic(
     Ok((earliest_offset as u64, latest_offset as u64))
 }
 
-/// Advances the pruned entry id for the given topic. It never moves the stored value backwards,
-/// and a missing value counts as 0.
+/// Advances the pruned entry id for the given topic. It never moves the stored value backwards.
 pub(crate) async fn update_pruned_entry_id(
     table_metadata_manager: &TableMetadataManagerRef,
     topic: &str,
