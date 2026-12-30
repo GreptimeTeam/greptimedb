@@ -1900,7 +1900,7 @@ mod test {
     #[test]
     fn test_json2_native_binary_projection_and_mixed_array_rewrite() -> Result<()> {
         let null = JsonVariant::Null;
-        let values = vec![
+        let values = [
             Some(encode_json2_variant(f64::NAN.into())?),
             Some(encode_json2_variant(f64::INFINITY.into())?),
             Some(encode_json2_variant(f64::NEG_INFINITY.into())?),

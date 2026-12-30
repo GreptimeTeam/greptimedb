@@ -487,9 +487,8 @@ impl BindingBuilder<'_> {
             raw_leaf_type,
             ArrowDataType::Float32 | ArrowDataType::Float64
         ) {
-            // Reconstructing with the V2 remainder can turn non-finite floats into
-            // JSON nulls. Only bind a float leaf when the output reads the leaf
-            // itself and does not reconstruct the object through the remainder.
+            // Only bind directly projected floats. For reconstructed objects, let
+            // the residual predicate evaluate the final projected value.
             let Some(JsonNativeType::Object(_)) = target else {
                 return None;
             };
