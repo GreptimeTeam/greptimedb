@@ -22,6 +22,7 @@ use datafusion_common::tree_node::{Transformed, TreeNodeRewriter};
 use datafusion_expr::LogicalPlan;
 
 use crate::dist_plan::MergeScanLogicalPlan;
+use crate::series_sample::scan::SeriesSampleScan;
 
 /// FallbackPlanRewriter is a plan rewriter that will only push down table scan node
 /// This is used when `PlanRewriter` produce errors when trying to rewrite the plan
@@ -37,7 +38,13 @@ impl TreeNodeRewriter for FallbackPlanRewriter {
         &mut self,
         plan: Self::Node,
     ) -> DfResult<datafusion_common::tree_node::Transformed<Self::Node>> {
-        if super::is_distributable_scan(&plan) {
+        let sampled_scan = matches!(
+            &plan,
+            LogicalPlan::Extension(extension)
+                if extension.node.as_any().downcast_ref::<SeriesSampleScan>()
+                    .is_some_and(|sample| super::is_distributable_scan(sample.input()))
+        );
+        if sampled_scan || super::is_distributable_scan(&plan) {
             let node = MergeScanLogicalPlan::new(plan, false).into_logical_plan();
             Ok(Transformed::yes(node))
         } else {

@@ -18,7 +18,10 @@ use arrow::array::{ArrayRef, UInt32Array};
 use catalog::RegisterTableRequest;
 use catalog::memory::MemoryCatalogManager;
 use common_base::Plugins;
-use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, NUMBERS_TABLE_ID};
+use common_catalog::consts::{
+    DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, FILE_ENGINE, METRIC_ENGINE, MITO_ENGINE,
+    NUMBERS_TABLE_ID,
+};
 use common_error::ext::BoxedError;
 use common_query::OutputData;
 use common_recordbatch::{RecordBatch, util};
@@ -29,6 +32,9 @@ use datatypes::schema::{ColumnSchema, Schema};
 use datatypes::vectors::UInt32Vector;
 use session::context::QueryContext;
 use snafu::ResultExt;
+use store_api::storage::{PkSample, ScanRequest, SeriesSample};
+use table::TableRef;
+use table::metadata::{TableId, TableVersion};
 use table::table::adapter::DfTableProviderAdapter;
 use table::table::numbers::{NUMBERS_TABLE_NAME, NumbersTable};
 use table::test_util::MemTable;
@@ -36,8 +42,9 @@ use table::test_util::MemTable;
 use crate::error::{QueryExecutionSnafu, Result};
 use crate::options::QueryOptions as QueryOptionsNew;
 use crate::parser::QueryLanguageParser;
-use crate::query_engine::QueryEngineFactory;
 use crate::query_engine::options::QueryOptions;
+use crate::query_engine::{QueryEngineFactory, QueryEngineRef};
+use crate::series_sample::scan::{SampleMethod, SeriesSampleScan};
 
 #[tokio::test]
 async fn test_datafusion_query_engine() -> Result<()> {
@@ -169,6 +176,138 @@ async fn test_query_validate() -> Result<()> {
             .is_err()
     );
     Ok(())
+}
+
+/// A base table of `engine` with a single `v` column.
+///
+/// The engine decides what a `SAMPLE SERIES` clause can prune: series for the
+/// metric engine, a primary-key range for the mito engine, nothing for the rest.
+fn engine_table(table_name: &str, table_id: TableId, engine: &str) -> TableRef {
+    use datatypes::vectors::Float64Vector;
+    use table::Table;
+    use table::metadata::{FilterPushDownType, TableInfoBuilder, TableMetaBuilder, TableType};
+
+    let column_schemas = vec![ColumnSchema::new(
+        "v",
+        ConcreteDataType::float64_datatype(),
+        true,
+    )];
+    let schema = Arc::new(Schema::new(column_schemas));
+    let columns: Vec<VectorRef> = vec![Arc::new(Float64Vector::from_slice([1.0]))];
+    let recordbatch = RecordBatch::new(schema, columns).unwrap();
+    let meta = TableMetaBuilder::empty()
+        .schema(recordbatch.schema.clone())
+        .primary_key_indices(vec![])
+        .value_indices(vec![0])
+        .engine(engine.to_string())
+        .next_column_id(1)
+        .options(Default::default())
+        .created_on(Default::default())
+        .build()
+        .unwrap();
+    let info = Arc::new(
+        TableInfoBuilder::default()
+            .table_id(table_id)
+            .table_version(0 as TableVersion)
+            .name(table_name.to_string())
+            .schema_name(DEFAULT_SCHEMA_NAME.to_string())
+            .catalog_name(DEFAULT_CATALOG_NAME.to_string())
+            .desc(None)
+            .table_type(TableType::Base)
+            .meta(meta)
+            .build()
+            .unwrap(),
+    );
+    Arc::new(Table::new(
+        info,
+        FilterPushDownType::Unsupported,
+        Arc::new(table::dist_table::DummyDataSource),
+    ))
+}
+
+/// The samples of every `SeriesSampleScan` of `plan`, in plan order.
+fn sampled_scans(plan: &datafusion_expr::LogicalPlan) -> Vec<SampleMethod> {
+    use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+    use datafusion_expr::LogicalPlan;
+
+    let mut methods = vec![];
+    plan.apply(|node| {
+        if let LogicalPlan::Extension(extension) = node
+            && let Some(sample) = extension.node.as_any().downcast_ref::<SeriesSampleScan>()
+        {
+            methods.push(sample.method());
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })
+    .unwrap();
+    methods
+}
+
+/// The samples of `plan` keyed by the alias of the table factor they came from.
+fn sampled_scans_by_alias(
+    plan: &datafusion_expr::LogicalPlan,
+) -> Vec<(Option<String>, SampleMethod)> {
+    fn visit(
+        plan: &datafusion_expr::LogicalPlan,
+        alias: Option<&str>,
+        samples: &mut Vec<(Option<String>, SampleMethod)>,
+    ) {
+        match plan {
+            datafusion_expr::LogicalPlan::SubqueryAlias(subquery_alias) => {
+                let alias = subquery_alias.alias.table();
+                visit(&subquery_alias.input, Some(alias), samples);
+            }
+            datafusion_expr::LogicalPlan::Extension(extension) => {
+                if let Some(sample) = extension.node.as_any().downcast_ref::<SeriesSampleScan>() {
+                    samples.push((alias.map(str::to_string), sample.method()));
+                }
+                for input in plan.inputs() {
+                    visit(input, alias, samples);
+                }
+            }
+            _ => {
+                for input in plan.inputs() {
+                    visit(input, alias, samples);
+                }
+            }
+        }
+    }
+
+    let mut samples = vec![];
+    visit(plan, None, &mut samples);
+    samples
+}
+
+/// Builds a query engine over the tables a `SAMPLE SERIES` clause can meet: the
+/// metric-engine base table `metrics`, the mito-engine (classic) table `classic`,
+/// and the file-engine table `files`, which keeps no key a sample could prune.
+fn series_sample_engine() -> Result<QueryEngineRef> {
+    let catalog_manager = catalog_manager()?;
+    for (table_name, table_id, engine) in [
+        ("metrics", 2048, METRIC_ENGINE),
+        ("classic", 2049, MITO_ENGINE),
+        ("files", 2050, FILE_ENGINE),
+    ] {
+        let _ = catalog_manager
+            .register_table_sync(RegisterTableRequest {
+                catalog: DEFAULT_CATALOG_NAME.to_string(),
+                schema: DEFAULT_SCHEMA_NAME.to_string(),
+                table_name: table_name.to_string(),
+                table_id,
+                table: engine_table(table_name, table_id, engine),
+            })
+            .unwrap();
+    }
+    let factory = QueryEngineFactory::new(
+        catalog_manager,
+        None,
+        None,
+        None,
+        None,
+        false,
+        QueryOptionsNew::default(),
+    );
+    Ok(factory.query_engine())
 }
 
 /// An unrelated catalog view cannot be decoded; resolving it as a table must fail.
@@ -388,4 +527,405 @@ async fn test_catalog_table_function_binding() {
         let err = engine.planner().plan(&stmt, ctx).await.unwrap_err();
         assert!(err.to_string().contains(message), "{sql}: {err}");
     }
+}
+
+/// The `SAMPLE SERIES (<fraction>)` surface of a metric table: the clause is
+/// accepted by the planner and becomes a `SeriesSampleScan` node over the sampled
+/// scan, which is what `EXPLAIN` shows and what the region lowers into its scan
+/// request. A table of an engine that keeps no key to prune is rejected instead
+/// of being planned as an unsampled scan.
+#[tokio::test]
+async fn test_series_sample_clause() -> Result<()> {
+    use datafusion_expr::LogicalPlan;
+
+    common_telemetry::init_default_ut_logging();
+    let engine = series_sample_engine()?;
+
+    // The fraction is part of the plan, so `EXPLAIN` shows it.
+    let stmt = QueryLanguageParser::parse_sql(
+        "EXPLAIN SELECT v FROM metrics SAMPLE SERIES (1/16)",
+        &QueryContext::arc(),
+    )
+    .unwrap();
+    let plan = engine.planner().plan(&stmt, QueryContext::arc()).await?;
+    let LogicalPlan::Explain(explain) = &plan else {
+        panic!("expected an explain plan, got: {plan}");
+    };
+    let display = explain.plan.display_indent().to_string();
+    assert!(
+        display.contains("SeriesSampleScan: series 1/16"),
+        "{display}"
+    );
+
+    // `0.0625` is the same fraction, not a row percentage.
+    let stmt = QueryLanguageParser::parse_sql(
+        "SELECT v FROM metrics SAMPLE SERIES (0.0625)",
+        &QueryContext::arc(),
+    )
+    .unwrap();
+    let plan = engine.planner().plan(&stmt, QueryContext::arc()).await?;
+    assert_eq!(vec![SampleMethod::series(1, 16)], sampled_scans(&plan));
+
+    // A query without the clause asks for nothing.
+    let stmt =
+        QueryLanguageParser::parse_sql("SELECT v FROM metrics", &QueryContext::arc()).unwrap();
+    let plan = engine.planner().plan(&stmt, QueryContext::arc()).await?;
+    assert!(sampled_scans(&plan).is_empty(), "{plan}");
+
+    // An invalid fraction is rejected while parsing the clause.
+    let stmt = QueryLanguageParser::parse_sql(
+        "SELECT v FROM metrics SAMPLE SERIES (1/1)",
+        &QueryContext::arc(),
+    )
+    .unwrap();
+    let error = engine
+        .planner()
+        .plan(&stmt, QueryContext::arc())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("the fraction must be less than 1"),
+        "{error}"
+    );
+
+    // An engine that keeps no key to prune cannot be sampled, and says so.
+    let stmt = QueryLanguageParser::parse_sql(
+        "SELECT number FROM numbers SAMPLE SERIES (1/16)",
+        &QueryContext::arc(),
+    )
+    .unwrap();
+    let error = engine
+        .planner()
+        .plan(&stmt, QueryContext::arc())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("SAMPLE SERIES is not supported on table `numbers`"),
+        "{error}"
+    );
+
+    // Row-level `TABLESAMPLE` keeps its previous (unsampled) meaning.
+    let stmt = QueryLanguageParser::parse_sql(
+        "SELECT number FROM numbers TABLESAMPLE (10 PERCENT)",
+        &QueryContext::arc(),
+    )
+    .unwrap();
+    assert!(
+        engine
+            .planner()
+            .plan(&stmt, QueryContext::arc())
+            .await
+            .is_ok()
+    );
+
+    Ok(())
+}
+
+/// Invalid `SAMPLE SERIES` calls fail while planning instead of being ignored,
+/// and exact decimal fractions reduce after their trailing zeros.
+#[tokio::test]
+async fn test_series_sample_fraction_parsing() -> Result<()> {
+    common_telemetry::init_default_ut_logging();
+    let engine = series_sample_engine()?;
+
+    for sql in [
+        "SELECT v FROM metrics SAMPLE SERIES ()",
+        "SELECT v FROM metrics SAMPLE SERIES (1/4, 1/8)",
+        "SELECT v FROM metrics SAMPLE SERIES (1/4, 1/8) REPEATABLE (42)",
+        "SELECT v FROM metrics SAMPLE SERIES () ROWS",
+        "SELECT v FROM metrics SAMPLE SERIES (1/4) OVER ()",
+        "SELECT v FROM metrics SAMPLE SERIES (1/4) OFFSET 1",
+        "SELECT v FROM metrics SAMPLE SERIES (0.123456789012345678901234567890)",
+        "SELECT v FROM metrics SAMPLE SERIES (0.0000000001)",
+    ] {
+        let stmt = QueryLanguageParser::parse_sql(sql, &QueryContext::arc()).unwrap();
+        let error = engine
+            .planner()
+            .plan(&stmt, QueryContext::arc())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("invalid series sample"), "{sql}: {error}");
+    }
+
+    for (sql, expected) in [
+        (
+            "SELECT v FROM metrics SAMPLE SERIES (0.0009765625)",
+            SampleMethod::series(1, 1024),
+        ),
+        (
+            "SELECT v FROM metrics SAMPLE SERIES (0.00000095367431640625)",
+            SampleMethod::series(1, 1_048_576),
+        ),
+        (
+            "SELECT v FROM metrics SAMPLE SERIES (0.5000000000)",
+            SampleMethod::series(1, 2),
+        ),
+    ] {
+        let stmt = QueryLanguageParser::parse_sql(sql, &QueryContext::arc()).unwrap();
+        let plan = engine.planner().plan(&stmt, QueryContext::arc()).await?;
+        assert_eq!(vec![expected], sampled_scans(&plan), "{sql}: {plan}");
+    }
+
+    Ok(())
+}
+
+/// An alias yields a distinct plan node; a self-join reads one table twice with a
+/// fraction of its own each, so the two scans keep their own fractions and the
+/// query plans without an error.
+#[tokio::test]
+async fn test_two_series_samples_of_one_table_are_two_nodes() -> Result<()> {
+    common_telemetry::init_default_ut_logging();
+    let engine = series_sample_engine()?;
+
+    let stmt = QueryLanguageParser::parse_sql(
+        "SELECT a.v FROM metrics AS a SAMPLE SERIES (1/16) \
+         JOIN metrics AS b SAMPLE SERIES (1/4) ON a.v = b.v",
+        &QueryContext::arc(),
+    )
+    .unwrap();
+    let plan = engine.planner().plan(&stmt, QueryContext::arc()).await?;
+    let methods = sampled_scans(&plan);
+    assert_eq!(2, methods.len(), "{plan}");
+    assert!(
+        methods.contains(&SampleMethod::series(1, 16)),
+        "{methods:?}"
+    );
+    assert!(methods.contains(&SampleMethod::series(1, 4)), "{methods:?}");
+
+    Ok(())
+}
+
+/// A join alias keeps its own fraction: sampling only the right side leaves the
+/// left unsampled, and two sampled sides keep their own fractions.
+#[tokio::test]
+async fn test_sample_series_binds_per_join_alias() -> Result<()> {
+    common_telemetry::init_default_ut_logging();
+    let engine = series_sample_engine()?;
+
+    let stmt = QueryLanguageParser::parse_sql(
+        "SELECT a.v FROM metrics AS a JOIN metrics AS b SAMPLE SERIES (1/4) ON a.v = b.v",
+        &QueryContext::arc(),
+    )
+    .unwrap();
+    let plan = engine.planner().plan(&stmt, QueryContext::arc()).await?;
+    assert_eq!(
+        vec![(Some("b".to_string()), SampleMethod::series(1, 4))],
+        sampled_scans_by_alias(&plan),
+        "{plan}"
+    );
+
+    let stmt = QueryLanguageParser::parse_sql(
+        "SELECT a.v FROM metrics AS a SAMPLE SERIES (1/16) \
+         JOIN metrics AS b SAMPLE SERIES (1/4) ON a.v = b.v",
+        &QueryContext::arc(),
+    )
+    .unwrap();
+    let plan = engine.planner().plan(&stmt, QueryContext::arc()).await?;
+    let samples = sampled_scans_by_alias(&plan);
+    assert_eq!(2, samples.len(), "{plan}");
+    assert!(
+        samples.contains(&(Some("a".to_string()), SampleMethod::series(1, 16))),
+        "{samples:?}"
+    );
+    assert!(
+        samples.contains(&(Some("b".to_string()), SampleMethod::series(1, 4))),
+        "{samples:?}"
+    );
+
+    Ok(())
+}
+
+/// A CTE named like a catalog table shadows it: the clause is applied to the
+/// CTE's relation, not to the catalog table of the same name.
+#[tokio::test]
+async fn test_sample_series_respects_cte_shadowing() -> Result<()> {
+    common_telemetry::init_default_ut_logging();
+    let engine = series_sample_engine()?;
+
+    let stmt = QueryLanguageParser::parse_sql(
+        "WITH metrics AS (SELECT number AS v FROM numbers) \
+         SELECT v FROM metrics SAMPLE SERIES (1/16)",
+        &QueryContext::arc(),
+    )
+    .unwrap();
+    let error = engine
+        .planner()
+        .plan(&stmt, QueryContext::arc())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("SAMPLE SERIES is not supported on this relation"),
+        "{error}"
+    );
+
+    Ok(())
+}
+
+/// Lowers a sample the way a region does, and returns the scan request it becomes.
+///
+/// A region reads a `DummyTableProvider` scan, so the plan lowered here is such a
+/// scan carrying `method` - the method the planner chose for the sampled table.
+fn region_scan_request(method: SampleMethod) -> ScanRequest {
+    use datafusion_expr::LogicalPlan;
+    use store_api::storage::RegionId;
+
+    use crate::dummy_catalog::DummyTableProvider;
+    use crate::optimizer::test_util::mock_table_provider;
+    use crate::series_sample::scan::SeriesSampleScanRule;
+
+    let provider = Arc::new(mock_table_provider(RegionId::new(1024, 1)));
+    let scan =
+        LogicalPlanBuilder::scan("metrics", Arc::new(DefaultTableSource::new(provider)), None)
+            .unwrap()
+            .build()
+            .unwrap();
+    let plan = SeriesSampleScan::new(scan, method).into_logical_plan();
+
+    // `new(false)` is the region-side engine: only it lowers the node.
+    let lowered = SeriesSampleScanRule::new(false).lower(plan).unwrap().data;
+    let LogicalPlan::TableScan(scan) = lowered else {
+        panic!("expected a lowered table scan, got: {lowered}");
+    };
+    let source = scan
+        .source
+        .downcast_ref::<DefaultTableSource>()
+        .expect("expected the dummy catalog source");
+    source
+        .table_provider
+        .downcast_ref::<DummyTableProvider>()
+        .expect("expected a dummy table provider")
+        .scan_request()
+}
+
+/// The fraction is applied to the dimension the engine can prune: a classic
+/// (mito-engine) table stores its rows in encoded-primary-key order, so it is
+/// sampled by a primary-key range, while a metric-engine table is sampled by
+/// series. Each choice is what `EXPLAIN` shows and what the region turns into its
+/// scan request, and a scan samples one dimension only.
+#[tokio::test]
+async fn test_sample_method_follows_the_engine() -> Result<()> {
+    use datafusion_expr::LogicalPlan;
+
+    common_telemetry::init_default_ut_logging();
+    let engine = series_sample_engine()?;
+
+    // A classic table: the sample is a primary-key range, never a series sample.
+    let stmt = QueryLanguageParser::parse_sql(
+        "EXPLAIN SELECT v FROM classic SAMPLE SERIES (1/4)",
+        &QueryContext::arc(),
+    )
+    .unwrap();
+    let plan = engine.planner().plan(&stmt, QueryContext::arc()).await?;
+    let LogicalPlan::Explain(explain) = &plan else {
+        panic!("expected an explain plan, got: {plan}");
+    };
+    let display = explain.plan.display_indent().to_string();
+    assert!(
+        display.contains("SeriesSampleScan: primary-key 1/4"),
+        "{display}"
+    );
+
+    let stmt = QueryLanguageParser::parse_sql(
+        "SELECT v FROM classic SAMPLE SERIES (1/4)",
+        &QueryContext::arc(),
+    )
+    .unwrap();
+    let plan = engine.planner().plan(&stmt, QueryContext::arc()).await?;
+    let methods = sampled_scans(&plan);
+    assert_eq!(vec![SampleMethod::PrimaryKey { num: 1, den: 4 }], methods);
+    let request = region_scan_request(methods[0]);
+    assert_eq!(Some(PkSample { num: 1, den: 4 }), request.pk_sample);
+    assert_eq!(None, request.sample);
+
+    // A metric table: the same clause becomes a series sample, and the region
+    // reads every row of a kept series instead of a key range.
+    let stmt = QueryLanguageParser::parse_sql(
+        "EXPLAIN SELECT v FROM metrics SAMPLE SERIES (1/4)",
+        &QueryContext::arc(),
+    )
+    .unwrap();
+    let plan = engine.planner().plan(&stmt, QueryContext::arc()).await?;
+    let LogicalPlan::Explain(explain) = &plan else {
+        panic!("expected an explain plan, got: {plan}");
+    };
+    let display = explain.plan.display_indent().to_string();
+    assert!(
+        display.contains("SeriesSampleScan: series 1/4"),
+        "{display}"
+    );
+
+    let stmt = QueryLanguageParser::parse_sql(
+        "SELECT v FROM metrics SAMPLE SERIES (1/4)",
+        &QueryContext::arc(),
+    )
+    .unwrap();
+    let plan = engine.planner().plan(&stmt, QueryContext::arc()).await?;
+    let methods = sampled_scans(&plan);
+    assert_eq!(vec![SampleMethod::Series { num: 1, den: 4 }], methods);
+    let request = region_scan_request(methods[0]);
+    assert_eq!(Some(SeriesSample { num: 1, den: 4 }), request.sample);
+    assert_eq!(None, request.pk_sample);
+
+    Ok(())
+}
+
+/// An engine that keeps neither a series index nor an ordered primary key has
+/// nothing a sample could prune, so the clause is rejected while planning and the
+/// error names the table and its engine.
+#[tokio::test]
+async fn test_sample_on_an_engine_without_a_key_is_rejected() -> Result<()> {
+    common_telemetry::init_default_ut_logging();
+    let engine = series_sample_engine()?;
+
+    let stmt = QueryLanguageParser::parse_sql(
+        "SELECT v FROM files SAMPLE SERIES (1/4)",
+        &QueryContext::arc(),
+    )
+    .unwrap();
+    let error = engine
+        .planner()
+        .plan(&stmt, QueryContext::arc())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("SAMPLE SERIES is not supported on table `files`"),
+        "{error}"
+    );
+    assert!(error.contains(&format!("`{FILE_ENGINE}`")), "{error}");
+
+    Ok(())
+}
+
+/// One query may sample a metric table and a classic table at once: each scan
+/// keeps the method of its own engine and its own fraction, and neither takes the
+/// fraction of the other.
+#[tokio::test]
+async fn test_two_tables_sample_by_their_own_engine() -> Result<()> {
+    common_telemetry::init_default_ut_logging();
+    let engine = series_sample_engine()?;
+
+    let stmt = QueryLanguageParser::parse_sql(
+        "SELECT m.v FROM metrics AS m SAMPLE SERIES (1/16) \
+         JOIN classic AS c SAMPLE SERIES (1/4) ON m.v = c.v",
+        &QueryContext::arc(),
+    )
+    .unwrap();
+    let plan = engine.planner().plan(&stmt, QueryContext::arc()).await?;
+    let methods = sampled_scans(&plan);
+    assert_eq!(2, methods.len(), "{plan}");
+    assert!(
+        methods.contains(&SampleMethod::Series { num: 1, den: 16 }),
+        "{methods:?}"
+    );
+    assert!(
+        methods.contains(&SampleMethod::PrimaryKey { num: 1, den: 4 }),
+        "{methods:?}"
+    );
+
+    Ok(())
 }

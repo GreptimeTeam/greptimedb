@@ -110,6 +110,69 @@ fn test_catalog_table_function_distribution() {
 }
 
 #[test]
+fn fallback_keeps_sample_with_its_scan() {
+    use datafusion::catalog::TableProvider;
+    use datafusion::catalog::streaming::StreamingTable;
+    use datafusion::datasource::provider_as_source;
+
+    use crate::series_sample::scan::{SampleMethod, SeriesSampleScan};
+
+    let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+        "x",
+        DataType::Int64,
+        false,
+    )]));
+    let ordinary: Arc<dyn TableProvider> =
+        Arc::new(StreamingTable::try_new(schema, vec![]).unwrap());
+    let bound: Arc<dyn TableProvider> =
+        Arc::new(crate::query_engine::BoundTableProvider(ordinary.clone()));
+    for method in [
+        SampleMethod::series(1, 4),
+        SampleMethod::PrimaryKey { num: 1, den: 4 },
+    ] {
+        for (provider, distributed) in [(ordinary.clone(), true), (bound.clone(), false)] {
+            let scan = LogicalPlanBuilder::scan("t", provider_as_source(provider), None)
+                .unwrap()
+                .build()
+                .unwrap();
+            let sample = SeriesSampleScan::new(scan.clone(), method).into_logical_plan();
+            let plan = analyzer().use_fallback(sample).unwrap();
+
+            let LogicalPlan::Extension(extension) = &plan else {
+                panic!("expected extension, got {plan}");
+            };
+            let remote = if distributed {
+                let merge_scan = extension
+                    .node
+                    .as_any()
+                    .downcast_ref::<MergeScanLogicalPlan>()
+                    .expect("expected merge scan");
+                merge_scan.input()
+            } else {
+                &plan
+            };
+            let LogicalPlan::Extension(extension) = remote else {
+                panic!("expected sample, got {remote}");
+            };
+            let sample = extension
+                .node
+                .as_any()
+                .downcast_ref::<SeriesSampleScan>()
+                .expect("expected sample");
+            assert_eq!(sample.method(), method);
+            assert_eq!(sample.input(), &scan);
+            let (LogicalPlan::TableScan(remote_scan), LogicalPlan::TableScan(original_scan)) =
+                (sample.input(), &scan)
+            else {
+                panic!("expected table scans");
+            };
+            assert!(Arc::ptr_eq(&remote_scan.source, &original_scan.source));
+            assert_eq!(count_merge_scans(&plan), usize::from(distributed));
+        }
+    }
+}
+
+#[test]
 fn ordinary_encodable_plan_reports_encodability() {
     let table = TestTable::table_with_name(0, "t".to_string());
     let table_source = Arc::new(DefaultTableSource::new(Arc::new(

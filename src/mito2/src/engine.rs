@@ -71,6 +71,8 @@ mod parallel_test;
 #[cfg(test)]
 pub(crate) mod pending_tail_test;
 #[cfg(test)]
+mod pk_sample_test;
+#[cfg(test)]
 mod projection_test;
 #[cfg(test)]
 mod prune_test;
@@ -87,6 +89,8 @@ mod scan_corrupt;
 mod scan_test;
 #[cfg(test)]
 mod sequence_test;
+#[cfg(test)]
+mod series_sample_test;
 #[cfg(test)]
 mod set_role_state_test;
 #[cfg(test)]

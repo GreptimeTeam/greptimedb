@@ -327,6 +327,17 @@ impl FormatReader for ColumnarReader {
         self.schema.clone()
     }
 
+    fn num_series(&self) -> Option<u64> {
+        // One row of the artifact is one series, and a part records how many it holds,
+        // so the manifest totals them without reading a block page.
+        Some(
+            self.manifest
+                .files
+                .iter()
+                .fold(0_u64, |total, part| total.saturating_add(part.num_series)),
+        )
+    }
+
     fn read(&self, request: SeriesReadRequest) -> Result<BoxStream<'static, Result<RecordBatch>>> {
         let schema = self.schema();
         let positions = format::column_positions(&schema);
@@ -378,9 +389,16 @@ impl FormatReader for ColumnarReader {
             while let Some((area, page)) = pages.try_next().await? {
                 let mut selected = Vec::new();
                 for (i, block) in page.blocks()?.iter().enumerate() {
-                    if !matches_range(block.first_id(), block.last_id(), &request)
-                        || !matches_statistics(block, &request.filters)
-                    {
+                    let (first_id, last_id) = (block.first_id(), block.last_id());
+                    if !matches_range(first_id, last_id, &request) {
+                        if request.tsid_max.is_some()
+                            && matches_range_with_bound(first_id, last_id, &request, None)
+                        {
+                            metrics.series_blocks_sample_pruned += 1;
+                        }
+                        continue;
+                    }
+                    if !matches_statistics(block, &request.filters) {
                         continue;
                     }
                     selected.push(i);
@@ -850,7 +868,11 @@ impl LeafRead {
 
     fn covers_all_rows(&self) -> bool {
         match self {
-            Self::Query(request) => request.ids.is_none() && request.table_ids.is_unrestricted(),
+            Self::Query(request) => {
+                request.ids.is_none()
+                    && request.table_ids.is_unrestricted()
+                    && request.tsid_max.is_none()
+            }
             Self::Merge => true,
         }
     }
@@ -949,7 +971,34 @@ async fn fetch_leaf_pages(
         .context(OpenDalSnafu)
 }
 
-fn matches_range(first: MetricSeriesId, last: MetricSeriesId, request: &SeriesReadRequest) -> bool {
+/// Returns whether the series sample alone excludes every entry of `[first, last]`.
+///
+/// Entries are ordered by `(table_id, tsid)`: a range inside one table whose first
+/// `tsid` is at or above the bound holds no kept series. A range that crosses a table
+/// boundary keeps entries of the later table whose `tsid`s can be below the bound, so
+/// it stays visible (straddling ranges are read and filtered afterwards).
+pub(super) fn sample_prunes(
+    first: MetricSeriesId,
+    last: MetricSeriesId,
+    tsid_max: Option<u64>,
+) -> bool {
+    tsid_max.is_some_and(|tsid_max| first.tsid >= tsid_max && first.table_id == last.table_id)
+}
+
+pub(super) fn matches_range(
+    first: MetricSeriesId,
+    last: MetricSeriesId,
+    request: &SeriesReadRequest,
+) -> bool {
+    matches_range_with_bound(first, last, request, request.tsid_max)
+}
+
+fn matches_range_with_bound(
+    first: MetricSeriesId,
+    last: MetricSeriesId,
+    request: &SeriesReadRequest,
+    tsid_max: Option<u64>,
+) -> bool {
     let (mut first, mut last) = (first, last);
     if let Some(table) = request.table_ids.as_singleton() {
         first = first.max(MetricSeriesId {
@@ -967,10 +1016,18 @@ fn matches_range(first: MetricSeriesId, last: MetricSeriesId, request: &SeriesRe
     if !request.table_ids.intersects(first.table_id, last.table_id) {
         return false;
     }
-    request
-        .ids
-        .as_ref()
-        .is_none_or(|ids| ids.range(first..=last).next().is_some())
+    if sample_prunes(first, last, tsid_max) {
+        return false;
+    }
+    request.ids.as_ref().is_none_or(|ids| {
+        let mut ids = ids.range(first..=last);
+        match tsid_max {
+            Some(tsid_max) if first.table_id == last.table_id => {
+                ids.next().is_some_and(|id| id.tsid < tsid_max)
+            }
+            _ => ids.next().is_some(),
+        }
+    })
 }
 
 fn matches_statistics(block: &Block, filters: &[SimpleFilterEvaluator]) -> bool {

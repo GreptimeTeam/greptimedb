@@ -24,6 +24,7 @@ mod promql_test;
 mod promql_tsid_format_test;
 mod reconcile_table;
 mod remote_dyn_filter_test;
+mod series_sample_test;
 mod slice_agg_cache_test;
 pub mod test_util;
 
