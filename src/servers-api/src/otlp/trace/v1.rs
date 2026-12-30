@@ -957,8 +957,6 @@ mod tests {
         );
     }
 
-    /// Writes `values` as the `val` attribute of consecutive rows and returns
-    /// the column's datatype and per-row values.
     fn write_val_attribute_rows(values: [OtlpValue; 2]) -> (i32, Vec<Option<ValueData>>) {
         let mut writer = TableData::new(4, 2);
         for value in values {
