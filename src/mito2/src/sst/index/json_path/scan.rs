@@ -25,6 +25,33 @@ const ARRAY: u8 = 3;
 // Highest `VariantPrimitiveType` discriminant in parquet-variant 59.2.
 const MAX_PRIMITIVE_TYPE: u8 = 20;
 
+/// The last fully validated Variant metadata dictionary of a batch.
+///
+/// Consecutive rows often carry byte-identical dictionaries. Validation is
+/// linear in the dictionary size, so reuse the cached validated dictionary when
+/// the bytes match. Only metadata accepted by [`VariantMetadata::try_new`] is
+/// cached; malformed bytes are rejected without touching the entry.
+#[derive(Default)]
+pub(super) struct MetadataCache<'a> {
+    last: Option<(&'a [u8], VariantMetadata<'a>)>,
+}
+
+impl<'a> MetadataCache<'a> {
+    fn get(&mut self, bytes: &'a [u8]) -> Option<VariantMetadata<'a>> {
+        if let Some((cached, dictionary)) = &self.last
+            && *cached == bytes
+        {
+            return Some(dictionary.clone());
+        }
+        let dictionary = VariantMetadata::try_new(bytes).ok()?;
+        if !dictionary.is_fully_validated() {
+            return None;
+        }
+        self.last = Some((bytes, dictionary.clone()));
+        Some(dictionary)
+    }
+}
+
 /// Registers the object keys and array elements of one Variant row without
 /// decoding scalar values. Returns `None` for unsupported structure, when the root
 /// is not an object, or the walk exceeds the depth, visit or builder limits.
@@ -33,12 +60,13 @@ pub(super) fn scan<'a>(
     value: &[u8],
     builder: &mut Builder,
     cache: &mut EdgeCache<'a>,
+    dictionaries: &mut MetadataCache<'a>,
 ) -> Option<()> {
     let header = *value.first()?;
     if header & 0x03 != OBJECT {
         return None;
     }
-    let metadata = VariantMetadata::try_new(metadata).ok()?;
+    let metadata = dictionaries.get(metadata)?;
     let mut scanner = Scanner {
         metadata,
         builder,
@@ -139,4 +167,33 @@ fn read_uint(bytes: &[u8], offset: usize, width: usize) -> Option<usize> {
     raw.get_mut(..width)?
         .copy_from_slice(bytes.get(offset..end)?);
     usize::try_from(u32::from_le_bytes(raw)).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metadata_cache_reuses_only_equal_validated_dictionaries() {
+        let first = [0x01, 0x01, 0x00, 0x01, b'a'];
+        let same = [0x01, 0x01, 0x00, 0x01, b'a'];
+        let other = [0x01, 0x01, 0x00, 0x01, b'b'];
+        let malformed = [0x01, 0x01, 0x00, 0x01, 0xff];
+        let mut cache = MetadataCache::default();
+
+        assert_eq!(cache.get(&first).unwrap().get(0).unwrap(), "a");
+        assert!(cache.last.as_ref().unwrap().0.as_ptr() == first.as_ptr());
+
+        // Equal bytes at another address reuse the entry without replacing it.
+        assert_eq!(cache.get(&same).unwrap().get(0).unwrap(), "a");
+        assert!(cache.last.as_ref().unwrap().0.as_ptr() == first.as_ptr());
+
+        // Different bytes are validated and replace the entry.
+        assert_eq!(cache.get(&other).unwrap().get(0).unwrap(), "b");
+        assert!(cache.last.as_ref().unwrap().0.as_ptr() == other.as_ptr());
+
+        // Malformed metadata is rejected without replacing the cached entry.
+        assert!(cache.get(&malformed).is_none());
+        assert!(cache.last.as_ref().unwrap().0.as_ptr() == other.as_ptr());
+    }
 }
