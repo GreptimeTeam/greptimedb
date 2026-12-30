@@ -13,6 +13,8 @@
 // limitations under the License.
 
 use api::v1::meta::{FlowStat, HeartbeatRequest, Role};
+use common_error::status_code::StatusCode;
+use common_meta::distributed_time_constants::DistributedTimeConstants;
 use common_meta::key::flow::flow_state::{FLOW_EXECUTION_KEY, FlowStateManager, FlowStateValue};
 use common_telemetry::debug;
 use snafu::ResultExt;
@@ -54,7 +56,7 @@ impl HeartbeatHandler for FlowStateHandler {
     async fn handle(
         &self,
         req: &HeartbeatRequest,
-        _ctx: &mut Context,
+        ctx: &mut Context,
         _acc: &mut HeartbeatAccumulator,
     ) -> Result<HandleControl> {
         if let Some(FlowStat {
@@ -76,7 +78,40 @@ impl HeartbeatHandler for FlowStateHandler {
             let mut value = FlowStateValue::new(state_size, last_exec_time_map, Default::default());
             if let Some(bytes) = req.extensions.get(FLOW_EXECUTION_KEY) {
                 match serde_json::from_slice(bytes) {
-                    Ok(execution) => value.execution = execution,
+                    Ok(execution) => {
+                        value.execution = execution;
+                        let lease = DistributedTimeConstants::from_heartbeat_interval(
+                            ctx.heartbeat_interval,
+                        )
+                        .node_lease;
+                        let deadline = common_time::util::current_time_millis()
+                            .saturating_add(i64::try_from(lease.as_millis()).unwrap_or(i64::MAX));
+                        value.execution.retain(|_, stat| {
+                            if stat.execution_count == 0
+                                || stat.last_start_time.is_none()
+                                || !matches!(
+                                    stat.status.as_str(),
+                                    "RUNNING" | "SUCCEEDED" | "SKIPPED" | "FAILED" | "UNKNOWN"
+                                )
+                                || !matches!(
+                                    stat.trigger_type.as_deref(),
+                                    Some("SCHEDULED" | "DIRTY_WINDOW" | "MANUAL")
+                                )
+                                || !matches!(
+                                    stat.last_error_stage.as_deref(),
+                                    None | Some("PLAN_GENERATION" | "PLAN_EXECUTION")
+                                )
+                            {
+                                return false;
+                            }
+                            stat.running_until_ms = (stat.status == "RUNNING").then_some(deadline);
+                            stat.last_error_message = stat
+                                .last_error_code
+                                .and_then(StatusCode::from_u32)
+                                .map(|code| code.as_ref().to_string());
+                            true
+                        });
+                    }
                     Err(err) => debug!("Ignoring malformed flow execution statistics: {err}"),
                 }
             }
@@ -171,7 +206,7 @@ mod tests {
             flow_stat: Some(flow_stat()),
             extensions: HashMap::from([(
                 FLOW_EXECUTION_KEY.to_string(),
-                br#"{"1":{"status":"FAILED","failure_count":2}}"#.to_vec(),
+                br#"{"1":{"status":"FAILED","failure_count":2,"execution_count":2,"trigger_type":"MANUAL","last_start_time":99,"last_error_code":1004,"last_error_message":"raw SQL"},"3":{},"4":{"status":"RUNNING","last_start_time":1,"execution_count":1,"trigger_type":"SCHEDULED","running_until_ms":1}}"#.to_vec(),
             )]),
             ..Default::default()
         };
@@ -199,6 +234,12 @@ mod tests {
 
         let value = handler.flow_state_manager.get().await.unwrap().unwrap();
         assert_eq!(value.execution[&1].failure_count, 2);
+        assert_eq!(
+            value.execution[&1].last_error_message.as_deref(),
+            Some("InvalidArguments")
+        );
+        assert!(!value.execution.contains_key(&3));
+        assert_eq!(value.execution[&4].status, "RUNNING");
         assert!(!value.execution.contains_key(&2));
         assert_eq!(value.last_exec_time_map.get(&1), Some(&100));
         assert_eq!(value.last_exec_time_map.get(&2), Some(&200));

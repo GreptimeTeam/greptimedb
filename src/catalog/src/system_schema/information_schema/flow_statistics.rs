@@ -479,6 +479,7 @@ mod tests {
             1,
             FlowExecutionStat {
                 status: "FAILED".to_string(),
+                running_until_ms: None,
                 trigger_type: Some("SCHEDULED".to_string()),
                 last_scheduled_time: Some(1_700_000_000_000),
                 last_start_time: Some(1_700_000_000_100),

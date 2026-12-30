@@ -198,6 +198,9 @@ pub const FLOW_EXECUTION_KEY: &str = "__flow_execution";
 #[serde(default)]
 pub struct FlowExecutionStat {
     pub status: String,
+    /// Set by metasrv on receipt, never by a standalone task.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub running_until_ms: Option<i64>,
     pub trigger_type: Option<String>,
     pub last_scheduled_time: Option<i64>,
     pub last_start_time: Option<i64>,
@@ -278,7 +281,20 @@ impl FlowStateManager {
         self.in_memory
             .get(&key)
             .await?
-            .map(|x| FlowStateValue::try_from_raw_value(&x.value))
+            .map(|x| {
+                let mut state = FlowStateValue::try_from_raw_value(&x.value)?;
+                // Check at read time: if the last flownode dies there may be no
+                // subsequent heartbeat to invalidate a RUNNING report.
+                let now = common_time::util::current_time_millis();
+                for stat in state.execution.values_mut() {
+                    if stat.status == "RUNNING"
+                        && stat.running_until_ms.is_none_or(|end| end <= now)
+                    {
+                        stat.status = "UNKNOWN".into();
+                    }
+                }
+                Ok(state)
+            })
             .transpose()
     }
 
@@ -516,6 +532,32 @@ mod tests {
         // flow 1 and flow 2 are both present, and flow 1 takes max(t1, t3).
         assert_eq!(value.last_exec_time_map.get(&1), Some(&300));
         assert_eq!(value.last_exec_time_map.get(&2), Some(&200));
+    }
+
+    #[tokio::test]
+    async fn test_running_summary_expires_without_another_heartbeat() {
+        let manager = FlowStateManager::new(Arc::new(MemoryKvBackend::default()));
+        for (deadline, expected) in [
+            (Some(1), "UNKNOWN"),
+            (None, "UNKNOWN"),
+            (Some(i64::MAX), "RUNNING"),
+        ] {
+            let mut report = FlowStateValue::default();
+            report.execution.insert(
+                7,
+                FlowExecutionStat {
+                    status: "RUNNING".into(),
+                    running_until_ms: deadline,
+                    last_start_time: Some(1),
+                    ..Default::default()
+                },
+            );
+            manager.merge(1, report).await.unwrap();
+            assert_eq!(
+                manager.get().await.unwrap().unwrap().execution[&7].status,
+                expected
+            );
+        }
     }
 
     #[tokio::test]
