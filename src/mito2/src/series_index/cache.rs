@@ -479,19 +479,28 @@ impl SeriesIndexCache {
                 let shard = (hash & (SHARDS as u64 - 1)) as usize;
                 let set = ((hash >> 32) % self.sets_per_shard as u64) as usize;
                 counts[shard] += 1;
-                keyed.push((shard, set));
+                keyed.push(ProbeLocation { shard, set });
             }
             let mut total = 0usize;
             for shard in 0..SHARDS {
                 offsets[shard] = total;
                 total += counts[shard];
             }
-            grouped.resize(total, (0, 0));
+            grouped.resize(
+                total,
+                ShardProbe {
+                    item_idx: 0,
+                    set: 0,
+                },
+            );
             let mut cursors = offsets;
-            for (local_idx, &(shard, set)) in keyed.iter().enumerate() {
-                let pos = cursors[shard];
-                grouped[pos] = (local_idx, set);
-                cursors[shard] = pos + 1;
+            for (local_idx, location) in keyed.iter().enumerate() {
+                let pos = cursors[location.shard];
+                grouped[pos] = ShardProbe {
+                    item_idx: local_idx,
+                    set: location.set,
+                };
+                cursors[location.shard] = pos + 1;
             }
             for shard in 0..SHARDS {
                 let count = counts[shard];
@@ -502,10 +511,10 @@ impl SeriesIndexCache {
                 let sets = self.shards[shard]
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                for &(local_idx, set_idx) in &grouped[start..start + count] {
-                    let id = chunk[local_idx];
-                    if let Some(set) = sets.get(set_idx) {
-                        out[base + local_idx] = lookup_in_set(set, scope, id);
+                for probe in &grouped[start..start + count] {
+                    let id = chunk[probe.item_idx];
+                    if let Some(set) = sets.get(probe.set) {
+                        out[base + probe.item_idx] = lookup_in_set(set, scope, id);
                     }
                 }
             }
@@ -839,6 +848,20 @@ pub(crate) struct CacheOccupancy {
 
 /// One `Active` entry per set costs `size_of::<Set>()`; a byte of slack keeps the array dense.
 const REGISTRY_OWNER_BYTES: usize = 128;
+
+/// Shard and set one probe hashes to.
+#[derive(Debug, Clone, Copy)]
+struct ProbeLocation {
+    shard: usize,
+    set: usize,
+}
+
+/// One grouped probe: the original input position and the set it hashes to.
+#[derive(Debug, Clone, Copy)]
+struct ShardProbe {
+    item_idx: usize,
+    set: usize,
+}
 
 #[inline]
 fn lookup_in_set(set: &Set, scope: CacheScope, id: MetricSeriesId) -> SeriesWriteDecision {
