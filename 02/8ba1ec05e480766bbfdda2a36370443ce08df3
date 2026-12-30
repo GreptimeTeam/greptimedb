@@ -1,0 +1,22 @@
+src/common/error/src/status_code.rs
+  s_c46c7c7f917381::t_b372d0f84b09be 300,397-399,404-417
+  s_c46c7c7f917381::t_6409140d5f58a5 317-318,394-396,400-403
+  s_c46c7c7f917381::t_e492f2c53d669b 308-309,418-419
+  s_c46c7c7f917381::t_f3986a2b63a97a 19-22,298-299,301-307,324-327
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "028ba1ec05e480766bbfdda2a36370443ce08df3",
+  "prompts": {},
+  "sessions": {
+    "s_c46c7c7f917381": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2bb49-02de-79f3-a7d9-13d226c38c38",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
