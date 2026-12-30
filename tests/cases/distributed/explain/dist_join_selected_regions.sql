@@ -65,9 +65,8 @@ FROM priced_fact f JOIN priced_dim d ON f.k = d.k WHERE f.shard = 0;
 SELECT count(*), sum(f.v + d.w)
 FROM priced_fact f JOIN priced_dim d ON f.k = d.k WHERE f.shard = 0 AND f.ts < 128;
 
--- Selecting a cold pruned region does not broadcast the dimension (the selected
--- probe region is smaller) and does not reverse the orientation either (the
--- build side is priced from the whole fact table), so it keeps the frontend join.
+-- The dimension is too large for the cold probe region. Try the filtered fact
+-- side as the build instead, measuring its actual IPC output at execution.
 -- SQLNESS PROTOCOL MYSQL
 -- SQLNESS REPLACE (-+) -
 -- SQLNESS REPLACE (\s\s+) _

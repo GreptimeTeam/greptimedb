@@ -4,8 +4,8 @@
 -- the small build side once, ships the materialized rows to the datanodes that own the probe
 -- regions, and the join runs there. The rewrite is additionally gated by the region statistics that
 -- the datanodes report in their heartbeats: every region of both candidate tables has to have
--- a non-zero reported size, and broadcasting the build table to the probe regions has to be
--- cheaper than reading the probe table itself.
+-- a non-zero reported size. Disk estimates guide orientation; the actual build IPC stream
+-- is bounded while reading the filtered and projected rows.
 --
 -- The tables below are a partitioned fact table (the probe side, three regions) that is much
 -- larger than the small build table (two regions), so that the cost heuristic favors the

@@ -20,8 +20,8 @@
 //! which runs it on the optimized plan when the session sets `experimental_dist_join`. This module
 //! collects the candidate joins of a plan ([`candidate_joins`]), prices them from the region
 //! statistics of the query ([`DistJoinStats`]) and decides whether those statistics favor a
-//! broadcast build side ([`DistJoinStats::favors_right_build`]) of at most
-//! `MAX_BROADCAST_BUILD_BYTES`. The plan it runs on already carries the `MergeScan` boundaries
+//! broadcast build side ([`DistJoinStats::favors_right_build`]) or warrant a bounded trial.
+//! The plan it runs on already carries the `MergeScan` boundaries
 //! `DistPlannerAnalyzer` assigns; the broadcast stage the rewrite builds publishes no remote
 //! dynamic filter producer id.
 
@@ -88,7 +88,7 @@ pub(crate) struct SelectedProbeStats {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct DistJoinStats {
     /// Whole-table statistics per table id of the candidate tables of the query. Always used to
-    /// price the build side (and check [`MAX_BROADCAST_BUILD_BYTES`]), and used to price the
+    /// price the build side, and used to price the
     /// probe side when no entry is recorded in [`Self::selected_probes`].
     pub tables: BTreeMap<TableId, DistJoinTableStats>,
     /// Selected-region probe statistics and route layout per pruned table when selected-region
@@ -96,16 +96,8 @@ pub(crate) struct DistJoinStats {
     pub selected_probes: BTreeMap<TableId, SelectedProbeStats>,
 }
 
-/// Upper bound on the disk bytes of a broadcast build table, checked while the rewrite is
-/// planned.
-///
-/// The build side is materialized in the frontend's memory, so the rewrite is only planned when
-/// the statistics of the build table stay at or below this bound; a larger build table keeps the
-/// frontend join. This is the planning bound on the on-disk bytes of the build table, not the
-/// limit of the running query: the materialized rows travel as one encoded region request, whose
-/// 512 MiB cap (`MAX_BROADCAST_PAYLOAD_BYTES`) fails the query with `ResourcesExhausted` above it.
-/// The layer that adds the fallback also charges the build batches to the query memory pool, which
-/// can reject them and undo the rewrite once.
+/// Maximum Arrow IPC bytes in one copy of the filtered, projected build. Enforced while
+/// reading the build, independently of the query memory pool and the full RPC envelope limit.
 pub(crate) const MAX_BROADCAST_BUILD_BYTES: u64 = 64 * 1024 * 1024;
 
 impl DistJoinStats {
@@ -133,11 +125,10 @@ impl DistJoinStats {
     /// every one of them. The heuristic compares the whole-table disk bytes of the build table
     /// per probe region, `N_probe * B_build`, with the disk bytes of the probe side, `P_probe`
     /// (selected regions when pruned by a partition-only filter, otherwise the whole table), and
-    /// only takes the rewrite when the product is strictly smaller. Those sizes are the
+    /// favors this orientation when the product is strictly smaller. Those sizes are the
     /// approximate disk sizes the regions report, not a measured or predicted amount of network
-    /// traffic. Pricing the build side from the whole table keeps pruned build tables on their
-    /// whole-table plans until region stats count referenced files; an underpriced probe region
-    /// can lose a broadcast that whole-table pricing plans rather than underprice a build.
+    /// traffic. A filtered or narrowed build can still be tried when neither
+    /// orientation wins on disk estimates.
     ///
     /// A missing table or an overflowing product means "no". A zero `total_bytes` never gets
     /// here: every region in the price needs a nonzero report.

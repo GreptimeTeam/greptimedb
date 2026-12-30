@@ -26,22 +26,22 @@
 //! * a failure is part of the cached outcome, so no later caller reads the build side again:
 //!   parts of the build side cannot be polled twice.
 //!
-//! The materialization collects every batch of the build side and has no run-time row limit of its
-//! own: whether a build side is small enough to broadcast is a planning decision, taken from the
-//! table statistics (`MAX_BROADCAST_BUILD_BYTES` of the materialized broadcast join planner). The
-//! collected batches are charged to the query's memory pool as they arrive, and stay charged for
-//! as long as the stage caches them, so a pool that refuses the growth fails the materialization.
-//! That failure is reported as [`BroadcastMaterializeError`], which identifies the stage in an
-//! error chain: the query then falls back to the plan it would have run without the broadcast
-//! (`DatafusionQueryEngine::exec_query_plan`), because nothing of this stage has been shipped to
-//! the client yet.
+//! The materialization collects every batch of the build side while it stays inside two bounds: the
+//! bytes of the Arrow IPC stream that carries it ([`MAX_BROADCAST_BUILD_BYTES`]), counted as the
+//! batches arrive, and the memory pool of the query, which holds the collected batches for as long
+//! as the stage caches them. Either failure is reported as [`BroadcastMaterializeError`], which
+//! identifies the stage in an error chain: the query then falls back to the plan it would have run
+//! without the broadcast (`DatafusionQueryEngine::exec_query_plan`), because nothing of this stage
+//! has been shipped to the client yet.
 
 use std::fmt::{self, Debug, Formatter};
+use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use arrow::array::RecordBatch;
-use arrow_schema::SchemaRef;
+use arrow::ipc::writer::StreamWriter;
+use arrow_schema::{Schema, SchemaRef};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
@@ -58,6 +58,8 @@ use datafusion_physical_expr::EquivalenceProperties;
 use futures_util::future::{BoxFuture, Shared};
 use futures_util::{FutureExt, StreamExt};
 use tokio::sync::{OnceCell, watch};
+
+use crate::dist_plan::MAX_BROADCAST_BUILD_BYTES;
 
 /// The terminal outcome of the build side: the batches, or the error every caller observes.
 type Evaluation = std::result::Result<Arc<MaterializedBuild>, Arc<DataFusionError>>;
@@ -129,6 +131,78 @@ fn lock<T>(lock: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// The failure of the stage, wrapped so that the query level fallback finds it in the chain.
+fn marker_error(error: BroadcastMaterializeError) -> Arc<DataFusionError> {
+    Arc::new(DataFusionError::External(Box::new(error)))
+}
+
+/// A sink that only adds up the bytes written to it, so an Arrow IPC writer measures the stream it
+/// would produce without keeping it.
+#[derive(Default)]
+struct CountingSink {
+    written: u64,
+}
+
+impl io::Write for CountingSink {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.written += bytes.len() as u64;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Measure the same stream as [`crate::dist_plan::MaterializedInput::encode_batches`],
+/// including framing and padding. This adds an encoding pass, but no retained IPC copy.
+struct EncodedBuild {
+    writer: StreamWriter<CountingSink>,
+    limit: u64,
+}
+
+impl EncodedBuild {
+    fn new(schema: &Schema, limit: u64) -> std::result::Result<Self, BroadcastMaterializeError> {
+        let writer = StreamWriter::try_new(CountingSink::default(), schema).map_err(|error| {
+            BroadcastMaterializeError::Encode {
+                message: error.to_string(),
+            }
+        })?;
+        Ok(Self { writer, limit })
+    }
+
+    /// Appends `batch` to the measured stream, failing once it is above the bound.
+    fn write(&mut self, batch: &RecordBatch) -> std::result::Result<(), BroadcastMaterializeError> {
+        self.writer
+            .write(batch)
+            .map_err(|error| BroadcastMaterializeError::Encode {
+                message: error.to_string(),
+            })?;
+        self.ensure_within_limit()
+    }
+
+    /// Frames the end of the stream, so the count covers the whole stream.
+    fn finish(&mut self) -> std::result::Result<(), BroadcastMaterializeError> {
+        self.writer
+            .finish()
+            .map_err(|error| BroadcastMaterializeError::Encode {
+                message: error.to_string(),
+            })?;
+        self.ensure_within_limit()
+    }
+
+    fn ensure_within_limit(&self) -> std::result::Result<(), BroadcastMaterializeError> {
+        let encoded = self.writer.get_ref().written;
+        if encoded <= self.limit {
+            return Ok(());
+        }
+        Err(BroadcastMaterializeError::BuildTooLarge {
+            encoded,
+            limit: self.limit,
+        })
+    }
+}
+
 /// The failure of a broadcast materialization, as opposed to a failure of the rest of the query.
 ///
 /// The resource failure of a time series query is reported as
@@ -159,6 +233,13 @@ pub enum BroadcastMaterializeError {
         payload: usize,
         /// The size one region request can carry.
         limit: usize,
+    },
+    /// The encoded build side grew past the bytes one broadcast build side may carry.
+    BuildTooLarge {
+        /// The bytes the Arrow IPC stream of the build side has written.
+        encoded: u64,
+        /// The bytes one encoded build side may carry.
+        limit: u64,
     },
     /// A region that runs the remote join of the stage failed before it produced a batch.
     RemoteRegion {
@@ -202,6 +283,11 @@ impl fmt::Display for BroadcastMaterializeError {
                 "the encoded broadcast build side is {payload} bytes, above the {limit} bytes one \
                  region request can carry"
             ),
+            Self::BuildTooLarge { encoded, limit } => write!(
+                f,
+                "broadcast materialize exceeded the build size limit: the encoded build side wrote \
+                 {encoded} bytes, above the {limit} bytes a broadcast build side may carry"
+            ),
             Self::RemoteRegion { source } => write!(
                 f,
                 "the broadcast build side failed in a region before it produced a batch: {source}"
@@ -215,7 +301,7 @@ impl std::error::Error for BroadcastMaterializeError {
         match self {
             Self::ExceededMemoryPool { source, .. } => Some(source),
             Self::RemoteRegion { source } => Some(source),
-            Self::Encode { .. } | Self::PayloadTooLarge { .. } => None,
+            Self::Encode { .. } | Self::PayloadTooLarge { .. } | Self::BuildTooLarge { .. } => None,
         }
     }
 }
@@ -243,6 +329,9 @@ struct Inner {
     cancelled: watch::Sender<bool>,
     /// Set once the query abandoned the stage, whatever its build side was doing at the time.
     released: AtomicBool,
+    /// The bytes of the encoded build side the stage reads before it fails, normally
+    /// [`MAX_BROADCAST_BUILD_BYTES`]; a test lowers it to reach the bound with a small build side.
+    encoded_build_limit: u64,
     properties: Arc<PlanProperties>,
 }
 
@@ -265,6 +354,12 @@ fn properties_of(schema: &SchemaRef) -> Arc<PlanProperties> {
 
 impl MaterializeExec {
     pub fn new(build: Arc<dyn ExecutionPlan>) -> Self {
+        Self::new_with_limit(build, MAX_BROADCAST_BUILD_BYTES)
+    }
+
+    /// The stage over `build`, failing the materialization once its encoded build side writes
+    /// more than `encoded_build_limit` bytes.
+    fn new_with_limit(build: Arc<dyn ExecutionPlan>, encoded_build_limit: u64) -> Self {
         let schema = build.schema();
         // The receiver of the channel is created per build side, in `materialize`.
         let (cancelled, _) = watch::channel(false);
@@ -276,6 +371,7 @@ impl MaterializeExec {
                 evaluation: Arc::new(OnceCell::new()),
                 cancelled,
                 released: AtomicBool::new(false),
+                encoded_build_limit,
             }),
         }
     }
@@ -344,12 +440,17 @@ impl MaterializeExec {
     /// [`DataFusionError::Shared`], which keeps the original error in its chain.
     pub async fn materialize(&self, context: Arc<TaskContext>) -> Result<Vec<RecordBatch>> {
         let build = self.inner.build.clone();
+        let limit = self.inner.encoded_build_limit;
         let cancelled = self.inner.cancelled.subscribe();
         let evaluation = self
             .inner
             .evaluation
             .get_or_init(|| {
-                std::future::ready(Self::evaluate(build, context, cancelled).boxed().shared())
+                std::future::ready(
+                    Self::evaluate(build, context, cancelled, limit)
+                        .boxed()
+                        .shared(),
+                )
             })
             .await
             .clone();
@@ -367,18 +468,20 @@ impl MaterializeExec {
     /// Rebuilds the stage over `build` with an empty evaluation cell: the cached outcome
     /// belongs to the previous build side.
     fn with_build(&self, build: Arc<dyn ExecutionPlan>) -> Self {
-        Self::new(build)
+        Self::new_with_limit(build, self.inner.encoded_build_limit)
     }
 
-    /// Fully consumes the build side, whatever its size, as long as the memory pool of the query
-    /// holds the batches it collects.
+    /// Fully consumes the build side as long as it stays inside both bounds: the bytes of the IPC
+    /// stream that carries it (`encoded_build_limit`) and the memory pool of the query.
     ///
-    /// The read stops when the query abandons the stage: the batches collected so far and their
-    /// reservation are dropped with this future.
+    /// The read stops at the very batch that crosses either bound, so the rest of the build side is
+    /// never pulled. It stops as well when the query abandons the stage: the batches collected so
+    /// far and their reservation are dropped with this future.
     async fn evaluate(
         build: Arc<dyn ExecutionPlan>,
         context: Arc<TaskContext>,
         mut cancelled: watch::Receiver<bool>,
+        encoded_build_limit: u64,
     ) -> Evaluation {
         // The receiver marks the current value as seen when it is created, so the state is read
         // once here: a stage that was already abandoned does not start reading at all.
@@ -386,10 +489,17 @@ impl MaterializeExec {
             return Err(Arc::new(cancelled_error()));
         }
 
+        // The schema the remote join carries for the build side, and the one the measured IPC
+        // stream is framed with.
+        let schema = build.schema();
+
         // The build side is distributed by region: the physical optimizer coalesces its
         // partitions from the `SinglePartition` requirement below, so every region of the build
         // side is broadcast rather than only the first one.
         let mut stream = build.execute(0, context.clone()).map_err(Arc::new)?;
+
+        // Match MaterializedInput::encode_batches: the first batch supplies the schema.
+        let mut encoded: Option<EncodedBuild> = None;
 
         // Charging the batches to the pool of the query keeps the read inside the query's memory
         // budget: a pool that refuses the growth fails the stage with the marker error, which the
@@ -414,14 +524,35 @@ impl MaterializeExec {
                 break;
             };
             let batch = batch.map_err(Arc::new)?;
+            // Charged before it is measured: a batch the pool already refuses is never encoded.
             let requested = counter.count_batch(&batch);
             reservation.try_grow(requested).map_err(|source| {
-                Arc::new(DataFusionError::External(Box::new(
-                    BroadcastMaterializeError::ExceededMemoryPool { requested, source },
-                )))
+                marker_error(BroadcastMaterializeError::ExceededMemoryPool { requested, source })
             })?;
+            let writer = match &mut encoded {
+                Some(writer) => writer,
+                None => encoded.insert(
+                    EncodedBuild::new(&batch.schema(), encoded_build_limit)
+                        .map_err(marker_error)?,
+                ),
+            };
+            writer.write(&batch).map_err(marker_error)?;
             batches.push(batch);
         }
+        // An empty build side ships its schema with an empty batch of that same schema, and every
+        // stream ends with a marker: measure both, as the shipped stream does.
+        let mut encoded = match encoded {
+            Some(writer) => writer,
+            None => {
+                let mut writer =
+                    EncodedBuild::new(&schema, encoded_build_limit).map_err(marker_error)?;
+                writer
+                    .write(&RecordBatch::new_empty(schema))
+                    .map_err(marker_error)?;
+                writer
+            }
+        };
+        encoded.finish().map_err(marker_error)?;
         Ok(Arc::new(MaterializedBuild::new(batches, reservation)))
     }
 }
@@ -497,7 +628,10 @@ impl ExecutionPlan for MaterializeExec {
 
     /// Drops the materialized batches: the build side is read again on the next poll.
     fn reset_state(self: Arc<Self>) -> Result<Arc<dyn ExecutionPlan>> {
-        Ok(Arc::new(Self::new(self.inner.build.clone())))
+        Ok(Arc::new(Self::new_with_limit(
+            self.inner.build.clone(),
+            self.inner.encoded_build_limit,
+        )))
     }
 
     fn execute(
@@ -940,6 +1074,16 @@ mod tests {
         batches.iter().map(|batch| counter.count_batch(batch)).sum()
     }
 
+    /// The bytes the Arrow IPC stream of `batches` occupies, the way the remote join ships them.
+    fn ipc_stream_len(batches: &[RecordBatch]) -> usize {
+        let schema =
+            datafusion_common::DFSchema::try_from(int64_schema().as_ref().clone()).unwrap();
+        crate::dist_plan::MaterializedInput::new(Arc::new(schema), batches.to_vec())
+            .encode_batches()
+            .unwrap()
+            .len()
+    }
+
     #[tokio::test]
     async fn materializes_the_build_side_once() {
         let (exec, executions) = materialize_exec(vec![batch(vec![1, 2]), batch(vec![3])]);
@@ -1093,6 +1237,79 @@ mod tests {
             err.to_string()
                 .contains("broadcast materialize exceeded the memory pool"),
             "unexpected message: {err}"
+        );
+    }
+
+    /// The bound is checked on the bytes of the IPC stream that ships the build side, so a build
+    /// side of exactly the bound passes and one byte above it is rejected with the marker error.
+    #[tokio::test]
+    async fn bounds_the_encoded_build_side() {
+        for build in [vec![], vec![batch(vec![1i64; 64]), batch(vec![2i64; 32])]] {
+            let encoded = ipc_stream_len(&build) as u64;
+            let stage = |limit| {
+                let (input, _) = CountingBuild::new(build.clone(), int64_schema());
+                MaterializeExec::new_with_limit(input, limit)
+            };
+            assert_eq!(build, stage(encoded).materialize(context()).await.unwrap());
+            let err = stage(encoded - 1).materialize(context()).await.unwrap_err();
+            assert!(BroadcastMaterializeError::is_in_chain(&err));
+            assert!(err.to_string().contains("exceeded the build size limit"));
+        }
+    }
+
+    /// A build side that crosses the bound is rejected while it is read: the batches after the one
+    /// that crosses it are never pulled, the bytes it reserved go back to the pool, and every later
+    /// consumer reads the cached failure instead of the build side again.
+    #[tokio::test]
+    async fn stops_reading_a_build_side_above_the_bound() {
+        let build = vec![batch(vec![1i64; 64]), batch(vec![2i64; 64])];
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::new(GreedyMemoryPool::new(counted_memory(&build[..1]))))
+            .build()
+            .unwrap();
+        let pool = runtime.memory_pool.clone();
+        let context = Arc::new(TaskContext::default().with_runtime(Arc::new(runtime)));
+
+        // The first batch crosses the one byte bound on its own, and the build side after it never
+        // arrives: a read that waited for it would not return.
+        let (pending, dropped) = PendingBuild::new(build, int64_schema());
+        let exec = MaterializeExec::new_with_limit(pending, 1);
+
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            exec.materialize(context.clone()),
+        )
+        .await
+        .expect("must not wait for the rest of the build")
+        .expect_err("the first batch crosses the bound");
+        assert!(err.to_string().contains("exceeded the build size limit"));
+        assert!(
+            BroadcastMaterializeError::is_in_chain(&err),
+            "the failure must carry the marker error, got: {err:?}"
+        );
+        assert_eq!(
+            1,
+            dropped.load(Ordering::SeqCst),
+            "the abandoned build side is dropped with the batch that crossed the bound"
+        );
+        assert_eq!(
+            0,
+            pool.reserved(),
+            "the bytes of the rejected build side do not stay reserved"
+        );
+
+        let again = exec
+            .materialize(context)
+            .await
+            .expect_err("the failure is cached like a value");
+        assert!(
+            BroadcastMaterializeError::is_in_chain(&again),
+            "the cached failure must carry the marker error, got: {again:?}"
+        );
+        assert_eq!(
+            1,
+            dropped.load(Ordering::SeqCst),
+            "the cached failure does not read the build side again"
         );
     }
 

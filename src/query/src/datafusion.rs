@@ -284,8 +284,8 @@ impl DatafusionQueryEngine {
         stats: Option<&DistJoinStats>,
     ) -> Result<LogicalPlan> {
         use crate::dist_plan::{
-            MAX_BROADCAST_BUILD_BYTES, MaterializeBroadcastJoin, MaterializedInput,
-            MergeScanLogicalPlan, restore_join_schema, side_base_table_id,
+            MaterializeBroadcastJoin, MaterializedInput, MergeScanLogicalPlan, restore_join_schema,
+            side_base_table_id,
         };
         use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRewriter};
         use datafusion_expr::{Join, JoinType, LogicalPlan as DfLogicalPlan};
@@ -347,6 +347,50 @@ impl DatafusionQueryEngine {
                 local,
                 merge_scan: inner.merge_scan,
             })
+        }
+
+        // A narrowed output can be small even when its table owns a large SST. Ignore the
+        // IS NOT NULL guards inserted by FilterNullJoinKeys: they occur on both inputs.
+        #[derive(Clone, Copy, PartialOrd, PartialEq)]
+        enum BuildPreference {
+            None,
+            Projected,
+            Filtered,
+            FavoredByStats,
+        }
+
+        fn reduction(fragment: &LogicalPlan) -> BuildPreference {
+            use datafusion_expr::Expr;
+            use datafusion_expr::utils::split_conjunction;
+
+            let filtered = |expr: &Expr| {
+                split_conjunction(expr)
+                    .into_iter()
+                    .any(|e| !matches!(e, Expr::IsNotNull(_)))
+            };
+            let mut plan = fragment;
+            loop {
+                plan = match plan {
+                    LogicalPlan::Filter(f) if filtered(&f.predicate) => {
+                        return BuildPreference::Filtered;
+                    }
+                    LogicalPlan::Filter(f) => &f.input,
+                    LogicalPlan::Projection(p) => &p.input,
+                    LogicalPlan::SubqueryAlias(a) => &a.input,
+                    LogicalPlan::TableScan(scan) => {
+                        return if scan.filters.iter().any(filtered) {
+                            BuildPreference::Filtered
+                        } else if fragment.schema().fields().len()
+                            < scan.source.schema().fields().len()
+                        {
+                            BuildPreference::Projected
+                        } else {
+                            BuildPreference::None
+                        };
+                    }
+                    _ => return BuildPreference::None,
+                };
+            }
         }
 
         /// Whether `expr` holds a subquery anywhere: an uncorrelated scalar subquery, an
@@ -412,8 +456,11 @@ impl DatafusionQueryEngine {
             plan: &LogicalPlan,
             found: &mut Vec<(Join, JoinSide, JoinSide)>,
         ) {
-            // Volatile expressions are safe here: the small side is materialized
-            // once on the frontend, so every region sees the same values.
+            // A sibling branch can emit (or write) rows before the build crosses its
+            // IPC limit. Query-level fallback cannot replay those rows safely.
+            if matches!(plan, LogicalPlan::Union(_) | LogicalPlan::RecursiveQuery(_)) {
+                return;
+            }
             if let DfLogicalPlan::Join(join) = plan
                 // The outer variants are the ones a partially replicated join can serve, see
                 // the orientation decision of the rewrite. `FULL` and the semi/anti/mark
@@ -586,7 +633,8 @@ impl DatafusionQueryEngine {
         };
         let mut candidates = Vec::new();
         find_materializable_joins(&optimized_plan, &mut candidates);
-        if candidates.is_empty() {
+        // An async UDF can have side effects, so the query cannot retry a failed build.
+        if candidates.is_empty() || calls_async_udf(&optimized_plan)? {
             return Ok(optimized_plan);
         }
 
@@ -609,44 +657,41 @@ impl DatafusionQueryEngine {
             ) else {
                 continue;
             };
-            // `favors_right_build(probe, build)` = probe_regions * build_bytes < probe_bytes.
-            let materialize_right = stats.favors_right_build(left_table, right_table);
-            let materialize_left = stats.favors_right_build(right_table, left_table);
-            // An outer join keeps the unmatched rows of one side, and only the probe side is
-            // region-partitioned: its unmatched rows are null-extended by the single region that
-            // holds them, while those of the broadcast copy would be appended by every probe
-            // region. An outer join may therefore only materialize the side opposite to the one it
-            // keeps, i.e. `LEFT` joins materialize their right input and `RIGHT` joins their left.
-            let (materialize_right, materialize_left) = match original_join.join_type {
-                JoinType::Left => (materialize_right, false),
-                JoinType::Right => (false, materialize_left),
-                _ => (materialize_right, materialize_left),
+            // Prefer the cost model's choice. When neither disk estimate wins, try a
+            // filtered build before a projection-only one. Never probe both inputs.
+            let preference = |probe, build, side: &JoinSide| {
+                if stats.favors_right_build(probe, build) {
+                    BuildPreference::FavoredByStats
+                } else if probe != build
+                    && stats.probe_stats(probe).is_some()
+                    && stats.build_stats(build).is_some()
+                {
+                    reduction(&side.fragment)
+                } else {
+                    BuildPreference::None
+                }
             };
-            if materialize_right == materialize_left {
-                // Neither orientation favors a broadcast: keep the plan unchanged.
-                continue;
-            }
-            // The build side is materialized in the frontend's memory, so a build table above the
-            // planning bound keeps the frontend join.
-            let build_table = if materialize_right {
-                right_table
+            // Only the region-local probe can emit unmatched rows exactly once.
+            let right_build = if original_join.join_type == JoinType::Right {
+                BuildPreference::None
             } else {
-                left_table
+                preference(left_table, right_table, &right)
             };
-            let Some(build_stats) = stats.build_stats(build_table) else {
-                // The heuristic above already requires the build table, but without its statistics
-                // there is nothing to bound the broadcast with: keep the plan unchanged.
-                continue;
+            let left_build = if original_join.join_type == JoinType::Left {
+                BuildPreference::None
+            } else {
+                preference(right_table, left_table, &left)
             };
-            if build_stats.total_bytes > MAX_BROADCAST_BUILD_BYTES {
+            if right_build == left_build {
                 continue;
             }
+            let materialize_right = right_build > left_build;
             // From here on `probe`/`build` name the probe and build sides of the broadcast: the
             // heuristic picks which original join input the materialization reads.
-            let (probe, build) = if materialize_left {
-                (right, left)
-            } else {
+            let (probe, build) = if materialize_right {
                 (left, right)
+            } else {
+                (right, left)
             };
             // The build side is evaluated once, on the frontend: it is the broadcast node's own
             // child, which the planner wraps in the stage that runs it once, and the remote join
@@ -3630,22 +3675,22 @@ mod tests {
             (
                 hot.and(col("probe.number").gt(lit(5u32))),
                 vec![
-                    RegionId::new(PROBE_TABLE_ID, 2),
                     RegionId::new(BUILD_TABLE_ID, 1),
+                    RegionId::new(PROBE_TABLE_ID, 2),
                 ],
             ),
             (
                 col("probe.host").lt(lit("z")),
                 vec![
+                    RegionId::new(BUILD_TABLE_ID, 1),
                     RegionId::new(PROBE_TABLE_ID, 1),
                     RegionId::new(PROBE_TABLE_ID, 2),
-                    RegionId::new(BUILD_TABLE_ID, 1),
                 ],
             ),
         ] {
             let plan = skewed_join_plan(predicate);
             let physical = df.create_physical_plan(&mut ctx, &plan).await.unwrap();
-            assert!(!MaterializeExec::is_in_plan(&physical));
+            assert!(MaterializeExec::is_in_plan(&physical));
             scans.clear();
             visit(&physical, &mut scans);
             assert_eq!(scans, expected_scans);
@@ -3809,7 +3854,7 @@ mod tests {
             })
         );
         let physical = df.create_physical_plan(&mut ctx, &plan).await.unwrap();
-        assert!(!MaterializeExec::is_in_plan(&physical));
+        assert!(MaterializeExec::is_in_plan(&physical));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
@@ -3964,9 +4009,8 @@ mod tests {
             scans
         };
 
-        // 1. Whole build table is 71 MiB (> 64 MiB MAX_BROADCAST_BUILD_BYTES), while the pruned
-        // build region (`host >= 'm'`) is 1 MiB. Even with a partition-only build filter, the
-        // build side is priced from the whole table (71 MiB) and is NOT broadcast.
+        // 1. Neither disk price wins. Try the filtered 71 MiB table as the build;
+        // the selected region's 1 MiB of owned SSTs is not a bound on its output.
         let mib = 1024 * 1024;
         let large_build_reports = vec![
             region_stat(
@@ -4060,7 +4104,15 @@ mod tests {
             .create_physical_plan(&mut ctx, &build_filtered)
             .await
             .unwrap();
-        assert!(!MaterializeExec::is_in_plan(&physical));
+        assert!(MaterializeExec::is_in_plan(&physical));
+        assert_eq!(
+            collect_scans(&physical),
+            vec![
+                RegionId::new(PROBE_TABLE_ID, 1),
+                RegionId::new(PROBE_TABLE_ID, 2),
+                RegionId::new(BUILD_TABLE_ID, 2)
+            ]
+        );
 
         // A mixed filter on the build side keeps whole-table pricing (50 MiB probe, 71 MiB build)
         // with no selected probe entries.
@@ -4106,7 +4158,15 @@ mod tests {
             .create_physical_plan(&mut ctx, &build_mixed)
             .await
             .unwrap();
-        assert!(!MaterializeExec::is_in_plan(&physical));
+        assert!(MaterializeExec::is_in_plan(&physical));
+        assert_eq!(
+            collect_scans(&physical),
+            vec![
+                RegionId::new(PROBE_TABLE_ID, 1),
+                RegionId::new(PROBE_TABLE_ID, 2),
+                RegionId::new(BUILD_TABLE_ID, 2)
+            ]
+        );
 
         // 2. When the whole build table (25 MiB <= 64 MiB) fits under the selected hot probe
         // region (30 MiB) — while whole-table pricing (`2 * 25 MiB == 50 MiB`) would not
@@ -4485,8 +4545,8 @@ mod tests {
         let split_child_bytes = 4 * 1024;
 
         // 1. Pruned probe side = underpriced `SPLIT PARTITION` child (4 KiB vs 70 MiB source)
-        // joined with a 10 MiB unpruned build: the underpriced probe loses the broadcast (keeps
-        // the frontend join) and does not reverse orientation to broadcast the 70+ MiB probe table.
+        // joined with a 10 MiB unpruned table. Disk pricing rejects both orientations;
+        // the filter permits a measured trial, not admission based on the 4 KiB report.
         let reports = vec![
             region_stat(
                 RegionId::new(PROBE_TABLE_ID, 1),
@@ -4534,7 +4594,7 @@ mod tests {
         assert!(!stats.favors_right_build(PROBE_TABLE_ID, BUILD_TABLE_ID));
         assert!(!stats.favors_right_build(BUILD_TABLE_ID, PROBE_TABLE_ID));
         let physical = df.create_physical_plan(&mut ctx, &plan).await.unwrap();
-        assert!(!MaterializeExec::is_in_plan(&physical));
+        assert!(MaterializeExec::is_in_plan(&physical));
 
         // 2. Pruned hot probe on the RIGHT side of the SQL join (`build JOIN probe WHERE
         // probe.host = 'z'`) still broadcasts the unpruned left table to the pruned right probe.
@@ -5671,11 +5731,9 @@ mod tests {
         );
     }
 
-    /// The broadcast build side is bounded while the plan is built: a build table at the bound is
-    /// still broadcast, a build table above it keeps the frontend join even though the cost
-    /// heuristic favors the broadcast. The build side is never measured at run time.
+    /// Disk estimates choose an orientation, not whether the IPC stream fits.
     #[tokio::test]
-    async fn test_dist_join_stats_build_side_bounded_by_broadcast_limit() {
+    async fn test_broadcast_build_disk_size_is_not_a_limit() {
         use crate::dist_plan::MAX_BROADCAST_BUILD_BYTES;
 
         common_telemetry::init_default_ut_logging();
@@ -5703,10 +5761,7 @@ mod tests {
             ]
         };
 
-        for (build_bytes, broadcast) in [
-            (MAX_BROADCAST_BUILD_BYTES, true),
-            (MAX_BROADCAST_BUILD_BYTES + 1, false),
-        ] {
+        for build_bytes in [MAX_BROADCAST_BUILD_BYTES, MAX_BROADCAST_BUILD_BYTES + 1] {
             let calls = Arc::new(AtomicUsize::new(0));
             let engine = dist_join_engine(reports_of(build_bytes), calls, true).await;
             let query_engine = engine
@@ -5725,15 +5780,7 @@ mod tests {
             );
 
             let materialized = materialized_logical_plan(query_engine, &mut ctx, &plan).await;
-            if broadcast {
-                assert_materialized_broadcast(&materialized);
-            } else {
-                assert!(
-                    find_broadcast_join(&materialized).is_none(),
-                    "{build_bytes} build bytes must drop the broadcast rewrite, got:\n{}",
-                    materialized.display_indent()
-                );
-            }
+            assert_materialized_broadcast(&materialized);
         }
     }
 
@@ -5917,9 +5964,7 @@ mod tests {
         assert_eq!(2, calls.load(Ordering::SeqCst));
     }
 
-    /// A rejected self-join does not stop the traversal of the plan: the legitimate join next to
-    /// it is still priced and still rewritten, the self-join table gets no statistics, and the
-    /// query still comes from one `region_stats` call.
+    /// Only the non-self join is priced. Neither branch may start a trial under UNION ALL.
     #[tokio::test]
     async fn test_dist_join_stats_self_join_next_to_candidate() {
         common_telemetry::init_default_ut_logging();
@@ -5957,21 +6002,8 @@ mod tests {
         );
         assert_eq!(1, calls.load(Ordering::SeqCst));
 
-        // The self-join comes first in plan order and the cost heuristic declines it: the search
-        // has to go on to the join of the second branch of the `UNION ALL`.
         let materialized = materialized_logical_plan(query_engine, &mut ctx, &plan).await;
-        assert_materialized_broadcast(&materialized);
-        let LogicalPlan::Union(union) = &materialized else {
-            panic!(
-                "the rewrite keeps the union, got:\n{}",
-                materialized.display_indent()
-            );
-        };
-        assert!(
-            find_broadcast_join(&union.inputs[0]).is_none(),
-            "the self-join branch stays on the frontend, got:\n{}",
-            union.inputs[0].display_indent()
-        );
+        assert!(find_broadcast_join(&materialized).is_none());
     }
 
     /// A query engine over an empty catalog, enough to plan and execute a plan without tables.
@@ -6175,10 +6207,12 @@ mod tests {
     async fn test_broadcast_fallback_runs_the_original_plan() {
         common_telemetry::init_default_ut_logging();
 
-        let mut stream = BroadcastFallbackStream::new(
-            failing_stream(broadcast_materialize_error()),
-            broadcast_fallback(),
-        );
+        let error = DataFusionError::External(Box::new(BroadcastMaterializeError::BuildTooLarge {
+            encoded: 1025,
+            limit: 1024,
+        }));
+        let mut stream =
+            broadcast_fallback_stream(failing_stream(DataFusionError::Shared(Arc::new(error))));
 
         let batch = stream
             .next()
@@ -7041,80 +7075,38 @@ mod tests {
         }
     }
 
-    /// A candidate the rewrite cannot serve is skipped, not fatal: the statistics favor the build
-    /// side of both joins below, but only the inner one may materialize it, and the plan keeps the
-    /// broadcast of the join below the rejected one.
     #[tokio::test]
-    async fn test_materialize_broadcast_skips_a_rejected_candidate_for_a_servable_one() {
-        common_telemetry::init_default_ut_logging();
-
-        let calls = Arc::new(AtomicUsize::new(0));
-        let engine = dist_join_engine(dist_join_reports(), calls, true).await;
-        let query_engine = engine
+    async fn test_broadcast_requires_safe_retry() {
+        let engine =
+            dist_join_engine(dist_join_reports(), Arc::new(AtomicUsize::new(0)), true).await;
+        let df = engine
             .as_any()
             .downcast_ref::<DatafusionQueryEngine>()
             .unwrap();
-
-        let plan_of = |join_type: JoinType| {
-            let boundary = |alias: &str, table_id: TableId, name: &str| {
-                MergeScanLogicalPlan::new(dist_join_test_scan(alias, table_id, name), false)
-                    .into_logical_plan()
-            };
-            LogicalPlan::Join(
-                datafusion_expr::Join::try_new(
-                    Arc::new(boundary("probe", PROBE_TABLE_ID, "probe")),
-                    Arc::new(boundary("build", BUILD_TABLE_ID, "build")),
-                    vec![(col("probe.number"), col("build.number"))],
-                    None,
-                    join_type,
-                    datafusion_expr::JoinConstraint::On,
-                    NullEquality::NullEqualsNothing,
-                    false,
-                )
-                .unwrap(),
-            )
-        };
-
-        // `probe RIGHT JOIN build` keeps the rows of the build side, i.e. of the side the
-        // statistics favor as the broadcast copy, so the rewrite rejects it.
-        let rejected = plan_of(JoinType::Right);
-        let servable = plan_of(JoinType::Inner);
-        let plan = LogicalPlan::Union(
-            datafusion_expr::logical_plan::Union::try_new(vec![
-                Arc::new(rejected),
-                Arc::new(servable),
-            ])
-            .unwrap(),
-        );
-
-        let (ctx, stats) = broadcast_ctx(query_engine);
-        let materialized = query_engine
-            .maybe_materialize_broadcast(plan, &ctx, Some(&stats))
+        let (ctx, stats) = broadcast_ctx(df);
+        let join = merge_scan_join_plan_with_filter(None);
+        let trial = df
+            .maybe_materialize_broadcast(join.clone(), &ctx, Some(&stats))
             .await
             .unwrap();
-        let LogicalPlan::Union(union) = &materialized else {
-            panic!(
-                "the rewrite replaces a join below the union, got:\n{}",
-                materialized.display_indent()
-            );
-        };
-        assert_eq!(
-            JoinType::Right,
-            find_join(union.inputs[0].as_ref())
-                .expect("the rejected candidate keeps its frontend join")
-                .join_type,
-            "the rejected candidate keeps its frontend join"
-        );
-        assert!(
-            find_broadcast_join(&materialized).is_some(),
-            "the join below the rejected candidate must still be rewritten, got:\n{}",
-            materialized.display_indent()
-        );
-        assert!(
-            find_broadcast_join(union.inputs[1].as_ref()).is_some(),
-            "the servable join carries the broadcast stage, got:\n{}",
-            materialized.display_indent()
-        );
+        assert_materialized_broadcast(&trial);
+        let union = LogicalPlanBuilder::from(join.clone())
+            .union(join.clone())
+            .unwrap()
+            .build()
+            .unwrap();
+        let with_udf = LogicalPlanBuilder::from(join)
+            .project(vec![test_async_udf().call(vec![col("build.number")])])
+            .unwrap()
+            .build()
+            .unwrap();
+        for plan in [union, with_udf] {
+            let planned = df
+                .maybe_materialize_broadcast(plan.clone(), &ctx, Some(&stats))
+                .await
+                .unwrap();
+            assert_eq!(plan, planned);
+        }
     }
 
     /// `schema` with a JSON2 column `j` appended, as `JsonSchemaConcretizeRule` leaves a boundary
