@@ -929,6 +929,7 @@ struct NarthexPlan {
     series: OnceLock<NarthexSeriesSummary>,
     samples: OnceLock<NarthexSamplesSummary>,
     samples_fetch: OnceLock<Time>,
+    samples_range_bytes: OnceLock<Count>,
     samples_decode: OnceLock<Time>,
 }
 
@@ -1360,21 +1361,31 @@ impl SamplesReadMetrics {
     /// include directories and read-ahead and overlap the payload timer. Select one per
     /// stream before summing; neither covers part opening or columnar metadata pages.
     fn report_summary(&self, partition: &PartitionMetrics) {
-        let fetch = if self.column_ranges > 0 {
-            self.columnar_payload_fetch_wall
+        let (fetch, bytes) = if self.column_ranges > 0 {
+            (self.columnar_payload_fetch_wall, self.fetched_bytes)
         } else {
-            self.ipc_group_range_wall
+            (self.ipc_group_range_wall, self.ipc_group_read_bytes)
         };
-        if !fetch.is_zero() || !self.columnar_decode.is_zero() {
+        // Count ranges loaded (including keys and read-ahead), not sample values or origin
+        // traffic. A page-cache hit can take time without loading any bytes.
+        if !fetch.is_zero() || bytes > 0 || self.column_ranges > 0 {
             let plan = partition.narthex();
+            plan.samples_range_bytes
+                .get_or_init(|| {
+                    MetricBuilder::new(&partition.0.metrics_set)
+                        .counter("narthex_samples_range_fetched_bytes", partition.0.partition)
+                })
+                .add(bytes as usize);
             partition.add_narthex_time(
                 &plan.samples_fetch,
                 "narthex_samples_range_fetch_elapsed",
                 fetch,
             );
-            // Sample batch decode excludes IPC key decoding and downstream adaptation.
+        }
+        // Sample batch decode excludes IPC key decoding and downstream adaptation.
+        if !self.columnar_decode.is_zero() {
             partition.add_narthex_time(
-                &plan.samples_decode,
+                &partition.narthex().samples_decode,
                 "narthex_samples_batch_decode_elapsed",
                 self.columnar_decode,
             );
@@ -2745,6 +2756,8 @@ mod tests {
         let mut ipc = SamplesReadMetrics::for_scan(Some(&metrics));
         ipc.data.decoded_rows = 4;
         ipc.data.output_rows = 4;
+        ipc.data.ipc_group_read_bytes = 100;
+        ipc.data.fetched_bytes = 80;
         ipc.data.ipc_group_range_wall = Duration::from_millis(3);
         ipc.data.columnar_payload_fetch_wall = Duration::from_millis(7);
         ipc.data.columnar_decode = Duration::from_millis(2);
@@ -2754,7 +2767,8 @@ mod tests {
         drop(ipc);
         assert_eq!(
             "narthex_samples_batch_decode_elapsed=2000000,narthex_samples_decoded_rows=4,\
-             narthex_samples_output_rows=4,narthex_samples_range_fetch_elapsed=3000000",
+             narthex_samples_output_rows=4,narthex_samples_range_fetch_elapsed=3000000,\
+             narthex_samples_range_fetched_bytes=100",
             narthex_summary(&set)
         );
 
@@ -2765,12 +2779,14 @@ mod tests {
         columnar.data.decoded_rows = 6;
         columnar.data.output_rows = 2;
         columnar.data.column_ranges = 2;
+        columnar.data.fetched_bytes = 40;
         columnar.data.columnar_payload_fetch_wall = Duration::from_millis(5);
         columnar.data.columnar_decode = Duration::from_millis(1);
         drop(columnar);
         assert_eq!(
             "narthex_samples_batch_decode_elapsed=3000000,narthex_samples_decoded_rows=10,\
-             narthex_samples_output_rows=6,narthex_samples_range_fetch_elapsed=8000000",
+             narthex_samples_output_rows=6,narthex_samples_range_fetch_elapsed=8000000,\
+             narthex_samples_range_fetched_bytes=140",
             narthex_summary(&set)
         );
     }
@@ -2785,7 +2801,8 @@ mod tests {
         fetch.data.ipc_group_range_wall = Duration::from_millis(9);
         drop(fetch);
         assert_eq!(
-            "narthex_samples_range_fetch_elapsed=9000000",
+            "narthex_samples_range_fetch_elapsed=9000000,\
+             narthex_samples_range_fetched_bytes=0",
             narthex_summary(&only_fetch)
         );
     }
