@@ -955,8 +955,9 @@ where
             let async_index = match self.index_config.build_mode {
                 IndexBuildMode::Sync => false,
                 IndexBuildMode::Async => true,
-                // The default streams only a flush's batches; compaction and tail
-                // replay keep building their indexes while writing the SST.
+                // The default streams only a flush whose caller enabled it;
+                // compaction, replayed tails and lifecycle flushes build while
+                // writing the SST.
                 IndexBuildMode::Auto => self.flush_indexes.is_active(),
             };
             if async_index && !indexer.has_extension_creators() {

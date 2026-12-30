@@ -26,6 +26,7 @@ use store_api::storage::{FileId, RegionId};
 use tokio::sync::mpsc;
 
 use crate::cache::CacheStrategy;
+use crate::config::IndexBuildMode;
 use crate::error::{
     BuildIndexAsyncSnafu, ExternalSnafu, IndexBuildIncompleteSnafu, InvalidRequestSnafu,
     RegionStateSnafu, Result, WorkerStoppedSnafu,
@@ -40,7 +41,7 @@ use crate::sst::file::{
 };
 use crate::sst::index::handler::{IndexKindProviderRef, PlanContext};
 use crate::sst::index::kind::{ExtensionIndexKind, IndexKind};
-use crate::sst::index::registry::{IndexRegistry, IndexRegistryRef};
+use crate::sst::index::registry::{IndexBuildPlan, IndexRegistry, IndexRegistryRef};
 use crate::sst::index::{
     IndexBuildOutcome, IndexBuildTask, IndexBuildType, IndexerBuilderImpl, ResultMpscSender,
     cleanup_stale_index_caches,
@@ -154,7 +155,7 @@ impl<S> RegionWorkerLoop<S> {
         &self,
         snapshot: &IndexBuildSnapshot,
         build_type: IndexBuildType,
-    ) -> Result<IndexRegistryRef> {
+    ) -> Result<(IndexRegistryRef, IndexBuildPlan)> {
         // Post-flush/compaction tasks build the built-in indexes of a new SST.
         // Compaction extension construction belongs to the compaction writer.
         let provider = match build_type {
@@ -164,8 +165,8 @@ impl<S> RegionWorkerLoop<S> {
             }
         };
         let registry = index_registry(&self.config, provider)?;
-        validate_rebuild_plan(&registry, snapshot, build_type)?;
-        Ok(registry)
+        let plan = validate_rebuild_plan(&registry, snapshot, build_type)?;
+        Ok((registry, plan))
     }
 
     /// Handles manual build index requests.
@@ -331,8 +332,10 @@ impl<S> RegionWorkerLoop<S> {
                 .collect::<Vec<_>>()
         };
 
-        let registry = match self.prepare_rebuild_registry(&snapshot, request.build_type.clone()) {
-            Ok(registry) => registry,
+        let (registry, plan) = match self
+            .prepare_rebuild_registry(&snapshot, request.build_type.clone())
+        {
+            Ok(prepared) => prepared,
             Err(err) => {
                 warn!(err;
                     "Failed to prepare index build, region_id: {}, build_type: {:?}, candidate_files: {}",
@@ -352,6 +355,13 @@ impl<S> RegionWorkerLoop<S> {
         };
         let build_tasks = if request.file_metas.is_empty() {
             select_whole_region_builds(candidates, &registry, &snapshot, &request.build_type)
+        } else if self.config.index.build_mode == IndexBuildMode::Auto
+            && request.build_type == IndexBuildType::Flush
+            && plan.is_empty()
+        {
+            // The default mode leaves a flush without configured indexes on the
+            // synchronous path instead of scheduling tasks that only abort.
+            Vec::new()
         } else {
             candidates
         };
@@ -612,7 +622,7 @@ fn validate_rebuild_plan(
     registry: &IndexRegistry,
     snapshot: &IndexBuildSnapshot,
     build_type: IndexBuildType,
-) -> Result<()> {
+) -> Result<IndexBuildPlan> {
     // New SSTs need built-in indexes even when optional providers are unavailable.
     // Explicit maintenance follows current options, allowing removed sketch options
     // to discard their historical descriptors without requiring a provider.
@@ -634,7 +644,8 @@ fn validate_rebuild_plan(
     });
     plan.check_success().context(BuildIndexAsyncSnafu {
         region_id: snapshot.metadata.region_id,
-    })
+    })?;
+    Ok(plan)
 }
 
 fn index_needs_rebuild(

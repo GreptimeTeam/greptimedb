@@ -291,6 +291,27 @@ impl FlushReason {
     fn as_str(&self) -> &'static str {
         self.into()
     }
+
+    /// Picks the lifecycle reason when two flush tasks merge. A closing flush
+    /// takes precedence over a downgrading flush, and both over ordinary reasons.
+    fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Closing, _) | (_, Self::Closing) => Self::Closing,
+            (Self::Downgrading, _) | (_, Self::Downgrading) => Self::Downgrading,
+            _ => self,
+        }
+    }
+}
+
+/// Whether a flush with `reason` builds its indexes in the background under `mode`.
+pub(crate) fn builds_flush_indexes_async(mode: &IndexBuildMode, reason: FlushReason) -> bool {
+    match mode {
+        IndexBuildMode::Sync => false,
+        IndexBuildMode::Async => true,
+        // A closing or downgrading flush must publish its indexes before the
+        // region stops its manifest or refuses background requests.
+        IndexBuildMode::Auto => !matches!(reason, FlushReason::Closing | FlushReason::Downgrading),
+    }
 }
 
 impl From<RegionFlushReason> for FlushReason {
@@ -448,6 +469,14 @@ impl RegionFlushTask {
         }
     }
 
+    /// Updates the task and its writer to a lifecycle flush reason.
+    fn set_reason(&mut self, reason: FlushReason) {
+        self.reason = reason;
+        if let MemtableWriteKind::Flush(current) = &mut self.sst_writer.kind {
+            *current = reason;
+        }
+    }
+
     /// Consumes the task and notify the sender the job is success.
     fn on_success(self) {
         for sender in self.senders {
@@ -499,27 +528,26 @@ impl RegionFlushTask {
             Some(self.sst_writer.cache_manager.clone()),
         );
         // Only a normal Parquet flush streams its batches to background index
-        // builds. Tail replays, Narthex writes and explicit sync mode keep their path.
-        self.sst_writer.flush_indexes =
-            if matches!(self.sst_writer.kind, MemtableWriteKind::Flush(_))
-                && self
-                    .sst_writer
-                    .engine_config
-                    .index
-                    .build_mode
-                    .builds_flush_async()
-                && version_data.version.options.sst_format != Some(FormatType::Narthex)
-            {
-                FlushIndexes::new(
-                    version_data.version.metadata.clone(),
-                    self.sst_writer.index_options.clone(),
-                    self.sst_writer.cache_manager.flush_index_slots(
-                        self.sst_writer.engine_config.max_background_index_builds,
-                    ),
-                )
-            } else {
-                FlushIndexes::default()
-            };
+        // builds. Tail replays, Narthex writes and synchronous flushes keep their path.
+        let stream_indexes = match self.sst_writer.kind {
+            MemtableWriteKind::Flush(reason) => {
+                builds_flush_indexes_async(&self.sst_writer.engine_config.index.build_mode, reason)
+            }
+            MemtableWriteKind::TailReplay => false,
+        };
+        self.sst_writer.flush_indexes = if stream_indexes
+            && version_data.version.options.sst_format != Some(FormatType::Narthex)
+        {
+            FlushIndexes::new(
+                version_data.version.metadata.clone(),
+                self.sst_writer.index_options.clone(),
+                self.sst_writer
+                    .cache_manager
+                    .flush_index_slots(self.sst_writer.engine_config.max_background_index_builds),
+            )
+        } else {
+            FlushIndexes::default()
+        };
         self.listener.on_flush_begin(self.region_id).await;
         let flush_result = if state.is_cancelled() {
             FlushCancelledSnafu.fail()
@@ -706,7 +734,10 @@ impl RegionFlushTask {
     /// Merge two flush tasks.
     fn merge(&mut self, mut other: RegionFlushTask) {
         assert_eq!(self.region_id, other.region_id);
-        // Now we only merge senders. They share the same flush reason.
+        let reason = self.reason.merge(other.reason);
+        if reason != self.reason {
+            self.set_reason(reason);
+        }
         self.senders.append(&mut other.senders);
     }
 }
@@ -1327,8 +1358,8 @@ impl MemtableSstWriter {
             tasks.push(task);
         }
         let build_index = match self.kind {
-            MemtableWriteKind::Flush(_) => {
-                self.engine_config.index.build_mode == IndexBuildMode::Sync
+            MemtableWriteKind::Flush(reason) => {
+                !builds_flush_indexes_async(&self.engine_config.index.build_mode, reason)
             }
             // Tail replay keeps its own path: only explicit async defers its indexes.
             MemtableWriteKind::TailReplay => {
@@ -2394,10 +2425,17 @@ impl FlushStatus {
     }
 
     /// Merges the task to pending task.
-    fn merge_task(&mut self, task: RegionFlushTask) {
-        self.closing |= task.reason == FlushReason::Closing;
+    fn merge_task(&mut self, mut task: RegionFlushTask) {
+        let closing = self.closing || task.reason == FlushReason::Closing;
+        if closing {
+            self.closing = true;
+            task.set_reason(FlushReason::Closing);
+        }
         if let Some(pending) = &mut self.pending_task {
             pending.merge(task);
+            if closing {
+                pending.set_reason(FlushReason::Closing);
+            }
         } else {
             self.pending_task = Some(task);
         }
@@ -2541,6 +2579,145 @@ mod tests {
     use store_api::region_engine::RegionEngine;
     #[cfg(feature = "enterprise")]
     use store_api::region_request::RegionRequest;
+
+    #[test]
+    fn test_builds_flush_indexes_async_by_mode_and_reason() {
+        use crate::config::IndexBuildMode;
+
+        for reason in [
+            FlushReason::Manual,
+            FlushReason::RegionMigration,
+            FlushReason::Periodically,
+        ] {
+            assert!(!builds_flush_indexes_async(&IndexBuildMode::Sync, reason));
+            assert!(builds_flush_indexes_async(&IndexBuildMode::Async, reason));
+            assert!(builds_flush_indexes_async(&IndexBuildMode::Auto, reason));
+        }
+        for reason in [FlushReason::Closing, FlushReason::Downgrading] {
+            assert!(!builds_flush_indexes_async(&IndexBuildMode::Sync, reason));
+            // Explicit async keeps its behavior.
+            assert!(builds_flush_indexes_async(&IndexBuildMode::Async, reason));
+            // The default must finish before the region stops or downgrades.
+            assert!(!builds_flush_indexes_async(&IndexBuildMode::Auto, reason));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_merge_flush_task_keeps_lifecycle_reason() {
+        let env = SchedulerEnv::new().await;
+        let (tx, _rx) = mpsc::channel(4);
+        let builder = VersionControlBuilder::new();
+        let region_id = builder.region_id();
+        let version_control = Arc::new(builder.build());
+        let version_data = version_control.current();
+        let manifest_ctx = env
+            .mock_manifest_context(version_data.version.metadata.clone())
+            .await;
+
+        // A closing task merged into a pending ordinary task must remain closing
+        // so flat, encoded and worker index scheduling all stay synchronous.
+        let mut pending = new_test_flush_task(
+            &env,
+            region_id,
+            FlushReason::Manual,
+            tx.clone(),
+            manifest_ctx.clone(),
+        );
+        pending.merge(new_test_flush_task(
+            &env,
+            region_id,
+            FlushReason::Closing,
+            tx.clone(),
+            manifest_ctx.clone(),
+        ));
+        assert_eq!(pending.reason, FlushReason::Closing);
+        assert!(matches!(
+            pending.sst_writer.kind,
+            MemtableWriteKind::Flush(FlushReason::Closing)
+        ));
+
+        let mut status = FlushStatus {
+            region_id,
+            version_control: version_control.clone(),
+            state: CancellableTaskState::new(),
+            pending_task: Some(new_test_flush_task(
+                &env,
+                region_id,
+                FlushReason::Manual,
+                tx.clone(),
+                manifest_ctx.clone(),
+            )),
+            drop_pending: false,
+            closing: false,
+            ddl_waiters: Vec::new(),
+            pending_writes: Vec::new(),
+            pending_bulk_writes: Vec::new(),
+        };
+        status.merge_task(new_test_flush_task(
+            &env,
+            region_id,
+            FlushReason::Closing,
+            tx.clone(),
+            manifest_ctx.clone(),
+        ));
+        assert!(status.closing);
+        let pending = status.pending_task.expect("pending flush task");
+        assert_eq!(pending.reason, FlushReason::Closing);
+        assert!(matches!(
+            pending.sst_writer.kind,
+            MemtableWriteKind::Flush(FlushReason::Closing)
+        ));
+
+        // A closing flag that already owns the region also makes a merged ordinary
+        // task closing instead of keeping a reason that would build indexes async.
+        let mut closing_status = FlushStatus {
+            region_id,
+            version_control,
+            state: CancellableTaskState::new(),
+            pending_task: None,
+            drop_pending: false,
+            closing: true,
+            ddl_waiters: Vec::new(),
+            pending_writes: Vec::new(),
+            pending_bulk_writes: Vec::new(),
+        };
+        closing_status.merge_task(new_test_flush_task(
+            &env,
+            region_id,
+            FlushReason::Manual,
+            tx.clone(),
+            manifest_ctx.clone(),
+        ));
+        let pending = closing_status
+            .pending_task
+            .expect("pending flush task while closing");
+        assert_eq!(pending.reason, FlushReason::Closing);
+        assert!(matches!(
+            pending.sst_writer.kind,
+            MemtableWriteKind::Flush(FlushReason::Closing)
+        ));
+
+        // A downgrading task also survives a merge with an ordinary pending task.
+        let mut pending = new_test_flush_task(
+            &env,
+            region_id,
+            FlushReason::Manual,
+            tx.clone(),
+            manifest_ctx.clone(),
+        );
+        pending.merge(new_test_flush_task(
+            &env,
+            region_id,
+            FlushReason::Downgrading,
+            tx,
+            manifest_ctx,
+        ));
+        assert_eq!(pending.reason, FlushReason::Downgrading);
+        assert!(matches!(
+            pending.sst_writer.kind,
+            MemtableWriteKind::Flush(FlushReason::Downgrading)
+        ));
+    }
 
     struct FailingScheduler;
 

@@ -714,11 +714,6 @@ pub enum IndexBuildMode {
 }
 
 impl IndexBuildMode {
-    /// Whether a normal flush defers its indexes to background builds.
-    pub(crate) fn builds_flush_async(&self) -> bool {
-        matches!(self, Self::Auto | Self::Async)
-    }
-
     /// Whether a compaction builds its indexes in the background after writing.
     pub(crate) fn builds_compaction_async(&self) -> bool {
         matches!(self, Self::Async)
@@ -726,7 +721,7 @@ impl IndexBuildMode {
 
     /// Whether the mode can leave new SSTs without indexes for a background build.
     pub(crate) fn builds_index_async(&self) -> bool {
-        self.builds_flush_async() || self.builds_compaction_async()
+        matches!(self, Self::Auto | Self::Async)
     }
 }
 

@@ -45,8 +45,8 @@ use store_api::metadata::ColumnMetadata;
 use store_api::region_engine::{RegionEngine, SetRegionRoleStateResponse, SettableRegionRoleState};
 use store_api::region_request::{
     AddColumn, AlterKind, RegionAlterRequest, RegionBuildIndexRequest, RegionCloseRequest,
-    RegionCompactRequest, RegionCreateRequest, RegionFlushRequest, RegionRequest,
-    RegionTruncateRequest, SetIndexOption,
+    RegionCompactRequest, RegionCreateRequest, RegionFlushRequest, RegionOpenRequest,
+    RegionRequest, RegionTruncateRequest, SetIndexOption,
 };
 use store_api::storage::{FileId, RegionId, ScanReadPolicy, ScanRequest};
 use tokio::sync::{Notify, Semaphore};
@@ -1094,6 +1094,171 @@ async fn test_default_mode_streams_flush_and_builds_compaction_indexes_synchrono
     assert_eq!(gate.finish_count(), 2);
     let region = engine.get_region(id).unwrap();
     assert_tag_inverted_index(&region.access_layer, compacted[0].index_id()).await;
+    engine.stop().await.unwrap();
+}
+
+#[rstest::rstest]
+#[case::flat(false)]
+#[case::encoded_bulk(true)]
+#[tokio::test]
+async fn test_default_closing_flush_builds_indexes_synchronously(#[case] encoded_bulk: bool) {
+    let mut env = TestEnv::new().await;
+    let listener = Arc::new(IndexBuildListener::default());
+    let engine = env
+        .create_engine_with(MitoConfig::default(), None, Some(listener.clone()), None)
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let request = if encoded_bulk {
+        CreateRequestBuilder::new()
+            .insert_option("memtable.type", "bulk")
+            .insert_option("memtable.bulk.merge_threshold", "2")
+            .insert_option("memtable.bulk.encode_row_threshold", "1")
+            .build_with_index()
+    } else {
+        CreateRequestBuilder::new().build_with_index()
+    };
+    let table_dir = request.table_dir.clone();
+    let path_type = request.path_type;
+    let options = request.options.clone();
+    let schema = rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    let ranges = if encoded_bulk {
+        vec![(0, 2), (2, 4)]
+    } else {
+        vec![(0, 4)]
+    };
+    for (start, end) in ranges {
+        put_rows(
+            &engine,
+            region_id,
+            Rows {
+                schema: schema.clone(),
+                rows: build_rows(start, end),
+            },
+        )
+        .await;
+    }
+    if encoded_bulk {
+        let version = engine.get_region(region_id).unwrap().version();
+        for memtable in version.memtables.list_memtables() {
+            memtable.compact(false).unwrap();
+        }
+    }
+
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Close(RegionCloseRequest {
+                flush_on_close: true,
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(!engine.is_region_exists(region_id));
+    assert_eq!(
+        0,
+        listener.begin_count(),
+        "auto closing flush must build its indexes synchronously"
+    );
+
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Open(RegionOpenRequest {
+                engine: String::new(),
+                table_dir,
+                path_type,
+                options,
+                skip_wal_replay: true,
+                checkpoint: None,
+                requirements: Default::default(),
+            }),
+        )
+        .await
+        .unwrap();
+    let files = current_file_metas(&engine, region_id).await;
+    assert_eq!(1, files.len());
+    assert!(files[0].exists_index());
+    let region = engine.get_region(region_id).unwrap();
+    assert_tag_inverted_index(&region.access_layer, files[0].index_id()).await;
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_default_downgrading_flush_builds_indexes_synchronously() {
+    let mut env = TestEnv::new().await;
+    let listener = Arc::new(IndexBuildListener::default());
+    let engine = env
+        .create_engine_with(MitoConfig::default(), None, Some(listener.clone()), None)
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let request = CreateRequestBuilder::new().build_with_index();
+    let schema = rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema,
+            rows: build_rows(0, 4),
+        },
+    )
+    .await;
+    engine
+        .set_region_role_state_gracefully(region_id, SettableRegionRoleState::DowngradingLeader)
+        .await
+        .unwrap();
+    flush_region(&engine, region_id, None).await;
+    assert_eq!(
+        0,
+        listener.begin_count(),
+        "auto downgrading flush must build its indexes synchronously"
+    );
+    let files = current_file_metas(&engine, region_id).await;
+    assert_eq!(1, files.len());
+    assert!(files[0].exists_index());
+    let region = engine.get_region(region_id).unwrap();
+    assert_tag_inverted_index(&region.access_layer, files[0].index_id()).await;
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_auto_flush_without_index_plan_skips_background_build() {
+    let mut env = TestEnv::new().await;
+    let listener = Arc::new(IndexBuildListener::default());
+    let engine = env
+        .create_engine_with(MitoConfig::default(), None, Some(listener.clone()), None)
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let request = CreateRequestBuilder::new().build();
+    let schema = rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema,
+            rows: build_rows(0, 4),
+        },
+    )
+    .await;
+    flush_region(&engine, region_id, None).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), listener.wait_begin(1))
+            .await
+            .is_err(),
+        "auto flush without indexes must not schedule a background build"
+    );
+    assert_eq!(0, listener.begin_count());
     engine.stop().await.unwrap();
 }
 
