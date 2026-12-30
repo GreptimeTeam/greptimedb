@@ -974,6 +974,14 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("Failed to reconcile poison for table {table_id}"))]
+    ReconcilePoison {
+        table_id: TableId,
+        #[snafu(implicit)]
+        location: Location,
+        source: common_procedure::Error,
+    },
+
     #[snafu(display("Failed to put poison, table metadata may be corrupted"))]
     PutPoison {
         #[snafu(implicit)]
@@ -1449,7 +1457,7 @@ impl ErrorExt for Error {
             RetryLater { source, .. } => source.status_code(),
             AbortProcedure { source, .. } => source.status_code(),
             ConvertAlterTableRequest { source, .. } => source.status_code(),
-            PutPoison { source, .. } => source.status_code(),
+            PutPoison { source, .. } | ReconcilePoison { source, .. } => source.status_code(),
             ConvertColumnDef { source, .. } => source.status_code(),
             ProcedureStateReceiver { source, .. } => source.status_code(),
             RegisterRepartitionProcedureLoader { source, .. } => source.status_code(),
@@ -1525,7 +1533,8 @@ impl ErrorExt for Error {
             | StartProcedureManager { source, .. }
             | StopProcedureManager { source, .. }
             | RegisterProcedureLoader { source, .. }
-            | PutPoison { source, .. } => source.retry_hint(),
+            | PutPoison { source, .. }
+            | ReconcilePoison { source, .. } => source.retry_hint(),
             External { source, .. }
             | ResponseExceededSizeLimit { source, .. }
             | OperateDatanode { source, .. }

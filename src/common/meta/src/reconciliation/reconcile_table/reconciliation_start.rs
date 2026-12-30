@@ -17,12 +17,13 @@ use common_telemetry::info;
 use serde::{Deserialize, Serialize};
 use snafu::ensure;
 
+use crate::ddl::utils::ensure_region_leaders;
 use crate::ddl::utils::region_metadata_lister::RegionMetadataLister;
 use crate::error::{self, Result};
 use crate::metrics::{self};
 use crate::reconciliation::reconcile_table::resolve_column_metadata::ResolveColumnMetadata;
 use crate::reconciliation::reconcile_table::{
-    ReconcileTableContext, ReconcileTableProcedure, State,
+    ReconcileTableContext, ReconcileTableProcedure, RegionScan, State,
 };
 
 /// The start state of the reconciliation procedure.
@@ -31,7 +32,8 @@ use crate::reconciliation::reconcile_table::{
 /// It will:
 /// 1. Check the table id and table name consistency.
 /// 2. Ensures the table is a physical table.
-/// 3. List the region metadatas for the physical table.
+/// 3. Check the owner of any table poison before repairing the regions.
+/// 4. List the region metadatas for the physical table.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ReconciliationStart;
 
@@ -60,6 +62,12 @@ impl State for ReconciliationStart {
                 ),
             }
         );
+
+        let stale_poison = ctx.check_poison(procedure_ctx).await?;
+        if stale_poison.is_some() {
+            // ListMetadata skips routes without a leader. A partial scan cannot clear poison.
+            ensure_region_leaders(table_id, &physical_table_route.region_routes)?;
+        }
 
         info!(
             "Reconciling table: {}, table_id: {}, procedure_id: {}",
@@ -122,8 +130,10 @@ impl State for ReconciliationStart {
             }
         });
 
-        ctx.volatile_ctx.supports_sync_columns_primary_key =
-            Some(supports_sync_columns_primary_key);
+        ctx.volatile_ctx.region_scan = Some(RegionScan {
+            supports_sync_columns_primary_key,
+            stale_poison,
+        });
         ctx.volatile_ctx.result_summary.mark_start_completed();
 
         // Persist the physical table route.

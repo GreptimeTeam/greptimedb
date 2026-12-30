@@ -104,6 +104,15 @@ pub fn get_catalog_and_schema(path: &str) -> Option<(String, String)> {
     Some((split.next()?.to_string(), split.next()?.to_string()))
 }
 
+/// Checks that the table has at least one region and every region has a leader.
+pub(crate) fn ensure_region_leaders(table_id: TableId, routes: &[RegionRoute]) -> Result<()> {
+    ensure!(
+        !routes.is_empty() && routes.iter().all(|r| r.leader_peer.is_some()),
+        error::NoLeaderSnafu { table_id }
+    );
+    Ok(())
+}
+
 /// Rechecks the target schema under the procedure's schema lock before creating metadata.
 pub(crate) async fn ensure_schema_exists(
     table_metadata_manager: &TableMetadataManager,
