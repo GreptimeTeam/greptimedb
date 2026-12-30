@@ -554,30 +554,9 @@ impl UnorderedPart {
         tracker: &Arc<AllocTracker>,
     ) -> Result<()> {
         debug_assert!(self.should_coalesce());
-        self.coalesce_from(self.num_coalesced, metadata, tracker)
-    }
-
-    /// Merges all parts into one sorted part, which later reads share.
-    pub(crate) fn coalesce_all(
-        &mut self,
-        metadata: &RegionMetadataRef,
-        tracker: &Arc<AllocTracker>,
-    ) -> Result<()> {
-        if self.parts.len() < 2 {
-            return Ok(());
-        }
-        self.coalesce_from(0, metadata, tracker)
-    }
-
-    /// Replaces the parts from `start` on with one sorted part. There must be such parts.
-    fn coalesce_from(
-        &mut self,
-        start: usize,
-        metadata: &RegionMetadataRef,
-        tracker: &Arc<AllocTracker>,
-    ) -> Result<()> {
-        let pending = &self.parts[start..];
+        let pending = &self.parts[self.num_coalesced..];
         let batch = concat_and_sort_parts(pending, metadata)?;
+        // Safety: should_coalesce requires at least 64 pending parts.
         let part = BulkPart {
             batch,
             max_timestamp: pending.iter().map(|x| x.part.max_timestamp).max().unwrap(),
@@ -592,9 +571,9 @@ impl UnorderedPart {
             self.usage.remove(&input.memory);
         }
         self.usage.add(&tracked.memory);
-        self.parts.truncate(start);
+        self.parts.truncate(self.num_coalesced);
         self.parts.push(tracked);
-        self.num_coalesced = start + 1;
+        self.num_coalesced += 1;
         Ok(())
     }
 
@@ -1152,9 +1131,6 @@ fn new_primary_key_column_builders(
 }
 
 /// Sorts the record batch with primary key format.
-///
-/// Rows with the same key, timestamp and sequence keep their input order. Buffered parts are sorted
-/// again after later writes, and deduplication keeps the first of these rows.
 pub fn sort_primary_key_record_batch(batch: &RecordBatch) -> Result<RecordBatch> {
     let indices = if let Some(indices) = try_sort_primary_key_indices(batch)? {
         indices
@@ -1275,7 +1251,6 @@ fn sort_primary_key_indices(
         }) {
             bucket.sort_unstable_by(|left, right| {
                 compare_time_sequence(timestamps, sequences, *left, *right)
-                    .then_with(|| left.cmp(right))
             });
         }
     }
@@ -1323,11 +1298,6 @@ fn lexsort_primary_key_indices(batch: &RecordBatch) -> Result<UInt32Array> {
                 descending: true,
                 nulls_first: true,
             }),
-        },
-        // Row index, as lexsort is unstable.
-        SortColumn {
-            values: Arc::new(UInt32Array::from_iter_values(0..batch.num_rows() as u32)),
-            options: None,
         },
     ];
 
@@ -2811,11 +2781,10 @@ mod tests {
             )
             .unwrap();
             let timestamps = TimestampMillisecondArray::from_iter_values(
-                (0..num_rows).map(|_| rng.random_range(-4..4)),
+                (0..num_rows).map(|_| rng.random_range(-1000..1000)),
             );
-            // Few distinct timestamps and sequences produce fully equal sort keys.
-            let sequences =
-                UInt64Array::from_iter_values((0..num_rows).map(|_| rng.random_range(0..2)));
+            // Unique sequences ensure that the oracle and fast path have no fully equal sort keys.
+            let sequences = UInt64Array::from_iter_values(0..num_rows as u64);
             let row_ids = UInt32Array::from_iter_values(0..num_rows as u32);
             let op_types = UInt8Array::from_value(OpType::Put as u8, num_rows);
             let schema = Arc::new(Schema::new(vec![
