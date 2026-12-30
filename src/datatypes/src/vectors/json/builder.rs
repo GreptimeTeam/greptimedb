@@ -282,8 +282,11 @@ impl JsonVectorBuilder {
         capacity: usize,
         strings: JsonStringEncoding,
     ) -> Self {
+        if settings.max_auto_expanded_paths() != Some(0) {
+            return Self::buffered(settings, capacity, strings);
+        }
         let explicit_type = explicit_type(settings);
-        let state = if settings.max_auto_expanded_paths() == Some(0) {
+        let state = {
             let DataType::Struct(fields) = explicit_type.arrow_type_with_strings(strings) else {
                 unreachable!("JSON2 explicit type must map to Arrow Struct")
             };
@@ -297,16 +300,74 @@ impl JsonVectorBuilder {
                 struct_type,
                 remainder: VariantArrayBuilder::new(capacity),
             }
-        } else {
-            JsonVectorBuilderState::AutoExpanding {
-                explicit_type,
-                max_auto_expanded_paths: settings
-                    .max_auto_expanded_paths()
-                    .unwrap_or(JSON2_DEFAULT_MAX_AUTO_EXPANDED_PATHS),
-                values: Vec::with_capacity(capacity),
-            }
         };
         Self { state, strings }
+    }
+
+    /// List snapshots need a cloneable buffer even when expansion is disabled.
+    /// With a zero budget inference returns just the explicit type.
+    pub(crate) fn buffered(
+        settings: &JsonSettings,
+        capacity: usize,
+        strings: JsonStringEncoding,
+    ) -> Self {
+        let state = JsonVectorBuilderState::AutoExpanding {
+            explicit_type: explicit_type(settings),
+            max_auto_expanded_paths: settings
+                .max_auto_expanded_paths()
+                .unwrap_or(JSON2_DEFAULT_MAX_AUTO_EXPANDED_PATHS),
+            values: Vec::with_capacity(capacity),
+        };
+        Self { state, strings }
+    }
+
+    /// Protobuf list items can bypass JsonSettings::encode. Check the hinted
+    /// paths before committing offsets, while the caller can still reject the row.
+    pub(crate) fn validate_list_item(value: &ValueRef, settings: &JsonSettings) -> Result<()> {
+        let ValueRef::Json(json) = value else {
+            // The builder handles SQL NULL and rejects non-JSON values.
+            return Ok(());
+        };
+        if let JsonVariantRef::Object(object) = json.variant() {
+            ensure!(
+                !object.contains_key(JSON2_REMAINDER_FIELD_NAME),
+                TryFromValueSnafu {
+                    reason: format!("reserved JSON2 field '{JSON2_REMAINDER_FIELD_NAME}'"),
+                }
+            );
+        }
+        'hint: for hint in settings.type_hints() {
+            let mut current = json.variant();
+            for part in &hint.path {
+                match current {
+                    JsonVariantRef::Null => continue 'hint,
+                    JsonVariantRef::Object(object) => {
+                        let Some(child) = object.get(part.as_str()) else {
+                            continue 'hint;
+                        };
+                        current = child;
+                    }
+                    _ => {
+                        return TryFromValueSnafu {
+                            reason: format!(
+                                "expected object before '{part}' in JSON2 path '{}'",
+                                hint.path.join(".")
+                            ),
+                        }
+                        .fail();
+                    }
+                }
+            }
+            json_variant_ref_into_value_ref(current, &hint.data_type)?;
+        }
+        Ok(())
+    }
+
+    /// Roll back the elements of a rejected list before publishing its offset.
+    pub(crate) fn truncate_buffered(&mut self, len: usize) {
+        if let JsonVectorBuilderState::AutoExpanding { values, .. } = &mut self.state {
+            values.truncate(len);
+        }
     }
 
     pub(crate) fn try_build(&mut self) -> Result<VectorRef> {

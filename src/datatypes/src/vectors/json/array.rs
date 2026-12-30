@@ -304,7 +304,7 @@ impl JsonArray<'_> {
         Ok(builder.try_build()?.to_arrow_array())
     }
 
-    fn json2_values(&self) -> Result<Vec<Value>> {
+    pub(crate) fn json2_values(&self) -> Result<Vec<Value>> {
         let mut values = Vec::with_capacity(self.inner.len());
         self.visit_json2_rows(|value| {
             values.push(value);

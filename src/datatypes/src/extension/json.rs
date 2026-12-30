@@ -56,13 +56,28 @@ pub(crate) fn json2_string_type(ty: &DataType, strings: &DataType) -> Option<Dat
     Some(target)
 }
 
+/// Returns the JSON2 element field for a SQL list, including projected binary elements.
+pub fn json2_item(ty: &DataType) -> Option<&FieldRef> {
+    match ty {
+        DataType::List(item) if item.extension_type_name() == Some(Json2ExtensionType::NAME) => {
+            Some(item)
+        }
+        _ => None,
+    }
+}
+
+/// Whether the column or its immediate list elements carry JSON2 data.
+pub fn contains_json2(field: &Field) -> bool {
+    is_json2_extension_type(field) || json2_item(field.data_type()).is_some()
+}
+
 /// Change only the explicit string leaves of JSON2 columns. Preserve all field metadata.
 pub fn json2_string_schema(schema: &SchemaRef, encoding: JsonStringEncoding) -> Option<SchemaRef> {
     let strings = encoding.arrow_type();
     let mut fields = None;
     for (index, field) in schema.fields().iter().enumerate() {
-        if matches!(field.data_type(), DataType::Struct(_))
-            && is_json2_extension_type(field)
+        if (matches!(field.data_type(), DataType::Struct(_)) && is_json2_extension_type(field)
+            || json2_item(field.data_type()).is_some())
             && let Some(updated) = json2_string_field(field, &strings)
         {
             fields.get_or_insert_with(|| schema.fields().to_vec())[index] = updated;
@@ -76,13 +91,13 @@ pub fn json2_string_schema(schema: &SchemaRef, encoding: JsonStringEncoding) -> 
 
 /// Aligns JSON2 field types with their built arrays while preserving field and schema metadata.
 pub fn align_schema_with_json_array(schema: SchemaRef, columns: &[ArrayRef]) -> SchemaRef {
-    if schema.fields().iter().all(|f| !is_json2_extension_type(f)) {
+    if schema.fields().iter().all(|f| !contains_json2(f)) {
         return schema;
     }
 
     let mut fields = Vec::with_capacity(schema.fields().len());
     for (field, array) in schema.fields().iter().zip(columns) {
-        if !is_json2_extension_type(field) {
+        if !contains_json2(field) {
             fields.push(field.clone());
             continue;
         }
@@ -275,6 +290,18 @@ impl ExtensionType for JsonExtensionType {
 pub struct Json2ExtensionType(Arc<JsonMetadata>);
 
 impl Json2ExtensionType {
+    /// Default layout for newly declared JSON2 elements.
+    pub fn new_v2() -> Self {
+        Self::new(Arc::new(JsonMetadata::new(JsonSettings::new_v2())))
+    }
+
+    /// The logical scan type uses Variant bytes until a more specific projection is known.
+    pub fn list_type(&self, item_type: DataType) -> DataType {
+        let item = Field::new(Field::LIST_FIELD_DEFAULT_NAME, item_type, true)
+            .with_extension_type(self.clone());
+        DataType::List(Arc::new(item))
+    }
+
     /// Creates a JSON2 extension type with the given metadata.
     pub fn new(metadata: Arc<JsonMetadata>) -> Self {
         Self(metadata)

@@ -17,7 +17,7 @@ use std::str::FromStr;
 use std::{fmt, mem};
 
 use arrow::array::new_null_array;
-use arrow::datatypes::Field;
+use arrow::datatypes::{DataType as ArrowDataType, Field};
 use arrow_schema::extension::{
     EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY, ExtensionType,
 };
@@ -30,7 +30,7 @@ use crate::data_type::{ConcreteDataType, DataType};
 use crate::error::{
     self, ArrowMetadataSnafu, Error, InvalidFulltextOptionSnafu, ParseExtendedTypeSnafu, Result,
 };
-use crate::extension::json::Json2ExtensionType;
+use crate::extension::json::{Json2ExtensionType, json2_item};
 use crate::schema::TYPE_KEY;
 use crate::schema::constraint::ColumnDefaultConstraint;
 #[cfg(feature = "enterprise")]
@@ -39,7 +39,7 @@ use crate::types::json_type::{JsonStringEncoding, JsonType};
 use crate::value::Value;
 use crate::vectors::json::builder::JsonVectorBuilder;
 use crate::vectors::json::json2_physical_data_type_with_strings;
-use crate::vectors::{Helper, MutableVector, UInt32Vector, VectorRef};
+use crate::vectors::{Helper, ListVectorBuilder, MutableVector, UInt32Vector, VectorRef};
 
 pub type Metadata = HashMap<String, String>;
 
@@ -142,14 +142,18 @@ impl ColumnSchema {
         data_type: ConcreteDataType,
         is_nullable: bool,
     ) -> ColumnSchema {
-        ColumnSchema {
+        let mut column = ColumnSchema {
             name: name.into(),
             data_type,
             is_nullable,
             is_time_index: false,
             default_constraint: None,
             metadata: Metadata::new(),
+        };
+        if column.data_type.is_json2_list() {
+            column.with_extension_type(&Json2ExtensionType::new_v2());
         }
+        column
     }
 
     /// Creates a mutable vector using this column's extension metadata.
@@ -162,9 +166,30 @@ impl ColumnSchema {
         self.create_vector_with_json_strings(capacity, JsonStringEncoding::Utf8)
     }
 
-    /// Returns the JSON2 extension if this is a JSON2 column with layout version 2.
+    /// Resolve ARRAY(JSON2) settings at schema boundaries. Only columns without
+    /// either extension key may use the implicit V2 defaults.
+    pub fn try_json2_list_extension(&self) -> Result<Option<Json2ExtensionType>> {
+        if !self.data_type.is_json2_list() {
+            return Ok(None);
+        }
+        if !self.metadata.contains_key(EXTENSION_TYPE_NAME_KEY)
+            && !self.metadata.contains_key(EXTENSION_TYPE_METADATA_KEY)
+        {
+            return Ok(Some(Json2ExtensionType::new_v2()));
+        }
+        let Some(ext) = self.extension_type::<Json2ExtensionType>()? else {
+            return error::InvalidJson2LayoutSnafu {
+                reason: "expected greptime.json2 extension for ARRAY(JSON2)",
+            }
+            .fail();
+        };
+        validate_json2_item(&ext)?;
+        Ok(Some(ext))
+    }
+
+    /// Returns the V2 settings of a JSON2 column or its JSON2 list elements.
     pub fn json2_v2_extension(&self) -> Option<Json2ExtensionType> {
-        if !self.data_type.is_json2() {
+        if !self.data_type.is_json2() && !self.data_type.is_json2_list() {
             return None;
         }
         self.extension_type::<Json2ExtensionType>()
@@ -178,6 +203,19 @@ impl ColumnSchema {
         capacity: usize,
         strings: JsonStringEncoding,
     ) -> Box<dyn MutableVector> {
+        if let Some(list) = self.data_type.as_list()
+            && list.item_type().is_json2()
+        {
+            let ext = self
+                .json2_v2_extension()
+                .unwrap_or_else(Json2ExtensionType::new_v2);
+            return Box::new(ListVectorBuilder::with_json2(
+                list.item_type.clone(),
+                capacity,
+                ext,
+                strings,
+            ));
+        }
         let Some(json) = self.data_type.as_json().filter(|ty| ty.is_json2()) else {
             return self.data_type.create_mutable_vector(capacity);
         };
@@ -404,6 +442,16 @@ impl ColumnSchema {
 
     /// Build JSON2 defaults with the same layout and encoding as supplied rows.
     pub fn create_default_vector_for_write(&self, num_rows: usize) -> Result<Option<VectorRef>> {
+        if self.data_type.is_json2_list() {
+            let Some(value) = self.create_default()? else {
+                return Ok(None);
+            };
+            let mut builder = self.create_mutable_vector_for_write(num_rows);
+            for _ in 0..num_rows {
+                builder.try_push_value_ref(&value.as_value_ref())?;
+            }
+            return Ok(Some(builder.to_vector()));
+        }
         let Some(json) = self.data_type.as_json().filter(|ty| ty.is_json2()) else {
             return self.create_default_vector(num_rows);
         };
@@ -784,6 +832,18 @@ impl FromStr for ColumnExtType {
     }
 }
 
+// ARRAY(JSON2) has no legacy storage layout. Falling back to V2 for an
+// unrecognized version would discard the element settings on the next write.
+fn validate_json2_item(extension: &Json2ExtensionType) -> Result<()> {
+    ensure!(
+        extension.metadata().is_version_2(),
+        error::InvalidJson2LayoutSnafu {
+            reason: "ARRAY(JSON2) requires JSON2 layout version 2",
+        }
+    );
+    Ok(())
+}
+
 impl TryFrom<&Field> for ColumnSchema {
     type Error = Error;
 
@@ -803,6 +863,19 @@ impl TryFrom<&Field> for ColumnSchema {
             }
         }
         let mut metadata = field.metadata().clone();
+        // ColumnOptions carries the extension keys at column level. In Arrow the
+        // same keys belong to the item field, so the list stays an ordinary list.
+        if let Some(item) = json2_item(field.data_type()) {
+            let ext = item
+                .try_extension_type::<Json2ExtensionType>()
+                .context(ArrowMetadataSnafu)?;
+            validate_json2_item(&ext)?;
+            for key in [EXTENSION_TYPE_NAME_KEY, EXTENSION_TYPE_METADATA_KEY] {
+                if let Some(value) = item.metadata().get(key) {
+                    metadata.insert(key.to_string(), value.clone());
+                }
+            }
+        }
         let default_constraint = match metadata.remove(DEFAULT_CONSTRAINT_KEY) {
             Some(json) => {
                 Some(serde_json::from_str(&json).context(error::DeserializeSnafu { json })?)
@@ -856,12 +929,17 @@ impl TryFrom<&ColumnSchema> for Field {
             );
         }
 
-        Ok(Field::new(
-            &column_schema.name,
-            column_schema.data_type.as_arrow_type(),
-            column_schema.is_nullable(),
+        let ty = if let Some(ext) = column_schema.try_json2_list_extension()? {
+            metadata.remove(EXTENSION_TYPE_NAME_KEY);
+            metadata.remove(EXTENSION_TYPE_METADATA_KEY);
+            ext.list_type(ArrowDataType::Binary)
+        } else {
+            column_schema.data_type.as_arrow_type()
+        };
+        Ok(
+            Field::new(&column_schema.name, ty, column_schema.is_nullable())
+                .with_metadata(metadata),
         )
-        .with_metadata(metadata))
     }
 }
 
@@ -1529,15 +1607,19 @@ impl TryFrom<HashMap<String, String>> for SkippingIndexOptions {
 mod tests {
     use std::sync::Arc;
 
-    use arrow::datatypes::{DataType as ArrowDataType, TimeUnit};
+    use arrow::array::{Array, AsArray};
+    use arrow::datatypes::{DataType as ArrowDataType, Schema, TimeUnit};
     use serde_json::json;
 
     use super::*;
-    use crate::extension::json::{Json2ExtensionType, JsonExtensionType, JsonMetadata};
+    use crate::extension::json::{
+        Json2ExtensionType, JsonExtensionType, JsonMetadata, align_schema_with_json_array,
+        is_json2_extension_type, json2_remainder_field, json2_string_schema,
+    };
     use crate::json::{JsonSettings, JsonTypeHint};
     use crate::types::json_type::JsonNativeType;
     use crate::types::{StructField, StructType};
-    use crate::value::Value;
+    use crate::value::{ListValue, Value};
     use crate::vectors::Int32Vector;
 
     #[test]
@@ -1696,6 +1778,133 @@ mod tests {
                 "{column:?}"
             );
         }
+    }
+
+    #[test]
+    fn json2_list_fields_roundtrip() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let ty = ConcreteDataType::list_datatype(Arc::new(ConcreteDataType::json2(
+            JsonNativeType::Null,
+        )));
+        let column = ColumnSchema::new("events", ty, true);
+        let field = Field::try_from(&column)?;
+        assert!(!is_json2_extension_type(&field));
+        let item = json2_item(field.data_type()).ok_or("missing JSON2 item")?;
+        assert_eq!(item.data_type(), &ArrowDataType::Binary);
+        assert_eq!(
+            column
+                .json2_v2_extension()
+                .map(|ext| ext.metadata().json_settings().clone()),
+            Some(JsonSettings::new_v2())
+        );
+        assert_eq!(ColumnSchema::try_from(&field)?, column);
+
+        let legacy =
+            Json2ExtensionType::new(Arc::new(JsonMetadata::new_v1(JsonSettings::default())));
+        let invalid = Field::new("events", legacy.list_type(ArrowDataType::Binary), true);
+        assert!(ColumnSchema::try_from(&invalid).is_err());
+        let mut invalid = column.clone();
+        invalid.with_extension_type(&legacy);
+        assert!(Field::try_from(&invalid).is_err());
+
+        let binary = ColumnSchema::new(
+            "raw",
+            ConcreteDataType::list_datatype(Arc::new(ConcreteDataType::binary_datatype())),
+            true,
+        );
+        let field = Field::try_from(&binary)?;
+        assert!(json2_item(field.data_type()).is_none());
+        assert_eq!(ColumnSchema::try_from(&field)?, binary);
+        Ok(())
+    }
+
+    #[test]
+    fn json2_list_settings_and_offsets() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let settings = JsonSettings::try_new(
+            vec![JsonTypeHint {
+                path: vec!["name".into()],
+                data_type: ConcreteDataType::string_datatype(),
+                inverted_index: false,
+                skipping_index: None,
+                fulltext_index: None,
+            }],
+            Some(0),
+        )?;
+        let item = Arc::new(ConcreteDataType::json2(JsonNativeType::Null));
+        let row = Value::List(ListValue::new(
+            vec![
+                settings.encode(json!({"name":"first","cold":[1,"two"]}))?,
+                Value::Null,
+                settings.encode(json!({}))?,
+            ],
+            item.clone(),
+        ));
+        let mut column = ColumnSchema::new(
+            "events",
+            ConcreteDataType::list_datatype(item.clone()),
+            true,
+        );
+        column.with_extension_type(&Json2ExtensionType::new(Arc::new(JsonMetadata::new(
+            settings,
+        ))));
+        for (mut builder, strings) in [
+            (
+                column.create_mutable_vector_for_write(3),
+                ArrowDataType::Utf8,
+            ),
+            (column.create_mutable_vector(3), ArrowDataType::Utf8View),
+        ] {
+            builder.push_null();
+            builder.try_push_value_ref(
+                &Value::List(ListValue::new(vec![], item.clone())).as_value_ref(),
+            )?;
+            builder.try_push_value_ref(&row.as_value_ref())?;
+            let snapshot = builder.to_vector_cloned();
+            let array = builder.to_vector().to_arrow_array();
+            assert_eq!(snapshot.to_arrow_array().as_ref(), array.as_ref());
+            // Mixed arrays can use different internal Variant encodings after decoding.
+            assert_eq!(
+                snapshot.serialize_to_json()?,
+                vec![
+                    json!(null),
+                    json!([]),
+                    json!([{"name":"first","cold":[1,"two"]}, null, {"name":null}])
+                ]
+            );
+            let list = array.as_list::<i32>();
+            assert_eq!(list.value_offsets(), [0, 0, 0, 3]);
+            assert!(list.is_null(0) && list.is_valid(1) && list.values().is_null(1));
+            let child = json2_item(array.data_type()).ok_or("missing JSON2 item")?;
+            assert!(json2_remainder_field(child)?.is_some());
+            let fields = list.values().as_struct();
+            assert_eq!(
+                fields
+                    .column_by_name("name")
+                    .ok_or("missing hint")?
+                    .data_type(),
+                &strings
+            );
+            assert!(fields.column_by_name("cold").is_none());
+            let logical = Arc::new(Schema::new(vec![Field::try_from(&column)?]));
+            let physical = align_schema_with_json_array(logical, std::slice::from_ref(&array));
+            assert_eq!(physical.field(0).data_type(), array.data_type());
+            assert_eq!(ColumnSchema::try_from(physical.field(0))?, column);
+            if strings == ArrowDataType::Utf8 {
+                let views = json2_string_schema(&physical, JsonStringEncoding::Utf8View)
+                    .ok_or("missing string conversion")?;
+                assert_eq!(ColumnSchema::try_from(views.field(0))?, column);
+            }
+            builder.push_null();
+            let empty = builder.to_vector().to_arrow_array();
+            assert_eq!(empty.data_type(), array.data_type());
+            assert_eq!(empty.as_list::<i32>().value_offsets(), [0, 0]);
+            if strings == ArrowDataType::Utf8 {
+                let defaults = column
+                    .create_default_vector_for_write(1)?
+                    .ok_or("missing default")?;
+                assert_eq!(defaults.to_arrow_array().as_ref(), empty.as_ref());
+            }
+        }
+        Ok(())
     }
 
     #[test]

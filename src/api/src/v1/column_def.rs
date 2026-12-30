@@ -78,8 +78,14 @@ pub fn try_as_column_schema(column_def: &ColumnDef) -> Result<ColumnSchema> {
     if !column_def.comment.is_empty() {
         metadata.insert(COMMENT_KEY.to_string(), column_def.comment.clone());
     }
-    let schema = ColumnSchema::new(&column_def.name, data_type, column_def.is_nullable)
+    let mut schema = ColumnSchema::new(&column_def.name, data_type, column_def.is_nullable)
         .with_metadata(metadata);
+    if let Some(ext) = schema
+        .try_json2_list_extension()
+        .context(error::InvalidJsonNativeTypeSnafu)?
+    {
+        schema.with_extension_type(&ext);
+    }
     schema
         .compression_options()
         .context(error::InvalidColumnCompressionSnafu {
@@ -318,14 +324,24 @@ pub fn json_skipping_options_from_proto(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use arrow_schema::Field;
     use common_base::readable_size::ReadableSize;
     use datatypes::data_type::ConcreteDataType;
+    use datatypes::error::Result as DatatypesResult;
+    use datatypes::extension::json::{Json2ExtensionType, JsonMetadata};
+    use datatypes::json::{JsonSettings, JsonTypeHint};
     use datatypes::schema::{CompressionOptions, FulltextAnalyzer, FulltextBackend};
-
-    use std::collections::HashMap;
+    use datatypes::types::json_type::JsonNativeType;
+    use datatypes::value::{ListValue, Value};
+    use prost::Message;
+    use serde_json::json;
 
     use super::*;
-    use crate::v1::ColumnDataType;
+    use crate::helper::{pb_value_to_value_ref, to_grpc_value};
+    use crate::v1::{ColumnDataType, Value as PbValue};
 
     #[test]
     fn json_fulltext_options_roundtrip() {
@@ -373,6 +389,142 @@ mod tests {
             schema.metadata()
         );
         assert_eq!(try_as_column_schema(&def).unwrap(), schema);
+    }
+
+    fn json2_list_column() -> ColumnSchema {
+        let item = Arc::new(ConcreteDataType::json2(JsonNativeType::Null));
+        ColumnSchema::new("events", ConcreteDataType::list_datatype(item), true)
+    }
+
+    #[test]
+    fn json2_list_missing_options() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let column = json2_list_column();
+        let mut def = try_as_column_def(&column, false)?;
+        def.options = None;
+        let restored = try_as_column_schema(&def)?;
+        assert_eq!(restored, column);
+        assert_eq!(
+            ColumnSchema::try_from(&Field::try_from(&restored)?)?,
+            restored
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn json2_list_invalid_options() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let mut def = try_as_column_def(&json2_list_column(), false)?;
+        let options = &mut def.options.as_mut().ok_or("missing options")?.options;
+        options.insert(EXTENSION_TYPE_METADATA_KEY.into(), "{bad".into());
+        assert!(try_as_column_schema(&def).is_err());
+
+        for key in [EXTENSION_TYPE_NAME_KEY, EXTENSION_TYPE_METADATA_KEY] {
+            let mut partial = try_as_column_def(&json2_list_column(), false)?;
+            partial
+                .options
+                .as_mut()
+                .ok_or("missing options")?
+                .options
+                .remove(key);
+            assert!(try_as_column_schema(&partial).is_err());
+        }
+
+        let mut legacy = json2_list_column();
+        legacy.with_extension_type(&Json2ExtensionType::new(Arc::new(JsonMetadata::new_v1(
+            JsonSettings::default(),
+        ))));
+        let def = try_as_column_def(&legacy, false)?;
+        assert!(try_as_column_schema(&def).is_err());
+        Ok(())
+    }
+
+    fn string_hint(path: Vec<String>, budget: u32) -> DatatypesResult<JsonSettings> {
+        JsonSettings::try_new(
+            vec![JsonTypeHint {
+                path,
+                data_type: ConcreteDataType::string_datatype(),
+                inverted_index: false,
+                skipping_index: None,
+                fulltext_index: None,
+            }],
+            Some(budget),
+        )
+    }
+
+    #[test]
+    fn json2_list_rejects_hint_conflicts_before_finish()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let item = Arc::new(ConcreteDataType::json2(JsonNativeType::Null));
+        let raw = JsonSettings::new_v2();
+        let good = raw.encode(json!({"user":{"name":"ok"}}))?;
+        let row = Value::List(ListValue::new(vec![good.clone()], item.clone()));
+        let wire = to_grpc_value(row.clone());
+        for budget in [0, 10] {
+            let settings = string_hint(vec!["user".into(), "name".into()], budget)?;
+            let mut column = json2_list_column();
+            column.with_extension_type(&Json2ExtensionType::new(Arc::new(JsonMetadata::new(
+                settings,
+            ))));
+            let def = try_as_column_def(&column, false)?;
+            let ext = def.datatype_extension.as_ref();
+            let mut builder = column.create_mutable_vector_for_write(2);
+            builder.try_push_value_ref(&pb_value_to_value_ref(&wire, ext)?)?;
+            for bad in [json!({"user":{"name":42}}), json!({"user":42})] {
+                let invalid = to_grpc_value(Value::List(ListValue::new(
+                    vec![good.clone(), raw.encode(bad)?],
+                    item.clone(),
+                )));
+                assert!(
+                    builder
+                        .try_push_value_ref(&pb_value_to_value_ref(&invalid, ext)?)
+                        .is_err()
+                );
+                assert_eq!(builder.len(), 1);
+                assert_eq!(builder.to_vector_cloned().try_get(0)?, row);
+            }
+            builder.try_push_value_ref(&pb_value_to_value_ref(&wire, ext)?)?;
+            let vector = builder.to_vector();
+            assert_eq!(vector.try_get(0)?, row);
+            assert_eq!(vector.try_get(1)?, row);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn json2_list_schema_and_rows_roundtrip() -> std::result::Result<(), Box<dyn std::error::Error>>
+    {
+        let item = Arc::new(ConcreteDataType::json2(JsonNativeType::Null));
+        let settings = string_hint(vec!["name".into()], 0)?;
+        let row = Value::List(ListValue::new(
+            vec![
+                settings.encode(json!({"name":"start","extra":{"x":42}}))?,
+                Value::Null,
+            ],
+            item.clone(),
+        ));
+        let mut column = json2_list_column();
+        column.with_extension_type(&Json2ExtensionType::new(Arc::new(JsonMetadata::new(
+            settings,
+        ))));
+        let def = try_as_column_def(&column, false)?;
+        let def = ColumnDef::decode(def.encode_to_vec().as_slice())?;
+        let restored = try_as_column_schema(&def)?;
+        assert_eq!(restored, column);
+
+        let mut builder = restored.create_mutable_vector_for_write(3);
+        let rows = [Value::Null, Value::List(ListValue::new(vec![], item)), row];
+        for row in &rows {
+            let wire = to_grpc_value(row.clone());
+            let wire = PbValue::decode(wire.encode_to_vec().as_slice())?;
+            builder.try_push_value_ref(&pb_value_to_value_ref(
+                &wire,
+                def.datatype_extension.as_ref(),
+            )?)?;
+        }
+        let vector = builder.to_vector();
+        for (i, expected) in rows.into_iter().enumerate() {
+            assert_eq!(vector.try_get(i)?, expected);
+        }
+        Ok(())
     }
 
     #[test]
