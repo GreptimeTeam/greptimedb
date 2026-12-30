@@ -15,7 +15,7 @@
 use common_meta::instruction::{
     InstructionError, InstructionReply, RemapManifest, RemapManifestReply,
 };
-use common_telemetry::{error, info, warn};
+use common_telemetry::{error, info};
 use store_api::region_engine::RemapManifestsRequest;
 
 use crate::heartbeat::handler::{HandlerContext, InstructionHandler};
@@ -45,24 +45,16 @@ impl InstructionHandler for RemapManifestHandler {
             new_partition_exprs.len(),
             validate_only
         );
-        let Some(leader) = ctx.region_server.is_region_leader(region_id) else {
-            warn!("Region: {} is not found", region_id);
-            return Some(InstructionReply::RemapManifest(RemapManifestReply {
-                exists: false,
-                manifest_paths: Default::default(),
-                error: None,
-            }));
-        };
-
-        if !leader {
-            warn!("Region: {} is not leader", region_id);
-            return Some(InstructionReply::RemapManifest(RemapManifestReply {
-                exists: true,
-                manifest_paths: Default::default(),
-                error: Some(InstructionError::legacy_internal_retryable(
-                    "Region is not leader",
-                )),
-            }));
+        if let Err(reply) =
+            ctx.check_region_leader(region_id, "Region is not leader", |exists, error| {
+                RemapManifestReply {
+                    exists,
+                    manifest_paths: Default::default(),
+                    error,
+                }
+            })
+        {
+            return Some(InstructionReply::RemapManifest(reply));
         }
 
         let reply = match ctx

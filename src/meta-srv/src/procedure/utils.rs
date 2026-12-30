@@ -16,6 +16,7 @@ mod deadline;
 mod metadata_compaction;
 mod region_flusher;
 mod region_request;
+mod table_metadata;
 
 use std::time::Duration;
 
@@ -29,6 +30,7 @@ pub(crate) use region_flusher::{ErrorStrategy, flush_region};
 pub use region_request::RegionRequest;
 pub(crate) use region_request::open_region;
 use snafu::ResultExt;
+pub use table_metadata::{get_datanode_table_value, get_table_route_value};
 
 use crate::error::{self, Error, Result};
 use crate::handler::HeartbeatMailbox;

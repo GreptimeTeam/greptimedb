@@ -27,7 +27,7 @@ use tokio::time::Instant;
 
 use crate::error::{self, Result};
 use crate::procedure::region_migration::flush_leader_region::PreFlushRegion;
-use crate::procedure::region_migration::{Context, RegionMigrationTriggerReason, State, utils};
+use crate::procedure::region_migration::{Context, RegionMigrationTriggerReason, State};
 use crate::procedure::utils::{
     Deadline, MetadataCompactionLease, MetadataCompactionPause, RegionRequest,
     instruction_error_result, open_region,
@@ -171,7 +171,7 @@ impl OpenCandidateRegion {
                         downgrading.insert(region_route.region.id);
                     }
                     ensure!(
-                        !utils::has_peer_conflict(region_route, candidate.id),
+                        !region_route.is_follower(candidate.id),
                         error::MigrationAbortSnafu {
                             reason: format!(
                                 "The candidate peer {} is already a follower of region {}",
