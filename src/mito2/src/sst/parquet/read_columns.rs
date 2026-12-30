@@ -250,10 +250,7 @@ pub(crate) fn build_projection_plan(
 ///
 /// Returns `None` unless exactly one leaf has that path and no ancestor is repeated, so
 /// the leaf's encoded rows are row-group rows. The caller proves the Arrow leaf type.
-pub(crate) fn find_json_leaf_index(schema: &SchemaDescriptor, path: &[String]) -> Option<usize> {
-    if path.len() < 2 {
-        return None;
-    }
+pub(crate) fn find_leaf_index(schema: &SchemaDescriptor, path: &[String]) -> Option<usize> {
     let mut leaves = schema
         .columns()
         .iter()
@@ -829,7 +826,7 @@ mod tests {
     }
 
     #[test]
-    fn test_find_json_leaf_index_rejects_duplicate_and_repeated_paths() {
+    fn test_find_leaf_index_rejects_duplicate_and_repeated_paths() {
         use parquet::schema::parser::parse_message_type;
 
         let schema = SchemaDescriptor::new(Arc::new(
@@ -845,27 +842,30 @@ mod tests {
                       required int64 v;
                     }
                   }
+                  optional binary host (UTF8);
                 }
                 "#,
             )
             .unwrap(),
         ));
 
+        assert_eq!(Some(5), find_leaf_index(&schema, &["host".into()]));
+        assert_eq!(None, find_leaf_index(&schema, &[]));
         assert_eq!(
             None,
-            find_json_leaf_index(&schema, &["j".to_string(), "a".to_string()])
+            find_leaf_index(&schema, &["j".to_string(), "a".to_string()])
         );
         assert_eq!(
             Some(2),
-            find_json_leaf_index(&schema, &["j".to_string(), "k".to_string()])
+            find_leaf_index(&schema, &["j".to_string(), "k".to_string()])
         );
         assert_eq!(
             None,
-            find_json_leaf_index(&schema, &["j".to_string(), "r".to_string()])
+            find_leaf_index(&schema, &["j".to_string(), "r".to_string()])
         );
         assert_eq!(
             None,
-            find_json_leaf_index(
+            find_leaf_index(
                 &schema,
                 &["j".to_string(), "l".to_string(), "v".to_string()]
             )

@@ -22,7 +22,7 @@ use std::task::{Context, Poll};
 
 use datafusion_common::cast_column;
 use datafusion_common::format::DEFAULT_CAST_OPTIONS;
-use datatypes::arrow::array::{ArrayRef, new_null_array};
+use datatypes::arrow::array::{ArrayRef, StructArray, new_null_array};
 use datatypes::arrow::compute::cast;
 use datatypes::arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use datatypes::arrow::record_batch::RecordBatch;
@@ -40,6 +40,7 @@ use crate::error::{
     CastColumnSnafu, ComputeArrowSnafu, DataTypeMismatchSnafu, NewRecordBatchSnafu, Result,
     UnexpectedSnafu,
 };
+use crate::read::read_columns::JSON_KEY_PROJECTION;
 use crate::sst::parquet::Json2TargetLayout;
 
 pub(crate) type ProjectedRecordBatchStream = BoxStream<'static, Result<RecordBatch>>;
@@ -193,7 +194,7 @@ pub(crate) fn align_query_batch(
             continue;
         };
         let source = batch.schema_ref().field(index);
-        if source.data_type() != target.data_type() {
+        if !alignment_matches(source, target) {
             let array = align_array(batch.column(index), source, target)?;
             let (fields, columns) = aligned.get_or_insert_with(|| {
                 (
@@ -201,7 +202,11 @@ pub(crate) fn align_query_batch(
                     batch.columns().to_vec(),
                 )
             });
-            fields[index] = Arc::new(source.clone().with_data_type(target.data_type().clone()));
+            fields[index] = if target.metadata().contains_key(JSON_KEY_PROJECTION) {
+                target.clone()
+            } else {
+                Arc::new(source.clone().with_data_type(target.data_type().clone()))
+            };
             columns[index] = array;
         }
     }
@@ -259,13 +264,28 @@ fn align_projected_batch(
     RecordBatch::try_new(output_schema.clone(), cols).context(NewRecordBatchSnafu)
 }
 
+fn alignment_matches(source: &Field, target: &Field) -> bool {
+    source.data_type() == target.data_type()
+        && source.metadata().get(JSON_KEY_PROJECTION) == target.metadata().get(JSON_KEY_PROJECTION)
+}
+
 fn align_array(
     source_array: &ArrayRef,
     source_field: &Field,
     target_field: &FieldRef,
 ) -> Result<ArrayRef> {
-    if source_array.data_type() == target_field.data_type() {
+    if alignment_matches(source_field, target_field) {
         return Ok(source_array.clone());
+    }
+
+    if let Some(path) = target_field.metadata().get(JSON_KEY_PROJECTION) {
+        let path = from_str::<Vec<String>>(path).map_err(|e| {
+            UnexpectedSnafu {
+                reason: format!("invalid JSON key projection path: {e}"),
+            }
+            .build()
+        })?;
+        return project_object_keys(source_array, source_field, target_field.data_type(), &path);
     }
 
     if is_json2_extension_type(target_field) {
@@ -282,6 +302,57 @@ fn align_array(
         &DEFAULT_CAST_OPTIONS,
     )
     .context(CastColumnSnafu)
+}
+
+/// Materialize the query struct before merging batches from different layouts.
+fn project_object_keys(
+    source: &ArrayRef,
+    field: &Field,
+    target: &DataType,
+    path: &[String],
+) -> Result<ArrayRef> {
+    let DataType::Struct(fields) = target else {
+        return UnexpectedSnafu {
+            reason: "expected a JSON key projection struct",
+        }
+        .fail();
+    };
+    let paths = match fields.get(1).map(|f| f.data_type()) {
+        Some(DataType::Struct(paths)) => Some(paths),
+        None => None,
+        _ => {
+            return UnexpectedSnafu {
+                reason: "expected a JSON paths struct",
+            }
+            .fail();
+        }
+    };
+    let names = paths
+        .into_iter()
+        .flatten()
+        .map(|f| f.name().as_str())
+        .collect::<Vec<_>>();
+    let projected = JsonArray::from(source)
+        .project_object_keys(field, path, &names)
+        .context(DataTypeMismatchSnafu)?;
+    // A missing nested object nulls only its key list. Root predicates
+    // remain available for filtering and the merge sees a non-null row.
+    let nulls = source.nulls().cloned();
+    let mut columns: Vec<ArrayRef> = vec![Arc::new(projected.keys)];
+    if let Some(paths) = paths {
+        let strings = projected
+            .strings
+            .into_iter()
+            .map(|s| Arc::new(s) as ArrayRef)
+            .collect();
+        columns.push(Arc::new(
+            StructArray::try_new(paths.clone(), strings, nulls.clone())
+                .context(ComputeArrowSnafu)?,
+        ));
+    }
+    Ok(Arc::new(
+        StructArray::try_new(fields.clone(), columns, nulls).context(ComputeArrowSnafu)?,
+    ))
 }
 
 fn align_json_array(source: &ArrayRef, field: &Field, target: &DataType) -> Result<ArrayRef> {

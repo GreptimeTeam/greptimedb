@@ -185,6 +185,7 @@ pub async fn create_partition_rule_manager(kv_backend: KvBackendRef) -> Partitio
                     leader_state: None,
                     leader_down_since: None,
                     write_route_policy: None,
+                    ..Default::default()
                 },
                 RegionRoute {
                     region: Region {
@@ -212,6 +213,7 @@ pub async fn create_partition_rule_manager(kv_backend: KvBackendRef) -> Partitio
                     leader_state: None,
                     leader_down_since: None,
                     write_route_policy: None,
+                    ..Default::default()
                 },
                 RegionRoute {
                     // Keep legacy `partition` payload to test compatibility.
@@ -231,6 +233,7 @@ pub async fn create_partition_rule_manager(kv_backend: KvBackendRef) -> Partitio
                     leader_state: None,
                     leader_down_since: None,
                     write_route_policy: None,
+                    ..Default::default()
                 },
             ]),
             region_wal_options.clone(),
@@ -338,6 +341,7 @@ async fn test_logical_split_rows_rejects_physical_only_partition_column() {
                     leader_state: None,
                     leader_down_since: None,
                     write_route_policy: None,
+                    ..Default::default()
                 }]),
                 new_test_region_wal_options(vec![1]),
             )

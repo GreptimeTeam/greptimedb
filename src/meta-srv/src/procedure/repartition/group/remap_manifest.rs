@@ -16,7 +16,6 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use api::v1::meta::MailboxMessage;
 use common_meta::instruction::{Instruction, InstructionReply, RemapManifestReply};
 use common_meta::peer::Peer;
 use common_procedure::{Context as ProcedureContext, Status};
@@ -32,7 +31,7 @@ use crate::procedure::repartition::group::apply_staging_manifest::ApplyStagingMa
 use crate::procedure::repartition::group::{Context, State};
 use crate::procedure::repartition::plan::{SourceRegionDescriptor, TargetRegionDescriptor};
 use crate::procedure::utils::instruction_error_result;
-use crate::service::mailbox::{Channel, MailboxRef};
+use crate::service::mailbox::MailboxRef;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct RemapManifest;
@@ -136,78 +135,42 @@ impl RemapManifest {
         remap: &common_meta::instruction::RemapManifest,
         timeout: Duration,
     ) -> Result<HashMap<RegionId, String>> {
-        let ch = Channel::Datanode(peer.id);
         let instruction = Instruction::RemapManifest(remap.clone());
-        let tracing_ctx = TracingContext::from_current_span();
-        let message = MailboxMessage::json_message(
+        let message = crate::procedure::utils::build_message(
+            server_addr,
+            peer,
             &format!(
                 "Remap manifests, central region: {}, input regions: {:?}",
                 remap.region_id, remap.input_regions
             ),
-            &format!("Metasrv@{}", server_addr),
-            &format!("Datanode-{}@{}", peer.id, peer.addr),
-            common_time::util::current_time_millis(),
             &instruction,
-            Some(tracing_ctx.to_w3c()),
-        )
-        .with_context(|_| error::SerializeToJsonSnafu {
-            input: instruction.to_string(),
-        })?;
+            Some(TracingContext::from_current_span()),
+        )?;
         let now = Instant::now();
-        let receiver = mailbox.send(&ch, message, timeout).await;
-
-        let receiver = match receiver {
-            Ok(receiver) => receiver,
-            Err(error::Error::PusherNotFound { .. }) => error::RetryLaterSnafu {
-                reason: format!(
-                    "Pusher not found for remap manifests on datanode {:?}, elapsed: {:?}",
-                    peer,
-                    now.elapsed()
-                ),
+        let msg = crate::procedure::utils::send_message(
+            mailbox,
+            peer,
+            message,
+            "remap manifests",
+            timeout,
+        )
+        .await?;
+        let reply = HeartbeatMailbox::json_reply(&msg)?;
+        let elapsed = now.elapsed();
+        let InstructionReply::RemapManifest(reply) = reply else {
+            return error::UnexpectedInstructionReplySnafu {
+                mailbox_message: msg.to_string(),
+                reason: "expect remap manifest reply",
             }
-            .fail()?,
-            Err(err) => {
-                return Err(err);
-            }
+            .fail();
         };
+        let manifest_count = reply.manifest_paths.len();
+        info!(
+            "Received remap manifest reply for central_region: {}, manifest_paths: {}, elapsed: {:?}",
+            remap.region_id, manifest_count, elapsed
+        );
 
-        match receiver.await {
-            Ok(msg) => {
-                let reply = HeartbeatMailbox::json_reply(&msg)?;
-                let elapsed = now.elapsed();
-                let InstructionReply::RemapManifest(reply) = reply else {
-                    return error::UnexpectedInstructionReplySnafu {
-                        mailbox_message: msg.to_string(),
-                        reason: "expect remap manifest reply",
-                    }
-                    .fail();
-                };
-                let manifest_count = reply.manifest_paths.len();
-                info!(
-                    "Received remap manifest reply for central_region: {}, manifest_paths: {}, elapsed: {:?}",
-                    remap.region_id, manifest_count, elapsed
-                );
-
-                Self::handle_remap_manifest_reply(remap.region_id, reply, &now, peer)
-            }
-            Err(error::Error::MailboxChannelClosed { .. }) => error::RetryLaterSnafu {
-                reason: format!(
-                    "Mailbox closed when sending remap manifests to datanode {:?}, elapsed: {:?}",
-                    peer,
-                    now.elapsed()
-                ),
-            }
-            .fail()?,
-            Err(error::Error::MailboxTimeout { .. }) => {
-                let reason = format!(
-                    "Mailbox received timeout for remap manifests on datanode {:?}, elapsed: {:?}",
-                    peer,
-                    now.elapsed()
-                );
-                error::RetryLaterSnafu { reason }.fail()
-            }
-            Err(err) => Err(err),
-        }
+        Self::handle_remap_manifest_reply(remap.region_id, reply, &now, peer)
     }
 
     fn handle_remap_manifest_reply(

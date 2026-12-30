@@ -40,7 +40,7 @@ lazy_static! {
         "Total number of bytes dedicated to jemalloc metadata."
     )
     .unwrap();
-    pub static ref SYS_JEMALLOC_RESIDEN: IntGauge = register_int_gauge!(
+    pub static ref SYS_JEMALLOC_RESIDENT: IntGauge = register_int_gauge!(
         "sys_jemalloc_resident",
         "Maximum number of bytes in physically resident data pages mapped by the allocator. An upper bound: untouched demand-zeroed pages are counted."
     )
@@ -105,7 +105,7 @@ impl JemallocCollector {
         SYS_JEMALLOC_ALLOCATED.set(allocated as i64);
         SYS_JEMALLOC_ACTIVE.set(active as i64);
         SYS_JEMALLOC_METADATA.set(metadata as i64);
-        SYS_JEMALLOC_RESIDEN.set(resident as i64);
+        SYS_JEMALLOC_RESIDENT.set(resident as i64);
         SYS_JEMALLOC_MAPPED.set(mapped as i64);
         SYS_JEMALLOC_RETAINED.set(retained as i64);
         Ok(())

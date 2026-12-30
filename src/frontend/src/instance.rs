@@ -171,6 +171,63 @@ pub struct Instance {
     promql_rollup_cache: Option<Arc<PromqlRollupCache>>,
 }
 
+const _: fn(&Instance) = |this| {
+    fn assert_send_sync<T: Send + Sync>(_: &T) {}
+    let Instance {
+        server_memory_limiter,
+        frontend_peer_addr,
+        catalog_manager,
+        pipeline_operator,
+        statement_executor,
+        query_engine,
+        plugins,
+        inserter,
+        logical_batcher,
+        deleter,
+        table_metadata_manager,
+        event_recorder,
+        slow_query_recorder,
+        process_manager,
+        slow_query_options,
+        influxdb_default_merge_mode,
+        trace_ingest_chunk_size,
+        trace_aux_cache,
+        trace_aux_limiter,
+        otlp_resource_info,
+        otlp_store_exemplars,
+        suspend,
+        promql_rollup_cache,
+    } = this;
+    assert_send_sync(server_memory_limiter);
+    assert_send_sync(frontend_peer_addr);
+    assert_send_sync(catalog_manager);
+    assert_send_sync(pipeline_operator);
+    assert_send_sync(statement_executor);
+    assert_send_sync(query_engine);
+    assert_send_sync(plugins);
+    assert_send_sync(inserter);
+    assert_send_sync(logical_batcher);
+    assert_send_sync(deleter);
+    assert_send_sync(table_metadata_manager);
+    assert_send_sync(event_recorder);
+    assert_send_sync(slow_query_recorder);
+    assert_send_sync(process_manager);
+    assert_send_sync(slow_query_options);
+    assert_send_sync(influxdb_default_merge_mode);
+    assert_send_sync(trace_ingest_chunk_size);
+    assert_send_sync(trace_aux_cache);
+    assert_send_sync(trace_aux_limiter);
+    assert_send_sync(otlp_resource_info);
+    assert_send_sync(otlp_store_exemplars);
+    assert_send_sync(suspend);
+    assert_send_sync(promql_rollup_cache);
+};
+
+// SAFETY: Every field of `Instance` is verified `Send + Sync` by the exhaustive
+// destructuring above.
+unsafe impl Send for Instance {}
+unsafe impl Sync for Instance {}
+
 impl Instance {
     /// Returns the memory pool shared by protocol admission and table-batch conversion.
     pub fn server_memory_limiter(&self) -> &ServerMemoryLimiter {
@@ -386,7 +443,7 @@ impl Instance {
         let query_ctx = if matches!(&stmt, Statement::SetVariables(_)) {
             query_ctx
         } else {
-            Arc::new(
+            let snapshot = Arc::new(
                 query_ctx
                     .query_option_snapshot()
                     .map_err(|error| {
@@ -396,7 +453,19 @@ impl Instance {
                         .build()
                     })
                     .context(PlanStatementSnafu)?,
-            )
+            );
+            if !matches!(&stmt, Statement::Explain(e) if e.analyze)
+                && !matches!(&stmt, Statement::Tql(Tql::Analyze(_)))
+            {
+                snapshot.clear_explain_options();
+            }
+            if !matches!(
+                &stmt,
+                Statement::Explain(_) | Statement::Tql(Tql::Explain(_) | Tql::Analyze(_))
+            ) {
+                snapshot.clear_explain_format();
+            }
+            snapshot
         };
 
         let query_interceptor = self.plugins.get::<SqlQueryInterceptorRef<Error>>();
@@ -1140,6 +1209,28 @@ impl Instance {
     ) -> Result<Output> {
         ensure!(!self.is_suspended(), error::SuspendedSnafu);
         let query_ctx = self.attach_flow_memory_scope(query_ctx)?;
+        let query_ctx = Arc::new(
+            query_ctx
+                .query_option_snapshot()
+                .map_err(|error| {
+                    query::error::InvalidQueryContextExtensionSnafu {
+                        reason: error.to_string(),
+                    }
+                    .build()
+                })
+                .context(PlanStatementSnafu)?,
+        );
+        if !matches!(&plan, LogicalPlan::Analyze(_)) {
+            query_ctx.clear_explain_options();
+        }
+        if !matches!(&plan, LogicalPlan::Explain(_) | LogicalPlan::Analyze(_))
+            && !matches!(
+                &stmt,
+                Some(Statement::Explain(_) | Statement::Tql(Tql::Explain(_) | Tql::Analyze(_)))
+            )
+        {
+            query_ctx.clear_explain_format();
+        }
         if let Some(stmt) = &stmt {
             self.check_unselected_database(stmt, &query_ctx).await?;
         } else if matches!(
@@ -1158,20 +1249,28 @@ impl Instance {
 
         query_interceptor.pre_execute(stmt.as_ref(), Some(&plan), query_ctx.clone())?;
 
-        // TQL EXPLAIN/ANALYZE formats are consumed from the query context at
-        // execution time (see `optimize_physical_plan`); re-apply the side
-        // effect of `plan_tql` that was lost when the plan was built during
-        // Describe. `explain_format` is per-query state, so this never
-        // overwrites anything.
-        if let Some(Statement::Tql(tql)) = &stmt {
-            let format = match tql {
-                Tql::Explain(explain) => explain.format.as_ref(),
-                Tql::Analyze(analyze) => analyze.format.as_ref(),
-                Tql::Eval(_) => None,
-            };
-            if let Some(format) = format {
-                query_ctx.set_explain_format(format.to_string());
+        // SQL EXPLAIN and TQL EXPLAIN/ANALYZE formats are consumed from the
+        // query context at execution time (see `optimize_physical_plan`);
+        // re-apply the side effect of planning that was lost when the plan was
+        // built during Describe. `explain_format` is per-query state, so this
+        // never overwrites anything.
+        match &stmt {
+            Some(Statement::Explain(explain)) => {
+                if let Some(format) = explain.format() {
+                    query_ctx.set_explain_format(format.to_string());
+                }
             }
+            Some(Statement::Tql(tql)) => {
+                let format = match tql {
+                    Tql::Explain(explain) => explain.format.as_ref(),
+                    Tql::Analyze(analyze) => analyze.format.as_ref(),
+                    Tql::Eval(_) => None,
+                };
+                if let Some(format) = format {
+                    query_ctx.set_explain_format(format.to_string());
+                }
+            }
+            _ => {}
         }
 
         let query = stmt

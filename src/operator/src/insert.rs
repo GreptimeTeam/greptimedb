@@ -19,9 +19,8 @@ pub use exemplar::{Exemplar, ExemplarBatch, TsidHash, is_reserved_exemplar_tag};
 pub use otlp::MetricInsertPreflight;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock};
-use std::time::{Duration, Instant};
 
 use ahash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use api::v1::alter_table_expr::Kind;
@@ -111,6 +110,7 @@ use crate::error::{
     JoinTaskSnafu, RequestInsertsSnafu, Result, TableNotFoundSnafu, WriteRejectedSnafu,
 };
 use crate::expr_helper;
+use crate::flow_notification::{self, NotificationLog, report_notification_failure};
 use crate::region_req_factory::RegionRequestFactory;
 use crate::req_convert::TablePartitioner;
 use crate::req_convert::common::partitioner::{Partitioner, PendingKeys};
@@ -149,6 +149,37 @@ pub struct Inserter {
 }
 
 pub type InserterRef = Arc<Inserter>;
+
+const _: fn(&Inserter) = |this| {
+    fn assert_send_sync<T: Send + Sync>(_: &T) {}
+    let Inserter {
+        catalog_manager,
+        partition_manager,
+        node_manager,
+        write_dispatcher,
+        table_flownode_set_cache,
+        auto_create_table,
+        auto_create_physical_table_timestamp_unit,
+        pending_rows_batcher,
+        conversion_memory_limiter,
+        notification_pending_timestamps,
+    } = this;
+    assert_send_sync(catalog_manager);
+    assert_send_sync(partition_manager);
+    assert_send_sync(node_manager);
+    assert_send_sync(write_dispatcher);
+    assert_send_sync(table_flownode_set_cache);
+    assert_send_sync(auto_create_table);
+    assert_send_sync(auto_create_physical_table_timestamp_unit);
+    assert_send_sync(pending_rows_batcher);
+    assert_send_sync(conversion_memory_limiter);
+    assert_send_sync(notification_pending_timestamps);
+};
+
+// SAFETY: Every field of `Inserter` is verified `Send + Sync` by the exhaustive
+// destructuring above.
+unsafe impl Send for Inserter {}
+unsafe impl Sync for Inserter {}
 
 /// Hint for the table type to create automatically.
 #[derive(Clone)]
@@ -419,15 +450,16 @@ impl Inserter {
         is_single_value: bool,
     ) -> Result<Output> {
         preprocess_row_insert_requests(&mut requests.inserts)?;
-        self.handle_row_inserts_with_create_type(
-            requests,
-            ctx,
-            statement_executor,
-            AutoCreateTableType::Physical,
-            accommodate_existing_schema,
-            is_single_value,
-        )
-        .await
+        let fut: futures::future::BoxFuture<'_, Result<Output>> =
+            Box::pin(self.handle_row_inserts_with_create_type(
+                requests,
+                ctx,
+                statement_executor,
+                AutoCreateTableType::Physical,
+                accommodate_existing_schema,
+                is_single_value,
+            ));
+        fut.await
     }
 
     /// Inserts exemplars using sparse bulk ingestion, Flow dirty-window notification, and
@@ -4141,53 +4173,7 @@ struct CreateAlterTableResult {
 /// write continues, because the write has already been acknowledged.
 const MAX_PENDING_NOTIFICATION_TIMESTAMPS: usize = 1_000_000;
 
-/// How often at most each notification event is reported.
-const NOTIFICATION_LOG_INTERVAL: Duration = Duration::from_secs(10);
-const NOTIFICATION_LOG_NEVER_REPORTED: u64 = u64::MAX;
-
-struct NotificationLog {
-    last_log_millis: AtomicU64,
-    events: AtomicU64,
-}
-
-impl NotificationLog {
-    const fn new() -> Self {
-        Self {
-            last_log_millis: AtomicU64::new(NOTIFICATION_LOG_NEVER_REPORTED),
-            events: AtomicU64::new(0),
-        }
-    }
-
-    /// Returns the count since the previous report, including this event, to
-    /// the single caller that claims the interval.
-    fn claim_report(&self, now_millis: u64) -> Option<u64> {
-        self.events.fetch_add(1, Ordering::Relaxed);
-        let last = self.last_log_millis.load(Ordering::Relaxed);
-        if last != NOTIFICATION_LOG_NEVER_REPORTED
-            && now_millis.saturating_sub(last) < NOTIFICATION_LOG_INTERVAL.as_millis() as u64
-        {
-            return None;
-        }
-        if self
-            .last_log_millis
-            .compare_exchange(last, now_millis, Ordering::Relaxed, Ordering::Relaxed)
-            .is_err()
-        {
-            return None;
-        }
-        Some(self.events.swap(0, Ordering::Relaxed))
-    }
-}
-
 static NOTIFICATION_DROP_LOG: NotificationLog = NotificationLog::new();
-static NOTIFICATION_FAILURE_LOG: NotificationLog = NotificationLog::new();
-
-/// Milliseconds since the first call, so the drop log is rate limited on a
-/// monotonic clock instead of the wall clock, which can jump.
-fn notification_log_millis() -> u64 {
-    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
-    START.elapsed().as_millis() as u64
-}
 
 // A cold table needs a prefix scan to discover its flow partitions.
 const MAX_CONCURRENT_FLOW_LOOKUPS: usize = 8;
@@ -4506,26 +4492,15 @@ async fn resolve_flow_peers(
 ) -> HashMap<TableId, Vec<Peer>> {
     let table_ids = table_ids.collect::<HashSet<_>>();
     let mut lookups = stream::iter(table_ids)
-        .map(|table_id| async move { (table_id, cache.get(table_id).await) })
+        .map(|table_id| async move {
+            (
+                table_id,
+                flow_notification::resolve_peers(cache, table_id).await,
+            )
+        })
         .buffer_unordered(MAX_CONCURRENT_FLOW_LOOKUPS);
     let mut flows: HashMap<TableId, Vec<Peer>> = HashMap::new();
-    while let Some((table_id, result)) = lookups.next().await {
-        let peers = match result {
-            Ok(peers) => peers.unwrap_or_default(),
-            Err(err) => {
-                report_notification_failure(|| {
-                    format!("failed to look up the flows of table {table_id}: {err}")
-                });
-                continue;
-            }
-        };
-        // Several flow partitions of one table may share a flownode.
-        let peers = peers
-            .values()
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .cloned()
-            .collect::<Vec<_>>();
+    while let Some((table_id, peers)) = lookups.next().await {
         if !peers.is_empty() {
             flows.insert(table_id, peers);
         }
@@ -4561,7 +4536,7 @@ fn notify_flows(
                 num_timestamps,
             );
             crate::metrics::DIST_MIRROR_DROPPED_ROW_COUNT.inc_by(num_timestamps);
-            if let Some(events) = NOTIFICATION_DROP_LOG.claim_report(notification_log_millis()) {
+            if let Some(events) = NOTIFICATION_DROP_LOG.claim() {
                 warn!(
                     "Flow dirty-window notification dropped: {} pending timestamps exceeds limit {}, {} drop events since last report",
                     pending, MAX_PENDING_NOTIFICATION_TIMESTAMPS, events
@@ -4573,25 +4548,8 @@ fn notify_flows(
         let node_manager = node_manager.clone();
         let notification_pending_timestamps = notification_pending_timestamps.clone();
         common_runtime::spawn_global(async move {
-            let result = node_manager
-                .flownode(&peer)
-                .await
-                .handle_mark_window_dirty(requests)
-                .await;
-
-            match result {
-                Ok(_) => {
-                    crate::metrics::DIST_MIRROR_ROW_COUNT.inc_by(num_timestamps);
-                }
-                Err(err) => {
-                    if let Some(events) = claim_notification_failure_report() {
-                        error!(
-                            err;
-                            "Failed to mark flow windows dirty on flownode {} ({}), {} notification failures since last report",
-                            peer.id, peer.addr, events
-                        );
-                    }
-                }
+            if flow_notification::send_to_peer(&node_manager, &peer, requests).await {
+                crate::metrics::DIST_MIRROR_ROW_COUNT.inc_by(num_timestamps);
             }
             // Release the reservation on both the success and the failure
             // path, otherwise a broken flownode would fill the budget forever.
@@ -4600,23 +4558,6 @@ fn notify_flows(
                 num_timestamps,
             );
         });
-    }
-}
-
-/// Claims the failure report interval, returning the events since the last report.
-///
-/// Callers must claim before formatting, so a suppressed report costs nothing.
-fn claim_notification_failure_report() -> Option<u64> {
-    NOTIFICATION_FAILURE_LOG.claim_report(notification_log_millis())
-}
-
-/// Reports a failed best-effort flow notification at most once per interval.
-fn report_notification_failure(message: impl FnOnce() -> String) {
-    if let Some(events) = claim_notification_failure_report() {
-        error!(
-            "Failed to mark flow windows dirty: {} ({events} notification failures since last report)",
-            message()
-        );
     }
 }
 
@@ -4803,6 +4744,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::task::Poll;
+    use std::time::Duration;
 
     use api::helper::ColumnDataTypeWrapper;
     use api::region::RegionResponse;
@@ -5534,6 +5476,7 @@ mod tests {
                         leader_state: None,
                         leader_down_since: None,
                         write_route_policy: None,
+                        ..Default::default()
                     },
                 ]),
                 std::collections::HashMap::new(),
@@ -8565,37 +8508,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn notification_logs_are_rate_limited() {
-        let log = Arc::new(NotificationLog::new());
-        assert_eq!(Some(1), log.claim_report(1_000));
-        assert_eq!(None, log.claim_report(1_500));
-        assert_eq!(None, log.claim_report(10_999));
-        assert_eq!(Some(3), log.claim_report(11_000));
-        assert_eq!(None, log.claim_report(11_001));
-        assert_eq!(Some(2), log.claim_report(21_000));
-
-        let concurrent = Arc::new(NotificationLog::new());
-        assert_eq!(Some(1), concurrent.claim_report(50_000));
-        let barrier = Arc::new(std::sync::Barrier::new(8));
-        let threads = (0..8)
-            .map(|_| {
-                let log = concurrent.clone();
-                let barrier = barrier.clone();
-                std::thread::spawn(move || {
-                    barrier.wait();
-                    log.claim_report(60_000)
-                })
-            })
-            .collect::<Vec<_>>();
-        let winners = threads
-            .into_iter()
-            .filter_map(|thread| thread.join().unwrap())
-            .collect::<Vec<_>>();
-        assert_eq!(winners.len(), 1);
-        assert!(concurrent.events.swap(0, Ordering::Relaxed) + winners[0] == 8);
-    }
-
     async fn recording_inserter(
         kv_backend: &common_meta::kv_backend::KvBackendRef,
     ) -> (
@@ -11080,6 +10992,7 @@ mod tests {
             leader_state: None,
             leader_down_since: None,
             write_route_policy: None,
+            ..Default::default()
         };
         let below = PartitionExpr::new(
             Operand::Column("a".to_string()),
