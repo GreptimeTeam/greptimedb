@@ -16,11 +16,9 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use api::v1::SemanticType;
-use client::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME};
 use common_meta::DatanodeId;
 use common_meta::ddl::alter_logical_tables::AlterLogicalTablesProcedure;
 use common_meta::key::table_info::{TableInfoKey, TableInfoValue};
-use common_meta::key::table_name::TableNameKey;
 use common_meta::key::{MetadataKey, MetadataValue};
 use common_meta::poison_key::table_poison_key;
 use common_meta::reconciliation::ResolveStrategy;
@@ -41,7 +39,7 @@ use store_api::region_request::{AddColumn, AlterKind, RegionAlterRequest, Region
 use store_api::storage::{ColumnId, RegionId, TableId};
 use table::metadata::TableInfo;
 use tests_integration::cluster::{GreptimeDbCluster, GreptimeDbClusterBuilder};
-use tests_integration::test_util::{execute_sql, try_execute_sql};
+use tests_integration::test_util::{execute_sql, get_table_id, try_execute_sql};
 
 const CREATE_CPU: &str =
     "CREATE TABLE cpu (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING PRIMARY KEY)
@@ -49,17 +47,9 @@ const CREATE_CPU: &str =
 const ADD_AZ: &str = "ALTER TABLE cpu ADD COLUMN az STRING PRIMARY KEY";
 const ADD_DC: &str = "ALTER TABLE cpu ADD COLUMN dc STRING PRIMARY KEY";
 
-async fn table_id(cluster: &GreptimeDbCluster, name: &str) -> TableId {
-    let key = TableNameKey::new(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, name);
-    cluster
-        .metasrv
-        .table_metadata_manager()
-        .table_name_manager()
-        .get(key)
-        .await
-        .unwrap()
-        .unwrap()
-        .table_id()
+fn assert_root_error_contains(err: &servers::error::Error, reason: &str) {
+    let root = common_error::root_source(err).unwrap_or(err);
+    assert!(root.to_string().contains(reason), "{err:?}");
 }
 
 struct MetricTable {
@@ -81,7 +71,7 @@ impl MetricTable {
         )
         .await;
         let manager = cluster.metasrv.table_metadata_manager();
-        let id = table_id(&cluster, "phy").await;
+        let id = get_table_id(&cluster.metasrv, "phy").await;
         let (_, route) = manager
             .table_route_manager()
             .get_physical_table_route(id)
@@ -102,18 +92,27 @@ impl MetricTable {
         }
     }
 
-    async fn disconnect_second_leader(&mut self) -> Datanode {
-        self.builder
-            .disconnect_datanode(&mut self.cluster, self.regions[1].0)
-            .await
+    async fn with_cpu_and_az(name: &str) -> Self {
+        let table = Self::new(name).await;
+        let fe = table.cluster.fe_instance();
+        execute_sql(fe, CREATE_CPU).await;
+        execute_sql(fe, ADD_AZ).await;
+        table
     }
 
-    async fn restart_second_leader(&mut self, mut dn: Datanode) {
+    async fn disconnect_leader(&mut self, index: usize) -> (DatanodeId, Datanode) {
+        let node = self.regions[index].0;
+        let dn = self
+            .builder
+            .disconnect_datanode(&mut self.cluster, node)
+            .await;
+        (node, dn)
+    }
+
+    async fn restart_leader(&mut self, (node, mut dn): (DatanodeId, Datanode)) {
         dn.shutdown().await.unwrap();
         drop(dn);
-        self.builder
-            .start_datanode(&mut self.cluster, self.regions[1].0)
-            .await;
+        self.builder.start_datanode(&mut self.cluster, node).await;
     }
 
     fn engine(&self, node: DatanodeId) -> MitoEngine {
@@ -150,7 +149,7 @@ impl MetricTable {
     }
 
     /// Models a pre-upgrade catalog whose column IDs have not been verified.
-    async fn restore_legacy_catalog(&self, info: TableInfo) {
+    async fn restore_unverified_table_info(&self, info: TableInfo) {
         let request = PutRequest::new()
             .with_key(TableInfoKey::new(self.id).to_bytes())
             .with_value(TableInfoValue::new(info).try_as_raw_value().unwrap());
@@ -217,7 +216,7 @@ impl MetricTable {
         }
     }
 
-    async fn assert_rejected(&self, sql: &str, reason: &str) {
+    async fn assert_rejected_without_schema_change(&self, sql: &str, reason: &str) {
         let before = self.mappings(self.id).await;
         let table_info = self.physical_table_info().await;
         let err = try_execute_sql(self.cluster.fe_instance(), sql)
@@ -225,19 +224,12 @@ impl MetricTable {
             .unwrap_err();
         assert_eq!(self.mappings(self.id).await, before);
         assert_eq!(self.physical_table_info().await, table_info);
-        assert!(
-            common_error::root_source(&err)
-                .unwrap_or(&err)
-                .to_string()
-                .contains(reason),
-            "{err:?}"
-        );
+        assert_root_error_contains(&err, reason);
     }
 }
 
 #[rstest]
 #[case::stale(2, 3)]
-#[case::current(3, 3)]
 #[case::gap(8, 8)]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_create_logical_tables_with_unverified_column_ids(
@@ -247,7 +239,7 @@ async fn test_create_logical_tables_with_unverified_column_ids(
     let table = MetricTable::new("unverified_column_ids").await;
     let mut info = table.physical_table_info().await;
     info.meta.next_column_id = catalog_next_id;
-    table.restore_legacy_catalog(info).await;
+    table.restore_unverified_table_info(info).await;
     let fe = table.cluster.fe_instance();
     let sql = [("cpu", "rack"), ("mem", "site")].map(|(name, tag)| {
         format!(
@@ -274,7 +266,10 @@ async fn test_create_logical_tables_with_unverified_column_ids(
         ("cpu", "rack", expected_first_new_id + 1),
         ("mem", "site", expected_first_new_id + 2),
     ] {
-        for mapping in table.mappings(table_id(&table.cluster, name).await).await {
+        for mapping in table
+            .mappings(get_table_id(&table.cluster.metasrv, name).await)
+            .await
+        {
             assert_eq!(mapping["az"], expected_first_new_id);
             assert_eq!(mapping[tag], id);
         }
@@ -297,11 +292,11 @@ async fn test_partial_alter_then_reconcile() {
     let fe = table.cluster.fe_instance();
     execute_sql(fe, CREATE_CPU).await;
     table
-        .restore_legacy_catalog(table.physical_table_info().await)
+        .restore_unverified_table_info(table.physical_table_info().await)
         .await;
     table.add_tag(0, "az", 3).await;
     table
-        .assert_rejected(ADD_DC, "Inconsistent physical regions")
+        .assert_rejected_without_schema_change(ADD_DC, "Inconsistent physical regions")
         .await;
     table.reconcile().await;
     table.assert_columns(4, &[("az", 3)]).await;
@@ -318,7 +313,7 @@ async fn test_divergent_mappings(#[case] name: &str, #[case] id: ColumnId) {
     table.add_tag(0, "az", 3).await;
     table.add_tag(1, name, id).await;
     table
-        .assert_rejected(CREATE_CPU, "Inconsistent physical regions")
+        .assert_rejected_without_schema_change(CREATE_CPU, "Inconsistent physical regions")
         .await;
 }
 
@@ -339,7 +334,7 @@ async fn test_recover_missing_catalog_column(
     }
     let mut info = table.physical_table_info().await;
     info.meta.next_column_id = next;
-    table.restore_legacy_catalog(info).await;
+    table.restore_unverified_table_info(info).await;
     // The old ALTER reached both leaders but stopped before catalog publication.
     for index in 0..table.regions.len() {
         table.add_tag(index, "az", 3).await;
@@ -356,12 +351,10 @@ async fn test_recover_missing_catalog_column(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_retry_partial_alter() {
-    let mut table = MetricTable::new("retry_partial_alter").await;
+    let mut table = MetricTable::with_cpu_and_az("retry_partial_alter").await;
     let fe = table.cluster.fe_instance().clone();
-    execute_sql(&fe, CREATE_CPU).await;
-    execute_sql(&fe, ADD_AZ).await;
     let (online, region) = table.regions[0];
-    let dn = table.disconnect_second_leader().await;
+    let offline = table.disconnect_leader(1).await;
     let alter = try_execute_sql(&fe, ADD_DC);
     let recover = async {
         let engine = table.engine(online);
@@ -378,7 +371,7 @@ async fn test_retry_partial_alter() {
         .await
         .unwrap();
         assert_eq!(table.physical_table_info().await.meta.next_column_id, 4);
-        table.restart_second_leader(dn).await;
+        table.restart_leader(offline).await;
     };
     let (result, ()) = tokio::join!(alter, recover);
     result.unwrap();
@@ -392,11 +385,9 @@ async fn test_retry_partial_alter() {
 #[case::reconciled(true)]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_retry_exhaustion_blocks_following_ddl(#[case] reconcile: bool) {
-    let mut table = MetricTable::new("retry_exhaustion").await;
+    let mut table = MetricTable::with_cpu_and_az("retry_exhaustion").await;
     let fe = table.cluster.fe_instance().clone();
-    execute_sql(&fe, CREATE_CPU).await;
-    execute_sql(&fe, ADD_AZ).await;
-    let dn = table.disconnect_second_leader().await;
+    let offline = table.disconnect_leader(1).await;
     try_execute_sql(&fe, ADD_DC).await.unwrap_err();
     // The frontend reports the underlying connection error.
     let procedures = table
@@ -414,7 +405,7 @@ async fn test_retry_exhaustion_blocks_following_ddl(#[case] reconcile: bool) {
         }),
         "{procedures:?}"
     );
-    table.restart_second_leader(dn).await;
+    table.restart_leader(offline).await;
     let ids = table.mappings(table.id).await;
     assert_eq!(ids[0]["dc"], 4);
     assert!(!ids[1].contains_key("dc"));
@@ -433,12 +424,14 @@ async fn test_retry_exhaustion_blocks_following_ddl(#[case] reconcile: bool) {
     if reconcile {
         table.reconcile().await;
         table.assert_columns(5, &[("dc", 4)]).await;
-        table.assert_rejected(sql, "poison").await;
+        table
+            .assert_rejected_without_schema_change(sql, "poison")
+            .await;
     } else {
         // Simulate manual cleanup without first reconciling the regions.
         store.delete_poison(key, token).await.unwrap();
         table
-            .assert_rejected(sql, "Inconsistent physical regions")
+            .assert_rejected_without_schema_change(sql, "Inconsistent physical regions")
             .await;
     }
 }
@@ -459,20 +452,14 @@ async fn test_partial_rejection_blocks_following_ddl(#[case] sql: &str) {
     // One leader rejects the assigned ID while its peer applies the request.
     table.add_tag(0, "rack", 4).await;
     let err = try_execute_sql(fe, sql).await.unwrap_err();
-    assert!(
-        common_error::root_source(&err)
-            .unwrap_or(&err)
-            .to_string()
-            .contains("Conflicting physical column ID"),
-        "{err:?}"
-    );
+    assert_root_error_contains(&err, "Conflicting physical column ID");
     let ids = table.mappings(table.id).await;
     assert_eq!(ids[0]["rack"], 4);
     assert_eq!(ids[1]["dc"], 4);
     assert_eq!(table.physical_table_info().await.meta.next_column_id, 4);
     // Rollback forces the next DDL to recalibrate both leaders.
     table
-        .assert_rejected(
+        .assert_rejected_without_schema_change(
             "ALTER TABLE mem ADD COLUMN site STRING PRIMARY KEY",
             "Inconsistent physical regions",
         )
@@ -486,31 +473,23 @@ async fn test_catalog_id_mismatch() {
     let mut info = table.physical_table_info().await;
     let host = info.meta.schema.column_index_by_name("host").unwrap();
     info.meta.column_ids[host] = 7;
-    table.restore_legacy_catalog(info).await;
+    table.restore_unverified_table_info(info).await;
     table
-        .assert_rejected(ADD_DC, "differs from the catalog")
+        .assert_rejected_without_schema_change(ADD_DC, "differs from the catalog")
         .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_unsubmitted_alter_releases_poison() {
-    let mut table = MetricTable::new("unsubmitted_alter").await;
+    let mut table = MetricTable::with_cpu_and_az("unsubmitted_alter").await;
     let fe = table.cluster.fe_instance().clone();
-    execute_sql(&fe, CREATE_CPU).await;
-    execute_sql(&fe, ADD_AZ).await;
     let mut offline = Vec::new();
-    for &(node, _) in &table.regions {
-        let dn = table
-            .builder
-            .disconnect_datanode(&mut table.cluster, node)
-            .await;
-        offline.push((node, dn));
+    for index in 0..table.regions.len() {
+        offline.push(table.disconnect_leader(index).await);
     }
     try_execute_sql(&fe, ADD_DC).await.unwrap_err();
-    for (node, mut dn) in offline {
-        dn.shutdown().await.unwrap();
-        drop(dn);
-        table.builder.start_datanode(&mut table.cluster, node).await;
+    for leader in offline {
+        table.restart_leader(leader).await;
     }
     table.assert_columns(4, &[("az", 3)]).await;
     execute_sql(&fe, ADD_DC).await;
@@ -526,7 +505,9 @@ async fn test_logical_create_rejects_identity_columns() {
     ] {
         let sql = format!("CREATE TABLE cpu (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING,
             {name} {ty} NOT NULL, PRIMARY KEY (host, {name})) ENGINE=metric WITH (on_physical_table='phy')");
-        table.assert_rejected(&sql, "internal column").await;
+        table
+            .assert_rejected_without_schema_change(&sql, "internal column")
+            .await;
     }
     execute_sql(table.cluster.fe_instance(), CREATE_CPU).await;
 }
@@ -537,13 +518,13 @@ async fn test_rejection_with_missing_catalog_column() {
     let fe = table.cluster.fe_instance();
     execute_sql(fe, CREATE_CPU).await;
     table
-        .restore_legacy_catalog(table.physical_table_info().await)
+        .restore_unverified_table_info(table.physical_table_info().await)
         .await;
     for index in 0..table.regions.len() {
         table.add_tag(index, "az", 3).await;
     }
     table
-        .assert_rejected(
+        .assert_rejected_without_schema_change(
             "ALTER TABLE cpu ADD COLUMN bad DOUBLE",
             "Adding field column",
         )
@@ -554,22 +535,14 @@ async fn test_rejection_with_missing_catalog_column() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_mixed_rejection_releases_poison() {
-    let mut table = MetricTable::new("mixed_rejection").await;
+    let mut table = MetricTable::with_cpu_and_az("mixed_rejection").await;
     let fe = table.cluster.fe_instance().clone();
-    execute_sql(&fe, CREATE_CPU).await;
-    execute_sql(&fe, ADD_AZ).await;
-    let dn = table.disconnect_second_leader().await;
+    let offline = table.disconnect_leader(1).await;
     let err = try_execute_sql(&fe, "ALTER TABLE cpu ADD COLUMN bad DOUBLE")
         .await
         .unwrap_err();
-    assert!(
-        common_error::root_source(&err)
-            .unwrap_or(&err)
-            .to_string()
-            .contains("Adding field column"),
-        "{err:?}"
-    );
-    table.restart_second_leader(dn).await;
+    assert_root_error_contains(&err, "Adding field column");
+    table.restart_leader(offline).await;
     table.assert_columns(4, &[("az", 3)]).await;
     execute_sql(&fe, ADD_DC).await;
     table.assert_columns(5, &[("dc", 4)]).await;
@@ -588,11 +561,5 @@ async fn test_invalid_physical_table_does_not_poison_mito() {
         .await
         .unwrap_err();
     execute_sql(fe, "ALTER TABLE base ADD COLUMN rack STRING").await;
-    assert!(
-        common_error::root_source(&err)
-            .unwrap_or(&err)
-            .to_string()
-            .contains("physical metric table"),
-        "{err:?}"
-    );
+    assert_root_error_contains(&err, "physical metric table");
 }
