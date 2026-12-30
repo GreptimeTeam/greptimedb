@@ -18,6 +18,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Instant;
 
+use api::v1::SemanticType;
 use async_stream::{stream, try_stream};
 use common_error::ext::BoxedError;
 use common_recordbatch::{RecordBatchStreamWrapper, SendableRecordBatchStream};
@@ -399,15 +400,17 @@ impl RegionScanner for UnorderedScan {
     ) -> Option<DictionaryCountStream> {
         let ctx = self.stream_ctx.clone();
         let input = &ctx.input;
-        let metadata = input.region_metadata();
-        let column = metadata.column_by_name(path.first()?)?;
-        // For a tag the file reader must still find a projected physical leaf.
-        if metadata.primary_key_index(column.column_id).is_none() {
-            input
+        let column = input.region_metadata().column_by_name(path.first()?)?;
+        // Tags already use dictionaries. Fields require an explicit dictionary projection.
+        let string_tag = column.semantic_type == SemanticType::Tag
+            && path.len() == 1
+            && column.column_schema.data_type.is_string();
+        if !string_tag
+            && !input
                 .read_cols
                 .physical_field_overrides
-                .get(&column.column_id)?;
-        } else if path.len() != 1 || !column.column_schema.data_type.is_string() {
+                .contains_key(&column.column_id)
+        {
             return None;
         }
         // Only whole, visible SST rows can be counted before building Arrow arrays.

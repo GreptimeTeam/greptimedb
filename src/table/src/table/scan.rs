@@ -510,14 +510,6 @@ impl RegionScanExec {
         &self.request
     }
 
-    fn can_count_path(&self, name: &str) -> bool {
-        self.arrow_schema.fields().len() == 1
-            && self.arrow_schema.field(0).name() == name
-            && self.request.filters.is_empty()
-            && self.request.limit.is_none()
-            && !self.has_pushed_dyn_filters()
-    }
-
     /// Restrict automatic tag counting to exact scans of one string tag.
     pub fn can_count_tag(&self, name: &str) -> bool {
         if !self.append_mode || !self.can_count_path(name) || self.reads_metric_region() {
@@ -596,6 +588,13 @@ impl RegionScanExec {
             metrics.record_output_bytes(bytes);
             Poll::Ready(Some(Ok(item)))
         })))
+    }
+
+    fn can_count_path(&self, name: &str) -> bool {
+        matches!(self.arrow_schema.fields().as_ref(), [field] if field.name() == name)
+            && self.request.filters.is_empty()
+            && self.request.limit.is_none()
+            && !self.has_pushed_dyn_filters()
     }
 
     pub fn scanner_metadata(&self) -> RegionMetadataRef {

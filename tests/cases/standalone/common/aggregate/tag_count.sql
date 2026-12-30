@@ -29,9 +29,15 @@ SELECT host, count(host) FROM tag_count GROUP BY host ORDER BY host NULLS LAST;
 -- SQLNESS PROTOCOL MYSQL
 SELECT host, count(*) FROM tag_count WHERE ts > 2 GROUP BY host ORDER BY host NULLS LAST;
 
+-- An unflushed range must contribute to the same groups as the SSTs.
+INSERT INTO tag_count VALUES ('λ', 300), (NULL, 301);
+
+-- SQLNESS PROTOCOL MYSQL
+SELECT host IS NULL AS is_null, host, count(*) AS n FROM tag_count
+GROUP BY host ORDER BY host NULLS LAST;
+
 -- The third SST exceeds the dictionary limit and shares two groups with the first two.
 INSERT INTO tag_count SELECT CAST(number AS STRING), number + 10 FROM numbers LIMIT 256;
-INSERT INTO tag_count VALUES ('λ', 300), (NULL, 301);
 ADMIN FLUSH_TABLE('tag_count');
 
 -- SQLNESS PROTOCOL MYSQL

@@ -76,13 +76,22 @@ fn specialize_dictionary_aggregate(
     let Some(agg) = plan.downcast_ref::<AggregateExec>() else {
         return Ok(Transformed::no(plan));
     };
-    if let Some(key) = tag_count_key(agg)? {
+    let Some((expr, name)) = single_group(agg) else {
+        return Ok(Transformed::no(plan));
+    };
+    // A bare tag needs no marker, but only a partial row count can use it.
+    if let Some(key) = tag_count_key(agg, expr)
+        && can_count_rows(agg)?
+    {
         let exec = PositionCountExec::new(agg.input().clone(), key, agg.schema());
         return Ok(Transformed::yes(Arc::new(exec)));
     }
-    let Some((function, name)) = string_group(agg) else {
+    let Some(function) = expr.downcast_ref::<ScalarFunctionExpr>() else {
         return Ok(Transformed::no(plan));
     };
+    if function.name() != "to_low_cardinality" {
+        return Ok(Transformed::no(plan));
+    }
     let [arg] = function.args() else {
         return Ok(Transformed::no(plan));
     };
@@ -110,35 +119,21 @@ fn specialize_dictionary_aggregate(
     )?)))
 }
 
-fn tag_count_key(agg: &AggregateExec) -> Result<Option<DictionaryKey>> {
-    let Some(scan) = agg.input().downcast_ref::<RegionScanExec>() else {
-        return Ok(None);
-    };
-    if agg.mode() != &AggregateMode::Partial
-        || agg.input().boundedness().is_unbounded()
-        || !agg.group_expr().is_single()
-        || agg.limit_options().is_some()
-    {
-        return Ok(None);
+fn tag_count_key(agg: &AggregateExec, expr: &Arc<dyn PhysicalExpr>) -> Option<DictionaryKey> {
+    if agg.mode() != &AggregateMode::Partial || agg.limit_options().is_some() {
+        return None;
     }
-    let [(expr, _)] = agg.group_expr().expr() else {
-        return Ok(None);
-    };
-    let Some(column) = expr.downcast_ref::<PhysicalColumn>() else {
-        return Ok(None);
-    };
-    let schema = agg.input().schema();
-    let Some(field) = schema.fields().get(column.index()) else {
-        return Ok(None);
-    };
+    let column = expr.downcast_ref::<PhysicalColumn>()?;
+    let scan = agg.input().downcast_ref::<RegionScanExec>()?;
+    let schema = scan.schema();
+    let field = schema.fields().get(column.index())?;
     if !matches!(field.data_type(), DataType::Dictionary(key, value)
         if **key == DataType::UInt32 && **value == DataType::Utf8)
         || !scan.can_count_tag(field.name())
-        || !can_count_rows(agg)?
     {
-        return Ok(None);
+        return None;
     }
-    Ok(Some(DictionaryKey {
+    Some(DictionaryKey {
         // Only fallback batches evaluate this expression. The partial output
         // retains the original unsigned dictionary type.
         expr: Arc::new(CastExpr::new(
@@ -147,10 +142,10 @@ fn tag_count_key(agg: &AggregateExec) -> Result<Option<DictionaryKey>> {
             None,
         )),
         path: Arc::from([field.name().clone()]),
-    }))
+    })
 }
 
-fn string_group(agg: &AggregateExec) -> Option<(&ScalarFunctionExpr, &str)> {
+fn single_group(agg: &AggregateExec) -> Option<(&Arc<dyn PhysicalExpr>, &str)> {
     if !matches!(agg.mode(), AggregateMode::Partial | AggregateMode::Single)
         || agg.input().boundedness().is_unbounded()
         || (agg.limit_options().is_some() && !agg.is_unordered_unfiltered_group_by_distinct())
@@ -161,11 +156,7 @@ fn string_group(agg: &AggregateExec) -> Option<(&ScalarFunctionExpr, &str)> {
     let [(expr, name)] = agg.group_expr().expr() else {
         return None;
     };
-    let marker = expr.downcast_ref::<ScalarFunctionExpr>()?;
-    if marker.name() != "to_low_cardinality" {
-        return None;
-    }
-    Some((marker, name))
+    Some((expr, name))
 }
 
 fn dictionary_result(function: &ScalarFunctionExpr) -> Arc<dyn PhysicalExpr> {
@@ -729,7 +720,7 @@ mod tests {
                 Arc::new(input),
                 schema.clone(),
             )?;
-            assert_eq!(string_group(&agg).is_some(), !infinite);
+            assert_eq!(single_group(&agg).is_some(), !infinite);
         }
         Ok(())
     }

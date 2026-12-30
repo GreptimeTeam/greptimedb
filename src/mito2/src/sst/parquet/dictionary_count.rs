@@ -35,23 +35,19 @@ const MAX_DICTIONARY_BYTES: usize = 256 * 1024;
 
 /// Count an entire scalar string chunk when exact statistics prove a single
 /// non-null value. NULL rows form a separate group, even in a constant chunk.
-pub(super) fn constant_counts(column: &ColumnChunkMetaData, rows: i64) -> Option<DictionaryCounts> {
-    let desc = column.column_descr();
-    if rows <= 0
-        || column.num_values() != rows
-        || column.column_type() != Type::BYTE_ARRAY
-        || desc.max_rep_level() != 0
-        || desc.max_def_level() > 1
-    {
+pub(crate) fn constant_counts(column: &ColumnChunkMetaData, rows: i64) -> Option<DictionaryCounts> {
+    let def_level = string_chunk_def_level(column, rows)?;
+    if def_level > 1 {
         return None;
     }
     let stats = column.statistics()?;
     let nulls = i64::try_from(stats.null_count_opt()?).ok()?;
-    if nulls > rows || (desc.max_def_level() == 0 && nulls != 0) {
+    if nulls > rows || (def_level == 0 && nulls != 0) {
         return None;
     }
     if nulls == rows {
-        return Some(vec![(None, rows)]);
+        return (stats.min_bytes_opt().is_none() && stats.max_bytes_opt().is_none())
+            .then(|| vec![(None, rows)]);
     }
     if !stats.min_is_exact() || !stats.max_is_exact() {
         return None;
@@ -73,12 +69,7 @@ pub(super) fn constant_counts(column: &ColumnChunkMetaData, rows: i64) -> Option
 /// Reject known incompatible chunks before requesting bytes. Older writers may
 /// omit the encoding mask, so the decoder must still check every data page.
 pub(super) fn chunk_range(column: &ColumnChunkMetaData, rows: i64) -> Option<Range<u64>> {
-    let desc = column.column_descr();
-    if column.column_type() != Type::BYTE_ARRAY
-        || desc.max_rep_level() != 0
-        || !(1..=3).contains(&desc.max_def_level())
-        || column.num_values() != rows
-        || rows <= 0
+    if !(1..=3).contains(&string_chunk_def_level(column, rows)?)
         || column
             .page_encoding_stats_mask()
             .is_some_and(|mask| !mask.is_only(Encoding::RLE_DICTIONARY))
@@ -176,6 +167,16 @@ pub(super) fn count(
         }
     }
     Ok(Some(output))
+}
+
+// Both paths require exactly one value or NULL per row, never repeated values.
+fn string_chunk_def_level(column: &ColumnChunkMetaData, rows: i64) -> Option<i16> {
+    let desc = column.column_descr();
+    (rows > 0
+        && column.num_values() == rows
+        && column.column_type() == Type::BYTE_ARRAY
+        && desc.max_rep_level() == 0)
+        .then(|| desc.max_def_level())
 }
 
 fn dictionary(mut data: &[u8], len: usize) -> Option<Vec<&str>> {
@@ -344,6 +345,7 @@ mod tests {
     use parquet::arrow::ArrowWriter;
     use parquet::basic::EncodingMask;
     use parquet::file::properties::WriterProperties;
+    use parquet::file::statistics::Statistics;
 
     use super::*;
 
@@ -372,7 +374,7 @@ mod tests {
     }
 
     #[test]
-    fn constant_counts_require_exact_statistics() {
+    fn constant_counts_keep_null_and_empty_groups_separate() {
         let (all_null, _) = encode(vec![None; 3], 4096);
         assert_eq!(constant_counts(&all_null, 3), Some(vec![(None, 3)]));
         let (constant, _) = encode(vec![Some("λ"), None, Some("λ")], 4096);
@@ -388,7 +390,11 @@ mod tests {
             constant_counts(&empty, 3),
             Some(vec![(Some(String::new()), 3)])
         );
-        use parquet::file::statistics::Statistics;
+    }
+
+    #[test]
+    fn constant_counts_require_exact_statistics() {
+        let (constant, _) = encode(vec![Some("a"); 3], 4096);
         let Statistics::ByteArray(stats) = constant.statistics().unwrap() else {
             panic!("expected byte array statistics");
         };
@@ -403,6 +409,18 @@ mod tests {
                 .build()
                 .unwrap();
             assert!(constant_counts(&truncated, 3).is_none());
+        }
+        // A missing null count is not zero. All-null chunks cannot have bounds.
+        for nulls in [None, Some(3), Some(4)] {
+            let stats =
+                Statistics::byte_array(Some("a".into()), Some("a".into()), None, nulls, false);
+            let invalid = constant
+                .clone()
+                .into_builder()
+                .set_statistics(stats)
+                .build()
+                .unwrap();
+            assert!(constant_counts(&invalid, 3).is_none());
         }
         let missing = constant.into_builder().clear_statistics().build().unwrap();
         assert!(constant_counts(&missing, 3).is_none());
