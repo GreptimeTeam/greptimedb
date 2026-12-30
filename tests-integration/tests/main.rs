@@ -15,6 +15,7 @@
 #![recursion_limit = "256"]
 
 mod admin_function_event;
+mod alter_table;
 mod build_series_index;
 mod copy_database_schema_evolution;
 mod database_ddl_event;
@@ -31,6 +32,7 @@ mod gc_event;
 mod json2;
 mod jsonbench;
 mod metadata_aggr;
+mod metric_column_ids;
 #[macro_use]
 mod sql;
 #[macro_use]
@@ -44,6 +46,8 @@ mod repartition_event;
 mod repartition_expr_version;
 mod export_logical_tables;
 mod mysql;
+#[path = "../src/tests/native_histogram_export_ddl.rs"]
+mod native_histogram_export_ddl;
 mod native_prefix;
 mod object_store_authority;
 mod object_store_wal;

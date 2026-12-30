@@ -358,7 +358,10 @@ async fn test_alter_rejects_no_op_with_pending_tails() {
         .column_metadatas
         .clone();
 
-    let kind = AlterKind::SyncColumns { column_metadatas };
+    let kind = AlterKind::SyncColumns {
+        primary_key: vec![],
+        column_metadatas,
+    };
     let err = engine
         .handle_request(region_id, RegionRequest::Alter(RegionAlterRequest { kind }))
         .await

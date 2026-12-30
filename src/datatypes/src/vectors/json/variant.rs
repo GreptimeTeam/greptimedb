@@ -246,10 +246,19 @@ pub(super) fn variant_to_json_variants(array: &ArrayRef) -> Result<Vec<Option<Js
                         "Parquet Variant metadata is null".to_string(),
                     ))
                 } else {
-                    Variant::try_new(
-                        binary_array_value(metadata, i),
-                        binary_array_value(value, i),
-                    )
+                    // Match `VariantArray::try_value`: only shallow-validate the metadata.
+                    // Full validation rejects valid dictionaries containing an empty string
+                    // because their repeated zero-length offset is not strictly increasing.
+                    let metadata_bytes = binary_array_value(metadata, i);
+                    let value_bytes = binary_array_value(value, i);
+                    catch_unwind(AssertUnwindSafe(|| {
+                        Variant::new(metadata_bytes, value_bytes)
+                    }))
+                    .map_err(|_| {
+                        ArrowError::InvalidArgumentError(
+                            "Invalid Parquet Variant metadata or value".to_string(),
+                        )
+                    })
                 }
             } else {
                 Ok(Variant::Null)
@@ -262,7 +271,16 @@ pub(super) fn variant_to_json_variants(array: &ArrayRef) -> Result<Vec<Option<Js
         .collect()
 }
 
-fn variant_to_json_variant(value: Variant<'_, '_>) -> std::result::Result<JsonVariant, ArrowError> {
+pub(crate) fn variant_to_json_variant(
+    value: Variant<'_, '_>,
+) -> std::result::Result<JsonVariant, ArrowError> {
+    catch_unwind(AssertUnwindSafe(|| variant_to_json_variant_inner(value)))
+        .map_err(|_| ArrowError::ComputeError("Parquet Variant decoder panicked".to_string()))?
+}
+
+fn variant_to_json_variant_inner(
+    value: Variant<'_, '_>,
+) -> std::result::Result<JsonVariant, ArrowError> {
     Ok(match value {
         Variant::Null => JsonVariant::Null,
         Variant::BooleanTrue => JsonVariant::Bool(true),
@@ -277,16 +295,15 @@ fn variant_to_json_variant(value: Variant<'_, '_>) -> std::result::Result<JsonVa
         Variant::ShortString(value) => JsonVariant::from(value.as_ref()),
         Variant::List(values) => JsonVariant::Array(
             values
-                .iter_try()
-                .map(|value| variant_to_json_variant(value?))
+                .iter()
+                .map(variant_to_json_variant_inner)
                 .collect::<std::result::Result<Vec<_>, _>>()?,
         ),
         Variant::Object(values) => {
             let mut object = BTreeMap::new();
-            for entry in values.iter_try() {
-                let (name, value) = entry?;
+            for (name, value) in values.iter() {
                 if object
-                    .insert(name.to_string(), variant_to_json_variant(value)?)
+                    .insert(name.to_string(), variant_to_json_variant_inner(value)?)
                     .is_some()
                 {
                     return Err(ArrowError::InvalidArgumentError(format!(

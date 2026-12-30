@@ -14,7 +14,7 @@
 
 //! [ExtensionPlanner] implementation for distributed planner
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use ahash::HashMap;
@@ -53,6 +53,7 @@ use table::table::adapter::DfTableProviderAdapter;
 use table::table_name::TableName;
 
 use crate::dist_plan::PredicateExtractor;
+use crate::dist_plan::dist_join_planner::{PricedJoinRegions, partition_join_scans};
 use crate::dist_plan::materialize_broadcast_join::MaterializeBroadcastJoin;
 use crate::dist_plan::materialize_exec::MaterializeExec;
 use crate::dist_plan::merge_scan::{
@@ -589,6 +590,54 @@ impl DistExtensionPlanner {
         self.get_region_plan(table_name, logical_plan, &regional_route)
             .await
             .map(|plan| (plan.regions, plan.series_disjoint))
+    }
+
+    /// Resolves the pruned region IDs and route layouts for a single partition-filtered inner
+    /// join using ordinary pruning. Only sides that actually prune at least one region are
+    /// returned, since selected-region costing applies only to the probe side. An unavailable or
+    /// changed layout leaves pricing to the whole-table path.
+    pub(crate) async fn selected_join_regions(
+        &self,
+        plan: &LogicalPlan,
+        routes: &BTreeMap<TableId, Arc<PhysicalTableRouteValue>>,
+    ) -> Option<BTreeMap<TableId, PricedJoinRegions>> {
+        let mut selected = BTreeMap::new();
+        let mut seen = BTreeSet::new();
+        for input in partition_join_scans(plan)? {
+            let name = Self::extract_full_table_name(input).ok()??;
+            let regional_route =
+                crate::promql::planner::native::regional_route_on_plan(input).ok()?;
+            let read = self
+                .get_region_plan(&name, input, &regional_route)
+                .await
+                .ok()?;
+            let id = read.route_layout.table_id();
+            if !seen.insert(id) {
+                return None;
+            }
+            let route = routes.get(&id)?;
+            if read.regions.is_empty()
+                || route
+                    .region_routes
+                    .iter()
+                    .any(|route| route.is_leader_staging())
+                || !read.route_layout.matches(id, &route.region_routes)
+            {
+                return None;
+            }
+            if read.regions.len() < route.region_routes.len() {
+                let mut regions = read.regions;
+                regions.sort_unstable();
+                selected.insert(
+                    id,
+                    PricedJoinRegions {
+                        regions,
+                        route_layout: read.route_layout,
+                    },
+                );
+            }
+        }
+        (!selected.is_empty() && seen.len() == 2).then_some(selected)
     }
 
     /// Selects the regions of the ordinary distributed plan and the route layout

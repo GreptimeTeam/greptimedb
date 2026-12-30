@@ -625,7 +625,10 @@ async fn with_query_timeout(
 /// Applies `experimental_narthex` as the query's native PromQL option; native
 /// PromQL is the engine that reads Narthex storage. The URL value overrides a
 /// hint for the same option.
-fn request_native_promql(query_ctx: &mut QueryContext, experimental_narthex: Option<bool>) {
+pub(crate) fn request_native_promql(
+    query_ctx: &mut QueryContext,
+    experimental_narthex: Option<bool>,
+) {
     if let Some(enabled) = experimental_narthex {
         query_ctx.set_extension(NATIVE_PROMQL_EXTENSION_KEY, enabled.to_string());
     }

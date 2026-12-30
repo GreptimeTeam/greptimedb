@@ -15,6 +15,7 @@
 use std::assert_matches;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use api::region::RegionResponse;
 use api::v1::alter_table_expr::Kind;
@@ -53,6 +54,7 @@ use crate::ddl::test_util::datanode_handler::{
 };
 use crate::ddl::test_util::{
     assert_column_name, assert_column_name_and_id, create_logical_table, create_physical_table,
+    create_physical_table_metadata,
 };
 use crate::error::{Error, Result};
 use crate::key::datanode_table::DatanodeTableKey;
@@ -75,6 +77,7 @@ fn prepare_table_route(table_id: u32) -> TableRouteValue {
             leader_state: None,
             leader_down_since: None,
             write_route_policy: None,
+            ..Default::default()
         },
         RegionRoute {
             region: Region::new_test(RegionId::new(table_id, 2)),
@@ -83,6 +86,7 @@ fn prepare_table_route(table_id: u32) -> TableRouteValue {
             leader_state: None,
             leader_down_since: None,
             write_route_policy: None,
+            ..Default::default()
         },
         RegionRoute {
             region: Region::new_test(RegionId::new(table_id, 3)),
@@ -91,6 +95,7 @@ fn prepare_table_route(table_id: u32) -> TableRouteValue {
             leader_state: None,
             leader_down_since: None,
             write_route_policy: None,
+            ..Default::default()
         },
     ])
 }
@@ -678,6 +683,7 @@ async fn test_on_update_metadata_add_columns() {
         leader_state: None,
         leader_down_since: None,
         write_route_policy: None,
+        ..Default::default()
     }];
     // Puts a value to table name key.
     ddl_context
@@ -847,6 +853,7 @@ async fn test_on_update_table_options() {
         leader_state: None,
         leader_down_since: None,
         write_route_policy: None,
+        ..Default::default()
     }];
     // Puts a value to table name key.
     ddl_context
@@ -1590,6 +1597,55 @@ async fn test_on_submit_alter_request_with_partial_success_retryable() {
         .unwrap_err();
     assert!(result.is_retry_later());
     assert!(!result.need_clean_poisons());
+}
+
+#[tokio::test]
+async fn test_alter_keeps_poison_after_partial_success() {
+    let (tx, _rx) = mpsc::channel(8);
+    // Only the first region succeeds. All regions fail on the next attempt.
+    let first = AtomicBool::new(true);
+    let handler = DatanodeWatcher::new(tx).with_handler(move |_, _| {
+        if first.swap(false, Ordering::Relaxed) {
+            return Ok(RegionResponse::new(0));
+        }
+        Err(Error::retry_later(
+            crate::error::UnexpectedSnafu {
+                err_msg: "region unavailable",
+            }
+            .build(),
+        ))
+    });
+    let mut ddl = new_ddl_context(Arc::new(MockDatanodeManager::new(handler)));
+    let table = test_create_table_task("foo", 1024);
+    create_physical_table_metadata(&ddl, table.table_info, prepare_table_route(1024)).await;
+    let mut procedure =
+        AlterTableProcedure::new(1024, test_alter_table_task("foo"), ddl.clone()).unwrap();
+    procedure.on_prepare().await.unwrap();
+    let checkpoint = procedure.dump().unwrap();
+    let id = ProcedureId::random();
+    let provider = MockContextProvider::default();
+    for _ in 0..2 {
+        let err = procedure
+            .submit_alter_region_requests(id, &provider)
+            .await
+            .unwrap_err();
+        assert!(err.is_retry_later());
+        assert!(!err.need_clean_poisons());
+    }
+
+    // Recovery resumes from the checkpoint taken before the first dispatch.
+    for retryable in [true, false] {
+        ddl.node_manager = Arc::new(MockDatanodeManager::new(AllFailureDatanodeHandler {
+            retryable,
+        }));
+        let mut recovered = AlterTableProcedure::from_json(&checkpoint, ddl.clone()).unwrap();
+        let err = recovered
+            .submit_alter_region_requests(id, &provider)
+            .await
+            .unwrap_err();
+        assert_eq!(retryable, err.is_retry_later());
+        assert!(!err.need_clean_poisons());
+    }
 }
 
 #[tokio::test]

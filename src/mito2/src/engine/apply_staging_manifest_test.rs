@@ -112,6 +112,7 @@ async fn test_apply_staging_manifest_preserves_metadata_aggr_evidence(
         .remap_manifests(RemapManifestsRequest {
             validate_only: false,
             use_remap_staging_blob: false,
+            split_phase: None,
             region_id: source,
             input_regions: vec![source],
             region_mapping: [(source, vec![target])].into_iter().collect(),
@@ -280,6 +281,7 @@ async fn test_apply_staging_manifest_sequence_domain_with_format(
         .remap_manifests(RemapManifestsRequest {
             validate_only: false,
             use_remap_staging_blob: false,
+            split_phase: None,
             region_id: source,
             input_regions: vec![source],
             region_mapping: [(source, vec![target])].into_iter().collect(),
@@ -513,6 +515,7 @@ async fn test_apply_staging_manifest_keeps_the_creator_row_sequence_proof() {
         .remap_manifests(RemapManifestsRequest {
             validate_only: false,
             use_remap_staging_blob: false,
+            split_phase: None,
             region_id: source,
             input_regions: vec![source],
             region_mapping: [(source, vec![target])].into_iter().collect(),
@@ -720,6 +723,7 @@ async fn test_apply_staging_manifest_mismatched_partition_expr_with_format(flat_
         .remap_manifests(RemapManifestsRequest {
             validate_only: false,
             use_remap_staging_blob: false,
+            split_phase: None,
             region_id,
             input_regions: vec![region_id],
             region_mapping: [(region_id, vec![region_id])].into_iter().collect(),
@@ -796,6 +800,7 @@ async fn test_apply_staging_manifest_success_with_format(flat_format: bool) {
         .remap_manifests(RemapManifestsRequest {
             validate_only: false,
             use_remap_staging_blob: false,
+            split_phase: None,
             region_id,
             input_regions: vec![region_id],
             region_mapping: [(region_id, vec![new_region_id_1, new_region_id_2])]
@@ -896,7 +901,7 @@ async fn test_apply_staging_manifest_success_with_format(flat_format: bool) {
     let staging_manifest = region.manifest_ctx.staging_manifest().await;
     assert!(staging_manifest.is_none());
     // The staging partition expr should be cleared.
-    assert!(region.manifest_ctx.staging_partition_info().is_none());
+    assert!(region.state_control().staging_partition_info().is_none());
     // The staging manifest directory should be empty.
     let staging_files = fs::read_dir(&staging_manifest_dir)
         .map(|entries| {
@@ -1085,6 +1090,7 @@ async fn test_apply_staging_manifest_change_edit_different_columns_fails_with_fo
         .remap_manifests(RemapManifestsRequest {
             validate_only: false,
             use_remap_staging_blob: false,
+            split_phase: None,
             region_id,
             input_regions: vec![region_id],
             region_mapping: [(region_id, vec![region_id])].into_iter().collect(),
@@ -1225,6 +1231,7 @@ async fn test_apply_staging_manifest_preserves_unflushed_memtable_with_format(fl
         .remap_manifests(RemapManifestsRequest {
             validate_only: false,
             use_remap_staging_blob: false,
+            split_phase: None,
             region_id,
             input_regions: vec![region_id],
             region_mapping: [(region_id, vec![region_id])].into_iter().collect(),
@@ -1324,6 +1331,7 @@ async fn test_split_preserves_partition_filtering(#[case] use_remap_staging_blob
         .remap_manifests(RemapManifestsRequest {
             validate_only: false,
             use_remap_staging_blob,
+            split_phase: None,
             region_id: source_region_id,
             input_regions: vec![source_region_id],
             region_mapping: [(
@@ -1608,6 +1616,7 @@ async fn test_merge_repartition_data_integrity() {
         .remap_manifests(RemapManifestsRequest {
             validate_only: false,
             use_remap_staging_blob: true,
+            split_phase: None,
             region_id: target_region_id,
             input_regions: vec![source_region_id_1, source_region_id_2],
             region_mapping: [
@@ -1766,6 +1775,7 @@ async fn test_apply_staging_manifest_retries_failed_commit(#[case] landed: bool)
         .remap_manifests(RemapManifestsRequest {
             validate_only: false,
             use_remap_staging_blob: false,
+            split_phase: None,
             region_id,
             input_regions: vec![region_id],
             region_mapping: [(region_id, vec![region_id])].into_iter().collect(),
@@ -1962,6 +1972,7 @@ async fn import_files(
                 .map(|(id, expr)| (*id, expr.to_string()))
                 .collect(),
             use_remap_staging_blob: true,
+            split_phase: None,
             validate_only: false,
         })
         .await

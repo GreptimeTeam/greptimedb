@@ -25,7 +25,7 @@ mod key_pages;
 mod metadata;
 #[cfg(test)]
 pub(crate) use histogram::tests::{TestHistogram, histogram_array};
-pub(crate) use metadata::{Group, PageReference};
+pub(crate) use metadata::{Group, HEADER_SIZE, PageReference, PartTailIndex};
 pub(crate) mod reader;
 #[cfg(test)]
 mod tests;

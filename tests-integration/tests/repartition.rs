@@ -19,7 +19,6 @@ use std::time::Duration;
 use client::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, OutputData};
 use common_error::root_source;
 use common_event_recorder::{PersistentEventContext, TriggerReason};
-use common_meta::key::table_name::TableNameKey;
 use common_meta::key::table_route::PhysicalTableRouteValue;
 use common_procedure::{ProcedureContext, ProcedureId, ProcedureWithId, watcher};
 use common_query::Output;
@@ -46,15 +45,15 @@ use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME, METRIC_DATA_REGION_GROUP,
 };
 use store_api::region_engine::RegionEngine;
-use store_api::storage::{RegionId, TableId};
+use store_api::storage::RegionId;
 use tests_integration::cluster::partition::{
     assert_partition_expression, check_partition_column_change, create_on_columns_test_table,
     query_partitions_sql, repartition_on_columns_sql, split_on_columns_sql,
 };
 use tests_integration::cluster::{GreptimeDbCluster, GreptimeDbClusterBuilder};
 use tests_integration::test_util::{
-    StorageType, execute_sql, get_test_store_config, setup_mysql_server_for_frontend_instance,
-    setup_pg_server_for_frontend_instance,
+    StorageType, execute_sql, get_table_id, get_test_store_config,
+    setup_mysql_server_for_frontend_instance, setup_pg_server_for_frontend_instance,
 };
 use tokio::sync::oneshot;
 
@@ -971,6 +970,151 @@ async fn test_repartition_append_count_memtable_file() {
     assert_append_count(instance, table, 100, 0).await;
     check_append_count_after_write(instance, table, 0).await;
     assert!(home_guard.path().is_dir());
+}
+
+#[rstest::rstest]
+#[case::metric(true)]
+#[case::mito(false)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_reconcile_split_preserves_column_order(#[case] metric: bool) {
+    use common_meta::reconciliation::ResolveStrategy;
+    use store_api::region_request::{AddColumn, AlterKind, RegionAlterRequest, RegionRequest};
+
+    let (cluster, _guard) = repartition_cluster("reconcile_split").await;
+    let fe = cluster.fe_instance();
+    let (source, new_id) = if metric {
+        execute_sql(
+            fe,
+            "CREATE TABLE phy (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING PRIMARY KEY)
+            PARTITION ON COLUMNS (host) (host < 'm', host >= 'm')
+            ENGINE=metric WITH (physical_metric_table='true')",
+        )
+        .await;
+        execute_sql(
+            fe,
+            "CREATE TABLE cpu (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING PRIMARY KEY)
+            ENGINE=metric WITH (on_physical_table='phy')",
+        )
+        .await;
+        ("host", 3)
+    } else {
+        execute_sql(fe, "CREATE TABLE phy (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING, rack STRING, PRIMARY KEY (rack, host))
+            PARTITION ON COLUMNS (host) (host < 'm', host >= 'm')
+            ENGINE=mito").await;
+        execute_sql(
+            fe,
+            "INSERT INTO phy VALUES (1,1,'a','west'), (2,2,'d','north'), (3,3,'z','east')",
+        )
+        .await;
+        ("val", 4)
+    };
+
+    let id = get_table_id(&cluster.metasrv, "phy").await;
+    let manager = cluster.metasrv.table_metadata_manager();
+    let routes = || async {
+        manager
+            .table_route_manager()
+            .get_physical_table_route(id)
+            .await
+            .unwrap()
+            .1
+            .region_routes
+    };
+    let engine = |node: u64| {
+        cluster.datanode_instances[&node]
+            .region_server()
+            .mito_engine()
+            .unwrap()
+    };
+    let initial = routes().await;
+    let region = &initial[1];
+    let leader = engine(region.leader_peer.as_ref().unwrap().id);
+    let metadata = leader.get_metadata(region.region.id).await.unwrap();
+
+    // Simulates an ALTER that reached only one physical region.
+    let mut column = metadata.column_by_name(source).unwrap().clone();
+    column.column_schema.name = "az".into();
+    column.column_id = new_id;
+    leader
+        .handle_request(
+            region.region.id,
+            RegionRequest::Alter(RegionAlterRequest {
+                kind: AlterKind::AddColumns {
+                    columns: vec![AddColumn {
+                        column_metadata: column,
+                        location: None,
+                    }],
+                },
+            }),
+        )
+        .await
+        .unwrap();
+    let expected = leader.get_metadata(region.region.id).await.unwrap();
+    let info = manager.table_info_manager().get(id).await.unwrap().unwrap();
+    let pid = cluster
+        .metasrv
+        .reconciliation_manager()
+        .reconcile_table(info.table_ref(), ResolveStrategy::UseLatest)
+        .await
+        .unwrap();
+    watcher::wait(
+        &mut cluster
+            .metasrv
+            .procedure_manager()
+            .procedure_watcher(pid)
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let assert_region_order = async |count: usize, added_tags: &[&str]| {
+        let current = routes().await;
+        assert_eq!(current.len(), count);
+        let mut columns = expected.column_metadatas.clone();
+        let mut primary_key = expected.primary_key.clone();
+        for (index, route) in current.into_iter().enumerate() {
+            let actual = engine(route.leader_peer.unwrap().id)
+                .get_metadata(route.region.id)
+                .await
+                .unwrap();
+            // Use the first region's new tag IDs and require every region to agree.
+            if index == 0 {
+                for name in added_tags {
+                    let tag = actual.column_by_name(name).unwrap_or_else(|| {
+                        panic!("missing tag {name} in region {}", route.region.id)
+                    });
+                    primary_key.push(tag.column_id);
+                    columns.push(tag.clone());
+                }
+            }
+            assert_eq!(actual.primary_key, primary_key);
+            assert_eq!(actual.column_metadatas, columns);
+        }
+    };
+    assert_region_order(2, &[]).await;
+    if metric {
+        execute_sql(fe, "ALTER TABLE cpu ADD COLUMN dc STRING PRIMARY KEY").await;
+        assert_region_order(2, &["dc"]).await;
+    }
+
+    execute_sql(fe, "ALTER TABLE phy SPLIT PARTITION (host < 'm') INTO (host < 'b', host >= 'b' AND host < 'm')").await;
+    if metric {
+        assert_region_order(3, &["dc"]).await;
+        execute_sql(
+            fe,
+            "CREATE TABLE disk (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING, rack STRING,
+             PRIMARY KEY (host, rack)) ENGINE=metric WITH (on_physical_table='phy')",
+        )
+        .await;
+        assert_region_order(3, &["dc", "rack"]).await;
+        execute_sql(fe, "ALTER TABLE cpu ADD COLUMN zone STRING PRIMARY KEY").await;
+        assert_region_order(3, &["dc", "rack", "zone"]).await;
+    } else {
+        assert_region_order(3, &[]).await;
+        execute_sql(fe, "ALTER TABLE phy ADD COLUMN dc DOUBLE").await;
+        let output = execute_sql(fe, "SELECT host, rack, val FROM phy ORDER BY host").await;
+        check_output_stream(output.data, "+------+-------+-----+\n| host | rack  | val |\n+------+-------+-----+\n| a    | west  | 1.0 |\n| d    | north | 2.0 |\n| z    | east  | 3.0 |\n+------+-------+-----+").await;
+    }
 }
 
 async fn repartition_cluster(name: &str) -> (GreptimeDbCluster, Arc<TempDir>) {
@@ -3025,21 +3169,6 @@ WHERE table_name = 'partition_table_id_metric_phy';",
         .await
         .unwrap();
     }
-}
-
-async fn get_table_id(metasrv: &Arc<Metasrv>, table_name: &str) -> TableId {
-    metasrv
-        .table_metadata_manager()
-        .table_name_manager()
-        .get(TableNameKey::new(
-            DEFAULT_CATALOG_NAME,
-            DEFAULT_SCHEMA_NAME,
-            table_name,
-        ))
-        .await
-        .unwrap()
-        .unwrap()
-        .table_id()
 }
 
 async fn trigger_table_gc(metasrv: &Arc<Metasrv>, table_name: &str) {

@@ -34,14 +34,13 @@ use crate::error::{
     RejectWriteInStagingSnafu, RejectWriteSnafu, Result, UnacknowledgedWriteSnafu,
     WorkerStoppedSnafu,
 };
-use crate::memtable::bulk::part::BulkPart;
 use crate::metrics;
 use crate::metrics::{
     WRITE_APPLY_BATCHES, WRITE_DRAIN_ELAPSED, WRITE_REJECT_TOTAL, WRITE_ROWS_TOTAL,
     WRITE_STAGE_ELAPSED, WRITE_STALL_TOTAL,
 };
 use crate::region::{LeaderState, MitoRegionRef, RegionOperation, RegionState, WriteAdmission};
-use crate::region_write_ctx::{RegionWriteCtx, WriteSource};
+use crate::region_write_ctx::{ConvertedPart, RegionWriteCtx, WriteSource};
 use crate::request::{
     SenderBulkRequest, SenderWriteRequest, WriteRequest, check_bulk_insert_batch,
 };
@@ -56,13 +55,13 @@ const MAX_CONVERSIONS: usize = 4;
 /// Each request still checks the directive and partition version before enqueueing.
 fn new_region_write_ctx(region: MitoRegionRef, lease_now: Option<u64>) -> Result<RegionWriteCtx> {
     let region_id = region.region_id;
-    let leader_deadline = region.manifest_ctx.leader_deadline.get();
+    let leader_deadline = region.state_control().leader_deadline();
     ensure!(
         lease_now.is_none_or(|now| now < leader_deadline),
         RegionLeaseExpiredSnafu { region_id }
     );
     ensure!(
-        !region.reject_all_writes_in_staging(),
+        !region.state_control().should_reject_writes_in_staging(),
         RejectWriteInStagingSnafu { region_id }
     );
     let mut ctx = RegionWriteCtx::new(
@@ -85,8 +84,12 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         bulk_requests: &mut Vec<SenderBulkRequest>,
         allow_stall: bool,
     ) {
-        self.submit_write_requests(write_requests, bulk_requests, allow_stall)
-            .await;
+        self.submit_write_requests(
+            write_requests,
+            bulk_requests,
+            WriteSubmission::Retry { allow_stall },
+        )
+        .await;
         self.drain_writes(DrainReason::Synchronous).await;
     }
 
@@ -102,7 +105,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             .into_iter()
             .filter_map(|region_id| self.regions.get_region(region_id))
             .collect();
-        self.submit_write_requests(write_requests, bulk_requests, true)
+        self.submit_write_requests(write_requests, bulk_requests, WriteSubmission::New)
             .await;
         self.apply_ready_writes().await;
         #[cfg(test)]
@@ -159,17 +162,53 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     /// Prepares the write requests and submits their WAL entries, in several appends if the log
     /// store asks for a size and the requests exceed it. The writes wait in flight until they are
     /// applied.
-    pub(crate) async fn submit_write_requests(
+    pub(super) async fn submit_write_requests(
         &mut self,
         write_requests: &mut Vec<SenderWriteRequest>,
         bulk_requests: &mut Vec<SenderBulkRequest>,
-        allow_stall: bool,
+        submission: WriteSubmission,
     ) {
         if write_requests.is_empty() && bulk_requests.is_empty() {
             return;
         }
 
-        let write_region_ids = write_region_ids(write_requests, bulk_requests);
+        // Check the queue once per region, even when a batch has many writes to the same region.
+        let mut write_region_ids = write_region_ids(write_requests, bulk_requests);
+        let num_regions = write_region_ids.len();
+        if self.request_queue.has_queued_requests() {
+            write_region_ids.retain(|id| match submission {
+                WriteSubmission::New => !self.request_queue.blocks_new_writes(*id),
+                WriteSubmission::Retry { .. } => !self.request_queue.has_drop(*id),
+            });
+        }
+        if write_region_ids.len() != num_regions {
+            for write in
+                write_requests.extract_if(.., |r| !write_region_ids.contains(&r.request.region_id))
+            {
+                write.sender.send(
+                    crate::error::RegionBusySnafu {
+                        region_id: write.request.region_id,
+                    }
+                    .fail(),
+                );
+            }
+            for bulk in bulk_requests.extract_if(.., |r| !write_region_ids.contains(&r.region_id)) {
+                bulk.sender.send(
+                    crate::error::RegionBusySnafu {
+                        region_id: bulk.region_id,
+                    }
+                    .fail(),
+                );
+            }
+            if write_region_ids.is_empty() {
+                return;
+            }
+        }
+
+        let allow_stall = match submission {
+            WriteSubmission::New => true,
+            WriteSubmission::Retry { allow_stall } => allow_stall,
+        };
 
         // Check region pressure before writes to match the global write buffer behavior.
         self.maybe_flush_worker();
@@ -416,7 +455,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             .stalled_requests
             .requests
             .keys()
-            .filter(|region_id| !pressure.stalled_region_ids.contains(region_id))
+            .filter(|region_id| {
+                !pressure.stalled_region_ids.contains(region_id)
+                    && !self.request_queue.has_drop(**region_id)
+            })
             .copied()
             .collect::<Vec<_>>();
 
@@ -425,8 +467,12 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // their own flush releases the pressure.
         for region_id in ready_region_ids {
             let (mut requests, mut bulk) = self.take_region_stalled_requests(&region_id);
-            self.submit_write_requests(&mut requests, &mut bulk, false)
-                .await;
+            self.submit_write_requests(
+                &mut requests,
+                &mut bulk,
+                WriteSubmission::Retry { allow_stall: false },
+            )
+            .await;
             self.apply_ready_writes().await;
         }
     }
@@ -487,6 +533,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         region_id: &RegionId,
         allow_stall: bool,
     ) {
+        if self.request_queue.has_drop(*region_id) {
+            return;
+        }
         let (mut requests, mut bulk) = self.take_region_stalled_requests(region_id);
         self.handle_write_requests(&mut requests, &mut bulk, allow_stall)
             .await;
@@ -501,33 +550,6 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         self.stalling_count
             .sub((requests.len() + bulk.len()) as i64);
         (requests, bulk)
-    }
-
-    /// Processes same-batch writes for a region before handling its edit-completion notification.
-    ///
-    /// The worker dispatch loop handles background notifications before the current batch's write
-    /// buffer. Without this step, writes that arrived during edit N could be classified only after
-    /// edit N+1 is started, placing them behind that next edit.
-    pub(crate) async fn handle_buffered_region_write_requests(
-        &mut self,
-        region_id: &RegionId,
-        write_requests: &mut Vec<SenderWriteRequest>,
-        bulk_requests: &mut Vec<SenderBulkRequest>,
-    ) {
-        let mut current_region_write_requests = write_requests
-            .extract_if(.., |r| r.request.region_id == *region_id)
-            .collect::<Vec<_>>();
-
-        let mut current_region_bulk_requests = bulk_requests
-            .extract_if(.., |r| r.region_id == *region_id)
-            .collect::<Vec<_>>();
-
-        self.handle_write_requests(
-            &mut current_region_write_requests,
-            &mut current_region_bulk_requests,
-            true,
-        )
-        .await;
     }
 }
 
@@ -563,7 +585,7 @@ impl<S> RegionWorkerLoop<S> {
             let region_id = sender_req.request.region_id;
 
             // If region is waiting for alteration, add requests to pending writes.
-            if self.flush_scheduler.has_pending_ddls(region_id) {
+            if self.flush_scheduler.has_ddl_waiters(region_id) {
                 // TODO(yingwen): consider adding some metrics for this.
                 // Safety: The region has pending ddls.
                 self.flush_scheduler
@@ -630,7 +652,7 @@ impl<S> RegionWorkerLoop<S> {
             else {
                 continue;
             };
-            if region.reject_all_writes_in_staging() {
+            if region.state_control().should_reject_writes_in_staging() {
                 sender_req
                     .sender
                     .send(RejectWriteInStagingSnafu { region_id }.fail());
@@ -730,7 +752,7 @@ impl<S> RegionWorkerLoop<S> {
         for mut bulk_req in requests.drain(..) {
             let region_id = bulk_req.region_id;
             // If region is waiting for alteration, add requests to pending writes.
-            if self.flush_scheduler.has_pending_ddls(region_id) {
+            if self.flush_scheduler.has_ddl_waiters(region_id) {
                 // Safety: The region has pending ddls.
                 self.flush_scheduler.add_bulk_request_to_pending(bulk_req);
                 continue;
@@ -789,7 +811,7 @@ impl<S> RegionWorkerLoop<S> {
             let Some(region) = self.regions.get_region_or(region_id, &mut bulk_req.sender) else {
                 continue;
             };
-            if region.reject_all_writes_in_staging() {
+            if region.state_control().should_reject_writes_in_staging() {
                 bulk_req
                     .sender
                     .send(RejectWriteInStagingSnafu { region_id }.fail());
@@ -869,7 +891,7 @@ impl<S> RegionWorkerLoop<S> {
         for (region_id, region_ctx) in region_ctxs.iter_mut() {
             // A Leader grant may have extended the deadline while the write was in flight.
             let expired = region_ctx.lease.as_ref().is_some_and(|(region, deadline)| {
-                now >= *deadline && now >= region.manifest_ctx.leader_deadline.get()
+                now >= *deadline && now >= region.state_control().leader_deadline()
             });
             if !expired || region_ctx.is_failed() {
                 continue;
@@ -919,6 +941,12 @@ impl<S> RegionWorkerLoop<S> {
             self.listener.on_write_stall();
         }
     }
+}
+
+/// A stalled write was admitted before a later truncate and may still run ahead of it.
+pub(super) enum WriteSubmission {
+    New,
+    Retry { allow_stall: bool },
 }
 
 /// Why a worker waits for its writes in flight, as a metric label.
@@ -973,7 +1001,7 @@ enum Conversion {
 }
 
 /// Converted mutations of the contexts of a write.
-type ConvertedParts = Vec<(RegionId, Vec<Result<(BulkPart, bool)>>)>;
+type ConvertedParts = Vec<(RegionId, Vec<ConvertedPart>)>;
 
 impl InFlightWrite {
     /// Starts to convert the rows that [RegionWriteCtx::start_conversion] allows. Returns whether

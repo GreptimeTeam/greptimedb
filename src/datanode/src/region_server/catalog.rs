@@ -33,7 +33,7 @@ use snafu::{OptionExt, ResultExt};
 use store_api::compaction_progress::CompactionProgressEntry;
 use store_api::compaction_task::CompactionTaskEntry;
 use store_api::region_info::RegionInfoEntry;
-use store_api::sst_entry::{ManifestSstEntry, PuffinIndexMetaEntry, StorageSstEntry};
+use store_api::sst_entry::{IndexMetaEntry, ManifestSstEntry, StorageSstEntry};
 use store_api::storage::{RegionId, ReplicaRequirement};
 
 use crate::error::{DataFusionSnafu, ListStorageSstsSnafu, Result, UnexpectedSnafu};
@@ -71,7 +71,7 @@ impl InternalTableKind {
         if name.eq_ignore_ascii_case(StorageSstEntry::reserved_table_name_for_inspection()) {
             return Some(Self::InspectSstStorage);
         }
-        if name.eq_ignore_ascii_case(PuffinIndexMetaEntry::reserved_table_name_for_inspection()) {
+        if name.eq_ignore_ascii_case(IndexMetaEntry::reserved_table_name_for_inspection()) {
             return Some(Self::InspectSstIndexMeta);
         }
         if name.eq_ignore_ascii_case(RegionInfoEntry::reserved_table_name_for_inspection()) {
@@ -168,8 +168,8 @@ impl RegionServer {
         };
 
         let entries = mito.all_index_metas().await;
-        let schema = PuffinIndexMetaEntry::schema().arrow_schema().clone();
-        let batch = PuffinIndexMetaEntry::to_record_batch(&entries)
+        let schema = IndexMetaEntry::schema().arrow_schema().clone();
+        let batch = IndexMetaEntry::to_record_batch(&entries)
             .map_err(DataFusionError::from)
             .context(DataFusionSnafu)?;
 

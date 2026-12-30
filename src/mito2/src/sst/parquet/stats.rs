@@ -34,7 +34,7 @@ use store_api::storage::ColumnId;
 use crate::sst::parquet::JSON2_NAN_FREE_KEY;
 use crate::sst::parquet::flat_format::FlatReadFormat;
 use crate::sst::parquet::format::{StatValues, leaf_null_counts, leaf_values_by_type};
-use crate::sst::parquet::json_leaf::{JsonLeafBinding, JsonLeafBindings};
+use crate::sst::parquet::json_leaf::{JsonFilterBinding, JsonLeafBindings};
 
 /// Statistics for pruning row groups.
 pub(crate) struct RowGroupPruningStats<'a, T> {
@@ -107,7 +107,7 @@ impl<'a, T: Borrow<RowGroupMetaData>> RowGroupPruningStats<'a, T> {
     }
 
     /// Returns the binding for a rewritten internal column name.
-    fn binding(&self, name: &str) -> Option<&JsonLeafBinding> {
+    fn binding(&self, name: &str) -> Option<&JsonFilterBinding> {
         self.bindings?.by_name(name)
     }
 
@@ -204,8 +204,9 @@ impl<'a, T: Borrow<RowGroupMetaData>> RowGroupPruningStats<'a, T> {
 
 impl<T: Borrow<RowGroupMetaData>> RowGroupPruningStats<'_, T> {
     /// Parquet min/max can omit NaNs, which participate in DataFusion's float ordering.
-    fn json_leaf_values(&self, binding: &JsonLeafBinding, is_min: bool) -> Option<ArrayRef> {
+    fn json_leaf_values(&self, binding: &JsonFilterBinding, is_min: bool) -> Option<ArrayRef> {
         let data_type = binding.leaf_type();
+        let leaf_index = binding.leaf_index()?;
         if matches!(data_type, ArrowDataType::Float32 | ArrowDataType::Float64)
             && self.json2_nan_free.is_none()
         {
@@ -218,7 +219,7 @@ impl<T: Borrow<RowGroupMetaData>> RowGroupPruningStats<'_, T> {
                         return None;
                     }
                     let Statistics::Float(stats) =
-                        group.borrow().column(binding.leaf_index()).statistics()?
+                        group.borrow().column(leaf_index).statistics()?
                     else {
                         return None;
                     };
@@ -236,7 +237,7 @@ impl<T: Borrow<RowGroupMetaData>> RowGroupPruningStats<'_, T> {
                         return None;
                     }
                     let Statistics::Double(stats) =
-                        group.borrow().column(binding.leaf_index()).statistics()?
+                        group.borrow().column(leaf_index).statistics()?
                     else {
                         return None;
                     };
@@ -248,7 +249,7 @@ impl<T: Borrow<RowGroupMetaData>> RowGroupPruningStats<'_, T> {
                     value.copied().filter(|value| !value.is_nan())
                 }),
             ))),
-            _ => leaf_values_by_type(self.row_groups, data_type, binding.leaf_index(), is_min),
+            _ => leaf_values_by_type(self.row_groups, data_type, leaf_index, is_min),
         }
     }
 
@@ -302,7 +303,7 @@ impl<T: Borrow<RowGroupMetaData>> PruningStatistics for RowGroupPruningStats<'_,
 
     fn null_counts(&self, column: &Column) -> Option<ArrayRef> {
         if let Some(binding) = self.binding(&column.name) {
-            return leaf_null_counts(self.row_groups, binding.leaf_index());
+            return leaf_null_counts(self.row_groups, binding.leaf_index()?);
         }
         let column_id = self.column_id_to_prune(&column.name)?;
         match self.read_format.null_counts(self.row_groups, column_id) {
@@ -610,13 +611,15 @@ mod tests {
                         .unwrap()
                 })
                 .collect::<Vec<_>>();
-            let binding = JsonLeafBinding {
+            let binding = JsonFilterBinding {
                 synthetic_name: "f".to_string(),
                 root_column_name: "j".to_string(),
                 root_column_id: 0,
                 path: vec!["f".to_string()],
-                leaf_index: 0,
                 leaf_type: data_type.clone(),
+                source: crate::sst::parquet::json_leaf::JsonFilterSource::Materialized {
+                    leaf_index: 0,
+                },
             };
             let mut stats = RowGroupPruningStats::new(&groups, &read_format, None, false);
             for evidence in [None, Some(&b"011"[..]), Some(&b"111"[..])] {

@@ -31,7 +31,7 @@ use datatypes::schema::SchemaRef;
 use store_api::compaction_progress::CompactionProgressEntry;
 use store_api::compaction_task::CompactionTaskEntry;
 use store_api::region_info::RegionInfoEntry;
-use store_api::sst_entry::{ManifestSstEntry, PuffinIndexMetaEntry, StorageSstEntry};
+use store_api::sst_entry::{IndexMetaEntry, ManifestSstEntry, StorageSstEntry};
 use store_api::storage::ScanRequest;
 
 use crate::error::Error;
@@ -125,7 +125,7 @@ impl DatanodeInspectRequest {
             }
             DatanodeInspectKind::SstManifest => ManifestSstEntry::build_plan(self.scan),
             DatanodeInspectKind::SstStorage => StorageSstEntry::build_plan(self.scan),
-            DatanodeInspectKind::SstIndexMeta => PuffinIndexMetaEntry::build_plan(self.scan),
+            DatanodeInspectKind::SstIndexMeta => IndexMetaEntry::build_plan(self.scan),
             DatanodeInspectKind::RegionInfo => RegionInfoEntry::build_plan(self.scan),
         }
     }
