@@ -26,7 +26,7 @@ use std::cell::OnceCell;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::Instant;
 
 use common_base::hash::partition_expr_version;
@@ -61,7 +61,7 @@ use tokio_util::sync::CancellationToken;
 pub use utils::*;
 
 use crate::access_layer::AccessLayerRef;
-use crate::compaction::{CompactionGuard, CompactionStateRef, progress};
+use crate::compaction::{CompactionStateRef, progress};
 use crate::engine::region_hook::{PendingManifestHook, RegionHookRef};
 use crate::error::{
     CatchupAbandonedSnafu, CompactionCancelledSnafu, EndStagingSnafu, Error,
@@ -319,7 +319,7 @@ pub(crate) struct SplitExport {
     pub(crate) targets: HashMap<RegionId, PartitionExpr>,
     started_at: Instant,
     /// The staging session in which the delta must run.
-    staging_session: u64,
+    staging_session_id: u64,
     /// The exported manifest and the paths of its blobs, set once every blob is staged.
     base: OnceLock<(Arc<RegionManifest>, HashMap<RegionId, String>)>,
     /// The paths of the staged delta, locked while it runs. They answer a retry after a lost reply
@@ -327,12 +327,41 @@ pub(crate) struct SplitExport {
     pub(crate) delta_paths: Arc<tokio::sync::Mutex<Option<HashMap<RegionId, String>>>>,
 }
 
-/// Outcome of [MitoRegion::begin_split_export].
+/// Outcome of [RegionStateControl::begin_split_export].
 pub(crate) enum SplitBase {
     Started(Arc<SplitExport>),
     /// The targets already have a base at these paths. They may have imported it, so a retry after
     /// a lost reply must not stage another.
     Exported(HashMap<RegionId, String>),
+}
+
+impl SplitExport {
+    fn new(targets: HashMap<RegionId, PartitionExpr>, staging_session_id: u64) -> Self {
+        Self {
+            targets,
+            started_at: Instant::now(),
+            staging_session_id,
+            base: OnceLock::new(),
+            delta_paths: Default::default(),
+        }
+    }
+
+    fn matches(&self, targets: &HashMap<RegionId, PartitionExpr>, staging_session_id: u64) -> bool {
+        self.targets == *targets && self.staging_session_id == staging_session_id
+    }
+
+    /// A retry reuses the first completed base, which the targets may have imported.
+    fn record_base(&self, manifest: Arc<RegionManifest>, paths: HashMap<RegionId, String>) {
+        self.base.get_or_init(|| (manifest, paths));
+    }
+
+    fn base_paths(&self) -> Option<&HashMap<RegionId, String>> {
+        self.base.get().map(|(_, paths)| paths)
+    }
+
+    fn base_manifest(&self) -> Option<Arc<RegionManifest>> {
+        self.base.get().map(|(manifest, _)| manifest.clone())
+    }
 }
 
 impl StagingCommitOutcome {
@@ -661,163 +690,6 @@ impl MitoRegion {
     /// Returns whether the region is in staging mode.
     pub(crate) fn is_staging(&self) -> bool {
         self.state() == RegionState::Leader(LeaderState::STAGING)
-    }
-
-    /// Identifies the staging session on this instance, even without a partition directive.
-    pub(crate) fn staging_session(&self) -> Option<u64> {
-        let fence = self.state_control().promotion_fence.lock().unwrap();
-        (matches!(
-            self.state().admission(self.region_id, RegionAction::Remap),
-            Admission::Proceed
-        ) && !fence.stopped)
-            .then_some(fence.staging_session)
-    }
-
-    /// Starts the base of a split export if the region can run one. The region holds `guard` and
-    /// starts no checkpoint until the base fails, the region closes, or it receives a Leader lease
-    /// sent after this call. Such a lease means that the split was abandoned: a source being split
-    /// is granted StagingLeader.
-    ///
-    /// Replaces an export for other targets. An earlier split can have left it: a table runs one
-    /// repartition at a time, and the staging route of the new split holds back the lease that would
-    /// end it. A delayed request of the earlier split can replace the new export in the same way. A
-    /// delta fails if it then finds no completed base for its own targets.
-    pub(crate) fn begin_split_export(
-        &self,
-        targets: HashMap<RegionId, PartitionExpr>,
-        guard: CompactionGuard,
-    ) -> Result<SplitBase> {
-        let region_id = self.region_id;
-        let mut fence = self.state_control().promotion_fence.lock().unwrap();
-        ensure!(
-            self.can_export_split_base(&fence),
-            RegionBusySnafu { region_id }
-        );
-        let staging_session = fence.staging_session + 1;
-        if let Some((export, _)) = &fence.split_export
-            && export.targets == targets
-            && export.staging_session == staging_session
-        {
-            let (_, paths) = export.base.get().context(RegionBusySnafu { region_id })?;
-            return Ok(SplitBase::Exported(paths.clone()));
-        }
-        // Set before `started_at` is taken, so that a lease sent after it finds the export and no
-        // checkpoint is published in between.
-        let paused = &self.state_control().checkpoints_paused;
-        paused.store(true, Ordering::Release);
-        let export = Arc::new(SplitExport {
-            targets,
-            started_at: Instant::now(),
-            staging_session,
-            base: OnceLock::new(),
-            delta_paths: Default::default(),
-        });
-        let replaced = fence.split_export.replace((export.clone(), guard));
-        drop(fence);
-        drop(replaced);
-        Ok(SplitBase::Started(export))
-    }
-
-    /// Returns the checkpoint barrier of `manager` for the base of `export`. Fails if that base can
-    /// no longer complete, because checkpoints may then run again and must not be cancelled.
-    pub(crate) fn split_checkpoint_barrier(
-        &self,
-        export: &Arc<SplitExport>,
-        manager: &RegionManifestManager,
-    ) -> Result<impl Future<Output = ()> + Send + use<>> {
-        // Held until the barrier exists, so that no lease ends the export in between.
-        let _fence = self.lock_split_base(export)?;
-        Ok(manager.checkpoint_barrier())
-    }
-
-    /// Fails if the base of `export` can no longer complete.
-    pub(crate) fn ensure_split_base(&self, export: &Arc<SplitExport>) -> Result<()> {
-        self.lock_split_base(export).map(drop)
-    }
-
-    /// Returns the fence if the base of `export` can still complete.
-    fn lock_split_base(&self, export: &Arc<SplitExport>) -> Result<MutexGuard<'_, PromotionFence>> {
-        let fence = self.state_control().promotion_fence.lock().unwrap();
-        ensure!(
-            self.can_export_split_base(&fence)
-                && fence.staging_session + 1 == export.staging_session
-                && fence.is_current_split_export(export),
-            RegionBusySnafu {
-                region_id: self.region_id
-            }
-        );
-        Ok(fence)
-    }
-
-    /// Completes the base, unless the region left the state in which `base` was taken.
-    pub(crate) fn finish_split_base(
-        &self,
-        export: &Arc<SplitExport>,
-        base: Arc<RegionManifest>,
-        paths: HashMap<RegionId, String>,
-    ) -> Result<()> {
-        let _fence = self.lock_split_base(export)?;
-        export.base.get_or_init(|| (base, paths));
-        Ok(())
-    }
-
-    /// Ends a split export whose base failed, so that compaction resumes and a retry can start.
-    pub(crate) fn abandon_split_export(&self, export: &Arc<SplitExport>) {
-        self.state_control()
-            .end_split_export(|current| Arc::ptr_eq(current, export));
-    }
-
-    /// Returns the export whose delta may run in the current staging session, with its base. Fails
-    /// without a valid lease, because the region may then have moved to another node.
-    pub(crate) fn split_export_for_delta(
-        &self,
-        targets: &HashMap<RegionId, PartitionExpr>,
-    ) -> Result<(Arc<SplitExport>, Arc<RegionManifest>)> {
-        ensure!(
-            self.state_control().has_valid_leader_lease(),
-            RegionBusySnafu {
-                region_id: self.region_id
-            }
-        );
-        // Writes accepted after the delta would miss the targets.
-        ensure!(
-            self.state_control().should_reject_writes_in_staging(),
-            InvalidRequestSnafu {
-                region_id: self.region_id,
-                reason: "A split delta requires a staging region that rejects all writes",
-            }
-        );
-        let fence = self.state_control().promotion_fence.lock().unwrap();
-        fence
-            .split_export
-            .as_ref()
-            .filter(|(export, _)| {
-                !fence.stopped
-                    && export.targets == *targets
-                    && export.staging_session == fence.staging_session
-            })
-            .and_then(|(export, _)| Some((export.clone(), export.base.get()?.0.clone())))
-            .context(InvalidRequestSnafu {
-                region_id: self.region_id,
-                reason: "No split base was exported for this staging session",
-            })
-    }
-
-    /// Returns whether the region is still in the staging session of `export`, which keeps rejecting
-    /// writes, and no lease ended the export or ran out.
-    pub(crate) fn can_finish_split_delta(&self, export: &Arc<SplitExport>) -> bool {
-        let fence = self.state_control().promotion_fence.lock().unwrap();
-        self.is_staging()
-            && !fence.stopped
-            && fence.staging_session == export.staging_session
-            && fence.is_current_split_export(export)
-            && self.state_control().has_valid_leader_lease()
-    }
-
-    fn can_export_split_base(&self, fence: &PromotionFence) -> bool {
-        !fence.stopped
-            && self.state() == RegionState::Leader(LeaderState::NORMAL)
-            && self.state_control().has_valid_leader_lease()
     }
 
     /// Returns whether background flush triggers must skip the region: a staging region keeps
@@ -3010,48 +2882,6 @@ impl ManifestContext {
 }
 
 pub(crate) type ManifestContextRef = Arc<ManifestContext>;
-
-/// The state that decides whether a promotion to Leader applies.
-#[derive(Debug)]
-struct PromotionFence {
-    /// When the region last began a downgrade. A promotion issued before it does not apply.
-    ///
-    /// It starts at creation time, so promotions issued before the region was opened or reopened
-    /// do not apply. A context that replaces this one after a close or reopen is created after
-    /// its last downgrade began. A reloaded one is created while this one is still registered, so
-    /// it raises the time when it replaces this one.
-    downgrade_started_at: Instant,
-    /// When the region last began entering staging. A promotion issued before it does not apply:
-    /// metasrv marks the route staging before it asks the region to enter staging, so a Leader
-    /// lease from an earlier heartbeat may predate the staging route and would end staging.
-    staging_started_at: Instant,
-    /// Identifies each staging entry even if the clock has not advanced. A direct promotion to
-    /// StagingLeader starts a new session without changing the heartbeat fence above.
-    staging_session: u64,
-    /// The split export in progress, with the guard that pauses compaction for it.
-    split_export: Option<(Arc<SplitExport>, CompactionGuard)>,
-    /// Whether another writer advanced the manifest, so this instance stays a Follower until a
-    /// reload replaces it.
-    reload_pending: bool,
-    /// Whether a catchup runs on this instance. Until it ends, a Leader lease does not promote
-    /// the region: only the catchup's own promotion does.
-    catching_up: bool,
-    /// Whether the region was stopped (closed, dropped or its worker cleaned up), so no promotion
-    /// applies. The manifest manager also knows it, but a promotion decides under this lock only.
-    stopped: bool,
-    /// The candidate lease id of the catchup that last promoted the region;
-    /// [RegionStateControl::begin_catchup] reads it only while the region awaits that promotion's
-    /// Leader lease.
-    promotion_candidate_lease_id: Option<u64>,
-}
-
-impl PromotionFence {
-    fn is_current_split_export(&self, export: &Arc<SplitExport>) -> bool {
-        self.split_export
-            .as_ref()
-            .is_some_and(|(current, _)| Arc::ptr_eq(current, export))
-    }
-}
 
 /// Regions indexed by ids.
 #[derive(Debug, Default)]
