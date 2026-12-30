@@ -1566,13 +1566,22 @@ mod tests {
         let store_key_prefix = uuid::Uuid::new_v4().to_string();
         let lock_id = 28323;
         let other_lock_id = 28324;
-        let timeout = Duration::from_secs(10);
+        let candidate_lease_ttl = Duration::from_secs(10);
+        let meta_lease_ttl = Duration::from_secs(10);
+        let execution_timeout = Duration::from_secs(10);
+        // Keep both sessions alive so idle timeout cannot hide a leaked lock.
+        let idle_session_timeout = Duration::ZERO;
+        let statement_timeout = Duration::from_secs(10);
         let mut elections = Vec::new();
         for leader_value in ["leader", "follower"] {
-            // Keep both sessions alive so idle timeout cannot hide a leaked lock.
-            let client = create_postgres_client(Some(table_name), timeout, Duration::ZERO, timeout)
-                .await
-                .unwrap();
+            let client = create_postgres_client(
+                Some(table_name),
+                execution_timeout,
+                idle_session_timeout,
+                statement_timeout,
+            )
+            .await
+            .unwrap();
             let (tx, _) = broadcast::channel(100);
             elections.push(PgElection {
                 leader_value: leader_value.to_string(),
@@ -1582,8 +1591,8 @@ mod tests {
                 leader_infancy: AtomicBool::new(false),
                 leader_watcher: tx,
                 store_key_prefix: store_key_prefix.clone(),
-                candidate_lease_ttl: timeout,
-                meta_lease_ttl: timeout,
+                candidate_lease_ttl,
+                meta_lease_ttl,
                 sql_set: ElectionSqlFactory::new(lock_id, None, table_name).build(),
             });
         }
