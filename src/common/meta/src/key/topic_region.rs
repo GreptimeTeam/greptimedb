@@ -24,7 +24,7 @@ use table::metadata::TableId;
 use crate::error::{Error, InvalidMetadataSnafu, Result};
 use crate::key::{MetadataKey, MetadataValue, TOPIC_REGION_PATTERN, TOPIC_REGION_PREFIX};
 use crate::kv_backend::KvBackendRef;
-use crate::kv_backend::txn::{Txn, TxnOp};
+use crate::kv_backend::txn::{Compare, CompareOp, Txn, TxnOp};
 use crate::rpc::KeyValue;
 use crate::rpc::store::{
     BatchDeleteRequest, BatchGetRequest, BatchPutRequest, PutRequest, RangeRequest,
@@ -259,6 +259,26 @@ impl TopicRegionManager {
         };
         self.kv_backend.batch_put(req).await?;
         Ok(())
+    }
+
+    /// Overwrites the values of existing keys in one transaction. Writes nothing and returns
+    /// `false` if any key is absent, so a key deleted by a concurrent DDL is not recreated.
+    pub async fn batch_update_existing(
+        &self,
+        values: &[(TopicRegionKey<'_>, TopicRegionValue)],
+    ) -> Result<bool> {
+        let mut compares = Vec::with_capacity(values.len());
+        let mut puts = Vec::with_capacity(values.len());
+        for (key, value) in values {
+            let raw_key = key.to_bytes();
+            compares.push(Compare::with_value_not_exists(
+                raw_key.clone(),
+                CompareOp::NotEqual,
+            ));
+            puts.push(TxnOp::Put(raw_key, value.try_as_raw_value()?));
+        }
+        let txn = Txn::new().when(compares).and_then(puts);
+        Ok(self.kv_backend.txn(txn).await?.succeeded)
     }
 
     /// Build a create topic region mapping transaction. It only executes while the primary keys comparing successes.
