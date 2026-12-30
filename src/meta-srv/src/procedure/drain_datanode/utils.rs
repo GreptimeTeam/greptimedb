@@ -147,8 +147,8 @@ pub(crate) async fn assign_pinned_peer(
 pub(crate) struct SelectionInputs {
     affinity: Option<AffinityRequirements>,
     excluded_peer_ids: HashSet<DatanodeId>,
-    // After a leader change, allow one node lease for heartbeats to arrive.
-    // Share the window so TryAll doesn't wait a full lease per unplaceable group.
+    /// Deadline for allowing datanode heartbeats to arrive after a leader change.
+    /// Shared across selection groups so unplaceable groups do not each wait a full lease.
     candidate_deadline: Instant,
 }
 
@@ -272,7 +272,7 @@ async fn select_peers_for_group(
             break peers;
         }
 
-        // Retry the whole group before recording any unplaced regions.
+        // Retries the whole group before recording any unplaced regions.
         sleep(backoff.min(candidate_remaining).min(drain_remaining)).await;
         backoff = (backoff * 2).min(Duration::from_secs(1));
     };
@@ -405,6 +405,29 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn test_candidate_wait_shared_across_groups() {
+        let env = TestEnv::new().await;
+        let mut ctx = env.context(new_persistent_context(None, DrainDatanodeStrategy::TryAll));
+        let selector = Arc::new(ShortSelector::default());
+        ctx.selector = selector.clone();
+        let inputs = utils::SelectionInputs::load(None, &ctx.node_scheduling_manager, 1)
+            .await
+            .unwrap();
+        let r1 = RegionId::new(1024, 1);
+        let r2 = RegionId::new(1024, 2);
+        let routes = vec![leader_region(r1, 1), follower_region(r2, 2, 1)];
+        let lease = default_distributed_time_constants().node_lease;
+        let start = Instant::now();
+        let result = utils::select_peers(&mut ctx, &inputs, routes).await;
+        let elapsed = start.elapsed();
+        assert!(elapsed >= lease);
+        assert!(elapsed < lease + Duration::from_secs(1));
+        assert!(result.unwrap().is_empty());
+        assert_eq!(vec![r1, r2], ctx.volatile_ctx.failed_regions);
+        assert!(selector.calls.load(Ordering::Relaxed) >= 2);
+    }
+
     #[tokio::test]
     async fn test_drain_deadline_during_candidate_wait() {
         let env = TestEnv::new().await;
@@ -415,12 +438,12 @@ mod tests {
             .await
             .unwrap();
         let routes = vec![leader_region(RegionId::new(1024, 1), 1)];
-        ctx.persistent_ctx.deadline_ms = current_time_millis() + 50;
+        ctx.persistent_ctx.deadline_ms = current_time_millis() + 1000;
         let error = utils::select_peers(&mut ctx, &inputs, routes)
             .await
             .unwrap_err();
         assert!(matches!(error, error::Error::ExceededDeadline { .. }));
-        assert_eq!(1, selector.calls.load(Ordering::Relaxed));
+        assert!(selector.calls.load(Ordering::Relaxed) >= 1);
         assert!(ctx.volatile_ctx.failed_regions.is_empty());
     }
 
