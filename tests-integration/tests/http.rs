@@ -21399,6 +21399,20 @@ pub async fn test_elasticsearch_logs(store_type: StorageType) {
 
     let client = TestClient::new(app).await;
 
+    // Official clients run a product check on the root response before any other request.
+    let res = client.get("/v1/elasticsearch/").send().await;
+    assert_eq!(StatusCode::OK, res.status());
+    assert_eq!(
+        res.headers().get("x-elastic-product").unwrap(),
+        "Elasticsearch"
+    );
+    let root = res.json::<Value>().await;
+    assert_eq!(root["tagline"], "You Know, for Search");
+    assert_eq!(root["version"]["build_flavor"], "default");
+    for field in ["name", "cluster_name", "cluster_uuid"] {
+        assert!(root[field].is_string(), "{field}");
+    }
+
     let body = r#"
         {"create":{"_index":"test","_id":"1"}}
         {"foo":"foo_value1", "bar":"value1"}

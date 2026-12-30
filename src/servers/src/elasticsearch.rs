@@ -70,13 +70,27 @@ static ELASTICSEARCH_HEADERS: Lazy<HeaderMap> = Lazy::new(|| {
 // The fake version of Elasticsearch and used for `_version` API.
 const ELASTICSEARCH_VERSION: &str = "8.16.0";
 
-// Return fake response for Elasticsearch ping request.
+/// Fake response for the Elasticsearch root (`GET /`) request, in the shape Elasticsearch
+/// 8.16 returns. The Java clients parse every field and fail on a missing one; 7.0–7.13
+/// clients also accept the server only when `tagline` and `build_flavor` match.
 #[axum_macros::debug_handler]
 pub async fn handle_get_version() -> impl IntoResponse {
     let body = serde_json::json!({
+        "name": "greptimedb",
+        "cluster_name": "greptimedb",
+        "cluster_uuid": "_na_",
         "version": {
-            "number": ELASTICSEARCH_VERSION
-        }
+            "number": ELASTICSEARCH_VERSION,
+            "build_flavor": "default",
+            "build_type": "tar",
+            "build_hash": "unknown",
+            "build_date": "2024-11-08T10:05:56.292914697Z",
+            "build_snapshot": false,
+            "lucene_version": "9.12.0",
+            "minimum_wire_compatibility_version": "7.17.0",
+            "minimum_index_compatibility_version": "7.0.0"
+        },
+        "tagline": "You Know, for Search"
     });
     (StatusCode::OK, elasticsearch_headers(), axum::Json(body))
 }
