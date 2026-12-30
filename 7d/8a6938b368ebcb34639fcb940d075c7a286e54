@@ -1,0 +1,39 @@
+.github/workflows/agent-observability.yml
+  s_2eb14a32105e6c::t_331544c08c137f 26,30,34,36-37,69,85,119,124
+.github/workflows/general-logs.yml
+  s_2eb14a32105e6c::t_6e880c11bc70f0 3,6-7,9-10,18,63-70,191
+.github/workflows/logbench-hdfs.yml
+  s_2eb14a32105e6c::t_96463b7b07bd0a 1-61
+.github/workflows/logbench.yml
+  s_2eb14a32105e6c::t_a43edb6b3e05e0 1-61
+.github/workflows/searchbench.yml
+  s_c46c7c7f917381::t_af71fa62dd6a92 1-61
+.github/workflows/tracesbench.yml
+  s_2eb14a32105e6c::t_d2acd38fbc1dc4 26,45,47-48,51,72,102,127,132,591
+.github/workflows/vmbench-long-range.yml
+  s_2eb14a32105e6c::t_0e4000ad41a384 38,40-41,126
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "7d8a6938b368ebcb34639fcb940d075c7a286e54",
+  "prompts": {},
+  "sessions": {
+    "s_2eb14a32105e6c": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2994e-ec98-7e91-8fed-37805abbc76b",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    },
+    "s_c46c7c7f917381": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2bb49-02de-79f3-a7d9-13d226c38c38",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
