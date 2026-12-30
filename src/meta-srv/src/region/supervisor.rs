@@ -298,7 +298,9 @@ pub enum RegionSupervisorSelector {
 pub struct RegionSupervisor {
     /// Used to detect the failure of regions.
     failure_detector: RegionFailureDetector,
-    /// Tracks the number of failovers for each region.
+    /// The number of failover migrations submitted for each region in this leader term.
+    /// The next failover migration of the region times out after
+    /// `DEFAULT_REGION_MIGRATION_TIMEOUT * (count + 1)`.
     failover_counts: HashMap<DetectingRegion, u32>,
     /// Receives [Event]s.
     receiver: Receiver<Event>,
@@ -768,7 +770,7 @@ impl RegionSupervisor {
     }
 
     async fn generate_failover_tasks(
-        &mut self,
+        &self,
         from_peer_id: DatanodeId,
         regions: &[RegionId],
         failed_datanodes: &[DatanodeId],
@@ -816,11 +818,12 @@ impl RegionSupervisor {
             .await?;
 
         for (region_id, peer) in region_peers {
-            let count = *self
+            let count = self
                 .failover_counts
-                .entry((from_peer_id, region_id))
-                .and_modify(|count| *count += 1)
-                .or_insert(1);
+                .get(&(from_peer_id, region_id))
+                .copied()
+                .unwrap_or(0)
+                + 1;
             let task = RegionMigrationProcedureTask {
                 region_id,
                 from_peer: from_peer.clone(),
@@ -922,6 +925,12 @@ impl RegionSupervisor {
             );
         }
         if !result.submitted.is_empty() {
+            for region_id in &result.submitted {
+                *self
+                    .failover_counts
+                    .entry((from_peer_id, *region_id))
+                    .or_default() += 1;
+            }
             info!(
                 "Failover for regions: {:?}, from_peer: {}, to_peer: {}, procedure_id: {:?}, timeout: {:?}, trigger_reason: {:?}",
                 result.submitted,
@@ -986,8 +995,9 @@ impl RegionSupervisor {
         }
     }
 
-    fn clear(&self) {
+    fn clear(&mut self) {
         self.failure_detector.clear();
+        self.failover_counts.clear();
     }
 }
 
@@ -1045,7 +1055,14 @@ pub(crate) mod tests {
         selector_context: SelectorContext,
         selector: RegionSupervisorSelector,
     ) -> (RegionSupervisor, Sender<Event>) {
-        let env = TestingEnv::new();
+        new_test_supervisor_with_env(&TestingEnv::new(), selector_context, selector)
+    }
+
+    fn new_test_supervisor_with_env(
+        env: &TestingEnv,
+        selector_context: SelectorContext,
+        selector: RegionSupervisorSelector,
+    ) -> (RegionSupervisor, Sender<Event>) {
         let context_factory = env.context_factory();
         let region_migration_manager = Arc::new(RegionMigrationManager::new(
             env.procedure_manager().clone(),
@@ -2067,6 +2084,67 @@ pub(crate) mod tests {
             .unwrap();
         assert!(supervisor.failure_detector.contains(&detecting_region));
         assert!(supervisor.failover_counts.contains_key(&detecting_region));
+    }
+
+    #[tokio::test]
+    async fn test_failover_timeout_counts_submitted_migrations_in_term() {
+        use common_meta::key::test_utils::new_test_table_info;
+
+        use crate::error::Error;
+        use crate::procedure::region_migration::DEFAULT_REGION_MIGRATION_TIMEOUT;
+        use crate::procedure::region_migration::utils::RegionMigrationTaskBatch;
+
+        common_telemetry::init_default_ut_logging();
+        let env = TestingEnv::new();
+        let (mut supervisor, _sender) = new_test_supervisor_with_env(
+            &env,
+            new_test_selector_context(),
+            RegionSupervisorSelector::NaiveSelector(Arc::new(RandomNodeSelector::new(vec![
+                Peer::empty(1),
+            ]))),
+        );
+        let region_id = RegionId::new(1024, 1);
+        env.create_physical_table_metadata(
+            new_test_table_info(1024),
+            vec![RegionRoute {
+                region: Region::new_test(region_id),
+                leader_peer: Some(Peer::empty(2)),
+                ..Default::default()
+            }],
+        )
+        .await;
+        let next_batch = async |supervisor: &RegionSupervisor| {
+            RegionMigrationTaskBatch::from_tasks(
+                supervisor
+                    .generate_failover_tasks(2, &[region_id], &[2])
+                    .await
+                    .unwrap(),
+            )
+        };
+
+        // The procedure manager has not recovered yet, so the submission is rejected.
+        let batch = next_batch(&supervisor).await;
+        assert_eq!(batch.timeout, DEFAULT_REGION_MIGRATION_TIMEOUT);
+        assert_matches!(
+            supervisor.do_failover_tasks(batch).await.unwrap_err(),
+            Error::RetryLater { .. }
+        );
+
+        env.procedure_manager().start().await.unwrap();
+        let batch = next_batch(&supervisor).await;
+        assert_eq!(batch.timeout, DEFAULT_REGION_MIGRATION_TIMEOUT);
+        supervisor.do_failover_tasks(batch).await.unwrap();
+        assert_eq!(
+            next_batch(&supervisor).await.timeout,
+            DEFAULT_REGION_MIGRATION_TIMEOUT * 2
+        );
+
+        // A new leader term starts from the base timeout.
+        supervisor.clear();
+        assert_eq!(
+            next_batch(&supervisor).await.timeout,
+            DEFAULT_REGION_MIGRATION_TIMEOUT
+        );
     }
 
     #[tokio::test]
