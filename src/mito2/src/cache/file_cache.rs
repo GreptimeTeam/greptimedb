@@ -1245,19 +1245,11 @@ pub struct IndexKey {
 }
 
 impl IndexKey {
-    /// File type of one Narthex part; Parquet files have none.
-    fn narthex_part_type(format: &crate::sst::file::FileFormat, part: usize) -> FileType {
-        match format {
-            crate::sst::file::FileFormat::NarthexSamples(_) => FileType::Samples(part as u32),
-            crate::sst::file::FileFormat::NarthexSeriesIndex(_) => FileType::Series(part as u32),
-            crate::sst::file::FileFormat::Parquet => {
-                unreachable!("a Parquet file has no Narthex parts")
-            }
-        }
-    }
-
     /// Narthex part keys and sizes in part-ID order, without building object paths.
     pub(crate) fn narthex_part_sizes(file: &crate::sst::file::FileMeta) -> Vec<(Self, u64)> {
+        let Some((kind, _)) = file.narthex_kind_and_parts() else {
+            return Vec::new();
+        };
         let sizes: Vec<u64> = match &file.format {
             crate::sst::file::FileFormat::NarthexSamples(meta) => {
                 meta.parts.iter().map(|part| part.file_size).collect()
@@ -1271,7 +1263,7 @@ impl IndexKey {
             .into_iter()
             .enumerate()
             .map(|(part, size)| {
-                let file_type = Self::narthex_part_type(&file.format, part);
+                let file_type = kind.part_file_type(part as u32);
                 (Self::new(file.region_id, file.file_id, file_type), size)
             })
             .collect()
@@ -1282,6 +1274,9 @@ impl IndexKey {
         file: &crate::sst::file::FileMeta,
         region_dir: &str,
     ) -> Vec<(Self, String, u64)> {
+        let Some((kind, _)) = file.narthex_kind_and_parts() else {
+            return Vec::new();
+        };
         let Some(objects) = file.narthex_objects(region_dir) else {
             return Vec::new();
         };
@@ -1289,7 +1284,7 @@ impl IndexKey {
             .into_iter()
             .enumerate()
             .map(|(part, (path, size))| {
-                let file_type = Self::narthex_part_type(&file.format, part);
+                let file_type = kind.part_file_type(part as u32);
                 (
                     Self::new(file.region_id, file.file_id, file_type),
                     path,

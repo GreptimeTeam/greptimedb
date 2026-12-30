@@ -22,7 +22,7 @@ use crate::access_layer::AccessLayerRef;
 use crate::cache::CacheManagerRef;
 use crate::error::Result;
 use crate::schedule::scheduler::SchedulerRef;
-use crate::sst::file::{FileMeta, delete_files, delete_narthex_artifact};
+use crate::sst::file::{FileMeta, delete_files, purge_narthex_artifact};
 use crate::sst::file_ref::FileReferenceManagerRef;
 
 /// A worker to delete files in background.
@@ -163,7 +163,7 @@ impl LocalFilePurger {
                 if let Some(cache) = &cache_manager {
                     cache.remove_narthex_meta_data(file_meta.file_id).await;
                 }
-                if let Err(error) = delete_narthex_artifact(
+                if let Err(error) = purge_narthex_artifact(
                     file_meta.region_id,
                     file_meta.file_id,
                     kind,

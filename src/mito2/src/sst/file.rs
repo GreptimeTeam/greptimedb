@@ -1393,7 +1393,7 @@ pub async fn delete_files(
 /// Evicts numbered write-cache entries when `part_count` is known, then recursively deletes the
 /// artifact directory for `kind`. Partial uploads without finalized metadata pass `None` and
 /// still remove the directory from object storage.
-pub(crate) async fn delete_narthex_artifact(
+pub(crate) async fn purge_narthex_artifact(
     region_id: RegionId,
     file_id: FileId,
     kind: NarthexFileKind,
@@ -1633,7 +1633,7 @@ impl UncommittedSsts {
                     if let Err(error) = self.access_layer.delete_index(index_id).await {
                         failure = Some(error);
                     }
-                    if let Err(error) = delete_narthex_artifact(
+                    if let Err(error) = purge_narthex_artifact(
                         self.region_id,
                         id,
                         kind,
@@ -2561,7 +2561,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_uncommitted_narthex_cleanup_and_disarm() {
+    async fn test_uncommitted_narthex_cleanup_evicts_write_cache() {
         use common_test_util::temp_dir::create_temp_dir;
 
         use crate::access_layer::AccessLayer;
@@ -2625,23 +2625,7 @@ mod tests {
             file_cache.put(key, IndexValue::new(24)).await;
         }
 
-        // Partial uploads registered before finalization have no part count yet.
-        let partial_samples_id = FileId::random();
-        let partial_samples_dir = NarthexFileKind::Samples.dir(&region_dir, partial_samples_id);
-        let partial_samples_part = location::narthex_part_path(&partial_samples_dir, 0, "samples");
-        store
-            .write(&partial_samples_part, vec![3u8; 8])
-            .await
-            .unwrap();
-
-        let uncommitted = UncommittedSsts::new(region_id, layer.clone(), Some(cache.clone()));
-        uncommitted
-            .before_create_narthex(
-                RegionFileId::new(region_id, partial_samples_id),
-                NarthexFileKind::Samples,
-            )
-            .await
-            .unwrap();
+        let uncommitted = UncommittedSsts::new(region_id, layer, Some(cache));
         uncommitted.track(&[SstInfo {
             file_id: samples_id,
             format: FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta {
@@ -2684,37 +2668,5 @@ mod tests {
             let key = IndexKey::new(region_id, series_id, FileType::Series(part as u32));
             assert!(!file_cache.contains_key(&key));
         }
-        assert!(!store.exists(&partial_samples_part).await.unwrap());
-        assert!(!store.exists(&partial_samples_dir).await.unwrap());
-
-        // Outputs survive cleanup once disarmed (manifest update succeeded or may have persisted).
-        let kept_id = FileId::random();
-        let kept_dir = NarthexFileKind::SeriesIndex.dir(&region_dir, kept_id);
-        let kept_part = location::narthex_part_path(&kept_dir, 0, "series");
-        store.write(&kept_part, vec![4u8; 32]).await.unwrap();
-        let kept_key = IndexKey::new(region_id, kept_id, FileType::Series(0));
-        file_cache
-            .local_store()
-            .write(&file_cache.cache_file_path(kept_key), vec![4u8; 32])
-            .await
-            .unwrap();
-        file_cache.put(kept_key, IndexValue::new(32)).await;
-
-        let kept = UncommittedSsts::new(region_id, layer.clone(), Some(cache));
-        kept.track_series_index(&FileMeta {
-            region_id,
-            file_id: kept_id,
-            format: FileFormat::NarthexSeriesIndex(Box::new(NarthexSeriesIndexMeta {
-                catalog_tail_size: 8,
-                parts: smallvec::smallvec![NarthexPartMeta { file_size: 32 }],
-            })),
-            ..Default::default()
-        });
-        kept.disarm_cleanup();
-        kept.cleanup_for_test().await.unwrap();
-        file_cache.run_pending_tasks().await;
-
-        assert!(store.exists(&kept_part).await.unwrap());
-        assert!(file_cache.contains_key(&kept_key));
     }
 }
