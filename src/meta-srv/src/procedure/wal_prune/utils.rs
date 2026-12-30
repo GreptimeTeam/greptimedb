@@ -138,7 +138,8 @@ pub(crate) async fn get_offsets_for_topic(
     Ok((earliest_offset as u64, latest_offset as u64))
 }
 
-/// Updates the pruned entry id for the given topic.
+/// Advances the pruned entry id for the given topic. It never moves the stored value backwards,
+/// and a missing value counts as 0.
 pub(crate) async fn update_pruned_entry_id(
     table_metadata_manager: &TableMetadataManagerRef,
     topic: &str,
@@ -149,6 +150,10 @@ pub(crate) async fn update_pruned_entry_id(
         .get(topic)
         .await
         .context(TableMetadataManagerSnafu)?;
+    let current = prev.as_ref().map_or(0, |value| value.pruned_entry_id);
+    if current >= pruned_entry_id {
+        return Ok(());
+    }
 
     table_metadata_manager
         .topic_name_manager()

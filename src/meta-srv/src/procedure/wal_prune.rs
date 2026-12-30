@@ -134,6 +134,9 @@ impl WalPruneProcedure {
                 "The prunable entry id is less or equal to the earliest offset, topic: {}, prunable entry id: {}, earliest offset: {}, latest offset: {}",
                 self.data.topic, self.data.prunable_entry_id, earliest_offset, latest_offset
             );
+            // A previous attempt may have deleted the records and then failed, or crashed, before
+            // persisting the pruned entry id.
+            self.persist_pruned_entry_id().await?;
             return Ok(Status::done());
         }
 
@@ -152,7 +155,16 @@ impl WalPruneProcedure {
             .await?;
         }
 
-        // Update the pruned entry id for the topic.
+        self.persist_pruned_entry_id().await?;
+
+        info!(
+            "Successfully pruned WAL for topic: {}, prunable entry id: {}, latest offset: {}",
+            self.data.topic, self.data.prunable_entry_id, latest_offset
+        );
+        Ok(Status::done_with_output(WalPruneOutcome))
+    }
+
+    async fn persist_pruned_entry_id(&self) -> Result<()> {
         update_pruned_entry_id(
             &self.context.table_metadata_manager,
             &self.data.topic,
@@ -165,13 +177,7 @@ impl WalPruneProcedure {
                 "Failed to update pruned entry id for topic: {}",
                 self.data.topic
             ),
-        })?;
-
-        info!(
-            "Successfully pruned WAL for topic: {}, prunable entry id: {}, latest offset: {}",
-            self.data.topic, self.data.prunable_entry_id, latest_offset
-        );
-        Ok(Status::done_with_output(WalPruneOutcome))
+        })
     }
 }
 
@@ -251,6 +257,7 @@ mod tests {
     use std::collections::HashSet;
 
     use common_event_recorder::EventTypeFilter;
+    use common_meta::key::topic_name::TopicNameKey;
     use common_procedure::{Output, ProcedureId};
     use common_wal::maybe_skip_kafka_integration_test;
     use common_wal::test_util::get_kafka_endpoints;
@@ -474,6 +481,54 @@ mod tests {
         assert_eq!(value.pruned_entry_id, procedure.data.prunable_entry_id);
         // Clean up the topic.
         delete_topic(procedure.context.client, &topic_name).await;
+    }
+
+    #[tokio::test]
+    async fn test_procedure_persists_pruned_entry_id_after_records_deleted() {
+        maybe_skip_kafka_integration_test!();
+        let topic_name = format!(
+            "test_procedure_persists_pruned_entry_id_after_records_deleted-{}",
+            uuid::Uuid::new_v4()
+        );
+        let env = TestEnv::new();
+        let context = env.build_wal_prune_context(get_kafka_endpoints()).await;
+        TestEnv::prepare_topic(&context.client, &topic_name).await;
+        mock_wal_entries(context.client.clone(), &topic_name, 10).await;
+        let topic_name_manager = env.table_metadata_manager.topic_name_manager();
+        topic_name_manager
+            .batch_put(vec![TopicNameKey::new(&topic_name)])
+            .await
+            .unwrap();
+        // An earlier attempt deleted the records but failed before persisting the pruned entry id.
+        let prunable_entry_id = 5;
+        let partition_client = get_partition_client(&context.client, &topic_name)
+            .await
+            .unwrap();
+        delete_records(&partition_client, &topic_name, prunable_entry_id)
+            .await
+            .unwrap();
+
+        let mut procedure = WalPruneProcedure::new(
+            context.clone(),
+            None,
+            topic_name.clone(),
+            prunable_entry_id,
+            false,
+        );
+        procedure.on_prune().await.unwrap();
+        let value = topic_name_manager.get(&topic_name).await.unwrap().unwrap();
+        assert_eq!(value.pruned_entry_id, prunable_entry_id);
+
+        let prev = topic_name_manager.get(&topic_name).await.unwrap();
+        topic_name_manager
+            .update(&topic_name, prunable_entry_id + 3, prev)
+            .await
+            .unwrap();
+        procedure.on_prune().await.unwrap();
+        let value = topic_name_manager.get(&topic_name).await.unwrap().unwrap();
+        assert_eq!(value.pruned_entry_id, prunable_entry_id + 3);
+
+        delete_topic(context.client, &topic_name).await;
     }
 
     #[tokio::test]
