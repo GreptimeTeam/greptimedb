@@ -499,10 +499,15 @@ impl RegionFlushTask {
             Some(self.sst_writer.cache_manager.clone()),
         );
         // Only a normal Parquet flush streams its batches to background index
-        // builds. Tail replays, Narthex writes and sync mode keep their path.
+        // builds. Tail replays, Narthex writes and explicit sync mode keep their path.
         self.sst_writer.flush_indexes =
             if matches!(self.sst_writer.kind, MemtableWriteKind::Flush(_))
-                && self.sst_writer.engine_config.index.build_mode == IndexBuildMode::Async
+                && self
+                    .sst_writer
+                    .engine_config
+                    .index
+                    .build_mode
+                    .builds_flush_async()
                 && version_data.version.options.sst_format != Some(FormatType::Narthex)
             {
                 FlushIndexes::new(
@@ -1315,7 +1320,15 @@ impl MemtableSstWriter {
             });
             tasks.push(task);
         }
-        let build_index = self.engine_config.index.build_mode == IndexBuildMode::Sync;
+        let build_index = match self.kind {
+            MemtableWriteKind::Flush(_) => {
+                self.engine_config.index.build_mode == IndexBuildMode::Sync
+            }
+            // Tail replay keeps its own path: only explicit async defers its indexes.
+            MemtableWriteKind::TailReplay => {
+                self.engine_config.index.build_mode != IndexBuildMode::Async
+            }
+        };
         for (mut encoded, max_sequence) in flat_sources.encoded {
             #[cfg(feature = "enterprise")]
             let context = SstWriteContext {

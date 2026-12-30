@@ -512,6 +512,23 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         Ok(())
     }
 
+    /// Whether an auto-mode flush has a built-in index plan to build in the
+    /// background. A region without indexes keeps the synchronous write path
+    /// without scheduling a background task that would only abort.
+    fn auto_flush_has_index_plan(&self, region: &MitoRegionRef) -> bool {
+        let Ok(registry) = crate::worker::index_registry(&self.config, None) else {
+            return true;
+        };
+        let version = region.version();
+        let plan = registry.plan(&crate::sst::index::handler::PlanContext {
+            metadata: &version.metadata,
+            index_options: &version.options.index_options,
+            build_type: IndexBuildType::Flush,
+            existing_indexes: &[],
+        });
+        plan.check_success().is_err() || !plan.is_empty()
+    }
+
     /// On region flush job finished.
     pub(crate) async fn handle_flush_finished(
         &mut self,
@@ -590,10 +607,18 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         let flush_on_close = request.flush_reason == FlushReason::Closing;
 
         // Asynchronous built-in indexing must preserve sidecars produced by the writer.
-        if self.config.index.build_mode == IndexBuildMode::Async {
+        if self.config.index.build_mode.builds_flush_async() {
             let mut files = std::mem::take(&mut request.edit.files_to_add);
             files
                 .retain(|file| crate::worker::handle_rebuild_index::needs_background_indexes(file));
+            // The default mode leaves a flush with no configured index on the
+            // synchronous path instead of scheduling a background task that only aborts.
+            if self.config.index.build_mode == IndexBuildMode::Auto
+                && !files.is_empty()
+                && !self.auto_flush_has_index_plan(&region)
+            {
+                files.clear();
+            }
             if !files.is_empty() {
                 self.handle_rebuild_index(
                     BuildIndexRequest {

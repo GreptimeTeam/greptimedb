@@ -1015,6 +1015,83 @@ async fn test_async_flush_publishes_from_batches_without_reading_parquet() {
 }
 
 #[tokio::test]
+async fn test_default_mode_streams_flush_and_builds_compaction_indexes_synchronously() {
+    let (mut env, bytes_read) = flush_env_with_read_counter().await;
+    let gate = Arc::new(GateIndexBuildListener::default());
+    let config = MitoConfig {
+        min_compaction_interval: Duration::from_secs(3600),
+        ..Default::default()
+    };
+    assert_eq!(config.index.build_mode, IndexBuildMode::Auto);
+    let engine = env
+        .create_engine_with(config, None, Some(gate.clone()), None)
+        .await;
+    let id = RegionId::new(1, 1);
+    let request = CreateRequestBuilder::new().build_with_index();
+    let schema = rows_schema(&request);
+    engine
+        .handle_request(id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+
+    let mut flushed_files = HashSet::new();
+    for (start, end, builds) in [(0, 2, 1usize), (2, 4, 2usize)] {
+        put_rows(
+            &engine,
+            id,
+            Rows {
+                schema: schema.clone(),
+                rows: build_rows(start, end),
+            },
+        )
+        .await;
+        flush_region(&engine, id, None).await;
+        tokio::time::timeout(Duration::from_secs(5), gate.wait_begin(builds))
+            .await
+            .unwrap();
+        let files = current_file_metas(&engine, id).await;
+        let new_file = files
+            .iter()
+            .find(|file| !flushed_files.contains(&file.file_id))
+            .unwrap();
+        assert!(!new_file.exists_index());
+        let new_file_id = new_file.file_id;
+        flushed_files.extend(files.iter().map(|file| file.file_id));
+
+        gate.release_begin();
+        tokio::time::timeout(Duration::from_secs(5), gate.wait_finish(builds))
+            .await
+            .unwrap();
+        let indexed = current_file_metas(&engine, id)
+            .await
+            .into_iter()
+            .find(|file| file.file_id == new_file_id)
+            .unwrap();
+        assert!(indexed.exists_index());
+    }
+    assert_eq!(0, bytes_read.load(Ordering::Relaxed));
+    assert_eq!(gate.begin_count(), 2);
+    assert_eq!(gate.finish_count(), 2);
+
+    engine
+        .handle_request(id, RegionRequest::Compact(RegionCompactRequest::default()))
+        .await
+        .unwrap();
+    let compacted = current_file_metas(&engine, id).await;
+    assert_eq!(compacted.len(), 1);
+    assert!(compacted[0].exists_index());
+    assert_eq!(
+        gate.begin_count(),
+        2,
+        "default compaction must build indexes synchronously"
+    );
+    assert_eq!(gate.finish_count(), 2);
+    let region = engine.get_region(id).unwrap();
+    assert_tag_inverted_index(&region.access_layer, compacted[0].index_id()).await;
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
 async fn test_index_build_type_flush() {
     let mut env = TestEnv::with_prefix("test_index_build_type_flush_").await;
     let listener = Arc::new(IndexBuildListener::default());
@@ -2647,10 +2724,12 @@ async fn test_flush_indexes_encoded_bulk_parts(
         min_compaction_interval: Duration::from_secs(3600),
         ..Default::default()
     };
-    assert_eq!(config.index.build_mode, IndexBuildMode::Sync);
+    assert_eq!(config.index.build_mode, IndexBuildMode::Auto);
     if async_without_flush_indexes {
         config.index.build_mode = IndexBuildMode::Async;
         config.inverted_index.create_on_flush = Mode::Disable;
+    } else {
+        config.index.build_mode = IndexBuildMode::Sync;
     }
     if write_cache {
         config = config.enable_write_cache(
@@ -2816,10 +2895,12 @@ async fn test_truncate_while_indexing_encoded_bulk_part_removes_uploaded_sst() {
     let mut env = TestEnv::with_prefix("test_truncate_while_indexing_encoded_bulk_part_")
         .await
         .with_mock_layer(layer);
-    let config = MitoConfig {
+    let mut config = MitoConfig {
         default_flat_format: true,
         ..Default::default()
     };
+    // This test blocks the synchronous flush-time index write of an encoded part.
+    config.index.build_mode = IndexBuildMode::Sync;
     let engine = env.create_engine_with(config, None, None, None).await;
 
     let region_id = RegionId::new(1, 1);
@@ -4266,9 +4347,9 @@ async fn test_rebuild_column_only_index_advances_zero_generation() {
     let plugins = Plugins::new();
     let provider = Arc::new(RebuildSketchProvider::default());
     plugins.insert::<IndexKindProviderRef>(provider.clone());
-    let engine = env
-        .create_engine_with_plugins(MitoConfig::default(), plugins)
-        .await;
+    let mut config = MitoConfig::default();
+    config.index.build_mode = IndexBuildMode::Sync;
+    let engine = env.create_engine_with_plugins(config, plugins).await;
     let region_id = RegionId::new(1, 1);
     let mut request = CreateRequestBuilder::new().build();
     request.column_metadatas[0]
@@ -4363,7 +4444,9 @@ async fn test_compaction_without_provider_drops_historical_sketch_indexes() {
     use crate::sst::file::{ColumnIndexMetadata, IndexType};
 
     let mut env = TestEnv::new().await;
-    let engine = env.create_engine(MitoConfig::default()).await;
+    let mut config = MitoConfig::default();
+    config.index.build_mode = IndexBuildMode::Sync;
+    let engine = env.create_engine(config).await;
     let region_id = RegionId::new(1, 1);
     let request = CreateRequestBuilder::new().build_with_index();
     let schema = rows_schema(&request);
@@ -5071,11 +5154,12 @@ async fn test_worker_serves_regions_while_downgrade_waits_for_checkpoint() {
 #[tokio::test]
 async fn test_bulk_once_scan_reads_cached_indexes_without_downloading() {
     let mut env = TestEnv::with_prefix("test_bulk_once_scan_indexes_").await;
-    let config = MitoConfig::default().enable_write_cache(
+    let mut config = MitoConfig::default().enable_write_cache(
         env.data_home().join("write_cache").display().to_string(),
         ReadableSize::mb(32),
         None,
     );
+    config.index.build_mode = IndexBuildMode::Sync;
     let engine = env.create_engine(config).await;
     let region_id = RegionId::new(1, 1);
     env.get_schema_metadata_manager()

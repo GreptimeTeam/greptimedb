@@ -55,7 +55,7 @@ use crate::compaction::unit::CompactionUnit;
 #[cfg(feature = "enterprise")]
 use crate::compaction::unit::may_write_into_window;
 use crate::compaction::{CompactionOutput, find_dynamic_options};
-use crate::config::{IndexBuildMode, MitoConfig};
+use crate::config::MitoConfig;
 use crate::engine::region_hook::{RegionHookRef, SstFileInfo};
 use crate::error;
 use crate::error::{
@@ -1116,7 +1116,7 @@ impl DefaultSstMerger {
             && flat_format
             && context.region_metadata.primary_key.is_empty()
             && append_mode
-            && matches!(index_config.build_mode, IndexBuildMode::Sync)
+            && !index_config.build_mode.builds_compaction_async()
             && !output.filter_deleted
             && output.output_time_range.is_none()
             && output_matches_partition(&output, partition_expr.as_ref())

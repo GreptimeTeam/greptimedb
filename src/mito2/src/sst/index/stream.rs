@@ -109,6 +109,11 @@ impl FlushIndexes {
         })))
     }
 
+    /// Whether a flush owns this write, so its batches can stream to a background build.
+    pub(crate) fn is_active(&self) -> bool {
+        self.0.is_some()
+    }
+
     pub(crate) fn start(&self, indexer: &mut Indexer) -> Option<IndexStream> {
         let inner = self.0.as_ref()?;
         if indexer.region_id != inner.metadata.region_id

@@ -1333,12 +1333,13 @@ async fn test_cache_null_primary_key_with_format(flat_format: bool) {
 #[tokio::test]
 async fn test_list_ssts(#[case] flat_format: bool) {
     let mut env = TestEnv::new().await;
-    let engine = env
-        .create_engine(MitoConfig {
-            default_flat_format: flat_format,
-            ..Default::default()
-        })
-        .await;
+    let mut config = MitoConfig {
+        default_flat_format: flat_format,
+        ..Default::default()
+    };
+    // This test lists the index metadata written during flush.
+    config.index.build_mode = crate::config::IndexBuildMode::Sync;
+    let engine = env.create_engine(config).await;
 
     // Create 3 regions and write some rows to each of them
     let region_ids = vec![
@@ -1508,12 +1509,13 @@ async fn test_all_index_metas_list_all_types_with_format(flat_format: bool, expe
     };
 
     let mut env = TestEnv::new().await;
-    let engine = env
-        .create_engine(MitoConfig {
-            default_flat_format: flat_format,
-            ..Default::default()
-        })
-        .await;
+    let mut config = MitoConfig {
+        default_flat_format: flat_format,
+        ..Default::default()
+    };
+    // This test lists the index metadata written during flush.
+    config.index.build_mode = crate::config::IndexBuildMode::Sync;
+    let engine = env.create_engine(config).await;
 
     // One region with both fulltext backends and inverted index enabled, plus bloom skipping index
     let region_id = RegionId::new(11, 1);

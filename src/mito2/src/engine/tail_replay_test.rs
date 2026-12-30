@@ -3579,7 +3579,10 @@ async fn test_handover_refused_while_flush_runs() {
 async fn test_handover_preloads_caches_of_kept_reopen_only() {
     let cache_dir = create_temp_dir("handover-preload-caches");
     let cache_path = cache_dir.path().to_string_lossy().into_owned();
-    let config = MitoConfig::default().enable_write_cache(cache_path, ReadableSize::mb(64), None);
+    let mut config =
+        MitoConfig::default().enable_write_cache(cache_path, ReadableSize::mb(64), None);
+    // The test checks the flushed index cache entry immediately.
+    config.index.build_mode = crate::config::IndexBuildMode::Sync;
     let prefix = "handover-preload-caches";
     let region = TestRegion::build(prefix, true, None, None, config, Some(NODE_ID)).await;
     let (engine, region_id) = (&region.engine, RegionId::new(1, 2));

@@ -5741,7 +5741,7 @@ experimental_metadata_aggr = true
 aux_path = ""
 staging_size = "2GiB"
 staging_ttl = "7days"
-build_mode = "sync"
+build_mode = "auto"
 write_buffer_size = "8MiB"
 content_cache_page_size = "64KiB"
 

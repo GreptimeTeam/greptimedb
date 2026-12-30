@@ -806,16 +806,14 @@ async fn test_metadata_aggr_external_reimport_revokes_trust_on_indexed_sst(
     if delay_flush_notification {
         plugins.insert(hook.clone() as RegionHookRef);
     }
-    let engine = env
-        .create_engine_with_plugins(
-            MitoConfig {
-                experimental_metadata_aggr: true,
-                schedule_compaction_after_edit: false,
-                ..Default::default()
-            },
-            plugins,
-        )
-        .await;
+    let mut config = MitoConfig {
+        experimental_metadata_aggr: true,
+        schedule_compaction_after_edit: false,
+        ..Default::default()
+    };
+    // The test inspects the flushed index before the background build could publish it.
+    config.index.build_mode = crate::config::IndexBuildMode::Sync;
+    let engine = env.create_engine_with_plugins(config, plugins).await;
     let region_id = RegionId::new(1, 1);
     let create = CreateRequestBuilder::new().build_with_index();
     let schema = test_util::rows_schema(&create);

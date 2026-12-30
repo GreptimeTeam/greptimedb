@@ -27,7 +27,6 @@ use store_api::region_request::RegionCatchupRequest;
 use store_api::storage::RegionId;
 use tokio::sync::mpsc::Sender;
 
-use crate::config::IndexBuildMode;
 use crate::error::{self, Result};
 use crate::manifest::action::RegionEdit;
 use crate::region::catchup::{
@@ -892,7 +891,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     /// Builds the indexes of the region's files that lack them, which a region that waits does
     /// not build. Returns true if the state of the region stopped it.
     async fn build_missing_indexes(&mut self, region: &MitoRegionRef) -> bool {
-        if self.config.index.build_mode != IndexBuildMode::Async {
+        if !self.config.index.build_mode.builds_index_async() {
             return false;
         }
         let request = BuildIndexRequest {
