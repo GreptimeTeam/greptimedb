@@ -1125,6 +1125,14 @@ impl SeriesIndexTask {
             || !self.remote_merger()
     }
 
+    fn can_schedule_maintenance(region: &MitoRegion) -> bool {
+        let version = region.version();
+        version.options.sst_format == Some(FormatType::Narthex)
+            && !version.has_pending_tails()
+            && region.can_run_series_index_maintenance()
+            && !region.state_control().awaits_leader_lease()
+    }
+
     fn try_schedule_ready(&mut self, permit: Option<OwnedSemaphorePermit>) {
         // The reservation is not spare admission: it belongs to the region parked on the
         // local slot, so only the grant that slot produces may spend it.
@@ -1179,14 +1187,7 @@ impl SeriesIndexTask {
             let Some(reserved) = self.route_wake(&region, wake) else {
                 continue;
             };
-            let eligible = {
-                let version = region.version();
-                version.options.sst_format == Some(FormatType::Narthex)
-                    && !version.has_pending_tails()
-                    && region.can_run_series_index_maintenance()
-                    && !region.state_control().awaits_leader_lease()
-            };
-            if !eligible {
+            if !Self::can_schedule_maintenance(&region) {
                 self.planned.remove(&region_id);
                 // A queued manual request cannot wait for a region that may never become
                 // eligible again, so report why it cannot start.
@@ -1846,14 +1847,7 @@ impl SeriesIndexTask {
             if !self.resources.state.is_running() {
                 break;
             }
-            let eligible = {
-                let version = region.version();
-                version.options.sst_format == Some(FormatType::Narthex)
-                    && !version.has_pending_tails()
-                    && region.can_run_series_index_maintenance()
-                    && !region.state_control().awaits_leader_lease()
-            };
-            if !eligible {
+            if !Self::can_schedule_maintenance(&region) {
                 continue;
             }
             let region_id = region.region_id;
