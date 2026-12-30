@@ -156,6 +156,24 @@ FROM json2_query_respect_type_hint;
 |               |                                                                                                                                                                                |
 +---------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
 
+-- A string cast on a STRING-hinted path keeps the type it names, also
+-- inside an enclosing function.
+SELECT arrow_cast(j.b, 'Utf8') AS utf8_cast,
+       arrow_cast(j.b, 'LargeUtf8') AS large_utf8_cast,
+       octet_length(arrow_cast(j.b, 'LargeUtf8')) AS large_utf8_len,
+       arrow_typeof(j.b::STRING) AS cast_type
+FROM json2_query_respect_type_hint
+ORDER BY ts;
+
++-----------+-----------------+----------------+-----------+
+| utf8_cast | large_utf8_cast | large_utf8_len | cast_type |
++-----------+-----------------+----------------+-----------+
+| three     | three           | 5              | Utf8      |
+| 7         | 7               | 1              | Utf8      |
+|           |                 |                | Utf8      |
+|           |                 |                | Utf8      |
++-----------+-----------------+----------------+-----------+
+
 -- An explicit CAST changes the expression result type.
 SELECT
     j.a::STRING AS cast_string,
@@ -306,6 +324,37 @@ FROM json2_hint_paths;
 +---------------+---------------+------------+------------+-------------+----------+----------------------+----------------------+
 | 42            | 42            | true       | true       | Int64       | Boolean  | Utf8View             | Utf8View             |
 +---------------+---------------+------------+------------+-------------+----------+----------------------+----------------------+
+
+-- Each scan reads only its hinted path, even when the two paths differ only in quoting.
+-- SQLNESS REPLACE (?m)^.*Scan:\sregion=.*?"json_target_types":\s(\S+?),\s.*$ json_target_types=$1
+-- SQLNESS REPLACE (?m)^[|+].*(?:\n|$)
+EXPLAIN ANALYZE VERBOSE
+SELECT l.j.nested.a, json_get(r.j, '$."nested.a"')
+FROM json2_hint_paths l JOIN json2_hint_paths r ON l.ts = r.ts;
+
+json_target_types={"j":{"nested":{"a":"I64"}}}
+json_target_types={"j":{"nested.a":"Bool"}}
+
+
+-- The whole object includes unhinted keys and only requires Variant on the left.
+SELECT l.j AS left_json, r.j.nested.a AS right_a
+FROM json2_hint_paths l JOIN json2_hint_paths r ON l.ts = r.ts;
+
++--------------------------------------------------+---------+
+| left_json                                        | right_a |
++--------------------------------------------------+---------+
+| {"nested":{"a":42},"nested.a":true,"unhinted":7} | 42      |
++--------------------------------------------------+---------+
+
+-- SQLNESS REPLACE (?m)^.*Scan:\sregion=.*?"json_target_types":\s(\S+?),\s.*$ json_target_types=$1
+-- SQLNESS REPLACE (?m)^[|+].*(?:\n|$)
+EXPLAIN ANALYZE VERBOSE
+SELECT l.j AS left_json, r.j.nested.a AS right_a
+FROM json2_hint_paths l JOIN json2_hint_paths r ON l.ts = r.ts;
+
+json_target_types={"j":"Variant"}
+json_target_types={"j":{"nested":{"a":"I64"}}}
+
 
 DROP TABLE json2_hint_paths;
 

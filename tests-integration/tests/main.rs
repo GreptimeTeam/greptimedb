@@ -15,6 +15,7 @@
 #![recursion_limit = "256"]
 
 mod admin_function_event;
+mod alter_table;
 mod build_series_index;
 mod copy_database_schema_evolution;
 mod database_ddl_event;

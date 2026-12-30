@@ -332,7 +332,8 @@ mod tests {
     use common_error::ext::ErrorExt;
 
     use super::*;
-    use crate::cache_invalidator::{CacheInvalidator, Context};
+    use crate::cache_invalidator::CacheInvalidator;
+    use crate::ddl::test_util::FailOnceInvalidator;
     use crate::test_util::{MockDatanodeManager, new_ddl_context};
 
     const PROCEDURE_ID: &str = "4ee0ba94-11f0-4d4d-9468-5ebf732e3ab2";
@@ -373,28 +374,6 @@ mod tests {
                 .unwrap()
                 .pop_front()
                 .expect("unexpected commit call")
-        }
-    }
-
-    #[derive(Default)]
-    struct FailOnceInvalidator {
-        calls: AtomicUsize,
-    }
-
-    #[async_trait]
-    impl CacheInvalidator for FailOnceInvalidator {
-        async fn invalidate(&self, _ctx: &Context, _caches: &[CacheIdent]) -> Result<()> {
-            if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {
-                return error::UnexpectedSnafu {
-                    err_msg: "injected cache invalidation failure",
-                }
-                .fail();
-            }
-            Ok(())
-        }
-
-        fn invalidate_all(&self) -> Result<()> {
-            Ok(())
         }
     }
 

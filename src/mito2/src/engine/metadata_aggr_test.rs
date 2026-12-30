@@ -63,7 +63,7 @@ use crate::read::scan_region::aggr::{FileRows, FileSelection, TimeTopKRows};
 use crate::read::scan_region::{ScanInput, ScanRegion, ScanSplitPlan, StreamContext};
 use crate::sst::file::{FileHandle, RegionFileId};
 use crate::sst::parquet::file_range::PreFilterMode;
-use crate::sst::parquet::reader::ReaderMetrics;
+use crate::sst::parquet::reader::{ProvenRows, ReaderMetrics};
 use crate::test_util::{self, CreateRequestBuilder, TestEnv};
 
 /// Takes the statistics split of a scanner under test.
@@ -2356,6 +2356,10 @@ impl RegionScanner for CountingScanner {
         self.inner.add_dyn_filter_to_predicate(filter_exprs)
     }
 
+    fn dyn_filters(&self) -> Vec<Arc<dyn datafusion::physical_plan::PhysicalExpr>> {
+        self.inner.dyn_filters()
+    }
+
     fn reset_state(&mut self) {
         self.inner.reset_state();
     }
@@ -4141,12 +4145,46 @@ async fn test_metadata_aggr_counts_term_postings() {
         .clone();
     let topk_select = async |input: &ScanInput, file: &FileHandle| {
         let topk = TimeTopKRows::new(input, &topk_request).unwrap();
-        FileRows::TimeTopK(Arc::new(topk)).select(file).await
+        FileRows::TimeTopK(Arc::new(topk))
+            .select(file, &mut Default::default())
+            .await
     };
     input.files = vec![file.clone()];
     assert!(matches!(
         topk_select(&input, &file).await,
         FileSelection::Read { rows: Some(_), .. }
+    ));
+    // A file whose postings prove no row matches is not read at all.
+    let absent = ScanRequest {
+        filters: vec![term("absent")],
+        ..topk_request.clone()
+    };
+    let topk = TimeTopKRows::new(&input, &absent).unwrap();
+    assert!(matches!(
+        FileRows::TimeTopK(Arc::new(topk))
+            .select(&file, &mut Default::default())
+            .await,
+        FileSelection::Skip
+    ));
+    // Pruning ignores NOT, so a Top-K reads just the proven rows of a negated
+    // word, even fewer than it keeps.
+    let negated = ScanRequest {
+        filters: vec![term("error"), Expr::Not(Box::new(term("disk")))],
+        time_topk: Some(TimeTopK {
+            fetch: 10,
+            descending: true,
+        }),
+        ..topk_request.clone()
+    };
+    let topk = TimeTopKRows::new(&input, &negated).unwrap();
+    assert!(matches!(
+        FileRows::TimeTopK(Arc::new(topk))
+            .select(&file, &mut Default::default())
+            .await,
+        FileSelection::Read {
+            rows: Some(ProvenRows::Exact(_)),
+            ..
+        }
     ));
     let stale_keys = FileHandle::new_with_primary_key_range(
         file.meta_ref().clone(),
@@ -4209,6 +4247,282 @@ async fn test_metadata_aggr_counts_term_postings() {
     })
     .await
     .unwrap();
+
+    // A count over a time range that covers the third file and cuts the
+    // second counts the third from metadata and selects the rows of the
+    // second; neither part reads the third.
+    let request = ScanRequest {
+        filters: vec![term("error"), col("ts").gt_eq(ts(5000))],
+        projection: Some(vec![metadata.column_index_by_name("field_0").unwrap()]),
+        metadata_aggr_hint: Some(MetadataAggrHint::row_count()),
+        select_term_rows: true,
+        ..Default::default()
+    };
+    let scan_region = || {
+        crate::read::scan_region::ScanRegion::new(
+            region.version(),
+            region.access_layer.clone(),
+            request.clone(),
+            crate::cache::CacheStrategy::EnableAll(cache.clone()),
+        )
+        .with_experimental_metadata_aggr(true)
+    };
+    let input = scan_region().scan_input().await.unwrap();
+    let Some(ScanSplitPlan::Statistics(split)) = input.split else {
+        unreachable!()
+    };
+    assert_eq!(split.stats.exact_rows, Some(1));
+    let [remaining] = split.remaining_file_indices[..] else {
+        unreachable!("{:?}", split.remaining_file_indices)
+    };
+    let selection = split.term_selection.unwrap();
+    let file_id = |file: &crate::sst::file::FileHandle| file.file_id();
+    assert_eq!(
+        selection
+            .proven
+            .files
+            .iter()
+            .map(file_id)
+            .collect::<Vec<_>>(),
+        vec![input.files[remaining].file_id()]
+    );
+    assert_eq!(
+        selection
+            .residual
+            .files
+            .iter()
+            .map(file_id)
+            .collect::<Vec<_>>(),
+        vec![input.files[remaining].file_id()]
+    );
+
+    // The unordered scan hands the selection to its residual scan.
+    let mut scanner = scan_region().region_scanner().await.unwrap();
+    assert_eq!(scanner.name(), "UnorderedScan");
+    let mut residual = scanner.take_statistics_split().unwrap().residual;
+    assert!(residual.take_split(ScanSplitKind::TermRows).is_some());
+}
+
+/// A phrase is counted and selected from the file written with positions;
+/// the file written before they were enabled is left to the residual scan.
+#[tokio::test]
+async fn test_metadata_aggr_phrase_in_mixed_files() {
+    use api::v1::value::ValueData;
+    use datatypes::prelude::ConcreteDataType;
+    use datatypes::schema::{ColumnSchema, FulltextBackend, FulltextOptions};
+    use store_api::region_request::{AlterKind, RegionAlterRequest, SetIndexOption};
+
+    use crate::test_util::{build_rows, flush_region, put_rows, rows_schema};
+
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            experimental_metadata_aggr: true,
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    env.get_schema_metadata_manager()
+        .register_region_table_info(
+            region_id.table_id(),
+            "phrase_count",
+            "greptime",
+            "public",
+            None,
+            env.get_kv_backend(),
+        )
+        .await;
+    let mut request = CreateRequestBuilder::new()
+        .insert_option("append_mode", "true")
+        .build();
+    request.column_metadatas[1].column_schema =
+        ColumnSchema::new("field_0", ConcreteDataType::string_datatype(), true);
+    let options = FulltextOptions {
+        enable: true,
+        backend: FulltextBackend::Tantivy,
+        ..Default::default()
+    };
+    request.column_metadatas[1]
+        .column_schema
+        .set_fulltext_options(&options)
+        .unwrap();
+    let schema = rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+
+    let texts = [
+        // Without positions.
+        "could not connect",
+        "could  not",
+        "not could",
+        // With positions.
+        "Could Not open",
+        "could-not",
+        "x could not y",
+        // Memtable.
+        "could not",
+        "fine",
+    ];
+    let put = async |start: usize, end: usize| {
+        let mut rows = build_rows(start, end);
+        for (row, text) in rows.iter_mut().zip(&texts[start..end]) {
+            row.values[1] = api::v1::Value {
+                value_data: Some(ValueData::StringValue(text.to_string())),
+            };
+        }
+        put_rows(
+            &engine,
+            region_id,
+            api::v1::Rows {
+                schema: schema.clone(),
+                rows,
+            },
+        )
+        .await;
+    };
+    put(0, 3).await;
+    flush_region(&engine, region_id, None).await;
+    // Only the async build mode rebuilds existing files on ALTER, so with the
+    // default the file above keeps its index without positions.
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Alter(RegionAlterRequest {
+                kind: AlterKind::SetIndexes {
+                    options: vec![SetIndexOption::Fulltext {
+                        column_name: "field_0".to_string(),
+                        options: options.with_positions(true).unwrap(),
+                    }],
+                },
+            }),
+        )
+        .await
+        .unwrap();
+    let phrase = matches_term_udf().call(vec![
+        datafusion::functions::string::lower().call(vec![col("field_0")]),
+        lit("could not"),
+    ]);
+    let cache = Arc::new(
+        crate::cache::CacheManager::builder()
+            .index_metadata_size(1 << 20)
+            .index_content_size(1 << 20)
+            .index_content_page_size(64)
+            .puffin_metadata_size(1 << 20)
+            .index_result_cache_size(1 << 20)
+            .build(),
+    );
+    let region = engine.get_region(region_id).unwrap();
+    let scan_region = |request: ScanRequest| {
+        crate::read::scan_region::ScanRegion::new(
+            region.version(),
+            region.access_layer.clone(),
+            request,
+            crate::cache::CacheStrategy::EnableAll(cache.clone()),
+        )
+        .with_experimental_metadata_aggr(true)
+    };
+
+    let request = ScanRequest {
+        filters: vec![phrase.clone()],
+        metadata_aggr_hint: Some(MetadataAggrHint::row_count()),
+        ..Default::default()
+    };
+    let count_sql = "SELECT count(*) FROM t WHERE matches_term(lower(field_0), 'could not')";
+
+    // No file decides the phrase yet, so nothing is split off and the whole
+    // scan is read without a merge.
+    let scanner = scan_region(request.clone()).region_scanner().await.unwrap();
+    assert_eq!(scanner.name(), "UnorderedScan");
+    let (_, count) = sql_aggregate_on(scanner, request.clone(), count_sql).await;
+    assert_eq!(count, ScalarValue::Int64(Some(1)));
+
+    put(3, 6).await;
+    flush_region(&engine, region_id, None).await;
+    put(6, 8).await;
+
+    let scanner = scan_region(request.clone()).region_scanner().await.unwrap();
+    let (plan, count) = sql_aggregate_on(scanner, request, count_sql).await;
+    assert!(plan.contains("PartialStatAggrExec: exact_rows=2"), "{plan}");
+    // The append-only residual is read without a merge.
+    assert!(plan.contains("UnorderedScan"), "{plan}");
+    assert_eq!(count, ScalarValue::Int64(Some(4)));
+
+    let metadata = region.version().metadata.clone();
+    let input = scan_region(ScanRequest {
+        filters: vec![phrase.clone()],
+        projection: Some(vec![metadata.column_index_by_name("ts").unwrap()]),
+        select_term_rows: true,
+        ..Default::default()
+    })
+    .scan_input()
+    .await
+    .unwrap();
+    let Some(ScanSplitPlan::TermRows(selection)) = input.split else {
+        unreachable!()
+    };
+    let Some(FileRows::Proven(decision)) = &selection.proven.file_rows else {
+        unreachable!()
+    };
+    // The file without positions is left to the residual part unread.
+    let [file] = decision.files() else {
+        unreachable!("{:?}", decision.files())
+    };
+    assert_eq!(decision.rows(file).await.map(|rows| rows.len()), Some(2));
+    // A Top-K reads just the proven rows of a phrase, even fewer than it keeps:
+    // pruning would keep the rows with the words apart.
+    let topk_request = ScanRequest {
+        filters: vec![phrase.clone()],
+        time_topk: Some(TimeTopK {
+            fetch: 10,
+            descending: true,
+        }),
+        ..Default::default()
+    };
+    let input = scan_region(topk_request.clone())
+        .scan_input()
+        .await
+        .unwrap();
+    let topk = TimeTopKRows::new(&input, &topk_request).unwrap();
+    assert!(matches!(
+        FileRows::TimeTopK(Arc::new(topk))
+            .select(file, &mut Default::default())
+            .await,
+        FileSelection::Read {
+            rows: Some(ProvenRows::Exact(_)),
+            ..
+        }
+    ));
+
+    // A rebuild adds positions to the first file, which then counts too.
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::BuildIndex(store_api::region_request::RegionBuildIndexRequest::default()),
+        )
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while region
+        .all_manifest_files()
+        .await
+        .0
+        .iter()
+        .all(|file| file.index_version == 0)
+    {
+        assert!(tokio::time::Instant::now() < deadline, "index not rebuilt");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let request = ScanRequest {
+        filters: vec![phrase],
+        metadata_aggr_hint: Some(MetadataAggrHint::row_count()),
+        ..Default::default()
+    };
+    let scanner = scan_region(request.clone()).region_scanner().await.unwrap();
+    let (plan, count) = sql_aggregate_on(scanner, request, count_sql).await;
+    assert!(plan.contains("PartialStatAggrExec: exact_rows=3"), "{plan}");
+    assert_eq!(count, ScalarValue::Int64(Some(4)));
 }
 
 /// A file whose postings fail to read once stays residual for the whole scan,
@@ -4391,7 +4705,7 @@ async fn test_term_selection_keeps_failed_file_residual() {
         select_term_rows: true,
         ..Default::default()
     };
-    let scan_region = || {
+    let scan_region = |request: &ScanRequest| {
         // A cold cache so every decision reads the index files.
         let cache = Arc::new(
             CacheManager::builder()
@@ -4410,7 +4724,7 @@ async fn test_term_selection_keeps_failed_file_residual() {
         .with_experimental_metadata_aggr(true)
     };
 
-    let input = scan_region().scan_input().await.unwrap();
+    let input = scan_region(&request).scan_input().await.unwrap();
     let Some(ScanSplitPlan::TermRows(selection)) = input.split else {
         unreachable!()
     };
@@ -4426,7 +4740,7 @@ async fn test_term_selection_keeps_failed_file_residual() {
 
     *fail_next.lock().unwrap() = Some(failed);
     reads.lock().unwrap().clear();
-    let scanner = scan_region().region_scanner().await.unwrap();
+    let scanner = scan_region(&request).region_scanner().await.unwrap();
     let plan = Arc::new(RegionScanExec::new(scanner, request.clone(), None).unwrap());
     let ctx = count_context();
     ctx.register_table("t", Arc::new(CountTable { plan }))
@@ -4516,6 +4830,39 @@ async fn test_term_selection_keeps_failed_file_residual() {
     };
     assert!(text_reads(&files[0]).await > 0);
     assert_eq!(text_reads(&files[1]).await, 0);
+
+    // A file whose postings failed to count is left to the residual scan
+    // without trying its postings again.
+    *fail_next.lock().unwrap() = Some(files[1].file_id().file_id().to_string());
+    let count_request = ScanRequest {
+        metadata_aggr_hint: Some(MetadataAggrHint::row_count()),
+        ..request.clone()
+    };
+    let input = scan_region(&count_request).scan_input().await.unwrap();
+    assert!(fail_next.lock().unwrap().is_none());
+    let Some(ScanSplitPlan::Statistics(split)) = input.split else {
+        unreachable!()
+    };
+    assert_eq!(split.stats.exact_rows, Some(2));
+    let [uncounted] = split.uncounted_file_indices[..] else {
+        unreachable!("{:?}", split.uncounted_file_indices)
+    };
+    assert_eq!(input.files[uncounted].file_id(), files[1].file_id());
+    assert_eq!(split.remaining_file_indices, [uncounted]);
+    assert!(split.term_selection.is_none());
+
+    // The same holds when no file is counted and the scan has no split.
+    *fail_next.lock().unwrap() = Some(files[1].file_id().file_id().to_string());
+    let count_request = ScanRequest {
+        filters: vec![
+            count_request.filters[0].clone(),
+            col("ts").gt_eq(lit(ScalarValue::TimestampMillisecond(Some(3000), None))),
+        ],
+        ..count_request
+    };
+    let input = scan_region(&count_request).scan_input().await.unwrap();
+    assert!(fail_next.lock().unwrap().is_none());
+    assert!(input.split.is_none());
 }
 
 /// A covered SST without native postings is scanned with the full filter next to

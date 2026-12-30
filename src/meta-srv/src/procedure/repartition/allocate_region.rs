@@ -628,7 +628,7 @@ mod tests {
     use common_meta::key::table_route::TableRouteValue;
     use common_meta::key::test_utils::new_test_table_info_with_name;
     use common_meta::peer::Peer;
-    use common_meta::rpc::router::{Region, RegionRoute};
+    use common_meta::rpc::router::{Region, RegionOwnership, RegionRoute};
     use common_meta::test_util::MockDatanodeManager;
     use common_procedure::{ContextProvider, ProcedureId, ProcedureState};
     use common_procedure_test::MockContextProvider;
@@ -1022,7 +1022,12 @@ mod tests {
     async fn test_execute_plan_uses_latest_table_route_after_lock() {
         let env = TestingEnv::new();
         let table_id = 1024;
-        let original_region_routes = create_current_region_routes(table_id, &[1]);
+        let ownership = Some(RegionOwnership {
+            owner_term: 6,
+            leader_start_term: 5,
+        });
+        let mut original_region_routes = create_current_region_routes(table_id, &[1]);
+        original_region_routes[0].ownership = ownership;
         env.create_physical_table_metadata_for_repartition(
             table_id,
             original_region_routes,
@@ -1067,17 +1072,17 @@ mod tests {
         };
         assert!(create.requirements.unwrap().object_storage);
 
-        let region_ids = current_parent_region_routes(&ctx)
+        let regions = current_parent_region_routes(&ctx)
             .await
             .into_iter()
-            .map(|route| route.region.id)
+            .map(|route| (route.region.id, route.ownership))
             .collect::<Vec<_>>();
         assert_eq!(
-            region_ids,
+            regions,
             vec![
-                RegionId::new(table_id, 1),
-                RegionId::new(table_id, 2),
-                RegionId::new(table_id, 3),
+                (RegionId::new(table_id, 1), ownership),
+                (RegionId::new(table_id, 2), None),
+                (RegionId::new(table_id, 3), None),
             ]
         );
     }

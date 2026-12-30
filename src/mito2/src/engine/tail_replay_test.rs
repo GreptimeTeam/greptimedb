@@ -3616,7 +3616,7 @@ async fn test_handover_preloads_caches_of_kept_reopen_only() {
     );
     let file_cache = engine.cache_manager().write_cache().unwrap().file_cache();
     // The cache recovers its files before it runs queued tasks, so none comes back after this.
-    wait_for_queued_cache_tasks(engine, &old).await;
+    wait_for_queued_cache_tasks(engine).await;
     file_cache.remove(key).await;
     let last = region
         .write_remote_rows_after(region_id, 6, 9, Some(current.last_entry_id))
@@ -3638,7 +3638,7 @@ async fn test_handover_preloads_caches_of_kept_reopen_only() {
         .unwrap_err();
 
     assert_eq!(StatusCode::RegionBusy, error.status_code(), "{error:?}");
-    wait_for_queued_cache_tasks(engine, &old).await;
+    wait_for_queued_cache_tasks(engine).await;
     assert!(!file_cache.contains_key(&key));
     let flushed = current.version.flushed_entry_id;
     let tail = own_tail(flushed, current.last_entry_id, UptoKind::Listed);
@@ -3646,13 +3646,13 @@ async fn test_handover_preloads_caches_of_kept_reopen_only() {
     region.publish_edit(region_id, edit).await;
     engine.handle_request(region_id, catchup()).await.unwrap();
     assert!(is_replaced(engine, &old));
-    wait_for_queued_cache_tasks(engine, &old).await;
+    wait_for_queued_cache_tasks(engine).await;
     assert!(file_cache.contains_key(&key));
 }
 
 /// Waits until the write cache of `engine` has run the region cache tasks queued so far, which it
-/// runs one at a time in order, by queueing one that `region` holds no file of.
-async fn wait_for_queued_cache_tasks(engine: &MitoEngine, _region: &MitoRegion) {
+/// runs one at a time in order.
+async fn wait_for_queued_cache_tasks(engine: &MitoEngine) {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let task = RegionLoadCacheTask::Barrier(tx);
     let write_cache = engine.cache_manager().write_cache().unwrap().clone();
@@ -6446,4 +6446,61 @@ async fn test_metadata_handover_with_lost_commit_response_keeps_replayed_ssts() 
     assert!(is_replaced(&region.engine, &mito_region));
     assert_eq!(last, region.manifest().await.flushed_entry_id);
     assert_eq!(9, count_rows(&region.engine, region.region_id).await);
+}
+
+#[rstest]
+#[case::normal(None, false)]
+#[case::edit_before(Some(LeaderState::EDITING), false)]
+#[case::edit_after(Some(LeaderState::EDITING), true)]
+#[case::alter_before(Some(LeaderState::ALTERING), false)]
+#[case::alter_after(Some(LeaderState::ALTERING), true)]
+#[tokio::test]
+async fn test_discard_rechecks_state_at_publication(
+    #[case] busy: Option<LeaderState>,
+    #[case] after: bool,
+) {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let region = TestRegion::new("tail-discard-timing", false, None).await;
+        let tails = vec![own_tail(0, region.entries[1], UptoKind::Reported)];
+        region.reopen_with_tails(tails.clone()).await;
+        region.listener.hold_from(1);
+        region.promote();
+        wait_until(|| region.listener.commits() == 1).await;
+        let owner = region.engine.get_region(region.region_id).unwrap();
+        let manager = &owner.manifest_ctx.manifest_manager;
+        let version = next_manifest_version(&owner).await;
+        let guard = manager.read().await;
+        if !after && let Some(state) = busy {
+            set_busy(&owner, state);
+        }
+        let (result, ()) = tokio::join!(region.discard_pending_tails(NODE_ID), async {
+            if after {
+                wait_until(|| manager.try_read().is_err()).await;
+                set_busy(&owner, busy.unwrap());
+            }
+            drop(guard);
+        });
+        if let Some(state) = busy {
+            let code = result.unwrap_err().status_code();
+
+            assert_eq!(
+                code,
+                if after {
+                    StatusCode::RegionBusy
+                } else {
+                    StatusCode::RegionNotReady
+                }
+            );
+            assert_eq!(region.version().pending_tails, tails);
+            assert_eq!(next_manifest_version(&owner).await, version);
+            owner.finish_operation(state);
+            assert_eq!(region.discard_pending_tails(NODE_ID).await.unwrap(), 1);
+        } else {
+            assert_eq!(result.unwrap(), 1);
+        }
+        assert!(!region.has_pending_tails());
+        region.listener.hold_from(0);
+    })
+    .await
+    .unwrap();
 }

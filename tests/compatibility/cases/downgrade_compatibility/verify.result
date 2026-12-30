@@ -81,6 +81,47 @@ SELECT ts, msg FROM t_fulltext_native_downgrade WHERE matches_term(msg, 'Error')
 | 1970-01-01T00:00:00.003 | Error: timeout |
 +-------------------------+----------------+
 
+SHOW CREATE TABLE t_fulltext_positions_downgrade;
+
++--------------------------------+---------------------------------------------------------------------------------------------------------------+
+| Table                          | Create Table                                                                                                  |
++--------------------------------+---------------------------------------------------------------------------------------------------------------+
+| t_fulltext_positions_downgrade | CREATE TABLE IF NOT EXISTS "t_fulltext_positions_downgrade" (                                                 |
+|                                |   "ts" TIMESTAMP(3) NOT NULL,                                                                                 |
+|                                |   "msg" STRING NULL FULLTEXT INDEX WITH(analyzer = 'English', backend = 'tantivy', case_sensitive = 'false'), |
+|                                |   TIME INDEX ("ts")                                                                                           |
+|                                | )                                                                                                             |
+|                                |                                                                                                               |
+|                                | ENGINE=mito                                                                                                   |
+|                                |                                                                                                               |
++--------------------------------+---------------------------------------------------------------------------------------------------------------+
+
+SELECT ts FROM t_fulltext_positions_downgrade WHERE matches_term(lower(msg), 'could not') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
++-------------------------+
+
+SELECT ts FROM t_fulltext_positions_downgrade WHERE matches_term(lower(msg), 'could') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.002 |
+| 1970-01-01T00:00:00.004 |
++-------------------------+
+
+SELECT count(*) FROM t_fulltext_positions_downgrade WHERE matches_term(lower(msg), 'absent');
+
++----------+
+| count(*) |
++----------+
+| 0        |
++----------+
+
 SELECT ts, span_id, ts_end FROM t_column_encoding_downgrade ORDER BY ts;
 
 +-------------------------+---------+----------------------------+

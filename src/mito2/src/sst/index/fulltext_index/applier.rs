@@ -454,17 +454,18 @@ impl FulltextIndexApplier {
         Ok(true)
     }
 
-    /// Returns the rows of the file whose lowered text holds every positive
-    /// term and no negative one, or `None` when the file's postings can't
-    /// prove them.
+    /// Returns the rows of the file whose lowered text holds a term of every
+    /// clause and no negative term. Each term is a lowercase native token or
+    /// an ASCII phrase. Returns `None` when the file's postings can't prove
+    /// them, including a phrase in a file without positions.
     pub async fn exact_term_rows(
         &self,
         file_id: RegionIndexId,
         file_size_hint: Option<u64>,
         file_rows: usize,
         column_id: ColumnId,
-        positives: &[&str],
-        negatives: &[&str],
+        clauses: &[Vec<String>],
+        negatives: &[String],
     ) -> Result<Option<RoaringBitmap>> {
         let target = IndexTarget::ColumnId(column_id);
         let Some(source) = self
@@ -473,7 +474,7 @@ impl FulltextIndexApplier {
         else {
             return Ok(None);
         };
-        match Self::native_term_rows(&source, file_rows, positives, negatives).await {
+        match Self::native_term_rows(&source, file_rows, clauses, negatives).await {
             Ok(rows) => Ok(rows),
             Err(err) if is_invalid_native_index(&err) => {
                 warn!(err; "Ignore the invalid native fulltext index of {target:?} in {file_id}");
@@ -486,8 +487,8 @@ impl FulltextIndexApplier {
     async fn native_term_rows(
         source: &impl RangeReader,
         file_rows: usize,
-        positives: &[&str],
-        negatives: &[&str],
+        clauses: &[Vec<String>],
+        negatives: &[String],
     ) -> IndexResult<Option<RoaringBitmap>> {
         let reader = NativeIndexReader::open(source, file_rows).await?;
         // A case-sensitive file holds the original tokens; `lower(column)`
@@ -495,13 +496,25 @@ impl FulltextIndexApplier {
         if reader.case_sensitive() {
             return Ok(None);
         }
-        // An unindexed term may be in rows its lookup misses.
-        if !positives.iter().chain(negatives).all(is_indexed_term) {
+        // An unindexed term may be in rows its lookup misses. `phrase` checks
+        // the words of a phrase.
+        if clauses
+            .iter()
+            .flatten()
+            .chain(negatives)
+            .any(|term| is_native_token(term) && !is_indexed_term(term))
+        {
             return Ok(None);
         }
         let mut rows: Option<RoaringBitmap> = None;
-        for term in positives {
-            let hits = reader.find(term).await?;
+        for clause in clauses {
+            let mut hits = RoaringBitmap::new();
+            for term in clause {
+                let Some(term_rows) = Self::term_rows(&reader, term).await? else {
+                    return Ok(None);
+                };
+                hits |= term_rows;
+            }
             let hits = match rows.take() {
                 Some(rows) => rows & hits,
                 None => hits,
@@ -511,17 +524,33 @@ impl FulltextIndexApplier {
             }
             rows = Some(hits);
         }
-        // Without a positive term the complement would include NULL rows.
+        // Without a positive clause the complement would include NULL rows.
         let Some(mut rows) = rows else {
             return Ok(None);
         };
         for term in negatives {
-            rows -= reader.find(term).await?;
+            let Some(term_rows) = Self::term_rows(&reader, term).await? else {
+                return Ok(None);
+            };
+            rows -= term_rows;
             if rows.is_empty() {
                 break;
             }
         }
         Ok(Some(rows))
+    }
+
+    /// Returns the rows holding `term`, or `None` if it is a phrase the
+    /// file's positions can't decide.
+    async fn term_rows<R: RangeReader>(
+        reader: &NativeIndexReader<'_, R>,
+        term: &str,
+    ) -> IndexResult<Option<RoaringBitmap>> {
+        if is_native_token(term) {
+            Ok(Some(reader.find(term).await?))
+        } else {
+            reader.phrase(term).await
+        }
     }
 
     /// Opens the target's native blob, through the page cache when one is set.
@@ -993,6 +1022,12 @@ impl IndexSource {
     }
 }
 
+/// Whether `term`, a lowercase `matches_term` term, is one native token
+/// rather than a phrase.
+pub(crate) fn is_native_token(term: &str) -> bool {
+    term.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
 #[cfg(test)]
 mod tests {
     use api::v1::SemanticType;
@@ -1071,40 +1106,87 @@ mod tests {
             "warn disk",
             "Error retry disk",
         ];
-        let blob = |case_sensitive| {
-            let mut writer = NativeIndexWriter::new(case_sensitive, MAX_TERM_BUDGET);
+        let blob = |case_sensitive, positions| {
+            let mut writer = if positions {
+                NativeIndexWriter::with_positions(case_sensitive, MAX_TERM_BUDGET)
+            } else {
+                NativeIndexWriter::new(case_sensitive, MAX_TERM_BUDGET)
+            };
             for text in rows {
                 writer.push(text).unwrap();
             }
             writer.finish().unwrap()
         };
-        let lowered = blob(false);
-        let term_rows = async |positives: &[&str], negatives: &[&str]| {
-            FulltextIndexApplier::native_term_rows(&lowered, rows.len(), positives, negatives)
+        let lowered = blob(false, false);
+        let positioned = blob(false, true);
+        let rows_of = async |blob: &Vec<u8>, clauses: &[&[&str]], negatives: &[&str]| {
+            let clauses: Vec<Vec<String>> = clauses
+                .iter()
+                .map(|clause| clause.iter().map(|term| term.to_string()).collect())
+                .collect();
+            let negatives: Vec<String> = negatives.iter().map(|term| term.to_string()).collect();
+            FulltextIndexApplier::native_term_rows(blob, rows.len(), &clauses, &negatives)
                 .await
                 .unwrap()
                 .map(|rows| rows.iter().collect::<Vec<_>>())
         };
-        assert_eq!(term_rows(&["error"], &[]).await, Some(vec![0, 1, 2, 5]));
-        assert_eq!(term_rows(&["error", "disk"], &[]).await, Some(vec![0, 5]));
-        assert_eq!(term_rows(&["error"], &["disk"]).await, Some(vec![1, 2]));
+        let term_rows = async |clauses: &[&[&str]], negatives: &[&str]| {
+            rows_of(&lowered, clauses, negatives).await
+        };
+        assert_eq!(term_rows(&[&["error"]], &[]).await, Some(vec![0, 1, 2, 5]));
         assert_eq!(
-            term_rows(&["error"], &["retry", "full"]).await,
+            term_rows(&[&["error"], &["disk"]], &[]).await,
+            Some(vec![0, 5])
+        );
+        assert_eq!(term_rows(&[&["error"]], &["disk"]).await, Some(vec![1, 2]));
+        assert_eq!(
+            term_rows(&[&["error"]], &["retry", "full"]).await,
             Some(vec![1, 2])
         );
-        assert_eq!(term_rows(&["error", "warn"], &[]).await, Some(vec![]));
-        assert_eq!(term_rows(&["missing"], &["error"]).await, Some(vec![]));
+        assert_eq!(term_rows(&[&["error"], &["warn"]], &[]).await, Some(vec![]));
+        assert_eq!(term_rows(&[&["missing"]], &["error"]).await, Some(vec![]));
+        assert_eq!(
+            term_rows(&[&["error"]], &["missing"]).await,
+            Some(vec![0, 1, 2, 5])
+        );
+        assert_eq!(term_rows(&[&["missing", "warn"]], &[]).await, Some(vec![4]));
+        assert_eq!(
+            term_rows(&[&["warn", "retry"], &["disk"]], &["full"]).await,
+            Some(vec![4, 5])
+        );
         // The complement of a posting would also hold rows without text.
         assert_eq!(term_rows(&[], &["error"]).await, None);
         let long = "x".repeat(MAX_TERM_BYTES + 1);
-        assert_eq!(term_rows(&[&long], &[]).await, None);
-        assert_eq!(term_rows(&["error"], &[&long]).await, None);
+        let long = long.as_str();
+        assert_eq!(term_rows(&[&[long]], &[]).await, None);
+        assert_eq!(term_rows(&[&["error"]], &[long]).await, None);
 
-        let sensitive = blob(true);
+        // Phrases are decided only from positions, in any clause or negation.
+        assert_eq!(term_rows(&[&["disk full"]], &[]).await, None);
+        assert_eq!(term_rows(&[&["error"]], &["disk full"]).await, None);
+        let phrase = async |clauses: &[&[&str]], negatives: &[&str]| {
+            rows_of(&positioned, clauses, negatives).await
+        };
+        assert_eq!(phrase(&[&["disk full"]], &[]).await, Some(vec![0]));
         assert_eq!(
-            FulltextIndexApplier::native_term_rows(&sensitive, rows.len(), &["error"], &[])
-                .await
-                .unwrap(),
+            phrase(&[&["retry disk", "error_code"]], &[]).await,
+            Some(vec![2, 5])
+        );
+        assert_eq!(
+            phrase(&[&["error"]], &["disk full", "code=7"]).await,
+            Some(vec![1, 5])
+        );
+
+        let sensitive = blob(true, false);
+        assert_eq!(
+            FulltextIndexApplier::native_term_rows(
+                &sensitive,
+                rows.len(),
+                &[vec!["error".to_string()]],
+                &[]
+            )
+            .await
+            .unwrap(),
             None
         );
     }
