@@ -68,6 +68,7 @@ use crate::region_write_ctx::test_hooks::{
     WriteBarrier, arm_bulk_install_barrier, arm_conversion_barrier,
 };
 use crate::request::{BackgroundNotify, WorkerRequest, WriteRequest};
+use crate::test_util::memtable_util::{EmptyMemtable, SingleMemtableBuilder};
 use crate::test_util::{
     CreateRequestBuilder, TestEnv, build_delete_rows_for_key, build_rows, build_rows_for_key,
     flush_region, put_rows, reopen_region, rows_schema,
@@ -1184,6 +1185,51 @@ async fn test_completed_writes_share_a_memtable_write() {
     let rows = scan_rows(&engine, region_id).await;
     assert!(rows.contains("| a     | 2.0     |"), "{rows}");
     assert_eq!(6, count_rows(&engine, region_id).await);
+}
+
+/// In a round, the region with most of the load keeps several parts to convert in parallel, and the
+/// one with little load merges its writes.
+#[tokio::test]
+async fn test_small_writes_share_parts_by_load() {
+    let mut env = TestEnv::with_prefix("pipeline-load").await;
+    let config = MitoConfig {
+        num_workers: 1,
+        ..Default::default()
+    };
+    let log_store = Arc::new(MockLogStore::default());
+    let engine = env.create_engine_with_log_store(config, log_store).await;
+    let (busy, light) = (RegionId::new(1, 1), RegionId::new(1, 2));
+    let mut memtables = Vec::new();
+    let mut schema = Vec::new();
+    for region_id in [busy, light] {
+        (_, schema) = create_region(&engine, region_id).await;
+        let region = engine.get_region(region_id).unwrap();
+        let version = region.version();
+        let memtable = Arc::new(EmptyMemtable::new(0).fail_first_bulk_write());
+        region.version_control.alter_schema_and_format(
+            version.metadata.clone(),
+            version.options.clone(),
+            Arc::new(SingleMemtableBuilder(memtable.clone())),
+        );
+        memtables.push(memtable);
+    }
+
+    let put = || put_request(rows_of(&schema, build_rows(0, 1)), false);
+    let requests = (0..8).map(|_| put()).collect();
+    let (mut writes, start) = queue_round(&engine, busy, requests).await;
+    let region = engine.get_region(light).unwrap();
+    for _ in 0..2 {
+        writes.push(send_to_worker(&engine, &region, put()).await);
+    }
+    start.send(()).unwrap();
+    for write in writes {
+        // The memtables refuse their first part.
+        let _ = tokio::time::timeout(WAIT, write).await.unwrap().unwrap();
+    }
+    let num_parts = memtables
+        .iter()
+        .map(|memtable| memtable.bulk_writes().len());
+    assert_eq!(vec![4, 1], num_parts.collect::<Vec<_>>());
 }
 
 /// Writes whose appends have completed are applied up to the first incomplete one. A failed
