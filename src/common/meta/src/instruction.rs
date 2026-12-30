@@ -306,8 +306,8 @@ pub struct OpenRegion {
     pub reason: Option<OpenRegionReason>,
     #[serde(default)]
     pub requirements: RegionRequirements,
-    /// The owner term in the region route when the instruction is built. `None` means that the
-    /// term is unknown.
+    /// The owner term in the region route when a migration builds the instruction. `None` when a
+    /// follower is opened, or if the term is unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_term: Option<u64>,
 }

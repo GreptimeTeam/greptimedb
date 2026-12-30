@@ -1057,68 +1057,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_downgrading_leader_lease_carries_owner_term_of_migration_target() {
-        let region_id = RegionId::new(2048, 1);
-        let table_id = region_id.table_id();
-        let (leader, target) = (1, 2);
-        let keeper = new_test_keeper();
-        let manager = keeper.table_metadata_manager();
-        manager
-            .create_table_metadata(
-                new_test_table_info(table_id),
-                TableRouteValue::physical(vec![RegionRoute {
-                    region: Region::new_test(region_id),
-                    leader_peer: Some(Peer::empty(leader)),
-                    ownership: Some(RegionOwnership {
-                        owner_term: 5,
-                        leader_start_term: 5,
-                    }),
-                    ..Default::default()
-                }]),
-                HashMap::default(),
-            )
-            .await
-            .unwrap();
-        let _guard = keeper
-            .memory_region_keeper
-            .register_candidate_region(target, region_id)
-            .unwrap();
-        let table_route = manager
-            .table_route_manager()
-            .table_route_storage()
-            .get_with_raw_bytes(table_id)
-            .await
-            .unwrap()
-            .unwrap();
-        manager
-            .update_leader_region_status(table_id, &table_route, |_| {
-                Some(Some(LeaderState::Downgrading))
-            })
-            .await
-            .unwrap();
-
-        let mut leases = Vec::new();
-        for datanode_id in [leader, target] {
-            let RenewRegionLeasesResponse { renewed, .. } = keeper
-                .renew_region_leases(datanode_id, &[(region_id, RegionRole::Follower)])
-                .await
-                .unwrap();
-            leases.push((renewed[&region_id].role, renewed[&region_id].ownership));
-        }
-        let target_terms = leases[1].1.unwrap();
-        // The mark issued a new term to the target. The leader still leads since term 5.
-        assert!(target_terms.owner_term > 5);
-        assert_eq!(target_terms.leader_start_term, 5);
-        assert_eq!(
-            leases,
-            vec![
-                (RegionRole::DowngradingLeader, Some(target_terms)),
-                (RegionRole::Follower, Some(target_terms)),
-            ]
-        );
-    }
-
-    #[tokio::test]
     async fn test_renew_region_leases_without_table_route_has_no_candidate_lease_id() {
         let keeper = new_test_keeper();
         let region_id = RegionId::new(2048, 1);

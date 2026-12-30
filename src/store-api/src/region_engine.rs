@@ -197,6 +197,8 @@ impl SetRegionRoleStateResponse {
 }
 
 /// The ownership term of a region and the first term of its current leader.
+///
+/// The region route stores it as JSON, so the field names are part of a persisted format.
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 pub struct RegionOwnership {
     /// The last term issued for the region: to the migration target when the leader was marked as

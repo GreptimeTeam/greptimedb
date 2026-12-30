@@ -557,6 +557,7 @@ mod test {
         assert_region_lease(
             acc,
             vec![
+                // The owner term belongs to the migration target. The lease does not grant it.
                 GrantedRegion {
                     ownership: Some(ownership),
                     ..GrantedRegion::new(region_id, RegionRole::DowngradingLeader)

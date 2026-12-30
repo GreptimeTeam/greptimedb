@@ -76,10 +76,10 @@ impl UpdateMetadata {
                         "Failed to update the table route during the downgrading leader region, regions: {regions:?}, from_peer_id: {from_peer_id}"
                     ),
                 })?;
-            ctx.volatile_ctx.owner_terms.extend(owner_terms);
             info!(
-                "Downgrading leader region table route success, table_id: {table_id}, regions: {regions:?}, from_peer_id: {from_peer_id}"
+                "Downgrading leader region table route success, table_id: {table_id}, regions: {regions:?}, from_peer_id: {from_peer_id}, owner_terms: {owner_terms:?}"
             );
+            ctx.volatile_ctx.owner_terms.extend(owner_terms);
         }
 
         Ok(())

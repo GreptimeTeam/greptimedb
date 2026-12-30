@@ -1,8 +1,8 @@
 # Owner term wire compatibility
 
 Metasrv sends the ownership term of a region route to datanodes in region leases and in the
-instructions that open, downgrade, upgrade and close regions during a migration. A route without a
-term adds nothing to either.
+instructions that open, downgrade, upgrade and close regions during a migration. A lease or an
+instruction without a term leaves the field out.
 
 ## `granted_region.pb`
 

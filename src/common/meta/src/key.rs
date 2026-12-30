@@ -2877,8 +2877,8 @@ mod tests {
         let manager = TableMetadataManager::new(Arc::new(MemoryKvBackend::default()));
         let table_info = new_test_table_info();
         let table_id = table_info.ident.table_id;
-        // The clock is behind the term and the route keeps its time, so both calls build the same
-        // value.
+        // The clock is behind the term and `leader_down_since` does not change, so both calls
+        // build the same value.
         let region_routes = vec![RegionRoute {
             leader_state: Some(LeaderState::Downgrading),
             leader_down_since: Some(1),
