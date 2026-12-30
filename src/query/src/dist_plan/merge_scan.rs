@@ -1171,7 +1171,8 @@ impl MergeScanExec {
                                 if let Some(metrics) = stream.metrics() {
                                     let mut sub_stage_metrics =
                                         sub_stage_metrics_moved.lock().unwrap();
-                                    sub_stage_metrics.insert(region_id, metrics);
+                                    sub_stage_metrics
+                                        .insert(region_id, partial_region_metrics(metrics));
                                 }
                                 continue;
                             }
@@ -1249,7 +1250,7 @@ impl MergeScanExec {
                             progress.advance(region_index, watermark);
                         }
                         let mut sub_stage_metrics = sub_stage_metrics_moved.lock().unwrap();
-                        sub_stage_metrics.insert(region_id, metrics);
+                        sub_stage_metrics.insert(region_id, partial_region_metrics(metrics));
                     }
 
                     yield Ok(batch);
@@ -1749,6 +1750,13 @@ impl DisplayAs for MergeScanExec {
 
         Ok(())
     }
+}
+
+// Standalone can prefetch through EOF before MergeScan receives its first batch.
+// Preserve live counters, but accept proofs only in the EOF branch.
+fn partial_region_metrics(mut metrics: RecordBatchMetrics) -> RecordBatchMetrics {
+    metrics.scan_region_watermarks.clear();
+    metrics
 }
 
 fn region_scan_load(metrics: &RecordBatchMetrics) -> ReadItem {
@@ -2958,6 +2966,7 @@ mod tests {
                 vec![Arc::new(Int64Vector::from_slice(echoed)) as _],
             );
             Ok(Box::pin(TestRecordBatchStream {
+                metrics: None,
                 schema,
                 batches: vec![Ok(batch)],
             }))
@@ -3476,6 +3485,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn merge_scan_withholds_prefetched_proofs_until_region_eof() {
+        let (region, layout, state, batch) = stale_route_fixture().await;
+        let proof = ScanRegionWatermarkEntry {
+            scan_id: 3,
+            region_id: region.as_u64(),
+            watermark: Some(17),
+        };
+        let handler = Arc::new(TestRegionQueryHandler {
+            first_stream: Mutex::new(Some(TestRecordBatchStream {
+                metrics: Some(RecordBatchMetrics {
+                    elapsed_compute: 99,
+                    scan_region_watermarks: vec![proof.clone()],
+                    ..Default::default()
+                }),
+                schema: batch.schema.clone(),
+                batches: vec![Ok(batch.clone()), Ok(batch.clone())],
+            })),
+            ..TestRegionQueryHandler::new([(region, batch)])
+        });
+        let exec = merge_scan_exec_with_handler(vec![region], expected_int64_schema(), handler, 1)
+            .with_route_layout(layout);
+        let ctx = task_context_with_engine_state(state, exec.query_ctx.clone());
+        let mut stream = exec.execute(0, ctx).unwrap();
+        for _ in 0..2 {
+            stream.next().await.unwrap().unwrap();
+            let live = exec.sub_stage_metrics();
+            assert_eq!(live[0].elapsed_compute, 99);
+            assert!(live[0].scan_region_watermarks.is_empty());
+        }
+        assert!(stream.next().await.is_none());
+        assert_eq!(
+            exec.sub_stage_metrics()[0].scan_region_watermarks,
+            vec![proof]
+        );
+    }
+
+    #[tokio::test]
     async fn stream_retry_keeps_the_route_and_stops_after_an_empty_batch() {
         // The OSS common-session crate only defines Leader. The enterprise
         // workspace supplies the follower preference for the same query tests.
@@ -3501,6 +3547,7 @@ mod tests {
                     targets: Mutex::default(),
                 }),
                 first_stream: Mutex::new(Some(TestRecordBatchStream {
+                    metrics: None,
                     schema: batch.schema.clone(),
                     batches,
                 })),
@@ -3901,6 +3948,7 @@ mod tests {
     }
 
     struct TestRecordBatchStream {
+        metrics: Option<RecordBatchMetrics>,
         schema: Arc<Schema>,
         batches: Vec<common_recordbatch::error::Result<RecordBatch>>,
     }
@@ -3927,7 +3975,7 @@ mod tests {
         }
 
         fn metrics(&self) -> Option<RecordBatchMetrics> {
-            None
+            self.metrics.clone()
         }
     }
 
@@ -4184,6 +4232,7 @@ mod tests {
                 let cause = MockError::new(StatusCode::RegionNotReady)
                     .with_retry_hint(RetryHint::RetryAfterRouteRefresh);
                 return Ok(Box::pin(TestRecordBatchStream {
+                    metrics: None,
                     schema: empty_record_batch_stream(&request).schema(),
                     batches: vec![Err(
                         common_recordbatch::error::ExternalSnafu.into_error(BoxedError::new(cause))
@@ -4349,6 +4398,7 @@ mod tests {
                 .get(&request.region_id)
                 .expect("test handler needs a response for every requested region");
             Ok(Box::pin(TestRecordBatchStream {
+                metrics: None,
                 schema: response.advertised_schema.clone(),
                 batches: response
                     .batches

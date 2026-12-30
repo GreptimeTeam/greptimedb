@@ -2868,6 +2868,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_mito_scan_sequence_binding_splits_one_region() {
+        use crate::event_listener::NoopRegionServerEventListener;
+        use arrow_flight::flight_service_server::FlightServiceServer;
+        use client::region::RegionRequester;
+        use common_grpc::channel_manager::{ChannelConfig, ChannelManager};
+        use common_meta::node_manager::Datanode;
+        use common_runtime::runtime::{BuilderBuild, RuntimeTrait};
         use datafusion::arrow::array::{Float64Array, Int64Array};
         use datafusion::datasource::DefaultTableSource;
         use datafusion_expr::{LogicalPlanBuilder, col, lit};
@@ -2877,7 +2883,9 @@ mod tests {
         use query::scan_sequence_binding::{
             RegionSeqs, ScanSequenceParams, bind_sequence_scans, identify_sequence_scans,
         };
+        use servers_api::grpc::flight::FlightCraftWrapper;
         use store_api::storage::ReplicaRequirement;
+        use tonic::transport::server::TcpIncoming;
 
         let mut env = TestEnv::with_prefix("mito_scan_sequence_binding").await;
         let mito = Arc::new(env.create_engine(MitoConfig::default()).await);
@@ -2887,7 +2895,25 @@ mod tests {
             .insert_option("preserve_row_sequence", "true")
             .build();
         let schema = rows_schema(&create);
-        mito.handle_request(region, RegionRequest::Create(create))
+        let engine = QueryEngineFactory::new(
+            ::catalog::memory::new_memory_catalog_manager().unwrap(),
+            None,
+            None,
+            None,
+            None,
+            false,
+            QueryOptions::default(),
+        )
+        .query_engine();
+        let mut server = RegionServer::new(
+            engine.clone(),
+            Runtime::builder().build().unwrap(),
+            Box::new(NoopRegionServerEventListener),
+            FlightCompression::default(),
+        );
+        server.register_engine(mito.clone());
+        server
+            .handle_request(region, RegionRequest::Create(create))
             .await
             .unwrap();
         // Sequence i + 1 carries field value i. Both sides of C=3 occur in
@@ -2906,12 +2932,14 @@ mod tests {
                 flush_region(&mito, region, None).await;
             }
         }
-        let ctx = Arc::new(
-            QueryContextBuilder::default()
+        let snapshot = |high| {
+            let ctx = QueryContextBuilder::default()
                 .set_extension(FLOW_RETURN_REGION_SEQ.to_string(), "true".into())
-                .build(),
-        );
-        ctx.set_snapshot(region.as_u64(), 7);
+                .build();
+            ctx.set_snapshot(region.as_u64(), high);
+            ctx
+        };
+        let ctx = Arc::new(snapshot(7));
         let provider = DummyTableProviderFactory
             .create_table_provider(
                 region,
@@ -2940,57 +2968,79 @@ mod tests {
         prefix.upper_seqs = Some(bounds(3));
         let delta = ScanSequenceParams::new(layout[1].scan_id(), bounds(3));
         let plan = bind_sequence_scans(plan, vec![prefix, delta]).unwrap();
-        let engine = QueryEngineFactory::new(
-            ::catalog::memory::new_memory_catalog_manager().unwrap(),
-            None,
-            None,
-            None,
-            None,
-            false,
-            QueryOptions::default(),
-        )
-        .query_engine();
-        let output = engine.execute(plan, ctx).await.unwrap();
-        let OutputData::Stream(mut stream) = output.data else {
+        let output = engine.execute(plan.clone(), ctx.clone()).await.unwrap();
+        let OutputData::Stream(local) = output.data else {
             panic!("expected a stream")
         };
-        let mut actual = Vec::new();
-        while let Some(batch) = stream.next().await {
-            let batch = batch.unwrap();
-            let roles = batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<Int64Array>()
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let flight = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(FlightServiceServer::new(FlightCraftWrapper(server)))
+                .serve_with_incoming(TcpIncoming::from(listener))
+                .await
                 .unwrap();
-            let values = batch
-                .column(1)
-                .as_any()
-                .downcast_ref::<Float64Array>()
-                .unwrap();
-            for i in 0..batch.num_rows() {
-                actual.push((roles.value(i), values.value(i)));
+        });
+        let manager = || ChannelManager::with_config(ChannelConfig::default(), None);
+        let requester = RegionRequester::new(
+            client::Client::with_query_and_control_managers(manager(), manager(), [addr]),
+            false,
+            false,
+        );
+        let request = |ctx: &QueryContext| QueryRequest {
+            header: Some(api::v1::region::RegionRequestHeader {
+                query_context: Some(ctx.into()),
+                ..Default::default()
+            }),
+            region_id: region,
+            plan: plan.clone(),
+            prepared_plan: None,
+        };
+        let remote = requester.handle_query(request(&ctx)).await.unwrap();
+        // Reuse the bound plan with a different header. Only the second scan
+        // inherits the new snapshot; the prefix must keep its own upper bound.
+        let earlier = requester.handle_query(request(&snapshot(5))).await.unwrap();
+        for (mut stream, high, over_flight) in
+            [(local, 7, false), (remote, 7, true), (earlier, 5, true)]
+        {
+            let mut actual = Vec::new();
+            while let Some(batch) = stream.next().await {
+                let batch = batch.unwrap();
+                if over_flight {
+                    assert!(
+                        stream
+                            .metrics()
+                            .is_none_or(|m| m.scan_region_watermarks.is_empty())
+                    );
+                }
+                let roles = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap();
+                let values = batch
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .unwrap();
+                for i in 0..batch.num_rows() {
+                    actual.push((roles.value(i), values.value(i)));
+                }
+            }
+            actual.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let expected = (0..high)
+                .map(|i| (i64::from(i >= 3), i as f64))
+                .collect::<Vec<_>>();
+            assert_eq!(actual, expected);
+            let proofs = stream.metrics().unwrap().scan_region_watermarks;
+            assert_eq!(proofs.len(), 2);
+            for (proof, (scan, upper)) in proofs.iter().zip(layout.iter().zip([3, high])) {
+                assert_eq!(proof.scan_id, scan.scan_id());
+                assert_eq!(proof.region_id, region.as_u64());
+                assert_eq!(proof.watermark, Some(upper));
             }
         }
-        actual.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        assert_eq!(
-            actual,
-            vec![
-                (0, 0.),
-                (0, 1.),
-                (0, 2.),
-                (1, 3.),
-                (1, 4.),
-                (1, 5.),
-                (1, 6.)
-            ]
-        );
-        let proofs = stream.metrics().unwrap().scan_region_watermarks;
-        assert_eq!(proofs.len(), 2);
-        for (proof, (scan, upper)) in proofs.iter().zip(layout.iter().zip([3, 7])) {
-            assert_eq!(proof.scan_id, scan.scan_id());
-            assert_eq!(proof.region_id, region.as_u64());
-            assert_eq!(proof.watermark, Some(upper));
-        }
+        flight.abort();
     }
 
     #[tokio::test]

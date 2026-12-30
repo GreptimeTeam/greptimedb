@@ -394,10 +394,18 @@ where
             "poll_flight_data_stream"
         ));
 
+        // A producer can finish while batches are still buffered. Only the
+        // metrics frame immediately preceding a clean EOF can prove consumption.
+        let mut terminal = None;
         loop {
             let flight_message = match reader.read_next().await {
                 Ok(Some(message)) => message,
-                Ok(None) => break,
+                Ok(None) => {
+                    if let Some(metrics) = terminal {
+                        metrics_ref.store(Some(metrics));
+                    }
+                    break;
+                }
                 Err(error) => {
                     yield Err(BoxedError::new(flight_stream_error(&stream_addr, error)))
                         .context(ExternalSnafu);
@@ -405,6 +413,7 @@ where
                 }
             };
 
+            terminal = None;
             match flight_message {
                 FlightMessage::RecordBatch(record_batch) => {
                     // Deliver each batch immediately. In particular, do not
@@ -417,9 +426,15 @@ where
                 }
                 FlightMessage::Metrics(s) => {
                     // Metrics may arrive before the next RecordBatch.
-                    match serde_json::from_str(&s) {
-                        Ok(metrics) => {
-                            metrics_ref.swap(Some(Arc::new(metrics)));
+                    match serde_json::from_str::<common_recordbatch::adapter::RecordBatchMetrics>(
+                        &s,
+                    ) {
+                        Ok(mut metrics) => {
+                            if !metrics.scan_region_watermarks.is_empty() {
+                                terminal = Some(Arc::new(metrics.clone()));
+                                metrics.scan_region_watermarks.clear();
+                            }
+                            metrics_ref.store(Some(Arc::new(metrics)));
                         }
                         Err(error) => {
                             common_telemetry::warn!(
@@ -2232,6 +2247,11 @@ mod tests {
         .unwrap();
         let final_metrics = serde_json::to_string(&RecordBatchMetrics {
             elapsed_compute: 99,
+            scan_region_watermarks: vec![common_recordbatch::adapter::ScanRegionWatermarkEntry {
+                scan_id: 1,
+                region_id: 7,
+                watermark: Some(42),
+            }],
             ..Default::default()
         })
         .unwrap();
@@ -2239,6 +2259,7 @@ mod tests {
             "test-peer".to_string(),
             stream::iter(vec![
                 Ok(FlightMessage::Schema(schema.arrow_schema().clone())),
+                Ok(FlightMessage::Metrics(final_metrics.clone())),
                 Ok(FlightMessage::RecordBatch(batch.into_df_record_batch())),
                 Ok(FlightMessage::Metrics(final_metrics)),
             ]),
@@ -2247,7 +2268,14 @@ mod tests {
         .unwrap();
 
         assert_eq!(recordbatches.next().await.unwrap().unwrap().num_rows(), 1);
+        let partial = recordbatches.metrics().unwrap();
+        assert_eq!(partial.elapsed_compute, 99);
+        assert!(partial.scan_region_watermarks.is_empty());
         assert!(recordbatches.next().await.is_none());
+        assert_eq!(
+            recordbatches.metrics().unwrap().scan_region_watermarks[0].watermark,
+            Some(42)
+        );
         assert_eq!(recordbatches.metrics().unwrap().elapsed_compute, 99);
     }
 
