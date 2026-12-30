@@ -230,7 +230,7 @@ impl Scanner {
     }
 }
 
-#[cfg_attr(doc, aquamarine::aquamarine)]
+#[cfg_attr(all(doc, feature = "docs"), aquamarine::aquamarine)]
 /// Helper to scans a region by [ScanRequest].
 ///
 /// [ScanRegion] collects SSTs and memtables to scan without actually reading them. It

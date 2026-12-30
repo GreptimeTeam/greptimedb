@@ -74,7 +74,7 @@ use crate::repeated_task::FlushMetadataRegionTask;
 use crate::row_modifier::RowModifier;
 use crate::utils;
 
-#[cfg_attr(doc, aquamarine::aquamarine)]
+#[cfg_attr(all(doc, feature = "docs"), aquamarine::aquamarine)]
 /// # Metric Engine
 ///
 /// ## Regions

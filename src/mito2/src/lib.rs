@@ -50,7 +50,7 @@ mod time_provider;
 pub mod wal;
 pub mod worker;
 
-#[cfg_attr(doc, aquamarine::aquamarine)]
+#[cfg_attr(all(doc, feature = "docs"), aquamarine::aquamarine)]
 /// # Mito developer document
 ///
 /// ## Engine

@@ -127,7 +127,7 @@ pub(crate) const CHECK_REGION_INTERVAL: Duration = Duration::from_secs(60);
 /// Max delay to check region periodical tasks.
 pub(crate) const MAX_INITIAL_CHECK_DELAY_SECS: u64 = 60 * 3;
 
-#[cfg_attr(doc, aquamarine::aquamarine)]
+#[cfg_attr(all(doc, feature = "docs"), aquamarine::aquamarine)]
 /// A fixed size group of [RegionWorkers](RegionWorker).
 ///
 /// A worker group binds each region to a specific [RegionWorker] and sends
