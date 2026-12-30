@@ -79,6 +79,11 @@ pub(super) fn chunk_range(column: &ColumnChunkMetaData, rows: i64) -> Option<Ran
     let start = u64::try_from(column.dictionary_page_offset()?).ok()?;
     let end = start.checked_add(u64::try_from(column.compressed_size()).ok()?)?;
     let data = u64::try_from(column.data_page_offset()).ok()?;
+    // Bound the on-disk probe as well as the decoded dictionary. Otherwise a
+    // wide dictionary gets decompressed twice, first here and again by Arrow.
+    if data.checked_sub(start)? > MAX_DICTIONARY_BYTES as u64 {
+        return None;
+    }
     (start < data && data < end).then_some(start..end)
 }
 
@@ -459,6 +464,17 @@ mod tests {
             .build()
             .unwrap();
         assert!(chunk_range(&mixed, 64).is_none());
+    }
+
+    #[test]
+    fn skip_large_dictionary_before_fetching() {
+        let value = "x".repeat(MAX_DICTIONARY_BYTES);
+        let (column, _) = encode(vec![Some(&value), Some("y")], MAX_DICTIONARY_BYTES * 2);
+        assert!(
+            column.data_page_offset() - column.dictionary_page_offset().unwrap()
+                > MAX_DICTIONARY_BYTES as i64
+        );
+        assert!(chunk_range(&column, 2).is_none());
     }
 
     #[test]
