@@ -142,9 +142,7 @@ fn query_stat_counters(plan: &Arc<dyn ExecutionPlan>) -> Option<RegionQueryStatC
 
 /// Lowers the [`ScanSequenceBinding`]s of `plan` into the scans they wrap.
 ///
-/// The scan upper bound `H` of every region is the per-region snapshot the query
-/// was planned on, so the lowered request reads exactly the rows the plan
-/// position was bound to.
+/// Each scan can tighten, but never exceed, the query snapshot for its region.
 ///
 /// A plan without a binding is returned unchanged: a query that the query layer
 /// did not sequence-bind keeps its exact current plan and pays nothing but one
@@ -1102,7 +1100,7 @@ mod tests {
     #[async_trait]
     impl RegionEngine for RecordingRegionEngine {
         fn name(&self) -> &str {
-            "RecordingRegionEngine"
+            common_catalog::consts::MITO_ENGINE
         }
 
         async fn handle_request(
@@ -1295,9 +1293,17 @@ mod tests {
     async fn test_lowering_removes_scan_sequence_bindings_after_optimize() {
         let engine = create_test_engine().await;
         let region_id = RegionId::new(1024, 1);
-        let (recorder, provider) = sequence_binding_provider(region_id);
         let snapshot = 42;
         let query_ctx = sequence_binding_query_ctx(region_id, Some(snapshot));
+        let recorder = Arc::new(RecordingRegionEngine::new(sequence_binding_metadata(
+            region_id,
+        )));
+        let provider = Arc::new(
+            crate::dummy_catalog::DummyTableProviderFactory
+                .create_table_provider(region_id, recorder.clone(), Some(query_ctx.clone()))
+                .await
+                .unwrap(),
+        );
 
         // Two plan positions read the same table after different sequences. The
         // wrapped scans are equal, so nothing but the binding tells them apart.
@@ -1305,7 +1311,8 @@ mod tests {
             0,
             RegionSeqs::from([(region_id.as_u64(), 10)]),
             sequence_binding_scan(provider.clone(), "seq_lower"),
-        );
+        )
+        .with_upper_seqs(RegionSeqs::from([(region_id.as_u64(), 20)]));
         let binding_b = ScanSequenceBinding::new(
             1,
             RegionSeqs::from([(region_id.as_u64(), 20)]),
@@ -1351,15 +1358,15 @@ mod tests {
             );
         }
 
-        // Each position opened its own request, with its own id, lower bound and
-        // the snapshot as upper bound.
+        // The first scan stops where the second starts.
         let mut requests = recorder.take_requests();
         requests.sort_by_key(|request| request.scan_id);
         println!("scan requests: {requests:?}");
         assert_eq!(2, requests.len(), "each position must open its own scan");
-        for (request, after) in requests.iter().zip([10_u64, 20]) {
+        for (request, (after, upper)) in requests.iter().zip([(10_u64, 20), (20, snapshot)]) {
             assert_eq!(Some(after), request.memtable_min_sequence);
-            assert_eq!(Some(snapshot), request.memtable_max_sequence);
+            assert_eq!(Some(upper), request.memtable_max_sequence);
+            assert!(!request.skip_sst_files);
             assert!(request.exact_sequence_range);
             assert_eq!(None, request.sst_min_sequence);
             assert!(!request.snapshot_on_scan);

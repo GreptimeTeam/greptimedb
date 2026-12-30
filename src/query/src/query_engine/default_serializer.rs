@@ -67,6 +67,8 @@ struct PbScanSequenceBinding {
     /// Per-region sequence lower bounds, ordered by region id.
     #[prost(message, repeated, tag = "2")]
     after_seqs: Vec<PbRegionSeq>,
+    #[prost(message, repeated, tag = "3")]
+    upper_seqs: Vec<PbRegionSeq>,
 }
 
 /// Per-region sequence lower bound of one [`ScanSequenceBinding`].
@@ -104,7 +106,7 @@ impl SerializerRegistry for DefaultSerializer {
                 input,
             }
             .encode_to_vec())
-        } else if node.name() == ScanSequenceBinding::name() {
+        } else if node.as_any().is::<ScanSequenceBinding>() {
             Self::serialize_scan_sequence_binding(node)
         } else {
             ExtensionSerializer.serialize_logical_plan(node)
@@ -121,8 +123,8 @@ impl SerializerRegistry for DefaultSerializer {
             Err(DataFusionError::Substrait(format!(
                 "Unsupported plan node: {name}"
             )))
-        } else if name == ScanSequenceBinding::name() {
-            Self::deserialize_scan_sequence_binding(bytes)
+        } else if name == ScanSequenceBinding::name() || name == ScanSequenceBinding::RANGE_NAME {
+            Self::deserialize_scan_sequence_binding(name, bytes)
         } else {
             ExtensionSerializer.deserialize_logical_plan(name, bytes)
         }
@@ -143,6 +145,12 @@ impl DefaultSerializer {
 
         Ok(PbScanSequenceBinding {
             scan_id: binding.scan_id(),
+            upper_seqs: binding
+                .upper_seqs()
+                .into_iter()
+                .flatten()
+                .map(|(&region_id, &seq)| PbRegionSeq { region_id, seq })
+                .collect(),
             after_seqs: binding
                 .after_seqs()
                 .iter()
@@ -160,13 +168,31 @@ impl DefaultSerializer {
     /// schema, because a binding's schema is its child's schema. This is the
     /// mechanism every single-input [`UserDefinedLogicalNode`] relies on; it does
     /// not work for [`MergeScanLogicalPlan`], whose `inputs()` returns nothing.
-    fn deserialize_scan_sequence_binding(bytes: &[u8]) -> Result<Arc<dyn UserDefinedLogicalNode>> {
+    fn deserialize_scan_sequence_binding(
+        name: &str,
+        bytes: &[u8],
+    ) -> Result<Arc<dyn UserDefinedLogicalNode>> {
         let pb = PbScanSequenceBinding::decode(bytes).map_err(|e| {
             DataFusionError::Substrait(format!(
                 "Failed to decode {}: {e}",
                 ScanSequenceBinding::name()
             ))
         })?;
+        let upper_seqs = if name == ScanSequenceBinding::RANGE_NAME {
+            Some(
+                pb.upper_seqs
+                    .into_iter()
+                    .map(|entry| (entry.region_id, entry.seq))
+                    .collect(),
+            )
+        } else {
+            if !pb.upper_seqs.is_empty() {
+                return Err(DataFusionError::Substrait(
+                    "Unexpected upper bounds on legacy binding".into(),
+                ));
+            }
+            None
+        };
         let after_seqs = pb
             .after_seqs
             .into_iter()
@@ -186,8 +212,11 @@ impl DefaultSerializer {
             schema: Arc::new(DFSchema::empty()),
         });
 
-        ScanSequenceBinding::new(pb.scan_id, after_seqs, placeholder_scan)
-            .with_exprs_and_inputs(vec![], vec![placeholder_input])
+        let mut binding = ScanSequenceBinding::new(pb.scan_id, after_seqs, placeholder_scan);
+        if let Some(upper) = upper_seqs {
+            binding = binding.with_upper_seqs(upper);
+        }
+        binding.with_exprs_and_inputs(vec![], vec![placeholder_input])
     }
 }
 

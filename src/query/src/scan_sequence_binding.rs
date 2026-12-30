@@ -16,7 +16,7 @@
 //!
 //! A [`ScanSequenceBinding`] is a transparent, single-child logical node wrapping
 //! exactly one [`TableScan`]. It carries the query-local [`ScanId`] of that scan
-//! position plus the per-region sequence lower bounds ([`RegionSeqs`]) the scan
+//! position plus the per-region sequence bounds ([`RegionSeqs`]) the scan
 //! must honour, so that a distributed sub-plan can be decoded back into the same
 //! scan position and read the identical rows.
 //!
@@ -30,7 +30,7 @@
 //! This module owns the whole in-process lifecycle of a binding:
 //!
 //! 1. [`identify_sequence_scans`] numbers the scan positions of a query plan.
-//! 2. [`bind_sequence_scans`] fills in the per-region sequence lower bounds of
+//! 2. [`bind_sequence_scans`] fills in the per-region sequence bounds of
 //!    every numbered position from the query parameters.
 //! 3. [`lower_sequence_bindings`] removes the node again and moves its bounds
 //!    into the wrapped scan's [`ScanRequest`](store_api::storage::ScanRequest),
@@ -58,10 +58,7 @@ use crate::dummy_catalog::DummyTableProvider;
 /// the same table provider still get different ids.
 pub type ScanId = u32;
 
-/// Per-region sequence lower bounds a scan must read after, keyed by region id.
-///
-/// An empty map means "not bound yet": the scan reads the visible sequence
-/// without a lower bound.
+/// Sequence bounds keyed by region id. Missing required entries fail at lowering.
 pub type RegionSeqs = BTreeMap<u64, u64>;
 
 /// One row of the scan layout produced by [`identify_sequence_scans`].
@@ -104,6 +101,8 @@ pub struct ScanSequenceParams {
     pub scan_id: ScanId,
     /// Per-region sequence lower bounds the scan must read after.
     pub after_seqs: RegionSeqs,
+    /// Optional inclusive upper bounds, capped by the query snapshot.
+    pub upper_seqs: Option<RegionSeqs>,
 }
 
 impl ScanSequenceParams {
@@ -111,23 +110,25 @@ impl ScanSequenceParams {
     pub fn new(scan_id: ScanId, after_seqs: RegionSeqs) -> Self {
         Self {
             scan_id,
+            upper_seqs: None,
             after_seqs,
         }
     }
 }
 
-/// Binds a table-scan position to the sequences it reads after.
+/// Binds a table-scan position to an exact per-region range.
 ///
 /// The node has exactly one child and its output schema is the child's schema.
 ///
 /// Equality and hashing cover [`ScanSequenceBinding::scan_id`],
-/// [`ScanSequenceBinding::after_seqs`] and the child plan, so two bindings that
-/// read after different sequences are never treated as the same node by
+/// both bounds and the child plan, so two bindings that read different
+/// ranges are never treated as the same node by
 /// plan-level rewriting or deduplication.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Hash)]
 pub struct ScanSequenceBinding {
     scan_id: ScanId,
     after_seqs: RegionSeqs,
+    upper_seqs: Option<RegionSeqs>,
     /// The wrapped plan node, normally the [`TableScan`] this binding belongs to.
     ///
     /// It is a [`LogicalPlan`], not a [`TableScan`], because
@@ -152,6 +153,7 @@ impl ScanSequenceBinding {
     pub fn new(scan_id: ScanId, after_seqs: RegionSeqs, input: TableScan) -> Self {
         Self {
             scan_id,
+            upper_seqs: None,
             after_seqs,
             input: LogicalPlan::TableScan(input),
         }
@@ -172,6 +174,7 @@ impl ScanSequenceBinding {
 
         Ok(Self {
             scan_id,
+            upper_seqs: None,
             after_seqs,
             input,
         })
@@ -182,7 +185,7 @@ impl ScanSequenceBinding {
         self.scan_id
     }
 
-    /// Returns the per-region sequence lower bounds; empty when not bound yet.
+    /// Returns the per-region sequence bounds; empty when not bound yet.
     pub fn after_seqs(&self) -> &RegionSeqs {
         &self.after_seqs
     }
@@ -208,13 +211,26 @@ impl ScanSequenceBinding {
         })
     }
 
-    /// Returns this binding with `after_seqs` replaced, keeping the scan id and
-    /// the wrapped plan.
-    fn with_after_seqs(self, after_seqs: RegionSeqs) -> Self {
+    pub(crate) const RANGE_NAME: &'static str = "ScanSequenceRangeBinding";
+
+    /// Explicit inclusive bounds, or the query snapshot when absent.
+    pub fn upper_seqs(&self) -> Option<&RegionSeqs> {
+        self.upper_seqs.as_ref()
+    }
+
+    /// Restricts this scan to the supplied inclusive upper bounds.
+    pub fn with_upper_seqs(self, upper_seqs: RegionSeqs) -> Self {
         Self {
-            scan_id: self.scan_id,
+            upper_seqs: Some(upper_seqs),
+            ..self
+        }
+    }
+
+    fn with_bounds(self, after_seqs: RegionSeqs, upper_seqs: Option<RegionSeqs>) -> Self {
+        Self {
             after_seqs,
-            input: self.input,
+            upper_seqs,
+            ..self
         }
     }
 
@@ -237,7 +253,12 @@ impl ScanSequenceBinding {
 
 impl UserDefinedLogicalNodeCore for ScanSequenceBinding {
     fn name(&self) -> &str {
-        Self::name()
+        // Older peers must reject this extension rather than ignore a tighter bound.
+        if self.upper_seqs.is_some() {
+            Self::RANGE_NAME
+        } else {
+            Self::name()
+        }
     }
 
     fn inputs(&self) -> Vec<&LogicalPlan> {
@@ -272,6 +293,9 @@ impl UserDefinedLogicalNodeCore for ScanSequenceBinding {
             self.fmt_after_seqs()
         )?;
 
+        if let Some(upper) = &self.upper_seqs {
+            write!(f, ", upper_seqs={upper:?}")?;
+        }
         if let Some(scan) = self.table_scan() {
             write!(f, ", source={}", scan.table_name)?;
         }
@@ -303,6 +327,7 @@ impl UserDefinedLogicalNodeCore for ScanSequenceBinding {
         Ok(Self {
             scan_id: self.scan_id,
             after_seqs: self.after_seqs.clone(),
+            upper_seqs: self.upper_seqs.clone(),
             input: inputs.pop().unwrap(),
         })
     }
@@ -354,11 +379,8 @@ pub fn bind_sequence_scans(
 ) -> DfResult<LogicalPlan> {
     let mut binder = SequenceBinder::default();
     for param in params {
-        let ScanSequenceParams {
-            scan_id,
-            after_seqs,
-        } = param;
-        if binder.params.insert(scan_id, after_seqs).is_some() {
+        let scan_id = param.scan_id;
+        if binder.params.insert(scan_id, param).is_some() {
             return plan_err!(
                 "duplicate {} parameters for scan_id {}: every scan position must be bound exactly once",
                 ScanSequenceBinding::name(),
@@ -379,7 +401,7 @@ pub fn bind_sequence_scans(
 #[derive(Debug, Default)]
 struct SequenceBinder {
     /// Bounds to apply, by scan position.
-    params: BTreeMap<ScanId, RegionSeqs>,
+    params: BTreeMap<ScanId, ScanSequenceParams>,
     /// Scan positions the walk has already bound.
     bound: BTreeSet<ScanId>,
 }
@@ -401,7 +423,7 @@ impl SequenceBinder {
         };
 
         let scan_id = binding.scan_id();
-        let Some(after_seqs) = self.params.get(&scan_id).cloned() else {
+        let Some(params) = self.params.get(&scan_id).cloned() else {
             return plan_err!(
                 "no {} parameters for scan_id {}: every scan position needs an explicit sequence range",
                 ScanSequenceBinding::name(),
@@ -415,7 +437,7 @@ impl SequenceBinder {
         Ok(Transformed::yes(
             binding
                 .clone()
-                .with_after_seqs(after_seqs)
+                .with_bounds(params.after_seqs, params.upper_seqs)
                 .into_logical_plan(),
         ))
     }
@@ -447,8 +469,8 @@ impl SequenceBinder {
 /// a per-scan clone of the region's [`DummyTableProvider`]: the clone owns its
 /// own [`ScanRequest`](store_api::storage::ScanRequest) mutex, so two positions
 /// that read the same table with different bounds never share a request. The
-/// scan reads memtable rows in `(after, snapshot]`, where `snapshot` comes from
-/// `snapshot_seqs` and is the same for every position of a region. The lowered
+/// scan reads `(after, upper]` where `upper` defaults to the region snapshot
+/// and may be tightened independently at each position. The lowered
 /// request also carries its [`ScanId`], so the engine can attribute the request
 /// to the plan position it belongs to and hold its bound to that read view.
 ///
@@ -461,13 +483,7 @@ impl SequenceBinder {
 /// that runs afterwards sees two ordinary scans of one table and may
 /// legitimately collapse them into one.
 ///
-/// Scan-open dependency: the provider's `scan` implementation re-reads its
-/// request when it builds the physical scan, and
-/// `apply_cached_snapshot_to_request` may then refresh `memtable_max_sequence`
-/// from the query's cached per-region snapshot. That refresh leaves
-/// `memtable_min_sequence` and `exact_sequence_range` untouched, so the lower
-/// bound and the exactness written here survive scan open; the refreshed upper
-/// bound is the same snapshot sequence passed in `snapshot_seqs`.
+/// Scan open must preserve the lowered upper bound even with a cached snapshot.
 pub fn lower_sequence_bindings(
     plan: LogicalPlan,
     snapshot_seqs: RegionSeqs,
@@ -537,6 +553,19 @@ impl SequenceLowerer {
                 scan_id,
                 region_id
             );
+        };
+        let snapshot = if let Some(upper) = binding.upper_seqs() {
+            let Some(&bound) = upper.get(&region_id) else {
+                return plan_err!("scan {scan_id}: missing upper sequence for region {region_id}");
+            };
+            if bound > snapshot {
+                return plan_err!(
+                    "scan {scan_id}: upper sequence {bound} exceeds snapshot {snapshot} for region {region_id}"
+                );
+            }
+            bound
+        } else {
+            snapshot
         };
         if after > snapshot {
             return plan_err!(
@@ -1363,6 +1392,74 @@ mod tests {
             assert_eq!(Some(9), request.memtable_max_sequence);
             assert!(request.exact_sequence_range);
         }
+    }
+
+    #[tokio::test]
+    async fn test_scan_specific_upper_survives_optimization_and_wire() {
+        let provider = Arc::new(mock_table_provider(1.into()));
+        let (plan, _) =
+            identify_sequence_scans(union_of_two_scans(provider.clone(), "devices")).unwrap();
+        let mut historical = ScanSequenceParams::new(0, RegionSeqs::from([(1, 0)]));
+        historical.upper_seqs = Some(RegionSeqs::from([(1, 7), (2, 3)]));
+        let delta = ScanSequenceParams::new(1, RegionSeqs::from([(1, 7)]));
+        let bound = bind_sequence_scans(plan, vec![historical, delta]).unwrap();
+        let optimized = analyze_and_optimize(&session_state(), bound);
+        let decoded = round_trip(&optimized, provider).await;
+        let lowered = lower_sequence_bindings(decoded, RegionSeqs::from([(1, 12)])).unwrap();
+        let requests: Vec<_> = collect_scans(&lowered)
+            .iter()
+            .map(|scan| {
+                let req = provider_of(scan).scan_request();
+                assert!(req.exact_sequence_range);
+                (
+                    req.scan_id,
+                    req.memtable_min_sequence,
+                    req.memtable_max_sequence,
+                )
+            })
+            .collect();
+        assert_eq!(
+            requests,
+            [(Some(0), Some(0), Some(7)), (Some(1), Some(7), Some(12))]
+        );
+    }
+
+    #[test]
+    fn test_scan_specific_upper_is_required_and_bounded() {
+        let provider = Arc::new(mock_table_provider(1.into()));
+        let (plan, _) = identify_sequence_scans(scan_plan(provider, "devices")).unwrap();
+        for (bounds, message) in [
+            (RegionSeqs::new(), "missing upper"),
+            (RegionSeqs::from([(2, 8)]), "missing upper"),
+            (RegionSeqs::from([(1, 11)]), "exceeds snapshot"),
+            (RegionSeqs::from([(1, 4)]), "must read after"),
+        ] {
+            let mut params = ScanSequenceParams::new(0, RegionSeqs::from([(1, 5)]));
+            params.upper_seqs = Some(bounds);
+            let bound = bind_sequence_scans(plan.clone(), vec![params]).unwrap();
+            let error = lower_sequence_bindings(bound, RegionSeqs::from([(1, 10)])).unwrap_err();
+            assert!(error.to_string().contains(message), "{error}");
+        }
+    }
+
+    #[test]
+    fn test_legacy_scan_binding_wire() {
+        use datafusion::execution::registry::SerializerRegistry;
+        let bytes =
+            include_bytes!("../../../tests/compatibility/wire/scan_sequence_binding/legacy.pb");
+        let node = DefaultSerializer
+            .deserialize_logical_plan("ScanSequenceBinding", bytes)
+            .unwrap();
+        let binding = node.as_any().downcast_ref::<ScanSequenceBinding>().unwrap();
+        assert_eq!(binding.scan_id(), 3);
+        assert_eq!(binding.after_seqs(), &RegionSeqs::from([(1, 7)]));
+        assert!(binding.upper_seqs().is_none());
+        assert_eq!(
+            DefaultSerializer
+                .serialize_logical_plan(node.as_ref())
+                .unwrap(),
+            bytes.to_vec()
+        );
     }
 
     #[test]

@@ -258,7 +258,11 @@ impl Categorizer {
             // nothing, so it blocks no partition. It has to be pushed down together with the
             // `TableScan` it wraps; kept on the frontend, the remote fragment would hold the
             // bare scan and the binding would be dropped silently.
-            name if name == ScanSequenceBinding::name() => Commutativity::Commutative,
+            name if name == ScanSequenceBinding::name()
+                || name == ScanSequenceBinding::RANGE_NAME =>
+            {
+                Commutativity::Commutative
+            }
             _ => Commutativity::Unsupported,
         }
     }

@@ -171,6 +171,13 @@ impl TableProvider for DummyTableProvider {
         limit: Option<usize>,
     ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
         let mut request = self.scan_request.lock().unwrap().clone();
+        // Other engines may ignore sequence bounds or remap the region id.
+        if request.scan_id.is_some() && self.engine.name() != common_catalog::consts::MITO_ENGINE {
+            return Err(DataFusionError::Plan(format!(
+                "Per-scan sequence ranges require mito, got {}",
+                self.engine.name()
+            )));
+        }
         request.projection = projection.cloned();
         request.filters = filters.to_vec();
         request.limit = limit;
@@ -297,9 +304,7 @@ impl DummyTableProvider {
     /// scan open, SST files are not skipped by sequence, and the engine filters
     /// rows exactly instead of approximating. Callers pass a provider from
     /// [`DummyTableProvider::clone_for_scan`] so the range stays local to one
-    /// use-site; a scan open may refresh `memtable_max_sequence` from the cached
-    /// per-region snapshot but leaves `memtable_min_sequence` and
-    /// `exact_sequence_range` as written here.
+    /// use-site; a lowered scan's bounds are final at scan open.
     pub fn with_sequence_range(&self, after: u64, snapshot: u64) {
         let mut request = self.scan_request.lock().unwrap();
         // The lower bound is written even when `after` is `0`. In exact mode
@@ -311,6 +316,7 @@ impl DummyTableProvider {
         request.memtable_min_sequence = Some(after);
         request.memtable_max_sequence = Some(snapshot);
         request.exact_sequence_range = true;
+        request.skip_sst_files = false;
         request.sst_min_sequence = None;
         request.snapshot_on_scan = false;
     }
@@ -505,7 +511,7 @@ fn apply_cached_snapshot_to_request(
     is_sink_scan: bool,
     scan_request: &mut ScanRequest,
 ) {
-    if is_sink_scan {
+    if is_sink_scan || scan_request.scan_id.is_some() {
         return;
     }
 
@@ -915,6 +921,16 @@ mod tests {
     }
 
     #[test]
+    fn test_scan_sequence_binding_overrides_memtable_only_request() {
+        let provider = crate::optimizer::test_util::mock_table_provider(test_region_id());
+        provider.scan_request.lock().unwrap().skip_sst_files = true;
+        let historical = provider.clone_for_scan();
+        historical.with_sequence_range(0, 7);
+        assert!(!historical.scan_request().skip_sst_files);
+        assert!(provider.scan_request().skip_sst_files);
+    }
+
+    #[test]
     fn test_apply_cached_snapshot_to_request_updates_cached_scan_request() {
         let region_id = test_region_id();
         let query_ctx = QueryContextBuilder::default()
@@ -958,6 +974,19 @@ mod tests {
         assert!(!request.skip_sst_files);
         assert_eq!(request.sst_min_sequence, None);
         assert!(!request.snapshot_on_scan);
+    }
+
+    #[tokio::test]
+    async fn test_scan_sequence_binding_rejects_unsupported_engine() {
+        let provider = crate::optimizer::test_util::mock_table_provider(test_region_id());
+        provider.with_sequence_range(0, 0);
+        provider.with_scan_id(0);
+        let ctx = datafusion::prelude::SessionContext::new();
+        let error = provider
+            .scan(&ctx.state(), None, &[], None)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("sequence ranges require mito"));
     }
 
     #[test]
