@@ -1082,9 +1082,17 @@ pub(crate) async fn execute_log_context_req(
     Ok(response)
 }
 
-/// Builds the response for insert outputs. The first failure decides it, and
-/// keeps the HTTP status that tells write clients whether to retry.
-async fn insert_outputs_response(outputs: Vec<Result<Output>>) -> HttpResponse {
+/// Builds the response for insert outputs. The first retryable failure decides it,
+/// or the first failure if none is retryable, so clients don't drop a batch that
+/// can still succeed. It keeps the HTTP status that tells them whether to retry.
+async fn insert_outputs_response(mut outputs: Vec<Result<Output>>) -> HttpResponse {
+    if let Some(index) = outputs.iter().position(|output| {
+        output
+            .as_ref()
+            .is_err_and(|e| e.retry_hint().is_retryable())
+    }) {
+        outputs.swap(0, index);
+    }
     let http_status = outputs
         .iter()
         .find_map(|output| output.as_ref().err())
@@ -1185,6 +1193,15 @@ mod tests {
             let body: JsonValue = serde_json::from_slice(&body).unwrap();
             assert_eq!(body["code"], hec_code);
         }
+
+        // A permanent failure must not hide a retryable one.
+        let response = insert_outputs_response(vec![
+            Err(mock(StatusCode::TableNotFound, RetryHint::NonRetryable)),
+            Err(mock(StatusCode::StorageUnavailable, RetryHint::Retryable)),
+        ])
+        .await
+        .into_response();
+        assert_eq!(response.status(), HttpStatusCode::SERVICE_UNAVAILABLE);
 
         let ok = insert_outputs_response(vec![Ok(Output::new_with_affected_rows(1))]).await;
         assert_eq!(ok.into_response().status(), HttpStatusCode::OK);
