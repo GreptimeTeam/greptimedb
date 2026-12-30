@@ -1,0 +1,64 @@
+CREATE TABLE flow_diag_src (ts TIMESTAMP TIME INDEX, n INT);
+
+Affected Rows: 0
+
+CREATE FLOW flow_diag SINK TO flow_diag_sink EVAL INTERVAL '1h' AS
+SELECT ts, n FROM flow_diag_src WHERE n > 0;
+
+Affected Rows: 0
+
+-- An unfiltered full query runs even with no input. Zero rows is not a skip.
+ADMIN FLUSH_FLOW('flow_diag');
+
++-------------------------------+
+| ADMIN FLUSH_FLOW('flow_diag') |
++-------------------------------+
+| 0                             |
++-------------------------------+
+
+SELECT status, trigger_type, last_affected_rows,
+       last_success_time IS NOT NULL AS succeeded,
+       last_duration_ms IS NOT NULL AS timed,
+       success_count > 0 AS counted, failure_count, last_error_code
+FROM information_schema.flow_statistics WHERE flow_name = 'flow_diag';
+
++-----------+--------------+--------------------+-----------+-------+---------+---------------+-----------------+
+| status    | trigger_type | last_affected_rows | succeeded | timed | counted | failure_count | last_error_code |
++-----------+--------------+--------------------+-----------+-------+---------+---------------+-----------------+
+| SUCCEEDED | MANUAL       | 0                  | true      | true  | true    | 0             |                 |
++-----------+--------------+--------------------+-----------+-------+---------+---------------+-----------------+
+
+INSERT INTO flow_diag_src VALUES ('2026-01-01 00:00:00', 1);
+
+Affected Rows: 1
+
+ADMIN FLUSH_FLOW('flow_diag');
+
++-------------------------------+
+| ADMIN FLUSH_FLOW('flow_diag') |
++-------------------------------+
+| 1                             |
++-------------------------------+
+
+SELECT status, last_affected_rows, success_count >= 2 AS counted,
+       execution_count = success_count AS all_succeeded, fallback_count
+FROM information_schema.flow_statistics WHERE flow_name = 'flow_diag';
+
++-----------+--------------------+---------+---------------+----------------+
+| status    | last_affected_rows | counted | all_succeeded | fallback_count |
++-----------+--------------------+---------+---------------+----------------+
+| SUCCEEDED | 1                  | true    | true          | 0              |
++-----------+--------------------+---------+---------------+----------------+
+
+DROP FLOW flow_diag;
+
+Affected Rows: 0
+
+DROP TABLE flow_diag_sink;
+
+Affected Rows: 0
+
+DROP TABLE flow_diag_src;
+
+Affected Rows: 0
+

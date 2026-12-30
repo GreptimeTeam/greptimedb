@@ -77,7 +77,7 @@ impl HeartbeatHandler for FlowStateHandler {
             if let Some(bytes) = req.extensions.get(FLOW_EXECUTION_KEY) {
                 match serde_json::from_slice(bytes) {
                     Ok(execution) => value.execution = execution,
-                    Err(err) => debug!(err; "Ignoring malformed flow execution statistics"),
+                    Err(err) => debug!("Ignoring malformed flow execution statistics: {err}"),
                 }
             }
             match node_identity(req) {
