@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use api::v1::meta::{FlowStat, HeartbeatRequest, Role};
-use common_meta::key::flow::flow_state::{FlowStateManager, FlowStateValue};
+use common_meta::key::flow::flow_state::{FLOW_EXECUTION_KEY, FlowStateManager, FlowStateValue};
 use common_telemetry::debug;
 use snafu::ResultExt;
 
@@ -73,8 +73,13 @@ impl HeartbeatHandler for FlowStateHandler {
             // TODO(#7987-followup): start_time_map is not yet propagated through the heartbeat
             // wire format (`api::v1::meta::FlowStat`); it will always be empty in distributed
             // mode until a follow-up PR adds heartbeat propagation.
-            let value: FlowStateValue =
-                FlowStateValue::new(state_size, last_exec_time_map, Default::default());
+            let mut value = FlowStateValue::new(state_size, last_exec_time_map, Default::default());
+            if let Some(bytes) = req.extensions.get(FLOW_EXECUTION_KEY) {
+                match serde_json::from_slice(bytes) {
+                    Ok(execution) => value.execution = execution,
+                    Err(err) => debug!(err; "Ignoring malformed flow execution statistics"),
+                }
+            }
             match node_identity(req) {
                 Some(node_id) => {
                     // Merge by node so that reports from different flownodes
@@ -164,6 +169,10 @@ mod tests {
                 addr: "127.0.0.1:4001".to_string(),
             }),
             flow_stat: Some(flow_stat()),
+            extensions: HashMap::from([(
+                FLOW_EXECUTION_KEY.to_string(),
+                br#"{"1":{"status":"FAILED","failure_count":2}}"#.to_vec(),
+            )]),
             ..Default::default()
         };
         let mut ctx = env.ctx();
@@ -177,6 +186,7 @@ mod tests {
                 id: 7,
                 addr: "127.0.0.1:4007".to_string(),
             }),
+            extensions: HashMap::from([(FLOW_EXECUTION_KEY.to_string(), b"invalid".to_vec())]),
             flow_stat: Some(api::v1::meta::FlowStat {
                 flow_stat_size: HashMap::from([(2, 2048)]),
                 flow_last_exec_time_map: HashMap::from([(2, 200)]),
@@ -188,6 +198,8 @@ mod tests {
         handler.handle(&req_b, &mut ctx, &mut acc).await.unwrap();
 
         let value = handler.flow_state_manager.get().await.unwrap().unwrap();
+        assert_eq!(value.execution[&1].failure_count, 2);
+        assert!(!value.execution.contains_key(&2));
         assert_eq!(value.last_exec_time_map.get(&1), Some(&100));
         assert_eq!(value.last_exec_time_map.get(&2), Some(&200));
     }

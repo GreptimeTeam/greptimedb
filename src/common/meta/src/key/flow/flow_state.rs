@@ -189,6 +189,33 @@ impl<'a> MetadataKey<'a, FlowStateNodeKey> for FlowStateNodeKey {
     }
 }
 
+/// Optional heartbeat extension. Older peers continue using the original FlowStat maps.
+pub const FLOW_EXECUTION_KEY: &str = "__flow_execution";
+
+/// One task's volatile execution summary. Times are Unix milliseconds; counters
+/// start over when the task is recreated. Never store raw errors or SQL here.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct FlowExecutionStat {
+    pub status: String,
+    pub trigger_type: Option<String>,
+    pub last_scheduled_time: Option<i64>,
+    pub last_start_time: Option<i64>,
+    pub last_finish_time: Option<i64>,
+    pub last_success_time: Option<i64>,
+    pub last_duration_ms: Option<u64>,
+    pub last_affected_rows: Option<u64>,
+    pub last_error_time: Option<i64>,
+    pub last_error_code: Option<u32>,
+    pub last_error_stage: Option<String>,
+    pub last_error_message: Option<String>,
+    pub execution_count: u64,
+    pub success_count: u64,
+    pub failure_count: u64,
+    pub skipped_count: u64,
+    pub fallback_count: u64,
+}
+
 /// The value of flow state size
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct FlowStateValue {
@@ -200,6 +227,8 @@ pub struct FlowStateValue {
     /// TODO(#7987-followup): not yet propagated via the heartbeat wire format in distributed mode.
     #[serde(default)]
     pub start_time_map: BTreeMap<FlowId, i64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub execution: BTreeMap<FlowId, FlowExecutionStat>,
 }
 
 impl FlowStateValue {
@@ -212,6 +241,7 @@ impl FlowStateValue {
             state_size,
             last_exec_time_map,
             start_time_map,
+            execution: BTreeMap::new(),
         }
     }
 }
@@ -301,8 +331,19 @@ impl FlowStateManager {
         let mut state_size = BTreeMap::new();
         let mut last_exec_time_map = BTreeMap::new();
         let mut start_time_map = BTreeMap::new();
+        let mut execution = BTreeMap::<FlowId, FlowExecutionStat>::new();
         for kv in resp.kvs {
             let state = FlowStateValue::try_from_raw_value(&kv.value)?;
+            // A flow may appear on two nodes during migration. Keep one coherent
+            // attempt, never sum process-local counters or mix fields across nodes.
+            for (id, stat) in state.execution {
+                if execution
+                    .get(&id)
+                    .is_none_or(|old| stat.last_start_time > old.last_start_time)
+                {
+                    execution.insert(id, stat);
+                }
+            }
             for (flow_id, size) in state.state_size {
                 state_size
                     .entry(flow_id)
@@ -324,7 +365,12 @@ impl FlowStateManager {
         }
 
         // 3. Write the aggregated value to the global key.
-        let aggregated = FlowStateValue::new(state_size, last_exec_time_map, start_time_map);
+        let aggregated = FlowStateValue {
+            state_size,
+            last_exec_time_map,
+            start_time_map,
+            execution,
+        };
         let key = FlowStateKey::new().to_bytes();
         let value = aggregated.try_as_raw_value()?;
         let req = PutRequest::new().with_key(key).with_value(value);
@@ -343,6 +389,7 @@ pub struct FlowStat {
     /// For each flow, the time the flow first executed, in unix timestamp milliseconds.
     /// TODO(#7987-followup): not yet propagated via the heartbeat wire format in distributed mode.
     pub start_time_map: BTreeMap<FlowId, i64>,
+    pub execution: BTreeMap<FlowId, FlowExecutionStat>,
 }
 
 impl From<FlowStateValue> for FlowStat {
@@ -351,6 +398,7 @@ impl From<FlowStateValue> for FlowStat {
             state_size: value.state_size,
             last_exec_time_map: value.last_exec_time_map,
             start_time_map: value.start_time_map,
+            execution: value.execution,
         }
     }
 }
@@ -361,6 +409,7 @@ impl From<FlowStat> for FlowStateValue {
             state_size: value.state_size,
             last_exec_time_map: value.last_exec_time_map,
             start_time_map: value.start_time_map,
+            execution: value.execution,
         }
     }
 }
@@ -392,6 +441,7 @@ mod tests {
         // serde(default) kicks in: old persisted data must not break,
         // and the new field defaults to empty.
         assert!(value.start_time_map.is_empty());
+        assert!(value.execution.is_empty());
     }
 
     #[test]
@@ -407,6 +457,7 @@ mod tests {
             state_size,
             last_exec_time_map,
             start_time_map,
+            execution: BTreeMap::new(),
         };
 
         let json = serde_json::to_string(&value).unwrap();
@@ -450,6 +501,29 @@ mod tests {
         // flow 1 and flow 2 are both present, and flow 1 takes max(t1, t3).
         assert_eq!(value.last_exec_time_map.get(&1), Some(&300));
         assert_eq!(value.last_exec_time_map.get(&2), Some(&200));
+    }
+
+    #[tokio::test]
+    async fn test_execution_summary_is_replaced_not_accumulated() {
+        let manager = FlowStateManager::new(Arc::new(MemoryKvBackend::default()));
+        for (node, start, count) in [(1, 100, 20), (2, 200, 1), (1, 150, 21)] {
+            let mut report = FlowStateValue::default();
+            report.execution.insert(
+                7,
+                FlowExecutionStat {
+                    status: "SUCCEEDED".into(),
+                    last_start_time: Some(start),
+                    success_count: count,
+                    ..Default::default()
+                },
+            );
+            manager.merge(node, report).await.unwrap();
+        }
+        let stat: FlowStat = manager.get().await.unwrap().unwrap().into();
+        assert_eq!(stat.execution[&7].success_count, 1);
+        manager.merge(1, FlowStateValue::default()).await.unwrap();
+        manager.merge(2, FlowStateValue::default()).await.unwrap();
+        assert!(manager.get().await.unwrap().unwrap().execution.is_empty());
     }
 
     #[tokio::test]
