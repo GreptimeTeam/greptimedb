@@ -71,8 +71,7 @@ static ELASTICSEARCH_HEADERS: Lazy<HeaderMap> = Lazy::new(|| {
 const ELASTICSEARCH_VERSION: &str = "8.16.0";
 
 /// Fake response for the Elasticsearch root (`GET /`) request, in the shape Elasticsearch
-/// 8.16 returns. The Java clients parse every field and fail on a missing one; 7.0–7.13
-/// clients also accept the server only when `tagline` and `build_flavor` match.
+/// 8.16 returns. The Java clients parse every field and fail on a missing one.
 #[axum_macros::debug_handler]
 pub async fn handle_get_version() -> impl IntoResponse {
     let body = serde_json::json!({

@@ -21399,7 +21399,8 @@ pub async fn test_elasticsearch_logs(store_type: StorageType) {
 
     let client = TestClient::new(app).await;
 
-    // Official clients run a product check on the root response before any other request.
+    // The 7.x Java client parses the root response before its first request; the 8.x Java
+    // client parses it in `info()`.
     let res = client.get("/v1/elasticsearch/").send().await;
     assert_eq!(StatusCode::OK, res.status());
     assert_eq!(
