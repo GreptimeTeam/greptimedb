@@ -2261,17 +2261,14 @@ impl ScanInput {
         predicate: Option<Predicate>,
         reader_metrics: &mut ReaderMetrics,
     ) -> Result<FileRangeBuilder> {
-        let (proven_rows, footer_cache_miss) = match &self.file_rows {
-            None => (None, false),
+        let proven_rows = match &self.file_rows {
+            None => None,
             Some(file_rows) => match file_rows
                 .select(file, &mut reader_metrics.filter_metrics.term_files)
                 .await
             {
                 aggr::FileSelection::Skip => return Ok(FileRangeBuilder::default()),
-                aggr::FileSelection::Read {
-                    rows,
-                    footer_cache_miss,
-                } => (rows, footer_cache_miss),
+                aggr::FileSelection::Read { rows } => rows,
             },
         };
         let may_build_selective_row_selection = predicate.is_some() || proven_rows.is_some();
@@ -2305,7 +2302,6 @@ impl ScanInput {
                 (self.skip_fixed_columns && !self.compaction).then(|| self.mapper.clone()),
             )
             .proven_rows(proven_rows)
-            .footer_cache_miss(footer_cache_miss)
             .build_reader_input(reader_metrics)
             .await;
         let read_input = match res {
@@ -3369,6 +3365,23 @@ impl StreamContext {
             .collect();
         self.input.predicate.add_dyn_filters(filter_expr);
         supported
+    }
+
+    /// Returns dynamic filter expressions installed on this scan context.
+    pub(crate) fn dyn_filters(&self) -> Vec<Arc<dyn datafusion::physical_plan::PhysicalExpr>> {
+        self.input
+            .predicate
+            .predicate()
+            .map(|predicate| {
+                predicate
+                    .dyn_filters()
+                    .iter()
+                    .map(|filter| {
+                        Arc::clone(filter) as Arc<dyn datafusion::physical_plan::PhysicalExpr>
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 }
 

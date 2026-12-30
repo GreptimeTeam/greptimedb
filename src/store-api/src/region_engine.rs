@@ -955,7 +955,7 @@ pub enum ScanSplit {
 ///
 /// The scanner splits the region into partitions so that each partition can be scanned concurrently.
 /// You can use this trait to implement an [`ExecutionPlan`](datafusion_physical_plan::ExecutionPlan).
-pub trait RegionScanner: Debug + DisplayAs + Send {
+pub trait RegionScanner: Debug + DisplayAs + Send + Sync {
     fn name(&self) -> &str;
 
     /// Borrows the metadata statistics of a prepared split without consuming
@@ -1119,6 +1119,11 @@ pub trait RegionScanner: Debug + DisplayAs + Send {
         &mut self,
         filter_exprs: Vec<Arc<dyn PhysicalExpr>>,
     ) -> Vec<bool>;
+
+    /// Returns dynamic filter expressions installed on this scanner.
+    fn dyn_filters(&self) -> Vec<Arc<dyn PhysicalExpr>> {
+        Vec::new()
+    }
 
     /// Resets execution state after streams from the previous execution have been dropped.
     ///

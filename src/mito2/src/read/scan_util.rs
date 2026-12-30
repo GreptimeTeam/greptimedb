@@ -902,6 +902,11 @@ impl std::fmt::Debug for NarthexMetrics {
 
         f.write_str(r#","elapsed":"#)?;
         let mut elapsed = f.debug_map();
+        fmt_columnar_elapsed(
+            &mut elapsed,
+            "columnar_prepare_discovery_wall",
+            self.preparation.discovery_wall(),
+        );
         self.preparation.fmt_elapsed(&mut elapsed);
         self.series.fmt_elapsed(&mut elapsed);
         self.samples.fmt_elapsed(&mut elapsed);
@@ -965,6 +970,38 @@ impl NarthexSamplesSummary {
     }
 }
 
+/// Foreground reads initiated by one stream, including part metadata and aligned
+/// pages. Ranges and bytes count nonempty buffers returned to the reader, before
+/// reassembly. They exclude internal coalescing gaps, retries and background refills.
+/// Elapsed time sums individual fetches (including cache misses), which can overlap.
+#[derive(Default)]
+pub(crate) struct SourceIo {
+    pub(crate) write_cache_hit: u64,
+    pub(crate) write_cache_miss: u64,
+    pub(crate) write_cache: FetchIo,
+    pub(crate) shared_cache: FetchIo,
+    pub(crate) store: FetchIo,
+    pub(crate) page_hits: u64,
+    pub(crate) page_misses: u64,
+}
+
+/// Work served by one tier, measured at the range reader boundary.
+#[derive(Default)]
+pub(crate) struct FetchIo {
+    pub(crate) ranges: u64,
+    pub(crate) bytes: u64,
+    pub(crate) elapsed: Duration,
+}
+
+/// Cloned into page and metadata loaders only for verbose scans.
+pub(crate) type SourceIoRef = Arc<Mutex<SourceIo>>;
+
+fn fmt_columnar_elapsed(map: &mut std::fmt::DebugMap<'_, '_>, name: &str, elapsed: Duration) {
+    if !elapsed.is_zero() {
+        map.entry(&name, &format_args!(r#""{elapsed:?}""#));
+    }
+}
+
 /// Keeps field declarations, partition sums and verbose output in sync.
 /// Byte labels are explicit because `ipc_group_read` is also a count.
 macro_rules! columnar_metrics {
@@ -972,6 +1009,7 @@ macro_rules! columnar_metrics {
         counts: [$($count:ident),* $(,)?],
         bytes: [$($bytes:ident => $label:literal),* $(,)?],
         elapsed: [$($time:ident),* $(,)?],
+        $(io: $io:ident,)?
     }) => {
         #[doc = concat!("Accumulates Narthex ", stringify!($group), " measurements. Verbose output omits zeros.")]
         #[derive(Default)]
@@ -988,6 +1026,7 @@ macro_rules! columnar_metrics {
                 $reporter {
                     data: Self::default(),
                     partition: metrics.cloned(),
+                    $($io: None,)?
                 }
             }
 
@@ -1010,9 +1049,7 @@ macro_rules! columnar_metrics {
             }
 
             fn fmt_elapsed(&self, map: &mut std::fmt::DebugMap<'_, '_>) {
-                $(if !self.$time.is_zero() {
-                    map.entry(&stringify!($time), &format_args!(r#""{:?}""#, self.$time));
-                })*
+                $(fmt_columnar_elapsed(map, stringify!($time), self.$time);)*
             }
         }
 
@@ -1021,11 +1058,27 @@ macro_rules! columnar_metrics {
             /// Measurements accumulated by this reader.
             pub(crate) data: $name,
             partition: Option<PartitionMetrics>,
+            $($io: Option<SourceIoRef>,)?
         }
+
+        $(impl $reporter {
+            /// Allocates once for a verbose stream that actually opens an instrumented reader.
+            ///
+            /// A non-verbose scan keeps a reporter as well, and collects no IO.
+            pub(crate) fn $io(&mut self) -> Option<SourceIoRef> {
+                if !self.partition.as_ref()?.explain_verbose() {
+                    return None;
+                }
+                Some(self.$io.get_or_insert_with(Default::default).clone())
+            }
+        })?
 
         impl Drop for $reporter {
             fn drop(&mut self) {
                 if let Some(partition) = &self.partition {
+                    $(if let Some(io) = &self.$io {
+                        self.data.add_io(&io.lock().unwrap());
+                    })?
                     if partition.explain_verbose() {
                         partition.report_columnar(|totals| totals.$group.merge(&self.data));
                     }
@@ -1071,7 +1124,8 @@ columnar_metrics! {
             columnar_prepare_candidates,
             columnar_prepare_compile,
             columnar_prepare_coverage,
-            columnar_prepare_discovery_wall,
+            columnar_prepare_index_discovery_wall,
+            columnar_prepare_mem_discovery_wall,
             columnar_prepare_merge,
             columnar_prepare_residual,
             columnar_prepare_schema,
@@ -1082,6 +1136,10 @@ columnar_metrics! {
 }
 
 impl PreparationMetrics {
+    fn discovery_wall(&self) -> Duration {
+        self.columnar_prepare_index_discovery_wall + self.columnar_prepare_mem_discovery_wall
+    }
+
     fn observe(&self) {
         observe_count("prepare_executions", self.prepare_executions);
         observe_count(
@@ -1093,10 +1151,7 @@ impl PreparationMetrics {
             "columnar_prepare_acquire_wall",
             self.columnar_prepare_acquire_wall,
         );
-        observe_elapsed(
-            "columnar_prepare_discovery_wall",
-            self.columnar_prepare_discovery_wall,
-        );
+        observe_elapsed("columnar_prepare_discovery_wall", self.discovery_wall());
         observe_elapsed("columnar_prepare_wall", self.columnar_prepare_wall);
     }
 
@@ -1105,16 +1160,20 @@ impl PreparationMetrics {
         if self.prepare_executions == 0 {
             return;
         }
-        partition.report_narthex_prepare(
-            self.prepare_discovered_rows,
-            self.columnar_prepare_discovery_wall,
-        );
+        partition.report_narthex_prepare(self.prepare_discovered_rows, self.discovery_wall());
     }
 }
 
 columnar_metrics! {
     SeriesReadMetrics, SeriesReadReporter, series {
         counts: [
+            series_write_cache_hit,
+            series_write_cache_miss,
+            series_payload_cache_hits,
+            series_payload_cache_misses,
+            series_write_cache_ranges,
+            series_shared_cache_ranges,
+            series_store_ranges,
             series_block_projection,
             series_blocks_considered,
             series_blocks_read,
@@ -1129,6 +1188,9 @@ columnar_metrics! {
             series_time_pruned,
         ],
         bytes: [
+            series_write_cache_bytes => "series_write_cache",
+            series_shared_cache_bytes => "series_shared_cache",
+            series_store_bytes => "series_store",
             series_payload_fetched_bytes => "series_payload_fetched",
         ],
         elapsed: [
@@ -1137,11 +1199,31 @@ columnar_metrics! {
             columnar_series_filter,
             columnar_series_materialize,
             columnar_series_metadata_wall,
+            series_write_cache_fetch_elapsed,
+            series_shared_cache_fetch_elapsed,
+            series_store_fetch_elapsed,
         ],
+        io: source_io,
     }
 }
 
 impl SeriesReadMetrics {
+    fn add_io(&mut self, io: &SourceIo) {
+        self.series_write_cache_hit += io.write_cache_hit;
+        self.series_write_cache_miss += io.write_cache_miss;
+        self.series_payload_cache_hits += io.page_hits;
+        self.series_payload_cache_misses += io.page_misses;
+        self.series_write_cache_ranges += io.write_cache.ranges;
+        self.series_shared_cache_ranges += io.shared_cache.ranges;
+        self.series_store_ranges += io.store.ranges;
+        self.series_write_cache_bytes += io.write_cache.bytes;
+        self.series_write_cache_fetch_elapsed += io.write_cache.elapsed;
+        self.series_shared_cache_bytes += io.shared_cache.bytes;
+        self.series_shared_cache_fetch_elapsed += io.shared_cache.elapsed;
+        self.series_store_bytes += io.store.bytes;
+        self.series_store_fetch_elapsed += io.store.elapsed;
+    }
+
     fn observe(&self) {
         observe_count("series_rows_examined", self.series_rows_examined);
         observe_count("series_rows_output", self.series_rows_output);
@@ -1175,6 +1257,11 @@ impl SeriesReadMetrics {
 columnar_metrics! {
     SamplesReadMetrics, SamplesReadReporter, samples {
         counts: [
+            samples_write_cache_hit,
+            samples_write_cache_miss,
+            samples_write_cache_ranges,
+            samples_shared_cache_ranges,
+            samples_store_ranges,
             batches,
             blocks,
             column_ranges,
@@ -1192,6 +1279,9 @@ columnar_metrics! {
             shared_times_reused,
         ],
         bytes: [
+            samples_write_cache_bytes => "samples_write_cache",
+            samples_shared_cache_bytes => "samples_shared_cache",
+            samples_store_bytes => "samples_store",
             fetched_bytes => "fetched",
             ipc_group_read_bytes => "ipc_group_read",
             requested_bytes => "requested",
@@ -1209,11 +1299,29 @@ columnar_metrics! {
             samples_part_footer_read,
             samples_part_index_decode,
             samples_part_reader,
+            samples_write_cache_fetch_elapsed,
+            samples_shared_cache_fetch_elapsed,
+            samples_store_fetch_elapsed,
         ],
+        io: source_io,
     }
 }
 
 impl SamplesReadMetrics {
+    fn add_io(&mut self, io: &SourceIo) {
+        self.samples_write_cache_hit += io.write_cache_hit;
+        self.samples_write_cache_miss += io.write_cache_miss;
+        self.samples_write_cache_ranges += io.write_cache.ranges;
+        self.samples_shared_cache_ranges += io.shared_cache.ranges;
+        self.samples_store_ranges += io.store.ranges;
+        self.samples_write_cache_bytes += io.write_cache.bytes;
+        self.samples_write_cache_fetch_elapsed += io.write_cache.elapsed;
+        self.samples_shared_cache_bytes += io.shared_cache.bytes;
+        self.samples_shared_cache_fetch_elapsed += io.shared_cache.elapsed;
+        self.samples_store_bytes += io.store.bytes;
+        self.samples_store_fetch_elapsed += io.store.elapsed;
+    }
+
     fn observe(&self) {
         observe_count("decoded_rows", self.decoded_rows);
         observe_count("output_rows", self.output_rows);
@@ -2488,6 +2596,8 @@ mod tests {
         let mut series = SeriesReadMetrics::for_scan(Some(&metrics));
         series.data.series_rows_examined = 10;
         series.data.series_payload_fetched_bytes = 512;
+        // A non-verbose scan collects no IO, so the reporter allocates no slot for it.
+        assert!(series.source_io().is_none());
         drop(series);
         assert_eq!(
             "narthex_series_payload_fetched_bytes=512,narthex_series_rows_examined=10,\
@@ -2511,6 +2621,8 @@ mod tests {
         let verbose = narthex_partition(1, true, &verbose_set);
         let mut series = SeriesReadMetrics::for_scan(Some(&verbose));
         series.data.series_rows_output = 7;
+        // A verbose scan still allocates the slot on first use.
+        assert!(series.source_io().is_some());
         drop(series);
         assert!(
             format!("{verbose:?}")
@@ -2549,7 +2661,8 @@ mod tests {
         let mut prepared = PreparationMetrics::for_scan(Some(&owner));
         prepared.data.prepare_executions = 1;
         prepared.data.prepare_discovered_rows = 40;
-        prepared.data.columnar_prepare_discovery_wall = Duration::from_millis(5);
+        prepared.data.columnar_prepare_index_discovery_wall = Duration::from_millis(3);
+        prepared.data.columnar_prepare_mem_discovery_wall = Duration::from_millis(2);
         drop(prepared);
         let waiter = narthex_partition(3, false, &set);
         let mut waiting = PreparationMetrics::for_scan(Some(&waiter));

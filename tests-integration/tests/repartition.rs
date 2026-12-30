@@ -19,7 +19,6 @@ use std::time::Duration;
 use client::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, OutputData};
 use common_error::root_source;
 use common_event_recorder::{PersistentEventContext, TriggerReason};
-use common_meta::key::table_name::TableNameKey;
 use common_meta::key::table_route::PhysicalTableRouteValue;
 use common_procedure::{ProcedureContext, ProcedureId, ProcedureWithId, watcher};
 use common_query::Output;
@@ -46,15 +45,15 @@ use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME, METRIC_DATA_REGION_GROUP,
 };
 use store_api::region_engine::RegionEngine;
-use store_api::storage::{RegionId, TableId};
+use store_api::storage::RegionId;
 use tests_integration::cluster::partition::{
     assert_partition_expression, check_partition_column_change, create_on_columns_test_table,
     query_partitions_sql, repartition_on_columns_sql, split_on_columns_sql,
 };
 use tests_integration::cluster::{GreptimeDbCluster, GreptimeDbClusterBuilder};
 use tests_integration::test_util::{
-    StorageType, execute_sql, get_test_store_config, setup_mysql_server_for_frontend_instance,
-    setup_pg_server_for_frontend_instance,
+    StorageType, execute_sql, get_table_id, get_test_store_config,
+    setup_mysql_server_for_frontend_instance, setup_pg_server_for_frontend_instance,
 };
 use tokio::sync::oneshot;
 
@@ -3170,21 +3169,6 @@ WHERE table_name = 'partition_table_id_metric_phy';",
         .await
         .unwrap();
     }
-}
-
-async fn get_table_id(metasrv: &Arc<Metasrv>, table_name: &str) -> TableId {
-    metasrv
-        .table_metadata_manager()
-        .table_name_manager()
-        .get(TableNameKey::new(
-            DEFAULT_CATALOG_NAME,
-            DEFAULT_SCHEMA_NAME,
-            table_name,
-        ))
-        .await
-        .unwrap()
-        .unwrap()
-        .table_id()
 }
 
 async fn trigger_table_gc(metasrv: &Arc<Metasrv>, table_name: &str) {

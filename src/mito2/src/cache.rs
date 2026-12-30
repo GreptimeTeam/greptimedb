@@ -1250,12 +1250,16 @@ impl CacheStrategy {
         }
     }
 
-    /// Triggers download if the strategy is [CacheStrategy::EnableAll] and write cache is available.
+    /// Returns whether [Self::maybe_download_background] can download.
     ///
     /// Like [CacheStrategy::Compaction], [CacheStrategy::BulkOnce] populates the SST metadata
     /// cache without queueing background downloads so one-shot exports do not thrash local disk
-    /// cache; a subsequent [CacheStrategy::EnableAll] scan hitting that cached metadata will
-    /// therefore skip refill until the metadata entry is evicted.
+    /// cache; the next [CacheStrategy::EnableAll] read of the data downloads the file instead.
+    pub(crate) fn downloads_in_background(&self) -> bool {
+        matches!(self, CacheStrategy::EnableAll(manager) if manager.write_cache().is_some())
+    }
+
+    /// Triggers download if the strategy is [CacheStrategy::EnableAll] and write cache is available.
     pub fn maybe_download_background(
         &self,
         index_key: IndexKey,

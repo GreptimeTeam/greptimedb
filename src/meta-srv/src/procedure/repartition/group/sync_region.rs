@@ -23,21 +23,18 @@ use common_procedure::{Context as ProcedureContext, Status};
 use common_telemetry::info;
 use futures::future::join_all;
 use serde::{Deserialize, Serialize};
-use snafu::{OptionExt, ensure};
+use snafu::OptionExt;
 use store_api::region_engine::SyncRegionFromRequest;
 use store_api::region_request::RegionFlushReason;
 use store_api::storage::RegionId;
 
-use crate::error::{self, Error, Result};
+use crate::error::{self, Result};
 use crate::procedure::repartition::group::update_metadata::UpdateMetadata;
 use crate::procedure::repartition::group::utils::{
-    HandleMultipleResult, group_region_routes_by_peer, handle_multiple_results,
-    validate_merge_sources,
+    RegionReply, check_peer_results, group_region_routes_by_peer, validate_merge_sources,
 };
 use crate::procedure::repartition::group::{Context, State};
-use crate::procedure::utils::{
-    self, ErrorStrategy, MetadataCompactionPause, instruction_error_result,
-};
+use crate::procedure::utils::{self, ErrorStrategy, MetadataCompactionPause};
 
 const DEFAULT_SYNC_REGION_PARALLELISM: usize = 3;
 
@@ -193,14 +190,6 @@ impl SyncRegion {
             peers, table_id
         );
 
-        let format_err_msg = |idx: usize, error: &Error| {
-            let peer = peers[idx];
-            format!(
-                "Failed to sync regions on datanode {:?}, error: {:?}",
-                peer, error
-            )
-        };
-
         let now = Instant::now();
         let replies = join_all(tasks).await;
         let results = replies
@@ -212,7 +201,7 @@ impl SyncRegion {
                 {
                     replies
                         .iter()
-                        .try_for_each(|reply| Self::handle_sync_region_reply(reply, &now, peer))
+                        .try_for_each(|reply| RegionReply::Sync(reply).check(peer, &now))
                 }
                 Ok(reply) => {
                     *all_replied = false;
@@ -228,55 +217,12 @@ impl SyncRegion {
                 }
             })
             .collect::<Vec<_>>();
-        let result = handle_multiple_results(&results);
-
-        match result {
-            HandleMultipleResult::AllSuccessful => Ok(()),
-            HandleMultipleResult::AllRetryable(retryable_errors) => error::RetryLaterSnafu {
-                reason: format!(
-                    "All retryable errors during syncing regions for repartition table {}: {:?}",
-                    table_id,
-                    retryable_errors
-                        .iter()
-                        .map(|(idx, error)| format_err_msg(*idx, error))
-                        .collect::<Vec<_>>()
-                        .join(",")
-                ),
-            }
-            .fail(),
-            HandleMultipleResult::AllNonRetryable(non_retryable_errors) => error::UnexpectedSnafu {
-                violated: format!(
-                    "All non retryable errors during syncing regions for repartition table {}: {:?}",
-                    table_id,
-                    non_retryable_errors
-                        .iter()
-                        .map(|(idx, error)| format_err_msg(*idx, error))
-                        .collect::<Vec<_>>()
-                        .join(",")
-                ),
-            }
-            .fail(),
-            HandleMultipleResult::PartialRetryable {
-                retryable_errors,
-                non_retryable_errors,
-            } => error::UnexpectedSnafu {
-                violated: format!(
-                    "Partial retryable errors during syncing regions for repartition table {}: {:?}, non retryable errors: {:?}",
-                    table_id,
-                    retryable_errors
-                        .iter()
-                        .map(|(idx, error)| format_err_msg(*idx, error))
-                        .collect::<Vec<_>>()
-                        .join(","),
-                    non_retryable_errors
-                        .iter()
-                        .map(|(idx, error)| format_err_msg(*idx, error))
-                        .collect::<Vec<_>>()
-                        .join(","),
-                ),
-            }
-            .fail(),
-        }
+        check_peer_results(
+            &peers,
+            &results,
+            "sync regions",
+            format_args!("syncing regions for repartition table {table_id}"),
+        )
     }
 
     fn received_all(
@@ -290,56 +236,6 @@ impl SyncRegion {
         requests
             .iter()
             .all(|request| ids.contains(&request.region_id))
-    }
-
-    fn handle_sync_region_reply(
-        SyncRegionReply {
-            region_id,
-            ready,
-            exists,
-            error,
-        }: &SyncRegionReply,
-        now: &Instant,
-        peer: &Peer,
-    ) -> Result<()> {
-        ensure!(
-            exists,
-            error::UnexpectedSnafu {
-                violated: format!(
-                    "Region {} doesn't exist on datanode {:?}, elapsed: {:?}",
-                    region_id,
-                    peer,
-                    now.elapsed()
-                )
-            }
-        );
-
-        if let Some(error) = error {
-            return instruction_error_result(
-                error,
-                format!(
-                    "Failed to sync region {} on datanode {:?}, error: {:?}, elapsed: {:?}",
-                    region_id,
-                    peer,
-                    error,
-                    now.elapsed()
-                ),
-            );
-        }
-
-        ensure!(
-            ready,
-            error::RetryLaterSnafu {
-                reason: format!(
-                    "Region {} failed to sync on datanode {:?}, elapsed: {:?}",
-                    region_id,
-                    peer,
-                    now.elapsed()
-                ),
-            }
-        );
-
-        Ok(())
     }
 }
 
