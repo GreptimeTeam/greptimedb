@@ -2971,7 +2971,13 @@ impl Inserter {
             expr
         };
         statement_executor
-            .create_table_inner(&mut expr, None, ctx.clone(), TriggerReason::AutoCreate)
+            .create_table_with_auto_options(
+                &mut expr,
+                None,
+                ctx.clone(),
+                TriggerReason::AutoCreate,
+                Some(&AutoCreateTableType::Physical),
+            )
             .await?;
         // CREATE IF NOT EXISTS can return local metadata with a concurrent winner's id.
         self.get_table(catalog_name, &schema_name, physical_table)
@@ -3711,19 +3717,21 @@ pub fn fill_table_options_for_create(
             table_options.insert(APPEND_MODE_KEY.to_string(), "true".to_string());
         }
         AutoCreateTableType::LastNonNull => {
-            if let Some(append_mode) = ctx.extension(APPEND_MODE_KEY) {
-                table_options.insert(APPEND_MODE_KEY.to_string(), append_mode.to_string());
-            }
             if ctx
                 .extension(APPEND_MODE_KEY)
                 .is_some_and(|value| value.eq_ignore_ascii_case("true"))
             {
                 table_options.insert(APPEND_MODE_KEY.to_string(), "true".to_string());
                 table_options.insert(MERGE_MODE_KEY.to_string(), "last_row".to_string());
-            } else if let Some(merge_mode) = ctx.extension(MERGE_MODE_KEY) {
-                table_options.insert(MERGE_MODE_KEY.to_string(), merge_mode.to_string());
             } else {
-                table_options.insert(MERGE_MODE_KEY.to_string(), "last_non_null".to_string());
+                if let Some(append_mode) = ctx.extension(APPEND_MODE_KEY) {
+                    table_options.insert(APPEND_MODE_KEY.to_string(), append_mode.to_string());
+                }
+                if let Some(merge_mode) = ctx.extension(MERGE_MODE_KEY) {
+                    table_options.insert(MERGE_MODE_KEY.to_string(), merge_mode.to_string());
+                } else {
+                    table_options.insert(MERGE_MODE_KEY.to_string(), "last_non_null".to_string());
+                }
             }
         }
         AutoCreateTableType::Trace { .. } => {
@@ -3740,39 +3748,48 @@ pub(crate) fn reconcile_auto_create_schema_options(
     ctx: &QueryContextRef,
     schema_options: &common_meta::key::schema_name::SchemaNameValue,
 ) {
+    let schema_append_true = schema_options
+        .extra_options
+        .get(APPEND_MODE_KEY)
+        .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+    let schema_merge_non_last_row = schema_options
+        .extra_options
+        .get(MERGE_MODE_KEY)
+        .is_some_and(|value| !value.eq_ignore_ascii_case("last_row"));
     match create_type {
         AutoCreateTableType::LastNonNull => {
             if ctx.extension(MERGE_MODE_KEY).is_none()
                 && !ctx
                     .extension(APPEND_MODE_KEY)
                     .is_some_and(|value| value.eq_ignore_ascii_case("true"))
-                && schema_options.extra_options.contains_key(MERGE_MODE_KEY)
             {
-                table_options.remove(MERGE_MODE_KEY);
-            }
-            if ctx.extension(APPEND_MODE_KEY).is_none()
-                && ctx.extension(MERGE_MODE_KEY).is_none()
-                && schema_options
-                    .extra_options
-                    .get(APPEND_MODE_KEY)
-                    .is_some_and(|value| value.eq_ignore_ascii_case("true"))
-            {
-                table_options.insert(MERGE_MODE_KEY.to_string(), "last_row".to_string());
+                if schema_options.extra_options.contains_key(MERGE_MODE_KEY) {
+                    table_options.remove(MERGE_MODE_KEY);
+                } else if !table_options.contains_key(APPEND_MODE_KEY) && schema_append_true {
+                    table_options.insert(MERGE_MODE_KEY.to_string(), "last_row".to_string());
+                }
             }
         }
         AutoCreateTableType::Exemplar
         | AutoCreateTableType::Log
-        | AutoCreateTableType::Trace { .. } => {
-            if ctx.extension(MERGE_MODE_KEY).is_none()
-                && schema_options
-                    .extra_options
-                    .get(MERGE_MODE_KEY)
-                    .is_some_and(|value| !value.eq_ignore_ascii_case("last_row"))
-            {
-                table_options.insert(MERGE_MODE_KEY.to_string(), "last_row".to_string());
-            }
-        }
-        AutoCreateTableType::Logical(_) | AutoCreateTableType::Physical => {}
+        | AutoCreateTableType::Trace { .. }
+        | AutoCreateTableType::Physical => {}
+        AutoCreateTableType::Logical(_) => return,
+    }
+    if table_options
+        .get(APPEND_MODE_KEY)
+        .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+        && !table_options.contains_key(MERGE_MODE_KEY)
+        && schema_merge_non_last_row
+    {
+        table_options.insert(MERGE_MODE_KEY.to_string(), "last_row".to_string());
+    } else if table_options
+        .get(MERGE_MODE_KEY)
+        .is_some_and(|value| !value.eq_ignore_ascii_case("last_row"))
+        && !table_options.contains_key(APPEND_MODE_KEY)
+        && schema_append_true
+    {
+        table_options.insert(APPEND_MODE_KEY.to_string(), "false".to_string());
     }
 }
 
@@ -9381,6 +9398,128 @@ mod tests {
             log_opts.get(MERGE_MODE_KEY).map(String::as_str),
             Some("last_row")
         );
+
+        // End-to-end single-snapshot path across auto-create types with conflicting DB defaults and ctx hints.
+        let merge_schema_name = "auto_create_merge_opts";
+        schema_manager
+            .create(
+                common_meta::key::schema_name::SchemaNameKey::new(
+                    DEFAULT_CATALOG_NAME,
+                    merge_schema_name,
+                ),
+                Some(merge_schema.clone()),
+                false,
+            )
+            .await
+            .unwrap();
+        let make_ctx = |schema: &str, exts: &[(&str, &str)]| {
+            let mut builder = session::context::QueryContextBuilder::default()
+                .current_catalog(DEFAULT_CATALOG_NAME.to_string())
+                .current_schema(schema.to_string());
+            for (k, v) in exts {
+                builder = builder.set_extension((*k).to_string(), (*v).to_string());
+            }
+            Arc::new(builder.build())
+        };
+        let auto_cases: Vec<(&str, &str, AutoCreateTableType, &[(&str, &str)], &str, &str)> = vec![
+            (
+                schema_name,
+                "t_lnn_default",
+                AutoCreateTableType::LastNonNull,
+                &[],
+                "true",
+                "last_row",
+            ),
+            (
+                schema_name,
+                "t_lnn_hint_append_false",
+                AutoCreateTableType::LastNonNull,
+                &[(APPEND_MODE_KEY, "false")],
+                "false",
+                "last_non_null",
+            ),
+            (
+                schema_name,
+                "t_lnn_hint_merge",
+                AutoCreateTableType::LastNonNull,
+                &[(MERGE_MODE_KEY, "last_non_null")],
+                "false",
+                "last_non_null",
+            ),
+            (
+                schema_name,
+                "t_phys_hint_merge",
+                AutoCreateTableType::Physical,
+                &[(MERGE_MODE_KEY, "last_non_null")],
+                "false",
+                "last_non_null",
+            ),
+            (
+                merge_schema_name,
+                "t_phys_hint_append",
+                AutoCreateTableType::Physical,
+                &[(APPEND_MODE_KEY, "true")],
+                "true",
+                "last_row",
+            ),
+            (
+                merge_schema_name,
+                "t_log_hint_merge",
+                AutoCreateTableType::Log,
+                &[(MERGE_MODE_KEY, "last_non_null")],
+                "true",
+                "last_row",
+            ),
+            (
+                merge_schema_name,
+                "t_exemplar_hint_merge",
+                AutoCreateTableType::Exemplar,
+                &[(MERGE_MODE_KEY, "last_non_null")],
+                "true",
+                "last_row",
+            ),
+            (
+                merge_schema_name,
+                "t_trace_hint_merge",
+                AutoCreateTableType::Trace {
+                    alter_existing: true,
+                },
+                &[(MERGE_MODE_KEY, "last_non_null")],
+                "true",
+                "last_row",
+            ),
+        ];
+        for (target_schema, name, auto_type, exts, expected_append, expected_merge) in auto_cases {
+            let case_ctx = make_ctx(target_schema, exts);
+            let mut case_expr = build_create_table_expr(
+                &TableReference::full(DEFAULT_CATALOG_NAME, target_schema, name),
+                &schema_cols,
+                common_catalog::consts::MITO_ENGINE,
+            )
+            .unwrap();
+            fill_table_options_for_create(&mut case_expr.table_options, &auto_type, &case_ctx);
+            let created = executor
+                .create_table_with_auto_options(
+                    &mut case_expr,
+                    None,
+                    case_ctx,
+                    TriggerReason::AutoCreate,
+                    Some(&auto_type),
+                )
+                .await
+                .unwrap();
+            let created_opts = &created.table_info().meta.options.extra_options;
+            assert_eq!(
+                created_opts.get(APPEND_MODE_KEY).map(String::as_str),
+                Some(expected_append),
+                "{name}"
+            );
+            assert_eq!(
+                created_opts.get(MERGE_MODE_KEY).map(String::as_str),
+                Some(expected_merge),
+                "{name}"
+            );
+        }
     }
 
     #[tokio::test]

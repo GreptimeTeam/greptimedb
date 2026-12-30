@@ -542,16 +542,7 @@ impl StatementExecutor {
             .context(error::FindTablePartitionRuleSnafu { table_name: table })?;
 
         // CREATE TABLE LIKE also inherits database level options.
-        let schema_options = self
-            .table_metadata_manager
-            .schema_manager()
-            .get(SchemaNameKey {
-                catalog: &catalog,
-                schema: &schema,
-            })
-            .await
-            .context(TableMetadataManagerSnafu)?
-            .map(|v| v.into_inner());
+        let schema_options = self.get_schema_options(&catalog, &schema).await?;
 
         let quote_style = ctx.quote_style();
         let mut table_info = table_ref.table_info();
@@ -730,14 +721,8 @@ impl StatementExecutor {
 
         // Check if schema exists
         let schema = self
-            .table_metadata_manager
-            .schema_manager()
-            .get(SchemaNameKey::new(
-                &create_table.catalog_name,
-                &create_table.schema_name,
-            ))
-            .await
-            .context(TableMetadataManagerSnafu)?;
+            .get_schema_options(&create_table.catalog_name, &create_table.schema_name)
+            .await?;
         ensure!(
             schema.is_some(),
             SchemaNotFoundSnafu {
@@ -774,7 +759,6 @@ impl StatementExecutor {
         validate_create_table_names([create_table.table_name.as_str()])?;
 
         if let Some(schema_options) = schema {
-            let schema_options = schema_options.into_inner();
             if let Some(auto_type) = auto_type {
                 crate::insert::reconcile_auto_create_schema_options(
                     &mut create_table.table_options,

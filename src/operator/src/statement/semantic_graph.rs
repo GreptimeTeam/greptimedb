@@ -253,9 +253,19 @@ pub fn build_declared_relationships_expr(catalog: &str) -> CreateTableExpr {
         json_field(EDGE_ATTRIBUTES_COLUMN),
     ];
 
-    let table_options = [(TTL_KEY.to_string(), declared_relationships_ttl())]
-        .into_iter()
-        .collect();
+    let table_options = [
+        (TTL_KEY.to_string(), declared_relationships_ttl()),
+        (
+            store_api::mito_engine_options::APPEND_MODE_KEY.to_string(),
+            "false".to_string(),
+        ),
+        (
+            store_api::mito_engine_options::MERGE_MODE_KEY.to_string(),
+            "last_row".to_string(),
+        ),
+    ]
+    .into_iter()
+    .collect();
 
     CreateTableExpr {
         catalog_name: catalog.to_string(),
