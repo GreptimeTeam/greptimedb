@@ -46,7 +46,7 @@ use crate::metrics::{
 };
 use crate::read::FlatSource;
 use crate::series_index::artifact_writer::{Outputs, PairWriteMetrics, StageTimer};
-use crate::series_index::cache::{SeriesSelection, SeriesWriteDecision};
+use crate::series_index::cache::{BATCH_PROBE_THRESHOLD, SeriesSelection, SeriesWriteDecision};
 use crate::series_index::columnar::writer::{ColumnarWriter, timestamp_values};
 use crate::series_index::format::FormatWriter;
 use crate::series_index::identity::ExactSeriesKey;
@@ -799,77 +799,56 @@ impl SamplesWriter {
             if let (Some(index), Some((ids, (times, unit)))) = (index.as_deref_mut(), &index_cols) {
                 let _timer = self.outputs.series_timer();
                 let time_values = times.values();
-                let unit = *unit;
-                if let Some(bounds) = self.selection.bounds() {
+                let time_range = |first: usize, end: usize| {
+                    let (lower, upper) = run_time_bounds(&time_values[first..end], sorted_runs);
+                    (
+                        common_time::Timestamp::new(lower, *unit),
+                        common_time::Timestamp::new(upper, *unit),
+                    )
+                };
+                let bounds = self.selection.bounds();
+                // Small pages decide as they write, without allocating either batch buffer.
+                let batched = bounds.is_some() && page.runs.len() >= BATCH_PROBE_THRESHOLD;
+                if batched {
                     run_items.clear();
                     run_items.reserve(page.runs.len());
                     let mut first = offset;
                     for run in &page.runs {
                         let end = offset + usize::from(run.end);
-                        let (lower, upper) = run_time_bounds(&time_values[first..end], sorted_runs);
-                        run_items.push((
-                            run.id,
-                            (
-                                common_time::Timestamp::new(lower, unit),
-                                common_time::Timestamp::new(upper, unit),
-                            ),
-                        ));
+                        run_items.push((run.id, time_range(first, end)));
                         first = end;
                     }
                     self.selection.decide_batch(&run_items, &mut run_decisions);
-                    let mut first = offset;
-                    for ((run, &(_, (min_ts, max_ts))), &decision) in page
-                        .runs
-                        .iter()
-                        .zip(run_items.iter())
-                        .zip(run_decisions.iter())
-                    {
-                        let end = offset + usize::from(run.end);
+                }
+                let mut end = offset;
+                for (i, run) in page.runs.iter().enumerate() {
+                    let start = end;
+                    end = offset + usize::from(run.end);
+                    let range = if let Some(bounds) = bounds {
+                        let (range, decision) = if batched {
+                            (run_items[i].1, run_decisions[i])
+                        } else {
+                            let range = time_range(start, end);
+                            (range, self.selection.decide(run.id, range))
+                        };
                         match decision {
-                            SeriesWriteDecision::Skip => {}
-                            SeriesWriteDecision::WriteTight => {
-                                index
-                                    .append_samples_with_bounds(
-                                        run.id,
-                                        ids.bytes(first)?,
-                                        (end - first) as u64,
-                                        min_ts,
-                                        max_ts,
-                                    )
-                                    .await?;
-                                self.index_rows += 1;
-                            }
-                            SeriesWriteDecision::WriteCover => {
-                                index
-                                    .append_covering_samples(
-                                        run.id,
-                                        ids.bytes(first)?,
-                                        (end - first) as u64,
-                                        bounds,
-                                    )
-                                    .await?;
-                                self.index_rows += 1;
-                            }
+                            SeriesWriteDecision::Skip => continue,
+                            SeriesWriteDecision::WriteTight => range,
+                            SeriesWriteDecision::WriteCover => (bounds.start, bounds.end_inclusive),
                         }
-                        first = end;
-                    }
-                } else {
-                    let mut first = offset;
-                    for run in &page.runs {
-                        let end = offset + usize::from(run.end);
-                        let (lower, upper) = run_time_bounds(&time_values[first..end], sorted_runs);
-                        index
-                            .append_samples_with_bounds(
-                                run.id,
-                                ids.bytes(first)?,
-                                (end - first) as u64,
-                                common_time::Timestamp::new(lower, unit),
-                                common_time::Timestamp::new(upper, unit),
-                            )
-                            .await?;
-                        self.index_rows += 1;
-                        first = end;
-                    }
+                    } else {
+                        time_range(start, end)
+                    };
+                    index
+                        .append_samples_with_bounds(
+                            run.id,
+                            ids.bytes(start)?,
+                            (end - start) as u64,
+                            range.0,
+                            range.1,
+                        )
+                        .await?;
+                    self.index_rows += 1;
                 }
             }
             let end = page.group.root.payload.end()?;

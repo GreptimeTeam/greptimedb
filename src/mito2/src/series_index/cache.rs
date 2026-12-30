@@ -54,7 +54,7 @@ pub(crate) const MIN_CACHE_BYTES: usize = 2 * SHARDS * size_of::<Set>();
 pub(crate) const MAX_ACTIVE_BUCKETS: usize = 2;
 
 /// Keep small batches off the shard grouping path to avoid allocating scratch buffers.
-const BATCH_PROBE_THRESHOLD: usize = 16;
+pub(crate) const BATCH_PROBE_THRESHOLD: usize = 16;
 
 /// What one series row of the index being written has to carry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

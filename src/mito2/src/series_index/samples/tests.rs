@@ -7193,6 +7193,51 @@ async fn samples_preserve_opaque_label_suffix() {
     assert!(ExactSeriesKey::from_prevalidated_sparse_key(&key[..21]).is_none());
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn ipc_page_decisions_span_input_batches(#[values(15, 16)] series: u64) {
+    use crate::access_layer::{NarthexSeriesCacheOptions, write_narthex_pair_with_cache};
+    use crate::series_index::cache::{SeriesIndexCache, SeriesWriteDecision};
+    use crate::test_util::sst_util::new_flat_source_from_record_batches;
+
+    let id = |tsid| MetricSeriesId { table_id: 1, tsid };
+    let cache = SeriesIndexCache::new(1 << 20, 21_600, "datanode").unwrap();
+    let mut committed = cache.new_delta(cache.acquire_scope(1, 0, 0).unwrap());
+    cache.record(&mut committed, id(1), SeriesWriteDecision::WriteCover);
+    cache.record(&mut committed, id(2), SeriesWriteDecision::WriteTight);
+    cache.commit_written(&committed);
+
+    // The first page straddles the batching threshold across cases. Its last
+    // series continues into a small page and must be recorded only once.
+    let meta = metadata();
+    let first = (1..=series)
+        .map(|i| (1, i, 1, 1, 1, Some(i)))
+        .collect::<Vec<_>>();
+    let second = [
+        (1, series, 2, 1, 1, Some(series)),
+        (1, series + 1, 1, 1, 1, Some(series + 1)),
+    ];
+    let source = new_flat_source_from_record_batches(vec![
+        batch(&meta, &first, false),
+        batch(&meta, &second, false),
+    ]);
+    let options = NarthexSeriesCacheOptions {
+        cache,
+        owner: 1,
+        version: 0,
+        time_range: None,
+    };
+    let output =
+        write_narthex_pair_with_cache(&store(), REGION_DIR, meta, source, true, Some(options))
+            .await
+            .unwrap();
+    assert_eq!(output.samples.num_series, series + 1);
+    assert_eq!(output.series.unwrap().num_series, series);
+    let delta = output.delta.unwrap();
+    assert_eq!(delta.covered(), &[id(2)]);
+    assert_eq!(delta.tight(), (3..=series + 1).map(id).collect::<Vec<_>>());
+}
+
 #[tokio::test]
 async fn ipc_pages_round_trip_with_series_spanning_parts() {
     let store = store();
