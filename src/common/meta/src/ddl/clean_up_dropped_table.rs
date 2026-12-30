@@ -15,7 +15,8 @@
 use async_trait::async_trait;
 use common_procedure::error::{FromJsonSnafu, ToJsonSnafu};
 use common_procedure::{
-    Context as ProcedureContext, LockKey, Procedure, Result as ProcedureResult, Status,
+    Context as ProcedureContext, Error as ProcedureError, LockKey, Procedure,
+    Result as ProcedureResult, Status,
 };
 use common_telemetry::info;
 use serde::{Deserialize, Serialize};
@@ -24,14 +25,15 @@ use table::metadata::TableId;
 
 use crate::ddl::DdlContext;
 use crate::ddl::drop_table::executor::DropTableExecutor;
-use crate::ddl::utils::{convert_region_routes_to_detecting_regions, map_to_procedure_error};
+use crate::ddl::utils::convert_region_routes_to_detecting_regions;
 use crate::error::Result;
 use crate::lock_key::TableLock;
 
 /// Deletes everything that a table recorded by
-/// [`record_dropped_table`](crate::key::TableMetadataManager::record_dropped_table) left.
+/// [`DroppedTableManager::record`](crate::key::dropped_table::DroppedTableManager::record) left.
 ///
-/// It has a single step. Every run starts over from the record, which is deleted last.
+/// It has a single step, which isn't retried. Every run starts over from the record, which is deleted
+/// last.
 pub(crate) struct CleanUpDroppedTableProcedure {
     context: DdlContext,
     data: CleanUpDroppedTableData,
@@ -85,13 +87,15 @@ impl CleanUpDroppedTableProcedure {
             .delete_dropped_table_metadata(&table)
             .await?;
 
+        let executor = DropTableExecutor::new(table.table_name.clone(), table_id, false);
+        executor.invalidate_table_cache(&self.context).await?;
+
         let region_routes = &mut table.table_route.region_routes;
         table_metadata_manager
             .table_route_manager()
             .table_route_storage()
             .remap_region_routes(region_routes)
             .await?;
-        let executor = DropTableExecutor::new(table.table_name.clone(), table_id, false);
         // Regions that the failed drop left open refuse the cleanup.
         executor
             .on_drop_regions(
@@ -130,7 +134,7 @@ impl Procedure for CleanUpDroppedTableProcedure {
     }
 
     async fn execute(&mut self, _: &ProcedureContext) -> ProcedureResult<Status> {
-        self.clean_up().await.map_err(map_to_procedure_error)?;
+        self.clean_up().await.map_err(ProcedureError::external)?;
         Ok(Status::done())
     }
 

@@ -17,6 +17,7 @@ use common_catalog::consts::FILE_ENGINE;
 use common_catalog::format_full_table_name;
 use snafu::OptionExt;
 use store_api::metric_engine_consts::METRIC_ENGINE_NAME;
+use table::metadata::TableInfo;
 
 use crate::ddl::drop_table::DropTableProcedure;
 use crate::ddl::utils::extract_region_wal_options;
@@ -49,8 +50,8 @@ impl DropTableProcedure {
         }
     }
 
-    /// Fetches the table info and physical table route.
-    pub(crate) async fn fill_table_metadata(&mut self) -> Result<()> {
+    /// Fetches the table info and physical table route. Returns the table info.
+    pub(crate) async fn fill_table_metadata(&mut self) -> Result<TableInfo> {
         let task = &self.data.task;
         let (physical_table_id, physical_table_route_value) = self
             .context
@@ -83,7 +84,7 @@ impl DropTableProcedure {
         );
 
         if physical_table_id == self.data.table_id() {
-            let engine = table_info_value.table_info.meta.engine;
+            let engine = &table_info_value.table_info.meta.engine;
             // rollback only if dropping the metric physical table fails
             self.data.allow_rollback = engine.as_str() == METRIC_ENGINE_NAME;
 
@@ -100,6 +101,6 @@ impl DropTableProcedure {
         self.data.physical_region_routes = physical_table_route_value.region_routes;
         self.data.physical_table_id = Some(physical_table_id);
 
-        Ok(())
+        Ok(table_info_value.table_info)
     }
 }

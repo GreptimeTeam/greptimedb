@@ -32,7 +32,7 @@ use crate::ddl::drop_table::executor::DropTableExecutor;
 use crate::ddl::event::table::{TableDdlEvent, TableDdlEventType, TableDdlLocator};
 use crate::ddl::utils::{
     convert_region_routes_to_detecting_regions, is_metric_engine_logical_table,
-    map_to_procedure_error, region_storage_path,
+    map_to_procedure_error,
 };
 use crate::error::{self, Result};
 use crate::key::DroppedTableMetadata;
@@ -344,17 +344,10 @@ impl PurgeDroppedTableData {
     }
 
     fn region_info(&self) -> RegionInfo {
-        let table_info = self.table_info.as_ref().unwrap();
-        let table_name = self.table_name();
-        RegionInfo {
-            engine: table_info.meta.engine.clone(),
-            region_storage_path: region_storage_path(
-                &table_name.catalog_name,
-                &table_name.schema_name,
-            ),
-            region_options: table_info.to_region_options(),
-            region_wal_options: self.region_wal_options.clone(),
-        }
+        RegionInfo::new(
+            self.table_info.as_ref().unwrap(),
+            self.region_wal_options.clone(),
+        )
     }
 
     fn purge_target_info(&self) -> String {

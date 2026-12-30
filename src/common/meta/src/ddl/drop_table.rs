@@ -36,9 +36,10 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "enterprise")]
 use snafu::OptionExt;
 use snafu::{ResultExt, ensure};
+use store_api::metric_engine_consts::METRIC_ENGINE_NAME;
 use store_api::storage::RegionNumber;
 use strum::AsRefStr;
-use table::metadata::TableId;
+use table::metadata::{TableId, TableInfo};
 use table::table_reference::TableReference;
 #[cfg(feature = "enterprise")]
 use uuid::Uuid;
@@ -150,22 +151,21 @@ impl DropTableProcedure {
         if self.executor.on_prepare(&self.context).await?.stop() {
             return Ok(Status::done());
         }
-        self.fill_table_metadata().await?;
+        let table_info = self.fill_table_metadata().await?;
         #[cfg(feature = "enterprise")]
         self.prepare_soft_drop().await?;
         if self.data.parent_physical_table_id().is_none() {
-            self.prepare_physical_table().await?;
+            self.prepare_physical_table(&table_info).await?;
         }
         self.data.state = DropTableState::DeleteMetadata;
 
         Ok(Status::executing(true))
     }
 
-    async fn prepare_physical_table(&self) -> Result<()> {
+    async fn prepare_physical_table(&self, table_info: &TableInfo) -> Result<()> {
         let table_id = self.data.table_id();
         let table_metadata_manager = &self.context.table_metadata_manager;
-        // Only a metric physical table can be rolled back.
-        if self.data.allow_rollback {
+        if table_info.meta.engine == METRIC_ENGINE_NAME {
             // The datanodes look for logical tables too, but not in a region that isn't open.
             ensure!(
                 !table_metadata_manager
@@ -177,20 +177,18 @@ impl DropTableProcedure {
                 }
             );
         }
+        let dropped_table_manager = table_metadata_manager.dropped_table_manager();
         if self.data.soft_drop_enabled {
             // An earlier drop that failed may have recorded the table, which can be restored now.
-            table_metadata_manager
-                .dropped_table_manager()
-                .delete(table_id)
-                .await?;
+            dropped_table_manager.delete(table_id).await?;
         } else {
             // The datanodes delete the files in the background, and report success for a region that
             // isn't open. So the drop can't tell whether everything is deleted.
-            table_metadata_manager
-                .record_dropped_table(
-                    table_id,
-                    self.data.task.table_name(),
+            dropped_table_manager
+                .record(
+                    table_info,
                     self.data.physical_region_routes.clone(),
+                    self.data.region_wal_options.clone(),
                 )
                 .await?;
         }

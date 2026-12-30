@@ -14,7 +14,8 @@
 
 //! Deletes what dropped tables leave. `DROP TABLE` can't tell whether the datanodes deleted every file
 //! and WAL entry of the table, so it records the table before it starts, and the record is deleted
-//! once everything else is.
+//! once everything else is. Entries in a Kafka topic stay until the topic is pruned, as after every
+//! drop.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -23,8 +24,6 @@ use async_trait::async_trait;
 use common_runtime::JoinHandle;
 use common_telemetry::{error, info};
 use common_time::util::current_time_millis;
-use futures::StreamExt;
-use futures::stream;
 use tokio::time::{Instant, MissedTickBehavior};
 
 use crate::ddl_manager::DdlManagerRef;
@@ -35,7 +34,6 @@ use crate::leadership_notifier::LeadershipChangeListener;
 /// The time between two rounds, and the least time between a drop and its cleanup. Queries may still
 /// read the files of a table that was just dropped, and the cleanup deletes them at once.
 const GC_INTERVAL: Duration = Duration::from_secs(10 * 60);
-const MAX_CONCURRENT_CLEANUPS: usize = 10;
 
 pub type DroppedTableGcRef = Arc<DroppedTableGc>;
 
@@ -44,6 +42,7 @@ pub type DroppedTableGcRef = Arc<DroppedTableGc>;
 pub struct DroppedTableGc {
     ddl_manager: DdlManagerRef,
     runtime_switch_manager: RuntimeSwitchManagerRef,
+    interval: Duration,
     task: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -55,6 +54,7 @@ impl DroppedTableGc {
         Self {
             ddl_manager,
             runtime_switch_manager,
+            interval: GC_INTERVAL,
             task: Mutex::new(None),
         }
     }
@@ -63,14 +63,15 @@ impl DroppedTableGc {
     pub fn start(&self) {
         let ddl_manager = self.ddl_manager.clone();
         let runtime_switch_manager = self.runtime_switch_manager.clone();
+        let period = self.interval;
         let task = common_runtime::spawn_global(async move {
             // A drop that is recovered now may be older than the interval, but its regions were open
             // until now.
-            let mut interval = tokio::time::interval_at(Instant::now() + GC_INTERVAL, GC_INTERVAL);
+            let mut interval = tokio::time::interval_at(Instant::now() + period, period);
             interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
             loop {
                 interval.tick().await;
-                let dropped_before = current_time_millis() - GC_INTERVAL.as_millis() as i64;
+                let dropped_before = current_time_millis() - period.as_millis() as i64;
                 if let Err(err) =
                     clean_up_dropped_tables(&ddl_manager, &runtime_switch_manager, dropped_before)
                         .await
@@ -127,21 +128,19 @@ pub async fn clean_up_dropped_tables(
         return Ok(());
     }
 
-    let tables = ddl_manager
+    let table_ids = ddl_manager
         .table_metadata_manager()
         .dropped_table_manager()
         .table_ids()
         .await?;
-    stream::iter(tables)
-        .for_each_concurrent(MAX_CONCURRENT_CLEANUPS, |table_id| async move {
-            if let Err(err) = ddl_manager
-                .clean_up_dropped_table(table_id, dropped_before)
-                .await
-            {
-                error!(err; "Failed to clean up dropped table {table_id}");
-            }
-        })
-        .await;
+    for table_id in table_ids {
+        if let Err(err) = ddl_manager
+            .clean_up_dropped_table(table_id, dropped_before)
+            .await
+        {
+            error!(err; "Failed to clean up dropped table {table_id}");
+        }
+    }
     Ok(())
 }
 
@@ -166,13 +165,13 @@ mod tests {
     use store_api::storage::{RegionId, TableId};
 
     use super::*;
+    use crate::cache_invalidator::{CacheInvalidator, Context};
     use crate::ddl::test_util::create_table::test_create_table_task;
     use crate::ddl_manager::DdlManager;
     use crate::ddl_manager::tests::DummyRepartitionProcedureFactory;
     use crate::error;
+    use crate::instruction::CacheIdent;
     use crate::key::TableMetadataManager;
-    use crate::key::datanode_table::RegionInfo;
-    use crate::key::dropped_table::DroppedTableValue;
     use crate::key::runtime_switch::RuntimeSwitchManager;
     use crate::key::table_route::TableRouteValue;
     use crate::key::tombstone::TombstoneManager;
@@ -181,7 +180,7 @@ mod tests {
     use crate::peer::Peer;
     use crate::rpc::ddl::DropTableTask;
     use crate::rpc::router::{Region, RegionRoute};
-    use crate::rpc::store::RangeRequest;
+    use crate::rpc::store::{PutRequest, RangeRequest};
     use crate::state_store::KvStateStore;
     use crate::test_util::{
         MockDatanodeHandler, MockDatanodeManager, new_ddl_context_with_kv_backend,
@@ -275,18 +274,35 @@ mod tests {
     struct TestEnv {
         kv_backend: Arc<MemoryKvBackend<error::Error>>,
         datanodes: Datanodes,
+        invalidated_caches: Arc<Mutex<Vec<CacheIdent>>>,
         ddl_manager: DdlManagerRef,
         runtime_switch_manager: RuntimeSwitchManagerRef,
+    }
+
+    struct CacheRecorder(Arc<Mutex<Vec<CacheIdent>>>);
+
+    #[async_trait]
+    impl CacheInvalidator for CacheRecorder {
+        async fn invalidate(&self, _: &Context, caches: &[CacheIdent]) -> Result<()> {
+            self.0.lock().unwrap().extend_from_slice(caches);
+            Ok(())
+        }
+
+        fn invalidate_all(&self) -> Result<()> {
+            unreachable!()
+        }
     }
 
     impl TestEnv {
         async fn new() -> Self {
             let kv_backend = Arc::new(MemoryKvBackend::new());
             let datanodes = Datanodes::default();
-            let ddl_context = new_ddl_context_with_kv_backend(
+            let mut ddl_context = new_ddl_context_with_kv_backend(
                 Arc::new(MockDatanodeManager::new(datanodes.clone())),
                 kv_backend.clone(),
             );
+            let invalidated_caches = Arc::new(Mutex::new(vec![]));
+            ddl_context.cache_invalidator = Arc::new(CacheRecorder(invalidated_caches.clone()));
             let procedure_manager = Arc::new(LocalManager::new(
                 Default::default(),
                 Arc::new(KvStateStore::new(kv_backend.clone())),
@@ -304,6 +320,7 @@ mod tests {
                 runtime_switch_manager: Arc::new(RuntimeSwitchManager::new(kv_backend.clone())),
                 kv_backend,
                 datanodes,
+                invalidated_caches,
                 ddl_manager,
             }
         }
@@ -331,6 +348,32 @@ mod tests {
                 .await
                 .unwrap();
             self.datanodes.create(&REGIONS);
+        }
+
+        /// Does what the first step of a drop does.
+        async fn record_table(&self) {
+            let table_metadata_manager = self.table_metadata_manager();
+            let table_info = table_metadata_manager
+                .table_info_manager()
+                .get(TABLE_ID)
+                .await
+                .unwrap()
+                .unwrap();
+            let (_, table_route) = table_metadata_manager
+                .table_route_manager()
+                .get_physical_table_route(TABLE_ID)
+                .await
+                .unwrap();
+            let wal_options = WalOptions::Kafka(KafkaWalOptions::new("topic".to_string()));
+            table_metadata_manager
+                .dropped_table_manager()
+                .record(
+                    &table_info.table_info,
+                    table_route.region_routes,
+                    HashMap::from([(REGIONS[1].region_number(), wal_options)]),
+                )
+                .await
+                .unwrap();
         }
 
         async fn drop_table(&self, table: &str, table_id: TableId) -> Result<()> {
@@ -404,6 +447,25 @@ mod tests {
         assert!(env.datanodes.stored().is_empty());
     }
 
+    /// An interrupted rollback can leave a table like this.
+    #[tokio::test]
+    async fn test_record_table_without_datanode_entries() {
+        let env = TestEnv::new().await;
+        env.create_table(MITO_ENGINE).await;
+        env.kv_backend
+            .delete(b"__dn_table/1/1024", false)
+            .await
+            .unwrap();
+
+        env.drop_table("foo", TABLE_ID).await.unwrap();
+
+        assert!(
+            env.metadata()
+                .await
+                .contains(&"__dropped_table/1024".to_string())
+        );
+    }
+
     /// The engine doesn't support the cleanup, so it would fail in every round.
     #[tokio::test]
     async fn test_ignore_table_of_file_engine() {
@@ -442,70 +504,130 @@ mod tests {
         assert_eq!(env.metadata().await, [""; 0]);
     }
 
-    /// The metadata of a table with many regions is moved to the tombstones in several steps.
+    /// The metadata of a table is moved to the tombstones in several steps.
     #[tokio::test]
     async fn test_clean_up_after_interrupted_drop() {
-        let env = TestEnv::new().await;
-        env.create_table(MITO_ENGINE).await;
-        let table_metadata_manager = env.table_metadata_manager();
-        let table_route = table_metadata_manager
-            .table_route_manager()
-            .table_route_storage()
-            .get(TABLE_ID)
-            .await
-            .unwrap()
-            .unwrap();
-        let region_routes = table_route.region_routes().unwrap().clone();
         let table_name = test_create_table_task("foo", TABLE_ID).table_name();
-        table_metadata_manager
-            .record_dropped_table(TABLE_ID, table_name.clone(), region_routes)
-            .await
-            .unwrap();
-        let moved = TableMetadataManager::table_identity_keys(TABLE_ID, &table_name);
-        TombstoneManager::new(env.kv_backend.clone())
-            .create(moved.to_vec())
-            .await
-            .unwrap();
-        // Two later tables have the same name. The first one is dropped with a retention.
-        let table_route = TableRouteValue::physical(vec![]);
-        for table_id in [TABLE_ID + 1, TABLE_ID + 2] {
-            table_metadata_manager
-                .create_table_metadata(
-                    test_create_table_task("foo", table_id).table_info,
-                    table_route.clone(),
-                    HashMap::new(),
-                )
+        let identity_keys = TableMetadataManager::table_identity_keys(TABLE_ID, &table_name);
+        for num_moved in 1..=identity_keys.len() {
+            let env = TestEnv::new().await;
+            env.create_table(MITO_ENGINE).await;
+            env.record_table().await;
+            TombstoneManager::new(env.kv_backend.clone())
+                .create(identity_keys[..num_moved].to_vec())
                 .await
                 .unwrap();
-            if table_id == TABLE_ID + 1 {
+            // Two later tables have the same name. The first one is dropped with a retention.
+            let table_metadata_manager = env.table_metadata_manager();
+            let table_route = TableRouteValue::physical(vec![]);
+            for table_id in [TABLE_ID + 1, TABLE_ID + 2] {
                 table_metadata_manager
-                    .delete_table_metadata(
-                        table_id,
-                        &table_name,
-                        &table_route,
-                        &HashMap::new(),
-                        Some(1),
+                    .create_table_metadata(
+                        test_create_table_task("foo", table_id).table_info,
+                        table_route.clone(),
+                        HashMap::new(),
                     )
                     .await
                     .unwrap();
+                if table_id == TABLE_ID + 1 {
+                    table_metadata_manager
+                        .delete_table_metadata(
+                            table_id,
+                            &table_name,
+                            &table_route,
+                            &HashMap::new(),
+                            Some(1),
+                        )
+                        .await
+                        .unwrap();
+                }
             }
+
+            env.clean_up().await;
+
+            assert!(env.datanodes.stored().is_empty());
+            assert_eq!(
+                env.metadata().await,
+                [
+                    "__table_info/1026",
+                    "__table_name/greptime/public/foo",
+                    "__table_route/1026",
+                    "__tombstone/__dropped_at/1025",
+                    "__tombstone/__table_info/1025",
+                    "__tombstone/__table_name/greptime/public/foo",
+                    "__tombstone/__table_route/1025",
+                ]
+            );
+            // The drop may have failed before it did this.
+            assert_eq!(
+                *env.invalidated_caches.lock().unwrap(),
+                [
+                    CacheIdent::TableName(table_name.clone()),
+                    CacheIdent::TableId(TABLE_ID)
+                ]
+            );
         }
+    }
+
+    /// The rollback restored nothing but the name.
+    #[tokio::test]
+    async fn test_clean_up_after_interrupted_rollback() {
+        let env = TestEnv::new().await;
+        env.create_table(METRIC_ENGINE_NAME).await;
+        env.record_table().await;
+        let table_name = test_create_table_task("foo", TABLE_ID).table_name();
+        let identity_keys = TableMetadataManager::table_identity_keys(TABLE_ID, &table_name);
+        TombstoneManager::new(env.kv_backend.clone())
+            .create(identity_keys[1..].to_vec())
+            .await
+            .unwrap();
 
         env.clean_up().await;
 
         assert!(env.datanodes.stored().is_empty());
-        assert_eq!(
-            env.metadata().await,
-            [
-                "__table_info/1026",
-                "__table_name/greptime/public/foo",
-                "__table_route/1026",
-                "__tombstone/__dropped_at/1025",
-                "__tombstone/__table_info/1025",
-                "__tombstone/__table_name/greptime/public/foo",
-                "__tombstone/__table_route/1025",
-            ]
-        );
+        assert_eq!(env.metadata().await, [""; 0]);
+    }
+
+    #[tokio::test]
+    async fn test_broken_record_does_not_block_other_tables() {
+        let env = TestEnv::new().await;
+        env.create_table(MITO_ENGINE).await;
+        env.drop_table("foo", TABLE_ID).await.unwrap();
+        let broken = PutRequest::new()
+            .with_key("__dropped_table/1")
+            .with_value("broken");
+        env.kv_backend.put(broken).await.unwrap();
+
+        env.clean_up().await;
+
+        assert!(env.datanodes.stored().is_empty());
+        assert_eq!(env.metadata().await, ["__dropped_table/1"]);
+    }
+
+    #[tokio::test]
+    async fn test_gc_runs_only_on_leader() {
+        let env = TestEnv::new().await;
+        env.create_table(MITO_ENGINE).await;
+        env.drop_table("foo", TABLE_ID).await.unwrap();
+        let mut gc =
+            DroppedTableGc::new(env.ddl_manager.clone(), env.runtime_switch_manager.clone());
+        gc.interval = Duration::from_millis(50);
+
+        gc.on_leader_start().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !env.metadata().await.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(env.datanodes.stored().is_empty());
+
+        gc.on_leader_stop().await.unwrap();
+        env.create_table(MITO_ENGINE).await;
+        env.drop_table("foo", TABLE_ID).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(env.datanodes.stored(), HashSet::from(REGIONS));
     }
 
     #[tokio::test]
@@ -535,44 +657,25 @@ mod tests {
     async fn test_keep_table_that_can_be_restored() {
         let env = TestEnv::new().await;
         env.create_table(MITO_ENGINE).await;
+        env.record_table().await;
         let table_metadata_manager = env.table_metadata_manager();
-        let table_route = table_metadata_manager
+        let (_, table_route) = table_metadata_manager
             .table_route_manager()
-            .table_route_storage()
-            .get(TABLE_ID)
+            .get_physical_table_route(TABLE_ID)
             .await
-            .unwrap()
             .unwrap();
-        let table_name = test_create_table_task("foo", TABLE_ID).table_name();
         table_metadata_manager
             .delete_table_metadata(
                 TABLE_ID,
-                &table_name,
-                &table_route,
+                &test_create_table_task("foo", TABLE_ID).table_name(),
+                &TableRouteValue::Physical(table_route),
                 &HashMap::new(),
                 Some(1),
             )
             .await
             .unwrap();
-        let metadata = env.metadata().await;
-        let region_info = RegionInfo {
-            engine: MITO_ENGINE.to_string(),
-            ..Default::default()
-        };
-        let TableRouteValue::Physical(table_route) = table_route else {
-            unreachable!()
-        };
-        table_metadata_manager
-            .dropped_table_manager()
-            .put(&DroppedTableValue {
-                table_id: TABLE_ID,
-                table_name,
-                table_route,
-                region_info,
-                dropped_at: 0,
-            })
-            .await
-            .unwrap();
+        let mut metadata = env.metadata().await;
+        metadata.retain(|key| key != "__dropped_table/1024");
 
         env.clean_up().await;
 

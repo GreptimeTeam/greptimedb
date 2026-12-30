@@ -16,10 +16,11 @@ use common_catalog::consts::{METRIC_ENGINE, MITO_ENGINE};
 use common_time::util::current_time_millis;
 use futures::TryStreamExt;
 use serde::{Deserialize, Serialize};
-use table::metadata::TableId;
+use snafu::OptionExt;
+use table::metadata::{TableId, TableInfo};
 use table::table_name::TableName;
 
-use crate::error::Result;
+use crate::error::{InvalidMetadataSnafu, Result};
 use crate::key::datanode_table::RegionInfo;
 use crate::key::table_name::{TableNameKey, TableNameValue};
 use crate::key::table_route::{PhysicalTableRouteValue, TableRouteValue};
@@ -31,6 +32,7 @@ use crate::kv_backend::txn::{Compare, CompareOp, Txn, TxnOp};
 use crate::range_stream::{DEFAULT_PAGE_SIZE, PaginationStream};
 use crate::rpc::router::RegionRoute;
 use crate::rpc::store::{BatchDeleteRequest, PutRequest, RangeRequest};
+use crate::wal_provider::RegionWalOptions;
 
 /// Everything that [`DroppedTableGc`](crate::dropped_table_gc::DroppedTableGc) needs to delete what
 /// a dropped physical table may leave. It doesn't depend on any other metadata, which the drop
@@ -85,58 +87,67 @@ impl DroppedTableManager {
         Ok(())
     }
 
-    /// Returns the ids of all recorded tables.
+    /// Returns the ids of all recorded tables. Doesn't read the records, so that a broken one fails
+    /// only the cleanup of its own table.
     pub async fn table_ids(&self) -> Result<Vec<TableId>> {
-        let request = RangeRequest::new().with_prefix(format!("{DROPPED_TABLE_KEY_PREFIX}/"));
+        let request = RangeRequest::new()
+            .with_prefix(format!("{DROPPED_TABLE_KEY_PREFIX}/"))
+            .with_keys_only();
         PaginationStream::new(self.kv_backend.clone(), request, DEFAULT_PAGE_SIZE, |kv| {
-            DroppedTableValue::try_from_raw_value(&kv.value).map(|table| table.table_id)
+            let key = String::from_utf8_lossy(&kv.key);
+            key.strip_prefix(DROPPED_TABLE_KEY_PREFIX)
+                .and_then(|key| key.strip_prefix('/')?.parse::<TableId>().ok())
+                .with_context(|| InvalidMetadataSnafu {
+                    err_msg: format!("Invalid dropped table key: {key}"),
+                })
         })
         .into_stream()
         .try_collect()
         .await
     }
-}
 
-impl TableMetadataManager {
     /// Records a physical table that is about to be dropped for good. Does nothing if its engine
     /// can't delete the files of a region that isn't open.
     ///
     /// The caller MUST hold the table lock, and call this before it changes the metadata.
-    pub async fn record_dropped_table(
+    pub async fn record(
         &self,
-        table_id: TableId,
-        table_name: TableName,
+        table_info: &TableInfo,
         region_routes: Vec<RegionRoute>,
+        region_wal_options: RegionWalOptions,
     ) -> Result<()> {
-        let table_route = PhysicalTableRouteValue::new(region_routes);
-        let datanode_tables = self
-            .datanode_table_manager
-            .regions(table_id, &table_route)
-            .await?;
-        // Every entry has the WAL options of all regions.
-        let Some(datanode_table) = datanode_tables.into_iter().next() else {
-            return Ok(());
-        };
-        let region_info = datanode_table.region_info;
-        if !matches!(region_info.engine.as_str(), MITO_ENGINE | METRIC_ENGINE) {
+        if !matches!(table_info.meta.engine.as_str(), MITO_ENGINE | METRIC_ENGINE) {
             return Ok(());
         }
-        self.dropped_table_manager
-            .put(&DroppedTableValue {
-                table_id,
-                table_name,
-                table_route,
-                region_info,
-                dropped_at: current_time_millis(),
-            })
-            .await
+        self.put(&DroppedTableValue {
+            table_id: table_info.ident.table_id,
+            table_name: TableName::new(
+                &table_info.catalog_name,
+                &table_info.schema_name,
+                &table_info.name,
+            ),
+            table_route: PhysicalTableRouteValue::new(region_routes),
+            region_info: RegionInfo::new(table_info, region_wal_options),
+            dropped_at: current_time_millis(),
+        })
+        .await
     }
+}
 
+impl TableMetadataManager {
     /// Returns whether a recorded table still exists, because its drop failed, or can be restored,
     /// because a version that doesn't know the record dropped it again.
     pub(crate) async fn is_dropped_table_kept(&self, table_id: TableId) -> Result<bool> {
-        if self.table_info_manager.exists(table_id).await? {
-            return Ok(true);
+        // A drop that failed halfway may have moved the name but not the table info.
+        if let Some(table_info) = self.table_info_manager.get(table_id).await? {
+            let table_name = table_info.table_name();
+            let owner = self
+                .table_name_manager
+                .get(TableNameKey::from(&table_name))
+                .await?;
+            if owner.is_some_and(|owner| owner.table_id() == table_id) {
+                return Ok(true);
+            }
         }
         let restorable = self
             .tombstone_manager
@@ -168,16 +179,15 @@ impl TableMetadataManager {
             .batch_delete(BatchDeleteRequest::new().with_keys(keys))
             .await?;
 
+        let own_name = TableNameValue::new(table.table_id).try_as_raw_value()?;
         let name_tombstone = self.tombstone_manager.to_tombstone(&table_name_key);
-        let is_own = Compare::with_value(
-            name_tombstone.clone(),
-            CompareOp::Equal,
-            TableNameValue::new(table.table_id).try_as_raw_value()?,
-        );
-        let txn = Txn::new()
-            .when(vec![is_own])
-            .and_then(vec![TxnOp::Delete(name_tombstone)]);
-        self.kv_backend.txn(txn).await?;
+        for key in [table_name_key, name_tombstone] {
+            let is_own = Compare::with_value(key.clone(), CompareOp::Equal, own_name.clone());
+            let txn = Txn::new()
+                .when(vec![is_own])
+                .and_then(vec![TxnOp::Delete(key)]);
+            self.kv_backend.txn(txn).await?;
+        }
         Ok(())
     }
 }
