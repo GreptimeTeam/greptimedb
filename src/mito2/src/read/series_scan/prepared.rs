@@ -311,13 +311,6 @@ pub(super) fn predicate_conjuncts(predicate: Option<&Predicate>) -> Vec<&Expr> {
         .collect()
 }
 
-/// Adds every column that `conjuncts` read.
-pub(super) fn add_conjunct_columns(conjuncts: &[&Expr], columns: &mut HashSet<String>) {
-    for expr in conjuncts {
-        columns.extend(expr.column_refs().iter().map(|column| column.name.clone()));
-    }
-}
-
 /// Whether the scan's own time range already implies every one of `conjuncts`, so
 /// treating them as satisfied cannot admit a row they reject.
 ///
@@ -427,10 +420,9 @@ impl PreparedData {
         let preparation_metrics = &mut reporter.data;
         let _timer = columnar_timer(&mut preparation_metrics.columnar_prepare_wall);
         preparation_metrics.prepare_executions = 1;
-        let started = Instant::now();
+        let preparation_start = Instant::now();
         let input = &context.input;
         let metadata = input.region_metadata();
-        let preparation_start = started;
         let reservation = MemoryConsumer::new("ColumnarPreparedSource").register(&scan_pool);
         let started = Instant::now();
         let mut raw = raw;
@@ -478,12 +470,11 @@ impl PreparedData {
         let needs_tag_values =
             batch_output || sample_schema.is_none() || sample_partition.is_some();
         let started = Instant::now();
-        let mut discovery_columns = required.clone();
-        add_conjunct_columns(&conjuncts, &mut discovery_columns);
         let (samples, mut series) = narthex::open_sources(
             &context,
             &ranges,
-            &discovery_columns,
+            &required,
+            &conjuncts,
             Some(&metrics),
             &scan_pool,
         )
@@ -509,7 +500,7 @@ impl PreparedData {
             let mut projected = required.clone();
             for (expr, pushed) in conjuncts.iter().zip(&accepted) {
                 if !pushed {
-                    add_conjunct_columns(&[*expr], &mut projected);
+                    projected.extend(expr.column_refs().iter().map(|column| column.name.clone()));
                 }
             }
             request.projection.retain(|name| {

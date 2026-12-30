@@ -177,6 +177,7 @@ async fn cold_opens_overlap_and_preserve_file_order(
             &context,
             &context.partition_ranges(),
             &Default::default(),
+            &[],
             None,
             &pool,
         ),
@@ -223,6 +224,7 @@ async fn memtable_series_readers_share_a_schema_of_needed_tags() {
         &context,
         &context.partition_ranges(),
         &["tag_0".to_string()].into(),
+        &[],
         None,
         &pool,
     )

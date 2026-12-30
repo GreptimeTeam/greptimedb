@@ -20,6 +20,7 @@ use std::time::Instant;
 
 use api::v1::SemanticType;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
+use datafusion_expr::Expr;
 use datatypes::arrow::array::{ArrayRef, StringBuilder, UInt32Array, UInt64Array};
 use datatypes::arrow::compute::filter_record_batch;
 use datatypes::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
@@ -710,11 +711,12 @@ fn convert_batch(
 }
 
 /// Opens the sample and series sources of a scan. Memtable series sources expose only the tags in
-/// `columns`; series indexes keep their stored schema.
+/// `columns` or read by `conjuncts`; series indexes keep their stored schema.
 pub(crate) async fn open_sources(
     context: &StreamContext,
     ranges: &[PartitionRange],
     columns: &HashSet<String>,
+    conjuncts: &[&Expr],
     metrics: Option<&crate::read::scan_util::PartitionMetrics>,
     pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
 ) -> Result<(Vec<PreparedSamplesSource>, SeriesDiscovery)> {
@@ -770,7 +772,7 @@ pub(crate) async fn open_sources(
             let mut add_source = |source: MemtableSource, time_range: Option<FileTimeRange>| {
                 let schema = series_schema
                     .get_or_insert_with(|| {
-                        memtable_series_schema(context.input.region_metadata(), columns)
+                        memtable_series_schema(context.input.region_metadata(), columns, conjuncts)
                     })
                     .clone();
                 let discovery =
@@ -848,9 +850,8 @@ pub(crate) fn leader_tail(
             NarthexReadRequest::Series(columns) => {
                 let pool = store_api::region_engine::QueryScanContext::default().memory_pool;
                 let conjuncts = super::predicate_conjuncts(input.predicate_group().predicate());
-                let mut needed = columns.iter().cloned().collect();
-                super::add_conjunct_columns(&conjuncts, &mut needed);
-                let schema = memtable_series_schema(input.region_metadata(), &needed);
+                let needed = columns.iter().cloned().collect();
+                let schema = memtable_series_schema(input.region_metadata(), &needed, &conjuncts);
                 for range in ranges {
                     let source = MemtableSource::Local(range);
                     let discovery =
@@ -1083,8 +1084,17 @@ impl MemtableSeriesReader {
 
 /// Schema of the series rows discovered in memtables. A physical table can have thousands of
 /// tags and a scan opens one reader per memtable part, so readers of a scan share a schema that
-/// holds only the tags in `columns`.
-fn memtable_series_schema(metadata: &RegionMetadataRef, columns: &HashSet<String>) -> SchemaRef {
+/// holds only the tags in `columns` or read by `conjuncts`.
+fn memtable_series_schema(
+    metadata: &RegionMetadataRef,
+    columns: &HashSet<String>,
+    conjuncts: &[&Expr],
+) -> SchemaRef {
+    let filter_columns = conjuncts
+        .iter()
+        .flat_map(|expr| expr.column_refs())
+        .map(|column| column.name.as_str())
+        .collect::<HashSet<_>>();
     let mut fields = vec![
         Field::new(TABLE_ID_COLUMN, DataType::UInt32, false),
         Field::new(TSID_COLUMN, DataType::UInt64, false),
@@ -1096,7 +1106,8 @@ fn memtable_series_schema(metadata: &RegionMetadataRef, columns: &HashSet<String
             .filter(|column| {
                 ![ReservedColumnId::table_id(), ReservedColumnId::tsid()]
                     .contains(&column.column_id)
-                    && columns.contains(&column.column_schema.name)
+                    && (columns.contains(&column.column_schema.name)
+                        || filter_columns.contains(column.column_schema.name.as_str()))
             })
             .map(|column| {
                 crate::sst::with_field_id(
