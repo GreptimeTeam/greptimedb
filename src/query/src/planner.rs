@@ -3108,6 +3108,38 @@ mod tests {
                 "{query}: the ranking stage is the operand the query ranked: {display}"
             );
         }
+        // Rewriting an existing label requires a merge only on the rewritten operand.
+        let ranked = "topk(5, rate(some_metric[5m]))";
+        let rewritten =
+            r#"sum by(tag_0)(label_replace(other_metric, "tag_0", "x", "tag_0", "(.*)"))"#;
+        for query in [
+            format!("{ranked} / on(tag_0) group_left() {rewritten}"),
+            format!("{rewritten} / on(tag_0) group_right() {ranked}"),
+        ] {
+            let plan = plan_remote_native_promql(&engine, &query_ctx, &query).await;
+            let analyzed = analyzed_plan(plan);
+            assert!(
+                fused_series_nodes(&analyzed).iter().any(|stage| stage
+                    .tree()
+                    .root()
+                    .any(&|node| matches!(node.expr, NativeExpr::Merge { .. }))),
+                "{query}: missing canonical merge: {}",
+                analyzed.display_indent()
+            );
+            let (candidate, stage) = regional_candidate(&analyzed).unwrap_or_else(|| {
+                panic!(
+                    "{query}: missing regional ranking: {}",
+                    analyzed.display_indent()
+                )
+            });
+            assert!(
+                promql::native::plan::paired_candidate_ranking(
+                    candidate.tree().root(),
+                    stage.tree().root()
+                ),
+                "{query}: missing matching global ranking"
+            );
+        }
         for query in [
             "topk(5, rate(ts_routed_metric[5m])) / \
              on(tag_0) group_left() sum by(tag_0)(rate(other_metric[5m]))",

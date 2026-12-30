@@ -2119,10 +2119,9 @@ impl PromPlanner {
                         query_engine_state,
                     )
                     .await?;
-                // A candidate proves its own eligibility from the route of the source it ranks; a
-                // canonical merge and a subquery root are the statement shapes that keep the
-                // ranking in the frontend.
-                let candidates = !canonical_merge && subquery_root.is_none();
+                // A merge inside the ranked prefix already fails isolated_candidate_ranking.
+                // A merge in another operand must not block this candidate.
+                let candidates = subquery_root.is_none();
                 // A route that proves nothing still leaves the subtrees that need no proof: a
                 // fold cut as a state boundary above the source that reconciles its series.
                 regional_placement(&tree, &routes, &runtime_source_tags, candidates)
