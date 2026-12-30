@@ -1943,7 +1943,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert!(supervisor.failure_detector.contains(&detecting_region));
-        assert!(supervisor.failover_counts.contains_key(&detecting_region));
+        assert_eq!(supervisor.failover_counts.get(&detecting_region), Some(&1));
     }
 
     #[tokio::test]
@@ -2055,7 +2055,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert!(supervisor.failure_detector.contains(&detecting_region));
-        assert!(supervisor.failover_counts.contains_key(&detecting_region));
+        assert_eq!(supervisor.failover_counts.get(&detecting_region), Some(&1));
     }
 
     #[tokio::test]
@@ -2083,7 +2083,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert!(supervisor.failure_detector.contains(&detecting_region));
-        assert!(supervisor.failover_counts.contains_key(&detecting_region));
+        assert_eq!(supervisor.failover_counts.get(&detecting_region), Some(&2));
     }
 
     #[tokio::test]
