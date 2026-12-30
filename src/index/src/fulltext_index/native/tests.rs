@@ -540,6 +540,28 @@ async fn cjk_phrase_matches_like_matches_term() {
     }
 }
 
+/// The bigrams of a CJK phrase are DIRECT in a segment where every row has
+/// them and packed in the next one.
+#[tokio::test]
+async fn cjk_phrase_spans_direct_and_packed_segments() {
+    let mut writer = NativeIndexWriter::with_positions(false, MAX_TERM_BUDGET);
+    for _ in 0..DIRECT_MIN_ROWS {
+        writer.push("手机号").unwrap();
+    }
+    writer.encode_segment().unwrap();
+    writer.push("手机号").unwrap();
+    writer.push("手机 机号").unwrap();
+    let rows = DIRECT_MIN_ROWS as u32 + 2;
+    let blob = writer.finish().unwrap();
+    let mut reader = NativeIndexReader::open(&blob, rows as usize).await.unwrap();
+    reader.max_walk_per_candidate = u64::MAX;
+    assert_eq!(reader.directories.len(), 2);
+    assert_eq!(
+        reader.phrase("手机号").await.unwrap(),
+        Some((0..rows - 1).collect())
+    );
+}
+
 #[tokio::test]
 async fn phrase_is_undecided_without_positions() {
     let mut writer = NativeIndexWriter::new(false, MAX_TERM_BUDGET);
