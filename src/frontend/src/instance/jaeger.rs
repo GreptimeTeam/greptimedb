@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -21,13 +21,13 @@ use catalog::CatalogManagerRef;
 use common_catalog::consts::{
     TRACE_TABLE_NAME, trace_operations_table_name, trace_services_table_name,
 };
+use common_error::ext::BoxedError;
 use common_function::function::FunctionRef;
 use common_function::scalars::json::json_get::{
     JsonGetBool, JsonGetFloat, JsonGetInt, JsonGetString, JsonGetWithType,
 };
 use common_function::scalars::udf::create_udf;
 use common_query::{Output, OutputData};
-use common_recordbatch::adapter::RecordBatchStreamAdapter;
 use common_recordbatch::util;
 use common_telemetry::warn;
 use datafusion::common::{Column, ScalarValue};
@@ -39,14 +39,16 @@ use datafusion::functions_aggregate::expr_fn::max;
 use datafusion::functions_window::expr_fn::row_number;
 use datafusion_expr::select_expr::SelectExpr;
 use datafusion_expr::{Expr, ExprFunctionExt, SortExpr, col, lit, lit_timestamp_nano, wildcard};
+use datatypes::data_type::ConcreteDataType;
 use query::QueryEngineRef;
 use serde_json::Value as JsonValue;
 use servers_api::error::{
-    CollectRecordbatchSnafu, DataFusionSnafu, Result as ServerResult, TableNotFoundSnafu,
+    CollectRecordbatchSnafu, DataFusionSnafu, ExecuteQuerySnafu, Result as ServerResult,
+    TableNotFoundSnafu,
 };
 use servers_api::http::jaeger::{JAEGER_QUERY_TABLE_NAME_KEY, QueryTraceParams, TraceUserAgent};
 use servers_api::otlp::trace::{
-    DURATION_NANO_COLUMN, KEY_OTEL_STATUS_ERROR_KEY, RESOURCE_ATTRIBUTES_COLUMN,
+    DURATION_NANO_COLUMN, KEY_OTEL_STATUS_ERROR_KEY, KEY_SERVICE_NAME, RESOURCE_ATTRIBUTES_COLUMN,
     SERVICE_NAME_COLUMN, SPAN_ATTRIBUTES_COLUMN, SPAN_KIND_COLUMN, SPAN_KIND_PREFIX,
     SPAN_NAME_COLUMN, SPAN_STATUS_CODE, SPAN_STATUS_ERROR, TIMESTAMP_COLUMN, TRACE_ID_COLUMN,
 };
@@ -290,24 +292,22 @@ impl JaegerQueryHandler for Instance {
             filters.push(col(TIMESTAMP_COLUMN).lt_eq(lit_timestamp_nano(end_time)));
         }
 
+        let sorts = vec![
+            col(TIMESTAMP_COLUMN).sort(false, false),
+            col(TRACE_ID_COLUMN).sort(true, false),
+        ];
         match query_params.user_agent {
             TraceUserAgent::Grafana => {
                 // grafana only use trace id and timestamp
                 // clicking the trace id will invoke the query trace api
-                // so we only need to return 1 span for each trace
+                // keep the earliest three spans per trace
                 let table_name = ctx
                     .extension(JAEGER_QUERY_TABLE_NAME_KEY)
                     .unwrap_or(TRACE_TABLE_NAME);
 
                 let table = get_table(ctx.clone(), self.catalog_manager(), table_name).await?;
 
-                Ok(find_traces_rank_3(
-                    table,
-                    self.query_engine(),
-                    filters,
-                    vec![col(TIMESTAMP_COLUMN).sort(false, false)], // Sort by timestamp in descending order.
-                )
-                .await?)
+                Ok(find_traces_rank_3(table, self.query_engine(), ctx, filters, sorts).await?)
             }
             _ => {
                 // query all spans
@@ -316,7 +316,7 @@ impl JaegerQueryHandler for Instance {
                     self,
                     vec![wildcard()],
                     filters,
-                    vec![col(TIMESTAMP_COLUMN).sort(false, false)], // Sort by timestamp in descending order.
+                    sorts,
                     None,
                     None,
                     vec![],
@@ -364,7 +364,7 @@ async fn query_trace_table(
         dataframe
     };
 
-    execute_trace_dataframe(dataframe).await
+    execute_trace_dataframe(instance.query_engine(), dataframe, ctx).await
 }
 
 /// Returns the ids of the `limit` traces whose latest span matching `filters`
@@ -397,7 +397,7 @@ async fn find_latest_trace_ids(
         .select(vec![col(TRACE_ID_COLUMN)])
         .context(DataFusionSnafu)?;
 
-    execute_trace_dataframe(dataframe).await
+    execute_trace_dataframe(instance.query_engine(), dataframe, ctx).await
 }
 
 /// Reads the trace table, or the services or operations lookup table that
@@ -451,13 +451,6 @@ async fn build_trace_dataframe(
     let table_info = table.table_info();
     let data_model = table_info.meta.options.data_model();
 
-    // collect to set
-    let col_names = table_info
-        .meta
-        .field_column_names()
-        .cloned()
-        .collect::<HashSet<String>>();
-
     let df_context = create_df_context(instance.query_engine())?;
 
     let dataframe = df_context
@@ -470,7 +463,14 @@ async fn build_trace_dataframe(
     let dataframe = filters
         .into_iter()
         .chain(tags.map_or(Ok(vec![]), |t| {
-            tags_filters(&dataframe, t, data_model, &col_names)
+            let col_types = table_info
+                .meta
+                .schema
+                .column_schemas()
+                .iter()
+                .map(|column| (column.name.clone(), column.data_type.clone()))
+                .collect();
+            tags_filters(&dataframe, t, data_model, &col_types)
         })?)
         .try_fold(dataframe, |df, expr| {
             df.filter(expr).context(DataFusionSnafu)
@@ -479,16 +479,18 @@ async fn build_trace_dataframe(
     Ok(dataframe)
 }
 
-/// Executes `dataframe` and wraps its stream into an [`Output`] with dictionary
-/// columns decoded to values.
-async fn execute_trace_dataframe(dataframe: DataFrame) -> ServerResult<Output> {
-    let stream = dataframe.execute_stream().await.context(DataFusionSnafu)?;
-
-    let output = Output::new_with_stream(Box::pin(
-        RecordBatchStreamAdapter::try_new(stream).context(CollectRecordbatchSnafu)?,
-    ));
-
-    output
+/// Execute with the caller’s context so distributed scans inherit its session options.
+async fn execute_trace_dataframe(
+    query_engine: &QueryEngineRef,
+    dataframe: DataFrame,
+    ctx: QueryContextRef,
+) -> ServerResult<Output> {
+    let plan = dataframe.into_unoptimized_plan();
+    query_engine
+        .execute(plan, ctx)
+        .await
+        .map_err(BoxedError::new)
+        .context(ExecuteQuerySnafu)?
         .map_dictionary_to_values()
         .context(CollectRecordbatchSnafu)
 }
@@ -516,6 +518,7 @@ async fn get_table(
 async fn find_traces_rank_3(
     table: TableRef,
     query_engine: &QueryEngineRef,
+    ctx: QueryContextRef,
     filters: Vec<Expr>,
     sorts: Vec<SortExpr>,
 ) -> ServerResult<Output> {
@@ -533,13 +536,6 @@ async fn find_traces_rank_3(
     let dataframe = filters.into_iter().try_fold(dataframe, |df, expr| {
         df.filter(expr).context(DataFusionSnafu)
     })?;
-
-    // Apply the sorts if needed.
-    let dataframe = if !sorts.is_empty() {
-        dataframe.sort(sorts).context(DataFusionSnafu)?
-    } else {
-        dataframe
-    };
 
     // create rank column, for each trace, get the earliest 3 spans
     let trace_id_col = vec![col(TRACE_ID_COLUMN)];
@@ -560,16 +556,14 @@ async fn find_traces_rank_3(
         .filter(col(KEY_RN).lt_eq(lit(3)))
         .context(DataFusionSnafu)?;
 
-    // Execute the query and collect the result.
-    let stream = dataframe.execute_stream().await.context(DataFusionSnafu)?;
+    // Apply the sorts if needed.
+    let dataframe = if !sorts.is_empty() {
+        dataframe.sort(sorts).context(DataFusionSnafu)?
+    } else {
+        dataframe
+    };
 
-    let output = Output::new_with_stream(Box::pin(
-        RecordBatchStreamAdapter::try_new(stream).context(CollectRecordbatchSnafu)?,
-    ));
-
-    output
-        .map_dictionary_to_values()
-        .context(CollectRecordbatchSnafu)
+    execute_trace_dataframe(query_engine, dataframe, ctx).await
 }
 
 // The current implementation registers UDFs during the planning stage, which makes it difficult
@@ -597,6 +591,24 @@ fn create_df_context(query_engine: &QueryEngineRef) -> ServerResult<SessionConte
     Ok(df_context)
 }
 
+// JSON-backed traces historically interpret numeric and boolean strings as typed tags.
+fn coerce_json_tag_value(value: JsonValue) -> JsonValue {
+    let Some(s) = value.as_str() else {
+        return value;
+    };
+    if let Ok(n) = s.parse::<i64>() {
+        n.into()
+    } else if let Ok(f) = s.parse::<f64>()
+        && let Some(n) = serde_json::Number::from_f64(f)
+    {
+        JsonValue::Number(n)
+    } else if let Ok(b) = s.parse::<bool>() {
+        b.into()
+    } else {
+        value
+    }
+}
+
 fn json_tag_filters(
     dataframe: &DataFrame,
     tags: HashMap<String, JsonValue>,
@@ -607,17 +619,26 @@ fn json_tag_filters(
     let mut filters = vec![];
 
     // NOTE: The key of the tags may contain `.`, for example: `http.status_code`, so we need to use `["http.status_code"]` in json path to access the value.
-    for (key, value) in tags.iter() {
-        let (udf, value) = match value {
+    for (key, value) in tags {
+        let (udf, value) = match coerce_json_tag_value(value) {
             JsonValue::String(value) => (JsonGetString::NAME, lit(value)),
-            JsonValue::Number(value) if value.is_i64() => {
-                (JsonGetInt::NAME, lit(value.as_i64().unwrap()))
+            JsonValue::Number(value) => {
+                if let Some(v) = value.as_i64() {
+                    (JsonGetInt::NAME, lit(v))
+                } else if value.is_f64()
+                    && let Some(v) = value.as_f64()
+                {
+                    (JsonGetFloat::NAME, lit(v))
+                } else {
+                    return Ok(vec![lit(false)]);
+                }
             }
-            JsonValue::Number(value) if value.is_f64() => {
-                (JsonGetFloat::NAME, lit(value.as_f64().unwrap()))
+            JsonValue::Bool(value) => (JsonGetBool::NAME, lit(value)),
+            JsonValue::Null => {
+                warn!("Ignoring null tag {} for v0 traces", key);
+                continue;
             }
-            JsonValue::Bool(value) => (JsonGetBool::NAME, lit(*value)),
-            _ => continue,
+            JsonValue::Array(_) | JsonValue::Object(_) => return Ok(vec![lit(false)]),
         };
         let get = dataframe.registry().udf(udf).context(DataFusionSnafu)?;
         let path = lit(format!("[\"{}\"]", key));
@@ -648,6 +669,7 @@ fn json2_tag_filters(
         .context(DataFusionSnafu)?;
     tags.into_iter()
         .map(|(key, value)| {
+            let value = coerce_json_tag_value(value);
             if key == KEY_OTEL_STATUS_ERROR_KEY && value == JsonValue::Bool(true) {
                 return Ok(col(SPAN_STATUS_CODE).eq(lit(SPAN_STATUS_ERROR)));
             }
@@ -696,79 +718,104 @@ fn json2_tag_filters(
         .collect()
 }
 
-/// Helper function to check if span_key or resource_key exists in col_names and create an expression.
-/// If neither exists, logs a warning and returns None.
-#[inline]
-fn check_col_and_build_expr<F>(
-    span_key: String,
-    resource_key: String,
-    key: &str,
-    col_names: &HashSet<String>,
-    expr_builder: F,
-) -> Option<Expr>
-where
-    F: FnOnce(String) -> Expr,
-{
-    if col_names.contains(&span_key) {
-        return Some(expr_builder(span_key));
+fn build_typed_column_expr(col_name: &str, col_type: &ConcreteDataType, value: &JsonValue) -> Expr {
+    // Attribute names may contain dots or quotes and must not be parsed as SQL identifiers.
+    let column = Expr::Column(Column::from_name(col_name));
+    match value {
+        JsonValue::Null => return column.is_null(),
+        JsonValue::Array(_) | JsonValue::Object(_) => return lit(false),
+        _ => {}
     }
-    if col_names.contains(&resource_key) {
-        return Some(expr_builder(resource_key));
-    }
-    warn!("tag key {} not found in table columns", key);
-    None
+
+    let signed = || {
+        value
+            .as_i64()
+            .or_else(|| value.as_str()?.parse::<i64>().ok())
+    };
+    let unsigned = || {
+        value
+            .as_u64()
+            .or_else(|| value.as_str()?.parse::<u64>().ok())
+    };
+    let float = || {
+        value
+            .as_f64()
+            .or_else(|| value.as_str()?.parse::<f64>().ok())
+            .filter(|f| f.is_finite())
+    };
+    let literal = match col_type {
+        ConcreteDataType::String(_) => Some(match value {
+            JsonValue::String(s) => lit(s.clone()),
+            _ => lit(value.to_string()),
+        }),
+        ConcreteDataType::Boolean(_) => value
+            .as_bool()
+            .or_else(|| value.as_str()?.parse::<bool>().ok())
+            .map(lit),
+        ConcreteDataType::Int8(_) => signed().and_then(|n| i8::try_from(n).ok()).map(lit),
+        ConcreteDataType::Int16(_) => signed().and_then(|n| i16::try_from(n).ok()).map(lit),
+        ConcreteDataType::Int32(_) => signed().and_then(|n| i32::try_from(n).ok()).map(lit),
+        ConcreteDataType::Int64(_) => signed().map(lit),
+        ConcreteDataType::UInt8(_) => unsigned().and_then(|n| u8::try_from(n).ok()).map(lit),
+        ConcreteDataType::UInt16(_) => unsigned().and_then(|n| u16::try_from(n).ok()).map(lit),
+        ConcreteDataType::UInt32(_) => unsigned().and_then(|n| u32::try_from(n).ok()).map(lit),
+        ConcreteDataType::UInt64(_) => unsigned().map(lit),
+        ConcreteDataType::Float32(_) => {
+            float().map(|f| f as f32).filter(|f| f.is_finite()).map(lit)
+        }
+        ConcreteDataType::Float64(_) => float().map(lit),
+        _ => None,
+    };
+    literal.map_or_else(|| lit(false), |literal| column.eq(literal))
 }
 
 fn flatten_tag_filters(
     tags: HashMap<String, JsonValue>,
-    col_names: &HashSet<String>,
+    col_types: &HashMap<String, ConcreteDataType>,
 ) -> ServerResult<Vec<Expr>> {
-    let filters = tags
-        .into_iter()
-        .filter_map(|(key, value)| {
-            if key == KEY_OTEL_STATUS_ERROR_KEY && value == JsonValue::Bool(true) {
-                return Some(col(SPAN_STATUS_CODE).eq(lit(SPAN_STATUS_ERROR)));
-            }
+    let mut filters = Vec::with_capacity(tags.len());
+    for (key, value) in tags {
+        if key == KEY_OTEL_STATUS_ERROR_KEY
+            && (value == JsonValue::Bool(true) || value.as_str() == Some("true"))
+        {
+            filters.push(col(SPAN_STATUS_CODE).eq(lit(SPAN_STATUS_ERROR)));
+            continue;
+        }
 
-            // TODO(shuiyisong): add more precise mapping from key to col name
-            let span_key = format!("span_attributes.{key}");
-            let resource_key = format!("resource_attributes.{key}");
-            match value {
-                JsonValue::String(value) => {
-                    check_col_and_build_expr(span_key, resource_key, &key, col_names, |k| {
-                        Expr::Column(Column::from_name(k)).eq(lit(value))
-                    })
-                }
-                JsonValue::Number(value) => {
-                    if value.is_f64() {
-                        // safe to unwrap as checked previously
-                        let value = value.as_f64().unwrap();
-                        check_col_and_build_expr(span_key, resource_key, &key, col_names, |k| {
-                            Expr::Column(Column::from_name(k)).eq(lit(value))
-                        })
+        let span = col_types.get_key_value(&format!("{SPAN_ATTRIBUTES_COLUMN}.{key}"));
+        let mut resource = col_types.get_key_value(&format!("{RESOURCE_ATTRIBUTES_COLUMN}.{key}"));
+        if resource.is_none() && key == KEY_SERVICE_NAME {
+            resource = col_types.get_key_value(SERVICE_NAME_COLUMN);
+        }
+        filters.push(match (span, resource) {
+            (None, None) => {
+                warn!("tag key {} not found in table columns", key);
+                lit(false)
+            }
+            (Some((name, ty)), None) | (None, Some((name, ty))) => {
+                build_typed_column_expr(name, ty, &value)
+            }
+            (Some((name, ty)), Some((resource_name, resource_ty))) => {
+                let span_pred = build_typed_column_expr(name, ty, &value);
+                let resource_pred = build_typed_column_expr(resource_name, resource_ty, &value);
+                // A non-null span attribute shadows the resource even when its type cannot match.
+                if value.is_null() {
+                    span_pred.and(resource_pred)
+                } else if resource_pred == lit(false) {
+                    span_pred
+                } else {
+                    let fallback = Expr::Column(Column::from_name(name))
+                        .is_null()
+                        .and(resource_pred);
+                    if span_pred == lit(false) {
+                        fallback
                     } else {
-                        let value = value.as_i64().unwrap();
-                        check_col_and_build_expr(span_key, resource_key, &key, col_names, |k| {
-                            Expr::Column(Column::from_name(k)).eq(lit(value))
-                        })
+                        span_pred.or(fallback)
                     }
                 }
-                JsonValue::Bool(value) => {
-                    check_col_and_build_expr(span_key, resource_key, &key, col_names, |k| {
-                        Expr::Column(Column::from_name(k)).eq(lit(value))
-                    })
-                }
-                JsonValue::Null => {
-                    check_col_and_build_expr(span_key, resource_key, &key, col_names, |k| {
-                        Expr::Column(Column::from_name(k)).is_null()
-                    })
-                }
-                // not supported at the moment
-                JsonValue::Array(_value) => None,
-                JsonValue::Object(_value) => None,
             }
-        })
-        .collect();
+        });
+    }
     Ok(filters)
 }
 
@@ -776,10 +823,10 @@ fn tags_filters(
     dataframe: &DataFrame,
     tags: HashMap<String, JsonValue>,
     data_model: Option<&str>,
-    col_names: &HashSet<String>,
+    col_types: &HashMap<String, ConcreteDataType>,
 ) -> ServerResult<Vec<Expr>> {
     match data_model {
-        Some(table::requests::TABLE_DATA_MODEL_TRACE_V1) => flatten_tag_filters(tags, col_names),
+        Some(table::requests::TABLE_DATA_MODEL_TRACE_V1) => flatten_tag_filters(tags, col_types),
         Some(table::requests::TABLE_DATA_MODEL_TRACE_V2) => json2_tag_filters(dataframe, tags),
         _ => json_tag_filters(dataframe, tags),
     }
@@ -815,16 +862,372 @@ async fn trace_ids_from_output(output: Output) -> ServerResult<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use catalog::memory::MemoryCatalogManager;
+    use common_function::function_factory::ScalarFunctionFactory;
+    use common_recordbatch::RecordBatch;
+    use datafusion::catalog::TableFunction;
+    use datafusion_expr::{AggregateUDF, LogicalPlan, WindowUDF};
+    use datatypes::schema::{ColumnSchema, Schema};
+    use datatypes::vectors::{StringVector, TimestampNanosecondVector, VectorRef};
+    use query::QueryEngineFactory;
+    use query::planner::LogicalPlanner;
+    use query::query_engine::{DescribeResult, QueryEngineState};
+    use query::{QueryEngine, QueryEngineContext};
+    use serde_json::json;
+    use session::ReadPreference;
+    use session::context::{Channel, QueryContextBuilder};
+
     use super::*;
+
+    fn engine() -> QueryEngineRef {
+        QueryEngineFactory::new(
+            MemoryCatalogManager::new(),
+            None,
+            None,
+            None,
+            None,
+            false,
+            Default::default(),
+        )
+        .query_engine()
+    }
+
+    // Check identity at execute entry, before the engine snapshots query options.
+    struct Observer {
+        inner: QueryEngineRef,
+        expected: QueryContextRef,
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl QueryEngine for Observer {
+        async fn execute(
+            &self,
+            plan: LogicalPlan,
+            ctx: QueryContextRef,
+        ) -> query::error::Result<Output> {
+            assert!(Arc::ptr_eq(&self.expected, &ctx));
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.execute(plan, ctx).await
+        }
+
+        fn engine_state(&self) -> &QueryEngineState {
+            self.inner.engine_state()
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+
+        fn planner(&self) -> Arc<dyn LogicalPlanner> {
+            self.inner.planner()
+        }
+
+        async fn describe(
+            &self,
+            plan: LogicalPlan,
+            ctx: QueryContextRef,
+        ) -> query::error::Result<DescribeResult> {
+            self.inner.describe(plan, ctx).await
+        }
+
+        fn register_aggregate_function(&self, func: AggregateUDF) {
+            self.inner.register_aggregate_function(func)
+        }
+
+        fn register_scalar_function(&self, func: ScalarFunctionFactory) {
+            self.inner.register_scalar_function(func)
+        }
+
+        fn register_table_function(&self, func: Arc<TableFunction>) {
+            self.inner.register_table_function(func)
+        }
+
+        fn register_window_function(&self, func: WindowUDF) {
+            self.inner.register_window_function(func)
+        }
+
+        fn read_table(&self, table: TableRef) -> query::error::Result<DataFrame> {
+            self.inner.read_table(table)
+        }
+
+        fn engine_context(&self, ctx: QueryContextRef) -> query::error::Result<QueryEngineContext> {
+            self.inner.engine_context(ctx)
+        }
+    }
+
+    #[tokio::test]
+    async fn test_trace_execution_forwards_context_and_orders_ranked_spans() {
+        let ctx = Arc::new(
+            QueryContextBuilder::default()
+                .current_schema("tracing".to_string())
+                .read_preference(ReadPreference::Leader)
+                .channel(Channel::Jaeger)
+                .set_extension(
+                    JAEGER_QUERY_TABLE_NAME_KEY.to_string(),
+                    "custom_traces".to_string(),
+                )
+                .build(),
+        );
+        let observer = Arc::new(Observer {
+            inner: engine(),
+            expected: ctx.clone(),
+            calls: AtomicUsize::new(0),
+        });
+        let engine: QueryEngineRef = observer.clone();
+        let df = create_df_context(&engine).unwrap().read_empty().unwrap();
+        execute_trace_dataframe(&engine, df, ctx.clone())
+            .await
+            .unwrap();
+        assert_eq!(observer.calls.load(Ordering::Relaxed), 1);
+
+        let schema = Schema::new(vec![
+            ColumnSchema::new(TRACE_ID_COLUMN, ConcreteDataType::string_datatype(), false),
+            ColumnSchema::new(
+                TIMESTAMP_COLUMN,
+                ConcreteDataType::timestamp_nanosecond_datatype(),
+                false,
+            ),
+            ColumnSchema::new("span_id", ConcreteDataType::string_datatype(), false),
+        ]);
+        let batch = RecordBatch::new(
+            Arc::new(schema),
+            vec![
+                Arc::new(StringVector::from(vec!["a", "b", "a", "a", "a"])) as VectorRef,
+                Arc::new(TimestampNanosecondVector::from_values([5, 4, 3, 2, 1])),
+                Arc::new(StringVector::from(vec!["a5", "b4", "a3", "a2", "a1"])),
+            ],
+        )
+        .unwrap();
+        let table = table::test_util::MemTable::table("custom_traces", batch);
+        let output = find_traces_rank_3(
+            table,
+            &engine,
+            ctx,
+            vec![],
+            vec![col(TIMESTAMP_COLUMN).sort(false, false)],
+        )
+        .await
+        .unwrap();
+        assert_eq!(observer.calls.load(Ordering::Relaxed), 2);
+        let OutputData::Stream(stream) = output.data else {
+            panic!("expected stream")
+        };
+        let batches = util::collect(stream).await.unwrap();
+        let span_ids = batches
+            .iter()
+            .flat_map(|b| b.iter_column_as_string(2).flatten())
+            .collect::<Vec<_>>();
+        assert_eq!(span_ids, ["b4", "a3", "a2", "a1"]);
+    }
+
+    fn tag(key: &str, value: JsonValue) -> HashMap<String, JsonValue> {
+        HashMap::from([(key.to_string(), value)])
+    }
+
+    #[test]
+    fn test_flatten_typed_tags() {
+        let name = "span_attributes.k";
+        let column = || Expr::Column(Column::from_name(name));
+        let filter = |ty, value| {
+            flatten_tag_filters(tag("k", value), &HashMap::from([(name.to_string(), ty)]))
+                .unwrap()
+                .remove(0)
+        };
+        for s in ["123", "00123", "true"] {
+            assert_eq!(
+                filter(ConcreteDataType::string_datatype(), json!(s)),
+                column().eq(lit(s))
+            );
+        }
+        assert_eq!(
+            filter(ConcreteDataType::int64_datatype(), json!("200")),
+            column().eq(lit(200i64))
+        );
+        assert_eq!(
+            filter(ConcreteDataType::uint64_datatype(), json!(u64::MAX)),
+            column().eq(lit(u64::MAX))
+        );
+        assert_eq!(
+            filter(ConcreteDataType::string_datatype(), json!(u64::MAX)),
+            column().eq(lit(u64::MAX.to_string()))
+        );
+        assert_eq!(
+            filter(ConcreteDataType::boolean_datatype(), json!("false")),
+            column().eq(lit(false))
+        );
+        for (ty, value) in [
+            (ConcreteDataType::int64_datatype(), json!(u64::MAX)),
+            (ConcreteDataType::int64_datatype(), json!("not_a_number")),
+            (ConcreteDataType::int8_datatype(), json!(128)),
+            (ConcreteDataType::uint8_datatype(), json!(-1)),
+            (ConcreteDataType::float32_datatype(), json!("1e40")),
+            (ConcreteDataType::float64_datatype(), json!("NaN")),
+            (ConcreteDataType::string_datatype(), json!([])),
+        ] {
+            assert_eq!(filter(ty, value), lit(false));
+        }
+        assert_eq!(
+            flatten_tag_filters(tag("missing", json!("x")), &HashMap::new()).unwrap(),
+            vec![lit(false)]
+        );
+    }
+
+    #[test]
+    fn test_flatten_resource_fallback() {
+        let mut types = HashMap::from([(
+            SERVICE_NAME_COLUMN.to_string(),
+            ConcreteDataType::string_datatype(),
+        )]);
+        let service = || tag(KEY_SERVICE_NAME, json!("api"));
+        let resource = col(SERVICE_NAME_COLUMN).eq(lit("api"));
+        assert_eq!(
+            flatten_tag_filters(service(), &types).unwrap(),
+            vec![resource.clone()]
+        );
+        types.insert(
+            "span_attributes.service.name".into(),
+            ConcreteDataType::string_datatype(),
+        );
+        let span = Expr::Column(Column::from_name("span_attributes.service.name"));
+        assert_eq!(
+            flatten_tag_filters(service(), &types).unwrap(),
+            vec![span.clone().eq(lit("api")).or(span.is_null().and(resource))]
+        );
+
+        let types = HashMap::from([
+            (
+                "span_attributes.k".into(),
+                ConcreteDataType::int64_datatype(),
+            ),
+            (
+                "resource_attributes.k".into(),
+                ConcreteDataType::string_datatype(),
+            ),
+        ]);
+        let span = || Expr::Column(Column::from_name("span_attributes.k"));
+        let res = || Expr::Column(Column::from_name("resource_attributes.k"));
+        let filters = |value| flatten_tag_filters(tag("k", value), &types).unwrap();
+        assert_eq!(
+            filters(json!("200")),
+            vec![
+                span()
+                    .eq(lit(200i64))
+                    .or(span().is_null().and(res().eq(lit("200"))))
+            ]
+        );
+        assert_eq!(
+            filters(json!("abc")),
+            vec![span().is_null().and(res().eq(lit("abc")))]
+        );
+        assert_eq!(
+            filters(JsonValue::Null),
+            vec![span().is_null().and(res().is_null())]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_json_tag_filters_ignore_null() {
+        let df = create_df_context(&engine()).unwrap().read_empty().unwrap();
+        let mut tags = tag("k", json!("200"));
+        tags.insert("opt".into(), JsonValue::Null);
+        let get = df.registry().udf(JsonGetInt::NAME).unwrap();
+        let k = get.call(vec![col(SPAN_ATTRIBUTES_COLUMN), lit(r#"["k"]"#)]);
+        assert_eq!(
+            json_tag_filters(&df, tags).unwrap(),
+            vec![k.eq(lit(200i64))]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_json_tag_coercion_and_error_status() {
+        let df = create_df_context(&engine()).unwrap().read_empty().unwrap();
+        let get = df.registry().udf(JsonGetWithType::NAME).unwrap();
+        for (s, typed, udf, literal, hint) in [
+            (
+                "200",
+                json!(200),
+                JsonGetInt::NAME,
+                lit(200i64),
+                ScalarValue::Int64(None),
+            ),
+            (
+                "11.234",
+                json!(11.234),
+                JsonGetFloat::NAME,
+                lit(11.234f64),
+                ScalarValue::Float64(None),
+            ),
+            (
+                "false",
+                json!(false),
+                JsonGetBool::NAME,
+                lit(false),
+                ScalarValue::Boolean(None),
+            ),
+        ] {
+            assert_eq!(coerce_json_tag_value(json!(s)), typed);
+            let v0 = df
+                .registry()
+                .udf(udf)
+                .unwrap()
+                .call(vec![col(SPAN_ATTRIBUTES_COLUMN), lit(r#"["k"]"#)])
+                .eq(literal.clone());
+            let attribute =
+                |column| get.call(vec![col(column), lit(r#"$["k"]"#), lit(hint.clone())]);
+            let v2 = coalesce(vec![
+                attribute(SPAN_ATTRIBUTES_COLUMN),
+                attribute(RESOURCE_ATTRIBUTES_COLUMN),
+            ])
+            .eq(literal);
+            for value in [json!(s), typed] {
+                let tags = tag("k", value);
+                assert_eq!(
+                    json_tag_filters(&df, tags.clone()).unwrap(),
+                    std::slice::from_ref(&v0)
+                );
+                assert_eq!(
+                    json2_tag_filters(&df, tags).unwrap(),
+                    std::slice::from_ref(&v2)
+                );
+            }
+        }
+        for value in [json!(true), json!("true")] {
+            let tags = tag("error", value);
+            let expected = vec![col(SPAN_STATUS_CODE).eq(lit(SPAN_STATUS_ERROR))];
+            assert_eq!(
+                flatten_tag_filters(tags.clone(), &HashMap::new()).unwrap(),
+                expected
+            );
+            assert_eq!(json2_tag_filters(&df, tags).unwrap(), expected);
+        }
+        for value in [json!(u64::MAX), json!([]), json!({})] {
+            assert_eq!(
+                json_tag_filters(&df, tag("k", value)).unwrap(),
+                vec![lit(false)]
+            );
+        }
+        let filters = json2_tag_filters(&df, tag("k", json!(u64::MAX))).unwrap();
+        let Expr::BinaryExpr(expr) = &filters[0] else {
+            panic!("expected equality")
+        };
+        assert_eq!(*expr.right, lit(u64::MAX));
+    }
 
     /// A flattened attribute column is named after the attribute key verbatim. A key is not
     /// identifier text: a quote in it cannot be written by quoting, so it names that column.
     #[test]
     fn flatten_tag_filters_names_the_stored_attribute_column() {
-        let col_names = ["span_attributes.a\"b"]
-            .into_iter()
-            .map(str::to_string)
-            .collect::<HashSet<String>>();
+        let col_names = HashMap::from([(
+            "span_attributes.a\"b".to_string(),
+            ConcreteDataType::string_datatype(),
+        )]);
 
         let tag = flatten_tag_filters(
             HashMap::from([("a\"b".to_string(), JsonValue::String("quote".to_string()))]),
