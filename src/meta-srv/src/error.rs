@@ -463,7 +463,7 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Metasrv has no leader at this moment"))]
+    #[snafu(display("Region has no leader at this moment"))]
     NoLeader {
         #[snafu(implicit)]
         location: Location,
@@ -499,16 +499,18 @@ pub enum Error {
 
     #[snafu(display("Failed to batch get KVs from leader's in_memory kv store"))]
     BatchGet {
-        #[snafu(source)]
-        error: tonic::Status,
+        is_io: bool,
+        #[snafu(source(from(tonic::Status, client::Error::from)))]
+        source: client::Error,
         #[snafu(implicit)]
         location: Location,
     },
 
     #[snafu(display("Failed to batch range KVs from leader's in_memory kv store"))]
     Range {
-        #[snafu(source)]
-        error: tonic::Status,
+        is_io: bool,
+        #[snafu(source(from(tonic::Status, client::Error::from)))]
+        source: client::Error,
         #[snafu(implicit)]
         location: Location,
     },
@@ -1073,13 +1075,8 @@ impl ErrorExt for Error {
             | Error::SerializeConfig { .. }
             | Error::SerializeToJson { .. }
             | Error::DeserializeFromJson { .. }
-            | Error::NoLeader { .. }
-            | Error::CreateChannel { .. }
-            | Error::BatchGet { .. }
-            | Error::Range { .. }
             | Error::InvalidHttpBody { .. }
             | Error::ResponseHeaderNotFound { .. }
-            | Error::ExceededRetryLimit { .. }
             | Error::SendShutdownSignal { .. }
             | Error::PushMessage { .. }
             | Error::MailboxClosed { .. }
@@ -1107,6 +1104,10 @@ impl ErrorExt for Error {
             // A transient rejection from an HA follower; clients should retry
             // against the current leader instead of treating it as a conflict.
             Error::IsNotLeader { .. } => StatusCode::NotLeader,
+            Error::NoLeader { .. } => StatusCode::TableUnavailable,
+            Error::ExceededRetryLimit { .. } => StatusCode::StorageUnavailable,
+            Error::CreateChannel { source, .. } => source.status_code(),
+            Error::BatchGet { source, .. } | Error::Range { source, .. } => source.status_code(),
             Error::RetryLaterWithSource { source, .. } => source.status_code(),
             Error::SerializePartitionExpr { source, .. }
             | Error::DeserializePartitionExpr { source, .. } => source.status_code(),

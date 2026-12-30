@@ -15,6 +15,7 @@
 use std::str::Utf8Error;
 use std::sync::Arc;
 
+use api::v1::meta::ErrorCode;
 use common_error::ext::{BoxedError, ErrorExt, RetryHint, SubmissionDisposition};
 use common_error::status_code::StatusCode;
 use common_macro::stack_trace_debug;
@@ -1319,6 +1320,14 @@ impl ErrorExt for Error {
                 .first_failure()
                 .map_or(StatusCode::Internal, |(_, error)| error.status_code()),
             Error::BatchRequest { source } => source.status_code(),
+            IllegalServerState { code, .. } if *code == ErrorCode::NotLeader as i32 => {
+                StatusCode::NotLeader
+            }
+            IllegalServerState { code, .. }
+                if *code == ErrorCode::NotEnoughAvailableDatanodes as i32 =>
+            {
+                StatusCode::RuntimeResourcesExhausted
+            }
             IllegalServerState { .. }
             | EtcdTxnOpResponse { .. }
             | EtcdFailed { .. }
@@ -1327,10 +1336,13 @@ impl ErrorExt for Error {
             | MoveValues { .. }
             | TombstoneTargetAlreadyExists { .. }
             | SerializeToJson { .. }
-            | DeserializeFromJson { .. }
-            | ElectionNoLeader { .. }
+            | DeserializeFromJson { .. } => StatusCode::Internal,
+
+            // A lease change is not a redirect. Keep gRPC Internal so a procedure
+            // client does not resubmit a request on an ambiguous outcome.
+            ElectionNoLeader { .. }
             | ElectionLeaderLeaseExpired { .. }
-            | ElectionLeaderLeaseChanged { .. } => StatusCode::Internal,
+            | ElectionLeaderLeaseChanged { .. } => StatusCode::IllegalState,
 
             AuthorityFormat { .. } | AuthorityVersion { .. } | AuthorityOverflow { .. } => {
                 StatusCode::IllegalState
@@ -1668,19 +1680,20 @@ mod retry_hint_tests {
         for (error, expected) in [
             (
                 NoLeaderSnafu { table_id: 1_u32 }.build(),
-                RetryHint::Retryable,
+                StatusCode::TableUnavailable,
             ),
-            (ElectionNoLeaderSnafu.build(), RetryHint::Retryable),
+            (ElectionNoLeaderSnafu.build(), StatusCode::IllegalState),
             (
                 ElectionLeaderLeaseExpiredSnafu.build(),
-                RetryHint::Retryable,
+                StatusCode::IllegalState,
             ),
             (
                 ElectionLeaderLeaseChangedSnafu.build(),
-                RetryHint::Retryable,
+                StatusCode::IllegalState,
             ),
         ] {
-            assert_eq!(error.retry_hint(), expected, "{error:?}");
+            assert_eq!(error.status_code(), expected, "{error:?}");
+            assert_eq!(error.retry_hint(), RetryHint::Retryable, "{error:?}");
         }
     }
 
