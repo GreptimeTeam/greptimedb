@@ -29,6 +29,8 @@ pub struct IndexBuildInputs {
     pub plan: Arc<IndexBuildPlan>,
     /// Pinned physical input files. Post-flush indexing reads the newly written SST.
     pub inputs: Arc<[FileHandle]>,
+    /// Physical concatenation order proved by the compaction reader, not a summary scope.
+    pub ordered_path_inputs: Arc<[FileHandle]>,
     /// Reads persisted inputs even when output uses a local write cache.
     /// Input availability is determined by `inputs.is_empty()`, not this manager.
     pub input_puffin_manager: SstPuffinManager,

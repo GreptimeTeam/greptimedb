@@ -55,7 +55,7 @@ use crate::compaction::unit::CompactionUnit;
 #[cfg(feature = "enterprise")]
 use crate::compaction::unit::may_write_into_window;
 use crate::compaction::{CompactionOutput, find_dynamic_options};
-use crate::config::MitoConfig;
+use crate::config::{IndexBuildMode, MitoConfig};
 use crate::engine::region_hook::{RegionHookRef, SstFileInfo};
 use crate::error;
 use crate::error::{
@@ -1070,6 +1070,9 @@ impl DefaultSstMerger {
         let sequence_metadata = output_sequence_metadata(&context, &output.inputs);
         #[cfg(feature = "enterprise")]
         let remote_read = context.remote_read_context();
+        // Shared with the query path: an operator who enables it accepts that the missing
+        // input's rows are dropped by the edit this merge publishes.
+        let ignore_file_not_found = crate::read::scan_region::ignore_file_not_found();
         let builder = CompactionSstReaderBuilder {
             #[cfg(feature = "enterprise")]
             remote_read: remote_read.clone(),
@@ -1083,9 +1086,7 @@ impl DefaultSstMerger {
             time_range: output.output_time_range,
             merge_mode,
             read_parallelism: write_opts.encode_parallelism,
-            // Shared with the query path: an operator who enables it accepts that the missing
-            // input's rows are dropped by the edit this merge publishes.
-            ignore_file_not_found: crate::read::scan_region::ignore_file_not_found(),
+            ignore_file_not_found,
         };
         // Matching file scopes need no additional region filtering. Rollover and
         // time slicing still require output-scoped accumulation.
@@ -1109,6 +1110,29 @@ impl DefaultSstMerger {
                         .iter()
                         .all(|input| existing.contains(&input.file_id()))
                 });
+        // Physical concatenation order can be proven without a single output file:
+        // a later file after rollover just starts with an empty ordered path scope.
+        let ordered_path_inputs_eligible = !context.narthex
+            && flat_format
+            && context.region_metadata.primary_key.is_empty()
+            && append_mode
+            && matches!(index_config.build_mode, IndexBuildMode::Sync)
+            && !output.filter_deleted
+            && output.output_time_range.is_none()
+            && output_matches_partition(&output, partition_expr.as_ref())
+            && !ignore_file_not_found;
+        let (source, row_group_size, ordered_path_inputs) = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => return error::CompactionCancelledSnafu.fail(),
+            built = builder.build_flat_sst_reader_and_row_group_size(
+                write_opts.row_group_size,
+                ordered_path_inputs_eligible,
+            ) => built?,
+        };
+        let write_opts = WriteOptions {
+            row_group_size,
+            ..write_opts
+        };
         let index_build_inputs = Some(IndexBuildInputs {
             output_rows: None,
             plan: context.index_plan.clone(),
@@ -1118,21 +1142,13 @@ impl DefaultSstMerger {
             } else {
                 Arc::from([])
             },
+            ordered_path_inputs,
             input_puffin_manager: context
                 .access_layer
                 .build_puffin_manager()
                 .with_puffin_metadata_cache(context.cache_manager.puffin_metadata_cache().cloned()),
             can_merge_inputs,
         });
-        let (source, row_group_size) = tokio::select! {
-            biased;
-            _ = cancellation.cancelled() => return error::CompactionCancelledSnafu.fail(),
-            source = builder.build_flat_sst_reader_and_row_group_size(write_opts.row_group_size) => source?,
-        };
-        let write_opts = WriteOptions {
-            row_group_size,
-            ..write_opts
-        };
         let mut uniform_sequence = uniform_output_sequence(&context, &output);
         let source = if !output.filter_deleted
             && let Some(ranges) = &output.unselected_ranges

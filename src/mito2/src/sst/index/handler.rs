@@ -76,6 +76,8 @@ pub struct BuildContext<'a> {
     pub intermediate_manager: &'a IntermediateManager,
     /// Pinned physical input files.
     pub inputs: &'a [FileHandle],
+    /// Inputs whose physical row order and JSON2 layout match the output prefix.
+    pub ordered_path_inputs: &'a [FileHandle],
     /// Manager for reading persisted input indexes. With no inputs this falls back
     /// to the output manager; determine input availability from `inputs.is_empty()`.
     pub input_puffin_manager: &'a SstPuffinManager,
@@ -252,6 +254,7 @@ mod tests {
             intermediate_manager: &intermediate,
             inputs: &[],
             input_puffin_manager: &manager,
+            ordered_path_inputs: &[],
             can_merge_inputs: false,
             memory_limit: None,
             row_group_size: None,

@@ -13,17 +13,25 @@
 // limitations under the License.
 
 use arrow_schema::DataType;
+use common_base::range_read::RangeReader;
 use common_query::json_get::{self, JsonPathSegment};
 use datafusion_expr::expr::BinaryExpr;
 use datafusion_expr::{Expr, Operator};
 use datatypes::arrow::array::{Array, BinaryArray, BinaryViewArray, LargeBinaryArray, StructArray};
 use datatypes::data_type::DataType as _;
 use datatypes::extension::json::JSON2_REMAINDER_FIELD_NAME;
-use index::json_path::{AbandonReason, Builder, Edge};
+use index::json_path::{AbandonReason, Builder, Directory, Edge};
 use parquet::variant::{Variant, VariantType};
+use puffin::puffin_manager::{PuffinManager, PuffinReader};
 #[cfg(test)]
 use std::collections::HashSet;
 use store_api::metadata::RegionMetadata;
+
+use crate::sst::file::FileHandle;
+use crate::sst::index::puffin_manager::SstPuffinManager;
+
+/// The largest JSON path index blob the reader loads in one piece.
+pub(crate) const MAX_WHOLE_BLOB_BYTES: u64 = 64 * 1024 * 1024;
 
 const MAX_PATH_DEPTH: usize = 128;
 #[cfg(test)]
@@ -95,6 +103,8 @@ pub(crate) fn blob_key(column_id: u32) -> String {
 /// The dedicated JSON path index of one column while its blob is built.
 pub(crate) struct PathIndexBuilder {
     builder: Builder,
+    // Input rows already indexed but not yet written to this output SST.
+    pending_rows: std::ops::Range<usize>,
 }
 
 impl PathIndexBuilder {
@@ -108,7 +118,65 @@ impl PathIndexBuilder {
     pub(crate) fn new(column_id: u32, granularity: u32, budget: Option<usize>) -> Option<Self> {
         let budget = budget.map_or(usize::MAX, |budget| budget.max(MIN_PATH_INDEX_BUDGET));
         let builder = Builder::new(column_id, granularity, budget)?;
-        Some(Self { builder })
+        Some(Self {
+            builder,
+            pending_rows: 0..0,
+        })
+    }
+
+    /// Import an aligned prefix only. The last input may end mid-segment: subsequent
+    /// rows are registered normally in that same segment. On a failed import the
+    /// caller discards this scratch builder before consuming any output rows.
+    pub(crate) async fn import_prefix(
+        &mut self,
+        column_id: u32,
+        granularity: u32,
+        inputs: &[FileHandle],
+        manager: &SstPuffinManager,
+    ) -> Option<()> {
+        for input in inputs {
+            let meta = input.meta_ref();
+            if !self.pending_rows.end.is_multiple_of(granularity as usize)
+                || !meta.json_path_set_bloom_columns.contains(&column_id)
+                || meta.index_file_size == 0
+            {
+                break;
+            }
+            let blob = manager
+                .reader(&input.index_id())
+                .await
+                .ok()?
+                .with_file_size_hint(Some(meta.index_file_size))
+                .blob(&blob_key(column_id))
+                .await
+                .ok()?
+                .reader()
+                .await
+                .ok()?;
+            let size = blob.metadata().await.ok()?.content_length;
+            if !(1..=MAX_WHOLE_BLOB_BYTES).contains(&size) {
+                return None;
+            }
+            let bytes = blob.read(0..size).await.ok()?;
+            if bytes.len() as u64 != size {
+                return None;
+            }
+            let directory = Directory::parse(&bytes, column_id, meta.num_rows)?;
+            self.import(&directory, input.num_rows())?;
+        }
+        Some(())
+    }
+
+    fn import(&mut self, directory: &Directory<'_>, rows: usize) -> Option<()> {
+        self.builder.append_directory(directory).then_some(())?;
+        self.pending_rows.end = self.pending_rows.end.checked_add(rows)?;
+        Some(())
+    }
+
+    pub(crate) fn consume_prefix(&mut self, rows: usize) -> usize {
+        let consumed = rows.min(self.pending_rows.len());
+        self.pending_rows.start += consumed;
+        consumed
     }
 
     /// Registers the paths of one row and advances the row count, which keeps the segment
@@ -149,6 +217,11 @@ impl PathIndexBuilder {
     /// Returns the serialized index. Without it the caller writes no blob and publishes
     /// nothing for this column.
     pub(crate) fn finish(self) -> Option<Vec<u8>> {
+        if !self.pending_rows.is_empty() {
+            // The writer rolled over inside the imported prefix. No row has been
+            // registered manually yet, so the consumed offset is the output length.
+            return self.builder.finish_prefix(self.pending_rows.start as u64);
+        }
         self.builder.finish()
     }
 
@@ -168,7 +241,10 @@ impl PathIndexBuilder {
     /// Wraps a builder whose budget only covers its build state, so that it can only give up
     /// while serializing.
     pub(crate) fn from_builder(builder: Builder) -> Self {
-        Self { builder }
+        Self {
+            builder,
+            pending_rows: 0..0,
+        }
     }
 }
 
@@ -831,6 +907,50 @@ mod tests {
                 .lookup(&[Edge::Field("never")])
                 .expect("the blob answers")
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn imported_prefix_handles_rollover_and_shares_the_last_segment() {
+        let data = root(
+            vec![Some(r#"{"a":1}"#), Some("{}"), Some(r#"{"b":1}"#)],
+            None,
+        );
+        let mut source = PathIndexBuilder::new(3, 2, None).unwrap();
+        source.push_row(&data, 0).unwrap();
+        source.push_row(&data, 1).unwrap();
+        source.push_row(&data, 2).unwrap();
+        let blob = source.finish().unwrap();
+        let directory = Directory::parse(&blob, 3, 3).unwrap();
+        let imported = || {
+            let mut builder = PathIndexBuilder::new(3, 2, None).unwrap();
+            builder.import(&directory, 3).unwrap();
+            builder
+        };
+        let mut short = imported();
+        assert_eq!(short.consume_prefix(2), 2);
+        let short_blob = short.finish().unwrap();
+        let short = Directory::parse(&short_blob, 3, 2).unwrap();
+        assert!(short.lookup(&[Edge::Field("b")]).unwrap().is_empty());
+        assert!(!short.lookup(&[Edge::Field("a")]).unwrap().is_empty());
+
+        let mut mixed = imported();
+        assert_eq!(mixed.consume_prefix(2), 2);
+        assert_eq!(mixed.consume_prefix(3), 1);
+        mixed.push_row(&data, 0).unwrap();
+        mixed.push_row(&data, 1).unwrap();
+        let blob = mixed.finish().unwrap();
+        let directory = Directory::parse(&blob, 3, 5).unwrap();
+        assert_eq!(
+            directory.lookup(&[Edge::Field("b")]).unwrap(),
+            std::iter::once(2..4).collect::<Vec<_>>()
+        );
+        assert!(
+            directory
+                .lookup(&[Edge::Field("a")])
+                .unwrap()
+                .iter()
+                .any(|r| r.contains(&3))
         );
     }
 

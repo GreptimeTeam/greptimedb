@@ -47,13 +47,10 @@ use crate::sst::index::TYPE_BLOOM_FILTER_INDEX;
 use crate::sst::index::bloom_filter::applier::{
     BloomFilterIndexApplier, BloomFilterIndexApplyMetrics,
 };
-use crate::sst::index::json_path::{PathCondition, blob_key};
+use crate::sst::index::json_path::{MAX_WHOLE_BLOB_BYTES, PathCondition, blob_key};
 use crate::sst::parquet::read_columns::json_path_in_remainder_only;
 
 type GroupRanges = Vec<(usize, Vec<Range<usize>>)>;
-
-/// The largest JSON path index blob the reader loads in one piece.
-const MAX_WHOLE_BLOB_BYTES: u64 = 64 * 1024 * 1024;
 
 impl BloomFilterIndexApplier {
     #[allow(clippy::too_many_arguments)]

@@ -38,7 +38,8 @@ use crate::batch_size::{estimate_batch_size, row_group_statistics};
 use crate::cache::remote_cache::RemoteReadContext;
 use crate::cache::{CacheManagerRef, CacheStrategy};
 use crate::compaction::json2::{
-    Json2RewritePlans, collect_json2_rewrite_plans_from_parquet, rewrite_json2_schema,
+    Json2RewritePlans, collect_json2_rewrite_plans_from_parquet,
+    json2_footer_matches_output_layout, rewrite_json2_schema,
 };
 use crate::error::{
     InvalidRecordBatchSnafu, NewRecordBatchSnafu, Result, TimeRangePredicateOverflowSnafu,
@@ -52,6 +53,8 @@ use crate::read::stream::spawn_compact_stream;
 use crate::region::options::MergeMode;
 use crate::sst::file::{FileHandle, FileTimeRange};
 use crate::sst::parquet::flat_format::{sequence_column_index, time_index_column_index};
+use crate::sst::parquet::format::{FIXED_POS_COLUMN_NUM, parquet_row_group_time_range};
+use crate::sst::parquet::metadata::has_only_puts;
 use crate::sst::parquet::reader::MetadataCacheMetrics;
 use crate::sst::parquet::{Json2RewriteTargets, Json2TargetLayout};
 use crate::sst::parquet::{decoded_input_size, row_group_size_for};
@@ -91,21 +94,48 @@ impl CompactionSstReaderBuilder<'_> {
 
     /// Like [Self::build_flat_sst_reader], and also returns the output row group size for
     /// `configured` from the decoded value bytes that the input footers record.
+    ///
+    /// `ordered_path_inputs_eligible` is decided by the compaction caller. When set, the
+    /// returned handles are sorted by strictly non-overlapping time ranges; an empty list means
+    /// any proof is missing or no input has a path-set index, so the writer must index rows.
     pub(crate) async fn build_flat_sst_reader_and_row_group_size(
         self,
         configured: usize,
-    ) -> Result<(FlatSource, usize)> {
+        ordered_path_inputs_eligible: bool,
+    ) -> Result<(FlatSource, usize, Arc<[FileHandle]>)> {
         let parquet_metadata = self.collect_parquet_metadata().await?;
         let (rows, bytes) = decoded_input_size(parquet_metadata.iter().map(Arc::as_ref));
-        let source = self.build_flat_sst_reader_from(parquet_metadata).await?;
-        Ok((source, row_group_size_for(rows, bytes, configured)))
+        let plans = collect_json2_rewrite_plans_from_parquet(&self.metadata, &parquet_metadata)?;
+        let ordered_path_inputs = if ordered_path_inputs_eligible {
+            proven_ordered_path_inputs(&self.metadata, self.inputs, &parquet_metadata, &plans)
+        } else {
+            Arc::from([])
+        };
+        let source = self
+            .build_flat_sst_reader_from_plans(parquet_metadata, plans)
+            .await?;
+        Ok((
+            source,
+            row_group_size_for(rows, bytes, configured),
+            ordered_path_inputs,
+        ))
     }
 
+    #[cfg(test)]
     async fn build_flat_sst_reader_from(
         self,
         parquet_metadata: Vec<Arc<ParquetMetaData>>,
     ) -> Result<FlatSource> {
         let plans = collect_json2_rewrite_plans_from_parquet(&self.metadata, &parquet_metadata)?;
+        self.build_flat_sst_reader_from_plans(parquet_metadata, plans)
+            .await
+    }
+
+    async fn build_flat_sst_reader_from_plans(
+        self,
+        parquet_metadata: Vec<Arc<ParquetMetaData>>,
+        plans: Json2RewritePlans,
+    ) -> Result<FlatSource> {
         let scan_input = self.build_scan_input(&parquet_metadata, &plans)?;
 
         let schema = scan_input.mapper.output_schema();
@@ -238,6 +268,78 @@ impl CompactionSstReaderBuilder<'_> {
             Err(error) => Err(error),
         }
     }
+}
+
+/// Proves the inputs are emitted in concatenation order with unchanged rows.
+///
+/// Eligibility is decided by the caller. Nothing is proved when no input has a persisted
+/// JSON2 path-set index. Each footer must prove puts only, manifest row count and time range,
+/// and the exact output JSON2 field ids and layout. Sorted time ranges must be strictly
+/// non-overlapping, making SeqScan's merged row order their concatenation.
+fn proven_ordered_path_inputs(
+    metadata: &RegionMetadataRef,
+    inputs: &[FileHandle],
+    parquet_metadata: &[Arc<ParquetMetaData>],
+    plans: &Json2RewritePlans,
+) -> Arc<[FileHandle]> {
+    if inputs.is_empty()
+        || inputs
+            .iter()
+            .all(|input| input.meta_ref().json_path_set_bloom_columns.is_empty())
+        || parquet_metadata.len() != inputs.len()
+    {
+        return Arc::from([]);
+    }
+
+    // collect_parquet_metadata preserves input order, so footers align by index.
+    let mut ordered = Vec::with_capacity(inputs.len());
+    for (input, footer) in inputs.iter().zip(parquet_metadata) {
+        let footer_rows = footer
+            .row_groups()
+            .iter()
+            .map(|group| group.num_rows())
+            .sum::<i64>();
+        let expected_rows = input.meta_ref().num_rows;
+        if expected_rows == 0
+            || u64::try_from(footer_rows).ok() != Some(expected_rows)
+            || !has_only_puts(footer.row_groups())
+            || !footer_time_range_matches(input, footer)
+            || !json2_footer_matches_output_layout(metadata, plans, footer)
+        {
+            return Arc::from([]);
+        }
+        ordered.push(input.clone());
+    }
+
+    ordered.sort_by_key(|file| file.time_range());
+    if ordered
+        .windows(2)
+        .any(|pair| pair[0].time_range().1 >= pair[1].time_range().0)
+    {
+        return Arc::from([]);
+    }
+    Arc::from(ordered)
+}
+
+/// Returns whether every row group's time statistics are exact and cover exactly the
+/// manifest time range of `input`.
+fn footer_time_range_matches(input: &FileHandle, footer: &ParquetMetaData) -> bool {
+    if footer.num_row_groups() == 0
+        || footer.file_metadata().schema_descr().num_columns() < FIXED_POS_COLUMN_NUM
+    {
+        return false;
+    }
+    let mut range: Option<FileTimeRange> = None;
+    for row_group in 0..footer.num_row_groups() {
+        let Some(next) = parquet_row_group_time_range(input.meta_ref(), footer, row_group) else {
+            return false;
+        };
+        range = Some(match range {
+            Some((start, end)) => (start.min(next.0), end.max(next.1)),
+            None => next,
+        });
+    }
+    range == Some(input.time_range())
 }
 
 /// Resolve shared physical layouts before constructing any per-file readers.
@@ -775,7 +877,7 @@ mod tests {
             .unwrap();
         assert!(encoded < 1024 * 1024, "{encoded}");
 
-        let (_, row_group_size) = CompactionSstReaderBuilder {
+        let (_, row_group_size, _) = CompactionSstReaderBuilder {
             #[cfg(feature = "enterprise")]
             remote_read: None,
             metadata: version.metadata.clone(),
@@ -790,7 +892,7 @@ mod tests {
             narthex_format: false,
             ignore_file_not_found: false,
         }
-        .build_flat_sst_reader_and_row_group_size(102_400)
+        .build_flat_sst_reader_and_row_group_size(102_400, false)
         .await
         .unwrap();
         // 128 MiB of 64 KiB rows.
@@ -1043,6 +1145,168 @@ mod tests {
         assert_eq!(
             [100, 2, 3, 4, 100, 100, 7, 8, 100],
             replaced.column(2).as_primitive::<UInt64Type>().values()[..]
+        );
+    }
+
+    #[test]
+    fn test_ordered_path_inputs_proof() {
+        use datatypes::arrow::datatypes::{Schema, SchemaRef};
+        use parquet::arrow::ArrowWriter;
+        use store_api::storage::FileId;
+
+        use crate::compaction::json2::collect_json2_rewrite_plans_from_parquet;
+        use crate::sst::file::FileMeta;
+        use crate::sst::file_purger::NoopFilePurger;
+
+        let (metadata, template) = crate::test_util::sst_util::new_json2_record_batch().unwrap();
+        let schema = template.schema();
+        let batch_at = |times: (i64, i64)| {
+            let mut columns = template.columns().to_vec();
+            columns[1] = Arc::new(TimestampMillisecondArray::from(vec![times.0, times.1]));
+            RecordBatch::try_new(schema.clone(), columns).unwrap()
+        };
+        let write_footer = |schema: &SchemaRef, batch: &RecordBatch| {
+            let mut buf = Vec::new();
+            let mut writer = ArrowWriter::try_new(&mut buf, schema.clone(), None).unwrap();
+            writer.write(batch).unwrap();
+            Arc::new(writer.close().unwrap())
+        };
+
+        let b0 = batch_at((1_000, 2_000));
+        let b1 = batch_at((3_000, 4_000));
+        let f0 = write_footer(&schema, &b0);
+        let f1 = write_footer(&schema, &b1);
+        let footers = vec![f0.clone(), f1.clone()];
+        let plans = collect_json2_rewrite_plans_from_parquet(&metadata, &footers).unwrap();
+        let handle = |range: (i64, i64), rows: u64, indexed: bool| {
+            FileHandle::new(
+                FileMeta {
+                    region_id: metadata.region_id,
+                    file_id: FileId::random(),
+                    time_range: (
+                        Timestamp::new_millisecond(range.0),
+                        Timestamp::new_millisecond(range.1),
+                    ),
+                    num_rows: rows,
+                    json_path_set_bloom_columns: indexed.then_some(0).into_iter().collect(),
+                    ..Default::default()
+                },
+                Arc::new(NoopFilePurger),
+            )
+        };
+        let h0 = handle((1_000, 2_000), 2, true);
+        let h1 = handle((3_000, 4_000), 2, true);
+
+        // Unsorted inputs are returned in proven time order.
+        let ordered = proven_ordered_path_inputs(
+            &metadata,
+            &[h1.clone(), h0.clone()],
+            &[f1.clone(), f0.clone()],
+            &plans,
+        );
+        assert_eq!(
+            vec![h0.meta_ref().file_id, h1.meta_ref().file_id],
+            ordered
+                .iter()
+                .map(|f| f.meta_ref().file_id)
+                .collect::<Vec<_>>()
+        );
+
+        // Only one input needs a persisted path-set index (common L1 + L0).
+        let mut unindexed_meta = h1.meta_ref().clone();
+        unindexed_meta.json_path_set_bloom_columns.clear();
+        let h1_unindexed = FileHandle::new(unindexed_meta, Arc::new(NoopFilePurger));
+        let mixed = proven_ordered_path_inputs(
+            &metadata,
+            &[h0.clone(), h1_unindexed],
+            &[f0.clone(), f1.clone()],
+            &plans,
+        );
+        assert_eq!(2, mixed.len());
+        assert_eq!(
+            vec![h0.meta_ref().file_id, h1.meta_ref().file_id],
+            mixed
+                .iter()
+                .map(|f| f.meta_ref().file_id)
+                .collect::<Vec<_>>()
+        );
+        // No persisted path-set index means there is nothing to import.
+        let unindexed = handle((1_000, 2_000), 2, false);
+        assert!(
+            proven_ordered_path_inputs(
+                &metadata,
+                std::slice::from_ref(&unindexed),
+                std::slice::from_ref(&f0),
+                &plans,
+            )
+            .is_empty()
+        );
+        // Strictly overlapping ranges have no physical concatenation order.
+        assert!(
+            proven_ordered_path_inputs(
+                &metadata,
+                &[h0.clone(), h0.clone()],
+                &[f0.clone(), f0.clone()],
+                &plans,
+            )
+            .is_empty()
+        );
+        // Manifest and footer row counts must agree.
+        let wrong_rows = handle((1_000, 2_000), 3, true);
+        assert!(
+            proven_ordered_path_inputs(
+                &metadata,
+                std::slice::from_ref(&wrong_rows),
+                std::slice::from_ref(&f0),
+                &plans,
+            )
+            .is_empty()
+        );
+        // A mismatched field id and a changed output layout both fail the footer proof.
+        let mut fields: Vec<_> = schema.fields().iter().cloned().collect();
+        fields[0] = Arc::new(crate::sst::with_field_id((*fields[0]).clone(), 99));
+        let bad_schema = Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()));
+        let bad_footer = write_footer(&bad_schema, &b0);
+        let bad_plans =
+            collect_json2_rewrite_plans_from_parquet(&metadata, std::slice::from_ref(&bad_footer))
+                .unwrap();
+        assert!(
+            proven_ordered_path_inputs(
+                &metadata,
+                std::slice::from_ref(&h0),
+                std::slice::from_ref(&bad_footer),
+                &bad_plans,
+            )
+            .is_empty()
+        );
+        let settings = datatypes::json::JsonSettings::try_new(
+            vec![datatypes::json::JsonTypeHint {
+                path: vec!["promoted".to_string()],
+                data_type: datatypes::prelude::ConcreteDataType::int64_datatype(),
+                inverted_index: false,
+                skipping_index: None,
+                fulltext_index: None,
+            }],
+            Some(0),
+        )
+        .unwrap();
+        let mut changed = (*metadata).clone();
+        changed.column_metadatas[0]
+            .column_schema
+            .with_extension_type(&datatypes::extension::json::Json2ExtensionType::new(
+                Arc::new(datatypes::extension::json::JsonMetadata::new(settings)),
+            ));
+        let changed = Arc::new(changed);
+        let changed_plans =
+            collect_json2_rewrite_plans_from_parquet(&changed, &footers[..1]).unwrap();
+        assert!(
+            proven_ordered_path_inputs(
+                &changed,
+                std::slice::from_ref(&h0),
+                &footers[..1],
+                &changed_plans,
+            )
+            .is_empty()
         );
     }
 }

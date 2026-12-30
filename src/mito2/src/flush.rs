@@ -780,6 +780,7 @@ impl MemtableSstWriter {
             plan: Arc::new(plan),
             inputs: Arc::from([]),
             input_puffin_manager: self.access_layer.build_puffin_manager(),
+            ordered_path_inputs: Default::default(),
             can_merge_inputs: false,
             memory_limit: None,
             output_rows: None,

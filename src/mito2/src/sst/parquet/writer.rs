@@ -596,6 +596,7 @@ where
                 num_series,
                 format: Default::default(),
             });
+            self.indexer_builder.on_rollover();
             self.current_file = FileId::random();
             self.bytes_written.store(0, Ordering::Relaxed)
         };
