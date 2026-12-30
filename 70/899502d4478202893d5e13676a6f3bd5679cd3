@@ -1,0 +1,40 @@
+src/servers-api/src/grpc/flight.rs
+  s_c46c7c7f917381::t_434e37ad514974 845,954
+  s_c46c7c7f917381::t_afeab7ea7cc60c 535-536,628-629,631-633,635-636,638-640,844
+src/servers-api/src/batcher/logical_table/batch.rs
+  s_c46c7c7f917381::t_434e37ad514974 21
+  s_c46c7c7f917381::t_afeab7ea7cc60c 247-249,847-850
+  s_c46c7c7f917381::t_12a625fd486805 246
+src/servers-api/src/otel_arrow.rs
+  s_c46c7c7f917381::t_afeab7ea7cc60c 107-108,110-112
+  s_c46c7c7f917381::t_434e37ad514974 109,113-114
+src/servers-api/src/grpc/context_auth.rs
+  s_c46c7c7f917381::t_434e37ad514974 389-390,395-396,445-446
+  s_c46c7c7f917381::t_04b2fd667264f2 168-178,373-379,449
+  s_c46c7c7f917381::t_afeab7ea7cc60c 391-394,463-468
+src/meta-srv/src/service/procedure.rs
+  s_c46c7c7f917381::t_434e37ad514974 40,384,387,743-744
+src/servers-api/src/error.rs
+  s_c46c7c7f917381::t_afeab7ea7cc60c 860-862
+  s_c46c7c7f917381::t_434e37ad514974 804
+  s_c46c7c7f917381::t_04b2fd667264f2 1036-1042
+  s_c46c7c7f917381::t_d8e5c1d8d2d21b 1035,1043-1044
+tests-integration/tests/grpc.rs
+  s_c46c7c7f917381::t_434e37ad514974 1038-1058
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "70899502d4478202893d5e13676a6f3bd5679cd3",
+  "prompts": {},
+  "sessions": {
+    "s_c46c7c7f917381": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2bb49-02de-79f3-a7d9-13d226c38c38",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
