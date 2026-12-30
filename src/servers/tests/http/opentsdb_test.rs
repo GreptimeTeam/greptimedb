@@ -124,7 +124,10 @@ async fn test_opentsdb_put() {
         .send()
         .await;
     assert_eq!(result.status(), 429);
-    assert!(result.text().await.contains("database row quota exhausted"));
+    assert_eq!(
+        result.text().await,
+        r#"{"error":"Write rejected: database row quota exhausted"}"#
+    );
 
     let mut metrics = vec![];
     while let Ok(s) = rx.try_recv() {

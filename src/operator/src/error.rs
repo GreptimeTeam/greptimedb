@@ -132,7 +132,7 @@ pub enum Error {
         source: BoxedError,
     },
 
-    #[snafu(display("Write rejected: {error}"))]
+    #[snafu(display("Write rejected"))]
     WriteRejected {
         #[snafu(source)]
         error: meter_core::collect::WriteRejected,

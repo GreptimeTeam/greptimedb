@@ -71,7 +71,7 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Write rejected: {error}"))]
+    #[snafu(display("Write rejected"))]
     WriteRejected {
         #[snafu(source)]
         error: meter_core::collect::WriteRejected,
@@ -411,6 +411,12 @@ pub enum Error {
         catalog: String,
         schema: String,
         table: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Physical table not found"))]
+    PhysicalTableNotFound {
         #[snafu(implicit)]
         location: Location,
     },
@@ -804,7 +810,7 @@ impl ErrorExt for Error {
             | InvalidBase64Value { .. }
             | InvalidAuthHeaderInvalidUtf8Value { .. } => StatusCode::InvalidAuthHeader,
 
-            TableNotFound { .. } => StatusCode::TableNotFound,
+            TableNotFound { .. } | PhysicalTableNotFound { .. } => StatusCode::TableNotFound,
 
             #[cfg(feature = "mem-prof")]
             DumpProfileData { source, .. } => source.status_code(),

@@ -5620,7 +5620,10 @@ mod tests {
             let error = result.unwrap_err();
             assert_eq!(error.status_code(), StatusCode::RateLimited);
             assert_eq!(error.retry_hint(), RetryHint::Retryable);
-            assert!(error.to_string().contains("database row quota exhausted"));
+            assert_eq!(
+                error.output_msg(),
+                "Write rejected: database row quota exhausted"
+            );
             assert!(dispatched.try_recv().is_err());
             assert!(
                 !flow_cache.contains_key(&1),

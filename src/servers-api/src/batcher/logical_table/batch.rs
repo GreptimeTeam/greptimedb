@@ -18,7 +18,7 @@ use std::time::Instant;
 use catalog::CatalogManagerRef;
 use common_error::ext::BoxedError;
 use common_query::WriteProgress;
-use common_telemetry::debug;
+use common_telemetry::{debug, warn};
 use mito_codec::tsid::TsidHash;
 use operator::write_dispatcher::TrackedWrite;
 use operator::write_dispatcher::WriteDispatcherRef;
@@ -243,11 +243,14 @@ async fn flush_batch_physical_tracked(
                 ctx.as_ref(),
             )
             .await?
-            .with_context(|| error::InternalSnafu {
-                err_msg: format!(
-                    "Physical table '{}' not found during pending flush",
+            .with_context(|| {
+                warn!(
+                    "Physical table {}.{}.{} not found during logical table flush",
+                    ctx.current_catalog(),
+                    ctx.current_schema(),
                     physical_table_name
-                ),
+                );
+                error::PhysicalTableNotFoundSnafu
             })?
     };
 
@@ -386,7 +389,8 @@ mod tests {
     use async_trait::async_trait;
     use catalog::error::Result as CatalogResult;
     use common_batcher::request_limiter::RequestLimiter;
-    use common_error::ext::BoxedError;
+    use common_error::ext::{BoxedError, ErrorExt};
+    use common_error::status_code::StatusCode;
     use common_grpc::flight::FlightDecoder;
     use common_meta::cache::TableFlownodeSetCacheRef;
     use common_meta::node_manager::NodeManagerRef;
@@ -843,10 +847,8 @@ mod tests {
         .await
         .unwrap_err();
 
-        assert!(
-            err.to_string()
-                .contains("Physical table 'missing_phy' not found")
-        );
+        assert_eq!(err.status_code(), StatusCode::TableNotFound);
+        assert_eq!(err.output_msg(), "Physical table not found");
         assert_eq!(0, partition_calls.load(Ordering::SeqCst));
         assert_eq!(0, dispatcher.writes.load(Ordering::SeqCst));
     }
