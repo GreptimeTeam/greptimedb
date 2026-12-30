@@ -27,6 +27,7 @@ use std::net::SocketAddr;
 use api::v1::health_check_server::{HealthCheck, HealthCheckServer};
 use api::v1::{HealthCheckRequest, HealthCheckResponse};
 use async_trait::async_trait;
+use common_base::readable_size::ReadableSize;
 use common_telemetry::{error, info, warn};
 use futures::StreamExt;
 use http::{HeaderName, Method};
@@ -187,14 +188,17 @@ impl Server for GrpcServer {
             .option_layer(cors_layer)
             .into_inner();
 
-        const HTTP2_STREAM_WINDOW_SIZE: u32 = 8 * 1024 * 1024;
-        const HTTP2_CONNECTION_WINDOW_SIZE: u32 = 32 * 1024 * 1024;
-
+        // Keep adaptive flow control off: hyper would reset both windows to 65,535 bytes.
+        let stream_window =
+            http2_window_size_from_env("GREPTIME_GRPC_INITIAL_STREAM_WINDOW_SIZE", 8 * 1024 * 1024);
+        let connection_window = http2_window_size_from_env(
+            "GREPTIME_GRPC_INITIAL_CONNECTION_WINDOW_SIZE",
+            32 * 1024 * 1024,
+        );
         let mut builder = tonic::transport::Server::builder()
             .accept_http1(true)
-            .initial_stream_window_size(HTTP2_STREAM_WINDOW_SIZE)
-            .initial_connection_window_size(HTTP2_CONNECTION_WINDOW_SIZE)
-            .http2_adaptive_window(Some(true))
+            .initial_stream_window_size(stream_window)
+            .initial_connection_window_size(connection_window)
             .http2_max_local_error_reset_streams(Some(HTTP2_MAX_LOCAL_ERROR_RESET_STREAMS))
             .layer(middleware_layer)
             .layer(tonic_web::GrpcWebLayer::new());
@@ -266,6 +270,24 @@ impl Server for GrpcServer {
     }
 }
 
+fn http2_window_size_from_env(name: &str, default: u32) -> u32 {
+    let Ok(value) = std::env::var(name) else {
+        return default;
+    };
+    parse_http2_window_size(&value).unwrap_or_else(|| {
+        warn!("Invalid {name}={value:?}; using {default} bytes");
+        default
+    })
+}
+
+fn parse_http2_window_size(value: &str) -> Option<u32> {
+    // HTTP/2 windows are 31-bit, and a zero window would stall incoming data.
+    let bytes = value.parse::<ReadableSize>().ok()?.as_bytes();
+    (1..=i32::MAX as u64)
+        .contains(&bytes)
+        .then_some(bytes as u32)
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::{Ipv4Addr, SocketAddr};
@@ -279,9 +301,25 @@ mod tests {
     };
     use http::{HeaderName, Method, StatusCode};
 
-    use super::{GrpcServer, GrpcServerConfig};
+    use super::{GrpcServer, GrpcServerConfig, parse_http2_window_size};
     use crate::grpc::builder::GrpcServerBuilder;
     use crate::server::Server;
+
+    #[test]
+    fn test_http2_window_size_units_and_limits() {
+        for (value, expected) in [
+            ("1", Some(1)),
+            ("4M", Some(4 * 1024 * 1024)),
+            ("16MiB", Some(16 * 1024 * 1024)),
+            ("2147483647", Some(i32::MAX as u32)),
+            ("2GiB", None),
+            ("0", None),
+            ("-1", None),
+            ("invalid", None),
+        ] {
+            assert_eq!(parse_http2_window_size(value), expected, "{value}");
+        }
+    }
 
     /// The returned server owns the shutdown sender and must outlive the requests.
     async fn start_test_grpc_server(

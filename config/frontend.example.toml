@@ -106,6 +106,10 @@ cert_path = ""
 key_path = ""
 
 ## The gRPC server options.
+## Set HTTP/2 receive windows at startup for both public and internal gRPC servers with
+## `GREPTIME_GRPC_INITIAL_STREAM_WINDOW_SIZE` (default `8MiB`) and
+## `GREPTIME_GRPC_INITIAL_CONNECTION_WINDOW_SIZE` (default `32MiB`) in the environment.
+## Use bytes or a size such as `16MiB`. Invalid sizes outside 1..=2147483647 bytes use the default.
 [grpc]
 ## The address to bind the gRPC server.
 bind_addr = "127.0.0.1:4001"
