@@ -725,7 +725,7 @@ impl PgElection {
                                 self.meta_lease_ttl,
                             )
                             .await?;
-                            self.leader_deadline.renewed(
+                            self.leader_deadline.record_lease_write(
                                 sent_at,
                                 self.meta_lease_ttl.as_secs(),
                                 &self.is_leader,
@@ -851,7 +851,7 @@ impl PgElection {
         let sent_at = Instant::now();
         self.put_value_with_lease(&key, &self.leader_value, self.meta_lease_ttl)
             .await?;
-        self.leader_deadline.renewed(
+        self.leader_deadline.record_lease_write(
             sent_at,
             self.meta_lease_ttl.as_secs(),
             &self.is_leader,
@@ -1946,10 +1946,18 @@ mod tests {
         let leader_value = "test_leader".to_string();
         let table_name = "test_leader_local_deadline_greptime_metakv";
         let meta_lease_ttl = Duration::from_secs(2);
-        let timeout = Duration::from_secs(10);
-        let client = create_postgres_client(Some(table_name), timeout, Duration::ZERO, timeout)
-            .await
-            .unwrap();
+        let candidate_lease_ttl = Duration::from_secs(10);
+        let execution_timeout = Duration::from_secs(10);
+        let idle_session_timeout = Duration::ZERO;
+        let statement_timeout = Duration::from_secs(10);
+        let client = create_postgres_client(
+            Some(table_name),
+            execution_timeout,
+            idle_session_timeout,
+            statement_timeout,
+        )
+        .await
+        .unwrap();
         let (tx, mut rx) = broadcast::channel(100);
         let election = PgElection {
             leader_value: leader_value.clone(),
@@ -1959,7 +1967,7 @@ mod tests {
             leader_infancy: AtomicBool::new(true),
             leader_watcher: tx,
             store_key_prefix: uuid::Uuid::new_v4().to_string(),
-            candidate_lease_ttl: timeout,
+            candidate_lease_ttl,
             meta_lease_ttl,
             sql_set: ElectionSqlFactory::new(28326, None, table_name).build(),
         };
@@ -2004,10 +2012,18 @@ mod tests {
         let leader_value = "test_leader".to_string();
         let table_name = "test_elected_waits_greptime_metakv";
         let meta_lease_ttl = Duration::from_secs(2);
-        let timeout = Duration::from_secs(10);
-        let client = create_postgres_client(Some(table_name), timeout, Duration::ZERO, timeout)
-            .await
-            .unwrap();
+        let candidate_lease_ttl = Duration::from_secs(10);
+        let execution_timeout = Duration::from_secs(10);
+        let idle_session_timeout = Duration::ZERO;
+        let statement_timeout = Duration::from_secs(10);
+        let client = create_postgres_client(
+            Some(table_name),
+            execution_timeout,
+            idle_session_timeout,
+            statement_timeout,
+        )
+        .await
+        .unwrap();
         let (tx, _rx) = broadcast::channel(100);
         let election = PgElection {
             leader_value: leader_value.clone(),
@@ -2017,7 +2033,7 @@ mod tests {
             leader_infancy: AtomicBool::new(true),
             leader_watcher: tx,
             store_key_prefix: uuid::Uuid::new_v4().to_string(),
-            candidate_lease_ttl: timeout,
+            candidate_lease_ttl,
             meta_lease_ttl,
             sql_set: ElectionSqlFactory::new(28327, None, table_name).build(),
         };

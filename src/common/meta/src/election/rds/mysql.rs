@@ -958,7 +958,7 @@ impl MySqlElection {
         )
         .await?;
         executor.commit().await?;
-        self.leader_deadline.renewed(
+        self.leader_deadline.record_lease_write(
             sent_at,
             self.meta_lease_ttl.as_secs(),
             &self.is_leader,
@@ -1026,7 +1026,7 @@ impl MySqlElection {
         )
         .await?;
         executor.commit().await?;
-        self.leader_deadline.renewed(
+        self.leader_deadline.record_lease_write(
             sent_at,
             self.meta_lease_ttl.as_secs(),
             &self.is_leader,
@@ -2044,8 +2044,10 @@ mod tests {
         let leader_value = "test_leader".to_string();
         let table_name = "test_leader_local_deadline_greptime-metakv";
         let meta_lease_ttl = Duration::from_secs(2);
-        let timeout = Duration::from_secs(10);
-        let client = create_mysql_client(Some(table_name), timeout, Duration::ZERO)
+        let candidate_lease_ttl = Duration::from_secs(10);
+        let execution_timeout = Duration::from_secs(10);
+        let idle_session_timeout = Duration::ZERO;
+        let client = create_mysql_client(Some(table_name), execution_timeout, idle_session_timeout)
             .await
             .unwrap();
         let (tx, mut rx) = broadcast::channel(100);
@@ -2057,7 +2059,7 @@ mod tests {
             leader_infancy: AtomicBool::new(true),
             leader_watcher: tx,
             store_key_prefix: uuid::Uuid::new_v4().to_string(),
-            candidate_lease_ttl: timeout,
+            candidate_lease_ttl,
             meta_lease_ttl,
             sql_set: ElectionSqlFactory::new(table_name).build(),
         };

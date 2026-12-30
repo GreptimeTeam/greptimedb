@@ -136,7 +136,7 @@ impl LeaderDeadline {
     ///
     /// A write that finished after its own deadline elects nobody: another candidate may
     /// already have taken over. If this node is still the leader, the watcher steps it down.
-    fn renewed(
+    fn record_lease_write(
         &self,
         sent_at: Instant,
         lease_ttl_secs: u64,
@@ -204,7 +204,7 @@ mod tests {
     async fn test_leader_deadline_ends_before_the_lease_without_side_effects() {
         let deadline = LeaderDeadline::new();
         let is_leader = AtomicBool::new(false);
-        deadline.renewed(Instant::now(), 2, &is_leader, || {
+        deadline.record_lease_write(Instant::now(), 2, &is_leader, || {
             is_leader.store(true, Ordering::Release)
         });
         assert!(deadline.holds(&is_leader));
@@ -231,7 +231,7 @@ mod tests {
 
         // A write sent 4s ago with a 5s lease leaves 900ms of the new term, less than
         // half a TTL.
-        deadline.renewed(
+        deadline.record_lease_write(
             Instant::now() - Duration::from_secs(4),
             5,
             &is_leader,
@@ -252,7 +252,7 @@ mod tests {
         let sent_at = Instant::now();
         tokio::time::advance(Duration::from_millis(4950)).await;
 
-        deadline.renewed(sent_at, 5, &is_leader, || {
+        deadline.record_lease_write(sent_at, 5, &is_leader, || {
             panic!("a late lease write must not elect")
         });
         assert!(!deadline.holds(&is_leader));
