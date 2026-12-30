@@ -49,6 +49,17 @@ const HANDOVER_SEQUENCE_GAP: SequenceNumber = 1 << 40;
 /// it to the region's writes, which allocate them without checking for overflow.
 const MAX_HANDOVER_SEQUENCE: SequenceNumber = 1 << 62;
 
+/// What the engine prepared for a catchup before it sent the request to the worker.
+#[derive(Debug)]
+pub(crate) enum CatchupPreparation {
+    /// Nothing: the catchup reads the WAL itself if it replays entries.
+    Nothing,
+    /// Receives the entries of the region from a read of the WAL it shares with other regions.
+    SharedRead(WalEntryReceiver),
+    /// What a takeover needs, or why the engine failed to prepare it.
+    Takeover(Result<TakeoverPrepared>),
+}
+
 /// What a takeover, a catchup that carries no entry its source reported, prepares before the
 /// worker checks the region.
 #[derive(Debug, Clone, Copy)]

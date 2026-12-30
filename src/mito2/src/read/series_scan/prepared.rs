@@ -631,8 +631,11 @@ impl PreparedData {
                 read_ahead.push_back((next_tags, next_filters, None, elapsed, head));
             }
             loop {
-                let timer =
-                    columnar_timer(&mut preparation_metrics.columnar_prepare_discovery_wall);
+                let timer = columnar_timer(if index_range.is_some() {
+                    &mut preparation_metrics.columnar_prepare_index_discovery_wall
+                } else {
+                    &mut preparation_metrics.columnar_prepare_mem_discovery_wall
+                });
                 let batch = if let Some((task, _abort, _permit)) = head.take() {
                     let (batch, stream) = task.await.context(crate::error::JoinSnafu)?;
                     batches = Some(stream);

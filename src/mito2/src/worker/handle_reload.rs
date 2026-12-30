@@ -15,8 +15,6 @@
 //! Reloading a region fenced by a manifest version conflict, or by a failed tail replay round
 //! that found a newer manifest.
 
-use std::sync::Arc;
-
 use common_telemetry::{error, info, warn};
 use store_api::logstore::LogStore;
 use store_api::storage::RegionId;
@@ -122,8 +120,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 return;
             }
         };
-        let registered = self.regions.get_region(region_id);
-        if !registered.is_some_and(|registered| Arc::ptr_eq(&registered, &old)) {
+        if !self.regions.is_registered(&old) {
             info!("Region {region_id} changed during its reload, dropping the reloaded instance");
             return;
         }

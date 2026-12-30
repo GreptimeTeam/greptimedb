@@ -50,7 +50,7 @@ use store_api::storage::ColumnId;
 use table::predicate::Predicate;
 
 use crate::sst::parquet::flat_format::FlatReadFormat;
-use crate::sst::parquet::read_columns::find_json_leaf_index;
+use crate::sst::parquet::read_columns::find_leaf_index;
 
 /// Physical storage of the value a binding reads.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -476,7 +476,7 @@ impl BindingBuilder<'_> {
         let mut full_path = Vec::with_capacity(call.path.len() + 1);
         full_path.push(call.root_name.clone());
         full_path.extend(call.path.iter().cloned());
-        find_json_leaf_index(self.parquet_schema, &full_path)
+        find_leaf_index(self.parquet_schema, &full_path)
     }
 
     fn bind_remainder(&self, call: &JsonLeafCall) -> Option<JsonFilterSource> {
@@ -578,7 +578,7 @@ fn normalize_json_string_type(data_type: &ArrowDataType) -> ArrowDataType {
     }
 }
 
-fn resolve_leaf_field<'a>(root_field: &'a Field, path: &[String]) -> Option<&'a Field> {
+pub(super) fn resolve_leaf_field<'a>(root_field: &'a Field, path: &[String]) -> Option<&'a Field> {
     let mut field = root_field;
     let mut data_type = root_field.data_type();
     for segment in path {
@@ -661,8 +661,8 @@ fn prove_remainder_leaves(
             child.to_string(),
         ]
     };
-    let metadata_leaf_index = find_json_leaf_index(parquet_schema, &leaf_path("metadata"))?;
-    let value_leaf_index = find_json_leaf_index(parquet_schema, &leaf_path("value"))?;
+    let metadata_leaf_index = find_leaf_index(parquet_schema, &leaf_path("metadata"))?;
+    let value_leaf_index = find_leaf_index(parquet_schema, &leaf_path("value"))?;
     Some((metadata_leaf_index, value_leaf_index))
 }
 

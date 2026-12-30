@@ -354,9 +354,7 @@ mod tests {
     use crate::procedure::drain_datanode::cursor::DrainDatanodeCursor;
     use crate::procedure::drain_datanode::dispatch::Dispatch;
     use crate::procedure::drain_datanode::test_util::create_kafka_table;
-    use crate::procedure::region_migration::utils::{
-        self as migration_utils, RegionMigrationTaskBatch,
-    };
+    use crate::procedure::region_migration::utils::RegionMigrationTaskBatch;
     use api::v1::meta::heartbeat_request::NodeWorkloads;
     use common_error::ext::ErrorExt;
     use common_error::status_code::StatusCode;
@@ -732,7 +730,7 @@ mod tests {
                 !utils::get_region_route(&env.table_metadata_manager, region_id)
                     .await
                     .unwrap()
-                    .is_some_and(|route| migration_utils::datanode_hosts_region(&route, 1))
+                    .is_some_and(|route| route.contains_peer(1))
             );
         }
         // Completion must release the recovered guard and clean its own checkpoints.

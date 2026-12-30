@@ -445,7 +445,7 @@ impl Function for JsonGetWithType {
                 let is_json2 = args.arg_fields.first().is_some_and(is_json2_extension_type);
 
                 // Share integer conversion with JSON2: truncate floats and reject decimal strings.
-                if is_json2 || with_type == &DataType::Int64 {
+                if is_json2 || matches!(with_type, DataType::Int64 | DataType::UInt64) {
                     let mut builder = BinaryViewBuilder::with_capacity(len);
                     jsonb_get(arg0.as_binary_view(), path, &mut builder)?;
                     JsonArray::from(&builder.build())

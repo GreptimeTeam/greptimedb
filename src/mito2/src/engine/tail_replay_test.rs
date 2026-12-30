@@ -72,13 +72,13 @@ use crate::engine::object_store_wal_test::{
 };
 use crate::engine::pending_tail_test::{add_field, commit_edit, set_pending_tails};
 use crate::engine::region_hook::RegionHookRef;
-use crate::error::Error;
+use crate::error::{Error, RegionBusySnafu};
 use crate::manifest::action::{
     HandoffFloor, PendingTail, RegionEdit, RegionMetaAction, RegionMetaActionList, UptoKind,
     WalRecoveryEdit,
 };
 use crate::manifest::storage::delta_file;
-use crate::region::catchup::TakeoverPrepared;
+use crate::region::catchup::{CatchupPreparation, TakeoverPrepared};
 use crate::region::opener::RegionLoadCacheTask;
 use crate::region::version::VersionRef;
 use crate::region::{LeaderState, MitoRegion, RegionState};
@@ -4483,11 +4483,16 @@ impl TestRegion {
 
     /// Submits a takeover with `prepared` to the worker directly and returns its result.
     async fn take_over_prepared(&self, prepared: TakeoverPrepared) -> crate::error::Result<usize> {
+        self.take_over_with(CatchupPreparation::Takeover(Ok(prepared)))
+            .await
+    }
+
+    /// Submits a takeover with `preparation` to the worker directly and returns its result.
+    async fn take_over_with(&self, preparation: CatchupPreparation) -> crate::error::Result<usize> {
         let (request, response) = WorkerRequest::new_catchup_region_request(
             self.region_id,
             takeover_request(Some(CANDIDATE_LEASE_ID)),
-            None,
-            Some(Ok(prepared)),
+            preparation,
         );
         let workers = &self.engine.inner.workers;
         workers
@@ -4515,6 +4520,16 @@ fn takeover_prepared(version: u64, bound: EntryId) -> TakeoverPrepared {
         bound,
         candidate_lease_id: CANDIDATE_LEASE_ID,
     }
+}
+
+fn assert_invalid_request(error: &BoxedError, expected: &str) {
+    assert!(
+        matches!(
+            error.as_any().downcast_ref::<Error>(),
+            Some(Error::InvalidRequest { reason, .. }) if reason == expected
+        ),
+        "{error:?}"
+    );
 }
 
 fn assert_candidate_lease_not_received(error: &BoxedError) {
@@ -4680,11 +4695,7 @@ async fn test_takeover_without_candidate_lease_fails_before_it_starts() {
 
     let error = region.take_over(takeover_request(None)).await.unwrap_err();
 
-    assert_eq!(
-        StatusCode::InvalidArguments,
-        error.status_code(),
-        "{error:?}"
-    );
+    assert_invalid_request(&error, "a takeover must name its candidate lease");
     assert_eq!(listed, (manifests.listed(), wal.listed()));
     let requested = region.engine.heartbeat_request();
     assert!(requested.notified().now_or_never().is_none());
@@ -4767,11 +4778,7 @@ async fn test_takeover_sent_to_the_worker_directly_fails(#[case] awaiting: bool)
         .await
         .unwrap_err();
 
-    assert_eq!(
-        StatusCode::InvalidArguments,
-        error.status_code(),
-        "{error:?}"
-    );
+    assert_invalid_request(&error, "a takeover must be prepared by the engine");
     assert!(!is_replaced(&region.engine, &mito_region));
     assert!(mito_region.is_follower());
     assert!(!region.has_pending_tails());
@@ -4826,15 +4833,15 @@ async fn test_takeover_after_skip_wal_changed(#[case] skip_wal: bool) {
     region.write_handed_over_remote_rows().await;
     region.set_skip_wal(!skip_wal).await;
     let requests = [(region.region_id, takeover_request(Some(CANDIDATE_LEASE_ID)))];
-    let prepared = region
+    let preparation = region
         .engine
         .inner
         .prepare_takeovers(1, &requests)
         .await
-        .pop()
-        .unwrap()
-        .unwrap()
-        .unwrap();
+        .pop();
+    let Some(CatchupPreparation::Takeover(Ok(prepared))) = preparation else {
+        panic!("the takeover is not prepared: {preparation:?}");
+    };
     region.set_skip_wal(skip_wal).await;
     region
         .engine
@@ -5618,9 +5625,16 @@ async fn test_catchup_of_another_migration_ends_held_tail_replay() {
 }
 
 /// A catchup that names a source but no entry, on a region whose manifest is not published
-/// conditionally, is not a takeover: it replays this node's WAL.
+/// conditionally, is not a takeover: it replays this node's WAL, even if it carries what a takeover
+/// needs or why that could not be prepared.
+#[rstest]
+#[case::through_the_engine(None)]
+#[case::prepared(Some(Ok(takeover_prepared(1, 1))))]
+#[case::failed(Some(RegionBusySnafu { region_id: RegionId::new(1, 1) }.fail()))]
 #[tokio::test]
-async fn test_catchup_naming_source_of_region_not_published_conditionally() {
+async fn test_catchup_naming_source_of_region_not_published_conditionally(
+    #[case] takeover: Option<crate::error::Result<TakeoverPrepared>>,
+) {
     let region = TestRegion::new("takeover-not-conditional", false, None).await;
     let region_id = region.region_id;
     region
@@ -5628,10 +5642,15 @@ async fn test_catchup_naming_source_of_region_not_published_conditionally() {
         .set_region_role(region_id, RegionRole::Follower)
         .unwrap();
 
-    region
-        .take_over(takeover_request(Some(CANDIDATE_LEASE_ID)))
-        .await
-        .unwrap();
+    if let Some(takeover) = takeover {
+        let preparation = CatchupPreparation::Takeover(takeover);
+        region.take_over_with(preparation).await.unwrap();
+    } else {
+        region
+            .take_over(takeover_request(Some(CANDIDATE_LEASE_ID)))
+            .await
+            .unwrap();
+    }
 
     assert!(region.engine.get_region(region_id).unwrap().is_writable());
     assert_eq!(6, count_rows(&region.engine, region_id).await);

@@ -92,4 +92,5 @@ common-meta = { workspace = true, features = ["testing"] }
 common-procedure-test.workspace = true
 common-wal = { workspace = true, features = ["testing"] }
 tracing = "0.1"
+tracing-opentelemetry.workspace = true
 tracing-subscriber.workspace = true

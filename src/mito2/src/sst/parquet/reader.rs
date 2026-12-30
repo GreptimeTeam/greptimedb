@@ -106,7 +106,7 @@ use crate::sst::parquet::prefilter::{
 #[cfg(feature = "enterprise")]
 use crate::sst::parquet::push_decoder::ParquetRefill;
 use crate::sst::parquet::push_decoder::{
-    PrefetchedRanges, SstParquetRangeFetcher, build_sst_parquet_record_batch_stream,
+    FirstFetch, PrefetchedRanges, SstParquetRangeFetcher, build_sst_parquet_record_batch_stream,
     first_fetch_ranges,
 };
 use crate::sst::parquet::read_columns::{ProjectionMaskPlan, build_projection_plan};
@@ -354,8 +354,6 @@ pub struct ParquetReaderBuilder {
     /// internal columns. See [Self::skip_fixed_columns].
     fixed_columns_mapper: Option<Arc<FlatProjectionMapper>>,
     proven_rows: Option<ProvenRows>,
-    /// Whether an earlier read of the footer missed the metadata cache.
-    footer_cache_miss: bool,
     /// Remote-cache settings of the scan that opened this reader.
     #[cfg(feature = "enterprise")]
     remote_read: Option<Arc<RemoteReadContext>>,
@@ -398,7 +396,6 @@ impl ParquetReaderBuilder {
             batch_size: DEFAULT_READ_BATCH_SIZE,
             fixed_columns_mapper: None,
             proven_rows: None,
-            footer_cache_miss: false,
             #[cfg(feature = "enterprise")]
             remote_read: None,
         }
@@ -408,15 +405,6 @@ impl ParquetReaderBuilder {
     #[must_use]
     pub(crate) fn proven_rows(mut self, rows: Option<ProvenRows>) -> Self {
         self.proven_rows = rows;
-        self
-    }
-
-    /// Downloads the file in the background, as a miss of the reader's own
-    /// footer read would, if an earlier footer read that warmed the metadata
-    /// cache missed it.
-    #[must_use]
-    pub(crate) fn footer_cache_miss(mut self, miss: bool) -> Self {
-        self.footer_cache_miss = miss;
         self
     }
 
@@ -621,7 +609,7 @@ impl ParquetReaderBuilder {
         } else {
             self.page_index_policy
         };
-        let (sst_meta, mut cache_miss) = self
+        let sst_meta = self
             .read_parquet_metadata_with_footer(
                 &file_path,
                 file_size,
@@ -630,7 +618,6 @@ impl ParquetReaderBuilder {
                 footer.as_mut(),
             )
             .await?;
-        cache_miss |= self.footer_cache_miss;
         let mut parquet_meta = sst_meta.parquet_metadata();
         let mut parquet_metadata_size = sst_meta.parquet_metadata_size();
         let region_meta = sst_meta.region_metadata();
@@ -824,7 +811,7 @@ impl ParquetReaderBuilder {
                 || matches!(self.proven_rows, Some(ProvenRows::TimeTopK(_)))
                 || has_row_level_selection(&selection, &parquet_meta))
         {
-            let (sst_meta, page_index_cache_miss) = self
+            let sst_meta = self
                 .read_parquet_metadata_with_footer(
                     &file_path,
                     file_size,
@@ -835,7 +822,6 @@ impl ParquetReaderBuilder {
                 .await?;
             parquet_meta = sst_meta.parquet_metadata();
             parquet_metadata_size = sst_meta.parquet_metadata_size();
-            cache_miss |= page_index_cache_miss;
         }
 
         drop(footer);
@@ -859,10 +845,11 @@ impl ParquetReaderBuilder {
         } else {
             None
         };
-        let refill_on_metadata_miss = cache_miss && !selection.is_empty();
+        let refill_on_metadata_miss =
+            !selection.is_empty() && self.cache_strategy.downloads_in_background();
         #[cfg(feature = "enterprise")]
         let refill_on_metadata_miss = refill_on_metadata_miss && local_refill.is_none();
-        if refill_on_metadata_miss {
+        if refill_on_metadata_miss && self.file_handle.take_metadata_miss() {
             use crate::cache::file_cache::{FileType, IndexKey};
             let index_key = IndexKey::new(
                 self.file_handle.region_id(),
@@ -1080,12 +1067,6 @@ impl ParquetReaderBuilder {
     /// row group statistics. Uses the same metadata caches as scans and skips
     /// the page index unless `page_index_policy` asks for it.
     pub(crate) async fn read_statistics(&self) -> Result<Arc<CachedSstMeta>> {
-        Ok(self.read_statistics_with_miss().await?.0)
-    }
-
-    /// Like [Self::read_statistics], also returning whether the read missed
-    /// the metadata cache.
-    pub(crate) async fn read_statistics_with_miss(&self) -> Result<(Arc<CachedSstMeta>, bool)> {
         let file_path = self.file_handle.file_path(&self.table_dir, self.path_type);
         let file_size = self.file_handle.meta_ref().file_size;
         let mut metrics = MetadataCacheMetrics::default();
@@ -1094,14 +1075,13 @@ impl ParquetReaderBuilder {
     }
 
     /// Reads parquet metadata of specific file.
-    /// Returns (fused metadata, cache_miss_flag).
     pub(crate) async fn read_parquet_metadata(
         &self,
         file_path: &str,
         file_size: u64,
         cache_metrics: &mut MetadataCacheMetrics,
         page_index_policy: PageIndexPolicy,
-    ) -> Result<(Arc<CachedSstMeta>, bool)> {
+    ) -> Result<Arc<CachedSstMeta>> {
         self.read_parquet_metadata_with_footer(
             file_path,
             file_size,
@@ -1119,7 +1099,7 @@ impl ParquetReaderBuilder {
         cache_metrics: &mut MetadataCacheMetrics,
         page_index_policy: PageIndexPolicy,
         footer: Option<&mut FooterReads>,
-    ) -> Result<(Arc<CachedSstMeta>, bool)> {
+    ) -> Result<Arc<CachedSstMeta>> {
         let start = Instant::now();
         let _t = READ_STAGE_ELAPSED
             .with_label_values(&["read_parquet_metadata"])
@@ -1131,7 +1111,7 @@ impl ParquetReaderBuilder {
             .await;
         if let SstMetaObservation::Decoded(metadata) = observation {
             cache_metrics.metadata_load_cost += start.elapsed();
-            return Ok((metadata, false));
+            return Ok(metadata);
         }
 
         let mut loader_metrics = MetadataCacheMetrics::default();
@@ -1168,7 +1148,14 @@ impl ParquetReaderBuilder {
         cache_metrics.num_reads += loader_metrics.num_reads;
         cache_metrics.bytes_read += loader_metrics.bytes_read;
         cache_metrics.metadata_load_cost += start.elapsed();
-        result
+        // Index builds read with caches disabled, so their misses say nothing
+        // about the metadata cache.
+        if let Ok((_, true)) = &result
+            && !matches!(self.cache_strategy, CacheStrategy::Disabled)
+        {
+            self.file_handle.mark_metadata_miss();
+        }
+        result.map(|(metadata, _)| metadata)
     }
 
     async fn read_parquet_metadata_inner(
@@ -1566,7 +1553,9 @@ impl ParquetReaderBuilder {
         };
         for index_applier in appliers.iter().flatten() {
             // Filter out index requests incompatible with this SST.
-            let Some(requests) = index_applier.compatible_requests_for_sst(sst_metadata) else {
+            let Some(requests) = index_applier
+                .compatible_requests_for_sst(sst_metadata, self.file_handle.meta_ref())
+            else {
                 continue;
             };
             let predicate_key = PredicateKey::new_fulltext(requests.clone());
@@ -2182,10 +2171,67 @@ pub(crate) struct RowGroupBuildContext<'a> {
     /// Metrics for tracking fetch operations.
     pub(crate) fetch_metrics: Option<&'a ParquetFetchMetrics>,
     /// Bytes of the first read of the row group, read ahead of it.
-    pub(crate) prefetched: Option<PrefetchedRanges>,
+    pub(crate) prefetched: Option<FirstFetch>,
 }
 
 impl RowGroupReaderBuilder {
+    /// The reader schema only contains a dictionary when the stored field ID,
+    /// path and physical string type match the requested leaf. In particular,
+    /// a cast or a lookup in the JSON remainder must use the normal reader.
+    fn dictionary_leaf(&self, path: &[String]) -> Option<usize> {
+        let (name, segments) = path.split_first()?;
+        let schema = self.arrow_metadata.schema();
+        let root = schema.field_with_name(name).ok()?;
+        let leaf = super::json_leaf::resolve_leaf_field(root, segments)?;
+        if leaf.data_type() != &*datatypes::schema::STRING_DICTIONARY_TYPE {
+            return None;
+        }
+        let schema = self.parquet_meta.file_metadata().schema_descr();
+        let index = super::read_columns::find_leaf_index(schema, path)?;
+        // A fallback decoder must request exactly the chunk we probe.
+        (0..schema.num_columns())
+            .filter(|&i| self.projection.mask.leaf_included(i))
+            .eq([index])
+            .then_some(index)
+    }
+
+    pub(crate) async fn dictionary_counts(
+        &self,
+        row_group: usize,
+        path: &[String],
+        metrics: Option<&ParquetFetchMetrics>,
+        prefetched: &mut Option<FirstFetch>,
+    ) -> Result<Option<store_api::region_engine::DictionaryCounts>> {
+        if self.prefilter_builder.is_some()
+            || self.time_topk.is_some()
+            || !self.json2_rewrite_targets.is_empty()
+        {
+            return Ok(None);
+        }
+        let Some(index) = self.dictionary_leaf(path) else {
+            return Ok(None);
+        };
+        let group = self.parquet_meta.row_group(row_group);
+        self.range_fetcher(metrics)
+            .dictionary_counts(group.column(index), group.num_rows(), prefetched)
+            .await
+    }
+
+    fn range_fetcher(&self, fetch_metrics: Option<&ParquetFetchMetrics>) -> SstParquetRangeFetcher {
+        let range_fetcher = SstParquetRangeFetcher::new(
+            self.file_handle.file_id(),
+            self.file_path.clone(),
+            self.object_store.clone(),
+            self.cache_strategy.clone(),
+            fetch_metrics.cloned(),
+        )
+        .with_file_size(self.file_handle.meta_ref().file_size);
+        #[cfg(feature = "enterprise")]
+        let range_fetcher =
+            range_fetcher.with_remote_read(self.remote_read_target(), self.local_refill.clone());
+        range_fetcher.with_memory_tracker(self.memory_tracker.clone())
+    }
+
     /// Path of the file to read.
     pub(crate) fn file_path(&self) -> &str {
         &self.file_path
@@ -2562,23 +2608,11 @@ impl RowGroupReaderBuilder {
         row_selection: Option<RowSelection>,
         projection: ProjectionMask,
         fetch_metrics: Option<&ParquetFetchMetrics>,
-        prefetched: Option<PrefetchedRanges>,
+        prefetched: Option<FirstFetch>,
     ) -> Result<ProjectedRecordBatchStream> {
-        let range_fetcher = SstParquetRangeFetcher::new(
-            self.file_handle.file_id(),
-            self.file_path.clone(),
-            self.object_store.clone(),
-            self.cache_strategy.clone(),
-            fetch_metrics.cloned(),
-        )
-        .with_file_size(self.file_handle.meta_ref().file_size);
-        #[cfg(feature = "enterprise")]
-        let range_fetcher =
-            range_fetcher.with_remote_read(self.remote_read_target(), self.local_refill.clone());
-        let range_fetcher = range_fetcher
-            .with_memory_tracker(self.memory_tracker.clone())
+        let range_fetcher = self
+            .range_fetcher(fetch_metrics)
             .with_prefetched(prefetched);
-
         build_sst_parquet_record_batch_stream(
             self.arrow_metadata.clone(),
             row_group_idx,
@@ -3407,7 +3441,7 @@ mod tests {
         execute_prefilter,
     };
     use crate::sst::parquet::read_columns::{
-        ParquetReadColumn, ParquetReadColumns, find_json_leaf_index,
+        ParquetReadColumn, ParquetReadColumns, find_leaf_index,
     };
     use crate::sst::parquet::row_group::ParquetFetchMetrics;
     use crate::test_util::sst_util::{
@@ -3617,8 +3651,9 @@ mod tests {
                 .map(|(_, metrics)| metrics.num_reads)
                 .sum::<usize>()
         );
+        assert!(!handle.take_metadata_miss());
         for (result, metrics) in results {
-            assert!(!result.unwrap().1);
+            result.unwrap();
             assert_eq!(0, metrics.mem_cache_hit);
             assert_eq!(1, metrics.file_cache_hit);
             assert_eq!(0, metrics.cache_miss);
@@ -3713,6 +3748,7 @@ mod tests {
                                         None,
                                     )
                                     .await
+                                    .map(|(metadata, _)| metadata)
                             };
                             (result.unwrap(), metrics)
                         })
@@ -3735,21 +3771,19 @@ mod tests {
                     expected_reads,
                     results.iter().map(|(_, m)| m.num_reads).sum::<usize>()
                 );
-                for ((value, miss), request_metrics) in &results {
+                // Only the coalesced path marks the file; the baseline reads below it.
+                assert_eq!(coalesce, file_handle.take_metadata_miss());
+                for (value, request_metrics) in &results {
                     assert_eq!(1, request_metrics.cache_miss);
                     assert_eq!(0, request_metrics.mem_cache_hit);
                     assert_eq!(0, request_metrics.file_cache_hit);
-                    assert!(
-                        *miss,
-                        "each request must preserve background-download eligibility"
-                    );
                     assert_eq!(3, value.parquet_metadata().file_metadata().num_rows());
                     if coalesce {
-                        assert!(Arc::ptr_eq(value, &results[0].0.0));
+                        assert!(Arc::ptr_eq(value, &results[0].0));
                     }
                 }
                 let mut warm_metrics = MetadataCacheMetrics::default();
-                let (_, miss) = tokio::time::timeout(
+                tokio::time::timeout(
                     Duration::from_secs(5),
                     builder.read_parquet_metadata(
                         &file_path,
@@ -3761,7 +3795,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-                assert!(!miss);
+                assert!(!file_handle.take_metadata_miss());
                 assert_eq!(1, warm_metrics.mem_cache_hit);
                 assert_eq!(0, warm_metrics.cache_miss);
                 assert_eq!(0, warm_metrics.num_reads);
@@ -7236,7 +7270,7 @@ mod tests {
     }
 
     fn two_json_leaf_index(sst: &WrittenJsonLeafSst, path: &[&str]) -> usize {
-        find_json_leaf_index(
+        find_leaf_index(
             sst.parquet_meta.file_metadata().schema_descr(),
             &path
                 .iter()
@@ -8571,8 +8605,8 @@ mod tests {
         let prefilter = prefilter_builder.build(2);
         let parquet_schema = sst.parquet_meta.file_metadata().schema_descr();
         let projection = prefilter_read_projection(&prefilter, parquet_schema).unwrap();
-        let i_leaf = find_json_leaf_index(parquet_schema, &["j".into(), "i".into()]).unwrap();
-        let code_leaf = find_json_leaf_index(parquet_schema, &["j".into(), "code".into()]).unwrap();
+        let i_leaf = find_leaf_index(parquet_schema, &["j".into(), "i".into()]).unwrap();
+        let code_leaf = find_leaf_index(parquet_schema, &["j".into(), "code".into()]).unwrap();
         let remainder_leaf = (0..parquet_schema.num_columns())
             .find(|leaf| {
                 parquet_schema
@@ -8687,7 +8721,7 @@ mod tests {
         let prefilter = prefilter_builder.build(2);
         let parquet_schema = sst.parquet_meta.file_metadata().schema_descr();
         let projection = prefilter_read_projection(&prefilter, parquet_schema).unwrap();
-        let i_leaf = find_json_leaf_index(parquet_schema, &["j".into(), "i".into()]).unwrap();
+        let i_leaf = find_leaf_index(parquet_schema, &["j".into(), "i".into()]).unwrap();
         assert!(!projection.leaf_included(i_leaf));
 
         let mut reader = ParquetReader::new(Arc::new(context), selection)

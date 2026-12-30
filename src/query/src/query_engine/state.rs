@@ -121,6 +121,7 @@ pub struct QueryEngineState {
     runtime_env: Arc<RuntimeEnv>,
     catalog_manager: CatalogManagerRef,
     partition_rule_manager: Option<PartitionRuleManagerRef>,
+    pub(crate) dist_planner: Option<Arc<DistExtensionPlanner>>,
     dyn_filter_registry_manager: Arc<DynFilterRegistryManager>,
     function_state: Arc<FunctionState>,
     scalar_functions: Arc<RwLock<HashMap<String, ScalarFunctionFactory>>>,
@@ -387,6 +388,17 @@ impl QueryEngineState {
             }),
         );
 
+        let dist_planner = partition_rule_manager
+            .clone()
+            .zip(region_query_handler)
+            .map(|(partitions, handler)| {
+                Arc::new(DistExtensionPlanner::new(
+                    catalog_list.clone(),
+                    partitions,
+                    handler,
+                    options.enable_per_region_metrics,
+                ))
+            });
         let session_state = SessionStateBuilder::new()
             .with_config(session_config)
             .with_runtime_env(runtime_env.clone())
@@ -395,9 +407,7 @@ impl QueryEngineState {
             .with_serializer_registry(Arc::new(DefaultSerializer))
             .with_query_planner(Arc::new(DfQueryPlanner::new(
                 catalog_list.clone(),
-                partition_rule_manager.clone(),
-                region_query_handler.clone(),
-                options.enable_per_region_metrics,
+                dist_planner.clone(),
             )))
             .with_optimizer_rules(optimizer.rules)
             .with_physical_optimizer_rules(physical_optimizer.rules)
@@ -411,6 +421,7 @@ impl QueryEngineState {
             runtime_env,
             catalog_manager: catalog_list,
             partition_rule_manager,
+            dist_planner,
             dyn_filter_registry_manager: Arc::new(DynFilterRegistryManager::default()),
             function_state: Arc::new(FunctionState {
                 plugins: plugins.clone(),
@@ -929,9 +940,7 @@ fn inspect_query_extension(catalog_manager: &CatalogManagerRef) -> Option<Inform
 impl DfQueryPlanner {
     fn new(
         catalog_manager: CatalogManagerRef,
-        partition_rule_manager: Option<PartitionRuleManagerRef>,
-        region_query_handler: Option<RegionQueryHandlerRef>,
-        enable_per_region_metrics: bool,
+        dist_planner: Option<Arc<DistExtensionPlanner>>,
     ) -> Self {
         let mut planners: Vec<Arc<dyn ExtensionPlanner + Send + Sync>> = vec![
             Arc::new(PromExtensionPlanner),
@@ -941,15 +950,8 @@ impl DfQueryPlanner {
         if let Some(extension) = inspect_query_extension(&catalog_manager) {
             planners.push(Arc::new(SstManifestAggregatePlanner::new(extension)));
         }
-        if let (Some(region_query_handler), Some(partition_rule_manager)) =
-            (region_query_handler, partition_rule_manager)
-        {
-            planners.push(Arc::new(DistExtensionPlanner::new(
-                catalog_manager,
-                partition_rule_manager,
-                region_query_handler,
-                enable_per_region_metrics,
-            )));
+        if let Some(dist_planner) = dist_planner {
+            planners.push(dist_planner);
             planners.push(Arc::new(MergeSortExtensionPlanner {}));
         }
         Self {

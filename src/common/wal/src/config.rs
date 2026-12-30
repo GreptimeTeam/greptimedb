@@ -124,21 +124,6 @@ impl MetasrvWalConfig {
     }
 }
 
-impl From<MetasrvWalConfig> for DatanodeWalConfig {
-    fn from(config: MetasrvWalConfig) -> Self {
-        match config {
-            MetasrvWalConfig::RaftEngine => Self::RaftEngine(RaftEngineConfig::default()),
-            #[cfg(feature = "enterprise")]
-            MetasrvWalConfig::ObjectStore(config) => Self::ObjectStore(config),
-            MetasrvWalConfig::Kafka(config) => Self::Kafka(DatanodeKafkaConfig {
-                connection: config.connection,
-                kafka_topic: config.kafka_topic,
-                ..Default::default()
-            }),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -167,11 +152,7 @@ max_batch_bytes = "4MB"
         {
             let config: MetasrvWalConfig = toml::from_str(input).unwrap();
             let datanode: DatanodeWalConfig = toml::from_str(input).unwrap();
-            assert_eq!(
-                MetasrvWalConfig::try_from(datanode.clone()).unwrap(),
-                config
-            );
-            assert_eq!(DatanodeWalConfig::from(config.clone()), datanode);
+            assert_eq!(MetasrvWalConfig::try_from(datanode).unwrap(), config);
             assert!(!config.enable_active_wal_pruning());
             assert!(config.remote_wal_options().is_none());
             assert_eq!(

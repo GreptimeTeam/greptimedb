@@ -62,6 +62,7 @@ use crate::engine::object_store_wal_test::{
 };
 use crate::engine::pending_tail_test::set_pending_tails;
 use crate::manifest::action::{RegionEdit, RegionMetaAction, RegionMetaActionList};
+use crate::region::catchup::CatchupPreparation;
 use crate::region::{LeaderState, MitoRegionRef, RegionState};
 use crate::request::WorkerRequest;
 use crate::sst::location::region_dir_from_table_dir;
@@ -2109,8 +2110,7 @@ async fn test_catchup_again_failed_replay_keeps_rows(#[case] empty_replay: bool)
                 candidate_lease_id: Some(CANDIDATE_LEASE_ID),
                 ..Default::default()
             },
-            Some(WalEntryReceiver::new(entry_receiver, start_sender)),
-            None,
+            CatchupPreparation::SharedRead(WalEntryReceiver::new(entry_receiver, start_sender)),
         );
         // The replay reads no entry.
         entry_sender.send(WalDelivery::End).await.unwrap();

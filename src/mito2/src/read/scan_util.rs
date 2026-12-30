@@ -32,6 +32,7 @@ use futures::{Stream, StreamExt};
 use prometheus::IntGauge;
 use smallvec::SmallVec;
 use snafu::ResultExt;
+use store_api::region_engine::{DictionaryCountBatch, DictionaryCounts};
 use store_api::storage::{RegionId, SequenceRange, TimeSeriesRowSelector};
 
 use crate::cache::range_cache::RangeCacheMetricsReport;
@@ -57,6 +58,7 @@ use crate::sst::index::inverted_index::applier::InvertedIndexApplyMetrics;
 use crate::sst::parquet::file_range::{FileRange, PreFilterMode};
 use crate::sst::parquet::flat_format::{sequence_column_index, time_index_column_index};
 use crate::sst::parquet::json_align;
+use crate::sst::parquet::push_decoder::FirstFetch;
 use crate::sst::parquet::reader::{
     MetadataCacheMetrics, ReaderFilterMetrics, ReaderMetrics, TermFileMetrics,
 };
@@ -902,11 +904,48 @@ impl std::fmt::Debug for NarthexMetrics {
 
         f.write_str(r#","elapsed":"#)?;
         let mut elapsed = f.debug_map();
+        fmt_columnar_elapsed(
+            &mut elapsed,
+            "columnar_prepare_discovery_wall",
+            self.preparation.discovery_wall(),
+        );
         self.preparation.fmt_elapsed(&mut elapsed);
         self.series.fmt_elapsed(&mut elapsed);
         self.samples.fmt_elapsed(&mut elapsed);
         elapsed.finish()?;
         f.write_str("}")
+    }
+}
+
+/// Foreground reads initiated by one stream, including part metadata and aligned
+/// pages. Ranges and bytes count nonempty buffers returned to the reader, before
+/// reassembly. They exclude internal coalescing gaps, retries and background refills.
+/// Elapsed time sums individual fetches (including cache misses), which can overlap.
+#[derive(Default)]
+pub(crate) struct SourceIo {
+    pub(crate) write_cache_hit: u64,
+    pub(crate) write_cache_miss: u64,
+    pub(crate) write_cache: FetchIo,
+    pub(crate) shared_cache: FetchIo,
+    pub(crate) store: FetchIo,
+    pub(crate) page_hits: u64,
+    pub(crate) page_misses: u64,
+}
+
+/// Work served by one tier, measured at the range reader boundary.
+#[derive(Default)]
+pub(crate) struct FetchIo {
+    pub(crate) ranges: u64,
+    pub(crate) bytes: u64,
+    pub(crate) elapsed: Duration,
+}
+
+/// Cloned into page and metadata loaders only for verbose scans.
+pub(crate) type SourceIoRef = Arc<Mutex<SourceIo>>;
+
+fn fmt_columnar_elapsed(map: &mut std::fmt::DebugMap<'_, '_>, name: &str, elapsed: Duration) {
+    if !elapsed.is_zero() {
+        map.entry(&name, &format_args!(r#""{elapsed:?}""#));
     }
 }
 
@@ -917,6 +956,7 @@ macro_rules! columnar_metrics {
         counts: [$($count:ident),* $(,)?],
         bytes: [$($bytes:ident => $label:literal),* $(,)?],
         elapsed: [$($time:ident),* $(,)?],
+        $(io: $io:ident,)?
     }) => {
         #[doc = concat!("Accumulates Narthex ", stringify!($group), " measurements. Verbose output omits zeros.")]
         #[derive(Default)]
@@ -932,6 +972,7 @@ macro_rules! columnar_metrics {
                 $reporter {
                     data: Self::default(),
                     partition: metrics.filter(|m| m.explain_verbose()).cloned(),
+                    $($io: None,)?
                 }
             }
 
@@ -954,9 +995,7 @@ macro_rules! columnar_metrics {
             }
 
             fn fmt_elapsed(&self, map: &mut std::fmt::DebugMap<'_, '_>) {
-                $(if !self.$time.is_zero() {
-                    map.entry(&stringify!($time), &format_args!(r#""{:?}""#, self.$time));
-                })*
+                $(fmt_columnar_elapsed(map, stringify!($time), self.$time);)*
             }
         }
 
@@ -965,11 +1004,23 @@ macro_rules! columnar_metrics {
             /// Measurements accumulated by this reader.
             pub(crate) data: $name,
             partition: Option<PartitionMetrics>,
+            $($io: Option<SourceIoRef>,)?
         }
+
+        $(impl $reporter {
+            /// Allocates once for streams that actually open an instrumented reader.
+            pub(crate) fn $io(&mut self) -> Option<SourceIoRef> {
+                self.partition.as_ref()?;
+                Some(self.$io.get_or_insert_with(Default::default).clone())
+            }
+        })?
 
         impl Drop for $reporter {
             fn drop(&mut self) {
                 if let Some(partition) = &self.partition {
+                    $(if let Some(io) = &self.$io {
+                        self.data.add_io(&io.lock().unwrap());
+                    })?
                     partition.report_columnar(|totals| totals.$group.merge(&self.data));
                 }
                 self.data.observe();
@@ -1012,7 +1063,8 @@ columnar_metrics! {
             columnar_prepare_candidates,
             columnar_prepare_compile,
             columnar_prepare_coverage,
-            columnar_prepare_discovery_wall,
+            columnar_prepare_index_discovery_wall,
+            columnar_prepare_mem_discovery_wall,
             columnar_prepare_merge,
             columnar_prepare_residual,
             columnar_prepare_schema,
@@ -1023,6 +1075,10 @@ columnar_metrics! {
 }
 
 impl PreparationMetrics {
+    fn discovery_wall(&self) -> Duration {
+        self.columnar_prepare_index_discovery_wall + self.columnar_prepare_mem_discovery_wall
+    }
+
     fn observe(&self) {
         observe_count("prepare_executions", self.prepare_executions);
         observe_count(
@@ -1034,10 +1090,7 @@ impl PreparationMetrics {
             "columnar_prepare_acquire_wall",
             self.columnar_prepare_acquire_wall,
         );
-        observe_elapsed(
-            "columnar_prepare_discovery_wall",
-            self.columnar_prepare_discovery_wall,
-        );
+        observe_elapsed("columnar_prepare_discovery_wall", self.discovery_wall());
         observe_elapsed("columnar_prepare_wall", self.columnar_prepare_wall);
     }
 }
@@ -1045,6 +1098,13 @@ impl PreparationMetrics {
 columnar_metrics! {
     SeriesReadMetrics, SeriesReadReporter, series {
         counts: [
+            series_write_cache_hit,
+            series_write_cache_miss,
+            series_payload_cache_hits,
+            series_payload_cache_misses,
+            series_write_cache_ranges,
+            series_shared_cache_ranges,
+            series_store_ranges,
             series_block_projection,
             series_blocks_considered,
             series_blocks_read,
@@ -1059,6 +1119,9 @@ columnar_metrics! {
             series_time_pruned,
         ],
         bytes: [
+            series_write_cache_bytes => "series_write_cache",
+            series_shared_cache_bytes => "series_shared_cache",
+            series_store_bytes => "series_store",
             series_payload_fetched_bytes => "series_payload_fetched",
         ],
         elapsed: [
@@ -1067,11 +1130,31 @@ columnar_metrics! {
             columnar_series_filter,
             columnar_series_materialize,
             columnar_series_metadata_wall,
+            series_write_cache_fetch_elapsed,
+            series_shared_cache_fetch_elapsed,
+            series_store_fetch_elapsed,
         ],
+        io: source_io,
     }
 }
 
 impl SeriesReadMetrics {
+    fn add_io(&mut self, io: &SourceIo) {
+        self.series_write_cache_hit += io.write_cache_hit;
+        self.series_write_cache_miss += io.write_cache_miss;
+        self.series_payload_cache_hits += io.page_hits;
+        self.series_payload_cache_misses += io.page_misses;
+        self.series_write_cache_ranges += io.write_cache.ranges;
+        self.series_shared_cache_ranges += io.shared_cache.ranges;
+        self.series_store_ranges += io.store.ranges;
+        self.series_write_cache_bytes += io.write_cache.bytes;
+        self.series_write_cache_fetch_elapsed += io.write_cache.elapsed;
+        self.series_shared_cache_bytes += io.shared_cache.bytes;
+        self.series_shared_cache_fetch_elapsed += io.shared_cache.elapsed;
+        self.series_store_bytes += io.store.bytes;
+        self.series_store_fetch_elapsed += io.store.elapsed;
+    }
+
     fn observe(&self) {
         observe_count("series_rows_examined", self.series_rows_examined);
         observe_count("series_rows_output", self.series_rows_output);
@@ -1087,6 +1170,11 @@ impl SeriesReadMetrics {
 columnar_metrics! {
     SamplesReadMetrics, SamplesReadReporter, samples {
         counts: [
+            samples_write_cache_hit,
+            samples_write_cache_miss,
+            samples_write_cache_ranges,
+            samples_shared_cache_ranges,
+            samples_store_ranges,
             batches,
             blocks,
             column_ranges,
@@ -1104,6 +1192,9 @@ columnar_metrics! {
             shared_times_reused,
         ],
         bytes: [
+            samples_write_cache_bytes => "samples_write_cache",
+            samples_shared_cache_bytes => "samples_shared_cache",
+            samples_store_bytes => "samples_store",
             fetched_bytes => "fetched",
             ipc_group_read_bytes => "ipc_group_read",
             requested_bytes => "requested",
@@ -1121,11 +1212,29 @@ columnar_metrics! {
             samples_part_footer_read,
             samples_part_index_decode,
             samples_part_reader,
+            samples_write_cache_fetch_elapsed,
+            samples_shared_cache_fetch_elapsed,
+            samples_store_fetch_elapsed,
         ],
+        io: source_io,
     }
 }
 
 impl SamplesReadMetrics {
+    fn add_io(&mut self, io: &SourceIo) {
+        self.samples_write_cache_hit += io.write_cache_hit;
+        self.samples_write_cache_miss += io.write_cache_miss;
+        self.samples_write_cache_ranges += io.write_cache.ranges;
+        self.samples_shared_cache_ranges += io.shared_cache.ranges;
+        self.samples_store_ranges += io.store.ranges;
+        self.samples_write_cache_bytes += io.write_cache.bytes;
+        self.samples_write_cache_fetch_elapsed += io.write_cache.elapsed;
+        self.samples_shared_cache_bytes += io.shared_cache.bytes;
+        self.samples_shared_cache_fetch_elapsed += io.shared_cache.elapsed;
+        self.samples_store_bytes += io.store.bytes;
+        self.samples_store_fetch_elapsed += io.store.elapsed;
+    }
+
     fn observe(&self) {
         observe_count("decoded_rows", self.decoded_rows);
         observe_count("output_rows", self.output_rows);
@@ -1849,6 +1958,33 @@ impl FlatFileRanges {
         self.ranges.iter().any(FileRange::may_contain_delete)
     }
 
+    /// Count eligible groups and project fallback rows through the ordinary mapper.
+    pub(crate) fn into_dictionary_stream<'a>(
+        self,
+        ctx: &'a StreamContext,
+        metrics: &'a PartitionMetrics,
+        path: &'a [String],
+    ) -> impl Stream<Item = Result<DictionaryCountBatch>> + 'a {
+        try_stream! {
+            let mut scan = FileRangeScan::new(self, ctx, metrics);
+            while let Some((range, mut first)) = scan.next_range() {
+                if let Some(counts) = scan.try_count(&range, path, &mut first).await? {
+                    yield DictionaryCountBatch::Counts(counts);
+                    continue;
+                }
+                for await batch in scan.rows(&range, first, ctx.input.append_mode) {
+                    let batch = batch?;
+                    let start = Instant::now();
+                    let rows = ctx.input.mapper.convert(&batch, &ctx.input.cache_strategy)
+                        .context(crate::error::RecordBatchSnafu)?;
+                    metrics.inc_convert_batch_cost(start.elapsed());
+                    yield DictionaryCountBatch::Rows(rows.into_df_record_batch());
+                }
+            }
+            scan.finish();
+        }
+    }
+
     /// Reads the ranges. `pre_merge_last_row` allows a `LastRow { after_merge: false }`
     /// selector to pick the last row of each series in a row group before the merge.
     pub(crate) fn into_stream(
@@ -1857,14 +1993,15 @@ impl FlatFileRanges {
         part_metrics: PartitionMetrics,
         pre_merge_last_row: bool,
     ) -> BoxedRecordBatchStream {
-        Box::pin(build_flat_file_range_scan_stream(
-            stream_ctx,
-            part_metrics,
-            self.read_type,
-            self.ranges,
-            self.per_file_metrics,
-            pre_merge_last_row,
-        ))
+        Box::pin(try_stream! {
+            let mut scan = FileRangeScan::new(self, &stream_ctx, &part_metrics);
+            while let Some((range, first)) = scan.next_range() {
+                for await batch in scan.rows(&range, first, pre_merge_last_row) {
+                    yield batch?;
+                }
+            }
+            scan.finish();
+        })
     }
 }
 
@@ -2004,43 +2141,110 @@ pub(crate) async fn next_aligned_file_batch(
     Ok(None)
 }
 
-/// Build the stream of scanning the input [`FileRange`]s using flat reader that returns RecordBatch.
-#[tracing::instrument(
-    skip_all,
-    fields(read_type = read_type, range_count = ranges.len())
-)]
+/// Scans flat file ranges as Arrow record batches.
 pub fn build_flat_file_range_scan_stream(
     stream_ctx: Arc<StreamContext>,
     part_metrics: PartitionMetrics,
     read_type: &'static str,
     ranges: SmallVec<[FileRange; 2]>,
-    mut per_file_metrics: Option<HashMap<RegionFileId, FileScanMetrics>>,
+    per_file_metrics: Option<HashMap<RegionFileId, FileScanMetrics>>,
     pre_merge_last_row: bool,
 ) -> impl Stream<Item = Result<RecordBatch>> {
-    Box::pin(try_stream! {
-        let fetch_metrics = if part_metrics.explain_verbose() {
-            Some(Arc::new(ParquetFetchMetrics::default()))
-        } else {
-            None
-        };
-        let reader_metrics = &mut ReaderMetrics {
-            fetch_metrics: fetch_metrics.clone(),
+    FlatFileRanges {
+        ranges,
+        read_type,
+        per_file_metrics,
+    }
+    .into_stream(stream_ctx, part_metrics, pre_merge_last_row)
+}
+
+/// Read-ahead and metrics shared by all row groups in one file scan.
+struct FileRangeScan<'a> {
+    ctx: &'a StreamContext,
+    metrics: &'a PartitionMetrics,
+    ranges: smallvec::IntoIter<[FileRange; 2]>,
+    read_type: &'static str,
+    per_file_metrics: Option<HashMap<RegionFileId, FileScanMetrics>>,
+    next: usize,
+    ahead: Option<ReadAhead>,
+    reader: ReaderMetrics,
+}
+
+impl<'a> FileRangeScan<'a> {
+    #[tracing::instrument(skip_all, fields(read_type = files.read_type, range_count = files.ranges.len()))]
+    fn new(files: FlatFileRanges, ctx: &'a StreamContext, metrics: &'a PartitionMetrics) -> Self {
+        let ahead =
+            (files.ranges.len() > 1 && read_ahead_enabled(&ctx.input)).then(ReadAhead::default);
+        let reader = ReaderMetrics {
+            fetch_metrics: metrics
+                .explain_verbose()
+                .then(|| Arc::new(ParquetFetchMetrics::default())),
             ..Default::default()
         };
-        let mut ranges = ranges;
-        let mut read_ahead = (ranges.len() > 1 && read_ahead_enabled(&stream_ctx.input))
-            .then(ReadAhead::default);
-        for i in 0..ranges.len() {
-            let mut prefetched = ranges[i].take_prefetched();
-            if let Some(read_ahead) = read_ahead.as_mut() {
-                prefetched = read_ahead.take(i as u64).or(prefetched);
-                for (j, next) in ranges.iter().enumerate().skip(i + 1).take(MAX_ROW_GROUPS) {
-                    if !read_ahead.try_read(j as u64, next) {
-                        break;
-                    }
+        Self {
+            ctx,
+            metrics,
+            ranges: files.ranges.into_iter(),
+            read_type: files.read_type,
+            per_file_metrics: files.per_file_metrics,
+            next: 0,
+            ahead,
+            reader,
+        }
+    }
+
+    fn next_range(&mut self) -> Option<(FileRange, Option<FirstFetch>)> {
+        let i = self.next;
+        let mut range = self.ranges.next()?;
+        self.next += 1;
+        let mut prefetched = range.take_prefetched();
+        if let Some(ahead) = &mut self.ahead {
+            prefetched = ahead.take(i as u64).or(prefetched);
+            for (offset, next) in self
+                .ranges
+                .as_slice()
+                .iter()
+                .take(MAX_ROW_GROUPS)
+                .enumerate()
+            {
+                if !ahead.try_read((self.next + offset) as u64, next) {
+                    break;
                 }
             }
-            let range = &ranges[i];
+        }
+        Some((range, prefetched.map(FirstFetch::Ahead)))
+    }
+
+    /// On a miss, `first` carries the probe's bytes and reservation into `rows`.
+    async fn try_count(
+        &mut self,
+        range: &FileRange,
+        path: &[String],
+        first: &mut Option<FirstFetch>,
+    ) -> Result<Option<DictionaryCounts>> {
+        let start = Instant::now();
+        let counts = range
+            .dictionary_counts(path, self.reader.fetch_metrics.as_deref(), first)
+            .await?;
+        let elapsed = start.elapsed();
+        self.reader.scan_cost += elapsed;
+        if let Some(counts) = &counts {
+            let rows = counts.iter().map(|(_, n)| *n as usize).sum::<usize>();
+            self.reader.num_rows += rows;
+            self.reader.num_batches += 1;
+            self.record_range(range, rows, Duration::ZERO, elapsed);
+        }
+        Ok(counts)
+    }
+
+    fn rows(
+        &mut self,
+        range: &FileRange,
+        prefetched: Option<FirstFetch>,
+        pre_merge_last_row: bool,
+    ) -> impl Stream<Item = Result<RecordBatch>> {
+        let stream_ctx = self.ctx;
+        try_stream! {
             let build_reader_start = Instant::now();
             let Some(mut reader) = range
                 .flat_reader_with_prefetched(
@@ -2052,15 +2256,15 @@ pub fn build_flat_file_range_scan_stream(
                         }
                         _ => None,
                     },
-                    fetch_metrics.as_deref(),
+                    self.reader.fetch_metrics.as_deref(),
                     prefetched,
                 )
                 .await?
             else {
-                continue;
+                return;
             };
             let build_cost = build_reader_start.elapsed();
-            part_metrics.inc_build_reader_cost(build_cost);
+            self.metrics.inc_build_reader_cost(build_cost);
 
             let file_sequence_trusted = range
                 .file_handle()
@@ -2071,29 +2275,27 @@ pub fn build_flat_file_range_scan_stream(
             ).await? {
                 yield batch;
             }
-
             let prune_metrics = reader.metrics();
-
-            // Update per-file metrics if tracking is enabled
-            if let Some(file_metrics_map) = per_file_metrics.as_mut() {
-                let file_id = range.file_handle().file_id();
-                let file_metrics = file_metrics_map
-                    .entry(file_id)
-                    .or_insert_with(FileScanMetrics::default);
-
-                file_metrics.num_ranges += 1;
-                file_metrics.num_rows += prune_metrics.num_rows;
-                file_metrics.build_reader_cost += build_cost;
-                file_metrics.scan_cost += prune_metrics.scan_cost;
-            }
-
-            reader_metrics.merge_from(&prune_metrics);
+            self.record_range(range, prune_metrics.num_rows, build_cost, prune_metrics.scan_cost);
+            self.reader.merge_from(&prune_metrics);
         }
+    }
 
-        // Reports metrics.
-        reader_metrics.observe_rows(read_type);
-        part_metrics.merge_reader_metrics(reader_metrics, per_file_metrics.as_ref());
-    })
+    fn record_range(&mut self, range: &FileRange, rows: usize, build: Duration, scan: Duration) {
+        if let Some(files) = &mut self.per_file_metrics {
+            let file = files.entry(range.file_handle().file_id()).or_default();
+            file.num_ranges += 1;
+            file.num_rows += rows;
+            file.build_reader_cost += build;
+            file.scan_cost += scan;
+        }
+    }
+
+    fn finish(self) {
+        self.reader.observe_rows(self.read_type);
+        self.metrics
+            .merge_reader_metrics(&self.reader, self.per_file_metrics.as_ref());
+    }
 }
 
 /// Build the stream of scanning the extension range in flat format denoted by the [`RowGroupIndex`].

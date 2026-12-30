@@ -337,12 +337,7 @@ impl<S> RegionWorkerLoop<S> {
 
     /// Schedule compaction for the region if necessary.
     pub(crate) async fn schedule_compaction(&mut self, region: &MitoRegionRef) {
-        if self.request_queue.has_drop(region.region_id)
-            || !self
-                .regions
-                .get_region(region.region_id)
-                .is_some_and(|current| std::sync::Arc::ptr_eq(&current, region))
-        {
+        if self.request_queue.has_drop(region.region_id) || !self.regions.is_registered(region) {
             return;
         }
         if region.in_staging_session() || region.is_enter_staging() || region.is_truncating() {

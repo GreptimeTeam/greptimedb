@@ -1182,19 +1182,7 @@ mod test {
             unreachable!();
         };
         scan.filters = filters;
-        LogicalPlan::Extension(Extension {
-            node: Arc::new(InstantManipulate::new(
-                1000,
-                1000,
-                1000,
-                1000,
-                0,
-                "ts".to_string(),
-                vec![],
-                Some("v0".to_string()),
-                LogicalPlan::TableScan(scan),
-            )),
-        })
+        instant_over(1000, LogicalPlan::TableScan(scan))
     }
 
     fn scan_plan(provider: Arc<DummyTableProvider>, table_name: &str) -> LogicalPlan {
@@ -1290,10 +1278,15 @@ mod test {
     }
 
     fn single_evaluation(input: LogicalPlan) -> LogicalPlan {
+        instant_over(1000, input)
+    }
+
+    /// Instant evaluation of `input` from 1000 to `end` with a 1000 ms step and lookback.
+    fn instant_over(end: i64, input: LogicalPlan) -> LogicalPlan {
         LogicalPlan::Extension(Extension {
             node: Arc::new(InstantManipulate::new(
                 1000,
-                1000,
+                end,
                 1000,
                 1000,
                 0,
@@ -1320,19 +1313,7 @@ mod test {
             .unwrap()
             .build()
             .unwrap();
-        LogicalPlan::Extension(Extension {
-            node: Arc::new(InstantManipulate::new(
-                1000,
-                outer_end,
-                1000,
-                1000,
-                0,
-                "ts".to_string(),
-                vec![],
-                Some("v0".to_string()),
-                input,
-            )),
-        })
+        instant_over(outer_end, input)
     }
 
     fn instant_plan_named(
@@ -1348,19 +1329,7 @@ mod test {
         .unwrap()
         .build()
         .unwrap();
-        LogicalPlan::Extension(Extension {
-            node: Arc::new(InstantManipulate::new(
-                1000,
-                end,
-                1000,
-                1000,
-                0,
-                "ts".to_string(),
-                vec![],
-                Some("v0".to_string()),
-                input,
-            )),
-        })
+        instant_over(end, input)
     }
     use crate::optimizer::test_util::{
         MetaRegionEngine, mock_table_provider, mock_table_provider_with_tsid,
@@ -1646,8 +1615,7 @@ mod test {
             .build()
             .unwrap(),
         ] {
-            let rewritten = ScanHintRule
-                .rewrite(single_evaluation(input), &OptimizerContext::default())
+            let rewritten = ScanHintRule::optimize(single_evaluation(input))
                 .unwrap()
                 .data;
             selectors.push(scan_requests(&rewritten)[0].series_row_selector);
@@ -1693,8 +1661,7 @@ mod test {
                 divide,
             )),
         });
-        let rewritten = ScanHintRule
-            .rewrite(single_evaluation(normalize), &OptimizerContext::default())
+        let rewritten = ScanHintRule::optimize(single_evaluation(normalize))
             .unwrap()
             .data;
 
@@ -1716,8 +1683,7 @@ mod test {
                 scan_plan(provider, "t"),
             )),
         });
-        let rewritten = ScanHintRule
-            .rewrite(single_evaluation(normalize), &OptimizerContext::default())
+        let rewritten = ScanHintRule::optimize(single_evaluation(normalize))
             .unwrap()
             .data;
 
@@ -1807,8 +1773,7 @@ mod test {
         });
 
         for (plan, scan_count) in [(window, 1), (join, 2), (nonlast_aggregate, 1), (range, 1)] {
-            let rewritten = ScanHintRule
-                .rewrite(single_evaluation(plan), &OptimizerContext::default())
+            let rewritten = ScanHintRule::optimize(single_evaluation(plan))
                 .unwrap()
                 .data;
             assert_eq!(
@@ -1824,19 +1789,14 @@ mod test {
     #[test]
     fn last_value_null_treatment_controls_selector() {
         let provider = Arc::new(mock_table_provider(RegionId::new(1, 1)));
-        let context = OptimizerContext::default();
 
         for treatment in [None, Some(NullTreatment::RespectNulls)] {
-            let rewritten = ScanHintRule
-                .rewrite(
-                    last_value_aggregate_with_null_treatments(
-                        scan_plan(provider.clone(), "t"),
-                        [treatment, treatment],
-                    ),
-                    &context,
-                )
-                .unwrap()
-                .data;
+            let rewritten = ScanHintRule::optimize(last_value_aggregate_with_null_treatments(
+                scan_plan(provider.clone(), "t"),
+                [treatment, treatment],
+            ))
+            .unwrap()
+            .data;
             assert_eq!(
                 scan_requests(&rewritten)[0].series_row_selector,
                 Some(TimeSeriesRowSelector::LastRow { after_merge: false })
@@ -1845,29 +1805,23 @@ mod test {
 
         // One IGNORE NULLS member prevents the shared scan selector for every
         // aggregate in the group, including the member that respects nulls.
-        let rewritten = ScanHintRule
-            .rewrite(
-                last_value_aggregate_with_null_treatments(
-                    scan_plan(provider, "t"),
-                    [None, Some(NullTreatment::IgnoreNulls)],
-                ),
-                &context,
-            )
-            .unwrap()
-            .data;
+        let rewritten = ScanHintRule::optimize(last_value_aggregate_with_null_treatments(
+            scan_plan(provider, "t"),
+            [None, Some(NullTreatment::IgnoreNulls)],
+        ))
+        .unwrap()
+        .data;
         assert_eq!(scan_requests(&rewritten)[0].series_row_selector, None);
     }
 
     #[test]
     fn single_evaluation_last_value_aggregate_keeps_legacy_selector() {
         let provider = Arc::new(mock_table_provider(RegionId::new(1, 1)));
-        let rewritten = ScanHintRule
-            .rewrite(
-                single_evaluation(last_value_aggregate(scan_plan(provider, "t"))),
-                &OptimizerContext::default(),
-            )
-            .unwrap()
-            .data;
+        let rewritten = ScanHintRule::optimize(single_evaluation(last_value_aggregate(scan_plan(
+            provider, "t",
+        ))))
+        .unwrap()
+        .data;
 
         assert_eq!(
             scan_requests(&rewritten)[0].series_row_selector,
@@ -1892,8 +1846,7 @@ mod test {
             .unwrap()
             .build()
             .unwrap();
-        let rewritten = ScanHintRule
-            .rewrite(single_evaluation(input), &OptimizerContext::default())
+        let rewritten = ScanHintRule::optimize(single_evaluation(input))
             .unwrap()
             .data;
 
@@ -1913,13 +1866,10 @@ mod test {
                 RegionId::new(1, 1),
                 timestamp_type.clone(),
             ));
-            let direct = ScanHintRule
-                .rewrite(
-                    single_evaluation(scan_plan(direct_provider, "direct")),
-                    &OptimizerContext::default(),
-                )
-                .unwrap()
-                .data;
+            let direct =
+                ScanHintRule::optimize(single_evaluation(scan_plan(direct_provider, "direct")))
+                    .unwrap()
+                    .data;
             assert_eq!(
                 scan_requests(&direct)[0].series_row_selector,
                 Some(TimeSeriesRowSelector::LastRow { after_merge: true })
@@ -1934,8 +1884,7 @@ mod test {
                 .unwrap()
                 .build()
                 .unwrap();
-            let projected = ScanHintRule
-                .rewrite(single_evaluation(projection), &OptimizerContext::default())
+            let projected = ScanHintRule::optimize(single_evaluation(projection))
                 .unwrap()
                 .data;
             assert_eq!(
@@ -1966,8 +1915,7 @@ mod test {
                 .unwrap()
                 .build()
                 .unwrap();
-            let rewritten = ScanHintRule
-                .rewrite(single_evaluation(input), &OptimizerContext::default())
+            let rewritten = ScanHintRule::optimize(single_evaluation(input))
                 .unwrap()
                 .data;
 
@@ -2048,8 +1996,7 @@ mod test {
                 .unwrap()
                 .build()
                 .unwrap();
-            let rewritten = ScanHintRule
-                .rewrite(single_evaluation(input), &OptimizerContext::default())
+            let rewritten = ScanHintRule::optimize(single_evaluation(input))
                 .unwrap()
                 .data;
 
@@ -2061,30 +2008,11 @@ mod test {
     fn range_evaluation_does_not_set_last_row() {
         let provider = Arc::new(mock_table_provider(RegionId::new(1, 1)));
         let plan = instant_plan(provider.clone(), 2000);
-        let rewritten = ScanHintRule
-            .rewrite(plan, &OptimizerContext::default())
-            .unwrap()
-            .data;
+        let rewritten = ScanHintRule::optimize(plan).unwrap().data;
 
         assert_eq!(scan_requests(&rewritten)[0].series_row_selector, None);
 
         assert_eq!(provider.scan_request().series_row_selector, None);
-    }
-
-    #[test]
-    fn residual_field_filter_does_not_set_last_row() {
-        let provider = Arc::new(mock_table_provider(RegionId::new(1, 1)));
-        let input = LogicalPlanBuilder::from(scan_plan(provider, "t"))
-            .filter(col("v0").gt(lit(1.0_f64)))
-            .unwrap()
-            .build()
-            .unwrap();
-        let rewritten = ScanHintRule
-            .rewrite(single_evaluation(input), &OptimizerContext::default())
-            .unwrap()
-            .data;
-
-        assert_eq!(scan_requests(&rewritten)[0].series_row_selector, None);
     }
 
     #[test]
@@ -2095,10 +2023,7 @@ mod test {
             .unwrap()
             .build()
             .unwrap();
-        let rewritten = ScanHintRule
-            .rewrite(plan, &OptimizerContext::default())
-            .unwrap()
-            .data;
+        let rewritten = ScanHintRule::optimize(plan).unwrap().data;
 
         assert_eq!(
             scan_requests(&rewritten)[0].series_row_selector,
@@ -2131,10 +2056,7 @@ mod test {
                     .build()
                     .unwrap()
             };
-            let rewritten = ScanHintRule
-                .rewrite(union, &OptimizerContext::default())
-                .unwrap()
-                .data;
+            let rewritten = ScanHintRule::optimize(union).unwrap().data;
             let requests = scan_requests_with_names(&rewritten)
                 .into_iter()
                 .collect::<HashMap<_, _>>();
@@ -2156,8 +2078,7 @@ mod test {
             .unwrap()
             .build()
             .unwrap();
-        let rewritten = ScanHintRule
-            .rewrite(single_evaluation(union), &OptimizerContext::default())
+        let rewritten = ScanHintRule::optimize(single_evaluation(union))
             .unwrap()
             .data;
 
@@ -2182,8 +2103,7 @@ mod test {
                 .unwrap()
                 .build()
                 .unwrap();
-            let rewritten = ScanHintRule
-                .rewrite(single_evaluation(input), &OptimizerContext::default())
+            let rewritten = ScanHintRule::optimize(single_evaluation(input))
                 .unwrap()
                 .data;
 
@@ -2199,8 +2119,7 @@ mod test {
             .unwrap()
             .build()
             .unwrap();
-        let rewritten = ScanHintRule
-            .rewrite(single_evaluation(filtered), &OptimizerContext::default())
+        let rewritten = ScanHintRule::optimize(single_evaluation(filtered))
             .unwrap()
             .data;
 
@@ -2211,82 +2130,30 @@ mod test {
     }
 
     #[test]
-    fn single_evaluation_with_tag_filter_sets_last_row() {
-        let provider = Arc::new(mock_table_provider(RegionId::new(1, 1)));
-        let plan = instant_plan_with_filters(provider, vec![col("k0").eq(lit("tag"))]);
-        let rewritten = ScanHintRule
-            .rewrite(plan, &OptimizerContext::default())
-            .unwrap()
-            .data;
+    fn single_evaluation_scan_filters_decide_last_row() {
+        let last_row = Some(TimeSeriesRowSelector::LastRow { after_merge: true });
+        let cases = [
+            (col("k0").eq(lit("tag")), last_row),
+            (col("ts").gt_eq(lit(1_i64)), last_row),
+            (
+                Expr::Cast(Cast::new(Box::new(col("ts")), DataType::Int64)).gt(lit(1_i64)),
+                None,
+            ),
+            (col("ts").gt(col("k0")), None),
+            (col("v0").gt(lit(1.0_f64)), None),
+            (col("unknown").eq(lit(1_i64)), None),
+        ];
+        for (filter, expected) in cases {
+            let provider = Arc::new(mock_table_provider(RegionId::new(1, 1)));
+            let plan = instant_plan_with_filters(provider, vec![filter.clone()]);
+            let rewritten = ScanHintRule::optimize(plan).unwrap().data;
 
-        assert_eq!(
-            scan_requests(&rewritten)[0].series_row_selector,
-            Some(TimeSeriesRowSelector::LastRow { after_merge: true })
-        );
-    }
-
-    #[test]
-    fn single_evaluation_with_timestamp_filter_sets_last_row() {
-        let provider = Arc::new(mock_table_provider(RegionId::new(1, 1)));
-        let plan = instant_plan_with_filters(provider, vec![col("ts").gt_eq(lit(1_i64))]);
-        let rewritten = ScanHintRule
-            .rewrite(plan, &OptimizerContext::default())
-            .unwrap()
-            .data;
-
-        assert_eq!(
-            scan_requests(&rewritten)[0].series_row_selector,
-            Some(TimeSeriesRowSelector::LastRow { after_merge: true })
-        );
-    }
-
-    #[test]
-    fn single_evaluation_with_cast_timestamp_filter_does_not_set_last_row() {
-        let provider = Arc::new(mock_table_provider(RegionId::new(1, 1)));
-        let filter = Expr::Cast(Cast::new(Box::new(col("ts")), DataType::Int64)).gt(lit(1_i64));
-        let plan = instant_plan_with_filters(provider, vec![filter]);
-        let rewritten = ScanHintRule
-            .rewrite(plan, &OptimizerContext::default())
-            .unwrap()
-            .data;
-
-        assert_eq!(scan_requests(&rewritten)[0].series_row_selector, None);
-    }
-
-    #[test]
-    fn single_evaluation_with_multi_column_timestamp_filter_does_not_set_last_row() {
-        let provider = Arc::new(mock_table_provider(RegionId::new(1, 1)));
-        let plan = instant_plan_with_filters(provider, vec![col("ts").gt(col("k0"))]);
-        let rewritten = ScanHintRule
-            .rewrite(plan, &OptimizerContext::default())
-            .unwrap()
-            .data;
-
-        assert_eq!(scan_requests(&rewritten)[0].series_row_selector, None);
-    }
-
-    #[test]
-    fn single_evaluation_with_field_filter_does_not_set_last_row() {
-        let provider = Arc::new(mock_table_provider(RegionId::new(1, 1)));
-        let plan = instant_plan_with_filters(provider, vec![col("v0").gt(lit(1.0_f64))]);
-        let rewritten = ScanHintRule
-            .rewrite(plan, &OptimizerContext::default())
-            .unwrap()
-            .data;
-
-        assert_eq!(scan_requests(&rewritten)[0].series_row_selector, None);
-    }
-
-    #[test]
-    fn single_evaluation_with_unknown_filter_does_not_set_last_row() {
-        let provider = Arc::new(mock_table_provider(RegionId::new(1, 1)));
-        let plan = instant_plan_with_filters(provider, vec![col("unknown").eq(lit(1_i64))]);
-        let rewritten = ScanHintRule
-            .rewrite(plan, &OptimizerContext::default())
-            .unwrap()
-            .data;
-
-        assert_eq!(scan_requests(&rewritten)[0].series_row_selector, None);
+            assert_eq!(
+                scan_requests(&rewritten)[0].series_row_selector,
+                expected,
+                "{filter}"
+            );
+        }
     }
 
     #[test]
@@ -2298,10 +2165,7 @@ mod test {
             instant_plan_named(inner_provider, "inner", 2000),
             1000,
         );
-        let rewritten = ScanHintRule
-            .rewrite(plan, &OptimizerContext::default())
-            .unwrap()
-            .data;
+        let rewritten = ScanHintRule::optimize(plan).unwrap().data;
 
         let requests = scan_requests_with_names(&rewritten)
             .into_iter()
@@ -2319,10 +2183,7 @@ mod test {
             instant_plan_named(inner_provider, "inner", 1000),
             1000,
         );
-        let rewritten = ScanHintRule
-            .rewrite(plan, &OptimizerContext::default())
-            .unwrap()
-            .data;
+        let rewritten = ScanHintRule::optimize(plan).unwrap().data;
 
         let requests = scan_requests_with_names(&rewritten)
             .into_iter()
@@ -2338,23 +2199,8 @@ mod test {
     fn nested_single_outer_range_inner_does_not_set_inner_last_row() {
         let provider = Arc::new(mock_table_provider(RegionId::new(1, 1)));
         let plan = instant_plan_named(provider.clone(), "nested", 2000);
-        let plan = LogicalPlan::Extension(Extension {
-            node: Arc::new(InstantManipulate::new(
-                1000,
-                1000,
-                1000,
-                1000,
-                0,
-                "ts".to_string(),
-                vec![],
-                Some("v0".to_string()),
-                plan,
-            )),
-        });
-        let rewritten = ScanHintRule
-            .rewrite(plan, &OptimizerContext::default())
-            .unwrap()
-            .data;
+        let plan = instant_over(1000, plan);
+        let rewritten = ScanHintRule::optimize(plan).unwrap().data;
         assert_eq!(scan_requests(&rewritten)[0].series_row_selector, None);
         assert_eq!(provider.scan_request().series_row_selector, None);
     }
@@ -2363,23 +2209,8 @@ mod test {
     fn nested_range_outer_single_inner_sets_inner_last_row() {
         let provider = Arc::new(mock_table_provider(RegionId::new(1, 1)));
         let plan = instant_plan_named(provider.clone(), "nested", 1000);
-        let plan = LogicalPlan::Extension(Extension {
-            node: Arc::new(InstantManipulate::new(
-                1000,
-                2000,
-                1000,
-                1000,
-                0,
-                "ts".to_string(),
-                vec![],
-                Some("v0".to_string()),
-                plan,
-            )),
-        });
-        let rewritten = ScanHintRule
-            .rewrite(plan, &OptimizerContext::default())
-            .unwrap()
-            .data;
+        let plan = instant_over(2000, plan);
+        let rewritten = ScanHintRule::optimize(plan).unwrap().data;
         assert_eq!(
             scan_requests(&rewritten)[0].series_row_selector,
             Some(TimeSeriesRowSelector::LastRow { after_merge: true })
@@ -2394,10 +2225,7 @@ mod test {
             .unwrap()
             .build()
             .unwrap();
-        let rewritten = ScanHintRule
-            .rewrite(plan, &OptimizerContext::default())
-            .unwrap()
-            .data;
+        let rewritten = ScanHintRule::optimize(plan).unwrap().data;
         let requests = scan_requests(&rewritten);
 
         assert_eq!(requests.len(), 2);
@@ -2422,8 +2250,7 @@ mod test {
             .build()
             .unwrap();
 
-        let context = OptimizerContext::default();
-        let rewritten = ScanHintRule.rewrite(plan, &context).unwrap().data;
+        let rewritten = ScanHintRule::optimize(plan).unwrap().data;
 
         // should read the first (with `.sort(true, false)`) sort option
         let scan_req = scan_requests(&rewritten)[0].clone();
@@ -2444,8 +2271,7 @@ mod test {
         let provider = Arc::new(mock_table_provider(RegionId::new(1, 1)));
         let plan = last_value_aggregate(scan_plan(provider.clone(), "t"));
 
-        let context = OptimizerContext::default();
-        let rewritten = ScanHintRule.rewrite(plan, &context).unwrap().data;
+        let rewritten = ScanHintRule::optimize(plan).unwrap().data;
 
         let scan_req = scan_requests(&rewritten)[0].clone();
         assert_eq!(
@@ -2468,8 +2294,7 @@ mod test {
             .build()
             .unwrap();
 
-        let context = OptimizerContext::default();
-        let rewritten = ScanHintRule.rewrite(plan, &context).unwrap().data;
+        let rewritten = ScanHintRule::optimize(plan).unwrap().data;
 
         let scan_req = scan_requests(&rewritten)[0].clone();
         assert_eq!(
@@ -2547,10 +2372,7 @@ mod test {
         let provider = Arc::new(mock_table_provider(RegionId::new(1, 1)));
         let plan = fused_series(scan_plan(provider.clone(), "t"));
 
-        let rewritten = ScanHintRule
-            .rewrite(plan, &OptimizerContext::default())
-            .unwrap()
-            .data;
+        let rewritten = ScanHintRule::optimize(plan).unwrap().data;
 
         assert_eq!(
             scan_requests(&rewritten)[0].distribution,
@@ -2566,10 +2388,7 @@ mod test {
         let provider = Arc::new(mock_table_provider(RegionId::new(1, 1)));
         let plan = scan_plan(provider.clone(), "t");
 
-        let rewritten = ScanHintRule
-            .rewrite(plan, &OptimizerContext::default())
-            .unwrap()
-            .data;
+        let rewritten = ScanHintRule::optimize(plan).unwrap().data;
 
         assert_eq!(scan_requests(&rewritten)[0].distribution, None);
         assert_eq!(provider.scan_request().distribution, None);
@@ -2588,10 +2407,7 @@ mod test {
             .unwrap();
         let plan = fused_series(input);
 
-        let rewritten = ScanHintRule
-            .rewrite(plan, &OptimizerContext::default())
-            .unwrap()
-            .data;
+        let rewritten = ScanHintRule::optimize(plan).unwrap().data;
 
         assert_eq!(scan_requests(&rewritten)[0].distribution, None);
     }
@@ -2798,10 +2614,7 @@ mod test {
         ] {
             let provider = Arc::new(mock_table_provider(RegionId::new(1, 1)));
             let plan = native_instant_plan(provider, "some_metric", 0, 1000, filters);
-            let rewritten = ScanHintRule
-                .rewrite(plan, &OptimizerContext::default())
-                .unwrap()
-                .data;
+            let rewritten = ScanHintRule::optimize(plan).unwrap().data;
 
             assert_eq!(
                 scan_requests(&rewritten)[0].series_row_selector,
@@ -2820,10 +2633,7 @@ mod test {
             1000,
             vec![planner_scan_bounds(ArrowTimeUnit::Millisecond, -1, 1000)],
         );
-        let rewritten = ScanHintRule
-            .rewrite(plan, &OptimizerContext::default())
-            .unwrap()
-            .data;
+        let rewritten = ScanHintRule::optimize(plan).unwrap().data;
         assert_eq!(
             scan_requests(&rewritten)[0].series_row_selector,
             Some(TimeSeriesRowSelector::LastRow { after_merge: true })
@@ -2839,10 +2649,7 @@ mod test {
                 1000,
                 vec![col("ts").lt(timestamp_expr(ArrowTimeUnit::Millisecond, upper_ms))],
             );
-            let rewritten = ScanHintRule
-                .rewrite(plan, &OptimizerContext::default())
-                .unwrap()
-                .data;
+            let rewritten = ScanHintRule::optimize(plan).unwrap().data;
             assert_eq!(
                 scan_requests(&rewritten)[0].series_row_selector,
                 expected.then_some(TimeSeriesRowSelector::LastRow { after_merge: true }),
@@ -2879,10 +2686,7 @@ mod test {
                 1000,
                 vec![planner_scan_bounds(unit, 1000, 1000)],
             );
-            let rewritten = ScanHintRule
-                .rewrite(plan, &OptimizerContext::default())
-                .unwrap()
-                .data;
+            let rewritten = ScanHintRule::optimize(plan).unwrap().data;
             assert_eq!(
                 scan_requests(&rewritten)[0].series_row_selector,
                 Some(TimeSeriesRowSelector::LastRow { after_merge: true }),
@@ -2895,10 +2699,7 @@ mod test {
                 .and(col("ts").lt_eq(timestamp_expr(unit, future_tick)));
             let plan =
                 native_instant_plan(Arc::new(provider), "some_metric", 1000, 1000, vec![future]);
-            let rewritten = ScanHintRule
-                .rewrite(plan, &OptimizerContext::default())
-                .unwrap()
-                .data;
+            let rewritten = ScanHintRule::optimize(plan).unwrap().data;
             assert_eq!(
                 scan_requests(&rewritten)[0].series_row_selector,
                 None,
@@ -2918,10 +2719,7 @@ mod test {
             vec![planner_scan_bounds(ArrowTimeUnit::Microsecond, 1000, 1000)],
             Some(RawTimeUnit::Millisecond),
         );
-        let rewritten = ScanHintRule
-            .rewrite(plan, &OptimizerContext::default())
-            .unwrap()
-            .data;
+        let rewritten = ScanHintRule::optimize(plan).unwrap().data;
         assert_eq!(scan_requests(&rewritten)[0].series_row_selector, None);
     }
 
@@ -2950,10 +2748,7 @@ mod test {
                 1000,
                 vec![bounds.clone(), unsafe_filter],
             );
-            let rewritten = ScanHintRule
-                .rewrite(plan, &OptimizerContext::default())
-                .unwrap()
-                .data;
+            let rewritten = ScanHintRule::optimize(plan).unwrap().data;
 
             assert_eq!(scan_requests(&rewritten)[0].series_row_selector, None);
             assert_eq!(provider.scan_request().series_row_selector, None);
@@ -2972,10 +2767,7 @@ mod test {
         ] {
             let provider = Arc::new(mock_table_provider(RegionId::new(1, 1)));
             let plan = native_instant_plan(provider, "some_metric", 0, 1000, filters);
-            let rewritten = ScanHintRule
-                .rewrite(plan, &OptimizerContext::default())
-                .unwrap()
-                .data;
+            let rewritten = ScanHintRule::optimize(plan).unwrap().data;
 
             assert_eq!(scan_requests(&rewritten)[0].series_row_selector, None);
         }
@@ -2986,20 +2778,14 @@ mod test {
         let provider = Arc::new(mock_table_provider(RegionId::new(1, 1)));
         let overflow = col("ts").lt_eq(timestamp_expr(ArrowTimeUnit::Millisecond, i64::MAX));
         let plan = native_instant_plan(provider.clone(), "some_metric", 0, 1000, vec![overflow]);
-        let rewritten = ScanHintRule
-            .rewrite(plan, &OptimizerContext::default())
-            .unwrap()
-            .data;
+        let rewritten = ScanHintRule::optimize(plan).unwrap().data;
         assert_eq!(scan_requests(&rewritten)[0].series_row_selector, None);
 
         let zero_bound = col("ts")
             .gt_eq(timestamp_expr(ArrowTimeUnit::Millisecond, 0))
             .and(col("ts").lt_eq(timestamp_expr(ArrowTimeUnit::Millisecond, 0)));
         let plan = native_instant_plan(provider, "some_metric", 0, 0, vec![zero_bound]);
-        let rewritten = ScanHintRule
-            .rewrite(plan, &OptimizerContext::default())
-            .unwrap()
-            .data;
+        let rewritten = ScanHintRule::optimize(plan).unwrap().data;
         assert_eq!(scan_requests(&rewritten)[0].series_row_selector, None);
     }
 
@@ -3012,10 +2798,7 @@ mod test {
             100,
             vec![ms_bounds(-1000, 100_000)],
         );
-        let rewritten = ScanHintRule
-            .rewrite(plan, &OptimizerContext::default())
-            .unwrap()
-            .data;
+        let rewritten = ScanHintRule::optimize(plan).unwrap().data;
         assert_eq!(scan_requests(&rewritten)[0].series_row_selector, None);
 
         for (query, filters) in [
@@ -3029,10 +2812,7 @@ mod test {
         ] {
             let provider = Arc::new(mock_table_provider(RegionId::new(1, 1)));
             let plan = native_instant_plan(provider, query, 0, 1000, filters);
-            let rewritten = ScanHintRule
-                .rewrite(plan, &OptimizerContext::default())
-                .unwrap()
-                .data;
+            let rewritten = ScanHintRule::optimize(plan).unwrap().data;
             assert_eq!(
                 scan_requests(&rewritten)[0].series_row_selector,
                 None,
@@ -3056,10 +2836,7 @@ mod test {
                 1000,
                 vec![planner_scan_bounds(ArrowTimeUnit::Millisecond, 0, 1000)],
             );
-            let rewritten = ScanHintRule
-                .rewrite(plan, &OptimizerContext::default())
-                .unwrap()
-                .data;
+            let rewritten = ScanHintRule::optimize(plan).unwrap().data;
 
             assert_eq!(
                 scan_requests(&rewritten)[0].series_row_selector,
@@ -3124,10 +2901,7 @@ mod test {
             ),
         ];
         for (label, plan) in plans {
-            let rewritten = ScanHintRule
-                .rewrite(plan, &OptimizerContext::default())
-                .unwrap()
-                .data;
+            let rewritten = ScanHintRule::optimize(plan).unwrap().data;
             assert_eq!(
                 scan_requests(&rewritten)[0].series_row_selector,
                 None,
@@ -3146,10 +2920,7 @@ mod test {
             1000,
             vec![planner_scan_bounds(ArrowTimeUnit::Millisecond, 0, 1000)],
         );
-        let rewritten = ScanHintRule
-            .rewrite(plan, &OptimizerContext::default())
-            .unwrap()
-            .data;
+        let rewritten = ScanHintRule::optimize(plan).unwrap().data;
 
         assert_eq!(
             scan_requests(&rewritten)[0].series_row_selector,

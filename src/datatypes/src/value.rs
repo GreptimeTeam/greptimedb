@@ -914,7 +914,8 @@ impl TryFrom<Value> for serde_json::Value {
             Value::Time(v) => serde_json::to_value(v.value())?,
             Value::IntervalYearMonth(v) => serde_json::to_value(v.to_i32())?,
             Value::IntervalDayTime(v) => serde_json::to_value(v.to_i64())?,
-            Value::IntervalMonthDayNano(v) => serde_json::to_value(v.to_i128())?,
+            // The packed i128 overflows a JSON number once the month or day part is set.
+            Value::IntervalMonthDayNano(v) => serde_json::Value::String(v.to_iso8601_string()),
             Value::Duration(v) => serde_json::to_value(v.value())?,
             Value::Decimal128(v) => serde_json::to_value(v.to_string())?,
             Value::Struct(v) => {
@@ -2559,6 +2560,28 @@ pub(crate) mod tests {
         assert_eq!(
             serde_json::Value::Number(1.into()),
             to_json(Value::Duration(Duration::new_millisecond(1)))
+        );
+        assert_eq!(
+            serde_json::Value::String("P0Y0M1DT0H0M0S".to_string()),
+            to_json(Value::IntervalMonthDayNano(IntervalMonthDayNano::new(
+                0, 1, 0
+            )))
+        );
+        assert_eq!(
+            serde_json::Value::String("P1Y2M3DT4H5M6.0001S".to_string()),
+            to_json(Value::IntervalMonthDayNano(IntervalMonthDayNano::new(
+                14,
+                3,
+                14_706_000_100_000
+            )))
+        );
+        assert_eq!(
+            serde_json::Value::String("P0Y0M0DT1H0M0S".to_string()),
+            to_json(Value::IntervalMonthDayNano(IntervalMonthDayNano::new(
+                0,
+                0,
+                3_600_000_000_000
+            )))
         );
 
         let json_value: serde_json::Value = serde_json::from_str(r#"[123]"#).unwrap();

@@ -192,7 +192,7 @@ use crate::metrics::{
 };
 use crate::read::scan_region::{ScanRegion, Scanner, exact_sequence_range};
 use crate::read::stream::ScanBatchStream;
-use crate::region::catchup::{TakeoverPrepared, takeover_source};
+use crate::region::catchup::{CatchupPreparation, TakeoverPrepared, takeover_source};
 use crate::region::opener::{PartitionExprFetcherRef, sanitize_open_request_options};
 use crate::region::options::{RegionOptions, parse_wal_options};
 use crate::region::version::VersionControlData;
@@ -1819,9 +1819,9 @@ impl EngineInner {
         &self,
         parallelism: usize,
         requests: &[(RegionId, RegionCatchupRequest)],
-    ) -> Vec<Option<Result<TakeoverPrepared>>> {
+    ) -> Vec<CatchupPreparation> {
         let mut prepared = Vec::new();
-        prepared.resize_with(requests.len(), || None);
+        prepared.resize_with(requests.len(), || CatchupPreparation::Nothing);
         let mut takeovers = Vec::new();
         for (position, (region_id, request)) in requests.iter().enumerate() {
             let region_id = *region_id;
@@ -1836,7 +1836,7 @@ impl EngineInner {
                     region_id,
                     reason: "a takeover must name its candidate lease",
                 };
-                prepared[position] = Some(error.fail());
+                prepared[position] = CatchupPreparation::Takeover(error.fail());
                 continue;
             };
             takeovers.push((position, region, source_node_id, candidate_lease_id));
@@ -1888,7 +1888,7 @@ impl EngineInner {
                 })
             }
             .await;
-            prepared[position] = Some(result);
+            prepared[position] = CatchupPreparation::Takeover(result);
         }
         prepared
     }
@@ -1917,8 +1917,7 @@ impl EngineInner {
             let (request, receiver) = WorkerRequest::new_catchup_region_request(
                 region_id,
                 request,
-                Some(entry_receiver),
-                None,
+                CatchupPreparation::SharedRead(entry_receiver),
             );
             let submitted = self.workers.submit_to_worker(region_id, request).await;
             responses.push(async move {
@@ -1997,13 +1996,13 @@ impl EngineInner {
         }
 
         if !remaining_region_requests.is_empty() {
-            let takeovers = self
+            let preparations = self
                 .prepare_takeovers(parallelism, &remaining_region_requests)
                 .await;
             let mut tasks = Vec::with_capacity(remaining_region_requests.len());
             let mut region_ids = Vec::with_capacity(remaining_region_requests.len());
-            for ((region_id, request), takeover) in
-                remaining_region_requests.into_iter().zip(takeovers)
+            for ((region_id, request), preparation) in
+                remaining_region_requests.into_iter().zip(preparations)
             {
                 // A failed preparation is answered by the worker, which first skips the catchup
                 // of a region that is writable and awaits no Leader lease.
@@ -2012,9 +2011,8 @@ impl EngineInner {
                 tasks.push(async move {
                     // Safety: semaphore must exist
                     let _permit = semaphore_moved.acquire().await.unwrap();
-                    let (request, receiver) = WorkerRequest::new_catchup_region_request(
-                        region_id, request, None, takeover,
-                    );
+                    let (request, receiver) =
+                        WorkerRequest::new_catchup_region_request(region_id, request, preparation);
 
                     self.workers.submit_to_worker(region_id, request).await?;
 
