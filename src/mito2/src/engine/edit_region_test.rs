@@ -1711,6 +1711,53 @@ async fn test_edit_region_concurrently_with_format(flat_format: bool) {
 }
 
 #[tokio::test]
+async fn test_follower_alter_respects_queued_alter_after_demotion() {
+    use crate::request::DdlRequest;
+    use crate::test_util::set_skip_wal_request;
+
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let id = RegionId::new(1, 1);
+    engine
+        .handle_request(
+            id,
+            RegionRequest::Create(CreateRequestBuilder::new().build()),
+        )
+        .await
+        .unwrap();
+    let region = engine.get_region(id).unwrap();
+    region.state_control().begin_edit(false).unwrap();
+
+    // The first ALTER waits for the edit. Demotion makes the next ALTER eligible
+    // for the in-memory follower path, but it must still run second.
+    let RegionRequest::Alter(alter) = set_skip_wal_request(true) else {
+        unreachable!()
+    };
+    let mut first = submit_control(&engine, id, DdlRequest::Alter(alter)).await;
+    // An idempotent create runs on the same worker even during an edit. Its
+    // reply proves the first ALTER has reached the queue before demotion.
+    engine
+        .handle_request(
+            id,
+            RegionRequest::Create(CreateRequestBuilder::new().build()),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        first.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+
+    engine.set_region_role(id, RegionRole::Follower).unwrap();
+    engine
+        .handle_request(id, set_skip_wal_request(false))
+        .await
+        .unwrap();
+    first.await.unwrap().unwrap();
+    assert!(!region.version().options.skip_wal);
+}
+
+#[tokio::test]
 async fn test_alter_precedes_edit_backlog() {
     use store_api::region_request::{AddColumn, AlterKind, RegionAlterRequest};
     use tokio::sync::Notify;

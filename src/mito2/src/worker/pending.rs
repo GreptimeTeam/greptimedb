@@ -642,9 +642,6 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             DdlRequest::Compact(_) => RegionAction::Compact,
             DdlRequest::BuildIndex(_) => RegionAction::BuildIndex,
             DdlRequest::Truncate(_) => RegionAction::Truncate,
-            // A follower can apply an in-memory skip-WAL change. The handler
-            // checks the option and the catchup fence.
-            DdlRequest::Alter(_) if state.is_follower() => return Admission::Proceed,
             DdlRequest::Alter(_) => RegionAction::Alter,
             DdlRequest::Flush(_) => RegionAction::Flush,
             DdlRequest::ApplyStagingManifest(_) => RegionAction::ApplyStaging,
@@ -690,7 +687,14 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             | DdlRequest::Open(_)
             | DdlRequest::OfflineCleanup(_) => return Admission::Proceed,
         };
-        match state.admission(id, action) {
+        // The handler checks follower skip-WAL changes and the catchup fence.
+        // They still queue behind earlier DDL, including ALTERs admitted before demotion.
+        let admission = if action == RegionAction::Alter && state.is_follower() {
+            Admission::Proceed
+        } else {
+            state.admission(id, action)
+        };
+        match admission {
             Admission::Proceed if action == RegionAction::Drop || self.has_pending_work(id) => {
                 Admission::Enqueue
             }
