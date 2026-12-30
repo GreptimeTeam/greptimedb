@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use common_telemetry::{error, info, warn};
+use common_telemetry::{info, warn};
 use common_time::Timestamp;
 use snafu::{OptionExt, ResultExt, ensure};
 use sqlx::mysql::{MySqlArguments, MySqlDatabaseError, MySqlRow};
@@ -24,9 +24,12 @@ use sqlx::pool::PoolConnection;
 use sqlx::query::Query;
 use sqlx::{AssertSqlSafe, Connection, MySql, MySqlConnection, MySqlPool, MySqlTransaction, Row};
 use tokio::sync::{Mutex, MutexGuard, broadcast};
-use tokio::time::MissedTickBehavior;
+use tokio::time::{Instant, MissedTickBehavior};
 
-use crate::election::rds::{LEASE_SEP, Lease, RdsLeaderKey, parse_value_and_expire_time};
+use crate::election::rds::{
+    LEASE_SEP, LeaderDeadline, Lease, RdsLeaderKey, late_lease_write_backoff,
+    parse_value_and_expire_time, watch_leader_deadline,
+};
 use crate::election::{
     Election, ElectionRef, LeaderChangeMessage, LeaderValue, MetasrvNodeInfo, listen_leader_change,
     send_leader_change_and_set_flags,
@@ -536,6 +539,7 @@ pub struct MySqlElection {
     leader_value: String,
     client: Mutex<ElectionMysqlClient>,
     is_leader: AtomicBool,
+    leader_deadline: LeaderDeadline,
     leader_infancy: AtomicBool,
     leader_watcher: broadcast::Sender<LeaderChangeMessage>,
     store_key_prefix: String,
@@ -560,6 +564,7 @@ impl MySqlElection {
             leader_value,
             client: Mutex::new(client),
             is_leader: AtomicBool::new(false),
+            leader_deadline: LeaderDeadline::new(),
             leader_infancy: AtomicBool::new(false),
             leader_watcher: tx,
             store_key_prefix,
@@ -587,7 +592,7 @@ impl Election for MySqlElection {
     type Leader = LeaderValue;
 
     fn is_leader(&self) -> bool {
-        self.is_leader.load(Ordering::Relaxed)
+        self.leader_deadline.holds(&self.is_leader)
     }
 
     fn in_leader_infancy(&self) -> bool {
@@ -684,27 +689,27 @@ impl Election for MySqlElection {
     }
 
     async fn campaign(&self) -> Result<()> {
-        let mut keep_alive_interval = tokio::time::interval(self.meta_lease_ttl / 2);
-        keep_alive_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        loop {
-            self.do_campaign().await?;
-            keep_alive_interval.tick().await;
+        tokio::select! {
+            result = self.campaign_rounds() => result,
+            never = watch_leader_deadline(
+                &self.leader_deadline,
+                &self.is_leader,
+                || self.notify_step_down(),
+            ) => match never {},
         }
     }
 
     async fn reset_campaign(&self) {
         info!("Resetting campaign");
         if self.is_leader.load(Ordering::Relaxed) {
-            if let Err(err) = self.step_down_without_lock().await {
-                error!(err; "Failed to step down without lock");
-            }
+            self.notify_step_down();
             info!("Step down without lock successfully, due to reset campaign");
         }
         self.client.lock().await.reset_client();
     }
 
     async fn leader(&self) -> Result<Self::Leader> {
-        if self.is_leader.load(Ordering::Relaxed) {
+        if self.is_leader() {
             Ok(self.leader_value.as_bytes().into())
         } else {
             let key = self.election_key();
@@ -713,6 +718,12 @@ impl Election for MySqlElection {
             let mut executor = Executor::Default(client);
             if let Some(lease) = self.get_value_with_lease(&key, &mut executor).await? {
                 ensure!(lease.expire_time > lease.current, ElectionNoLeaderSnafu);
+                // Our own lease outlives our local deadline; we cannot serve as the leader
+                // unless we were elected while reading it.
+                ensure!(
+                    lease.leader_value != self.leader_value || self.is_leader(),
+                    ElectionNoLeaderSnafu
+                );
                 Ok(lease.leader_value.as_bytes().into())
             } else {
                 ElectionNoLeaderSnafu.fail()
@@ -730,6 +741,15 @@ impl Election for MySqlElection {
 }
 
 impl MySqlElection {
+    async fn campaign_rounds(&self) -> Result<()> {
+        let mut keep_alive_interval = tokio::time::interval(self.meta_lease_ttl / 2);
+        keep_alive_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            self.do_campaign().await?;
+            keep_alive_interval.tick().await;
+        }
+    }
+
     /// Returns value, expire time and current time.
     async fn get_value_with_lease(
         &self,
@@ -876,32 +896,37 @@ impl MySqlElection {
                 .await?
         };
 
-        let is_leader = self.is_leader();
+        // Reads the flag, not `is_leader()`: a leader past its local deadline renews or
+        // steps down by the lease below.
+        let is_leader = self.is_leader.load(Ordering::Acquire);
         // If current leader value is the same as the leader value in the remote lease,
         // it means the current leader is still valid.
         let is_current_leader = lease
             .as_ref()
             .map(|lease| lease.leader_value == self.leader_value)
             .unwrap_or(false);
-        match (self.lease_check(&lease), is_leader, is_current_leader) {
+        let on_time = match (self.lease_check(&lease), is_leader, is_current_leader) {
             // If the leader lease is valid and I'm the leader, renew the lease.
             (Ok(_), true, true) => {
                 let mut client = self.client.lock().await;
                 let mut session = client.session().await?;
                 let executor = session.locked_executor(&self.sql_set.campaign).await?;
                 // Safety: Checked if lease is not None above.
-                self.renew_lease(executor, lease.unwrap()).await?;
+                let on_time = self.renew_lease(executor, lease.unwrap()).await?;
                 session.restore();
+                on_time
             }
             // If the leader lease expires and I'm the leader, notify the leader watcher and step down.
             // Another instance should be elected as the leader in this case.
             (Err(err), true, _) => {
                 warn!(err; "Leader lease expired, step down...");
-                self.step_down_without_lock().await?;
+                self.notify_step_down();
+                true
             }
             (Ok(_), true, false) => {
                 warn!("Leader lease expired, step down...");
-                self.step_down_without_lock().await?;
+                self.notify_step_down();
+                true
             }
             // If the leader lease expires and I'm not the leader, elect myself.
             (Err(err), false, _) => {
@@ -909,8 +934,9 @@ impl MySqlElection {
                 let mut client = self.client.lock().await;
                 let mut session = client.session().await?;
                 let executor = session.locked_executor(&self.sql_set.campaign).await?;
-                self.elected(executor, lease).await?;
+                let on_time = self.elected(executor, lease).await?;
                 session.restore();
+                on_time
             }
             // If the leader lease is valid and I'm the leader, but I don't think I'm the leader.
             // Just re-elect myself.
@@ -920,18 +946,25 @@ impl MySqlElection {
                 let mut session = client.session().await?;
                 let executor = session.locked_executor(&self.sql_set.campaign).await?;
                 // Safety: Checked if lease is not None above.
-                self.renew_lease(executor, lease.unwrap()).await?;
+                let on_time = self.renew_lease(executor, lease.unwrap()).await?;
                 session.restore();
+                on_time
             }
             // If the leader lease is valid and I'm not the leader, do nothing.
-            (Ok(_), false, false) => {}
+            (Ok(_), false, false) => true,
+        };
+        if !on_time {
+            // Stop renewing so another candidate can take over once our lease expires.
+            self.notify_step_down();
+            tokio::time::sleep(late_lease_write_backoff(self.meta_lease_ttl)).await;
         }
         Ok(())
     }
 
-    /// Renew the lease
-    async fn renew_lease(&self, mut executor: Executor<'_>, lease: Lease) -> Result<()> {
+    /// Renews the lease. Returns false if the write finished after its deadline.
+    async fn renew_lease(&self, mut executor: Executor<'_>, lease: Lease) -> Result<bool> {
         let key = self.election_key();
+        let sent_at = Instant::now();
         self.update_value_with_lease(
             &key,
             &lease.origin,
@@ -941,23 +974,12 @@ impl MySqlElection {
         )
         .await?;
         executor.commit().await?;
-
-        if !self.is_leader() {
-            let key = self.election_key();
-            let leader_key = RdsLeaderKey {
-                name: self.leader_value.clone().into_bytes(),
-                key: key.clone().into_bytes(),
-                ..Default::default()
-            };
-            send_leader_change_and_set_flags(
-                &self.is_leader,
-                &self.leader_infancy,
-                &self.leader_watcher,
-                LeaderChangeMessage::Elected(Arc::new(leader_key)),
-            );
-        }
-
-        Ok(())
+        Ok(self.leader_deadline.record_lease_write(
+            sent_at,
+            self.meta_lease_ttl.as_secs(),
+            &self.is_leader,
+            || self.notify_elected(),
+        ))
     }
 
     /// Performs a lease check during the election process.
@@ -979,8 +1001,9 @@ impl MySqlElection {
         Ok(lease.clone())
     }
 
-    /// Still consider itself as the leader locally but failed to acquire the lock. Step down without deleting the key.
-    async fn step_down_without_lock(&self) -> Result<()> {
+    /// Steps down without deleting the key, for a node that still considers itself the
+    /// leader but lost its lease or let it pass the local deadline.
+    fn notify_step_down(&self) {
         let key = self.election_key().into_bytes();
         let leader_key = RdsLeaderKey {
             name: self.leader_value.clone().into_bytes(),
@@ -993,28 +1016,24 @@ impl MySqlElection {
             &self.leader_watcher,
             LeaderChangeMessage::StepDown(Arc::new(leader_key)),
         );
-        Ok(())
     }
 
     /// Elected as leader. The leader should put the key and notify the leader watcher.
+    /// Returns false if the write finished after its deadline.
     /// Caution: Should only elected while holding the lock.
     async fn elected(
         &self,
         mut executor: Executor<'_>,
         expected_lease: Option<Lease>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let key = self.election_key();
-        let leader_key = RdsLeaderKey {
-            name: self.leader_value.clone().into_bytes(),
-            key: key.clone().into_bytes(),
-            ..Default::default()
-        };
         let remote_lease = self.get_value_with_lease(&key, &mut executor).await?;
         ensure!(
             expected_lease.map(|lease| lease.origin) == remote_lease.map(|lease| lease.origin),
             ElectionLeaderLeaseChangedSnafu
         );
         self.delete_value(&key, &mut executor).await?;
+        let sent_at = Instant::now();
         self.put_value_with_lease(
             &key,
             &self.leader_value,
@@ -1023,14 +1042,26 @@ impl MySqlElection {
         )
         .await?;
         executor.commit().await?;
+        Ok(self.leader_deadline.record_lease_write(
+            sent_at,
+            self.meta_lease_ttl.as_secs(),
+            &self.is_leader,
+            || self.notify_elected(),
+        ))
+    }
 
+    fn notify_elected(&self) {
+        let leader_key = RdsLeaderKey {
+            name: self.leader_value.clone().into_bytes(),
+            key: self.election_key().into_bytes(),
+            ..Default::default()
+        };
         send_leader_change_and_set_flags(
             &self.is_leader,
             &self.leader_infancy,
             &self.leader_watcher,
             LeaderChangeMessage::Elected(Arc::new(leader_key)),
         );
-        Ok(())
     }
 }
 
@@ -1164,6 +1195,7 @@ mod tests {
             leader_value: "test_leader".to_string(),
             client,
             is_leader: AtomicBool::new(false),
+            leader_deadline: LeaderDeadline::new(),
             leader_infancy: AtomicBool::new(true),
             leader_watcher: tx,
             store_key_prefix: uuid,
@@ -1266,6 +1298,7 @@ mod tests {
             leader_value,
             client,
             is_leader: AtomicBool::new(false),
+            leader_deadline: LeaderDeadline::new(),
             leader_infancy: AtomicBool::new(true),
             leader_watcher: tx,
             store_key_prefix,
@@ -1322,6 +1355,7 @@ mod tests {
             leader_value,
             client,
             is_leader: AtomicBool::new(false),
+            leader_deadline: LeaderDeadline::new(),
             leader_infancy: AtomicBool::new(true),
             leader_watcher: tx,
             store_key_prefix: uuid.clone(),
@@ -1387,6 +1421,7 @@ mod tests {
             leader_value: leader_value.clone(),
             client,
             is_leader: AtomicBool::new(false),
+            leader_deadline: LeaderDeadline::new(),
             leader_infancy: AtomicBool::new(true),
             leader_watcher: tx,
             store_key_prefix: uuid,
@@ -1426,6 +1461,7 @@ mod tests {
             leader_value: leader_value.clone(),
             client,
             is_leader: AtomicBool::new(false),
+            leader_deadline: LeaderDeadline::new(),
             leader_infancy: AtomicBool::new(true),
             leader_watcher: tx,
             store_key_prefix: uuid,
@@ -1483,6 +1519,7 @@ mod tests {
             leader_value: leader_value.clone(),
             client,
             is_leader: AtomicBool::new(false),
+            leader_deadline: LeaderDeadline::new(),
             leader_infancy: AtomicBool::new(true),
             leader_watcher: tx,
             store_key_prefix: uuid,
@@ -1510,10 +1547,7 @@ mod tests {
             _ => panic!("Expected LeaderChangeMessage::Elected"),
         }
 
-        leader_mysql_election
-            .step_down_without_lock()
-            .await
-            .unwrap();
+        leader_mysql_election.notify_step_down();
         let lease = get_lease(&leader_mysql_election).await.unwrap();
         assert_eq!(lease.leader_value, leader_value);
         assert!(!leader_mysql_election.is_leader());
@@ -1575,6 +1609,7 @@ mod tests {
             leader_value: leader_value.clone(),
             client,
             is_leader: AtomicBool::new(false),
+            leader_deadline: LeaderDeadline::new(),
             leader_infancy: AtomicBool::new(true),
             leader_watcher: tx,
             store_key_prefix: uuid,
@@ -1762,6 +1797,7 @@ mod tests {
             leader_value,
             client,
             is_leader: AtomicBool::new(false),
+            leader_deadline: LeaderDeadline::new(),
             leader_infancy: AtomicBool::new(true),
             leader_watcher: tx,
             store_key_prefix: uuid,
@@ -1803,6 +1839,7 @@ mod tests {
             leader_value: "test_follower".to_string(),
             client: follower_client,
             is_leader: AtomicBool::new(false),
+            leader_deadline: LeaderDeadline::new(),
             leader_infancy: AtomicBool::new(true),
             leader_watcher: tx,
             store_key_prefix: uuid.clone(),
@@ -1820,6 +1857,7 @@ mod tests {
             leader_value: "test_leader".to_string(),
             client: leader_client,
             is_leader: AtomicBool::new(false),
+            leader_deadline: LeaderDeadline::new(),
             leader_infancy: AtomicBool::new(true),
             leader_watcher: tx,
             store_key_prefix: uuid,
@@ -2013,5 +2051,215 @@ mod tests {
         let sql = "SELECT CAST(@@session.wait_timeout AS UNSIGNED)";
         let rows = client.query(sqlx::query(sql), sql).await.unwrap();
         assert_eq!(rows[0].get::<u64, _>(0), 37);
+    }
+
+    #[tokio::test]
+    async fn test_leader_steps_down_at_local_deadline() {
+        maybe_skip_mysql_integration_test!();
+        let leader_value = "test_leader".to_string();
+        let table_name = "test_leader_local_deadline_greptime-metakv";
+        let meta_lease_ttl = Duration::from_secs(2);
+        let candidate_lease_ttl = Duration::from_secs(10);
+        let execution_timeout = Duration::from_secs(10);
+        let idle_session_timeout = Duration::ZERO;
+        let client = create_mysql_client(Some(table_name), execution_timeout, idle_session_timeout)
+            .await
+            .unwrap();
+        let (tx, mut rx) = broadcast::channel(100);
+        let election = MySqlElection {
+            leader_value: leader_value.clone(),
+            client,
+            is_leader: AtomicBool::new(false),
+            leader_deadline: LeaderDeadline::new(),
+            leader_infancy: AtomicBool::new(true),
+            leader_watcher: tx,
+            store_key_prefix: uuid::Uuid::new_v4().to_string(),
+            candidate_lease_ttl,
+            meta_lease_ttl,
+            sql_set: ElectionSqlFactory::new(table_name).build(),
+        };
+
+        election.elect_for_test(None).await.unwrap();
+        assert!(election.is_leader());
+        assert_matches!(rx.recv().await, Ok(LeaderChangeMessage::Elected(_)));
+
+        // A renewal moves the deadline past the one set at election.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        election.do_campaign().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(election.is_leader());
+        assert_matches!(rx.try_recv(), Err(broadcast::error::TryRecvError::Empty));
+
+        // No renewal: the node stops acting as the leader. Readers neither change the flag
+        // nor announce the step-down.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!election.is_leader());
+        assert!(election.is_leader.load(Ordering::Acquire));
+        assert_matches!(rx.try_recv(), Err(broadcast::error::TryRecvError::Empty));
+
+        // The next round finds the lease expired and steps down.
+        election.do_campaign().await.unwrap();
+        assert_matches!(rx.recv().await, Ok(LeaderChangeMessage::StepDown(_)));
+        assert!(!election.is_leader.load(Ordering::Acquire));
+
+        drop_table(&election.client, table_name).await;
+    }
+
+    async fn election_for_test(
+        table_name: &str,
+        leader_value: &str,
+        store_key_prefix: &str,
+        meta_lease_ttl: Duration,
+        sql_set: ElectionSqlSet,
+    ) -> MySqlElection {
+        let candidate_lease_ttl = Duration::from_secs(10);
+        let execution_timeout = Duration::from_secs(10);
+        let idle_session_timeout = Duration::ZERO;
+        let client = create_mysql_client(Some(table_name), execution_timeout, idle_session_timeout)
+            .await
+            .unwrap();
+        let (tx, _) = broadcast::channel(100);
+        MySqlElection {
+            leader_value: leader_value.to_string(),
+            client,
+            is_leader: AtomicBool::new(false),
+            leader_deadline: LeaderDeadline::new(),
+            leader_infancy: AtomicBool::new(true),
+            leader_watcher: tx,
+            store_key_prefix: store_key_prefix.to_string(),
+            candidate_lease_ttl,
+            meta_lease_ttl,
+            sql_set,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_leader_skips_own_lease_after_stepping_down() {
+        maybe_skip_mysql_integration_test!();
+        let table_name = "test_leader_own_lease_greptime-metakv";
+        let prefix = uuid::Uuid::new_v4().to_string();
+        let election = election_for_test(
+            table_name,
+            "a",
+            &prefix,
+            Duration::from_secs(10),
+            ElectionSqlFactory::new(table_name).build(),
+        )
+        .await;
+        election.elect_for_test(None).await.unwrap();
+        assert!(election.is_leader());
+
+        // The lease stays valid in the database after the local step-down.
+        election.notify_step_down();
+        assert!(matches!(
+            election.leader().await,
+            Err(error::Error::ElectionNoLeader { .. })
+        ));
+
+        drop_table(&election.client, table_name).await;
+    }
+
+    #[tokio::test]
+    async fn test_late_lease_write_hands_over_to_another_candidate() {
+        maybe_skip_mysql_integration_test!();
+        let table_name = "test_late_lease_write_greptime-metakv";
+        let prefix = uuid::Uuid::new_v4().to_string();
+        let meta_lease_ttl = Duration::from_secs(2);
+        let mut late_sql_set = ElectionSqlFactory::new(table_name).build();
+        // A's renewals finish 2.5s after they are sent, past their 1.9s deadline.
+        late_sql_set
+            .update_value_with_lease
+            .push_str(" AND SLEEP(2.5) = 0");
+        let a = election_for_test(table_name, "a", &prefix, meta_lease_ttl, late_sql_set).await;
+        let b = election_for_test(
+            table_name,
+            "b",
+            &prefix,
+            meta_lease_ttl,
+            ElectionSqlFactory::new(table_name).build(),
+        )
+        .await;
+        let mut a_changes = a.subscribe_leader_change();
+        let mut b_changes = b.subscribe_leader_change();
+        a.elect_for_test(None).await.unwrap();
+        assert_matches!(a_changes.recv().await, Ok(LeaderChangeMessage::Elected(_)));
+
+        let renewal = async {
+            let started = Instant::now();
+            a.do_campaign().await.unwrap();
+            started.elapsed()
+        };
+        let take_over = async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !b.is_leader.load(Ordering::Acquire) {
+                    // A round that read the lease before A's renewal committed fails with
+                    // `ElectionLeaderLeaseChanged`; the campaign retries it.
+                    let _ = b.do_campaign().await;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .expect("B is elected once A's lease expires");
+        };
+        let (a_round, ()) = tokio::join!(renewal, take_over);
+
+        assert_matches!(a_changes.try_recv(), Ok(LeaderChangeMessage::StepDown(_)));
+        assert!(a_round >= late_lease_write_backoff(meta_lease_ttl));
+        assert_matches!(b_changes.try_recv(), Ok(LeaderChangeMessage::Elected(_)));
+
+        drop_table(&b.client, table_name).await;
+    }
+
+    #[tokio::test]
+    async fn test_campaign_steps_down_while_a_round_is_blocked() {
+        maybe_skip_mysql_integration_test!();
+        let table_name = "test_blocked_round_greptime-metakv";
+        let prefix = uuid::Uuid::new_v4().to_string();
+        let meta_lease_ttl = Duration::from_secs(2);
+        let election = election_for_test(
+            table_name,
+            "a",
+            &prefix,
+            meta_lease_ttl,
+            ElectionSqlFactory::new(table_name).build(),
+        )
+        .await;
+        let mut changes = election.subscribe_leader_change();
+        let mut blocker = MySqlConnection::connect(&env::var("GT_MYSQL_ENDPOINTS").unwrap())
+            .await
+            .unwrap();
+        {
+            let campaign = election.campaign();
+            tokio::pin!(campaign);
+            tokio::select! {
+                result = &mut campaign => panic!("campaign ended: {result:?}"),
+                change = changes.recv() => {
+                    assert_matches!(change, Ok(LeaderChangeMessage::Elected(_)));
+                }
+            }
+            let elected_at = Instant::now();
+            // The campaign is not polled until the lock is held, so it blocks the next round.
+            sqlx::raw_sql(AssertSqlSafe(format!("LOCK TABLES `{table_name}` WRITE")))
+                .execute(&mut blocker)
+                .await
+                .unwrap();
+            tokio::select! {
+                result = &mut campaign => panic!("campaign ended: {result:?}"),
+                change = changes.recv() => {
+                    assert_matches!(change, Ok(LeaderChangeMessage::StepDown(_)));
+                }
+            }
+            assert!(elected_at.elapsed() < meta_lease_ttl);
+        }
+        sqlx::raw_sql("UNLOCK TABLES")
+            .execute(&mut blocker)
+            .await
+            .unwrap();
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "DROP TABLE IF EXISTS `{table_name}`"
+        )))
+        .execute(&mut blocker)
+        .await
+        .unwrap();
     }
 }
