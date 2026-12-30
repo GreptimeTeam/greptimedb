@@ -15,8 +15,10 @@
 //! Reading a JSON path index blob.
 
 use std::cmp::Ordering;
+use std::mem::size_of;
 use std::ops::Range;
 
+use bytes::Bytes;
 use roaring::RoaringBitmap;
 
 use crate::json_path::Edge;
@@ -545,6 +547,65 @@ impl<'a> Directory<'a> {
     }
 }
 
+/// A validated JSON path index blob that owns its bytes.
+///
+/// All four sections share the original allocation. Only the initial parse
+/// validates the dictionary, trie topology and checksums.
+pub struct OwnedDirectory {
+    header: Header,
+    record_len: usize,
+    field_keys: Bytes,
+    field_offsets: Bytes,
+    node_table: Bytes,
+    postings: Bytes,
+    postings_usable: bool,
+}
+
+impl OwnedDirectory {
+    /// Retains the same fallback semantics as [`Directory::parse`] when the
+    /// posting section is damaged but the directory itself is valid.
+    pub fn parse(blob: Bytes, column_id: u32, total_rows: u64) -> Option<Self> {
+        let directory = Directory::parse(&blob, column_id, total_rows)?;
+        Some(Self {
+            header: directory.header,
+            record_len: directory.record_len,
+            field_keys: blob.slice_ref(directory.field_keys),
+            field_offsets: blob.slice_ref(directory.field_offsets),
+            node_table: blob.slice_ref(directory.node_table),
+            postings: blob.slice_ref(directory.postings),
+            postings_usable: directory.postings_usable,
+        })
+    }
+
+    /// Borrows the validated directory without copying or revalidating it.
+    pub fn as_directory(&self) -> Directory<'_> {
+        Directory {
+            header: self.header,
+            record_len: self.record_len,
+            field_keys: &self.field_keys,
+            field_offsets: &self.field_offsets,
+            node_table: &self.node_table,
+            postings: &self.postings,
+            postings_usable: self.postings_usable,
+        }
+    }
+
+    /// Whether the posting bodies are present and verified.
+    pub fn has_postings(&self) -> bool {
+        self.postings_usable
+    }
+
+    /// Directory and complete blob size, counting shared sections once.
+    pub fn memory_usage(&self) -> usize {
+        size_of::<Self>()
+            + format::HEADER_LEN
+            + self.field_keys.len()
+            + self.field_offsets.len()
+            + self.node_table.len()
+            + self.postings.len()
+    }
+}
+
 /// Checks that `record` inlines a `POSTING_ALL`, which needs no body.
 fn inline_all(record: &NodeRecord, segment_count: u32) -> Option<()> {
     (record.post_offset == 0 && record.post_len == 0 && segment_count != 0).then_some(())
@@ -923,12 +984,13 @@ pub(super) fn inspect(blob: &[u8]) -> Option<BlobStats> {
 
 #[cfg(test)]
 mod tests {
+    use bytes::Bytes;
     use roaring::RoaringBitmap;
 
     use super::super::encode::{OutBlob, OutNode, serialize};
     use super::super::format::{self, NodeRecord, POSTING_CRC_LEN};
     use super::super::{Builder, Edge};
-    use super::{Directory, decode_roaring, inspect};
+    use super::{Directory, OwnedDirectory, decode_roaring, inspect};
 
     const COLUMN: u32 = 7;
     const ROARING_RUN_COOKIE: u32 = 12347;
@@ -1977,6 +2039,65 @@ mod tests {
             directory.lookup(&[Edge::Field("a")]),
             Some(std::iter::once(5..6u64).collect::<Vec<_>>())
         );
+        assert_eq!(
+            directory.lookup(&[Edge::Field("missing")]),
+            Some(Vec::new())
+        );
+    }
+
+    #[test]
+    fn owned_directory_matches_the_borrowed_one() {
+        let blob = Bytes::from(blob(4, vec![0, 1]));
+        let start = blob.as_ptr() as usize;
+        let expected = Directory::parse(&blob, COLUMN, 4).expect("parse");
+        let owned = OwnedDirectory::parse(blob.clone(), COLUMN, 4).expect("parse");
+
+        assert!(owned.has_postings());
+        assert_eq!(
+            owned.memory_usage(),
+            std::mem::size_of::<OwnedDirectory>() + blob.len()
+        );
+        let directory = owned.as_directory();
+        assert_eq!(
+            directory.lookup(&[Edge::Field("a")]),
+            expected.lookup(&[Edge::Field("a")])
+        );
+        assert_eq!(
+            directory.lookup(&[Edge::Field("a")]),
+            Some(std::iter::once(0..2).collect())
+        );
+        // The borrowed view points into the owned blob instead of copying it.
+        let key = directory.field_key(0).expect("key");
+        assert_eq!(key, b"a");
+        assert!((start..start + blob.len()).contains(&(key.as_ptr() as usize)));
+    }
+
+    #[test]
+    fn owned_directory_rejects_what_parse_rejects() {
+        let blob = blob(4, vec![0, 1]);
+        assert!(OwnedDirectory::parse(Bytes::from(blob.clone()), COLUMN + 1, 4).is_none());
+        assert!(OwnedDirectory::parse(Bytes::from(blob.clone()), COLUMN, 5).is_none());
+        assert!(OwnedDirectory::parse(Bytes::from(blob.clone()), COLUMN, 4).is_some());
+        let truncated = blob[..blob.len() - 1].to_vec();
+        assert!(OwnedDirectory::parse(Bytes::from(truncated), COLUMN, 4).is_none());
+    }
+
+    #[test]
+    fn owned_directory_keeps_the_damaged_postings_fallback() {
+        let blob = blob(4, vec![0, 1]);
+        let postings_at = format::parse_header(&blob).expect("header").postings_offset as usize;
+        let mut broken = blob;
+        broken[postings_at] ^= 0xFF;
+
+        let borrowed = Directory::parse(&broken, COLUMN, 4).expect("parse");
+        assert!(!borrowed.has_postings());
+        assert_eq!(borrowed.lookup(&[Edge::Field("a")]), None);
+        assert_eq!(borrowed.lookup(&[Edge::Field("missing")]), Some(Vec::new()));
+
+        let owned = OwnedDirectory::parse(Bytes::from(broken), COLUMN, 4).expect("parse");
+        assert!(!owned.has_postings());
+        let directory = owned.as_directory();
+        assert_eq!(directory.lookup(&[Edge::Field("a")]), None);
         assert_eq!(
             directory.lookup(&[Edge::Field("missing")]),
             Some(Vec::new())

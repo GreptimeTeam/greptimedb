@@ -1625,6 +1625,7 @@ impl ParquetReaderBuilder {
                     file_schema,
                     &file_meta.json_path_set_bloom_columns,
                     row_groups,
+                    self.cache_strategy.index_result_cache(),
                     metrics.bloom_filter_apply_metrics.as_mut(),
                 )
                 .await

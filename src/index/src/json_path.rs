@@ -22,6 +22,8 @@
 //! emits the blob; [`Directory`] reads the whole blob back and answers presence
 //! queries with absolute candidate row ranges. At granularity one the ranges are
 //! exact; at larger granularities they may contain rows where the path is absent.
+//! [`OwnedDirectory`] keeps a validated blob and hands out a borrowing
+//! [`Directory`] without copying or revalidating it.
 //!
 //! # Blob layout
 //!
@@ -67,7 +69,7 @@ mod tests;
 
 pub use build::{AbandonReason, Builder};
 pub use format::FORMAT_VERSION;
-pub use read::Directory;
+pub use read::{Directory, OwnedDirectory};
 
 /// One edge of a JSON path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

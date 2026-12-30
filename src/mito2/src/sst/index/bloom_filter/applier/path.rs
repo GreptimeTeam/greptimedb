@@ -15,16 +15,16 @@
 //! Applies the JSON path index of one SST.
 //!
 //! This index stores postings, not Bloom filters. Its per-column Puffin blob is named by
-//! [`crate::sst::index::json_path::blob_key`]. The reader loads each eligible blob whole
-//! into owned bytes, then parses one directory per column. The directories borrow those
-//! bytes, so all leaves of a column share one read and one parse and the condition walk
-//! needs no further await. Postings produce candidate row ranges at the configured segment
-//! granularity. Every step fails open: a missing or untrusted directory or posting keeps
+//! [`crate::sst::index::json_path::blob_key`]. The index result cache shares a validated
+//! directory across predicates on the same column and file generation. A miss reads
+//! the blob once for all leaves of the column. Postings produce candidate ranges
+//! at the configured granularity. Every step fails open: a missing or untrusted directory or posting keeps
 //! the rows the leaf started with.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::iter::once;
 use std::ops::Range;
+use std::sync::Arc;
 use std::time::Instant;
 
 use api::v1::SemanticType;
@@ -34,12 +34,14 @@ use common_query::json_get::JsonPathSegment;
 use common_telemetry::warn;
 use datatypes::arrow::datatypes::Schema;
 use datatypes::extension::json::Json2PhysicalLayout;
-use index::json_path::{Directory, Edge};
+use index::json_path::{Edge, OwnedDirectory};
 use parquet::schema::types::SchemaDescriptor;
+use puffin::puffin_manager::PuffinManager;
 use snafu::ResultExt;
 use store_api::metadata::RegionMetadata;
 use store_api::storage::ColumnId;
 
+use crate::cache::index::result_cache::{IndexResultCache, PathDirectoryKey};
 use crate::error::{MetadataSnafu, Result};
 use crate::metrics::INDEX_APPLY_ELAPSED;
 use crate::sst::file::RegionIndexId;
@@ -63,6 +65,7 @@ impl BloomFilterIndexApplier {
         arrow_schema: &Schema,
         indexed_columns: &[ColumnId],
         row_groups: impl Iterator<Item = (usize, bool)>,
+        cache: Option<&IndexResultCache>,
         mut metrics: Option<&mut BloomFilterIndexApplyMetrics>,
     ) -> Option<GroupRanges> {
         let condition = self.path_condition.as_ref()?;
@@ -87,27 +90,40 @@ impl BloomFilterIndexApplier {
             indexed_columns,
             &mut targets,
         );
-        let mut blobs: BTreeMap<ColumnId, Bytes> = BTreeMap::new();
-        for &column_id in &targets {
+        let mut directories = BTreeMap::new();
+        for column in targets {
+            let key = cache.map(|_| {
+                Arc::new(PathDirectoryKey {
+                    file: self.remote_puffin_manager.file_key(&file_id),
+                    column,
+                    rows: total_rows,
+                })
+            });
+            if let (Some(cache), Some(key)) = (cache, &key)
+                && let Some(directory) = cache.path_directory(key).await
+            {
+                directories.insert(column, directory);
+                continue;
+            }
             match self
-                .path_blob(file_id, file_size_hint, column_id, metrics.as_deref_mut())
+                .path_blob(file_id, file_size_hint, column, metrics.as_deref_mut())
                 .await
             {
                 Ok(Some(bytes)) => {
-                    blobs.insert(column_id, bytes);
+                    let Some(directory) = OwnedDirectory::parse(bytes, column, total_rows) else {
+                        continue;
+                    };
+                    let directory = Arc::new(directory);
+                    if let (Some(cache), Some(key)) = (cache, key) {
+                        cache.put_path_directory(key, directory.clone()).await;
+                    }
+                    directories.insert(column, directory);
                 }
                 Ok(None) => {}
                 Err(error) => {
                     warn!(error; "Failed to read the JSON path index, retaining the leaf's rows")
                 }
             }
-        }
-        let mut directories = BTreeMap::new();
-        for (column_id, bytes) in &blobs {
-            directories.insert(
-                *column_id,
-                Directory::parse(bytes.as_ref(), *column_id, total_rows),
-            );
         }
 
         // Every leaf searches the same universe. Combine only after reading all leaves,
@@ -128,10 +144,9 @@ impl BloomFilterIndexApplier {
                         arrow_schema,
                         indexed_columns,
                     ) {
-                        let hits = directories
-                            .get(&column_id)
-                            .and_then(Option::as_ref)
-                            .and_then(|directory| directory.lookup(&edges(segments)));
+                        let hits = directories.get(&column_id).and_then(|directory| {
+                            directory.as_directory().lookup(&edges(segments))
+                        });
                         if let Some(hits) = hits
                             && valid_hits(&hits, total_rows)
                         {

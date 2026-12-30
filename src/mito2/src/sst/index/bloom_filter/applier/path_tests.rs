@@ -307,6 +307,7 @@ async fn test_path_index_applies_boolean_conditions_and_fail_open() {
                     &file_schema,
                     &columns,
                     groups.clone().into_iter(),
+                    None,
                     Some(&mut metrics),
                 )
                 .await
@@ -325,6 +326,7 @@ async fn test_path_index_applies_boolean_conditions_and_fail_open() {
                         &file_schema,
                         &columns,
                         groups.clone().into_iter(),
+                        None,
                         None
                     )
                     .await
@@ -364,12 +366,90 @@ async fn test_path_index_applies_boolean_conditions_and_fail_open() {
                 &file_schema,
                 &[PATH_SET_COLUMN],
                 [(ROWS, true)].into_iter(),
+                None,
                 None
             )
             .await
             .unwrap(),
         vec![(0, range_vec(0..ROWS))]
     );
+}
+
+#[tokio::test]
+async fn path_directory_cache_is_scoped_and_skips_blob_reads() {
+    use crate::cache::index::result_cache::IndexResultCache;
+
+    let (_dir, factory) = PuffinManagerFactory::new_for_test_async("path_cache_").await;
+    let store = mock_object_store();
+    let other = mock_object_store();
+    let metadata = path_metadata();
+    let id = new_index_id(&metadata);
+    let rebuilt = RegionIndexId::new(id.file_id, 1);
+    for (backend, version, row) in [(&store, id, 0), (&store, rebuilt, 1), (&other, id, 2)] {
+        write_blobs(
+            &factory,
+            backend,
+            version,
+            vec![(
+                blob_key(PATH_SET_COLUMN),
+                path_blob(PATH_SET_COLUMN, ROWS, &[(row, vec![Edge::Field("a")])]),
+            )],
+        )
+        .await;
+    }
+    let cache = IndexResultCache::new(1024 * 1024);
+    let tiny = IndexResultCache::new(1);
+    let schema = parquet_schema("");
+    let arrow = json2_schema();
+    for (backend, version, rows, expected, hit, cache) in [
+        (&store, id, ROWS, 0..1, false, &tiny),
+        (&store, id, ROWS, 0..1, false, &tiny),
+        (&store, id, ROWS, 0..1, false, &cache),
+        (&store, id, ROWS, 0..1, true, &cache),
+        (&store, rebuilt, ROWS, 1..2, false, &cache),
+        (&other, id, ROWS, 2..3, false, &cache),
+        (&store, id, ROWS + 1, 0..ROWS + 1, false, &cache),
+        (&store, id, ROWS, 0..1, true, &cache),
+    ] {
+        let condition = required_paths(&[json_path("$.a")], &metadata).unwrap();
+        let applier = new_applier(backend, &metadata, condition, &factory);
+        let mut metrics = BloomFilterIndexApplyMetrics::default();
+        let ranges = applier
+            .apply_paths(
+                version,
+                None,
+                &metadata,
+                &schema,
+                &arrow,
+                &[PATH_SET_COLUMN],
+                [(rows, true)].into_iter(),
+                Some(cache),
+                Some(&mut metrics),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ranges, vec![(0, range_vec(expected))]);
+        assert_eq!(metrics.blob_read_bytes == 0, hit);
+    }
+    cache.invalidate_file(id.file_id());
+    let condition = required_paths(&[json_path("$.a")], &metadata).unwrap();
+    let applier = new_applier(&store, &metadata, condition, &factory);
+    let mut metrics = BloomFilterIndexApplyMetrics::default();
+    applier
+        .apply_paths(
+            id,
+            None,
+            &metadata,
+            &schema,
+            &arrow,
+            &[PATH_SET_COLUMN],
+            [(ROWS, true)].into_iter(),
+            Some(&cache),
+            Some(&mut metrics),
+        )
+        .await
+        .unwrap();
+    assert!(metrics.blob_read_bytes > 0);
 }
 
 #[tokio::test]
@@ -411,6 +491,7 @@ async fn test_path_index_without_trustworthy_blob_keeps_rows() {
                     &file_schema,
                     &[PATH_SET_COLUMN],
                     [(ROWS, true)].into_iter(),
+                    None,
                     None
                 )
                 .await
@@ -440,6 +521,7 @@ async fn test_path_index_without_trustworthy_blob_keeps_rows() {
                 &file_schema,
                 &[PATH_SET_COLUMN],
                 [(ROWS, true)].into_iter(),
+                None,
                 None
             )
             .await
@@ -486,6 +568,7 @@ async fn test_path_index_of_another_column_keeps_rows() {
                     &file_schema,
                     &[PATH_SET_COLUMN],
                     [(ROWS, true)].into_iter(),
+                    None,
                     None
                 )
                 .await
