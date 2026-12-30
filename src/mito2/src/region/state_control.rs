@@ -281,8 +281,9 @@ impl RegionStateControl {
         Ok(())
     }
 
-    /// Serialize entry with downgrades. A prior downgrade prevents the transition,
-    /// and a later one is recorded even if the clock has not advanced.
+    /// Serializes the start of a staging commit with downgrade requests.
+    /// An earlier downgrade prevents the transition. A later one is recorded
+    /// even if the clock has not advanced.
     pub(crate) fn begin_staging_commit(&self) -> Result<()> {
         let mut fence = self.promotion_fence.lock().unwrap();
         self.compare_exchange_state(
