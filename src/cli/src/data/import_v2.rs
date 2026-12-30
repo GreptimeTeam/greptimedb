@@ -19,6 +19,17 @@
 //! - DDL-based schema import
 //! - Dry-run mode for verification
 //!
+//! A dry run prints the local plan before checking the target. It reports schema
+//! mismatches even for schema-only snapshots. For schemas with data to import,
+//! it checks existing tables for a row, excluding external and Metric physical
+//! tables. A Metric logical table inherits append mode from its target physical
+//! table. Re-importing the same rows duplicates them in append mode.
+//!
+//! A failed table listing skips both checks. A failed schema comparison still
+//! allows row checks. The first failed or timed-out row query stops the remaining
+//! checks. These notices are advisory. Packed imports still require the target
+//! capability check before the plan can be printed.
+//!
 //! # Example
 //!
 //! ```bash

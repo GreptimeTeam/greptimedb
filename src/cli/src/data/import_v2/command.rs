@@ -38,7 +38,7 @@ use crate::data::import_v2::error::{
     SnapshotStorageSnafu,
 };
 use crate::data::import_v2::executor::{DdlExecutor, DdlStatement};
-use crate::data::import_v2::preflight::check_target_schemas;
+use crate::data::import_v2::preflight::check_target;
 use crate::data::import_v2::state::{ImportTaskKey, default_state_path, legacy_default_state_path};
 use crate::data::path::{data_dir_for_schema_chunk, ddl_path_for_schema};
 use crate::data::progress::{ProgressMode, build_progress_reporter};
@@ -66,7 +66,12 @@ pub struct ImportV2Command {
     #[clap(long, value_delimiter = ',')]
     schemas: Vec<String>,
 
-    /// Print the import plan and check existing target schemas without importing.
+    /// Print the import plan and check target schemas and data without importing.
+    ///
+    /// Non-empty append-mode tables are named because re-importing the same rows
+    /// duplicates them. Other non-empty tables are counted per schema. Schema-only
+    /// snapshots skip row checks. Failed target checks print a notice and leave
+    /// the local plan available. Packed snapshots still require target support.
     #[clap(long)]
     dry_run: bool,
 
@@ -307,7 +312,14 @@ impl Import {
                 }
                 print_line("");
             }
-            check_target_schemas(&self.database_client, &ddl_statements, &mut print_line).await;
+            let data_schemas = data_tasks.iter().map(|task| task.schema.as_str()).collect();
+            check_target(
+                &self.database_client,
+                &ddl_statements,
+                &data_schemas,
+                &mut print_line,
+            )
+            .await;
             return Ok(());
         }
 
@@ -881,6 +893,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dry_run_warns_about_target_append_mode_after_printing_the_plan() {
+        let listing = json!({"records": {
+            "schema": {"column_schemas": [
+                {"name": "table_name", "data_type": "String"},
+                {"name": "engine", "data_type": "String"},
+                {"name": "create_options", "data_type": "String"}
+            ]},
+            "rows": [["t", "mito", "append_mode=true"]], "total_rows": 1
+        }});
+        let target = records(
+            "t",
+            "CREATE TABLE t (ts TIMESTAMP TIME INDEX) WITH(append_mode='true')",
+        );
+        let row = json!({"records": {
+            "schema": {"column_schemas": [{"name": "1", "data_type": "Int64"}]},
+            "rows": [[1]], "total_rows": 1
+        }});
+        let responses = [listing, target, row].map(|output| {
+            (
+                200,
+                json!({"output":[output], "execution_time_ms":0}).to_string(),
+            )
+        });
+        let (client, server) = start_mock_sql_server(responses.into()).await;
+        let files = vec!["data/public/1/t.parquet".to_string()];
+        let manifest = data_manifest(
+            "01234567-89ab-cdef-0123-456789abcdef",
+            vec!["public".into()],
+            files.clone(),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state.json");
+        let mut import = import_against(client.addr(), manifest, files, None);
+        import.catalog = client.catalog().to_owned();
+        import.database_client = client;
+        import.state_path = Some(state.clone());
+
+        let output = dry_run_output(import).await;
+        let plan = output.find("public -> COPY DATABASE FROM").unwrap();
+        let warning = output
+            .find(r#"-- Target table "public"."t" already contains data"#)
+            .unwrap();
+        assert!(plan < warning);
+        assert!(output.contains("Re-importing the same rows duplicates them."));
+        assert!(!state.exists());
+        let queries = server.await.unwrap();
+        assert_eq!(queries.len(), 3);
+        assert!(queries[0].contains("information_schema.tables"));
+        assert!(queries[1].starts_with("SHOW CREATE TABLE"));
+        assert_eq!(
+            queries[2],
+            r#"SELECT 1 FROM "catalog"."public"."t" LIMIT 1"#
+        );
+    }
+
+    #[tokio::test]
     async fn dry_run_keeps_local_plan_when_target_query_fails() {
         let server = RecordingServer::start().await;
         let files = vec!["data/public/1/t.parquet".to_string()];
@@ -897,7 +965,7 @@ mod tests {
         let output = dry_run_output(import).await;
         assert!(output.contains("CREATE TABLE t "));
         assert!(output.contains("public -> COPY DATABASE FROM"));
-        assert!(output.contains("Target schema checks skipped"));
+        assert!(output.contains("Target schema and data checks skipped"));
         assert_eq!(server.finish().await, ["POST /v1/sql HTTP/1.1"]);
         assert!(!state.exists());
     }
