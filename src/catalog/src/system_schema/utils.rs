@@ -16,11 +16,13 @@ pub mod tables;
 
 use std::sync::{Arc, Weak};
 
+use common_error::ext::BoxedError;
 #[cfg(feature = "enterprise")]
 use common_meta::key::TableMetadataManagerRef;
 use common_query::logical_plan::{is_lossless_substrait_type, is_substrait_encodable_expr};
 use datafusion::common::DFSchema;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::error::DataFusionError;
 use datafusion::logical_expr::ExprSchemable;
 use datafusion::physical_plan::ExecutionPlan;
 use datatypes::schema::SchemaRef;
@@ -29,7 +31,8 @@ use store_api::storage::ScanRequest;
 
 use crate::CatalogManager;
 use crate::error::{
-    GetInformationExtensionSnafu, ProjectSchemaSnafu, Result, UpgradeWeakCatalogManagerRefSnafu,
+    Error, GetInformationExtensionSnafu, ProjectSchemaSnafu, Result,
+    UpgradeWeakCatalogManagerRefSnafu,
 };
 use crate::information_schema::{
     DatanodeInspectKind, DatanodeInspectRequest, InformationExtensionRef,
@@ -37,6 +40,18 @@ use crate::information_schema::{
 };
 use crate::kvbackend::KvBackendCatalogManager;
 use crate::system_schema::semantic_graph::EntityGraphProviderRef;
+
+/// Preserves Metasrv read errors across the DataFusion stream boundary.
+pub(crate) fn map_stream_error(error: Error) -> DataFusionError {
+    match error {
+        Error::ListNodes { .. }
+        | Error::ListProcedures { .. }
+        | Error::ListRegionStats { .. }
+        | Error::ListFlowStats { .. }
+        | Error::ListFlows { .. } => DataFusionError::External(Box::new(BoxedError::new(error))),
+        _ => error.into(),
+    }
+}
 
 /// Adapts incremental system-table output, including one schema-bearing batch for an empty scan.
 pub(crate) fn record_batch_stream(
@@ -50,7 +65,7 @@ pub(crate) fn record_batch_stream(
     let stream = async_stream::try_stream!({
         let mut batches = std::pin::pin!(batches);
         let mut emitted = false;
-        while let Some(batch) = batches.try_next().await? {
+        while let Some(batch) = batches.try_next().await.map_err(map_stream_error)? {
             if batch.num_rows() > 0 {
                 emitted = true;
                 yield batch.into_df_record_batch();
@@ -176,4 +191,31 @@ pub fn table_meta_manager(
         .as_any()
         .downcast_ref::<KvBackendCatalogManager>()
         .map(|manager| manager.table_metadata_manager_ref().clone()))
+}
+
+#[cfg(test)]
+mod tests {
+    use common_error::ext::{BoxedError, ErrorExt, RetryHint};
+    use common_error::mock::MockError;
+    use common_error::status_code::StatusCode;
+    use common_recordbatch::adapter::RecordBatchStreamAdapter;
+    use datatypes::schema::Schema;
+    use futures::StreamExt;
+    use snafu::IntoError;
+
+    use super::*;
+    use crate::error::ListFlowsSnafu;
+
+    #[tokio::test]
+    async fn test_catalog_stream_error() {
+        let schema = std::sync::Arc::new(Schema::new(vec![]));
+        let source =
+            MockError::new(StatusCode::StorageUnavailable).with_retry_hint(RetryHint::Retryable);
+        let error = ListFlowsSnafu { catalog: "c" }.into_error(BoxedError::new(source));
+        let stream = record_batch_stream(&schema, futures::stream::iter([Err(error)]));
+        let mut stream = RecordBatchStreamAdapter::try_new(stream).unwrap();
+        let error = stream.next().await.unwrap().unwrap_err();
+        assert_eq!(error.status_code(), StatusCode::StorageUnavailable);
+        assert_eq!(error.retry_hint(), RetryHint::Retryable);
+    }
 }
