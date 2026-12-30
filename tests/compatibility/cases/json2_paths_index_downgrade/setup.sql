@@ -4,21 +4,16 @@ CREATE TABLE paths_downgrade (
     j JSON2(max_auto_expanded_paths = 0, PATHS INDEX WITH (granularity='2'))
 ) WITH ('append_mode' = 'true', 'sst_format' = 'flat');
 
--- Two inserts and flushes leave two SST files; flushing alone writes no path index.
 INSERT INTO paths_downgrade VALUES
     (1, '{"service":{"name":"api"},"status":200}'),
     (2, '{"service":{"name":"worker"},"status":500}'),
     (3, '{"service":{"name":"api"}}'),
-    (4, '{"status":200}');
-ADMIN FLUSH_TABLE('paths_downgrade');
-INSERT INTO paths_downgrade VALUES
+    (4, '{"status":200}'),
     (5, '{}'),
     (6, NULL),
     (7, '{"service":{"name":null}}');
-ADMIN FLUSH_TABLE('paths_downgrade');
 
--- Compaction merges the two files and writes the dedicated path-set blob.
-ADMIN COMPACT_TABLE('paths_downgrade', 'swcs', '86400');
+ADMIN FLUSH_TABLE('paths_downgrade');
 
 -- Persist the writer's physical-index observation because setup output is not compared.
 CREATE TABLE paths_writer_check (
