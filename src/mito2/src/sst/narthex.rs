@@ -991,7 +991,7 @@ async fn write_samples_inner(
         }
         Ok::<_, crate::error::Error>(info)
     };
-    let finish_series = async {
+    let finish_series_index = async {
         let Some(index) = index else {
             return Ok(None);
         };
@@ -1013,11 +1013,11 @@ async fn write_samples_inner(
         let _timer = pair_metrics.map(|m| m.series());
         let file = index.finish(range).await?;
         if let Some(guard) = &guard {
-            guard.narthex_series_written(&file);
+            guard.narthex_series_index_written(&file);
         }
         Ok(Some(file))
     };
-    let (mut info, series_index) = match futures::join!(finish_samples, finish_series) {
+    let (mut info, series_index) = match futures::join!(finish_samples, finish_series_index) {
         (Ok(info), Ok(index)) => (info, index),
         (Err(error), _) | (_, Err(error)) => {
             sample_indexes.abort().await;

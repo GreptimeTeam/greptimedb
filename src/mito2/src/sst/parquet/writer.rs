@@ -268,8 +268,8 @@ pub(crate) trait SstWriteGuard: Send + Sync {
     /// Each writer hands off its part inventory before waiting for the other writer.
     fn narthex_samples_written(&self, _info: &crate::sst::parquet::SstInfo) {}
 
-    /// Tracks the series parts even if the samples never finish.
-    fn narthex_series_written(&self, _file: &FileMeta) {}
+    /// Tracks the series-index parts even if the samples never finish.
+    fn narthex_series_index_written(&self, _file: &FileMeta) {}
 }
 
 /// Optional ownership and cancellation for an SST write.

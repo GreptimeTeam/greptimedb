@@ -1464,7 +1464,7 @@ impl SstWriteGuard for UncommittedSsts {
         self.track(std::slice::from_ref(info));
     }
 
-    fn narthex_series_written(&self, file: &FileMeta) {
+    fn narthex_series_index_written(&self, file: &FileMeta) {
         self.track_series_index(file);
     }
 
