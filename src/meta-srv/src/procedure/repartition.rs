@@ -239,6 +239,28 @@ impl Metrics {
     }
 }
 
+async fn get_table_route_value(
+    manager: &TableMetadataManagerRef,
+    table_id: TableId,
+    group_id: Option<group::GroupId>,
+) -> Result<DeserializedValueWithBytes<TableRouteValue>> {
+    manager
+        .table_route_manager()
+        .table_route_storage()
+        .get_with_raw_bytes(table_id)
+        .await
+        .map_err(BoxedError::new)
+        .with_context(|_| error::RetryLaterWithSourceSnafu {
+            reason: match group_id {
+                Some(id) => format!(
+                    "Failed to get table route for table: {table_id}, repartition group: {id}"
+                ),
+                None => format!("Failed to get table route for table: {table_id}"),
+            },
+        })?
+        .context(error::TableRouteNotFoundSnafu { table_id })
+}
+
 impl Context {
     pub fn new(
         ddl_ctx: &DdlContext,
@@ -266,9 +288,7 @@ impl Context {
 
     /// Returns the next operation's timeout.
     pub fn next_operation_timeout(&self) -> Option<Duration> {
-        self.persistent_ctx
-            .timeout
-            .checked_sub(self.start_time.elapsed())
+        utils::remaining_timeout(self.start_time, self.persistent_ctx.timeout)
     }
 
     /// Updates the elapsed time of building plan.
@@ -307,20 +327,12 @@ impl Context {
     pub async fn get_table_route_value(
         &self,
     ) -> Result<DeserializedValueWithBytes<TableRouteValue>> {
-        let table_id = self.persistent_ctx.table_id;
-        let table_route_value = self
-            .table_metadata_manager
-            .table_route_manager()
-            .table_route_storage()
-            .get_with_raw_bytes(table_id)
-            .await
-            .map_err(BoxedError::new)
-            .with_context(|_| error::RetryLaterWithSourceSnafu {
-                reason: format!("Failed to get table route for table: {}", table_id),
-            })?
-            .context(error::TableRouteNotFoundSnafu { table_id })?;
-
-        Ok(table_route_value)
+        get_table_route_value(
+            &self.table_metadata_manager,
+            self.persistent_ctx.table_id,
+            None,
+        )
+        .await
     }
 
     async fn reserve_region_numbers(
@@ -446,17 +458,11 @@ impl Context {
         memory_region_keeper: &MemoryRegionKeeperRef,
         region_routes: &[RegionRoute],
     ) -> Result<Vec<OperatingRegionGuard>> {
-        let mut operating_guards = Vec::with_capacity(region_routes.len());
-        for (region_id, datanode_id, role) in operating_leader_region_roles(region_routes) {
-            let guard = memory_region_keeper
-                .register_with_role(datanode_id, region_id, role)
-                .context(error::RegionOperatingRaceSnafu {
-                    peer_id: datanode_id,
-                    region_id,
-                })?;
-            operating_guards.push(guard);
-        }
-        Ok(operating_guards)
+        memory_region_keeper
+            .register_regions(operating_leader_region_roles(region_routes))
+            .map_err(|(peer_id, region_id)| {
+                error::RegionOperatingRaceSnafu { peer_id, region_id }.build()
+            })
     }
 }
 

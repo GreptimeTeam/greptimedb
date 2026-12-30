@@ -399,14 +399,18 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   bytes when grouping rows by series.
 - Staging regions, ending staging included, never flush: a flush would stage its SST and
   release the rows' WAL, losing them if staging does not end successfully. Every flush
-  trigger in `worker/handle_flush.rs` must skip them: background triggers test `is_writable()`
-  and `defers_background_flush()`, a flush request `is_flushable()` and `is_staging()` (`is_writable()` and
-  `is_flushable()` are false while ending staging). `handle_close` leaves staging first.
+  trigger in `worker/handle_flush.rs` must skip them. Use `RegionState::admission` for
+  operation compatibility and `validate_publication` under the manifest lock.
+  Background flushes may overlap ordinary edits. Keep lease checks and the staging
+  WAL fence. `handle_close` leaves staging first.
   Tail replays never run for them: entering staging fails while tails are pending.
 - Direct SST imports without a staging binding and direct SST ingestion are rejected in staging.
   Direct ingestion counts newly visible Parquet bytes once per open region instance.
-  `worker/handle_manifest.rs` seals edit admission while EnterStaging drains accepted
-  edits. Scheduler-owned DDLs resume through execution, bypassing initial admission.
+  `worker/pending.rs` owns admission and dispatch for conflicting DDLs and edits.
+  Keep FIFO across task waits. Drop takes the next turn and Alter precedes the
+  trailing edit backlog. Batch only adjacent compatible edits.
+  A close without a required flush can bypass ordinary waiters.
+  EnterStaging seals admission to unbound edits while accepted edits drain.
 - On a node whose writes need a lease, a region that a catchup made writable waits for a
   Leader or StagingLeader lease sent after the catchup (`awaits_leader_lease`). Until then
   `ManifestContext::update_locked` refuses its commits unless they are staged or the region is

@@ -1730,7 +1730,15 @@ impl SeriesIndexTask {
         );
         let current = resources
             .regions
-            .writable_non_staging_region(region.region_id)?;
+            .get_region_or_not_found(region.region_id)?;
+        ensure!(
+            current.can_run_series_index_maintenance(),
+            RegionStateSnafu {
+                region_id: region.region_id,
+                state: current.state(),
+                expect: RegionState::Leader(LeaderState::NORMAL),
+            }
+        );
         ensure!(
             Arc::ptr_eq(&current, region),
             InvalidRequestSnafu {
@@ -3910,6 +3918,75 @@ mod tests {
                 target.access_layer.path_type(),
             );
             assert!(store.exists(&path).await.unwrap());
+        }
+        engine.stop().await.unwrap();
+    }
+
+    #[rstest::rstest]
+    #[case::normal(false)]
+    #[case::editing(true)]
+    #[tokio::test]
+    async fn test_manual_series_index_after_publication(#[case] editing: bool) {
+        let mut env = TestEnv::new().await;
+        let engine = env
+            .create_engine(MitoConfig {
+                experimental_series_index_maintenance_interval: Duration::from_secs(3600),
+                schedule_compaction_after_edit: false,
+                ..Default::default()
+            })
+            .await;
+        let id = RegionId::new(1024, 0);
+        let region = create_local_only_series_region(&engine, id).await;
+        for ts in [1_000, 2_000, 3_000] {
+            flush_sample(&engine, &region, "x", 7, ts).await;
+        }
+        assert_eq!(region.version().ssts.series_indexes().len(), 3);
+
+        // Use three real files, below the engine's automatic merge threshold.
+        let regions = Arc::new(RegionMap::default());
+        regions.insert_region(region.clone());
+        let mut resources = series_task_resources(&env, regions, Plugins::new());
+        let (mut state, receiver) = SeriesIndexTaskState::new(0, 8);
+        let (worker, mut replies) = mpsc::channel(1);
+        state.worker = Some(worker);
+        Arc::get_mut(&mut resources).unwrap().state = Arc::new(state);
+        let mut task = test_series_index_task(resources, receiver, Duration::from_secs(3600));
+        task.merge_fan_in = 3;
+        let (sender, mut reply) = oneshot::channel();
+        task.handle_manual(region.clone(), sender);
+        assert_eq!(task.drivers.len(), 1);
+        // Drive the worker acknowledgement explicitly, without fabricating the driver outcome.
+        let message = tokio::time::timeout(Duration::from_secs(10), replies.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let WorkerRequest::Background {
+            notify: BackgroundNotify::RegionEdit(update),
+            ..
+        } = message.request
+        else {
+            panic!("expected the published series-index edit");
+        };
+        assert!(Arc::ptr_eq(&region, &update.origin));
+        assert!(matches!(update.result, Ok(RegionEditOutcome::Written)));
+        region.apply_published_edit(update.edit, &[]).await;
+        update.waiters.reply_with(|| Ok(()));
+        let completion = task.drivers.next().await.unwrap().unwrap();
+        assert!(matches!(completion.outcome, AttemptOutcome::Published));
+        let manifest = region.manifest_ctx.manifest().await;
+        assert_eq!(manifest.series_indexes.len(), 1);
+        let merged = manifest.series_indexes.values().next().unwrap();
+        let version = region.version();
+        assert_eq!(version.ssts.series_indexes().len(), 1);
+        assert!(version.ssts.series_indexes().contains_key(&merged.file_id));
+
+        // Change only the state between publication and delivery of its result.
+        let operation = editing.then(|| region.begin_edit(false).unwrap());
+        assert!(region.can_run_series_index_maintenance());
+        task.handle_completion(completion);
+        reply.try_recv().unwrap().unwrap();
+        if let Some(operation) = operation {
+            region.finish_operation(operation);
         }
         engine.stop().await.unwrap();
     }

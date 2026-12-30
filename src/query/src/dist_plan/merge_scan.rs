@@ -927,6 +927,7 @@ impl MergeScanExec {
         let current_channel = self.query_ctx.channel();
         let read_preference = self.query_ctx.read_preference();
         let explain_verbose = self.query_ctx.explain_verbose();
+        let is_explain_analyze = self.query_ctx.is_explain_analyze();
         let live_analyze_metrics = explain_verbose && self.query_ctx.live_analyze_metrics_enabled();
         let remote_dyn_filter_registry_lease = acquire_remote_dyn_filter_registry_lease(
             context.as_ref(),
@@ -1055,7 +1056,7 @@ impl MergeScanExec {
                     region_id,
                     &captured_remote_dyn_filters,
                 );
-                if live_analyze_metrics {
+                if live_analyze_metrics || is_explain_analyze {
                     let remote_query_id = region_query_ctx.remote_query_id().map(str::to_string);
                     if let Some(remote_query_id) = remote_query_id {
                         region_query_ctx.set_extension(
@@ -3037,6 +3038,7 @@ mod tests {
                 level: 0,
                 metrics: Vec::new(),
                 native: None,
+                estimated_rows: None,
             }],
             ..Default::default()
         };
@@ -3047,6 +3049,7 @@ mod tests {
                 level: 0,
                 metrics: Vec::new(),
                 native: None,
+                estimated_rows: None,
             }],
             ..Default::default()
         };
@@ -6018,6 +6021,7 @@ mod tests {
                 level: 0,
                 metrics: vec![("output_bytes".to_string(), 42)],
                 native: None,
+                estimated_rows: None,
             }],
             ..Default::default()
         };
@@ -6034,6 +6038,7 @@ mod tests {
                 level: 0,
                 metrics: vec![("output_bytes".to_string(), 42)],
                 native: None,
+                estimated_rows: None,
             }],
             ..Default::default()
         };
@@ -6051,6 +6056,7 @@ mod tests {
                     level: 0,
                     metrics: vec![("output_bytes".to_string(), 42)],
                     native: None,
+                    estimated_rows: None,
                 },
                 PlanMetrics {
                     plan: "RegionScanExec: region=2".to_string(),
@@ -6058,6 +6064,7 @@ mod tests {
                     level: 0,
                     metrics: vec![("output_bytes".to_string(), 18)],
                     native: None,
+                    estimated_rows: None,
                 },
             ],
             ..Default::default()
@@ -6106,6 +6113,7 @@ mod tests {
                 level: 0,
                 metrics: vec![("output_bytes".to_string(), 24)],
                 native: None,
+                estimated_rows: None,
             }],
             ..Default::default()
         };
@@ -6176,6 +6184,7 @@ mod tests {
                 level: 0,
                 metrics: vec![("output_bytes".to_string(), 24)],
                 native: None,
+                estimated_rows: None,
             }],
             ..Default::default()
         };

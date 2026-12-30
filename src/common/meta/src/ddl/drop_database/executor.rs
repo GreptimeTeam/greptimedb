@@ -17,7 +17,6 @@ use std::any::Any;
 use common_procedure::Status;
 use common_telemetry::info;
 use serde::{Deserialize, Serialize};
-use snafu::OptionExt;
 use table::metadata::TableId;
 use table::table_name::TableName;
 
@@ -72,18 +71,12 @@ impl DropDatabaseExecutor {
             return Ok(());
         }
         let dropping_regions = operating_leader_region_roles(&self.physical_region_routes);
-        let mut dropping_region_guards = Vec::with_capacity(dropping_regions.len());
-        for (region_id, datanode_id, role) in dropping_regions {
-            let guard = ddl_ctx
-                .memory_region_keeper
-                .register_with_role(datanode_id, region_id, role)
-                .context(error::RegionOperatingRaceSnafu {
-                    region_id,
-                    peer_id: datanode_id,
-                })?;
-            dropping_region_guards.push(guard);
-        }
-        self.dropping_regions = dropping_region_guards;
+        self.dropping_regions = ddl_ctx
+            .memory_region_keeper
+            .register_regions(dropping_regions)
+            .map_err(|(peer_id, region_id)| {
+                error::RegionOperatingRaceSnafu { peer_id, region_id }.build()
+            })?;
         Ok(())
     }
 }

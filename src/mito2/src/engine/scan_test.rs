@@ -7746,3 +7746,178 @@ async fn test_time_windowed_seq_scan_keeps_files_with_disjoint_keys_together() {
     // Rows come out in `(ts, primary key)` order without sorting them.
     assert_eq!(vec!["a", "b", "c"], keys);
 }
+
+#[tokio::test]
+async fn test_stage1_mid_stream_metrics_refresh_mito_dyn_filters_before_eof() {
+    use common_recordbatch::RecordBatchStream;
+    use common_recordbatch::adapter::{RecordBatchStreamAdapter, collect_plan_estimated_rows};
+    use datafusion::execution::TaskContext;
+    use datafusion::physical_plan::ExecutionPlan;
+    use datafusion::physical_plan::filter::FilterExec;
+    use datafusion::physical_plan::filter_pushdown::{
+        ChildFilterPushdownResult, ChildPushdownResult, FilterPushdownPhase, PushedDown,
+    };
+    use datafusion::physical_plan::projection::ProjectionExec;
+    use futures::StreamExt;
+
+    let mut env = TestEnv::with_prefix("test_stage1_mid_stream_dyn_filters").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1, 1);
+    let request = CreateRequestBuilder::new().build();
+    let column_schemas = test_util::rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+
+    // Flush 3 SSTs in distinct 2-hour TWCS windows so sequential scan yields separate
+    // PartitionRange batches before EOF.
+    for (idx, key) in ["k1", "k2", "k3"].into_iter().enumerate() {
+        let start = idx * 7200;
+        let rows = Rows {
+            schema: column_schemas.clone(),
+            rows: test_util::build_rows_for_key(key, start, start + 2, idx * 10),
+        };
+        test_util::put_rows(&engine, region_id, rows).await;
+        test_util::flush_region(&engine, region_id, None).await;
+    }
+
+    // Exercise both DataFusion `handle_child_pushdown_result` and direct
+    // `RegionScanExec::add_dyn_filters_to_predicate`.
+    for use_pushdown_hook in [true, false] {
+        let scanner = engine
+            .handle_query(region_id, ScanRequest::default())
+            .await
+            .unwrap();
+        let region_scan =
+            Arc::new(RegionScanExec::new(scanner, ScanRequest::default(), None).unwrap());
+        let field_col: Arc<dyn datafusion::physical_plan::PhysicalExpr> =
+            Arc::new(Column::new("field_0", 1));
+        let dyn_filter = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![Arc::clone(&field_col)],
+            physical_lit(true),
+        ));
+
+        let scan_plan: Arc<dyn ExecutionPlan> = if use_pushdown_hook {
+            let propagation = region_scan
+                .handle_child_pushdown_result(
+                    FilterPushdownPhase::Post,
+                    ChildPushdownResult {
+                        parent_filters: vec![ChildFilterPushdownResult {
+                            filter: dyn_filter.clone(),
+                            child_results: vec![PushedDown::No],
+                        }],
+                        self_filters: vec![],
+                    },
+                    &datafusion::config::ConfigOptions::default(),
+                )
+                .unwrap();
+            assert!(matches!(propagation.filters.as_slice(), [PushedDown::Yes]));
+            propagation.updated_node.unwrap()
+        } else {
+            assert_eq!(
+                region_scan.add_dyn_filters_to_predicate(vec![dyn_filter.clone()]),
+                vec![true]
+            );
+            region_scan
+        };
+
+        // Nest the Mito `RegionScanExec` under static parent operators (`ProjectionExec` ->
+        // static `FilterExec` with batch_size = 2) so batches stream incrementally without
+        // `FilterExec` coalescing all 3 SST ranges into one 8192-row batch.
+        let static_filter: Arc<dyn ExecutionPlan> = Arc::new(
+            FilterExec::try_new(
+                Arc::new(BinaryExpr::new(
+                    Arc::clone(&field_col),
+                    Operator::GtEq,
+                    physical_lit(0.0_f64),
+                )),
+                scan_plan,
+            )
+            .unwrap()
+            .with_batch_size(2)
+            .unwrap(),
+        );
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(
+            ProjectionExec::try_new(
+                vec![(Arc::clone(&field_col), "field_0".to_string())],
+                static_filter,
+            )
+            .unwrap(),
+        );
+
+        let estimated = Arc::from(collect_plan_estimated_rows(plan.as_ref()));
+        let df_stream = plan.execute(0, Arc::new(TaskContext::default())).unwrap();
+        let mut adapter = RecordBatchStreamAdapter::try_new(df_stream).unwrap();
+        adapter.set_metrics2(Arc::clone(&plan));
+        adapter.set_estimated_rows(Some(estimated));
+
+        // 1. Poll the first batch and take a mid-stream Stage 1 snapshot while the dynamic
+        //    filter is still in its initial `empty` generation.
+        let first_batch = adapter.next().await.expect("first batch").unwrap();
+        assert!(first_batch.num_rows() > 0);
+        let first_snapshot = adapter.metrics().unwrap();
+        let first_scan_metric = first_snapshot
+            .plan_metrics
+            .iter()
+            .find(|m| m.plan_name == "RegionScanExec")
+            .expect("RegionScanExec metrics");
+        assert!(
+            first_scan_metric
+                .plan
+                .contains(r#""dyn_filters": ["DynamicFilter [ empty ]"]"#),
+            "expected initial empty dyn_filter in Mito compact scan plan, got: {}",
+            first_scan_metric.plan
+        );
+        let first_rows = first_scan_metric
+            .metrics
+            .iter()
+            .find_map(|(name, val)| (name == "output_rows").then_some(*val))
+            .unwrap_or(0);
+        assert!(first_rows >= first_batch.num_rows());
+
+        // 2. Tighten the dynamic filter after the first snapshot.
+        dyn_filter
+            .update(Arc::new(BinaryExpr::new(
+                Arc::clone(&field_col),
+                Operator::GtEq,
+                physical_lit(10.0_f64),
+            )))
+            .unwrap();
+
+        // 3. Poll the next batch and take the next Stage 1 snapshot BEFORE EOF (simulating a
+        //    parent LIMIT stopping polling before the scan reaches EOF).
+        let second_batch = adapter.next().await.expect("second batch").unwrap();
+        assert!(second_batch.num_rows() > 0);
+        let second_snapshot = adapter.metrics().unwrap();
+        let second_scan_metric = second_snapshot
+            .plan_metrics
+            .iter()
+            .find(|m| m.plan_name == "RegionScanExec")
+            .expect("RegionScanExec metrics");
+        assert!(
+            second_scan_metric
+                .plan
+                .contains(r#""dyn_filters": ["DynamicFilter [ field_0@1 >= 10 ]"]"#),
+            "expected tightened Mito dyn_filter before EOF (use_pushdown_hook={use_pushdown_hook}), got: {}",
+            second_scan_metric.plan
+        );
+        let second_rows = second_scan_metric
+            .metrics
+            .iter()
+            .find_map(|(name, val)| (name == "output_rows").then_some(*val))
+            .unwrap_or(0);
+        assert!(
+            second_rows > first_rows,
+            "expected refreshed live output_rows ({second_rows} > {first_rows})"
+        );
+
+        // Confirm the stream had not yet reached EOF when `second_snapshot` was taken,
+        // then drop early like a parent LIMIT.
+        assert!(
+            adapter.next().await.is_some(),
+            "stream must still have remaining data so second_snapshot was genuinely pre-EOF"
+        );
+        drop(adapter);
+    }
+}

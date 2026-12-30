@@ -95,7 +95,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             return;
         };
 
-        if region.is_writable() && !region.manifest_ctx.awaits_leader_lease() {
+        if region.state().is_normal_or_staging() && !region.manifest_ctx.awaits_leader_lease() {
             debug!("Region {region_id} is writable, skip catchup");
             sender.send(Ok(0));
             return;
@@ -523,8 +523,6 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // Leases apply through the shared region map, so only those from heartbeats sent after
         // the replacement may promote the new instance.
         replacement.manifest_ctx.ignore_earlier_promotions();
-        // Requests waiting for the old instance are rejected as a close rejects them.
-        self.reject_region_requests_as_not_found(region_id);
         // Leases apply through the shared region map, so a writable catchup keeps them from
         // promoting the registered replacement before the promotion below (including while its
         // hook runs); that promotion ends this catchup.
@@ -694,7 +692,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 return error::RegionBusySnafu { region_id }.fail();
             }
         }
-        debug_assert!(!reopened_region.is_writable());
+        debug_assert!(!reopened_region.state().is_normal_or_staging());
         if reopen_for != ReopenFor::Catchup {
             let cache_manager = Some(self.cache_manager.clone());
             maybe_preload_caches(&reopened_region, &self.config, &cache_manager);
@@ -867,7 +865,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         }
         // A retry that the region refuses again keeps itself.
         for request in work.retries {
-            self.handle_rebuild_index_inner(request, OptionOutputTx::new(None), true)
+            self.admit_index(request, OptionOutputTx::new(None), true)
                 .await;
         }
         if work.backfill {
@@ -967,7 +965,7 @@ impl CatchupFinish {
         let region_id = region.region_id;
         if promoted {
             // Finalize leadership: persist backfilled metadata.
-            let drain = drain_ended_staging(&self.worker_sender, region_id);
+            let drain = drain_ended_staging(&self.worker_sender, &region);
             match region
                 .set_role_state_gracefully(SettableRegionRoleState::Leader, drain, || false)
                 .await
