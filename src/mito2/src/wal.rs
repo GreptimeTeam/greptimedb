@@ -559,7 +559,7 @@ mod tests {
     use store_api::storage::SequenceNumber;
 
     use super::*;
-    use crate::manifest::action::UptoKind;
+    use crate::test_util::tail;
 
     #[test]
     fn test_flush_candidates_share_refresh_and_retry_without_progress() {
@@ -883,12 +883,6 @@ mod tests {
 
     #[test]
     fn test_wal_release_keeps_tails_of_node() {
-        let tail = |node_id, after, upto| PendingTail {
-            node_id,
-            after,
-            upto,
-            upto_kind: UptoKind::Reported,
-        };
         let tails = [tail(1, 20, 25), tail(2, 5, 60), tail(1, 30, 40)];
         let keeping = |node_id, upto| WalRelease::keeping_tails(&tails, node_id, upto).upto();
 
