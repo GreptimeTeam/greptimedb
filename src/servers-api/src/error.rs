@@ -423,6 +423,13 @@ pub enum Error {
         source: common_mem_prof::error::Error,
     },
 
+    #[snafu(display("Prepared statement cache is full, max capacity: {max_capacity}"))]
+    PreparedStatementCacheFull {
+        max_capacity: usize,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Invalid prepare statement: {}", err_msg))]
     InvalidPrepareStatement {
         err_msg: String,
@@ -838,6 +845,7 @@ impl ErrorExt for Error {
 
             Suspended { .. } => StatusCode::Suspended,
 
+            PreparedStatementCacheFull { .. } => StatusCode::RuntimeResourcesExhausted,
             MemoryLimitExceeded { .. } | WriteRejected { .. } | UnreadPutResponses { .. } => {
                 StatusCode::RateLimited
             }
