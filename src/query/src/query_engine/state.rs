@@ -2597,13 +2597,9 @@ mod tests {
         }
     }
 
-    /// Builds a runtime with custom spill configuration and a bounded memory
-    /// pool, then runs sort queries that probe spill-to-disk behaviour:
-    ///
-    /// - A pool large enough for merge chunks but still much smaller
-    ///   than the total data.  Executes the physical plan directly so we can
-    ///   walk the plan tree afterwards and sum `spill_count` / `spilled_rows` /
-    ///   `spilled_bytes` on `SortExec` nodes.  All three must be > 0.
+    /// A runtime with the custom spill path and a bounded pool sorts a table much larger than the
+    /// pool: `SortExec` spills into a `datafusion-*` directory under the configured path, the
+    /// output stays sorted, and the pool is drained afterwards.
     #[tokio::test]
     async fn test_sort_spill_smoke_with_custom_runtime() {
         use arrow::array::Int32Array;
@@ -2623,7 +2619,6 @@ mod tests {
             experimental_memory_pool_policy: QueryMemoryPoolPolicy::Greedy,
             ..Default::default()
         };
-
         let session_config = SessionConfig::new()
             .with_target_partitions(1)
             .with_sort_in_place_threshold_bytes(0)
@@ -2634,152 +2629,94 @@ mod tests {
             Field::new("val", DataType::Int32, false),
         ]));
         let n_rows: i32 = 200_000;
-        let batch_size: i32 = 5_000;
-        let partitions = 1usize;
+        let batches = (0..n_rows)
+            .step_by(5_000)
+            .map(|start| {
+                let ids = start..(start + 5_000).min(n_rows);
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int32Array::from_iter_values(ids.clone())),
+                        Arc::new(Int32Array::from_iter_values(ids.map(|i| n_rows - 1 - i))),
+                    ],
+                )
+                .unwrap()
+            })
+            .collect();
 
-        let mut table_partitions: Vec<Vec<RecordBatch>> = Vec::with_capacity(partitions);
-        for _ in 0..partitions {
-            let mut batches = Vec::new();
-            let mut row_offset: i32 = 0;
-            while row_offset < n_rows {
-                let chunk_end = (row_offset + batch_size).min(n_rows);
-                let chunk_len = (chunk_end - row_offset) as usize;
-                let mut id_builder = Int32Array::builder(chunk_len);
-                let mut val_builder = Int32Array::builder(chunk_len);
-                for i in row_offset..chunk_end {
-                    id_builder.append_value(i);
-                    val_builder.append_value(n_rows - 1 - i);
-                }
-                batches.push(
-                    RecordBatch::try_new(
-                        Arc::clone(&schema),
-                        vec![
-                            Arc::new(id_builder.finish()),
-                            Arc::new(val_builder.finish()),
-                        ],
-                    )
-                    .unwrap(),
-                );
-                row_offset = chunk_end;
-            }
-            table_partitions.push(batches);
-        }
+        // A 512 KB pool, 64 KB of which is reserved for the merge.
+        let mem_limit: usize = 512 * 1024;
+        let runtime = build_runtime_env(&opts, mem_limit);
+        assert_eq!(runtime.memory_pool.reserved(), 0);
+        let session_state = SessionStateBuilder::new()
+            .with_config(session_config)
+            .with_runtime_env(Arc::clone(&runtime))
+            .with_default_features()
+            .build();
+        let ctx = SessionContext::new_with_state(session_state);
+        let table = MemTable::try_new(Arc::clone(&schema), vec![batches]).unwrap();
+        ctx.register_table("t", Arc::new(table)).unwrap();
 
-        fn build_ctx(
-            session_config: &SessionConfig,
-            runtime: &Arc<RuntimeEnv>,
-            schema: &Arc<Schema>,
-            partitions: &[Vec<RecordBatch>],
-        ) -> SessionContext {
-            let session_state = SessionStateBuilder::new()
-                .with_config(session_config.clone())
-                .with_runtime_env(Arc::clone(runtime))
-                .with_default_features()
-                .build();
-            let ctx = SessionContext::new_with_state(session_state);
-            let table = MemTable::try_new(Arc::clone(schema), partitions.to_vec()).unwrap();
-            ctx.register_table("t", Arc::new(table)).unwrap();
-            ctx
-        }
+        let plan = ctx
+            .sql("SELECT val FROM t ORDER BY val ASC")
+            .await
+            .expect("planning ORDER BY")
+            .create_physical_plan()
+            .await
+            .expect("creating physical plan");
+        let batches = df_collect(Arc::clone(&plan), ctx.task_ctx())
+            .await
+            .expect("executing ORDER BY");
 
-        {
-            let mem_limit: usize = 512 * 1024; // 512 KB pool, 64 KB reserved for merge
+        let (spill_count, spilled_rows, spilled_bytes) = sum_sort_spill_metrics(&plan);
+        assert!(
+            spill_count > 0 && spilled_rows > 0 && spilled_bytes > 0,
+            "expected SortExec to spill (pool={} KB, reservation=64 KB), got \
+             spill_count={spill_count}, spilled_rows={spilled_rows}, spilled_bytes={spilled_bytes}",
+            mem_limit / 1024,
+        );
 
-            let runtime = build_runtime_env(&opts, mem_limit);
-            assert_eq!(runtime.memory_pool.reserved(), 0);
-            let ctx = build_ctx(&session_config, &runtime, &schema, &table_partitions);
+        let vals: Vec<i32> = batches
+            .iter()
+            .flat_map(|b| {
+                let col = b.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+                col.values().to_vec()
+            })
+            .collect();
+        assert_eq!(vals.len(), n_rows as usize);
+        assert!(vals.is_sorted(), "sort order violation");
 
-            let df = ctx
-                .sql("SELECT val FROM t ORDER BY val ASC")
-                .await
-                .expect("planning ORDER BY");
-            let plan = df
-                .create_physical_plan()
-                .await
-                .expect("creating physical plan");
-            let task_ctx = ctx.task_ctx();
-
-            let batches = df_collect(Arc::clone(&plan), task_ctx)
-                .await
-                .expect("executing ORDER BY");
-
-            let (spill_count, spilled_rows, spilled_bytes) = sum_sort_spill_metrics(&plan);
-            assert!(
-                spill_count > 0,
-                "expected SortExec spill_count > 0 (pool={} KB, reservation=64 KB), got 0",
-                mem_limit / 1024,
-            );
-            assert!(
-                spilled_rows > 0,
-                "expected SortExec spilled_rows > 0, got 0 \
-                 (spill_count={spill_count}, spilled_bytes={spilled_bytes})",
-            );
-            assert!(
-                spilled_bytes > 0,
-                "expected SortExec spilled_bytes > 0, got 0 \
-                 (spill_count={spill_count}, spilled_rows={spilled_rows})",
-            );
-
-            let vals: Vec<i32> = batches
-                .iter()
-                .flat_map(|b| {
-                    let col = b.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
-                    (0..b.num_rows()).map(move |i| col.value(i))
-                })
-                .collect();
-            assert_eq!(vals.len(), n_rows as usize);
-            for w in vals.windows(2) {
-                assert!(w[0] <= w[1], "sort order violation: {} > {}", w[0], w[1]);
-            }
-
-            assert!(
-                std::fs::read_dir(&spill_dir)
-                    .ok()
-                    .map(|mut entries| entries.any(|e| {
-                        e.as_ref()
-                            .map(|de| de.file_name().to_string_lossy().starts_with("datafusion-"))
-                            .unwrap_or(false)
-                    }))
-                    .unwrap_or(false),
-                "Expected 'datafusion-*' directory in spill path {:?} \
-                 (DiskManager should create it on build).",
-                spill_dir,
-            );
-
-            assert_eq!(runtime.memory_pool.reserved(), 0);
-        }
+        assert!(
+            std::fs::read_dir(&spill_dir).unwrap().any(|e| e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("datafusion-")),
+            "Expected 'datafusion-*' directory in spill path {spill_dir:?} \
+             (DiskManager should create it on build).",
+        );
+        assert_eq!(runtime.memory_pool.reserved(), 0);
 
         let _ = std::fs::remove_dir_all(&spill_dir);
     }
 
-    /// Walk a physical plan tree, summing spill metrics for every node whose
-    /// name starts with `"SortExec"`.
+    /// Sums the spill metrics of every `SortExec` of `plan`.
     fn sum_sort_spill_metrics(plan: &Arc<dyn ExecutionPlan>) -> (usize, usize, usize) {
-        let mut spill_count = 0usize;
-        let mut spilled_rows = 0usize;
-        let mut spilled_bytes = 0usize;
-
-        fn walk(plan: &Arc<dyn ExecutionPlan>, sc: &mut usize, sr: &mut usize, sb: &mut usize) {
-            let name = plan.name();
-            if name.starts_with("SortExec")
-                && let Some(m) = plan.metrics()
-            {
-                *sc += m.spill_count().unwrap_or(0);
-                *sr += m.spilled_rows().unwrap_or(0);
-                *sb += m.spilled_bytes().unwrap_or(0);
-            }
-            for child in plan.children() {
-                walk(child, sc, sr, sb);
-            }
-        }
-
-        walk(
-            plan,
-            &mut spill_count,
-            &mut spilled_rows,
-            &mut spilled_bytes,
-        );
-        (spill_count, spilled_rows, spilled_bytes)
+        let own = if plan.name().starts_with("SortExec")
+            && let Some(m) = plan.metrics()
+        {
+            (
+                m.spill_count().unwrap_or(0),
+                m.spilled_rows().unwrap_or(0),
+                m.spilled_bytes().unwrap_or(0),
+            )
+        } else {
+            (0, 0, 0)
+        };
+        plan.children()
+            .into_iter()
+            .map(sum_sort_spill_metrics)
+            .fold(own, |(c, r, b), (cc, cr, cb)| (c + cc, r + cr, b + cb))
     }
 
     fn time_ranges(rows: &[usize]) -> Vec<PartitionRange> {
