@@ -31,18 +31,18 @@ use super::{
 use crate::aggregate::{AggregateOp, Grouping, aggregate_float};
 use crate::grid_series::merge_same_labelset;
 use crate::grid_series::reference::{
-    GoldenCase, Labels, OwnedHistogram, Points, canonical_bits, close, golden_cases, labels_of,
-    metric_of, mixed_series, points_by_labels, points_of,
+    GoldenCase, Labels, OwnedHistogram, Points, canonical_bits, close, field_schema, golden_cases,
+    labels_of, metric_of, mixed_series, points_by_labels, points_of,
 };
 
 fn schema(case: &GoldenCase) -> Arc<SeriesSchema> {
-    Arc::new(SeriesSchema {
-        fields: vec![FieldSpec {
-            name: Arc::from("value"),
-        }]
-        .into(),
-        eval_grid: Some(case.grid.clone()),
-    })
+    field_schema(1, &case.grid)
+}
+
+/// A one-field schema on a grid of `points` positions one second apart.
+fn one_field_schema(points: u64) -> Arc<SeriesSchema> {
+    let grid = EvalGrid::try_new(GridSpec::try_new(0, 1_000, points).unwrap()).unwrap();
+    field_schema(1, &Arc::new(grid))
 }
 
 fn bits_argument(case: &GoldenCase, index: usize) -> f64 {
@@ -106,14 +106,7 @@ fn assert_outcome(
 
 #[test]
 fn classic_histograms_accept_per_point_parameters() {
-    let grid = Arc::new(EvalGrid::try_new(GridSpec::try_new(0, 1_000, 2).unwrap()).unwrap());
-    let schema = Arc::new(SeriesSchema {
-        fields: vec![FieldSpec {
-            name: Arc::from("value"),
-        }]
-        .into(),
-        eval_grid: Some(grid),
-    });
+    let schema = one_field_schema(2);
     let mut input = Vec::new();
     for (le, counts) in [
         ("1", [5.0_f64, 5.0]),
@@ -820,19 +813,7 @@ fn a_start_timestamp_belongs_to_a_read_histogram_and_not_to_a_computed_one() {
 /// does.
 #[test]
 fn histogram_functions_drop_metadata_labels() {
-    let grid = Arc::new(
-        datatypes::series::time::EvalGrid::try_new(
-            datatypes::series::time::GridSpec::try_new(0, 1_000, 1).unwrap(),
-        )
-        .unwrap(),
-    );
-    let schema = Arc::new(SeriesSchema {
-        fields: vec![FieldSpec {
-            name: Arc::from("value"),
-        }]
-        .into(),
-        eval_grid: Some(grid),
-    });
+    let schema = one_field_schema(1);
     let labels = |extra: &[(&str, &str)]| -> Labels {
         [
             ("__name__", "m"),
@@ -880,50 +861,14 @@ fn histogram_functions_drop_metadata_labels() {
 /// `1 / histogram_quantile(0, sort_desc(h))` over `le` "+Inf", "0", "-0" is +Inf.
 #[test]
 fn classic_bounds_keep_the_first_signed_zero() {
-    let grid = Arc::new(
-        datatypes::series::time::EvalGrid::try_new(
-            datatypes::series::time::GridSpec::try_new(0, 1_000, 1).unwrap(),
-        )
-        .unwrap(),
-    );
-    let schema = Arc::new(SeriesSchema {
-        fields: vec![FieldSpec {
-            name: Arc::from("value"),
-        }]
-        .into(),
-        eval_grid: Some(grid),
-    });
-    let buckets: Vec<_> = [("+Inf", 3.0), ("0", 2.0), ("-0", 1.0)]
-        .iter()
-        .map(|(le, count)| {
-            let labels = Labels::from([
-                ("__name__".to_string(), "h".to_string()),
-                ("le".to_string(), le.to_string()),
-            ]);
-            let points = BTreeMap::from([(0, f64::to_bits(*count))]);
-            mixed_series(&schema, &labels, &points, &BTreeMap::new()).unwrap()
-        })
-        .collect();
-    let result = evaluate_histograms(HistogramFunction::Quantile(0.0), &schema, &buckets).unwrap();
-    let points = points_of(&result[0]);
-    assert_eq!(1.0 / f64::from_bits(points[&0]), f64::INFINITY);
+    let buckets = [("+Inf", 3.0), ("0", 2.0), ("-0", 1.0)];
+    let quantile = classic_result(HistogramFunction::Quantile(0.0), &buckets);
+    assert_eq!(1.0 / quantile, f64::INFINITY);
 }
 
 /// Classic histograms over `le` values in input order, at one point.
 fn classic_result(function: HistogramFunction, buckets: &[(&str, f64)]) -> f64 {
-    let grid = Arc::new(
-        datatypes::series::time::EvalGrid::try_new(
-            datatypes::series::time::GridSpec::try_new(0, 1_000, 1).unwrap(),
-        )
-        .unwrap(),
-    );
-    let schema = Arc::new(SeriesSchema {
-        fields: vec![FieldSpec {
-            name: Arc::from("value"),
-        }]
-        .into(),
-        eval_grid: Some(grid),
-    });
+    let schema = one_field_schema(1);
     let series: Vec<_> = buckets
         .iter()
         .map(|(le, count)| {
@@ -995,19 +940,7 @@ fn widened_zero_threshold_uses_go_bounds() {
 /// addition error, such as an invalid layout, fails the aggregation.
 #[test]
 fn aggregation_propagates_errors_other_than_mixed_schemas() {
-    let grid = Arc::new(
-        datatypes::series::time::EvalGrid::try_new(
-            datatypes::series::time::GridSpec::try_new(0, 1_000, 1).unwrap(),
-        )
-        .unwrap(),
-    );
-    let schema = Arc::new(SeriesSchema {
-        fields: vec![FieldSpec {
-            name: Arc::from("value"),
-        }]
-        .into(),
-        eval_grid: Some(grid),
-    });
+    let schema = one_field_schema(1);
     let group = |texts: [&str; 2]| -> Vec<Series> {
         texts
             .iter()
@@ -1042,14 +975,7 @@ fn aggregation_propagates_errors_other_than_mixed_schemas() {
 /// three-row range.
 #[test]
 fn histogram_aggregation_names_the_runs_of_its_results() {
-    let grid = Arc::new(EvalGrid::try_new(GridSpec::try_new(0, 1_000, 3).unwrap()).unwrap());
-    let schema = Arc::new(SeriesSchema {
-        fields: vec![FieldSpec {
-            name: Arc::from("value"),
-        }]
-        .into(),
-        eval_grid: Some(grid.clone()),
-    });
+    let schema = one_field_schema(3);
     let text = "0/0/0/3ff0000000000000/3ff0000000000000/0/1_1/3ff0000000000000///";
     let labels = Labels::from([("host".to_string(), "a".to_string())]);
     let histograms = BTreeMap::from([(0, text.to_string()), (2, text.to_string())]);
@@ -1099,14 +1025,7 @@ fn native_histogram_functions_keep_the_runs_of_a_sparse_series() {
         Dense, Labels, assert_result_eq, mixed_series, run_ranges,
     };
 
-    let grid = Arc::new(EvalGrid::try_new(GridSpec::try_new(0, 1_000, 10).unwrap()).unwrap());
-    let schema = Arc::new(SeriesSchema {
-        fields: vec![FieldSpec {
-            name: Arc::from("value"),
-        }]
-        .into(),
-        eval_grid: Some(grid),
-    });
+    let schema = one_field_schema(10);
     let labels = Labels::from([
         ("__name__".to_string(), "latency".to_string()),
         ("host".to_string(), "a".to_string()),
@@ -1228,15 +1147,7 @@ fn native_histogram_functions_refuse_a_series_that_does_not_fit_the_schema() {
 /// buckets first would hide overlapping outputs and give wrong values for disjoint outputs.
 #[test]
 fn classic_histograms_keep_metadata_identity_until_after_evaluation() {
-    let schema = Arc::new(SeriesSchema {
-        fields: vec![FieldSpec {
-            name: Arc::from("value"),
-        }]
-        .into(),
-        eval_grid: Some(Arc::new(
-            EvalGrid::try_new(GridSpec::try_new(0, 1_000, 2).unwrap()).unwrap(),
-        )),
-    });
+    let schema = one_field_schema(2);
     for metadata in ["__name__", "__type__", "__unit__"] {
         let build = |second_point: usize| {
             let mut buckets = Vec::new();
