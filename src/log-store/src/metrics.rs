@@ -154,14 +154,15 @@ object_store_wal_metrics! {
     /// How long an object of the object store logstore takes to become durable
     /// once its batch is sealed, sampled for every conditional create that
     /// succeeds, an identical retry included. The time runs from the seal, so
-    /// it includes any wait for a create slot and, in the `enqueued` mode,
-    /// every repeated attempt and the delay before it.
+    /// it includes any wait for a create slot, the encoding of the object and
+    /// its wait for a blocking thread, and, in the `enqueued` mode, every
+    /// repeated attempt and the delay before it.
     ///
     /// A create is a few milliseconds on a local object store and tens of
     /// milliseconds on a cloud one, so the buckets start at 1ms and reach 8s.
     pub static ref METRIC_OBJECT_STORE_WAL_SEAL_TO_DURABLE_SECONDS: Histogram = register_histogram!(
         "greptime_logstore_object_store_wal_seal_to_durable_seconds",
-        "object store logstore seconds from sealing a batch to the success of its conditional create, slot waits and retries included",
+        "object store logstore seconds from sealing a batch to the success of its conditional create, slot waits, encoding and retries included",
         exponential_buckets(0.001, 2.0, 14).unwrap(),
     )
     .unwrap();
@@ -206,12 +207,13 @@ object_store_wal_metrics! {
     )
     .unwrap();
 
-    /// Bytes of the object store logstore in the `enqueued` mode that are not
-    /// durable and indexed yet, the open batch included. Appends of a store
-    /// stall once its backlog reaches `max_unpersisted_bytes`.
+    /// Estimated bytes of the object store logstore in the `enqueued` mode
+    /// that are not durable and indexed yet, the open batch included: the size
+    /// of the entries and release records before compression. Appends of a
+    /// store stall once its backlog reaches `max_unpersisted_bytes`.
     pub static ref METRIC_OBJECT_STORE_WAL_UNPERSISTED_BYTES: IntGauge = register_int_gauge!(
         "greptime_logstore_object_store_wal_unpersisted_bytes",
-        "object store logstore bytes of the enqueued backlog not durable and indexed yet",
+        "object store logstore estimated bytes of the enqueued backlog not durable and indexed yet",
     )
     .unwrap();
 
@@ -234,15 +236,16 @@ object_store_wal_metrics! {
     )
     .unwrap();
 
-    /// How large the objects of the object store logstore are, which says
-    /// whether batches seal on size or on the flush interval.
+    /// How large the objects of the object store logstore are as stored, which
+    /// says whether batches seal on size or on the flush interval while segments
+    /// are not compressed. A compressed object is smaller than its batch.
     ///
     /// The buckets are powers of two from 1KiB, the size of a timer-sealed
     /// batch of one small entry, to 16MiB, twice the 8MiB default batch size,
     /// which is a threshold rather than an upper bound.
     pub static ref METRIC_OBJECT_STORE_WAL_OBJECT_BYTES: Histogram = register_histogram!(
         "greptime_logstore_object_store_wal_object_bytes",
-        "object store logstore bytes of each object sealed",
+        "object store logstore bytes of each object encoded",
         exponential_buckets(1024.0, 2.0, 15).unwrap(),
     )
     .unwrap();
@@ -255,7 +258,7 @@ object_store_wal_metrics! {
     /// can pass that; such an object falls in the overflow bucket.
     pub static ref METRIC_OBJECT_STORE_WAL_OBJECT_ENTRIES: Histogram = register_histogram!(
         "greptime_logstore_object_store_wal_object_entries",
-        "object store logstore entries of each object sealed",
+        "object store logstore entries of each object encoded",
         exponential_buckets(1.0, 4.0, 11).unwrap(),
     )
     .unwrap();
@@ -400,8 +403,30 @@ object_store_wal_metrics! {
     )
     .unwrap();
 
+    /// Number of object store logstores that currently allow `durable` batches
+    /// to seal before the flush interval ends, during a test or not. A store in
+    /// the `enqueued` mode or with `durable_batch_wait` at `flush_interval`
+    /// never counts, whatever `durable_batch_wait_adaptive` says. Without
+    /// `durable_batch_wait_adaptive`, any other store always counts. A poisoned
+    /// store does not count.
+    pub static ref METRIC_OBJECT_STORE_WAL_EARLY_SEAL_ALLOWED: IntGauge = register_int_gauge!(
+        "greptime_logstore_object_store_wal_early_seal_allowed",
+        "object store logstores that currently allow batches to seal before the flush interval ends",
+    )
+    .unwrap();
+
+    /// Number of object store logstores that are testing whether early sealing
+    /// raises the throughput. Such a store also counts in
+    /// [`METRIC_OBJECT_STORE_WAL_EARLY_SEAL_ALLOWED`] during the parts of the
+    /// test that seal early.
+    pub static ref METRIC_OBJECT_STORE_WAL_EARLY_SEAL_TESTING: IntGauge = register_int_gauge!(
+        "greptime_logstore_object_store_wal_early_seal_testing",
+        "object store logstores that are testing whether sealing batches early raises the throughput",
+    )
+    .unwrap();
+
     /// Counter of appends the object store logstore rejected while its
-    /// backlog is refused, see the gauge above. They take no entry id and
+    /// backlog is refused, see [`METRIC_OBJECT_STORE_WAL_FAILING`]. They take no entry id and
     /// fail with a retryable error. Releases of dropped regions failed in
     /// that state count too; their records wait for the next object.
     pub static ref METRIC_OBJECT_STORE_WAL_REJECTED_APPENDS_TOTAL: IntCounter = register_int_counter!(

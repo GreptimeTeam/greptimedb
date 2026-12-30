@@ -25,7 +25,7 @@ use std::cell::OnceCell;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use common_base::hash::partition_expr_version;
@@ -35,10 +35,10 @@ use common_recordbatch::filter::MetadataFilter;
 use common_telemetry::{error, info, warn};
 use common_time::timestamp::TimeUnit;
 use datafusion_common::ScalarValue;
-use futures::stream::{BoxStream, StreamExt};
+use futures::stream::BoxStream;
 use partition::expr::PartitionExpr;
 use snafu::{OptionExt, ResultExt, ensure};
-pub(crate) use state::{LeaderMode, RegionOperation, WriteAdmission};
+pub(crate) use state::{Admission, LeaderMode, RegionAction, RegionOperation, WriteAdmission};
 pub use state::{LeaderState, RegionState};
 use store_api::ManifestVersion;
 use store_api::codec::PrimaryKeyEncoding;
@@ -53,23 +53,22 @@ use store_api::region_engine::{
 };
 use store_api::region_info::RegionInfoEntry;
 use store_api::region_request::{PathType, StagingPartitionDirective};
-use store_api::sst_entry::{self, ManifestSstEntry};
+use store_api::sst_entry::{self, IndexMetaEntry, ManifestSstEntry};
 use store_api::storage::{FileId, RegionId, SequenceNumber};
 use tokio::sync::RwLockWriteGuard;
 use tokio_util::sync::CancellationToken;
 pub use utils::*;
 
 use crate::access_layer::AccessLayerRef;
-use crate::compaction::CompactionStateRef;
-use crate::compaction::progress;
+use crate::compaction::{CompactionGuard, CompactionStateRef, progress};
 use crate::engine::region_hook::{PendingManifestHook, RegionHookRef};
 use crate::error::{
     CatchupAbandonedSnafu, CompactionCancelledSnafu, EndStagingSnafu, Error,
-    FlushableRegionStateSnafu, InvalidPartitionExprSnafu, InvalidRequestSnafu, JoinSnafu,
-    PartitionExprVersionMismatchSnafu, RegionBusySnafu, RegionLeaseExpiredSnafu,
-    RegionLeaseNotReceivedSnafu, RegionNotFoundSnafu, RegionStateSnafu, RegionStoppedSnafu,
-    RegionTruncatedSnafu, Result, SeriesIndexMergeExpiredSnafu,
-    SeriesIndexPublicationRejectedSnafu, UnexpectedSnafu, UpdateManifestSnafu,
+    InvalidPartitionExprSnafu, InvalidRequestSnafu, JoinSnafu, PartitionExprVersionMismatchSnafu,
+    RegionBusySnafu, RegionLeaseExpiredSnafu, RegionLeaseNotReceivedSnafu, RegionNotFoundSnafu,
+    RegionStateSnafu, RegionStoppedSnafu, RegionTruncatedSnafu, Result,
+    SeriesIndexMergeExpiredSnafu, SeriesIndexPublicationRejectedSnafu, UnexpectedSnafu,
+    UpdateManifestSnafu,
 };
 use crate::lease::{Deadline, NodeLease, lease_nanos};
 use crate::manifest::action::{
@@ -81,10 +80,13 @@ use crate::memtable::MemtableId;
 use crate::memtable::version::MemtableVersion;
 use crate::metrics::manifest_size::RegionManifestSizeMetric;
 use crate::region::options::RegionOptions;
-use crate::region::state::{AtomicRegionState, RoleTransition};
+use crate::region::state::{AtomicRegionState, Publication, RoleTransition};
 use crate::region::version::{NEW_REGION_IMPORT_SEQUENCE, VersionControlRef, VersionRef};
 use crate::request::{OnFailure, OptionOutputTx};
-use crate::sst::file::{FileHandle, FileMeta, FileMetaRef, FileTimeRange, RegionFileId, overlaps};
+use crate::sst::file::{
+    FileFormat, FileHandle, FileMeta, FileMetaRef, FileTimeRange, RegionFileId, overlaps,
+};
+use crate::sst::file_map::FileMap;
 use crate::sst::file_metadata::FileMetadataInternerRef;
 use crate::sst::file_purger::FilePurgerRef;
 use crate::sst::location::index_file_path;
@@ -303,6 +305,29 @@ impl StagingPartitionInfo {
             import_sequence: None,
         }
     }
+}
+
+/// An export of the region's files to the new regions of a split. It belongs to this loaded
+/// instance and to the staging session that follows the base.
+#[derive(Debug)]
+pub(crate) struct SplitExport {
+    pub(crate) targets: HashMap<RegionId, PartitionExpr>,
+    started_at: Instant,
+    /// The staging session in which the delta must run.
+    staging_session: u64,
+    /// The exported manifest and the paths of its blobs, set once every blob is staged.
+    base: OnceLock<(Arc<RegionManifest>, HashMap<RegionId, String>)>,
+    /// The paths of the staged delta, locked while it runs. They answer a retry after a lost reply
+    /// without staging a second delta, since the targets may have imported the first one.
+    pub(crate) delta_paths: Arc<tokio::sync::Mutex<Option<HashMap<RegionId, String>>>>,
+}
+
+/// Outcome of [MitoRegion::begin_split_export].
+pub(crate) enum SplitBase {
+    Started(Arc<SplitExport>),
+    /// The targets already have a base at these paths. They may have imported it, so a retry after
+    /// a lost reply must not stage another.
+    Exported(HashMap<RegionId, String>),
 }
 
 /// Outcome of [MitoRegion::reenter_staging].
@@ -585,14 +610,9 @@ impl MitoRegion {
         self.path_type() == PathType::Metadata
     }
 
-    /// Returns whether the region is writable.
+    #[cfg(test)]
     pub(crate) fn is_writable(&self) -> bool {
-        self.state().is_writable()
-    }
-
-    /// Returns whether the region is flushable.
-    pub(crate) fn is_flushable(&self) -> bool {
-        self.state().is_flushable()
+        self.state().is_normal_or_staging()
     }
 
     /// Returns whether the region should abort index building.
@@ -622,7 +642,158 @@ impl MitoRegion {
     /// Identifies the staging session on this instance, even without a partition directive.
     pub(crate) fn staging_session(&self) -> Option<u64> {
         let fence = self.manifest_ctx.promotion_fence.lock().unwrap();
-        (self.is_staging() && !fence.stopped).then_some(fence.staging_session)
+        (matches!(
+            self.state().admission(self.region_id, RegionAction::Remap),
+            Admission::Proceed
+        ) && !fence.stopped)
+            .then_some(fence.staging_session)
+    }
+
+    /// Starts the base of a split export if the region can run one. The region holds `guard` and
+    /// starts no checkpoint until the base fails, the region closes, or it receives a Leader lease
+    /// sent after this call. Such a lease means that the split was abandoned: a source being split
+    /// is granted StagingLeader.
+    ///
+    /// Replaces an export for other targets. An earlier split can have left it: a table runs one
+    /// repartition at a time, and the staging route of the new split holds back the lease that would
+    /// end it. A delayed request of the earlier split can replace the new export in the same way. A
+    /// delta fails if it then finds no completed base for its own targets.
+    pub(crate) fn begin_split_export(
+        &self,
+        targets: HashMap<RegionId, PartitionExpr>,
+        guard: CompactionGuard,
+    ) -> Result<SplitBase> {
+        let region_id = self.region_id;
+        let mut fence = self.manifest_ctx.promotion_fence.lock().unwrap();
+        ensure!(
+            self.can_export_split_base(&fence),
+            RegionBusySnafu { region_id }
+        );
+        let staging_session = fence.staging_session + 1;
+        if let Some((export, _)) = &fence.split_export
+            && export.targets == targets
+            && export.staging_session == staging_session
+        {
+            let (_, paths) = export.base.get().context(RegionBusySnafu { region_id })?;
+            return Ok(SplitBase::Exported(paths.clone()));
+        }
+        // Set before `started_at` is taken, so that a lease sent after it finds the export and no
+        // checkpoint is published in between.
+        let paused = &self.manifest_ctx.checkpoints_paused;
+        paused.store(true, Ordering::Release);
+        let export = Arc::new(SplitExport {
+            targets,
+            started_at: Instant::now(),
+            staging_session,
+            base: OnceLock::new(),
+            delta_paths: Default::default(),
+        });
+        let replaced = fence.split_export.replace((export.clone(), guard));
+        drop(fence);
+        drop(replaced);
+        Ok(SplitBase::Started(export))
+    }
+
+    /// Returns the checkpoint barrier of `manager` for the base of `export`. Fails if that base can
+    /// no longer complete, because checkpoints may then run again and must not be cancelled.
+    pub(crate) fn split_checkpoint_barrier(
+        &self,
+        export: &Arc<SplitExport>,
+        manager: &RegionManifestManager,
+    ) -> Result<impl Future<Output = ()> + Send + use<>> {
+        // Held until the barrier exists, so that no lease ends the export in between.
+        let _fence = self.lock_split_base(export)?;
+        Ok(manager.checkpoint_barrier())
+    }
+
+    /// Fails if the base of `export` can no longer complete.
+    pub(crate) fn ensure_split_base(&self, export: &Arc<SplitExport>) -> Result<()> {
+        self.lock_split_base(export).map(drop)
+    }
+
+    /// Returns the fence if the base of `export` can still complete.
+    fn lock_split_base(&self, export: &Arc<SplitExport>) -> Result<MutexGuard<'_, PromotionFence>> {
+        let fence = self.manifest_ctx.promotion_fence.lock().unwrap();
+        ensure!(
+            self.can_export_split_base(&fence)
+                && fence.staging_session + 1 == export.staging_session
+                && fence.is_current_split_export(export),
+            RegionBusySnafu {
+                region_id: self.region_id
+            }
+        );
+        Ok(fence)
+    }
+
+    /// Completes the base, unless the region left the state in which `base` was taken.
+    pub(crate) fn finish_split_base(
+        &self,
+        export: &Arc<SplitExport>,
+        base: Arc<RegionManifest>,
+        paths: HashMap<RegionId, String>,
+    ) -> Result<()> {
+        let _fence = self.lock_split_base(export)?;
+        export.base.get_or_init(|| (base, paths));
+        Ok(())
+    }
+
+    /// Ends a split export whose base failed, so that compaction resumes and a retry can start.
+    pub(crate) fn abandon_split_export(&self, export: &Arc<SplitExport>) {
+        self.manifest_ctx
+            .end_split_export(|current| Arc::ptr_eq(current, export));
+    }
+
+    /// Returns the export whose delta may run in the current staging session, with its base. Fails
+    /// without a valid lease, because the region may then have moved to another node.
+    pub(crate) fn split_export_for_delta(
+        &self,
+        targets: &HashMap<RegionId, PartitionExpr>,
+    ) -> Result<(Arc<SplitExport>, Arc<RegionManifest>)> {
+        ensure!(
+            self.manifest_ctx.has_valid_leader_lease(),
+            RegionBusySnafu {
+                region_id: self.region_id
+            }
+        );
+        // Writes accepted after the delta would miss the targets.
+        ensure!(
+            self.reject_all_writes_in_staging(),
+            InvalidRequestSnafu {
+                region_id: self.region_id,
+                reason: "A split delta requires a staging region that rejects all writes",
+            }
+        );
+        let fence = self.manifest_ctx.promotion_fence.lock().unwrap();
+        fence
+            .split_export
+            .as_ref()
+            .filter(|(export, _)| {
+                !fence.stopped
+                    && export.targets == *targets
+                    && export.staging_session == fence.staging_session
+            })
+            .and_then(|(export, _)| Some((export.clone(), export.base.get()?.0.clone())))
+            .context(InvalidRequestSnafu {
+                region_id: self.region_id,
+                reason: "No split base was exported for this staging session",
+            })
+    }
+
+    /// Returns whether the region is still in the staging session of `export`, which keeps rejecting
+    /// writes, and no lease ended the export or ran out.
+    pub(crate) fn can_finish_split_delta(&self, export: &Arc<SplitExport>) -> bool {
+        let fence = self.manifest_ctx.promotion_fence.lock().unwrap();
+        self.is_staging()
+            && !fence.stopped
+            && fence.staging_session == export.staging_session
+            && fence.is_current_split_export(export)
+            && self.manifest_ctx.has_valid_leader_lease()
+    }
+
+    fn can_export_split_base(&self, fence: &PromotionFence) -> bool {
+        !fence.stopped
+            && self.state() == RegionState::Leader(LeaderState::NORMAL)
+            && self.manifest_ctx.has_valid_leader_lease()
     }
 
     /// Returns whether background flush triggers must skip the region: a staging region keeps
@@ -651,7 +822,7 @@ impl MitoRegion {
     /// Returns whether series-index maintenance may run or publish while the region is
     /// Writable or processing an ordinary (non-staging) edit.
     pub(crate) fn can_run_series_index_maintenance(&self) -> bool {
-        self.state().can_run_series_index_maintenance()
+        self.state().is_normal_or_editing()
     }
 
     /// Returns whether the region is entering staging mode.
@@ -994,11 +1165,11 @@ impl MitoRegion {
             }
         };
 
-        // The checkpoint task is taken under the lock after the state change, so every commit
+        // The state change fences new checkpoints under the lock, so every commit
         // that could start a checkpoint has registered it: a follower's commit starts none, and a
         // commit of a downgrading leader starts no checkpoint. The wait holds no lock, so the
         // worker and other users of the manifest are not blocked while the checkpoint finishes.
-        if wait_for_checkpoint {
+        if wait_for_checkpoint && !manager.try_cancel_pending_checkpoint() {
             let checkpoint_done = manager.pending_checkpoint_completion();
             drop(manager);
             checkpoint_done.await;
@@ -1335,7 +1506,7 @@ impl MitoRegion {
             region_sequence: region_id.region_sequence(),
             state: state.as_str().to_string(),
             role: role.to_string(),
-            writable: self.is_writable(),
+            writable: state.is_normal_or_staging(),
             committed_sequence: self.find_committed_sequence(),
             flushed_sequence: Some(self.flushed_sequence()).filter(|sequence| *sequence > 0),
             manifest_version: self.stats.manifest_version(),
@@ -1348,8 +1519,85 @@ impl MitoRegion {
         }
     }
 
+    /// Takes both snapshots under the same lock. A region that left staging
+    /// without a commit can still hold staged files.
+    async fn inspection_manifests(&self) -> (Arc<RegionManifest>, Option<Arc<RegionManifest>>) {
+        let manager = self.manifest_ctx.manifest_manager.read().await;
+        (
+            manager.manifest(),
+            manager
+                .staging_manifest()
+                .filter(|_| self.in_staging_session()),
+        )
+    }
+
+    /// Collects Puffin owners for blob inspection and complete series index
+    /// rows from one snapshot. Narthex needs no object reads.
+    pub(crate) async fn manifest_indexes(
+        &self,
+        node_id: Option<u64>,
+    ) -> (Vec<FileMetaRef>, Vec<IndexMetaEntry>) {
+        let (manifest, staging) = self.inspection_manifests().await;
+        let mut puffin_files = Vec::new();
+        let files = inspection_files(&manifest.files, staging.as_ref().map(|s| &s.files));
+        for (i, file) in files.enumerate() {
+            if i > 0 && i % 1024 == 0 {
+                tokio::task::yield_now().await;
+            }
+            if file.index_file_size > 0 {
+                puffin_files.push(file.clone());
+            }
+        }
+
+        let region_id = self.region_id;
+        let mut series = Vec::new();
+        let indexes = inspection_files(
+            &manifest.series_indexes,
+            staging.as_ref().map(|s| &s.series_indexes),
+        );
+        for (i, file) in indexes.enumerate() {
+            if i > 0 && i % 1024 == 0 {
+                tokio::task::yield_now().await;
+            }
+            let FileFormat::NarthexSeriesIndex(index) = &file.format else {
+                continue;
+            };
+            let owner = self.access_layer.build_region_dir(file.region_id);
+            series.push(IndexMetaEntry {
+                table_dir: self.table_dir().to_string(),
+                index_file_path: crate::sst::location::narthex_series_index_dir(
+                    &owner,
+                    file.file_id,
+                ),
+                region_id,
+                table_id: region_id.table_id(),
+                region_number: region_id.region_number(),
+                region_group: region_id.region_group(),
+                region_sequence: region_id.region_sequence(),
+                file_id: file.file_id.to_string(),
+                index_file_size: Some(file.file_size),
+                index_type: "narthex_series".to_string(),
+                target_type: "region".to_string(),
+                target_key: region_id.as_u64().to_string(),
+                target_json: serde_json::json!({"region": region_id.as_u64()}).to_string(),
+                blob_size: None,
+                meta_json: Some(
+                    serde_json::json!({"catalog_tail_size": index.catalog_tail_size}).to_string(),
+                ),
+                node_id,
+                min_ts: file.time_range.0,
+                max_ts: file.time_range.1,
+                num_parts: index.parts.len() as u64,
+                num_series: Some(file.num_series),
+            });
+        }
+        (puffin_files, series)
+    }
+
     /// Returns the SST entries of the region.
+    #[cfg(test)]
     pub(crate) async fn manifest_sst_entries(&self) -> Vec<ManifestSstEntry> {
+        use futures::StreamExt;
         self.manifest_sst_stream(MetadataFilter::default(), ManifestSstProjection::new(None))
             .collect()
             .await
@@ -1366,32 +1614,32 @@ impl MitoRegion {
             let table_dir = self.table_dir();
             let path_type = self.access_layer.path_type();
             let visible_files = self.manifest_visible_file_ids(projection);
-            let (manifest, staging) = {
-                let manager = self.manifest_ctx.manifest_manager.read().await;
-                (manager.manifest(), manager.staging_manifest())
-            };
-            // A region that left staging without a commit may still hold its staged files.
-            let staging = staging.filter(|_| self.in_staging_session());
-            let normal_files = manifest.files.values().map(|meta| (false, meta));
-            let staging_files = staging.iter().flat_map(|s| s.files.values()).map(|meta| (true, meta));
-            for (index, (is_staging, meta)) in normal_files.chain(staging_files).enumerate() {
+            let (manifest, staging) = self.inspection_manifests().await;
+            let files = inspection_files(&manifest.files, staging.as_ref().map(|s| &s.files));
+            for (index, meta) in files.enumerate() {
                 // A selective filter may otherwise traverse millions of files in
                 // a single poll without yielding any rows.
                 if index > 0 && index % 1024 == 0 {
                     tokio::task::yield_now().await;
                 }
-                if !is_staging && staging.as_ref().is_some_and(|s| s.files.contains_key(&meta.file_id)) {
-                    continue;
-                }
                 if !manifest_file_matches(meta, &filters) {
                     continue;
                 }
-                // Paths describe the creating region, not the referring region.
-                // Construct them only when a path predicate or projection needs them.
+                let (file_format, num_parts) = match &meta.format {
+                    FileFormat::Parquet => ("parquet", 1),
+                    FileFormat::NarthexSamples(samples) => ("narthex", samples.parts.len() as u64),
+                    FileFormat::NarthexSeriesIndex(_) => continue,
+                };
+                // Resolve paths lazily against the physical owner after repartition.
+                let path = || match &meta.format {
+                    FileFormat::Parquet => meta.file_path(table_dir, path_type),
+                    _ => crate::sst::location::narthex_samples_dir(
+                        &self.access_layer.build_region_dir(meta.region_id), meta.file_id),
+                };
                 let file_path = OnceCell::new();
                 if !filters.matches(|column| match column {
                     sst_entry::FILE_PATH => Some(file_path.get_or_init(|| {
-                        ScalarValue::Utf8(Some(meta.file_path(table_dir, path_type)))
+                        ScalarValue::Utf8(Some(path()))
                     })),
                     _ => None,
                 }) {
@@ -1414,7 +1662,7 @@ impl MitoRegion {
                 let file_path = if projection.file_path {
                     match file_path.into_inner() {
                         Some(ScalarValue::Utf8(Some(path))) => path,
-                        _ => meta.file_path(table_dir, path_type),
+                        _ => path(),
                     }
                 } else {
                     String::new()
@@ -1430,6 +1678,8 @@ impl MitoRegion {
                     index_version,
                     level: meta.level,
                     file_path,
+                    file_format: if projection.file_format { file_format.to_string() } else { String::new() },
+                    num_parts,
                     file_size: meta.file_size,
                     max_row_group_uncompressed_size: meta.max_row_group_uncompressed_size,
                     index_file_path,
@@ -1495,7 +1745,7 @@ impl MitoRegion {
     ///
     /// In a staging session (e.g. during region copy/migration), the authoritative live file set
     /// lives in the staging manifest, so this method merges both — matching the semantics of
-    /// [`manifest_sst_entries`]. Outside a session it ignores staged files, since a region that
+    /// [Self::manifest_sst_stream]. Outside a session it ignores staged files, since a region that
     /// left staging may still hold them.
     pub async fn all_manifest_files(&self) -> (Vec<FileMeta>, ManifestVersion) {
         let manifest = self.manifest_ctx.manifest().await;
@@ -1761,6 +2011,8 @@ pub(crate) enum TailsEditor {
 /// Why an index publication became stale.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum IndexPublicationStale {
+    /// The pending schema change has not yet reached the worker.
+    Altering,
     /// The source SST or region incarnation is no longer publishable.
     SourceChanged,
     /// The SST still matches, but the schema generation changed.
@@ -1827,6 +2079,10 @@ pub(crate) struct ManifestContext {
     /// Decides whether a promotion to Leader applies. The lock covers checking or changing it and
     /// the role change.
     promotion_fence: Mutex<PromotionFence>,
+    /// Pauses the checkpointer while `promotion_fence` holds a split export: entering staging would
+    /// wait for a checkpoint while the region rejects writes. A Leader lease reads it to find out
+    /// without the lock that there is no export to end.
+    checkpoints_paused: Arc<AtomicBool>,
     /// When a catchup last made the region writable, in the unit of [Deadline], until a Leader
     /// lease of a heartbeat sent after it applies (or a StagingLeader lease, on a node whose
     /// writes need a lease); 0 otherwise. While it is set, the region keeps
@@ -1877,12 +2133,14 @@ impl ManifestContext {
         ManifestContext {
             conditional_publication: manager.is_conditional_publication(),
             file_metadata_interner: manager.file_metadata_interner().clone(),
+            checkpoints_paused: manager.checkpointer().paused(),
             manifest_manager: tokio::sync::RwLock::new(manager),
             state: AtomicRegionState::new(state),
             promotion_fence: Mutex::new(PromotionFence {
                 downgrade_started_at: Instant::now(),
                 staging_started_at: Instant::now(),
                 staging_session: 0,
+                split_export: None,
                 reload_pending: false,
                 catching_up: false,
                 stopped: false,
@@ -2143,12 +2401,18 @@ impl ManifestContext {
         reason: crate::flush::FlushReason,
         actions: RegionMetaActionList,
     ) -> Result<ManifestVersion> {
-        let expected = if reason == crate::flush::FlushReason::Downgrading {
-            LeaderState::DOWNGRADING
+        let publication = if reason == crate::flush::FlushReason::Downgrading {
+            Publication::Operation(LeaderState::DOWNGRADING)
         } else {
-            LeaderState::NORMAL
+            Publication::Flush
         };
-        self.update_committed(expected, actions).await
+        self.update_manifest_with_state_check(
+            actions,
+            ManifestTarget::Committed,
+            false,
+            |state, id| state.validate_publication(id, publication),
+        )
+        .await
     }
 
     /// Publishes directly to the visible manifest (copy, alter, truncate or flush).
@@ -2168,39 +2432,12 @@ impl ManifestContext {
         action_list: RegionMetaActionList,
         target: ManifestTarget,
     ) -> Result<ManifestVersion> {
-        self.update_manifest_with_state_check(action_list, target, expect_state.operation() == Some(RegionOperation::Edit), |current_state, region_id| {
-            // If expect_state is not downgrading, the current state must be either `expect_state` or downgrading.
-            //
-            // A downgrading leader rejects user writes but still allows
-            // flushing the memtable and updating the manifest.
-            if expect_state != LeaderState::DOWNGRADING {
-                if current_state == RegionState::Leader(LeaderState::DOWNGRADING) {
-                    info!(
-                        "Region {} is in downgrading leader state, updating manifest. Expect state is {:?}",
-                        region_id, expect_state
-                    );
-                }
-                ensure!(
-                    current_state == RegionState::Leader(expect_state)
-                        || current_state == RegionState::Leader(LeaderState::DOWNGRADING),
-                    UpdateManifestSnafu {
-                        region_id,
-                        state: current_state,
-                    }
-                );
-            } else {
-                ensure!(
-                    current_state == RegionState::Leader(expect_state),
-                    RegionStateSnafu {
-                        region_id,
-                        state: current_state,
-                        expect: RegionState::Leader(expect_state),
-                    }
-                );
-            }
-
-            Ok(())
-        })
+        self.update_manifest_with_state_check(
+            action_list,
+            target,
+            expect_state.operation() == Some(RegionOperation::Edit),
+            |state, id| state.validate_publication(id, Publication::Operation(expect_state)),
+        )
         .await
     }
 
@@ -2424,7 +2661,7 @@ impl ManifestContext {
                 }
             );
             ensure!(
-                self.state.load().can_run_series_index_maintenance(),
+                self.state.load().is_normal_or_editing(),
                 SeriesIndexPublicationRejectedSnafu {
                     region_id,
                     reason: "region state blocks maintenance"
@@ -2562,15 +2799,23 @@ impl ManifestContext {
         let manager = self.manifest_manager.write().await;
         let manifest = manager.manifest();
         let current_state = self.current_state();
-        if !matches!(
-            current_state,
-            RegionState::Leader(LeaderState::NORMAL)
-                | RegionState::Leader(LeaderState::DOWNGRADING)
-        ) || manager.is_stopped()
-        {
+        if manager.is_stopped() {
             return Ok(IndexPublication::Stale(
                 IndexPublicationStale::SourceChanged,
             ));
+        }
+        if current_state
+            .validate_publication(manifest.metadata.region_id, Publication::Index)
+            .is_err()
+        {
+            // An ALTER can change the schema after this check. Rebuild from its final
+            // generation through the same retry path as an observed schema change.
+            let stale = if current_state == RegionState::Leader(LeaderState::ALTERING) {
+                IndexPublicationStale::Altering
+            } else {
+                IndexPublicationStale::SourceChanged
+            };
+            return Ok(IndexPublication::Stale(stale));
         }
 
         if manifest
@@ -3072,6 +3317,20 @@ impl ManifestContext {
         Ok(())
     }
 
+    /// Ends the current split export if `matches`: compaction and checkpoints may run again.
+    fn end_split_export(&self, matches: impl FnOnce(&Arc<SplitExport>) -> bool) -> bool {
+        if !self.checkpoints_paused.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut fence = self.promotion_fence.lock().unwrap();
+        let ended = fence.split_export.take_if(|(export, _)| matches(export));
+        if ended.is_some() {
+            self.checkpoints_paused.store(false, Ordering::Release);
+        }
+        drop(fence);
+        ended.is_some()
+    }
+
     /// Raises the downgrade start time to now, then marks the region downgrading.
     pub(crate) fn begin_downgrade(&self, region_id: RegionId) {
         let mut fence = self.promotion_fence.lock().unwrap();
@@ -3090,9 +3349,13 @@ impl ManifestContext {
         issued_at: Instant,
         region_id: RegionId,
     ) -> LeaderLeasePromotion {
-        // A writable leader that received its Leader lease needs no change and takes no lock. One
-        // that awaits it takes the lock, so a catchup either demotes it first or finds the wait
-        // ended, see `begin_catchup`; a staging leader is promoted below.
+        // A heartbeat sent before the export started says nothing about it.
+        if self.end_split_export(|export| issued_at >= export.started_at) {
+            info!("Ended the abandoned split export of region {region_id}");
+        }
+        // A writable leader that received its Leader lease needs no change and takes no lock, except
+        // to look at a split export. One that awaits it takes the lock, so a catchup either demotes
+        // it first or finds the wait ended, see `begin_catchup`; a staging leader is promoted below.
         if self.current_state() == RegionState::Leader(LeaderState::NORMAL)
             && self.leader_lease_received()
         {
@@ -3147,7 +3410,7 @@ impl ManifestContext {
     }
 
     /// Begins a catchup with `candidate_lease_id` unless the region is writable (a writable or
-    /// staging leader, as [MitoRegion::is_writable]) and does not
+    /// staging leader, as [RegionState::is_normal_or_staging]) and does not
     /// [await its Leader lease](Self::awaits_leader_lease), and returns whether the region awaits
     /// its Leader lease and, if so, whether the catchup repeats the catchup that promoted it
     /// ([AwaitedPromotion]), None if it begins none. Until the catchup ends, Leader leases do not
@@ -3161,10 +3424,7 @@ impl ManifestContext {
         candidate_lease_id: Option<u64>,
     ) -> Option<AwaitedPromotion> {
         let mut fence = self.promotion_fence.lock().unwrap();
-        let writable = matches!(
-            self.current_state(),
-            RegionState::Leader(LeaderState::NORMAL | LeaderState::STAGING)
-        );
+        let writable = self.current_state().is_normal_or_staging();
         let awaits_leader_lease = self.awaits_leader_lease();
         if writable && !awaits_leader_lease {
             return None;
@@ -3422,6 +3682,8 @@ struct PromotionFence {
     /// Identifies each staging entry even if the clock has not advanced. A direct promotion to
     /// StagingLeader starts a new session without changing the heartbeat fence above.
     staging_session: u64,
+    /// The split export in progress, with the guard that pauses compaction for it.
+    split_export: Option<(Arc<SplitExport>, CompactionGuard)>,
     /// Whether another writer advanced the manifest, so this instance stays a Follower until a
     /// reload replaces it.
     reload_pending: bool,
@@ -3435,6 +3697,14 @@ struct PromotionFence {
     /// [ManifestContext::begin_catchup] reads it only while the region awaits that promotion's
     /// Leader lease.
     promoted_by: Option<u64>,
+}
+
+impl PromotionFence {
+    fn is_current_split_export(&self, export: &Arc<SplitExport>) -> bool {
+        self.split_export
+            .as_ref()
+            .is_some_and(|(current, _)| Arc::ptr_eq(current, export))
+    }
 }
 
 /// Whether a catchup that began on a region repeats the catchup whose promotion's Leader lease
@@ -3475,22 +3745,10 @@ impl RegionMap {
         regions.get(&region_id).cloned()
     }
 
-    /// Gets writable region by region id.
-    ///
-    /// Returns error if the region does not exist or is readonly.
-    pub(crate) fn writable_region(&self, region_id: RegionId) -> Result<MitoRegionRef> {
-        let region = self
-            .get_region(region_id)
-            .context(RegionNotFoundSnafu { region_id })?;
-        ensure!(
-            region.is_writable(),
-            RegionStateSnafu {
-                region_id,
-                state: region.state(),
-                expect: RegionState::Leader(LeaderState::NORMAL),
-            }
-        );
-        Ok(region)
+    /// Gets a region or reports a missing instance.
+    pub(crate) fn get_region_or_not_found(&self, region_id: RegionId) -> Result<MitoRegionRef> {
+        self.get_region(region_id)
+            .context(RegionNotFoundSnafu { region_id })
     }
 
     /// Gets readonly region by region id.
@@ -3530,74 +3788,6 @@ impl RegionMap {
                 None
             }
         }
-    }
-
-    /// Gets writable region by region id.
-    ///
-    /// Calls the callback if the region does not exist or is readonly.
-    pub(crate) fn writable_region_or<F: OnFailure>(
-        &self,
-        region_id: RegionId,
-        cb: &mut F,
-    ) -> Option<MitoRegionRef> {
-        match self.writable_region(region_id) {
-            Ok(region) => Some(region),
-            Err(e) => {
-                cb.on_failure(e);
-                None
-            }
-        }
-    }
-
-    /// Gets writable non-staging region by region id.
-    ///
-    /// Returns error if the region does not exist, is readonly, or is in staging mode.
-    pub(crate) fn writable_non_staging_region(&self, region_id: RegionId) -> Result<MitoRegionRef> {
-        let region = self.writable_region(region_id)?;
-        if region.is_staging() {
-            return Err(crate::error::RegionStateSnafu {
-                region_id,
-                state: region.state(),
-                expect: RegionState::Leader(LeaderState::NORMAL),
-            }
-            .build());
-        }
-        Ok(region)
-    }
-
-    /// Gets staging region by region id.
-    ///
-    /// Returns error if the region does not exist or is not in staging state.
-    pub(crate) fn staging_region(&self, region_id: RegionId) -> Result<MitoRegionRef> {
-        let region = self
-            .get_region(region_id)
-            .context(RegionNotFoundSnafu { region_id })?;
-        ensure!(
-            region.is_staging(),
-            RegionStateSnafu {
-                region_id,
-                state: region.state(),
-                expect: RegionState::Leader(LeaderState::STAGING),
-            }
-        );
-        Ok(region)
-    }
-
-    /// Gets flushable region by region id.
-    ///
-    /// Returns error if the region does not exist or not flushable.
-    pub(crate) fn flushable_region(&self, region_id: RegionId) -> Result<MitoRegionRef> {
-        let region = self
-            .get_region(region_id)
-            .context(RegionNotFoundSnafu { region_id })?;
-        ensure!(
-            region.is_flushable(),
-            FlushableRegionStateSnafu {
-                region_id,
-                state: region.state(),
-            }
-        );
-        Ok(region)
     }
 
     /// Remove region by id.
@@ -3760,6 +3950,17 @@ pub fn parse_partition_expr(partition_expr_str: Option<&str>) -> Result<Option<P
     }
 }
 
+/// Staged entries replace normal entries with the same file ID.
+fn inspection_files<'a>(
+    files: &'a FileMap<FileMetaRef>,
+    staged: Option<&'a FileMap<FileMetaRef>>,
+) -> impl Iterator<Item = &'a FileMetaRef> {
+    files
+        .values()
+        .filter(move |file| !staged.is_some_and(|s| s.contains_key(&file.file_id)))
+        .chain(staged.into_iter().flat_map(|s| s.values()))
+}
+
 /// Columns requiring allocations or snapshots during an inspection scan.
 #[derive(Clone, Copy)]
 pub(crate) struct ManifestSstProjection {
@@ -3767,6 +3968,7 @@ pub(crate) struct ManifestSstProjection {
     table_dir: bool,
     file_id: bool,
     file_path: bool,
+    file_format: bool,
     index_file_path: bool,
     partition_expr: bool,
     primary_key_min: bool,
@@ -3792,6 +3994,7 @@ impl ManifestSstProjection {
             table_dir: included(sst_entry::TABLE_DIR),
             file_id: included(sst_entry::FILE_ID),
             file_path: included(sst_entry::FILE_PATH),
+            file_format: included(sst_entry::FILE_FORMAT),
             index_file_path: included(sst_entry::INDEX_FILE_PATH),
             partition_expr: included(sst_entry::PARTITION_EXPR),
             primary_key_min: included(sst_entry::PRIMARY_KEY_MIN),
@@ -4211,18 +4414,18 @@ mod tests {
             &region.access_layer.build_region_dir(region.region_id),
             id,
         );
-        let path = crate::sst::location::narthex_part_path(&dir, 0, "samples");
+
         let mut edit = empty_edit();
         edit.files_to_add.push(
             FileMeta {
                 file_id: id,
                 region_id: region.region_id,
-                file_size: 2,
+                file_size: 4,
                 format: FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta {
                     parts: smallvec::smallvec![NarthexSamplePartMeta {
                         file_size: 2,
                         tail_size: 1
-                    }],
+                    }; 2],
                 })),
                 ..Default::default()
             }
@@ -4242,10 +4445,14 @@ mod tests {
 
         for filters in [
             MetadataFilter::new(&[]),
-            MetadataFilter::new(&[col("file_path").eq(lit(path.as_str()))]),
+            MetadataFilter::new(&[col("file_path").eq(lit(dir.as_str()))]),
         ] {
             let mut stream = region.manifest_sst_stream(filters, ManifestSstProjection::new(None));
-            assert_eq!(stream.next().await.unwrap().file_path, path);
+            let entry = stream.next().await.unwrap();
+            assert_eq!(entry.file_path, dir);
+            assert_eq!(entry.num_parts, 2);
+            assert_eq!(entry.file_size, 4);
+            assert_eq!(entry.file_format, "narthex");
             assert!(stream.next().await.is_none());
         }
     }

@@ -1,7 +1,5 @@
--- A copy of tests/cases/standalone/common/promql/regex.sql that differs only in the
--- `-- SQLNESS SORT_RESULT 3 1` lines. The native route returns the series a negative
--- matcher selects in no fixed order, and the mainline file sorts none of them. Keep this
--- file in step with the mainline one.
+-- A copy of tests/cases/standalone/common/promql/regex.sql with native directives.
+-- SORT_RESULT orders rows when native execution leaves their order unspecified.
 CREATE TABLE test (
   ts timestamp(3) time index,
   host STRING,

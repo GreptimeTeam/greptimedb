@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::error::Error;
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -24,10 +25,11 @@ use common_frontend::slow_query_event::{
     SLOW_QUERY_TABLE_NAME, SLOW_QUERY_TABLE_QUERY_COLUMN_NAME,
     SLOW_QUERY_TABLE_SCHEMA_NAME_COLUMN_NAME, SLOW_QUERY_TABLE_THRESHOLD_COLUMN_NAME,
 };
+use serde_json::{Value as JsonValue, json};
 use sqlx::mysql::{MySqlConnection, MySqlDatabaseError, MySqlPoolOptions};
-use sqlx::postgres::{PgDatabaseError, PgPoolOptions};
+use sqlx::postgres::{PgConnection, PgDatabaseError, PgPoolOptions};
 use sqlx::types::Decimal;
-use sqlx::{Connection, Executor, Row};
+use sqlx::{AssertSqlSafe, Connection, Executor, Row};
 use tests_integration::test_util::{
     StorageType, setup_mysql_server, setup_mysql_server_with_slow_query_threshold,
     setup_mysql_server_with_user_provider, setup_pg_server,
@@ -1046,6 +1048,53 @@ pub async fn test_postgres_native_histogram(store_type: StorageType) {
 
     let _ = fe_pg_server.shutdown().await;
     guard.remove_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_postgres_json2_escaped_keys() -> Result<(), Box<dyn Error>> {
+    let (mut guard, server) =
+        setup_pg_server(StorageType::File, "test_postgres_json2_escaped_keys").await;
+    let addr = server.bind_addr().ok_or("missing PostgreSQL address")?;
+    let mut conn = PgConnection::connect(&format!("postgres://{addr}/public")).await?;
+
+    let expected = json!({
+        "q\"uote": "value",
+        "a\\b": {"line\nbreak": [{"tab\tkey": "a\"b\\c", "ctrl\u{1}": true}]},
+        "\\u0061": 42,
+    });
+    conn.execute(
+        "CREATE TABLE t (ts TIMESTAMP TIME INDEX, attrs JSON2) WITH ('append_mode'='true')",
+    )
+    .await?;
+    let insert = format!("INSERT INTO t VALUES (1, '{expected}')");
+    conn.execute(AssertSqlSafe(insert)).await?;
+
+    // Select the whole column so the PostgreSQL encoder must escape the keys (#10110).
+    let select = "SELECT attrs FROM t";
+    for flushed in [false, true] {
+        if flushed {
+            conn.execute("ADMIN FLUSH_TABLE('t')").await?;
+        }
+
+        // SQLx sends raw SQL via Simple Query and prepared queries via Extended Query.
+        let text: JsonValue = conn
+            .fetch_one(select)
+            .await
+            .and_then(|row| row.try_get(0))
+            .map_err(|err| format!("simple query, flushed={flushed}: {err}"))?;
+        assert_eq!(text, expected, "simple query, flushed={flushed}");
+
+        let binary: JsonValue = sqlx::query_scalar(select)
+            .fetch_one(&mut conn)
+            .await
+            .map_err(|err| format!("extended query, flushed={flushed}: {err}"))?;
+        assert_eq!(binary, expected, "extended query, flushed={flushed}");
+    }
+
+    conn.close().await?;
+    server.shutdown().await?;
+    guard.remove_all().await;
+    Ok(())
 }
 
 pub async fn test_postgres_struct_types(store_type: StorageType) {

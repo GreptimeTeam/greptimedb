@@ -35,6 +35,7 @@ use store_api::region_engine::PartitionRange;
 use store_api::storage::MetadataTagScan;
 use store_api::storage::consts::{ReservedColumnId, SEQUENCE_COLUMN_NAME, is_internal_column};
 
+use crate::cache::columnar::NarthexCache;
 use crate::error::{
     ComputeArrowSnafu, DecodeSnafu, NewRecordBatchSnafu, RecordBatchSnafu, Result,
     ScanMemoryExhaustedSnafu,
@@ -58,6 +59,22 @@ use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME as TABLE_ID_COLUMN,
     DATA_SCHEMA_TSID_COLUMN_NAME as TSID_COLUMN, is_metric_engine_internal_column,
 };
+
+/// Narthex read caches of this scan, including the shared-cache route it carries.
+///
+/// The scan knows the storage alias, the region's window width and the logical
+/// region; merging them here keeps one selection for discovery and for reads.
+fn narthex_cache(input: &ScanInput) -> Option<NarthexCache> {
+    #[cfg(feature = "enterprise")]
+    if let Some(context) = input.remote_read.as_deref() {
+        return NarthexCache::with_remote(
+            input.cache_strategy.narthex_cache(),
+            input.cache_strategy.remote_cache().cloned(),
+            context.clone(),
+        );
+    }
+    input.cache_strategy.narthex_cache()
+}
 
 fn is_memtable(context: &StreamContext, index: RowGroupIndex) -> bool {
     #[cfg(feature = "enterprise")]
@@ -528,7 +545,7 @@ impl MetadataTagPlan {
             context,
             output_schema,
             raw_schema,
-            request,
+            mut request,
             output_columns,
             index_files,
             mem_ranges,
@@ -538,6 +555,7 @@ impl MetadataTagPlan {
         } = self;
         Box::pin(async_stream::try_stream! {
             metrics.on_first_poll();
+            request.metrics = Some(metrics.clone());
             let reservation = MemoryConsumer::new("NarthexMetadataTags").register(&memory_pool);
             // Keep the output charged across yield, including when the stream is cancelled.
             let convert = |raw: &RecordBatch| {
@@ -550,7 +568,7 @@ impl MetadataTagPlan {
                 )
             };
             for index_file in index_files {
-                let (reader, _) = open_series_index(&context, index_file).await?;
+                let (reader, _) = open_series_index(&context, index_file, Some(&metrics)).await?;
                 let reader_schema = reader.schema();
                 let indices = projection_indices(&reader_schema, &request.projection)?;
                 let projected = reader_schema
@@ -719,7 +737,7 @@ pub(crate) async fn open_sources(
     // Consume readers in input order to preserve source order during the merge.
     let (indexes, mut samples) = futures::try_join!(
         stream::iter(indexes)
-            .map(|i| open_series_index(context, i))
+            .map(|i| open_series_index(context, i, metrics))
             .buffered(MAX_CONCURRENT_OPENS)
             .try_collect::<Vec<_>>(),
         stream::iter(indices)
@@ -774,14 +792,16 @@ pub(crate) async fn open_sources(
 async fn open_series_index(
     context: &StreamContext,
     index: usize,
+    metrics: Option<&crate::read::scan_util::PartitionMetrics>,
 ) -> Result<(ColumnarReader, FileTimeRange)> {
     let input = &context.input;
     let file = &input.narthex_series_indexes[index];
-    let mut reader = ColumnarReader::open_cached(
+    let mut reader = ColumnarReader::open_for_scan(
         input.access_layer.object_store().clone(),
         file.clone(),
         &input.access_layer.build_region_dir(file.region_id()),
-        input.cache_strategy.narthex_cache(),
+        narthex_cache(input),
+        metrics.cloned(),
     )
     .await?;
     reader.adapt_tags(input.region_metadata())?;
@@ -964,7 +984,7 @@ pub(super) async fn open_samples(
             .input
             .access_layer
             .build_region_dir(file.region_id()),
-        context.input.cache_strategy.narthex_cache(),
+        narthex_cache(&context.input),
         metrics.cloned(),
     )
     .await?;
@@ -3336,6 +3356,7 @@ mod tests {
         use common_time::range::TimestampRange;
         use datafusion_expr::{col, lit};
         use datatypes::arrow::datatypes::Float64Type;
+        use store_api::region_engine::RegionRole;
         use store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
         use store_api::storage::{MetadataTagScan, ScanRequest};
 
@@ -3428,6 +3449,13 @@ mod tests {
             id.tsid
         );
         assert!(series.try_next().await?.is_none());
+
+        // The captured sequence and schema still match after a demotion.
+        engine.set_region_role(region_id, RegionRole::Follower)?;
+        assert!(matches!(
+            scan(fresh.committed_sequence).await,
+            Err(crate::error::Error::StaleLeaderView { .. })
+        ));
 
         Ok(())
     }

@@ -171,6 +171,14 @@ impl Entry {
         }
     }
 
+    /// Returns the length of what [`into_bytes`](Self::into_bytes) returns.
+    pub fn payload_len(&self) -> usize {
+        match self {
+            Entry::Naive(entry) => entry.data.len(),
+            Entry::MultiplePart(entry) => entry.parts.iter().map(Vec::len).sum(),
+        }
+    }
+
     pub fn into_bytes(self) -> Vec<u8> {
         match self {
             Entry::Naive(entry) => entry.data,

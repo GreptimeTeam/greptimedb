@@ -1,0 +1,109 @@
+CREATE TABLE json2_object_keys (
+    ts TIMESTAMP TIME INDEX,
+    j JSON2,
+    hinted JSON2 (max_auto_expanded_paths = 0, nested.x BIGINT)
+) WITH ('append_mode' = 'true');
+
+Affected Rows: 0
+
+-- The expanded path and remainder share 'nested' in row 1.
+-- In row 3, the hint fills in nested.x with null at write time.
+INSERT INTO json2_object_keys VALUES
+    (1, '{"tenant.id":"a","metadata.id":null,"nested":{"x":1}}', '{"nested":{"x":1,"y":2},"extra":null}'),
+    (2, '{"tenant.id":"b","metadata.private":true}', '{"nested":{"x":2}}'),
+    (3, '{}', '{}'),
+    (4, NULL, NULL);
+
+Affected Rows: 4
+
+SELECT ts, json_object_keys(j) AS keys, json_object_keys(hinted) AS hinted_keys
+FROM json2_object_keys ORDER BY ts;
+
++-------------------------+----------------------------------+-----------------+
+| ts                      | keys                             | hinted_keys     |
++-------------------------+----------------------------------+-----------------+
+| 1970-01-01T00:00:00.001 | [metadata.id, nested, tenant.id] | [extra, nested] |
+| 1970-01-01T00:00:00.002 | [metadata.private, tenant.id]    | [nested]        |
+| 1970-01-01T00:00:00.003 | []                               | [nested]        |
+| 1970-01-01T00:00:00.004 |                                  |                 |
++-------------------------+----------------------------------+-----------------+
+
+ADMIN FLUSH_TABLE('json2_object_keys');
+
++----------------------------------------+
+| ADMIN FLUSH_TABLE('json2_object_keys') |
++----------------------------------------+
+| 0                                      |
++----------------------------------------+
+
+INSERT INTO json2_object_keys VALUES
+    (5, '{"tenant.id":"a","metadata.env":"prod","nested":{}}', '{"other":1}'),
+    (6, '{"tenant.id":"a","metadata.expired":true}', NULL);
+
+Affected Rows: 2
+
+SELECT ts, json_object_keys(j) AS keys, json_object_keys(hinted) AS hinted_keys
+FROM json2_object_keys ORDER BY ts;
+
++-------------------------+-----------------------------------+-----------------+
+| ts                      | keys                              | hinted_keys     |
++-------------------------+-----------------------------------+-----------------+
+| 1970-01-01T00:00:00.001 | [metadata.id, nested, tenant.id]  | [extra, nested] |
+| 1970-01-01T00:00:00.002 | [metadata.private, tenant.id]     | [nested]        |
+| 1970-01-01T00:00:00.003 | []                                | [nested]        |
+| 1970-01-01T00:00:00.004 |                                   |                 |
+| 1970-01-01T00:00:00.005 | [metadata.env, nested, tenant.id] | [nested, other] |
+| 1970-01-01T00:00:00.006 | [metadata.expired, tenant.id]     |                 |
++-------------------------+-----------------------------------+-----------------+
+
+ADMIN FLUSH_TABLE('json2_object_keys');
+
++----------------------------------------+
+| ADMIN FLUSH_TABLE('json2_object_keys') |
++----------------------------------------+
+| 0                                      |
++----------------------------------------+
+
+ADMIN COMPACT_TABLE('json2_object_keys', 'swcs', '86400');
+
++-----------------------------------------------------------+
+| ADMIN COMPACT_TABLE('json2_object_keys', 'swcs', '86400') |
++-----------------------------------------------------------+
+| 0                                                         |
++-----------------------------------------------------------+
+
+SELECT ts, json_object_keys(j) AS keys, json_object_keys(hinted) AS hinted_keys
+FROM json2_object_keys ORDER BY ts;
+
++-------------------------+-----------------------------------+-----------------+
+| ts                      | keys                              | hinted_keys     |
++-------------------------+-----------------------------------+-----------------+
+| 1970-01-01T00:00:00.001 | [metadata.id, nested, tenant.id]  | [extra, nested] |
+| 1970-01-01T00:00:00.002 | [metadata.private, tenant.id]     | [nested]        |
+| 1970-01-01T00:00:00.003 | []                                | [nested]        |
+| 1970-01-01T00:00:00.004 |                                   |                 |
+| 1970-01-01T00:00:00.005 | [metadata.env, nested, tenant.id] | [nested, other] |
+| 1970-01-01T00:00:00.006 | [metadata.expired, tenant.id]     |                 |
++-------------------------+-----------------------------------+-----------------+
+
+-- Dots are part of the key name. Only matching rows contribute keys.
+SELECT DISTINCT key
+FROM (
+    SELECT unnest(json_object_keys(j)) AS key
+    FROM json2_object_keys
+    WHERE j."tenant.id"::STRING = 'a' AND ts < 6
+)
+WHERE starts_with(key, 'metadata.')
+ORDER BY key;
+
++--------------+
+| key          |
++--------------+
+| metadata.env |
+| metadata.id  |
++--------------+
+
+DROP TABLE json2_object_keys;
+
+Affected Rows: 0
+

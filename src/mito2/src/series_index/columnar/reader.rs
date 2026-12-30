@@ -36,10 +36,11 @@ use tokio::sync::Semaphore;
 
 use crate::cache::columnar::{
     self as metadata_cache, MetadataIdentity, NarthexCache, NarthexPartKey, ObjectReader, PartArea,
+    SliceKind,
 };
 use crate::error::{JoinSnafu, NewRecordBatchSnafu, OpenDalSnafu, RecordBatchSnafu, Result};
 use crate::metrics::columnar_timer;
-use crate::read::scan_util::SeriesReadMetrics;
+use crate::read::scan_util::{PartitionMetrics, SeriesReadMetrics, SourceIoRef};
 use crate::read::stream::AbortOnDrop;
 use crate::series_index::columnar::codec::{self, Dictionary};
 use crate::series_index::columnar::metadata::{self, Block, Column, Page, PageReference, Trailer};
@@ -102,6 +103,17 @@ impl ColumnarReader {
         region_dir: &str,
         cache: Option<NarthexCache>,
     ) -> Result<Self> {
+        Self::open_for_scan(store, handle, region_dir, cache, None).await
+    }
+
+    /// Attributes catalog reads to the scan that initializes the descriptor.
+    pub(crate) async fn open_for_scan(
+        store: ObjectStore,
+        handle: FileHandle,
+        region_dir: &str,
+        cache: Option<NarthexCache>,
+        metrics: Option<PartitionMetrics>,
+    ) -> Result<Self> {
         let identity = MetadataIdentity::SeriesCatalog(handle.meta_ref().file_id);
         let prefix = location::narthex_series_index_dir(region_dir, handle.meta_ref().file_id);
         let loader_store = store.clone();
@@ -122,11 +134,13 @@ impl ColumnarReader {
                         .sum::<usize>()
             },
             move || async move {
+                let mut reporter = SeriesReadMetrics::for_scan(metrics.as_ref());
                 let reader = Self::open_descriptor(
                     loader_store,
                     loader_handle,
                     &region_dir,
                     loader_cache.as_ref(),
+                    reporter.source_io(),
                 )
                 .await?;
                 Ok((reader.manifest, reader.schema))
@@ -189,6 +203,7 @@ impl ColumnarReader {
         handle: FileHandle,
         region_dir: &str,
         cache: Option<&NarthexCache>,
+        io: Option<SourceIoRef>,
     ) -> Result<Self> {
         let file = handle.meta_ref();
         let FileFormat::NarthexSeriesIndex(index) = &file.format else {
@@ -219,14 +234,21 @@ impl ColumnarReader {
             &path,
             size,
         )
-        .await?;
-        let (header, tail) = futures::try_join!(object.read(0..metadata::HEADER_SIZE), async {
-            if index.catalog_tail_size <= catalog::IO_CHUNK {
-                object.read(start..size).await.map(Some)
-            } else {
-                Ok(None)
+        .await?
+        .with_io(io);
+        let (header, tail) = futures::try_join!(
+            object.read(SliceKind::Metadata, 0..metadata::HEADER_SIZE),
+            async {
+                if index.catalog_tail_size <= catalog::IO_CHUNK {
+                    object
+                        .read(SliceKind::Metadata, start..size)
+                        .await
+                        .map(Some)
+                } else {
+                    Ok(None)
+                }
             }
-        })
+        )
         .context(OpenDalSnafu)?;
         let version = metadata::validate_header(&header)?;
         let tail = tail.map(|tail| (start, tail));
@@ -656,6 +678,7 @@ impl ColumnarReader {
                 LeafRead::Query(request) => request.metrics.as_ref(),
                 LeafRead::Merge => None,
             });
+            let io = reporter.source_io();
             let metrics = &mut reporter.data;
             for part in &reader.manifest.files {
                 if part.num_series == 0 || !read.includes(part) {
@@ -663,7 +686,7 @@ impl ColumnarReader {
                 }
                 metrics.series_parts += 1;
                 let timer = columnar_timer(&mut metrics.columnar_series_metadata_wall);
-                let opened = reader.open_part(part).await?;
+                let opened = reader.open_part(part, io.clone()).await?;
                 drop(timer);
                 let mut pages = read.cursor(&opened.root);
                 let mut validator = LeafValidator::new(opened.area.bounds().end);
@@ -682,7 +705,7 @@ impl ColumnarReader {
     }
 
     /// Resolves this handle's location even if the catalog was cached from another store.
-    async fn open_part(&self, part: &Part) -> Result<OpenedPart> {
+    async fn open_part(&self, part: &Part, io: Option<SourceIoRef>) -> Result<OpenedPart> {
         let cache = &self.cache;
         let manifest = &self.manifest;
         let time_bounds = manifest.time_bounds.is_some();
@@ -701,7 +724,8 @@ impl ColumnarReader {
             &path,
             size,
         )
-        .await?;
+        .await?
+        .with_io(io);
         let trailer = if manifest.final_trailer.part_id == part.part_id {
             Arc::new(manifest.final_trailer)
         } else {
@@ -725,6 +749,7 @@ impl ColumnarReader {
             cache.clone(),
             object.clone(),
             metadata::HEADER_SIZE..trailer.payload_end,
+            SliceKind::Index,
         );
         let root = load_metadata_page(
             cache.as_ref(),
@@ -757,7 +782,10 @@ async fn read_nonfinal_trailer(
         .filter(|&start| start >= metadata::HEADER_SIZE)
         .ok_or_else(|| invalid("series part is too small for its header and trailer"))?;
     let framing = reader
-        .fetch(vec![0..metadata::HEADER_SIZE, trailer_start..size])
+        .fetch(
+            SliceKind::Metadata,
+            vec![0..metadata::HEADER_SIZE, trailer_start..size],
+        )
         .await
         .context(OpenDalSnafu)?;
     require(
@@ -932,7 +960,10 @@ async fn fetch_leaf_pages(
         .iter()
         .map(|child| Ok(child.payload.offset..child.payload.end()?))
         .collect::<Result<Vec<_>>>()?;
-    reader.fetch(ranges).await.context(OpenDalSnafu)
+    reader
+        .fetch(SliceKind::Index, ranges)
+        .await
+        .context(OpenDalSnafu)
 }
 
 fn matches_range(first: MetricSeriesId, last: MetricSeriesId, request: &SeriesReadRequest) -> bool {
@@ -1002,7 +1033,10 @@ async fn load_metadata_page(
         move || async move {
             check_metadata_encoding(&reference)?;
             let bytes = reader
-                .read(reference.payload.offset..reference.payload.end()?)
+                .read(
+                    SliceKind::Index,
+                    reference.payload.offset..reference.payload.end()?,
+                )
                 .await
                 .context(OpenDalSnafu)?;
             decode_metadata_page(&reference, &bytes, depth, payload_end, &catalog)
@@ -1180,12 +1214,7 @@ impl PayloadWindow {
         // A single oversized chunk can span arbitrarily many pages. Keep its
         // original contiguous read instead of staging a second copy in pages.
         let (fetched, loaded) = if length > MERGE_READ_WINDOW {
-            let bytes = self
-                .area
-                .reader
-                .read(window.clone())
-                .await
-                .context(OpenDalSnafu)?;
+            let bytes = self.area.read(window.clone()).await.context(OpenDalSnafu)?;
             (bytes, length)
         } else {
             self.area.read_payload(window.clone()).await?
@@ -1442,7 +1471,7 @@ async fn prefetch_projection(
             stats.loaded_bytes(),
         ),
         None => {
-            let payloads = area.reader.fetch(ranges).await.context(OpenDalSnafu)?;
+            let payloads = area.fetch(ranges).await.context(OpenDalSnafu)?;
             let fetched = payloads.iter().map(|bytes| bytes.len() as u64).sum();
             (payloads, 1, fetched)
         }

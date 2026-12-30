@@ -709,26 +709,8 @@ fn group_right_fills_the_side_the_query_wrote() {
 
 #[test]
 fn requirements_drive_scans_for_repeated_metric_nested_windows_and_fields() {
-    let stmt =
-        eval_stmt("abs(rate(a{__field__=\"value\"}[2s])) + on() rate(a{__field__=\"other\"}[3s])");
-    let compiled = compile_selectors(
-        &stmt,
-        &|requirement| {
-            let field = requirement
-                .matchers
-                .matchers
-                .iter()
-                .find(|matcher| matcher.name == "__field__")
-                .map_or("value", |matcher| matcher.value.as_str());
-            Ok(Arc::new(SeriesSchema {
-                fields: Arc::new([FieldSpec { name: field.into() }]),
-                eval_grid: None,
-            }))
-        },
-        SeriesOrdering::KeyThenTime,
-        Some(FieldKind::Float),
-    )
-    .unwrap();
+    let compiled =
+        compile("abs(rate(a{__field__=\"value\"}[2s])) + on() rate(a{__field__=\"other\"}[3s])");
     assert_eq!(compiled.inputs.len(), 2);
     let first = selector_requirement(&compiled.inputs[0]);
     let second = selector_requirement(&compiled.inputs[1]);

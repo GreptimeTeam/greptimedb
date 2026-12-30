@@ -15,14 +15,15 @@
 use std::any::Any;
 use std::net::SocketAddr;
 use std::string::FromUtf8Error;
+use std::sync::Arc;
 
-use axum::http::StatusCode as HttpStatusCode;
+use axum::http::{HeaderValue, StatusCode as HttpStatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, http};
 use base64::DecodeError;
-use common_error::define_into_tonic_status;
 use common_error::ext::{BoxedError, ErrorExt, RetryHint};
 use common_error::status_code::StatusCode;
+use common_error::{GREPTIME_DB_HEADER_ERROR_RETRY_HINT, define_into_tonic_status};
 use common_macro::stack_trace_debug;
 use common_telemetry::{error, warn};
 use datafusion::error::DataFusionError;
@@ -57,8 +58,18 @@ pub enum Error {
     #[snafu(display("Internal error: {}", err_msg))]
     Internal { err_msg: String },
 
+    #[snafu(display("Logical table metadata changed during write preparation: {reason}"))]
+    LogicalTableChanged { reason: String },
+
     #[snafu(display("Pending rows batcher channel closed"))]
     BatcherChannelClosed,
+
+    #[snafu(display("Failed to execute logical table DDL batch: {source}"))]
+    LogicalTableDdl {
+        source: Arc<Error>,
+        #[snafu(implicit)]
+        location: Location,
+    },
 
     #[snafu(display("Write rejected: {error}"))]
     WriteRejected {
@@ -727,6 +738,8 @@ impl ErrorExt for Error {
             #[cfg(not(windows))]
             UpdateJemallocMetrics { .. } => StatusCode::Internal,
 
+            LogicalTableChanged { .. } => StatusCode::RequestOutdated,
+            LogicalTableDdl { source, .. } => source.status_code(),
             CollectRecordbatch { source, .. } => source.status_code(),
 
             ExecuteQuery { source, .. }
@@ -856,6 +869,7 @@ impl ErrorExt for Error {
             | CheckDatabaseValidity { source, .. }
             | DescribeStatement { source } => source.retry_hint(),
 
+            LogicalTableDdl { source, .. } => source.retry_hint(),
             Pipeline { source, .. } => source.retry_hint(),
             Catalog { source, .. } => source.retry_hint(),
             RowWriter { source, .. } => source.retry_hint(),
@@ -880,7 +894,7 @@ impl ErrorExt for Error {
             MemoryLimitExceeded { source, .. } => source.retry_hint(),
             CollectRecordbatch { source, .. } => source.retry_hint(),
 
-            WriteRejected { .. } => RetryHint::Retryable,
+            WriteRejected { .. } | LogicalTableChanged { .. } => RetryHint::Retryable,
 
             _ => RetryHint::NonRetryable,
         }
@@ -911,13 +925,19 @@ impl IntoResponse for Error {
     fn into_response(self) -> Response {
         let error_msg = self.output_msg();
         let status = error_to_http_status(&self);
+        let retry_hint = self.retry_hint();
 
         log_error_if_necessary(&self);
 
         let body = Json(json!({
             "error": error_msg,
         }));
-        (status, body).into_response()
+        let mut resp = (status, body).into_response();
+        resp.headers_mut().insert(
+            GREPTIME_DB_HEADER_ERROR_RETRY_HINT,
+            HeaderValue::from_static(retry_hint.as_str()),
+        );
+        resp
     }
 }
 
@@ -1018,9 +1038,9 @@ pub fn status_code_to_http_status(status_code: &StatusCode) -> HttpStatusCode {
 
 #[cfg(test)]
 mod tests {
+    use common_error::GREPTIME_DB_HEADER_ERROR_CODE;
     use common_error::ext::PlainError;
     use common_error::mock::MockError;
-    use common_error::{GREPTIME_DB_HEADER_ERROR_CODE, GREPTIME_DB_HEADER_ERROR_RETRY_HINT};
 
     use super::*;
 
@@ -1190,5 +1210,33 @@ mod tests {
             error_to_http_status(&rate_limited),
             HttpStatusCode::TOO_MANY_REQUESTS
         );
+    }
+
+    #[test]
+    fn test_into_response_sets_retry_hint_header() {
+        for (hint, expected) in [
+            (RetryHint::NonRetryable, "non_retryable"),
+            (RetryHint::Retryable, "retryable"),
+            (
+                RetryHint::RetryAfterRouteRefresh,
+                "retry_after_route_refresh",
+            ),
+        ] {
+            let error = Error::ExecuteGrpcRequest {
+                source: BoxedError::new(
+                    MockError::new(StatusCode::RequestOutdated).with_retry_hint(hint),
+                ),
+                location: Location::default(),
+            };
+            let response = error.into_response();
+            assert_eq!(response.status(), HttpStatusCode::SERVICE_UNAVAILABLE);
+            let got = response
+                .headers()
+                .get(GREPTIME_DB_HEADER_ERROR_RETRY_HINT)
+                .expect("x-greptime-err-retry-hint header should be set")
+                .to_str()
+                .unwrap();
+            assert_eq!(got, expected);
+        }
     }
 }
