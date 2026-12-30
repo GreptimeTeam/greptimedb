@@ -26,8 +26,8 @@ use common_telemetry::init_default_ut_logging;
 use common_time::Timestamp;
 use futures::TryStreamExt;
 use object_store::layers::mock::{
-    Buffer, Error as MockError, ErrorKind, Metadata, MockLayerBuilder, OpDelete,
-    Result as MockResult, oio,
+    Buffer, Error as MockError, ErrorKind, Metadata, MockDeleterFactory, MockLayer,
+    MockLayerBuilder, MockWriterFactory, OpDelete, Result as MockResult, oio,
 };
 use object_store::{Entry, ObjectStore, services};
 use store_api::metadata::RegionMetadataRef;
@@ -59,6 +59,112 @@ use crate::test_util::{
     rows_schema, sparse_metric_create_request, sparse_metric_put, tail,
 };
 use crate::worker::DROPPING_MARKER_FILE;
+
+fn gc_config() -> GcConfig {
+    GcConfig {
+        enable: true,
+        lingering_time: None,
+        ..Default::default()
+    }
+}
+
+fn gc_test_config() -> MitoConfig {
+    MitoConfig {
+        schedule_compaction_after_edit: false,
+        gc: gc_config(),
+        ..Default::default()
+    }
+}
+
+fn file_refs_manifest(region_id: RegionId, version: u64) -> FileRefsManifest {
+    FileRefsManifest {
+        manifest_version: [(region_id, version)].into(),
+        ..Default::default()
+    }
+}
+
+async fn create_test_region(engine: &MitoEngine, region_id: RegionId) -> MitoRegionRef {
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Create(CreateRequestBuilder::new().build()),
+        )
+        .await
+        .unwrap();
+    engine.get_region(region_id).unwrap()
+}
+
+/// Writes an SST, then adds and removes it from the manifest so the next GC pass
+/// sees it as a removed-file candidate.
+async fn write_and_remove_sst(
+    engine: &MitoEngine,
+    region: &MitoRegionRef,
+    data: &'static [u8],
+) -> (FileMeta, String) {
+    let region_id = region.region_id();
+    let file = FileMeta {
+        region_id,
+        file_id: FileId::random(),
+        ..Default::default()
+    };
+    let path = location::sst_file_path(
+        region.access_layer.table_dir(),
+        file.file_id(),
+        region.access_layer.path_type(),
+    );
+    region
+        .access_layer
+        .object_store()
+        .write(&path, Bytes::from_static(data))
+        .await
+        .unwrap();
+    for edit in [
+        RegionEdit {
+            files_to_add: vec![file.clone().into()],
+            ..Default::default()
+        },
+        RegionEdit {
+            files_to_remove: vec![file.clone()],
+            ..Default::default()
+        },
+    ] {
+        engine.edit_region(region_id, edit).await.unwrap();
+    }
+    (file, path)
+}
+
+/// Blocks the first non-manifest listing under the region directory so a test
+/// can change the manifest while GC is listing objects.
+fn blocking_region_lister_layer(
+    region_id: RegionId,
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+) -> MockLayer {
+    let region_dir_marker = format!(
+        "{}_{:010}",
+        region_id.table_id(),
+        region_id.region_sequence()
+    );
+    let first_block = Arc::new(AtomicBool::new(true));
+    MockLayerBuilder::default()
+        .lister_factory(Arc::new(move |path, _, inner| {
+            let blocks = path.contains(&region_dir_marker)
+                && !path.contains("/manifest")
+                && first_block.swap(false, Ordering::Relaxed);
+            if blocks {
+                Box::new(BlockingLister {
+                    inner,
+                    entered: entered.clone(),
+                    release: release.clone(),
+                    blocked: false,
+                })
+            } else {
+                inner
+            }
+        }))
+        .build()
+        .unwrap()
+}
 
 async fn create_gc_worker(
     mito_engine: &MitoEngine,
@@ -441,11 +547,7 @@ async fn test_gc_worker_ignores_dropping_marker_file() {
 
     let before = GC_SKIPPED_UNPARSABLE_FILES.get();
     let regions = BTreeMap::from([(region_id, Some(region.clone()))]);
-    let file_ref_manifest = FileRefsManifest {
-        file_refs: Default::default(),
-        manifest_version: [(region_id, manifest.manifest_version)].into(),
-        cross_region_refs: HashMap::new(),
-    };
+    let file_ref_manifest = file_refs_manifest(region_id, manifest.manifest_version);
 
     let gc_worker = create_gc_worker(&engine, regions, &file_ref_manifest, true).await;
     let report = gc_worker.run().await.unwrap();
@@ -520,11 +622,7 @@ async fn test_on_region_gc_fires_on_full_listing_without_deleted_files() {
     let region = engine.get_region(region_id).unwrap();
     let version = region.manifest_ctx.manifest().await.manifest_version;
     let regions = BTreeMap::from([(region_id, Some(region.clone()))]);
-    let file_ref_manifest = FileRefsManifest {
-        file_refs: Default::default(),
-        manifest_version: [(region_id, version)].into(),
-        cross_region_refs: HashMap::new(),
-    };
+    let file_ref_manifest = file_refs_manifest(region_id, version);
 
     let gc_worker = create_gc_worker(&engine, regions, &file_ref_manifest, true).await;
     gc_worker.run().await.unwrap();
@@ -610,11 +708,7 @@ async fn test_on_region_gc_failure_routes_region_to_retry() {
     let region = engine.get_region(region_id).unwrap();
     let version = region.manifest_ctx.manifest().await.manifest_version;
     let regions = BTreeMap::from([(region_id, Some(region.clone()))]);
-    let file_ref_manifest = FileRefsManifest {
-        file_refs: Default::default(),
-        manifest_version: [(region_id, version)].into(),
-        cross_region_refs: HashMap::new(),
-    };
+    let file_ref_manifest = file_refs_manifest(region_id, version);
 
     let gc_worker = create_gc_worker(&engine, regions, &file_ref_manifest, true).await;
     let report = gc_worker.run().await.unwrap();
@@ -706,11 +800,8 @@ async fn test_full_listing_gc_skips_region(#[case] cause: &str) {
         .unwrap();
     let region = engine.get_region(region_id).unwrap();
     let run_gc = async |full_file_listing, mismatch| {
-        let mut file_ref_manifest = FileRefsManifest {
-            file_refs: Default::default(),
-            manifest_version: [(region_id, region.manifest_ctx.manifest_version().await)].into(),
-            cross_region_refs: HashMap::new(),
-        };
+        let mut file_ref_manifest =
+            file_refs_manifest(region_id, region.manifest_ctx.manifest_version().await);
         if mismatch {
             let version = region.manifest_ctx.manifest_version().await;
             file_ref_manifest
@@ -779,54 +870,10 @@ async fn test_full_listing_gc_skips_region(#[case] cause: &str) {
 async fn test_fast_gc_ignores_uncertain_manifest_response() {
     let faults = DeltaFaults::default();
     let mut env = TestEnv::new().await.with_mock_layer(faults.layer());
-    let engine = env
-        .create_engine(MitoConfig {
-            schedule_compaction_after_edit: false,
-            gc: GcConfig {
-                enable: true,
-                lingering_time: None,
-                ..Default::default()
-            },
-            ..Default::default()
-        })
-        .await;
+    let engine = env.create_engine(gc_test_config()).await;
     let region_id = RegionId::new(1, 1);
-    engine
-        .handle_request(
-            region_id,
-            RegionRequest::Create(CreateRequestBuilder::new().build()),
-        )
-        .await
-        .unwrap();
-    let region = engine.get_region(region_id).unwrap();
-    let file = FileMeta {
-        region_id,
-        file_id: FileId::random(),
-        ..Default::default()
-    };
-    let path = location::sst_file_path(
-        region.access_layer.table_dir(),
-        file.file_id(),
-        region.access_layer.path_type(),
-    );
-    region
-        .access_layer
-        .object_store()
-        .write(&path, Bytes::from_static(b"admitted SST"))
-        .await
-        .unwrap();
-    for edit in [
-        RegionEdit {
-            files_to_add: vec![file.clone().into()],
-            ..Default::default()
-        },
-        RegionEdit {
-            files_to_remove: vec![file.clone()],
-            ..Default::default()
-        },
-    ] {
-        engine.edit_region(region_id, edit).await.unwrap();
-    }
+    let region = create_test_region(&engine, region_id).await;
+    let (file, path) = write_and_remove_sst(&engine, &region, b"admitted SST").await;
     faults.lose_next_response();
     region
         .manifest_ctx
@@ -844,11 +891,7 @@ async fn test_fast_gc_ignores_uncertain_manifest_response() {
     );
 
     let version = region.manifest_ctx.manifest_version().await;
-    let file_ref_manifest = FileRefsManifest {
-        manifest_version: [(region_id, version)].into(),
-        file_refs: Default::default(),
-        cross_region_refs: HashMap::new(),
-    };
+    let file_ref_manifest = file_refs_manifest(region_id, version);
     for pass in 0..2 {
         let worker = create_gc_worker(
             &engine,
@@ -905,40 +948,9 @@ async fn test_fast_gc_ignores_uncertain_manifest_response() {
             .is_none(),
         "may_have_unapplied_manifest_update survives later committed writes"
     );
-    let file2 = FileMeta {
-        region_id,
-        file_id: FileId::random(),
-        ..Default::default()
-    };
-    let path2 = location::sst_file_path(
-        region.access_layer.table_dir(),
-        file2.file_id(),
-        region.access_layer.path_type(),
-    );
-    region
-        .access_layer
-        .object_store()
-        .write(&path2, Bytes::from_static(b"second admitted SST"))
-        .await
-        .unwrap();
-    for edit in [
-        RegionEdit {
-            files_to_add: vec![file2.clone().into()],
-            ..Default::default()
-        },
-        RegionEdit {
-            files_to_remove: vec![file2.clone()],
-            ..Default::default()
-        },
-    ] {
-        engine.edit_region(region_id, edit).await.unwrap();
-    }
+    let (file2, path2) = write_and_remove_sst(&engine, &region, b"second admitted SST").await;
     let version = region.manifest_ctx.manifest_version().await;
-    let file_ref_manifest = FileRefsManifest {
-        manifest_version: [(region_id, version)].into(),
-        file_refs: Default::default(),
-        cross_region_refs: HashMap::new(),
-    };
+    let file_ref_manifest = file_refs_manifest(region_id, version);
     for pass in 0..2 {
         let worker = create_gc_worker(
             &engine,
@@ -983,60 +995,12 @@ async fn test_fast_gc_ignores_uncertain_manifest_response() {
 #[tokio::test]
 async fn test_fast_gc_defers_when_manifest_manager_is_stopped() {
     let mut env = TestEnv::new().await;
-    let engine = env
-        .create_engine(MitoConfig {
-            schedule_compaction_after_edit: false,
-            gc: GcConfig {
-                enable: true,
-                lingering_time: None,
-                ..Default::default()
-            },
-            ..Default::default()
-        })
-        .await;
+    let engine = env.create_engine(gc_test_config()).await;
     let region_id = RegionId::new(1, 1);
-    engine
-        .handle_request(
-            region_id,
-            RegionRequest::Create(CreateRequestBuilder::new().build()),
-        )
-        .await
-        .unwrap();
-    let region = engine.get_region(region_id).unwrap();
-    let file = FileMeta {
-        region_id,
-        file_id: FileId::random(),
-        ..Default::default()
-    };
-    let path = location::sst_file_path(
-        region.access_layer.table_dir(),
-        file.file_id(),
-        region.access_layer.path_type(),
-    );
-    region
-        .access_layer
-        .object_store()
-        .write(&path, Bytes::from_static(b"removed SST"))
-        .await
-        .unwrap();
-    for edit in [
-        RegionEdit {
-            files_to_add: vec![file.clone().into()],
-            ..Default::default()
-        },
-        RegionEdit {
-            files_to_remove: vec![file.clone()],
-            ..Default::default()
-        },
-    ] {
-        engine.edit_region(region_id, edit).await.unwrap();
-    }
+    let region = create_test_region(&engine, region_id).await;
+    let (_file, path) = write_and_remove_sst(&engine, &region, b"removed SST").await;
     let version = region.manifest_ctx.manifest_version().await;
-    let file_ref_manifest = FileRefsManifest {
-        manifest_version: [(region_id, version)].into(),
-        file_refs: Default::default(),
-        cross_region_refs: HashMap::new(),
-    };
+    let file_ref_manifest = file_refs_manifest(region_id, version);
 
     region
         .manifest_ctx
@@ -1092,98 +1056,16 @@ async fn test_fast_gc_defers_when_manifest_manager_is_stopped() {
 async fn test_gc_defers_deletion_when_manifest_changes_during_listing() {
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
-    let first_block = Arc::new(AtomicBool::new(true));
-    let entered_factory = entered.clone();
-    let release_factory = release.clone();
-    let first_block_factory = first_block.clone();
     let region_id = RegionId::new(1, 1);
-    let region_dir_marker = format!(
-        "{}_{:010}",
-        region_id.table_id(),
-        region_id.region_sequence()
-    );
-    let mock_layer = MockLayerBuilder::default()
-        .lister_factory(Arc::new(move |path, _, inner| {
-            let blocks = path.contains(&region_dir_marker)
-                && !path.contains("/manifest")
-                && first_block_factory.swap(false, Ordering::Relaxed);
-            if blocks {
-                Box::new(BlockingLister {
-                    inner,
-                    entered: entered_factory.clone(),
-                    release: release_factory.clone(),
-                    blocked: false,
-                })
-            } else {
-                inner
-            }
-        }))
-        .build()
-        .unwrap();
+    let mock_layer = blocking_region_lister_layer(region_id, entered.clone(), release.clone());
     let mut env = TestEnv::new().await.with_mock_layer(mock_layer);
-    let engine = env
-        .create_engine(MitoConfig {
-            schedule_compaction_after_edit: false,
-            gc: GcConfig {
-                enable: true,
-                lingering_time: None,
-                ..Default::default()
-            },
-            ..Default::default()
-        })
-        .await;
-    engine
-        .handle_request(
-            region_id,
-            RegionRequest::Create(CreateRequestBuilder::new().build()),
-        )
-        .await
-        .unwrap();
-    let region = engine.get_region(region_id).unwrap();
-    let file = FileMeta {
-        region_id,
-        file_id: FileId::random(),
-        ..Default::default()
-    };
-    let path = location::sst_file_path(
-        region.access_layer.table_dir(),
-        file.file_id(),
-        region.access_layer.path_type(),
-    );
-    region
-        .access_layer
-        .object_store()
-        .write(&path, Bytes::from_static(b"admitted SST"))
-        .await
-        .unwrap();
+    let engine = env.create_engine(gc_test_config()).await;
+    let region = create_test_region(&engine, region_id).await;
     // Make the file a recently removed candidate so the pass would delete it.
-    engine
-        .edit_region(
-            region_id,
-            RegionEdit {
-                files_to_add: vec![file.clone().into()],
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    engine
-        .edit_region(
-            region_id,
-            RegionEdit {
-                files_to_remove: vec![file.clone()],
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    let (file, path) = write_and_remove_sst(&engine, &region, b"admitted SST").await;
 
     let version = region.manifest_ctx.manifest_version().await;
-    let file_ref_manifest = FileRefsManifest {
-        manifest_version: [(region_id, version)].into(),
-        file_refs: Default::default(),
-        cross_region_refs: HashMap::new(),
-    };
+    let file_ref_manifest = file_refs_manifest(region_id, version);
     let regions = BTreeMap::from([(region_id, Some(region.clone()))]);
     let worker = create_gc_worker(&engine, regions, &file_ref_manifest, true).await;
 
@@ -1230,14 +1112,11 @@ async fn test_full_listing_gc_defers_when_manifest_is_uncertain() {
     let mut env = TestEnv::new().await.with_mock_layer(faults.layer());
     let engine = env
         .create_engine(MitoConfig {
-            schedule_compaction_after_edit: false,
             gc: GcConfig {
-                enable: true,
-                lingering_time: None,
                 unknown_file_lingering_time: std::time::Duration::ZERO,
-                ..Default::default()
+                ..gc_config()
             },
-            ..Default::default()
+            ..gc_test_config()
         })
         .await;
     let region_id = RegionId::new(1, 1);
@@ -1247,11 +1126,7 @@ async fn test_full_listing_gc_defers_when_manifest_is_uncertain() {
         ..
     } = prepare_encoded_narthex_flush(&engine, region_id).await;
     let version = region.manifest_ctx.manifest_version().await;
-    let file_ref_manifest = FileRefsManifest {
-        manifest_version: [(region_id, version)].into(),
-        file_refs: Default::default(),
-        cross_region_refs: HashMap::new(),
-    };
+    let file_ref_manifest = file_refs_manifest(region_id, version);
 
     faults.lose_next_response();
     assert!(
@@ -1411,34 +1286,8 @@ async fn test_gc_defers_deletion_when_manifest_becomes_uncertain_during_listing(
     let faults = DeltaFaults::default();
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
-    let first_block = Arc::new(AtomicBool::new(true));
     let region_id = RegionId::new(1, 1);
-    let region_dir_marker = format!(
-        "{}_{:010}",
-        region_id.table_id(),
-        region_id.region_sequence()
-    );
-    let entered_factory = entered.clone();
-    let release_factory = release.clone();
-    let first_block_factory = first_block.clone();
-    let lister_layer = MockLayerBuilder::default()
-        .lister_factory(Arc::new(move |path, _, inner| {
-            let blocks = path.contains(&region_dir_marker)
-                && !path.contains("/manifest")
-                && first_block_factory.swap(false, Ordering::Relaxed);
-            if blocks {
-                Box::new(BlockingLister {
-                    inner,
-                    entered: entered_factory.clone(),
-                    release: release_factory.clone(),
-                    blocked: false,
-                })
-            } else {
-                inner
-            }
-        }))
-        .build()
-        .unwrap();
+    let lister_layer = blocking_region_lister_layer(region_id, entered.clone(), release.clone());
     let mut env = TestEnv::new().await;
     let data_home = env.data_home().join("data");
     let store = new_fs_object_store(data_home.to_str().unwrap(), &FileConfig::default())
@@ -1449,14 +1298,11 @@ async fn test_gc_defers_deletion_when_manifest_becomes_uncertain_during_listing(
     env.log_store = Some(env.create_log_store().await);
     let engine = env
         .new_mito_engine(MitoConfig {
-            schedule_compaction_after_edit: false,
             gc: GcConfig {
-                enable: true,
-                lingering_time: None,
                 unknown_file_lingering_time: std::time::Duration::ZERO,
-                ..Default::default()
+                ..gc_config()
             },
-            ..Default::default()
+            ..gc_test_config()
         })
         .await;
     let request = CreateRequestBuilder::new().build();
@@ -1491,11 +1337,7 @@ async fn test_gc_defers_deletion_when_manifest_becomes_uncertain_during_listing(
         .await
         .unwrap();
     let version = region.manifest_ctx.manifest_version().await;
-    let file_ref_manifest = FileRefsManifest {
-        manifest_version: [(region_id, version)].into(),
-        file_refs: Default::default(),
-        cross_region_refs: HashMap::new(),
-    };
+    let file_ref_manifest = file_refs_manifest(region_id, version);
     let worker = create_gc_worker(
         &engine,
         BTreeMap::from([(region_id, Some(region.clone()))]),
@@ -1997,10 +1839,7 @@ async fn test_fast_narthex_gc_run_reports_acknowledged_prefix_and_retries() {
     let (_, expected_remaining, _) = assert_fast_narthex_gc_run_prefix(&run, report, 1).await;
 
     let version = run.region.manifest_ctx.manifest_version().await;
-    let refs = FileRefsManifest {
-        manifest_version: [(run.region_id, version)].into(),
-        ..Default::default()
-    };
+    let refs = file_refs_manifest(run.region_id, version);
     let mut worker = create_gc_worker(
         &env.engine,
         BTreeMap::from([(run.region_id, Some(run.region.clone()))]),
@@ -3135,20 +2974,9 @@ impl WriteGuardGcEnv {
             })
             .await;
         let region_id = RegionId::new(5, 1);
-        engine
-            .handle_request(
-                region_id,
-                RegionRequest::Create(CreateRequestBuilder::new().build()),
-            )
-            .await
-            .unwrap();
-        let region = engine.get_region(region_id).unwrap();
+        let region = create_test_region(&engine, region_id).await;
         let version = region.manifest_ctx.manifest().await.manifest_version;
-        let file_ref_manifest = FileRefsManifest {
-            file_refs: Default::default(),
-            manifest_version: [(region_id, version)].into(),
-            cross_region_refs: HashMap::new(),
-        };
+        let file_ref_manifest = file_refs_manifest(region_id, version);
         let worker = create_gc_worker(
             &engine,
             BTreeMap::from([(region_id, Some(region.clone()))]),
@@ -3214,10 +3042,8 @@ impl WriteGuardGcEnv {
 async fn test_gc_keeps_in_flight_narthex_and_same_id_puffin() {
     init_default_ut_logging();
     let env = WriteGuardGcEnv::new(GcConfig {
-        enable: true,
-        lingering_time: None,
         unknown_file_lingering_time: std::time::Duration::ZERO,
-        ..Default::default()
+        ..gc_config()
     })
     .await;
     let in_flight = FileId::random();
@@ -3388,16 +3214,56 @@ const UNKNOWN_FILE_TTL: std::time::Duration = std::time::Duration::from_millis(1
 
 fn encoded_narthex_config() -> MitoConfig {
     MitoConfig {
-        schedule_compaction_after_edit: false,
         enable_refill_cache_on_read: false,
         gc: GcConfig {
-            enable: true,
-            lingering_time: None,
             unknown_file_lingering_time: UNKNOWN_FILE_TTL,
-            ..Default::default()
+            ..gc_config()
         },
-        ..Default::default()
+        ..gc_test_config()
     }
+}
+
+/// Rejects the first `.series` write, optionally gating it and recording every
+/// series file ID, and optionally gates delta manifest writers.
+fn encoded_narthex_writer_factory(
+    reject_series: Arc<AtomicBool>,
+    series_gate: Option<Arc<Gate>>,
+    series_ids: Option<Arc<std::sync::Mutex<Vec<FileId>>>>,
+    manifest_gate: Option<Arc<Gate>>,
+) -> MockWriterFactory {
+    Arc::new(move |path, _, inner| -> oio::Writer {
+        if path.ends_with(".series") {
+            if let Some(ids) = &series_ids
+                && let Some(id) = location::parse_narthex_file_id(path)
+            {
+                ids.lock().unwrap().push(id);
+            }
+            if reject_series.swap(false, Ordering::SeqCst) {
+                return Box::new(RejectSeriesWriter {
+                    gate: series_gate.clone(),
+                });
+            }
+        }
+        if let Some(gate) = &manifest_gate {
+            let file_name = path.rsplit('/').next().unwrap_or(path);
+            if crate::manifest::storage::is_delta_file(file_name) {
+                return Box::new(Gated {
+                    inner,
+                    gate: gate.clone(),
+                });
+            }
+        }
+        inner
+    })
+}
+
+fn gated_deleter_factory(gate: Arc<Gate>) -> MockDeleterFactory {
+    Arc::new(move |inner| -> oio::Deleter {
+        Box::new(Gated {
+            inner,
+            gate: gate.clone(),
+        })
+    })
 }
 
 struct RejectSeriesWriter {
@@ -3430,12 +3296,14 @@ impl oio::Write for RejectSeriesWriter {
     }
 }
 
-struct GatedManifestWriter {
-    inner: oio::Writer,
+/// Waits on a test gate before a writer or deleter operation, or before a lister
+/// reports its end.
+struct Gated<T> {
+    inner: T,
     gate: Arc<Gate>,
 }
 
-impl oio::Write for GatedManifestWriter {
+impl<T: oio::Write> oio::Write for Gated<T> {
     async fn write(&mut self, bs: Buffer) -> MockResult<()> {
         self.gate.pass().await;
         self.inner.write(bs).await
@@ -3451,12 +3319,7 @@ impl oio::Write for GatedManifestWriter {
     }
 }
 
-struct BlockingEndLister {
-    inner: oio::Lister,
-    gate: Arc<Gate>,
-}
-
-impl oio::List for BlockingEndLister {
+impl<T: oio::List> oio::List for Gated<T> {
     async fn next(&mut self) -> MockResult<Option<oio::Entry>> {
         let entry = self.inner.next().await?;
         if entry.is_none() {
@@ -3466,12 +3329,7 @@ impl oio::List for BlockingEndLister {
     }
 }
 
-struct GatedDeleter {
-    inner: oio::Deleter,
-    gate: Arc<Gate>,
-}
-
-impl oio::Delete for GatedDeleter {
+impl<T: oio::Delete> oio::Delete for Gated<T> {
     async fn delete(&mut self, path: &str, args: OpDelete) -> MockResult<()> {
         self.gate.pass().await;
         self.inner.delete(path, args).await
@@ -3502,39 +3360,20 @@ async fn test_encoded_flush_retry_gap_keeps_reused_samples_alive() {
     let reject_series = Arc::new(AtomicBool::new(true));
     let series_ids = Arc::new(std::sync::Mutex::new(Vec::<FileId>::new()));
     let samples_dir = Arc::new(std::sync::Mutex::new(String::new()));
-    let writer_a_series = a_series.clone();
-    let writer_b_manifest = b_manifest.clone();
-    let writer_reject_series = reject_series.clone();
-    let writer_series_ids = series_ids.clone();
     let lister_gate = listing.clone();
     let lister_samples_dir = samples_dir.clone();
-    let deleter_gate = deletion.clone();
     let layer = MockLayerBuilder::default()
-        .writer_factory(Arc::new(move |path, _, inner| {
-            if path.ends_with(".series") {
-                if let Some(id) = location::parse_narthex_file_id(path) {
-                    writer_series_ids.lock().unwrap().push(id);
-                }
-                if writer_reject_series.swap(false, Ordering::SeqCst) {
-                    return Box::new(RejectSeriesWriter {
-                        gate: Some(writer_a_series.clone()),
-                    });
-                }
-            }
-            let file_name = path.rsplit('/').next().unwrap_or(path);
-            if crate::manifest::storage::is_delta_file(file_name) {
-                return Box::new(GatedManifestWriter {
-                    inner,
-                    gate: writer_b_manifest.clone(),
-                });
-            }
-            inner
-        }))
+        .writer_factory(encoded_narthex_writer_factory(
+            reject_series,
+            Some(a_series.clone()),
+            Some(series_ids.clone()),
+            Some(b_manifest.clone()),
+        ))
         .lister_factory(Arc::new(move |path, _, inner| {
             let target = lister_samples_dir.lock().unwrap();
             let normalized = path.trim_matches('/').trim_end_matches('/');
             if !target.is_empty() && normalized == target.as_str() {
-                Box::new(BlockingEndLister {
+                Box::new(Gated {
                     inner,
                     gate: lister_gate.clone(),
                 })
@@ -3542,12 +3381,7 @@ async fn test_encoded_flush_retry_gap_keeps_reused_samples_alive() {
                 inner
             }
         }))
-        .deleter_factory(Arc::new(move |inner| {
-            Box::new(GatedDeleter {
-                inner,
-                gate: deleter_gate.clone(),
-            })
-        }))
+        .deleter_factory(gated_deleter_factory(deletion.clone()))
         .build()
         .unwrap();
     let mut env = TestEnv::new().await.with_mock_layer(layer);
@@ -3561,11 +3395,7 @@ async fn test_encoded_flush_retry_gap_keeps_reused_samples_alive() {
     } = prepare_encoded_narthex_flush(&engine, region_id).await;
     let registry = region.manifest_ctx.write_guard_registry.clone();
     let manifest_version = region.manifest_ctx.manifest_version().await;
-    let file_ref_manifest = FileRefsManifest {
-        manifest_version: [(region_id, manifest_version)].into(),
-        file_refs: Default::default(),
-        cross_region_refs: HashMap::new(),
-    };
+    let file_ref_manifest = file_refs_manifest(region_id, manifest_version);
     let region_dir = region.access_layer.build_region_dir(region_id);
     *samples_dir.lock().unwrap() = location::narthex_samples_dir(&region_dir, file_id)
         .trim_matches('/')
@@ -3754,15 +3584,13 @@ async fn test_encoded_flush_retry_gap_keeps_reused_samples_alive() {
 async fn test_encoded_flush_guard_releases_for_reclamation_after_owner_drops() {
     init_default_ut_logging();
     let reject_series = Arc::new(AtomicBool::new(true));
-    let writer_reject_series = reject_series.clone();
     let layer = MockLayerBuilder::default()
-        .writer_factory(Arc::new(move |path, _, inner| {
-            if path.ends_with(".series") && writer_reject_series.swap(false, Ordering::SeqCst) {
-                Box::new(RejectSeriesWriter { gate: None })
-            } else {
-                inner
-            }
-        }))
+        .writer_factory(encoded_narthex_writer_factory(
+            reject_series.clone(),
+            None,
+            None,
+            None,
+        ))
         .build()
         .unwrap();
     let mut env = TestEnv::new().await.with_mock_layer(layer);
@@ -3825,11 +3653,8 @@ async fn test_encoded_flush_guard_releases_for_reclamation_after_owner_drops() {
     // Age all listed objects past `unknown_file_lingering_time` so the unguarded
     // control object is deleted in this pass while guarded objects survive.
     tokio::time::sleep(UNKNOWN_FILE_TTL + std::time::Duration::from_millis(10)).await;
-    let file_ref_manifest = FileRefsManifest {
-        file_refs: Default::default(),
-        manifest_version: [(region_id, region.manifest_ctx.manifest_version().await)].into(),
-        cross_region_refs: HashMap::new(),
-    };
+    let manifest_version = region.manifest_ctx.manifest_version().await;
+    let file_ref_manifest = file_refs_manifest(region_id, manifest_version);
     let protected_worker = LocalGcWorker::try_new(
         access_layer.clone(),
         Some(engine.cache_manager()),

@@ -129,7 +129,7 @@ impl WriteGuardRegistry {
     }
 
     /// Keeps `file_id` uncollectable until every writer that registered it has released it.
-    pub(crate) fn register(&self, file_id: FileId) {
+    fn register(&self, file_id: FileId) {
         *self.files.lock().unwrap().entry(file_id).or_default() += 1;
     }
 
@@ -142,7 +142,7 @@ impl WriteGuardRegistry {
         }
     }
 
-    pub(crate) fn deregister(&self, file_id: FileId) {
+    fn deregister(&self, file_id: FileId) {
         let mut files = self.files.lock().unwrap();
         let released = match files.get_mut(&file_id) {
             Some(holders) => {
