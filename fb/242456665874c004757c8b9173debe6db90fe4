@@ -1,0 +1,44 @@
+src/servers-api/src/batcher/flow_notifier.rs
+  s_7eb7bb9d671e93::t_4f413b674c8e74 16,18,24,26,35-36,46-54,57-75,77-84,87,89-96,111-113,119,121-132,136,147-148,165-166,169-171,176,181,186,189,192,196-224,230-231,235,238,240,243-374
+src/servers-api/src/batcher/table/flow_notifier.rs
+  s_7eb7bb9d671e93::t_4f413b674c8e74 21,68-89,92,348-354
+src/operator/src/flow_notification.rs
+  s_7eb7bb9d671e93::t_ebd28a98e98114 1-14,16-29,31-34,37-39,60-61,64,69-114,164,166-224
+  s_7eb7bb9d671e93::t_3d5dd9a958afe5 15,30,35
+  s_7eb7bb9d671e93::t_1ac1c08007b374 40-47,115-163,165
+  s_7eb7bb9d671e93::t_80a5e70fe43e07 36,48-59,62-63,65-68
+src/operator/src/bulk_insert.rs
+  s_7eb7bb9d671e93::t_ebd28a98e98114 38,394,411,417-418,420
+  s_7eb7bb9d671e93::t_480bc6c407bc52 410,412,419,421,424
+src/servers-api/src/batcher/logical_table/flow_notifier.rs
+  s_7eb7bb9d671e93::t_4f413b674c8e74 15-16,18,23-34,46,54-59,82,88-90,97-118
+  s_7eb7bb9d671e93::t_bfa7c624505914 119
+src/operator/src/lib.rs
+  s_7eb7bb9d671e93::t_ebd28a98e98114 21
+src/operator/src/insert.rs
+  s_7eb7bb9d671e93::t_ebd28a98e98114 22,113,4463-4465,4467-4468,4471,4507,4520
+  s_7eb7bb9d671e93::t_a1f31ea925b977 4466,4519,4715
+src/servers-api/src/batcher/logical_table/batch.rs
+  s_7eb7bb9d671e93::t_4f413b674c8e74 130,133-134,146
+  s_7eb7bb9d671e93::t_7379e809edae86 582
+src/servers-api/src/batcher/logical_table.rs
+  s_7eb7bb9d671e93::t_4f413b674c8e74 500,502-504,624-646,660-675
+src/common/batcher/src/notifier.rs
+  s_7eb7bb9d671e93::t_92ebba763b9a2b 21,53-57
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "fb242456665874c004757c8b9173debe6db90fe4",
+  "prompts": {},
+  "sessions": {
+    "s_7eb7bb9d671e93": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c5cb-fc49-72e1-81f3-e7239e423d06",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
