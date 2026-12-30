@@ -35,13 +35,25 @@ use crate::json::value::decode_json_variant;
 use crate::json::{JsonSettings, TypeHintMismatchPolicy, coerce_json_value_to_type};
 use crate::vectors::MutableVector;
 use crate::vectors::json::builder::{JsonVectorBuilder, json2_physical_data_type};
-use crate::vectors::json::variant::project_variant_values;
+use crate::vectors::json::variant::variant_to_json_values;
 
 pub struct JsonArray<'a> {
     inner: &'a ArrayRef,
+    /// Only set on a temporary view used for a binary member projection.
+    projected_member: Option<&'a str>,
 }
 
 impl JsonArray<'_> {
+    /// Reconstruct one top-level member as a binary JSON object. Legacy layouts
+    /// without a remainder use the normal whole-document projection.
+    pub fn project_json2_member(&self, field: &Field, member: &str) -> Result<ArrayRef> {
+        JsonArray {
+            inner: self.inner,
+            projected_member: Some(member),
+        }
+        .project_to_v2(field, &DataType::Binary)
+    }
+
     /// Try to get the value (as a [Value]) at the index `i`.
     pub fn try_get_value(&self, i: usize) -> Result<Value> {
         let array = self.inner;
@@ -164,27 +176,16 @@ impl JsonArray<'_> {
         Ok(builder.to_vector().to_arrow_array())
     }
 
-    /// Reconstruct only the requested top-level member as a binary JSON object.
-    /// Older layouts do not have a separate remainder; use their normal projection.
-    pub fn project_json2_member(&self, field: &Field, member: &str) -> Result<ArrayRef> {
-        if json2_remainder_field(field)?.is_some() {
-            project_json_values(self.json2_values_for(Some(member))?, &DataType::Binary)
-        } else {
-            self.project_to(&DataType::Binary)
-        }
-    }
-
     fn json2_values(&self) -> Result<Vec<Value>> {
-        self.json2_values_for(None)
-    }
-
-    fn json2_values_for(&self, member: Option<&str>) -> Result<Vec<Value>> {
         let structs = self.inner.as_struct_opt().context(AlignJsonArraySnafu {
             reason: "JSON2 layout v2 root array must be a struct",
         })?;
         let remainder = structs.column_by_name(JSON2_REMAINDER_FIELD_NAME);
         let mut remainders = if let Some(remainder) = remainder {
-            project_variant_values(remainder, member)?
+            match self.projected_member {
+                Some(key) => super::variant::project_variant_values(remainder, Some(key))?,
+                None => variant_to_json_values(remainder)?,
+            }
         } else {
             vec![None; structs.len()]
         };
@@ -210,7 +211,7 @@ impl JsonArray<'_> {
 
             for (child, column) in structs.fields().iter().zip(structs.columns()) {
                 if child.name() == JSON2_REMAINDER_FIELD_NAME
-                    || member.is_some_and(|key| child.name() != key)
+                    || self.projected_member.is_some_and(|key| child.name() != key)
                 {
                     continue;
                 }
@@ -359,7 +360,10 @@ fn project_json_values(values: Vec<Value>, to_type: &DataType) -> Result<ArrayRe
 
 impl<'a> From<&'a ArrayRef> for JsonArray<'a> {
     fn from(inner: &'a ArrayRef) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            projected_member: None,
+        }
     }
 }
 
@@ -378,9 +382,7 @@ mod test {
     use super::*;
     use crate::extension::json::{Json2ExtensionType, JsonMetadata};
     use crate::json::{JsonSettings, JsonTypeHint};
-    use crate::vectors::json::variant::{
-        json_values_to_variant, variant_field, variant_to_json_values,
-    };
+    use crate::vectors::json::variant::{json_values_to_variant, variant_field};
 
     #[test]
     fn test_try_get_value() -> Result<()> {

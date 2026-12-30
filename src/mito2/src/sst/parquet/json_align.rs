@@ -27,7 +27,6 @@ use datatypes::arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::extension::json::{JsonMetadata, is_json2_extension_type};
 use datatypes::json::{JsonSettings, TypeHintMismatchPolicy};
-use datatypes::types::json_type::JsonNativeType;
 use datatypes::vectors::json::array::JsonArray;
 use datatypes::vectors::json::json2_physical_data_type;
 use futures::Stream;
@@ -153,6 +152,8 @@ pub(crate) fn projected_members(
     metadata: &RegionMetadata,
     targets: &JsonTargetTypes,
 ) -> HashMap<String, String> {
+    use datatypes::types::json_type::JsonNativeType;
+
     targets
         .iter()
         .filter_map(|(id, target)| {
@@ -202,10 +203,18 @@ where
     }
 }
 
+#[cfg(test)]
+pub(crate) fn align_query_batch(
+    batch: RecordBatch,
+    query_schema: &SchemaRef,
+) -> Result<RecordBatch> {
+    align_query_batch_with_members(batch, query_schema, &HashMap::new())
+}
+
 /// Aligns existing JSON2 columns to the Arrow types of matching fields in
 /// `query_schema`, matching columns by name.
 /// Preserves column order and skips columns absent from the batch.
-pub(crate) fn align_query_batch(
+pub(crate) fn align_query_batch_with_members(
     batch: RecordBatch,
     query_schema: &SchemaRef,
     members: &HashMap<String, String>,
@@ -221,7 +230,7 @@ pub(crate) fn align_query_batch(
         };
         let source = batch.schema_ref().field(index);
         if source.data_type() != target.data_type() {
-            let array = align_array(batch.column(index), source, target, members)?;
+            let array = align_projected_array(batch.column(index), source, target, members)?;
             let (fields, columns) = aligned.get_or_insert_with(|| {
                 (
                     batch.schema_ref().fields().to_vec(),
@@ -273,7 +282,7 @@ fn align_projected_batch(
 
         let array = match mode {
             ResolvedAlignMode::AlignToSchema => {
-                align_array(rb.column(idx), input_schema.field(idx), field, members)?
+                align_projected_array(rb.column(idx), input_schema.field(idx), field, members)?
             }
             ResolvedAlignMode::Rewrite { columns } => match columns.get(field.name()) {
                 Some(settings) => rewrite_array(rb.column(idx), input_schema.field(idx), settings)?,
@@ -287,11 +296,29 @@ fn align_projected_batch(
     RecordBatch::try_new(output_schema.clone(), cols).context(NewRecordBatchSnafu)
 }
 
-fn align_array(
+fn align_projected_array(
     source_array: &ArrayRef,
     source_field: &Field,
     target_field: &FieldRef,
     members: &HashMap<String, String>,
+) -> Result<ArrayRef> {
+    if target_field.data_type() == &DataType::Binary
+        && let Some(member) = members.get(target_field.name())
+        && is_json2_extension_type(target_field)
+        && is_json2_extension_type(source_field)
+        && source_array.data_type() != target_field.data_type()
+    {
+        return JsonArray::from(source_array)
+            .project_json2_member(source_field, member)
+            .context(DataTypeMismatchSnafu);
+    }
+    align_array(source_array, source_field, target_field)
+}
+
+fn align_array(
+    source_array: &ArrayRef,
+    source_field: &Field,
+    target_field: &FieldRef,
 ) -> Result<ArrayRef> {
     if source_array.data_type() == target_field.data_type() {
         return Ok(source_array.clone());
@@ -299,13 +326,7 @@ fn align_array(
 
     if is_json2_extension_type(target_field) {
         if is_json2_extension_type(source_field) {
-            let json = JsonArray::from(source_array);
-            if let Some(member) = members.get(target_field.name()) {
-                return json
-                    .project_json2_member(source_field, member)
-                    .context(DataTypeMismatchSnafu);
-            }
-            return json
+            return JsonArray::from(source_array)
                 .project_to_v2(source_field, target_field.data_type())
                 .context(DataTypeMismatchSnafu);
         }
@@ -1056,13 +1077,13 @@ mod tests {
                 .with_extension_type(Json2ExtensionType::default()),
             Field::new("value", DataType::Int64, true),
         ]);
-        let aligned = align_query_batch(input, &target, &HashMap::new())?;
+        let aligned = align_query_batch(input, &target)?;
         assert_eq!(batch.num_columns() + 1, aligned.num_columns());
         assert_eq!("value", aligned.schema_ref().field(0).name());
         assert!(Arc::ptr_eq(&values, aligned.column(0)));
         assert_eq!("j", aligned.schema_ref().field(1).name());
         assert_eq!(&DataType::Binary, aligned.column(1).data_type());
-        let repeated = align_query_batch(aligned.clone(), &target, &HashMap::new())?;
+        let repeated = align_query_batch(aligned.clone(), &target)?;
         assert!(Arc::ptr_eq(aligned.column(1), repeated.column(1)));
         Ok(())
     }

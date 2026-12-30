@@ -82,9 +82,7 @@ use crate::sst::parquet::file_range::{
 };
 use crate::sst::parquet::flat_format::{FlatReadFormat, primary_key_column_index};
 use crate::sst::parquet::format::{INTERNAL_COLUMN_NUM, need_override_sequence};
-use crate::sst::parquet::json_align::{
-    AlignMode, JsonSchemaAligner, ProjectedRecordBatchStream, projected_members,
-};
+use crate::sst::parquet::json_align::{AlignMode, JsonSchemaAligner, ProjectedRecordBatchStream};
 use crate::sst::parquet::metadata::{FooterReads, MetadataLoader};
 use crate::sst::parquet::prefilter::{
     PrefilterContextBuilder, build_reader_filter_plan, execute_prefilter,
@@ -669,7 +667,7 @@ impl ParquetReaderBuilder {
             parquet_metadata_size,
             arrow_metadata,
             output_schema,
-            json2_projected_members: Arc::new(projected_members(
+            json2_projected_members: Arc::new(super::json_align::projected_members(
                 &region_meta,
                 read_format.json_target_types(),
             )),
