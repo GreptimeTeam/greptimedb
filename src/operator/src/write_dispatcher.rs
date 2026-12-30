@@ -22,6 +22,7 @@
 pub(crate) mod capture;
 mod options;
 mod progress;
+pub(crate) mod queue;
 #[cfg(test)]
 mod tests;
 
@@ -102,6 +103,7 @@ pub struct WriteDispatcher {
     node_manager: NodeManagerRef,
     partition_manager: PartitionRuleManagerRef,
     retry: Option<WriteRetry>,
+    queue: Option<Arc<queue::WriteQueueRuntime>>,
 }
 
 /// Shared reference to a [`WriteDispatcher`].
@@ -125,7 +127,20 @@ impl WriteDispatcher {
             node_manager,
             partition_manager,
             retry: None,
+            queue: None,
         }
+    }
+
+    /// Enables the queue ownership seam for internal callers and tests.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn with_write_queue(mut self, runtime: Arc<queue::WriteQueueRuntime>) -> Self {
+        self.queue = Some(runtime);
+        self
+    }
+
+    /// Returns whether queue ownership is enabled on this dispatcher.
+    pub(crate) fn queue_enabled(&self) -> bool {
+        self.queue.is_some()
     }
 
     /// Enables shared remote sends and retries using frontend configuration and caches.

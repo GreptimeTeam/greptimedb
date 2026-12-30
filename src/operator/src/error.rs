@@ -140,6 +140,14 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display(
+        "Write queue closed before any Region write RPC was issued for this insert batch. This batch may be resubmitted."
+    ))]
+    WriteQueueUnavailable {
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Failed to insert data"))]
     RequestInserts {
         #[snafu(implicit)]
@@ -1171,6 +1179,7 @@ impl ErrorExt for Error {
             Error::External { source, .. } => source.status_code(),
             Error::BatchFlush { source, .. } => source.status_code(),
             Error::WriteRejected { .. } => StatusCode::RateLimited,
+            Error::WriteQueueUnavailable { .. } => StatusCode::StorageUnavailable,
             Error::FindTablePartitionRule { source, .. }
             | Error::SplitInsert { source, .. }
             | Error::SplitDelete { source, .. }
@@ -1240,6 +1249,7 @@ impl ErrorExt for Error {
             Error::ReadObject { error, .. } => retry_hint_from_opendal_error(error),
             Error::ReadParquetMetadata { .. }
             | Error::TableUnavailable { .. }
+            | Error::WriteQueueUnavailable { .. }
             | Error::WriteRejected { .. } => RetryHint::Retryable,
             Error::InvalidateTableCache { source, .. }
             | Error::ExecuteDdl { source, .. }

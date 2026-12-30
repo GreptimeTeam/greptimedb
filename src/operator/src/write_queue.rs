@@ -179,7 +179,11 @@ mod record;
 mod settlement;
 mod state;
 
-pub(crate) use self::record::FirstRoundOutcome;
+pub(crate) use self::admission::{
+    COMPLETION_STATE_ALLOWANCE, RECORD_STATE_ALLOWANCE, REQUEST_HANDLE_ALLOWANCE,
+};
+pub(crate) use self::ledger::ChargeGuard;
+pub(crate) use self::record::{ColumnCompatibility, FirstRoundOutcome, SharedCharge};
 
 #[cfg(test)]
 pub(crate) mod tests;

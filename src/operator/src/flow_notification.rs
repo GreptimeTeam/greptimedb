@@ -124,19 +124,29 @@ pub(crate) async fn resolve_peers(
     cache: &TableFlownodeSetCacheRef,
     table_id: TableId,
 ) -> Vec<Peer> {
+    try_resolve_peers(cache, table_id).await.unwrap_or_default()
+}
+
+/// Only a successful empty lookup establishes that the table has no subscribers.
+pub(crate) async fn try_resolve_peers(
+    cache: &TableFlownodeSetCacheRef,
+    table_id: TableId,
+) -> Option<Vec<Peer>> {
     match cache.get(table_id).await {
-        Ok(Some(peers)) => peers
-            .values()
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .cloned()
-            .collect(),
-        Ok(None) => Vec::new(),
+        Ok(Some(peers)) => Some(
+            peers
+                .values()
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .cloned()
+                .collect(),
+        ),
+        Ok(None) => Some(Vec::new()),
         Err(err) => {
             report_notification_failure(|| {
                 format!("failed to look up the flows of table {table_id}: {err}")
             });
-            Vec::new()
+            None
         }
     }
 }
