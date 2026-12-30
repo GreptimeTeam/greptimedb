@@ -179,16 +179,12 @@ async fn create_logical_tables_metadata_chunks(
 
     let mut earliest_failure: Option<(usize, crate::error::Error)> = None;
     while let Some((index, result)) = results.next().await {
-        let Some(result) = result else {
-            continue;
-        };
-        if let Err(err) = result {
-            if earliest_failure
+        if let Some(Err(err)) = result
+            && earliest_failure
                 .as_ref()
                 .is_none_or(|(first_index, _)| index < *first_index)
-            {
-                earliest_failure = Some((index, err));
-            }
+        {
+            earliest_failure = Some((index, err));
         }
     }
 
