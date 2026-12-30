@@ -393,24 +393,16 @@ impl FulltextIndexApplier {
         mut metrics: Option<&mut FulltextIndexApplyMetrics>,
     ) -> Result<bool> {
         let target_key = target.encode();
-        let mut found = None;
-        for (blob_type, before_cjk_bigrams) in [
-            (INDEX_BLOB_TYPE_BLOOM, false),
-            (INDEX_BLOB_TYPE_BLOOM_V2, true),
-        ] {
-            let blob_key = format!("{blob_type}-{target_key}");
-            if let Some(blob) = self
-                .index_source
-                .blob(file_id, &blob_key, file_size_hint, metrics.as_deref_mut())
-                .await?
-            {
-                found = Some((blob, before_cjk_bigrams));
-                break;
-            }
-        }
-        let Some(((file_key, reader), before_cjk_bigrams)) = found else {
+        let blob_keys = [INDEX_BLOB_TYPE_BLOOM, INDEX_BLOB_TYPE_BLOOM_V2]
+            .map(|blob_type| format!("{blob_type}-{target_key}"));
+        let Some((key_index, file_key, reader)) = self
+            .index_source
+            .blob(file_id, &blob_keys, file_size_hint, metrics.as_deref_mut())
+            .await?
+        else {
             return Ok(false);
         };
+        let before_cjk_bigrams = key_index == 1;
         let config =
             Config::from_blob_metadata(reader.metadata()).context(ApplyFulltextIndexSnafu)?;
 
@@ -601,9 +593,9 @@ impl FulltextIndexApplier {
         metrics: Option<&mut FulltextIndexApplyMetrics>,
     ) -> Result<Option<NativeSource<impl RangeReader + use<>>>> {
         let blob_key = format!("{INDEX_BLOB_TYPE_NATIVE}-{}", target.encode());
-        let Some((file_key, blob)) = self
+        let Some((_, file_key, blob)) = self
             .index_source
-            .blob(file_id, &blob_key, file_size_hint, metrics)
+            .blob(file_id, &[blob_key], file_size_hint, metrics)
             .await?
         else {
             return Ok(None);
@@ -882,6 +874,13 @@ fn intersect_rows(rows: &RoaringBitmap, output: &mut [(usize, Vec<Range<usize>>)
     }
 }
 
+/// A blob found by [`IndexSource::blob`]: the position of its key, the file key and the blob.
+type FoundBlob = (
+    usize,
+    PuffinFileKey<RegionIndexId>,
+    GuardWithMetadata<SstPuffinBlob>,
+);
+
 /// The source of the index.
 #[derive(Clone)]
 struct IndexSource {
@@ -950,21 +949,18 @@ impl IndexSource {
         self.puffin_metadata_cache = puffin_metadata_cache;
     }
 
-    /// Returns the blob with the specified key from local cache or remote store.
+    /// Returns the first of `keys` present in the file, with its position in
+    /// `keys`, from local cache or remote store. All keys are probed on one
+    /// reader so the file metadata is read once.
     ///
-    /// Returns `None` if the blob is not found.
+    /// Returns `None` if no blob is found.
     async fn blob(
         &self,
         file_id: RegionIndexId,
-        key: &str,
+        keys: &[String],
         file_size_hint: Option<u64>,
         metrics: Option<&mut FulltextIndexApplyMetrics>,
-    ) -> Result<
-        Option<(
-            PuffinFileKey<RegionIndexId>,
-            GuardWithMetadata<SstPuffinBlob>,
-        )>,
-    > {
+    ) -> Result<Option<FoundBlob>> {
         let (reader, fallbacked) = self.ensure_reader(file_id, file_size_hint).await?;
 
         // Track cache miss if fallbacked to remote
@@ -972,25 +968,31 @@ impl IndexSource {
             m.blob_cache_miss += 1;
         }
 
-        let res = reader.blob(key).await;
-        match res {
-            Ok(blob) => Ok(Some((reader.file_key(), blob))),
-            Err(err) if err.is_blob_not_found() => Ok(None),
+        match Self::first_blob(&reader, keys).await {
+            Ok(found) => Ok(found),
+            Err(err) if fallbacked => Err(err).context(PuffinReadBlobSnafu),
             Err(err) => {
-                if fallbacked {
-                    Err(err).context(PuffinReadBlobSnafu)
-                } else {
-                    warn!(err; "An unexpected error occurred while reading the cached index file. Fallback to remote index file.");
-                    let reader = self.build_remote(file_id, file_size_hint).await?;
-                    let res = reader.blob(key).await;
-                    match res {
-                        Ok(blob) => Ok(Some((reader.file_key(), blob))),
-                        Err(err) if err.is_blob_not_found() => Ok(None),
-                        Err(err) => Err(err).context(PuffinReadBlobSnafu),
-                    }
-                }
+                warn!(err; "An unexpected error occurred while reading the cached index file. Fallback to remote index file.");
+                let reader = self.build_remote(file_id, file_size_hint).await?;
+                Self::first_blob(&reader, keys)
+                    .await
+                    .context(PuffinReadBlobSnafu)
             }
         }
+    }
+
+    async fn first_blob(
+        reader: &SstPuffinReader,
+        keys: &[String],
+    ) -> puffin::error::Result<Option<FoundBlob>> {
+        for (index, key) in keys.iter().enumerate() {
+            match reader.blob(key).await {
+                Ok(blob) => return Ok(Some((index, reader.file_key(), blob))),
+                Err(err) if err.is_blob_not_found() => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(None)
     }
 
     /// Return reader and whether it is fallbacked to remote store.
