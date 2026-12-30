@@ -45,12 +45,68 @@ use crate::reconciliation::reconcile_logical_tables::ReconcileLogicalTablesProce
 use crate::reconciliation::reconcile_table::ReconcileTableProcedure;
 use crate::reconciliation::reconcile_table::resolve_column_metadata::ResolveStrategy;
 
-#[derive(Debug, PartialEq, Eq)]
+/// Compares column metadata, ignoring column comments.
+///
+/// `COMMENT ON COLUMN` only updates the table info, so regions of the same table
+/// may carry different comments. Everything else must be identical.
+pub(crate) fn column_metadatas_eq_ignoring_comment(
+    left: &[ColumnMetadata],
+    right: &[ColumnMetadata],
+) -> bool {
+    let without_comment = |column: &ColumnMetadata| {
+        let mut column = column.clone();
+        column.column_schema.mut_metadata().remove(COMMENT_KEY);
+        column
+    };
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .all(|(l, r)| l == r || without_comment(l) == without_comment(r))
+}
+
+/// Replaces the comment of a column built from region metadata with the one in the
+/// table info, which owns it. Columns that the table info doesn't have keep theirs.
+pub(crate) fn keep_stored_comment(
+    column_schema: &mut ColumnSchema,
+    column_id: ColumnId,
+    stored_schema: &Schema,
+    stored_column_ids: &[ColumnId],
+) {
+    if let Some(stored_idx) = stored_schema.column_index_by_name(&column_schema.name)
+        && stored_column_ids
+            .get(stored_idx)
+            .is_none_or(|id| *id == column_id)
+    {
+        match stored_schema.column_schemas()[stored_idx].column_comment() {
+            Some(comment) => {
+                column_schema
+                    .mut_metadata()
+                    .insert(COMMENT_KEY.to_string(), comment.clone());
+            }
+            None => {
+                column_schema.mut_metadata().remove(COMMENT_KEY);
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
 pub(crate) struct PartialRegionMetadata<'a> {
     pub(crate) column_metadatas: &'a [ColumnMetadata],
     pub(crate) primary_key: &'a [u32],
     pub(crate) table_id: TableId,
 }
+
+impl PartialEq for PartialRegionMetadata<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.table_id == other.table_id
+            && self.primary_key == other.primary_key
+            && column_metadatas_eq_ignoring_comment(self.column_metadatas, other.column_metadatas)
+    }
+}
+
+impl Eq for PartialRegionMetadata<'_> {}
 
 impl<'a> From<&'a RegionMetadata> for PartialRegionMetadata<'a> {
     fn from(region_metadata: &'a RegionMetadata) -> Self {
@@ -65,7 +121,7 @@ impl<'a> From<&'a RegionMetadata> for PartialRegionMetadata<'a> {
 /// Checks if the column metadatas are consistent.
 ///
 /// The column metadatas are consistent if:
-/// - The column metadatas are the same.
+/// - The column metadatas are the same, except for column comments.
 /// - The primary key are the same.
 /// - The table id of the region metadatas are the same.
 ///
@@ -494,25 +550,12 @@ pub(crate) fn build_table_meta_from_column_metadatas(
         }
 
         let mut column_schema = col.column_schema.clone();
-        // `COMMENT ON COLUMN` updates only the table info, so a region may still carry an
-        // older comment of the same column.
-        if let Some(stored_idx) = table_meta.schema.column_index_by_name(&column_schema.name)
-            && table_meta
-                .column_ids
-                .get(stored_idx)
-                .is_none_or(|id| *id == col.column_id)
-        {
-            match column_schemas[stored_idx].column_comment() {
-                Some(comment) => {
-                    column_schema
-                        .mut_metadata()
-                        .insert(COMMENT_KEY.to_string(), comment.clone());
-                }
-                None => {
-                    column_schema.mut_metadata().remove(COMMENT_KEY);
-                }
-            }
-        }
+        keep_stored_comment(
+            &mut column_schema,
+            col.column_id,
+            &table_meta.schema,
+            &table_meta.column_ids,
+        );
         columns.push(column_schema);
         column_ids.push(col.column_id);
         column_name_to_index.insert(col.column_schema.name.as_str(), idx);
@@ -1711,6 +1754,21 @@ mod tests {
         let region_metadata2 = build_region_metadata(RegionId::new(1024, 1), &column_metadatas);
         let result = check_column_metadatas_consistent(&[region_metadata1, region_metadata2]);
         assert!(result.is_none());
+    }
+
+    #[test]
+    fn test_check_column_metadatas_consistent_ignores_comments() {
+        let column_metadatas = new_test_column_metadatas();
+        let mut commented = column_metadatas.clone();
+        commented[0]
+            .column_schema
+            .mut_metadata()
+            .insert(COMMENT_KEY.to_string(), "added later".to_string());
+        let region_metadata1 = build_region_metadata(RegionId::new(1024, 0), &column_metadatas);
+        let region_metadata2 = build_region_metadata(RegionId::new(1024, 1), &commented);
+
+        let result = check_column_metadatas_consistent(&[region_metadata1, region_metadata2]);
+        assert_eq!(result, Some(column_metadatas));
     }
 
     #[test]

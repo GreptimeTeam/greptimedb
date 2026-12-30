@@ -23,7 +23,7 @@ use store_api::metadata::ColumnMetadata;
 use store_api::metric_engine_consts::is_metric_engine_internal_column;
 use table::metadata::TableInfo;
 
-use crate::reconciliation::utils::{columns_in_table_order, next_column_id};
+use crate::reconciliation::utils::{columns_in_table_order, keep_stored_comment, next_column_id};
 
 /// Generate the new physical table info.
 pub(crate) fn build_new_physical_table_info(
@@ -44,7 +44,7 @@ pub(crate) fn build_new_physical_table_info(
     let value_indices = &mut table_info.meta.value_indices;
     value_indices.clear();
     let column_ids = &mut table_info.meta.column_ids;
-    column_ids.clear();
+    let stored_column_ids = std::mem::take(column_ids);
 
     let mut columns = Vec::with_capacity(physical_columns.len());
     for (idx, col) in ordered.into_iter().enumerate() {
@@ -61,7 +61,14 @@ pub(crate) fn build_new_physical_table_info(
             }
         }
 
-        columns.push(col.column_schema.clone());
+        let mut column_schema = col.column_schema.clone();
+        keep_stored_comment(
+            &mut column_schema,
+            col.column_id,
+            schema,
+            &stored_column_ids,
+        );
+        columns.push(column_schema);
         column_ids.push(col.column_id);
     }
 
@@ -134,7 +141,7 @@ pub(crate) fn update_table_info_column_ids(
 #[cfg(test)]
 mod tests {
     use datatypes::prelude::ConcreteDataType;
-    use datatypes::schema::ColumnSchema;
+    use datatypes::schema::{COMMENT_KEY, ColumnSchema};
     use store_api::metric_engine_consts::{
         DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME,
     };
@@ -142,6 +149,75 @@ mod tests {
 
     use super::*;
     use crate::ddl::test_util::test_create_physical_table_task;
+
+    fn set_comment(column_schema: &mut ColumnSchema, comment: &str) {
+        column_schema
+            .mut_metadata()
+            .insert(COMMENT_KEY.to_string(), comment.to_string());
+    }
+
+    /// Builds a physical table with `host` and `az`, then stores `comment` on `host`.
+    fn table_with_host_comment(comment: Option<&str>) -> TableInfo {
+        let mut table = build_new_physical_table_info(
+            test_create_physical_table_task("phy").table_info,
+            &crate::ddl::test_util::test_column_metadatas(&["host", "az"]),
+        );
+        let mut columns = table.meta.schema.column_schemas().to_vec();
+        let index = table.meta.schema.column_index_by_name("host").unwrap();
+        if let Some(comment) = comment {
+            set_comment(&mut columns[index], comment);
+        }
+        table.meta.schema = Arc::new(Schema::new_with_version(
+            columns,
+            table.meta.schema.version(),
+        ));
+        table
+    }
+
+    fn comment_of<'a>(table: &'a TableInfo, name: &str) -> Option<&'a str> {
+        table
+            .meta
+            .schema
+            .column_schema_by_name(name)
+            .unwrap()
+            .column_comment()
+            .map(String::as_str)
+    }
+
+    /// Region columns where `host` carries `host_comment` and the new `dc` has one too.
+    fn region_columns(host_comment: Option<&str>) -> Vec<ColumnMetadata> {
+        let mut columns = crate::ddl::test_util::test_column_metadatas(&["host", "az", "dc"]);
+        for column in &mut columns {
+            match column.column_schema.name.as_str() {
+                "host" => {
+                    if let Some(comment) = host_comment {
+                        set_comment(&mut column.column_schema, comment);
+                    }
+                }
+                "dc" => set_comment(&mut column.column_schema, "from region"),
+                _ => {}
+            }
+        }
+        columns
+    }
+
+    #[test]
+    fn test_build_new_physical_table_info_keeps_stored_comment() {
+        for region_comment in [None, Some("stale")] {
+            let table = table_with_host_comment(Some("stored"));
+            let updated = build_new_physical_table_info(table, &region_columns(region_comment));
+            assert_eq!(comment_of(&updated, "host"), Some("stored"));
+            assert_eq!(comment_of(&updated, "dc"), Some("from region"));
+        }
+    }
+
+    #[test]
+    fn test_build_new_physical_table_info_keeps_stored_no_comment() {
+        let table = table_with_host_comment(None);
+        let updated = build_new_physical_table_info(table, &region_columns(Some("stale")));
+        assert_eq!(comment_of(&updated, "host"), None);
+        assert_eq!(comment_of(&updated, "dc"), Some("from region"));
+    }
 
     #[test]
     fn test_logical_alter_after_reconcile_preserves_keys() {
