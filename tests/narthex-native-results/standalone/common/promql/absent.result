@@ -151,6 +151,15 @@ tql eval (0, 0, '1s') absent(t{job="job3"}) == 1 AS v;
 +---+------+---------------------+
 
 -- SQLNESS PROTOCOL MYSQL
+tql eval (0, 0, '1s') first_over_time(t{job="job1"}[5m]) AS v;
+
++---+------+-----------+---------------------+
+| v | job  | instance  | ts                  |
++---+------+-----------+---------------------+
+| 1 | job1 | instance1 | 1970-01-01 00:00:00 |
++---+------+-----------+---------------------+
+
+-- SQLNESS PROTOCOL MYSQL
 SET query.experimental_native_promql = false;
 
 affected_rows: 0

@@ -4865,10 +4865,11 @@ async fn native_aliased_absent_rejects_multiple_value_fields() {
 
 /// Preserve the time index chosen for a binary expression, but only publish native labels.
 #[tokio::test]
-async fn native_aliased_absent_uses_native_labels_and_existing_time_index() {
+async fn native_alias_uses_native_labels_and_preserves_existing_time_index() {
     let state = build_query_engine_state();
     for (query, expected) in [
         ("absent(m1 + m2)", vec!["v", "t2"]),
+        ("first_over_time(m[5m])", vec!["v", "a", "rack", "ts"]),
         (r#"absent(m{a="x"}) == 1"#, vec!["v", "a", "ts"]),
         (r#"absent(rate(m{a="x"}[5m]))"#, vec!["v", "ts"]),
     ] {

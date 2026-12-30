@@ -36,7 +36,7 @@ use common_query::series_frame::frame_schema_with;
 use common_telemetry::debug;
 use datafusion::arrow::datatypes::{DataType as ArrowDataType, TimeUnit as ArrowTimeUnit};
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion::common::{Column, DFSchema, DFSchemaRef, SchemaError, TableReference};
+use datafusion::common::{Column, DFSchema, DFSchemaRef, TableReference};
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::TableSource;
 use datafusion::logical_expr::{
@@ -88,8 +88,8 @@ use table::metadata::TableInfo;
 use crate::dist_plan::requires_single_region_route;
 use crate::parser::AliasExpr;
 use crate::promql::error::{
-    DataFusionPlanningSnafu, Error as PromqlError, NativeDeclinedSnafu, Result,
-    TimeIndexNotFoundSnafu, UnsupportedExprSnafu,
+    DataFusionPlanningSnafu, NativeDeclinedSnafu, Result, TimeIndexNotFoundSnafu,
+    UnsupportedExprSnafu,
 };
 use crate::promql::native_compile::{
     CompiledInput, CompiledInputOrigin, CompiledTree, InfoInput, bind_evaluated_binary,
@@ -1303,10 +1303,8 @@ impl PromPlanner {
         let existing = std::mem::replace(&mut self.ctx, native_ctx);
         let (labels, time) = match planned {
             Ok(_) => (existing.tag_columns, existing.time_index_column),
-            Err(error) if is_layout_collision(&error, &existing.selector_matcher) => {
-                (Vec::new(), None)
-            }
-            Err(error) => return Err(error),
+            // The native plan already succeeded. Legacy may not support the expression.
+            Err(_) => (Vec::new(), None),
         };
         aliased_rows(plan, &alias.alias, &labels, time.as_deref()).map(Some)
     }
@@ -3665,23 +3663,6 @@ fn root_matrix_selector(expr: &PromExpr) -> Option<&MatrixSelector> {
         PromExpr::Paren(paren) => root_matrix_selector(&paren.expr),
         _ => None,
     }
-}
-
-/// Legacy `absent` projects equality matchers even when they duplicate a synthetic
-/// `time` or `value` column. Native may omit the label entirely for an empty matcher.
-fn is_layout_collision(error: &PromqlError, matchers: &[Matcher]) -> bool {
-    let PromqlError::DataFusionPlanning { error, .. } = error else {
-        return false;
-    };
-    let DataFusionError::SchemaError(source, _) = error.find_root() else {
-        return false;
-    };
-    let SchemaError::DuplicateUnqualifiedField { name } = source.as_ref() else {
-        return false;
-    };
-    matchers
-        .iter()
-        .any(|matcher| matcher.op == MatchOp::Equal && &matcher.name == name)
 }
 
 /// Project the value, native labels in the existing order, then the time index.

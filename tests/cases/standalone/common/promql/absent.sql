@@ -57,6 +57,9 @@ tql eval (0, 0, '1s') absent(rate(t{job="job3"}[5m])) AS v;
 tql eval (0, 0, '1s') absent(t{job="job3"}) == 1 AS v;
 
 -- SQLNESS PROTOCOL MYSQL
+tql eval (0, 0, '1s') first_over_time(t{job="job1"}[5m]) AS v;
+
+-- SQLNESS PROTOCOL MYSQL
 SET query.experimental_native_promql = false;
 
 -- ABSENT is not supported for aggregation functions for now
