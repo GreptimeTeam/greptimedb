@@ -68,7 +68,7 @@ pub struct CompactionRequest {
     /// Start time of compaction task.
     pub(crate) start_time: Instant,
     pub(crate) cache_manager: CacheManagerRef,
-    pub(crate) manifest_ctx: RegionContextRef,
+    pub(crate) region_ctx: RegionContextRef,
     pub(crate) listener: WorkerListener,
     pub(crate) schema_metadata_manager: SchemaMetadataManagerRef,
     pub(crate) max_parallelism: usize,
@@ -349,7 +349,7 @@ impl CompactionScheduler {
             request_sender: _,
             start_time,
             cache_manager,
-            manifest_ctx,
+            region_ctx,
             listener,
             schema_metadata_manager: _,
             max_parallelism,
@@ -362,7 +362,7 @@ impl CompactionScheduler {
                 engine_config: engine_config.clone(),
                 region_metadata: current_version.metadata.clone(),
                 access_layer: access_layer.clone(),
-                manifest_ctx: manifest_ctx.clone(),
+                region_ctx: region_ctx.clone(),
                 plugins,
             },
             current_version: current_version.clone(),
@@ -441,7 +441,7 @@ impl CompactionScheduler {
     pub(super) async fn handle_compaction_pick_finished_inner(
         &mut self,
         finished: CompactionPickFinished,
-        manifest_ctx: &RegionContextRef,
+        region_ctx: &RegionContextRef,
         schema_metadata_manager: SchemaMetadataManagerRef,
     ) -> CompactionTransition {
         let region_id = finished.region_id;
@@ -463,7 +463,7 @@ impl CompactionScheduler {
                 && !status.has_ddl()
                 && !status.is_paused()
                 && !status.has_pending_tails()
-                && !manifest_ctx.state_control.awaits_leader_lease()
+                && !region_ctx.state_control.awaits_leader_lease()
                 && status.pending_request.is_none()
                 && let CompactionPlanningResult::Prepared(mut prepared) = finished.result
             {
@@ -519,10 +519,10 @@ impl CompactionScheduler {
                 }
             }
             if requested {
-                self.schedule_l0_refill(region_id, manifest_ctx, schema_metadata_manager.clone());
+                self.schedule_l0_refill(region_id, region_ctx, schema_metadata_manager.clone());
             }
             return self
-                .finish_units(region_id, manifest_ctx, schema_metadata_manager)
+                .finish_units(region_id, region_ctx, schema_metadata_manager)
                 .await;
         }
 
@@ -534,7 +534,7 @@ impl CompactionScheduler {
         if !status.accept_plan(finished.plan_id) {
             return self.finish_cancelled_compaction(
                 region_id,
-                manifest_ctx,
+                region_ctx,
                 schema_metadata_manager,
             );
         }
@@ -554,7 +554,7 @@ impl CompactionScheduler {
                         .finish_compaction_planning(
                             region_id,
                             None,
-                            manifest_ctx,
+                            region_ctx,
                             schema_metadata_manager,
                         )
                         .await;
@@ -564,7 +564,7 @@ impl CompactionScheduler {
                         .finish_compaction_planning(
                             region_id,
                             None,
-                            manifest_ctx,
+                            region_ctx,
                             schema_metadata_manager,
                         )
                         .await;
@@ -589,14 +589,14 @@ impl CompactionScheduler {
                         self.dispatch_units(region_id);
                         // The execution now owns the terminal transition. Any
                         // fenced DDLs remain queued until its callback arrives.
-                        self.finish_units(region_id, manifest_ctx, schema_metadata_manager)
+                        self.finish_units(region_id, region_ctx, schema_metadata_manager)
                             .await
                     }
                     Ok(None) => {
                         self.finish_compaction_planning(
                             region_id,
                             None,
-                            manifest_ctx,
+                            region_ctx,
                             schema_metadata_manager,
                         )
                         .await
@@ -616,7 +616,7 @@ impl CompactionScheduler {
                 self.finish_compaction_planning(
                     region_id,
                     None,
-                    manifest_ctx,
+                    region_ctx,
                     schema_metadata_manager,
                 )
                 .await
@@ -625,7 +625,7 @@ impl CompactionScheduler {
                 self.finish_compaction_planning(
                     region_id,
                     Some(err),
-                    manifest_ctx,
+                    region_ctx,
                     schema_metadata_manager,
                 )
                 .await
@@ -637,7 +637,7 @@ impl CompactionScheduler {
         &mut self,
         region_id: RegionId,
         err: Option<Arc<Error>>,
-        manifest_ctx: &RegionContextRef,
+        region_ctx: &RegionContextRef,
         schema_metadata_manager: SchemaMetadataManagerRef,
     ) -> CompactionTransition {
         let Some(status) = self.region_status.get_mut(&region_id) else {
@@ -656,7 +656,7 @@ impl CompactionScheduler {
         }
         if self.handle_pending_compaction_request(
             region_id,
-            manifest_ctx,
+            region_ctx,
             schema_metadata_manager.clone(),
         ) {
             return CompactionTransition::NoAction;
@@ -667,7 +667,7 @@ impl CompactionScheduler {
         };
 
         if status.active.reset_automatic_followup()
-            && self.schedule_automatic_followup(region_id, manifest_ctx, schema_metadata_manager)
+            && self.schedule_automatic_followup(region_id, region_ctx, schema_metadata_manager)
         {
             return CompactionTransition::AutomaticFollowupScheduled;
         }

@@ -1463,7 +1463,7 @@ async fn test_narthex_compaction_after_import_keeps_row_visibility(
     let manifest = engine
         .get_region(source)
         .unwrap()
-        .manifest_ctx
+        .region_ctx
         .manifest()
         .await;
     engine
@@ -1662,7 +1662,7 @@ async fn test_compaction_unit_newest_window_starts_first_with_one_available_slot
         .await
         .unwrap();
     assert_eq!(1, gate.target_started.load(Ordering::SeqCst));
-    let manifest = region.manifest_ctx.manifest_manager.read().await.manifest();
+    let manifest = region.region_ctx.manifest_manager.read().await.manifest();
     assert!(
         newest
             .iter()
@@ -2171,7 +2171,7 @@ async fn test_compaction_unit_manifest_failure_preserves_outputs(
     assert_eq!(2, original.len());
     let region = engine.get_region(region_id).unwrap();
     let version = region
-        .manifest_ctx
+        .region_ctx
         .manifest_manager
         .read()
         .await
@@ -2232,7 +2232,7 @@ async fn test_compaction_unit_manifest_failure_preserves_outputs(
     assert_eq!(
         version,
         region
-            .manifest_ctx
+            .region_ctx
             .manifest_manager
             .read()
             .await
@@ -2299,7 +2299,7 @@ async fn test_remote_manifest_failure_fences_only_ambiguous_writes(
         .await
         .unwrap();
     let region = engine.get_region(region_id).unwrap();
-    let manifest = &region.manifest_ctx;
+    let manifest = &region.region_ctx;
     let edit = || RegionEdit {
         compaction_time_window: Some(Duration::from_secs(3600)),
         ..Default::default()
@@ -2783,7 +2783,7 @@ async fn preview_regular_compaction(
             engine_config: Arc::new(MitoConfig::default()),
             region_metadata: version.metadata.clone(),
             access_layer: region.access_layer.clone(),
-            manifest_ctx: region.manifest_ctx.clone(),
+            region_ctx: region.region_ctx.clone(),
             plugins: common_base::Plugins::new(),
         },
         cache_manager: engine.cache_manager(),
@@ -5443,7 +5443,7 @@ async fn test_remote_twcs_publishes_second_group_before_first_fails() {
     .await
     .expect("worker did not release the published unit independently");
     let assert_files = || async {
-        let manifest = region.manifest_ctx.manifest().await;
+        let manifest = region.region_ctx.manifest().await;
         assert_eq!(expected, manifest.files.keys().copied().collect());
         assert_eq!(expected, live_ids());
     };
@@ -5562,7 +5562,7 @@ async fn test_compaction_fails_closed_on_missing_input_sst() {
     assert_eq!(
         before,
         region
-            .manifest_ctx
+            .region_ctx
             .manifest()
             .await
             .files

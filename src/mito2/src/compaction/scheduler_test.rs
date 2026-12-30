@@ -84,7 +84,7 @@ async fn begin_pick_result(
     RegionContextRef,
     SchemaMetadataManagerRef,
 ) {
-    let manifest_ctx = env
+    let region_ctx = env
         .mock_manifest_context(version_control.current().version.metadata.clone())
         .await;
     let (schema_metadata_manager, _kv_backend) = mock_schema_metadata_manager();
@@ -94,7 +94,7 @@ async fn begin_pick_result(
                 Options::Regular(Default::default()),
                 version_control,
                 &env.access_layer,
-                &manifest_ctx,
+                &region_ctx,
                 schema_metadata_manager.clone(),
             )
             .unwrap()
@@ -104,7 +104,7 @@ async fn begin_pick_result(
         &finished.result,
         CompactionPlanningResult::Prepared(_)
     ));
-    (finished, manifest_ctx, schema_metadata_manager)
+    (finished, region_ctx, schema_metadata_manager)
 }
 
 fn selected_files(finished: &CompactionPickFinished) -> Vec<FileHandle> {
@@ -693,7 +693,7 @@ async fn test_schedule_empty() {
     let version_control = Arc::new(builder.build());
     let (output_tx, output_rx) = oneshot::channel();
     let waiter = OptionOutputTx::from(output_tx);
-    let manifest_ctx = env
+    let region_ctx = env
         .mock_manifest_context(version_control.current().version.metadata.clone())
         .await;
     let scheduled = scheduler
@@ -702,7 +702,7 @@ async fn test_schedule_empty() {
             &version_control,
             &env.access_layer,
             waiter,
-            &manifest_ctx,
+            &region_ctx,
             schema_metadata_manager.clone(),
             1,
             None,
@@ -715,7 +715,7 @@ async fn test_schedule_empty() {
         CompactionPlanningResult::NoPlan(_)
     ));
     scheduler
-        .handle_compaction_pick_finished(finished, &manifest_ctx, schema_metadata_manager.clone())
+        .handle_compaction_pick_finished(finished, &region_ctx, schema_metadata_manager.clone())
         .await;
     let output = output_rx.await.unwrap().unwrap();
     assert_eq!(output, 0);
@@ -733,7 +733,7 @@ async fn test_schedule_empty() {
             &version_control,
             &env.access_layer,
             waiter,
-            &manifest_ctx,
+            &region_ctx,
             schema_metadata_manager.clone(),
             1,
             None,
@@ -746,7 +746,7 @@ async fn test_schedule_empty() {
         CompactionPlanningResult::NoPlan(_)
     ));
     scheduler
-        .handle_compaction_pick_finished(finished, &manifest_ctx, schema_metadata_manager)
+        .handle_compaction_pick_finished(finished, &region_ctx, schema_metadata_manager)
         .await;
     let output = output_rx.await.unwrap().unwrap();
     assert_eq!(output, 0);
@@ -773,7 +773,7 @@ async fn test_schedule_compaction_returns_true_when_task_scheduled() {
             .push_l0_file(90, end)
             .build(),
     );
-    let manifest_ctx = env
+    let region_ctx = env
         .mock_manifest_context(version_control.current().version.metadata.clone())
         .await;
     let (schema_metadata_manager, kv_backend) = mock_schema_metadata_manager();
@@ -793,7 +793,7 @@ async fn test_schedule_compaction_returns_true_when_task_scheduled() {
             Options::Regular(Default::default()),
             &version_control,
             &env.access_layer,
-            &manifest_ctx,
+            &region_ctx,
             schema_metadata_manager.clone(),
         )
         .unwrap();
@@ -804,7 +804,7 @@ async fn test_schedule_compaction_returns_true_when_task_scheduled() {
     assert_eq!(0, job_scheduler.num_jobs());
     let finished = recv_compaction_pick_finished(&mut rx).await;
     scheduler
-        .handle_compaction_pick_finished(finished, &manifest_ctx, schema_metadata_manager)
+        .handle_compaction_pick_finished(finished, &region_ctx, schema_metadata_manager)
         .await;
     assert_eq!(1, job_scheduler.num_jobs());
     assert!(scheduler.is_compacting(region_id));
@@ -818,7 +818,7 @@ async fn test_planning_followup_reports_automatic_schedule() {
     let builder = VersionControlBuilder::new();
     let region_id = builder.region_id();
     let version_control = Arc::new(builder.build());
-    let manifest_ctx = env
+    let region_ctx = env
         .mock_manifest_context(version_control.current().version.metadata.clone())
         .await;
     let (schema_metadata_manager, _kv_backend) = mock_schema_metadata_manager();
@@ -835,7 +835,7 @@ async fn test_planning_followup_reports_automatic_schedule() {
                 plan_id: 7,
                 result: CompactionPlanningResult::NoPlan(None),
             },
-            &manifest_ctx,
+            &region_ctx,
             schema_metadata_manager,
         )
         .await;
@@ -851,7 +851,7 @@ async fn test_planning_panic_notifies_and_returns_region_to_idle() {
     let builder = VersionControlBuilder::new();
     let region_id = builder.region_id();
     let version_control = Arc::new(builder.build());
-    let manifest_ctx = env
+    let region_ctx = env
         .mock_manifest_context(version_control.current().version.metadata.clone())
         .await;
     let (schema_metadata_manager, _kv_backend) = mock_schema_metadata_manager();
@@ -873,7 +873,7 @@ async fn test_planning_panic_notifies_and_returns_region_to_idle() {
     };
     assert!(err.to_string().contains("planning boom"));
     let pending_ddls = scheduler
-        .handle_compaction_pick_finished(finished, &manifest_ctx, schema_metadata_manager)
+        .handle_compaction_pick_finished(finished, &region_ctx, schema_metadata_manager)
         .await;
 
     assert!(pending_ddls.is_empty());
@@ -890,7 +890,7 @@ async fn test_ddl_fence_prevents_repeated_regular_followups() {
     let builder = VersionControlBuilder::new();
     let region_id = builder.region_id();
     let version_control = Arc::new(builder.build());
-    let manifest_ctx = env
+    let region_ctx = env
         .mock_manifest_context(version_control.current().version.metadata.clone())
         .await;
     let (schema_metadata_manager, _kv_backend) = mock_schema_metadata_manager();
@@ -907,7 +907,7 @@ async fn test_ddl_fence_prevents_repeated_regular_followups() {
                 &version_control,
                 &env.access_layer,
                 OptionOutputTx::from(pre_fence_tx),
-                &manifest_ctx,
+                &region_ctx,
                 schema_metadata_manager.clone(),
                 1,
                 None,
@@ -933,7 +933,7 @@ async fn test_ddl_fence_prevents_repeated_regular_followups() {
                 plan_id: 7,
                 result: CompactionPlanningResult::NoPlan(None),
             },
-            &manifest_ctx,
+            &region_ctx,
             schema_metadata_manager.clone(),
         )
         .await;
@@ -950,7 +950,7 @@ async fn test_ddl_fence_prevents_repeated_regular_followups() {
                 &version_control,
                 &env.access_layer,
                 OptionOutputTx::from(post_fence_tx),
-                &manifest_ctx,
+                &region_ctx,
                 schema_metadata_manager.clone(),
                 1,
                 None,
@@ -989,7 +989,7 @@ async fn test_pick_result_mismatched_token_keeps_status_and_waiter_untouched() {
         .unwrap()
         .pick_history
         .observe_for_test([key].into_iter(), now - Duration::from_secs(120));
-    let (mut finished, manifest_ctx, schema_metadata_manager) =
+    let (mut finished, region_ctx, schema_metadata_manager) =
         begin_pick_result(&env, &mut scheduler, &mut rx, &version_control).await;
     let history = &scheduler.region_status[&region_id].pick_history;
     assert!(history.promoted_since_for_test(key, now).is_some());
@@ -1002,7 +1002,7 @@ async fn test_pick_result_mismatched_token_keeps_status_and_waiter_untouched() {
     finished.plan_id += 1;
 
     scheduler
-        .handle_compaction_pick_finished(finished, &manifest_ctx, schema_metadata_manager)
+        .handle_compaction_pick_finished(finished, &region_ctx, schema_metadata_manager)
         .await;
 
     let history = &scheduler.region_status[&region_id].pick_history;
@@ -1102,7 +1102,7 @@ async fn test_pick_result_installs_history_after_unrelated_flush() {
     history.seed_for_test(selected_key, old_age);
     history.seed_for_test(waiting_key, waiting_age);
     history.seed_for_test(obsolete_key, old_age);
-    let (finished, manifest_ctx, schema_metadata_manager) =
+    let (finished, region_ctx, schema_metadata_manager) =
         begin_pick_result(&env, &mut scheduler, &mut rx, &version_control).await;
     assert_eq!(
         Some(old_age),
@@ -1119,7 +1119,7 @@ async fn test_pick_result_installs_history_after_unrelated_flush() {
     );
 
     scheduler
-        .handle_compaction_pick_finished(finished, &manifest_ctx, schema_metadata_manager)
+        .handle_compaction_pick_finished(finished, &region_ctx, schema_metadata_manager)
         .await;
 
     assert_eq!(job_scheduler.num_jobs(), 1);
@@ -1150,7 +1150,7 @@ async fn test_pick_result_refreshes_replaced_selected_file() {
     let (tx, mut rx) = mpsc::channel(4);
     let mut scheduler = env.mock_compaction_scheduler(tx);
     let version_control = compactable_version();
-    let (finished, manifest_ctx, schema_metadata_manager) =
+    let (finished, region_ctx, schema_metadata_manager) =
         begin_pick_result(&env, &mut scheduler, &mut rx, &version_control).await;
     let selected = selected_files(&finished);
     let stale = selected[0].clone();
@@ -1180,7 +1180,7 @@ async fn test_pick_result_refreshes_replaced_selected_file() {
         .clone();
 
     scheduler
-        .handle_compaction_pick_finished(finished, &manifest_ctx, schema_metadata_manager)
+        .handle_compaction_pick_finished(finished, &region_ctx, schema_metadata_manager)
         .await;
 
     assert_eq!(job_scheduler.num_jobs(), 1);
@@ -1198,7 +1198,7 @@ async fn test_pick_result_local_submission_failure_releases_and_notifies_once() 
     let mut scheduler = env.mock_compaction_scheduler(tx);
     let version_control = compactable_version();
     let region_id = version_control.current().version.metadata.region_id;
-    let (finished, manifest_ctx, schema_metadata_manager) =
+    let (finished, region_ctx, schema_metadata_manager) =
         begin_pick_result(&env, &mut scheduler, &mut rx, &version_control).await;
     let selected = selected_files(&finished);
     let (waiter_tx, waiter_rx) = oneshot::channel();
@@ -1209,7 +1209,7 @@ async fn test_pick_result_local_submission_failure_releases_and_notifies_once() 
         .merge_waiter(OptionOutputTx::from(waiter_tx));
 
     scheduler
-        .handle_compaction_pick_finished(finished, &manifest_ctx, schema_metadata_manager.clone())
+        .handle_compaction_pick_finished(finished, &region_ctx, schema_metadata_manager.clone())
         .await;
 
     let request = tokio::time::timeout(Duration::from_secs(5), rx.recv())
@@ -1224,7 +1224,7 @@ async fn test_pick_result_local_submission_failure_releases_and_notifies_once() 
         panic!("expected rejected unit's resource-release notification");
     };
     scheduler
-        .on_unit_released(region_id, plan_id, &manifest_ctx, schema_metadata_manager)
+        .on_unit_released(region_id, plan_id, &region_ctx, schema_metadata_manager)
         .await;
 
     assert!(waiter_rx.await.unwrap().is_err());
@@ -2025,7 +2025,7 @@ async fn test_stale_plan_execution_does_not_affect_replacement_status() {
         .version
         .metadata
         .region_id;
-    let manifest_ctx = env
+    let region_ctx = env
         .mock_manifest_context(
             replacement_version_control
                 .current()
@@ -2049,7 +2049,7 @@ async fn test_stale_plan_execution_does_not_affect_replacement_status() {
         .on_execution_finished(
             region_id,
             &stale_execution,
-            &manifest_ctx,
+            &region_ctx,
             schema_metadata_manager,
             true,
         )
@@ -2088,7 +2088,7 @@ async fn test_schedule_compaction_skips_task_exceeding_memory_limit() {
             .push_l0_file_with_max_row_group_size(90, end, 1024 * 1024)
             .build(),
     );
-    let manifest_ctx = env
+    let region_ctx = env
         .mock_manifest_context(version_control.current().version.metadata.clone())
         .await;
     let (schema_metadata_manager, kv_backend) = mock_schema_metadata_manager();
@@ -2112,7 +2112,7 @@ async fn test_schedule_compaction_skips_task_exceeding_memory_limit() {
             &version_control,
             &env.access_layer,
             OptionOutputTx::from(output_tx),
-            &manifest_ctx,
+            &region_ctx,
             schema_metadata_manager.clone(),
             1,
             None,
@@ -2123,7 +2123,7 @@ async fn test_schedule_compaction_skips_task_exceeding_memory_limit() {
     let finished = recv_compaction_pick_finished(&mut rx).await;
     let selected = selected_files(&finished);
     scheduler
-        .handle_compaction_pick_finished(finished, &manifest_ctx, schema_metadata_manager)
+        .handle_compaction_pick_finished(finished, &region_ctx, schema_metadata_manager)
         .await;
     assert_eq!(output_rx.await.unwrap().unwrap(), 0);
     assert_eq!(rejected_before + 1, rejected.get());
@@ -2174,7 +2174,7 @@ async fn test_execution_finished_drains_until_no_plan() {
             .push_l0_file(90, end)
             .build(),
     );
-    let manifest_ctx = env
+    let region_ctx = env
         .mock_manifest_context(version_control.current().version.metadata.clone())
         .await;
     let scheduled = scheduler
@@ -2182,7 +2182,7 @@ async fn test_execution_finished_drains_until_no_plan() {
             compact_request::Options::Regular(Default::default()),
             &version_control,
             &env.access_layer,
-            &manifest_ctx,
+            &region_ctx,
             schema_metadata_manager.clone(),
         )
         .unwrap();
@@ -2192,7 +2192,7 @@ async fn test_execution_finished_drains_until_no_plan() {
     assert_eq!(0, job_scheduler.num_jobs());
     let finished = recv_compaction_pick_finished(&mut rx).await;
     scheduler
-        .handle_compaction_pick_finished(finished, &manifest_ctx, schema_metadata_manager.clone())
+        .handle_compaction_pick_finished(finished, &region_ctx, schema_metadata_manager.clone())
         .await;
     assert_eq!(1, job_scheduler.num_jobs());
     let data = version_control.current();
@@ -2214,7 +2214,7 @@ async fn test_execution_finished_drains_until_no_plan() {
     let transition = scheduler
         .on_compaction_finished(
             region_id,
-            &manifest_ctx,
+            &region_ctx,
             schema_metadata_manager.clone(),
             true,
         )
@@ -2223,7 +2223,7 @@ async fn test_execution_finished_drains_until_no_plan() {
     assert!(scheduler.is_compacting(region_id));
     let finished = recv_compaction_pick_finished(&mut rx).await;
     scheduler
-        .handle_compaction_pick_finished(finished, &manifest_ctx, schema_metadata_manager.clone())
+        .handle_compaction_pick_finished(finished, &region_ctx, schema_metadata_manager.clone())
         .await;
     assert_eq!(2, job_scheduler.num_jobs());
 
@@ -2239,7 +2239,7 @@ async fn test_execution_finished_drains_until_no_plan() {
     let transition = scheduler
         .on_compaction_finished(
             region_id,
-            &manifest_ctx,
+            &region_ctx,
             schema_metadata_manager.clone(),
             true,
         )
@@ -2247,7 +2247,7 @@ async fn test_execution_finished_drains_until_no_plan() {
     assert_matches!(transition, CompactionTransition::AutomaticFollowupScheduled);
     let finished = recv_compaction_pick_finished(&mut rx).await;
     let transition = scheduler
-        .handle_compaction_pick_finished(finished, &manifest_ctx, schema_metadata_manager.clone())
+        .handle_compaction_pick_finished(finished, &region_ctx, schema_metadata_manager.clone())
         .await;
     assert_matches!(transition, CompactionTransition::NoAction);
     assert_eq!(1, scheduler.region_status.len());
@@ -2288,7 +2288,7 @@ async fn test_execution_finished_without_progress_keeps_idle_status() {
             .push_l0_file(90, end)
             .build(),
     );
-    let manifest_ctx = env
+    let region_ctx = env
         .mock_manifest_context(version_control.current().version.metadata.clone())
         .await;
     let scheduled = scheduler
@@ -2296,14 +2296,14 @@ async fn test_execution_finished_without_progress_keeps_idle_status() {
             compact_request::Options::Regular(Default::default()),
             &version_control,
             &env.access_layer,
-            &manifest_ctx,
+            &region_ctx,
             schema_metadata_manager.clone(),
         )
         .unwrap();
     assert!(scheduled);
     let finished = recv_compaction_pick_finished(&mut rx).await;
     scheduler
-        .handle_compaction_pick_finished(finished, &manifest_ctx, schema_metadata_manager.clone())
+        .handle_compaction_pick_finished(finished, &region_ctx, schema_metadata_manager.clone())
         .await;
     assert_eq!(1, job_scheduler.num_jobs());
 
@@ -2312,7 +2312,7 @@ async fn test_execution_finished_without_progress_keeps_idle_status() {
     let transition = scheduler
         .on_compaction_finished(
             region_id,
-            &manifest_ctx,
+            &region_ctx,
             schema_metadata_manager.clone(),
             false,
         )
@@ -2358,7 +2358,7 @@ async fn test_time_range_compaction_when_compaction_in_progress() {
         builder.push_l0_file(offset * 10, end);
     }
     let version_control = Arc::new(builder.build());
-    let manifest_ctx = env
+    let region_ctx = env
         .mock_manifest_context(version_control.current().version.metadata.clone())
         .await;
 
@@ -2377,7 +2377,7 @@ async fn test_time_range_compaction_when_compaction_in_progress() {
             compact_request::Options::Regular(Default::default()),
             &version_control,
             &env.access_layer,
-            &manifest_ctx,
+            &region_ctx,
             schema_metadata_manager.clone(),
         )
         .unwrap();
@@ -2386,7 +2386,7 @@ async fn test_time_range_compaction_when_compaction_in_progress() {
     assert_eq!(0, job_scheduler.num_jobs());
     let finished = recv_compaction_pick_finished(&mut rx).await;
     scheduler
-        .handle_compaction_pick_finished(finished, &manifest_ctx, schema_metadata_manager.clone())
+        .handle_compaction_pick_finished(finished, &region_ctx, schema_metadata_manager.clone())
         .await;
     assert_eq!(1, job_scheduler.num_jobs());
     assert!(
@@ -2411,7 +2411,7 @@ async fn test_time_range_compaction_when_compaction_in_progress() {
             &version_control,
             &env.access_layer,
             OptionOutputTx::new(Some(OutputTx::new(tx))),
-            &manifest_ctx,
+            &region_ctx,
             schema_metadata_manager.clone(),
             1,
             Some(time_range),
@@ -2433,7 +2433,7 @@ async fn test_time_range_compaction_when_compaction_in_progress() {
     scheduler
         .on_compaction_finished(
             region_id,
-            &manifest_ctx,
+            &region_ctx,
             schema_metadata_manager.clone(),
             true,
         )
@@ -2449,7 +2449,7 @@ async fn test_time_range_compaction_when_compaction_in_progress() {
     assert_eq!(1, job_scheduler.num_jobs());
     let finished = recv_compaction_pick_finished(&mut rx).await;
     scheduler
-        .handle_compaction_pick_finished(finished, &manifest_ctx, schema_metadata_manager.clone())
+        .handle_compaction_pick_finished(finished, &region_ctx, schema_metadata_manager.clone())
         .await;
     assert_eq!(2, job_scheduler.num_jobs());
 
@@ -2465,7 +2465,7 @@ async fn test_automatic_compaction_merges_with_manual_compaction() {
     let builder = VersionControlBuilder::new();
     let region_id = builder.region_id();
     let version_control = Arc::new(builder.build());
-    let manifest_ctx = env
+    let region_ctx = env
         .mock_manifest_context(version_control.current().version.metadata.clone())
         .await;
     let (schema_metadata_manager, _kv_backend) = mock_schema_metadata_manager();
@@ -2476,7 +2476,7 @@ async fn test_automatic_compaction_merges_with_manual_compaction() {
             &version_control,
             &env.access_layer,
             OptionOutputTx::none(),
-            &manifest_ctx,
+            &region_ctx,
             schema_metadata_manager.clone(),
             1,
             None,
@@ -2487,7 +2487,7 @@ async fn test_automatic_compaction_merges_with_manual_compaction() {
             compact_request::Options::Regular(Default::default()),
             &version_control,
             &env.access_layer,
-            &manifest_ctx,
+            &region_ctx,
             schema_metadata_manager,
         )
         .unwrap();
@@ -2506,7 +2506,7 @@ async fn test_manual_compaction_rejects_another_manual_compaction() {
     let builder = VersionControlBuilder::new();
     let region_id = builder.region_id();
     let version_control = Arc::new(builder.build());
-    let manifest_ctx = env
+    let region_ctx = env
         .mock_manifest_context(version_control.current().version.metadata.clone())
         .await;
     let (schema_metadata_manager, _kv_backend) = mock_schema_metadata_manager();
@@ -2517,7 +2517,7 @@ async fn test_manual_compaction_rejects_another_manual_compaction() {
             &version_control,
             &env.access_layer,
             OptionOutputTx::none(),
-            &manifest_ctx,
+            &region_ctx,
             schema_metadata_manager.clone(),
             1,
             None,
@@ -2531,7 +2531,7 @@ async fn test_manual_compaction_rejects_another_manual_compaction() {
             &version_control,
             &env.access_layer,
             OptionOutputTx::from(second_tx),
-            &manifest_ctx,
+            &region_ctx,
             schema_metadata_manager,
             1,
             None,
@@ -2580,7 +2580,7 @@ async fn test_ranged_compaction_stops_without_followup() {
     }
     let region_id = builder.region_id();
     let version_control = Arc::new(builder.build());
-    let manifest_ctx = env
+    let region_ctx = env
         .mock_manifest_context(version_control.current().version.metadata.clone())
         .await;
     let (schema_metadata_manager, kv_backend) = mock_schema_metadata_manager();
@@ -2615,7 +2615,7 @@ async fn test_ranged_compaction_stops_without_followup() {
             &version_control,
             &env.access_layer,
             OptionOutputTx::none(),
-            &manifest_ctx,
+            &region_ctx,
             schema_metadata_manager.clone(),
             1,
             Some(time_range),
@@ -2628,14 +2628,14 @@ async fn test_ranged_compaction_stops_without_followup() {
             .all(|file| file.time_range().1 < Timestamp::new_millisecond(3_600_000))
     );
     scheduler
-        .handle_compaction_pick_finished(first, &manifest_ctx, schema_metadata_manager.clone())
+        .handle_compaction_pick_finished(first, &region_ctx, schema_metadata_manager.clone())
         .await;
     assert_eq!(1, job_scheduler.num_jobs());
 
     scheduler
         .on_compaction_finished(
             region_id,
-            &manifest_ctx,
+            &region_ctx,
             schema_metadata_manager.clone(),
             true,
         )
@@ -2645,7 +2645,7 @@ async fn test_ranged_compaction_stops_without_followup() {
     assert!(scheduler.region_status.contains_key(&region_id));
     let followup = recv_compaction_pick_finished(&mut rx).await;
     scheduler
-        .handle_compaction_pick_finished(followup, &manifest_ctx, schema_metadata_manager.clone())
+        .handle_compaction_pick_finished(followup, &region_ctx, schema_metadata_manager.clone())
         .await;
     assert_eq!(2, job_scheduler.num_jobs());
 }
@@ -2672,7 +2672,7 @@ async fn test_automatic_trigger_during_execution_clears_continuation_scope() {
     }
     let region_id = builder.region_id();
     let version_control = Arc::new(builder.build());
-    let manifest_ctx = env
+    let region_ctx = env
         .mock_manifest_context(version_control.current().version.metadata.clone())
         .await;
     let (schema_metadata_manager, kv_backend) = mock_schema_metadata_manager();
@@ -2707,7 +2707,7 @@ async fn test_automatic_trigger_during_execution_clears_continuation_scope() {
             &version_control,
             &env.access_layer,
             OptionOutputTx::none(),
-            &manifest_ctx,
+            &region_ctx,
             schema_metadata_manager.clone(),
             1,
             Some(time_range),
@@ -2715,7 +2715,7 @@ async fn test_automatic_trigger_during_execution_clears_continuation_scope() {
         .unwrap();
     let first = recv_compaction_pick_finished(&mut rx).await;
     scheduler
-        .handle_compaction_pick_finished(first, &manifest_ctx, schema_metadata_manager.clone())
+        .handle_compaction_pick_finished(first, &region_ctx, schema_metadata_manager.clone())
         .await;
     // The manual compaction is now in the local execution phase.
     assert_eq!(1, job_scheduler.num_jobs());
@@ -2726,7 +2726,7 @@ async fn test_automatic_trigger_during_execution_clears_continuation_scope() {
             compact_request::Options::Regular(Default::default()),
             &version_control,
             &env.access_layer,
-            &manifest_ctx,
+            &region_ctx,
             schema_metadata_manager.clone(),
         )
         .unwrap();
@@ -2736,7 +2736,7 @@ async fn test_automatic_trigger_during_execution_clears_continuation_scope() {
     scheduler
         .on_compaction_finished(
             region_id,
-            &manifest_ctx,
+            &region_ctx,
             schema_metadata_manager.clone(),
             true,
         )
@@ -2776,7 +2776,7 @@ async fn test_automatic_planning_prepares_independent_windows_up_to_global_capac
     }
     let region_id = builder.region_id();
     let version_control = Arc::new(builder.build());
-    let manifest_ctx = env
+    let region_ctx = env
         .mock_manifest_context(version_control.current().version.metadata.clone())
         .await;
     let (schema_metadata_manager, kv_backend) = mock_schema_metadata_manager();
@@ -2803,7 +2803,7 @@ async fn test_automatic_planning_prepares_independent_windows_up_to_global_capac
             compact_request::Options::Regular(Default::default()),
             &version_control,
             &env.access_layer,
-            &manifest_ctx,
+            &region_ctx,
             schema_metadata_manager,
         )
         .unwrap();
@@ -3179,7 +3179,7 @@ async fn test_pending_ddl_fences_later_compaction_triggers() {
     let builder = VersionControlBuilder::new();
     let version_control = Arc::new(builder.build());
     let region_id = builder.region_id();
-    let manifest_ctx = env
+    let region_ctx = env
         .mock_manifest_context(version_control.current().version.metadata.clone())
         .await;
     let (schema_metadata_manager, _kv_backend) = mock_schema_metadata_manager();
@@ -3215,7 +3215,7 @@ async fn test_pending_ddl_fences_later_compaction_triggers() {
                 compact_request::Options::Regular(Default::default()),
                 &version_control,
                 &env.access_layer,
-                &manifest_ctx,
+                &region_ctx,
                 schema_metadata_manager.clone(),
             )
             .unwrap()
@@ -3239,7 +3239,7 @@ async fn test_pending_ddl_fences_later_compaction_triggers() {
                     &version_control,
                     &env.access_layer,
                     OptionOutputTx::from(later_tx),
-                    &manifest_ctx,
+                    &region_ctx,
                     schema_metadata_manager.clone(),
                     1,
                     None,
@@ -3612,7 +3612,7 @@ async fn test_on_compaction_finished_returns_pending_ddl_requests(
     let builder = VersionControlBuilder::new();
     let version_control = Arc::new(builder.build());
     let region_id = builder.region_id();
-    let manifest_ctx = env
+    let region_ctx = env
         .mock_manifest_context(version_control.current().version.metadata.clone())
         .await;
     let (schema_metadata_manager, _kv_backend) = mock_schema_metadata_manager();
@@ -3640,7 +3640,7 @@ async fn test_on_compaction_finished_returns_pending_ddl_requests(
     });
 
     let pending_ddls = scheduler
-        .on_compaction_finished(region_id, &manifest_ctx, schema_metadata_manager, true)
+        .on_compaction_finished(region_id, &region_ctx, schema_metadata_manager, true)
         .await;
 
     assert_eq!(pending_ddls.len(), 1);
@@ -3658,7 +3658,7 @@ async fn test_planning_terminal_prioritizes_pending_ddl_over_automatic_followup(
     let builder = VersionControlBuilder::new();
     let version_control = Arc::new(builder.build());
     let region_id = builder.region_id();
-    let manifest_ctx = env
+    let region_ctx = env
         .mock_manifest_context(version_control.current().version.metadata.clone())
         .await;
     let (schema_metadata_manager, _kv_backend) = mock_schema_metadata_manager();
@@ -3692,7 +3692,7 @@ async fn test_planning_terminal_prioritizes_pending_ddl_over_automatic_followup(
     let pending_ddls = scheduler
         .on_compaction_finished(
             region_id,
-            &manifest_ctx,
+            &region_ctx,
             schema_metadata_manager.clone(),
             true,
         )
@@ -3713,7 +3713,7 @@ async fn test_on_compaction_finished_dispatches_pending_ddl_before_chained_regul
     let builder = VersionControlBuilder::new();
     let version_control = Arc::new(builder.build());
     let region_id = builder.region_id();
-    let manifest_ctx = env
+    let region_ctx = env
         .mock_manifest_context(version_control.current().version.metadata.clone())
         .await;
     let (schema_metadata_manager, _kv_backend) = mock_schema_metadata_manager();
@@ -3741,7 +3741,7 @@ async fn test_on_compaction_finished_dispatches_pending_ddl_before_chained_regul
     });
 
     let pending_ddls = scheduler
-        .on_compaction_finished(region_id, &manifest_ctx, schema_metadata_manager, true)
+        .on_compaction_finished(region_id, &region_ctx, schema_metadata_manager, true)
         .await;
 
     assert_eq!(pending_ddls.len(), 1);
@@ -3758,13 +3758,13 @@ async fn test_on_compaction_finished_returns_empty_when_region_absent() {
     let builder = VersionControlBuilder::new();
     let region_id = builder.region_id();
     let version_control = Arc::new(builder.build());
-    let manifest_ctx = env
+    let region_ctx = env
         .mock_manifest_context(version_control.current().version.metadata.clone())
         .await;
     let (schema_metadata_manager, _kv_backend) = mock_schema_metadata_manager();
 
     let pending_ddls = scheduler
-        .on_compaction_finished(region_id, &manifest_ctx, schema_metadata_manager, true)
+        .on_compaction_finished(region_id, &region_ctx, schema_metadata_manager, true)
         .await;
 
     assert!(pending_ddls.is_empty());
@@ -3789,7 +3789,7 @@ async fn test_on_compaction_finished_ddl_bypasses_failing_manual_scheduler() {
             .build(),
     );
     let region_id = builder.region_id();
-    let manifest_ctx = env
+    let region_ctx = env
         .mock_manifest_context(version_control.current().version.metadata.clone())
         .await;
     let (schema_metadata_manager, _kv_backend) = mock_schema_metadata_manager();
@@ -3821,7 +3821,7 @@ async fn test_on_compaction_finished_ddl_bypasses_failing_manual_scheduler() {
     let pending_ddls = scheduler
         .on_compaction_finished(
             region_id,
-            &manifest_ctx,
+            &region_ctx,
             schema_metadata_manager.clone(),
             true,
         )
@@ -3902,7 +3902,7 @@ async fn test_disable_compaction_scheduling(#[case] options: Options) {
     let version_control = compactable_version();
     let region_id = version_control.region_id();
     scheduler.register_region(&version_control, &env.access_layer, &Default::default());
-    let manifest_ctx = env
+    let region_ctx = env
         .mock_manifest_context(version_control.current().version.metadata.clone())
         .await;
     let (schemas, _kv_backend) = mock_schema_metadata_manager();
@@ -3913,7 +3913,7 @@ async fn test_disable_compaction_scheduling(#[case] options: Options) {
                 Options::Regular(Default::default()),
                 &version_control,
                 &env.access_layer,
-                &manifest_ctx,
+                &region_ctx,
                 schemas.clone(),
             )
             .unwrap()
@@ -3926,7 +3926,7 @@ async fn test_disable_compaction_scheduling(#[case] options: Options) {
                 &version_control,
                 &env.access_layer,
                 OptionOutputTx::from(output_tx),
-                &manifest_ctx,
+                &region_ctx,
                 schemas.clone(),
                 1,
                 None,
@@ -3936,7 +3936,7 @@ async fn test_disable_compaction_scheduling(#[case] options: Options) {
     let err = output_rx.try_recv().unwrap().unwrap_err();
     assert_matches!(err, Error::UnsupportedOperation { .. });
     assert!(err.to_string().contains(DISABLE_COMPACTION_ENV));
-    assert!(!scheduler.schedule_automatic_followup(region_id, &manifest_ctx, schemas.clone()));
+    assert!(!scheduler.schedule_automatic_followup(region_id, &region_ctx, schemas.clone()));
     assert!(!scheduler.is_compacting(region_id));
     assert_eq!(job_scheduler.num_jobs(), 0);
     assert!(rx.try_recv().is_err());
@@ -3949,7 +3949,7 @@ async fn test_disable_compaction_scheduling(#[case] options: Options) {
                 Options::Regular(Default::default()),
                 &version_control,
                 &env.access_layer,
-                &manifest_ctx,
+                &region_ctx,
                 schemas,
             )
             .unwrap()
@@ -4446,7 +4446,7 @@ async fn test_finishing_compaction_of_blocked_region_starts_nothing(
     let builder = VersionControlBuilder::new();
     let version_control = Arc::new(builder.build());
     let region_id = builder.region_id();
-    let manifest_ctx = env
+    let region_ctx = env
         .mock_manifest_context(version_control.current().version.metadata.clone())
         .await;
     let (schema_metadata_manager, _kv_backend) = mock_schema_metadata_manager();
@@ -4465,7 +4465,7 @@ async fn test_finishing_compaction_of_blocked_region_starts_nothing(
         .task_id
         .clone();
     if awaiting_leader_lease {
-        manifest_ctx
+        region_ctx
             .state_control
             .start_leader_lease_wait_for_test(None);
     } else {
@@ -4477,7 +4477,7 @@ async fn test_finishing_compaction_of_blocked_region_starts_nothing(
     }
 
     scheduler
-        .on_compaction_finished(region_id, &manifest_ctx, schema_metadata_manager, true)
+        .on_compaction_finished(region_id, &region_ctx, schema_metadata_manager, true)
         .await;
 
     assert_eq!(0, waiter_rx.try_recv().unwrap().unwrap());

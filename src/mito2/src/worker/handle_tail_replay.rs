@@ -149,7 +149,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             let action_list =
                 RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
             match region
-                .manifest_ctx
+                .region_ctx
                 .update_manifest_for_tails(&tails, action_list, TailsEditor::Discard)
                 .await
             {
@@ -288,7 +288,7 @@ pub(crate) fn raise_last_entry_id(region: &MitoRegion, edit: &RegionEdit) {
 pub(crate) fn notify_writable(sender: &Sender<WorkerRequestWithTime>, region: &MitoRegionRef) {
     #[cfg(test)]
     region
-        .manifest_ctx
+        .region_ctx
         .writable_notifications
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let sender = sender.clone();

@@ -475,7 +475,7 @@ impl RegionOpener {
             version_control,
             access_layer: access_layer.clone(),
             // Region is writable after it is created.
-            manifest_ctx: Arc::new(RegionContext::new(
+            region_ctx: Arc::new(RegionContext::new(
                 manifest_manager,
                 RegionState::Leader(LeaderState::NORMAL),
                 self.hook.clone(),
@@ -732,7 +732,7 @@ impl RegionOpener {
             version_control: version_control.clone(),
             access_layer: access_layer.clone(),
             // Region is always opened in read only mode.
-            manifest_ctx: Arc::new(RegionContext::new(
+            region_ctx: Arc::new(RegionContext::new(
                 manifest_manager,
                 RegionState::Follower,
                 self.hook.clone(),

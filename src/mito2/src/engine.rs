@@ -1850,7 +1850,7 @@ impl EngineInner {
         let versions = join_all(takeovers.iter().map(|(_, region, _, _)| async {
             // Safety: the semaphore is never closed.
             let _permit = semaphore.acquire().await.unwrap();
-            let version = region.manifest_ctx.latest_stored_version().await;
+            let version = region.region_ctx.latest_stored_version().await;
             (version, Instant::now())
         }))
         .await;

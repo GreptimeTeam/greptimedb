@@ -180,7 +180,7 @@ async fn test_runtime_edits_share_manifest_file_metadata() {
                 .unwrap();
         }
         let region = engine.get_region(region_id).unwrap();
-        let manifest = region.manifest_ctx.manifest().await;
+        let manifest = region.region_ctx.manifest().await;
         let version = region.version();
         assert!(!manifest.files.is_empty());
         for handle in version.ssts.levels().iter().flat_map(|level| level.files()) {
@@ -843,7 +843,7 @@ async fn test_queued_truncate_rejects_only_new_writes() {
         .await
         .unwrap();
     let region = engine.get_region(id).unwrap();
-    let guard = region.manifest_ctx.manifest_manager.write().await;
+    let guard = region.region_ctx.manifest_manager.write().await;
     let editor = engine.clone();
     let edit = tokio::spawn(async move {
         editor
@@ -917,7 +917,7 @@ async fn test_write_during_region_editing_is_queued() {
         .unwrap();
     let region = engine.get_region(region_id).unwrap();
 
-    let manifest_guard = region.manifest_ctx.manifest_manager.write().await;
+    let manifest_guard = region.region_ctx.manifest_manager.write().await;
     let edit = test_region_edit(region.region_id, FileId::random());
 
     let edit_engine = engine.clone();
@@ -979,7 +979,7 @@ async fn test_bulk_insert_during_region_editing_is_queued() {
         .unwrap();
     let region = engine.get_region(region_id).unwrap();
 
-    let manifest_guard = region.manifest_ctx.manifest_manager.write().await;
+    let manifest_guard = region.region_ctx.manifest_manager.write().await;
     let edit = test_region_edit(region.region_id, FileId::random());
 
     let edit_engine = engine.clone();
@@ -1032,7 +1032,7 @@ async fn test_stalled_write_fails_fast_if_region_closed_during_editing() {
         .unwrap();
     let region = engine.get_region(region_id).unwrap();
 
-    let manifest_guard = region.manifest_ctx.manifest_manager.write().await;
+    let manifest_guard = region.region_ctx.manifest_manager.write().await;
     let edit = test_region_edit(region.region_id, FileId::random());
 
     let edit_engine = engine.clone();
@@ -1122,7 +1122,7 @@ async fn test_raw_add_only_region_edits_are_merged(
 
     // Hold the manifest lock so the first edit keeps the region in `Editing`.
     // The following two edits will be queued in `RegionEditQueue`.
-    let manifest_guard = region.manifest_ctx.manifest_manager.write().await;
+    let manifest_guard = region.region_ctx.manifest_manager.write().await;
 
     let first_file_id = FileId::random();
     let first_edit = test_region_edit(region.region_id, first_file_id);
@@ -1205,7 +1205,7 @@ async fn test_region_edit_with_file_sequence_is_not_merged() {
 
     // Hold the manifest lock so the first edit keeps the region in `Editing`.
     // The following two edits will be queued in `RegionEditQueue`.
-    let manifest_guard = region.manifest_ctx.manifest_manager.write().await;
+    let manifest_guard = region.region_ctx.manifest_manager.write().await;
 
     let first_file_id = FileId::random();
     let first_edit = test_region_edit(region.region_id, first_file_id);
@@ -1266,7 +1266,7 @@ async fn test_failed_region_edit_preserves_sequence() {
         .unwrap();
     let region = engine.get_region(region_id).unwrap();
     region.version_control.update_last_sequence(2);
-    let manifest_guard = region.manifest_ctx.manifest_manager.write().await;
+    let manifest_guard = region.region_ctx.manifest_manager.write().await;
     let (tx, rx) = oneshot::channel();
     engine
         .inner
@@ -1380,7 +1380,7 @@ async fn test_region_edit_clears_row_sequence_provenance() {
         .1;
     assert_eq!(None, file.meta_ref().row_sequence_provenance);
     assert!(!file.meta_ref().has_original_row_sequences());
-    let manifest = region.manifest_ctx.manifest().await;
+    let manifest = region.region_ctx.manifest().await;
     assert_eq!(
         None, manifest.files[&file_id].row_sequence_provenance,
         "the persisted metadata must agree with the version"
@@ -1462,7 +1462,7 @@ async fn test_reimport_of_own_l0_meta_keeps_the_visible_proof() {
         before.meta_ref().index_version,
         after.meta_ref().index_version
     );
-    let manifest = region.manifest_ctx.manifest().await;
+    let manifest = region.region_ctx.manifest().await;
     assert_eq!(
         Some(RowSequenceProvenance::Original),
         manifest.files[&resubmitted.file_id].row_sequence_provenance,
@@ -1471,7 +1471,7 @@ async fn test_reimport_of_own_l0_meta_keeps_the_visible_proof() {
 
     reopen_region(&engine, region_id, table_dir, false, options).await;
     let reopened = engine.get_region(region_id).unwrap();
-    let manifest = reopened.manifest_ctx.manifest().await;
+    let manifest = reopened.region_ctx.manifest().await;
     assert_eq!(
         Some(RowSequenceProvenance::Original),
         manifest.files[&resubmitted.file_id].row_sequence_provenance,
@@ -1822,7 +1822,7 @@ async fn test_alter_precedes_edit_backlog() {
             .await;
         }
         let region = engine.get_region(region_id).unwrap();
-        let guard = region.manifest_ctx.manifest_manager.write().await;
+        let guard = region.region_ctx.manifest_manager.write().await;
         let e = engine.clone();
         let first = tokio::spawn(async move {
             e.edit_region(region_id, test_region_edit(region_id, FileId::random()))
@@ -2148,7 +2148,7 @@ async fn test_failed_drop_preserves_flush_on_close_rejection() {
         .unwrap();
     set_pending_tails(&engine, id, vec![tail(1, 0, 1)]).await;
     let region = engine.get_region(id).unwrap();
-    let guard = region.manifest_ctx.manifest_manager.write().await;
+    let guard = region.region_ctx.manifest_manager.write().await;
     let writer = engine.clone();
     let edit = tokio::spawn(async move {
         writer
@@ -2219,7 +2219,7 @@ async fn test_drop_during_edit(#[case] fail_marker: bool) {
             .unwrap();
     }
     let region = engine.get_region(id).unwrap();
-    let guard = region.manifest_ctx.manifest_manager.write().await;
+    let guard = region.region_ctx.manifest_manager.write().await;
     let e = engine.clone();
     let active = tokio::spawn(async move {
         e.edit_region(id, test_region_edit(id, FileId::random()))
@@ -2335,7 +2335,7 @@ async fn test_edit_retirement_rejects_pending_requests() {
             .unwrap();
     }
     let region = engine.get_region(region_id).unwrap();
-    let mut guard = region.manifest_ctx.manifest_manager.write().await;
+    let mut guard = region.region_ctx.manifest_manager.write().await;
     let e = engine.clone();
     let edit = tokio::spawn(async move {
         e.edit_region(region_id, test_region_edit(region_id, FileId::random()))
@@ -2424,7 +2424,7 @@ async fn test_repartition_flush_waits_for_region_edit() {
             .unwrap();
     }
     let region = engine.get_region(region_id).unwrap();
-    let guard = region.manifest_ctx.manifest_manager.write().await;
+    let guard = region.region_ctx.manifest_manager.write().await;
     let e = engine.clone();
     let edit = tokio::spawn(async move {
         e.edit_region(region_id, test_region_edit(region_id, FileId::random()))
@@ -2498,7 +2498,7 @@ async fn test_staging_drains_accepted_edits_before_later_controls() {
             .unwrap();
     }
     let region = engine.get_region(region_id).unwrap();
-    let guard = region.manifest_ctx.manifest_manager.write().await;
+    let guard = region.region_ctx.manifest_manager.write().await;
     let e = engine.clone();
     let first = tokio::spawn(async move {
         e.edit_region(region_id, test_region_edit(region_id, FileId::random()))
@@ -2596,7 +2596,7 @@ async fn test_staging_drains_accepted_edits_before_later_controls() {
     // The accepted import belongs to the normal manifest, not the disposable staging one.
     assert!(
         region
-            .manifest_ctx
+            .region_ctx
             .manifest()
             .await
             .files
@@ -2664,7 +2664,7 @@ async fn test_flush_manifest_during_edit(#[case] overlap: bool) {
     )
     .await;
     let region = engine.get_region(id).unwrap();
-    let manager = &region.manifest_ctx.manifest_manager;
+    let manager = &region.region_ctx.manifest_manager;
     let file_id = FileId::from_bytes([42; 16]);
     let edit = || engine.edit_region(id, test_region_edit(id, file_id));
     tokio::time::timeout(Duration::from_secs(15), async {
@@ -2691,7 +2691,7 @@ async fn test_flush_manifest_during_edit(#[case] overlap: bool) {
             flush.await.unwrap().unwrap();
             edit().await.unwrap();
         }
-        let manifest = region.manifest_ctx.manifest().await;
+        let manifest = region.region_ctx.manifest().await;
         assert_eq!(manifest.files.len(), 2);
         assert!(manifest.files.contains_key(&file_id));
         assert!(region.version().memtables.is_empty());
@@ -2840,7 +2840,7 @@ async fn test_deferred_flush_queue_is_bounded_and_drains_after_role_change(
             .unwrap();
     }
     let region = engine.get_region(region_id).unwrap();
-    let guard = region.manifest_ctx.manifest_manager.write().await;
+    let guard = region.region_ctx.manifest_manager.write().await;
     let e = engine.clone();
     let edit = tokio::spawn(async move {
         e.edit_region(region_id, test_region_edit(region_id, FileId::random()))
@@ -2953,7 +2953,7 @@ async fn test_reject_narthex_artifacts_in_parquet_region() {
         .into(),
     );
     let region = engine.get_region(region_id).unwrap();
-    let before = region.manifest_ctx.manifest().await;
+    let before = region.region_ctx.manifest().await;
     let sequence = region.version_control.current().last_sequence;
     let error = engine
         .edit_region(region_id, edit.clone())
@@ -2980,7 +2980,7 @@ async fn test_reject_narthex_artifacts_in_parquet_region() {
             .output_msg()
             .contains("Series indexes require Narthex")
     );
-    let after = region.manifest_ctx.manifest().await;
+    let after = region.region_ctx.manifest().await;
     assert_eq!(before.manifest_version, after.manifest_version);
     assert!(after.files.is_empty());
     assert!(after.series_indexes.is_empty());
@@ -2995,7 +2995,7 @@ async fn test_reject_narthex_artifacts_in_parquet_region() {
     .await;
     let region = engine.get_region(region_id).unwrap();
     assert!(region.version().ssts.series_indexes().is_empty());
-    assert!(region.manifest_ctx.manifest().await.files.is_empty());
+    assert!(region.region_ctx.manifest().await.files.is_empty());
 }
 
 #[tokio::test]
@@ -3150,7 +3150,7 @@ async fn test_ingest_ssts_write_statistics() {
     );
     let region = engine.get_region(region_id).unwrap();
     let imported_id = imported.file_id;
-    let imported_sequence = region.manifest_ctx.manifest().await.files[&imported_id].sequence;
+    let imported_sequence = region.region_ctx.manifest().await.files[&imported_id].sequence;
     let first = file(200);
     engine
         .ingest_ssts(region_id, vec![imported, first.clone(), first.clone()], 0)
@@ -3170,14 +3170,14 @@ async fn test_ingest_ssts_write_statistics() {
         },
     )
     .await;
-    let before = region.manifest_ctx.manifest().await;
+    let before = region.region_ctx.manifest().await;
     assert_eq!(before.files[&imported_id].sequence, imported_sequence);
     let sequence = region.version_control.current().last_sequence;
     assert!(before.files[&first.file_id].sequence.unwrap().get() < sequence);
     engine.ingest_ssts(region_id, vec![first], 0).await.unwrap();
     assert_eq!(
         before.manifest_version,
-        region.manifest_ctx.manifest().await.manifest_version
+        region.region_ctx.manifest().await.manifest_version
     );
     assert_eq!(sequence, region.version_control.current().last_sequence);
     assert_eq!(statistic(), 200, "notification retry is not new ingestion");
@@ -3244,21 +3244,21 @@ async fn narthex_group_retry_keeps_manifest_version() {
         })
         .collect();
     let region = engine.get_region(id).unwrap();
-    let initial = region.manifest_ctx.manifest().await;
+    let initial = region.region_ctx.manifest().await;
     engine
         .ingest_narthex_group(id, vec![], index.clone(), 0)
         .await
         .unwrap();
     assert_eq!(
         initial.manifest_version,
-        region.manifest_ctx.manifest().await.manifest_version
+        region.region_ctx.manifest().await.manifest_version
     );
 
     engine
         .ingest_narthex_group(id, files.clone(), index.clone(), 0)
         .await
         .unwrap();
-    let first = region.manifest_ctx.manifest().await;
+    let first = region.region_ctx.manifest().await;
     assert_eq!(first.files.len(), 60);
     assert_eq!(first.series_indexes.len(), 1);
     engine
@@ -3283,7 +3283,7 @@ async fn narthex_group_retry_keeps_manifest_version() {
     assert!(err.to_string().contains("Duplicate file ID"));
     assert_eq!(
         first.manifest_version,
-        region.manifest_ctx.manifest().await.manifest_version
+        region.region_ctx.manifest().await.manifest_version
     );
 }
 
@@ -3311,7 +3311,7 @@ async fn test_retry_narthex_ingest_after_series_index_removal() {
     index.region_id = region_id;
     let region = engine.get_region(region_id).unwrap();
     let other = RegionId::new(1, 2);
-    let before = region.manifest_ctx.manifest().await;
+    let before = region.region_ctx.manifest().await;
     for (sample_region, index_region) in [(other, region_id), (region_id, other), (other, other)] {
         let mut foreign_samples = samples.clone();
         foreign_samples.region_id = sample_region;
@@ -3323,7 +3323,7 @@ async fn test_retry_narthex_ingest_after_series_index_removal() {
             .unwrap_err();
         assert_eq!(error.status_code(), StatusCode::InvalidArguments);
     }
-    let unchanged = region.manifest_ctx.manifest().await;
+    let unchanged = region.region_ctx.manifest().await;
     assert_eq!(before.manifest_version, unchanged.manifest_version);
     assert!(unchanged.files.is_empty());
     assert!(unchanged.series_indexes.is_empty());
@@ -3340,7 +3340,7 @@ async fn test_retry_narthex_ingest_after_series_index_removal() {
             .ingested_parquet_bytes
     };
     assert_eq!(ingested_bytes(), sample_bytes);
-    let published = region.manifest_ctx.manifest().await;
+    let published = region.region_ctx.manifest().await;
     assert!(published.files.contains_key(&samples.file_id));
     assert!(published.series_indexes.contains_key(&index.file_id));
 
@@ -3354,12 +3354,12 @@ async fn test_retry_narthex_ingest_after_series_index_removal() {
         )
         .await
         .unwrap();
-    let before_retry = region.manifest_ctx.manifest().await;
+    let before_retry = region.region_ctx.manifest().await;
     engine
         .ingest_samples_with_series_index(region_id, samples, index, 0)
         .await
         .unwrap();
-    let after_retry = region.manifest_ctx.manifest().await;
+    let after_retry = region.region_ctx.manifest().await;
     assert_eq!(before_retry.manifest_version, after_retry.manifest_version);
     assert!(after_retry.series_indexes.is_empty());
     assert_eq!(ingested_bytes(), sample_bytes);
@@ -3578,8 +3578,8 @@ async fn test_narthex_queued_pairs_one_commit_distinct_sequences(#[case] invalid
     let pair = || (file("files_to_add"), file("series_indexes_to_add"));
     let (a, b, c, d) = (pair(), pair(), pair(), pair());
     let region = engine.get_region(id).unwrap();
-    let before = region.manifest_ctx.manifest().await.manifest_version;
-    let guard = region.manifest_ctx.manifest_manager.write().await;
+    let before = region.region_ctx.manifest().await.manifest_version;
+    let guard = region.region_ctx.manifest_manager.write().await;
     let submit = |(sample, index), version| {
         let engine = engine.clone();
         tokio::spawn(async move {
@@ -3626,7 +3626,7 @@ async fn test_narthex_queued_pairs_one_commit_distinct_sequences(#[case] invalid
             if matches!(source.as_ref(), crate::error::Error::InvalidRequest { .. })));
     }
     last.await.unwrap().unwrap();
-    let committed = region.manifest_ctx.manifest().await;
+    let committed = region.region_ctx.manifest().await;
     assert_eq!(committed.manifest_version, before + 3);
     assert_eq!(committed.series_indexes.len(), 4);
     assert_eq!(committed.files.len(), 4);
@@ -3639,7 +3639,7 @@ async fn test_narthex_queued_pairs_one_commit_distinct_sequences(#[case] invalid
     );
     crate::test_util::reopen_region(&engine, id, dir, false, options).await;
     let reopened = engine.get_region(id).unwrap();
-    let replayed = reopened.manifest_ctx.manifest().await;
+    let replayed = reopened.region_ctx.manifest().await;
     assert_eq!(replayed.series_indexes.len(), 4);
     for (i, (sample, index)) in [a, b, c, d].iter().enumerate() {
         assert!(replayed.series_indexes.contains_key(&index.file_id));
@@ -3687,7 +3687,7 @@ async fn test_periodic_flush_during_edit() {
     put_rows(&engine, id, rows()).await;
     let region = engine.get_region(id).unwrap();
     let witness = engine.get_region(other).unwrap();
-    let manager = &region.manifest_ctx.manifest_manager;
+    let manager = &region.region_ctx.manifest_manager;
     tokio::time::timeout(Duration::from_secs(20), async {
         let guard = manager.read().await;
         let edit = engine.edit_region(id, test_region_edit(id, FileId::from_bytes([1; 16])));
@@ -3706,7 +3706,7 @@ async fn test_periodic_flush_during_edit() {
         });
         result.unwrap();
         wait_until(|| region.version().memtables.is_empty()).await;
-        let manifest = region.manifest_ctx.manifest().await;
+        let manifest = region.region_ctx.manifest().await;
         assert_eq!(manifest.files.len(), 2);
         assert!(manifest.flushed_entry_id > 0);
     })

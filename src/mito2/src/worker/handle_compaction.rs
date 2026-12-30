@@ -137,7 +137,7 @@ impl<S> RegionWorkerLoop<S> {
                     .on_unit_released(
                         region_id,
                         plan_id,
-                        &region.manifest_ctx,
+                        &region.region_ctx,
                         self.schema_metadata_manager.clone(),
                     )
                     .await;
@@ -171,7 +171,7 @@ impl<S> RegionWorkerLoop<S> {
             .compaction_scheduler
             .handle_compaction_pick_finished(
                 request,
-                &region.manifest_ctx,
+                &region.region_ctx,
                 self.schema_metadata_manager.clone(),
             )
             .await;
@@ -214,7 +214,7 @@ impl<S> RegionWorkerLoop<S> {
             &region.version_control,
             &region.access_layer,
             sender,
-            &region.manifest_ctx,
+            &region.region_ctx,
             self.schema_metadata_manager.clone(),
             parallelism,
             req.time_range,
@@ -298,7 +298,7 @@ impl<S> RegionWorkerLoop<S> {
             .on_execution_finished(
                 region_id,
                 &execution,
-                &region.manifest_ctx,
+                &region.region_ctx,
                 self.schema_metadata_manager.clone(),
                 made_progress,
             )
@@ -359,7 +359,7 @@ impl<S> RegionWorkerLoop<S> {
                 compact_request::Options::Regular(Default::default()),
                 &region.version_control,
                 &region.access_layer,
-                &region.manifest_ctx,
+                &region.region_ctx,
                 self.schema_metadata_manager.clone(),
             ) {
                 Ok(true) => region.update_schedule_compaction_millis(),

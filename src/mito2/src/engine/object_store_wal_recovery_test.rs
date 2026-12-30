@@ -211,7 +211,7 @@ struct RegionRecoveryState {
 async fn region_recovery_state(engine: &MitoEngine, region_id: RegionId) -> RegionRecoveryState {
     let region = region(engine, region_id);
     let current = region.version_control.current();
-    let manifest = region.manifest_ctx.manifest().await;
+    let manifest = region.region_ctx.manifest().await;
     RegionRecoveryState {
         flushed_entry_id: current.version.flushed_entry_id,
         last_entry_id: current.last_entry_id,
@@ -1206,9 +1206,9 @@ async fn test_open_region_fails_when_its_watermark_is_above_the_wal_objects() {
         )
         .await
         .unwrap();
-    let manifest_a = region(&engine, REGION_A).manifest_ctx.manifest().await;
+    let manifest_a = region(&engine, REGION_A).region_ctx.manifest().await;
     assert_eq!(entry_id(2, 1), manifest_a.flushed_entry_id);
-    let manifest_b = region(&engine, REGION_B).manifest_ctx.manifest().await;
+    let manifest_b = region(&engine, REGION_B).region_ctx.manifest().await;
     assert_eq!(Some(entry_id(3, 1)), manifest_b.truncated_entry_id);
     engine.stop().await.unwrap();
     drop(engine);
@@ -1866,7 +1866,7 @@ async fn test_catchup_again_replaces_region_behind_published_manifest() {
 
     let caught_up = region(engine, REGION_A);
     assert!(!Arc::ptr_eq(&w.waiting, &caught_up));
-    assert_eq!(version, caught_up.manifest_ctx.manifest_version().await);
+    assert_eq!(version, caught_up.region_ctx.manifest_version().await);
     assert_eq!(3, memtable_rows(engine).await);
     let deadline = Instant::now() + WAIT;
     assert!(!grant_leader_lease(engine, sent_during_replay, deadline));
@@ -1918,7 +1918,7 @@ async fn test_catchup_again_hands_over_and_commits_before_the_swap() {
     let caught_up = region(engine, REGION_A);
     assert!(!Arc::ptr_eq(&w.waiting, &caught_up));
     assert!(caught_up.is_writable());
-    assert_eq!(version, caught_up.manifest_ctx.manifest_version().await);
+    assert_eq!(version, caught_up.region_ctx.manifest_version().await);
     assert_eq!(version, next_manifest_version(&w.waiting).await);
     // The hand-off's record went into an object above the reported entry id; the end of the
     // replay raises the next object sequence too, but writes no object.
@@ -1970,7 +1970,7 @@ async fn test_catchup_again_commit_conflict_keeps_the_region() {
     let caught_up = region(engine, REGION_A);
     assert!(!Arc::ptr_eq(waiting, &caught_up));
     assert!(caught_up.is_writable());
-    assert_eq!(version + 1, caught_up.manifest_ctx.manifest_version().await);
+    assert_eq!(version + 1, caught_up.region_ctx.manifest_version().await);
 }
 
 /// What happens to the waiting region while its catchup again waits for durability.
@@ -2016,13 +2016,13 @@ async fn test_catchup_again_region_changed_during_durability_wait(
             put_row_without_wal(engine, &w.schema).await;
         }
         Interference::OwnCommit => {
-            let mut manager = waiting.manifest_ctx.manifest_manager.write().await;
+            let mut manager = waiting.region_ctx.manifest_manager.write().await;
             manager.update(nop_action(), false).await.unwrap();
         }
         Interference::ReloadPending => {
-            let mut manager = waiting.manifest_ctx.manifest_manager.write().await;
+            let mut manager = waiting.region_ctx.manifest_manager.write().await;
             waiting
-                .manifest_ctx
+                .region_ctx
                 .fence_for_reload(&mut manager, REGION_A)
                 .await;
         }
@@ -2130,7 +2130,7 @@ async fn test_catchup_again_failed_replay_keeps_rows(#[case] empty_replay: bool)
     assert!(waiting.is_follower());
     assert!(!engine.is_region_catching_up(REGION_A));
     assert_eq!(3, memtable_rows(engine).await);
-    let version = waiting.manifest_ctx.manifest_version().await;
+    let version = waiting.region_ctx.manifest_version().await;
     let error = engine
         .sync_region(REGION_A, RegionManifestInfo::mito(version, 0, 0).into())
         .await
@@ -2415,7 +2415,7 @@ async fn test_enqueued_truncate_waits_until_the_wal_is_durable(
     wait_for(store.wait_for_parked_creates(1)).await;
     wait_for(store.wait_for_durability_waits(1)).await;
     assert!(!truncate.is_finished());
-    let manifest = region(&engine, REGION_A).manifest_ctx.manifest().await;
+    let manifest = region(&engine, REGION_A).region_ctx.manifest().await;
     assert_eq!(0, manifest.flushed_entry_id);
     assert_eq!(None, manifest.truncated_entry_id);
     assert_eq!(vec![0], wal_object_seqs(&object_store).await);
@@ -2509,7 +2509,7 @@ async fn test_enqueued_truncate_completes_once_the_wal_is_durable(
         .unwrap()
         .unwrap()
         .unwrap();
-    let manifest = region(&engine, REGION_A).manifest_ctx.manifest().await;
+    let manifest = region(&engine, REGION_A).region_ctx.manifest().await;
     assert_eq!(entry_id(1, 1), manifest.flushed_entry_id);
     assert_eq!(truncated_entry_id, manifest.truncated_entry_id);
     assert_eq!(0, engine.get_region_statistic(REGION_A).unwrap().num_rows);
@@ -3131,7 +3131,7 @@ async fn test_wal_pressure_flushes_blockers_across_workers(
             .set_region_role(REGION_A, RegionRole::Follower)
             .unwrap(),
         RegionState::Leader(LeaderState::STAGING) => {
-            let mut manager = region_a.manifest_ctx.manifest_manager.write().await;
+            let mut manager = region_a.region_ctx.manifest_manager.write().await;
             region_a.set_staging(&mut manager).await.unwrap();
         }
         RegionState::Leader(LeaderState::NORMAL) => {}
@@ -3576,7 +3576,7 @@ async fn test_wal_pressure_flush_races_with_close() {
     assert_eq!(
         0,
         region_a
-            .manifest_ctx
+            .region_ctx
             .manifest_manager
             .read()
             .await

@@ -315,7 +315,7 @@ pub(crate) struct RegionFlushTask {
     /// Request sender to notify the worker.
     pub(crate) request_sender: mpsc::Sender<WorkerRequestWithTime>,
     pub(crate) listener: WorkerListener,
-    pub(crate) manifest_ctx: RegionContextRef,
+    pub(crate) region_ctx: RegionContextRef,
     /// Writes the immutable memtables to SSTs.
     pub(crate) sst_writer: MemtableSstWriter,
     /// Waits until the WAL is durable through the entry id the flush records.
@@ -513,7 +513,7 @@ impl RegionFlushTask {
                     .map(|(mem, _)| mem.id())
                     .collect();
                 let flush_finished = FlushFinished {
-                    origin: self.manifest_ctx.clone(),
+                    origin: self.region_ctx.clone(),
                     region_id: self.region_id,
                     flush_reason: self.reason,
                     // The last entry has been flushed.
@@ -532,7 +532,7 @@ impl RegionFlushTask {
             Err(e) => {
                 let err = Arc::new(e);
                 let failed = FlushFailed {
-                    origin: self.manifest_ctx.clone(),
+                    origin: self.region_ctx.clone(),
                     err: err.clone(),
                     senders: std::mem::take(&mut self.senders),
                 };
@@ -594,7 +594,7 @@ impl RegionFlushTask {
         };
         info!("Applying {edit:?} to region {}", self.region_id);
 
-        self.manifest_ctx.intern_edit_partition_exprs(&mut edit);
+        self.region_ctx.intern_edit_partition_exprs(&mut edit);
         let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
 
         // Stop accepting cancellation once the flush is about to publish its manifest edit.
@@ -604,7 +604,7 @@ impl RegionFlushTask {
         self.listener.on_flush_commit_begin(self.region_id).await;
 
         let manifest_version = match self
-            .manifest_ctx
+            .region_ctx
             .update_manifest_for_flush(self.reason, action_list)
             .await
         {
@@ -745,7 +745,7 @@ impl MemtableSstWriter {
             // region option.
             row_group_size: row_group_size.or(region.version().options.max_row_group_row_count),
             cache_manager,
-            hook: region.manifest_ctx.hook(),
+            hook: region.region_ctx.hook(),
             index_provider: None,
             index_options: region.version().options.index_options.clone(),
             write_semaphore,
@@ -2512,7 +2512,7 @@ mod tests {
         region_id: RegionId,
         reason: FlushReason,
         request_sender: mpsc::Sender<WorkerRequestWithTime>,
-        manifest_ctx: RegionContextRef,
+        region_ctx: RegionContextRef,
     ) -> RegionFlushTask {
         RegionFlushTask {
             region_id,
@@ -2520,7 +2520,7 @@ mod tests {
             senders: Vec::new(),
             request_sender,
             listener: WorkerListener::default(),
-            manifest_ctx,
+            region_ctx,
             sst_writer: new_test_sst_writer(
                 env,
                 region_id,
@@ -2703,7 +2703,7 @@ mod tests {
 
         let version_control = Arc::new(builder.build());
         let (output_tx, output_rx) = oneshot::channel();
-        let manifest_ctx = env
+        let region_ctx = env
             .mock_manifest_context(version_control.current().version.metadata.clone())
             .await;
         let mut task = new_test_flush_task(
@@ -2711,7 +2711,7 @@ mod tests {
             builder.region_id(),
             FlushReason::Manual,
             tx,
-            manifest_ctx,
+            region_ctx,
         );
         task.push_sender(OptionOutputTx::from(output_tx));
         scheduler
@@ -2735,7 +2735,7 @@ mod tests {
         let version_control = Arc::new(builder.build());
         let version_data = version_control.current();
         write_rows_to_version(&version_data.version, "host0", 0, 10);
-        let manifest_ctx = env
+        let region_ctx = env
             .mock_manifest_context(version_data.version.metadata.clone())
             .await;
         let (output_tx, output_rx) = oneshot::channel();
@@ -2744,7 +2744,7 @@ mod tests {
             builder.region_id(),
             FlushReason::Manual,
             tx,
-            manifest_ctx,
+            region_ctx,
         );
         task.push_sender(OptionOutputTx::from(output_tx));
 
@@ -2766,7 +2766,7 @@ mod tests {
         drop(rx);
         let builder = VersionControlBuilder::new();
         let version_control = Arc::new(builder.build());
-        let manifest_ctx = env
+        let region_ctx = env
             .mock_manifest_context(version_control.current().version.metadata.clone())
             .await;
         let task = new_test_flush_task(
@@ -2774,13 +2774,13 @@ mod tests {
             builder.region_id(),
             FlushReason::Manual,
             tx,
-            manifest_ctx,
+            region_ctx,
         );
         let (output_tx, output_rx) = oneshot::channel();
         let request = WorkerRequest::Background {
             region_id: builder.region_id(),
             notify: BackgroundNotify::FlushFinished(FlushFinished {
-                origin: task.manifest_ctx.clone(),
+                origin: task.region_ctx.clone(),
                 region_id: builder.region_id(),
                 flush_reason: FlushReason::Manual,
                 flushed_entry_id: 0,
@@ -2815,10 +2815,10 @@ mod tests {
         let region_id = builder.region_id();
         let version_control = builder.build();
         let version_data = version_control.current();
-        let manifest_ctx = env
+        let region_ctx = env
             .mock_manifest_context(version_data.version.metadata.clone())
             .await;
-        let mut task = new_test_flush_task(&env, region_id, FlushReason::Closing, tx, manifest_ctx);
+        let mut task = new_test_flush_task(&env, region_id, FlushReason::Closing, tx, region_ctx);
         let (output_tx, mut output_rx) = oneshot::channel();
         task.push_sender(OptionOutputTx::from(output_tx));
         let state = CancellableTaskState::new();
@@ -2850,7 +2850,7 @@ mod tests {
         drop(rx);
         let builder = VersionControlBuilder::new();
         let version_control = Arc::new(builder.build());
-        let manifest_ctx = env
+        let region_ctx = env
             .mock_manifest_context(version_control.current().version.metadata.clone())
             .await;
         let task = new_test_flush_task(
@@ -2858,13 +2858,13 @@ mod tests {
             builder.region_id(),
             FlushReason::Manual,
             tx,
-            manifest_ctx,
+            region_ctx,
         );
         let (output_tx, output_rx) = oneshot::channel();
         let request = WorkerRequest::Background {
             region_id: builder.region_id(),
             notify: BackgroundNotify::FlushFailed(FlushFailed {
-                origin: task.manifest_ctx.clone(),
+                origin: task.region_ctx.clone(),
                 err: Arc::new(
                     RegionBusySnafu {
                         region_id: builder.region_id(),
@@ -3482,7 +3482,7 @@ mod tests {
         // Writes data to the memtable so it is not empty.
         let version_data = version_control.current();
         write_rows_to_version(&version_data.version, "host0", 0, 10);
-        let manifest_ctx = env
+        let region_ctx = env
             .mock_manifest_context(version_data.version.metadata.clone())
             .await;
         // Creates 3 tasks.
@@ -3493,7 +3493,7 @@ mod tests {
                     builder.region_id(),
                     FlushReason::Manual,
                     tx.clone(),
-                    manifest_ctx.clone(),
+                    region_ctx.clone(),
                 )
             })
             .collect();
@@ -3950,7 +3950,7 @@ mod tests {
         // Writes data to the memtable so it is not empty.
         let version_data = version_control.current();
         write_rows_to_version(&version_data.version, "host0", 0, 10);
-        let manifest_ctx = env
+        let region_ctx = env
             .mock_manifest_context(version_data.version.metadata.clone())
             .await;
         // Creates 2 tasks.
@@ -3961,7 +3961,7 @@ mod tests {
                     builder.region_id(),
                     FlushReason::Manual,
                     tx.clone(),
-                    manifest_ctx.clone(),
+                    region_ctx.clone(),
                 )
             })
             .collect();
@@ -4032,7 +4032,7 @@ mod tests {
 
         let version_data = version_control.current();
         write_rows_to_version(&version_data.version, "host0", 0, 10);
-        let manifest_ctx = env
+        let region_ctx = env
             .mock_manifest_context(version_data.version.metadata.clone())
             .await;
 
@@ -4041,7 +4041,7 @@ mod tests {
             builder.region_id(),
             FlushReason::Manual,
             tx.clone(),
-            manifest_ctx.clone(),
+            region_ctx.clone(),
         );
         scheduler
             .schedule_flush(builder.region_id(), &version_control, task)
@@ -4052,7 +4052,7 @@ mod tests {
             builder.region_id(),
             FlushReason::Closing,
             tx,
-            manifest_ctx,
+            region_ctx,
         );
         scheduler
             .schedule_flush(builder.region_id(), &version_control, task)

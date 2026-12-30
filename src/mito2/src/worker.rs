@@ -1274,7 +1274,7 @@ async fn drain_ended_staging(sender: &Sender<WorkerRequestWithTime>, region: &Mi
     let (drained, wait) = oneshot::channel();
     let notify = WorkerRequest::Background {
         region_id,
-        notify: BackgroundNotify::StagingEnded(region.manifest_ctx.clone(), drained),
+        notify: BackgroundNotify::StagingEnded(region.region_ctx.clone(), drained),
     };
     let _ = sender.send(WorkerRequestWithTime::new(notify)).await;
     let _ = wait.await;
@@ -1871,7 +1871,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             !self
                 .regions
                 .get_region(region_id)
-                .is_some_and(|r| Arc::ptr_eq(&r.manifest_ctx, origin))
+                .is_some_and(|r| Arc::ptr_eq(&r.region_ctx, origin))
         };
         let not_found = || error::RegionNotFoundSnafu { region_id }.fail();
         let notify = match notify {
@@ -1956,7 +1956,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             }
             BackgroundNotify::EnterStaging(req) => self.handle_enter_staging_result(req).await,
             BackgroundNotify::StagingEditReady(origin, request) => {
-                if stale(&origin.manifest_ctx) {
+                if stale(&origin.region_ctx) {
                     request
                         .waiters
                         .reply_with(|| match self.regions.get_region(region_id) {
@@ -1976,7 +1976,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 self.resume_edit(request);
             }
             BackgroundNotify::ApplyStagingFinished(origin) => {
-                if stale(&origin.manifest_ctx) {
+                if stale(&origin.region_ctx) {
                     return;
                 }
                 self.request_queue.finish_applying_staging(region_id);
@@ -2229,7 +2229,7 @@ impl<S> RegionWorkerLoop<S> {
         join_all(
             regions
                 .iter()
-                .map(|region| region.manifest_ctx.wait_for_checkpoint_after_stop()),
+                .map(|region| region.region_ctx.wait_for_checkpoint_after_stop()),
         )
         .await;
 

@@ -137,7 +137,7 @@ pub struct CompactionRegionBase {
     pub(crate) region_metadata: RegionMetadataRef,
     /// Access layer to get the table path and path type.
     pub access_layer: AccessLayerRef,
-    pub(crate) manifest_ctx: Arc<RegionContext>,
+    pub(crate) region_ctx: Arc<RegionContext>,
     pub(crate) plugins: Plugins,
 }
 
@@ -148,7 +148,7 @@ impl CompactionRegionBase {
         engine_config: Arc<MitoConfig>,
         region_metadata: RegionMetadataRef,
         access_layer: AccessLayerRef,
-        manifest_ctx: Arc<RegionContext>,
+        region_ctx: Arc<RegionContext>,
         plugins: Plugins,
     ) -> Self {
         Self {
@@ -157,7 +157,7 @@ impl CompactionRegionBase {
             engine_config,
             region_metadata,
             access_layer,
-            manifest_ctx,
+            region_ctx,
             plugins,
         }
     }
@@ -212,7 +212,7 @@ pub struct CompactionContext {
     region_metadata: RegionMetadataRef,
     pub(crate) cache_manager: CacheManagerRef,
     pub(crate) access_layer: AccessLayerRef,
-    manifest_ctx: Arc<RegionContext>,
+    region_ctx: Arc<RegionContext>,
     plugins: Plugins,
     index_plan: Arc<IndexBuildPlan>,
     index_registry: Arc<IndexRegistry>,
@@ -261,7 +261,7 @@ impl TryFrom<&CompactionRegion> for CompactionContext {
             region_metadata: region.region_metadata.clone(),
             cache_manager: region.cache_manager.clone(),
             access_layer: region.access_layer.clone(),
-            manifest_ctx: region.manifest_ctx.clone(),
+            region_ctx: region.region_ctx.clone(),
             plugins: region.plugins.clone(),
             index_plan,
             index_registry: Arc::new(registry),
@@ -289,7 +289,7 @@ pub(crate) async fn test_compaction_region_in(
 ) -> CompactionRegion {
     let mut metadata = crate::test_util::memtable_util::metadata_for_test();
     Arc::make_mut(&mut metadata).region_id = RegionId::new(1, 1);
-    let manifest_ctx = env.mock_manifest_context(metadata.clone()).await;
+    let region_ctx = env.mock_manifest_context(metadata.clone()).await;
     CompactionRegion {
         base: CompactionRegionBase {
             region_id: metadata.region_id,
@@ -297,7 +297,7 @@ pub(crate) async fn test_compaction_region_in(
             engine_config: Arc::new(MitoConfig::default()),
             region_metadata: metadata.clone(),
             access_layer: env.access_layer.clone(),
-            manifest_ctx,
+            region_ctx,
             plugins: Plugins::new(),
         },
         cache_manager: Arc::new(CacheManager::default()),
@@ -444,7 +444,7 @@ impl CompactionRegionOpener {
         let (access_layer, manifest_manager, region_metadata, region_options) =
             self.open_manifest(req).await?;
         let hook: Option<RegionHookRef> = req.plugins.get();
-        let manifest_ctx = Arc::new(RegionContext::new(
+        let region_ctx = Arc::new(RegionContext::new(
             manifest_manager,
             RegionState::Leader(LeaderState::NORMAL),
             hook,
@@ -456,7 +456,7 @@ impl CompactionRegionOpener {
             self.mito_config.clone(),
             region_metadata,
             access_layer,
-            manifest_ctx,
+            region_ctx,
             req.plugins.clone(),
         )))
     }
@@ -473,7 +473,7 @@ impl CompactionRegionOpener {
         let manifest = manifest_manager.manifest();
         let compaction_time_window = manifest.compaction_time_window;
         let hook: Option<RegionHookRef> = req.plugins.get();
-        let manifest_ctx = Arc::new(RegionContext::new(
+        let region_ctx = Arc::new(RegionContext::new(
             manifest_manager,
             RegionState::Leader(LeaderState::NORMAL),
             hook,
@@ -529,7 +529,7 @@ impl CompactionRegionOpener {
             self.mito_config.clone(),
             region_metadata,
             access_layer,
-            manifest_ctx,
+            region_ctx,
             req.plugins.clone(),
         );
         Ok(CompactionRegion {
@@ -754,10 +754,10 @@ impl CompactionContext {
         merge_output: MergeOutput,
     ) -> Result<(RegionEdit, ManifestVersion)> {
         let mut edit = merge_output.into_region_edit();
-        self.manifest_ctx.intern_edit_partition_exprs(&mut edit);
+        self.region_ctx.intern_edit_partition_exprs(&mut edit);
         let actions = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
         let version = self
-            .manifest_ctx
+            .region_ctx
             .update_manifest_for_compaction(actions)
             .await?;
         Ok((edit, version))
@@ -2134,7 +2134,7 @@ mod tests {
         ];
         for committed_sequence in [100, 101] {
             region
-                .manifest_ctx
+                .region_ctx
                 .manifest_manager
                 .write()
                 .await
@@ -2242,7 +2242,7 @@ mod tests {
                 }),
                 region_metadata: version.metadata.clone(),
                 access_layer: region.access_layer.clone(),
-                manifest_ctx: region.manifest_ctx.clone(),
+                region_ctx: region.region_ctx.clone(),
                 plugins: common_base::Plugins::new(),
             },
             cache_manager: engine.cache_manager(),
@@ -2413,7 +2413,7 @@ mod tests {
                     .build(),
             ),
             access_layer: region.access_layer.clone(),
-            manifest_ctx: region.manifest_ctx.clone(),
+            region_ctx: region.region_ctx.clone(),
             plugins: Plugins::new(),
             index_plan: Arc::default(),
             index_registry: Arc::new(IndexRegistry::new(
