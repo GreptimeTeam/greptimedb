@@ -48,7 +48,7 @@ use publish_heartbeat_handler::PublishHeartbeatHandler;
 use region_lease_handler::RegionLeaseHandler;
 use remap_flow_peer_handler::RemapFlowPeerHandler;
 use response_header_handler::ResponseHeaderHandler;
-use snafu::{OptionExt, ResultExt};
+use snafu::{OptionExt, ResultExt, ensure};
 use store_api::storage::RegionId;
 use tokio::sync::mpsc::Sender;
 use tokio::sync::{Notify, OwnedMutexGuard, RwLock, oneshot, watch};
@@ -265,12 +265,7 @@ impl PusherHandle {
                 ..Default::default()
             }))
             .await
-            .map_err(|e| {
-                error::PushMessageSnafu {
-                    err_msg: e.to_string(),
-                }
-                .build()
-            })
+            .map_err(|_| error::PushMessageSnafu.build())
     }
 
     #[inline]
@@ -660,6 +655,7 @@ impl Mailbox for HeartbeatMailbox {
     }
 
     async fn on_recv(&self, id: MessageId, maybe_msg: Result<MailboxMessage>) -> Result<()> {
+        let is_reply = maybe_msg.is_ok();
         let payload_len = maybe_msg
             .as_ref()
             .ok()
@@ -669,21 +665,20 @@ impl Mailbox for HeartbeatMailbox {
         debug!(
             message_id = id,
             payload_len,
-            success = maybe_msg.is_ok(),
+            success = is_reply,
             "Received mailbox message"
         );
 
         let _ = self.timeouts.remove(&id);
 
         if let Some((_, tx)) = self.senders.remove(&id) {
-            tx.send(maybe_msg)
-                .map_err(|_| error::MailboxClosedSnafu { id }.build())?;
-        } else if let Ok(finally_msg) = maybe_msg {
-            let payload_len = finally_msg
-                .payload
-                .as_ref()
-                .map(|Payload::Json(payload)| payload.len())
-                .unwrap_or_default();
+            if tx.send(maybe_msg).is_ok() {
+                return Ok(());
+            }
+            // A reconnect can wake the waiter before its reply arrives on the new stream.
+            ensure!(is_reply, error::MailboxClosedSnafu { id });
+        }
+        if is_reply {
             warn!(
                 message_id = id,
                 payload_len, "The mailbox response arrived too late"
@@ -1057,9 +1052,19 @@ mod tests {
 
     #[tokio::test]
     async fn test_mailbox_timeout() {
-        let (_, receiver) = push_msg_via_mailbox().await;
-        let res = receiver.await;
-        assert!(res.is_err());
+        let (_mailbox, receiver) = push_msg_via_mailbox().await;
+        assert_matches!(receiver.await, Err(error::Error::MailboxTimeout { .. }));
+    }
+
+    #[tokio::test]
+    async fn test_mailbox_timeout_after_receiver_dropped() {
+        let (mailbox, receiver) = push_msg_via_mailbox().await;
+        let id = receiver.message_id();
+        drop(receiver);
+        let result = mailbox
+            .on_recv(id, error::MailboxTimeoutSnafu { id }.fail())
+            .await;
+        assert_matches!(result, Err(error::Error::MailboxClosed { .. }));
     }
 
     async fn push_msg_via_mailbox() -> (MailboxRef, MailboxReceiver) {

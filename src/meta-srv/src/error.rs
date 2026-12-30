@@ -607,9 +607,8 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Failed to push message: {err_msg}"))]
+    #[snafu(display("Failed to push message: channel closed"))]
     PushMessage {
-        err_msg: String,
         #[snafu(implicit)]
         location: Location,
     },
@@ -1078,7 +1077,6 @@ impl ErrorExt for Error {
             | Error::InvalidHttpBody { .. }
             | Error::ResponseHeaderNotFound { .. }
             | Error::SendShutdownSignal { .. }
-            | Error::PushMessage { .. }
             | Error::MailboxClosed { .. }
             | Error::MailboxReceiver { .. }
             | Error::StartGrpc { .. }
@@ -1100,6 +1098,7 @@ impl ErrorExt for Error {
             Error::PruneTaskAlreadyRunning { .. }
             | Error::DrainDatanodeRunning { .. }
             | Error::RetryLater { .. }
+            | Error::PushMessage { .. }
             | Error::MailboxChannelClosed { .. } => StatusCode::IllegalState,
             // A transient rejection from an HA follower; clients should retry
             // against the current leader instead of treating it as a conflict.
