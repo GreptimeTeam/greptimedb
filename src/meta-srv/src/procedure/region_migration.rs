@@ -1675,7 +1675,8 @@ mod tests {
             RegionMigrationProcedure::new(persistent_ctx, env.context_factory(), vec![]);
         let procedure_ctx = new_procedure_context();
         while !procedure.state.as_any().is::<UpgradeCandidateRegion>() {
-            procedure.execute(&procedure_ctx).await.unwrap();
+            let status = procedure.execute(&procedure_ctx).await.unwrap();
+            assert!(!status.is_done(), "unexpected end: {:?}", procedure.state);
         }
         assert_eq!(
             std::mem::take(&mut *sent.lock().unwrap()),

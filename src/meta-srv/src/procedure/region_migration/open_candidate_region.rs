@@ -150,11 +150,11 @@ impl OpenCandidateRegion {
         }
 
         let mut downgrading = HashSet::new();
-        let mut owner_terms = HashMap::new();
         // A follower can be added on the candidate after the submission checked the routes, so
         // every attempt checks them while it holds the candidate registrations.
         {
             let region_id_set = region_ids.iter().collect::<HashSet<_>>();
+            let mut owner_terms = HashMap::new();
             let table_routes = ctx.get_table_route_values().await?;
             for (table_id, table_route) in &table_routes {
                 let region_routes = table_route.region_routes().with_context(|_| {
@@ -185,10 +185,10 @@ impl OpenCandidateRegion {
                     );
                 }
             }
-        }
-        for region in &mut regions {
-            let region_id = region.region_ident.get_region_id();
-            region.owner_term = owner_terms.get(&region_id).copied();
+            for region in &mut regions {
+                let region_id = region.region_ident.get_region_id();
+                region.owner_term = owner_terms.get(&region_id).copied();
+            }
         }
 
         let (request, regions) =
