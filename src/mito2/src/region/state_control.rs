@@ -110,6 +110,7 @@ impl RegionStateControl {
             state: AtomicRegionState::new(state),
             promotion_fence: Mutex::new(PromotionFence {
                 downgrade_started_at: Instant::now(),
+                downgrade_during_commit: false,
                 staging_started_at: Instant::now(),
                 staging_session_id: 0,
                 split_export: None,
@@ -280,18 +281,16 @@ impl RegionStateControl {
         Ok(())
     }
 
-    /// Switches to [LeaderState::ENDING_STAGING] and returns the commit start time for
-    /// [Self::finish_staging_commit].
-    ///
-    /// It holds the lock of [Self::begin_downgrade], so a downgrade either has left staging
-    /// already, or begins after the returned instant.
-    pub(crate) fn begin_staging_commit(&self) -> Result<Instant> {
-        let _fence = self.promotion_fence.lock().unwrap();
+    /// Serialize entry with downgrades. A prior downgrade prevents the transition,
+    /// and a later one is recorded even if the clock has not advanced.
+    pub(crate) fn begin_staging_commit(&self) -> Result<()> {
+        let mut fence = self.promotion_fence.lock().unwrap();
         self.compare_exchange_state(
             LeaderState::STAGING,
             RegionState::Leader(LeaderState::ENDING_STAGING),
         )?;
-        Ok(Instant::now())
+        fence.downgrade_during_commit = false;
+        Ok(())
     }
 
     /// Resolves a staging commit under the promotion fence after manifest I/O completes.
@@ -299,19 +298,14 @@ impl RegionStateControl {
     ///
     /// 1. [RegionState::Follower] if the commit failed because of a manifest version conflict
     ///    or an expired lease.
-    /// 2. [LeaderState::DOWNGRADING] if a downgrade began after `commit_started_at`.
+    /// 2. [LeaderState::DOWNGRADING] if a downgrade began during the commit.
     /// 3. [RegionState::Follower] if the leader lease has expired.
     /// 4. [LeaderState::NORMAL] (writable) if the commit succeeded.
     /// 5. [LeaderState::STAGING] otherwise. Only this case retains the partition info for a retry.
-    pub(crate) fn finish_staging_commit(
-        &self,
-        commit_started_at: Instant,
-        outcome: StagingCommitOutcome,
-    ) -> RegionState {
+    pub(crate) fn finish_staging_commit(&self, outcome: StagingCommitOutcome) -> RegionState {
         let fence = self.promotion_fence.lock().unwrap();
-        let downgrade_started = fence.downgrade_started_at > commit_started_at;
         let lease_expired = self.node_lease.is_enabled() && self.is_leader_lease_expired();
-        let next_state = outcome.next_state(downgrade_started, lease_expired);
+        let next_state = outcome.next_state(fence.downgrade_during_commit, lease_expired);
         // Role changes leave a region that is ending staging alone.
         self.state.store(next_state);
         if next_state != RegionState::Leader(LeaderState::STAGING) {
@@ -464,6 +458,8 @@ impl RegionStateControl {
     pub(crate) fn begin_downgrade(&self) {
         let mut fence = self.promotion_fence.lock().unwrap();
         fence.downgrade_started_at = Instant::now();
+        fence.downgrade_during_commit =
+            self.current_state() == RegionState::Leader(LeaderState::ENDING_STAGING);
         self.set_role(RegionRole::DowngradingLeader);
     }
 
@@ -1031,6 +1027,8 @@ struct PromotionFence {
     /// its last downgrade began. A reloaded one is created while this one is still registered, so
     /// it raises the time when it replaces this one.
     downgrade_started_at: Instant,
+    /// A downgrade during EndingStaging takes effect once the manifest commit finishes.
+    downgrade_during_commit: bool,
     /// When the region last began entering staging. A promotion issued before it does not apply:
     /// metasrv marks the route staging before it asks the region to enter staging, so a Leader
     /// lease from an earlier heartbeat may predate the staging route and would end staging.
@@ -1257,16 +1255,14 @@ mod tests {
                     ),
                 );
             }
-            let commit_started_at = state_control.begin_staging_commit().unwrap();
+            state_control.begin_staging_commit().unwrap();
             during();
             assert_eq!(
                 state_control.current_state(),
                 RegionState::Leader(LeaderState::ENDING_STAGING)
             );
-            let state = state_control.finish_staging_commit(
-                commit_started_at,
-                StagingCommitOutcome::from_result(result),
-            );
+            let state =
+                state_control.finish_staging_commit(StagingCommitOutcome::from_result(result));
             // Only a return to staging keeps the partition info for the retry.
             assert_eq!(
                 state_control.staging_partition_info().is_some(),

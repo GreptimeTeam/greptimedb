@@ -1634,7 +1634,7 @@ impl MitoRegion {
         }
 
         self.state_control().ensure_leader_lease_or_downgrading()?;
-        let commit_started_at = self.state_control().begin_staging_commit()?;
+        self.state_control().begin_staging_commit()?;
         let mut result = self.manifest_ctx.commit_staged_locked(manager).await;
         if let Ok((pending, committed)) = &mut result {
             info!(
@@ -1657,10 +1657,9 @@ impl MitoRegion {
                 .apply_edit(Some(staged_edit), &[], self.file_purger.clone());
         }
         let result = result.map(|(pending, _)| pending);
-        let next_state = self.state_control().finish_staging_commit(
-            commit_started_at,
-            StagingCommitOutcome::from_result(&result),
-        );
+        let next_state = self
+            .state_control()
+            .finish_staging_commit(StagingCommitOutcome::from_result(&result));
         if next_state != RegionState::Leader(LeaderState::STAGING) {
             // Only a retry commits the staged actions. The listings gate on the state and do not
             // rely on this.
