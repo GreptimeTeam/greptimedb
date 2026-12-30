@@ -465,40 +465,6 @@ pub(super) struct DictionaryBuilder {
 }
 
 impl DictionaryBuilder {
-    #[inline]
-    fn update_bounds(&mut self, start: usize, end: usize) {
-        let value = &self.entries[start..end];
-        match self.min_entry {
-            None => {
-                self.min_entry = Some((start, end));
-                self.max_entry = Some((start, end));
-            }
-            Some((min_s, min_e)) => {
-                if value < &self.entries[min_s..min_e] {
-                    self.min_entry = Some((start, end));
-                }
-                if let Some((max_s, max_e)) = self.max_entry
-                    && value > &self.entries[max_s..max_e]
-                {
-                    self.max_entry = Some((start, end));
-                }
-            }
-        }
-    }
-
-    fn spill_small_to_lookup(&mut self) {
-        let entries = &self.entries;
-        let hasher = &self.hasher;
-        self.lookup.reserve(self.small.len() * 2, |entry| {
-            hasher.hash_one(entry.bytes(entries))
-        });
-        for entry in self.small.drain(..) {
-            let hash = hasher.hash_one(entry.bytes(entries));
-            self.lookup
-                .insert_unique(hash, entry, |e| hasher.hash_one(e.bytes(entries)));
-        }
-    }
-
     /// The writer visits each tag at most once per row. The block row limit
     /// bounds both the number of dictionary entries and the code width.
     pub(super) fn append(&mut self, row: usize, value: &str) -> u32 {
@@ -624,6 +590,40 @@ impl DictionaryBuilder {
 
     pub(super) fn capacity_bytes(&self) -> usize {
         self.entries.capacity() + self.codes.capacity() + self.lookup.allocation_size()
+    }
+
+    #[inline]
+    fn update_bounds(&mut self, start: usize, end: usize) {
+        let value = &self.entries[start..end];
+        match self.min_entry {
+            None => {
+                self.min_entry = Some((start, end));
+                self.max_entry = Some((start, end));
+            }
+            Some((min_s, min_e)) => {
+                if value < &self.entries[min_s..min_e] {
+                    self.min_entry = Some((start, end));
+                }
+                if let Some((max_s, max_e)) = self.max_entry
+                    && value > &self.entries[max_s..max_e]
+                {
+                    self.max_entry = Some((start, end));
+                }
+            }
+        }
+    }
+
+    fn spill_small_to_lookup(&mut self) {
+        let entries = &self.entries;
+        let hasher = &self.hasher;
+        self.lookup.reserve(self.small.len() * 2, |entry| {
+            hasher.hash_one(entry.bytes(entries))
+        });
+        for entry in self.small.drain(..) {
+            let hash = hasher.hash_one(entry.bytes(entries));
+            self.lookup
+                .insert_unique(hash, entry, |e| hasher.hash_one(e.bytes(entries)));
+        }
     }
 }
 

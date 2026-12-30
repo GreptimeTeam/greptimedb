@@ -877,18 +877,6 @@ pub(crate) struct EncodedSeries {
 }
 
 impl EncodedSeries {
-    /// Share one payload allocation across columns so a covering write can replace just the bounds.
-    fn push_block(&mut self, block: Block, payload: Vec<u8>) {
-        let mut bytes = Bytes::from(payload.into_boxed_slice());
-        let chunks = block
-            .columns
-            .iter()
-            .map(|column| bytes.split_to(column.payload.stored as usize))
-            .collect();
-        debug_assert!(bytes.is_empty());
-        self.blocks.push((block, chunks));
-    }
-
     /// Number of encoded blocks, in row order.
     pub(crate) fn block_count(&self) -> usize {
         self.blocks.len()
@@ -912,6 +900,18 @@ impl EncodedSeries {
                         + chunks.iter().map(Bytes::len).sum::<usize>()
                 })
                 .sum::<usize>()
+    }
+
+    /// Share one payload allocation across columns so a covering write can replace just the bounds.
+    fn push_block(&mut self, block: Block, payload: Vec<u8>) {
+        let mut bytes = Bytes::from(payload.into_boxed_slice());
+        let chunks = block
+            .columns
+            .iter()
+            .map(|column| bytes.split_to(column.payload.stored as usize))
+            .collect();
+        debug_assert!(bytes.is_empty());
+        self.blocks.push((block, chunks));
     }
 }
 

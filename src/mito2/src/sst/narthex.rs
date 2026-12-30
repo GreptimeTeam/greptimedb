@@ -590,41 +590,6 @@ pub async fn write_narthex_pair_with_cache(
     .await
 }
 
-/// Direct writes have no flush guard. A finished writer no longer owns its files,
-/// so the pair owns both directories until it hands them to the caller.
-struct UnpublishedPair<'a> {
-    store: &'a ObjectStore,
-    region_dir: &'a str,
-    samples_id: FileId,
-    series_id: FileId,
-    armed: bool,
-}
-
-impl UnpublishedPair<'_> {
-    fn cleanup(&self) -> impl Future<Output = ()> + Send + use<> {
-        let store = self.store.clone();
-        let dirs = [
-            location::narthex_samples_dir(self.region_dir, self.samples_id),
-            location::narthex_series_index_dir(self.region_dir, self.series_id),
-        ];
-        async move {
-            for dir in dirs {
-                if let Err(cleanup) = delete_narthex_dir(&store, &dir).await {
-                    warn!(cleanup; "Failed to clean unpublished Narthex directory {dir}");
-                }
-            }
-        }
-    }
-}
-
-impl Drop for UnpublishedPair<'_> {
-    fn drop(&mut self) {
-        if self.armed {
-            common_runtime::spawn_compact(self.cleanup());
-        }
-    }
-}
-
 /// Like [`write_narthex_pair_with_observer_and_cache`], with optional write-through
 /// of immutable parts. The caller still publishes the edit before applying the delta.
 #[allow(clippy::too_many_arguments)]
@@ -699,6 +664,41 @@ pub async fn write_narthex_pair_with_remote_cache(
     }
     pair.armed = false;
     result
+}
+
+/// Direct writes have no flush guard. A finished writer no longer owns its files,
+/// so the pair owns both directories until it hands them to the caller.
+struct UnpublishedPair<'a> {
+    store: &'a ObjectStore,
+    region_dir: &'a str,
+    samples_id: FileId,
+    series_id: FileId,
+    armed: bool,
+}
+
+impl UnpublishedPair<'_> {
+    fn cleanup(&self) -> impl Future<Output = ()> + Send + use<> {
+        let store = self.store.clone();
+        let dirs = [
+            location::narthex_samples_dir(self.region_dir, self.samples_id),
+            location::narthex_series_index_dir(self.region_dir, self.series_id),
+        ];
+        async move {
+            for dir in dirs {
+                if let Err(cleanup) = delete_narthex_dir(&store, &dir).await {
+                    warn!(cleanup; "Failed to clean unpublished Narthex directory {dir}");
+                }
+            }
+        }
+    }
+}
+
+impl Drop for UnpublishedPair<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            common_runtime::spawn_compact(self.cleanup());
+        }
+    }
 }
 
 /// Deletes the directory of an exclusively owned or fenced artifact.
