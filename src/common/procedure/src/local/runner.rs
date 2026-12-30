@@ -519,7 +519,8 @@ impl Runner {
             procedure.poison_keys(),
             procedure.type_name(),
         )
-        .with_subprocedure_recovery(recovery);
+        .with_subprocedure_recovery(recovery)
+        .with_recovered(self.meta.recovered);
         let meta = Arc::new(meta);
         let runner = Runner {
             meta: meta.clone(),
