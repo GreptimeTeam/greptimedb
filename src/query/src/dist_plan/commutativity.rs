@@ -37,6 +37,7 @@ use crate::dist_plan::MergeScanLogicalPlan;
 use crate::dist_plan::analyzer::AliasMapping;
 use crate::dist_plan::merge_sort::{MergeSortLogicalPlan, merge_sort_transformer};
 use crate::promql::planner::native::same_table_scans;
+use crate::scan_sequence_binding::ScanSequenceBinding;
 
 /// generate the upper aggregation plan that will execute on the frontend.
 /// Basically a logical plan resembling the following:
@@ -314,6 +315,15 @@ impl Categorizer {
                 || name == MergeSortLogicalPlan::name() =>
             {
                 Commutativity::Unimplemented
+            }
+            // A binding is a pure semantic constraint: it filters, reorders and projects
+            // nothing, so it blocks no partition. It has to be pushed down together with the
+            // `TableScan` it wraps; kept on the frontend, the remote fragment would hold the
+            // bare scan and the binding would be dropped silently.
+            name if name == ScanSequenceBinding::name()
+                || name == ScanSequenceBinding::RANGE_NAME =>
+            {
+                Commutativity::Commutative
             }
             _ => Commutativity::Unsupported,
         }

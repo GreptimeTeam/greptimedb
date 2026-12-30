@@ -14,14 +14,48 @@
 
 use std::sync::{Arc, LazyLock};
 
-use common_query::logical_plan::{MaterializedInput, MergeScanLogicalPlan};
-use datafusion_common::{DataFusionError, Result};
-use datafusion_expr::UserDefinedLogicalNode;
+use common_query::logical_plan::{
+    MaterializedInput, MergeScanLogicalPlan, RegionSeqs, ScanSequenceBinding,
+};
+use datafusion::arrow::datatypes::Schema;
+use datafusion_common::{DFSchema, DataFusionError, Result};
+use datafusion_expr::logical_plan::{
+    EmptyRelation, LogicalTableSource, TableScanBuilder, UNNAMED_TABLE,
+};
+use datafusion_expr::{LogicalPlan, UserDefinedLogicalNode};
 use greptime_proto::substrait_extension::MergeScan as PbMergeScan;
 use prost::Message;
 
 use crate::extension_serializer::ExtensionSerializer;
 use crate::{LogicalPlanEncoder, SerializerRegistry};
+
+/// Substrait extension payload of one [`ScanSequenceBinding`].
+///
+/// The payload holds the node's own state only: the wrapped plan travels as the
+/// input of the `ExtensionSingleRel` that carries this node, and the Substrait
+/// consumer re-attaches the decoded child with `with_exprs_and_inputs`.
+#[derive(Clone, PartialEq, prost::Message)]
+struct PbScanSequenceBinding {
+    /// Id of the scan position, see [`ScanSequenceBinding::scan_id`].
+    #[prost(uint32, tag = "1")]
+    scan_id: u32,
+    /// Per-region sequence lower bounds, ordered by region id.
+    #[prost(message, repeated, tag = "2")]
+    after_seqs: Vec<PbRegionSeq>,
+    #[prost(message, repeated, tag = "3")]
+    upper_seqs: Vec<PbRegionSeq>,
+}
+
+/// Per-region sequence bound of one [`ScanSequenceBinding`].
+#[derive(Clone, PartialEq, prost::Message)]
+struct PbRegionSeq {
+    /// Region the bound belongs to.
+    #[prost(uint64, tag = "1")]
+    region_id: u64,
+    /// Sequence the scan of that region must read after.
+    #[prost(uint64, tag = "2")]
+    seq: u64,
+}
 
 /// Encodes distributed plan nodes and delegates other extensions to [`ExtensionSerializer`].
 #[derive(Debug)]
@@ -66,6 +100,8 @@ impl SerializerRegistry for DefaultSerializer {
                 input,
             }
             .encode_to_vec())
+        } else if node.as_any().is::<ScanSequenceBinding>() {
+            Self::serialize_scan_sequence_binding(node)
         } else {
             ExtensionSerializer.serialize_logical_plan(node)
         }
@@ -81,9 +117,106 @@ impl SerializerRegistry for DefaultSerializer {
             Err(DataFusionError::Substrait(format!(
                 "Unsupported plan node: {name}"
             )))
+        } else if name == ScanSequenceBinding::name() || name == ScanSequenceBinding::RANGE_NAME {
+            Self::deserialize_scan_sequence_binding(name, bytes)
         } else {
             ExtensionSerializer.deserialize_logical_plan(name, bytes)
         }
+    }
+}
+
+impl DefaultSerializer {
+    /// Encodes the node-local payload of a [`ScanSequenceBinding`].
+    ///
+    /// The wrapped plan is left out on purpose: the Substrait producer encodes
+    /// it as the input of the `ExtensionSingleRel` that carries this node, so
+    /// this payload is exactly the part the node itself owns.
+    fn serialize_scan_sequence_binding(node: &dyn UserDefinedLogicalNode) -> Result<Vec<u8>> {
+        let binding = node
+            .as_any()
+            .downcast_ref::<ScanSequenceBinding>()
+            .ok_or_else(|| {
+                DataFusionError::Internal("Failed to downcast ScanSequenceBinding".to_string())
+            })?;
+
+        Ok(PbScanSequenceBinding {
+            scan_id: binding.scan_id(),
+            upper_seqs: binding
+                .upper_seqs()
+                .into_iter()
+                .flatten()
+                .map(|(&region_id, &seq)| PbRegionSeq { region_id, seq })
+                .collect(),
+            after_seqs: binding
+                .after_seqs()
+                .iter()
+                .map(|(&region_id, &seq)| PbRegionSeq { region_id, seq })
+                .collect(),
+        }
+        .encode_to_vec())
+    }
+
+    /// Rebuilds a [`ScanSequenceBinding`] from its node-local payload.
+    ///
+    /// The node comes back on a placeholder input and without its output schema:
+    /// the Substrait consumer of the surrounding `ExtensionSingleRel` re-attaches
+    /// the decoded child with `with_exprs_and_inputs`, which also restores the
+    /// schema, because a binding's schema is its child's schema. This is the
+    /// mechanism every single-input [`UserDefinedLogicalNode`] relies on; it does
+    /// not work for [`MergeScanLogicalPlan`], whose `inputs()` returns nothing.
+    ///
+    /// Both extension names are accepted: the legacy [`ScanSequenceBinding::name`]
+    /// must not carry upper bounds, while [`ScanSequenceBinding::RANGE_NAME`]
+    /// carries the per-region upper bounds of the binding.
+    fn deserialize_scan_sequence_binding(
+        name: &str,
+        bytes: &[u8],
+    ) -> Result<Arc<dyn UserDefinedLogicalNode>> {
+        let pb = PbScanSequenceBinding::decode(bytes).map_err(|e| {
+            DataFusionError::Substrait(format!(
+                "Failed to decode {}: {e}",
+                ScanSequenceBinding::name()
+            ))
+        })?;
+        let upper_seqs = if name == ScanSequenceBinding::RANGE_NAME {
+            Some(
+                pb.upper_seqs
+                    .into_iter()
+                    .map(|entry| (entry.region_id, entry.seq))
+                    .collect(),
+            )
+        } else {
+            if !pb.upper_seqs.is_empty() {
+                return Err(DataFusionError::Substrait(
+                    "Unexpected upper bounds on legacy binding".into(),
+                ));
+            }
+            None
+        };
+        let after_seqs = pb
+            .after_seqs
+            .into_iter()
+            .map(|PbRegionSeq { region_id, seq }| (region_id, seq))
+            .collect::<RegionSeqs>();
+
+        // A binding only wraps a `TableScan`, so the placeholder node is built
+        // over an empty placeholder scan and then handed the placeholder input
+        // the consumer replaces with the decoded child.
+        let placeholder_scan = TableScanBuilder::new(
+            UNNAMED_TABLE,
+            Arc::new(LogicalTableSource::new(Arc::new(Schema::empty()))),
+        )
+        .build()?;
+        let placeholder_input = LogicalPlan::EmptyRelation(EmptyRelation {
+            produce_one_row: false,
+            schema: Arc::new(DFSchema::empty()),
+        });
+
+        let mut binding = ScanSequenceBinding::new(pb.scan_id, after_seqs, placeholder_scan);
+        if let Some(upper) = upper_seqs {
+            binding = binding.with_upper_seqs(upper);
+        }
+        binding.with_exprs_and_inputs(vec![], vec![placeholder_input])
     }
 }
 

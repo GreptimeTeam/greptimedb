@@ -1031,6 +1031,21 @@ pub struct RecordBatchMetrics {
     /// Omitted when empty for backward compatibility.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub region_watermarks: Vec<RegionWatermarkEntry>,
+    /// Per-scan, per-region watermark for incremental-read checkpoint
+    /// advancement.
+    ///
+    /// Unlike [`RecordBatchMetrics::region_watermarks`], which collapses every
+    /// scan of a region into one entry, this field keeps the scan position: one
+    /// query may read the same region through several scans bound to different
+    /// sequence ranges, and their proofs are not interchangeable.
+    ///
+    /// A missing entry or a `None` watermark means the scan is not proven.
+    /// Keep incomplete participants explicit so another instance of the same
+    /// scan cannot mask them during aggregation.
+    ///
+    /// Omitted when empty for backward compatibility.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scan_region_watermarks: Vec<ScanRegionWatermarkEntry>,
     /// While a bulk scan of a physical metric table runs in table order: a table id that
     /// no later row of the stream is below.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1040,6 +1055,19 @@ pub struct RecordBatchMetrics {
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct RegionWatermarkEntry {
     pub region_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watermark: Option<u64>,
+}
+
+/// A watermark proof of one scan position of one region.
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ScanRegionWatermarkEntry {
+    /// Query-local id of the scan position this proof belongs to.
+    pub scan_id: u32,
+    /// Region the proof was collected from.
+    pub region_id: u64,
+    /// `Some(seq)` when the scan finished reading every row in its bound range
+    /// for this region; `None` for incomplete or conflicting evidence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watermark: Option<u64>,
 }

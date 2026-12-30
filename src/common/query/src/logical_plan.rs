@@ -15,6 +15,7 @@
 mod expr;
 mod materialized_input;
 mod merge_scan;
+mod scan_sequence_binding;
 
 use std::sync::Arc;
 
@@ -31,6 +32,7 @@ pub use expr::{
 };
 pub use materialized_input::MaterializedInput;
 pub use merge_scan::{MergeScanLogicalPlan, RemoteDynFilterProducerId};
+pub use scan_sequence_binding::{RegionSeqs, ScanId, ScanSequenceBinding};
 
 use crate::error::Result;
 
