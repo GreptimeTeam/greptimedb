@@ -1,0 +1,48 @@
+src/servers/src/http/handler.rs
+  s_c46c7c7f917381::t_6409140d5f58a5 1659,1677
+  s_c46c7c7f917381::t_b372d0f84b09be 1660-1676,1678-1679
+  s_c46c7c7f917381::t_f3986a2b63a97a 1142
+  s_c46c7c7f917381::t_0883197ab4ddd1 1141,1143-1145,1162,1166-1174,1420-1423,1471,1521-1522,1657,1680-1690
+src/catalog/src/kvbackend/client.rs
+  s_c46c7c7f917381::t_9fafcf3c707143 661-664,666-669
+  s_c46c7c7f917381::t_eb8c0094552796 652,679
+  s_c46c7c7f917381::t_16d8c73dafa06c 304
+  s_c46c7c7f917381::t_6d65bd504dc606 653-660,665,670-676
+  s_c46c7c7f917381::t_b5dc5a4b11b8ba 24,677-678
+src/common/meta/src/cache/container.rs
+  s_c46c7c7f917381::t_47cd89b01dd118 625-627,645-648
+  s_c46c7c7f917381::t_96d0fc8c63e93f 28,291-293,376-379,1026,1029
+src/common/meta/src/error.rs
+  s_c46c7c7f917381::t_16d8c73dafa06c 540-543,812-813,1401-1402,1542,1703-1712
+  s_4032a06b2dd919::t_d811d7c932632e 1713-1733
+src/operator/src/req_convert/common/partitioner.rs
+  s_c46c7c7f917381::t_76993597546129 1618
+src/common/meta/src/cache/container/cross_request.rs
+  s_4032a06b2dd919::t_94dba35079a2af 216,219
+src/common/meta/src/key/runtime_switch.rs
+  s_4032a06b2dd919::t_491b917730b285 22,88
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "1d558753f32a5bab53e626228f21eb134f273724",
+  "prompts": {},
+  "sessions": {
+    "s_4032a06b2dd919": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c1c8-102f-7621-a32d-77fe1addd3b0",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    },
+    "s_c46c7c7f917381": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2bb49-02de-79f3-a7d9-13d226c38c38",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
