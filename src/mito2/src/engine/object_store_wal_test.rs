@@ -1270,7 +1270,7 @@ async fn stage_file_edit(engine: &MitoEngine, region: &MitoRegionRef) {
         .await
         .unwrap();
     let partition_expr = region
-        .manifest_ctx
+        .state_control()
         .staging_partition_info()
         .unwrap()
         .partition_expr()

@@ -3143,9 +3143,7 @@ async fn test_wal_pressure_flushes_blockers_across_workers(
             .manifest_ctx
             .leader_deadline
             .extend(lease_deadline);
-        region_a
-            .manifest_ctx
-            .start_leader_lease_wait_for_test(REGION_A, None);
+        region_a.manifest_ctx.start_leader_lease_wait_for_test(None);
     }
     clock.set_now(now + 240_000);
     if state != RegionState::Leader(LeaderState::NORMAL) || awaiting_leader_lease {

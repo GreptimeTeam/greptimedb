@@ -41,7 +41,7 @@ use crate::metrics::compaction_progress::{
     remove_region_sst_layout_metrics, set_region_compaction_progress, set_region_sst_layout,
 };
 use crate::region::options::RegionOptions;
-use crate::region::{ManifestContext, RegionState};
+use crate::region::{RegionState, RegionStateControl};
 use crate::sst::file::{FileMeta, FileMetaRef, RegionFileId};
 use crate::sst::file_purger::FilePurgerRef;
 use crate::sst::version::{LevelMeta, SstVersion, SstVersionRef};
@@ -170,12 +170,12 @@ impl VersionControl {
     }
 
     /// Samples the role while the version is pinned by the read lock.
-    pub(crate) fn current_with_state(
+    pub(super) fn current_with_state(
         &self,
-        manifest: &ManifestContext,
+        state_control: &RegionStateControl,
     ) -> (VersionControlData, RegionState) {
         let data = self.data.read().unwrap();
-        let state = manifest.current_state();
+        let state = state_control.current_state();
         (data.clone(), state)
     }
 

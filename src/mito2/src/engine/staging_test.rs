@@ -444,7 +444,7 @@ async fn test_staging_manifest_directory_with_format(flat_format: bool) {
         .await
         .unwrap();
     let region = engine.get_region(region_id).unwrap();
-    let staging_partition_info = region.manifest_ctx.staging_partition_info();
+    let staging_partition_info = region.state_control().staging_partition_info();
     assert_eq!(
         staging_partition_info
             .unwrap()
@@ -1161,7 +1161,7 @@ async fn test_demotion_before_enter_staging_result_clears_partition_info() {
     );
     let region = engine.get_region(region_id).unwrap();
     assert_eq!(RegionState::Follower, region.state());
-    assert!(region.manifest_ctx.staging_partition_info().is_none());
+    assert!(region.state_control().staging_partition_info().is_none());
 }
 
 /// A region whose first checkpoint is held before its publication, or by `blocker` during it.
@@ -1546,7 +1546,7 @@ async fn test_failed_drop_keeps_staging_session() {
     engine.handle_request(region_id, drop()).await.unwrap_err();
     let region = engine.get_region(region_id).unwrap();
     assert_eq!(RegionState::Leader(LeaderState::STAGING), region.state());
-    assert!(region.manifest_ctx.staging_partition_info().is_some());
+    assert!(region.state_control().staging_partition_info().is_some());
 
     fail.store(false, Ordering::Relaxed);
     engine.handle_request(region_id, drop()).await.unwrap();
@@ -1772,7 +1772,7 @@ fn spawn_edit(
     let partition_expr = engine
         .get_region(region_id)
         .unwrap()
-        .manifest_ctx
+        .state_control()
         .staging_partition_info()
         .and_then(|info| info.partition_expr().map(ToOwned::to_owned));
     tokio::spawn(async move {
@@ -2659,7 +2659,7 @@ async fn test_writes_wait_while_staging_ends(#[case] downgrade: bool) {
     let region_id = RegionId::new(1024, 0);
     let (schema, _) = create_staging_region(&engine, region_id).await;
     let region = engine.get_region(region_id).unwrap();
-    let started = region.manifest_ctx.begin_ending_staging(region_id).unwrap();
+    let started = region.manifest_ctx.begin_ending_staging().unwrap();
 
     let put_engine = engine.clone();
     let put = tokio::spawn(async move {
@@ -2682,7 +2682,7 @@ async fn test_writes_wait_while_staging_ends(#[case] downgrade: bool) {
     assert!(region.version().memtables.is_empty());
 
     if downgrade {
-        region.manifest_ctx.begin_downgrade(region_id);
+        region.manifest_ctx.begin_downgrade();
     }
     region
         .manifest_ctx
@@ -2705,7 +2705,7 @@ async fn test_writes_after_staging_ends_wait_for_stalled_writes() {
     let region_id = RegionId::new(1024, 0);
     let (schema, _) = create_staging_region(&engine, region_id).await;
     let region = engine.get_region(region_id).unwrap();
-    let started = region.manifest_ctx.begin_ending_staging(region_id).unwrap();
+    let started = region.manifest_ctx.begin_ending_staging().unwrap();
     let put_engine = engine.clone();
     let rows = Rows {
         schema,
@@ -2743,7 +2743,7 @@ async fn test_bulk_writes_after_staging_ends_wait_for_stalled_writes() {
     let region_id = RegionId::new(1024, 0);
     create_staging_region(&engine, region_id).await;
     let region = engine.get_region(region_id).unwrap();
-    let started = region.manifest_ctx.begin_ending_staging(region_id).unwrap();
+    let started = region.manifest_ctx.begin_ending_staging().unwrap();
     let bulk_insert = |num_rows| {
         let engine = engine.clone();
         let request = RegionRequest::BulkInserts(build_bulk_insert_request(region_id, num_rows));
@@ -2777,7 +2777,7 @@ async fn test_staging_drain_is_scoped_to_region_instance() {
     let region_id = RegionId::new(1024, 0);
     let (schema, table_dir) = create_staging_region(&engine, region_id).await;
     let start_write = |region: &MitoRegionRef| {
-        let started = region.manifest_ctx.begin_ending_staging(region_id).unwrap();
+        let started = region.manifest_ctx.begin_ending_staging().unwrap();
         let engine = engine.clone();
         let request = RegionRequest::BulkInserts(build_bulk_insert_request(region_id, 3));
         let write = tokio::spawn(async move { engine.handle_request(region_id, request).await });
@@ -2860,7 +2860,7 @@ async fn test_migration_flush_retries_while_staging_ends() {
         )
     };
 
-    let started = region.manifest_ctx.begin_ending_staging(region_id).unwrap();
+    let started = region.manifest_ctx.begin_ending_staging().unwrap();
     assert_eq!(Some(RegionRole::StagingLeader), engine.role(region_id));
     let error = migration_flush().await.unwrap_err();
     assert_eq!(RetryHint::Retryable, error.retry_hint());

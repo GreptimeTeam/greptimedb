@@ -654,7 +654,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             DdlRequest::EnterStaging(request) => {
                 if region.version().has_pending_tails()
                     || region
-                        .manifest_ctx
+                        .state_control()
                         .staging_partition_info()
                         .is_some_and(|info| info.partition_directive != request.partition_directive)
                 {

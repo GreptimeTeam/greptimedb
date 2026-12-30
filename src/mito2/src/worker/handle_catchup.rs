@@ -113,7 +113,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // A Leader lease may have ended the region's wait since the check above.
         let Some(awaited) = region
             .manifest_ctx
-            .begin_catchup(region_id, request.candidate_lease_id)
+            .begin_catchup(request.candidate_lease_id)
         else {
             debug!("Region {region_id} is writable, skip catchup");
             sender.send(Ok(0));
@@ -322,7 +322,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                         node_lease.seed(&region.manifest_ctx.leader_deadline);
                         region
                             .manifest_ctx
-                            .promote_after_catchup(region_id, request.candidate_lease_id)
+                            .promote_after_catchup(request.candidate_lease_id)
                     };
                     finish.run(promoted).await;
                 }
@@ -527,9 +527,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // promoting the registered replacement before the promotion below (including while its
         // hook runs); that promotion ends this catchup.
         if set_writable {
-            let begun = replacement
-                .manifest_ctx
-                .begin_catchup(region_id, candidate_lease_id);
+            let begun = replacement.manifest_ctx.begin_catchup(candidate_lease_id);
             debug_assert_eq!(begun, Some(AwaitedPromotion::NoPendingPromotion));
         }
         self.register_region(replacement.clone());
@@ -545,7 +543,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 .seed(&replacement.manifest_ctx.leader_deadline);
             replacement
                 .manifest_ctx
-                .promote_after_catchup(region_id, candidate_lease_id)
+                .promote_after_catchup(candidate_lease_id)
         };
         let finish = self.catchup_finish(replacement, sender);
         common_runtime::spawn_global(async move {
@@ -593,7 +591,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         self.node_lease.seed(&region.manifest_ctx.leader_deadline);
         let promoted = region
             .manifest_ctx
-            .promote_after_catchup(region_id, candidate_lease_id);
+            .promote_after_catchup(candidate_lease_id);
         let finish = self.catchup_finish(region.clone(), sender);
         let wal = self.wal.clone();
         let node_id = self.file_ref_manager.node_id();
@@ -698,9 +696,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             maybe_preload_caches(&reopened_region, &self.config, &cache_manager);
         }
         // Registered below, where a Leader lease can reach it before the catchup ends.
-        let begun = reopened_region
-            .manifest_ctx
-            .begin_catchup(region.region_id, None);
+        let begun = reopened_region.manifest_ctx.begin_catchup(None);
         debug_assert_eq!(begun, Some(AwaitedPromotion::NoPendingPromotion));
         // Preserve allocated sequences without publishing the old memtables.
         reopened_region

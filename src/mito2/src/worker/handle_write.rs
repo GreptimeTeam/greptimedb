@@ -61,7 +61,7 @@ fn new_region_write_ctx(region: MitoRegionRef, lease_now: Option<u64>) -> Result
         RegionLeaseExpiredSnafu { region_id }
     );
     ensure!(
-        !region.reject_all_writes_in_staging(),
+        !region.state_control().should_reject_writes_in_staging(),
         RejectWriteInStagingSnafu { region_id }
     );
     let mut ctx = RegionWriteCtx::new(
@@ -652,7 +652,7 @@ impl<S> RegionWorkerLoop<S> {
             else {
                 continue;
             };
-            if region.reject_all_writes_in_staging() {
+            if region.state_control().should_reject_writes_in_staging() {
                 sender_req
                     .sender
                     .send(RejectWriteInStagingSnafu { region_id }.fail());
@@ -811,7 +811,7 @@ impl<S> RegionWorkerLoop<S> {
             let Some(region) = self.regions.get_region_or(region_id, &mut bulk_req.sender) else {
                 continue;
             };
-            if region.reject_all_writes_in_staging() {
+            if region.state_control().should_reject_writes_in_staging() {
                 bulk_req
                     .sender
                     .send(RejectWriteInStagingSnafu { region_id }.fail());

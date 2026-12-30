@@ -1605,10 +1605,10 @@ async fn test_remap_reads_committed_manifest_during_staged_edit(#[case] editing:
         )
         .await
         .unwrap();
-    let state = editing.then(|| region.begin_edit(true).unwrap());
+    let state = editing.then(|| region.state_control().begin_edit(true).unwrap());
     let result = engine.remap_manifests(request).await.unwrap();
     assert_eq!(result.manifest_paths.len(), 2);
     if let Some(state) = state {
-        region.finish_operation(state);
+        region.state_control().finish_operation(state);
     }
 }

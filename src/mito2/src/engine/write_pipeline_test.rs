@@ -2184,7 +2184,7 @@ async fn test_staging_ends_with_write_in_flight() {
     let region = engine.get_region(region_id).unwrap();
     let before = region.metadata();
     enter_staging(&engine, region_id).await;
-    let staging = region.manifest_ctx.staging_partition_info().unwrap();
+    let staging = region.state_control().staging_partition_info().unwrap();
     let partition_expr = staging.partition_expr().unwrap().to_string();
     let file = first_file(&region).await;
     submit_staging_edit(&engine, region_id, file, partition_expr)

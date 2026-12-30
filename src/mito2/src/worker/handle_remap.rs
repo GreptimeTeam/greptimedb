@@ -502,7 +502,7 @@ async fn local_remap_manifest(
     session: u64,
     targets: &HashMap<RegionId, PartitionExpr>,
 ) -> Option<Arc<RegionManifest>> {
-    let info = region.manifest_ctx.staging_partition_info()?;
+    let info = region.state_control().staging_partition_info()?;
     let target = targets
         .get(&region.region_id)
         .map(|expr| expr.as_json_str())

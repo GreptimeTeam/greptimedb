@@ -604,7 +604,7 @@ impl CompactionScheduler {
             waiter.send(CompactionCancelledSnafu.fail());
             return Ok(false);
         }
-        let current_state = manifest_ctx.current_state();
+        let current_state = manifest_ctx.state_control.current_state();
         if current_state.is_staging_or_ending() {
             info!(
                 "Skipping compaction for region {} in staging mode, options: {:?}",

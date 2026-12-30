@@ -2939,9 +2939,7 @@ mod tests {
         });
         let mut task = test_series_index_task(resources, receiver, Duration::from_secs(60));
 
-        region
-            .manifest_ctx
-            .start_leader_lease_wait_for_test(region_id, None);
+        region.manifest_ctx.start_leader_lease_wait_for_test(None);
         assert!(region.manifest_ctx.awaits_leader_lease());
         task.planned.entry(region_id).or_default();
         task.enqueue_ready(region_id, MaintenanceTrigger::Periodic);
@@ -3981,12 +3979,12 @@ mod tests {
         assert!(version.ssts.series_indexes().contains_key(&merged.file_id));
 
         // Change only the state between publication and delivery of its result.
-        let operation = editing.then(|| region.begin_edit(false).unwrap());
+        let operation = editing.then(|| region.state_control().begin_edit(false).unwrap());
         assert!(region.can_run_series_index_maintenance());
         task.handle_completion(completion);
         reply.try_recv().unwrap().unwrap();
         if let Some(operation) = operation {
-            region.finish_operation(operation);
+            region.state_control().finish_operation(operation);
         }
         engine.stop().await.unwrap();
     }

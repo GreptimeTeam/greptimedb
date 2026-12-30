@@ -690,9 +690,7 @@ impl MitoEngine {
     pub fn read_snapshot(&self, region_id: RegionId) -> Result<RegionReadSnapshot<'_>> {
         let query_start = Instant::now();
         let region = self.inner.find_region(region_id)?;
-        let (version_data, state) = region
-            .version_control
-            .current_with_state(&region.manifest_ctx);
+        let (version_data, state) = region.current_with_state();
         Ok(RegionReadSnapshot {
             engine: &self.inner,
             region,
@@ -2525,7 +2523,7 @@ impl RegionEngine for MitoEngine {
         // still counts as applied. Keep this out of `MitoRegion::set_role`, whose other callers
         // must demote such a region.
         let previous = if role == RegionRole::Follower && candidate_lease_id.is_some() {
-            region.manifest_ctx.demote_candidate(region_id)
+            region.manifest_ctx.demote_candidate()
         } else {
             region.set_role(role)
         };
