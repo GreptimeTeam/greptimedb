@@ -24,7 +24,6 @@ use bytes::Bytes;
 use common_catalog::consts::{TRACE_TABLE_NAME, TRACE_TABLE_NAME_SESSION_KEY};
 use common_error::GREPTIME_DB_HEADER_ERROR_RETRY_HINT;
 use common_error::ext::ErrorExt;
-use common_error::status_code::status_to_tonic_code;
 use common_telemetry::tracing;
 use headers::ContentType;
 use mime_guess::mime;
@@ -68,7 +67,7 @@ pub struct GoogleRpcStatus {
 
 /// Encodes handler errors as protobuf google.rpc.Status for OTLP/HTTP clients.
 #[derive(Debug)]
-pub struct OtlpError(pub error::Error);
+pub(crate) struct OtlpError(error::Error);
 
 type OtlpResult<T> = std::result::Result<T, OtlpError>;
 
@@ -78,16 +77,33 @@ impl From<error::Error> for OtlpError {
     }
 }
 
+fn http_status_to_grpc_code(status: StatusCode) -> tonic::Code {
+    match status.as_u16() {
+        401 => tonic::Code::Unauthenticated,
+        403 => tonic::Code::PermissionDenied,
+        404 => tonic::Code::NotFound,
+        408 | 504 => tonic::Code::DeadlineExceeded,
+        409 => tonic::Code::AlreadyExists,
+        413 | 429 => tonic::Code::ResourceExhausted,
+        499 => tonic::Code::Cancelled,
+        501 => tonic::Code::Unimplemented,
+        502 | 503 => tonic::Code::Unavailable,
+        400..=499 => tonic::Code::InvalidArgument,
+        _ => tonic::Code::Internal,
+    }
+}
+
 impl IntoResponse for OtlpError {
     fn into_response(self) -> Response {
         error::log_error_if_necessary(&self.0);
         let status = self.0.status_code();
+        let http_status = error::status_code_to_http_status(&status);
         let body = GoogleRpcStatus {
-            code: status_to_tonic_code(status) as i32,
+            code: http_status_to_grpc_code(http_status) as i32,
             message: self.0.output_msg(),
         };
         (
-            error::status_code_to_http_status(&status),
+            http_status,
             [
                 (header::CONTENT_TYPE.as_str(), CONTENT_TYPE_PROTOBUF_STR),
                 (
@@ -116,8 +132,6 @@ pub(crate) async fn otlp_path_error_response_middleware(req: Request, next: Next
 }
 
 async fn normalize_otlp_error_response(resp: Response) -> Response {
-    use tonic::Code;
-
     let status = resp.status();
     if (!status.is_client_error() && !status.is_server_error())
         || resp
@@ -130,19 +144,7 @@ async fn normalize_otlp_error_response(resp: Response) -> Response {
         return resp;
     }
 
-    let code = match status.as_u16() {
-        401 => Code::Unauthenticated,
-        403 => Code::PermissionDenied,
-        404 => Code::NotFound,
-        408 | 504 => Code::DeadlineExceeded,
-        409 => Code::AlreadyExists,
-        413 | 429 => Code::ResourceExhausted,
-        499 => Code::Cancelled,
-        501 => Code::Unimplemented,
-        502 | 503 => Code::Unavailable,
-        400..=499 => Code::InvalidArgument,
-        _ => Code::Internal,
-    };
+    let code = http_status_to_grpc_code(status);
     let (mut parts, body) = resp.into_parts();
     let bytes = axum::body::to_bytes(body, 64 * 1024)
         .await
@@ -204,7 +206,7 @@ pub struct OtlpState {
 
 #[axum_macros::debug_handler]
 #[tracing::instrument(skip_all, fields(protocol = "otlp", request_type = "metrics"))]
-pub async fn metrics(
+pub(crate) async fn metrics(
     State(state): State<OtlpState>,
     Extension(mut query_ctx): Extension<QueryContext>,
     http_opts: OtlpMetricOptions,
@@ -277,7 +279,7 @@ pub async fn metrics(
 
 #[axum_macros::debug_handler]
 #[tracing::instrument(skip_all, fields(protocol = "otlp", request_type = "traces"))]
-pub async fn traces(
+pub(crate) async fn traces(
     State(state): State<OtlpState>,
     TraceTableName(table_name): TraceTableName,
     pipeline_info: PipelineInfo,
@@ -344,7 +346,7 @@ pub async fn traces(
 
 #[axum_macros::debug_handler]
 #[tracing::instrument(skip_all, fields(protocol = "otlp", request_type = "logs"))]
-pub async fn logs(
+pub(crate) async fn logs(
     State(state): State<OtlpState>,
     Extension(mut query_ctx): Extension<QueryContext>,
     pipeline_info: PipelineInfo,

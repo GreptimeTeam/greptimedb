@@ -212,7 +212,7 @@ async fn otlp_handler_error_statuses() {
         (
             table_changed,
             StatusCode::SERVICE_UNAVAILABLE,
-            Code::InvalidArgument,
+            Code::Unavailable,
         ),
         (
             error::UnsupportedJsonContentTypeSnafu {}.build(),
@@ -228,7 +228,15 @@ async fn otlp_handler_error_statuses() {
         (
             error::SuspendedSnafu {}.build(),
             StatusCode::SERVICE_UNAVAILABLE,
-            Code::ResourceExhausted,
+            Code::Unavailable,
+        ),
+        (
+            error::Error::Other {
+                source: BoxedError::new(MockError::new(DbStatus::RegionNotFound)),
+                location: snafu::Location::default(),
+            },
+            StatusCode::SERVICE_UNAVAILABLE,
+            Code::Unavailable,
         ),
         (
             error::Error::Other {
@@ -303,6 +311,12 @@ async fn otlp_path_middleware_preserves_headers_and_other_responses() {
         ),
         (
             path,
+            StatusCode::SERVICE_UNAVAILABLE,
+            r#"{"error":"region migrating"}"#,
+            Some((tonic::Code::Unavailable, "region migrating")),
+        ),
+        (
+            path,
             StatusCode::GATEWAY_TIMEOUT,
             "",
             Some((tonic::Code::DeadlineExceeded, "Gateway Timeout")),
@@ -352,4 +366,31 @@ async fn otlp_path_middleware_preserves_headers_and_other_responses() {
             assert_eq!(body, to_bytes(response.into_body(), 1024).await.unwrap());
         }
     }
+}
+
+#[tokio::test]
+async fn otlp_auth_rejection_through_http_server_build_is_protobuf() {
+    let provider =
+        auth::static_user_provider_from_option("static_user_provider:cmd:user=password").unwrap();
+    let server = crate::http::HttpServerBuilder::new(Default::default())
+        .with_otlp_handler(Arc::new(UnreachableHandler), true)
+        .with_user_provider(Arc::new(provider))
+        .build();
+    let app = server.build(server.make_app()).unwrap();
+
+    let response = app
+        .oneshot(
+            Request::post("/v1/otlp/v1/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let message = decode_status(
+        response,
+        StatusCode::UNAUTHORIZED,
+        tonic::Code::Unauthenticated,
+    )
+    .await;
+    assert!(!message.is_empty());
 }

@@ -45,14 +45,9 @@ pub const EXPERIMENTAL_NARTHEX_EXTENSION_KEY: &str = "experimental_narthex";
 /// Read policy of the region scans in an internal query. Datanodes treat it as advisory.
 pub const SCAN_READ_POLICY_EXTENSION_KEY: &str = "internal.scan_read_policy";
 
-/// Mirrors `table::requests::TABLE_DATA_MODEL` without depending on table.
-const TABLE_DATA_MODEL: &str = "table_data_model";
-/// Mirrors `table::requests::OTLP_METRIC_COMPAT_KEY` without depending on table.
-const OTLP_METRIC_COMPAT_KEY: &str = "otlp_metric_compat";
-
 pub const RESERVED_EXTENSION_KEYS: [&str; 11] = [
-    TABLE_DATA_MODEL,
-    OTLP_METRIC_COMPAT_KEY,
+    common_catalog::consts::TABLE_DATA_MODEL,
+    common_catalog::consts::OTLP_METRIC_COMPAT_KEY,
     common_catalog::consts::TRACE_TABLE_NAME_SESSION_KEY,
     REMOTE_QUERY_ID_EXTENSION_KEY,
     INITIAL_REMOTE_DYN_FILTER_REGISTRATIONS_EXTENSION_KEY,
