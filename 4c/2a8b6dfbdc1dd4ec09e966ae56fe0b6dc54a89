@@ -1,0 +1,20 @@
+src/catalog-api/src/error.rs
+  s_c46c7c7f917381::t_bf2433d31743b5 389-391
+  s_c46c7c7f917381::t_90e88fccc37052 421,423-433
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "4c2a8b6dfbdc1dd4ec09e966ae56fe0b6dc54a89",
+  "prompts": {},
+  "sessions": {
+    "s_c46c7c7f917381": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2bb49-02de-79f3-a7d9-13d226c38c38",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
