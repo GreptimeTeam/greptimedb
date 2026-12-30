@@ -499,9 +499,9 @@ fn snapshot_payload(current: &Arc<dyn PhysicalExpr>) -> Option<Vec<u8>> {
             REMOTE_DYN_FILTER_ENCODE_TOTAL
                 .with_label_values(&["unsupported"])
                 .inc();
-            warn!(
-                error;
-                "Remote dynamic filter snapshot has no wire form; publishing an explicit `true` reset to invalidate the stale region predicate"
+            debug!(
+                "Remote dynamic filter snapshot has no wire form; publishing an explicit `true` reset to invalidate the stale region predicate: {}",
+                error
             );
             true_reset_payload()
         }
