@@ -1,0 +1,19 @@
+src/operator/src/flow_notification.rs
+  s_7eb7bb9d671e93::t_cff99ab1efdab4 150-151,161-162
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "66c9691029bcc370ac85a0f792b787dc2715a053",
+  "prompts": {},
+  "sessions": {
+    "s_7eb7bb9d671e93": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c5cb-fc49-72e1-81f3-e7239e423d06",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
