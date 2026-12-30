@@ -2289,6 +2289,52 @@ mod tests {
         check_sparse_rows(&renamed).unwrap_err();
     }
 
+    #[test]
+    fn test_check_sparse_rows_keys_sharing_series_ids() {
+        use common_error::ext::ErrorExt;
+        use common_error::status_code::StatusCode;
+
+        let codec = mito_codec::row_converter::SparsePrimaryKeyCodec::schemaless();
+        let mut bare_key = Vec::new();
+        codec.encode_internal(123, 1, &mut bare_key).unwrap();
+        let mut tagged_key = Vec::new();
+        codec
+            .encode_raw(123, 1, [(5, b"host".as_slice())], &mut tagged_key)
+            .unwrap();
+        let mut trailing_garbage = bare_key.clone();
+        trailing_garbage.push(0xff);
+        let too_short = &bare_key[..bare_key.len() - 1];
+
+        let rows = |keys: &[&[u8]]| Rows {
+            schema: vec![ColumnSchema {
+                column_name: PRIMARY_KEY_COLUMN_NAME.to_string(),
+                datatype: ColumnDataType::Binary as i32,
+                semantic_type: SemanticType::Tag as i32,
+                ..Default::default()
+            }],
+            rows: keys
+                .iter()
+                .map(|key| Row {
+                    values: vec![Value {
+                        value_data: Some(ValueData::BinaryValue(key.to_vec())),
+                    }],
+                })
+                .collect(),
+        };
+        // Different valid keys with the same table id and TSID are each accepted.
+        check_sparse_rows(&rows(&[&bare_key, &tagged_key, &bare_key, &tagged_key])).unwrap();
+        // A key with the ids of a validated key is still validated.
+        for keys in [
+            [bare_key.as_slice(), trailing_garbage.as_slice()],
+            [tagged_key.as_slice(), trailing_garbage.as_slice()],
+            [bare_key.as_slice(), too_short],
+            [too_short, too_short],
+        ] {
+            let err = check_sparse_rows(&rows(&keys)).unwrap_err();
+            assert_eq!(StatusCode::InvalidArguments, err.status_code(), "{err:?}");
+        }
+    }
+
     #[tokio::test]
     async fn test_cancel_compaction_is_worker_control_request() {
         let region_id = RegionId::new(7, 3);
