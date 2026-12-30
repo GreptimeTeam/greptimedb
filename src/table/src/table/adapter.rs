@@ -131,13 +131,7 @@ impl std::fmt::Debug for DfTableProviderAdapter {
 #[async_trait::async_trait]
 impl TableProvider for DfTableProviderAdapter {
     fn schema(&self) -> DfSchemaRef {
-        let table_info = self.table.table_info();
-        let schema = self.table.schema().arrow_schema().clone();
-        if !supports_pk_dictionary_encoding(&table_info.meta.engine) {
-            return schema;
-        }
-        let primary_keys = &table_info.meta.primary_key_indices;
-        dictionary_encode_string_columns(&schema, |index| primary_keys.contains(&index))
+        self.table.scan_schema().clone()
     }
 
     fn table_type(&self) -> DfTableType {
@@ -288,9 +282,11 @@ mod tests {
             &DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Utf8))
         );
         assert_eq!(schema.field(1).data_type(), &DataType::Utf8);
-        assert_eq!(schema, adapter.schema());
         let independent = adapter.clone_for_scan().unwrap();
-        assert_eq!(schema, independent.schema());
+        // Every provider of one table shares the schema instead of building it again.
+        assert!(Arc::ptr_eq(&schema, &independent.schema()));
+        let another = DfTableProviderAdapter::new(adapter.table());
+        assert!(Arc::ptr_eq(&schema, &another.schema()));
         assert!(!Arc::ptr_eq(&adapter.scan_req, &independent.scan_req));
     }
 
