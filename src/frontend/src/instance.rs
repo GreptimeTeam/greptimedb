@@ -3598,15 +3598,26 @@ mod tests {
         flight_data.extend(FlightEncoder::default().encode(FlightMessage::RecordBatch(batch)));
 
         let limiter = ServerMemoryLimiter::new(1 << 20, Default::default());
-        let requests = PutRecordBatchRequestStream::new(
-            futures::stream::iter(flight_data.into_iter().map(Ok)),
-            "greptime".to_string(),
-            "public".to_string(),
-            Some(limiter.clone()),
-        )
-        .await
-        .unwrap();
-        let mut responses = instance.handle_put_record_batch_stream(requests, QueryContext::arc());
+        let requests = || {
+            PutRecordBatchRequestStream::new(
+                futures::stream::iter(flight_data.clone().into_iter().map(Ok)),
+                "greptime".to_string(),
+                "public".to_string(),
+                Some(limiter.clone()),
+            )
+        };
+        {
+            let _guard = limiter.try_acquire(limiter.limit_bytes()).unwrap();
+            let mut responses = instance
+                .handle_put_record_batch_stream(requests().await.unwrap(), QueryContext::arc());
+            let Err(err) = responses.next().await.unwrap() else {
+                panic!("expected memory limit exceeded");
+            };
+            assert_eq!(err.status_code(), StatusCode::RateLimited);
+            assert_eq!(err.retry_hint(), common_error::ext::RetryHint::NonRetryable);
+        }
+        let mut responses =
+            instance.handle_put_record_batch_stream(requests().await.unwrap(), QueryContext::arc());
         responses.next().await.unwrap().unwrap();
 
         // The stream is not polled again until the client reads this response.

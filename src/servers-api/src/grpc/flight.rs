@@ -27,7 +27,8 @@ use arrow_flight::{
 };
 use async_trait::async_trait;
 use bytes::{self, Bytes};
-use common_error::ext::ErrorExt;
+use common_error::ext::{BoxedError, ErrorExt, RetryHint};
+use common_error::status_code::{StatusCode, with_error_metadata};
 use common_grpc::flight::do_put::DoPutMetadata;
 use common_grpc::flight::{
     FLOW_EXTENSIONS_METADATA_KEY, FlightDecoder, FlightMessage, SNAPSHOT_SEQS_METADATA_KEY,
@@ -48,7 +49,7 @@ use session::context::{Channel, QueryContextRef};
 use snafu::{IntoError, OptionExt, ResultExt, ensure};
 use table::requests::AUTO_CREATE_TABLE_KEY;
 use table::table_name::TableName;
-use tonic::{Request, Response, Status, Streaming};
+use tonic::{Code, Request, Response, Status, Streaming};
 
 use crate::error::{InvalidParameterSnafu, InvalidQuerySnafu, Result, ToJsonSnafu};
 pub use crate::grpc::flight::stream::{
@@ -72,7 +73,7 @@ pub trait FlightCraft: Send + Sync + 'static {
         request: Request<FlightDescriptor>,
     ) -> TonicResult<Response<FlightInfo>> {
         let _ = request;
-        Err(Status::unimplemented("Not yet implemented"))
+        Err(super::unsupported("Not yet implemented"))
     }
 
     async fn do_get(
@@ -85,7 +86,7 @@ pub trait FlightCraft: Send + Sync + 'static {
         request: Request<Streaming<FlightData>>,
     ) -> TonicResult<Response<TonicStream<PutResult>>> {
         let _ = request;
-        Err(Status::unimplemented("Not yet implemented"))
+        Err(super::unsupported("Not yet implemented"))
     }
 }
 
@@ -131,7 +132,7 @@ impl<T: FlightCraft> FlightService for FlightCraftWrapper<T> {
         &self,
         _: Request<Streaming<HandshakeRequest>>,
     ) -> TonicResult<Response<Self::HandshakeStream>> {
-        Err(Status::unimplemented("Not yet implemented"))
+        Err(super::unsupported("Not yet implemented"))
     }
 
     type ListFlightsStream = TonicStream<FlightInfo>;
@@ -140,7 +141,7 @@ impl<T: FlightCraft> FlightService for FlightCraftWrapper<T> {
         &self,
         _: Request<Criteria>,
     ) -> TonicResult<Response<Self::ListFlightsStream>> {
-        Err(Status::unimplemented("Not yet implemented"))
+        Err(super::unsupported("Not yet implemented"))
     }
 
     async fn get_flight_info(
@@ -154,14 +155,14 @@ impl<T: FlightCraft> FlightService for FlightCraftWrapper<T> {
         &self,
         _: Request<FlightDescriptor>,
     ) -> TonicResult<Response<PollInfo>> {
-        Err(Status::unimplemented("Not yet implemented"))
+        Err(super::unsupported("Not yet implemented"))
     }
 
     async fn get_schema(
         &self,
         _: Request<FlightDescriptor>,
     ) -> TonicResult<Response<SchemaResult>> {
-        Err(Status::unimplemented("Not yet implemented"))
+        Err(super::unsupported("Not yet implemented"))
     }
 
     type DoGetStream = TonicStream<FlightData>;
@@ -185,13 +186,13 @@ impl<T: FlightCraft> FlightService for FlightCraftWrapper<T> {
         &self,
         _: Request<Streaming<FlightData>>,
     ) -> TonicResult<Response<Self::DoExchangeStream>> {
-        Err(Status::unimplemented("Not yet implemented"))
+        Err(super::unsupported("Not yet implemented"))
     }
 
     type DoActionStream = TonicStream<arrow_flight::Result>;
 
     async fn do_action(&self, _: Request<Action>) -> TonicResult<Response<Self::DoActionStream>> {
-        Err(Status::unimplemented("Not yet implemented"))
+        Err(super::unsupported("Not yet implemented"))
     }
 
     type ListActionsStream = TonicStream<ActionType>;
@@ -200,7 +201,7 @@ impl<T: FlightCraft> FlightService for FlightCraftWrapper<T> {
         &self,
         _: Request<Empty>,
     ) -> TonicResult<Response<Self::ListActionsStream>> {
-        Err(Status::unimplemented("Not yet implemented"))
+        Err(super::unsupported("Not yet implemented"))
     }
 }
 
@@ -214,7 +215,7 @@ impl FlightCraft for GreptimeRequestHandler {
         // Datanode scan-bounds `GetFlightInfo` descriptors, so external clients cannot probe
         // region row bounds or spend Datanode metadata inspection budgets.
         let _ = request;
-        Err(Status::unimplemented("Not yet implemented"))
+        Err(super::unsupported("Not yet implemented"))
     }
 
     async fn do_get(
@@ -240,7 +241,8 @@ impl FlightCraft for GreptimeRequestHandler {
         // This does not authorize or execute anything; `handle_request()` below still performs
         // the normal frontend handling and auth checks before query execution.
         let flow_extensions = FlowQueryExtensions::parse_flow_extensions(&query_ctx.extensions())
-            .map_err(|e| Status::invalid_argument(e.output_msg()))?;
+            .map_err(BoxedError::new)
+            .context(error::OtherSnafu)?;
         let should_emit_terminal_metrics = flow_extensions
             .as_ref()
             .is_some_and(|extensions| extensions.should_collect_region_watermark());
@@ -445,6 +447,14 @@ impl PutRecordBatchRequestStream {
     }
 }
 
+fn invalid_put_request(code: Code, message: impl Into<String>) -> Status {
+    with_error_metadata(
+        Status::new(code, message),
+        StatusCode::InvalidArguments,
+        RetryHint::NonRetryable,
+    )
+}
+
 impl Stream for PutRecordBatchRequestStream {
     type Item = TonicResult<PutRecordBatchRequest>;
 
@@ -459,23 +469,14 @@ impl Stream for PutRecordBatchRequestStream {
                     match &mut self.state {
                         StreamState::Init => {
                             // First message - expecting schema
-                            let flight_descriptor = match flight_data.flight_descriptor.as_ref() {
-                                Some(descriptor) => descriptor.clone(),
-                                None => {
-                                    return Poll::Ready(Some(Err(Status::failed_precondition(
+                            let flight_descriptor =
+                                flight_data.flight_descriptor.clone().ok_or_else(|| {
+                                    invalid_put_request(
+                                        Code::FailedPrecondition,
                                         "table to put is not found in flight descriptor",
-                                    ))));
-                                }
-                            };
-
-                            let table_name_str = match Self::extract_table_name(flight_descriptor) {
-                                Ok(name) => name,
-                                Err(e) => {
-                                    return Poll::Ready(Some(Err(Status::invalid_argument(
-                                        e.to_string(),
-                                    ))));
-                                }
-                            };
+                                    )
+                                })?;
+                            let table_name_str = Self::extract_table_name(flight_descriptor)?;
                             let table_name = TableName::new(
                                 self.catalog.clone(),
                                 self.schema_name.clone(),
@@ -485,7 +486,10 @@ impl Stream for PutRecordBatchRequestStream {
                             // Decode the schema
                             let mut decoder = FlightDecoder::default();
                             let schema_message = decoder.try_decode(&flight_data).map_err(|e| {
-                                Status::invalid_argument(format!("Failed to decode schema: {}", e))
+                                invalid_put_request(
+                                    Code::InvalidArgument,
+                                    format!("Failed to decode schema: {e}"),
+                                )
                             })?;
 
                             match schema_message {
@@ -507,7 +511,8 @@ impl Stream for PutRecordBatchRequestStream {
                                     continue;
                                 }
                                 _ => {
-                                    return Poll::Ready(Some(Err(Status::failed_precondition(
+                                    return Poll::Ready(Some(Err(invalid_put_request(
+                                        Code::FailedPrecondition,
                                         "first message must be a Schema message",
                                     ))));
                                 }
@@ -556,12 +561,21 @@ impl Stream for PutRecordBatchRequestStream {
                                             flight_data,
                                             limiter.as_ref(),
                                         )
-                                        .map_err(|e| Status::invalid_argument(e.to_string())),
+                                        .map_err(|e| {
+                                            // Earlier batches may already have been written. Do not
+                                            // advertise the whole stream as safe to replay.
+                                            with_error_metadata(
+                                                Status::resource_exhausted(e.output_msg()),
+                                                e.status_code(),
+                                                RetryHint::NonRetryable,
+                                            )
+                                        }),
                                     ));
                                 }
                                 Ok(Some(other)) => {
                                     debug!("Unexpected flight message: {:?}", other);
-                                    return Poll::Ready(Some(Err(Status::invalid_argument(
+                                    return Poll::Ready(Some(Err(invalid_put_request(
+                                        Code::InvalidArgument,
                                         "Expected RecordBatch message, got other message type",
                                     ))));
                                 }
@@ -570,8 +584,9 @@ impl Stream for PutRecordBatchRequestStream {
                                     continue;
                                 }
                                 Err(e) => {
-                                    return Poll::Ready(Some(Err(Status::invalid_argument(
-                                        format!("Failed to decode RecordBatch: {}", e),
+                                    return Poll::Ready(Some(Err(invalid_put_request(
+                                        Code::InvalidArgument,
+                                        format!("Failed to decode RecordBatch: {e}"),
                                     ))));
                                 }
                             }
@@ -611,10 +626,14 @@ fn extract_json_metadata<T: serde::de::DeserializeOwned>(
 
     let value = value
         .to_str()
-        .map_err(|e| Status::invalid_argument(format!("Invalid {key} metadata value: {e}")))?;
+        .map_err(|e| error::Error::InvalidGrpcMetadata {
+            reason: format!("Invalid {key} metadata value: {e}"),
+        })?;
 
-    let parsed = serde_json::from_str::<T>(value)
-        .map_err(|e| Status::invalid_argument(format!("Invalid {key} metadata JSON: {e}")))?;
+    let parsed =
+        serde_json::from_str::<T>(value).map_err(|e| error::Error::InvalidGrpcMetadata {
+            reason: format!("Invalid {key} metadata JSON: {e}"),
+        })?;
     Ok(Some(parsed))
 }
 
@@ -673,6 +692,7 @@ fn output_to_flight_record_batch_source(
 
 #[cfg(test)]
 mod tests {
+    use common_error::{GREPTIME_DB_HEADER_ERROR_CODE, GREPTIME_DB_HEADER_ERROR_RETRY_HINT};
     use query::options::{
         FLOW_INCREMENTAL_AFTER_SEQS, FLOW_INCREMENTAL_MODE, FLOW_RETURN_REGION_SEQ,
         FLOW_SCHEDULED_TIME_MILLIS, FLOW_SINK_TABLE_ID, FlowIncrementalMode,
@@ -838,14 +858,9 @@ mod tests {
         assert_eq!(request_ids, vec![0]);
     }
 
-    #[tokio::test]
-    async fn test_public_flight_handler_rejects_scan_bounds_get_flight_info() {
-        use std::time::Duration;
-
+    fn rejecting_handler() -> GreptimeRequestHandler {
         use api::v1::greptime_request::Request as ApiRequest;
-        use common_query::request::BatchScanBoundsRequest;
         use futures::stream::{self, BoxStream};
-        use store_api::storage::RegionId;
 
         use crate::query_handler::grpc::GrpcQueryHandler;
 
@@ -854,7 +869,7 @@ mod tests {
         #[async_trait]
         impl GrpcQueryHandler for RejectingGrpcQueryHandler {
             async fn do_query(&self, _: ApiRequest, _: QueryContextRef) -> Result<Output> {
-                panic!("public GetFlightInfo must not invoke GrpcQueryHandler::do_query")
+                panic!("request must be rejected before query execution")
             }
 
             fn handle_put_record_batch_stream(
@@ -867,12 +882,98 @@ mod tests {
             }
         }
 
-        let handler = GreptimeRequestHandler::new(
+        GreptimeRequestHandler::new(
             Arc::new(RejectingGrpcQueryHandler),
             None,
             None,
             FlightCompression::default(),
+        )
+    }
+
+    fn assert_flight_rejection(status: &Status, grpc_code: Code, code: StatusCode) {
+        assert_eq!(status.code(), grpc_code);
+        assert_eq!(
+            status
+                .metadata()
+                .get(GREPTIME_DB_HEADER_ERROR_CODE)
+                .unwrap(),
+            (code as u32).to_string().as_str()
         );
+        assert_eq!(
+            status
+                .metadata()
+                .get(GREPTIME_DB_HEADER_ERROR_RETRY_HINT)
+                .unwrap(),
+            RetryHint::NonRetryable.as_str()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_put_stream_rejects_invalid_descriptors_and_schema() {
+        for (flight_descriptor, expected) in [
+            (None, Code::FailedPrecondition),
+            (
+                Some(FlightDescriptor::new_path(vec![])),
+                Code::InvalidArgument,
+            ),
+            (
+                Some(FlightDescriptor::new_path(vec!["t".to_string()])),
+                Code::InvalidArgument,
+            ),
+        ] {
+            let data = FlightData {
+                flight_descriptor,
+                ..Default::default()
+            };
+            let mut stream = PutRecordBatchRequestStream::new(
+                futures::stream::iter([Ok(data)]),
+                "greptime".to_string(),
+                "public".to_string(),
+                None,
+            )
+            .await
+            .unwrap();
+            let Err(status) = stream.next().await.unwrap() else {
+                panic!("expected invalid DoPut request");
+            };
+            assert_flight_rejection(&status, expected, StatusCode::InvalidArguments);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_do_get_rejects_invalid_flow_metadata() {
+        let handler = rejecting_handler();
+        for (value, expected) in [
+            (
+                "not-json",
+                "Invalid x-greptime-flow-extensions metadata JSON:",
+            ),
+            (
+                r#"[["flow.incremental_mode","invalid"]]"#,
+                "Invalid query context extension: Invalid value for flow.incremental_mode: invalid",
+            ),
+        ] {
+            let mut request = Request::new(Ticket::default());
+            request.metadata_mut().insert(
+                FLOW_EXTENSIONS_METADATA_KEY,
+                AsciiMetadataValue::try_from(value).unwrap(),
+            );
+            let Err(status) = handler.do_get(request).await else {
+                panic!("expected rejection for {value}");
+            };
+            assert_flight_rejection(&status, Code::InvalidArgument, StatusCode::InvalidArguments);
+            assert!(status.message().starts_with(expected), "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_public_flight_handler_rejects_scan_bounds_get_flight_info() {
+        use std::time::Duration;
+
+        use common_query::request::BatchScanBoundsRequest;
+        use store_api::storage::RegionId;
+
+        let handler = rejecting_handler();
         let scan_bounds_req = BatchScanBoundsRequest::empty_for_test(
             1024,
             vec![RegionId::new(1024, 0)],
@@ -887,7 +988,6 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert_eq!(direct_err.code(), tonic::Code::Unimplemented);
 
         let boxed_handler: FlightCraftRef = Arc::new(handler);
         let wrapped_err = FlightService::get_flight_info(
@@ -896,6 +996,9 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert_eq!(wrapped_err.code(), tonic::Code::Unimplemented);
+        for err in [direct_err, wrapped_err] {
+            assert_flight_rejection(&err, Code::Unimplemented, StatusCode::Unsupported);
+            assert_eq!(err.message(), "Not yet implemented");
+        }
     }
 }
