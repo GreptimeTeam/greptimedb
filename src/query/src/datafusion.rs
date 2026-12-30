@@ -71,9 +71,9 @@ use tracing::Span;
 use crate::analyze::DistAnalyzeExec;
 pub use crate::datafusion::planner::DfContextProviderAdapter;
 use crate::dist_plan::{
-    BroadcastMaterializeError, DistJoinStats, MaterializeExec, MergeScanExec, MergeScanLogicalPlan,
-    RemoteDynFilterReceiverInjectorRef, SelectedProbeStats, aggregate_region_stats,
-    candidate_joins, expected_region_ids,
+    BroadcastMaterializeError, DistJoinStats, MAX_BROADCAST_BUILD_BYTES, MaterializeExec,
+    MergeScanExec, MergeScanLogicalPlan, RemoteDynFilterReceiverInjectorRef, SelectedProbeStats,
+    aggregate_region_stats, candidate_joins, expected_region_ids,
 };
 #[cfg(feature = "enterprise")]
 use crate::error::InvalidQueryContextExtensionSnafu;
@@ -283,8 +283,8 @@ impl DatafusionQueryEngine {
         stats: Option<&DistJoinStats>,
     ) -> Result<LogicalPlan> {
         use crate::dist_plan::{
-            MAX_BROADCAST_BUILD_BYTES, MaterializeBroadcastJoin, MaterializedInput,
-            MergeScanLogicalPlan, restore_join_schema, side_base_table_id,
+            MaterializeBroadcastJoin, MaterializedInput, MergeScanLogicalPlan, restore_join_schema,
+            side_base_table_id,
         };
         use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRewriter};
         use datafusion_expr::{Join, JoinType, LogicalPlan as DfLogicalPlan};
@@ -780,8 +780,8 @@ impl DatafusionQueryEngine {
     /// whose statistics are unusable (missing, duplicate, zero-sized or overflowing) is left out
     /// instead of failing the query. A single partition-filtered inner join prices a pruned probe
     /// side from its selected regions when its selected leader reports and its partner's
-    /// whole-table reports are complete; the build side always uses whole-table prices. Other
-    /// shapes keep whole-table prices for both sides.
+    /// whole-table reports are complete and within [`MAX_BROADCAST_BUILD_BYTES`]; the build side
+    /// always uses whole-table prices. Other shapes keep whole-table prices for both sides.
     async fn dist_join_stats(
         &self,
         ctx: &QueryEngineContext,
@@ -889,7 +889,16 @@ impl DatafusionQueryEngine {
         // shared SSTs still owned by its source region until compaction rewrites them (even after
         // flushing its own SSTs), so pricing the build side from the whole table ensures those
         // bytes are always counted. An underpriced probe region can only skip a broadcast.
+        // Skip region selection altogether when neither side has a whole-table build price within
+        // `MAX_BROADCAST_BUILD_BYTES`, since no broadcast can be planned either way.
+        let eligible_build = |stats: &DistJoinStats, table_id: TableId| {
+            stats
+                .build_stats(table_id)
+                .is_some_and(|build| build.total_bytes <= MAX_BROADCAST_BUILD_BYTES)
+        };
         if candidates.len() == 1
+            && (eligible_build(&stats, candidates[0].left)
+                || eligible_build(&stats, candidates[0].right))
             && let Some(planner) = &self.state.dist_planner
             && let Some(selected) = planner.selected_join_regions(logical_plan, &routes).await
         {
@@ -902,7 +911,7 @@ impl DatafusionQueryEngine {
                 } else {
                     continue;
                 };
-                if !stats.tables.contains_key(&partner) {
+                if !eligible_build(&stats, partner) {
                     continue;
                 }
                 let Some(reports) = reports_by_table.get(&id) else {
@@ -4592,6 +4601,10 @@ mod tests {
                 .execute_and_check(plan.clone(), ctx.state().config_options(), |_, _| {})
                 .unwrap();
             let stats = df.dist_join_stats(&ctx, &analyzed).await.unwrap();
+            assert!(
+                stats.selected_probes.is_empty(),
+                "neither side fits within MAX_BROADCAST_BUILD_BYTES (split_child_sst_num={split_child_sst_num})"
+            );
             assert_eq!(
                 stats.probe_stats(PROBE_TABLE_ID),
                 Some(DistJoinTableStats {
@@ -4617,6 +4630,102 @@ mod tests {
             assert!(
                 !MaterializeExec::is_in_plan(&physical),
                 "pruned split child build with sst_num={split_child_sst_num} must not broadcast"
+            );
+        }
+
+        // 1b. Same split-child build (70 MiB + 4 KiB > 64 MiB) against a partner within
+        // `MAX_BROADCAST_BUILD_BYTES` (50 MiB): region selection runs for the pruned table as a
+        // probe candidate, while its build price still comes from the whole table and is NOT
+        // broadcast.
+        for split_child_sst_num in [0u64, 1] {
+            let mut split_child = region_stat(
+                RegionId::new(BUILD_TABLE_ID, 2),
+                split_child_bytes,
+                RegionRole::Leader,
+            );
+            split_child.sst_num = split_child_sst_num;
+            let mut source_region = region_stat(
+                RegionId::new(BUILD_TABLE_ID, 1),
+                70 * mib,
+                RegionRole::Leader,
+            );
+            source_region.sst_num = 1;
+            let reports = vec![
+                region_stat(
+                    RegionId::new(PROBE_TABLE_ID, 1),
+                    25 * mib,
+                    RegionRole::Leader,
+                ),
+                region_stat(
+                    RegionId::new(PROBE_TABLE_ID, 2),
+                    25 * mib,
+                    RegionRole::Leader,
+                ),
+                source_region,
+                split_child,
+            ];
+            let catalog = dist_join_catalog_manager(
+                vec![
+                    dist_join_physical_route(PROBE_TABLE_ID, &[1, 2]),
+                    (
+                        BUILD_TABLE_ID,
+                        TableRouteValue::physical(partitioned_routes(BUILD_TABLE_ID)),
+                    ),
+                ],
+                reports,
+                Arc::new(AtomicUsize::new(0)),
+            )
+            .await;
+            let engine = QueryEngineFactory::new_with_plugins(
+                catalog.clone(),
+                Some(catalog.partition_manager()),
+                Some(Arc::new(PlanningOnlyRegionQueryHandler)),
+                None,
+                None,
+                None,
+                true,
+                Plugins::new(),
+                QueryOptions::default(),
+            )
+            .query_engine();
+            let df = engine
+                .as_any()
+                .downcast_ref::<DatafusionQueryEngine>()
+                .unwrap();
+            let mut ctx = df.engine_context(dist_join_query_ctx(true)).unwrap();
+            let plan =
+                LogicalPlanBuilder::from(dist_join_test_scan("probe", PROBE_TABLE_ID, "probe"))
+                    .join_on(
+                        partitioned_scan("build", BUILD_TABLE_ID, col("build.host").eq(lit("z"))),
+                        JoinType::Inner,
+                        vec![col("probe.number").eq(col("build.number"))],
+                    )
+                    .unwrap()
+                    .build()
+                    .unwrap();
+
+            let analyzed = ctx
+                .state()
+                .analyzer()
+                .execute_and_check(plan.clone(), ctx.state().config_options(), |_, _| {})
+                .unwrap();
+            let stats = df.dist_join_stats(&ctx, &analyzed).await.unwrap();
+            assert!(
+                stats.selected_probes.contains_key(&BUILD_TABLE_ID),
+                "partner fits within MAX_BROADCAST_BUILD_BYTES (split_child_sst_num={split_child_sst_num})"
+            );
+            assert_eq!(
+                stats.build_stats(BUILD_TABLE_ID),
+                Some(DistJoinTableStats {
+                    total_bytes: 70 * mib + split_child_bytes,
+                    region_count: 2,
+                }),
+                "split_child_sst_num={split_child_sst_num}"
+            );
+            let physical = df.create_physical_plan(&mut ctx, &plan).await.unwrap();
+            assert!(
+                !MaterializeExec::is_in_plan(&physical),
+                "pruned split child build with eligible partner and sst_num={split_child_sst_num} must not broadcast"
             );
         }
 
@@ -4734,6 +4843,95 @@ mod tests {
             .await
             .unwrap();
         assert!(MaterializeExec::is_in_plan(&physical));
+    }
+
+    #[tokio::test]
+    async fn test_dist_join_stats_skips_region_selection_without_eligible_build() {
+        use crate::dist_plan::DistJoinTableStats;
+
+        let mib = 1024 * 1024;
+        // Both tables exceed `MAX_BROADCAST_BUILD_BYTES`: even though `probe` has a partition-only
+        // filter, region selection is skipped and `probe` keeps its whole-table price.
+        let both_oversized = vec![
+            region_stat(
+                RegionId::new(PROBE_TABLE_ID, 1),
+                40 * mib,
+                RegionRole::Leader,
+            ),
+            region_stat(
+                RegionId::new(PROBE_TABLE_ID, 2),
+                40 * mib,
+                RegionRole::Leader,
+            ),
+            region_stat(
+                RegionId::new(BUILD_TABLE_ID, 1),
+                70 * mib,
+                RegionRole::Leader,
+            ),
+        ];
+        let engine = skewed_join_engine(both_oversized, Arc::new(AtomicUsize::new(0))).await;
+        let df = engine
+            .as_any()
+            .downcast_ref::<DatafusionQueryEngine>()
+            .unwrap();
+        let ctx = df.engine_context(dist_join_query_ctx(true)).unwrap();
+        let plan = skewed_join_plan(col("probe.host").eq(lit("z")));
+        let analyzed = ctx
+            .state()
+            .analyzer()
+            .execute_and_check(plan, ctx.state().config_options(), |_, _| {})
+            .unwrap();
+        let stats = df.dist_join_stats(&ctx, &analyzed).await.unwrap();
+        assert!(stats.selected_probes.is_empty());
+        assert_eq!(
+            stats.probe_stats(PROBE_TABLE_ID),
+            Some(DistJoinTableStats {
+                total_bytes: 80 * mib,
+                region_count: 2,
+            })
+        );
+
+        // Only the pruned side (`probe`, 40 MiB) fits within `MAX_BROADCAST_BUILD_BYTES`, while
+        // its partner (`build`, 70 MiB) exceeds the cap: `probe` cannot be a broadcast probe side
+        // either, so `selected_probes` stays empty.
+        let partner_oversized = vec![
+            region_stat(
+                RegionId::new(PROBE_TABLE_ID, 1),
+                20 * mib,
+                RegionRole::Leader,
+            ),
+            region_stat(
+                RegionId::new(PROBE_TABLE_ID, 2),
+                20 * mib,
+                RegionRole::Leader,
+            ),
+            region_stat(
+                RegionId::new(BUILD_TABLE_ID, 1),
+                70 * mib,
+                RegionRole::Leader,
+            ),
+        ];
+        let engine = skewed_join_engine(partner_oversized, Arc::new(AtomicUsize::new(0))).await;
+        let df = engine
+            .as_any()
+            .downcast_ref::<DatafusionQueryEngine>()
+            .unwrap();
+        let ctx = df.engine_context(dist_join_query_ctx(true)).unwrap();
+        let plan = skewed_join_plan(col("probe.host").eq(lit("z")));
+        let analyzed = ctx
+            .state()
+            .analyzer()
+            .execute_and_check(plan, ctx.state().config_options(), |_, _| {})
+            .unwrap();
+        let stats = df.dist_join_stats(&ctx, &analyzed).await.unwrap();
+        assert!(stats.selected_probes.is_empty());
+        assert_eq!(
+            stats.probe_stats(PROBE_TABLE_ID),
+            Some(DistJoinTableStats {
+                total_bytes: 40 * mib,
+                region_count: 2,
+            })
+        );
     }
 
     #[tokio::test]
