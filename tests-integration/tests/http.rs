@@ -21412,6 +21412,18 @@ pub async fn test_elasticsearch_logs(store_type: StorageType) {
     for field in ["name", "cluster_name", "cluster_uuid"] {
         assert!(root[field].is_string(), "{field}");
     }
+    for field in [
+        "number",
+        "build_type",
+        "build_hash",
+        "build_date",
+        "lucene_version",
+        "minimum_wire_compatibility_version",
+        "minimum_index_compatibility_version",
+    ] {
+        assert!(root["version"][field].is_string(), "version.{field}");
+    }
+    assert!(root["version"]["build_snapshot"].is_boolean());
 
     let body = r#"
         {"create":{"_index":"test","_id":"1"}}
