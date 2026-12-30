@@ -1835,8 +1835,10 @@ async fn test_unsubmitted_retry_keeps_poison_after_ambiguous_dispatch() {
         retryable: true,
         first_attempt_uncertain: Some(uncertain.clone()),
     }));
+    let ddl_context = new_ddl_context(node_manager);
     let provider = MockContextProvider::default();
-    let (mut procedure, procedure_id) = prepare_alter_table_procedure(node_manager).await;
+    let (mut procedure, procedure_id) =
+        prepare_alter_table_procedure_in_context(ddl_context.clone()).await;
 
     for _ in 0..2 {
         let err = procedure
@@ -1847,6 +1849,15 @@ async fn test_unsubmitted_retry_keeps_poison_after_ambiguous_dispatch() {
         assert!(!err.need_clean_poisons());
         uncertain.store(false, Ordering::Relaxed);
     }
+
+    let mut restored =
+        AlterTableProcedure::from_json(&procedure.dump().unwrap(), ddl_context).unwrap();
+    let err = restored
+        .submit_alter_region_requests(procedure_id, &provider)
+        .await
+        .unwrap_err();
+    assert!(err.is_retry_later());
+    assert!(!err.need_clean_poisons());
 }
 
 #[tokio::test]
