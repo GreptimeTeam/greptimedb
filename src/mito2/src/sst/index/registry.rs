@@ -929,7 +929,6 @@ mod tests {
         let json_path = JsonPathIndexConfig {
             create_on_flush: json_flush,
             create_on_compaction: json_compact,
-            ..Default::default()
         };
         IndexRegistry::new_with_modes(inverted, fulltext, bloom, json_path, default)
     }

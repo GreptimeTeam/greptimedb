@@ -55,7 +55,7 @@ use crate::compaction::unit::CompactionUnit;
 #[cfg(feature = "enterprise")]
 use crate::compaction::unit::may_write_into_window;
 use crate::compaction::{CompactionOutput, find_dynamic_options};
-use crate::config::{IndexBuildMode, MitoConfig};
+use crate::config::MitoConfig;
 use crate::engine::region_hook::{RegionHookRef, SstFileInfo};
 use crate::error;
 use crate::error::{
@@ -1952,7 +1952,7 @@ mod tests {
             Default::default(),
             Default::default(),
             Default::default(),
-            IndexBuildMode::Sync,
+            crate::config::IndexBuildMode::Sync,
         );
         registry.register(Arc::new(InputReusePlan)).unwrap();
         context.index_plan = Arc::new(registry.plan(&PlanContext {

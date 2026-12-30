@@ -4050,7 +4050,7 @@ mod tests {
         let manifest_ctx = env.mock_manifest_context(metadata.clone()).await;
         let file_purger = Arc::new(NoopFilePurger {});
         let region_id = metadata.region_id;
-        let sst_info = mock_sst_file(metadata.clone(), &env, build_mode.clone()).await;
+        let sst_info = mock_sst_file(metadata.clone(), &env, build_mode).await;
         let file_meta = FileMeta {
             region_id,
             file_id: sst_info.file_id,
