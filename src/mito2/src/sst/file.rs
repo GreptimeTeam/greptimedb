@@ -1464,6 +1464,10 @@ impl SstWriteGuard for UncommittedSsts {
         self.track(std::slice::from_ref(info));
     }
 
+    fn narthex_series_written(&self, file: &FileMeta) {
+        self.track_series_index(file);
+    }
+
     async fn before_create(&self, file_id: RegionFileId) -> crate::error::Result<()> {
         // An index can be created before its final metadata is available.
         self.track_before_upload(file_id.file_id(), true);

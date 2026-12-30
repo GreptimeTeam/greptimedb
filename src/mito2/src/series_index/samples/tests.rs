@@ -4158,7 +4158,8 @@ impl mock::Write for FaultyWriter {
     }
 }
 
-/// The samples have already finished when the series writer closes.
+/// The samples and the series index finalize concurrently, so either side can finish or fail
+/// while the other is still in flight.
 #[rstest::rstest]
 #[case::success(false, true)]
 #[case::series_close_error(true, true)]
@@ -4193,14 +4194,7 @@ async fn external_narthex_pair(#[case] fail_series: bool, #[case] use_file_seque
     let result =
         access_layer::write_narthex_pair(&store, REGION_DIR, metadata, source, use_file_sequence)
             .await;
-    let objects: Vec<_> = store
-        .list_with(REGION_DIR)
-        .recursive(true)
-        .await
-        .unwrap()
-        .into_iter()
-        .filter(|e| e.metadata().is_file())
-        .collect();
+    let objects = region_files(&store).await;
     if fail_series || !use_file_sequence {
         assert!(result.is_err());
         assert!(
@@ -4214,11 +4208,87 @@ async fn external_narthex_pair(#[case] fail_series: bool, #[case] use_file_seque
         assert!(matches!(index.format, FileFormat::NarthexSeriesIndex(_)));
         let samples_dir = location::narthex_samples_dir(REGION_DIR, samples.file_id);
         let index_dir = location::narthex_series_index_dir(REGION_DIR, index.file_id);
-        let paths = objects.iter().map(|e| e.path()).collect::<Vec<_>>();
-        assert_eq!(paths.len(), 2);
-        assert!(paths.contains(&location::narthex_part_path(&samples_dir, 0, "samples").as_str()));
-        assert!(paths.contains(&location::narthex_part_path(&index_dir, 0, "series").as_str()));
+        assert_eq!(objects.len(), 2);
+        assert!(objects.contains(&location::narthex_part_path(&samples_dir, 0, "samples")));
+        assert!(objects.contains(&location::narthex_part_path(&index_dir, 0, "series")));
     }
+}
+
+#[rstest::rstest]
+#[case::series_first(".samples", ".series")]
+#[case::samples_first(".series", ".samples")]
+#[tokio::test]
+async fn cancelled_external_narthex_pair_cleans_up_finished_peer(
+    #[case] stalled_suffix: &'static str,
+    #[case] finished_suffix: &str,
+) {
+    use crate::access_layer;
+    use crate::test_util::sst_util::new_flat_source_from_record_batches;
+
+    let closing = Arc::new(tokio::sync::Notify::new());
+    let stalled = closing.clone();
+    let store = store().layer(
+        MockLayerBuilder::default()
+            .writer_factory(Arc::new(move |path, _, inner| {
+                if path.ends_with(stalled_suffix) {
+                    Box::new(FaultyWriter {
+                        inner,
+                        fail_write: false,
+                        closing: Some(stalled.clone()),
+                    })
+                } else {
+                    inner
+                }
+            }))
+            .build()
+            .unwrap(),
+    );
+    let metadata = metadata();
+    let source = new_flat_source_from_record_batches(vec![batch(
+        &metadata,
+        &[(1, 1, 0, 1, 1, Some(7)), (1, 2, 1, 1, 1, Some(8))],
+        false,
+    )]);
+    let mut write = Box::pin(access_layer::write_narthex_pair(
+        &store, REGION_DIR, metadata, source, true,
+    ));
+
+    // Poll the pair until one close is blocked and the other object is visible.
+    let peer_uploaded = async {
+        closing.notified().await;
+        while !region_files(&store)
+            .await
+            .iter()
+            .any(|path| path.ends_with(finished_suffix))
+        {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::select! {
+        _ = &mut write => panic!("{stalled_suffix} close should be pending"),
+        uploaded = tokio::time::timeout(Duration::from_secs(5), peer_uploaded) => uploaded.expect("peer upload"),
+    }
+    drop(write);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !region_files(&store).await.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("cancelling the pair must clean up the finished object");
+}
+
+async fn region_files(store: &ObjectStore) -> Vec<String> {
+    store
+        .list_with(REGION_DIR)
+        .recursive(true)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|entry| entry.metadata().is_file())
+        .map(|entry| entry.path().to_string())
+        .collect()
 }
 
 #[rstest::rstest]

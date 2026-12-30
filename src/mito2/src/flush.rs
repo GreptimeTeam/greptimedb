@@ -1260,23 +1260,12 @@ impl MemtableSstWriter {
                     .await?;
                     (output.samples, output.series, output.delta.map(Arc::new))
                 } else {
-                    (
-                        access_layer
-                            .write_sst_with_context(
-                                write_request,
-                                &write_opts,
-                                &mut metrics,
-                                context,
-                            )
-                            .await?,
-                        None,
-                        None,
-                    )
+                    let ssts = access_layer
+                        .write_sst_with_context(write_request, &write_opts, &mut metrics, context)
+                        .await?;
+                    uncommitted.track(&ssts);
+                    (ssts, None, None)
                 };
-                if let Some(index) = &index {
-                    uncommitted.track_series_index(index);
-                }
-                uncommitted.track(&ssts);
                 file_total.inc_by(ssts.len() as u64);
                 Ok(FlushedSource {
                     max_sequence,
