@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::cell::OnceCell;
 use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -580,8 +581,8 @@ impl RegionWriteCtx {
         }
     }
 
-    /// Consumes mutations and writes them into mutable memtables. Small adjacent mutations share
-    /// parts of at most [MAX_MERGED_ROWS] rows, which are converted in parallel.
+    /// Consumes mutations and writes them into mutable memtables. Small adjacent mutations can share
+    /// a part, see [group_mutations]. Several parts are converted in parallel.
     async fn write_mutations(&mut self) {
         debug_assert_eq!(self.wal_notifiers.len(), self.wal_entry.mutations.len());
 
@@ -789,11 +790,10 @@ enum Group {
 }
 
 struct GroupSize {
-    /// Start of the time partition that has all rows.
-    partition: Timestamp,
     num_rows: usize,
-    /// Encoded size, computed when a second mutation could join.
-    num_bytes: Option<usize>,
+    /// Start of the time partition that has all rows, if one has, and the encoded size. Computed
+    /// when the rows of another mutation would fit.
+    place: OnceCell<Option<(Timestamp, usize)>>,
 }
 
 /// Mutations with more bytes than this do not share a part, because an Arrow array of strings holds
@@ -804,9 +804,9 @@ const MAX_SHARED_BYTES: usize = 1 << 30;
 /// region with more rows still converts them in parallel.
 const MAX_MERGED_ROWS: usize = 256;
 
-/// The fewest parts the regions with writes in flight make together, so that merging the mutations
-/// of a few small requests leaves some to convert in parallel. The regions divide it by the size of
-/// their writes, see [RegionWriteCtx::set_load].
+/// The target for the parts of all regions with writes in flight, so that merging the mutations of a
+/// few small requests leaves some to convert in parallel. A region keeps at least its share of the
+/// target, see [RegionWriteCtx::set_load], unless it has fewer mutations.
 const MIN_PARTS: usize = 4;
 
 /// Groups adjacent mutations of one time partition that have fewer than [UNORDERED_PART_THRESHOLD]
@@ -818,8 +818,7 @@ fn group_writes(
     max_shared_bytes: usize,
 ) -> impl Iterator<Item = Group> {
     let can_join = |rows, _| rows < UNORDERED_COMPACT_THRESHOLD;
-    let small_rows = UNORDERED_PART_THRESHOLD;
-    group_writes_by(writes, partitions, small_rows, can_join, max_shared_bytes)
+    group_writes_by(writes, partitions, usize::MAX, can_join, max_shared_bytes)
 }
 
 /// Groups adjacent mutations of one time partition, so that a group has at most [MAX_MERGED_ROWS]
@@ -830,60 +829,55 @@ fn group_mutations(
     partitions: &TimePartitions,
     min_parts: usize,
 ) -> impl Iterator<Item = Group> {
-    // Each join leaves one group less. Without any, no mutation needs to look for its partition.
-    let mut num_joins = mutations.len().saturating_sub(min_parts);
+    // Each join leaves one group less.
+    let max_joins = mutations.len().saturating_sub(min_parts);
     let num_rows = mutations.iter().map(|kvs| kvs.num_rows()).sum::<usize>();
-    let max_rows = if num_joins == 0 {
-        0
-    } else {
-        MAX_MERGED_ROWS.min(num_rows / min_parts)
-    };
-    let can_join = move |rows, next| {
-        let can_join = num_joins > 0 && rows + next <= max_rows;
-        num_joins -= usize::from(can_join);
-        can_join
-    };
-    let writes = mutations.into_iter().map(Write::Mutation).collect();
-    group_writes_by(writes, partitions, max_rows, can_join, MAX_SHARED_BYTES)
+    let max_rows = MAX_MERGED_ROWS.min(num_rows / min_parts);
+    let can_join = move |rows, next| rows + next <= max_rows;
+    let writes = mutations.into_iter().map(Write::Mutation);
+    group_writes_by(writes, partitions, max_joins, can_join, MAX_SHARED_BYTES)
 }
 
-/// Groups adjacent mutations of one time partition that have fewer than `small_rows` rows each.
-/// `can_join` gets the rows of a group and of the mutation after it.
+/// Groups adjacent mutations of one time partition that have fewer than [UNORDERED_PART_THRESHOLD]
+/// rows each. `can_join` gets the rows of a group and of the mutation after it.
 fn group_writes_by(
-    writes: Vec<Write>,
+    writes: impl IntoIterator<Item = Write>,
     partitions: &TimePartitions,
-    small_rows: usize,
-    mut can_join: impl FnMut(usize, usize) -> bool,
+    mut max_joins: usize,
+    can_join: impl Fn(usize, usize) -> bool,
     max_shared_bytes: usize,
 ) -> impl Iterator<Item = Group> {
     let can_share = partitions.can_share_parts();
     let to_group = move |write| match write {
         Write::Mutation(kvs) => {
             let num_rows = kvs.num_rows();
-            let is_small = can_share && num_rows < small_rows;
-            let partition = is_small.then(|| partitions.partition_of(&kvs)).flatten();
-            let size = partition.map(|partition| GroupSize {
-                partition,
-                num_rows,
-                num_bytes: None,
-            });
+            let is_small = can_share && num_rows < UNORDERED_PART_THRESHOLD;
+            let place = OnceCell::new();
+            let size = is_small.then_some(GroupSize { num_rows, place });
             Group::Mutations(smallvec![kvs], size)
         }
         Write::Bulk(part) => Group::Bulk(part),
     };
-    let encoded_len = |mutations: &[KeyValues]| mutations[0].mutation.encoded_len();
+    let place_of = |kvs: &KeyValues| {
+        let partition = partitions.partition_of(kvs)?;
+        Some((partition, kvs.mutation.encoded_len()))
+    };
     let join = move |mut group: Group, mut next: Group| {
-        if let Group::Mutations(mutations, Some(size)) = &mut group
+        if max_joins > 0
+            && let Group::Mutations(mutations, Some(size)) = &mut group
             && let Group::Mutations(next_mutations, Some(next_size)) = &mut next
-            && size.partition == next_size.partition
             && can_join(size.num_rows, next_size.num_rows)
-            && let num_bytes = size.num_bytes.unwrap_or_else(|| encoded_len(mutations))
-                + encoded_len(next_mutations)
-            && num_bytes <= max_shared_bytes
+            && let Some((partition, num_bytes)) =
+                *size.place.get_or_init(|| place_of(&mutations[0]))
+            && let Some((next_partition, next_bytes)) =
+                *next_size.place.get_or_init(|| place_of(&next_mutations[0]))
+            && partition == next_partition
+            && num_bytes + next_bytes <= max_shared_bytes
         {
+            max_joins -= 1;
             mutations.append(next_mutations);
             size.num_rows += next_size.num_rows;
-            size.num_bytes = Some(num_bytes);
+            size.place = OnceCell::from(Some((partition, num_bytes + next_bytes)));
             Ok(group)
         } else {
             Err((group, next))
@@ -2193,7 +2187,10 @@ mod tests {
         max_shared_bytes: usize,
     ) -> Vec<usize> {
         let writes = writes.into_iter().collect();
-        let groups = group_writes(writes, partitions, max_shared_bytes);
+        sizes_of(group_writes(writes, partitions, max_shared_bytes))
+    }
+
+    fn sizes_of(groups: impl Iterator<Item = Group>) -> Vec<usize> {
         let sizes = groups.map(|group| match group {
             Group::Mutations(group, _) => group.len(),
             Group::Bulk(_) => 0,
@@ -2252,6 +2249,13 @@ mod tests {
         assert_eq!(vec![2, 1], sizes(first + second + third - 1));
         assert_eq!(vec![2, 1], sizes(first + second));
         assert_eq!(vec![1, 1, 1], sizes(first + second - 1));
+
+        // Two mutations that are too large together leave the only join to the next one.
+        let mutations = [9, 9, 1, 1].map(|num_rows| mutation(timestamps(num_rows)));
+        let limit = 2 * mutations[0].mutation.encoded_len() - 1;
+        let writes = mutations.map(Write::Mutation);
+        let groups = group_writes_by(writes, &partitions, 1, |_, _| true, limit);
+        assert_eq!(vec![1, 2, 1], sizes_of(groups));
     }
 
     #[test]
