@@ -436,7 +436,7 @@ impl SeriesIndexCache {
 
     /// Checks the scope once per chunk. Large chunks group probes by shard so each
     /// touched shard needs only one read lock.
-    pub fn probe_batch(
+    fn probe_batch(
         &self,
         scope: CacheScope,
         ids: &[MetricSeriesId],
@@ -540,106 +540,12 @@ impl SeriesIndexCache {
         id: MetricSeriesId,
         decision: SeriesWriteDecision,
     ) {
-        let covered = match decision {
-            SeriesWriteDecision::Skip => {
-                self.skip_counter.inc();
-                return;
-            }
-            SeriesWriteDecision::WriteTight => {
-                self.write_tight_counter.inc();
-                false
-            }
-            SeriesWriteDecision::WriteCover => {
-                self.write_cover_counter.inc();
-                true
-            }
-        };
-        if delta.overflowed {
-            return;
+        match decision {
+            SeriesWriteDecision::Skip => self.skip_counter.inc(),
+            SeriesWriteDecision::WriteTight => self.write_tight_counter.inc(),
+            SeriesWriteDecision::WriteCover => self.write_cover_counter.inc(),
         }
-        if !self.reserve_delta(size_of::<MetricSeriesId>()) {
-            delta.overflowed = true;
-            crate::metrics::NARTHEX_SERIES_CACHE_DROPPED_DELTAS.inc();
-            return;
-        }
-        delta
-            .charged
-            .fetch_add(size_of::<MetricSeriesId>(), Ordering::AcqRel);
-        if covered {
-            delta.covered.push(id);
-        } else {
-            delta.tight.push(id);
-        }
-    }
-
-    /// Records a batch of write decisions using one counter update per outcome and
-    /// one atomic pending-budget reservation when the whole batch fits.
-    pub fn record_batch(
-        &self,
-        delta: &mut WrittenSeriesDelta,
-        ids: &[MetricSeriesId],
-        decisions: &[SeriesWriteDecision],
-    ) {
-        debug_assert_eq!(ids.len(), decisions.len());
-        let mut skipped = 0u64;
-        let mut tight_count = 0u64;
-        let mut cover_count = 0u64;
-        for &decision in decisions {
-            match decision {
-                SeriesWriteDecision::Skip => skipped += 1,
-                SeriesWriteDecision::WriteTight => tight_count += 1,
-                SeriesWriteDecision::WriteCover => cover_count += 1,
-            }
-        }
-        if skipped > 0 {
-            self.skip_counter.inc_by(skipped);
-        }
-        if tight_count > 0 {
-            self.write_tight_counter.inc_by(tight_count);
-        }
-        if cover_count > 0 {
-            self.write_cover_counter.inc_by(cover_count);
-        }
-        let non_skip = (tight_count + cover_count) as usize;
-        if non_skip == 0 || delta.overflowed {
-            return;
-        }
-        let total_bytes = non_skip.saturating_mul(size_of::<MetricSeriesId>());
-        if self.reserve_delta(total_bytes) {
-            delta.charged.fetch_add(total_bytes, Ordering::AcqRel);
-            delta.tight.reserve(tight_count as usize);
-            delta.covered.reserve(cover_count as usize);
-            for (&id, &decision) in ids.iter().zip(decisions.iter()) {
-                match decision {
-                    SeriesWriteDecision::Skip => {}
-                    SeriesWriteDecision::WriteTight => delta.tight.push(id),
-                    SeriesWriteDecision::WriteCover => delta.covered.push(id),
-                }
-            }
-            return;
-        }
-        // Batch exceeded remaining budget: fall back per item so entries up to the
-        // exact budget ceiling are still recorded and overflow is counted once.
-        for (&id, &decision) in ids.iter().zip(decisions.iter()) {
-            let covered = match decision {
-                SeriesWriteDecision::Skip => continue,
-                SeriesWriteDecision::WriteTight => false,
-                SeriesWriteDecision::WriteCover => true,
-            };
-            if !self.reserve_delta(size_of::<MetricSeriesId>()) {
-                delta.overflowed = true;
-                crate::metrics::NARTHEX_SERIES_CACHE_DROPPED_DELTAS.inc();
-                return;
-            }
-            delta
-                .charged
-                .fetch_add(size_of::<MetricSeriesId>(), Ordering::AcqRel);
-            if covered {
-                delta.covered.push(id);
-            } else {
-                delta.tight.push(id);
-            }
-        }
+        delta.push_row(id, decision);
     }
 
     /// Applies the rows of a published file.
@@ -964,6 +870,77 @@ impl WrittenSeriesDelta {
         self.charged.load(Ordering::Acquire)
     }
 
+    /// Both single writes and the batch fallback must reserve against the cache
+    /// that releases this delta, even if the caller holds another cache handle.
+    fn push_row(&mut self, id: MetricSeriesId, decision: SeriesWriteDecision) {
+        if self.overflowed {
+            return;
+        }
+        let rows = match decision {
+            SeriesWriteDecision::Skip => return,
+            SeriesWriteDecision::WriteTight => &mut self.tight,
+            SeriesWriteDecision::WriteCover => &mut self.covered,
+        };
+        let bytes = size_of::<MetricSeriesId>();
+        if !self.cache.reserve_delta(bytes) {
+            self.overflowed = true;
+            crate::metrics::NARTHEX_SERIES_CACHE_DROPPED_DELTAS.inc();
+            return;
+        }
+        self.charged.fetch_add(bytes, Ordering::AcqRel);
+        rows.push(id);
+    }
+
+    /// Reserves the whole batch at once when it fits the pending budget.
+    fn record_batch(&mut self, ids: &[MetricSeriesId], decisions: &[SeriesWriteDecision]) {
+        debug_assert_eq!(ids.len(), decisions.len());
+        let rows = ids.iter().zip(decisions);
+        let mut skipped = 0u64;
+        let mut tight_count = 0u64;
+        let mut cover_count = 0u64;
+        for (_, &decision) in rows.clone() {
+            match decision {
+                SeriesWriteDecision::Skip => skipped += 1,
+                SeriesWriteDecision::WriteTight => tight_count += 1,
+                SeriesWriteDecision::WriteCover => cover_count += 1,
+            }
+        }
+        if skipped > 0 {
+            self.cache.skip_counter.inc_by(skipped);
+        }
+        if tight_count > 0 {
+            self.cache.write_tight_counter.inc_by(tight_count);
+        }
+        if cover_count > 0 {
+            self.cache.write_cover_counter.inc_by(cover_count);
+        }
+        let non_skip = (tight_count + cover_count) as usize;
+        if non_skip == 0 || self.overflowed {
+            return;
+        }
+        let total_bytes = non_skip.saturating_mul(size_of::<MetricSeriesId>());
+        if self.cache.reserve_delta(total_bytes) {
+            self.charged.fetch_add(total_bytes, Ordering::AcqRel);
+            self.tight.reserve(tight_count as usize);
+            self.covered.reserve(cover_count as usize);
+            for (&id, &decision) in rows {
+                match decision {
+                    SeriesWriteDecision::Skip => {}
+                    SeriesWriteDecision::WriteTight => self.tight.push(id),
+                    SeriesWriteDecision::WriteCover => self.covered.push(id),
+                }
+            }
+            return;
+        }
+        // A partial batch can still fit. The counters above already include every decision.
+        for (&id, &decision) in rows {
+            self.push_row(id, decision);
+            if self.overflowed {
+                break;
+            }
+        }
+    }
+
     /// Gives the pending budget back; later calls release nothing.
     fn release_pending(&self) {
         let released = self.charged.swap(0, Ordering::AcqRel);
@@ -1050,16 +1027,6 @@ impl SeriesWriteFilter {
         decision: SeriesWriteDecision,
     ) {
         self.cache.record(delta, id, decision);
-    }
-
-    /// Records a batch of written rows with amortized metrics and budget reservation.
-    pub fn record_batch(
-        &self,
-        delta: &mut WrittenSeriesDelta,
-        ids: &[MetricSeriesId],
-        decisions: &[SeriesWriteDecision],
-    ) {
-        self.cache.record_batch(delta, ids, decisions);
     }
 
     /// Whether `range` lies inside the bucket this filter stands for.
@@ -1206,7 +1173,7 @@ impl SeriesSelection {
             }
         }
         if let Some(delta) = self.delta.as_mut() {
-            filter.record_batch(delta, &probe_ids, &probe_out);
+            delta.record_batch(&probe_ids, &probe_out);
         }
         for (idx, maybe_pos) in item_probe_pos.into_iter().enumerate() {
             if let Some(pos) = maybe_pos {
@@ -1808,6 +1775,23 @@ mod tests {
         assert_eq!(cache.pending_bytes(), capacity * per_id);
         drop(delta);
         assert_eq!(cache.pending_bytes(), 0);
+    }
+
+    #[test]
+    fn single_and_batched_writes_charge_the_delta_owner() {
+        let owner = cache();
+        let other = cache();
+        let mut delta = filter(&owner, 0).new_delta();
+        delta.record_batch(
+            &[id(1), id(2)],
+            &[SeriesWriteDecision::WriteTight, SeriesWriteDecision::Skip],
+        );
+        other.record(&mut delta, id(3), SeriesWriteDecision::WriteCover);
+        assert_eq!(owner.pending_bytes(), 2 * size_of::<MetricSeriesId>());
+        assert_eq!(other.pending_bytes(), 0);
+        drop(delta);
+        assert_eq!(owner.pending_bytes(), 0);
+        assert_eq!(other.pending_bytes(), 0);
     }
 
     fn ts(value: i64) -> Timestamp {
