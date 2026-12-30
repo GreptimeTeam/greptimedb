@@ -21,8 +21,8 @@ use crate::object_store_wal::batch::sequence_floor;
 use crate::object_store_wal::catalog::ObjectCatalog;
 
 /// Returns why the observed prefix cannot contain history through `entry_id`.
-/// `history_end` is the sequence above its newest object holding entries, zero
-/// without one, or `None` if it held no object at all.
+/// `history_end` is the sequence floor of the largest entry id on its chain,
+/// zero if the chain holds no entry, or `None` if the prefix held no object.
 /// Local histories started on this instance are handled by the caller.
 pub(crate) fn missing_history(
     catalog: &ObjectCatalog,

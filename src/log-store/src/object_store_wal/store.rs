@@ -196,9 +196,8 @@ pub struct ObjectStoreLogStore {
     /// The storage the prefix is read from, as configured, for messages.
     storage: String,
     ack_mode: AckMode,
-    /// The sequence above the newest object holding entries that recovery
-    /// indexed, zero when it indexed none, or `None` when the prefix held no
-    /// object.
+    /// The sequence floor of the largest entry id that recovery indexed, zero
+    /// when it indexed none, or `None` when the prefix held no object.
     history_end: Option<u64>,
     started_regions: StartedRegions,
     io: Arc<dyn WalObjectIo>,
@@ -626,10 +625,6 @@ impl ObjectStoreLogStore {
             #[cfg(any(test, feature = "testing"))]
             durability_waits: durability_waits_rx,
         }))
-    }
-
-    fn durable_entry_id_of(&self, region_id: RegionId) -> EntryId {
-        durable_entry_id(&self.catalog, region_id)
     }
 
     /// Fences the creates of sealed batches and the deletes of garbage
@@ -1061,8 +1056,8 @@ fn injected_create_failure(io: &dyn WalObjectIo, object_seq: u64) -> Result<PutR
     })
 }
 
-/// Returns the largest entry id of `region_id` in a durable object, or zero
-/// without one.
+/// Returns the largest entry id ever indexed for `region_id`, or zero without
+/// one. An object is indexed once it is durable.
 fn durable_entry_id(catalog: &RwLock<ObjectCatalog>, region_id: RegionId) -> EntryId {
     catalog
         .read()
@@ -1072,8 +1067,8 @@ fn durable_entry_id(catalog: &RwLock<ObjectCatalog>, region_id: RegionId) -> Ent
 }
 
 /// Returns the watermark that a release of `region_id` through `entry_id`
-/// records. In the `enqueued` mode it stops at the durable entry id: a crash
-/// replays an entry that is not durable yet, and hiding it would skip it.
+/// records. In the `enqueued` mode it stops at the durable entry id: a later
+/// entry may still become durable, and a replay must then return it.
 fn release_watermark(
     ack_mode: AckMode,
     catalog: &RwLock<ObjectCatalog>,
@@ -1422,8 +1417,7 @@ impl LogStore for ObjectStoreLogStore {
 
     /// Moves the obsolete watermark of the region up to `entry_id`. In the
     /// `enqueued` acknowledgement mode the watermark never passes the durable
-    /// entry id: an entry that is not durable yet is replayed after a crash,
-    /// and hiding it would skip it.
+    /// entry id, see `release_watermark`.
     ///
     /// Every id the region is assigned from now on is greater than
     /// `entry_id`, whatever watermark is recorded: the sequence of the next
@@ -1549,7 +1543,7 @@ impl LogStore for ObjectStoreLogStore {
     fn latest_entry_id(&self, provider: &Provider) -> Result<EntryId> {
         self.check_terminal()?;
         let region_id = self.region_of(provider)?;
-        Ok(self.durable_entry_id_of(region_id))
+        Ok(durable_entry_id(&self.catalog, region_id))
     }
 
     /// Waits until every entry of the provider's region with an id at or
@@ -1558,7 +1552,7 @@ impl LogStore for ObjectStoreLogStore {
     async fn wait_durable(&self, provider: &Provider, entry_id: EntryId) -> Result<()> {
         self.check_terminal()?;
         let region_id = self.region_of(provider)?;
-        if entry_id <= self.durable_entry_id_of(region_id) {
+        if entry_id <= durable_entry_id(&self.catalog, region_id) {
             return Ok(());
         }
         let (response_tx, response_rx) = oneshot::channel();
@@ -3461,8 +3455,8 @@ impl Actor {
             return Ok(());
         }
         self.raise_sequence_floor(region_id, entry_id)?;
-        // The watermark may stop below `entry_id`. The floor above does not, so
-        // a reopen cannot reuse the ids in between.
+        // The watermark may stop below `entry_id`. The floor does not, so no
+        // later append is assigned an id in between.
         let watermark = release_watermark(self.ack_mode, &self.catalog, region_id, entry_id);
         record_obsolete(&self.catalog, region_id, watermark);
         self.keep_release(Release {
