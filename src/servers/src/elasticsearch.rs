@@ -67,7 +67,7 @@ static ELASTICSEARCH_HEADERS: Lazy<HeaderMap> = Lazy::new(|| {
     ])
 });
 
-// The fake version of Elasticsearch and used for `_version` API.
+// The Elasticsearch version reported by the root (`GET /`) response.
 const ELASTICSEARCH_VERSION: &str = "8.16.0";
 
 /// Fake response for the Elasticsearch root (`GET /`) request, in the shape Elasticsearch
