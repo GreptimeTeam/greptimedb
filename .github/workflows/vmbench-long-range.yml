@@ -35,12 +35,10 @@ on:
         type: boolean
         default: false
       range_preset:
-        description: Long-range query window (fixed dataset per preset)
+        description: Smoke = 1 week, standard = 1 month
         type: choice
-        options:
-        - 1w
-        - 1mo
-        default: 1w
+        options: [smoke, standard]
+        default: standard
         required: true
       compare_greptimedb:
         description: Compare baseline and candidate sequentially on the same host (adds one full GreptimeDB run)
@@ -125,7 +123,7 @@ env:
   BASELINE_GREPTIMEDB_TAG: ${{ inputs.baseline_greptimedb_tag }}
   BENCHMARK_ROOT: ${{ inputs.benchmark_root }}
   EXTENDED_METRICS: ${{ inputs.run_clickhouse || inputs.run_openobserve || inputs.run_m3db }}
-  RANGE_PRESET: ${{ inputs.range_preset }}
+  RANGE_PRESET: ${{ inputs.range_preset == 'standard' && '1mo' || inputs.range_preset == 'smoke' && '1w' || inputs.range_preset }}
   GREPTIMEDB_TAG: ${{ inputs.greptimedb_tag }}
   VICTORIAMETRICS_TAG: ${{ inputs.victoriametrics_tag }}
   PROMETHEUS_TAG: ${{ inputs.prometheus_tag }}
