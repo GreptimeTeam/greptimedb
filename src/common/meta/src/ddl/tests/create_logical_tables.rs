@@ -16,7 +16,6 @@ use std::any::Any;
 use std::assert_matches;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::Poll;
 
 use api::region::RegionResponse;
 use api::v1::meta::Peer;
@@ -1002,6 +1001,15 @@ impl KvBackend for ChunkedTxnBackend {
 
 #[tokio::test]
 async fn test_on_create_metadata_bounds_drains_and_replays_chunks() {
+    check_chunk_failure(false).await;
+}
+
+#[tokio::test]
+async fn test_on_create_metadata_skips_refilled_chunk_on_success_and_failure() {
+    check_chunk_failure(true).await;
+}
+
+async fn check_chunk_failure(simultaneous: bool) {
     common_telemetry::init_default_ut_logging();
     let max_txn_ops = 6;
     let chunk_size = max_txn_ops / 3;
@@ -1052,22 +1060,22 @@ async fn test_on_create_metadata_bounds_drains_and_replays_chunks() {
     let calls_after_window = backend.calls.load(Ordering::SeqCst);
     let completed_after_window = backend.completed.load(Ordering::SeqCst);
 
-    // Only the second chunk fails; the other submitted chunks stay blocked.
+    if simultaneous {
+        // Wake a success first, then the failure, before polling the stream again.
+        gate.add_permits(1);
+    }
     fail_gate.add_permits(1);
     assert!(futures::poll!(&mut future).is_pending());
     assert_eq!(backend.calls.load(Ordering::SeqCst), calls_after_window);
     assert_eq!(
         backend.completed.load(Ordering::SeqCst),
-        completed_after_window + 1
+        completed_after_window + 1 + usize::from(simultaneous)
     );
 
-    gate.add_permits(MAX_CONCURRENT_LOGICAL_TABLE_METADATA_TXN_CHUNKS - 1);
-    let result = loop {
-        match futures::poll!(&mut future) {
-            Poll::Ready(result) => break result,
-            Poll::Pending => tokio::task::yield_now().await,
-        }
-    };
+    // Leave enough permits for a wrongly submitted chunk to fail the assertion
+    // below instead of hanging the test.
+    gate.add_permits(chunk_count);
+    let result = future.as_mut().await;
     let err = result.unwrap_err();
     assert!(err.is_retry_later());
     assert_eq!(backend.calls.load(Ordering::SeqCst), calls_after_window);

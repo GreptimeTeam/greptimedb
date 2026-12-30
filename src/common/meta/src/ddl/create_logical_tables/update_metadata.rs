@@ -151,8 +151,8 @@ type LogicalTableMetadataChunk = Vec<(TableInfo, TableRouteValue)>;
 
 /// Creates metadata for logical table chunks with bounded concurrency.
 ///
-/// Stops scheduling new chunks after a failure, drains transactions that already
-/// started, and returns the failure of the earliest chunk.
+/// Stops starting transactions on the first observed error, drains those already
+/// started, and returns the error of the earliest failed chunk in input order.
 async fn create_logical_tables_metadata_chunks(
     table_metadata_manager: &TableMetadataManagerRef,
     chunks: Vec<LogicalTableMetadataChunk>,
@@ -162,13 +162,16 @@ async fn create_logical_tables_metadata_chunks(
         .map(|(index, chunk)| {
             let stop_scheduling = &stop_scheduling;
             async move {
-                // Chunks buffered before a failure must not start new transactions.
                 if stop_scheduling.load(Ordering::Acquire) {
                     return (index, None);
                 }
                 let result = table_metadata_manager
                     .create_logical_tables_metadata(chunk)
                     .await;
+                if result.is_err() {
+                    // Buffered chunks check this flag on their first poll.
+                    stop_scheduling.store(true, Ordering::Release);
+                }
                 (index, Some(result))
             }
         })
@@ -186,9 +189,6 @@ async fn create_logical_tables_metadata_chunks(
             {
                 earliest_failure = Some((index, err));
             }
-            // Stop scheduling new transactions, but keep draining buffered chunks:
-            // submitted writes may still land after we observed the error.
-            stop_scheduling.store(true, Ordering::Release);
         }
     }
 
