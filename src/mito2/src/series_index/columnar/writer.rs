@@ -17,6 +17,7 @@
 mod merge;
 
 pub(crate) use merge::MergeCursor;
+pub use merge::merge_narthex_keys;
 
 use async_trait::async_trait;
 use bytes::Bytes;

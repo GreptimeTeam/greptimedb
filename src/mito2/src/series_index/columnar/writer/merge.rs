@@ -23,7 +23,7 @@ use smallvec::SmallVec;
 
 use crate::error::Result;
 use crate::series_index::columnar::codec::{Dictionary, DictionaryBuilder};
-use crate::series_index::columnar::reader::{ColumnarReader, MergeBlock};
+use crate::series_index::columnar::reader::{ColumnarReader, MergeBlock, NarthexKeyRow};
 use crate::series_index::columnar::writer::{ColumnarWriter, SeriesBlock, SeriesStats};
 use crate::series_index::columnar::{TimeBounds, invalid};
 use crate::series_index::{DEFAULT_MERGE_FAN_IN, MetricSeriesId};
@@ -46,7 +46,7 @@ impl ColumnarWriter {
         // Reuse the buffer across rows when a wider merge exceeds its inline capacity.
         let mut group = SmallVec::with_capacity(inputs.len());
         while !inputs.is_empty() {
-            minimum_group(&inputs, &mut group);
+            minimum_group(&inputs, &mut group, |input| input.head.id);
             let first = group[0];
             let head = inputs[first].head;
             // Only the input that writes the row needs its key size.
@@ -84,13 +84,70 @@ impl ColumnarWriter {
     }
 }
 
+/// Merge ordered, partition-filtered row streams into distinct canonical sparse keys.
+/// Apply any time or routing predicates to each stream before calling this function.
+/// Equal IDs must have identical labels, including across block boundaries.
+/// The caller controls prefetch and keeps the source files alive until completion.
+pub fn merge_narthex_keys<E>(
+    inputs: Vec<BoxStream<'static, Result<NarthexKeyRow, E>>>,
+) -> BoxStream<'static, Result<Vec<u8>, E>>
+where
+    E: From<crate::error::Error> + Send + 'static,
+{
+    Box::pin(async_stream::try_stream! {
+        let mut cursors = Vec::with_capacity(inputs.len());
+        for mut input in inputs {
+            if let Some(row) = input.try_next().await? {
+                cursors.push((row, input));
+            }
+        }
+        let mut group = SmallVec::with_capacity(cursors.len());
+        while !cursors.is_empty() {
+            minimum_group(&cursors, &mut group, |(row, _)| row.id());
+            let first = group[0];
+            let id = cursors[first].0.id();
+            let key = cursors[first].0.sparse_key().map_err(E::from)?;
+            // Advance the representative last so its labels remain available
+            // while checking all equal IDs, even across consecutive blocks.
+            for &index in group.iter().rev() {
+                if index != first && !cursors[first].0.labels().eq(cursors[index].0.labels()) {
+                    Err(E::from(invalid("conflicting labels for the same series ID")))?;
+                }
+                loop {
+                    let Some(next) = cursors[index].1.try_next().await? else {
+                        drop(cursors.swap_remove(index));
+                        break;
+                    };
+                    match next.id().cmp(&id) {
+                        Ordering::Less => Err(E::from(invalid("unordered series index")))?,
+                        Ordering::Equal => {
+                            if !cursors[first].0.labels().eq(next.labels()) {
+                                Err(E::from(invalid("conflicting labels for the same series ID")))?;
+                            }
+                        }
+                        Ordering::Greater => {
+                            cursors[index].0 = next;
+                            break;
+                        }
+                    }
+                }
+            }
+            yield key;
+        }
+    })
+}
+
 /// Finds all equal minimum heads in one pass without putting dictionary references in a heap.
-fn minimum_group(inputs: &[MergeCursor], group: &mut SmallVec<[usize; DEFAULT_MERGE_FAN_IN]>) {
+fn minimum_group<T>(
+    inputs: &[T],
+    group: &mut SmallVec<[usize; DEFAULT_MERGE_FAN_IN]>,
+    id: impl Fn(&T) -> MetricSeriesId,
+) {
     group.clear();
     group.push(0);
     for (index, input) in inputs.iter().enumerate().skip(1) {
         let best = &inputs[group[0]];
-        match input.head.id.cmp(&best.head.id) {
+        match id(input).cmp(&id(best)) {
             Ordering::Less => group.clear(),
             Ordering::Equal => (),
             Ordering::Greater => continue,

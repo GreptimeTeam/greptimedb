@@ -430,6 +430,12 @@ async fn full_key_reader_reconstructs_sparse_keys_and_counts() {
     let reader = super::reader::ColumnarReader::open(store, handle, &region_dir())
         .await
         .unwrap();
+    let rows = || reader.read_key_rows(self::entry().time_range, None);
+    let merged = crate::access_layer::merge_narthex_keys(vec![rows(), rows()])
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(merged, keys);
     let mut stream = reader.read_full_keys(self::entry().time_range);
     drop(reader);
     for (i, key) in keys.iter().enumerate() {

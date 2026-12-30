@@ -512,6 +512,46 @@ impl MergeBlock {
     }
 }
 
+/// A series row that keeps its decoded columnar block alive until consumed.
+/// Filter by identity and time before merging to avoid encoding rejected keys.
+pub struct NarthexKeyRow {
+    block: Arc<MergeBlock>,
+    row: usize,
+}
+
+impl NarthexKeyRow {
+    /// Metric identity in the source index.
+    pub fn id(&self) -> MetricSeriesId {
+        MetricSeriesId {
+            table_id: self.block.table_id,
+            tsid: self.block.tsids[self.row],
+        }
+    }
+
+    /// Inclusive bounds, with the file range as fallback for version 1.
+    pub fn time_range(&self) -> FileTimeRange {
+        self.block.time_range(self.row)
+    }
+
+    /// Whether a prefetch batch can retain both rows without pinning another block.
+    pub fn shares_block(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.block, &other.block)
+    }
+
+    /// Estimated sparse key bytes for sizing prefetch batches.
+    pub fn key_size(&self) -> usize {
+        mito_codec::row_converter::sparse::sparse_key_size(self.block.label_lens(self.row)).0
+    }
+
+    pub(crate) fn labels(&self) -> impl Iterator<Item = (u32, &str)> {
+        self.block.labels(self.row)
+    }
+
+    pub(crate) fn sparse_key(&self) -> Result<Vec<u8>> {
+        self.block.sparse_key(self.row)
+    }
+}
+
 impl ColumnarReader {
     /// Streams exact sparse keys for consumers that also merge encoded sample keys.
     pub(crate) fn read_full_keys(
@@ -527,6 +567,53 @@ impl ColumnarReader {
         file_range: FileTimeRange,
         partition: Option<crate::sst::file::PartitionExprRef>,
     ) -> BoxStream<'static, Result<(ExactSeriesKey, u64, Timestamp, Timestamp)>> {
+        let mut blocks = self.partition_blocks(file_range, partition);
+        Box::pin(async_stream::try_stream! {
+            let codec = SparsePrimaryKeyCodec::schemaless();
+            let mut offsets = SparseOffsetsCache::new();
+            let mut encoded = Vec::new();
+            while let Some((block, mask)) = blocks.try_next().await? {
+                for (row, &tsid) in block.tsids.iter().enumerate() {
+                    if mask.as_ref().is_some_and(|mask| mask.is_null(row) || !mask.value(row)) {
+                        continue;
+                    }
+                    let (min, max) = block.time_range(row);
+                    encoded.clear();
+                    codec.encode_internal(block.table_id, tsid, &mut encoded)
+                        .map_err(|error| invalid(error.to_string()))?;
+                    let labels = block.labels(row).map(|(id, label)| (id, ValueRef::String(label)));
+                    codec.encode_to_vec(labels, &mut encoded)
+                        .map_err(|error| invalid(error.to_string()))?;
+                    yield (ExactSeriesKey::from_sparse_key(&encoded, &mut offsets)?, block.counts[row], min, max);
+                }
+            }
+        })
+    }
+
+    pub(crate) fn read_key_rows(
+        &self,
+        file_range: FileTimeRange,
+        partition: Option<crate::sst::file::PartitionExprRef>,
+    ) -> BoxStream<'static, Result<NarthexKeyRow>> {
+        let mut blocks = self.partition_blocks(file_range, partition);
+        Box::pin(async_stream::try_stream! {
+            while let Some((block, mask)) = blocks.try_next().await? {
+                let block = Arc::new(block);
+                for row in 0..block.tsids.len() {
+                    if mask.as_ref().is_some_and(|mask| mask.is_null(row) || !mask.value(row)) {
+                        continue;
+                    }
+                    yield NarthexKeyRow { block: block.clone(), row };
+                }
+            }
+        })
+    }
+
+    fn partition_blocks(
+        &self,
+        file_range: FileTimeRange,
+        partition: Option<crate::sst::file::PartitionExprRef>,
+    ) -> BoxStream<'static, Result<(MergeBlock, Option<BooleanArray>)>> {
         let schema = self.schema.clone();
         let mut blocks = self.read_merge_blocks(file_range);
         Box::pin(async_stream::try_stream! {
@@ -540,9 +627,6 @@ impl ColumnarReader {
                 let expr = rule.try_as_physical_expr(&schema).map_err(|e| invalid(e.to_string()))?;
                 Ok::<_, crate::error::Error>((schema, expr))
             }).transpose()?;
-            let codec = SparsePrimaryKeyCodec::schemaless();
-            let mut offsets = SparseOffsetsCache::new();
-            let mut encoded = Vec::new();
             while let Some(block) = blocks.try_next().await? {
                 let mask = if let Some((schema, expr)) = &filter {
                     let batch = block.partition_batch(schema)?;
@@ -551,19 +635,7 @@ impl ColumnarReader {
                 } else { None };
                 let mask = mask.as_ref().map(|array| array.as_any().downcast_ref::<BooleanArray>()
                     .ok_or_else(|| invalid("expected boolean series partition filter"))).transpose()?;
-                for (row, &tsid) in block.tsids.iter().enumerate() {
-                    if mask.is_some_and(|mask| mask.is_null(row) || !mask.value(row)) {
-                        continue;
-                    }
-                    let (min, max) = block.time_range(row);
-                    encoded.clear();
-                    codec.encode_internal(block.table_id, tsid, &mut encoded)
-                        .map_err(|error| invalid(error.to_string()))?;
-                    let labels = block.labels(row).map(|(id, label)| (id, ValueRef::String(label)));
-                    codec.encode_to_vec(labels, &mut encoded)
-                        .map_err(|error| invalid(error.to_string()))?;
-                    yield (ExactSeriesKey::from_sparse_key(&encoded, &mut offsets)?, block.counts[row], min, max);
-                }
+                yield (block, mask.cloned());
             }
         })
     }

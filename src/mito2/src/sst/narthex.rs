@@ -1462,6 +1462,18 @@ pub(crate) async fn abort_narthex_write(
     error
 }
 
+async fn open_key_reader(
+    store: ObjectStore,
+    region_dir: &str,
+    file: FileMeta,
+    metadata: RegionMetadataRef,
+) -> Result<ColumnarReader> {
+    let handle = FileHandle::new(file, Arc::new(crate::sst::file_purger::NoopFilePurger));
+    let mut reader = ColumnarReader::open_cached(store, handle, region_dir, None).await?;
+    reader.adapt_tags(&metadata)?;
+    Ok(reader)
+}
+
 /// Streams sparse keys from a single immutable series index in metric ID order.
 /// The caller keeps the parts alive and supplies the creating region's directory.
 /// Apply the target region's tag partition when reading shared files.
@@ -1487,14 +1499,26 @@ pub async fn read_narthex_keys_with_bounds(
 ) -> Result<futures::stream::BoxStream<'static, Result<(Vec<u8>, crate::sst::file::FileTimeRange)>>>
 {
     let bounds = file.time_range;
-    let handle = FileHandle::new(file, Arc::new(crate::sst::file_purger::NoopFilePurger));
-    let mut reader = ColumnarReader::open_cached(store, handle, region_dir, None).await?;
-    reader.adapt_tags(&metadata)?;
+    let reader = open_key_reader(store, region_dir, file, metadata).await?;
     Ok(Box::pin(
         reader
             .read_partition_keys(bounds, partition)
             .map_ok(|(key, _, min, max)| (key.bytes().to_vec(), (min, max))),
     ))
+}
+
+/// Reads partition-filtered rows for [`crate::access_layer::merge_narthex_keys`].
+/// The caller pins immutable parts and supplies the creating region's directory.
+pub async fn read_narthex_key_rows(
+    store: ObjectStore,
+    region_dir: &str,
+    file: FileMeta,
+    metadata: RegionMetadataRef,
+    partition: Option<crate::sst::file::PartitionExprRef>,
+) -> Result<futures::stream::BoxStream<'static, Result<crate::access_layer::NarthexKeyRow>>> {
+    let bounds = file.time_range;
+    let reader = open_key_reader(store, region_dir, file, metadata).await?;
+    Ok(reader.read_key_rows(bounds, partition))
 }
 
 /// Reads raw rows for strictly increasing IDs from one immutable samples file.
