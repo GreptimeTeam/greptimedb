@@ -1138,14 +1138,11 @@ async fn resolve_sql_database(
             Ok(false)
         }
         Ok(false) => Ok(false),
-        Err(error) => Err(ErrorResponse::from_error_message(
-            StatusCode::Internal,
-            format!(
-                "Error checking database: {}, {}",
-                build_db_string(&catalog, DEFAULT_SCHEMA_NAME),
-                error.output_msg(),
-            ),
-        )),
+        Err(error) => {
+            let (code, message) =
+                schema_check_error(&build_db_string(&catalog, DEFAULT_SCHEMA_NAME), error);
+            Err(ErrorResponse::from_error_message(code, message))
+        }
     }
 }
 
@@ -1162,15 +1159,17 @@ async fn validate_schema(
             StatusCode::DatabaseNotFound,
             format!("Database not found: {}", query_ctx.get_db_string()),
         )),
-        Err(e) => Some((
-            StatusCode::Internal,
-            format!(
-                "Error checking database: {}, {}",
-                query_ctx.get_db_string(),
-                e.output_msg(),
-            ),
-        )),
+        Err(error) => Some(schema_check_error(&query_ctx.get_db_string(), error)),
     }
+}
+
+fn schema_check_error(db: &str, error: servers_api::error::Error) -> (StatusCode, String) {
+    // A catalog lookup can fail with a remote message containing backend addresses.
+    log_error_if_necessary(&error);
+    (
+        error.status_code(),
+        format!("Error checking database: {db}"),
+    )
 }
 
 pub async fn index() -> axum::response::Html<String> {
@@ -1418,6 +1417,10 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn test_sql_and_logical_ddl_decoupled_schema_admission() {
         use axum::http::{Request, StatusCode as HttpStatusCode};
+        use common_error::{
+            GREPTIME_DB_HEADER_ERROR_CODE, GREPTIME_DB_HEADER_ERROR_MSG,
+            GREPTIME_DB_HEADER_ERROR_RETRY_HINT,
+        };
         use tower::ServiceExt;
 
         struct AnalyticsOnlyProvider {
@@ -1465,7 +1468,7 @@ pub(crate) mod tests {
 
         struct CapturingSqlHandler {
             seen_schemas: Mutex<Vec<String>>,
-            public_exists: Result<bool>,
+            public_exists: Result<bool, &'static str>,
         }
 
         #[async_trait]
@@ -1515,13 +1518,8 @@ pub(crate) mod tests {
 
             async fn is_valid_schema(&self, _: &str, schema: &str) -> Result<bool> {
                 if schema == "public" {
-                    match &self.public_exists {
-                        Ok(exists) => Ok(*exists),
-                        Err(_) => crate::error::UnexpectedResultSnafu {
-                            reason: "catalog check failed",
-                        }
-                        .fail(),
-                    }
+                    self.public_exists
+                        .map_err(|reason| crate::error::UnexpectedResultSnafu { reason }.build())
                 } else {
                     Ok(true)
                 }
@@ -1656,23 +1654,40 @@ pub(crate) mod tests {
 
         let failing_catalog_handler = Arc::new(CapturingSqlHandler {
             seen_schemas: Mutex::new(Vec::new()),
-            public_exists: crate::error::UnexpectedResultSnafu {
-                reason: "catalog check failed",
-            }
-            .fail(),
+            public_exists: Err("catalog check failed at meta.example.invalid:3002"),
         });
-        let resp = build_app(None, failing_catalog_handler.clone())
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/v1/sql")
-                    .header("content-type", "application/x-www-form-urlencoded")
-                    .body(axum::body::Body::from("sql=SHOW+DATABASES"))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(HttpStatusCode::INTERNAL_SERVER_ERROR, resp.status());
+        for uri in ["/v1/sql", "/v1/sql?db=public"] {
+            let resp = build_app(None, failing_catalog_handler.clone())
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("content-type", "application/x-www-form-urlencoded")
+                        .body(axum::body::Body::from("sql=SHOW+DATABASES"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(HttpStatusCode::INTERNAL_SERVER_ERROR, resp.status());
+            let (parts, body) = resp.into_parts();
+            let headers = parts.headers;
+            let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["code"], StatusCode::Unexpected as u32);
+            assert_eq!(body["error"], "Error checking database: public");
+            assert_eq!(headers[GREPTIME_DB_HEADER_ERROR_CODE], "1002");
+            assert_eq!(
+                headers[GREPTIME_DB_HEADER_ERROR_RETRY_HINT],
+                "non_retryable"
+            );
+            assert_eq!(
+                headers[GREPTIME_DB_HEADER_ERROR_MSG],
+                format!(
+                    "error: Error checking database: public, execution_time_ms: {}",
+                    body["execution_time_ms"]
+                )
+            );
+        }
         assert!(
             failing_catalog_handler
                 .seen_schemas

@@ -537,8 +537,10 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Failed to get kv cache, err: {}", err_msg))]
-    GetKvCache { err_msg: String },
+    // Keep the backend error for diagnostics without putting its message in the
+    // public error chain. GetCache uses the same boundary for shared lookups.
+    #[snafu(display("Failed to read cached metadata"))]
+    GetKvCache { error: Arc<Error> },
 
     #[snafu(display("Get null from cache, key: {}", key))]
     CacheNotGet {
@@ -807,8 +809,8 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Failed to get cache"))]
-    GetCache { source: Arc<Error> },
+    #[snafu(display("Failed to read cached metadata"))]
+    GetCache { error: Arc<Error> },
 
     #[cfg(feature = "pg_kvbackend")]
     #[snafu(display("Failed to execute via Postgres, sql: {}", sql))]
@@ -1324,7 +1326,6 @@ impl ErrorExt for Error {
             | ConnectEtcd { .. }
             | MoveValues { .. }
             | TombstoneTargetAlreadyExists { .. }
-            | GetCache { .. }
             | SerializeToJson { .. }
             | DeserializeFromJson { .. }
             | ElectionNoLeader { .. }
@@ -1397,7 +1398,8 @@ impl ErrorExt for Error {
             | DeserializeFlexbuffers { .. }
             | ConvertTimeRanges { .. } => StatusCode::Unexpected,
 
-            GetKvCache { .. } | CacheNotGet { .. } => StatusCode::Internal,
+            GetCache { error } | GetKvCache { error } => error.status_code(),
+            CacheNotGet { .. } => StatusCode::Internal,
 
             SchemaAlreadyExists { .. } => StatusCode::DatabaseAlreadyExists,
 
@@ -1537,7 +1539,7 @@ impl ErrorExt for Error {
             Table { source, .. } => source.retry_hint(),
             ConvertAlterTableRequest { source, .. } => source.retry_hint(),
             ConvertColumnDef { source, .. } => source.retry_hint(),
-            GetCache { source, .. } => source.retry_hint(),
+            GetCache { error } => error.retry_hint(),
             #[cfg(feature = "pg_kvbackend")]
             PostgresExecution { error, .. } | PostgresTransaction { error, .. } => {
                 retry_hint_from_postgres_error(error)
@@ -1698,11 +1700,37 @@ mod retry_hint_tests {
     }
 
     #[test]
-    fn test_get_cache_forwards_retry_hint() {
-        let source = Arc::new(Error::retry_later(MockError::new(StatusCode::Internal)));
-        let err = Error::GetCache { source };
+    fn test_cache_errors_preserve_status_and_retry_policy() {
+        use common_error::ext::PlainError;
 
-        assert_eq!(err.retry_hint(), RetryHint::Retryable);
+        for code in [
+            StatusCode::StorageUnavailable,
+            StatusCode::DeadlineExceeded,
+            StatusCode::InvalidArguments,
+            StatusCode::Internal,
+            StatusCode::Unknown,
+        ] {
+            let error = Arc::new(Error::retry_later(PlainError::new(
+                "private backend address".into(),
+                code,
+            )));
+            let cache = Error::GetCache {
+                error: error.clone(),
+            };
+            let kv = Error::GetKvCache { error };
+            assert_eq!(cache.retry_hint(), RetryHint::Retryable);
+            assert_eq!(kv.retry_hint(), RetryHint::NonRetryable);
+            for err in [cache, kv] {
+                assert_eq!(err.status_code(), code);
+                let expected = match code {
+                    StatusCode::Internal => "Internal error: 1003",
+                    StatusCode::Unknown => "Internal error: 1000",
+                    _ => "Failed to read cached metadata",
+                };
+                assert_eq!(err.output_msg(), expected);
+                assert!(format!("{err:?}").contains("private backend address"));
+            }
+        }
     }
 
     #[cfg(any(feature = "pg_kvbackend", feature = "mysql_kvbackend"))]
