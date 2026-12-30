@@ -196,7 +196,8 @@ impl PathIndexBuilder {
         let remainder = remainder_root(root)?;
         let metadata = remainder.column_by_name("metadata")?.as_ref();
         let value = remainder.column_by_name("value")?.as_ref();
-        let mut cache = EdgeCache([None; 64]);
+        let mut cache = EdgeCache([None; EDGE_CACHE_SLOTS]);
+        let mut dictionaries = scan::MetadataCache::default();
         for row in rows {
             if !root.is_null(row) && !remainder.is_null(row) {
                 scan::scan(
@@ -204,6 +205,7 @@ impl PathIndexBuilder {
                     binary_value(value, row)?,
                     &mut self.builder,
                     &mut cache,
+                    &mut dictionaries,
                 )?;
             }
             self.builder.finish_row().then_some(())?;
@@ -250,10 +252,13 @@ impl PathIndexBuilder {
     }
 }
 
+const EDGE_CACHE_BITS: u32 = 6;
+const EDGE_CACHE_SLOTS: usize = 1 << EDGE_CACHE_BITS;
+
 /// Direct-mapped hints for edges already registered in this batch. Dictionary
 /// ids are local to a Variant and only select a slot: the name, parent and
 /// segment must all match before we can skip registration.
-struct EdgeCache<'a>([Option<SeenEdge<'a>>; 64]);
+struct EdgeCache<'a>([Option<SeenEdge<'a>>; EDGE_CACHE_SLOTS]);
 
 #[derive(Clone, Copy)]
 struct SeenEdge<'a> {
@@ -272,7 +277,7 @@ impl<'a> EdgeCache<'a> {
         name: &'a str,
     ) -> Option<u32> {
         let segment = builder.current_segment()?;
-        let slot = &mut self.0[(id ^ parent as usize) % 64];
+        let slot = &mut self.0[edge_slot(parent, id)];
         if let Some(hit) = slot
             && hit.parent == parent
             && hit.segment == segment
@@ -289,6 +294,18 @@ impl<'a> EdgeCache<'a> {
         });
         Some(node)
     }
+}
+
+/// Selects the [`EdgeCache`] slot of one field edge.
+///
+/// Dictionary ids and parent node ids both start at zero and grow sequentially,
+/// so `id ^ parent` maps common pairs such as the root's second field and the
+/// first field of node one to the same slot. Hashing the two halves together
+/// disperses them; the cache still verifies the full key on every hit.
+fn edge_slot(parent: u32, id: usize) -> usize {
+    let key = (u64::from(parent) << 32) | u64::from(id as u32);
+    let mixed = key.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (mixed >> (64 - EDGE_CACHE_BITS)) as usize
 }
 
 /// The encoded-term reference the tests compare a written blob against; the writer
@@ -596,7 +613,7 @@ mod tests {
         StructArray::new(vec![field].into(), vec![Arc::new(variant)], None)
     }
 
-    fn root_from_parts(metadata: &[u8], value: &[u8]) -> StructArray {
+    fn root_from_rows(rows: &[(&[u8], &[u8])]) -> StructArray {
         let fields = arrow_schema::Fields::from(vec![
             Arc::new(arrow_schema::Field::new(
                 "metadata",
@@ -609,11 +626,18 @@ mod tests {
                 false,
             )),
         ]);
+        let metadata: Vec<Option<&[u8]>> =
+            rows.iter().map(|(metadata, _)| Some(*metadata)).collect();
+        let value: Vec<Option<&[u8]>> = rows.iter().map(|(_, value)| Some(*value)).collect();
         let columns: Vec<ArrayRef> = vec![
-            Arc::new(BinaryViewArray::from(vec![Some(metadata)])),
-            Arc::new(BinaryViewArray::from(vec![Some(value)])),
+            Arc::new(BinaryViewArray::from(metadata)),
+            Arc::new(BinaryViewArray::from(value)),
         ];
         root_from_variant(StructArray::new(fields, columns, None))
+    }
+
+    fn root_from_parts(metadata: &[u8], value: &[u8]) -> StructArray {
+        root_from_rows(&[(metadata, value)])
     }
 
     fn get(path: &str) -> Expr {
@@ -954,6 +978,84 @@ mod tests {
         assert!(has(&[Field("z"), Field("y")], 2));
         assert!(!has(&[Field("a"), Field("x"), ArrayElement], 3));
         assert!(has(&[Field("a"), Field("x"), ArrayElement, Field("k")], 4));
+    }
+
+    #[test]
+    fn batch_reuses_only_equal_validated_dictionaries() {
+        // Both dictionaries store field id 0 under a different name: equal
+        // bytes within a pair should reuse the validated dictionary, while a
+        // dictionary switch must resolve the new name rather than reuse the old.
+        const A: &[u8] = &[0x01, 0x01, 0x00, 0x01, b'a'];
+        const B: &[u8] = &[0x01, 0x01, 0x00, 0x01, b'b'];
+        // An object with one field id 0 whose value is Variant null.
+        const VALUE: &[u8] = &[0x02, 0x01, 0x00, 0x00, 0x01, 0x00];
+
+        let data = root_from_rows(&[(A, VALUE), (A, VALUE), (B, VALUE), (B, VALUE)]);
+        let mut builder = PathIndexBuilder::new(3, 1, None).unwrap();
+        builder.push_rows(&data, 0..4).unwrap();
+        let blob = builder.finish().unwrap();
+        let directory = Directory::parse(&blob, 3, 4).unwrap();
+        assert_eq!(
+            directory.lookup(&[Edge::Field("a")]).unwrap(),
+            std::iter::once(0..2).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            directory.lookup(&[Edge::Field("b")]).unwrap(),
+            std::iter::once(2..4).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn malformed_metadata_is_rejected_with_a_cached_dictionary() {
+        const VALID: &[u8] = &[0x01, 0x01, 0x00, 0x01, b'a'];
+        // An object with one field id 0 whose value is Variant null.
+        const VALUE: &[u8] = &[0x02, 0x01, 0x00, 0x00, 0x01, 0x00];
+        let malformed: [&[u8]; 4] = [
+            // Unsupported metadata version.
+            &[0xff],
+            // Missing the final offset and the string bytes.
+            &[0x01, 0x01, 0x00],
+            // Shallow parsing accepts the offsets, but full validation
+            // rejects the non-UTF-8 dictionary entry.
+            &[0x01, 0x01, 0x00, 0x01, 0xff],
+            // Offsets are not strictly increasing.
+            &[0x01, 0x02, 0x00, 0x01, 0x01, b'a', b'b'],
+        ];
+        for metadata in malformed {
+            // A malformed row after a valid cached dictionary still fails.
+            let data = root_from_rows(&[(VALID, VALUE), (metadata, VALUE)]);
+            let mut builder = PathIndexBuilder::new(3, 1, None).unwrap();
+            assert!(builder.push_rows(&data, 0..2).is_none(), "{metadata:?}");
+            // A malformed first row never reaches the cache.
+            let data = root_from_rows(&[(metadata, VALUE)]);
+            let mut builder = PathIndexBuilder::new(3, 1, None).unwrap();
+            assert!(builder.push_rows(&data, 0..1).is_none(), "{metadata:?}");
+        }
+    }
+
+    #[test]
+    fn edge_cache_slots_disperse_parent_and_field_ids() {
+        // These pairs shared a slot under `id ^ parent`.
+        assert_ne!(edge_slot(0, 1), edge_slot(1, 0));
+        assert_ne!(edge_slot(0, 0), edge_slot(1, 1));
+        let slots = (0..8u32)
+            .flat_map(|parent| (0..8usize).map(move |id| edge_slot(parent, id)))
+            .collect::<HashSet<_>>();
+        assert!(slots.len() >= 24, "{}", slots.len());
+    }
+
+    #[test]
+    fn edge_cache_checks_full_key_under_slot_reuse() {
+        let mut builder = Builder::new(3, 1, usize::MAX).unwrap();
+        let mut cache = EdgeCache([None; EDGE_CACHE_SLOTS]);
+        let root_a = cache.field(&mut builder, 0, 1, "a").unwrap();
+        let nested_b = cache.field(&mut builder, root_a, 0, "b").unwrap();
+        assert_ne!(root_a, nested_b);
+        // Same parent and id, different name, must not hit the cached "a".
+        let root_c = cache.field(&mut builder, 0, 1, "c").unwrap();
+        assert_ne!(root_c, root_a);
+        assert_eq!(cache.field(&mut builder, 0, 1, "a").unwrap(), root_a);
+        assert_eq!(cache.field(&mut builder, root_a, 0, "b").unwrap(), nested_b);
     }
 
     #[test]
