@@ -379,6 +379,39 @@ impl RangeResultCache {
         self.drain_cleanup(&mut state);
     }
 
+    /// Replay only a published static result. A dynamic reader must never own a
+    /// shared load: its SST reader can discard rows needed by other queries.
+    pub(crate) fn read_only(
+        &self,
+        key: &RangeScanCacheKey,
+        files: &[FileHandle],
+        metrics: &dyn RangeCacheMetricsReport,
+    ) -> Option<(BoxedRecordBatchStream, usize)> {
+        let lookup = {
+            let mut state = self.state.lock().unwrap();
+            self.drain_cleanup(&mut state);
+            self.lookup(key, files)
+        };
+        let Some(RangeCacheLookup::Hit(value)) = lookup else {
+            metrics.inc_range_cache_miss();
+            return None;
+        };
+        metrics.inc_range_cache_hit();
+        let batch_size = value.value().estimated_batch_size;
+        Some((cached_flat_range_stream(value), batch_size))
+    }
+
+    // Called under the coordinator lock to serialize lookup with SST retirement.
+    fn lookup(&self, key: &RangeScanCacheKey, files: &[FileHandle]) -> Option<RangeCacheLookup> {
+        if files.iter().any(FileHandle::is_deleted) {
+            RANGE_CACHE_WORKER_EVENTS
+                .with_label_values(&["bypass_retired"])
+                .inc();
+            return Some(RangeCacheLookup::Bypass);
+        }
+        crate::cache::update_hit_miss(self.get_for_delivery(key), RANGE_RESULT_TYPE)
+    }
+
     /// Looks up a retained result or registers one reader-owned streaming scan.
     fn get_or_register(
         self: &Arc<Self>,
@@ -387,15 +420,7 @@ impl RangeResultCache {
     ) -> RangeCacheLookup {
         let mut state = self.state.lock().unwrap();
         self.drain_cleanup(&mut state);
-        if files.iter().any(FileHandle::is_deleted) {
-            RANGE_CACHE_WORKER_EVENTS
-                .with_label_values(&["bypass_retired"])
-                .inc();
-            return RangeCacheLookup::Bypass;
-        }
-        if let Some(lookup) =
-            crate::cache::update_hit_miss(self.get_for_delivery(&key), RANGE_RESULT_TYPE)
-        {
+        if let Some(lookup) = self.lookup(&key, &files) {
             return lookup;
         }
         if let Some(load) = state

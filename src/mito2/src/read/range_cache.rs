@@ -242,12 +242,6 @@ impl RangeScanCacheKey {
 pub(crate) fn may_cache_range_results(stream_ctx: &StreamContext) -> bool {
     stream_ctx.input.cache_strategy.has_range_result_cache()
         && stream_ctx.input.scan_fingerprint().is_some()
-        // Dyn filters can change at runtime, so we can't cache when they're present.
-        && !stream_ctx
-            .input
-            .predicate_group()
-            .predicate_without_region()
-            .is_some_and(|p| !p.dyn_filters().is_empty())
 }
 
 /// Builds a cache key for the given partition range if it is eligible for caching.
@@ -345,11 +339,31 @@ impl CachedRangeReader<'_> {
         let Some(key) = self.key else {
             return build().await;
         };
-        let files = self.stream_ctx.ranges[self.part_range.identifier]
+        let files: Vec<_> = self.stream_ctx.ranges[self.part_range.identifier]
             .row_group_indices
             .iter()
             .map(|index| self.stream_ctx.input.file_from_index(*index).clone())
             .collect();
+        // Scanner filters are pruning hints. For DataFusion pushdown, RegionScanExec
+        // still checks the live filter on output batches after projection and deduplication.
+        if self
+            .stream_ctx
+            .input
+            .predicate_group()
+            .predicate_without_region()
+            .is_some_and(|p| !p.dyn_filters().is_empty())
+        {
+            if let Some(cache) = self.stream_ctx.input.cache_strategy.range_result_cache()
+                && let Some(hit) = cache.read_only(
+                    &key,
+                    &files,
+                    self.metrics.range_cache_metrics_reporter().as_ref(),
+                )
+            {
+                return Ok(hit);
+            }
+            return build().await;
+        }
         load_shared_range(
             &self.stream_ctx.input.cache_strategy,
             key,
@@ -1621,6 +1635,37 @@ mod tests {
         };
         let strategy = CacheStrategy::EnableAll(manager.clone());
         strategy.range_result_cache().unwrap().generation()
+    }
+
+    #[tokio::test]
+    async fn dynamic_scan_reuses_static_ranges_without_publishing_misses() {
+        use datafusion::physical_plan::expressions::{
+            DynamicFilterPhysicalExpr, lit as physical_lit,
+        };
+
+        let env = SchedulerEnv::new().await;
+        let (context, ranges) = new_file_scan(&env, 0, ScanReadPolicy::Default).await;
+        let predicates = context.input.predicate_group();
+        let filter = Arc::new(DynamicFilterPhysicalExpr::new(vec![], physical_lit(false)));
+        predicates.add_dyn_filters(vec![filter.clone()]);
+        let generation = range_cache_generation(&context);
+        let cold = scan_file_ranges(&context, &ranges).await;
+        assert_eq!(0, cold.cache_hits);
+        assert_eq!(generation, range_cache_generation(&context));
+
+        predicates.clear_dyn_filters();
+        assert_eq!(4, scan_file_ranges(&context, &ranges).await.rows);
+        for range in &ranges {
+            let key = build_range_cache_key(&context, range, None).unwrap();
+            wait_cached(&context.input.cache_strategy, &key).await;
+        }
+        filter.update(physical_lit(true)).unwrap();
+        predicates.add_dyn_filters(vec![filter]);
+        let warm = scan_file_ranges(&context, &ranges).await;
+        assert_eq!(2, warm.cache_hits);
+        assert_eq!(0, warm.builder_misses);
+        // At this layer the full static batches precede the live output filter.
+        assert_eq!(4, warm.rows);
     }
 
     #[tokio::test]
