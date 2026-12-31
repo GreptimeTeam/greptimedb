@@ -239,7 +239,7 @@ async fn test_publish_original_output_after_add_column() {
         append_mode: Some(base.current_version.options.append_mode),
     };
     base.region_ctx
-        .manifest_manager
+        .manifest_lock_for_test()
         .write()
         .await
         .update(
@@ -277,7 +277,7 @@ async fn test_unguarded_hook_and_leader_policy() {
     let (unit, state) = submission(&base, &input, 1);
     assert!(
         base.region_ctx
-            .state_control
+            .state_control_for_test()
             .set_role(RegionRole::Follower)
             .is_some()
     );
@@ -498,7 +498,7 @@ async fn test_revalidate_after_hook_without_truncate_marker(
     let expected = {
         let mut manager = base
             .region_ctx
-            .manifest_manager
+            .manifest_lock_for_test()
             .try_write()
             .expect("SST hook must not hold the manifest lock");
         manager

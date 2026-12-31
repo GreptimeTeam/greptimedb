@@ -232,11 +232,7 @@ impl RemoteUnitScheduler {
     /// include it; reloading the region from the manifest restores that state
     /// instead of trusting a failed callback.
     async fn fence_claimed_publication(&self) {
-        let mut manager = self.region.region_ctx.manifest_manager.write().await;
-        self.region
-            .region_ctx
-            .fence_for_reload(&mut manager, self.region.region_id)
-            .await;
+        self.region.region_ctx.fence_for_reload().await;
     }
 
     fn build_job(&self, unit: &CompactionUnit, permit: RemotePublication) -> RemoteJob {
@@ -461,7 +457,7 @@ mod tests {
             "unexpected terminal notification"
         );
         assert!(
-            !late.region_ctx.state_control.is_reload_pending(),
+            !late.region_ctx.state_control_for_test().is_reload_pending(),
             "a submission without a claim must not fence"
         );
         let output = MergeOutput {
@@ -660,7 +656,12 @@ mod tests {
         assert!(
             matches!(err.as_ref(), Error::RemoteCompaction { reason, .. } if reason.contains("notifier dropped"))
         );
-        assert!(region.region_ctx.state_control.is_reload_pending());
+        assert!(
+            region
+                .region_ctx
+                .state_control_for_test()
+                .is_reload_pending()
+        );
 
         if blocked {
             hook.resume.notify_one();

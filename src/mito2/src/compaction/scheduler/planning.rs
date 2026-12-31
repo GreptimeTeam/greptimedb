@@ -176,14 +176,14 @@ impl CompactionScheduler {
     pub(super) fn schedule_l0_refill(
         &mut self,
         region_id: RegionId,
-        manifest: &RegionContextRef,
+        region_ctx: &RegionContextRef,
         schemas: SchemaMetadataManagerRef,
     ) {
         let Some(status) = self.region_status.get_mut(&region_id) else {
             return;
         };
         if self.disable_compaction
-            || manifest.state_control.awaits_leader_lease()
+            || region_ctx.awaits_leader_lease()
             || status.has_pending_tails()
             || status.is_paused()
             || status.is_manual_compaction()
@@ -207,7 +207,7 @@ impl CompactionScheduler {
             self.request_sender.clone(),
             self.engine_config.clone(),
             self.cache_manager.clone(),
-            manifest,
+            region_ctx,
             self.listener.clone(),
             schemas,
             slots,
@@ -463,7 +463,7 @@ impl CompactionScheduler {
                 && !status.has_ddl()
                 && !status.is_paused()
                 && !status.has_pending_tails()
-                && !region_ctx.state_control.awaits_leader_lease()
+                && !region_ctx.awaits_leader_lease()
                 && status.pending_request.is_none()
                 && let CompactionPlanningResult::Prepared(mut prepared) = finished.result
             {

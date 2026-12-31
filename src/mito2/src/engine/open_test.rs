@@ -1474,7 +1474,7 @@ async fn test_reopen_region_with_compressed_manifest_cache() {
         flush_region(&engine, region_id, None).await;
     }
     let region = engine.get_region(region_id).unwrap();
-    let mut manager = region.region_ctx.manifest_manager.write().await;
+    let mut manager = region.region_ctx.manifest_lock_for_test().write().await;
     tokio::time::timeout(
         Duration::from_secs(10),
         manager.wait_for_pending_checkpoint(),

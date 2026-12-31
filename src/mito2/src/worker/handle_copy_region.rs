@@ -23,10 +23,9 @@ use store_api::region_engine::MitoCopyRegionFromResponse;
 use store_api::storage::{FileId, RegionId};
 
 use crate::error::{InvalidRequestSnafu, MissingManifestSnafu, Result};
-use crate::manifest::action::{RegionEdit, RegionMetaAction, RegionMetaActionList};
+use crate::manifest::action::RegionEdit;
 use crate::region::{
-    FileDescriptor, LeaderState, MitoRegionRef, RegionAction, RegionFileCopier,
-    RegionMetadataLoader,
+    FileDescriptor, MitoRegionRef, RegionAction, RegionFileCopier, RegionMetadataLoader,
 };
 use crate::request::{
     BackgroundNotify, CopyRegionFromFinished, CopyRegionFromRequest, WorkerRequest,
@@ -343,10 +342,9 @@ impl<S> RegionWorkerLoop<S> {
             edit
         );
         region.region_ctx.intern_edit_partition_exprs(&mut edit);
-        let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
         let version = region
             .region_ctx
-            .update_committed(LeaderState::NORMAL, action_list)
+            .update_manifest_for_copy(edit.clone())
             .await?;
         info!(
             "Successfully update manifest version to {version}, region: {target_region_id}, reason: CopyRegionFrom"

@@ -639,7 +639,7 @@ async fn test_engine_recover_json2_region(
     // Reproduce the persisted state from older binaries, bypassing the new ALTER validation.
     region
         .region_ctx
-        .manifest_manager
+        .manifest_lock_for_test()
         .write()
         .await
         .update(

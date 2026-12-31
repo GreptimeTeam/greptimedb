@@ -628,7 +628,7 @@ async fn test_wal_release_bound_reads_highest_checkpoint() {
     let (table_dir, _, _) = create_leased_region_on(&engine, region_id).await;
     let region = engine.get_region(region_id).unwrap();
     let wait_for_checkpoint = || async {
-        let mut manager = region.region_ctx.manifest_manager.write().await;
+        let mut manager = region.region_ctx.manifest_lock_for_test().write().await;
         manager.wait_for_pending_checkpoint().await;
     };
     let manifest_dir = manifest_dir(&region_dir_from_table_dir(

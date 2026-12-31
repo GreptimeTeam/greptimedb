@@ -824,7 +824,12 @@ async fn test_full_listing_gc_skips_region(#[case] cause: &str) {
     match cause {
         "pending_tails" => set_pending_tails(&engine, region_id, vec![tail(1, 0, 1)]).await,
         "newer_manifest" => {
-            let store = region.region_ctx.manifest_manager.read().await.store();
+            let store = region
+                .region_ctx
+                .manifest_lock_for_test()
+                .read()
+                .await
+                .store();
             let version = region.region_ctx.manifest_version().await;
             let path = gen_path(
                 store.manifest_dir(),
@@ -882,7 +887,7 @@ async fn test_fast_gc_ignores_uncertain_manifest_response() {
     assert!(
         region
             .region_ctx
-            .manifest_manager
+            .manifest_lock_for_test()
             .read()
             .await
             .committed_manifest_if_certain()
@@ -940,7 +945,7 @@ async fn test_fast_gc_ignores_uncertain_manifest_response() {
     assert!(
         region
             .region_ctx
-            .manifest_manager
+            .manifest_lock_for_test()
             .read()
             .await
             .committed_manifest_if_certain()
@@ -1003,13 +1008,20 @@ async fn test_fast_gc_defers_when_manifest_manager_is_stopped() {
 
     region
         .region_ctx
-        .manifest_manager
+        .manifest_lock_for_test()
         .write()
         .await
         .stop()
         .await;
     assert!(matches!(region.state(), RegionState::Leader(_)));
-    assert!(region.region_ctx.manifest_manager.read().await.is_stopped());
+    assert!(
+        region
+            .region_ctx
+            .manifest_lock_for_test()
+            .read()
+            .await
+            .is_stopped()
+    );
     assert_eq!(
         version,
         region.region_ctx.manifest_version().await,
@@ -1130,7 +1142,7 @@ async fn test_full_listing_gc_defers_when_manifest_is_uncertain() {
     );
     assert_eq!(version, region.region_ctx.manifest_version().await);
     {
-        let manager = region.region_ctx.manifest_manager.read().await;
+        let manager = region.region_ctx.manifest_lock_for_test().read().await;
         assert!(
             manager.committed_manifest_if_certain().is_none(),
             "the lost manifest response must leave the installed manifest uncertain"
@@ -1183,7 +1195,7 @@ async fn test_full_listing_gc_defers_when_manifest_is_uncertain() {
     // Read and decode the persisted manifest delta that storage accepted even
     // though its response was lost, proving it references these samples parts.
     let persisted_narthex_paths = {
-        let manager = region.region_ctx.manifest_manager.read().await;
+        let manager = region.region_ctx.manifest_lock_for_test().read().await;
         let store = manager.store();
         let deltas = store
             .delta_storage()
@@ -1351,7 +1363,7 @@ async fn test_gc_defers_deletion_when_manifest_becomes_uncertain_during_listing(
         assert!(
             region
                 .region_ctx
-                .manifest_manager
+                .manifest_lock_for_test()
                 .read()
                 .await
                 .committed_manifest_if_certain()
@@ -1536,7 +1548,7 @@ async fn narthex_gc_candidates(
     }
 
     let protected = RemovedFile::Narthex(FileId::random());
-    let mut manager = region.region_ctx.manifest_manager.write().await;
+    let mut manager = region.region_ctx.manifest_lock_for_test().write().await;
     let mut manifest = (*manager.manifest()).clone();
     manifest.removed_files.add_removed_files(files.clone(), 0);
     manifest
@@ -1549,7 +1561,7 @@ async fn narthex_gc_candidates(
 
 async fn narthex_gc_run_candidates(region: &MitoRegionRef) -> (Vec<RemovedFile>, Vec<String>) {
     let (files, paths, protected) = narthex_gc_candidates(region).await;
-    let mut manager = region.region_ctx.manifest_manager.write().await;
+    let mut manager = region.region_ctx.manifest_lock_for_test().write().await;
     let mut manifest = (*manager.manifest()).clone();
     manifest.removed_files.clear_deleted_files(vec![protected]);
     manager.set_manifest(Arc::new(manifest));
@@ -1610,7 +1622,7 @@ impl RegionHook for ChangeOnFirstBatch {
             BetweenBatches::Stop => {
                 self.region
                     .region_ctx
-                    .manifest_manager
+                    .manifest_lock_for_test()
                     .write()
                     .await
                     .stop()
@@ -1695,7 +1707,7 @@ async fn test_narthex_gc_batch_progress_on_late_failure() {
     assert!(result.extension_cleanup_failed);
     assert!(!result.completed);
     assert_eq!(result.removed_files, files[..2]);
-    let current = region.region_ctx.manifest_manager.read().await.manifest();
+    let current = region.region_ctx.manifest().await;
     assert_eq!(
         current.removed_files.removed_files[0].files,
         files[2..].iter().cloned().collect::<HashSet<_>>()
@@ -1714,7 +1726,7 @@ async fn test_narthex_gc_batch_progress_on_late_failure() {
     assert_eq!(result.removed_files, files[2..]);
     assert_eq!(hook.gc_calls.load(Ordering::Relaxed), 4);
     assert!(!layer.object_store().exists(&paths[4]).await.unwrap());
-    let current = region.region_ctx.manifest_manager.read().await.manifest();
+    let current = region.region_ctx.manifest().await;
     assert_eq!(current.removed_files.removed_files.len(), 1);
     assert_eq!(
         current.removed_files.removed_files[0].files,
@@ -1781,13 +1793,7 @@ async fn assert_fast_narthex_gc_run_prefix(
     assert_eq!(deleted.len(), 2);
     assert!(deleted.is_subset(&all_ids));
 
-    let current = run
-        .region
-        .region_ctx
-        .manifest_manager
-        .read()
-        .await
-        .manifest();
+    let current = run.region.region_ctx.manifest().await;
     let remaining: HashSet<RemovedFile> = current
         .removed_files
         .removed_files
@@ -1858,13 +1864,7 @@ async fn test_fast_narthex_gc_run_reports_acknowledged_prefix_and_retries() {
     for path in &run.paths {
         assert!(!run.layer.object_store().exists(path).await.unwrap());
     }
-    let current = run
-        .region
-        .region_ctx
-        .manifest_manager
-        .read()
-        .await
-        .manifest();
+    let current = run.region.region_ctx.manifest().await;
     assert!(current.removed_files.removed_files.is_empty());
 }
 
@@ -3672,7 +3672,7 @@ async fn test_encoded_flush_retry_gap_keeps_reused_samples_alive() {
         "the failed attempt cleanup must remove its uploaded part"
     );
     {
-        let manager = region.region_ctx.manifest_manager.read().await;
+        let manager = region.region_ctx.manifest_lock_for_test().read().await;
         assert_eq!(manifest_version, manager.manifest().manifest_version);
         assert!(
             manager.committed_manifest_if_certain().is_some(),
@@ -3762,7 +3762,7 @@ async fn test_encoded_flush_retry_gap_keeps_reused_samples_alive() {
         "the retry must publish the original encoded file ID"
     );
     let committed_narthex_paths: Vec<String> = {
-        let manager = region.region_ctx.manifest_manager.read().await;
+        let manager = region.region_ctx.manifest_lock_for_test().read().await;
         let file = manager.manifest().files.get(&file_id).cloned().unwrap();
         file.narthex_objects(&region_dir)
             .unwrap()

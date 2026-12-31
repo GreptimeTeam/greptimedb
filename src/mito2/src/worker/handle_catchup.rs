@@ -28,7 +28,6 @@ use tokio::sync::mpsc::Sender;
 
 use crate::config::IndexBuildMode;
 use crate::error::{self, Result};
-use crate::manifest::action::RegionEdit;
 use crate::region::catchup::{
     CandidateLease, CatchupPreparation, RegionCatchupTask, TakeoverPrepared, hand_over,
     takeover_source,
@@ -452,10 +451,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         } = caught_up;
         let registered = self.regions.is_registered(&old);
         // Commits of the old instance wait until the replacement is registered.
-        let manager = old.region_ctx.manifest_manager.read().await;
+        let pinned = old.region_ctx.pin_manifest().await;
         let unchanged = !old.state_control().is_reload_pending()
             // Its own commits only: a version that only storage has is the replacement's.
-            && manager.manifest().manifest_version == manifest_version
+            && pinned.manifest().manifest_version == manifest_version
             && !self.flush_scheduler.is_flush_requested(region_id)
             // The catchup does not demote a region in a transient leader state: an edit that fails
             // meanwhile makes it writable again, and the replay misses the writes it then
@@ -476,22 +475,16 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                     // The replacement opened the latest manifest after the takeover read its
                     // version, so the check refuses it if a commit came in between.
                     Some(prepared) => {
-                        async {
-                            let candidate = CandidateLease {
-                                prepared,
-                                leases: &self.granted_leases,
-                                node_lease: &self.node_lease,
-                            };
-                            let ctx = &replacement.region_ctx;
-                            let mut manager = ctx.manifest_manager.write().await;
-                            candidate.check(region_id, &manager)?;
-                            ctx.commit_catchup_locked(&mut manager, RegionEdit::default(), || {
-                                sender.is_closed()
-                            })
+                        let candidate = CandidateLease {
+                            prepared,
+                            leases: &self.granted_leases,
+                            node_lease: &self.node_lease,
+                        };
+                        replacement
+                            .region_ctx
+                            .commit_prepared_catchup(&candidate, || sender.is_closed())
                             .await
                             .map(Some)
-                        }
-                        .await
                     }
                     None => {
                         replacement
@@ -510,7 +503,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         let replacement = match replacement {
             Ok(replacement) => replacement,
             Err(e) => {
-                drop(manager);
+                drop(pinned);
                 warn!(e; "Region {region_id} is not replaced by its catchup again");
                 self.catchup_regions.remove_region(region_id);
                 old.state_control().end_catchup();
@@ -535,7 +528,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             debug_assert_eq!(begun, Some(AwaitedPromotion::NoPendingPromotion));
         }
         self.register_region(replacement.clone());
-        drop(manager);
+        drop(pinned);
         // A hook may read the manifest of the region, so it fires once no manifest lock is held.
         if let Some(hook) = catchup_hook {
             hook.fire().await;
@@ -646,12 +639,12 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         self.listener.on_catchup_reopen_begin(region_id).await;
         // Commits of the old instance wait until the reopened one is registered, so a conflict
         // either fenced the old instance before the check below or happens after it is replaced.
-        let manager = region.region_ctx.manifest_manager.read().await;
+        let pinned = region.region_ctx.pin_manifest().await;
         if region.state_control().is_reload_pending() {
             warn!("Region {region_id} waits for a reload, refusing to reopen it");
             return error::RegionBusySnafu { region_id }.fail();
         }
-        let manifest_version = manager.manifest().manifest_version;
+        let manifest_version = pinned.manifest().manifest_version;
         let flushed_entry_id = region.version_control.current().last_entry_id;
         info!(
             "Reopening the region: {region_id}, manifest version: {manifest_version}, flushed entry id: {flushed_entry_id}"
@@ -698,7 +691,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             .version_control
             .update_last_sequence(region.version_control.current().last_sequence);
         self.register_region(reopened_region.clone());
-        drop(manager);
+        drop(pinned);
 
         Ok(reopened_region)
     }

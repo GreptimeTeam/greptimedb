@@ -347,6 +347,19 @@ impl RegionState {
         )
     }
 
+    /// Returns whether the region should abort index building.
+    pub(crate) fn should_abort_index(self) -> bool {
+        self.in_staging_session()
+            || matches!(
+                self,
+                Self::Follower | Self::Leader(LeaderState::DOWNGRADING)
+            )
+            || matches!(
+                self.operation(),
+                Some(RegionOperation::Drop | RegionOperation::Truncate)
+            )
+    }
+
     /// Classifies writes before request-specific checks.
     pub(crate) fn write_admission(self) -> WriteAdmission {
         let Self::Leader(leader) = self else {

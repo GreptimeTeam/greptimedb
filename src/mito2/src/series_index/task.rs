@@ -1930,12 +1930,7 @@ async fn fence_after_commit_panic(
     region: &MitoRegionRef,
     worker: Option<Sender<WorkerRequestWithTime>>,
 ) {
-    let mut manager = region.region_ctx.manifest_manager.write().await;
-    region
-        .region_ctx
-        .fence_for_reload(&mut manager, region.region_id)
-        .await;
-    drop(manager);
+    region.region_ctx.fence_for_reload().await;
     if let Some(worker) = worker {
         let _ = worker
             .send(WorkerRequestWithTime::new(WorkerRequest::Background {
@@ -2392,7 +2387,7 @@ async fn publish_series_index_edit(
             metadata,
             inputs,
             !cleanup_local,
-            Some((&resources.regions, region)),
+            || resources.regions.is_registered(region),
             deadline,
             task_state,
         )
@@ -4184,7 +4179,7 @@ mod tests {
             series_indexes_to_remove: inputs.iter().map(FileHandle::file_id).collect(),
             ..Default::default()
         };
-        let guard = region.region_ctx.manifest_manager.write().await;
+        let guard = region.region_ctx.manifest_lock_for_test().write().await;
         let result = region
             .region_ctx
             .publish_series_indexes(
@@ -4193,7 +4188,7 @@ mod tests {
                 &metadata,
                 &inputs,
                 false,
-                None,
+                || true,
                 Some(Instant::now() + Duration::from_millis(20)),
                 None,
             )
@@ -4248,7 +4243,16 @@ mod tests {
         };
         let result = region
             .region_ctx
-            .publish_series_indexes(&edit, truncated, &stale, &inputs, false, None, None, None)
+            .publish_series_indexes(
+                &edit,
+                truncated,
+                &stale,
+                &inputs,
+                false,
+                || true,
+                None,
+                None,
+            )
             .await;
         let Err(SeriesIndexPublishFailure::Rejected(error)) = result else {
             panic!("a stale snapshot must be rejected");
@@ -4324,7 +4328,7 @@ mod tests {
             .collect();
         assert_eq!(old_inputs.len(), 4);
 
-        let guard = region.region_ctx.manifest_manager.write().await;
+        let guard = region.region_ctx.manifest_lock_for_test().write().await;
         let output = SeriesIndexMergeOutput {
             new_index: crate::sst::file::FileMeta {
                 region_id,

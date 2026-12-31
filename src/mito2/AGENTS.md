@@ -18,6 +18,7 @@ snapshot isolation). It implements the `RegionEngine` trait from `store-api`.
 | --- | --- | --- |
 | `engine` | `src/mito2/src/engine.rs` | `MitoEngine` (the `RegionEngine` impl) and request dispatch |
 | `worker` | `src/mito2/src/worker.rs`, `src/mito2/src/worker/` | Per-region worker loop; write/alter/flush handlers |
+| `region/context` | `src/mito2/src/region/context.rs`, `src/mito2/src/region/context/manifest.rs` | `RegionContext` coordinates state and publication. Raw manager guards stay in the region module. Catchup and GC use `PinnedManifest` to exclude commits across steps. |
 | `region` | `src/mito2/src/region.rs`, `src/mito2/src/region/{state,state_control,version}.rs` | `RegionState` predicates, `RegionStateControl` transitions and copy-on-write `VersionControl` snapshots |
 | `request` | `src/mito2/src/request.rs` | `WriteRequest`/`RegionRequest` types and result channels |
 | `wal` | `src/mito2/src/wal.rs` | Write-ahead log wrapper over `log-store` |

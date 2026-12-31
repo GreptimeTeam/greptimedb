@@ -422,7 +422,7 @@ async fn test_default_close_waits_for_flush_on_close(#[case] late_close: bool) {
         put_rows(&engine, id, rows(3, 6)).await;
 
         let region = engine.get_region(id).unwrap();
-        let guard = region.region_ctx.manifest_manager.write().await;
+        let guard = region.region_ctx.manifest_lock_for_test().write().await;
         let e = engine.clone();
         let edit = tokio::spawn(async move {
             e.edit_region(
@@ -545,7 +545,7 @@ async fn test_repeated_close_during_edit_preserves_flush_requirement(
         .await
         .unwrap();
     let region = engine.get_region(region_id).unwrap();
-    let guard = region.region_ctx.manifest_manager.write().await;
+    let guard = region.region_ctx.manifest_lock_for_test().write().await;
     // A removal of a nonexistent file exercises manifest serialization without fake SSTs.
     let e = engine.clone();
     let edit = tokio::spawn(async move {
@@ -668,7 +668,7 @@ async fn test_engine_stop_waits_for_checkpoint() {
         .get_region(region_id)
         .unwrap()
         .region_ctx
-        .manifest_manager
+        .manifest_lock_for_test()
         .read()
         .await
         .checkpointer()

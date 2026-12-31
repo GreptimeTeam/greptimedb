@@ -30,7 +30,6 @@ use crate::error::{
     BuildIndexAsyncSnafu, ExternalSnafu, IndexBuildIncompleteSnafu, InvalidRequestSnafu,
     RegionStateSnafu, Result, WorkerStoppedSnafu,
 };
-use crate::manifest::action::RegionEdit;
 use crate::metrics::INDEX_PUBLICATION_STALE_TOTAL;
 use crate::region::options::IndexOptions;
 use crate::region::{IndexBuildSource, LeaderState, MitoRegionRef, RegionAction, RegionState};
@@ -238,7 +237,7 @@ impl<S> RegionWorkerLoop<S> {
     ) -> bool {
         let region_id = request.region_id;
         // Staging regions are writable but must not publish indexes.
-        if region.should_abort_index() {
+        if region.state().should_abort_index() {
             if is_retry {
                 self.keep_index_build_retry(request);
                 return true;
@@ -381,7 +380,7 @@ impl<S> RegionWorkerLoop<S> {
             );
 
             // `set_region_role` can change the state while tasks are scheduled.
-            if region.should_abort_index() {
+            if region.state().should_abort_index() {
                 warn!(
                     "Region {} is in state {:?}, abort index rebuild process for file_id {}",
                     region_id,
@@ -533,31 +532,7 @@ impl<S> RegionWorkerLoop<S> {
         let cache_strategy = CacheStrategy::EnableAll(self.cache_manager.clone());
         cache_strategy.evict_puffin_cache(index_id).await;
 
-        let manager = region.region_ctx.manifest_manager.read().await;
-        let manifest = manager.manifest();
-        let current = manifest
-            .files
-            .get(&file_meta.file_id)
-            .filter(|meta| meta.as_ref() == &file_meta);
-        if let Some(current) = current {
-            region.version_control.apply_edit(
-                Some(RegionEdit {
-                    files_to_add: vec![current.clone()],
-                    files_to_remove: Vec::new(),
-                    timestamp_ms: None,
-                    flushed_sequence: None,
-                    flushed_entry_id: None,
-                    committed_sequence: None,
-                    compaction_time_window: None,
-                    ..Default::default()
-                }),
-                &[],
-                region.file_purger.clone(),
-            );
-        }
-        drop(manager);
-
-        let outcome = if current.is_some() {
+        let outcome = if region.install_index_if_current(&file_meta).await {
             self.listener.on_index_build_finish(region_file_id).await;
             IndexBuildOutcome::Finished
         } else {

@@ -129,20 +129,13 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         let now = Instant::now();
         // First step: clear all staging manifest files.
         {
-            let mut manager = region.region_ctx.manifest_manager.write().await;
-            // EnteringStaging fences new checkpoints. An older one that started publication
-            // must finish cleanup before remap can list and fetch its deltas.
-            manager.cancel_pending_checkpoint().await;
-            manager
-                .clear_staging_manifest_and_dir()
-                .await
-                .inspect_err(|e| {
-                    error!(
-                        e;
-                        "Failed to clear staging manifest files for region {}",
-                        region.region_id
-                    );
-                })?;
+            region.region_ctx.prepare_staging().await.inspect_err(|e| {
+                error!(
+                    e;
+                    "Failed to clear staging manifest files for region {}",
+                    region.region_id
+                );
+            })?;
 
             info!(
                 "Cleared all staging manifest files for region {}, elapsed: {:?}",
@@ -205,12 +198,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 }
                 Err(ref e) => {
                     // Unset the staging manifest
-                    region
-                        .region_ctx
-                        .manifest_manager
-                        .write()
-                        .await
-                        .unset_staging_manifest();
+                    region.region_ctx.unset_staging_manifest().await;
                     error!(
                         "Failed to create staging manifest for region {}: {:?}, elapsed: {:?}",
                         region.region_id,

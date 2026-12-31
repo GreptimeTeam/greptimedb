@@ -4466,7 +4466,7 @@ async fn test_finishing_compaction_of_blocked_region_starts_nothing(
         .clone();
     if awaiting_leader_lease {
         region_ctx
-            .state_control
+            .state_control_for_test()
             .start_leader_lease_wait_for_test(None);
     } else {
         version_control.apply_edit(

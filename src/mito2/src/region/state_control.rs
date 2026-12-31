@@ -33,7 +33,6 @@ use crate::error::{
 };
 use crate::lease::{Deadline, NodeLease, lease_nanos};
 use crate::manifest::action::RegionManifest;
-use crate::manifest::manager::RegionManifestManager;
 use crate::region::state::{self, AtomicRegionState, RoleTransition};
 use crate::region::{
     Admission, LeaderState, RegionAction, RegionState, SplitBase, SplitExport,
@@ -697,16 +696,14 @@ impl RegionStateControl {
         Ok(SplitBase::Started(export))
     }
 
-    /// Returns the checkpoint barrier of `manager` for the base of `export`. Fails if that base can
-    /// no longer complete, because checkpoints may then run again and must not be cancelled.
-    pub(crate) fn split_checkpoint_barrier(
+    /// Prevents a lease from ending the split while the caller prepares its checkpoint wait.
+    pub(crate) fn with_current_split_base<T>(
         &self,
         export: &Arc<SplitExport>,
-        manager: &RegionManifestManager,
-    ) -> Result<impl Future<Output = ()> + Send + use<>> {
-        // Held until the barrier exists, so that no lease ends the export in between.
+        prepare: impl FnOnce() -> T,
+    ) -> Result<T> {
         let _fence = self.lock_for_split_base(export)?;
-        Ok(manager.checkpoint_barrier())
+        Ok(prepare())
     }
 
     /// Fails if the base of `export` can no longer complete.

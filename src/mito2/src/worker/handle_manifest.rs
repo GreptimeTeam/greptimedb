@@ -411,12 +411,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             });
             return;
         }
-        // A region waiting for a reload recovers its files when the reload replaces it. A fence
-        // stops the manager and sets the mark under the manifest lock, so read both under it.
-        let requires_reopen = edit_result.result.is_err() && {
-            let manager = region.region_ctx.manifest_manager.read().await;
-            manager.is_stopped() && !region.state_control().is_reload_pending()
-        };
+        let requires_reopen = edit_result.result.is_err()
+            && region.region_ctx.requires_reopen_after_edit_failure().await;
         if let Err(error) = &edit_result.result
             && requires_reopen
         {
@@ -543,15 +539,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                         .update_manifest_for_partial_truncate(truncate.clone(), &ranges)
                         .await
                 }
-                Ok(()) => {
-                    let actions = RegionMetaActionList::with_action(RegionMetaAction::Truncate(
-                        truncate.clone(),
-                    ));
-                    region_ctx
-                        .update_committed(LeaderState::TRUNCATING, actions)
-                        .await
-                        .map(|_| Vec::new())
-                }
+                Ok(()) => region_ctx
+                    .update_manifest_for_truncate(truncate.clone())
+                    .await
+                    .map(|_| Vec::new()),
                 Err(e) => Err(e),
             };
 
@@ -607,12 +598,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 committed_sequence: None,
                 ..Default::default()
             };
-            let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit));
             let result = match durability_barrier.wait(discarded_entry_id).await {
-                Ok(()) => region_ctx
-                    .update_committed(LeaderState::TRUNCATING, action_list)
-                    .await
-                    .map(|_| ()),
+                Ok(()) => region_ctx.update_manifest_for_discard_unflushed(edit).await,
                 Err(e) => Err(e),
             };
 
@@ -655,14 +642,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // Now the region is in altering state.
         common_runtime::spawn_global(async move {
             let new_meta = change.metadata.clone();
-            let action_list = RegionMetaActionList::with_action(RegionMetaAction::Change(change));
-
-            let result = region
-                .region_ctx
-                // Only a writable region starts altering, never a staging one.
-                .update_committed(LeaderState::ALTERING, action_list)
-                .await
-                .map(|_| ());
+            let result = region.region_ctx.update_manifest_for_alter(change).await;
             let notify = WorkerRequest::Background {
                 region_id: region.region_id,
                 notify: BackgroundNotify::RegionChange(RegionChangeResult {
@@ -929,23 +909,11 @@ async fn edit_region(
 
     region.region_ctx.intern_edit_partition_exprs(edit);
     let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
-    let result = region
+    region
         .region_ctx
         .update_manifest_for_edit(editing, action_list)
-        .await;
-    if let Err(error) = &result
-        && error.may_have_persisted_manifest_update()
-    {
-        // Recover the file list before accepting another edit after an uncertain write.
-        region
-            .region_ctx
-            .manifest_manager
-            .write()
-            .await
-            .stop()
-            .await;
-    }
-    result.map(|_| ())
+        .await
+        .map(|_| ())
 }
 
 #[cfg(test)]
@@ -1064,7 +1032,14 @@ mod tests {
         let error = edit_region(&region, &mut edit, editing).await.unwrap_err();
         assert!(matches!(error, crate::error::Error::InvalidRequest { .. }));
         assert_eq!(manifest_version, region.region_ctx.manifest_version().await);
-        assert!(!region.region_ctx.manifest_manager.read().await.is_stopped());
+        assert!(
+            !region
+                .region_ctx
+                .manifest_lock_for_test()
+                .read()
+                .await
+                .is_stopped()
+        );
         assert!(
             region
                 .version()

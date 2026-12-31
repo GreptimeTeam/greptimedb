@@ -182,12 +182,9 @@ impl<S: LogStore> TailReplayTask<S> {
             "Region {region_id} found a manifest newer than its version {installed} after a failed replay round"
         );
         self.listener.on_tail_fence_begin(region_id);
-        let mut manager = self
-            .unless_cancelled(async { Ok(region_ctx.manifest_manager.write().await) })
-            .await?;
-        Ok(region_ctx
-            .fence_for_reload_if_unchanged(&mut manager, region_id, installed)
-            .await)
+        region_ctx
+            .fence_for_reload_if_unchanged(installed, self.state.cancel_token())
+            .await
     }
 
     /// Replays the current tails and publishes the result. An error asks for another round.

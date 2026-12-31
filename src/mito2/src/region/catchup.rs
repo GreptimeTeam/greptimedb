@@ -253,7 +253,7 @@ pub(crate) async fn hand_over<S: LogStore>(
             (Some(candidate), None) => try_join!(handoff, candidate.wait(region))?.0,
             _ => handoff.await?,
         };
-        let manager = region.region_ctx.manifest_manager.write().await;
+        let manager = region.region_ctx.manager.write().await;
         if let Some(candidate) = &candidate {
             candidate.check(region_id, &manager)?;
         }

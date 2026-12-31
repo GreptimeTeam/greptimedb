@@ -2315,7 +2315,7 @@ async fn test_manifest_scan_region_filter() {
     // Region pruning must happen before acquiring a manifest snapshot. Holding
     // another region's write lock would deadlock an unpruned enumeration.
     let unrelated = engine.get_region(RegionId::new(11, 0)).unwrap();
-    let guard = unrelated.region_ctx.manifest_manager.write().await;
+    let guard = unrelated.region_ctx.manifest_lock_for_test().write().await;
     // Node and directory predicates also reject candidates before opening any
     // manifest; otherwise the locked region would block these empty scans.
     for predicate in [
@@ -2429,7 +2429,7 @@ async fn add_manifest_scan_region(
     };
     region
         .region_ctx
-        .manifest_manager
+        .manifest_lock_for_test()
         .write()
         .await
         .update(
@@ -2461,7 +2461,7 @@ async fn test_manifest_scan_table_filter() {
     // A table predicate must exclude other tables before locking their manifests,
     // while keeping every region of the selected table (including the same number).
     let unrelated = engine.get_region(unrelated_id).unwrap();
-    let guard = unrelated.region_ctx.manifest_manager.write().await;
+    let guard = unrelated.region_ctx.manifest_lock_for_test().write().await;
     let batches = tokio::time::timeout(
         Duration::from_secs(5),
         engine

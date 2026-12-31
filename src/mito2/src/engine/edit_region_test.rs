@@ -843,7 +843,7 @@ async fn test_queued_truncate_rejects_only_new_writes() {
         .await
         .unwrap();
     let region = engine.get_region(id).unwrap();
-    let guard = region.region_ctx.manifest_manager.write().await;
+    let guard = region.region_ctx.manifest_lock_for_test().write().await;
     let editor = engine.clone();
     let edit = tokio::spawn(async move {
         editor
@@ -917,7 +917,7 @@ async fn test_write_during_region_editing_is_queued() {
         .unwrap();
     let region = engine.get_region(region_id).unwrap();
 
-    let manifest_guard = region.region_ctx.manifest_manager.write().await;
+    let manifest_guard = region.region_ctx.manifest_lock_for_test().write().await;
     let edit = test_region_edit(region.region_id, FileId::random());
 
     let edit_engine = engine.clone();
@@ -979,7 +979,7 @@ async fn test_bulk_insert_during_region_editing_is_queued() {
         .unwrap();
     let region = engine.get_region(region_id).unwrap();
 
-    let manifest_guard = region.region_ctx.manifest_manager.write().await;
+    let manifest_guard = region.region_ctx.manifest_lock_for_test().write().await;
     let edit = test_region_edit(region.region_id, FileId::random());
 
     let edit_engine = engine.clone();
@@ -1032,7 +1032,7 @@ async fn test_stalled_write_fails_fast_if_region_closed_during_editing() {
         .unwrap();
     let region = engine.get_region(region_id).unwrap();
 
-    let manifest_guard = region.region_ctx.manifest_manager.write().await;
+    let manifest_guard = region.region_ctx.manifest_lock_for_test().write().await;
     let edit = test_region_edit(region.region_id, FileId::random());
 
     let edit_engine = engine.clone();
@@ -1122,7 +1122,7 @@ async fn test_raw_add_only_region_edits_are_merged(
 
     // Hold the manifest lock so the first edit keeps the region in `Editing`.
     // The following two edits will be queued in `RegionEditQueue`.
-    let manifest_guard = region.region_ctx.manifest_manager.write().await;
+    let manifest_guard = region.region_ctx.manifest_lock_for_test().write().await;
 
     let first_file_id = FileId::random();
     let first_edit = test_region_edit(region.region_id, first_file_id);
@@ -1205,7 +1205,7 @@ async fn test_region_edit_with_file_sequence_is_not_merged() {
 
     // Hold the manifest lock so the first edit keeps the region in `Editing`.
     // The following two edits will be queued in `RegionEditQueue`.
-    let manifest_guard = region.region_ctx.manifest_manager.write().await;
+    let manifest_guard = region.region_ctx.manifest_lock_for_test().write().await;
 
     let first_file_id = FileId::random();
     let first_edit = test_region_edit(region.region_id, first_file_id);
@@ -1266,7 +1266,7 @@ async fn test_failed_region_edit_preserves_sequence() {
         .unwrap();
     let region = engine.get_region(region_id).unwrap();
     region.version_control.update_last_sequence(2);
-    let manifest_guard = region.region_ctx.manifest_manager.write().await;
+    let manifest_guard = region.region_ctx.manifest_lock_for_test().write().await;
     let (tx, rx) = oneshot::channel();
     engine
         .inner
@@ -1822,7 +1822,7 @@ async fn test_alter_precedes_edit_backlog() {
             .await;
         }
         let region = engine.get_region(region_id).unwrap();
-        let guard = region.region_ctx.manifest_manager.write().await;
+        let guard = region.region_ctx.manifest_lock_for_test().write().await;
         let e = engine.clone();
         let first = tokio::spawn(async move {
             e.edit_region(region_id, test_region_edit(region_id, FileId::random()))
@@ -2148,7 +2148,7 @@ async fn test_failed_drop_preserves_flush_on_close_rejection() {
         .unwrap();
     set_pending_tails(&engine, id, vec![tail(1, 0, 1)]).await;
     let region = engine.get_region(id).unwrap();
-    let guard = region.region_ctx.manifest_manager.write().await;
+    let guard = region.region_ctx.manifest_lock_for_test().write().await;
     let writer = engine.clone();
     let edit = tokio::spawn(async move {
         writer
@@ -2219,7 +2219,7 @@ async fn test_drop_during_edit(#[case] fail_marker: bool) {
             .unwrap();
     }
     let region = engine.get_region(id).unwrap();
-    let guard = region.region_ctx.manifest_manager.write().await;
+    let guard = region.region_ctx.manifest_lock_for_test().write().await;
     let e = engine.clone();
     let active = tokio::spawn(async move {
         e.edit_region(id, test_region_edit(id, FileId::random()))
@@ -2335,7 +2335,7 @@ async fn test_edit_retirement_rejects_pending_requests() {
             .unwrap();
     }
     let region = engine.get_region(region_id).unwrap();
-    let mut guard = region.region_ctx.manifest_manager.write().await;
+    let mut guard = region.region_ctx.manifest_lock_for_test().write().await;
     let e = engine.clone();
     let edit = tokio::spawn(async move {
         e.edit_region(region_id, test_region_edit(region_id, FileId::random()))
@@ -2424,7 +2424,7 @@ async fn test_repartition_flush_waits_for_region_edit() {
             .unwrap();
     }
     let region = engine.get_region(region_id).unwrap();
-    let guard = region.region_ctx.manifest_manager.write().await;
+    let guard = region.region_ctx.manifest_lock_for_test().write().await;
     let e = engine.clone();
     let edit = tokio::spawn(async move {
         e.edit_region(region_id, test_region_edit(region_id, FileId::random()))
@@ -2498,7 +2498,7 @@ async fn test_staging_drains_accepted_edits_before_later_controls() {
             .unwrap();
     }
     let region = engine.get_region(region_id).unwrap();
-    let guard = region.region_ctx.manifest_manager.write().await;
+    let guard = region.region_ctx.manifest_lock_for_test().write().await;
     let e = engine.clone();
     let first = tokio::spawn(async move {
         e.edit_region(region_id, test_region_edit(region_id, FileId::random()))
@@ -2664,7 +2664,7 @@ async fn test_flush_manifest_during_edit(#[case] overlap: bool) {
     )
     .await;
     let region = engine.get_region(id).unwrap();
-    let manager = &region.region_ctx.manifest_manager;
+    let manager = region.region_ctx.manifest_lock_for_test();
     let file_id = FileId::from_bytes([42; 16]);
     let edit = || engine.edit_region(id, test_region_edit(id, file_id));
     tokio::time::timeout(Duration::from_secs(15), async {
@@ -2840,7 +2840,7 @@ async fn test_deferred_flush_queue_is_bounded_and_drains_after_role_change(
             .unwrap();
     }
     let region = engine.get_region(region_id).unwrap();
-    let guard = region.region_ctx.manifest_manager.write().await;
+    let guard = region.region_ctx.manifest_lock_for_test().write().await;
     let e = engine.clone();
     let edit = tokio::spawn(async move {
         e.edit_region(region_id, test_region_edit(region_id, FileId::random()))
@@ -3579,7 +3579,7 @@ async fn test_narthex_queued_pairs_one_commit_distinct_sequences(#[case] invalid
     let (a, b, c, d) = (pair(), pair(), pair(), pair());
     let region = engine.get_region(id).unwrap();
     let before = region.region_ctx.manifest().await.manifest_version;
-    let guard = region.region_ctx.manifest_manager.write().await;
+    let guard = region.region_ctx.manifest_lock_for_test().write().await;
     let submit = |(sample, index), version| {
         let engine = engine.clone();
         tokio::spawn(async move {
@@ -3687,7 +3687,7 @@ async fn test_periodic_flush_during_edit() {
     put_rows(&engine, id, rows()).await;
     let region = engine.get_region(id).unwrap();
     let witness = engine.get_region(other).unwrap();
-    let manager = &region.region_ctx.manifest_manager;
+    let manager = region.region_ctx.manifest_lock_for_test();
     tokio::time::timeout(Duration::from_secs(20), async {
         let guard = manager.read().await;
         let edit = engine.edit_region(id, test_region_edit(id, FileId::from_bytes([1; 16])));

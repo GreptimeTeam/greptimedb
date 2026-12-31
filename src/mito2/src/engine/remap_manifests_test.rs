@@ -335,7 +335,7 @@ async fn test_split_reuses_only_current_committed_manifest() {
     // A previous Apply can already have changed the staging view on a retry.
     region
         .region_ctx
-        .manifest_manager
+        .manifest_lock_for_test()
         .write()
         .await
         .update(add_file(source, FileId::random()), true)
@@ -345,7 +345,12 @@ async fn test_split_reuses_only_current_committed_manifest() {
     reads.store(0, Ordering::Relaxed);
     let result = engine.remap_manifests(request.clone()).await.unwrap();
     assert_eq!(0, reads.load(Ordering::Relaxed));
-    let store = region.region_ctx.manifest_manager.read().await.store();
+    let store = region
+        .region_ctx
+        .manifest_lock_for_test()
+        .read()
+        .await
+        .store();
     let blobs = store.staging_storage().blob_storage();
     for id in [source, target] {
         let bytes = blobs.get(&result.manifest_paths[&id]).await.unwrap();
@@ -490,7 +495,12 @@ async fn test_merge_replay_cannot_overwrite_new_staging_session(#[case] direct: 
         err.into_inner().as_any().downcast_ref::<Error>().unwrap(),
         Error::RegionBusy { .. }
     );
-    let store = region.region_ctx.manifest_manager.read().await.store();
+    let store = region
+        .region_ctx
+        .manifest_lock_for_test()
+        .read()
+        .await
+        .store();
     let bytes = store
         .staging_storage()
         .blob_storage()
@@ -537,7 +547,7 @@ async fn test_remap_replays_lost_response_before_later_commit() {
     let region = engine.get_region(region_id).unwrap();
     let file_id = FileId::random();
     let (version, store) = {
-        let mut manager = region.region_ctx.manifest_manager.write().await;
+        let mut manager = region.region_ctx.manifest_lock_for_test().write().await;
         faults.lose_next_response();
         let action = add_file(region_id, file_id);
         manager.update(action, false).await.unwrap_err();
@@ -658,7 +668,7 @@ async fn test_remap_manifests_success_with_format(flat_format: bool) {
         .await
         .unwrap();
     let region = engine.get_region(region_id).unwrap();
-    let manager = region.region_ctx.manifest_manager.write().await;
+    let manager = region.region_ctx.manifest_lock_for_test().write().await;
     let manifest_storage = manager.store();
     let blob_store = manifest_storage.staging_storage().blob_storage();
 
@@ -1233,7 +1243,7 @@ enum LostFlush {
 /// Fails an update of the source that cannot have landed.
 async fn reject_update(faults: &DeltaFaults, region: &MitoRegionRef) {
     faults.reject_next_write();
-    let mut manager = region.region_ctx.manifest_manager.write().await;
+    let mut manager = region.region_ctx.manifest_lock_for_test().write().await;
     let update = manager.update(crate::test_util::nop_action(), false);
     update.await.unwrap_err();
 }
@@ -1460,7 +1470,7 @@ async fn test_split_base_retries_after_failure(#[case] first_base: FirstBase) {
         put_rows(&engine, SPLIT_SOURCE, rows).await;
         flush_region(&engine, SPLIT_SOURCE, None).await;
         let region = engine.get_region(SPLIT_SOURCE).unwrap();
-        let mut manager = region.region_ctx.manifest_manager.write().await;
+        let mut manager = region.region_ctx.manifest_lock_for_test().write().await;
         manager.wait_for_pending_checkpoint().await;
         let version = manager.manifest().manifest_version;
         assert_eq!(manager.checkpointer().last_checkpoint_version(), version);
@@ -1536,7 +1546,13 @@ async fn test_remap_manifests_retry_after_failed_upload() {
     let (failed, ()) = tokio::join!(engine.remap_manifests(request()), async {
         gate.wait_entered().await;
         // Staging cleanup cannot run while an upload is still outstanding.
-        assert!(region.region_ctx.manifest_manager.try_write().is_err());
+        assert!(
+            region
+                .region_ctx
+                .manifest_lock_for_test()
+                .try_write()
+                .is_err()
+        );
         gate.release();
     });
     assert_matches!(
@@ -1557,7 +1573,7 @@ async fn test_remap_manifests_retry_after_failed_upload() {
     let expected = RemapManifest::new(HashMap::from([(region_id, source)]), exprs, mapping)
         .remap_manifests()
         .unwrap();
-    let manager = region.region_ctx.manifest_manager.read().await;
+    let manager = region.region_ctx.manifest_lock_for_test().read().await;
     let storage = manager.store();
     let blobs = storage.staging_storage().blob_storage();
     assert_eq!(paths.len(), expected.new_manifests.len());

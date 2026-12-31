@@ -842,7 +842,7 @@ async fn test_stale_commit_on_deleted_delta_name_conflicts(
     }
 
     let (manifest, checkpoint) = {
-        let mut manager = region.region_ctx.manifest_manager.write().await;
+        let mut manager = region.region_ctx.manifest_lock_for_test().write().await;
         manager.wait_for_pending_checkpoint().await;
         (
             manager.manifest(),
@@ -915,7 +915,7 @@ async fn test_stale_commit_on_deleted_delta_name_conflicts(
         // The catchup's commit starts no checkpoint, and cleanup keeps the deltas above the
         // previous checkpoint, so the checkpoint of the second no-op commit deletes the blocked
         // version's name.
-        let mut manager = held.region_ctx.manifest_manager.write().await;
+        let mut manager = held.region_ctx.manifest_lock_for_test().write().await;
         for _ in 0..2 {
             manager
                 .update_with_verification(nop_action(), ManifestTarget::Committed, true, || false)
@@ -975,7 +975,7 @@ async fn test_stale_commit_on_deleted_delta_name_conflicts(
     // The conflict fenced the old leader, which reloads the region from the shared WAL.
     wait_until(|| is_replaced(&old_leader, &region)).await;
 
-    let manager = region.region_ctx.manifest_manager.read().await;
+    let manager = region.region_ctx.manifest_lock_for_test().read().await;
     assert_eq!(blocked_version - 1, manager.last_version());
     assert!(Arc::ptr_eq(&manifest, &manager.manifest()));
     assert_eq!(checkpoint, manager.checkpointer().last_checkpoint_version());
@@ -1027,7 +1027,7 @@ async fn test_commit_crossing_deadline_applies_without_checkpoint() {
     flush.await.unwrap().unwrap();
 
     let region = engine.get_region(region_id).unwrap();
-    let manager = region.region_ctx.manifest_manager.read().await;
+    let manager = region.region_ctx.manifest_lock_for_test().read().await;
     assert_eq!(1, manager.last_version());
     assert_eq!(1, region.version().ssts.levels()[0].files.len());
     assert_eq!(0, manager.checkpointer().last_checkpoint_version());
@@ -1234,7 +1234,7 @@ pub(crate) fn is_replaced(engine: &MitoEngine, old: &MitoRegionRef) -> bool {
 pub(crate) async fn next_manifest_version(region: &MitoRegionRef) -> u64 {
     region
         .region_ctx
-        .manifest_manager
+        .manifest_lock_for_test()
         .read()
         .await
         .last_version()
@@ -1299,11 +1299,7 @@ async fn stage_file_edit(engine: &MitoEngine, region: &MitoRegionRef) {
 
 /// Fences the region as a version conflict does, without notifying its worker.
 pub(crate) async fn fence(region: &MitoRegionRef) {
-    let mut manager = region.region_ctx.manifest_manager.write().await;
-    region
-        .region_ctx
-        .fence_for_reload(&mut manager, region.region_id)
-        .await;
+    region.region_ctx.fence_for_reload().await;
 }
 
 /// Notifies the region's worker as a commit outside the worker that fenced it does.
@@ -1411,7 +1407,7 @@ async fn test_staging_save_after_deadline_sends_nothing() {
         "{error:?}"
     );
     assert_eq!(version, next_manifest_version(&region).await);
-    let manager = region.region_ctx.manifest_manager.read().await;
+    let manager = region.region_ctx.manifest_lock_for_test().read().await;
     assert!(manager.staged_actions().is_none());
     drop(manager);
     assert!(!region.state_control().is_reload_pending());
@@ -1449,7 +1445,7 @@ async fn test_end_of_staging_after_deadline_sends_nothing() {
     assert!(region.is_follower());
     assert!(!region.state_control().is_reload_pending());
     // The staged edit leaves with staging.
-    assert!(region.region_ctx.staging_manifest().await.is_none());
+    assert!(region.region_ctx.staged_manifest().await.is_none());
 }
 
 #[tokio::test]
@@ -1680,7 +1676,7 @@ async fn test_catchup_commits_the_next_version_before_it_promotes() {
     let version = next_manifest_version(&region).await;
     let files = region.version().ssts.levels()[0].files.len();
     let last_checkpoint_version = || async {
-        let mut manager = region.region_ctx.manifest_manager.write().await;
+        let mut manager = region.region_ctx.manifest_lock_for_test().write().await;
         manager.wait_for_pending_checkpoint().await;
         manager.checkpointer().last_checkpoint_version()
     };
@@ -1730,7 +1726,14 @@ async fn test_catchup_commit_conflict_keeps_the_region_a_follower() {
     assert!(error.retry_hint().is_retryable(), "{error:?}");
     assert!(region.is_follower());
     assert!(!region.state_control().is_reload_pending());
-    assert!(!region.region_ctx.manifest_manager.read().await.is_stopped());
+    assert!(
+        !region
+            .region_ctx
+            .manifest_lock_for_test()
+            .read()
+            .await
+            .is_stopped()
+    );
 
     let catchup = RegionRequest::Catchup(RegionCatchupRequest {
         set_writable: true,
@@ -1791,7 +1794,7 @@ async fn test_catchup_commit_of_a_stopping_region_commits_nothing() {
         .unwrap();
     let region = engine.get_region(region_id).unwrap();
     let version = next_manifest_version(&region).await;
-    region.region_ctx.mark_stopped_for_test();
+    region.region_ctx.mark_stopped();
 
     let error = region
         .region_ctx
@@ -2042,7 +2045,13 @@ async fn test_conflict_reloads_region() {
 
     let old = flush_into_conflict(&engine, &env, &table_dir, region_id).await;
 
-    assert!(old.region_ctx.manifest_manager.read().await.is_stopped());
+    assert!(
+        old.region_ctx
+            .manifest_lock_for_test()
+            .read()
+            .await
+            .is_stopped()
+    );
     assert!(old.state_control().is_reload_pending());
     assert!(old.is_follower());
     wait_until(|| is_replaced(&engine, &old)).await;
@@ -2160,7 +2169,7 @@ async fn test_fenced_region_replies_before_reload(
     )
     .await;
 
-    let guard = region.region_ctx.manifest_manager.write().await;
+    let guard = region.region_ctx.manifest_lock_for_test().write().await;
     let edit = {
         let engine = engine.clone();
         tokio::spawn(async move {
@@ -2276,7 +2285,7 @@ async fn test_reload_waits_for_running_checkpoint() {
     let old = engine.get_region(region_id).unwrap();
     let wait_started = old
         .region_ctx
-        .manifest_manager
+        .manifest_lock_for_test()
         .read()
         .await
         .checkpointer()
@@ -2291,7 +2300,7 @@ async fn test_reload_waits_for_running_checkpoint() {
     // while the reload waits.
     let manager = tokio::time::timeout(
         Duration::from_secs(10),
-        old.region_ctx.manifest_manager.write(),
+        old.region_ctx.manifest_lock_for_test().write(),
     )
     .await
     .expect("the reload holds the manifest lock while it waits");
@@ -2432,7 +2441,7 @@ async fn test_catchup_commit_fires_the_hook_after_unlocking(#[case] close: bool)
     // The hook runs without the manifest lock, before the promotion.
     let manager = tokio::time::timeout(
         Duration::from_secs(10),
-        region.region_ctx.manifest_manager.read(),
+        region.region_ctx.manifest_lock_for_test().read(),
     )
     .await
     .unwrap();
@@ -2593,13 +2602,13 @@ async fn test_catchup_again_fires_the_hook_without_manifest_locks() {
     // While the hook runs, a writer of the old instance and a reader of the registered one get
     // their locks.
     drop(
-        tokio::time::timeout(wait, old.region_ctx.manifest_manager.write())
+        tokio::time::timeout(wait, old.region_ctx.manifest_lock_for_test().write())
             .await
             .unwrap(),
     );
     let registered = engine.get_region(region_id).unwrap();
     drop(
-        tokio::time::timeout(wait, registered.region_ctx.manifest_manager.read())
+        tokio::time::timeout(wait, registered.region_ctx.manifest_lock_for_test().read())
             .await
             .unwrap(),
     );
