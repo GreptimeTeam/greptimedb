@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -213,8 +213,8 @@ fn has_files(dir: &Path) -> bool {
 
 /// Closes the only region of a table with [`BATCHES`] unflushed batches behind the back of the
 /// metadata, as if it had failed to open or the process had restarted in the middle of a drop.
-/// Then drops the table and checks that GC deletes its files and WAL objects.
-async fn drop_closed_table(standalone: &GreptimeDbStandalone, table_name: &str) {
+/// Then drops the table, which leaves its files and WAL objects, and returns its directory.
+async fn drop_closed_table(standalone: &GreptimeDbStandalone, table_name: &str) -> PathBuf {
     let instance = standalone.fe_instance();
     let table = instance
         .catalog_manager()
@@ -234,15 +234,19 @@ async fn drop_closed_table(standalone: &GreptimeDbStandalone, table_name: &str) 
         .unwrap();
     let table_dir =
         Path::new(&standalone.opts.storage.data_home).join(table_dir("greptime/public", table_id));
-    assert!(has_files(&table_dir), "{table_dir:?}");
-    assert!(count_wal_objects(standalone).await >= BATCHES);
-
     execute_sql(instance, &format!("DROP TABLE {table_name}")).await;
+    table_dir
+}
+
+/// Checks that GC deletes the files and WAL objects of the only table that was dropped.
+async fn clean_up_dropped_table(standalone: &GreptimeDbStandalone, table_dir: &Path) {
+    assert!(has_files(table_dir), "{table_dir:?}");
+    assert!(count_wal_objects(standalone).await >= BATCHES);
     let runtime_switch_manager = Arc::new(RuntimeSwitchManager::new(standalone.kv_backend.clone()));
     clean_up_dropped_tables(&standalone.ddl_manager, &runtime_switch_manager, i64::MAX)
         .await
         .unwrap();
-    assert!(!has_files(&table_dir), "{table_dir:?}");
+    assert!(!has_files(table_dir), "{table_dir:?}");
     // No region is left, so only the object that released the last one stays.
     wait_for_wal_objects(standalone, 1).await;
 }
@@ -254,18 +258,20 @@ async fn test_gc_deletes_files_and_wal_of_dropped_table_with_closed_region() {
         prefix: WAL_ROOT.to_string(),
         ..Default::default()
     };
-    let mut standalone = GreptimeDbStandaloneBuilder::new("object_store_wal_drop_closed")
+    let builder = GreptimeDbStandaloneBuilder::new("object_store_wal_drop_closed")
         .with_datanode_wal_config(DatanodeWalConfig::ObjectStore(wal_config))
-        .with_event_recorder_options(disabled_event_recorder_options())
-        .build()
-        .await;
-    let instance = standalone.fe_instance().clone();
-    execute_sql(&instance, CREATE_TABLE).await;
+        .with_event_recorder_options(disabled_event_recorder_options());
+    let standalone = builder.build().await;
+    execute_sql(standalone.fe_instance(), CREATE_TABLE).await;
     for batch in 0..BATCHES {
         insert_batch(&standalone, "cpu", batch).await;
     }
-    drop_closed_table(&standalone, "cpu").await;
+    let table_dir = drop_closed_table(&standalone, "cpu").await;
+    // No metadata makes the restarted instance open the region again.
+    let mut standalone = restart(&builder, standalone).await;
+    clean_up_dropped_table(&standalone, &table_dir).await;
 
+    let instance = standalone.fe_instance().clone();
     execute_sql(
         &instance,
         "CREATE TABLE phy (ts TIMESTAMP TIME INDEX, val DOUBLE) \
@@ -282,7 +288,8 @@ async fn test_gc_deletes_files_and_wal_of_dropped_table_with_closed_region() {
         insert_batch(&standalone, "metric (hostname, val, ts)", batch).await;
     }
     execute_sql(&instance, "DROP TABLE metric").await;
-    drop_closed_table(&standalone, "phy").await;
+    let table_dir = drop_closed_table(&standalone, "phy").await;
+    clean_up_dropped_table(&standalone, &table_dir).await;
     shutdown(&mut standalone).await;
 }
 

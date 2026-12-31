@@ -1610,4 +1610,26 @@ mod tests {
         assert_eq!(listener.starts.load(Ordering::SeqCst), 1);
         assert_eq!(listener.stops.load(Ordering::SeqCst), 1);
     }
+
+    #[tokio::test]
+    async fn test_dropped_table_gc_runs_without_region_gc() {
+        let options = MetasrvOptions {
+            enable_telemetry: false,
+            ..Default::default()
+        };
+        assert!(!options.gc.enable);
+        let mut metasrv = crate::metasrv::builder::MetasrvBuilder::new()
+            .options(options)
+            .build()
+            .await
+            .unwrap();
+        let dropped_table_gc = metasrv.dropped_table_gc.clone();
+        assert!(!dropped_table_gc.is_started());
+
+        metasrv.try_start().await.unwrap();
+        assert!(dropped_table_gc.is_started());
+
+        metasrv.shutdown().await.unwrap();
+        assert!(!dropped_table_gc.is_started());
+    }
 }

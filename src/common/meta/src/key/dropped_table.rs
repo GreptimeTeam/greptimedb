@@ -17,10 +17,11 @@ use common_telemetry::warn;
 use common_time::util::current_time_millis;
 use futures::{TryStreamExt, future};
 use serde::{Deserialize, Serialize};
+use snafu::ensure;
 use table::metadata::{TableId, TableInfo};
 use table::table_name::TableName;
 
-use crate::error::Result;
+use crate::error::{self, Result};
 use crate::key::datanode_table::RegionInfo;
 use crate::key::table_name::{TableNameKey, TableNameValue};
 use crate::key::table_route::{PhysicalTableRouteValue, TableRouteValue};
@@ -74,12 +75,24 @@ impl DroppedTableManager {
         Ok(())
     }
 
+    /// Fails if the record is broken, or doesn't tell where to find every region of the table.
     pub async fn get(&self, table_id: TableId) -> Result<Option<DroppedTableValue>> {
-        self.kv_backend
-            .get(&Self::key(table_id))
-            .await?
-            .map(|kv| DroppedTableValue::try_from_raw_value(&kv.value))
-            .transpose()
+        let Some(kv) = self.kv_backend.get(&Self::key(table_id)).await? else {
+            return Ok(None);
+        };
+        let value = DroppedTableValue::try_from_raw_value(&kv.value)?;
+        let is_valid =
+            value.table_id == table_id
+                && value.table_route.region_routes.iter().all(|route| {
+                    route.region.id.table_id() == table_id && route.leader_peer.is_some()
+                });
+        ensure!(
+            is_valid,
+            error::InvalidMetadataSnafu {
+                err_msg: format!("bad record of dropped table {table_id}: {value:?}"),
+            }
+        );
+        Ok(Some(value))
     }
 
     pub async fn delete(&self, table_id: TableId) -> Result<()> {
@@ -88,7 +101,7 @@ impl DroppedTableManager {
     }
 
     /// Returns the ids of all recorded tables. Doesn't read the records, so that a broken one fails
-    /// only the cleanup of its own table. Skips keys without a valid id.
+    /// only the cleanup of its own table. Skips keys that no table has.
     pub async fn table_ids(&self) -> Result<Vec<TableId>> {
         let request = RangeRequest::new()
             .with_prefix(format!("{DROPPED_TABLE_KEY_PREFIX}/"))
@@ -97,7 +110,8 @@ impl DroppedTableManager {
             let key = String::from_utf8_lossy(&kv.key);
             let table_id = key
                 .strip_prefix(DROPPED_TABLE_KEY_PREFIX)
-                .and_then(|key| key.strip_prefix('/')?.parse::<TableId>().ok());
+                .and_then(|key| key.strip_prefix('/')?.parse::<TableId>().ok())
+                .filter(|table_id| Self::key(*table_id) == kv.key);
             if table_id.is_none() {
                 warn!("Invalid dropped table key: {key}");
             }
@@ -110,7 +124,8 @@ impl DroppedTableManager {
     }
 
     /// Records a physical table that is about to be dropped for good. Does nothing if its engine
-    /// can't delete the files of a region that isn't open.
+    /// can't delete the files of a region that isn't open. Fails if a region has no leader, because
+    /// nothing could delete its files then.
     ///
     /// The caller MUST hold the table lock, and call this before it changes the metadata.
     pub async fn record(
@@ -122,13 +137,16 @@ impl DroppedTableManager {
         if !matches!(table_info.meta.engine.as_str(), MITO_ENGINE | METRIC_ENGINE) {
             return Ok(());
         }
+        let table_id = table_info.ident.table_id;
+        ensure!(
+            region_routes
+                .iter()
+                .all(|route| route.leader_peer.is_some()),
+            error::NoLeaderSnafu { table_id }
+        );
         self.put(&DroppedTableValue {
-            table_id: table_info.ident.table_id,
-            table_name: TableName::new(
-                &table_info.catalog_name,
-                &table_info.schema_name,
-                &table_info.name,
-            ),
+            table_id,
+            table_name: table_info.table_ref().into(),
             table_route: PhysicalTableRouteValue::new(region_routes.to_vec()),
             region_info: RegionInfo::new(table_info, region_wal_options.clone()),
             dropped_at: current_time_millis(),
