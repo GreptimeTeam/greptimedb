@@ -165,6 +165,55 @@ pub struct StatementExecutor {
 
 pub type StatementExecutorRef = Arc<StatementExecutor>;
 
+const _: fn(&StatementExecutor) = |this| {
+    fn assert_send_sync<T: Send + Sync>(_: &T) {}
+    let StatementExecutor {
+        catalog_manager,
+        query_engine,
+        procedure_executor,
+        table_metadata_manager,
+        flow_metadata_manager,
+        view_info_manager,
+        partition_manager,
+        cache_invalidator,
+        inserter,
+        process_manager,
+        origin_frontend_addr,
+        admin_function_service,
+        local_file_access,
+        remote_storage_access,
+        export_memory,
+        #[cfg(feature = "enterprise")]
+        create_database_handler,
+        #[cfg(feature = "enterprise")]
+        trigger_querier,
+    } = this;
+    assert_send_sync(catalog_manager);
+    assert_send_sync(query_engine);
+    assert_send_sync(procedure_executor);
+    assert_send_sync(table_metadata_manager);
+    assert_send_sync(flow_metadata_manager);
+    assert_send_sync(view_info_manager);
+    assert_send_sync(partition_manager);
+    assert_send_sync(cache_invalidator);
+    assert_send_sync(inserter);
+    assert_send_sync(process_manager);
+    assert_send_sync(origin_frontend_addr);
+    assert_send_sync(admin_function_service);
+    assert_send_sync(local_file_access);
+    assert_send_sync(remote_storage_access);
+    assert_send_sync(export_memory);
+    #[cfg(feature = "enterprise")]
+    assert_send_sync(create_database_handler);
+    #[cfg(feature = "enterprise")]
+    assert_send_sync(trigger_querier);
+};
+
+// SAFETY: Every field of `StatementExecutor` is verified `Send + Sync` by the exhaustive
+// destructuring above.
+unsafe impl Send for StatementExecutor {}
+unsafe impl Sync for StatementExecutor {}
+
 /// Trait for querying trigger info, such as `SHOW CREATE TRIGGER` etc.
 #[cfg(feature = "enterprise")]
 #[async_trait::async_trait]
@@ -256,6 +305,16 @@ impl StatementExecutor {
 
     #[tracing::instrument(skip_all)]
     pub async fn execute_sql(&self, stmt: Statement, query_ctx: QueryContextRef) -> Result<Output> {
+        let fut: futures::future::BoxFuture<'_, Result<Output>> =
+            Box::pin(self.execute_sql_inner(stmt, query_ctx));
+        fut.await
+    }
+
+    async fn execute_sql_inner(
+        &self,
+        stmt: Statement,
+        query_ctx: QueryContextRef,
+    ) -> Result<Output> {
         match stmt {
             Statement::Query(_) | Statement::Explain(_) | Statement::Delete(_) => {
                 self.plan_exec(QueryStatement::Sql(stmt), query_ctx).await

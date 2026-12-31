@@ -26,11 +26,14 @@ use api::v1::column_def::options_from_column_schema;
 use api::v1::value::ValueData;
 use api::v1::{ColumnDataType, ColumnSchema, OpType, Rows, SemanticType, Value, WriteHint};
 use common_telemetry::info;
+use common_time::Timestamp;
 use datatypes::arrow::array::{Array, ArrayRef, AsArray};
 use datatypes::arrow::datatypes::DataType as ArrowDataType;
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::prelude::{ConcreteDataType, DataType};
-use mito_codec::row_converter::sparse::MAX_SPARSE_KEY_BYTES;
+use mito_codec::row_converter::sparse::{
+    MAX_SPARSE_KEY_BYTES, SparsePrimaryKeyValidator, read_prevalidated_series_ids,
+};
 use partition::expr::PartitionExpr;
 use prometheus::HistogramTimer;
 use prost::Message;
@@ -55,14 +58,16 @@ use tokio::sync::oneshot::{self, Receiver, Sender};
 
 use crate::compaction::{CompactionExecution, CompactionGuard, CompactionPickFinished};
 use crate::error::{
-    CompactRegionSnafu, ConvertColumnDataTypeSnafu, CreateDefaultSnafu, Error, FillDefaultSnafu,
-    FlushRegionSnafu, InvalidPartitionExprSnafu, InvalidRequestSnafu, MissingPartitionExprSnafu,
-    RecvSnafu, Result, UnexpectedSnafu,
+    CompactRegionSnafu, ComputeArrowSnafu, ConvertColumnDataTypeSnafu, CreateDefaultSnafu,
+    EncodeSnafu, Error, FillDefaultSnafu, FlushRegionSnafu, InvalidPartitionExprSnafu,
+    InvalidRecordBatchSnafu, InvalidRequestSnafu, MissingPartitionExprSnafu, RecvSnafu, Result,
+    UnexpectedSnafu,
 };
 use crate::flush::FlushReason;
 use crate::manifest::action::{PendingTail, RegionEdit, TruncateKind};
 use crate::memtable::MemtableId;
-use crate::memtable::bulk::part::BulkPart;
+use crate::memtable::bulk::part::{BulkPart, replace_column};
+use crate::memtable::time_partition::fits_time_partition;
 use crate::metrics::COMPACTION_ELAPSED_TOTAL;
 use crate::region::catchup::{CatchupPreparation, TakeoverPrepared};
 use crate::region::options::RegionOptions;
@@ -187,7 +192,8 @@ impl WriteRequest {
         infer_primary_key_encoding_from_hint(self.hint.as_ref())
     }
 
-    /// Rejects raw row keys for sparse destinations before WAL admission.
+    /// Rejects raw row keys for sparse destinations, and pre-encoded keys for dense destinations,
+    /// before WAL admission.
     pub(crate) fn check_primary_key_encoding(&self, metadata: &RegionMetadata) -> Result<()> {
         ensure!(
             metadata.primary_key_encoding != PrimaryKeyEncoding::Sparse
@@ -195,6 +201,14 @@ impl WriteRequest {
             InvalidRequestSnafu {
                 region_id: self.region_id,
                 reason: "sparse regions require pre-encoded primary keys",
+            }
+        );
+        ensure!(
+            metadata.primary_key_encoding == PrimaryKeyEncoding::Sparse
+                || self.primary_key_encoding() != PrimaryKeyEncoding::Sparse,
+            InvalidRequestSnafu {
+                region_id: self.region_id,
+                reason: "pre-encoded primary keys require a sparse region",
             }
         );
         if self.primary_key_encoding() == PrimaryKeyEncoding::Sparse
@@ -239,6 +253,60 @@ impl WriteRequest {
             }
         );
         Ok(())
+    }
+
+    /// Rejects sparse rows whose first column isn't the encoded primary key, or whose encoded key
+    /// is malformed, see [check_sparse_rows].
+    pub(crate) fn check_sparse_keys(&self) -> Result<()> {
+        if self.primary_key_encoding() != PrimaryKeyEncoding::Sparse || self.rows.rows.is_empty() {
+            return Ok(());
+        }
+        ensure!(
+            self.rows
+                .schema
+                .first()
+                .is_some_and(|column| column.column_name == PRIMARY_KEY_COLUMN_NAME),
+            InvalidRequestSnafu {
+                region_id: self.region_id,
+                reason: format!(
+                    "sparse rows require column {PRIMARY_KEY_COLUMN_NAME} in the first column"
+                ),
+            }
+        );
+        check_sparse_rows(&self.rows)
+    }
+
+    /// Rejects rows with a timestamp that no memtable time partition holds. The memtable would
+    /// refuse them after the WAL append, so the replay would meet them again.
+    pub(crate) fn check_time_index(&self, metadata: &RegionMetadata) -> Result<()> {
+        let time_index = &metadata.time_index_column().column_schema.name;
+        // `name_to_index` only knows the columns the request sent, not the filled ones.
+        let Some(index) = self
+            .rows
+            .schema
+            .iter()
+            .position(|column| column.column_name == *time_index)
+        else {
+            return Ok(());
+        };
+        let refused = self
+            .rows
+            .rows
+            .iter()
+            .find_map(|row| match row.values[index].value_data {
+                Some(
+                    ValueData::TimestampSecondValue(value)
+                    | ValueData::TimestampMillisecondValue(value)
+                    | ValueData::TimestampMicrosecondValue(value)
+                    | ValueData::DatetimeValue(value)
+                    | ValueData::TimestampNanosecondValue(value),
+                ) if !fits_time_partition(value) => Some(value),
+                _ => None,
+            });
+        match refused {
+            Some(value) => Err(time_index_out_of_range(metadata, value)),
+            None => Ok(()),
+        }
     }
 
     /// Returns estimated size of the request.
@@ -706,6 +774,116 @@ pub fn check_bulk_insert_batch(metadata: &RegionMetadata, batch: &RecordBatch) -
     Ok(needs_fill)
 }
 
+/// Returns the error for a time index `value` that no memtable time partition holds.
+pub(crate) fn time_index_out_of_range(metadata: &RegionMetadata, value: i64) -> Error {
+    let timestamp = Timestamp::new(value, metadata.time_index_type().unit());
+    InvalidRequestSnafu {
+        region_id: metadata.region_id,
+        reason: format!("Timestamp out of range: {timestamp:?}"),
+    }
+    .build()
+}
+
+/// Checks the encoded primary keys of sparse rows, skipping a key equal to the last validated key
+/// with the same table id and TSID. The memtable reads the key from the first column whatever its
+/// name, so this checks that column. Replayed rows from older releases may name it differently.
+pub fn check_sparse_rows(rows: &Rows) -> Result<()> {
+    // The ids are read before the key is validated. They only select the key to compare with, so
+    // a key with wrong ids is validated again rather than skipped.
+    let mut validated_by_series: hashbrown::HashMap<Option<(u32, u64)>, &[u8]> =
+        hashbrown::HashMap::new();
+    let mut validator = SparsePrimaryKeyValidator::default();
+    for row in &rows.rows {
+        let Some(ValueData::BinaryValue(key)) = row
+            .values
+            .first()
+            .and_then(|value| value.value_data.as_ref())
+        else {
+            return InvalidRecordBatchSnafu {
+                reason: "encoded primary key must be binary and not null",
+            }
+            .fail();
+        };
+        let series = read_prevalidated_series_ids(key);
+        if validated_by_series.get(&series) != Some(&key.as_slice()) {
+            validator.validate(key).context(EncodeSnafu)?;
+            validated_by_series.insert(series, key);
+        }
+    }
+    Ok(())
+}
+
+/// Casts the encoded sparse primary key column of a bulk batch to the dictionary that the
+/// memtables store, and checks each key that a row references once. Returns the batch with the
+/// cast column, so the conversion for the memtable doesn't deduplicate the keys again. An empty
+/// batch, which the worker answers without writing, or a batch without the column is returned as
+/// it is.
+pub fn check_sparse_key_column(batch: RecordBatch) -> Result<RecordBatch> {
+    if batch.num_rows() == 0 {
+        return Ok(batch);
+    }
+    let Some((index, _)) = batch.schema_ref().column_with_name(PRIMARY_KEY_COLUMN_NAME) else {
+        return Ok(batch);
+    };
+    let column = batch.column(index);
+    let is_binary = match column.data_type() {
+        ArrowDataType::Binary => true,
+        ArrowDataType::Dictionary(_, value) => **value == ArrowDataType::Binary,
+        _ => false,
+    };
+    ensure!(
+        is_binary,
+        InvalidRecordBatchSnafu {
+            reason: "encoded primary keys must be binary",
+        }
+    );
+    let keys = datatypes::arrow::compute::cast(column, &primary_key_dictionary_type())
+        .context(ComputeArrowSnafu)?;
+    validate_sparse_dictionary(keys.as_ref())?;
+    replace_column(&batch, index, keys)
+}
+
+/// Returns the Arrow type of a primary key dictionary in the memtables.
+fn primary_key_dictionary_type() -> ArrowDataType {
+    ArrowDataType::Dictionary(
+        Box::new(ArrowDataType::UInt32),
+        Box::new(ArrowDataType::Binary),
+    )
+}
+
+/// Validates each referenced key once; sliced dictionaries may retain unused invalid values.
+fn validate_sparse_dictionary(keys: &dyn Array) -> Result<()> {
+    ensure!(
+        keys.logical_null_count() == 0,
+        InvalidRecordBatchSnafu {
+            reason: "encoded primary key must not be null",
+        }
+    );
+    let dictionary = keys
+        .as_dictionary_opt::<datatypes::arrow::datatypes::UInt32Type>()
+        .context(InvalidRecordBatchSnafu {
+            reason: "encoded primary keys must be a UInt32 binary dictionary",
+        })?;
+    let values = dictionary
+        .values()
+        .as_binary_opt::<i32>()
+        .context(InvalidRecordBatchSnafu {
+            reason: "encoded primary keys must be binary",
+        })?;
+    let mut validated = vec![false; values.len()];
+    let mut validator = SparsePrimaryKeyValidator::default();
+    for &index in dictionary.keys().values() {
+        let index = index as usize;
+        if !validated[index] {
+            validator
+                .validate(values.value(index))
+                .context(EncodeSnafu)?;
+            validated[index] = true;
+        }
+    }
+    Ok(())
+}
+
 fn oversized_sparse_key_reason() -> String {
     format!("encoded sparse primary key exceeds {MAX_SPARSE_KEY_BYTES} bytes")
 }
@@ -891,6 +1069,21 @@ pub(crate) struct WorkerRequestWithTime {
     pub(crate) created_at: Instant,
 }
 
+const _: fn(&WorkerRequestWithTime) = |this| {
+    fn assert_send<T: Send>(_: &T) {}
+    let WorkerRequestWithTime {
+        request,
+        created_at,
+    } = this;
+    assert_send(request);
+    assert_send(created_at);
+};
+
+// SAFETY: The exhaustive destructuring above verifies at compile time that every field of
+// `WorkerRequestWithTime` is `Send`. Explicit `Send` prevents rustc from re-traversing
+// every `WorkerRequest` variant on each `mpsc::Sender<WorkerRequestWithTime>` auto-trait check.
+unsafe impl Send for WorkerRequestWithTime {}
+
 impl WorkerRequestWithTime {
     pub(crate) fn new(request: WorkerRequest) -> Self {
         Self {
@@ -1038,6 +1231,7 @@ impl WorkerRequest {
                         .with_hint(v.hint)
                         .with_skip_wal(v.skip_wal)
                         .with_partition_expr_version(v.partition_expr_version);
+                write_request.check_sparse_keys()?;
                 if write_request.primary_key_encoding() == PrimaryKeyEncoding::Dense
                     && let Some(region_metadata) = &region_metadata
                 {
@@ -1053,6 +1247,7 @@ impl WorkerRequest {
                     WriteRequest::new(region_id, OpType::Delete, v.rows, region_metadata.clone())?
                         .with_hint(v.hint)
                         .with_partition_expr_version(v.partition_expr_version);
+                write_request.check_sparse_keys()?;
                 if write_request.primary_key_encoding() == PrimaryKeyEncoding::Dense
                     && let Some(region_metadata) = &region_metadata
                 {
@@ -1145,6 +1340,8 @@ impl WorkerRequest {
                     // Lets the worker fill the missing columns.
                     region_bulk_inserts_request.aligned_schema_version = None;
                 }
+                region_bulk_inserts_request.payload =
+                    check_sparse_key_column(region_bulk_inserts_request.payload)?;
                 WorkerRequest::BulkInserts(BulkInsertRequest {
                     metadata: region_metadata,
                     sender: sender.into(),
@@ -1416,7 +1613,7 @@ pub(crate) enum BackgroundNotify {
     ApplyStagingFinished(MitoRegionRef),
     /// The region left [LeaderState::ENDING_STAGING](crate::region::LeaderState::ENDING_STAGING),
     /// so writes stalled meanwhile can be handled. The sender is notified once they are.
-    StagingEnded(crate::region::ManifestContextRef, oneshot::Sender<()>),
+    StagingEnded(crate::region::RegionContextRef, oneshot::Sender<()>),
     /// Copy region result.
     CopyRegionFromFinished(CopyRegionFromFinished),
     /// A commit outside the worker fenced the region until it is reloaded.
@@ -1522,7 +1719,7 @@ impl BackgroundNotify {
 /// Notifies a flush job is finished.
 #[derive(Debug)]
 pub(crate) struct FlushFinished {
-    pub(crate) origin: crate::region::ManifestContextRef,
+    pub(crate) origin: crate::region::RegionContextRef,
     /// Region id.
     pub(crate) region_id: RegionId,
     /// Reason to flush.
@@ -1568,7 +1765,7 @@ impl OnFailure for FlushFinished {
 /// Notifies a flush job is failed.
 #[derive(Debug)]
 pub(crate) struct FlushFailed {
-    pub(crate) origin: crate::region::ManifestContextRef,
+    pub(crate) origin: crate::region::RegionContextRef,
     /// The error source of the failure.
     pub(crate) err: Arc<Error>,
     /// Flush result senders.
@@ -1667,7 +1864,7 @@ pub(crate) struct CompactionFailed {
 /// Notifies the truncate result of a region.
 #[derive(Debug)]
 pub(crate) struct TruncateResult {
-    pub(crate) origin: crate::region::ManifestContextRef,
+    pub(crate) origin: crate::region::RegionContextRef,
     /// Region id.
     pub(crate) region_id: RegionId,
     /// Result sender.
@@ -1680,7 +1877,7 @@ pub(crate) struct TruncateResult {
 /// Notifies the result of discarding unflushed data from a region.
 #[derive(Debug)]
 pub(crate) struct DiscardUnflushedResult {
-    pub(crate) origin: crate::region::ManifestContextRef,
+    pub(crate) origin: crate::region::RegionContextRef,
     /// Region id.
     pub(crate) region_id: RegionId,
     /// Result sender.
@@ -1700,7 +1897,7 @@ pub(crate) struct DiscardUnflushedResult {
 /// Notifies the region the result of writing region change action.
 #[derive(Debug)]
 pub(crate) struct RegionChangeResult {
-    pub(crate) origin: crate::region::ManifestContextRef,
+    pub(crate) origin: crate::region::RegionContextRef,
     /// Region id.
     pub(crate) region_id: RegionId,
     /// The new region metadata to apply.
@@ -1718,7 +1915,7 @@ pub(crate) struct RegionChangeResult {
 /// Notifies the region the result of entering staging.
 #[derive(Debug)]
 pub(crate) struct EnterStagingResult {
-    pub(crate) origin: crate::region::ManifestContextRef,
+    pub(crate) origin: crate::region::RegionContextRef,
     /// Region id.
     pub(crate) region_id: RegionId,
     /// The new staging partition directive to apply.
@@ -1974,11 +2171,183 @@ mod tests {
                 request.check_sparse_time_index(&metadata).unwrap();
             }
         }
+        let dense = crate::test_util::sst_util::sst_region_metadata_with_encoding(
+            PrimaryKeyEncoding::Dense,
+        );
+        let mut request =
+            WriteRequest::new(dense.region_id, OpType::Put, Rows::default(), None).unwrap();
+        request.check_primary_key_encoding(&dense).unwrap();
+        request.hint = Some(WriteHint {
+            primary_key_encoding: api::v1::PrimaryKeyEncoding::Sparse.into(),
+        });
+        assert!(matches!(
+            request.check_primary_key_encoding(&dense),
+            Err(Error::InvalidRequest { .. })
+        ));
         let empty = RecordBatch::new_empty(Arc::new(datatypes::arrow::datatypes::Schema::empty()));
         assert!(matches!(
             check_bulk_insert_batch(&metadata, &empty),
             Err(Error::InvalidRequest { .. })
         ));
+    }
+
+    /// Every key a row references is checked; unreferenced dictionary values are not.
+    #[test]
+    fn test_check_sparse_keys() {
+        use common_error::ext::ErrorExt;
+        use common_error::status_code::StatusCode;
+        use datatypes::arrow::array::{BinaryArray, DictionaryArray, StringArray, UInt32Array};
+
+        let mut key = Vec::new();
+        mito_codec::row_converter::SparsePrimaryKeyCodec::schemaless()
+            .encode_internal(123, 1, &mut key)
+            .unwrap();
+        let values = Arc::new(BinaryArray::from(vec![
+            Some(key.as_slice()),
+            Some(b"truncated".as_slice()),
+            None,
+        ]));
+        let dictionary = |indices: Vec<Option<u32>>| {
+            DictionaryArray::try_new(UInt32Array::from(indices), values.clone()).unwrap()
+        };
+        let check_keys = |keys: ArrayRef| {
+            let field = datatypes::arrow::datatypes::Field::new(
+                PRIMARY_KEY_COLUMN_NAME,
+                keys.data_type().clone(),
+                true,
+            );
+            let batch = RecordBatch::try_new(
+                Arc::new(datatypes::arrow::datatypes::Schema::new(vec![field])),
+                vec![keys],
+            )
+            .unwrap();
+            check_sparse_key_column(batch)
+        };
+        let sliced = dictionary(vec![Some(1), Some(0), Some(0), Some(2)]).slice(1, 2);
+        for key_type in [
+            ArrowDataType::Int8,
+            ArrowDataType::UInt32,
+            ArrowDataType::Int64,
+        ] {
+            let keys = datatypes::arrow::compute::cast(
+                &sliced,
+                &ArrowDataType::Dictionary(Box::new(key_type), Box::new(ArrowDataType::Binary)),
+            )
+            .unwrap();
+            let checked = check_keys(keys).unwrap();
+            assert_eq!(
+                &primary_key_dictionary_type(),
+                checked.column(0).data_type()
+            );
+        }
+        check_keys(Arc::new(BinaryArray::from_iter_values([&key, &key]))).unwrap();
+
+        let rejected: [ArrayRef; 6] = [
+            Arc::new(dictionary(vec![Some(0), Some(1)])),
+            Arc::new(dictionary(vec![Some(0), Some(2)])),
+            Arc::new(dictionary(vec![Some(0), None])),
+            Arc::new(BinaryArray::from(vec![None::<&[u8]>; 2])),
+            Arc::new(BinaryArray::from_iter_values([
+                key.as_slice(),
+                b"truncated",
+            ])),
+            Arc::new(StringArray::from(vec!["invalid"; 2])),
+        ];
+        for keys in rejected {
+            let err = check_keys(keys).unwrap_err();
+            assert_eq!(StatusCode::InvalidArguments, err.status_code(), "{err:?}");
+        }
+
+        let rows = |keys: Vec<Option<ValueData>>| Rows {
+            schema: vec![ColumnSchema {
+                column_name: PRIMARY_KEY_COLUMN_NAME.to_string(),
+                datatype: ColumnDataType::Binary as i32,
+                semantic_type: SemanticType::Tag as i32,
+                ..Default::default()
+            }],
+            rows: keys
+                .into_iter()
+                .map(|value_data| Row {
+                    values: vec![Value { value_data }],
+                })
+                .collect(),
+        };
+        let binary = |key: &[u8]| Some(ValueData::BinaryValue(key.to_vec()));
+        check_sparse_rows(&rows(vec![binary(&key), binary(&key)])).unwrap();
+        for keys in [
+            vec![binary(&key), binary(b"truncated")],
+            vec![binary(&key), None],
+            vec![Some(ValueData::StringValue("invalid".to_string()))],
+        ] {
+            let err = check_sparse_rows(&rows(keys)).unwrap_err();
+            assert_eq!(StatusCode::InvalidArguments, err.status_code(), "{err:?}");
+        }
+
+        // The key is read from the first column whatever its name. A new write must name it
+        // `__primary_key`; a replayed one is checked as it is.
+        let mut renamed = rows(vec![binary(&key)]);
+        renamed.schema[0].column_name = "key".to_string();
+        check_sparse_rows(&renamed).unwrap();
+        let mut request =
+            WriteRequest::new(RegionId::new(1, 1), OpType::Put, renamed.clone(), None)
+                .unwrap()
+                .with_hint(Some(WriteHint {
+                    primary_key_encoding: api::v1::PrimaryKeyEncoding::Sparse.into(),
+                }));
+        let err = request.check_sparse_keys().unwrap_err();
+        assert_eq!(StatusCode::InvalidArguments, err.status_code(), "{err:?}");
+        request.rows.rows.clear();
+        request.check_sparse_keys().unwrap();
+        renamed.rows[0].values[0] = Value {
+            value_data: binary(b"truncated"),
+        };
+        check_sparse_rows(&renamed).unwrap_err();
+    }
+
+    #[test]
+    fn test_check_sparse_rows_keys_sharing_series_ids() {
+        use common_error::ext::ErrorExt;
+        use common_error::status_code::StatusCode;
+
+        let codec = mito_codec::row_converter::SparsePrimaryKeyCodec::schemaless();
+        let mut bare_key = Vec::new();
+        codec.encode_internal(123, 1, &mut bare_key).unwrap();
+        let mut tagged_key = Vec::new();
+        codec
+            .encode_raw(123, 1, [(5, b"host".as_slice())], &mut tagged_key)
+            .unwrap();
+        let mut trailing_garbage = bare_key.clone();
+        trailing_garbage.push(0xff);
+        let too_short = &bare_key[..bare_key.len() - 1];
+
+        let rows = |keys: &[&[u8]]| Rows {
+            schema: vec![ColumnSchema {
+                column_name: PRIMARY_KEY_COLUMN_NAME.to_string(),
+                datatype: ColumnDataType::Binary as i32,
+                semantic_type: SemanticType::Tag as i32,
+                ..Default::default()
+            }],
+            rows: keys
+                .iter()
+                .map(|key| Row {
+                    values: vec![Value {
+                        value_data: Some(ValueData::BinaryValue(key.to_vec())),
+                    }],
+                })
+                .collect(),
+        };
+        // Different valid keys with the same table id and TSID are each accepted.
+        check_sparse_rows(&rows(&[&bare_key, &tagged_key, &bare_key, &tagged_key])).unwrap();
+        // A key with the ids of a validated key is still validated.
+        for keys in [
+            [bare_key.as_slice(), trailing_garbage.as_slice()],
+            [tagged_key.as_slice(), trailing_garbage.as_slice()],
+            [bare_key.as_slice(), too_short],
+            [too_short, too_short],
+        ] {
+            let err = check_sparse_rows(&rows(&keys)).unwrap_err();
+            assert_eq!(StatusCode::InvalidArguments, err.status_code(), "{err:?}");
+        }
     }
 
     #[tokio::test]

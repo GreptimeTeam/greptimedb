@@ -217,9 +217,8 @@ pub enum Error {
         source: api::error::Error,
     },
 
-    #[snafu(display("Unable to convert statement {} to DataFusion statement", statement))]
+    #[snafu(display("Expected a query, INSERT or DELETE statement"))]
     ConvertToDfStatement {
-        statement: String,
         #[snafu(implicit)]
         location: Location,
     },
@@ -349,7 +348,7 @@ impl ErrorExt for Error {
         use Error::*;
 
         match self {
-            Unsupported { .. } => StatusCode::Unsupported,
+            Unsupported { .. } | ConvertToDfStatement { .. } => StatusCode::Unsupported,
             Unexpected { .. }
             | Syntax { .. }
             | TQLSyntax { .. }
@@ -391,7 +390,6 @@ impl ErrorExt for Error {
 
             ConvertToGrpcDataType { source, .. } => source.status_code(),
             SqlCommon { source, .. } => source.status_code(),
-            ConvertToDfStatement { .. } => StatusCode::Internal,
             ConvertValue { .. } => StatusCode::Unsupported,
 
             PermissionDenied { .. } => StatusCode::PermissionDenied,

@@ -68,6 +68,10 @@
 //! 14. Datanode epoch key: `__datanode_epoch/{datanode_id}`
 //!     - The highest `node_epoch` the metasrv leader has accepted from the datanode
 //!
+//! 15. Dropped table key: `__dropped_table/{table_id}`
+//!     - The value is a [DroppedTableValue](crate::key::dropped_table::DroppedTableValue) struct; it
+//!       contains all that is needed to delete the regions of a table that was dropped for good.
+//!
 //! All keys have related managers. The managers take care of the serialization and deserialization
 //! of keys and values, and the interaction with the underlying KV store backend.
 //!
@@ -103,6 +107,7 @@
 pub mod catalog_name;
 pub mod datanode_epoch;
 pub mod datanode_table;
+pub mod dropped_table;
 pub mod flow;
 pub mod node_address;
 pub mod runtime_switch;
@@ -133,6 +138,7 @@ use common_catalog::consts::{
 use common_telemetry::warn;
 use common_wal::options::WalOptions;
 use datanode_table::{DatanodeTableKey, DatanodeTableManager, DatanodeTableValue};
+use dropped_table::{DroppedTableManager, DroppedTableValue};
 use flow::flow_route::FlowRouteValue;
 use flow::table_flow::TableFlowValue;
 use futures_util::TryStreamExt;
@@ -185,6 +191,7 @@ pub const RECOVERY_MODE_KEY: &str = "__switches/recovery";
 
 pub const DATANODE_TABLE_KEY_PREFIX: &str = "__dn_table";
 pub const DATANODE_EPOCH_KEY_PREFIX: &str = "__datanode_epoch";
+pub const DROPPED_TABLE_KEY_PREFIX: &str = "__dropped_table";
 pub const TABLE_INFO_KEY_PREFIX: &str = "__table_info";
 pub const VIEW_INFO_KEY_PREFIX: &str = "__view_info";
 pub const TABLE_NAME_KEY_PREFIX: &str = "__table_name";
@@ -403,6 +410,7 @@ pub struct TableMetadataManager {
     table_info_manager: TableInfoManager,
     view_info_manager: ViewInfoManager,
     datanode_table_manager: DatanodeTableManager,
+    dropped_table_manager: DroppedTableManager,
     catalog_manager: CatalogManager,
     schema_manager: SchemaManager,
     table_route_manager: TableRouteManager,
@@ -620,6 +628,7 @@ impl TableMetadataManager {
             table_info_manager: TableInfoManager::new(kv_backend.clone()),
             view_info_manager: ViewInfoManager::new(kv_backend.clone()),
             datanode_table_manager: DatanodeTableManager::new(kv_backend.clone()),
+            dropped_table_manager: DroppedTableManager::new(kv_backend.clone()),
             catalog_manager: CatalogManager::new(kv_backend.clone()),
             schema_manager: SchemaManager::new(kv_backend.clone()),
             table_route_manager: TableRouteManager::new(kv_backend.clone()),
@@ -641,6 +650,7 @@ impl TableMetadataManager {
             table_info_manager: TableInfoManager::new(kv_backend.clone()),
             view_info_manager: ViewInfoManager::new(kv_backend.clone()),
             datanode_table_manager: DatanodeTableManager::new(kv_backend.clone()),
+            dropped_table_manager: DroppedTableManager::new(kv_backend.clone()),
             catalog_manager: CatalogManager::new(kv_backend.clone()),
             schema_manager: SchemaManager::new(kv_backend.clone()),
             table_route_manager: TableRouteManager::new(kv_backend.clone()),
@@ -689,6 +699,10 @@ impl TableMetadataManager {
 
     pub fn datanode_table_manager(&self) -> &DatanodeTableManager {
         &self.datanode_table_manager
+    }
+
+    pub fn dropped_table_manager(&self) -> &DroppedTableManager {
+        &self.dropped_table_manager
     }
 
     pub fn catalog_manager(&self) -> &CatalogManager {
@@ -1460,7 +1474,7 @@ impl TableMetadataManager {
     }
 
     /// Rebuilds region WAL options from tombstoned datanode-table entries.
-    async fn dropped_region_wal_options(
+    pub(crate) async fn dropped_region_wal_options(
         &self,
         table_id: TableId,
         table_route_value: &TableRouteValue,
@@ -1972,6 +1986,7 @@ impl_metadata_value! {
     TableInfoValue,
     ViewInfoValue,
     DatanodeTableValue,
+    DroppedTableValue,
     FlowInfoValue,
     FlowNameValue,
     FlowRouteValue,

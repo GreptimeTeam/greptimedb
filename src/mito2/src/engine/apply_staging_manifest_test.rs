@@ -96,7 +96,7 @@ async fn test_apply_staging_manifest_preserves_metadata_aggr_evidence(
     let source_manifest = engine
         .get_region(source)
         .unwrap()
-        .manifest_ctx
+        .region_ctx
         .manifest()
         .await;
     let source_file = source_manifest.files.values().next().unwrap();
@@ -175,7 +175,7 @@ async fn test_apply_staging_manifest_preserves_metadata_aggr_evidence(
         .unwrap();
 
     let region = engine.get_region(target).unwrap();
-    let manifest = region.manifest_ctx.manifest().await;
+    let manifest = region.region_ctx.manifest().await;
     let imported = &manifest.files[&source_file.file_id];
     assert!(imported.dedup_marker_trusted);
     assert_eq!(imported.partition_expr.as_deref(), Some(&source_expr));
@@ -262,7 +262,7 @@ async fn test_apply_staging_manifest_sequence_domain_with_format(
     let source_manifest = engine
         .get_region(source)
         .unwrap()
-        .manifest_ctx
+        .region_ctx
         .manifest()
         .await;
     assert_eq!(source_manifest.files.len(), 1);
@@ -321,7 +321,7 @@ async fn test_apply_staging_manifest_sequence_domain_with_format(
     let manifest = engine
         .get_region(target)
         .unwrap()
-        .manifest_ctx
+        .region_ctx
         .manifest()
         .await;
     assert_eq!(manifest.files.len(), 1);
@@ -571,7 +571,7 @@ async fn test_apply_staging_manifest_keeps_the_creator_row_sequence_proof() {
     )
     .await;
     let reopened = engine.get_region(target).unwrap();
-    let manifest = reopened.manifest_ctx.manifest().await;
+    let manifest = reopened.region_ctx.manifest().await;
     assert_eq!(
         source_file.row_sequence_provenance,
         manifest.files[&source_file.file_id].row_sequence_provenance,
@@ -826,7 +826,7 @@ async fn test_apply_staging_manifest_success_with_format(flat_format: bool) {
         .await
         .unwrap();
     let region = engine.get_region(region_id).unwrap();
-    let manager = region.manifest_ctx.manifest_manager.write().await;
+    let manager = region.region_ctx.manifest_lock_for_test().write().await;
     let manifest_storage = manager.store();
     let blob_store = manifest_storage.staging_storage().blob_storage();
 
@@ -865,9 +865,9 @@ async fn test_apply_staging_manifest_success_with_format(flat_format: bool) {
         .unwrap();
     // Before apply staging manifest, the files should be empty
     let region = engine.get_region(new_region_id_1).unwrap();
-    let manifest = region.manifest_ctx.manifest().await;
+    let manifest = region.region_ctx.manifest().await;
     assert_eq!(manifest.files.len(), 0);
-    let staging_manifest = region.manifest_ctx.staging_manifest().await.unwrap();
+    let staging_manifest = region.region_ctx.staged_manifest().await.unwrap();
     assert_eq!(staging_manifest.files.len(), 0);
     // A delta that an older binary left in the staging directory goes when staging ends.
     let data_home = env.data_home();
@@ -893,7 +893,7 @@ async fn test_apply_staging_manifest_success_with_format(flat_format: bool) {
         .unwrap();
     // After apply staging manifest, the files should be the same as the new manifest
     let region = engine.get_region(new_region_id_1).unwrap();
-    let manifest = region.manifest_ctx.manifest().await;
+    let manifest = region.region_ctx.manifest().await;
     assert_eq!(manifest.files.len(), 3);
     assert!(region.is_writable());
     assert!(!region.is_staging());
@@ -903,7 +903,7 @@ async fn test_apply_staging_manifest_success_with_format(flat_format: bool) {
         &range_expr("tag_0", 0, 50).as_json_str().unwrap()
     );
     // The staging manifest should be cleared.
-    let staging_manifest = region.manifest_ctx.staging_manifest().await;
+    let staging_manifest = region.region_ctx.staged_manifest().await;
     assert!(staging_manifest.is_none());
     // The staging partition expr should be cleared.
     assert!(region.state_control().staging_partition_info().is_none());
@@ -919,7 +919,7 @@ async fn test_apply_staging_manifest_success_with_format(flat_format: bool) {
     assert_eq!(staging_files.len(), 0, "staging_files: {:?}", staging_files);
 
     let region = engine.get_region(region_id).unwrap();
-    let manager = region.manifest_ctx.manifest_manager.write().await;
+    let manager = region.region_ctx.manifest_lock_for_test().write().await;
     let manifest_storage = manager.store();
     let blob_store = manifest_storage.staging_storage().blob_storage();
 
@@ -961,7 +961,7 @@ async fn test_apply_staging_manifest_success_with_format(flat_format: bool) {
         .unwrap();
     // The files number should not change.
     let region = engine.get_region(new_region_id_1).unwrap();
-    let manifest = region.manifest_ctx.manifest().await;
+    let manifest = region.region_ctx.manifest().await;
     assert_eq!(manifest.files.len(), 3);
 }
 
@@ -1017,7 +1017,7 @@ async fn test_apply_staging_manifest_invalid_files_to_add_with_format(flat_forma
 
     // Apply staging manifest with invalid bytes.
     let region = engine.get_region(region_id).unwrap();
-    let manager = region.manifest_ctx.manifest_manager.write().await;
+    let manager = region.region_ctx.manifest_lock_for_test().write().await;
     let manifest_storage = manager.store();
     let blob_store = manifest_storage.staging_storage().blob_storage();
     blob_store
@@ -1107,7 +1107,7 @@ async fn test_apply_staging_manifest_change_edit_different_columns_fails_with_fo
         .unwrap();
 
     let region = engine.get_region(region_id).unwrap();
-    let mut manager = region.manifest_ctx.manifest_manager.write().await;
+    let mut manager = region.region_ctx.manifest_lock_for_test().write().await;
     let manifest_storage = manager.store();
     let blob_store = manifest_storage.staging_storage().blob_storage();
     let remap_manifest_path = remap_result.manifest_paths[&region_id].clone();
@@ -1319,7 +1319,7 @@ async fn test_split_preserves_partition_filtering(#[case] use_remap_staging_blob
         .unwrap();
 
     let source_region = engine.get_region(source_region_id).unwrap();
-    let source_manifest = source_region.manifest_ctx.manifest().await;
+    let source_manifest = source_region.region_ctx.manifest().await;
     let source_file_count = source_manifest.files.len();
     assert_eq!(source_file_count, 1);
 
@@ -1418,8 +1418,8 @@ async fn test_split_preserves_partition_filtering(#[case] use_remap_staging_blob
 
     let target_region_1 = engine.get_region(target_region_id_1).unwrap();
     let target_region_2 = engine.get_region(target_region_id_2).unwrap();
-    let manifest_1 = target_region_1.manifest_ctx.manifest().await;
-    let manifest_2 = target_region_2.manifest_ctx.manifest().await;
+    let manifest_1 = target_region_1.region_ctx.manifest().await;
+    let manifest_2 = target_region_2.region_ctx.manifest().await;
 
     assert_eq!(manifest_1.files.len(), source_file_count);
     assert_eq!(manifest_2.files.len(), source_file_count);
@@ -1509,13 +1509,13 @@ async fn test_split_preserves_partition_filtering(#[case] use_remap_staging_blob
     let recovered_1 = engine
         .get_region(target_region_id_1)
         .unwrap()
-        .manifest_ctx
+        .region_ctx
         .manifest()
         .await;
     let recovered_2 = engine
         .get_region(target_region_id_2)
         .unwrap()
-        .manifest_ctx
+        .region_ctx
         .manifest()
         .await;
     assert!(MetadataRef::ptr_eq(
@@ -1601,8 +1601,8 @@ async fn test_merge_repartition_data_integrity() {
 
     let source_region_1 = engine.get_region(source_region_id_1).unwrap();
     let source_region_2 = engine.get_region(source_region_id_2).unwrap();
-    let source_manifest_1 = source_region_1.manifest_ctx.manifest().await;
-    let source_manifest_2 = source_region_2.manifest_ctx.manifest().await;
+    let source_manifest_1 = source_region_1.region_ctx.manifest().await;
+    let source_manifest_2 = source_region_2.region_ctx.manifest().await;
     let source_1_file_count = source_manifest_1.files.len();
     let source_2_file_count = source_manifest_2.files.len();
     assert_eq!(source_1_file_count, 1);
@@ -1649,7 +1649,11 @@ async fn test_merge_repartition_data_integrity() {
     assert_eq!(remap_result.manifest_paths.len(), 1);
 
     let target_region = engine.get_region(target_region_id).unwrap();
-    let manager = target_region.manifest_ctx.manifest_manager.write().await;
+    let manager = target_region
+        .region_ctx
+        .manifest_lock_for_test()
+        .write()
+        .await;
     let manifest_storage = manager.store();
     let blob_store = manifest_storage.staging_storage().blob_storage();
 
@@ -1688,7 +1692,7 @@ async fn test_merge_repartition_data_integrity() {
         .unwrap();
 
     let target_region = engine.get_region(target_region_id).unwrap();
-    let manifest = target_region.manifest_ctx.manifest().await;
+    let manifest = target_region.region_ctx.manifest().await;
 
     assert_eq!(
         manifest.files.len(),
@@ -1803,7 +1807,7 @@ async fn test_apply_staging_manifest_retries_failed_commit(#[case] landed: bool)
         })
     };
     let region = engine.get_region(region_id).unwrap();
-    let version = region.manifest_ctx.manifest_version().await;
+    let version = region.region_ctx.manifest_version().await;
 
     if landed {
         faults.lose_next_response();
@@ -1840,8 +1844,8 @@ async fn test_apply_staging_manifest_retries_failed_commit(#[case] landed: bool)
     assert!(region.is_staging());
     assert!(
         !region
-            .manifest_ctx
-            .manifest_manager
+            .region_ctx
+            .manifest_lock_for_test()
             .read()
             .await
             .is_stopped()
@@ -1850,15 +1854,15 @@ async fn test_apply_staging_manifest_retries_failed_commit(#[case] landed: bool)
     // The retry writes the same delta at the next version.
     engine.handle_request(region_id, apply()).await.unwrap();
     assert!(!region.is_staging());
-    let committed = region.manifest_ctx.manifest().await;
+    let committed = region.region_ctx.manifest().await;
     assert_eq!(version + 2, committed.manifest_version);
     assert_eq!(
         Some(partition_expr.as_str()),
         committed.metadata.partition_expr.as_deref()
     );
     let deltas = region
-        .manifest_ctx
-        .manifest_manager
+        .region_ctx
+        .manifest_lock_for_test()
         .read()
         .await
         .store()
@@ -1883,7 +1887,7 @@ async fn test_apply_staging_manifest_retries_failed_commit(#[case] landed: bool)
     let reopened = engine
         .get_region(region_id)
         .unwrap()
-        .manifest_ctx
+        .region_ctx
         .manifest()
         .await;
     assert_eq!(version + 2, reopened.manifest_version);
@@ -2026,7 +2030,7 @@ async fn file_sequence(
     creator: RegionId,
 ) -> u64 {
     let region = engine.get_region(region_id).unwrap();
-    let manifest = region.manifest_ctx.manifest().await;
+    let manifest = region.region_ctx.manifest().await;
     let mut files = manifest
         .files
         .values()

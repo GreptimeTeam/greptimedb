@@ -46,7 +46,7 @@ use mito_codec::row_converter::sparse::{
     RESERVED_COLUMN_ID_TABLE_ID, RESERVED_COLUMN_ID_TSID, SparsePrimaryKeyView,
 };
 use mito_codec::row_converter::{
-    DensePrimaryKeyCodec, PrimaryKeyCodec, SparseOffsetsCache, build_primary_key_codec,
+    DensePrimaryKeyCodec, PrimaryKeyCodec, SparseOffsetsCache, build_primary_key_read_codec,
 };
 use parquet::file::metadata::RowGroupMetaData;
 use parquet::schema::types::SchemaDescriptor;
@@ -630,7 +630,7 @@ impl ParquetPrimaryKeyToFlat {
         let sst_column_num =
             flat_sst_arrow_schema_column_num(&metadata, &FlatSchemaOptions::default());
 
-        let codec = build_primary_key_codec(&metadata);
+        let codec = build_primary_key_read_codec(&metadata);
         let format = PrimaryKeyReadFormat::new(metadata.clone(), read_cols.clone());
         let (convert_format, format_projection) = if skip_auto_convert {
             (

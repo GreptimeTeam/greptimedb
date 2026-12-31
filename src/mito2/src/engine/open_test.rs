@@ -1327,7 +1327,7 @@ async fn test_open_backfills_partition_expr_with_fetcher(#[case] staging: bool) 
     let manifest = engine
         .get_region(region_id)
         .unwrap()
-        .manifest_ctx
+        .region_ctx
         .manifest()
         .await;
     assert_eq!(
@@ -1447,7 +1447,7 @@ async fn test_reopen_region_with_compressed_manifest_cache() {
     let mut env = TestEnv::new().await;
     let engine = env
         .create_engine(MitoConfig {
-            enable_write_cache: true,
+            enable_write_cache: Some(true),
             compress_manifest: true,
             manifest_checkpoint_distance: 1,
             ..Default::default()
@@ -1474,7 +1474,7 @@ async fn test_reopen_region_with_compressed_manifest_cache() {
         flush_region(&engine, region_id, None).await;
     }
     let region = engine.get_region(region_id).unwrap();
-    let mut manager = region.manifest_ctx.manifest_manager.write().await;
+    let mut manager = region.region_ctx.manifest_lock_for_test().write().await;
     tokio::time::timeout(
         Duration::from_secs(10),
         manager.wait_for_pending_checkpoint(),

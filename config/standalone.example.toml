@@ -135,6 +135,14 @@ cert_path = ""
 key_path = ""
 
 ## The gRPC server options.
+## Set the HTTP/2 receive windows at startup with the environment variables
+## `GREPTIME_GRPC_INITIAL_STREAM_WINDOW_SIZE` (default `8MiB`) and
+## `GREPTIME_GRPC_INITIAL_CONNECTION_WINDOW_SIZE` (default `32MiB`).
+## The server advertises the stream window in `SETTINGS_INITIAL_WINDOW_SIZE`.
+## Each connection starts with 65,535 bytes of credit. A smaller connection target
+## delays `WINDOW_UPDATE` frames without reducing that initial credit.
+## Use bytes (1 to 2147483647) or a size such as `16MiB`. Each invalid value falls
+## back to its own default.
 [grpc]
 ## The address to bind the gRPC server.
 bind_addr = "127.0.0.1:4001"
@@ -499,7 +507,7 @@ overwrite_entry_start_id = false
 ## 2. Flush every table, also those the server writes itself, such as `greptime_private.events`, and keep writing until every object below the start object is deleted. The objects are `<path>/objects/<sequence>.wal` under that root. An upload that a crash cut off can still arrive. If it lands below the start object, the running instance does not delete it: when an object stays there although every table is flushed, restart once more with `false` and repeat this step. If it lands above, a few writes fail with `was written by the earlier epoch` in `durable` mode and succeed on retry, and in `enqueued` mode the WAL stops with that error until the next restart.
 ## 3. Stop the instance and check every object that is left, also those above the start object, since an upload from before a crash can arrive late. Bytes 8 and 9 of an object, counted from 0, are its format version: `00 01` or `00 02`. If one is `00 02`, start the newer version with `false` again and repeat from step 2.
 ## 4. Remove this option if the older version starts with `--strict`, which rejects it, and start the older version.
-## A region that is never released keeps its objects for good, for example one whose table was dropped during a crash (#9577). No flush reaches it, so the older version cannot open this WAL.
+## A region that is never released keeps its objects for good, for example one whose database was dropped during a crash, or whose table was dropped during a crash by an earlier version (#9577). No flush reaches it, so the older version cannot open this WAL.
 ## **It's only used when the provider is `experimental_object_store`**.
 #+ compress_segments = true
 
@@ -969,8 +977,10 @@ auto_flush_interval = "10m"
 ## @toml2docs:none-default="Auto"
 #+ prefilter_result_cache_size = "128MB"
 
-## Whether to enable the write cache, it's enabled by default when using object storage. It is recommended to enable it when using object storage for better performance.
-enable_write_cache = false
+## Whether to enable the local write cache. When unset, it is enabled by default for object storage
+## unless a remote cache plugin is configured, and disabled for local file storage.
+## @toml2docs:none-default="Auto"
+#+ enable_write_cache = false
 
 ## File system path for write cache, defaults to `{data_home}`.
 write_cache_path = ""

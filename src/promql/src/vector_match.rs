@@ -774,8 +774,8 @@ fn binary_field(
         matching,
         one_is_left,
         annotations,
-        group_keys: Vec::new(),
-        group_ids: HashMap::new(),
+        one_series: one.series.len(),
+        unmatched_ids: HashMap::default(),
         matched: (matching.cardinality == Cardinality::OneToOne || fill.lhs.is_some())
             .then(HashSet::new),
         implicit_many_to_one: None,
@@ -790,7 +790,7 @@ fn binary_field(
         if candidates.is_empty() && fill.rhs.is_none() {
             continue;
         }
-        let group = pairs.group_id(&key);
+        let group = pairs.group_id(candidates, &key);
         for &one_index in candidates {
             #[cfg(test)]
             VISITED_PAIRS.with(|visited| visited.set(visited.get() + 1));
@@ -901,7 +901,7 @@ fn binary_field(
     if let Some(value) = fill.lhs {
         for (one_index, one_series) in one.series.iter().enumerate() {
             let key = group_key(&one_series.metric, &matching.labels);
-            let group = pairs.group_id(&key);
+            let group = pairs.group_id(&one_groups[&key], &key);
             let metric = result_metric(
                 &metric_of(&key)?,
                 &one_series.metric,
@@ -937,7 +937,7 @@ fn binary_field(
     }
     // Drops the match set and pairing state before the sort phase.
     let Pairs {
-        group_keys,
+        unmatched_ids,
         implicit_many_to_one,
         ..
     } = pairs;
@@ -956,14 +956,20 @@ fn binary_field(
         errors.push((point, 0, duplicate_message(key, side, timestamp_at(point))));
     }
     if let Some((point, group)) = implicit_many_to_one {
-        let key = &group_keys[group];
+        let key = match one.series.get(group) {
+            Some(series) => group_key(&series.metric, &matching.labels),
+            None => unmatched_ids
+                .into_iter()
+                .find_map(|(key, id)| (id == group).then_some(key))
+                .expect("a group without a one-side series is recorded"),
+        };
         errors.push((
             point,
             1,
             format!(
                 "multiple matches for labels {} at {} ms: many-to-one matching must be explicit \
                  (group_left/group_right)",
-                render_label_set(key),
+                render_label_set(&key),
                 timestamp_at(point)
             ),
         ));
@@ -1007,8 +1013,9 @@ struct Pairs<'a> {
     matching: &'a BinaryMatching,
     one_is_left: bool,
     annotations: Option<&'a PromqlAnnotationCollector>,
-    group_keys: Vec<GroupKey>,
-    group_ids: HashMap<GroupKey, usize>,
+    one_series: usize,
+    /// Match groups without a one-side series, met only when a fill value stands in for it.
+    unmatched_ids: LabelSetMap<usize>,
     /// `(group, point)` pairs matched so far, kept for one-to-one matching and for filling the
     /// many side. As in Prometheus, a filtered comparison counts as a match; a failed operation does
     /// not.
@@ -1017,14 +1024,17 @@ struct Pairs<'a> {
 }
 
 impl Pairs<'_> {
-    /// The id of the match group `key`, allocating one on first sight.
-    fn group_id(&mut self, key: &GroupKey) -> usize {
-        if let Some(&id) = self.group_ids.get(key) {
+    /// The id of the match group `key`: its first one-side series, or past them all for a group
+    /// without one.
+    fn group_id(&mut self, candidates: &[usize], key: &GroupKey) -> usize {
+        if let Some(&first) = candidates.first() {
+            return first;
+        }
+        if let Some(&id) = self.unmatched_ids.get(key) {
             return id;
         }
-        let id = self.group_keys.len();
-        self.group_keys.push(key.clone());
-        self.group_ids.insert(key.clone(), id);
+        let id = self.one_series + self.unmatched_ids.len();
+        self.unmatched_ids.insert(key.clone(), id);
         id
     }
 
@@ -1490,6 +1500,9 @@ fn duplicate_message(key: &GroupKey, side: &str, timestamp: i64) -> String {
 /// Prometheus.
 pub type GroupKey = Vec<(Arc<str>, Arc<str>)>;
 
+/// A table keyed by label sets. Every key hashes all its label text, so the hasher matters.
+type LabelSetMap<V> = HashMap<GroupKey, V, ahash::RandomState>;
+
 /// A per-node, per-field reduction of duplicate evidence across output partitions.
 pub struct DuplicateEvidence {
     slots: std::sync::Mutex<HashMap<(usize, usize), DuplicateSlot>>,
@@ -1799,8 +1812,10 @@ fn key_of(metric: &SeriesLabels) -> GroupKey {
 }
 
 /// Groups the series of `operand` by their match group.
-fn group(operand: &Operand<'_>, labels: &MatchingLabels) -> HashMap<GroupKey, Vec<usize>> {
-    let mut groups: HashMap<GroupKey, Vec<usize>> = HashMap::new();
+fn group(operand: &Operand<'_>, labels: &MatchingLabels) -> LabelSetMap<Vec<usize>> {
+    // Sized as `field_metadata_bytes` charges it; growing would rehash every key.
+    let mut groups: LabelSetMap<Vec<usize>> =
+        HashMap::with_capacity_and_hasher(operand.series.len(), Default::default());
     for (index, series) in operand.series.iter().enumerate() {
         groups
             .entry(group_key(&series.metric, labels))
@@ -2131,7 +2146,7 @@ fn elem_binop(
 /// The result rows of one field by result label set.
 #[derive(Default)]
 struct Results {
-    series: HashMap<GroupKey, ResultRows>,
+    series: LabelSetMap<ResultRows>,
     totals: ResultTotals,
 }
 
@@ -2173,7 +2188,7 @@ fn same_labelset(key: &GroupKey, timestamp: i64) -> String {
 /// later points build no key and a pairing that files nothing costs nothing.
 enum RowSlot<'a> {
     /// No point filed yet, and the table the first one is filed in.
-    Unfiled(&'a mut HashMap<GroupKey, ResultRows>),
+    Unfiled(&'a mut LabelSetMap<ResultRows>),
     /// The row every point of this pairing files under.
     Row(&'a mut ResultRows),
 }

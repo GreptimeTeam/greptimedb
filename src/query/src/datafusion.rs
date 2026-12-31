@@ -214,6 +214,22 @@ fn calls_async_udf(plan: &LogicalPlan) -> datafusion_common::Result<bool> {
     Ok(found)
 }
 
+/// Whether a failed broadcast materialization of `physical_plan` may replay `plan` without it.
+///
+/// The conditions are read from cheap to expensive: the session opt-in, then whether the plan has
+/// a stage that can fail on the materialization, and only then the walk of the logical plan, which
+/// copies its expression trees. A plan without a broadcast stage - a log query chains thousands of
+/// filters into one predicate - is never walked.
+fn can_replay_without_broadcast(
+    query_ctx: &QueryContextRef,
+    physical_plan: &Arc<dyn ExecutionPlan>,
+    plan: &LogicalPlan,
+) -> datafusion_common::Result<bool> {
+    Ok(query_ctx.configuration_parameter().experimental_dist_join()
+        && MaterializeExec::is_in_plan(physical_plan)
+        && !calls_async_udf(plan)?)
+}
+
 #[cfg(test)]
 thread_local! {
     // Counts the walks of `calls_async_udf` on this thread, so a test can assert that a plan is
@@ -972,15 +988,8 @@ impl DatafusionQueryEngine {
 
         let physical_plan = self.plan_query(&mut ctx, &plan).await?;
         let stream = self.execute_stream(&ctx, &physical_plan)?;
-        // The conditions of the fallback are read from cheap to expensive: the session opt-in, then
-        // whether the plan has a stage that can fail on the materialization, and only then the
-        // walk of the logical plan, which copies its expression trees. A plan without a broadcast
-        // stage - a log query chains thousands of filters into one predicate - is never walked.
         let stream: SendableRecordBatchStream =
-            if query_ctx.configuration_parameter().experimental_dist_join()
-                && MaterializeExec::is_in_plan(&physical_plan)
-                && !calls_async_udf(&plan)?
-            {
+            if can_replay_without_broadcast(&query_ctx, &physical_plan, &plan)? {
                 Box::pin(BroadcastFallbackStream::new(
                     stream,
                     BroadcastFallback {
@@ -5669,6 +5678,13 @@ mod tests {
             calls.load(Ordering::SeqCst),
             "a plain EXPLAIN must not price the plan again"
         );
+
+        let materialized = materialized_logical_plan(query_engine, &mut ctx, &plan).await;
+        assert!(
+            find_broadcast_join(&materialized).is_none(),
+            "the rewritten logical plan must keep the frontend join, got:\n{}",
+            materialized.display_indent()
+        );
     }
 
     /// The broadcast build side is bounded while the plan is built: a build table at the bound is
@@ -7741,21 +7757,6 @@ mod tests {
             .into_logical_plan()
         };
         let udf = test_async_udf().call(vec![col("build.number")]);
-
-        let with_async_udf = project(vec![col("build.number"), udf]);
-        assert!(
-            calls_async_udf(&with_async_udf).unwrap(),
-            "the async UDF pushed into the regions of the build side must be found"
-        );
-
-        let plain = project(vec![col("build.number")]);
-        assert!(
-            !calls_async_udf(&plain).unwrap(),
-            "a plan without an async UDF may be replayed"
-        );
-
-        // The physical plan of the stage exposes only the local build side of the merge stage, so
-        // the function pushed into the regions is only visible here.
         let arrow_schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
             "n",
             arrow_schema::DataType::Int64,
@@ -7764,10 +7765,30 @@ mod tests {
         let batches = vec![common_recordbatch::DfRecordBatch::new_empty(
             arrow_schema.clone(),
         )];
+        // The physical plan of the stage exposes only the local build side of the merge stage.
         let physical: Arc<dyn ExecutionPlan> = Arc::new(MaterializeExec::new(Arc::new(
             TestMemoryExec::try_new(std::slice::from_ref(&batches), arrow_schema, None).unwrap(),
         )));
-        assert!(MaterializeExec::is_in_plan(&physical));
+        let query_ctx = dist_join_query_ctx(true);
+
+        assert!(
+            !can_replay_without_broadcast(
+                &query_ctx,
+                &physical,
+                &project(vec![col("build.number"), udf])
+            )
+            .unwrap(),
+            "the async UDF pushed into the regions of the build side must not be replayed"
+        );
+        assert!(
+            can_replay_without_broadcast(
+                &query_ctx,
+                &physical,
+                &project(vec![col("build.number")])
+            )
+            .unwrap(),
+            "a plan without an async UDF may be replayed"
+        );
     }
 
     /// An async scalar UDF whose call has a side effect, in the shape the `#[admin_fn]` functions

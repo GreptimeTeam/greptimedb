@@ -61,9 +61,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             // A staging region cannot flush, so it leaves staging before the close-time flush
             // below. The manifest lock lets a successful end of staging in progress finish first,
             // after which the region is already out of staging.
-            let _manager = region.manifest_ctx.manifest_manager.write().await;
-            region.state_control().abort_staging();
-            // Edits queued behind a staged edit belong to the staging that has just ended.
+            region.region_ctx.abort_staging_for_close().await;
             self.request_queue.reject_edits_as_not_found(region_id);
         }
 
@@ -178,7 +176,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // Notify the region hook that the region has been closed. The region is
         // fully stopped and unregistered, but its files/manifest are preserved.
         // Runs inline; the hook contract requires it to be fast.
-        if let Some(hook) = region.manifest_ctx.hook() {
+        if let Some(hook) = region.region_ctx.hook() {
             let metadata = region.metadata();
             hook.on_region_closed(region_id, &metadata).await;
         }

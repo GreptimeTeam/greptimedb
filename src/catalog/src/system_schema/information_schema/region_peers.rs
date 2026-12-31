@@ -48,6 +48,7 @@ use crate::system_schema::SystemTable;
 use crate::system_schema::information_schema::{
     InformationSchemaTableScope, InformationTable, Predicates, REGION_PEERS,
 };
+use crate::system_schema::utils;
 
 const PEER_ADDR: &str = "peer_addr";
 const STATUS: &str = "status";
@@ -133,7 +134,7 @@ impl SystemTable for InformationSchemaRegionPeers {
                     .make_region_peers(Some(request))
                     .await
                     .map(|x| x.into_df_record_batch())
-                    .map_err(Into::into)
+                    .map_err(utils::map_stream_error)
             }),
         ));
         Ok(Box::pin(
@@ -332,7 +333,7 @@ impl DfPartitionStream for InformationSchemaRegionPeers {
                     .make_region_peers(None)
                     .await
                     .map(|x| x.into_df_record_batch())
-                    .map_err(Into::into)
+                    .map_err(utils::map_stream_error)
             }),
         ))
     }

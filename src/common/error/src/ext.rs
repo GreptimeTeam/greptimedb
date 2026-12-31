@@ -231,6 +231,29 @@ pub trait ErrorExt: StackError {
     }
 }
 
+/// Error stack trait implemented by `#[common_macro::stack_trace_debug]`.
+///
+/// Non-generic error enums annotated with `#[stack_trace_debug]` must have all
+/// variant fields implement `Send + Sync`, even if a field attempts to shadow
+/// internal macro identifiers:
+///
+/// ```compile_fail,E0277
+/// use std::any::Any;
+/// use std::rc::Rc;
+///
+/// use common_macro::stack_trace_debug;
+/// use snafu::Snafu;
+///
+/// #[derive(Snafu)]
+/// #[stack_trace_debug]
+/// enum NonSendError {
+///     #[snafu(display("example"))]
+///     Shadowing {
+///         __assert_send_sync: fn(&dyn Any),
+///         data: Rc<()>,
+///     },
+/// }
+/// ```
 pub trait StackError: std::error::Error {
     fn debug_fmt(&self, layer: usize, buf: &mut Vec<String>);
 

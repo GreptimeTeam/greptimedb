@@ -139,7 +139,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 
         // Notify the region hook that the region has been opened (created).
         // Fires before registration; allocates nothing when no hook is registered.
-        if let Some(hook) = region.manifest_ctx.hook() {
+        if let Some(hook) = region.region_ctx.hook() {
             hook.on_region_opened(region_id, &region.metadata()).await;
         }
 

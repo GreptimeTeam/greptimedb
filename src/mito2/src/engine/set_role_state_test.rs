@@ -262,7 +262,7 @@ async fn test_downgrading_cancels_unpublished_checkpoint(
         .await
         .unwrap();
     let region = engine.get_region(region_id).unwrap();
-    let manager = &region.manifest_ctx.manifest_manager;
+    let manager = region.region_ctx.manifest_lock_for_test();
     let before_publish = manager.read().await.checkpointer().before_publish();
     before_publish.arm();
     put_rows(
@@ -343,8 +343,8 @@ async fn test_downgrading_waits_for_checkpoint_and_stops_new_checkpoints() {
 
     let region = engine.get_region(region_id).unwrap();
     let wait_started = region
-        .manifest_ctx
-        .manifest_manager
+        .region_ctx
+        .manifest_lock_for_test()
         .read()
         .await
         .checkpointer()
@@ -369,7 +369,11 @@ async fn test_downgrading_waits_for_checkpoint_and_stops_new_checkpoints() {
         "downgrade returned before checkpoint cleanup finished"
     );
     assert!(
-        region.manifest_ctx.manifest_manager.try_read().is_ok(),
+        region
+            .region_ctx
+            .manifest_lock_for_test()
+            .try_read()
+            .is_ok(),
         "downgrade held the manifest lock while waiting for the checkpoint"
     );
 
@@ -388,20 +392,20 @@ async fn test_downgrading_waits_for_checkpoint_and_stops_new_checkpoints() {
         .unwrap();
     assert!(
         !region
-            .manifest_ctx
-            .manifest_manager
+            .region_ctx
+            .manifest_lock_for_test()
             .read()
             .await
             .checkpointer()
             .is_doing_checkpoint(),
         "final flush started a checkpoint while Downgrading"
     );
-    assert_eq!(2, region.manifest_ctx.manifest().await.manifest_version);
+    assert_eq!(2, region.region_ctx.manifest().await.manifest_version);
     assert_eq!(
         1,
         region
-            .manifest_ctx
-            .manifest_manager
+            .region_ctx
+            .manifest_lock_for_test()
             .read()
             .await
             .checkpointer()
@@ -434,8 +438,8 @@ async fn test_downgrading_waits_for_checkpoint_and_stops_new_checkpoints() {
         .expect("checkpoint scheduling did not resume after leaving Downgrading");
     blocker.release();
     region
-        .manifest_ctx
-        .manifest_manager
+        .region_ctx
+        .manifest_lock_for_test()
         .write()
         .await
         .wait_for_pending_checkpoint()
@@ -481,8 +485,8 @@ async fn test_direct_follower_waits_for_pending_checkpoint() {
 
     let region = engine.get_region(region_id).unwrap();
     let wait_started = region
-        .manifest_ctx
-        .manifest_manager
+        .region_ctx
+        .manifest_lock_for_test()
         .read()
         .await
         .checkpointer()
@@ -505,7 +509,11 @@ async fn test_direct_follower_waits_for_pending_checkpoint() {
         "follower transition returned before checkpoint cleanup finished"
     );
     assert!(
-        region.manifest_ctx.manifest_manager.try_read().is_ok(),
+        region
+            .region_ctx
+            .manifest_lock_for_test()
+            .try_read()
+            .is_ok(),
         "follower transition held the manifest lock while waiting for the checkpoint"
     );
 
@@ -516,8 +524,8 @@ async fn test_direct_follower_waits_for_pending_checkpoint() {
         SettableRegionRoleState::DowngradingLeader,
     ] {
         let wait_started = region
-            .manifest_ctx
-            .manifest_manager
+            .region_ctx
+            .manifest_lock_for_test()
             .read()
             .await
             .checkpointer()
@@ -586,8 +594,8 @@ async fn test_retried_downgrade_waits_after_first_request_is_cancelled() {
 
     let region = engine.get_region(region_id).unwrap();
     let first_wait_started = region
-        .manifest_ctx
-        .manifest_manager
+        .region_ctx
+        .manifest_lock_for_test()
         .read()
         .await
         .checkpointer()
@@ -628,8 +636,8 @@ async fn test_retried_downgrade_waits_after_first_request_is_cancelled() {
     );
 
     let second_wait_started = region
-        .manifest_ctx
-        .manifest_manager
+        .region_ctx
+        .manifest_lock_for_test()
         .read()
         .await
         .checkpointer()
@@ -652,7 +660,11 @@ async fn test_retried_downgrade_waits_after_first_request_is_cancelled() {
         "retried downgrade did not wait for checkpoint cleanup"
     );
     assert!(
-        region.manifest_ctx.manifest_manager.try_read().is_ok(),
+        region
+            .region_ctx
+            .manifest_lock_for_test()
+            .try_read()
+            .is_ok(),
         "retried downgrade held the manifest lock while waiting for the checkpoint"
     );
 
@@ -1255,7 +1267,7 @@ async fn test_set_follower_gracefully_covers_inflight_bulk_write() {
     .await;
 
     let region = engine.get_region(region_id).unwrap();
-    let manifest_guard = region.manifest_ctx.manifest_manager.read().await;
+    let manifest_guard = region.region_ctx.manifest_lock_for_test().read().await;
     let role_change =
         submit_role_change(&engine, region_id, SettableRegionRoleState::Follower).await;
     // An accepted write pauses after its WAL append, before installing its rows.
@@ -1301,7 +1313,7 @@ async fn test_set_follower_gracefully_covers_inflight_row_write() {
     .await;
 
     let region = engine.get_region(region_id).unwrap();
-    let manifest_guard = region.manifest_ctx.manifest_manager.read().await;
+    let manifest_guard = region.region_ctx.manifest_lock_for_test().read().await;
     let role_change =
         submit_role_change(&engine, region_id, SettableRegionRoleState::Follower).await;
     store.hold_creates();
@@ -1718,7 +1730,10 @@ async fn test_abandoned_downgrade_is_dropped_under_the_manifest_lock(
     #[case] state: SettableRegionRoleState,
 ) {
     let (_env, engine, region, rows) = create_leader_region("abandoned-downgrade-lock").await;
-    let (region_id, manifest) = (region.region_id, &region.manifest_ctx.manifest_manager);
+    let (region_id, manifest) = (
+        region.region_id,
+        &region.region_ctx.manifest_lock_for_test(),
+    );
     let read_guard = manifest.read().await;
     let role_change = submit_role_change(&engine, region_id, state).await;
     // The worker fenced writes at pickup; its step queued for the fair lock refuses readers.
@@ -1748,7 +1763,13 @@ async fn test_abandoned_downgrade_is_checked_under_the_manifest_lock() {
     tick_past(after_pickup);
     let mut under_lock = None;
     let abandoned = || {
-        under_lock = Some(region.manifest_ctx.manifest_manager.try_read().is_err());
+        under_lock = Some(
+            region
+                .region_ctx
+                .manifest_lock_for_test()
+                .try_read()
+                .is_err(),
+        );
         true
     };
     let state = SettableRegionRoleState::Follower;

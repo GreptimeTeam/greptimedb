@@ -1667,6 +1667,127 @@ mod tests {
         }
     }
 
+    fn build_scan_manager(backend: KvBackendRef) -> Arc<KvBackendCatalogManager> {
+        let registry = cache::with_default_composite_cache_registry(
+            LayeredCacheRegistryBuilder::default()
+                .add_cache_registry(cache::build_fundamental_cache_registry(backend.clone())),
+        )
+        .unwrap()
+        .build();
+        batch_lookup_manager(backend, Arc::new(registry))
+    }
+
+    fn mock_unavailable_metadata() -> common_meta::error::Error {
+        use common_error::ext::RetryHint;
+        use common_error::mock::MockError;
+        use common_error::status_code::StatusCode;
+        use snafu::IntoError;
+
+        let source =
+            MockError::new(StatusCode::StorageUnavailable).with_retry_hint(RetryHint::Retryable);
+        common_meta::error::ExternalSnafu.into_error(BoxedError::new(source))
+    }
+
+    async fn assert_retryable_scan(backend: KvBackendRef, names: &[&str]) {
+        use common_error::ext::{ErrorExt, RetryHint};
+        use common_error::status_code::StatusCode;
+
+        let manager = build_scan_manager(backend);
+        let ctx = QueryContext::arc();
+        for name in names {
+            let table = manager
+                .table(
+                    DEFAULT_CATALOG_NAME,
+                    INFORMATION_SCHEMA_NAME,
+                    name,
+                    Some(&ctx),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            let stream = table.scan_to_stream(Default::default()).await.unwrap();
+            let error = stream.try_collect::<Vec<_>>().await.unwrap_err();
+            assert_eq!(
+                error.status_code(),
+                StatusCode::StorageUnavailable,
+                "{name}"
+            );
+            assert_eq!(error.retry_hint(), RetryHint::Retryable, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_information_schema_range_error() {
+        use crate::information_schema::{
+            COLUMNS, KEY_COLUMN_USAGE, PARTITIONS, REGION_PEERS, SCHEMATA, STATISTICS,
+            TABLE_CONSTRAINTS, TABLE_SEMANTICS, TABLES, VIEWS,
+        };
+        use common_meta::kv_backend::test_util::MockKvBackendBuilder;
+
+        let backend = MockKvBackendBuilder::default()
+            .range_fn(Arc::new(|_| Err(mock_unavailable_metadata())))
+            .build()
+            .unwrap();
+        assert_retryable_scan(
+            Arc::new(backend),
+            &[
+                SCHEMATA,
+                TABLES,
+                VIEWS,
+                COLUMNS,
+                STATISTICS,
+                KEY_COLUMN_USAGE,
+                TABLE_CONSTRAINTS,
+                PARTITIONS,
+                REGION_PEERS,
+                TABLE_SEMANTICS,
+            ],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_information_schema_batch_get_error() {
+        use crate::information_schema::TABLES;
+        use common_meta::key::MetadataValue;
+        use common_meta::key::table_info::TableInfoKey;
+        use common_meta::key::table_name::TableNameValue;
+        use common_meta::kv_backend::test_util::MockKvBackendBuilder;
+        use common_meta::rpc::KeyValue;
+        use common_meta::rpc::store::RangeResponse;
+
+        let keys = [
+            KeyValue {
+                key: SchemaNameKey::new(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME).to_bytes(),
+                value: b"null".to_vec(),
+            },
+            KeyValue {
+                key: TableNameKey::new(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, "demo")
+                    .to_bytes(),
+                value: TableNameValue::new(1024).try_as_raw_value().unwrap(),
+            },
+        ];
+        let backend = MockKvBackendBuilder::default()
+            .range_fn(Arc::new(move |req| {
+                Ok(RangeResponse {
+                    kvs: keys
+                        .iter()
+                        .filter(|kv| kv.key.starts_with(&req.key))
+                        .cloned()
+                        .collect(),
+                    more: false,
+                })
+            }))
+            .batch_get_fn(Arc::new(|req| {
+                assert_eq!(req.keys, [TableInfoKey::new(1024).to_bytes()]);
+                Err(mock_unavailable_metadata())
+            }))
+            .max_txn_ops(128)
+            .build()
+            .unwrap();
+        assert_retryable_scan(Arc::new(backend), &[TABLES]).await;
+    }
+
     #[tokio::test]
     async fn test_tables_reuse_batch_loaded_metadata() {
         use std::collections::HashMap;
@@ -1780,13 +1901,7 @@ mod tests {
         use table::table::adapter::DfTableProviderAdapter;
 
         let backend = Arc::new(MemoryKvBackend::default());
-        let registry = cache::with_default_composite_cache_registry(
-            LayeredCacheRegistryBuilder::default()
-                .add_cache_registry(cache::build_fundamental_cache_registry(backend.clone())),
-        )
-        .unwrap()
-        .build();
-        let manager = batch_lookup_manager(backend, Arc::new(registry));
+        let manager = build_scan_manager(backend);
         let metadata = manager.table_metadata_manager_ref();
         let catalog = DEFAULT_CATALOG_NAME;
         let public = DEFAULT_SCHEMA_NAME;
@@ -2077,13 +2192,7 @@ mod tests {
     #[tokio::test]
     async fn test_views_scan_yields_incremental_batches() {
         let backend = Arc::new(MemoryKvBackend::default());
-        let registry = cache::with_default_composite_cache_registry(
-            LayeredCacheRegistryBuilder::default()
-                .add_cache_registry(cache::build_fundamental_cache_registry(backend.clone())),
-        )
-        .unwrap()
-        .build();
-        let manager = batch_lookup_manager(backend, Arc::new(registry));
+        let manager = build_scan_manager(backend);
         let views = manager
             .table(DEFAULT_CATALOG_NAME, INFORMATION_SCHEMA_NAME, "views", None)
             .await

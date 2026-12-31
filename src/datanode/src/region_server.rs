@@ -123,6 +123,23 @@ pub struct RegionServer {
     suspend: Arc<AtomicBool>,
 }
 
+const _: fn(&RegionServer) = |this| {
+    fn assert_send_sync<T: Send + Sync>(_: &T) {}
+    let RegionServer {
+        inner,
+        flight_compression,
+        suspend,
+    } = this;
+    assert_send_sync(inner);
+    assert_send_sync(flight_compression);
+    assert_send_sync(suspend);
+};
+
+// SAFETY: Every field of `RegionServer` is verified `Send + Sync` by the exhaustive
+// destructuring above.
+unsafe impl Send for RegionServer {}
+unsafe impl Sync for RegionServer {}
+
 pub struct RegionStat {
     pub region_id: RegionId,
     pub engine: String,
@@ -287,6 +304,16 @@ impl RegionServer {
 
     #[tracing::instrument(skip_all, fields(request_type = request.request_type()))]
     pub async fn handle_request(
+        &self,
+        region_id: RegionId,
+        request: RegionRequest,
+    ) -> Result<RegionResponse> {
+        let fut: futures::future::BoxFuture<'_, Result<RegionResponse>> =
+            Box::pin(self.handle_request_dispatch(region_id, request));
+        fut.await
+    }
+
+    async fn handle_request_dispatch(
         &self,
         region_id: RegionId,
         request: RegionRequest,

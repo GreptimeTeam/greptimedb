@@ -19,7 +19,7 @@ use std::sync::OnceLock;
 
 use bytes::Bytes;
 use common_base::range_read::RangeReader;
-use common_base::term_token::tokenize;
+use common_base::term_token::{has_whole_edge_tokens, tokenize};
 use fst::{IntoStreamer, Map, Streamer};
 use roaring::RoaringBitmap;
 use snafu::ResultExt;
@@ -28,8 +28,8 @@ use crate::fulltext_index::error::{DecodeNativeDirectorySnafu, IoSnafu, JoinSnaf
 use crate::fulltext_index::native::{
     DIRECT, FOOTER_ADDRESS_BYTES, FOOTER_READ_BYTES, FORMAT_VERSION, FORMAT_VERSION_POSITIONS,
     MAX_FRAME_BYTES, MODE_LOWERED, MODE_LOWERED_REGULAR, MODE_SENSITIVE, NO_PAIRS,
-    SEPARATOR_FIRST_ID, frame_content, frame_range, invalid, is_indexed_term, pair_key, read_u32,
-    read_u64, read_varint, take,
+    SEPARATOR_FIRST_ID, SEPARATOR_OVERLAP, frame_content, frame_range, invalid, is_indexed_term,
+    pair_key, read_u32, read_u64, read_varint, take,
 };
 
 /// Occurrences of the words of a phrase that checking its positions decodes
@@ -125,7 +125,8 @@ impl PairBounds {
 /// A phrase split into the words and separators the index records.
 struct Phrase<'p> {
     words: Vec<&'p str>,
-    /// The text between each two adjacent words.
+    /// The text between each two adjacent words, empty between the
+    /// overlapping bigrams of a CJK run.
     gaps: Vec<&'p str>,
     /// The separator id of each of `gaps`, or `None` if one is missing from
     /// the dictionary but may still occur in a row.
@@ -146,11 +147,7 @@ enum Parsed<'p> {
 
 impl<'p> Phrase<'p> {
     fn parse(phrase: &'p str, index: &PositionIndex) -> Result<Parsed<'p>> {
-        let alphanumeric = |c: Option<u8>| c.is_some_and(|c| c.is_ascii_alphanumeric());
-        if !phrase.is_ascii()
-            || !alphanumeric(phrase.bytes().next())
-            || !alphanumeric(phrase.bytes().last())
-        {
+        if !has_whole_edge_tokens(phrase) {
             return Ok(Parsed::Undecided);
         }
         let words = tokenize(phrase);
@@ -160,25 +157,33 @@ impl<'p> Phrase<'p> {
             return Ok(Parsed::Undecided);
         }
         let offset = |word: &str| word.as_ptr() as usize - phrase.as_ptr() as usize;
-        let gaps: Vec<&str> = words
-            .windows(2)
-            .map(|pair| &phrase[offset(pair[0]) + pair[0].len()..offset(pair[1])])
-            .collect();
         let separator_ids = index
             .separator_ids()
             .ok_or_else(|| invalid("duplicate separator"))?;
-        let mut separators = Some(Vec::with_capacity(gaps.len()));
-        for gap in &gaps {
-            match separator_ids.get(gap.as_bytes()) {
-                Some(&id) => {
+        let mut gaps = Vec::with_capacity(words.len() - 1);
+        let mut separators = Some(Vec::with_capacity(words.len() - 1));
+        for pair in words.windows(2) {
+            let (end, next) = (offset(pair[0]) + pair[0].len(), offset(pair[1]));
+            let (gap, id) = if next < end {
+                ("", Some(SEPARATOR_OVERLAP))
+            } else {
+                let gap = &phrase[end..next];
+                match separator_ids.get(gap.as_bytes()) {
+                    Some(&id) => (gap, Some(id)),
+                    // A separator that was dropped may be one missing from the
+                    // dictionary.
+                    None if index.has_unknown => (gap, None),
+                    None => return Ok(Parsed::NoRows),
+                }
+            };
+            gaps.push(gap);
+            match id {
+                Some(id) => {
                     if let Some(separators) = &mut separators {
                         separators.push(id);
                     }
                 }
-                // A separator that was dropped may be one missing from the
-                // dictionary.
-                None if index.has_unknown => separators = None,
-                None => return Ok(Parsed::NoRows),
+                None => separators = None,
             }
         }
         let mut distinct = Vec::with_capacity(words.len());
@@ -356,9 +361,9 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
     /// more positions than scanning those rows would take.
     ///
     /// `phrase` is matched the way `matches_term` matches it against the indexed
-    /// text, so it must be lowercased if the terms were. Only ASCII phrases that
-    /// start and end with an alphanumeric are decided; for others the caller has
-    /// to check the rows of [`Self::find`] itself.
+    /// text, so it must be lowercased if the terms were. Only phrases that pass
+    /// [`has_whole_edge_tokens`] are decided; for others the caller has to check
+    /// the rows of [`Self::find`] itself.
     pub async fn phrase(&self, phrase: &str) -> Result<Option<RoaringBitmap>> {
         let Some(index) = &self.positions else {
             return Ok(None);
@@ -443,7 +448,9 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
             if rows.is_empty() {
                 continue;
             }
+            // The writer pairs ASCII words only.
             if let [first, second] = phrase.slots[..]
+                && phrase.words.iter().all(|word| word.is_ascii())
                 && bounds.has(&word_rows[first][segment], &word_rows[second][segment])
             {
                 if pair_rows.is_none() {

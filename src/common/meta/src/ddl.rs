@@ -34,6 +34,7 @@ pub mod allocator;
 pub mod alter_database;
 pub mod alter_logical_tables;
 pub mod alter_table;
+pub(crate) mod clean_up_dropped_table;
 pub mod comment_on;
 pub mod create_database;
 pub mod create_flow;

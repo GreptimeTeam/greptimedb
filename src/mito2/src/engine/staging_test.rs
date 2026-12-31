@@ -107,7 +107,7 @@ async fn test_staging_rejects_alter_and_truncate(#[case] alter: bool) {
         .unwrap();
     enter_staging(&engine, region_id).await;
     let region = engine.get_region(region_id).unwrap();
-    let version = region.manifest_ctx.manifest_version().await;
+    let version = region.region_ctx.manifest_version().await;
     let ttl = region.version().options.ttl;
 
     let request = if alter {
@@ -126,7 +126,7 @@ async fn test_staging_rejects_alter_and_truncate(#[case] alter: bool) {
         err.into_inner().as_any().downcast_ref::<Error>().unwrap(),
         Error::RegionState { .. }
     );
-    assert_eq!(region.manifest_ctx.manifest_version().await, version);
+    assert_eq!(region.region_ctx.manifest_version().await, version);
     assert_eq!(region.version().options.ttl, ttl);
     assert!(region.is_staging());
 }
@@ -493,7 +493,7 @@ async fn test_staging_manifest_directory_with_format(flat_format: bool) {
         partition_expr,
     );
     {
-        let manager = region.manifest_ctx.manifest_manager.read().await;
+        let manager = region.region_ctx.manifest_lock_for_test().read().await;
         assert_eq!(
             manager
                 .staging_manifest()
@@ -626,7 +626,7 @@ async fn test_staging_exit_success_with_manifests_with_format(flat_format: bool)
     let source_files = engine
         .get_region(source_region_id)
         .unwrap()
-        .manifest_ctx
+        .region_ctx
         .manifest()
         .await
         .files
@@ -659,9 +659,9 @@ async fn test_staging_exit_success_with_manifests_with_format(flat_format: bool)
     // Staging keeps its actions in memory and takes no version.
     let data_home = env.data_home();
     let region_dir = format!("{}/data/test/1024_0000000000", data_home.display());
-    let version_before = region.manifest_ctx.manifest_version().await;
+    let version_before = region.region_ctx.manifest_version().await;
     {
-        let manager = region.manifest_ctx.manifest_manager.read().await;
+        let manager = region.region_ctx.manifest_lock_for_test().read().await;
         // Entering staging and two edits.
         assert_eq!(manager.staged_actions().unwrap().actions.len(), 3);
         let staging_manifest = manager.staging_manifest().unwrap();
@@ -756,11 +756,9 @@ async fn test_staging_exit_success_with_manifests_with_format(flat_format: bool)
 
         let region = engine.get_region(region_id).unwrap();
         let original = region
-            .manifest_ctx
-            .manifest_manager
-            .read()
-            .await
+            .region_ctx
             .manifest()
+            .await
             .files
             .values()
             .next()
@@ -771,8 +769,8 @@ async fn test_staging_exit_success_with_manifests_with_format(flat_format: bool)
         for metadata in [overridden.into(), original.clone()] {
             let file_size = metadata.file_size;
             region
-                .manifest_ctx
-                .manifest_manager
+                .region_ctx
+                .manifest_lock_for_test()
                 .write()
                 .await
                 .update(
@@ -856,7 +854,7 @@ async fn test_staging_exit_success_with_manifests_with_format(flat_format: bool)
 
     // The end of staging commits the staged actions as the next version.
     assert_eq!(
-        region.manifest_ctx.manifest_version().await,
+        region.region_ctx.manifest_version().await,
         version_before + 1
     );
     let normal_files_after = fs::read_dir(&normal_manifest_dir)
@@ -931,7 +929,7 @@ async fn test_enter_staging_writes_partition_expr_change_action_with_format(flat
         .unwrap();
 
     let region = engine.get_region(region_id).unwrap();
-    let manager = region.manifest_ctx.manifest_manager.read().await;
+    let manager = region.region_ctx.manifest_lock_for_test().read().await;
     let staged_actions = manager.staged_actions().unwrap();
 
     let mut found_partition_expr_change = false;
@@ -995,7 +993,7 @@ async fn test_staging_exit_conflict_partition_expr_change_and_change_with_format
     let mut changed_metadata = region.version().metadata.as_ref().clone();
     changed_metadata.set_partition_expr(Some(partition_expr.clone()));
 
-    let mut manager = region.manifest_ctx.manifest_manager.write().await;
+    let mut manager = region.region_ctx.manifest_lock_for_test().write().await;
     manager
         .update(
             RegionMetaActionList::new(vec![
@@ -1246,7 +1244,7 @@ async fn region_with_pending_checkpoint(
         .unwrap();
     let region = engine.get_region(region_id).unwrap();
     let (before_publish, wait_started) = {
-        let manager = region.manifest_ctx.manifest_manager.read().await;
+        let manager = region.region_ctx.manifest_lock_for_test().read().await;
         let checkpointer = manager.checkpointer();
         (
             checkpointer.before_publish(),
@@ -1298,7 +1296,7 @@ async fn test_enter_staging_handles_pending_checkpoint(
         ..
     } = region_with_pending_checkpoint(region_id, block_io).await;
 
-    let before = region.manifest_ctx.manifest().await;
+    let before = region.region_ctx.manifest().await;
     let published = blocker.is_some();
     if let Some(blocker) = blocker {
         let cloned_engine = engine.clone();
@@ -1320,7 +1318,7 @@ async fn test_enter_staging_handles_pending_checkpoint(
     }
     assert_eq!(RegionState::Leader(LeaderState::STAGING), region.state());
     let store = {
-        let manager = region.manifest_ctx.manifest_manager.read().await;
+        let manager = region.region_ctx.manifest_lock_for_test().read().await;
         assert_eq!(!published, manager.checkpointer().is_doing_checkpoint());
         manager.store()
     };
@@ -1356,7 +1354,7 @@ async fn test_enter_staging_handles_pending_checkpoint(
 
     if !published {
         before_publish.release();
-        let mut manager = region.manifest_ctx.manifest_manager.write().await;
+        let mut manager = region.region_ctx.manifest_lock_for_test().write().await;
         manager.wait_for_pending_checkpoint().await;
         assert_eq!(0, manager.checkpointer().last_checkpoint_version());
     }
@@ -1375,7 +1373,7 @@ async fn test_enter_staging_handles_pending_checkpoint(
     let reopened = engine
         .get_region(region_id)
         .unwrap()
-        .manifest_ctx
+        .region_ctx
         .manifest()
         .await;
     assert_eq!(before.manifest_version, reopened.manifest_version);
@@ -1424,7 +1422,7 @@ async fn test_split_base_pauses_checkpoints(
         flush_region(&engine, region_id, None).await;
     };
     let last_checkpoint = async || {
-        let mut manager = region.manifest_ctx.manifest_manager.write().await;
+        let mut manager = region.region_ctx.manifest_lock_for_test().write().await;
         manager.wait_for_pending_checkpoint().await;
         manager.checkpointer().last_checkpoint_version()
     };
@@ -1492,7 +1490,7 @@ async fn test_split_base_pauses_checkpoints(
     assert_eq!(base.manifest_paths, repeated.manifest_paths);
     promote(std::time::Instant::now());
     write_and_flush(3).await;
-    let version = region.manifest_ctx.manifest().await.manifest_version;
+    let version = region.region_ctx.manifest().await.manifest_version;
     assert_eq!(version, last_checkpoint().await);
     engine
         .handle_request(region_id, RegionRequest::Compact(Default::default()))
@@ -1650,8 +1648,8 @@ async fn test_enter_staging_error(env: &mut TestEnv, flat_format: bool) {
     let region = engine.get_region(region_id).unwrap();
     assert!(
         region
-            .manifest_ctx
-            .manifest_manager
+            .region_ctx
+            .manifest_lock_for_test()
             .read()
             .await
             .staging_manifest()
@@ -1797,7 +1795,7 @@ async fn put_range_skip_wal(
 
 /// Returns one of the files in the region's manifest.
 pub(crate) async fn first_file(region: &MitoRegionRef) -> FileMeta {
-    let manifest = region.manifest_ctx.manifest().await;
+    let manifest = region.region_ctx.manifest().await;
     manifest.files.values().next().unwrap().as_ref().clone()
 }
 
@@ -2104,7 +2102,7 @@ async fn test_staging_memtable_cap_counts_region_during_staged_edit() {
 
     let region = engine.get_region(edited_region_id).unwrap();
     let file = first_file(&region).await;
-    let manager = region.manifest_ctx.manifest_manager.write().await;
+    let manager = region.region_ctx.manifest_lock_for_test().write().await;
     let edit = start_staged_edit(&engine, &region, file).await;
     assert_put_rejected(&engine, other_region_id, &schema).await;
 
@@ -2388,7 +2386,7 @@ async fn test_close_time_flush_rejects_queued_and_late_edits() {
         ..file.clone()
     };
     let flush_gate = listener.flush_gate.write().await;
-    let manager = region.manifest_ctx.manifest_manager.write().await;
+    let manager = region.region_ctx.manifest_lock_for_test().write().await;
     let edit = start_staged_edit(&engine, &region, file).await;
 
     let received = listener.count.load(Ordering::Relaxed);
@@ -2423,7 +2421,7 @@ async fn test_close_time_flush_rejects_queued_and_late_edits() {
 
     reopen_region(&engine, region_id, table_dir, true, HashMap::new()).await;
     let region = engine.get_region(region_id).unwrap();
-    let manifest = region.manifest_ctx.manifest_manager.read().await.manifest();
+    let manifest = region.region_ctx.manifest().await;
     assert!(!manifest.files.contains_key(&queued_file.file_id));
     assert!(!manifest.files.contains_key(&late_file.file_id));
     assert_eq!(5, count_rows(&engine, region_id).await);
@@ -2510,7 +2508,7 @@ async fn test_stale_staging_edit_rejected_after_close_time_flush_fails() {
     let result = submit_staging_edit(&engine, region_id, file, stale_expr).await;
     assert_matches!(result.unwrap_err(), Error::RegionState { .. });
 
-    let manager = region.manifest_ctx.manifest_manager.read().await;
+    let manager = region.region_ctx.manifest_lock_for_test().read().await;
     assert!(!manager.manifest().files.contains_key(&file_id));
     assert!(
         manager
@@ -2571,7 +2569,7 @@ async fn test_close_during_staged_edit_flushes_skip_wal_rows() {
 
     let region = engine.get_region(region_id).unwrap();
     let file = first_file(&region).await;
-    let manager = region.manifest_ctx.manifest_manager.write().await;
+    let manager = region.region_ctx.manifest_lock_for_test().write().await;
     let edit = start_staged_edit(&engine, &region, file).await;
     let received = listener.count.load(Ordering::Relaxed);
     let close_engine = engine.clone();
@@ -2596,7 +2594,12 @@ async fn test_close_during_staged_edit_flushes_skip_wal_rows() {
 /// Waits until a writer is queued on the region's manifest lock while the caller holds it shared.
 async fn wait_for_queued_manifest_writer(region: &MitoRegionRef) {
     tokio::time::timeout(Duration::from_secs(5), async {
-        while region.manifest_ctx.manifest_manager.try_read().is_ok() {
+        while region
+            .region_ctx
+            .manifest_lock_for_test()
+            .try_read()
+            .is_ok()
+        {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     })
@@ -2612,7 +2615,7 @@ async fn test_close_waits_for_manifest_lock_before_leaving_staging() {
     create_staging_region(&engine, region_id).await;
     let region = engine.get_region(region_id).unwrap();
 
-    let manager = region.manifest_ctx.manifest_manager.read().await;
+    let manager = region.region_ctx.manifest_lock_for_test().read().await;
     let close_engine = engine.clone();
     let close = tokio::spawn(async move {
         close_engine
@@ -2667,7 +2670,7 @@ async fn test_close_after_end_of_staging_is_queued_keeps_committed_result() {
     .await
     .unwrap();
 
-    let manager = region.manifest_ctx.manifest_manager.read().await;
+    let manager = region.region_ctx.manifest_lock_for_test().read().await;
     let end_engine = engine.clone();
     let end = tokio::spawn(async move {
         end_engine
@@ -2886,7 +2889,7 @@ async fn send_staging_ended(engine: &MitoEngine, region: &MitoRegionRef) {
             region_id,
             WorkerRequest::Background {
                 region_id,
-                notify: BackgroundNotify::StagingEnded(region.manifest_ctx.clone(), drained),
+                notify: BackgroundNotify::StagingEnded(region.region_ctx.clone(), drained),
             },
         )
         .await
@@ -3050,7 +3053,7 @@ async fn test_apply_staging_manifest_revalidates_after_close_during_read() {
         } else {
             old.clone()
         };
-        let before = observed.manifest_ctx.manifest().await;
+        let before = observed.region_ctx.manifest().await;
         gate.release.notify_one();
         let error = tokio::time::timeout(Duration::from_secs(5), apply)
             .await
@@ -3065,7 +3068,7 @@ async fn test_apply_staging_manifest_revalidates_after_close_during_read() {
             },
             error.status_code()
         );
-        let after = observed.manifest_ctx.manifest().await;
+        let after = observed.region_ctx.manifest().await;
         assert_eq!(before.manifest_version, after.manifest_version);
         assert_eq!(before.files, after.files);
         if !reopen {
