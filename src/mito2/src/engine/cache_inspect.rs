@@ -157,3 +157,42 @@ fn sst_cache_entry(
     }
     row
 }
+
+#[cfg(test)]
+mod tests {
+    use common_base::readable_size::ReadableSize;
+    use object_store::{ObjectStore, services};
+    use smallvec::smallvec;
+
+    use super::*;
+    use crate::cache::file_cache::IndexValue;
+    use crate::sst::file::{NarthexPartMeta, NarthexSeriesIndexMeta};
+
+    #[tokio::test]
+    async fn test_partial_series_index_residency() {
+        let cache = FileCache::new(
+            ObjectStore::new(services::Memory::default()).unwrap(),
+            ReadableSize::mb(1),
+            None,
+            None,
+            false,
+        );
+        let meta = FileMeta {
+            file_size: 12,
+            format: FileFormat::NarthexSeriesIndex(Box::new(NarthexSeriesIndexMeta {
+                catalog_tail_size: 1,
+                parts: smallvec![
+                    NarthexPartMeta { file_size: 5 },
+                    NarthexPartMeta { file_size: 7 }
+                ],
+            })),
+            ..Default::default()
+        };
+        let key = IndexKey::new(meta.region_id, meta.file_id, FileType::Series(1));
+        cache.put(key, IndexValue::new(7)).await;
+
+        let row = sst_cache_entry(&meta, meta.region_id, None, Some(&cache), true, true);
+        assert_eq!((row.file_size, row.cached_size), (0, 0));
+        assert_eq!((row.index_file_size, row.cached_index_size), (12, 7));
+    }
+}
