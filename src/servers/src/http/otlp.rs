@@ -15,12 +15,15 @@
 use std::sync::Arc;
 
 use axum::Extension;
-use axum::extract::State;
+use axum::extract::{Request, State};
 use axum::http::{StatusCode, header};
-use axum::response::IntoResponse;
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
 use axum_extra::TypedHeader;
 use bytes::Bytes;
 use common_catalog::consts::{TRACE_TABLE_NAME, TRACE_TABLE_NAME_SESSION_KEY};
+use common_error::GREPTIME_DB_HEADER_ERROR_RETRY_HINT;
+use common_error::ext::ErrorExt;
 use common_telemetry::tracing;
 use headers::ContentType;
 use mime_guess::mime;
@@ -36,15 +39,17 @@ use opentelemetry_proto::tonic::collector::trace::v1::{
 use otel_arrow_rust::proto::opentelemetry::collector::metrics::v1::ExportMetricsServiceRequest;
 use pipeline::PipelineWay;
 use prost::Message;
+use servers_api::error::{self, PipelineSnafu};
 use session::context::{Channel, QueryContext};
 use session::protocol_ctx::{MetricType, OtlpMetricCtx, ProtocolCtx};
 use snafu::prelude::*;
 
-use crate::error::{self, PipelineSnafu, Result};
 use crate::http::extractor::{
     LogTableName, OtlpMetricOptions, PipelineInfo, SelectInfoWrapper, TraceTableName,
 };
-use crate::http::header::{CONTENT_TYPE_PROTOBUF, write_cost_header_map};
+use crate::http::header::{
+    CONTENT_TYPE_PROTOBUF, CONTENT_TYPE_PROTOBUF_STR, write_cost_header_map,
+};
 use crate::http::memory_limit::BodyMemoryAccounting;
 use crate::metrics::METRIC_HTTP_OPENTELEMETRY_LOGS_ELAPSED;
 use crate::query_handler::{
@@ -58,6 +63,123 @@ pub struct GoogleRpcStatus {
     pub code: i32,
     #[prost(string, tag = "2")]
     pub message: String,
+}
+
+/// Encodes handler errors as protobuf google.rpc.Status for OTLP/HTTP clients.
+#[derive(Debug)]
+pub(crate) struct OtlpError(error::Error);
+
+type OtlpResult<T> = std::result::Result<T, OtlpError>;
+
+impl From<error::Error> for OtlpError {
+    fn from(error: error::Error) -> Self {
+        Self(error)
+    }
+}
+
+fn http_status_to_grpc_code(status: StatusCode) -> tonic::Code {
+    match status.as_u16() {
+        401 => tonic::Code::Unauthenticated,
+        403 => tonic::Code::PermissionDenied,
+        404 => tonic::Code::NotFound,
+        408 | 504 => tonic::Code::DeadlineExceeded,
+        409 => tonic::Code::AlreadyExists,
+        413 | 429 => tonic::Code::ResourceExhausted,
+        499 => tonic::Code::Cancelled,
+        501 => tonic::Code::Unimplemented,
+        502 | 503 => tonic::Code::Unavailable,
+        400..=499 => tonic::Code::InvalidArgument,
+        _ => tonic::Code::Internal,
+    }
+}
+
+impl IntoResponse for OtlpError {
+    fn into_response(self) -> Response {
+        error::log_error_if_necessary(&self.0);
+        let status = self.0.status_code();
+        let http_status = error::status_code_to_http_status(&status);
+        let body = GoogleRpcStatus {
+            code: http_status_to_grpc_code(http_status) as i32,
+            message: self.0.output_msg(),
+        };
+        (
+            http_status,
+            [
+                (header::CONTENT_TYPE.as_str(), CONTENT_TYPE_PROTOBUF_STR),
+                (
+                    GREPTIME_DB_HEADER_ERROR_RETRY_HINT,
+                    self.0.retry_hint().as_str(),
+                ),
+            ],
+            body.encode_to_vec(),
+        )
+            .into_response()
+    }
+}
+
+/// Covers extractor and route middleware rejections before the handler runs.
+pub(crate) async fn otlp_error_response_middleware(req: Request, next: Next) -> Response {
+    normalize_otlp_error_response(next.run(req).await).await
+}
+
+/// Covers rejections from shared middleware before the OTLP router runs.
+pub(crate) async fn otlp_path_error_response_middleware(req: Request, next: Next) -> Response {
+    if req.uri().path().starts_with("/v1/otlp/") {
+        otlp_error_response_middleware(req, next).await
+    } else {
+        next.run(req).await
+    }
+}
+
+async fn normalize_otlp_error_response(resp: Response) -> Response {
+    let status = resp.status();
+    if (!status.is_client_error() && !status.is_server_error())
+        || resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .is_some_and(|media| media.trim().eq_ignore_ascii_case(CONTENT_TYPE_PROTOBUF_STR))
+    {
+        return resp;
+    }
+
+    let code = http_status_to_grpc_code(status);
+    let (mut parts, body) = resp.into_parts();
+    let bytes = axum::body::to_bytes(body, 64 * 1024)
+        .await
+        .unwrap_or_default();
+    let json = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
+    let message = json
+        .as_ref()
+        .and_then(|value| value.get("error")?.as_str())
+        .or_else(|| std::str::from_utf8(&bytes).ok())
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| status.canonical_reason().unwrap_or_default());
+    let body = GoogleRpcStatus {
+        code: code as i32,
+        message: message.to_string(),
+    };
+    parts
+        .headers
+        .insert(header::CONTENT_TYPE, CONTENT_TYPE_PROTOBUF.clone());
+    parts.headers.remove(header::CONTENT_LENGTH);
+    Response::from_parts(parts, body.encode_to_vec().into())
+}
+
+/// Answers an export whose items were all rejected: HTTP 400 with a
+/// protobuf `google.rpc.Status`, as the OTLP/HTTP spec requires.
+fn rejected_export_response(error_message: Option<String>) -> axum::response::Response {
+    let status = GoogleRpcStatus {
+        code: tonic::Code::InvalidArgument as i32,
+        message: error_message.unwrap_or_default(),
+    };
+    (
+        StatusCode::BAD_REQUEST,
+        [(header::CONTENT_TYPE, CONTENT_TYPE_PROTOBUF.as_ref())],
+        status.encode_to_vec(),
+    )
+        .into_response()
 }
 
 fn is_json_content_type(content_type: Option<&ContentType>) -> bool {
@@ -84,16 +206,16 @@ pub struct OtlpState {
 
 #[axum_macros::debug_handler]
 #[tracing::instrument(skip_all, fields(protocol = "otlp", request_type = "metrics"))]
-pub async fn metrics(
+pub(crate) async fn metrics(
     State(state): State<OtlpState>,
     Extension(mut query_ctx): Extension<QueryContext>,
     http_opts: OtlpMetricOptions,
     content_type: Option<TypedHeader<ContentType>>,
     extensions: http::Extensions,
     bytes: Bytes,
-) -> Result<OtlpMetricsResponse> {
+) -> OtlpResult<OtlpMetricsResponse> {
     if is_json_content_type(content_type.as_ref().map(|h| &h.0)) {
-        return error::UnsupportedJsonContentTypeSnafu {}.fail();
+        return Err(error::UnsupportedJsonContentTypeSnafu {}.build().into());
     }
 
     let db = query_ctx.get_db_string();
@@ -151,22 +273,22 @@ pub async fn metrics(
                 ..Default::default()
             }))
         }
-        Err(error) => Err(error),
+        Err(error) => Err(error.into()),
     }
 }
 
 #[axum_macros::debug_handler]
 #[tracing::instrument(skip_all, fields(protocol = "otlp", request_type = "traces"))]
-pub async fn traces(
+pub(crate) async fn traces(
     State(state): State<OtlpState>,
     TraceTableName(table_name): TraceTableName,
     pipeline_info: PipelineInfo,
     Extension(mut query_ctx): Extension<QueryContext>,
     content_type: Option<TypedHeader<ContentType>>,
     bytes: Bytes,
-) -> Result<OtlpTraceResponse> {
+) -> OtlpResult<OtlpTraceResponse> {
     if is_json_content_type(content_type.as_ref().map(|h| &h.0)) {
-        return error::UnsupportedJsonContentTypeSnafu {}.fail();
+        return Err(error::UnsupportedJsonContentTypeSnafu {}.build().into());
     }
 
     let db = query_ctx.get_db_string();
@@ -210,6 +332,7 @@ pub async fn traces(
             query_ctx,
         )
         .await
+        .map_err(OtlpError)
         .map(|outcome| {
             if outcome.accepted_spans == 0 && outcome.rejected_spans > 0 {
                 OtlpTraceResponse::Failure(outcome)
@@ -223,7 +346,7 @@ pub async fn traces(
 
 #[axum_macros::debug_handler]
 #[tracing::instrument(skip_all, fields(protocol = "otlp", request_type = "logs"))]
-pub async fn logs(
+pub(crate) async fn logs(
     State(state): State<OtlpState>,
     Extension(mut query_ctx): Extension<QueryContext>,
     pipeline_info: PipelineInfo,
@@ -231,9 +354,9 @@ pub async fn logs(
     SelectInfoWrapper(select_info): SelectInfoWrapper,
     content_type: Option<TypedHeader<ContentType>>,
     bytes: Bytes,
-) -> Result<OtlpResponse<ExportLogsServiceResponse>> {
+) -> OtlpResult<OtlpResponse<ExportLogsServiceResponse>> {
     if is_json_content_type(content_type.as_ref().map(|h| &h.0)) {
-        return error::UnsupportedJsonContentTypeSnafu {}.fail();
+        return Err(error::UnsupportedJsonContentTypeSnafu {}.build().into());
     }
 
     let tablename = tablename.unwrap_or_else(|| "opentelemetry_logs".to_string());
@@ -272,6 +395,7 @@ pub async fn logs(
             query_ctx,
         )
         .await
+        .map_err(OtlpError)
         .map(|o| OtlpResponse {
             resp_body: ExportLogsServiceResponse {
                 partial_success: None,
@@ -314,16 +438,7 @@ impl IntoResponse for OtlpMetricsResponse {
                 (header_map, body.encode_to_vec()).into_response()
             }
             OtlpMetricsResponse::Failure(outcome) => {
-                let status = GoogleRpcStatus {
-                    code: tonic::Code::InvalidArgument as i32,
-                    message: outcome.error_message.unwrap_or_default(),
-                };
-                (
-                    StatusCode::BAD_REQUEST,
-                    [(header::CONTENT_TYPE, CONTENT_TYPE_PROTOBUF.as_ref())],
-                    status.encode_to_vec(),
-                )
-                    .into_response()
+                rejected_export_response(outcome.error_message)
             }
         }
     }
@@ -368,18 +483,7 @@ impl IntoResponse for OtlpTraceResponse {
                 };
                 (header_map, body.encode_to_vec()).into_response()
             }
-            OtlpTraceResponse::Failure(outcome) => {
-                let status = GoogleRpcStatus {
-                    code: 0,
-                    message: outcome.error_message.unwrap_or_default(),
-                };
-                (
-                    StatusCode::BAD_REQUEST,
-                    [(header::CONTENT_TYPE, CONTENT_TYPE_PROTOBUF.as_ref())],
-                    status.encode_to_vec(),
-                )
-                    .into_response()
-            }
+            OtlpTraceResponse::Failure(outcome) => rejected_export_response(outcome.error_message),
         }
     }
 }

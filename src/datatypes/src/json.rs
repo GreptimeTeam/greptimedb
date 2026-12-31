@@ -102,12 +102,25 @@ pub struct JsonTypeHint {
     pub fulltext_index: Option<FulltextOptions>,
 }
 
+impl JsonTypeHint {
+    /// Returns the hint's data type as a native JSON type.
+    ///
+    /// # Panics
+    /// Panics for a data type that [`JsonSettings::try_new`] rejects; the hints of a
+    /// [`JsonSettings`] always convert.
+    pub fn native_type(&self) -> JsonNativeType {
+        JsonNativeType::try_from(&self.data_type)
+            .expect("JsonSettings::try_new only accepts scalar type hints")
+    }
+}
+
 /// Specifies how encoding handles a value that does not match its JSON2 type hint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TypeHintMismatchPolicy {
-    /// Returns an error for a type hint mismatch.
+    /// Rejects type mismatches and fills missing hinted paths with JSON null on insert.
     Reject,
-    /// Coerces to the hint type, encoding unconvertible values as null.
+    /// Coerces existing values to the hint type, encoding unconvertible values as null.
+    /// Rewrites preserve missing paths, even for hints added after the row was written.
     CoerceOrNull,
 }
 
@@ -236,7 +249,8 @@ fn validate_type_hints(type_hints: &[JsonTypeHint]) -> Result<()> {
                 options.backend.clone(),
                 options.granularity,
                 options.false_positive_rate(),
-            )?;
+            )?
+            .with_positions(options.positions)?;
         }
         if let Some(options) = &hint.skipping_index {
             SkippingIndexOptions::new(
@@ -274,7 +288,7 @@ fn validate_type_hints(type_hints: &[JsonTypeHint]) -> Result<()> {
             | ConcreteDataType::UInt64(_)
             | ConcreteDataType::Int64(_)
             | ConcreteDataType::Float64(_)
-            | ConcreteDataType::String(_) => (&hint.data_type).into(),
+            | ConcreteDataType::String(_) => hint.native_type(),
             data_type => {
                 return InvalidJson2SettingsSnafu {
                     reason: format!("unsupported JSON2 type hint data type: {data_type}"),
@@ -408,7 +422,7 @@ fn insert_missing_type_hint(
     let is_leaf = depth + 1 == hint.path.len();
 
     if is_leaf {
-        if !object.contains_key(key) {
+        if policy == TypeHintMismatchPolicy::Reject && !object.contains_key(key) {
             object.insert(key.clone(), JsonValue::null().into_variant());
         }
         return Ok(());
@@ -432,6 +446,7 @@ fn insert_missing_type_hint(
             }
             .fail(),
         },
+        Entry::Vacant(_) if policy == TypeHintMismatchPolicy::CoerceOrNull => Ok(()),
         Entry::Vacant(entry) => {
             let mut child = BTreeMap::new();
             insert_missing_type_hint(&mut child, field_context, hint, depth + 1, policy)?;

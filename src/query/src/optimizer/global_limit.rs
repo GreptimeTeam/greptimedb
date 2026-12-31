@@ -38,9 +38,6 @@ impl PhysicalOptimizerRule for EnsureGlobalLimitForFetch {
         plan: Arc<dyn ExecutionPlan>,
         _config: &ConfigOptions,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
-        if !has_filter_fetch(plan.as_ref()) {
-            return Ok(plan);
-        }
         Self::optimize_plan(plan, ParentContext::default())
     }
 
@@ -51,15 +48,6 @@ impl PhysicalOptimizerRule for EnsureGlobalLimitForFetch {
     fn schema_check(&self) -> bool {
         true
     }
-}
-
-/// Only filters with an explicit fetch can introduce a global limit in this rule.
-fn has_filter_fetch(plan: &dyn ExecutionPlan) -> bool {
-    (plan.is::<FilterExec>() && plan.fetch().is_some())
-        || plan
-            .children()
-            .into_iter()
-            .any(|child| has_filter_fetch(child.as_ref()))
 }
 
 impl EnsureGlobalLimitForFetch {
@@ -473,22 +461,6 @@ mod tests {
             optimize_and_collect_twice(offset, &config).await,
             vec![vec![2], vec![2]],
         );
-    }
-
-    #[test]
-    fn preserves_the_plan_when_no_filter_has_a_fetch() {
-        let filter = Arc::new(
-            FilterExecBuilder::new(lit(true), unordered_input())
-                .build()
-                .unwrap(),
-        );
-        let plan = project_a(filter);
-
-        let optimized = EnsureGlobalLimitForFetch
-            .optimize(Arc::clone(&plan), &ConfigOptions::default())
-            .unwrap();
-
-        assert!(Arc::ptr_eq(&optimized, &plan));
     }
 
     #[test]

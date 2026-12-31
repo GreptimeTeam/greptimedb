@@ -9,20 +9,8 @@ node_id = 14
 #+query_timeout="600s"
 ## will output a warn log for any query that runs for more that this threshold
 #+slow_query_threshold="60s"
-## The minimum duration between two queries execution by batching mode task
-#+experimental_min_refresh_duration="5s"
 ## The gRPC connection timeout
 #+grpc_conn_timeout="5s"
-## The gRPC max retry number
-#+experimental_grpc_max_retries=3
-## Flow wait for available frontend timeout,
-## if failed to find available frontend after frontend_scan_timeout elapsed, return error
-## which prevent flownode from starting
-#+experimental_frontend_scan_timeout="30s"
-## Maximum number of filters allowed in a single query
-#+experimental_max_filter_num_per_query=20
-## Time window merge distance
-#+experimental_time_window_merge_threshold=3
 ## Whether to enable experimental flow incremental source reads.
 ## When disabled, batching flows always execute full-snapshot queries.
 ## Can be overridden per flow with WITH (experimental_enable_incremental_read = 'true').
@@ -43,6 +31,14 @@ node_id = 14
 #+client_key_path=""
 
 ## The gRPC server options.
+## Set the HTTP/2 receive windows at startup with the environment variables
+## `GREPTIME_GRPC_INITIAL_STREAM_WINDOW_SIZE` (default `8MiB`) and
+## `GREPTIME_GRPC_INITIAL_CONNECTION_WINDOW_SIZE` (default `32MiB`).
+## The server advertises the stream window in `SETTINGS_INITIAL_WINDOW_SIZE`.
+## Each connection starts with 65,535 bytes of credit. A smaller connection target
+## delays `WINDOW_UPDATE` frames without reducing that initial credit.
+## Use bytes (1 to 2147483647) or a size such as `16MiB`. Each invalid value falls
+## back to its own default.
 [grpc]
 ## The address to bind the gRPC server. Defaults to `127.0.0.1:3004`; this example sets it to `127.0.0.1:6800`.
 ## @toml2docs:none-default="127.0.0.1:3004"
@@ -82,8 +78,6 @@ cert_path = ""
 ## Private key file path.
 ## @toml2docs:none-default
 key_path = ""
-## Certificate watching is not supported for HTTP, as with gRPC.
-watch = false
 
 ## The metasrv client options.
 [meta_client]
@@ -167,20 +161,17 @@ default_ratio = 1.0
 #+ tokio_console_addr = "127.0.0.1"
 
 [query]
-## Experimental opt-in for shape-based AVG/SUM join aggregation; default false.
-experimental_enable_factorized_join_agg = false
-
 ## Parallelism of the query engine for query sent by flownode.
 ## Default to 1, so it won't use too much cpu or memory
 parallelism = 1
 
 ## Memory pool size for query execution operators (aggregation, sorting, join).
 ## Supports absolute size (e.g., "1GB", "2GB") or percentage of system memory (e.g., "20%").
-## Setting it to 0 disables the limit. Defaults to 0 (unlimited); this example sets it to `50%`.
+## Setting it to 0 disables the limit, which is the default.
 ## When this limit is reached, queries will fail with ResourceExhausted error.
 ## NOTE: This does NOT limit memory used by table scans.
 ## @toml2docs:none-default="0"
-memory_pool_size = "50%"
+#+ memory_pool_size = "50%"
 
 ## Experimental memory pool allocation policy:
 ## - "greedy" (default): first-come-first-served allocation; preserves current behavior.
@@ -194,6 +185,8 @@ memory_pool_size = "50%"
 ## - "custom": explicitly configure spill path, quota, and compression.
 ## - "disabled": explicitly disable disk spilling.
 ## Set this to "custom" before using the path/quota/compression keys below.
+## Operators that can spill do so when the memory pool refuses a reservation, other queries fail.
+## Without a memory limit nothing spills.
 #+ experimental_spill_mode = "default"
 ## Spill directory path. Ignored unless mode is "custom".
 ## @toml2docs:none-default

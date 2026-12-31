@@ -282,6 +282,14 @@ pub enum Error {
         error: parquet::errors::ParquetError,
     },
 
+    #[snafu(display("Invalid Parquet row group, path: {}, reason: {}", path, reason))]
+    InvalidRowGroup {
+        path: String,
+        reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(transparent)]
     DataFusion {
         #[snafu(implicit)]
@@ -328,6 +336,7 @@ impl ErrorExt for Error {
             | MergeSchema { .. } => StatusCode::InvalidArguments,
 
             JoinHandle { .. }
+            | InvalidRowGroup { .. }
             | ReadRecordBatch { .. }
             | WriteRecordBatch { .. }
             | EncodeRecordBatch { .. }

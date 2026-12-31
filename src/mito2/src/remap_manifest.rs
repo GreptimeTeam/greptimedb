@@ -17,17 +17,164 @@ use std::sync::Arc;
 
 use partition::expr::PartitionExpr;
 use snafu::{OptionExt, ResultExt, ensure};
+use store_api::metadata::RegionMetadataRef;
 use store_api::storage::{FileId, RegionId};
 
 use crate::error;
 pub use crate::error::{Error, Result};
 use crate::manifest::action::{RegionManifest, RemovedFilesRecord};
+use crate::sst::FormatType;
 use crate::sst::file::FileFormat;
+
+/// Staging manifests with either shared or per-target files.
+pub(crate) enum StagingManifests {
+    /// The worker encodes the shared files once, after acquiring the staging lock.
+    SharedFiles {
+        source_manifest: Arc<RegionManifest>,
+        target_manifests: HashMap<RegionId, RegionManifest>,
+    },
+    PerTargetFiles(HashMap<RegionId, RegionManifest>),
+}
+
+/// Returns whether `targets` are at least two distinct regions, exactly the keys of
+/// `partition_exprs`.
+pub(crate) fn is_split_target_set(
+    targets: &[RegionId],
+    partition_exprs: &HashMap<RegionId, PartitionExpr>,
+) -> bool {
+    if targets.len() < 2 || targets.len() != partition_exprs.len() {
+        return false;
+    }
+    let mut seen = HashSet::with_capacity(targets.len());
+    targets
+        .iter()
+        .all(|id| partition_exprs.contains_key(id) && seen.insert(id))
+}
+
+/// Rejects a source whose rows a split cannot hand over as Parquet files alone.
+pub(crate) fn ensure_split_source(source: &RegionManifest) -> Result<()> {
+    ensure!(
+        source.sst_format != FormatType::Narthex
+            && source.series_indexes.is_empty()
+            && source.pending_tails.is_empty(),
+        error::InvalidRequestSnafu {
+            region_id: source.metadata.region_id,
+            reason: "A split export requires a Parquet source without series indexes or pending tails",
+        }
+    );
+    Ok(())
+}
+
+/// Returns the files that the source of a split added after `base`, with its sequences.
+///
+/// The targets already hold the files of `base`, and importing the delta cannot remove any of them
+/// or change the metadata of a target.
+pub(crate) fn split_delta(
+    base: &RegionManifest,
+    current: &RegionManifest,
+) -> Result<RegionManifest> {
+    let region_id = current.metadata.region_id;
+    ensure!(
+        current.metadata == base.metadata
+            && current.sst_format == base.sst_format
+            && current.append_mode == base.append_mode
+            && current.truncated_entry_id == base.truncated_entry_id,
+        error::InvalidRequestSnafu {
+            region_id,
+            reason: "The source metadata changed after the split base",
+        }
+    );
+    ensure!(
+        base.files.keys().all(|id| current.files.contains_key(id)),
+        error::InvalidRequestSnafu {
+            region_id,
+            reason: "The source lost files after the split base",
+        }
+    );
+
+    let mut delta = empty_manifest(current.metadata.clone(), current.sst_format);
+    delta.flushed_sequence = current.flushed_sequence;
+    delta.committed_sequence = current.committed_sequence;
+    for (&file_id, file) in &current.files {
+        match base.files.get(&file_id) {
+            Some(original) if original == file => continue,
+            // An index build that finished after the base. The targets replace their entry.
+            Some(original) => ensure!(
+                original.same_compaction_data(file),
+                error::InconsistentFileSnafu {
+                    file_id,
+                    reason: "The file changed after the split base",
+                }
+            ),
+            None => {}
+        }
+        delta.files.insert(file_id, file.clone());
+    }
+    Ok(delta)
+}
+
+/// Returns the manifests of the new regions that split `source`, without the files that they share.
+/// The new regions continue the sequences of the source, but not its WAL.
+///
+/// Their sequence covers the files of `source` only. The source may already have committed more rows
+/// to its memtable: the split flushes them before the delta, whose sequence covers them.
+pub(crate) fn split_targets(
+    source: &RegionManifest,
+    targets: &HashMap<RegionId, PartitionExpr>,
+) -> Result<HashMap<RegionId, RegionManifest>> {
+    // Importing files can raise the committed sequence of the source above the flushed one.
+    let sequence = source
+        .flushed_sequence
+        .max(source.committed_sequence.unwrap_or_default());
+    targets
+        .iter()
+        .map(|(&id, expr)| {
+            let mut target = target_manifest(source, id, expr)?;
+            target.committed_sequence = Some(sequence);
+            Ok((id, target))
+        })
+        .collect()
+}
+
+/// Returns a manifest without files for a new region with the schema and format of `template`.
+fn target_manifest(
+    template: &RegionManifest,
+    region_id: RegionId,
+    expr: &PartitionExpr,
+) -> Result<RegionManifest> {
+    let mut metadata = (*template.metadata).clone();
+    metadata.region_id = region_id;
+    let expr = expr
+        .as_json_str()
+        .context(error::SerializePartitionExprSnafu)?;
+    metadata.set_partition_expr(Some(expr));
+    Ok(empty_manifest(Arc::new(metadata), template.sst_format))
+}
+
+fn empty_manifest(metadata: RegionMetadataRef, sst_format: FormatType) -> RegionManifest {
+    RegionManifest {
+        metadata,
+        files: Default::default(),
+        removed_files: RemovedFilesRecord::default(),
+        flushed_entry_id: 0,
+        flushed_sequence: 0,
+        committed_sequence: None,
+        manifest_version: 0,
+        truncated_entry_id: None,
+        compaction_time_window: None,
+        sst_format,
+        append_mode: None,
+        pending_tails: Default::default(),
+        series_indexes: Default::default(),
+        handoff_floors: Default::default(),
+        owner: None,
+    }
+}
 
 /// Remaps file references from old region manifests to new region manifests.
 pub struct RemapManifest {
     /// Old region manifests indexed by region ID
-    old_manifests: HashMap<RegionId, RegionManifest>,
+    old_manifests: HashMap<RegionId, Arc<RegionManifest>>,
     /// New partition expressions indexed by region ID
     new_partition_exprs: HashMap<RegionId, PartitionExpr>,
     /// For each old region, which new regions should receive its files
@@ -38,7 +185,7 @@ pub struct RemapManifest {
 
 impl RemapManifest {
     pub fn new(
-        old_manifests: HashMap<RegionId, RegionManifest>,
+        old_manifests: HashMap<RegionId, Arc<RegionManifest>>,
         new_partition_exprs: HashMap<RegionId, PartitionExpr>,
         region_mapping: HashMap<RegionId, Vec<RegionId>>,
     ) -> Self {
@@ -77,6 +224,46 @@ impl RemapManifest {
             new_manifests,
             stats,
         })
+    }
+
+    /// Shares files when every target receives the same files and series indexes.
+    pub(crate) fn into_staging_manifests(mut self) -> Result<StagingManifests> {
+        let Some(source_id) = self.shared_files_source() else {
+            return Ok(StagingManifests::PerTargetFiles(
+                self.remap_manifests()?.new_manifests,
+            ));
+        };
+
+        // Every target inherits this source's storage format. There are no overlapping
+        // inputs to reconcile, and the source's historical file expressions must survive.
+        self.initialize_new_manifests()?;
+        self.finalize_manifests()?;
+        let source_manifest =
+            self.old_manifests
+                .remove(&source_id)
+                .context(error::MissingOldManifestSnafu {
+                    region_id: source_id,
+                })?;
+        // Every target keeps all source files, so there is no union to validate.
+        if source_manifest.files.is_empty() {
+            self.warn_empty_regions(&self.new_manifests.keys().copied().collect::<Vec<_>>());
+        }
+
+        Ok(StagingManifests::SharedFiles {
+            source_manifest,
+            target_manifests: self.new_manifests,
+        })
+    }
+
+    /// Unlike [`Self::is_split`], sharing requires one input and exactly its mapped
+    /// targets. An unmapped target, for example, must receive no files.
+    fn shared_files_source(&self) -> Option<RegionId> {
+        if self.old_manifests.len() != 1 || self.region_mapping.len() != 1 {
+            return None;
+        }
+        let &source = self.old_manifests.keys().next()?;
+        let targets = self.region_mapping.get(&source)?;
+        is_split_target_set(targets, &self.new_partition_exprs).then_some(source)
     }
 
     /// Rejects a merge while a participant holds a file another region produced.
@@ -149,44 +336,11 @@ impl RemapManifest {
             .values()
             .next()
             .context(error::NoOldManifestsSnafu)?;
-        let template_metadata = (*template_manifest.metadata).clone();
-        let sst_format = template_manifest.sst_format;
 
         // Create empty manifest for each new region
-        for region_id in self.new_partition_exprs.keys() {
-            // Derive region metadata from any old manifest as template
-            let mut new_metadata = template_metadata.clone();
-
-            new_metadata.region_id = *region_id;
-            let new_partition_expr = self
-                .new_partition_exprs
-                .get(region_id)
-                .context(error::MissingPartitionExprSnafu {
-                    region_id: *region_id,
-                })?
-                .as_json_str()
-                .context(error::SerializePartitionExprSnafu)?;
-            new_metadata.set_partition_expr(Some(new_partition_expr));
-
-            let manifest = RegionManifest {
-                metadata: Arc::new(new_metadata),
-                files: HashMap::new(),
-                removed_files: RemovedFilesRecord::default(),
-                flushed_entry_id: 0,
-                flushed_sequence: 0,
-                committed_sequence: None,
-                manifest_version: 0,
-                truncated_entry_id: None,
-                compaction_time_window: None,
-                sst_format,
-                append_mode: None,
-                pending_tails: Default::default(),
-                series_indexes: Default::default(),
-                series_window_seconds: None,
-                handoff_floors: Default::default(),
-            };
-
-            new_manifests.insert(*region_id, manifest);
+        for (&region_id, expr) in &self.new_partition_exprs {
+            let manifest = target_manifest(template_manifest, region_id, expr)?;
+            new_manifests.insert(region_id, manifest);
         }
 
         self.new_manifests = new_manifests;
@@ -241,7 +395,7 @@ impl RemapManifest {
                 // ownership and object inventory must still agree in all builds.
                 let same_inventory = match (&existing.format, &file_meta.format) {
                     (FileFormat::NarthexSamples(left), FileFormat::NarthexSamples(right)) => {
-                        left == right
+                        left.parts == right.parts
                     }
                     _ => false,
                 };
@@ -253,26 +407,33 @@ impl RemapManifest {
                     }
                 );
             }
-            let file_meta_clone = file_meta.clone();
-
             // Insert or merge into target manifest
             // Same file might be added from multiple overlapping old regions
             use std::collections::hash_map::Entry;
             match target_manifest.files.entry(*file_id) {
                 Entry::Vacant(e) => {
-                    e.insert(file_meta_clone);
+                    e.insert(file_meta.clone());
                 }
                 #[cfg(debug_assertions)]
-                Entry::Occupied(e) => {
-                    // File already exists - verify it's the same physical file
-                    Self::verify_file_consistency(e.get(), &file_meta_clone)?;
-                }
+                Entry::Occupied(e) => Self::verify_file_consistency(e.get(), file_meta)?,
                 #[cfg(not(debug_assertions))]
-                Entry::Occupied(_) => {}
+                Entry::Occupied(_) => (),
             }
         }
 
-        // The destination builds its own series coverage after admitting the samples.
+        for (file_id, index) in &source_manifest.series_indexes {
+            let existing = target_manifest
+                .series_indexes
+                .entry(*file_id)
+                .or_insert_with(|| index.clone());
+            ensure!(
+                existing == index,
+                error::InconsistentFileSnafu {
+                    file_id: *file_id,
+                    reason: "narthex series index identity mismatch",
+                }
+            );
+        }
         Ok(())
     }
 
@@ -421,17 +582,20 @@ impl RemapManifest {
             }
         );
 
-        // 3. Log warning about empty regions (not an error)
         if !stats.empty_regions.is_empty() {
-            common_telemetry::warn!(
-                "Repartition resulted in {} empty regions: {:?}, new partition exprs: {:?}",
-                stats.empty_regions.len(),
-                stats.empty_regions,
-                self.new_partition_exprs.keys().collect::<Vec<_>>()
-            );
+            self.warn_empty_regions(&stats.empty_regions);
         }
 
         Ok(())
+    }
+
+    fn warn_empty_regions(&self, empty_regions: &[RegionId]) {
+        common_telemetry::warn!(
+            "Repartition resulted in {} empty regions: {:?}, new partition exprs: {:?}",
+            empty_regions.len(),
+            empty_regions,
+            self.new_partition_exprs.keys().collect::<Vec<_>>()
+        );
     }
 }
 
@@ -551,6 +715,7 @@ mod tests {
     use crate::manifest::action::RegionManifest;
     use crate::sst::FormatType;
     use crate::sst::file::{FileMeta, FileTimeRange};
+    use crate::sst::file_map::FileMap;
     use crate::wal::EntryId;
 
     /// Helper to create a basic region metadata for testing.
@@ -618,7 +783,7 @@ mod tests {
         flushed_entry_id: EntryId,
         flushed_sequence: SequenceNumber,
     ) -> RegionManifest {
-        let mut files = HashMap::new();
+        let mut files = FileMap::default();
         for _ in 0..num_files {
             let file_id = FileId::random();
             let file_meta = create_file_meta(region_id, file_id, partition_expr.clone());
@@ -648,8 +813,8 @@ mod tests {
             append_mode: None,
             pending_tails: Default::default(),
             series_indexes: Default::default(),
-            series_window_seconds: None,
             handoff_floors: Default::default(),
+            owner: None,
         }
     }
 
@@ -689,6 +854,92 @@ mod tests {
     }
 
     #[test]
+    fn test_split_delta() {
+        let source = RegionId::new(1, 0);
+        let base = Arc::new(create_manifest(source, 1, None, 1, 1));
+        let original = *base.files.keys().next().unwrap();
+        assert!(split_delta(&base, &base).unwrap().files.is_empty());
+
+        let mut current = base.clone();
+        let added = FileId::random();
+        let next = Arc::make_mut(&mut current);
+        next.flushed_entry_id = 2;
+        next.flushed_sequence = 5;
+        next.committed_sequence = Some(7);
+        next.files
+            .insert(added, create_file_meta(source, added, None).into());
+        let delta = split_delta(&base, &current).unwrap();
+        assert_eq!(0, delta.flushed_entry_id);
+        assert_eq!(5, delta.flushed_sequence);
+        assert_eq!(Some(7), delta.committed_sequence);
+        assert_eq!(
+            delta.files,
+            FromIterator::from_iter([(added, current.files[&added].clone())])
+        );
+        let targets = [1, 2].map(|number| (RegionId::new(1, number), range_expr("x", 0, 50)));
+        for target in split_targets(&delta, &targets.into()).unwrap().values() {
+            assert_eq!(Some(7), target.committed_sequence);
+        }
+
+        // Only index metadata of a base file may change.
+        let change = |change: fn(&mut FileMeta)| {
+            let mut changed = current.clone();
+            Arc::make_mut(&mut changed)
+                .files
+                .entry(original)
+                .and_modify(|file| change(file.make_mut()));
+            split_delta(&base, &changed)
+        };
+        let reindexed = change(|file| file.index_version += 1).unwrap();
+        assert_eq!(2, reindexed.files.len());
+        assert_eq!(1, reindexed.files[&original].index_version);
+        assert!(matches!(
+            change(|file| file.level += 1),
+            Err(Error::InconsistentFile { file_id, .. }) if file_id == original
+        ));
+
+        let altered: [fn(&mut RegionManifest); 4] = [
+            |manifest| Arc::make_mut(&mut manifest.metadata).schema_version += 1,
+            |manifest| manifest.sst_format = FormatType::Narthex,
+            |manifest| manifest.append_mode = Some(true),
+            |manifest| manifest.truncated_entry_id = Some(1),
+        ];
+        for alter in altered {
+            let mut changed = current.clone();
+            alter(Arc::make_mut(&mut changed));
+            assert!(matches!(
+                split_delta(&base, &changed),
+                Err(Error::InvalidRequest { .. })
+            ));
+        }
+        // Removing one file and adding another keeps the number of files.
+        Arc::make_mut(&mut current).files.remove(&original);
+        assert!(matches!(
+            split_delta(&base, &current),
+            Err(Error::InvalidRequest { .. })
+        ));
+    }
+
+    #[test]
+    fn test_ensure_split_source() {
+        let source = create_manifest(RegionId::new(1, 0), 1, None, 1, 1);
+        ensure_split_source(&source).unwrap();
+        let unsupported: [fn(&mut RegionManifest); 3] = [
+            |manifest| manifest.sst_format = FormatType::Narthex,
+            |manifest| manifest.series_indexes = manifest.files.clone(),
+            |manifest| manifest.pending_tails = vec![crate::test_util::tail(1, 0, 1)],
+        ];
+        for change in unsupported {
+            let mut source = source.clone();
+            change(&mut source);
+            assert!(matches!(
+                ensure_split_source(&source),
+                Err(Error::InvalidRequest { .. })
+            ));
+        }
+    }
+
+    #[test]
     fn test_simple_split() {
         // One region [0, 100) splits into two regions: [0, 50) and [50, 100)
         let old_region_id = RegionId::new(1, 1);
@@ -702,7 +953,7 @@ mod tests {
         let old_manifest = create_manifest(old_region_id, 10, Some(old_expr.clone()), 100, 200);
 
         let mut old_manifests = HashMap::new();
-        old_manifests.insert(old_region_id, old_manifest);
+        old_manifests.insert(old_region_id, Arc::new(old_manifest));
 
         let mut new_partition_exprs = HashMap::new();
         new_partition_exprs.insert(new_region_id_1, new_expr_1);
@@ -734,6 +985,172 @@ mod tests {
     }
 
     #[test]
+    fn test_split_staging_matches_materialized_manifests() {
+        use datafusion_common::ScalarValue;
+        use datatypes::schema::ColumnDefaultConstraint;
+
+        use crate::manifest::action::{
+            RegionMetaAction, RegionMetaActionList, RemapStagingBlob, RemovedFile,
+        };
+
+        let source = RegionId::new(23, 33);
+        let child = RegionId::new(23, 34);
+        let mut manifest = create_manifest(source, 0, None, 100, 200);
+        // The default is representable in JSON, but not in serde_json::Value.
+        let default = ScalarValue::Decimal128(Some(10_i128.pow(35)), 38, 0);
+        let mut builder = RegionMetadataBuilder::from_existing((*manifest.metadata).clone());
+        builder.push_column_metadata(ColumnMetadata {
+            column_schema: ColumnSchema::new(
+                "amount",
+                ConcreteDataType::decimal128_datatype(38, 0),
+                false,
+            )
+            .with_default_constraint(Some(ColumnDefaultConstraint::Value(
+                Value::try_from(default).unwrap(),
+            )))
+            .unwrap(),
+            semantic_type: SemanticType::Field,
+            column_id: 4,
+        });
+        manifest.metadata = Arc::new(builder.build().unwrap());
+        manifest.sst_format = FormatType::Narthex;
+        manifest.manifest_version = 42;
+        manifest.truncated_entry_id = Some(50);
+        manifest.compaction_time_window = Some(Duration::from_secs(3600));
+        manifest.committed_sequence = Some(205);
+        manifest.owner = crate::test_util::owner_edit().owner;
+        manifest
+            .removed_files
+            .add_removed_files(vec![RemovedFile::Narthex(FileId::default())], 123);
+
+        let delta = RegionMetaActionList::decode(include_bytes!(
+            "../../../tests/compatibility/manifest/narthex/delta.json"
+        ))
+        .unwrap();
+        let RegionMetaAction::Edit(edit) = &delta.actions[0] else {
+            panic!("Expected a Narthex edit");
+        };
+        for file in &edit.files_to_add {
+            manifest.files.insert(file.file_id, file.clone());
+        }
+        for index in &edit.series_indexes_to_add {
+            manifest.series_indexes.insert(index.file_id, index.clone());
+        }
+
+        let mut mapper = RemapManifest::new(
+            HashMap::from([(source, Arc::new(manifest))]),
+            HashMap::from([
+                (source, range_expr("pk", 0, 50)),
+                (child, range_expr("pk", 50, 100)),
+            ]),
+            HashMap::from([(source, vec![source, child])]),
+        );
+        let expected = mapper.remap_manifests().unwrap().new_manifests;
+        let original_manifest = mapper.old_manifests[&source].clone();
+        let StagingManifests::SharedFiles {
+            source_manifest,
+            target_manifests,
+        } = mapper.into_staging_manifests().unwrap()
+        else {
+            panic!("expected shared files")
+        };
+        assert!(Arc::ptr_eq(&source_manifest, &original_manifest));
+        for target in target_manifests.values() {
+            assert!(target.files.is_empty());
+            assert!(target.series_indexes.is_empty());
+        }
+        let key = RemapStagingBlob::blob_key(source);
+        let shared = RemapStagingBlob::from_split(&source_manifest, &target_manifests).unwrap();
+        let bytes = crate::manifest::codec::encode(&shared).unwrap();
+        let shared = RemapStagingBlob::decode_staged(&key, &bytes).unwrap();
+        assert_eq!(shared.files.len(), source_manifest.files.len());
+        for file in &shared.files {
+            assert_eq!(file, &source_manifest.files[&file.file_id]);
+        }
+        assert_eq!(
+            shared.series_indexes.len(),
+            source_manifest.series_indexes.len()
+        );
+        for index in &shared.series_indexes {
+            assert_eq!(index, &source_manifest.series_indexes[&index.file_id]);
+        }
+        for (id, target) in &expected {
+            assert_eq!(
+                Some(&shared.partition_exprs[id]),
+                target.metadata.partition_expr.as_ref()
+            );
+        }
+        let wrong_target = RegionId::new(23, 35);
+        let expr = shared.partition_exprs[&child].clone();
+        for id in [wrong_target, source] {
+            let other = RemapStagingBlob::decode_staged(&key, &bytes).unwrap();
+            assert!(matches!(
+                other.into_region_edit(id, &expr),
+                Err(Error::StagingPartitionExprMismatch { .. })
+            ));
+        }
+        // A full manifest staged for the target may hold an owner, which the import leaves out.
+        let mut full = expected[&child].clone();
+        full.owner = source_manifest.owner;
+        let full = RemapStagingBlob::decode_staged("full", &serde_json::to_vec(&full).unwrap())
+            .unwrap()
+            .into_region_edit(child, &expr)
+            .unwrap();
+        assert_eq!(full.owner, None);
+        let imported = shared.into_region_edit(child, &expr).unwrap();
+        assert_eq!(imported.owner, None);
+        assert_eq!(imported.files_to_add.len(), source_manifest.files.len());
+        assert_eq!(
+            imported.series_indexes_to_add.len(),
+            source_manifest.series_indexes.len()
+        );
+        let blobs = source_manifest
+            .encode_shared_files(target_manifests)
+            .unwrap();
+        assert_eq!(blobs.len(), expected.len());
+        for (id, blob) in blobs {
+            let actual = RegionManifest::decode(&blob.to_vec()).unwrap();
+            let expected = &expected[&id];
+            assert_eq!(expected, &actual);
+            assert_eq!(actual.owner, None);
+            // RegionManifest's PartialEq ignores these fields.
+            assert_eq!(expected.sst_format, actual.sst_format);
+            assert_eq!(expected.append_mode, actual.append_mode);
+            assert_eq!(expected.removed_files, actual.removed_files);
+        }
+    }
+
+    #[test]
+    fn test_staging_does_not_share_across_disjoint_splits() {
+        let left = RegionId::new(1, 1);
+        let right = RegionId::new(1, 2);
+        let child = RegionId::new(1, 3);
+        let empty = RegionId::new(1, 4);
+        let mapper = RemapManifest::new(
+            HashMap::from([
+                (left, Arc::new(create_manifest(left, 1, None, 10, 20))),
+                (right, Arc::new(create_manifest(right, 2, None, 25, 30))),
+            ]),
+            HashMap::from([
+                (left, range_expr("pk", 0, 10)),
+                (child, range_expr("pk", 10, 20)),
+                (right, range_expr("pk", 20, 30)),
+                (empty, range_expr("pk", 30, 40)),
+            ]),
+            HashMap::from([(left, vec![left, child]), (right, vec![right])]),
+        );
+
+        let StagingManifests::PerTargetFiles(manifests) = mapper.into_staging_manifests().unwrap()
+        else {
+            panic!("disjoint splits cannot share files")
+        };
+        assert_eq!(manifests[&left].files, manifests[&child].files);
+        assert_eq!(manifests[&left].files.len(), 1);
+        assert_eq!(manifests[&right].files.len(), 2);
+        assert!(manifests[&empty].files.is_empty());
+    }
+
+    #[test]
     fn test_rejects_files_another_region_produced() {
         // Both participants of the merge hold a file the whole-domain source created: merging
         // them could publish a row of it twice once a holder materializes its own copy, and the
@@ -758,7 +1175,7 @@ mod tests {
                 create_file_meta(old_region_id, file_id, Some(creator_expr.clone())).into(),
             );
             file_ids.push(file_id);
-            old_manifests.insert(old_region_id, old_manifest);
+            old_manifests.insert(old_region_id, Arc::new(old_manifest));
         }
 
         let mut new_partition_exprs = HashMap::new();
@@ -804,7 +1221,7 @@ mod tests {
         );
 
         let mut remapper = RemapManifest::new(
-            HashMap::from([(old_region_id, old_manifest)]),
+            HashMap::from([(old_region_id, Arc::new(old_manifest))]),
             HashMap::from([(old_region_id, own_expr)]),
             HashMap::from([(old_region_id, vec![old_region_id])]),
         );
@@ -842,8 +1259,8 @@ mod tests {
 
         let mut remapper = RemapManifest::new(
             HashMap::from([
-                (left_region_id, left_manifest),
-                (right_region_id, right_manifest),
+                (left_region_id, Arc::new(left_manifest)),
+                (right_region_id, Arc::new(right_manifest)),
             ]),
             HashMap::from([
                 (shared_region_id, shared_expr),
@@ -915,7 +1332,7 @@ mod tests {
         // The split itself is accepted: both children inherit the file and each keeps its own
         // part of it visible through its own predicate.
         let mut remapper = RemapManifest::new(
-            HashMap::from([(old_region_id, old_manifest.clone())]),
+            HashMap::from([(old_region_id, Arc::new(old_manifest.clone()))]),
             HashMap::from([
                 (new_region_id_1, range_expr("x", 50, 75)),
                 (new_region_id_2, range_expr("x", 75, 100)),
@@ -953,7 +1370,7 @@ mod tests {
         );
 
         let mut old_manifests = HashMap::new();
-        old_manifests.insert(old_region_id, old_manifest);
+        old_manifests.insert(old_region_id, Arc::new(old_manifest));
 
         let left_expr = range_expr("x", 50, 75);
         let right_expr = range_expr("x", 75, 100);
@@ -1011,7 +1428,7 @@ mod tests {
                 create_file_meta(old_region_id, file_id, None).into(),
             );
             file_ids.push((old_region_id, file_id));
-            old_manifests.insert(old_region_id, old_manifest);
+            old_manifests.insert(old_region_id, Arc::new(old_manifest));
         }
 
         let mut new_partition_exprs = HashMap::new();
@@ -1064,8 +1481,8 @@ mod tests {
         );
 
         let mut old_manifests = HashMap::new();
-        old_manifests.insert(left_region_id, left_manifest);
-        old_manifests.insert(right_region_id, right_manifest);
+        old_manifests.insert(left_region_id, Arc::new(left_manifest));
+        old_manifests.insert(right_region_id, Arc::new(right_manifest));
 
         let mut new_partition_exprs = HashMap::new();
         new_partition_exprs.insert(merged_region_id, range_expr("x", 0, 100));
@@ -1117,8 +1534,8 @@ mod tests {
         );
 
         let mut old_manifests = HashMap::new();
-        old_manifests.insert(old_region_id, old_manifest);
-        old_manifests.insert(sibling_region_id, sibling_manifest);
+        old_manifests.insert(old_region_id, Arc::new(old_manifest));
+        old_manifests.insert(sibling_region_id, Arc::new(sibling_manifest));
 
         let mut new_partition_exprs = HashMap::new();
         new_partition_exprs.insert(new_region_id, range_expr("x", 0, 100));
@@ -1160,8 +1577,8 @@ mod tests {
         let manifest_2 = create_manifest(old_region_id_2, 5, Some(old_expr_2.clone()), 150, 250);
 
         let mut old_manifests = HashMap::new();
-        old_manifests.insert(old_region_id_1, manifest_1);
-        old_manifests.insert(old_region_id_2, manifest_2);
+        old_manifests.insert(old_region_id_1, Arc::new(manifest_1));
+        old_manifests.insert(old_region_id_2, Arc::new(manifest_2));
 
         let mut new_partition_exprs = HashMap::new();
         new_partition_exprs.insert(new_region_id, new_expr);
@@ -1221,10 +1638,10 @@ mod tests {
         let expected_manifest_version = previous_manifest.manifest_version;
 
         let mut old_manifests = HashMap::new();
-        old_manifests.insert(old_region_id_1, manifest_1);
-        old_manifests.insert(old_region_id_2, manifest_2);
-        old_manifests.insert(old_region_id_3, manifest_3);
-        old_manifests.insert(new_region_id, previous_manifest);
+        old_manifests.insert(old_region_id_1, Arc::new(manifest_1));
+        old_manifests.insert(old_region_id_2, Arc::new(manifest_2));
+        old_manifests.insert(old_region_id_3, Arc::new(manifest_3));
+        old_manifests.insert(new_region_id, Arc::new(previous_manifest));
 
         let mut new_partition_exprs = HashMap::new();
         new_partition_exprs.insert(new_region_id, new_expr);
@@ -1273,8 +1690,8 @@ mod tests {
         manifest_2.files.insert(shared_file_id, file_meta.into());
 
         let mut old_manifests = HashMap::new();
-        old_manifests.insert(old_region_id_1, manifest_1);
-        old_manifests.insert(old_region_id_2, manifest_2);
+        old_manifests.insert(old_region_id_1, Arc::new(manifest_1));
+        old_manifests.insert(old_region_id_2, Arc::new(manifest_2));
 
         let mut new_partition_exprs = HashMap::new();
         new_partition_exprs.insert(new_region_id, new_expr);
@@ -1308,7 +1725,7 @@ mod tests {
         let old_manifest = create_manifest(old_region_id, 5, Some(old_expr.clone()), 100, 200);
 
         let mut old_manifests = HashMap::new();
-        old_manifests.insert(old_region_id, old_manifest);
+        old_manifests.insert(old_region_id, Arc::new(old_manifest));
 
         let mut new_partition_exprs = HashMap::new();
         new_partition_exprs.insert(new_region_id_1, new_expr_1);
@@ -1326,6 +1743,19 @@ mod tests {
         assert_eq!(result.new_manifests[&new_region_id_1].files.len(), 5);
         assert_eq!(result.new_manifests[&new_region_id_2].files.len(), 0);
         assert_eq!(result.stats.empty_regions, vec![new_region_id_2]);
+
+        // A repeated target must not make an incomplete mapping look like a full split.
+        remapper
+            .region_mapping
+            .get_mut(&old_region_id)
+            .unwrap()
+            .push(new_region_id_1);
+        let StagingManifests::PerTargetFiles(manifests) =
+            remapper.into_staging_manifests().unwrap()
+        else {
+            panic!("an unmapped target cannot share files")
+        };
+        assert_eq!(manifests, result.new_manifests);
     }
 
     #[test]
@@ -1349,8 +1779,8 @@ mod tests {
         let manifest_2 = create_manifest(old_region_2, 4, Some(old_expr_2.clone()), 150, 250);
 
         let mut old_manifests = HashMap::new();
-        old_manifests.insert(old_region_1, manifest_1);
-        old_manifests.insert(old_region_2, manifest_2);
+        old_manifests.insert(old_region_1, Arc::new(manifest_1));
+        old_manifests.insert(old_region_2, Arc::new(manifest_2));
 
         let mut new_partition_exprs = HashMap::new();
         new_partition_exprs.insert(new_region_1, new_expr_1);

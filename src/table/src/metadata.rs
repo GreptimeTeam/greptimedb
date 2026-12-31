@@ -18,20 +18,24 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use common_catalog::consts::{
     DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, MITO_ENGINE, MITO2_ENGINE,
+    is_metrics_exemplar_table_name, is_metrics_native_histogram_table_name,
 };
 use common_macro::ToMetaBuilder;
 use common_query::AddColumnLocation;
-use datafusion_expr::TableProviderFilterPushDown;
+use common_query::prelude::GREPTIME_PHYSICAL_TABLE;
+use datafusion_expr::{TableProviderFilterPushDown, TableType as DfTableType};
 use datatypes::error::time_index_not_widening_error;
 pub use datatypes::error::{Error as ConvertError, Result as ConvertResult};
 use datatypes::extension::json::json2_metadata_with_updated_settings;
 use datatypes::schema::{
-    ColumnSchema, FulltextOptions, Schema, SchemaBuilder, SchemaRef, SkippingIndexOptions,
+    ColumnDefaultConstraint, ColumnSchema, FulltextOptions, Schema, SchemaBuilder, SchemaRef,
+    SkippingIndexOptions,
 };
+use datatypes::value::Value;
 use derive_builder::Builder;
 use serde::{Deserialize, Deserializer, Serialize};
 use snafu::{OptionExt, ResultExt, ensure};
-use store_api::metric_engine_consts::{PHYSICAL_TABLE_METADATA_KEY, PRIMARY_KEY_ENCODING};
+use store_api::metric_engine_consts::{METRIC_ENGINE_NAME, PRIMARY_KEY_ENCODING, is_metric_engine};
 use store_api::mito_engine_options::{
     APPEND_MODE_KEY, AUTO_FLUSH_INTERVAL_KEY, COMPACTION_EXPERIMENTAL_OUTPUT_PARALLELISM,
     COMPACTION_TYPE, COMPACTION_TYPE_TWCS, MAX_ROW_GROUP_ROW_COUNT, MERGE_MODE_KEY,
@@ -44,10 +48,11 @@ use store_api::storage::{ColumnDescriptor, ColumnDescriptorBuilder, ColumnId};
 use crate::error::{self, Result};
 use crate::requests::{
     AddColumnRequest, AlterKind, AnnotationContext, AnnotationFamily, AnnotationValidationError,
-    ModifyColumnTypeRequest, REPARTITION_COLUMN_HINT_KEY, REPARTITION_PARTITION_NUM_HINT_KEY,
-    SetDefaultRequest, SetIndexOption, SetJsonSettingsRequest, TableOptions, UnsetIndexOption,
-    has_stable_string_form, parse_entity_columns, parse_entity_option_key,
-    validate_and_normalize_annotation, validate_annotation_keys,
+    METRIC_PARTITION_COLUMNS, ModifyColumnTypeRequest, REPARTITION_COLUMN_HINT_KEY,
+    REPARTITION_PARTITION_NUM_HINT_KEY, SetDefaultRequest, SetIndexOption, SetJsonSettingsRequest,
+    TABLE_DATA_MODEL_METRICS_EXEMPLAR_V1, TableOptions, UnsetIndexOption, has_stable_string_form,
+    parse_entity_columns, parse_entity_option_key, validate_and_normalize_annotation,
+    validate_annotation_keys,
 };
 use crate::table_reference::TableReference;
 
@@ -112,12 +117,12 @@ impl std::fmt::Display for TableType {
     }
 }
 
-impl From<TableType> for datafusion::datasource::TableType {
-    fn from(t: TableType) -> datafusion::datasource::TableType {
+impl From<TableType> for DfTableType {
+    fn from(t: TableType) -> DfTableType {
         match t {
-            TableType::Base => datafusion::datasource::TableType::Base,
-            TableType::View => datafusion::datasource::TableType::View,
-            TableType::Temporary => datafusion::datasource::TableType::Temporary,
+            TableType::Base => DfTableType::Base,
+            TableType::View => DfTableType::View,
+            TableType::Temporary => DfTableType::Temporary,
         }
     }
 }
@@ -228,7 +233,6 @@ impl<'de> Deserialize<'de> for TableMeta {
 
 impl TableMetaBuilder {
     /// Note: Please always use [new_meta_builder] to create new [TableMetaBuilder].
-    #[cfg(any(test, feature = "testing"))]
     pub fn empty() -> Self {
         Self {
             schema: None,
@@ -501,7 +505,7 @@ impl TableMeta {
             .build()
         })?;
         let cx = AnnotationContext {
-            data_model: self.options.data_model(),
+            options: &self.options,
             schema: &self.schema,
             partition_key_indices: &self.partition_key_indices,
         };
@@ -1507,10 +1511,58 @@ impl TableInfo {
 
     /// Returns true when the table is the metric engine's physical table.
     pub fn is_physical_table(&self) -> bool {
-        self.meta
-            .options
-            .extra_options
-            .contains_key(PHYSICAL_TABLE_METADATA_KEY)
+        self.meta.options.is_physical_table()
+    }
+
+    /// Returns true when the table is stamped with the metric exemplar data model.
+    pub fn is_metrics_exemplar_table(&self) -> bool {
+        self.meta.options.data_model() == Some(TABLE_DATA_MODEL_METRICS_EXEMPLAR_V1)
+    }
+
+    /// Rejects renaming metric physical tables, metric exemplar companion tables,
+    /// and renaming any table into reserved metric table names.
+    pub fn check_alter_rename(&self, alter_kind: &AlterKind) -> Result<()> {
+        let AlterKind::RenameTable { new_table_name } = alter_kind else {
+            return Ok(());
+        };
+
+        ensure!(
+            !(is_metric_engine(&self.meta.engine) && self.is_physical_table()),
+            error::UnsupportedSnafu {
+                operation: format!("rename metric physical table `{}`", self.full_table_name()),
+            }
+        );
+        ensure!(
+            !(is_metrics_exemplar_table_name(&self.name) && self.is_metrics_exemplar_table()),
+            error::UnsupportedSnafu {
+                operation: format!("rename metric exemplar table `{}`", self.full_table_name()),
+            }
+        );
+        ensure!(
+            new_table_name != GREPTIME_PHYSICAL_TABLE
+                && !is_metrics_exemplar_table_name(new_table_name)
+                && !is_metrics_native_histogram_table_name(new_table_name),
+            error::UnsupportedSnafu {
+                operation: format!(
+                    "rename table `{}` to reserved metric table name `{new_table_name}`",
+                    self.full_table_name()
+                ),
+            }
+        );
+
+        Ok(())
+    }
+
+    /// Whether a physical metric table declares the ordered identity keys.
+    /// The current routing expressions can reference only a subset of them.
+    pub fn has_metric_partition_keys(&self) -> bool {
+        self.meta.engine == METRIC_ENGINE_NAME
+            && self.is_physical_table()
+            && self
+                .meta
+                .partition_column_names()
+                .map(String::as_str)
+                .eq(METRIC_PARTITION_COLUMNS)
     }
 
     /// Ordinary Mito tables accept sparse keys directly. The metric engine encodes its own keys.
@@ -1526,6 +1578,90 @@ impl TableInfo {
             .extra_options
             .get(PRIMARY_KEY_ENCODING)
             .is_some_and(|encoding| encoding.eq_ignore_ascii_case("sparse"))
+    }
+
+    /// Checks that an explicitly sparse Mito table does not define non-NULL
+    /// defaults on primary-key columns.
+    ///
+    /// Sparse keys encode the tag values into `__primary_key`. A writer using
+    /// stale table metadata can omit a tag whose default was added later, and
+    /// the default is not backfilled when reading the encoded key. Rejecting
+    /// non-NULL tag defaults keeps those keys valid without a wire-format
+    /// version check.
+    pub fn check_sparse_mito_tag_defaults(&self) -> Result<()> {
+        if !self.is_sparse_mito_table() {
+            return Ok(());
+        }
+        for &index in &self.meta.primary_key_indices {
+            let column = &self.meta.schema.column_schemas()[index];
+            self.check_sparse_mito_tag_default(&column.name, column.default_constraint())?;
+        }
+        Ok(())
+    }
+
+    /// Checks only the tag-default changes introduced by an ALTER request.
+    ///
+    /// Existing sparse tables may contain legacy tag defaults; unrelated
+    /// ALTERs must remain possible. Newly added key columns and explicit
+    /// `SET DEFAULT` operations are rejected unless they use NULL.
+    pub fn check_sparse_mito_alter_tag_defaults(&self, alter_kind: &AlterKind) -> Result<()> {
+        if !self.is_sparse_mito_table() {
+            return Ok(());
+        }
+        match alter_kind {
+            AlterKind::AddColumns { columns } => {
+                for column in columns {
+                    if column.is_key
+                        && self
+                            .meta
+                            .schema
+                            .column_schema_by_name(&column.column_schema.name)
+                            .is_none()
+                    {
+                        self.check_sparse_mito_tag_default(
+                            &column.column_schema.name,
+                            column.column_schema.default_constraint(),
+                        )?;
+                    }
+                }
+            }
+            AlterKind::SetDefaults { defaults } => {
+                let primary_keys: HashSet<&str> = self
+                    .meta
+                    .primary_key_indices
+                    .iter()
+                    .map(|&index| self.meta.schema.column_schemas()[index].name.as_str())
+                    .collect();
+                for default in defaults {
+                    if primary_keys.contains(default.column_name.as_str()) {
+                        self.check_sparse_mito_tag_default(
+                            &default.column_name,
+                            default.default_constraint.as_ref(),
+                        )?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn check_sparse_mito_tag_default(
+        &self,
+        column: &str,
+        default: Option<&ColumnDefaultConstraint>,
+    ) -> Result<()> {
+        ensure!(
+            matches!(
+                default,
+                None | Some(ColumnDefaultConstraint::Value(Value::Null))
+            ),
+            error::SparseMitoTagDefaultSnafu {
+                table: self.full_table_name(),
+                column,
+            }
+        );
+        Ok(())
     }
 
     /// Return true if the table's TTL is `instant`.
@@ -1756,6 +1892,7 @@ mod tests {
         ColumnSchema, FulltextAnalyzer, FulltextBackend, Schema, SchemaBuilder,
     };
     use datatypes::types::JsonType;
+    use store_api::metric_engine_consts::{METRIC_ENGINE_NAME, PHYSICAL_TABLE_METADATA_KEY};
 
     use super::*;
     use crate::Error;
@@ -2471,7 +2608,81 @@ mod tests {
     }
 
     #[test]
-    fn test_set_repartition_column_hint_rejects_empty_column() {
+    fn test_metric_physical_table_repartition_hints() {
+        let column = REPARTITION_COLUMN_HINT_KEY;
+        let count = REPARTITION_PARTITION_NUM_HINT_KEY;
+        for format in [None, Some("flat"), Some("narthex")] {
+            // Older tables may already carry a column hint.
+            let mut options =
+                TableOptions::try_from_iter([(PHYSICAL_TABLE_METADATA_KEY, ""), (column, "col1")])
+                    .unwrap();
+            if let Some(format) = format {
+                options
+                    .extra_options
+                    .insert(SST_FORMAT_KEY.into(), format.into());
+            }
+            let meta = TableMetaBuilder::empty()
+                .schema(Arc::new(new_test_schema()))
+                .primary_key_indices(vec![0])
+                .engine(METRIC_ENGINE_NAME)
+                .next_column_id(3)
+                .options(options)
+                .build()
+                .unwrap();
+
+            let set = |key: &str, value: &str| AlterKind::SetAnnotations {
+                family: AnnotationFamily::RepartitionHint,
+                options: vec![(key.to_string(), value.to_string())],
+            };
+            if format == Some("narthex") {
+                for hint in ["col1", "__table_id", "__tsid", "__table_id,__tsid"] {
+                    let err = meta
+                        .builder_with_alter_kind("t", &set(column, hint))
+                        .err()
+                        .unwrap();
+                    assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+                    assert!(err.to_string().contains("the system manages"), "{err}");
+                }
+            } else {
+                let changed = meta
+                    .builder_with_alter_kind("t", &set(column, " col2 "))
+                    .unwrap()
+                    .build()
+                    .unwrap();
+                assert_eq!(changed.options.extra_options[column], "col2");
+                let err = meta
+                    .builder_with_alter_kind("t", &set(column, "missing"))
+                    .err()
+                    .unwrap();
+                assert!(
+                    err.to_string().contains("Column missing not exists"),
+                    "{err}"
+                );
+            }
+
+            let updated = meta
+                .builder_with_alter_kind("t", &set(count, "8"))
+                .unwrap()
+                .build()
+                .unwrap();
+            assert_eq!(updated.options.extra_options[column], "col1");
+
+            let unset = AlterKind::UnsetAnnotations {
+                family: AnnotationFamily::RepartitionHint,
+                keys: vec![column.to_string()],
+            };
+            let cleaned = updated
+                .builder_with_alter_kind("t", &unset)
+                .unwrap()
+                .build()
+                .unwrap();
+            assert!(!cleaned.options.extra_options.contains_key(column));
+            assert_eq!(cleaned.options.extra_options[count], "8");
+        }
+    }
+
+    #[test]
+    fn test_set_repartition_column_hint_rejects_invalid_lists() {
         let meta = TableMetaBuilder::empty()
             .schema(Arc::new(new_test_schema()))
             .primary_key_indices(vec![0])
@@ -2480,23 +2691,24 @@ mod tests {
             .build()
             .unwrap();
 
-        let alter_kind = AlterKind::SetAnnotations {
-            family: AnnotationFamily::RepartitionHint,
-            options: vec![(REPARTITION_COLUMN_HINT_KEY.to_string(), " ".to_string())],
-        };
-        let err = meta
-            .builder_with_alter_kind("my_table", &alter_kind)
-            .err()
-            .unwrap();
-
-        assert!(
-            err.to_string()
-                .contains("repartition.column.hint expects exactly one column name")
-        );
+        for hint in [" ", "col1,", ",col1", "col1, ,col2", "col1, col1"] {
+            let alter_kind = AlterKind::SetAnnotations {
+                family: AnnotationFamily::RepartitionHint,
+                options: vec![(REPARTITION_COLUMN_HINT_KEY.to_string(), hint.to_string())],
+            };
+            let err = meta
+                .builder_with_alter_kind("my_table", &alter_kind)
+                .err()
+                .unwrap();
+            assert!(
+                err.to_string()
+                    .contains("expects distinct, non-empty column names")
+            );
+        }
     }
 
     #[test]
-    fn test_set_repartition_column_hint_rejects_multiple_columns() {
+    fn test_set_multiple_repartition_column_hints() {
         let meta = TableMetaBuilder::empty()
             .schema(Arc::new(new_test_schema()))
             .primary_key_indices(vec![0])
@@ -2509,17 +2721,17 @@ mod tests {
             family: AnnotationFamily::RepartitionHint,
             options: vec![(
                 REPARTITION_COLUMN_HINT_KEY.to_string(),
-                "col1,col2".to_string(),
+                " col2, col1 ".to_string(),
             )],
         };
-        let err = meta
+        let new_meta = meta
             .builder_with_alter_kind("my_table", &alter_kind)
-            .err()
+            .unwrap()
+            .build()
             .unwrap();
-
-        assert!(
-            err.to_string()
-                .contains("repartition.column.hint expects exactly one column name")
+        assert_eq!(
+            new_meta.options.extra_options[REPARTITION_COLUMN_HINT_KEY],
+            "col2,col1"
         );
     }
 
@@ -2537,7 +2749,7 @@ mod tests {
             family: AnnotationFamily::RepartitionHint,
             options: vec![(
                 REPARTITION_COLUMN_HINT_KEY.to_string(),
-                "missing".to_string(),
+                "col1,missing".to_string(),
             )],
         };
         let err = meta
@@ -2560,7 +2772,10 @@ mod tests {
 
         let alter_kind = AlterKind::SetAnnotations {
             family: AnnotationFamily::RepartitionHint,
-            options: vec![(REPARTITION_COLUMN_HINT_KEY.to_string(), "ts".to_string())],
+            options: vec![(
+                REPARTITION_COLUMN_HINT_KEY.to_string(),
+                "col1,ts".to_string(),
+            )],
         };
         let err = meta
             .builder_with_alter_kind("my_table", &alter_kind)
@@ -3848,5 +4063,123 @@ mod tests {
         // ...while a string re-add re-satisfies it.
         meta.builder_with_alter_kind("my_table", &add(ConcreteDataType::string_datatype()))
             .unwrap();
+    }
+
+    #[test]
+    fn test_check_alter_rename_metric_and_exemplar_tables() {
+        use common_error::ext::ErrorExt;
+        use common_error::status_code::StatusCode;
+        use store_api::metric_engine_consts::PHYSICAL_TABLE_METADATA_KEY;
+
+        use crate::requests::TABLE_DATA_MODEL;
+
+        let make_info = |name: &str, engine: &str, opts: &[(&str, &str)]| {
+            let mut options = TableOptions::default();
+            for (k, v) in opts {
+                options.extra_options.insert(k.to_string(), v.to_string());
+            }
+            let meta = TableMetaBuilder::empty()
+                .schema(Arc::new(new_test_schema()))
+                .primary_key_indices(vec![0])
+                .engine(engine)
+                .next_column_id(3)
+                .options(options)
+                .build()
+                .unwrap();
+            TableInfoBuilder::default()
+                .table_id(1024)
+                .table_version(0)
+                .name(name)
+                .catalog_name(DEFAULT_CATALOG_NAME)
+                .schema_name(DEFAULT_SCHEMA_NAME)
+                .meta(meta)
+                .build()
+                .unwrap()
+        };
+        let rename = |new_name: &str| AlterKind::RenameTable {
+            new_table_name: new_name.to_string(),
+        };
+
+        // Metric physical tables (default, custom, and Narthex histogram companion) are rejected.
+        for name in [
+            GREPTIME_PHYSICAL_TABLE,
+            "custom_phy",
+            "custom_phy_metrics_native_histogram",
+        ] {
+            let info = make_info(
+                name,
+                METRIC_ENGINE_NAME,
+                &[(PHYSICAL_TABLE_METADATA_KEY, "")],
+            );
+            let err = info.check_alter_rename(&rename("renamed")).unwrap_err();
+            assert_eq!(err.status_code(), StatusCode::Unsupported, "{name}: {err}");
+            assert!(
+                err.to_string().contains("rename metric physical table"),
+                "{err}"
+            );
+        }
+
+        // Stamped exemplar companion table is rejected.
+        let exemplar = make_info(
+            "phy_metrics_exemplar",
+            MITO_ENGINE,
+            &[(TABLE_DATA_MODEL, TABLE_DATA_MODEL_METRICS_EXEMPLAR_V1)],
+        );
+        assert!(exemplar.is_metrics_exemplar_table());
+        let err = exemplar.check_alter_rename(&rename("renamed")).unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::Unsupported);
+        assert!(
+            err.to_string().contains("rename metric exemplar table"),
+            "{err}"
+        );
+
+        // `CREATE TABLE ... LIKE` clone (ordinary name carrying exemplar model) stays renameable.
+        let cloned = make_info(
+            "exemplar_backup",
+            MITO_ENGINE,
+            &[(TABLE_DATA_MODEL, TABLE_DATA_MODEL_METRICS_EXEMPLAR_V1)],
+        );
+        assert!(cloned.is_metrics_exemplar_table());
+        cloned
+            .check_alter_rename(&rename("exemplar_backup_old"))
+            .unwrap();
+
+        // Non-metric colliding ordinary tables stay renameable for recovery.
+        for (name, opts) in [
+            ("phy_metrics_exemplar", &[][..]),
+            ("phy_metrics_native_histogram", &[][..]),
+            ("not_metric_phy", &[(PHYSICAL_TABLE_METADATA_KEY, "")][..]),
+        ] {
+            let info = make_info(name, MITO_ENGINE, opts);
+            info.check_alter_rename(&rename("recovered_table")).unwrap();
+        }
+
+        // Renaming into reserved metric table names is rejected.
+        let ordinary = make_info("ordinary", MITO_ENGINE, &[]);
+        for reserved in [
+            GREPTIME_PHYSICAL_TABLE,
+            "foo_metrics_exemplar",
+            "foo_metrics_native_histogram",
+        ] {
+            let err = ordinary.check_alter_rename(&rename(reserved)).unwrap_err();
+            assert_eq!(
+                err.status_code(),
+                StatusCode::Unsupported,
+                "{reserved}: {err}"
+            );
+            assert!(
+                err.to_string().contains("reserved metric table name"),
+                "{err}"
+            );
+        }
+
+        // Bare suffixes (empty prefix) and ordinary targets stay allowed.
+        for target in [
+            "ordinary_renamed",
+            "_metrics_exemplar",
+            "_metrics_native_histogram",
+        ] {
+            ordinary.check_alter_rename(&rename(target)).unwrap();
+        }
     }
 }

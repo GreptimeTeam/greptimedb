@@ -29,9 +29,10 @@ use common_meta::kv_backend::chroot::ChrootKvBackend;
 use common_meta::kv_backend::etcd::EtcdStore;
 use common_meta::kv_backend::memory::MemoryKvBackend;
 use common_meta::kv_backend::{KvBackendRef, ResettableKvBackendRef};
-use common_telemetry::info;
+use common_telemetry::{info, warn};
 use either::Either;
 use servers::configurator::GrpcRouterConfiguratorRef;
+use servers::grpc::HTTP2_MAX_LOCAL_ERROR_RESET_STREAMS;
 use servers::http::{ExtraHttpRouterProviders, HttpServer, HttpServerBuilder};
 use servers::metrics_handler::MetricsHandler;
 use servers::server::Server;
@@ -54,8 +55,7 @@ use crate::selector::load_based::LoadBasedSelector;
 use crate::selector::round_robin::RoundRobinSelector;
 use crate::selector::weight_compute::RegionNumsBasedWeightCompute;
 use crate::selector::{Selector, SelectorType};
-use crate::service::admin;
-use crate::service::admin::builtin_admin_router;
+use crate::service::admin::{builtin_admin_router, make_admin_service};
 use crate::utils::etcd::create_etcd_client_with_tls;
 use crate::{Result, error};
 
@@ -144,7 +144,7 @@ impl MetasrvInstance {
 
         self.signal_sender = Some(tx);
 
-        // Start gRPC server with admin services for backward compatibility
+        // Start the gRPC server.
         let mut router = router(self.metasrv.clone());
         if let Some(configurator) = self
             .metasrv
@@ -260,13 +260,27 @@ macro_rules! add_compressed_service {
     };
 }
 
+/// Set to `true` to serve legacy Operator maintenance requests on the RPC listener.
+pub(crate) const LEGACY_MAINTENANCE_ENV: &str = "GREPTIME_METASRV_LEGACY_RPC_MAINTENANCE";
+
 pub fn router(metasrv: Arc<Metasrv>) -> Router {
+    let legacy_maintenance = match std::env::var(LEGACY_MAINTENANCE_ENV).as_deref() {
+        Ok("true") => true,
+        Err(std::env::VarError::NotPresent) | Ok("false" | "") => false,
+        _ => {
+            warn!(
+                "Invalid {LEGACY_MAINTENANCE_ENV}, expected true or false; legacy RPC maintenance is disabled"
+            );
+            false
+        }
+    };
     let mut router = tonic::transport::Server::builder()
-        // for admin services
-        .accept_http1(true)
+        // For the legacy maintenance API on the RPC port.
+        .accept_http1(legacy_maintenance)
         // For quick network failures detection.
         .http2_keepalive_interval(Some(metasrv.options().grpc.http2_keep_alive_interval))
-        .http2_keepalive_timeout(Some(metasrv.options().grpc.http2_keep_alive_timeout));
+        .http2_keepalive_timeout(Some(metasrv.options().grpc.http2_keep_alive_timeout))
+        .http2_max_local_error_reset_streams(Some(HTTP2_MAX_LOCAL_ERROR_RESET_STREAMS));
     let grpc_config = metasrv.options().grpc.as_config();
     let router = add_compressed_service!(
         router,
@@ -287,7 +301,11 @@ pub fn router(metasrv: Arc<Metasrv>) -> Router {
     );
     let router =
         add_compressed_service!(router, ConfigServer::from_arc(metasrv.clone()), grpc_config);
-    router.add_service(admin::make_admin_service(metasrv))
+    if legacy_maintenance {
+        router.add_service(make_admin_service(metasrv))
+    } else {
+        router
+    }
 }
 
 pub async fn metasrv_builder(
@@ -295,6 +313,8 @@ pub async fn metasrv_builder(
     plugins: &Plugins,
     kv_backend: Option<KvBackendRef>,
 ) -> Result<MetasrvBuilder> {
+    opts.validate()?;
+
     let (mut kv_backend, election) = match (kv_backend, &opts.backend) {
         (Some(kv_backend), _) => (kv_backend, None),
         (None, BackendImpl::MemoryStore) => (Arc::new(MemoryKvBackend::new()) as _, None),
@@ -336,9 +356,11 @@ pub async fn metasrv_builder(
                 recycling_method: RecyclingMethod::Verified,
             });
 
+            let pool_options = opts.postgres_pool.clone().unwrap_or_default();
             let election = build_postgres_election(
                 &opts.store_addrs,
                 Some(cfg.clone()),
+                &pool_options,
                 opts.backend_tls.clone(),
                 opts.grpc.server_addr.clone(),
                 opts.store_key_prefix.clone(),
@@ -353,6 +375,7 @@ pub async fn metasrv_builder(
             let kv_backend: KvBackendRef = build_postgres_kv_backend(
                 &opts.store_addrs,
                 Some(cfg),
+                &pool_options,
                 opts.backend_tls.clone(),
                 opts.meta_schema_name.as_deref(),
                 &opts.meta_table_name,
@@ -371,9 +394,11 @@ pub async fn metasrv_builder(
 
             use crate::utils::mysql::{build_mysql_election, build_mysql_kv_backend};
 
+            let pool_options = opts.mysql_pool.clone().unwrap_or_default();
             let kv_backend: KvBackendRef = build_mysql_kv_backend(
                 &opts.store_addrs,
                 opts.backend_tls.as_ref(),
+                &pool_options,
                 &opts.meta_table_name,
                 opts.max_txn_ops,
             )
@@ -387,6 +412,7 @@ pub async fn metasrv_builder(
             let election = build_mysql_election(
                 &opts.store_addrs,
                 opts.backend_tls.as_ref(),
+                &pool_options,
                 opts.grpc.server_addr.clone(),
                 opts.store_key_prefix.clone(),
                 candidate_lease_ttl,
@@ -541,6 +567,24 @@ mod tests {
         assert!(matches!(err, error::Error::RepartitionGcRequired { .. }));
         assert!(instance.http_server().is_none());
         assert!(matches!(instance.mut_http_server(), Either::Left(Some(_))));
+    }
+
+    #[cfg(feature = "mysql_kvbackend")]
+    #[tokio::test]
+    async fn metasrv_builder_rejects_mysql_pool_for_other_backends() {
+        let opts = MetasrvOptions {
+            backend: BackendImpl::EtcdStore,
+            mysql_pool: Some(Default::default()),
+            ..Default::default()
+        };
+
+        // Fails before any backend is contacted.
+        let err = metasrv_builder(&opts, &Plugins::new(), None)
+            .await
+            .err()
+            .expect("mysql_pool with a non-MySQL backend must be rejected");
+        assert!(matches!(err, error::Error::InvalidArguments { .. }));
+        assert!(err.to_string().contains("mysql_pool"));
     }
 
     struct TestExtraHttpRouterProvider;

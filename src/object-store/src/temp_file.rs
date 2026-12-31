@@ -352,7 +352,7 @@ mod tests {
         // What a writer that died before it renamed its file leaves behind.
         store.write(temporary, "partial").await.unwrap();
         // The same layer HDFS writes through, on an Fs store whose scheme stays `fs`.
-        let store = store.layer(HdfsCompatibilityLayer::new_for_test());
+        let store = store.layer(HdfsCompatibilityLayer);
 
         wait_until_expired().await;
         assert_eq!(

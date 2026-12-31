@@ -1060,7 +1060,10 @@ impl DdlManager {
                     )
                     .await
                 }
-                DropLogicalTables(_) => todo!(),
+                DropLogicalTables(_) => UnsupportedSnafu {
+                    operation: "drop logical tables",
+                }
+                .fail(),
                 CreateDatabase(create_database_task) => {
                     handle_create_database_task(self, create_database_task, procedure_context).await
                 }
@@ -1748,7 +1751,7 @@ mod tests {
     use crate::kv_backend::test_util::MockKvBackendBuilder;
     use crate::node_manager::{DatanodeManager, DatanodeRef, FlownodeManager, FlownodeRef};
     use crate::peer::Peer;
-    use crate::procedure_executor::ExecutorContext;
+    use crate::procedure_executor::{ExecutorContext, LocalProcedureExecutor, ProcedureExecutor};
     use crate::region_keeper::MemoryRegionKeeper;
     use crate::region_registry::LeaderRegionRegistry;
     #[cfg(feature = "enterprise")]
@@ -2136,6 +2139,22 @@ mod tests {
         manager.procedure_manager.stop().await.unwrap();
     }
 
+    #[tokio::test]
+    async fn test_drop_logical_tables_task_is_unsupported() {
+        let ddl_manager = build_soft_drop_test_ddl_manager();
+        let err = ddl_manager
+            .submit_ddl_task(
+                ExecutorContext {
+                    query_context: Some(QueryContext::default()),
+                    ..Default::default()
+                },
+                SubmitDdlTaskRequest::new(DdlTask::DropLogicalTables(vec![])),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::Unsupported);
+    }
+
     #[cfg(feature = "enterprise")]
     #[tokio::test]
     async fn test_reserved_sequence_range_is_rejected_before_custom_handler() {
@@ -2434,6 +2453,30 @@ mod tests {
         }
 
         ddl_manager.procedure_manager.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_local_query_procedure_state_errors() {
+        let ddl_context = crate::test_util::new_ddl_context(Arc::new(DummyDatanodeManager));
+        let ddl_manager = Arc::new(ddl_manager_with_context(ddl_context).await);
+        let procedure_manager = ddl_manager.procedure_manager.clone();
+        let executor = LocalProcedureExecutor::new(ddl_manager, procedure_manager.clone());
+
+        for (id, expected) in [
+            ("not-a-uuid", StatusCode::InvalidArguments),
+            (
+                "00000000-0000-0000-0000-000000000001",
+                StatusCode::ResourceNotFound,
+            ),
+        ] {
+            let err = executor
+                .query_procedure_state(&ExecutorContext::default(), id)
+                .await
+                .unwrap_err();
+            assert_eq!(err.status_code(), expected, "{id}");
+        }
+
+        procedure_manager.stop().await.unwrap();
     }
 
     async fn ddl_manager_with_context(ddl_context: DdlContext) -> DdlManager {

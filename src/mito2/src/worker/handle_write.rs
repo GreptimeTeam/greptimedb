@@ -14,47 +14,201 @@
 
 //! Handling write requests.
 
-use std::collections::{HashMap, HashSet, hash_map};
+use std::collections::{HashMap, HashSet, VecDeque, hash_map};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use api::v1::OpType;
+use common_runtime::JoinHandle;
 use common_telemetry::{debug, error};
+use futures::FutureExt;
+use prometheus::IntGauge;
 use snafu::ensure;
 use store_api::codec::PrimaryKeyEncoding;
-use store_api::logstore::LogStore;
+use store_api::logstore::{AppendBatchResponse, LogStore};
 use store_api::storage::RegionId;
 
 use crate::error::{
-    InvalidRequestSnafu, PartitionExprVersionMismatchSnafu, RegionLeaseExpiredSnafu,
-    RegionNotFoundSnafu, RegionStateSnafu, RejectWriteInStagingSnafu, RejectWriteSnafu, Result,
-    UnacknowledgedWriteSnafu,
+    Error, InvalidRequestSnafu, RegionLeaseExpiredSnafu, RegionNotFoundSnafu, RegionStateSnafu,
+    RejectWriteInStagingSnafu, RejectWriteSnafu, Result, UnacknowledgedWriteSnafu,
+    WorkerStoppedSnafu,
 };
 use crate::metrics;
 use crate::metrics::{
-    WRITE_REJECT_TOTAL, WRITE_ROWS_TOTAL, WRITE_STAGE_ELAPSED, WRITE_STALL_TOTAL,
+    WRITE_APPLY_BATCHES, WRITE_DRAIN_ELAPSED, WRITE_REJECT_TOTAL, WRITE_ROWS_TOTAL,
+    WRITE_STAGE_ELAPSED, WRITE_STALL_TOTAL,
 };
-use crate::region::{RegionLeaderState, RegionRoleState};
-use crate::region_write_ctx::{RegionWriteCtx, WriteSource};
+use crate::region::{LeaderState, MitoRegionRef, RegionOperation, RegionState, WriteAdmission};
+use crate::region_write_ctx::{ConvertedPart, RegionWriteCtx, WriteSource};
 use crate::request::{
     SenderBulkRequest, SenderWriteRequest, WriteRequest, check_bulk_insert_batch,
 };
 use crate::sst::FormatType;
-use crate::wal::Wal;
-use crate::worker::RegionWorkerLoop;
+use crate::wal::{Wal, WalTicket};
+use crate::worker::{RegionWorkerLoop, WorkerId};
+
+/// Number of write batches in flight of a worker that convert their rows to columns at a time.
+const MAX_CONVERSIONS: usize = 4;
+
+/// Checks the lease and staging directive once when opening a write context.
+/// Each request still checks the directive and partition version before enqueueing.
+fn new_region_write_ctx(region: MitoRegionRef, lease_now: Option<u64>) -> Result<RegionWriteCtx> {
+    let region_id = region.region_id;
+    let leader_deadline = region.state_control().leader_deadline();
+    ensure!(
+        lease_now.is_none_or(|now| now < leader_deadline),
+        RegionLeaseExpiredSnafu { region_id }
+    );
+    ensure!(
+        !region.state_control().should_reject_writes_in_staging(),
+        RejectWriteInStagingSnafu { region_id }
+    );
+    let mut ctx = RegionWriteCtx::new(
+        region_id,
+        &region.version_control,
+        region.provider.clone(),
+        Some(region.region_stats.written_bytes.clone()),
+        WriteSource::Request,
+    );
+    ctx.lease = lease_now.map(|_| (region, leader_deadline));
+    Ok(ctx)
+}
 
 impl<S: LogStore> RegionWorkerLoop<S> {
-    /// Takes and handles all write requests.
+    /// Takes and handles all write requests. It answers the requests it does not stall or defer
+    /// before it returns.
     pub(crate) async fn handle_write_requests(
         &mut self,
         write_requests: &mut Vec<SenderWriteRequest>,
         bulk_requests: &mut Vec<SenderBulkRequest>,
         allow_stall: bool,
     ) {
+        self.submit_write_requests(
+            write_requests,
+            bulk_requests,
+            WriteSubmission::Retry { allow_stall },
+        )
+        .await;
+        self.drain_writes(DrainReason::Synchronous).await;
+    }
+
+    /// Takes the write requests of a batch without DDL requests and applies the writes that are
+    /// ready. The others stay in flight.
+    pub(crate) async fn pipeline_write_requests(
+        &mut self,
+        write_requests: &mut Vec<SenderWriteRequest>,
+        bulk_requests: &mut Vec<SenderBulkRequest>,
+    ) {
+        #[cfg(test)]
+        let regions: Vec<_> = write_region_ids(write_requests, bulk_requests)
+            .into_iter()
+            .filter_map(|region_id| self.regions.get_region(region_id))
+            .collect();
+        self.submit_write_requests(write_requests, bulk_requests, WriteSubmission::New)
+            .await;
+        self.apply_ready_writes().await;
+        #[cfg(test)]
+        test_hooks::maybe_pause(&regions, self.inflight_writes.queue.len()).await;
+    }
+
+    /// Waits for every write in flight and applies them in submission order. The worker calls
+    /// it before it changes a region's state or schema, so a write applies to the schema it was
+    /// prepared for. Staging may still end while a write is in flight, which keeps the columns,
+    /// and the Leader lease may expire, which applying the write checks.
+    pub(crate) async fn drain_writes(&mut self, reason: DrainReason) {
+        if self.inflight_writes.is_empty() {
+            return;
+        }
+        #[cfg(test)]
+        test_hooks::signal_drain(&self.inflight_writes);
+        debug!(
+            "Worker {} waits for {} write batches in flight, reason: {}",
+            self.id,
+            self.inflight_writes.queue.len(),
+            reason.as_str()
+        );
+        let mut waited = Duration::ZERO;
+        while !self.inflight_writes.is_empty() {
+            let start = Instant::now();
+            let result = self.inflight_writes.wait_front().await;
+            waited += start.elapsed();
+            self.apply_front_write(result).await;
+        }
+        WRITE_DRAIN_ELAPSED
+            .with_label_values(&[reason.as_str()])
+            .observe(waited.as_secs_f64());
+    }
+
+    /// Applies the front write in flight, whose append completed with `result`, and the writes
+    /// behind it that are ready.
+    pub(crate) async fn apply_front_write(&mut self, result: Option<Result<AppendBatchResponse>>) {
+        // Safety: the caller waited for the front write.
+        let write = self.inflight_writes.queue.pop_front().unwrap();
+        let mut writes = vec![(write, result)];
+        self.inflight_writes.take_ready(&mut writes);
+        self.apply_writes(writes).await;
+        self.inflight_writes.start_conversions();
+    }
+
+    /// Applies the writes at the front of the queue that are ready.
+    async fn apply_ready_writes(&mut self) {
+        let mut writes = Vec::new();
+        self.inflight_writes.take_ready(&mut writes);
+        self.apply_writes(writes).await;
+        self.inflight_writes.start_conversions();
+    }
+
+    /// Prepares the write requests and submits their WAL entries, in several appends if the log
+    /// store asks for a size and the requests exceed it. The writes wait in flight until they are
+    /// applied.
+    pub(super) async fn submit_write_requests(
+        &mut self,
+        write_requests: &mut Vec<SenderWriteRequest>,
+        bulk_requests: &mut Vec<SenderBulkRequest>,
+        submission: WriteSubmission,
+    ) {
         if write_requests.is_empty() && bulk_requests.is_empty() {
             return;
         }
 
-        let write_region_ids = write_region_ids(write_requests, bulk_requests);
+        // Check the queue once per region, even when a batch has many writes to the same region.
+        let mut write_region_ids = write_region_ids(write_requests, bulk_requests);
+        let num_regions = write_region_ids.len();
+        if self.request_queue.has_queued_requests() {
+            write_region_ids.retain(|id| match submission {
+                WriteSubmission::New => !self.request_queue.blocks_new_writes(*id),
+                WriteSubmission::Retry { .. } => !self.request_queue.has_drop(*id),
+            });
+        }
+        if write_region_ids.len() != num_regions {
+            for write in
+                write_requests.extract_if(.., |r| !write_region_ids.contains(&r.request.region_id))
+            {
+                write.sender.send(
+                    crate::error::RegionBusySnafu {
+                        region_id: write.request.region_id,
+                    }
+                    .fail(),
+                );
+            }
+            for bulk in bulk_requests.extract_if(.., |r| !write_region_ids.contains(&r.region_id)) {
+                bulk.sender.send(
+                    crate::error::RegionBusySnafu {
+                        region_id: bulk.region_id,
+                    }
+                    .fail(),
+                );
+            }
+            if write_region_ids.is_empty() {
+                return;
+            }
+        }
+
+        let allow_stall = match submission {
+            WriteSubmission::New => true,
+            WriteSubmission::Retry { allow_stall } => allow_stall,
+        };
 
         // Check region pressure before writes to match the global write buffer behavior.
         self.maybe_flush_worker();
@@ -102,26 +256,135 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             }
         }
 
+        let parts = match self.wal.store().max_append_bytes() {
+            Some(max_bytes) => split_parts_before_last(write_requests, max_bytes),
+            None => Vec::new(),
+        };
+        // All requests count from now on, as the submission of an earlier part may wait.
+        let last_charge =
+            (!parts.is_empty()).then(|| self.charge_requests(write_requests, bulk_requests));
+        let charges = parts
+            .iter()
+            .map(|part| self.charge_requests(part, &[]))
+            .collect::<Vec<_>>();
+        for (mut part, charge) in parts.into_iter().zip(charges) {
+            self.submit_part(&mut part, &mut Vec::new(), Some(charge))
+                .await;
+        }
+        self.submit_part(write_requests, bulk_requests, last_charge)
+            .await;
+    }
+
+    /// Counts requests toward the write buffer limits before their part is submitted.
+    fn charge_requests(
+        &self,
+        write_requests: &[SenderWriteRequest],
+        bulk_requests: &[SenderBulkRequest],
+    ) -> Charge {
+        let writes = write_requests.iter().map(|sender_req| {
+            let request = &sender_req.request;
+            (request.region_id, request.estimated_size())
+        });
+        let bulk = bulk_requests
+            .iter()
+            .map(|bulk_req| (bulk_req.region_id, bulk_req.request.estimated_size()));
+        let regions = writes
+            .chain(bulk)
+            .filter_map(|(region_id, size)| Some((self.regions.get_region(region_id)?, size)))
+            .collect();
+        Charge::new(regions, self.inflight_writes.engine_bytes.clone())
+    }
+
+    /// Submits the WAL entries of one part of a round in one append. `waiting_charge` counted
+    /// the requests of the part until now.
+    async fn submit_part(
+        &mut self,
+        write_requests: &mut Vec<SenderWriteRequest>,
+        bulk_requests: &mut Vec<SenderBulkRequest>,
+        waiting_charge: Option<Charge>,
+    ) {
         // Prepare write context.
-        let mut region_ctxs = {
+        let (mut region_ctxs, region_bytes) = {
             let _timer = WRITE_STAGE_ELAPSED
                 .with_label_values(&["prepare_ctx"])
                 .start_timer();
             self.prepare_region_write_ctx(write_requests, bulk_requests)
         };
+        // A context whose region took no request has nothing to write.
+        region_ctxs.retain(|region_id, _| region_bytes.contains_key(region_id));
+        if region_ctxs.is_empty() {
+            return;
+        }
 
-        // Write to WAL.
-        {
-            let _timer = WRITE_STAGE_ELAPSED
-                .with_label_values(&["write_wal"])
-                .start_timer();
-            if !write_wal(&self.wal, &mut region_ctxs).await {
-                // Failed to write to the WAL, all waiters are notified with the error.
+        // The rows count from now on, as the submission may wait.
+        let charge = Charge::new(
+            region_bytes.into_values().collect(),
+            self.inflight_writes.engine_bytes.clone(),
+        );
+        // Dropped after the rows count, so that the limits never miss them.
+        drop(waiting_charge);
+        let submitted_at = Instant::now();
+        let ticket = match submit_wal(&self.wal, &mut region_ctxs).await {
+            // Failed to submit to the WAL, all waiters are notified with the error.
+            Submitted::Failed => {
+                observe_write_wal(submitted_at);
                 return;
             }
+            Submitted::NoWal => None,
+            Submitted::Ticket(ticket) => Some(ticket),
+        };
+        self.inflight_writes
+            .push_back(region_ctxs, ticket, submitted_at, charge);
+    }
+
+    /// Applies `writes`, which are in submission order. The contexts of a region that have not
+    /// failed become one, which is written to the memtable and then answers its waiters. A failed
+    /// context answers its waiters before that. The sizes of the writes count toward the write
+    /// buffer until it returns.
+    async fn apply_writes(&mut self, mut writes: Vec<CompletedWrite>) {
+        let stalled = &self.stalled_requests.requests;
+        self.inflight_writes.retry_stalled |= writes
+            .iter()
+            .flat_map(|(write, _)| &write.charge.regions)
+            .any(|(region, _)| stalled.contains_key(&region.region_id));
+        let mut region_ctxs = HashMap::new();
+        let mut batches = 0;
+        for (write, result) in &mut writes {
+            if let Some(result) = result.take() {
+                observe_write_wal(write.submitted_at);
+                if !complete_wal(result, &mut write.region_ctxs) {
+                    continue;
+                }
+            }
+            self.listener.on_write_wal_end().await;
+            self.fail_writes_after_lease_expiry(&mut write.region_ctxs);
+            // Dropping a failed context answers its waiters with the error.
+            write
+                .region_ctxs
+                .retain(|_, region_ctx| !region_ctx.is_failed());
+            batches += usize::from(!write.region_ctxs.is_empty());
+            let completed = std::mem::take(&mut write.region_ctxs);
+            if region_ctxs.is_empty() {
+                region_ctxs = completed;
+                continue;
+            }
+            for (region_id, region_ctx) in completed {
+                match region_ctxs.entry(region_id) {
+                    hash_map::Entry::Vacant(e) => {
+                        e.insert(region_ctx);
+                    }
+                    hash_map::Entry::Occupied(mut e) => e.get_mut().absorb(region_ctx),
+                }
+            }
         }
-        self.listener.on_write_wal_end().await;
-        self.fail_writes_after_lease_expiry(&mut region_ctxs);
+        if batches == 0 {
+            return;
+        }
+        WRITE_APPLY_BATCHES.observe(batches as f64);
+        // A memtable freeze may have happened while the appends were in flight.
+        for region_ctx in region_ctxs.values_mut() {
+            region_ctx.refresh_version();
+        }
 
         let (mut put_rows, mut delete_rows) = (0, 0);
         // Write to memtables.
@@ -168,8 +431,16 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             .inc_by(delete_rows as u64);
     }
 
-    /// Handles stalled write requests whose regions no longer need to stall.
+    /// Handles stalled write requests whose regions no longer need to stall. It answers the
+    /// requests it does not stall or defer again before it returns.
     pub(crate) async fn handle_stalled_requests(&mut self) {
+        self.pipeline_stalled_requests().await;
+        self.drain_writes(DrainReason::Synchronous).await;
+    }
+
+    /// Submits stalled write requests whose regions no longer need to stall, and applies the
+    /// writes that are ready. The others stay in flight.
+    pub(crate) async fn pipeline_stalled_requests(&mut self) {
         let region_ids = self
             .stalled_requests
             .requests
@@ -184,7 +455,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             .stalled_requests
             .requests
             .keys()
-            .filter(|region_id| !pressure.stalled_region_ids.contains(region_id))
+            .filter(|region_id| {
+                !pressure.stalled_region_ids.contains(region_id)
+                    && !self.request_queue.has_drop(**region_id)
+            })
             .copied()
             .collect::<Vec<_>>();
 
@@ -192,7 +466,14 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // same requests again. Regions that still exceed their limit remain in the queue until
         // their own flush releases the pressure.
         for region_id in ready_region_ids {
-            self.handle_region_stalled_requests(&region_id, false).await;
+            let (mut requests, mut bulk) = self.take_region_stalled_requests(&region_id);
+            self.submit_write_requests(
+                &mut requests,
+                &mut bulk,
+                WriteSubmission::Retry { allow_stall: false },
+            )
+            .await;
+            self.apply_ready_writes().await;
         }
     }
 
@@ -242,72 +523,61 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         }
     }
 
-    /// Handles a specific region's stalled requests.
+    /// Retries a region's stalled writes.
     ///
-    /// `allow_stall` should be false for backpressure retry paths to avoid stalling the same
-    /// requests again. It should remain true for non-backpressure retries, such as requests stalled
-    /// by alter, staging, and region editing. Global reject backpressure still applies before the
-    /// stall check.
+    /// Edit completion sets `allow_stall` to false so memory pressure cannot defer these writes
+    /// until after the next edit reserves its sequence. Alter and staging completions allow
+    /// another stall. Global and per-region rejection limits always apply.
     pub(crate) async fn handle_region_stalled_requests(
         &mut self,
         region_id: &RegionId,
         allow_stall: bool,
     ) {
-        debug!("Handles stalled requests for region {}", region_id);
-        let (mut requests, mut bulk) = self.stalled_requests.remove(region_id);
-        self.stalling_count
-            .sub((requests.len() + bulk.len()) as i64);
+        if self.request_queue.has_drop(*region_id) {
+            return;
+        }
+        let (mut requests, mut bulk) = self.take_region_stalled_requests(region_id);
         self.handle_write_requests(&mut requests, &mut bulk, allow_stall)
             .await;
     }
 
-    /// Processes same-batch writes for a region before handling its edit-completion notification.
-    ///
-    /// The worker dispatch loop handles background notifications before the current batch's write
-    /// buffer. Without this step, writes that arrived during edit N could be classified only after
-    /// edit N+1 is started, placing them behind that next edit.
-    pub(crate) async fn handle_buffered_region_write_requests(
+    fn take_region_stalled_requests(
         &mut self,
         region_id: &RegionId,
-        write_requests: &mut Vec<SenderWriteRequest>,
-        bulk_requests: &mut Vec<SenderBulkRequest>,
-    ) {
-        let mut current_region_write_requests = write_requests
-            .extract_if(.., |r| r.request.region_id == *region_id)
-            .collect::<Vec<_>>();
-
-        let mut current_region_bulk_requests = bulk_requests
-            .extract_if(.., |r| r.region_id == *region_id)
-            .collect::<Vec<_>>();
-
-        self.handle_write_requests(
-            &mut current_region_write_requests,
-            &mut current_region_bulk_requests,
-            true,
-        )
-        .await;
+    ) -> (Vec<SenderWriteRequest>, Vec<SenderBulkRequest>) {
+        debug!("Handles stalled requests for region {}", region_id);
+        let (requests, bulk) = self.stalled_requests.remove(region_id);
+        self.stalling_count
+            .sub((requests.len() + bulk.len()) as i64);
+        (requests, bulk)
     }
 }
 
 impl<S> RegionWorkerLoop<S> {
-    /// Validates and groups requests by region.
+    /// Validates and groups requests by region. Returns the contexts and the regions whose
+    /// context took requests, with the estimated size of those requests.
     fn prepare_region_write_ctx(
         &mut self,
         write_requests: &mut Vec<SenderWriteRequest>,
         bulk_requests: &mut Vec<SenderBulkRequest>,
-    ) -> HashMap<RegionId, RegionWriteCtx> {
+    ) -> (
+        HashMap<RegionId, RegionWriteCtx>,
+        HashMap<RegionId, (MitoRegionRef, usize)>,
+    ) {
         // Initialize region write context map.
         let mut region_ctxs = HashMap::new();
+        let mut bytes = HashMap::new();
         // One reading serves the batch, as preparing it does not wait.
         let lease_now = self.node_lease.is_enabled().then(|| self.node_lease.now());
-        self.process_write_requests(&mut region_ctxs, write_requests, lease_now);
-        self.process_bulk_requests(&mut region_ctxs, bulk_requests, lease_now);
-        region_ctxs
+        self.process_write_requests(&mut region_ctxs, &mut bytes, write_requests, lease_now);
+        self.process_bulk_requests(&mut region_ctxs, &mut bytes, bulk_requests, lease_now);
+        (region_ctxs, bytes)
     }
 
     fn process_write_requests(
         &mut self,
         region_ctxs: &mut HashMap<RegionId, RegionWriteCtx>,
+        bytes: &mut HashMap<RegionId, (MitoRegionRef, usize)>,
         write_requests: &mut Vec<SenderWriteRequest>,
         lease_now: Option<u64>,
     ) {
@@ -315,7 +585,7 @@ impl<S> RegionWorkerLoop<S> {
             let region_id = sender_req.request.region_id;
 
             // If region is waiting for alteration, add requests to pending writes.
-            if self.flush_scheduler.has_pending_ddls(region_id) {
+            if self.flush_scheduler.has_ddl_waiters(region_id) {
                 // TODO(yingwen): consider adding some metrics for this.
                 // Safety: The region has pending ddls.
                 self.flush_scheduler
@@ -339,76 +609,33 @@ impl<S> RegionWorkerLoop<S> {
                     // No such region.
                     continue;
                 };
-                #[cfg(test)]
-                debug!(
-                    "Handling write request for region {}, state: {:?}",
-                    region_id,
-                    region.state()
-                );
-                match region.state() {
-                    RegionRoleState::Leader(RegionLeaderState::Writable)
-                    | RegionRoleState::Leader(RegionLeaderState::Staging) => {
-                        let leader_deadline = region.manifest_ctx.leader_deadline.get();
-                        if lease_now.is_some_and(|now| now >= leader_deadline) {
-                            sender_req
-                                .sender
-                                .send(RegionLeaseExpiredSnafu { region_id }.fail());
+                let state = region.state();
+                match state.write_admission() {
+                    WriteAdmission::Proceed => match new_region_write_ctx(region, lease_now) {
+                        Ok(ctx) => {
+                            e.insert(ctx);
+                        }
+                        Err(e) => {
+                            sender_req.sender.send(Err(e));
                             continue;
                         }
-                        if region.reject_all_writes_in_staging() {
-                            sender_req
-                                .sender
-                                .send(RejectWriteInStagingSnafu { region_id }.fail());
-                            continue;
-                        }
-
-                        let mut region_ctx = RegionWriteCtx::new(
-                            region.region_id,
-                            &region.version_control,
-                            region.provider.clone(),
-                            Some(region.region_stats.written_bytes.clone()),
-                            WriteSource::Request,
-                        );
-                        region_ctx.lease = lease_now.map(|_| (region, leader_deadline));
-
-                        e.insert(region_ctx);
-                    }
-                    state @ (RegionRoleState::Leader(RegionLeaderState::Altering)
-                    | RegionRoleState::Leader(RegionLeaderState::Editing)
-                    | RegionRoleState::Leader(RegionLeaderState::EndingStaging)) => {
-                        // Editing is transient: queue the write so edit completion can drain it
-                        // before starting the next queued edit.
+                    },
+                    WriteAdmission::Stall(operation) => {
                         debug!(
                             "Region {} is {:?}, add request to pending writes",
-                            region.region_id,
-                            region.state()
+                            region.region_id, state
                         );
-                        self.stalling_count.add(1);
-                        WRITE_STALL_TOTAL.inc();
                         self.stalled_requests.push(sender_req);
-                        if state == RegionRoleState::Leader(RegionLeaderState::EndingStaging) {
-                            self.stalled_requests.add_staging_drain(region_id);
-                            self.listener.on_write_stall();
-                        }
+                        self.record_write_stall(region_id, operation);
                         continue;
                     }
-                    RegionRoleState::Leader(RegionLeaderState::EnteringStaging) => {
-                        debug!(
-                            "Region {} is entering staging, add request to pending writes",
-                            region.region_id
-                        );
-                        self.stalling_count.add(1);
-                        WRITE_STALL_TOTAL.inc();
-                        self.stalled_requests.push(sender_req);
-                        continue;
-                    }
-                    state => {
+                    WriteAdmission::Reject => {
                         // The region is not writable.
                         sender_req.sender.send(
                             RegionStateSnafu {
                                 region_id,
                                 state,
-                                expect: RegionRoleState::Leader(RegionLeaderState::Writable),
+                                expect: RegionState::Leader(LeaderState::NORMAL),
                             }
                             .fail(),
                         );
@@ -425,18 +652,15 @@ impl<S> RegionWorkerLoop<S> {
             else {
                 continue;
             };
-            if region.reject_all_writes_in_staging() {
+            if region.state_control().should_reject_writes_in_staging() {
                 sender_req
                     .sender
                     .send(RejectWriteInStagingSnafu { region_id }.fail());
                 continue;
             }
-            let expected_version = region.expected_partition_expr_version();
-            if let Err(e) = check_partition_expr_version(
-                region_id,
-                expected_version,
-                sender_req.request.partition_expr_version,
-            ) {
+            if let Err(e) =
+                region.check_partition_expr_version(sender_req.request.partition_expr_version)
+            {
                 sender_req.sender.send(Err(e));
                 continue;
             }
@@ -454,6 +678,13 @@ impl<S> RegionWorkerLoop<S> {
             if let Err(e) = sender_req
                 .request
                 .check_primary_key_encoding(&region_ctx.version().metadata)
+            {
+                sender_req.sender.send(Err(e));
+                continue;
+            }
+            if let Err(e) = sender_req
+                .request
+                .check_sparse_time_index(&region_ctx.version().metadata)
             {
                 sender_req.sender.send(Err(e));
                 continue;
@@ -487,7 +718,15 @@ impl<S> RegionWorkerLoop<S> {
                 continue;
             }
 
+            // The write buffer limits count estimated bytes, so a write without rows adds nothing
+            // and must not wait in the queue of writes in flight.
+            if sender_req.request.rows.rows.is_empty() {
+                sender_req.sender.send(Ok(0));
+                continue;
+            }
+
             // Collect requests by region.
+            bytes.entry(region_id).or_insert((region, 0)).1 += sender_req.request.estimated_size();
             region_ctx.push_mutation(
                 sender_req.request.op_type as i32,
                 Some(sender_req.request.rows),
@@ -503,6 +742,7 @@ impl<S> RegionWorkerLoop<S> {
     fn process_bulk_requests(
         &mut self,
         region_ctxs: &mut HashMap<RegionId, RegionWriteCtx>,
+        bytes: &mut HashMap<RegionId, (MitoRegionRef, usize)>,
         requests: &mut Vec<SenderBulkRequest>,
         lease_now: Option<u64>,
     ) {
@@ -512,7 +752,7 @@ impl<S> RegionWorkerLoop<S> {
         for mut bulk_req in requests.drain(..) {
             let region_id = bulk_req.region_id;
             // If region is waiting for alteration, add requests to pending writes.
-            if self.flush_scheduler.has_pending_ddls(region_id) {
+            if self.flush_scheduler.has_ddl_waiters(region_id) {
                 // Safety: The region has pending ddls.
                 self.flush_scheduler.add_bulk_request_to_pending(bulk_req);
                 continue;
@@ -531,59 +771,33 @@ impl<S> RegionWorkerLoop<S> {
                 else {
                     continue;
                 };
-                match region.state() {
-                    RegionRoleState::Leader(RegionLeaderState::Writable)
-                    | RegionRoleState::Leader(RegionLeaderState::Staging) => {
-                        let leader_deadline = region.manifest_ctx.leader_deadline.get();
-                        if lease_now.is_some_and(|now| now >= leader_deadline) {
-                            bulk_req
-                                .sender
-                                .send(RegionLeaseExpiredSnafu { region_id }.fail());
+                let state = region.state();
+                match state.write_admission() {
+                    WriteAdmission::Proceed => match new_region_write_ctx(region, lease_now) {
+                        Ok(ctx) => {
+                            e.insert(ctx);
+                        }
+                        Err(e) => {
+                            bulk_req.sender.send(Err(e));
                             continue;
                         }
-                        if region.reject_all_writes_in_staging() {
-                            bulk_req
-                                .sender
-                                .send(RejectWriteInStagingSnafu { region_id }.fail());
-                            continue;
-                        }
-                        let mut region_ctx = RegionWriteCtx::new(
-                            region.region_id,
-                            &region.version_control,
-                            region.provider.clone(),
-                            Some(region.region_stats.written_bytes.clone()),
-                            WriteSource::Request,
-                        );
-                        region_ctx.lease = lease_now.map(|_| (region, leader_deadline));
-
-                        e.insert(region_ctx);
-                    }
-                    state @ (RegionRoleState::Leader(RegionLeaderState::Altering)
-                    | RegionRoleState::Leader(RegionLeaderState::Editing)
-                    | RegionRoleState::Leader(RegionLeaderState::EndingStaging)) => {
-                        // Editing is transient: queue the bulk write so edit completion can drain
-                        // it before starting the next queued edit.
+                    },
+                    WriteAdmission::Stall(operation) => {
                         debug!(
                             "Region {} is {:?}, add request to pending writes",
-                            region.region_id,
-                            region.state()
+                            region.region_id, state
                         );
-                        self.stalling_count.add(1);
-                        WRITE_STALL_TOTAL.inc();
                         self.stalled_requests.push_bulk(bulk_req);
-                        if state == RegionRoleState::Leader(RegionLeaderState::EndingStaging) {
-                            self.stalled_requests.add_staging_drain(region_id);
-                            self.listener.on_write_stall();
-                        }
+                        self.record_write_stall(region_id, operation);
                         continue;
                     }
-                    state => {
+                    WriteAdmission::Reject => {
                         // The region is not writable.
                         bulk_req.sender.send(
                             RegionStateSnafu {
                                 region_id,
                                 state,
-                                expect: RegionRoleState::Leader(RegionLeaderState::Writable),
+                                expect: RegionState::Leader(LeaderState::NORMAL),
                             }
                             .fail(),
                         );
@@ -597,18 +811,13 @@ impl<S> RegionWorkerLoop<S> {
             let Some(region) = self.regions.get_region_or(region_id, &mut bulk_req.sender) else {
                 continue;
             };
-            if region.reject_all_writes_in_staging() {
+            if region.state_control().should_reject_writes_in_staging() {
                 bulk_req
                     .sender
                     .send(RejectWriteInStagingSnafu { region_id }.fail());
                 continue;
             }
-            let expected_version = region.expected_partition_expr_version();
-            if let Err(e) = check_partition_expr_version(
-                region_id,
-                expected_version,
-                bulk_req.partition_expr_version,
-            ) {
+            if let Err(e) = region.check_partition_expr_version(bulk_req.partition_expr_version) {
                 bulk_req.sender.send(Err(e));
                 continue;
             }
@@ -648,23 +857,41 @@ impl<S> RegionWorkerLoop<S> {
             }
 
             // Collect requests by region.
-            if !region_ctx.push_bulk(bulk_req.sender, bulk_req.request, None, bulk_req.skip_wal) {
-                continue;
+            let size = bulk_req.request.estimated_size();
+            if region_ctx.push_bulk(bulk_req.sender, bulk_req.request, None, bulk_req.skip_wal) {
+                bytes.entry(region_id).or_insert((region, 0)).1 += size;
             }
         }
     }
 
-    /// Fails the waiters of writes whose WAL append completed at or after their region's Leader
-    /// deadline. The writes still go to the memtables, as their entries are in the WAL.
+    /// Records a row or bulk write stalled by a region operation.
+    ///
+    /// Staging ends outside the worker. Later writes wait behind this one even if the
+    /// region becomes writable before the worker handles
+    /// [StagingEnded](crate::request::BackgroundNotify::StagingEnded).
+    fn record_write_stall(&mut self, region_id: RegionId, operation: RegionOperation) {
+        self.stalling_count.add(1);
+        WRITE_STALL_TOTAL.inc();
+
+        if operation == RegionOperation::EndStaging {
+            self.stalled_requests.add_staging_drain(region_id);
+            self.listener.on_write_stall();
+        }
+    }
+
+    /// Fails the waiters of writes that the worker applies at or after their region's Leader
+    /// deadline. Applying a write waits for its WAL append and its conversion, and a Leader grant
+    /// that arrives before that counts. The writes still go to the memtables, as their entries are
+    /// in the WAL.
     fn fail_writes_after_lease_expiry(&self, region_ctxs: &mut HashMap<RegionId, RegionWriteCtx>) {
         if !self.node_lease.is_enabled() {
             return;
         }
         let now = self.node_lease.now();
         for (region_id, region_ctx) in region_ctxs.iter_mut() {
-            // A Leader grant may have extended the deadline during the append.
+            // A Leader grant may have extended the deadline while the write was in flight.
             let expired = region_ctx.lease.as_ref().is_some_and(|(region, deadline)| {
-                now >= *deadline && now >= region.manifest_ctx.leader_deadline.get()
+                now >= *deadline && now >= region.state_control().leader_deadline()
             });
             if !expired || region_ctx.is_failed() {
                 continue;
@@ -680,8 +907,10 @@ impl<S> RegionWorkerLoop<S> {
 
     /// Returns true if the engine needs to reject some write requests.
     pub(crate) fn should_reject_write(&self) -> bool {
-        // If memory usage reaches high threshold (we should also consider stalled requests) returns true.
-        self.write_buffer_manager.memory_usage() + self.stalled_requests.estimated_size
+        let inflight_bytes = self.inflight_writes.engine_bytes.load(Ordering::Acquire);
+        self.write_buffer_manager.memory_usage()
+            + self.stalled_requests.estimated_size
+            + inflight_bytes
             >= self.config.global_write_buffer_reject_size.as_bytes() as usize
     }
 
@@ -714,20 +943,323 @@ impl<S> RegionWorkerLoop<S> {
     }
 }
 
-/// Writes WAL entries of all region contexts to the WAL in one batch and updates
-/// the next entry id of each region on success.
-///
-/// Returns `false` if the batch fails to be written to the WAL. In this case all
-/// contexts are consumed and their waiters are notified with the error, so the
-/// caller should skip the memtable phase.
-async fn write_wal<S: LogStore>(
+/// A stalled write was admitted before a later truncate and may still run ahead of it.
+pub(super) enum WriteSubmission {
+    New,
+    Retry { allow_stall: bool },
+}
+
+/// Why a worker waits for its writes in flight, as a metric label.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum DrainReason {
+    /// A request other than a write may change a region's state.
+    Request,
+    /// The periodical tasks read the regions' last entry ids and memtables.
+    Periodical,
+    /// Work a region deferred until it had its Leader lease is due.
+    DeferredLeaseWork,
+    /// The worker stops.
+    Stop,
+    /// A caller needs its writes answered before it goes on.
+    Synchronous,
+}
+
+impl DrainReason {
+    fn as_str(&self) -> &'static str {
+        match self {
+            DrainReason::Request => "request",
+            DrainReason::Periodical => "periodical",
+            DrainReason::DeferredLeaseWork => "deferred_lease_work",
+            DrainReason::Stop => "stop",
+            DrainReason::Synchronous => "synchronous",
+        }
+    }
+}
+
+/// A write the worker has submitted, with its WAL entries if it has any, and has not written to
+/// the memtables yet.
+struct InFlightWrite {
+    region_ctxs: HashMap<RegionId, RegionWriteCtx>,
+    /// `None` if the write has no WAL entry.
+    ticket: Option<WalTicket>,
+    submitted_at: Instant,
+    worker_id: WorkerId,
+    charge: Arc<Charge>,
+    conversion: Conversion,
+    batches: IntGauge,
+}
+
+/// Conversion of the rows of a write to columns while it is in flight.
+enum Conversion {
+    /// No conversion was free for the write yet.
+    Undecided,
+    /// The conversion has started and the contexts of the write do not have its parts yet.
+    Running(JoinHandle<ConvertedParts>),
+    /// No conversion starts for the write, or its conversion has finished and the contexts have
+    /// their parts.
+    Settled,
+}
+
+/// Converted mutations of the contexts of a write.
+type ConvertedParts = Vec<(RegionId, Vec<ConvertedPart>)>;
+
+impl InFlightWrite {
+    /// Starts to convert the rows that [RegionWriteCtx::start_conversion] allows. Returns whether
+    /// a conversion started.
+    fn start_conversion(&mut self) -> bool {
+        self.conversion = Conversion::Settled;
+        let conversions = self
+            .region_ctxs
+            .iter_mut()
+            .filter_map(|(region_id, ctx)| Some((*region_id, ctx.start_conversion()?)))
+            .collect::<Vec<_>>();
+        if conversions.is_empty() {
+            return false;
+        }
+        let charge = self.charge.clone();
+        let conversion = common_runtime::spawn_blocking_global(move || {
+            // The rows count until the conversion ends, even if the write is dropped before.
+            let _charge = charge;
+            conversions
+                .into_iter()
+                .map(|(region_id, convert)| (region_id, convert()))
+                .collect()
+        });
+        self.conversion = Conversion::Running(conversion);
+        true
+    }
+
+    /// Waits until the write is ready: its conversion has ended, if one has started, and its
+    /// append has completed. Returns the result of the append, `None` if it has no WAL entry.
+    ///
+    /// The caller may drop the future before it completes and call this again.
+    async fn wait_ready(&mut self) -> Option<Result<AppendBatchResponse>> {
+        if let Conversion::Running(conversion) = &mut self.conversion {
+            let parts = conversion.await.unwrap();
+            self.conversion = Conversion::Settled;
+            for (region_id, parts) in parts {
+                // Safety: The conversion has parts of the contexts of this write only.
+                let region_ctx = self.region_ctxs.get_mut(&region_id).unwrap();
+                region_ctx.finish_conversion(parts);
+            }
+        }
+        match self.ticket.as_mut() {
+            None => None,
+            Some(ticket) => Some(ticket.as_mut().await),
+        }
+    }
+}
+
+impl Drop for InFlightWrite {
+    fn drop(&mut self) {
+        // The worker stopped before it applied the write.
+        if !self.region_ctxs.is_empty() {
+            let e = Arc::new(WorkerStoppedSnafu { id: self.worker_id }.build());
+            fail_region_ctxs(e, &mut self.region_ctxs);
+        }
+        self.batches.dec();
+    }
+}
+
+/// A write taken from the queue with the result of its append, `None` if it has no WAL entry.
+type CompletedWrite = (InFlightWrite, Option<Result<AppendBatchResponse>>);
+
+/// What a write counts toward the write buffer limits until the write and its conversion are
+/// dropped. A write is dropped after the memtables take its rows, and the limits read this before
+/// the memtable usage, so they may count a row twice for a moment but never miss it.
+struct Charge {
+    /// The regions the write has requests of, with the estimated size of the requests.
+    regions: Vec<(MitoRegionRef, usize)>,
+    total: usize,
+    engine_bytes: Arc<AtomicUsize>,
+}
+
+impl Charge {
+    fn new(regions: Vec<(MitoRegionRef, usize)>, engine_bytes: Arc<AtomicUsize>) -> Charge {
+        for (region, bytes) in &regions {
+            let inflight_bytes = &region.region_stats.inflight_write_bytes;
+            inflight_bytes.fetch_add(*bytes, Ordering::Relaxed);
+        }
+        let total = regions.iter().map(|(_, bytes)| bytes).sum();
+        engine_bytes.fetch_add(total, Ordering::Relaxed);
+        Charge {
+            regions,
+            total,
+            engine_bytes,
+        }
+    }
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        for (region, bytes) in &self.regions {
+            let inflight_bytes = &region.region_stats.inflight_write_bytes;
+            inflight_bytes.fetch_sub(*bytes, Ordering::Release);
+        }
+        self.engine_bytes.fetch_sub(self.total, Ordering::Release);
+    }
+}
+
+/// Writes in flight of a worker, in submission order. Only the worker reads and writes them.
+pub(crate) struct InFlightWrites {
+    queue: VecDeque<InFlightWrite>,
+    worker_id: WorkerId,
+    /// Estimated size of the writes in flight in all workers of the engine.
+    engine_bytes: Arc<AtomicUsize>,
+    /// Number of batches in flight.
+    batches: IntGauge,
+    /// Whether the worker applied a write of a region with stalled requests.
+    retry_stalled: bool,
+}
+
+impl InFlightWrites {
+    pub(crate) fn new(
+        worker_id: WorkerId,
+        engine_bytes: Arc<AtomicUsize>,
+        batches: IntGauge,
+    ) -> InFlightWrites {
+        InFlightWrites {
+            queue: VecDeque::new(),
+            worker_id,
+            engine_bytes,
+            batches,
+            retry_stalled: false,
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    /// Returns whether the worker applied a write of a region with stalled requests since the
+    /// last call.
+    pub(crate) fn take_retry_stalled(&mut self) -> bool {
+        std::mem::take(&mut self.retry_stalled)
+    }
+
+    fn push_back(
+        &mut self,
+        region_ctxs: HashMap<RegionId, RegionWriteCtx>,
+        mut ticket: Option<WalTicket>,
+        submitted_at: Instant,
+        charge: Charge,
+    ) {
+        let completed = ticket.as_mut().and_then(|ticket| ticket.now_or_never());
+        let conversion = match completed {
+            // There is no append to wait for, as for every write in the `enqueued` mode.
+            Some(result) => {
+                ticket = Some(Box::pin(std::future::ready(result)));
+                Conversion::Settled
+            }
+            None => Conversion::Undecided,
+        };
+        self.batches.inc();
+        self.queue.push_back(InFlightWrite {
+            region_ctxs,
+            ticket,
+            submitted_at,
+            worker_id: self.worker_id,
+            charge: Arc::new(charge),
+            conversion,
+            batches: self.batches.clone(),
+        });
+        self.start_conversions();
+    }
+
+    /// Starts to convert the rows of the earliest undecided writes in flight, while fewer than
+    /// [MAX_CONVERSIONS] conversions run.
+    fn start_conversions(&mut self) {
+        let mut num_running = 0;
+        // The writes are decided in this order, so every running conversion is in front of the
+        // first undecided write and has been counted there.
+        for write in &mut self.queue {
+            if num_running >= MAX_CONVERSIONS {
+                break;
+            }
+            let is_running = match &write.conversion {
+                Conversion::Undecided => write.start_conversion(),
+                Conversion::Running(conversion) => !conversion.is_finished(),
+                Conversion::Settled => false,
+            };
+            num_running += usize::from(is_running);
+        }
+    }
+
+    /// Moves the writes at the front of the queue that are ready to `writes`.
+    fn take_ready(&mut self, writes: &mut Vec<CompletedWrite>) {
+        while let Some(front) = self.queue.front_mut() {
+            let Some(result) = front.wait_ready().now_or_never() else {
+                break;
+            };
+            writes.push((self.queue.pop_front().unwrap(), result));
+        }
+    }
+
+    /// Waits until the front write is ready, and stays pending while the queue is empty.
+    /// The front write stays in the queue.
+    pub(crate) async fn wait_front(&mut self) -> Option<Result<AppendBatchResponse>> {
+        match self.queue.front_mut() {
+            None => std::future::pending().await,
+            Some(write) => write.wait_ready().await,
+        }
+    }
+}
+
+/// Splits the requests, in order, into parts. A part takes the requests whose estimated sizes sum
+/// to at most `max_bytes`, and at least one request. Returns the parts before the last, which stays
+/// in `requests`.
+fn split_parts_before_last(
+    requests: &mut Vec<SenderWriteRequest>,
+    max_bytes: usize,
+) -> Vec<Vec<SenderWriteRequest>> {
+    let mut part_lens = Vec::new();
+    let (mut len, mut bytes) = (0, 0);
+    for sender_req in requests.iter() {
+        let size = sender_req.request.estimated_size();
+        if len > 0 && bytes + size > max_bytes {
+            part_lens.push(len);
+            (len, bytes) = (0, 0);
+        }
+        len += 1;
+        bytes += size;
+    }
+    let mut drained = requests.drain(..part_lens.iter().sum::<usize>());
+    part_lens
+        .into_iter()
+        .map(|len| drained.by_ref().take(len).collect())
+        .collect()
+}
+
+/// Observes the time from the WAL submission of a batch with WAL entries until the worker applies
+/// it or the submission fails.
+fn observe_write_wal(submitted_at: Instant) {
+    WRITE_STAGE_ELAPSED
+        .with_label_values(&["write_wal"])
+        .observe(submitted_at.elapsed().as_secs_f64());
+}
+
+enum Submitted {
+    /// The log store refused the batch at submission. All contexts are
+    /// consumed and their waiters are notified with the error.
+    Failed,
+    /// No context has a WAL entry, so nothing was submitted.
+    NoWal,
+    /// The log store issued a ticket, which completes with the outcome of the
+    /// append, possibly a refusal.
+    Ticket(WalTicket),
+}
+
+/// Submits WAL entries of all region contexts to the WAL in one batch.
+async fn submit_wal<S: LogStore>(
     wal: &Wal<S>,
     region_ctxs: &mut HashMap<RegionId, RegionWriteCtx>,
-) -> bool {
+) -> Submitted {
     let mut wal_writer = wal.writer();
     let mut has_wal_entries = false;
     for region_ctx in region_ctxs.values_mut() {
         if region_ctx.skip_wal() {
+            // Later writes may be prepared before this one is applied.
+            region_ctx.reserve_sequences();
             continue;
         }
         if let Err(e) = region_ctx.add_wal_entry(&mut wal_writer).map_err(Arc::new) {
@@ -738,9 +1270,28 @@ async fn write_wal<S: LogStore>(
     }
     // All-skipped batches should not touch the log store, even with an empty append.
     if !has_wal_entries {
-        return true;
+        return Submitted::NoWal;
     }
-    match wal_writer.write_to_wal().await.map_err(Arc::new) {
+    match wal_writer.submit_to_wal().await.map_err(Arc::new) {
+        Ok(ticket) => Submitted::Ticket(ticket),
+        Err(e) => {
+            fail_region_ctxs(e, region_ctxs);
+            Submitted::Failed
+        }
+    }
+}
+
+/// Updates the next entry id of each region from the outcome of the submitted
+/// WAL batch.
+///
+/// Returns `false` if the batch failed to be written to the WAL. In this case all
+/// contexts are consumed and their waiters are notified with the error, so the
+/// caller should skip the memtable phase.
+fn complete_wal(
+    result: Result<AppendBatchResponse>,
+    region_ctxs: &mut HashMap<RegionId, RegionWriteCtx>,
+) -> bool {
+    match result.map_err(Arc::new) {
         Ok(response) => {
             for (region_id, region_ctx) in region_ctxs.iter_mut() {
                 if region_ctx.skip_wal() {
@@ -753,7 +1304,7 @@ async fn write_wal<S: LogStore>(
                     continue;
                 }
 
-                // Safety: the log store implementation ensures that either the `write_to_wal` fails and no
+                // Safety: the log store implementation ensures that either the append fails and no
                 // response is returned or the last entry ids for each region in the batch do exist.
                 let last_entry_id = response.last_entry_ids.get(region_id).unwrap();
                 region_ctx.set_next_entry_id(last_entry_id + 1);
@@ -761,12 +1312,16 @@ async fn write_wal<S: LogStore>(
             true
         }
         Err(e) => {
-            // Failed to write wal.
-            for (_, mut region_ctx) in region_ctxs.drain() {
-                region_ctx.set_error(e.clone());
-            }
+            fail_region_ctxs(e, region_ctxs);
             false
         }
+    }
+}
+
+/// Consumes all contexts and notifies their waiters with the WAL error.
+fn fail_region_ctxs(e: Arc<Error>, region_ctxs: &mut HashMap<RegionId, RegionWriteCtx>) {
+    for mut region_ctx in std::mem::take(region_ctxs).into_values() {
+        region_ctx.set_error(e.clone());
     }
 }
 
@@ -833,46 +1388,159 @@ fn check_op_type(append_mode: bool, request: &WriteRequest) -> Result<()> {
     Ok(())
 }
 
-fn check_partition_expr_version(
-    region_id: RegionId,
-    expected_version: u64,
-    request_version: Option<u64>,
-) -> Result<()> {
-    let request_version = match request_version {
-        None => return Ok(()),
-        Some(value) => value,
-    };
-    if request_version != expected_version {
-        return PartitionExprVersionMismatchSnafu {
-            region_id,
-            request_version,
-            expected_version,
-        }
-        .fail();
+/// Test-only hooks to observe what happens while writes are in flight.
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex, MutexGuard};
+    use std::task::{Context, Poll};
+
+    use tokio::sync::oneshot;
+
+    use super::InFlightWrites;
+    use crate::region::MitoRegionRef;
+    use crate::region::version::VersionControlRef;
+
+    /// A region (by the identity of its version control) whose next round pauses.
+    struct Pause {
+        id: u64,
+        version_control: VersionControlRef,
+        paused: oneshot::Sender<usize>,
+        resume: oneshot::Receiver<()>,
     }
-    Ok(())
+
+    /// A region (by the identity of its version control) whose next drain is reported.
+    struct Drain {
+        id: u64,
+        version_control: VersionControlRef,
+        started: oneshot::Sender<()>,
+    }
+
+    static PAUSES: Mutex<Vec<Pause>> = Mutex::new(Vec::new());
+    static DRAINS: Mutex<Vec<Drain>> = Mutex::new(Vec::new());
+    static NEXT_HOOK_ID: AtomicU64 = AtomicU64::new(1);
+
+    fn lock<T>(hooks: &Mutex<T>) -> MutexGuard<'_, T> {
+        // A panic in one test must not break unrelated ones.
+        hooks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Resolves once its hook fires. Dropping it disarms the hook.
+    pub(crate) struct ArmedHook<T> {
+        id: u64,
+        fired: oneshot::Receiver<T>,
+    }
+
+    impl<T> Future for ArmedHook<T> {
+        type Output = Result<T, oneshot::error::RecvError>;
+
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            Pin::new(&mut self.fired).poll(cx)
+        }
+    }
+
+    impl<T> Drop for ArmedHook<T> {
+        fn drop(&mut self) {
+            lock(&PAUSES).retain(|pause| pause.id != self.id);
+            lock(&DRAINS).retain(|drain| drain.id != self.id);
+        }
+    }
+
+    /// Pauses the worker at the end of the next round of writes in its main loop that has a
+    /// write request of `region`, whether or not the worker submitted it. Returns a hook
+    /// that resolves to the number of batches in flight once the worker pauses, and a sender
+    /// that resumes it.
+    pub(crate) fn pause_after_round(
+        region: &MitoRegionRef,
+    ) -> (ArmedHook<usize>, oneshot::Sender<()>) {
+        let (paused, fired) = oneshot::channel();
+        let (resume_tx, resume) = oneshot::channel();
+        let id = NEXT_HOOK_ID.fetch_add(1, Ordering::Relaxed);
+        lock(&PAUSES).push(Pause {
+            id,
+            version_control: region.version_control.clone(),
+            paused,
+            resume,
+        });
+        (ArmedHook { id, fired }, resume_tx)
+    }
+
+    /// Returns a hook that resolves once the worker of `region` starts to wait for its
+    /// writes in flight while one of them writes `region`.
+    pub(crate) fn drain_started(region: &MitoRegionRef) -> ArmedHook<()> {
+        let (started, fired) = oneshot::channel();
+        let id = NEXT_HOOK_ID.fetch_add(1, Ordering::Relaxed);
+        lock(&DRAINS).push(Drain {
+            id,
+            version_control: region.version_control.clone(),
+            started,
+        });
+        ArmedHook { id, fired }
+    }
+
+    pub(super) fn signal_drain(writes: &InFlightWrites) {
+        let mut drains = lock(&DRAINS);
+        let started = drains.extract_if(.., |drain| {
+            writes.queue.iter().any(|write| {
+                write
+                    .region_ctxs
+                    .values()
+                    .any(|ctx| Arc::ptr_eq(ctx.version_control(), &drain.version_control))
+            })
+        });
+        for drain in started {
+            let _ = drain.started.send(());
+        }
+    }
+
+    pub(super) async fn maybe_pause(regions: &[MitoRegionRef], inflight: usize) {
+        let pause = {
+            let mut pauses = lock(&PAUSES);
+            pauses
+                .iter()
+                .position(|pause| {
+                    regions
+                        .iter()
+                        .any(|region| Arc::ptr_eq(&region.version_control, &pause.version_control))
+                })
+                .map(|i| pauses.swap_remove(i))
+        };
+        // A hook dropped meanwhile must not pause the worker.
+        if let Some(pause) = pause
+            && pause.paused.send(inflight).is_ok()
+        {
+            let _ = pause.resume.await;
+        }
+    }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use std::sync::atomic::AtomicU64;
+
     use api::v1::helper::{tag_column_schema, time_index_column_schema};
     use api::v1::value::ValueData;
     use api::v1::{ColumnDataType, Row, Rows};
+    use common_error::ext::ErrorExt;
     use common_recordbatch::DfRecordBatch;
     use datatypes::arrow::array::{ArrayRef, StringArray, TimestampMillisecondArray};
     use datatypes::arrow::datatypes::{DataType, Field, Schema};
-    use futures::stream;
+    use futures::{FutureExt, stream};
     use log_store::error::{
         Error as LogStoreError, IllegalStateSnafu, InvalidProviderSnafu, Result as LogStoreResult,
     };
     use store_api::logstore::entry::{Entry, NaiveEntry};
     use store_api::logstore::provider::Provider;
-    use store_api::logstore::{AppendBatchResponse, EntryId, SendableEntryStream};
+    use store_api::logstore::{AppendTicket, EntryId, SendableEntryStream};
     use store_api::region_request::AffectedRows;
     use tokio::sync::oneshot;
 
     use super::*;
     use crate::memtable::bulk::part::BulkPart;
+    use crate::region_write_ctx::test_hooks::assert_interrupted;
     use crate::request::OptionOutputTx;
     use crate::test_util::ts_ms_value;
     use crate::test_util::version_util::VersionControlBuilder;
@@ -908,14 +1576,35 @@ mod tests {
     /// A log store that fails to build entries for `failing_region` and fails the
     /// whole batch when `fail_append` is true.
     #[derive(Debug, Default)]
-    struct MockLogStore {
-        failing_region: Option<RegionId>,
+    pub(crate) struct MockLogStore {
+        pub(crate) failing_region: Option<RegionId>,
+        /// If set, the store returns this limit and assigns each entry the id of its submission.
+        pub(crate) max_append_bytes: Option<usize>,
+        /// Number of submissions so far.
+        pub(crate) submissions: AtomicU64,
         fail_append: bool,
+        refuse_submit: bool,
+        /// The next submission waits on this receiver first.
+        pub(crate) held_submit: std::sync::Mutex<Option<oneshot::Receiver<()>>>,
+        /// The next submission returns a ticket that waits on this receiver.
+        pub(crate) pending_ticket:
+            std::sync::Mutex<Option<oneshot::Receiver<LogStoreResult<AppendBatchResponse>>>>,
+        /// The next submission without a `pending_ticket` completes this ticket.
+        pub(crate) completed_by_submit: std::sync::Mutex<
+            Option<(
+                oneshot::Sender<LogStoreResult<AppendBatchResponse>>,
+                AppendBatchResponse,
+            )>,
+        >,
     }
 
     #[async_trait::async_trait]
     impl LogStore for MockLogStore {
         type Error = LogStoreError;
+
+        fn max_append_bytes(&self) -> Option<usize> {
+            self.max_append_bytes
+        }
 
         async fn stop(&self) -> LogStoreResult<()> {
             Ok(())
@@ -931,6 +1620,35 @@ mod tests {
                 *last_entry_id = entry.entry_id().max(*last_entry_id);
             }
             Ok(AppendBatchResponse { last_entry_ids })
+        }
+
+        async fn submit_batch(
+            &self,
+            mut entries: Vec<Entry>,
+        ) -> LogStoreResult<AppendTicket<Self::Error>> {
+            assert!(!entries.is_empty(), "submitted an empty batch");
+            let submission = self.submissions.fetch_add(1, Ordering::Relaxed) + 1;
+            if self.max_append_bytes.is_some() {
+                for entry in &mut entries {
+                    entry.set_entry_id(submission);
+                }
+            }
+            let held = self.held_submit.lock().unwrap().take();
+            if let Some(held) = held {
+                held.await.unwrap();
+            }
+            if self.refuse_submit {
+                return IllegalStateSnafu {}.fail();
+            }
+            let pending = self.pending_ticket.lock().unwrap().take();
+            if let Some(pending) = pending {
+                return Ok(Box::pin(async move { pending.await.unwrap() }));
+            }
+            if let Some((ticket, response)) = self.completed_by_submit.lock().unwrap().take() {
+                ticket.send(Ok(response)).unwrap();
+            }
+            let result = self.append_batch(entries).await;
+            Ok(Box::pin(std::future::ready(result)))
         }
 
         async fn read(
@@ -997,15 +1715,40 @@ mod tests {
         }
     }
 
+    async fn submit_ticket(
+        wal: &Wal<MockLogStore>,
+        region_ctxs: &mut HashMap<RegionId, RegionWriteCtx>,
+    ) -> WalTicket {
+        match submit_wal(wal, region_ctxs).await {
+            Submitted::Ticket(ticket) => ticket,
+            Submitted::Failed => panic!("the batch is refused"),
+            Submitted::NoWal => panic!("the batch has no WAL entry"),
+        }
+    }
+
     fn new_region_ctx(
         region_id: RegionId,
         skip_wal: bool,
     ) -> (RegionWriteCtx, oneshot::Receiver<Result<AffectedRows>>) {
         let version_control = Arc::new(VersionControlBuilder::new().build());
-        let mut ctx = RegionWriteCtx::new(
+        new_region_ctx_with_provider(
             region_id,
             &version_control,
             Provider::raft_engine_provider(region_id.as_u64()),
+            skip_wal,
+        )
+    }
+
+    fn new_region_ctx_with_provider(
+        region_id: RegionId,
+        version_control: &crate::region::version::VersionControlRef,
+        provider: Provider,
+        skip_wal: bool,
+    ) -> (RegionWriteCtx, oneshot::Receiver<Result<AffectedRows>>) {
+        let mut ctx = RegionWriteCtx::new(
+            region_id,
+            version_control,
+            provider,
             None,
             WriteSource::Request,
         );
@@ -1035,9 +1778,150 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_cancelled_submit_cannot_acknowledge_a_write() {
+        let id = RegionId::new(1, 1);
+        let (release, held) = oneshot::channel();
+        let store = Arc::new(MockLogStore {
+            held_submit: std::sync::Mutex::new(Some(held)),
+            ..Default::default()
+        });
+        let wal = Wal::new(store.clone());
+        let (ctx, row_rx) = new_region_ctx(id, false);
+        let vc = ctx.version_control().clone();
+        let other = RegionId::new(1, 2);
+        let other_vc = Arc::new(VersionControlBuilder::new().build());
+        let mut bulk = RegionWriteCtx::new(
+            other,
+            &other_vc,
+            Provider::object_store_provider(other, "wal".into()),
+            None,
+            WriteSource::Request,
+        );
+        let (tx, bulk_rx) = oneshot::channel();
+        assert!(bulk.push_bulk(OptionOutputTx::from(tx), new_bulk_part(2), None, false));
+        let submission = async move {
+            let mut contexts = HashMap::from([(id, ctx), (other, bulk)]);
+            submit_wal(&wal, &mut contexts).await
+        };
+        // Poll up to the suspended submit and cancel the owner of both contexts.
+        assert!(submission.now_or_never().is_none());
+        assert!(store.held_submit.lock().unwrap().is_none());
+        assert!(release.send(()).is_err());
+        for v in [&vc, &other_vc] {
+            assert_eq!(0, v.committed_sequence());
+        }
+        for result in [row_rx.await.unwrap(), bulk_rx.await.unwrap()] {
+            assert_interrupted(result);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_cancelled_install_cannot_acknowledge_a_write() {
+        let id = RegionId::new(1, 1);
+        let vc = Arc::new(VersionControlBuilder::new().build());
+        let mut ctx = RegionWriteCtx::new(
+            id,
+            &vc,
+            Provider::object_store_provider(id, "wal".into()),
+            None,
+            WriteSource::Request,
+        );
+        let (tx, rx) = oneshot::channel();
+        assert!(ctx.push_bulk(OptionOutputTx::from(tx), new_bulk_part(2), None, false));
+        let wal = Wal::new(Arc::new(MockLogStore::default()));
+        let mut contexts = HashMap::from([(id, ctx)]);
+        let ticket = submit_ticket(&wal, &mut contexts).await;
+        assert!(complete_wal(ticket.await, &mut contexts));
+        let _barrier =
+            crate::region_write_ctx::test_hooks::arm_bulk_install_barrier(id, vc.clone());
+        let mut ctx = contexts.remove(&id).unwrap();
+        assert!(ctx.write_memtables().now_or_never().is_none());
+        drop(ctx);
+        assert_eq!(0, vc.committed_sequence());
+        assert_interrupted(rx.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_cancelled_object_wal_submit_does_not_reply_success() {
+        use common_base::readable_size::ReadableSize;
+        use common_wal::config::object_store::FIXED_DIRECTORY_GENERATION;
+        use log_store::ObjectStoreLogStore;
+        use object_store::ObjectStore;
+        use object_store::services::Memory;
+
+        use crate::engine::object_store_wal_test::{stored_entry_ids, wal_config};
+
+        let mut config = wal_config();
+        config.max_batch_bytes = ReadableSize(1);
+        let prefix = config.node_prefix(0, FIXED_DIRECTORY_GENERATION);
+        let backend = ObjectStore::new(Memory::default()).unwrap();
+        let store =
+            ObjectStoreLogStore::try_new(backend.clone(), &config, 0, FIXED_DIRECTORY_GENERATION)
+                .await
+                .unwrap();
+        let wal = Wal::new(store.clone());
+        store.hold_creates();
+        // Submits writes until the store, which cannot upload, makes one wait.
+        let mut controls = Vec::new();
+        let mut cancelled = None;
+        for region_number in 1..=1000 {
+            let id = RegionId::new(1, region_number);
+            let vc = Arc::new(VersionControlBuilder::new().build());
+            let provider = Provider::object_store_provider(id, prefix.clone());
+            let (ctx, mut rx) = new_region_ctx_with_provider(id, &vc, provider, false);
+            let wal = &wal;
+            // Unconstrained, so that only the store can suspend the submission.
+            let mut owner = Box::pin(tokio::task::unconstrained(async move {
+                let mut contexts = HashMap::from([(id, ctx)]);
+                submit_wal(wal, &mut contexts).await
+            }));
+            match owner.as_mut().now_or_never() {
+                Some(Submitted::Ticket(ticket)) => controls.push((id, ticket)),
+                Some(_) => panic!("the write of region {id} is not submitted"),
+                None => {
+                    assert!(matches!(
+                        rx.try_recv(),
+                        Err(oneshot::error::TryRecvError::Empty)
+                    ));
+                    drop(owner);
+                    cancelled = Some((id, vc, rx.await.unwrap()));
+                    break;
+                }
+            }
+        }
+        let (id, vc, result) = cancelled.expect("the store never made a submission wait");
+        assert!(!controls.is_empty());
+        store.release_creates();
+        let mut acknowledged = Vec::new();
+        for (control, ticket) in controls {
+            let response = tokio::time::timeout(Duration::from_secs(5), ticket)
+                .await
+                .unwrap()
+                .unwrap();
+            acknowledged.push((control, vec![response.last_entry_ids[&control]]));
+        }
+        assert_eq!(0, vc.committed_sequence());
+        store.stop().await.unwrap();
+        drop((wal, store));
+        let reopened =
+            ObjectStoreLogStore::try_new(backend, &config, 0, FIXED_DIRECTORY_GENERATION)
+                .await
+                .unwrap();
+        let mut recovered = Vec::new();
+        for (control, _) in &acknowledged {
+            recovered.push((*control, stored_entry_ids(&reopened, *control).await));
+        }
+        let target = stored_entry_ids(&reopened, id).await;
+        reopened.stop().await.unwrap();
+        assert_eq!(acknowledged, recovered);
+        assert!(target.is_empty());
+        assert_interrupted(result);
+    }
+
+    #[tokio::test]
     async fn test_request_skip_wal_does_not_append_empty_batch() {
         // Only change the request flag. A failing log store demonstrates that
-        // the all-skipped path never invokes append_batch, including empty appends.
+        // the all-skipped path never submits a batch, including empty ones.
         check_request_skip_wal_does_not_append_empty_batch(false, false).await;
         check_request_skip_wal_does_not_append_empty_batch(false, true).await;
         check_request_skip_wal_does_not_append_empty_batch(true, false).await;
@@ -1067,7 +1951,15 @@ mod tests {
         };
         let version_control = ctx.version_control().clone();
         let mut contexts = HashMap::from([(region_id, ctx)]);
-        assert_eq!(write_wal(&wal, &mut contexts).await, skip_wal);
+        match submit_wal(&wal, &mut contexts).await {
+            Submitted::NoWal => assert!(skip_wal),
+            Submitted::Ticket(ticket) => {
+                assert!(!skip_wal);
+                assert!(!complete_wal(ticket.await, &mut contexts));
+                assert!(contexts.is_empty());
+            }
+            Submitted::Failed => panic!("the batch is refused"),
+        }
         if skip_wal {
             let ctx = contexts.get_mut(&region_id).unwrap();
             assert_eq!(ctx.next_entry_id(), 1);
@@ -1098,7 +1990,8 @@ mod tests {
         let entry_id = region_ctxs[&ok_region].next_entry_id();
 
         // The failed region must not fail the batch.
-        assert!(write_wal(&wal, &mut region_ctxs).await);
+        let ticket = submit_ticket(&wal, &mut region_ctxs).await;
+        assert!(complete_wal(ticket.await, &mut region_ctxs));
 
         assert!(region_ctxs[&failing_region].is_failed());
         assert!(!region_ctxs[&ok_region].is_failed());
@@ -1129,7 +2022,7 @@ mod tests {
         );
 
         drop(region_ctxs);
-        assert!(failing_rx.await.unwrap().is_err());
+        check_build_entry_error(failing_rx, failing_region).await;
         assert_eq!(1, ok_rx.await.unwrap().unwrap());
     }
 
@@ -1157,7 +2050,15 @@ mod tests {
         region_ctxs.insert(region_id, ctx);
 
         let wal = Wal::new(Arc::new(MockLogStore::default()));
-        assert!(write_wal(&wal, &mut region_ctxs).await);
+        if skip_wal {
+            assert!(matches!(
+                submit_wal(&wal, &mut region_ctxs).await,
+                Submitted::NoWal
+            ));
+        } else {
+            let ticket = submit_ticket(&wal, &mut region_ctxs).await;
+            assert!(complete_wal(ticket.await, &mut region_ctxs));
+        }
         assert!(!region_ctxs[&region_id].is_failed());
 
         let mut barrier = crate::region_write_ctx::test_hooks::arm_bulk_install_barrier(
@@ -1212,13 +2113,15 @@ mod tests {
         let (ctx, rx) = new_region_ctx(failing_region, false);
         region_ctxs.insert(failing_region, ctx);
 
-        // Writing an empty batch to the WAL succeeds, the failed region must not panic
-        // the worker.
-        assert!(write_wal(&wal, &mut region_ctxs).await);
+        // Nothing is submitted, the failed region must not panic the worker.
+        assert!(matches!(
+            submit_wal(&wal, &mut region_ctxs).await,
+            Submitted::NoWal
+        ));
 
         assert!(region_ctxs[&failing_region].is_failed());
         drop(region_ctxs);
-        assert!(rx.await.unwrap().is_err());
+        check_build_entry_error(rx, failing_region).await;
     }
 
     #[tokio::test]
@@ -1233,17 +2136,298 @@ mod tests {
         let (ctx, rx) = new_region_ctx(region_id, false);
         let version_control = ctx.version_control().clone();
         region_ctxs.insert(region_id, ctx);
+        // A region without a WAL entry shares the outcome of the batch.
+        let skip_wal_region = RegionId::new(1, 2);
+        let (ctx, skip_wal_rx) = new_region_ctx(skip_wal_region, true);
+        let skip_wal_version = ctx.version_control().clone();
+        region_ctxs.insert(skip_wal_region, ctx);
 
-        assert!(!write_wal(&wal, &mut region_ctxs).await);
+        let ticket = submit_ticket(&wal, &mut region_ctxs).await;
+        assert!(!complete_wal(ticket.await, &mut region_ctxs));
+        check_wal_failure(region_ctxs, rx, version_control).await;
+        check_wal_error(skip_wal_rx).await;
+        assert_eq!(0, skip_wal_version.committed_sequence());
+    }
 
-        // All contexts are consumed and waiters are notified with the error.
+    #[tokio::test]
+    async fn test_write_wal_submit_failure() {
+        let region_id = RegionId::new(1, 1);
+        let wal = Wal::new(Arc::new(MockLogStore {
+            refuse_submit: true,
+            ..Default::default()
+        }));
+
+        let mut region_ctxs = HashMap::new();
+        let (ctx, rx) = new_region_ctx(region_id, false);
+        let version_control = ctx.version_control().clone();
+        region_ctxs.insert(region_id, ctx);
+        // A region without a WAL entry shares the outcome of the batch.
+        let skip_wal_region = RegionId::new(1, 2);
+        let (ctx, skip_wal_rx) = new_region_ctx(skip_wal_region, true);
+        let skip_wal_version = ctx.version_control().clone();
+        region_ctxs.insert(skip_wal_region, ctx);
+
+        assert!(matches!(
+            submit_wal(&wal, &mut region_ctxs).await,
+            Submitted::Failed
+        ));
+        check_wal_failure(region_ctxs, rx, version_control).await;
+        check_wal_error(skip_wal_rx).await;
+        assert_eq!(0, skip_wal_version.committed_sequence());
+    }
+
+    #[tokio::test]
+    async fn test_write_wal_pending_ticket_failure() {
+        let region_id = RegionId::new(1, 1);
+        let (ticket_tx, ticket_rx) = oneshot::channel();
+        let wal = Wal::new(Arc::new(MockLogStore {
+            pending_ticket: std::sync::Mutex::new(Some(ticket_rx)),
+            ..Default::default()
+        }));
+
+        let mut region_ctxs = HashMap::new();
+        let (ctx, mut rx) = new_region_ctx(region_id, false);
+        let version_control = ctx.version_control().clone();
+        region_ctxs.insert(region_id, ctx);
+
+        // Submitting does not wait for the ticket.
+        let mut ticket = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            submit_ticket(&wal, &mut region_ctxs),
+        )
+        .await
+        .unwrap();
+        // The submitted batch keeps its waiters until the ticket completes.
+        assert!((&mut ticket).now_or_never().is_none());
+        assert!(rx.try_recv().is_err());
+        assert_eq!(1, region_ctxs.len());
+
+        ticket_tx.send(IllegalStateSnafu {}.fail()).unwrap();
+        assert!(!complete_wal(ticket.await, &mut region_ctxs));
+        check_wal_failure(region_ctxs, rx, version_control).await;
+    }
+
+    /// Dropping writes in flight unapplied, as a stopped worker does, fails their waiters.
+    #[test]
+    fn test_dropped_inflight_writes_fail_waiters() {
+        let batches = IntGauge::new("test_inflight_batches", "test").unwrap();
+        let engine_bytes = Arc::new(AtomicUsize::new(0));
+        let mut writes = InFlightWrites::new(7, engine_bytes.clone(), batches.clone());
+        let region_id = RegionId::new(1, 1);
+        let (ctx, mut rx) = new_region_ctx(region_id, false);
+        let charge = Charge::new(Vec::new(), engine_bytes);
+        writes.push_back(
+            HashMap::from([(region_id, ctx)]),
+            None,
+            Instant::now(),
+            charge,
+        );
+        assert_eq!(1, batches.get());
+
+        drop(writes);
+        let error = rx.try_recv().unwrap().unwrap_err();
+        let Error::WriteGroup { source, .. } = &error else {
+            panic!("unexpected error: {error:?}");
+        };
+        assert!(
+            matches!(source.as_ref(), Error::WorkerStopped { id: 7, .. }),
+            "unexpected error: {source:?}"
+        );
+        assert_eq!(0, batches.get());
+    }
+
+    async fn check_build_entry_error(
+        rx: oneshot::Receiver<Result<AffectedRows>>,
+        failing_region: RegionId,
+    ) {
+        let error = rx.await.unwrap().unwrap_err();
+        let Error::WriteGroup { source, .. } = &error else {
+            panic!("unexpected error: {error:?}");
+        };
+        assert!(
+            matches!(
+                source.as_ref(),
+                Error::BuildEntry { region_id, .. } if *region_id == failing_region
+            ),
+            "unexpected error: {source:?}"
+        );
+    }
+
+    /// The rows of a conversion that outlives its write still count toward the write buffer.
+    #[tokio::test]
+    async fn test_dropped_write_counts_until_its_conversion_ends() {
+        let engine_bytes = Arc::new(AtomicUsize::new(0));
+        let batches = IntGauge::new("test_converting_batches", "test").unwrap();
+        let mut writes = InFlightWrites::new(7, engine_bytes.clone(), batches);
+        let region_id = RegionId::new(1, 1);
+        let version_control = Arc::new(VersionControlBuilder::new().build());
+        let mut barrier = crate::region_write_ctx::test_hooks::arm_conversion_barrier(
+            region_id,
+            version_control.clone(),
+        );
+        let provider = Provider::object_store_provider(region_id, "wal".to_string());
+        let (ctx, mut rx) =
+            new_region_ctx_with_provider(region_id, &version_control, provider, false);
+        let mut charge = Charge::new(Vec::new(), engine_bytes.clone());
+        charge.total = 100;
+        engine_bytes.store(100, Ordering::Relaxed);
+        let ctxs = HashMap::from([(region_id, ctx)]);
+        let ticket: WalTicket = Box::pin(std::future::pending());
+        writes.push_back(ctxs, Some(ticket), Instant::now(), charge);
+        tokio::time::timeout(Duration::from_secs(10), barrier.wait_until_reached())
+            .await
+            .expect("no conversion started");
+
+        drop(writes);
+        assert!(rx.try_recv().unwrap().is_err());
+        assert_eq!(100, engine_bytes.load(Ordering::Relaxed));
+        barrier.release();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while engine_bytes.load(Ordering::Relaxed) != 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    /// Free conversions go to the earliest writes that have rows to convert, also if their append
+    /// has completed since their submission. Such a write is not ready before its conversion ends.
+    #[tokio::test]
+    async fn test_completed_append_starts_a_conversion() {
+        let engine_bytes = Arc::new(AtomicUsize::new(0));
+        let batches = IntGauge::new("test_undecided_batches", "test").unwrap();
+        let mut writes = InFlightWrites::new(7, engine_bytes.clone(), batches);
+        let [converting, completed, waiting] = [1, 2, 3].map(|number| RegionId::new(1, number));
+        let version_control = Arc::new(VersionControlBuilder::new().build());
+        let [mut converting_barrier, mut completed_barrier] =
+            [converting, completed].map(|region_id| {
+                crate::region_write_ctx::test_hooks::arm_conversion_barrier(
+                    region_id,
+                    version_control.clone(),
+                )
+            });
+        let mut tickets = Vec::new();
+        for region_id in [converting; MAX_CONVERSIONS]
+            .into_iter()
+            .chain([completed, waiting, waiting, waiting])
+        {
+            // The last write but one has nothing to convert.
+            let provider = if tickets.len() == MAX_CONVERSIONS + 2 {
+                Provider::raft_engine_provider(region_id.as_u64())
+            } else {
+                Provider::object_store_provider(region_id, "wal".to_string())
+            };
+            let (ctx, _) =
+                new_region_ctx_with_provider(region_id, &version_control, provider, false);
+            let (ticket, pending) = oneshot::channel();
+            if tickets.len() == MAX_CONVERSIONS + 3 {
+                // The append of the last write completes before its submission returns.
+                assert!(ticket.send(Ok(AppendBatchResponse::default())).is_ok());
+            } else {
+                tickets.push(ticket);
+            }
+            writes.push_back(
+                HashMap::from([(region_id, ctx)]),
+                Some(Box::pin(async move { pending.await.unwrap() })),
+                Instant::now(),
+                Charge::new(Vec::new(), engine_bytes.clone()),
+            );
+        }
+
+        let states = |writes: &InFlightWrites| {
+            let state = |write: &InFlightWrite| match write.conversion {
+                Conversion::Undecided => 'u',
+                Conversion::Running(_) => 'r',
+                Conversion::Settled => 's',
+            };
+            writes.queue.iter().map(state).collect::<String>()
+        };
+        for ticket in tickets.drain(..=MAX_CONVERSIONS) {
+            assert!(ticket.send(Ok(AppendBatchResponse::default())).is_ok());
+        }
+        writes.start_conversions();
+        assert_eq!("rrrruuus", states(&writes));
+
+        converting_barrier.release();
+        wait_conversions(&writes, MAX_CONVERSIONS).await;
+        writes.start_conversions();
+        assert_eq!("rrrrrrss", states(&writes));
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            completed_barrier.wait_until_reached(),
+        )
+        .await
+        .expect("no conversion started");
+        let mut ready = Vec::new();
+        writes.take_ready(&mut ready);
+        assert_eq!(MAX_CONVERSIONS, ready.len());
+
+        completed_barrier.release();
+        wait_conversions(&writes, 1).await;
+        writes.take_ready(&mut ready);
+        assert_eq!(MAX_CONVERSIONS + 1, ready.len());
+
+        for ticket in tickets {
+            assert!(ticket.send(Ok(AppendBatchResponse::default())).is_ok());
+        }
+        while !writes.is_empty() {
+            let result = tokio::time::timeout(Duration::from_secs(10), writes.wait_front())
+                .await
+                .unwrap();
+            ready.push((writes.queue.pop_front().unwrap(), result));
+        }
+        assert!(
+            ready
+                .iter()
+                .all(|(_, result)| matches!(result, Some(Ok(_))))
+        );
+    }
+
+    /// Waits until the conversions of the first `n` writes have ended.
+    async fn wait_conversions(writes: &InFlightWrites, n: usize) {
+        let is_finished = |write: &InFlightWrite| matches!(&write.conversion, Conversion::Running(conversion) if conversion.is_finished());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !writes.queue.iter().take(n).all(is_finished) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn check_wal_failure(
+        region_ctxs: HashMap<RegionId, RegionWriteCtx>,
+        rx: oneshot::Receiver<Result<AffectedRows>>,
+        version_control: crate::region::version::VersionControlRef,
+    ) {
+        // All contexts are consumed and waiters are notified with the error
+        // of the log store.
         assert!(region_ctxs.is_empty());
-        assert!(rx.await.unwrap().is_err());
+        check_wal_error(rx).await;
         let current = version_control.current();
         assert_eq!(current.last_sequence, 1);
         assert_eq!(current.committed_sequence, 0);
         assert_eq!(current.last_entry_id, 0);
         assert_eq!(current.version.flushed_sequence, 0);
         assert_eq!(current.version.flushed_entry_id, 0);
+    }
+
+    /// Checks that the waiter gets the error of the log store.
+    async fn check_wal_error(rx: oneshot::Receiver<Result<AffectedRows>>) {
+        let error = rx.await.unwrap().unwrap_err();
+        let crate::error::Error::WriteGroup { source, .. } = &error else {
+            panic!("unexpected error: {error:?}");
+        };
+        let crate::error::Error::WriteWal { source, .. } = source.as_ref() else {
+            panic!("unexpected error: {source:?}");
+        };
+        assert!(
+            matches!(
+                source.as_any().downcast_ref::<LogStoreError>(),
+                Some(LogStoreError::IllegalState { .. })
+            ),
+            "unexpected error: {source:?}"
+        );
     }
 }

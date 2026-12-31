@@ -17,61 +17,24 @@ use std::sync::Arc;
 
 use arrow::array::ArrayRef;
 use arrow_schema::{ArrowError, DataType};
-use chrono::{DateTime, Utc};
-use datafusion::common::alias::AliasGenerator;
-use datafusion::config::ConfigOptions;
 use datafusion::error::Result as DfResult;
 use datafusion_common::Column;
 use datafusion_common::tree_node::{Transformed, TreeNode as _, TreeNodeRewriter};
 use datafusion_expr::expr::Alias;
 use datafusion_expr::{Expr, Extension, LogicalPlan};
 use datafusion_optimizer::simplify_expressions::SimplifyExpressions;
-use datafusion_optimizer::{OptimizerConfig, OptimizerRule as _};
+use datafusion_optimizer::{OptimizerContext, OptimizerRule as _};
 
 use crate::dist_plan::merge_sort::MergeSortLogicalPlan;
-use crate::plan::ExtractExpr as _;
-
-/// The `ConstEvaluator` in `SimplifyExpressions` might evaluate some UDFs early in the
-/// planning stage, by executing them directly. For example, the `database()` function.
-/// So the `ConfigOptions` here (which is set from the session context) should be present
-/// in the UDF's `ScalarFunctionArgs`. However, the default implementation in DataFusion
-/// seems to lost track on it: the `ConfigOptions` is recreated with its default values again.
-/// So we create a custom `OptimizerConfig` with the desired `ConfigOptions`
-/// to walk around the issue.
-/// TODO(LFC): Maybe use DataFusion's `OptimizerContext` again
-///   once https://github.com/apache/datafusion/pull/17742 is merged.
-pub(crate) struct PatchOptimizerContext {
-    pub(crate) inner: datafusion_optimizer::OptimizerContext,
-    pub(crate) config: Arc<ConfigOptions>,
-    /// Override for `query_execution_start_time()` — used during scheduled Flow
-    /// evaluation so that `SimplifyExpressions` does not constant-fold `now()`
-    /// into wall-clock literals.  When `None`, falls back to the inner context.
-    pub(crate) scheduled_time: Option<DateTime<Utc>>,
-}
-
-impl OptimizerConfig for PatchOptimizerContext {
-    fn query_execution_start_time(&self) -> Option<DateTime<Utc>> {
-        self.scheduled_time
-            .or_else(|| self.inner.query_execution_start_time())
-    }
-
-    fn alias_generator(&self) -> &Arc<AliasGenerator> {
-        self.inner.alias_generator()
-    }
-
-    fn options(&self) -> Arc<ConfigOptions> {
-        self.config.clone()
-    }
-}
 
 /// Simplify all expressions recursively in the plan tree
 /// which keeping the output schema unchanged
 pub(crate) struct PlanTreeExpressionSimplifier {
-    optimizer_context: PatchOptimizerContext,
+    optimizer_context: OptimizerContext,
 }
 
 impl PlanTreeExpressionSimplifier {
-    pub fn new(optimizer_context: PatchOptimizerContext) -> Self {
+    pub fn new(optimizer_context: OptimizerContext) -> Self {
         Self { optimizer_context }
     }
 }
@@ -90,6 +53,7 @@ impl TreeNodeRewriter for PlanTreeExpressionSimplifier {
 pub fn patch_batch_timezone(
     expected_schema: arrow_schema::SchemaRef,
     mut columns: Vec<ArrayRef>,
+    num_rows: usize,
 ) -> Result<arrow::record_batch::RecordBatch, ArrowError> {
     for (expected_field, column) in expected_schema.fields().iter().zip(&mut columns) {
         let expected_type = expected_field.data_type();
@@ -103,7 +67,11 @@ pub fn patch_batch_timezone(
             *column = arrow::compute::cast(column, expected_type)?;
         }
     }
-    arrow::record_batch::RecordBatch::try_new(expected_schema, columns)
+    arrow::record_batch::RecordBatch::try_new_with_options(
+        expected_schema,
+        columns,
+        &arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(num_rows)),
+    )
 }
 
 fn rewrite_column(
@@ -148,7 +116,7 @@ pub fn rewrite_merge_sort_exprs(
             "PlanRewriter: expand: merge sort stage has no input: {merge_sort}"
         ))
     })?;
-    let sort_exprs = merge_sort.expressions_consider_join();
+    let sort_exprs = merge_sort.expressions();
     let column_refs = sort_exprs
         .iter()
         .flat_map(|e| e.column_refs().into_iter().cloned())
@@ -278,82 +246,59 @@ fn get_alias_layer_from_node(node: &LogicalPlan) -> DfResult<AliasLayer> {
             }
             Ok(layer)
         }
-        LogicalPlan::TableScan(scan) => {
-            let columns = scan.projected_schema.columns();
-            let mut layer = AliasLayer::default();
-            for col in columns {
-                layer.insert_alias(col.clone(), [col.clone()].into());
-            }
-            Ok(layer)
-        }
         _ => {
-            let input_schema = node
-                .inputs()
-                .first()
-                .ok_or_else(|| {
-                    datafusion::error::DataFusionError::Internal(format!(
-                        "only accept plan with at most one child, found: {}",
-                        node
-                    ))
-                })?
-                .schema();
+            // The caller only passes the single-input nodes on the path to the aliased node.
+            let [input] = node.inputs()[..] else {
+                return Err(datafusion::error::DataFusionError::Internal(format!(
+                    "alias tracking expects a plan with one child, found: {node}"
+                )));
+            };
+            let input_schema = input.schema();
             let output_schema = node.schema();
-            // only accept at most one child plan, and if not one of the above nodes,
-            // also shouldn't modify the schema or else alias scope tracker can't support them
-            if node.inputs().len() > 1 {
-                Err(datafusion::error::DataFusionError::Internal(format!(
-                    "only accept plan with at most one child, found: {}",
-                    node
-                )))
-            } else if node.inputs().len() == 1 {
-                if input_schema != output_schema {
-                    let input_columns = input_schema.columns();
-                    let all_input_is_in_output = input_columns
-                        .iter()
-                        .all(|c| output_schema.is_column_from_schema(c));
-                    if all_input_is_in_output {
-                        // all input is in output, so it's just adding some columns, we can do identity mapping for input columns
-                        let mut layer = AliasLayer::default();
-                        for col in input_columns {
-                            layer.insert_alias(col.clone(), [col.clone()].into());
-                        }
-                        Ok(layer)
-                    } else {
-                        // otherwise use the intersection of input and output
-                        // TODO(discord9): maybe just make this case unsupported for now?
-                        common_telemetry::debug!(
-                            "Might be unsupported plan for alias tracking, track alias anyway: {}",
-                            node
-                        );
-                        let input_columns = input_schema.columns();
-                        let output_columns =
-                            output_schema.columns().into_iter().collect::<HashSet<_>>();
-                        let common_columns: HashSet<Column> = input_columns
-                            .iter()
-                            .filter(|c| output_columns.contains(c))
-                            .cloned()
-                            .collect();
-
-                        let mut layer = AliasLayer::default();
-                        for col in &common_columns {
-                            layer.insert_alias(col.clone(), [col.clone()].into());
-                        }
-                        Ok(layer)
-                    }
-                } else {
-                    // identity mapping
+            // If not one of the above nodes, the node shouldn't modify the schema or else alias
+            // scope tracker can't support it.
+            if input_schema != output_schema {
+                let input_columns = input_schema.columns();
+                let all_input_is_in_output = input_columns
+                    .iter()
+                    .all(|c| output_schema.is_column_from_schema(c));
+                if all_input_is_in_output {
+                    // all input is in output, so it's just adding some columns, we can do identity
+                    // mapping for input columns
                     let mut layer = AliasLayer::default();
-                    for col in output_schema.columns() {
+                    for col in input_columns {
+                        layer.insert_alias(col.clone(), [col.clone()].into());
+                    }
+                    Ok(layer)
+                } else {
+                    // otherwise use the intersection of input and output
+                    // TODO(discord9): maybe just make this case unsupported for now?
+                    common_telemetry::debug!(
+                        "Might be unsupported plan for alias tracking, track alias anyway: {}",
+                        node
+                    );
+                    let input_columns = input_schema.columns();
+                    let output_columns =
+                        output_schema.columns().into_iter().collect::<HashSet<_>>();
+                    let common_columns: HashSet<Column> = input_columns
+                        .iter()
+                        .filter(|c| output_columns.contains(c))
+                        .cloned()
+                        .collect();
+
+                    let mut layer = AliasLayer::default();
+                    for col in &common_columns {
                         layer.insert_alias(col.clone(), [col.clone()].into());
                     }
                     Ok(layer)
                 }
             } else {
-                // unknown plan with no input, error msg
-                Err(datafusion::error::DataFusionError::Internal(format!(
-                    "Unsupported plan with no input: {}",
-                    node
-                )))
+                // identity mapping
+                let mut layer = AliasLayer::default();
+                for col in output_schema.columns() {
+                    layer.insert_alias(col.clone(), [col.clone()].into());
+                }
+                Ok(layer)
             }
         }
     }

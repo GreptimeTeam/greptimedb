@@ -6,7 +6,7 @@ license.workspace = true
 
 [features]
 default = []
-test = ["common-test-util", "rstest", "rstest_reuse", "rskafka"]
+test = ["common-test-util", "dotenv", "object-store/testing", "rstest_reuse", "rskafka"]
 testing = ["test"]
 test-shared-fs-region-migration = []
 enterprise = ["datatypes/enterprise", "store-api/enterprise"]
@@ -31,7 +31,6 @@ common-base.workspace = true
 common-cache.workspace = true
 common-datasource.workspace = true
 common-error.workspace = true
-common-function.workspace = true
 common-grpc.workspace = true
 common-macro.workspace = true
 common-memory-manager.workspace = true
@@ -52,10 +51,11 @@ datafusion-common.workspace = true
 datafusion-expr.workspace = true
 datatypes.workspace = true
 derive_more.workspace = true
-dotenv.workspace = true
+dotenv = { workspace = true, optional = true }
 either.workspace = true
 futures.workspace = true
 greptime-proto.workspace = true
+hashbrown.workspace = true
 humantime.workspace = true
 humantime-serde.workspace = true
 index.workspace = true
@@ -65,7 +65,7 @@ lazy_static = "1.4"
 log-store = { workspace = true }
 mito-codec.workspace = true
 moka = { workspace = true, features = ["sync", "future"] }
-object-store = { workspace = true, features = ["testing"] }
+object-store.workspace = true
 parquet = { workspace = true, features = ["async", "variant_experimental"] }
 partition.workspace = true
 pin-project.workspace = true
@@ -75,11 +75,11 @@ puffin.workspace = true
 rand.workspace = true
 rayon = "1.10"
 regex.workspace = true
+roaring.workspace = true
 rskafka = { workspace = true, optional = true }
-rstest = { workspace = true, optional = true }
 rstest_reuse = { workspace = true, optional = true }
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 serde_with.workspace = true
 smallvec.workspace = true
 snafu.workspace = true
@@ -90,6 +90,7 @@ tokio.workspace = true
 tokio-stream.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
+twox-hash.workspace = true
 uuid.workspace = true
 winner_tree.workspace = true
 zstd.workspace = true
@@ -102,10 +103,11 @@ criterion = { workspace = true, features = ["async", "async_tokio"] }
 dotenv.workspace = true
 log-store = { workspace = true, features = ["testing"] }
 mito-codec = { workspace = true, features = ["testing"] }
-object-store = { workspace = true, features = ["services-memory"] }
+object-store = { workspace = true, features = ["services-memory", "testing"] }
 rskafka.workspace = true
 rstest.workspace = true
 rstest_reuse.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 toml.workspace = true
 
 [[bench]]

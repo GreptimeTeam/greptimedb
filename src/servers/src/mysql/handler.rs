@@ -16,11 +16,9 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
 
 use ::auth::{BEARER_TOKEN_USER, Identity, MysqlAuthMethod, Password, UserProviderRef};
 use async_trait::async_trait;
-use chrono::{NaiveDate, NaiveDateTime};
 use common_catalog::parse_optional_catalog_and_schema_from_db_string;
 use common_error::ext::ErrorExt;
 use common_frontend::metrics;
@@ -35,7 +33,7 @@ use itertools::Itertools;
 use mysql_common::Value as MysqlValue;
 use opensrv_mysql::{
     AsyncMysqlShim, Column, ErrorKind, InitWriter, ParamParser, ParamValue, QueryResultWriter,
-    StatementMetaWriter, ValueInner,
+    StatementMetaWriter, ValueInner, to_naive_datetime,
 };
 use parking_lot::RwLock;
 use query::planner::DfLogicalPlanner;
@@ -50,14 +48,14 @@ use sql::statements::statement::Statement;
 use tokio::io::AsyncWrite;
 
 use crate::SqlPlan;
-use crate::error::{
-    self, DataFrameSnafu, InferParameterTypesSnafu, InvalidPrepareStatementSnafu, Result,
-};
 use crate::metrics::METRIC_AUTH_FAILURE;
 use crate::mysql::helper::{self, format_placeholder, transform_placeholders_with_count};
 use crate::mysql::writer;
 use crate::mysql::writer::{create_mysql_column, handle_err};
 use crate::query_handler::sql::ServerSqlQueryHandlerRef;
+use servers_api::error::{
+    self, DataFrameSnafu, InferParameterTypesSnafu, InvalidPrepareStatementSnafu, Result,
+};
 
 /// Parameters for the prepared statement
 enum Params<'a> {
@@ -286,13 +284,7 @@ impl MysqlInstanceShim {
         let is_update = prepared_stmts.contains_key(&stmt_key);
 
         if !is_update && prepared_stmts.len() >= max_capacity {
-            return error::InternalSnafu {
-                err_msg: format!(
-                    "Prepared statement cache is full, max capacity: {}",
-                    max_capacity
-                ),
-            }
-            .fail();
+            return error::PreparedStatementCacheFullSnafu { max_capacity }.fail();
         }
 
         let _ = prepared_stmts.insert(stmt_key, plan);
@@ -350,27 +342,20 @@ impl MysqlInstanceShim {
             (dummy_params(param_num)?, false)
         };
 
-        let columns =
-            plan.as_ref()
-                .map(|plan| {
-                    let schema: Schema = plan.schema().clone().try_into().map_err(
-                        |e: datatypes::error::Error| {
-                            error::InternalSnafu {
-                                err_msg: e.to_string(),
-                            }
-                            .build()
-                        },
-                    )?;
-                    schema
-                        .column_schemas()
-                        .iter()
-                        .map(|column_schema| {
-                            create_mysql_column(&column_schema.data_type, &column_schema.name)
-                        })
-                        .collect::<Result<Vec<_>>>()
-                })
-                .transpose()?
-                .unwrap_or_default();
+        let columns = plan
+            .as_ref()
+            .map(|plan| {
+                let schema: Schema = plan.schema().clone().try_into()?;
+                schema
+                    .column_schemas()
+                    .iter()
+                    .map(|column_schema| {
+                        create_mysql_column(&column_schema.data_type, &column_schema.name)
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })
+            .transpose()?
+            .unwrap_or_default();
 
         match plan {
             Some(plan) if can_cache_as_plan => {
@@ -414,12 +399,7 @@ impl MysqlInstanceShim {
                     .map(|(k, v)| (k, v.map(|v| ConcreteDataType::from_arrow_type(&v))))
                     .collect::<HashMap<_, _>>();
 
-                if params.len() != param_types.len() {
-                    return error::InternalSnafu {
-                        err_msg: "Prepare statement params number mismatch".to_string(),
-                    }
-                    .fail();
-                }
+                check_parameter_count(param_types.len(), params.len())?;
 
                 let timezone = query_ctx.timezone();
                 let replaced_plan = match params {
@@ -444,9 +424,10 @@ impl MysqlInstanceShim {
             SqlPlan::Shortcut(query) => self.do_query(&query, query_ctx.clone()).await,
             SqlPlan::Statement(stmt, query) => {
                 let param_strs = match params {
-                    Params::ProtocolParams(params) => {
-                        params.iter().map(convert_param_value_to_string).collect()
-                    }
+                    Params::ProtocolParams(params) => params
+                        .iter()
+                        .map(convert_param_value_to_string)
+                        .collect::<Result<_>>()?,
                     Params::CliParams(params) => params.iter().map(|x| x.to_string()).collect(),
                 };
                 debug!(
@@ -456,9 +437,6 @@ impl MysqlInstanceShim {
                 let query = replace_params(param_strs, stmt, query)?;
                 debug!("Mysql execute replaced query: {}", query);
                 self.do_query(&query, query_ctx.clone()).await
-            }
-            _ => {
-                return error::PrepareStatementNotFoundSnafu { name: stmt_key }.fail();
             }
         };
 
@@ -691,11 +669,7 @@ impl<W: AsyncWrite + Send + Sync + Unpin> AsyncMysqlShim<W> for MysqlInstanceShi
                             return Ok(());
                         }
                         Err(e) => {
-                            let kind = if writer::is_no_database_selected(&e) {
-                                ErrorKind::ER_NO_DB_ERROR
-                            } else {
-                                ErrorKind::ER_SP_BADSTATEMENT
-                            };
+                            let kind = writer::map_text_prepare_error_kind(&e);
                             writer.error(kind, e.output_msg().as_bytes()).await?;
                             return Ok(());
                         }
@@ -827,8 +801,8 @@ impl<W: AsyncWrite + Send + Sync + Unpin> AsyncMysqlShim<W> for MysqlInstanceShi
     }
 }
 
-fn convert_param_value_to_string(param: &ParamValue) -> String {
-    match param.value.into_inner() {
+fn convert_param_value_to_string(param: &ParamValue) -> Result<String> {
+    Ok(match param.value.into_inner() {
         ValueInner::Int(u) => u.to_string(),
         ValueInner::UInt(u) => u.to_string(),
         ValueInner::Double(u) => u.to_string(),
@@ -838,24 +812,33 @@ fn convert_param_value_to_string(param: &ParamValue) -> String {
         // if NO_BACKSLASH_ESCAPES is supported in this path later, wire the
         // session SQL mode here.
         ValueInner::Bytes(b) => MysqlValue::Bytes(b.to_vec()).as_sql(false),
-        ValueInner::Date(_) => format!("'{}'", NaiveDate::from(param.value)),
-        ValueInner::Datetime(_) => format!("'{}'", NaiveDateTime::from(param.value)),
-        ValueInner::Time(_) => format_duration(Duration::from(param.value)),
-    }
+        ValueInner::Date(b) => format!("'{}'", helper::date_param(b)?),
+        ValueInner::Datetime(_) => {
+            let datetime = to_naive_datetime(param.value).map_err(|e| {
+                error::MysqlValueConversionSnafu {
+                    err_msg: e.to_string(),
+                }
+                .build()
+            })?;
+            format!("'{datetime}'")
+        }
+        ValueInner::Time(b) => format_time_param(b)?,
+    })
+}
+
+fn check_parameter_count(expected: usize, actual: usize) -> Result<()> {
+    ensure!(
+        expected == actual,
+        InvalidPrepareStatementSnafu {
+            err_msg: format!("Expected {expected} parameters but got {actual}"),
+        }
+    );
+    Ok(())
 }
 
 fn replace_params(params: Vec<String>, stmt: Statement, mut query: String) -> Result<String> {
     let spans = helper::placeholder_spans(stmt);
-    ensure!(
-        spans.len() == params.len(),
-        error::InternalSnafu {
-            err_msg: format!(
-                "Prepared statement expected {} parameters but got {}",
-                spans.len(),
-                params.len()
-            )
-        }
-    );
+    check_parameter_count(spans.len(), params.len())?;
 
     let mut replacements = Vec::with_capacity(spans.len());
     for span in spans {
@@ -962,11 +945,23 @@ fn location_to_byte_offset(query: &str, line: u64, column: u64) -> Option<usize>
     (current_line == line && current_column == column).then_some(query.len())
 }
 
-fn format_duration(duration: Duration) -> String {
-    let seconds = duration.as_secs() % 60;
-    let minutes = (duration.as_secs() / 60) % 60;
-    let hours = (duration.as_secs() / 60) / 60;
-    format!("'{}:{}:{}'", hours, minutes, seconds)
+/// Formats a TIME parameter as a `'[-]HH:MM:SS[.ffffff]'` literal, folding days into hours.
+fn format_time_param(bytes: &[u8]) -> Result<String> {
+    let micros = helper::time_param_micros(bytes)?;
+    let sign = if micros < 0 { "-" } else { "" };
+    let micros = micros.unsigned_abs();
+    let (seconds, fraction) = (micros / 1_000_000, micros % 1_000_000);
+    let hms = format!(
+        "{sign}{:02}:{:02}:{:02}",
+        seconds / 3600,
+        seconds / 60 % 60,
+        seconds % 60
+    );
+    Ok(if fraction == 0 {
+        format!("'{hms}'")
+    } else {
+        format!("'{hms}.{fraction:06}'")
+    })
 }
 
 fn replace_params_with_values(
@@ -1092,6 +1087,7 @@ mod tests {
 
     use async_trait::async_trait;
     use auth::UserProvider;
+    use common_error::status_code::StatusCode;
     use common_query::Output;
     use datafusion_expr::LogicalPlan;
     use query::parser::PromQuery;
@@ -1249,6 +1245,63 @@ mod tests {
     }
 
     #[test]
+    fn test_format_time_param() {
+        let cases: [(&[u8], &str); 4] = [
+            (&[], "'00:00:00'"),
+            (&[0, 0, 0, 0, 0, 0, 0, 1], "'00:00:01'"),
+            (
+                &[0, 1, 0, 0, 0, 2, 3, 4, 0x20, 0xa1, 0x07, 0],
+                "'26:03:04.500000'",
+            ),
+            (
+                &[1, 1, 0, 0, 0, 2, 3, 4, 0x01, 0, 0, 0],
+                "'-26:03:04.000001'",
+            ),
+        ];
+        for (bytes, expected) in cases {
+            assert_eq!(expected, format_time_param(bytes).unwrap(), "{bytes:?}");
+        }
+        assert!(format_time_param(&[0; 5]).is_err());
+    }
+
+    #[test]
+    fn test_prepared_statement_cache_limit_allows_replacement() {
+        let mut shim = create_shim();
+        shim.prepared_stmt_cache_size = 1;
+        let plan = || SqlPlan::Shortcut("SELECT 1".into());
+        shim.save_plan(plan(), "stmt".into()).unwrap();
+        shim.save_plan(plan(), "stmt".into()).unwrap();
+        let err = shim.save_plan(plan(), "other".into()).unwrap_err();
+        assert_eq!(
+            writer::map_text_prepare_error_kind(&err),
+            ErrorKind::ER_OUT_OF_RESOURCES
+        );
+        assert_eq!(err.status_code(), StatusCode::RuntimeResourcesExhausted);
+        assert_eq!(
+            err.output_msg(),
+            "Prepared statement cache is full, max capacity: 1"
+        );
+    }
+
+    #[test]
+    fn test_text_prepare_error_kind() {
+        let no_db = error::Error::DescribeStatement {
+            source: common_error::ext::BoxedError::new(
+                session::SessionError::NoDatabaseSelected {},
+            ),
+        };
+        assert_eq!(
+            writer::map_text_prepare_error_kind(&no_db),
+            ErrorKind::ER_NO_DB_ERROR
+        );
+        let invalid = check_parameter_count(1, 2).unwrap_err();
+        assert_eq!(
+            writer::map_text_prepare_error_kind(&invalid),
+            ErrorKind::ER_SP_BADSTATEMENT
+        );
+    }
+
+    #[test]
     fn test_prepared_statement_cache_metrics() {
         use common_frontend::metrics::{CACHE_HIT, CACHE_MISS};
 
@@ -1296,6 +1349,16 @@ mod tests {
         let params = prepared_params(&param_types, 3).unwrap();
         assert_eq!(params.len(), 2);
         assert!(!all_params_have_types(&param_types, 3));
+    }
+
+    #[test]
+    fn test_prepared_statement_parameter_count() {
+        let query = "SELECT ?";
+        for params in [vec![], vec!["1".to_string(), "2".to_string()]] {
+            let stmt = statement_with_transformed_placeholders(query);
+            let error = replace_params(params, stmt, query.to_string()).unwrap_err();
+            assert_eq!(error.status_code(), StatusCode::InvalidArguments);
+        }
     }
 
     #[test]

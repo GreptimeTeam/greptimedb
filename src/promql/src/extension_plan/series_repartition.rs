@@ -114,7 +114,6 @@
 //! partition can still claim its queue; the execution going away as a whole, which no later `execute`
 //! can reach, is the other point at which everything is released.
 
-use std::any::Any;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::{self, Formatter};
@@ -125,7 +124,8 @@ use std::task::{Context, Poll, ready};
 
 use common_error::ext::BoxedError;
 use common_query::series_frame::{
-    PendingBatching, SendableEvaluatedSeriesStream, pack_evaluated_series, pack_raw_series_with,
+    BufferedFrameStream, PendingBatching, SendableEvaluatedSeriesStream,
+    pack_evaluated_series_with, pack_raw_series_with_buffered,
     raw_series_frame_schema_with_ordering, series_frame_ordering, unpack_evaluated_series,
     unpack_raw_series,
 };
@@ -146,6 +146,7 @@ use datatypes::series::frame::{
     FrameContent, FrameLabelMode, LabelDecodeSpec, SeriesFrameDeclaration, SeriesFrameDecoder,
 };
 use datatypes::series::raw::RawSeriesChunk;
+use datatypes::series::raw::SeriesIdentity;
 use datatypes::series::samples::{Series, SeriesSchema};
 use datatypes::series::{SeriesLabels, SeriesOrdering};
 use futures::{Stream, StreamExt};
@@ -215,7 +216,8 @@ pub enum IdentityCompletion {
 /// cannot disagree about it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum InputRead {
-    /// The consumer reads frames: the child is executed and its frames are decoded here.
+    /// The consumer reads frames: an evaluated or raw child that can hand its chunks over is read
+    /// that way, and every other child is executed and its frames are decoded here.
     Frames,
     /// The consumer reads chunks: the child is asked for its chunks when it can hand them over, and
     /// decoded here only when it cannot.
@@ -249,14 +251,22 @@ fn routed_input(
     partition: usize,
     context: &Arc<TaskContext>,
 ) -> DataFusionResult<RoutedInput> {
-    if let Some(plan) = hand_over {
+    let chunks = match hand_over {
+        Some(plan) => Some(plan.execute_series(partition, Arc::clone(context))?),
+        None if content == FrameContent::Raw => {
+            crate::extension_plan::raw_series_source::typed_scan_chunks(
+                input.as_ref(),
+                partition,
+                context,
+            )?
+        }
+        None => None,
+    };
+    if let Some(chunks) = chunks {
         // A handed-over stream is checked against the order its own plan declares, exactly as a
         // decoded frame is: this node narrows what it publishes, but the child's promise is what its
         // chunks were produced under, and a chain that breaks it has to be refused here too.
-        let chunks = checked_series_stream(
-            plan.execute_series(partition, Arc::clone(context))?,
-            declared_ordering,
-        );
+        let chunks = checked_series_stream(chunks, declared_ordering);
         return Ok(match content {
             FrameContent::Evaluated => {
                 RoutedInput::Evaluated(Box::pin(HeldSeriesCharges::evaluated(chunks)))
@@ -611,7 +621,10 @@ impl SeriesRepartitionExec {
                 .map_err(|error| DataFusionError::Plan(error.to_string()))?,
             )
         };
-        if rebuilt_input.is_some_and(|rebuilt| rebuilt != input.schema()) {
+        let encoding =
+            datatypes::series::frame::SeriesIdentityEncoding::from_schema(&input.schema());
+        let declared = encoding.declare(declared);
+        if rebuilt_input.is_some_and(|rebuilt| encoding.declare(rebuilt) != input.schema()) {
             return Err(DataFusionError::Plan(
                 "SeriesRepartition input frame carries a schema this node cannot re-declare"
                     .to_string(),
@@ -880,15 +893,31 @@ impl ExecutionPlan for SeriesRepartitionExec {
         }
         let inner = self.partition_stream(receiver, lease, &context);
         let handoff = Arc::clone(&inner.handoff);
-        let output: SendableRecordBatchStream = match self.content {
-            FrameContent::Evaluated => pack_evaluated_series(
-                Box::pin(EvaluatedOutputStream {
-                    inner: Some(Box::pin(inner)),
-                }),
-                Arc::clone(&self.series_schema),
-            )?,
+        let inner: Pin<Box<dyn BufferedFrameStream>> = match self.content {
+            FrameContent::Evaluated => {
+                // Only the single final output of a complete-disjoint evaluated read may hold a
+                // partially filled batch across a pending period.
+                let deadline_batching = self.identity_completion
+                    == IdentityCompletion::CompleteDisjoint
+                    && self.outputs() == 1;
+                let packed = pack_evaluated_series_with(
+                    Box::pin(EvaluatedOutputStream {
+                        inner: Some(Box::pin(inner)),
+                    }),
+                    Arc::clone(&self.series_schema),
+                    if deadline_batching {
+                        PendingBatching::Deadline
+                    } else {
+                        PendingBatching::Immediate
+                    },
+                )?;
+                Box::pin(packed)
+            }
             FrameContent::Raw => {
                 let raw = RawOutputStream {
+                    identity: datatypes::series::frame::SeriesIdentityEncoding::from_schema(
+                        &self.input.schema(),
+                    ),
                     inner: Some(Box::pin(inner)),
                     schema: Arc::clone(&self.series_schema),
                     ordering: if self.ordering == SeriesOrdering::Interleaved {
@@ -900,13 +929,15 @@ impl ExecutionPlan for SeriesRepartitionExec {
                 // Repartition runs inside the query engine's DataFusion execution, whose runtimes
                 // enable the time driver, so the packer may hold a partially filled batch across a
                 // pending period.
-                pack_raw_series_with(Box::pin(raw), PendingBatching::Deadline)?
+                let packed =
+                    pack_raw_series_with_buffered(Box::pin(raw), PendingBatching::Deadline)?;
+                Box::pin(packed)
             }
             FrameContent::AggregateState => unreachable!("aggregate state output handled above"),
         };
-        let schema = output.schema();
+        let schema = inner.schema();
         let output = Box::pin(PackedHandoffStream {
-            inner: Some(output),
+            inner: Some(inner),
             schema,
             handoff,
         });
@@ -915,10 +946,6 @@ impl ExecutionPlan for SeriesRepartitionExec {
 }
 
 impl SeriesExecutionPlan for SeriesRepartitionExec {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     /// One owner's publications, as the chunks they are.
     ///
     /// This is [`ExecutionPlan::execute`] without the encode: the same claim of the same output of
@@ -1243,9 +1270,13 @@ impl SharedExecution {
         // of it has to be held to.
         let declared_ordering = series_frame_ordering(input.schema().as_ref())?;
         let partitions = input.properties().partitioning.partition_count();
-        // Raw frames can be packed from the merged chunks. Aggregate-state frame
-        // output forwards the child's state batches directly.
-        let hand_over = if read == InputRead::Chunks || content == FrameContent::Raw {
+        // Evaluated and raw publications are both values this node routes and re-declares as
+        // frames, so a child that can hand its chunks over is read that way even when this output
+        // publishes frames. Aggregate-state frame output forwards the child's state batches
+        // directly.
+        let hand_over = if read == InputRead::Chunks
+            || matches!(content, FrameContent::Raw | FrameContent::Evaluated)
+        {
             series_execution_plan(input.as_ref())
         } else {
             None
@@ -2201,7 +2232,7 @@ impl ChainChunk for RawSeriesChunk {
                 })?;
                 Ok(routing.output_labels(labels))
             }
-            _ => Ok(routing.output_key(self.primary_key.as_slice())),
+            _ => Ok(routing.output_key(&self.identity)),
         }
     }
 
@@ -2501,6 +2532,7 @@ impl Stream for EvaluatedOutputStream {
 
 /// Turns an owner's raw publications into the raw frame stream the packer consumes.
 struct RawOutputStream {
+    identity: datatypes::series::frame::SeriesIdentityEncoding,
     inner: Option<Pin<Box<RepartitionStream>>>,
     schema: Arc<SeriesSchema>,
     ordering: SeriesOrdering,
@@ -2536,6 +2568,9 @@ impl Stream for RawOutputStream {
 }
 
 impl RawSeriesStream for RawOutputStream {
+    fn identity_encoding(&self) -> datatypes::series::frame::SeriesIdentityEncoding {
+        self.identity
+    }
     fn schema(&self) -> &Arc<SeriesSchema> {
         &self.schema
     }
@@ -2560,7 +2595,7 @@ impl RawSeriesStream for RawOutputStream {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum OwnerKey {
     Evaluated(ExactIdentity),
-    Raw(Vec<u8>),
+    Raw(SeriesIdentity),
     /// The Prometheus label set every stored series of one [`SeriesRouting::RawLabelSet`] owner
     /// shares.
     RawLabelSet(LabelSet),
@@ -2572,6 +2607,8 @@ impl OwnerKey {
     }
 }
 
+/// Unless routing by label set, send all fragments of a physical series to the same
+/// owner so it can detect disagreements between their labels.
 fn raw_identity(chunk: &RawSeriesChunk, by_label_set: bool) -> DataFusionResult<OwnerKey> {
     if by_label_set {
         let labels = chunk.metric.as_ref().ok_or_else(|| {
@@ -2579,14 +2616,16 @@ fn raw_identity(chunk: &RawSeriesChunk, by_label_set: bool) -> DataFusionResult<
         })?;
         return Ok(OwnerKey::RawLabelSet(label_set(labels)));
     }
-    Ok(OwnerKey::Raw(chunk.primary_key.as_slice().to_vec()))
+    // A frame slice can pin every other key for the lifetime of the owner.
+    Ok(OwnerKey::Raw(match &chunk.identity {
+        SeriesIdentity::PrimaryKey(key) => {
+            SeriesIdentity::PrimaryKey(key.as_slice().to_vec().into())
+        }
+        SeriesIdentity::Metric(id) => SeriesIdentity::Metric(*id),
+    }))
 }
 
-/// The raw identity of one chunk: its complete stored primary key and nothing else.
-///
-/// Labels are deliberately not part of the key. Two pieces of one physical key must always meet in
-/// the same owner so a label disagreement can be rejected there, instead of being split across
-/// owners that would each look consistent on its own.
+/// Charges one chunk for its visible slice. Inline IDs are included in the chunk size.
 fn raw_chunk_slice_bytes(chunk: &RawSeriesChunk) -> DataFusionResult<usize> {
     use datafusion::arrow::array::Array;
 
@@ -2633,7 +2672,7 @@ fn raw_chunk_slice_bytes(chunk: &RawSeriesChunk) -> DataFusionResult<usize> {
         fields_bytes = fields_bytes.saturating_add(field_bytes);
     }
     Ok(std::mem::size_of::<RawSeriesChunk>()
-        .saturating_add(chunk.primary_key.len())
+        .saturating_add(chunk.identity.primary_key().map_or(0, |key| key.len()))
         .saturating_add(metric_bytes)
         .saturating_add(
             chunk
@@ -2653,6 +2692,24 @@ struct PendingGroup {
     metadata: MemoryReservation,
 }
 
+impl PendingGroup {
+    fn push_raw(&mut self, chunk: RawSeriesChunk, charge: MemoryReservation, by_label_set: bool) {
+        // Keep the first labels for a metric ID. Rejecting a chunk here also
+        // releases its reservation without waiting for the group to finish.
+        if !by_label_set
+            && matches!(chunk.identity, SeriesIdentity::Metric(_))
+            && let Some(first) = self.raw_chunks.first()
+            && let (Some(kept), Some(incoming)) = (&first.metric, &chunk.metric)
+            && kept != incoming
+        {
+            crate::metrics::TSID_COLLISION_SAMPLES_DROPPED.inc_by(chunk.time.len() as u64);
+            return;
+        }
+        self.raw_chunks.push(chunk);
+        self.charges.push(charge);
+    }
+}
+
 /// Whether this owner may publish `group` now.
 ///
 /// A key-then-time raw frame promises its keys arrive in order, and this owner publishes in key
@@ -2663,7 +2720,7 @@ struct PendingGroup {
 fn group_ready(
     group: &PendingGroup,
     eof: &[bool],
-    last_key_from: &[Option<Vec<u8>>],
+    last_key_from: &[Option<SeriesIdentity>],
     ordering: SeriesOrdering,
     completion: IdentityCompletion,
     key: &OwnerKey,
@@ -2820,7 +2877,7 @@ struct RepartitionStream {
     by_label_set: bool,
     groups: BTreeMap<OwnerKey, PendingGroup>,
     eof: Vec<bool>,
-    last_key_from: Vec<Option<Vec<u8>>>,
+    last_key_from: Vec<Option<SeriesIdentity>>,
     eof_metadata: Option<MemoryReservation>,
     inputs: usize,
     output: VecDeque<ReadySeries>,
@@ -2846,7 +2903,7 @@ struct Handoff {
 }
 
 struct PackedHandoffStream {
-    inner: Option<SendableRecordBatchStream>,
+    inner: Option<Pin<Box<dyn BufferedFrameStream>>>,
     schema: SchemaRef,
     handoff: Arc<Mutex<Handoff>>,
 }
@@ -2866,12 +2923,20 @@ impl Stream for PackedHandoffStream {
             None => return Poll::Ready(None),
         };
         match &result {
-            Poll::Ready(Some(Ok(_))) | Poll::Pending => {
+            Poll::Ready(Some(Ok(_))) => {
                 let mut handoff = self.handoff.lock().unwrap_or_else(|e| e.into_inner());
-                // A pending packer has exhausted its cursor and its frame builder is empty, so
-                // completed charges no longer retain any payload; `current` may still own the
-                // whole merged series behind a live cursor.
+                // The emitted batch carries every buffered row the completed cursors backed.
                 handoff.completed.clear();
+            }
+            Poll::Pending => {
+                if !self
+                    .inner
+                    .as_ref()
+                    .is_some_and(|stream| stream.has_buffered_rows())
+                {
+                    let mut handoff = self.handoff.lock().unwrap_or_else(|e| e.into_inner());
+                    handoff.completed.clear();
+                }
             }
             Poll::Ready(None) | Poll::Ready(Some(Err(_))) => {
                 drop(self.inner.take());
@@ -2983,24 +3048,13 @@ impl RepartitionStream {
     /// reconstruction needs is charged as it runs and rides with the output until the packer
     /// hands the batch off, like any other owner output.
     fn finish_raw_group(&mut self, group: PendingGroup) -> DataFusionResult<()> {
-        let labels = group
-            .raw_chunks
-            .first()
-            .and_then(|chunk| chunk.metric.clone())
-            .ok_or_else(|| {
-                DataFusionError::Execution("raw identity has no explicit labels".to_string())
-            })?;
-        if group
-            .raw_chunks
-            .iter()
-            .any(|chunk| chunk.metric.as_ref() != Some(&labels))
-        {
-            return Err(DataFusionError::Execution(
-                "raw identity pieces disagree on their explicit labels".to_string(),
-            ));
-        }
         if group.raw_chunks.len() == 1 {
             let mut chunk = group.raw_chunks.into_iter().next().expect("one raw chunk");
+            if chunk.metric.is_none() {
+                return Err(DataFusionError::Execution(
+                    "raw identity has no explicit labels".into(),
+                ));
+            }
             chunk.is_last = true;
             self.output.push_back(ReadySeries {
                 series: ReadyOutput::Raw(chunk),
@@ -3262,7 +3316,7 @@ impl Stream for RepartitionStream {
                                                 .sum::<usize>(),
                                         )
                                 }
-                                OwnerKey::Raw(key) => key.capacity(),
+                                OwnerKey::Raw(key) => key.retained_bytes(),
                                 OwnerKey::RawLabelSet(labels) => labels
                                     .capacity()
                                     .saturating_mul(std::mem::size_of::<(Arc<str>, Arc<str>)>())
@@ -3326,8 +3380,7 @@ impl Stream for RepartitionStream {
                                 }
                                 RoutedChain::Raw(chain) => {
                                     for (chunk, charge) in chain {
-                                        group.raw_chunks.push(chunk);
-                                        group.charges.push(charge);
+                                        group.push_raw(chunk, charge, this.by_label_set);
                                     }
                                 }
                             }
@@ -3437,11 +3490,6 @@ impl Routing {
     }
 
     /// The output a label-carrying chunk belongs on.
-    #[cfg(test)]
-    fn output(&self, metric: &SeriesLabels) -> usize {
-        self.output_labels(metric)
-    }
-
     fn output_labels(&self, metric: &SeriesLabels) -> usize {
         let mut hasher = XxHash64::with_seed(self.seed);
         match &self.policy {
@@ -3466,7 +3514,7 @@ impl Routing {
         (hasher.finish() % self.outputs as u64) as usize
     }
 
-    fn output_key(&self, key: &[u8]) -> usize {
+    fn output_key(&self, key: &(impl Hash + ?Sized)) -> usize {
         let mut hasher = XxHash64::with_seed(self.seed);
         key.hash(&mut hasher);
         (hasher.finish() % self.outputs as u64) as usize

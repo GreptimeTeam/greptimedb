@@ -253,7 +253,9 @@ impl MetaPeerClient {
         let response: PbRangeResponse = client
             .range(request)
             .await
-            .context(error::RangeSnafu)?
+            .with_context(|status| error::RangeSnafu {
+                is_io: match_for_io_error(status).is_some(),
+            })?
             .into_inner();
 
         check_resp_header(&response.header, Context { addr: &leader_addr })?;
@@ -285,7 +287,9 @@ impl MetaPeerClient {
         let response: PbBatchGetResponse = client
             .batch_get(request)
             .await
-            .context(error::BatchGetSnafu)?
+            .with_context(|status| error::BatchGetSnafu {
+                is_io: match_for_io_error(status).is_some(),
+            })?
             .into_inner();
 
         check_resp_header(&response.header, Context { addr: &leader_addr })?;
@@ -345,13 +349,13 @@ fn check_resp_header(header: &Option<ResponseHeader>, ctx: Context) -> Result<()
 }
 
 fn need_retry(error: &error::Error) -> bool {
-    match error {
-        error::Error::IsNotLeader { .. } => true,
-        error::Error::Range { error, .. } | error::Error::BatchGet { error, .. } => {
-            match_for_io_error(error).is_some()
-        }
-        _ => false,
-    }
+    // Decode the peer's status for diagnostics without broadening the retry policy.
+    matches!(
+        error,
+        error::Error::IsNotLeader { .. }
+            | error::Error::Range { is_io: true, .. }
+            | error::Error::BatchGet { is_io: true, .. }
+    )
 }
 
 #[cfg(test)]
@@ -365,13 +369,15 @@ mod tests {
         ErrorCode, MetasrvPeersRequest, MetasrvPeersResponse, RangeRequest as PbRangeRequest,
         RangeResponse as PbRangeResponse, ResponseHeader,
     };
+    use common_error::ext::ErrorExt;
+    use common_error::status_code::StatusCode;
     use common_grpc::channel_manager::ChannelManager;
     use common_meta::datanode::{DatanodeStatKey, DatanodeStatValue, Stat};
     use common_meta::election::{Election, LeaderChangeMessage, LeaderValue, MetasrvNodeInfo};
     use common_meta::kv_backend::KvBackend;
     use common_meta::kv_backend::memory::MemoryKvBackend;
     use common_meta::rpc::KeyValue;
-    use common_meta::rpc::store::RangeRequest;
+    use common_meta::rpc::store::{BatchGetRequest, RangeRequest};
     use hyper_util::rt::TokioIo;
     use tonic::{Request, Response, Status};
     use tower::service_fn;
@@ -431,15 +437,22 @@ mod tests {
             &self,
             _: Request<PbBatchGetRequest>,
         ) -> std::result::Result<Response<PbBatchGetResponse>, Status> {
-            Err(Status::unimplemented("batch_get is not used in this test"))
+            Err(error::IsNotLeaderSnafu {
+                node_addr: "leader:0",
+            }
+            .build()
+            .into())
         }
 
         async fn range(
             &self,
             request: Request<PbRangeRequest>,
         ) -> std::result::Result<Response<PbRangeResponse>, Status> {
-            self.requested_limit
-                .store(request.into_inner().limit, Ordering::Relaxed);
+            let request = request.into_inner();
+            if request.key.is_empty() {
+                return Err(error::ResponseHeaderNotFoundSnafu.build().into());
+            }
+            self.requested_limit.store(request.limit, Ordering::Relaxed);
             Ok(Response::new(PbRangeResponse {
                 header: Some(ResponseHeader::success()),
                 kvs: vec![api::v1::meta::KeyValue {
@@ -460,8 +473,21 @@ mod tests {
         }
     }
 
+    fn follower_client(channel_manager: ChannelManager) -> super::MetaPeerClient {
+        MetaPeerClientBuilder::default()
+            .election(Some(Arc::new(FollowerElection {
+                leader_addr: "leader:0".to_string(),
+            })))
+            .in_memory(Arc::new(MemoryKvBackend::new()))
+            .channel_manager(channel_manager)
+            .max_retry_count(1)
+            .retry_interval_ms(0)
+            .build()
+            .unwrap()
+    }
+
     #[tokio::test]
-    async fn test_follower_range_forwards_limit() {
+    async fn test_follower_forwards_range_limit_and_peer_errors() {
         let requested_limit = Arc::new(AtomicI64::new(0));
         let range_server = RangeServer {
             requested_limit: requested_limit.clone(),
@@ -494,15 +520,7 @@ mod tests {
             )
             .unwrap();
 
-        let follower = MetaPeerClientBuilder::default()
-            .election(Some(Arc::new(FollowerElection {
-                leader_addr: "leader:0".to_string(),
-            })))
-            .in_memory(Arc::new(MemoryKvBackend::new()))
-            .channel_manager(channel_manager)
-            .max_retry_count(1)
-            .build()
-            .unwrap();
+        let follower = follower_client(channel_manager);
 
         let response = follower
             .range(RangeRequest {
@@ -516,6 +534,49 @@ mod tests {
         assert_eq!(1, requested_limit.load(Ordering::Relaxed));
         assert_eq!(1, response.kvs.len());
         assert!(response.more);
+
+        let err = follower
+            .batch_get(BatchGetRequest::default())
+            .await
+            .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::NotLeader);
+        assert!(err.retry_hint().is_retryable());
+        assert!(!super::need_retry(&err));
+
+        let err = follower.range(RangeRequest::default()).await.unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::Internal);
+        assert_eq!(err.output_msg(), "Internal error: 1003");
+        assert!(!err.retry_hint().is_retryable());
+        assert!(!super::need_retry(&err));
+    }
+
+    #[tokio::test]
+    async fn test_follower_handles_io_failure_before_decoding_status() {
+        let channel_manager = ChannelManager::new();
+        channel_manager
+            .reset_with_connector(
+                "leader:0",
+                service_fn(|_| async {
+                    Err::<TokioIo<tokio::io::DuplexStream>, _>(std::io::Error::other(
+                        "connection failed",
+                    ))
+                }),
+            )
+            .unwrap();
+        let follower = follower_client(channel_manager);
+        for error in [
+            follower.range(RangeRequest::default()).await.unwrap_err(),
+            follower
+                .batch_get(BatchGetRequest::default())
+                .await
+                .unwrap_err(),
+        ] {
+            assert!(
+                matches!(error, error::Error::ExceededRetryLimit { .. }),
+                "{error:?}"
+            );
+            assert_eq!(error.status_code(), StatusCode::StorageUnavailable);
+        }
     }
 
     #[test]

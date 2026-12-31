@@ -18,6 +18,7 @@ pub mod delete;
 pub mod error;
 pub mod expr_helper;
 pub mod flow;
+pub mod flow_notification;
 pub mod insert;
 pub mod metrics;
 pub mod procedure;
@@ -31,3 +32,12 @@ pub mod table;
 pub mod test_util;
 pub mod utils;
 pub mod write_dispatcher;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "consumed by the write-queue record and admission layers"
+    )
+)]
+pub(crate) mod write_queue;
+pub(crate) mod write_request;

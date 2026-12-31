@@ -38,14 +38,16 @@ tql analyze (0, 10, '1s') 100 - (avg by (k) (irate(t[1m])) * 100);
 
 drop table t;
 
--- partition on value
+-- partition on value: only an append-only table may partition on a column
+-- outside its primary key
 create table t (
     i double,
     j timestamp time index,
     k string,
     l string,
     primary key (k, l)
-) partition on columns (i) (i < 1.0, i >= 1.0);
+) partition on columns (i) (i < 1.0, i >= 1.0)
+with (append_mode = 'true');
 
 -- SQLNESS REPLACE (metrics.*) REDACTED
 -- SQLNESS REPLACE (RoundRobinBatch.*) REDACTED

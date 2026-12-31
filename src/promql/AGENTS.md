@@ -21,8 +21,8 @@ functions, vector matching and extension operators. Statement planning lives in
 
 ## Native execution boundary
 
-Native PromQL is an experimental, standalone evaluation route alongside the
-existing DataFusion PromQL path. A region may supply multiple scan partitions.
+Native PromQL is an experimental evaluation route alongside the existing
+DataFusion PromQL path, in standalone and distributed deployments. A region may supply multiple scan partitions.
 Where a boundary must answer one logical series once, `SeriesRepartitionExec`
 merges that identity's fragments and recomputes a single close for it. A table
 partitioned on a non-tag column splits series across regions; the planner reads
@@ -64,10 +64,14 @@ nodes also need a physical planner reachable from
 `DfQueryPlanner::create_physical_plan`, assembled in
 `src/query/src/query_engine/state.rs`.
 
-A `FusedSeries` over more than one table stays on the frontend over one merge
-scan per selector, each carrying a `RawSeriesSource` that answers explicit-label raw frames.
-The frame schema is compared exactly at the merge scan, so its declaration and
-the region's output change together.
+A `FusedSeries` over more than one table runs its per-series window in the region
+only when each selector's route proves its series stay complete in one region: the
+region evaluates the window and ships evaluated frames through its merge scan.
+This placement covers Float trees only; Histogram trees keep the existing
+segmentation path, and shapes that need a whole-vector view or drop a metadata
+label used as a logical tag stay on the frontend. An unproven route reads
+`RawSeriesSource` raw frames instead. The frame schema is compared exactly at the
+merge scan, so its declaration and the region's output change together.
 
 A `RawSeriesSource` over a metric-engine physical table merges stored series
 that share a label set (`SeriesRouting::RawLabelSet`). The flag is not

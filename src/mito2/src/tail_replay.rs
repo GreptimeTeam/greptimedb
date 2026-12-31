@@ -33,20 +33,17 @@ use crate::config::MitoConfig;
 use crate::error::{
     Error, FlushCancelledSnafu, ReplayNodeWalSnafu, Result, TailEntryMissingSnafu, UnexpectedSnafu,
 };
-use crate::flush::MemtableSstWriter;
-use crate::manifest::action::{
-    PendingTail, RegionEdit, RegionMetaAction, RegionMetaActionList, UptoKind, WalRecoveryEdit,
-    cap_wal_release,
-};
+use crate::flush::{FlushedSsts, MemtableSstWriter};
+use crate::manifest::action::{PendingTail, RegionEdit, UptoKind, WalRecoveryEdit};
 use crate::memtable::time_partition::TimePartitions;
 use crate::metrics::TAIL_REPLAY_FAILURE_TOTAL;
 use crate::region::opener::replay_entry;
 use crate::region::version::{VersionBuilder, VersionControl, VersionControlRef};
-use crate::region::{MitoRegion, MitoRegionRef, TailPublication, TailsEditor};
+use crate::region::{MitoRegion, MitoRegionRef, TailPublication};
 use crate::request::{BackgroundNotify, WorkerRequest, WorkerRequestWithTime};
 use crate::schedule::CancellableTaskState;
 use crate::sst::file::{FileMeta, UncommittedSsts};
-use crate::wal::{EntryId, Wal, WalEntryStream};
+use crate::wal::{EntryId, Wal, WalEntryStream, WalRelease};
 use crate::worker::WorkerListener;
 
 /// Memtable usage at which replayed rows are written to SSTs at the latest.
@@ -81,19 +78,19 @@ pub(crate) async fn release_wal_to_replay_start<S: LogStore>(
     wal: &Wal<S>,
     node_id: Option<u64>,
 ) {
-    let entry_id = {
-        let manifest = region.manifest_ctx.manifest().await;
-        cap_wal_release(
+    let release = {
+        let manifest = region.region_ctx.manifest().await;
+        WalRelease::keeping_tails(
             &manifest.pending_tails,
             node_id,
             manifest.wal_replay_start(node_id),
         )
     };
     if let Err(e) = wal
-        .obsolete(region.region_id, entry_id, &region.provider)
+        .obsolete(region.region_id, release, &region.provider)
         .await
     {
-        error!(e; "Failed to release the WAL of region {} up to entry {}", region.region_id, entry_id);
+        error!(e; "Failed to release the WAL of region {} up to entry {}", region.region_id, release.upto());
     }
 }
 
@@ -171,9 +168,9 @@ impl<S: LogStore> TailReplayTask<S> {
     /// still a Writable leader at its installed version. Returns whether it fenced the region.
     /// Cancellation ends it until it holds the manifest write lock.
     async fn fence_if_manifest_updated(&self) -> Result<bool> {
-        let manifest_ctx = &self.region.manifest_ctx;
+        let region_ctx = &self.region.region_ctx;
         let Some(installed) = self
-            .unless_cancelled(manifest_ctx.installed_version_if_updated())
+            .unless_cancelled(region_ctx.installed_version_if_updated())
             .await?
         else {
             return Ok(false);
@@ -183,12 +180,9 @@ impl<S: LogStore> TailReplayTask<S> {
             "Region {region_id} found a manifest newer than its version {installed} after a failed replay round"
         );
         self.listener.on_tail_fence_begin(region_id);
-        let mut manager = self
-            .unless_cancelled(async { Ok(manifest_ctx.manifest_manager.write().await) })
-            .await?;
-        Ok(manifest_ctx
-            .fence_for_reload_if_unchanged(&mut manager, region_id, installed)
-            .await)
+        region_ctx
+            .fence_for_reload_if_unchanged(installed, self.state.cancel_token())
+            .await
     }
 
     /// Replays the current tails and publishes the result. An error asks for another round.
@@ -207,7 +201,8 @@ impl<S: LogStore> TailReplayTask<S> {
             region_id,
             self.region.access_layer.clone(),
             Some(self.sst_writer.cache_manager().clone()),
-        );
+        )
+        .with_write_guard(self.region.region_ctx.write_guard_registry.clone());
         let replayed = self.replay_tails(&tails, &uncommitted).await;
         drop(permit);
         let (files, last_entry_ids) = match replayed {
@@ -217,20 +212,24 @@ impl<S: LogStore> TailReplayTask<S> {
                 return Err(e);
             }
         };
-        let lease_received = self.region.manifest_ctx.leader_lease_received();
+        let unconfirmed_promotion = self
+            .region
+            .state_control()
+            .has_unconfirmed_catchup_promotion();
         let remaining = tails
             .iter()
             .zip(&last_entry_ids)
             .filter_map(|(tail, last_entry_id)| {
-                self.remaining_tail(tail, *last_entry_id, lease_received)
+                self.remaining_tail(tail, *last_entry_id, unconfirmed_promotion)
             })
             .collect::<Vec<_>>();
-        if !files.is_empty() || remaining != tails {
+        if !files.samples.is_empty() || remaining != tails {
             let last_entry_id = last_entry_ids.into_iter().flatten().max().unwrap_or(0);
-            let flushed_sequence = max_sequence(&files);
+            let flushed_sequence = max_sequence(files.samples.iter().map(AsRef::as_ref));
             let edit = RegionEdit {
                 flushed_sequence,
-                files_to_add: files,
+                files_to_add: files.samples,
+                series_indexes_to_add: files.series_indexes,
                 files_to_remove: Vec::new(),
                 timestamp_ms: Some(chrono::Utc::now().timestamp_millis()),
                 compaction_time_window: None,
@@ -269,9 +268,9 @@ impl<S: LogStore> TailReplayTask<S> {
         &self,
         tail: &PendingTail,
         last_entry_id: Option<EntryId>,
-        lease_received: bool,
+        unconfirmed_promotion: bool,
     ) -> Option<PendingTail> {
-        if lease_received
+        if !unconfirmed_promotion
             || tail.upto_kind == UptoKind::Reported
             || Some(tail.node_id) == self.node_id
         {
@@ -295,7 +294,8 @@ impl<S: LogStore> TailReplayTask<S> {
             region_id,
             self.region.access_layer.clone(),
             Some(self.sst_writer.cache_manager().clone()),
-        );
+        )
+        .with_write_guard(self.region.region_ctx.write_guard_registry.clone());
         let replayed = {
             let _permit = self
                 .acquire_permit(&self.limits.catchup_semaphore, "catchup replay")
@@ -351,10 +351,10 @@ impl<S: LogStore> TailReplayTask<S> {
         &self,
         tails: &[PendingTail],
         uncommitted: &UncommittedSsts,
-    ) -> Result<(Vec<FileMeta>, Vec<Option<EntryId>>)> {
+    ) -> Result<(FlushedSsts, Vec<Option<EntryId>>)> {
         let region_id = self.region.region_id;
         let provider = &self.region.provider;
-        let mut files = Vec::new();
+        let mut files = FlushedSsts::default();
         let mut last_entry_ids = Vec::with_capacity(tails.len());
         for tail in tails {
             let mut entries = self.unless_cancelled(self.read_tail_entries(tail)).await?;
@@ -419,7 +419,11 @@ impl<S: LogStore> TailReplayTask<S> {
         );
         while self.region.can_replay_tails() {
             self.listener.on_tail_lease_check(region_id);
-            if self.region.manifest_ctx.leader_lease_received() {
+            if !self
+                .region
+                .state_control()
+                .has_unconfirmed_catchup_promotion()
+            {
                 return true;
             }
             if !self.sleep(LEASE_CHECK_INTERVAL).await {
@@ -452,11 +456,11 @@ impl<S: LogStore> TailReplayTask<S> {
         &self,
         chunk: &VersionControl,
         uncommitted: &UncommittedSsts,
-    ) -> Result<Vec<FileMeta>> {
+    ) -> Result<FlushedSsts> {
         chunk.freeze_mutable()?;
         let version = chunk.current().version;
         if version.memtables.immutables().is_empty() {
-            return Ok(Vec::new());
+            return Ok(FlushedSsts::default());
         }
         self.sst_writer
             .write_ssts(&version, &self.state, uncommitted)
@@ -469,11 +473,13 @@ impl<S: LogStore> TailReplayTask<S> {
     async fn publish(
         &self,
         tails: &[PendingTail],
-        edit: RegionEdit,
+        mut edit: RegionEdit,
         uncommitted: &UncommittedSsts,
     ) -> Result<bool> {
         let region_id = self.region.region_id;
-        let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
+        self.region
+            .region_ctx
+            .intern_edit_partition_exprs(&mut edit);
         let mut backoff = MIN_BACKOFF;
         // Whether an attempt may have persisted the edit, which only the same content confirms.
         let mut uncertain = false;
@@ -486,8 +492,9 @@ impl<S: LogStore> TailReplayTask<S> {
             }
             match self
                 .region
-                .manifest_ctx
-                .update_manifest_for_tails(tails, action_list.clone(), TailsEditor::Replay)
+                .region_ctx
+                .manifest_writer()
+                .replay_tails(tails, edit.clone())
                 .await
             {
                 Ok(TailPublication::Committed(manifest_version)) => {
@@ -508,7 +515,7 @@ impl<S: LogStore> TailReplayTask<S> {
                     return Ok(true);
                 }
                 Ok(TailPublication::Busy) => {}
-                Ok(TailPublication::Stale) => {
+                Ok(TailPublication::Stale(_)) => {
                     info!("Region {region_id} changed its role or tails, dropping the replay");
                     uncommitted.cleanup().await;
                     return Ok(false);
@@ -573,15 +580,14 @@ impl<S: LogStore> TailReplayTask<S> {
 pub(crate) struct ReplayedSource {
     /// Tracks the SSTs until their edit commits.
     pub(crate) uncommitted: UncommittedSsts,
-    pub(crate) files: Vec<FileMeta>,
+    pub(crate) files: FlushedSsts,
     /// The last entry id read; None if the replay read none.
     pub(crate) last_entry_id: Option<EntryId>,
 }
 
 /// Returns the largest sequence of `files`, which replayed rows take.
-pub(crate) fn max_sequence(files: &[FileMeta]) -> Option<u64> {
+pub(crate) fn max_sequence<'a>(files: impl Iterator<Item = &'a FileMeta>) -> Option<u64> {
     files
-        .iter()
         .filter_map(|file| file.sequence)
         .map(NonZeroU64::get)
         .max()
@@ -716,7 +722,7 @@ impl TailReplayMemory {
     /// Reserves `bytes` of the pool. Returns false if the pool has not enough left.
     fn try_reserve(&self, bytes: usize) -> bool {
         self.reserved
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |reserved| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |reserved| {
                 (reserved + bytes <= self.pool).then_some(reserved + bytes)
             })
             .is_ok()

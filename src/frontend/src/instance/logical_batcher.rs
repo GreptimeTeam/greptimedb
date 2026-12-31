@@ -14,11 +14,13 @@
 
 use std::sync::{Arc, Weak};
 
-use api::v1::ColumnSchema;
 use async_trait::async_trait;
-use servers::batcher::BatchingProtocol;
-use servers::batcher::logical_table::{LogicalTablePendingRowsBatcher, PendingRowsSchemaAlterer};
-use servers::error::{BatcherChannelClosedSnafu, Result};
+use operator::batcher::logical_table::{LogicalTableAlter, LogicalTableCreate};
+use servers_api::batcher::BatchingProtocol;
+use servers_api::batcher::logical_table::{
+    LogicalTablePendingRowsBatcher, PendingRowsSchemaAlterer,
+};
+use servers_api::error::{BatcherChannelClosedSnafu, Result};
 use session::context::QueryContextRef;
 use snafu::OptionExt;
 
@@ -63,7 +65,8 @@ impl Instance {
         });
     }
 
-    pub(crate) fn logical_batcher(&self) -> Option<&Arc<LogicalTablePendingRowsBatcher>> {
+    /// Returns the logical table batcher shared by the protocol listeners.
+    pub fn logical_batcher(&self) -> Option<&Arc<LogicalTablePendingRowsBatcher>> {
         self.logical_batcher.get().and_then(Option::as_ref)
     }
 }
@@ -84,7 +87,7 @@ impl PendingRowsSchemaAlterer for LogicalTables {
         &self,
         catalog: &str,
         schema: &str,
-        tables: &[(&str, &[ColumnSchema])],
+        tables: &[LogicalTableCreate],
         ctx: QueryContextRef,
     ) -> Result<()> {
         self.0
@@ -98,7 +101,7 @@ impl PendingRowsSchemaAlterer for LogicalTables {
         &self,
         catalog: &str,
         schema: &str,
-        tables: &[(&str, &[String])],
+        tables: &[LogicalTableAlter],
         ctx: QueryContextRef,
     ) -> Result<()> {
         self.0

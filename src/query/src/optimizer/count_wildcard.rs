@@ -12,21 +12,25 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use common_query::count_distinct_wildcard::CountDistinctWildcard;
 use datafusion::datasource::DefaultTableSource;
+use datafusion::functions_aggregate::count::count_udaf;
+use datafusion::functions_aggregate::planner::AggregateFunctionPlanner;
+use datafusion::functions_window::planner::WindowFunctionPlanner;
 use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion, TreeNodeVisitor,
 };
 use datafusion_common::{Column, Result as DataFusionResult, ScalarValue, TableReference};
-use datafusion_expr::expr::{AggregateFunction, WindowFunction};
+use datafusion_expr::planner::{ExprPlanner, PlannerResult, RawAggregateExpr, RawWindowExpr};
 use datafusion_expr::utils::COUNT_STAR_EXPANSION;
-use datafusion_expr::{Expr, LogicalPlan, WindowFunctionDefinition, col, lit};
+use datafusion_expr::{AggregateUDF, Expr, LogicalPlan, WindowFunctionDefinition, col, lit};
 use datafusion_optimizer::AnalyzerRule;
 use datafusion_optimizer::utils::NamePreserver;
 use table::table::adapter::DfTableProviderAdapter;
 
-/// A replacement to DataFusion's [`CountWildcardRule`]. This rule
-/// would prefer to use TIME INDEX for counting wildcard as it's
-/// faster to read comparing to PRIMARY KEYs.
+/// Prefers the time index over primary keys for unfiltered row counts.
+/// A filter or grouping key that reads input columns lets the aggregate
+/// count rows without adding the time index to the scan.
 ///
 /// [`CountWildcardRule`]: datafusion::optimizer::analyzer::CountWildcardRule
 #[derive(Debug)]
@@ -42,32 +46,65 @@ impl AnalyzerRule for CountWildcardToTimeIndexRule {
         plan: LogicalPlan,
         _config: &datafusion::config::ConfigOptions,
     ) -> DataFusionResult<LogicalPlan> {
-        plan.transform_down_with_subqueries(&Self::analyze_internal)
+        plan.transform_down_with_subqueries(|plan| Self::rewrite(plan, Self::is_count_star))
             .data()
     }
 }
 
 impl CountWildcardToTimeIndexRule {
-    fn analyze_internal(plan: LogicalPlan) -> DataFusionResult<Transformed<LogicalPlan>> {
+    /// Resolves every [`CountDistinctWildcard`] and keeps its column name. SQL planning
+    /// calls this before returning the plan: `CREATE VIEW` encodes the plan to substrait
+    /// before analysis, and the encoding keeps only the function name.
+    pub fn resolve_count_distinct_wildcard(plan: LogicalPlan) -> DataFusionResult<LogicalPlan> {
+        plan.transform_down_with_subqueries(|plan| {
+            Self::rewrite(plan, |func, _, _| CountDistinctWildcard::is(func))
+        })
+        .data()
+    }
+
+    fn rewrite(
+        plan: LogicalPlan,
+        is_target: fn(&AggregateUDF, &[Expr], bool) -> bool,
+    ) -> DataFusionResult<Transformed<LogicalPlan>> {
         let name_preserver = NamePreserver::new(&plan);
-        let new_arg = if let Some(time_index) = Self::try_find_time_index_col(&plan) {
+        let (time_index, can_count_rows) = Self::try_find_time_index_col(&plan);
+        let new_arg = if let Some(time_index) = time_index {
             vec![col(time_index)]
         } else {
             vec![lit(COUNT_STAR_EXPANSION)]
+        };
+        let aggregate_arg = if can_count_rows && matches!(plan, LogicalPlan::Aggregate(_)) {
+            vec![lit(COUNT_STAR_EXPANSION)]
+        } else {
+            new_arg.clone()
         };
         plan.map_expressions(|expr| {
             let original_name = name_preserver.save(&expr);
             let transformed_expr = expr.transform_up(|expr| match expr {
                 Expr::WindowFunction(mut window_function)
-                    if Self::is_count_star_window_aggregate(&window_function) =>
+                    if matches!(&window_function.fun,
+                        WindowFunctionDefinition::AggregateUDF(udaf)
+                            if is_target(udaf, &window_function.params.args, window_function.params.distinct)) =>
                 {
+                    window_function.fun = WindowFunctionDefinition::AggregateUDF(count_udaf());
                     window_function.params.args.clone_from(&new_arg);
                     Ok(Transformed::yes(Expr::WindowFunction(window_function)))
                 }
                 Expr::AggregateFunction(mut aggregate_function)
-                    if Self::is_count_star_aggregate(&aggregate_function) =>
+                    if is_target(
+                        &aggregate_function.func,
+                        &aggregate_function.params.args,
+                        aggregate_function.params.distinct,
+                    ) =>
                 {
-                    aggregate_function.params.args.clone_from(&new_arg);
+                    // `count(DISTINCT *)` counts distinct time index values.
+                    let arg = if aggregate_function.params.distinct {
+                        &new_arg
+                    } else {
+                        &aggregate_arg
+                    };
+                    aggregate_function.func = count_udaf();
+                    aggregate_function.params.args.clone_from(arg);
                     Ok(Transformed::yes(Expr::AggregateFunction(
                         aggregate_function,
                     )))
@@ -78,10 +115,19 @@ impl CountWildcardToTimeIndexRule {
         })
     }
 
-    fn try_find_time_index_col(plan: &LogicalPlan) -> Option<Column> {
+    /// Returns the time index column to count, and whether an aggregate can count
+    /// rows using columns already needed by a single-table scan.
+    fn try_find_time_index_col(plan: &LogicalPlan) -> (Option<Column>, bool) {
         let mut finder = TimeIndexFinder::default();
         // Safety: `TimeIndexFinder` won't throw error.
         plan.visit(&mut finder).unwrap();
+        let groups_by_column = matches!(plan, LogicalPlan::Aggregate(agg)
+            if agg.group_expr.iter().any(Expr::any_column_refs));
+        let can_count_rows = finder.simple_input && (finder.has_filter || groups_by_column);
+        (Self::checked_time_index(plan, finder), can_count_rows)
+    }
+
+    fn checked_time_index(plan: &LogicalPlan, finder: TimeIndexFinder) -> Option<Column> {
         let col = finder.into_column();
 
         // The resolved time index must be present and non-nullable in the
@@ -111,37 +157,97 @@ impl CountWildcardToTimeIndexRule {
 
 /// Utility functions from the original rule.
 impl CountWildcardToTimeIndexRule {
+    /// `count(1)` counts the same rows as `count(*)`, but `count(DISTINCT 1)` is at
+    /// most 1. A `count(DISTINCT *)` planned from SQL is resolved earlier by
+    /// [`Self::resolve_count_distinct_wildcard`].
     #[expect(deprecated)]
-    fn args_at_most_wildcard_or_literal_one(args: &[Expr]) -> bool {
+    fn is_count_star(func: &AggregateUDF, args: &[Expr], distinct: bool) -> bool {
+        if func.name() != "count" {
+            return false;
+        }
         match args {
             [] => true,
-            [Expr::Literal(ScalarValue::Int64(Some(v)), _)] => *v == 1,
+            [Expr::Literal(ScalarValue::Int64(Some(1)), _)] => !distinct,
             [Expr::Wildcard { .. }] => true,
             _ => false,
         }
     }
+}
 
-    fn is_count_star_aggregate(aggregate_function: &AggregateFunction) -> bool {
-        let args = &aggregate_function.params.args;
-        matches!(aggregate_function,
-            AggregateFunction {
-                func,
-                ..
-            } if func.name() == "count" && Self::args_at_most_wildcard_or_literal_one(args))
+/// Plans `count(DISTINCT *)` as DataFusion does, but with [`CountDistinctWildcard`] in
+/// place of `count`.
+#[derive(Debug)]
+pub struct CountDistinctWildcardPlanner;
+
+impl ExprPlanner for CountDistinctWildcardPlanner {
+    fn plan_aggregate(
+        &self,
+        raw_expr: RawAggregateExpr,
+    ) -> DataFusionResult<PlannerResult<RawAggregateExpr>> {
+        if !raw_expr.distinct {
+            return Ok(PlannerResult::Original(raw_expr));
+        }
+        Ok(match AggregateFunctionPlanner.plan_aggregate(raw_expr)? {
+            PlannerResult::Planned(expr) => PlannerResult::Planned(tag_wildcard_expansion(expr)),
+            original => original,
+        })
     }
 
-    fn is_count_star_window_aggregate(window_function: &WindowFunction) -> bool {
-        let args = &window_function.params.args;
-        matches!(window_function.fun,
-                WindowFunctionDefinition::AggregateUDF(ref udaf)
-                    if udaf.name() == "count" && Self::args_at_most_wildcard_or_literal_one(args))
+    fn plan_window(
+        &self,
+        raw_expr: RawWindowExpr,
+    ) -> DataFusionResult<PlannerResult<RawWindowExpr>> {
+        if !raw_expr.distinct {
+            return Ok(PlannerResult::Original(raw_expr));
+        }
+        Ok(match WindowFunctionPlanner.plan_window(raw_expr)? {
+            PlannerResult::Planned(expr) => PlannerResult::Planned(tag_wildcard_expansion(expr)),
+            original => original,
+        })
     }
 }
 
-#[derive(Default)]
+/// Marks a `count(*)` planned by DataFusion, which is the count itself, optionally
+/// under the alias that keeps its `count(*)` name.
+fn tag_wildcard_expansion(expr: Expr) -> Expr {
+    match expr {
+        Expr::Alias(mut alias) => {
+            *alias.expr = tag_wildcard_expansion(*alias.expr);
+            Expr::Alias(alias)
+        }
+        Expr::AggregateFunction(mut function) => {
+            function.func = CountDistinctWildcard::udaf();
+            Expr::AggregateFunction(function)
+        }
+        Expr::WindowFunction(mut function) => {
+            function.fun = WindowFunctionDefinition::AggregateUDF(CountDistinctWildcard::udaf());
+            Expr::WindowFunction(function)
+        }
+        expr => expr,
+    }
+}
+
 struct TimeIndexFinder {
     time_index_col: Option<String>,
     table_alias: Option<TableReference>,
+    /// Whether rows are filtered between the plan and the table scan.
+    has_filter: bool,
+    /// Whether only filters, projections, and aliases sit between the plan and the scan.
+    simple_input: bool,
+    /// Whether the visit is at the plan itself.
+    at_root: bool,
+}
+
+impl Default for TimeIndexFinder {
+    fn default() -> Self {
+        Self {
+            time_index_col: None,
+            table_alias: None,
+            has_filter: false,
+            simple_input: true,
+            at_root: true,
+        }
+    }
 }
 
 impl TreeNodeVisitor<'_> for TimeIndexFinder {
@@ -153,6 +259,16 @@ impl TreeNodeVisitor<'_> for TimeIndexFinder {
                 .get_or_insert_with(|| subquery_alias.alias.clone());
         }
 
+        let at_root = std::mem::replace(&mut self.at_root, false);
+        match node {
+            LogicalPlan::Filter(_) => self.has_filter = true,
+            LogicalPlan::Projection(_)
+            | LogicalPlan::SubqueryAlias(_)
+            | LogicalPlan::TableScan(_) => {}
+            _ if at_root => {}
+            _ => self.simple_input = false,
+        }
+
         if let LogicalPlan::TableScan(table_scan) = &node
             && let Some(source) = table_scan.source.downcast_ref::<DefaultTableSource>()
             && let Some(adapter) = source
@@ -160,6 +276,7 @@ impl TreeNodeVisitor<'_> for TimeIndexFinder {
                 .downcast_ref::<DfTableProviderAdapter>()
         {
             let table_info = adapter.table().table_info();
+            self.has_filter |= !table_scan.filters.is_empty();
             self.table_alias
                 .get_or_insert(table_scan.table_name.clone());
             self.time_index_col = table_info
@@ -196,22 +313,19 @@ mod test {
     use std::sync::Arc;
 
     use common_catalog::consts::DEFAULT_CATALOG_NAME;
-    use common_error::ext::{BoxedError, ErrorExt, StackError};
-    use common_error::status_code::StatusCode;
-    use common_recordbatch::{RecordBatch, SendableRecordBatchStream};
+    use common_recordbatch::RecordBatch;
     use datafusion::functions_aggregate::count::count_all;
     use datafusion::functions_aggregate::min_max::max;
     use datafusion_common::{Column, TableReference};
     use datafusion_expr::LogicalPlanBuilder;
+    use datafusion_expr::expr::{AggregateFunction, WindowFunction};
     use datatypes::data_type::ConcreteDataType;
     use datatypes::schema::{ColumnSchema, Schema, SchemaBuilder};
     use datatypes::vectors::{Int64Vector, TimestampMillisecondVector, VectorRef};
-    use store_api::data_source::DataSource;
-    use store_api::storage::ScanRequest;
-    use table::metadata::{FilterPushDownType, TableInfoBuilder, TableMetaBuilder, TableType};
+    use table::TableRef;
+    use table::metadata::{TableInfoBuilder, TableMetaBuilder, TableType};
     use table::table::numbers::NumbersTable;
-    use table::test_util::MemTable;
-    use table::{Table, TableRef};
+    use table::test_util::{EmptyTable, MemTable};
 
     use super::*;
 
@@ -239,85 +353,60 @@ mod test {
     }
 
     #[test]
-    fn bare_table_name_time_index() {
-        let table_ref = TableReference::bare("multi_partitioned_test_1");
-        let table =
-            build_time_index_table("multi_partitioned_test_1", "public", DEFAULT_CATALOG_NAME);
-        let table_source = Arc::new(DefaultTableSource::new(Arc::new(
-            DfTableProviderAdapter::new(table),
-        )));
+    fn qualified_table_names_time_index() {
+        let table_refs = [
+            TableReference::bare("multi_partitioned_test_1"),
+            TableReference::partial("telemetry_events", "multi_partitioned_test_1"),
+            TableReference::full(
+                "telemetry_catalog",
+                "telemetry_events",
+                "multi_partitioned_test_1",
+            ),
+        ];
+        for table_ref in table_refs {
+            let table = build_time_index_table(
+                table_ref.table(),
+                table_ref.schema().unwrap_or("public"),
+                table_ref.catalog().unwrap_or(DEFAULT_CATALOG_NAME),
+            );
+            let table_source = Arc::new(DefaultTableSource::new(Arc::new(
+                DfTableProviderAdapter::new(table),
+            )));
 
-        let plan =
-            LogicalPlanBuilder::scan_with_filters(table_ref.clone(), table_source, None, vec![])
-                .unwrap()
-                .aggregate(Vec::<Expr>::new(), vec![count_all()])
-                .unwrap()
-                .build()
-                .unwrap();
+            let plan = LogicalPlanBuilder::scan_with_filters(
+                table_ref.clone(),
+                table_source,
+                None,
+                vec![],
+            )
+            .unwrap()
+            .aggregate(Vec::<Expr>::new(), vec![count_all()])
+            .unwrap()
+            .build()
+            .unwrap();
 
-        let time_index = CountWildcardToTimeIndexRule::try_find_time_index_col(&plan);
-        assert_eq!(
-            time_index,
-            Some(Column::new(Some(table_ref), "greptime_timestamp"))
-        );
+            let (time_index, _) = CountWildcardToTimeIndexRule::try_find_time_index_col(&plan);
+            assert_eq!(
+                time_index,
+                Some(Column::new(Some(table_ref.clone()), "greptime_timestamp")),
+                "{table_ref}"
+            );
+        }
     }
 
     #[test]
-    fn schema_qualified_table_name_time_index() {
-        let table_ref = TableReference::partial("telemetry_events", "multi_partitioned_test_1");
-        let table = build_time_index_table(
-            "multi_partitioned_test_1",
-            "telemetry_events",
-            DEFAULT_CATALOG_NAME,
-        );
-        let table_source = Arc::new(DefaultTableSource::new(Arc::new(
-            DfTableProviderAdapter::new(table),
-        )));
-
-        let plan =
-            LogicalPlanBuilder::scan_with_filters(table_ref.clone(), table_source, None, vec![])
-                .unwrap()
-                .aggregate(Vec::<Expr>::new(), vec![count_all()])
-                .unwrap()
-                .build()
-                .unwrap();
-
-        let time_index = CountWildcardToTimeIndexRule::try_find_time_index_col(&plan);
-        assert_eq!(
-            time_index,
-            Some(Column::new(Some(table_ref), "greptime_timestamp"))
-        );
-    }
-
-    #[test]
-    fn fully_qualified_table_name_time_index() {
-        let table_ref = TableReference::full(
-            "telemetry_catalog",
-            "telemetry_events",
-            "multi_partitioned_test_1",
-        );
-        let table = build_time_index_table(
-            "multi_partitioned_test_1",
-            "telemetry_events",
-            "telemetry_catalog",
-        );
-        let table_source = Arc::new(DefaultTableSource::new(Arc::new(
-            DfTableProviderAdapter::new(table),
-        )));
-
-        let plan =
-            LogicalPlanBuilder::scan_with_filters(table_ref.clone(), table_source, None, vec![])
-                .unwrap()
-                .aggregate(Vec::<Expr>::new(), vec![count_all()])
-                .unwrap()
-                .build()
-                .unwrap();
-
-        let time_index = CountWildcardToTimeIndexRule::try_find_time_index_col(&plan);
-        assert_eq!(
-            time_index,
-            Some(Column::new(Some(table_ref), "greptime_timestamp"))
-        );
+    fn grouped_count_uses_columns_already_read() -> DataFusionResult<()> {
+        let analyze = |groups: Vec<Expr>| {
+            let plan = LogicalPlanBuilder::from(source_plan("source"))
+                .aggregate(groups, vec![count_all()])?
+                .build()?;
+            CountWildcardToTimeIndexRule.analyze(plan, &Default::default())
+        };
+        assert_count_argument_literal_one(&analyze(vec![col("payload")])?);
+        let key = datafusion_expr::cast(col("payload"), arrow_schema::DataType::Utf8);
+        assert_count_argument_literal_one(&analyze(vec![lit(1), key.alias("k")])?);
+        assert_count_argument_column(&analyze(vec![lit(1)])?, "source", "ts");
+        Ok(())
     }
 
     #[test]
@@ -394,6 +483,134 @@ mod test {
             .analyze(multi_input, &config)
             .unwrap();
         assert_count_argument_literal_one(&multi_input);
+
+        // The scan reads `payload` for the filter, so counting the time index would
+        // read one more column.
+        let filtered = count_star(
+            LogicalPlanBuilder::from(source_plan("source"))
+                .filter(col("payload").gt(lit(10i64)))
+                .unwrap()
+                .build()
+                .unwrap(),
+        );
+        let filtered = CountWildcardToTimeIndexRule
+            .analyze(filtered, &config)
+            .unwrap();
+        assert_count_argument_literal_one(&filtered);
+
+        // `count(DISTINCT *)` counts distinct time index values, with or without a filter,
+        // while a `count(DISTINCT 1)` written by the user is at most 1.
+        let count_distinct_star = |input: LogicalPlan| {
+            #[expect(deprecated)]
+            let wildcard = Expr::Wildcard {
+                qualifier: None,
+                options: Default::default(),
+            };
+            let PlannerResult::Planned(count) = CountDistinctWildcardPlanner
+                .plan_aggregate(RawAggregateExpr {
+                    func: datafusion::functions_aggregate::count::count_udaf(),
+                    args: vec![wildcard],
+                    distinct: true,
+                    filter: None,
+                    order_by: vec![],
+                    null_treatment: None,
+                })
+                .unwrap()
+            else {
+                panic!("expected count(DISTINCT *) to be planned");
+            };
+            LogicalPlanBuilder::from(input)
+                .aggregate(Vec::<Expr>::new(), vec![count])
+                .unwrap()
+                .build()
+                .unwrap()
+        };
+        let filtered_source = || {
+            LogicalPlanBuilder::from(source_plan("source"))
+                .filter(col("payload").gt(lit(10i64)))
+                .unwrap()
+                .build()
+                .unwrap()
+        };
+        for input in [source_plan("source"), filtered_source()] {
+            let distinct_star = CountWildcardToTimeIndexRule::resolve_count_distinct_wildcard(
+                count_distinct_star(input),
+            )
+            .unwrap();
+            assert_count_argument_column(&distinct_star, "source", "ts");
+        }
+        let multi_input_distinct_star =
+            CountWildcardToTimeIndexRule::resolve_count_distinct_wildcard(count_distinct_star(
+                LogicalPlanBuilder::from(source_plan("left"))
+                    .cross_join(source_plan("right"))
+                    .unwrap()
+                    .build()
+                    .unwrap(),
+            ))
+            .unwrap();
+        assert_count_argument_literal_one(&multi_input_distinct_star);
+        // The marker must not outlive SQL planning.
+        assert_eq!(
+            count_aggregate(&multi_input_distinct_star).func.as_ref(),
+            count_udaf().as_ref()
+        );
+
+        let distinct_one = LogicalPlanBuilder::from(filtered_source())
+            .aggregate(
+                Vec::<Expr>::new(),
+                vec![datafusion::functions_aggregate::expr_fn::count_distinct(
+                    lit(1i64),
+                )],
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        let distinct_one = CountWildcardToTimeIndexRule
+            .analyze(distinct_one, &config)
+            .unwrap();
+        assert_count_argument_literal_one(&distinct_one);
+
+        // A limit keeps the count above the rows the frontend receives, so it needs a column.
+        let limited = count_star(
+            LogicalPlanBuilder::from(source_plan("source"))
+                .filter(col("payload").gt(lit(10i64)))
+                .unwrap()
+                .limit(0, Some(2))
+                .unwrap()
+                .build()
+                .unwrap(),
+        );
+        let limited = CountWildcardToTimeIndexRule
+            .analyze(limited, &config)
+            .unwrap();
+        assert_count_argument_column(&limited, "source", "ts");
+
+        // A window passes every row to the frontend, which needs a column to carry them.
+        let window = LogicalPlanBuilder::from(source_plan("source"))
+            .filter(col("payload").gt(lit(10i64)))
+            .unwrap()
+            .window(vec![Expr::from(WindowFunction::new(
+                WindowFunctionDefinition::AggregateUDF(
+                    datafusion::functions_aggregate::count::count_udaf(),
+                ),
+                vec![lit(1i64)],
+            ))])
+            .unwrap()
+            .build()
+            .unwrap();
+        let window = CountWildcardToTimeIndexRule
+            .analyze(window, &config)
+            .unwrap();
+        let LogicalPlan::Window(window) = &window else {
+            panic!("expected window plan, got {window:?}");
+        };
+        let Expr::WindowFunction(function) = unwrap_aliases(&window.window_expr[0]) else {
+            panic!("expected window function");
+        };
+        assert!(matches!(
+            function.params.args.as_slice(),
+            [Expr::Column(column)] if column.name == "ts"
+        ));
     }
 
     #[test]
@@ -556,51 +773,6 @@ mod test {
             .table_type(TableType::Base)
             .build()
             .unwrap();
-        let data_source = Arc::new(DummyDataSource);
-        Arc::new(Table::new(
-            Arc::new(info),
-            FilterPushDownType::Unsupported,
-            data_source,
-        ))
-    }
-
-    struct DummyDataSource;
-
-    impl DataSource for DummyDataSource {
-        fn get_stream(
-            &self,
-            _request: ScanRequest,
-        ) -> Result<SendableRecordBatchStream, BoxedError> {
-            Err(BoxedError::new(DummyDataSourceError))
-        }
-    }
-
-    #[derive(Debug)]
-    struct DummyDataSourceError;
-
-    impl std::fmt::Display for DummyDataSourceError {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(f, "dummy data source error")
-        }
-    }
-
-    impl std::error::Error for DummyDataSourceError {}
-
-    impl StackError for DummyDataSourceError {
-        fn debug_fmt(&self, _: usize, _: &mut Vec<String>) {}
-
-        fn next(&self) -> Option<&dyn StackError> {
-            None
-        }
-    }
-
-    impl ErrorExt for DummyDataSourceError {
-        fn status_code(&self) -> StatusCode {
-            StatusCode::Internal
-        }
-
-        fn as_any(&self) -> &dyn std::any::Any {
-            self
-        }
+        EmptyTable::from_table_info(&info)
     }
 }

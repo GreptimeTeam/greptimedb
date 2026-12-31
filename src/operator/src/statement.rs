@@ -25,8 +25,10 @@ mod describe;
 mod dml;
 pub mod export_database;
 pub mod export_logical_tables;
+mod export_timing;
 pub mod import_packed;
 mod kill;
+mod partition;
 pub mod semantic_graph;
 mod set;
 mod show;
@@ -35,6 +37,7 @@ mod tql;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use ::partition::manager::PartitionRuleManagerRef;
 use api::v1::RowInsertRequests;
 use catalog::CatalogManagerRef;
 use catalog::kvbackend::KvBackendCatalogManager;
@@ -62,7 +65,6 @@ use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::ColumnSchema;
 use humantime::format_duration;
 use itertools::Itertools;
-use partition::manager::PartitionRuleManagerRef;
 use query::QueryEngineRef;
 use query::parser::QueryStatement;
 use session::context::{Channel, QueryContextBuilder, QueryContextRef};
@@ -90,6 +92,7 @@ pub use self::admin::{
     AdminFunctionRecordingLayer, AdminFunctionRequest, AdminFunctionResponse, AdminFunctionService,
     AdminFunctionServiceRef, admin_output_schema,
 };
+pub use self::ddl::ddl_procedure_id_schema;
 use self::set::{
     set_bytea_output, set_datestyle, set_intervalstyle, set_timezone, validate_client_encoding,
 };
@@ -100,7 +103,8 @@ use crate::error::{
 };
 use crate::insert::InserterRef;
 use crate::statement::copy_database::{COPY_DATABASE_TIME_END_KEY, COPY_DATABASE_TIME_START_KEY};
-use crate::statement::set::set_query_option;
+use crate::statement::export_logical_tables::memory::{ExportMemory, ExportMemoryLimits};
+use crate::statement::set::{set_experimental_dist_join, set_query_option};
 
 /// A configurator that customizes or enhances a [`StatementExecutor`].
 #[async_trait::async_trait]
@@ -151,6 +155,8 @@ pub struct StatementExecutor {
     admin_function_service: AdminFunctionServiceRef,
     pub(crate) local_file_access: LocalFileAccess,
     pub(crate) remote_storage_access: RemoteStorageAccess,
+    /// Memory and encode workers shared by all exports of this process.
+    export_memory: Arc<ExportMemory>,
     #[cfg(feature = "enterprise")]
     create_database_handler: Option<CreateDatabaseHandlerRef>,
     #[cfg(feature = "enterprise")]
@@ -158,6 +164,55 @@ pub struct StatementExecutor {
 }
 
 pub type StatementExecutorRef = Arc<StatementExecutor>;
+
+const _: fn(&StatementExecutor) = |this| {
+    fn assert_send_sync<T: Send + Sync>(_: &T) {}
+    let StatementExecutor {
+        catalog_manager,
+        query_engine,
+        procedure_executor,
+        table_metadata_manager,
+        flow_metadata_manager,
+        view_info_manager,
+        partition_manager,
+        cache_invalidator,
+        inserter,
+        process_manager,
+        origin_frontend_addr,
+        admin_function_service,
+        local_file_access,
+        remote_storage_access,
+        export_memory,
+        #[cfg(feature = "enterprise")]
+        create_database_handler,
+        #[cfg(feature = "enterprise")]
+        trigger_querier,
+    } = this;
+    assert_send_sync(catalog_manager);
+    assert_send_sync(query_engine);
+    assert_send_sync(procedure_executor);
+    assert_send_sync(table_metadata_manager);
+    assert_send_sync(flow_metadata_manager);
+    assert_send_sync(view_info_manager);
+    assert_send_sync(partition_manager);
+    assert_send_sync(cache_invalidator);
+    assert_send_sync(inserter);
+    assert_send_sync(process_manager);
+    assert_send_sync(origin_frontend_addr);
+    assert_send_sync(admin_function_service);
+    assert_send_sync(local_file_access);
+    assert_send_sync(remote_storage_access);
+    assert_send_sync(export_memory);
+    #[cfg(feature = "enterprise")]
+    assert_send_sync(create_database_handler);
+    #[cfg(feature = "enterprise")]
+    assert_send_sync(trigger_querier);
+};
+
+// SAFETY: Every field of `StatementExecutor` is verified `Send + Sync` by the exhaustive
+// destructuring above.
+unsafe impl Send for StatementExecutor {}
+unsafe impl Sync for StatementExecutor {}
 
 /// Trait for querying trigger info, such as `SHOW CREATE TRIGGER` etc.
 #[cfg(feature = "enterprise")]
@@ -208,6 +263,7 @@ impl StatementExecutor {
             admin_function_service,
             local_file_access,
             remote_storage_access,
+            export_memory: ExportMemory::new(ExportMemoryLimits::default()),
             #[cfg(feature = "enterprise")]
             create_database_handler: None,
             #[cfg(feature = "enterprise")]
@@ -249,6 +305,16 @@ impl StatementExecutor {
 
     #[tracing::instrument(skip_all)]
     pub async fn execute_sql(&self, stmt: Statement, query_ctx: QueryContextRef) -> Result<Output> {
+        let fut: futures::future::BoxFuture<'_, Result<Output>> =
+            Box::pin(self.execute_sql_inner(stmt, query_ctx));
+        fut.await
+    }
+
+    async fn execute_sql_inner(
+        &self,
+        stmt: Statement,
+        query_ctx: QueryContextRef,
+    ) -> Result<Output> {
         match stmt {
             Statement::Query(_) | Statement::Explain(_) | Statement::Delete(_) => {
                 self.plan_exec(QueryStatement::Sql(stmt), query_ctx).await
@@ -407,12 +473,8 @@ impl StatementExecutor {
             }
             #[cfg(feature = "enterprise")]
             Statement::UndropTable(stmt) => {
-                let (catalog, schema, table) =
-                    table_idents_to_full_name(stmt.table_name(), &query_ctx)
-                        .map_err(BoxedError::new)
-                        .context(ExternalSnafu)?;
-                self.undrop_table(TableName::new(catalog, schema, table), query_ctx)
-                    .await
+                let prepared = self.prepare_undrop_table(&stmt, &query_ctx).await?;
+                self.undrop_table(prepared, query_ctx).await
             }
             Statement::DropDatabase(stmt) => {
                 self.drop_database(
@@ -598,6 +660,7 @@ impl StatementExecutor {
             // The tracked issue is https://github.com/GreptimeTeam/greptimedb/issues/3442.
             "DATESTYLE" => set_datestyle(set_var.value, query_ctx)?,
             "INTERVALSTYLE" => set_intervalstyle(set_var.value, query_ctx)?,
+            "EXPERIMENTAL_DIST_JOIN" => set_experimental_dist_join(set_var.value, query_ctx)?,
 
             "CLIENT_ENCODING" => validate_client_encoding(set_var)?,
             "@@SESSION.MAX_EXECUTION_TIME" | "MAX_EXECUTION_TIME" => match query_ctx.channel() {

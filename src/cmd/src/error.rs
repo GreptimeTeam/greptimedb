@@ -199,6 +199,15 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("Failed to check {} for unknown configuration keys", path))]
+    ConfigKeyCheck {
+        path: String,
+        #[snafu(source)]
+        error: serde_json::Error,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Failed to serde json"))]
     SerdeJson {
         #[snafu(source)]
@@ -315,6 +324,7 @@ impl ErrorExt for Error {
             }
 
             Error::SerdeJson { .. }
+            | Error::ConfigKeyCheck { .. }
             | Error::FileIo { .. }
             | Error::SpawnThread { .. }
             | Error::InitTlsProvider { .. }

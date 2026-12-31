@@ -22,7 +22,7 @@ use common_error::ext::BoxedError;
 use humantime::format_duration;
 use serde_json::Value;
 use servers::http::GreptimeQueryOutput;
-use servers::http::header::constants::GREPTIME_DB_HEADER_TIMEOUT;
+use servers::http::header::constants::{GREPTIME_DB_HEADER_HOSTNAME, GREPTIME_DB_HEADER_TIMEOUT};
 use servers::http::result::greptime_result_v1::GreptimedbV1Response;
 use snafu::ResultExt;
 
@@ -37,6 +37,14 @@ pub struct DatabaseClient {
     proxy: Option<reqwest::Proxy>,
     no_proxy: bool,
     client: Arc<tokio::sync::OnceCell<reqwest::Client>>,
+}
+
+/// A successful SQL response and the server that sent it.
+#[derive(Debug)]
+pub(crate) struct SqlResponse {
+    pub(crate) body: GreptimedbV1Response,
+    /// Hostname the server reported. Older servers report none.
+    pub(crate) host: Option<String>,
 }
 
 pub fn parse_proxy_opts(
@@ -96,6 +104,10 @@ impl DatabaseClient {
 
     pub async fn sql_in_public(&self, sql: &str) -> Result<Option<Vec<Vec<Value>>>> {
         self.sql(sql, DEFAULT_SCHEMA_NAME).await
+    }
+
+    pub(crate) fn timeout(&self) -> Duration {
+        self.timeout
     }
 
     pub(crate) fn catalog(&self) -> &str {
@@ -167,7 +179,10 @@ impl DatabaseClient {
             }
             .fail();
         }
-        let response = self.ddl_response(sql, schema, "ddl/logical-tables").await?;
+        let response = self
+            .ddl_response(sql, schema, "ddl/logical-tables")
+            .await?
+            .body;
         if response.output().len() != count
             || response
                 .output()
@@ -184,27 +199,18 @@ impl DatabaseClient {
 
     /// Execute sql query.
     pub async fn sql(&self, sql: &str, schema: &str) -> Result<Option<Vec<Vec<Value>>>> {
-        let body = self.sql_response(sql, schema).await?;
+        let body = self.sql_response(sql, schema).await?.body;
         Ok(body.output().first().and_then(|output| match output {
             GreptimeQueryOutput::Records(records) => Some(records.rows().clone()),
             GreptimeQueryOutput::AffectedRows(_) => None,
         }))
     }
 
-    pub(crate) async fn sql_response(
-        &self,
-        sql: &str,
-        schema: &str,
-    ) -> Result<GreptimedbV1Response> {
+    pub(crate) async fn sql_response(&self, sql: &str, schema: &str) -> Result<SqlResponse> {
         self.ddl_response(sql, schema, "sql").await
     }
 
-    async fn ddl_response(
-        &self,
-        sql: &str,
-        schema: &str,
-        endpoint: &str,
-    ) -> Result<GreptimedbV1Response> {
+    async fn ddl_response(&self, sql: &str, schema: &str, endpoint: &str) -> Result<SqlResponse> {
         let url = format!("http://{}/v1/{endpoint}", self.addr);
         let params = [
             ("db", format!("{}-{}", self.catalog, schema)),
@@ -242,6 +248,15 @@ impl DatabaseClient {
             reason: format!("bad url: {}", url),
         })?;
         let status = response.status();
+        let host = response
+            .headers()
+            .get(GREPTIME_DB_HEADER_HOSTNAME)
+            .and_then(|host| host.to_str().ok())
+            .map(str::to_string);
+        let on_host = host
+            .as_ref()
+            .map(|host| format!(", host {host}"))
+            .unwrap_or_default();
         let text = response.text().await.with_context(|_| HttpQuerySqlSnafu {
             reason: "cannot get response text".to_string(),
         })?;
@@ -259,7 +274,7 @@ impl DatabaseClient {
         {
             return crate::error::UnexpectedSnafu {
                 msg: format!(
-                    "SQL request failed ({status}, code {:?})",
+                    "SQL request failed ({status}, code {:?}{on_host})",
                     value.get("code").and_then(Value::as_u64)
                 ),
             }
@@ -274,7 +289,7 @@ impl DatabaseClient {
                 {
                     return crate::error::UnexpectedSnafu {
                         msg: format!(
-                            "SQL statement {} failed (code {:?})",
+                            "SQL statement {} failed (code {:?}{on_host})",
                             index + 1,
                             output.get("code").and_then(Value::as_u64)
                         ),
@@ -283,12 +298,13 @@ impl DatabaseClient {
                 }
             }
         }
-        serde_json::from_value(value).map_err(|_| {
+        let body = serde_json::from_value(value).map_err(|_| {
             crate::error::UnexpectedSnafu {
                 msg: format!("invalid SQL response ({status})"),
             }
             .build()
-        })
+        })?;
+        Ok(SqlResponse { body, host })
     }
 
     async fn http_client(&self) -> Result<&reqwest::Client> {
@@ -535,6 +551,19 @@ pub(crate) mod tests {
         Arc<std::sync::Mutex<Vec<String>>>,
         tokio::task::JoinHandle<()>,
     ) {
+        test_server_with_headers(status, body, "").await
+    }
+
+    /// Like [`test_server`], with extra response `headers`, each ending in `\r\n`.
+    async fn test_server_with_headers(
+        status: u16,
+        body: &str,
+        headers: &str,
+    ) -> (
+        DatabaseClient,
+        Arc<std::sync::Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client = DatabaseClient::new(
@@ -548,6 +577,7 @@ pub(crate) mod tests {
         let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
         let captured = requests.clone();
         let body = body.to_string();
+        let extra_headers = headers.to_string();
         let server = tokio::spawn(async move {
             loop {
                 let (mut socket, _) = listener.accept().await.unwrap();
@@ -580,10 +610,31 @@ pub(crate) mod tests {
                 } else {
                     ""
                 };
-                socket.write_all(format!("HTTP/1.1 {status} Response\r\n{location}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+                socket.write_all(format!("HTTP/1.1 {status} Response\r\n{location}{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
             }
         });
         (client, requests, server)
+    }
+
+    #[tokio::test]
+    async fn sql_response_names_the_host_on_success_and_failure() {
+        let headers = format!("{GREPTIME_DB_HEADER_HOSTNAME}: frontend-2\r\n");
+        for (status, body, expect_err) in [
+            (200, r#"{"output":[],"execution_time_ms":0}"#, false),
+            (500, r#"{"code":1003,"error":"failed"}"#, true),
+            (200, r#"{"output":[{"error":"failed"}]}"#, true),
+        ] {
+            let (client, _, server) = test_server_with_headers(status, body, &headers).await;
+            let result = client.sql_response("SELECT 1", "public").await;
+            server.abort();
+
+            if expect_err {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains(", host frontend-2)"), "{error}");
+            } else {
+                assert_eq!(result.unwrap().host.as_deref(), Some("frontend-2"));
+            }
+        }
     }
 
     #[test]

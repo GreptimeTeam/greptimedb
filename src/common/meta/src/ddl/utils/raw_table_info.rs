@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use api::v1::SemanticType;
@@ -20,7 +20,10 @@ use common_telemetry::debug;
 use common_telemetry::tracing::warn;
 use datatypes::schema::Schema;
 use store_api::metadata::ColumnMetadata;
+use store_api::metric_engine_consts::is_metric_engine_internal_column;
 use table::metadata::TableInfo;
+
+use crate::reconciliation::utils::{columns_in_table_order, next_column_id};
 
 /// Generate the new physical table info.
 pub(crate) fn build_new_physical_table_info(
@@ -31,13 +34,12 @@ pub(crate) fn build_new_physical_table_info(
         "building new physical table info for table: {}, table_id: {}",
         table_info.name, table_info.ident.table_id
     );
-    let existing_columns = table_info
-        .meta
-        .schema
-        .column_schemas()
+    let schema = &table_info.meta.schema;
+    let by_name = physical_columns
         .iter()
-        .map(|col| col.name.clone())
-        .collect::<HashSet<_>>();
+        .map(|c| (c.column_schema.name.as_str(), c))
+        .collect();
+    let ordered = columns_in_table_order(schema, physical_columns, &by_name);
     let primary_key_indices = &mut table_info.meta.primary_key_indices;
     let value_indices = &mut table_info.meta.value_indices;
     value_indices.clear();
@@ -45,11 +47,11 @@ pub(crate) fn build_new_physical_table_info(
     column_ids.clear();
 
     let mut columns = Vec::with_capacity(physical_columns.len());
-    for (idx, col) in physical_columns.iter().enumerate() {
+    for (idx, col) in ordered.into_iter().enumerate() {
         match col.semantic_type {
             SemanticType::Tag => {
                 // push new primary key to the end.
-                if !existing_columns.contains(&col.column_schema.name) {
+                if !schema.contains_column(&col.column_schema.name) {
                     primary_key_indices.push(idx);
                 }
             }
@@ -63,11 +65,32 @@ pub(crate) fn build_new_physical_table_info(
         column_ids.push(col.column_id);
     }
 
+    table_info.meta.next_column_id = table_info
+        .meta
+        .next_column_id
+        .max(next_column_id(column_ids.iter().copied()));
     table_info.meta.schema = Arc::new(Schema::new_with_version(
         columns,
         table_info.meta.schema.version(),
     ));
     table_info
+}
+
+/// Appends region-owned identity columns without making declared Parquet tags nullable.
+pub(crate) fn append_metric_internal_columns(
+    table_info: &mut TableInfo,
+    physical_columns: &[ColumnMetadata],
+) {
+    let meta = &mut table_info.meta;
+    let mut columns = meta.schema.column_schemas().to_vec();
+    for column in physical_columns {
+        let name = &column.column_schema.name;
+        if is_metric_engine_internal_column(name) && !meta.schema.contains_column(name) {
+            meta.primary_key_indices.push(columns.len());
+            columns.push(column.column_schema.clone());
+        }
+    }
+    meta.schema = Arc::new(Schema::new_with_version(columns, meta.schema.version()));
 }
 
 /// Updates the column IDs in the table info based on the provided column metadata.
@@ -119,6 +142,36 @@ mod tests {
 
     use super::*;
     use crate::ddl::test_util::test_create_physical_table_task;
+
+    #[test]
+    fn test_logical_alter_after_reconcile_preserves_keys() {
+        let mut table = test_create_physical_table_task("phy").table_info;
+        let columns = crate::ddl::test_util::test_column_metadatas(&["host", "az"]);
+        table = build_new_physical_table_info(table, &columns);
+        table.meta.primary_key_indices = vec![2, 3, 4, 5];
+        table.meta.partition_key_indices = vec![4];
+        table.meta.next_column_id = 8;
+
+        let mut reordered = crate::ddl::test_util::test_column_metadatas(&["host", "az", "dc"]);
+        reordered.swap(2, 4);
+        reordered[6].column_id = 8;
+        let updated = build_new_physical_table_info(table, &reordered);
+        assert_eq!(
+            updated.meta.partition_column_names().collect::<Vec<_>>(),
+            ["host"]
+        );
+        assert_eq!(
+            updated.meta.row_key_column_names().collect::<Vec<_>>(),
+            [
+                DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
+                DATA_SCHEMA_TSID_COLUMN_NAME,
+                "host",
+                "az",
+                "dc"
+            ]
+        );
+        assert_eq!(updated.meta.next_column_id, 9);
+    }
 
     #[test]
     fn test_update_table_info_column_ids_ignores_extra_region_columns() {

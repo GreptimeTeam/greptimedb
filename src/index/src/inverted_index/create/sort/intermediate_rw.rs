@@ -33,14 +33,14 @@
 mod codec_v1;
 
 use asynchronous_codec::{FramedRead, FramedWrite};
-use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, StreamExt, stream};
+use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, SinkExt, stream};
 use snafu::ResultExt;
 
 use crate::Bytes;
 use crate::bitmap::{Bitmap, BitmapType};
 use crate::inverted_index::create::sort::SortedStream;
 use crate::inverted_index::error::{
-    CloseSnafu, FlushSnafu, ReadSnafu, Result, UnknownIntermediateCodecMagicSnafu, WriteSnafu,
+    CloseSnafu, ReadSnafu, Result, UnknownIntermediateCodecMagicSnafu, WriteSnafu,
 };
 
 /// `IntermediateWriter` serializes and writes intermediate data to the wrapped `writer`
@@ -71,16 +71,11 @@ impl<W: AsyncWrite + Unpin> IntermediateWriter<W> {
             .await
             .context(WriteSnafu)?;
 
-        let value_stream = stream::iter(values.into_iter().map(Ok));
-        let frame_write = FramedWrite::new(&mut self.writer, encoder);
-        // `forward()` will flush and close the writer when the stream ends
-        if let Err(e) = value_stream.forward(frame_write).await {
-            self.writer.flush().await.context(FlushSnafu)?;
-            self.writer.close().await.context(CloseSnafu)?;
-            return Err(e);
-        }
-
-        Ok(())
+        let mut framed = FramedWrite::new(&mut self.writer, encoder);
+        framed
+            .send_all(&mut stream::iter(values.into_iter().map(Ok)))
+            .await?;
+        self.writer.close().await.context(CloseSnafu)
     }
 }
 
@@ -116,16 +111,28 @@ impl<R: AsyncRead + Unpin + Send + 'static> IntermediateReader<R> {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::io::{Seek, SeekFrom};
+    use std::io::{ErrorKind, Seek, SeekFrom};
 
+    use futures::StreamExt;
     use futures::io::{AllowStdIo, Cursor};
     use tempfile::tempfile;
 
     use super::*;
+    use crate::external_provider::tests::PendingCloseWriter;
     use crate::inverted_index::error::Error;
 
     fn bitmap(bytes: &[u8]) -> Bitmap {
         Bitmap::from_lsb0_bytes(bytes, BitmapType::Roaring)
+    }
+
+    #[tokio::test]
+    async fn test_intermediate_spill_pending_close_error() {
+        let writer = IntermediateWriter::new(PendingCloseWriter::default());
+        let err = writer
+            .write_all([(Bytes::from("a"), bitmap(&[1]))])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Close { error, .. } if error.kind() == ErrorKind::BrokenPipe));
     }
 
     #[tokio::test]

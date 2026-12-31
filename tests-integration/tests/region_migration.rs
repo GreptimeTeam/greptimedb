@@ -12,11 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use client::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, OutputData};
 use common_catalog::consts::DEFAULT_PRIVATE_SCHEMA_NAME;
+use common_error::ext::ErrorExt;
+use common_error::status_code::StatusCode;
 use common_event_recorder::event_table::{
     ACTOR_COLUMN, REGION_ID_COLUMN, REGION_MIGRATION_DST_NODE_ID_COLUMN,
     REGION_MIGRATION_SRC_NODE_ID_COLUMN, REGION_MIGRATION_TRIGGER_REASON_COLUMN,
@@ -38,13 +42,16 @@ use common_recordbatch::RecordBatches;
 use common_telemetry::info;
 use common_test_util::recordbatch::check_output_stream;
 use common_test_util::temp_dir::create_temp_dir;
+use common_time::util::current_time_millis;
 use common_wal::config::kafka::common::{KafkaConnectionConfig, KafkaTopicConfig};
 use common_wal::config::kafka::{DatanodeKafkaConfig, MetasrvKafkaConfig};
 use common_wal::config::{DatanodeWalConfig, MetasrvWalConfig};
 use datatypes::arrow::array::AsArray;
-use datatypes::arrow::datatypes::UInt64Type;
+use datatypes::arrow::datatypes::{Int64Type, UInt64Type};
+use datatypes::value::Value;
 use frontend::instance::Instance;
 use futures::future::BoxFuture;
+use futures::stream::StreamExt;
 use meta_srv::error;
 use meta_srv::error::Result as MetaResult;
 use meta_srv::event::region_migration::REGION_MIGRATION_EVENT_TYPE;
@@ -58,7 +65,8 @@ use sea_query::{Alias, Expr, Iden, Order, PostgresQueryBuilder, Query};
 use servers::error::Result as ServerResult;
 use servers::query_handler::sql::SqlQueryHandler;
 use session::context::{QueryContext, QueryContextRef};
-use store_api::storage::RegionId;
+use store_api::region_engine::{RegionEngine, RegionRole};
+use store_api::storage::{RegionId, ScanRequest};
 use table::metadata::TableId;
 use tests_integration::cluster::migration;
 use tests_integration::cluster::{GreptimeDbCluster, GreptimeDbClusterBuilder};
@@ -66,6 +74,7 @@ use tests_integration::test_util::{
     PEER_PLACEHOLDER_ADDR, StorageType, TempDirGuard, get_test_store_config,
     setup_authenticated_grpc_database,
 };
+use tokio::task::JoinSet;
 use uuid::Uuid;
 
 const TEST_TABLE_NAME: &str = "migration_target";
@@ -113,6 +122,7 @@ macro_rules! region_migration_tests {
                 test_region_migration_incorrect_from_peer,
                 test_region_migration_incorrect_region_id,
                 test_metric_table_region_migration_by_sql,
+                test_region_migration_with_live_writes,
             );
         )*
     };
@@ -266,16 +276,43 @@ pub async fn test_metric_table_region_migration_by_sql(
     .await
     .unwrap();
 
-    // The region distribution
-    let mut distribution = find_region_distribution_by_sql(&cluster, "phy").await;
-    // Selecting target of region migration.
-    let (from_peer_id, from_regions) = distribution.pop_first().unwrap();
-    info!(
-        "Selecting from peer: {from_peer_id}, and regions: {:?}",
-        from_regions.leader_regions[0]
-    );
-    let to_peer_id = (from_peer_id + 1) % 3;
-    let region_id = RegionId::new(table_id, from_regions.leader_regions[0]);
+    let distribution = find_region_distribution_by_sql(&cluster, "phy").await;
+    assert_eq!(distribution.len(), 3, "{distribution:?}");
+    let regions = distribution
+        .values()
+        .map(|roles| roles.leader_regions.len())
+        .sum::<usize>();
+    assert_eq!(regions, 16, "{distribution:?}");
+
+    // Migrate the region that holds the rows of t1. Most of the other regions are empty.
+    let instance = cluster.fe_instance();
+    let find_table = async |name: &str| {
+        instance
+            .catalog_manager()
+            .table(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, name, None)
+            .await
+            .unwrap()
+            .unwrap()
+            .table_info()
+    };
+    let phy = find_table("phy").await;
+    let (rule, _) = instance
+        .partition_manager()
+        .find_table_partition_rule(&phy)
+        .await
+        .unwrap();
+    let t1_id = find_table("t1").await.table_id();
+    let region_number = rule
+        .find_region(&[Value::UInt32(t1_id), Value::UInt64(0)])
+        .unwrap();
+    let from_peer_id = *distribution
+        .iter()
+        .find(|(_, roles)| roles.leader_regions.contains(&region_number))
+        .unwrap()
+        .0;
+    let to_peer_id = from_peer_id % 3 + 1;
+    let region_id = RegionId::new(table_id, region_number);
+    info!("Migrating region {region_id} from peer {from_peer_id} to peer {to_peer_id}");
     // Trigger region migration.
     let procedure_id =
         trigger_migration_by_sql(&cluster, region_id.as_u64(), from_peer_id, to_peer_id).await;
@@ -290,6 +327,21 @@ pub async fn test_metric_table_region_migration_by_sql(
     )
     .await;
 
+    let distribution = find_region_distribution_by_sql(&cluster, "phy").await;
+    assert!(
+        distribution[&to_peer_id]
+            .leader_regions
+            .contains(&region_number),
+        "{distribution:?}"
+    );
+    run_sql(
+        cluster.fe_instance(),
+        "INSERT INTO t1 VALUES ('host3', 2, 2)",
+        query_ctx.clone(),
+    )
+    .await
+    .unwrap();
+
     let result = cluster
         .frontend
         .instance
@@ -301,6 +353,7 @@ pub async fn test_metric_table_region_migration_by_sql(
 +-------+-------------------------+-----+
 | host  | ts                      | val |
 +-------+-------------------------+-----+
+| host3 | 1970-01-01T00:00:00.002 | 2.0 |
 | host2 | 1970-01-01T00:00:00.001 | 1.0 |
 | host1 | 1970-01-01T00:00:00     | 0.0 |
 +-------+-------------------------+-----+";
@@ -913,6 +966,216 @@ pub async fn test_region_migration_incorrect_region_id(
     ));
 }
 
+/// Migrates a region while writers keep inserting rows, then checks that the new leader
+/// has every acknowledged row.
+pub async fn test_region_migration_with_live_writes(
+    store_type: StorageType,
+    endpoints: Vec<String>,
+) {
+    const WRITERS: usize = 4;
+    let (cluster, _guard) = build_kafka_cluster(
+        "test_region_migration_with_live_writes",
+        &store_type,
+        endpoints,
+        [1, 2, 3],
+    )
+    .await;
+    let table_metadata_manager = cluster.metasrv.table_metadata_manager().clone();
+    let instance = cluster.fe_instance().clone();
+
+    run_sql(
+        &instance,
+        "CREATE TABLE live_writes (row_id BIGINT PRIMARY KEY, ts TIMESTAMP TIME INDEX)",
+        QueryContext::arc(),
+    )
+    .await
+    .unwrap();
+    let table = instance
+        .catalog_manager()
+        .table(
+            DEFAULT_CATALOG_NAME,
+            DEFAULT_SCHEMA_NAME,
+            "live_writes",
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let table_id = table.table_info().table_id();
+    let (from_peer_id, from_regions) = find_region_distribution(&table_metadata_manager, table_id)
+        .await
+        .pop_first()
+        .unwrap();
+    let region_id = RegionId::new(table_id, from_regions.leader_regions[0]);
+    let to_peer_id = *cluster
+        .datanode_instances
+        .keys()
+        .filter(|id| **id != from_peer_id)
+        .min()
+        .unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let (ready_tx, mut ready_rx) = tokio::sync::mpsc::unbounded_channel();
+    // Dropping the set on a failure aborts the writers before the cluster is torn down.
+    let mut writers = JoinSet::new();
+    for writer in 0..WRITERS {
+        let (instance, stop, ready_tx) = (instance.clone(), stop.clone(), ready_tx.clone());
+        writers.spawn(async move {
+            let mut acked = Vec::new();
+            let mut id = writer as i64;
+            while !stop.load(Ordering::Relaxed) {
+                let sql = format!("INSERT INTO live_writes VALUES ({id}, {id})");
+                let start = current_time_millis();
+                let result = instance.do_query(&sql, QueryContext::arc()).await.remove(0);
+                let end = current_time_millis();
+                match result {
+                    Ok(output) => {
+                        assert!(
+                            matches!(output.data, OutputData::AffectedRows(1)),
+                            "writer {writer}: inserting id {id} did not affect one row"
+                        );
+                        if acked.is_empty() {
+                            ready_tx.send(writer).unwrap();
+                        }
+                        acked.push((id, start, end));
+                    }
+                    Err(err) => {
+                        assert!(
+                            matches!(
+                                err.status_code(),
+                                StatusCode::RegionNotFound
+                                    | StatusCode::RegionNotReady
+                                    | StatusCode::RegionReadonly
+                                    | StatusCode::RegionBusy
+                            ) || err.is_retryable(),
+                            "writer {writer}: unexpected error inserting id {id}: {err:?}"
+                        );
+                    }
+                }
+                id += WRITERS as i64;
+            }
+            acked
+        });
+    }
+    let mut ready = Vec::new();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while ready.len() < WRITERS {
+            tokio::select! {
+                Some(writer) = ready_rx.recv() => ready.push(writer),
+                Some(exited) = writers.join_next() => {
+                    panic!("a writer exited before every writer was ready: {exited:?}")
+                }
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("only writers {ready:?} had an insert acknowledged within 30s"));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let procedure_id = tokio::time::timeout_at(
+        deadline,
+        trigger_migration_by_sql(&cluster, region_id.as_u64(), from_peer_id, to_peer_id),
+    )
+    .await
+    .expect("submitting the migration timed out");
+    let (procedure_start, procedure_end) = tokio::time::timeout_at(deadline, async {
+        loop {
+            let procedure = cluster
+                .metasrv
+                .procedure_manager()
+                .list_procedures()
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|procedure| procedure.id.to_string() == procedure_id)
+                .unwrap();
+            let state = &procedure.state;
+            assert!(
+                !state.is_failed() && !state.is_poisoned(),
+                "migration {procedure_id} failed: {:?}",
+                state.error()
+            );
+            // The runner reports Done before it stamps the end time.
+            if state.is_done() && procedure.end_time_ms != 0 {
+                return (procedure.start_time_ms, procedure.end_time_ms);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("migration {procedure_id} did not finish within 30s"));
+    stop.store(true, Ordering::Relaxed);
+
+    // Every acknowledged id. Writers own disjoint id sequences, so its size is the count.
+    let mut expected = HashSet::new();
+    let mut overlapping = 0;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while let Some(joined) = writers.join_next().await {
+            let writer_acked = joined.unwrap();
+            // The procedure and the writers read the same millisecond clock. Strict
+            // comparisons keep an insert that shares only a boundary millisecond from counting.
+            overlapping += writer_acked
+                .iter()
+                .filter(|(_, start, end)| *start < procedure_end && *end > procedure_start)
+                .count();
+            expected.extend(writer_acked.into_iter().map(|(id, _, _)| id));
+        }
+    })
+    .await
+    .expect("writers did not stop within 30s after the migration");
+    let acked = expected.len();
+    info!(
+        "Migrated {region_id} from {from_peer_id} to {to_peer_id}, procedure ran {} ms; acked inserts overlapping it: {overlapping}; writers got {acked} acked inserts",
+        procedure_end - procedure_start
+    );
+    assert!(
+        overlapping > 0,
+        "no acknowledged insert overlapped the migration procedure"
+    );
+
+    assert_eq!(
+        find_region_distribution(&table_metadata_manager, table_id).await,
+        RegionDistribution::from([(to_peer_id, from_regions)])
+    );
+    let target = cluster.datanode_instances[&to_peer_id]
+        .region_server()
+        .mito_engine()
+        .unwrap();
+    assert_eq!(target.role(region_id), Some(RegionRole::Leader));
+
+    // -1 is outside every writer's sequence, so no earlier attempt can have written it.
+    let output = run_sql(
+        &instance,
+        "INSERT INTO live_writes VALUES (-1, 0)",
+        QueryContext::arc(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(output.data, OutputData::AffectedRows(1)));
+    expected.insert(-1);
+
+    // Scans the target's engine directly, so the check does not depend on the frontend's
+    // route cache. The frontend insert above must have landed there too.
+    let mut stream = target
+        .scan_to_stream(region_id, ScanRequest::default())
+        .await
+        .unwrap();
+    while let Some(batch) = stream.next().await {
+        let batch = batch.unwrap();
+        let ids = batch
+            .column_by_name("row_id")
+            .unwrap()
+            .as_primitive::<Int64Type>();
+        for id in ids.iter() {
+            expected.remove(&id.expect("row_id is null"));
+        }
+    }
+    assert!(
+        expected.is_empty(),
+        "acknowledged ids missing on the target: {expected:?}"
+    );
+}
+
 struct ConstNodeSelector {
     peers: Vec<Peer>,
 }
@@ -931,9 +1194,16 @@ impl Selector for ConstNodeSelector {
     async fn select(
         &self,
         _ctx: &Self::Context,
-        _opts: SelectorOptions<'_>,
+        opts: SelectorOptions<'_>,
     ) -> MetaResult<Self::Output> {
-        Ok(self.peers.clone())
+        // Like the real selectors, reuse peers when there are more regions than datanodes.
+        Ok(self
+            .peers
+            .iter()
+            .cycle()
+            .take(opts.min_required_items())
+            .cloned()
+            .collect())
     }
 }
 

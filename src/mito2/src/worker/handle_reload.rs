@@ -15,8 +15,6 @@
 //! Reloading a region fenced by a manifest version conflict, or by a failed tail replay round
 //! that found a newer manifest.
 
-use std::sync::Arc;
-
 use common_telemetry::{error, info, warn};
 use store_api::logstore::LogStore;
 use store_api::storage::RegionId;
@@ -27,31 +25,47 @@ use crate::region::{MitoRegion, MitoRegionRef};
 use crate::request::{BackgroundNotify, WorkerRequest, WorkerRequestWithTime};
 use crate::worker::RegionWorkerLoop;
 
+/// Logs that a region whose reload is due is not a Follower, so it is not reloaded.
+pub(crate) fn warn_reload_refused(region: &MitoRegionRef) {
+    warn!(
+        "Region {} waits for a reload but is {:?}, not reloading it",
+        region.region_id,
+        region.state()
+    );
+}
+
 impl<S: LogStore> RegionWorkerLoop<S> {
+    /// Returns whether the region waits for a reload that no catchup, other reload or flush of it
+    /// holds back. A flush of the old instance would report to the replacement, so the reload
+    /// waits until the flush reports here, which checks again.
+    pub(crate) fn is_reload_due(&self, region: &MitoRegionRef) -> bool {
+        region.state_control().is_reload_pending()
+            && !self.catchup_regions.is_region_exists(region.region_id)
+            && !self.flush_scheduler.is_flush_requested(region.region_id)
+    }
+
     /// Starts reloading the region from its manifest and this node's WAL if a manifest version
     /// conflict or a failed tail replay round that found a newer manifest fenced it, and no
     /// catchup or reload of it runs.
-    pub(crate) fn maybe_reload_region(&mut self, region_id: RegionId) {
+    pub(crate) async fn maybe_reload_region(&mut self, region_id: RegionId) {
         let Some(region) = self.regions.get_region(region_id) else {
             return;
         };
-        // A flush of the old instance would report to the replacement, so the reload waits until
-        // the flush reports here, which checks again.
-        if !region.manifest_ctx.is_reload_pending()
-            || self.catchup_regions.is_region_exists(region_id)
-            || self.flush_scheduler.is_flush_requested(region_id)
-        {
+        if !self.is_reload_due(&region) {
             return;
         }
-        // The worker writes a region inline and a Follower takes no writes, so every
-        // acknowledged write has an entry id at or below the one read below.
         if !region.is_follower() {
-            warn!(
-                "Region {region_id} waits for a reload but is {:?}, not reloading it",
-                region.state()
-            );
+            warn_reload_refused(&region);
             return;
         }
+        // A fence outside the worker can start a reload without a queue dispatch.
+        self.retire_fenced_requests(region_id).await;
+        if !self.regions.is_region_exists(region_id) {
+            return;
+        }
+        // The worker drained its writes in flight before it got here and a Follower takes no
+        // writes, so every acknowledged write has an entry id at or below the one read below.
+        debug_assert!(self.inflight_writes.is_empty());
         let opener = match self.region_reopener(&region) {
             Ok(opener) => opener.skip_wal_replay(false),
             Err(e) => {
@@ -70,7 +84,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             let result = async {
                 // The fenced instance is stopped, but its last checkpoint may still be writing
                 // the manifest that the reload reads.
-                region.manifest_ctx.wait_for_checkpoint_after_stop().await;
+                region.region_ctx.wait_for_checkpoint_after_stop().await;
                 // The replay reads only what the log store has made durable.
                 durability_barrier.wait(last_entry_id).await?;
                 opener.open(&config, &wal).await
@@ -106,8 +120,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 return;
             }
         };
-        let registered = self.regions.get_region(region_id);
-        if !registered.is_some_and(|registered| Arc::ptr_eq(&registered, &old)) {
+        if !self.regions.is_registered(&old) {
             info!("Region {region_id} changed during its reload, dropping the reloaded instance");
             return;
         }
@@ -117,14 +130,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             .update_last_sequence(old.version_control.current().last_sequence);
         // Leases apply through the shared region map, so only those from heartbeats sent after
         // the replacement may promote the new instance.
-        region.manifest_ctx.ignore_earlier_promotions();
-        // Requests waiting for the old instance are rejected as a close rejects them.
-        self.fail_region_stalled_requests_as_not_found(&region_id);
-        self.reject_region_requests_as_not_found(region_id);
+        region.state_control().ignore_earlier_promotions();
         self.register_region(region);
-        if let Some(state) = &self.series_index_task_state {
-            state.wake(region_id);
-        }
         info!("Region {region_id} is reloaded");
     }
 }
@@ -132,7 +139,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 /// Asks the worker to reload the region if a commit outside the worker fenced it. The caller
 /// must not hold the region's manifest lock, which the worker may wait for.
 pub(crate) async fn notify_if_fenced(sender: &Sender<WorkerRequestWithTime>, region: &MitoRegion) {
-    if region.manifest_ctx.is_reload_pending() {
+    if region.state_control().is_reload_pending() {
         let _ = sender
             .send(WorkerRequestWithTime::new(WorkerRequest::Background {
                 region_id: region.region_id,

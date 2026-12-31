@@ -42,15 +42,15 @@ use opensrv_mysql::{
     Column, ColumnFlags, ColumnType, ErrorKind, OkResponse, QueryResultWriter, RowWriter,
     ToMysqlValue,
 };
+use servers_api::error::{
+    self, ConvertSqlValueSnafu, DataFusionSnafu, InternalSnafu, MysqlValueConversionSnafu,
+    NotSupportedSnafu, Result, TimestampOverflowSnafu,
+};
 use session::SessionRef;
 use session::context::QueryContextRef;
 use snafu::prelude::*;
 use tokio::io::AsyncWrite;
 
-use crate::error::{
-    self, ConvertSqlValueSnafu, DataFusionSnafu, InternalSnafu, MysqlValueConversionSnafu,
-    NotSupportedSnafu, Result, TimestampOverflowSnafu,
-};
 use crate::metrics::*;
 
 const MYSQL_DATETIME_MIN_YEAR: i32 = 1000;
@@ -182,21 +182,15 @@ pub async fn write_output_with_protocol<W: AsyncWrite + Send + Sync + Unpin>(
     Ok(())
 }
 
-pub(super) fn is_no_database_selected(error: &impl ErrorExt) -> bool {
-    matches!(
-        error.as_any().downcast_ref::<session::SessionError>(),
-        Some(session::SessionError::NoDatabaseSelected {})
-    ) || std::iter::successors(error.source(), |error| error.source()).any(|error| {
-        let session_error = error.downcast_ref::<session::SessionError>().or_else(|| {
-            error
-                .downcast_ref::<common_error::ext::BoxedError>()
-                .and_then(|error| error.as_any().downcast_ref::<session::SessionError>())
-        });
-        matches!(
-            session_error,
-            Some(session::SessionError::NoDatabaseSelected {})
-        )
-    })
+/// Maps text PREPARE failures to MySQL error codes.
+pub(crate) fn map_text_prepare_error_kind(error: &error::Error) -> ErrorKind {
+    if matches!(error, error::Error::PreparedStatementCacheFull { .. }) {
+        mysql_error_kind(&error.status_code())
+    } else if is_no_database_selected(error) {
+        ErrorKind::ER_NO_DB_ERROR
+    } else {
+        ErrorKind::ER_SP_BADSTATEMENT
+    }
 }
 
 /// Handle GreptimeDB error, convert it to MySQL error
@@ -224,6 +218,23 @@ pub fn handle_err(e: impl ErrorExt, query_ctx: QueryContextRef) -> (ErrorKind, S
     let err_msg = format!("({status_code}): {msg}");
 
     (kind, err_msg)
+}
+
+fn is_no_database_selected(error: &impl ErrorExt) -> bool {
+    matches!(
+        error.as_any().downcast_ref::<session::SessionError>(),
+        Some(session::SessionError::NoDatabaseSelected {})
+    ) || std::iter::successors(error.source(), |error| error.source()).any(|error| {
+        let session_error = error.downcast_ref::<session::SessionError>().or_else(|| {
+            error
+                .downcast_ref::<common_error::ext::BoxedError>()
+                .and_then(|error| error.as_any().downcast_ref::<session::SessionError>())
+        });
+        matches!(
+            session_error,
+            Some(session::SessionError::NoDatabaseSelected {})
+        )
+    })
 }
 
 struct MysqlResultWriter;
@@ -631,9 +642,10 @@ pub fn create_mysql_column_def(schema: &SchemaRef) -> Result<Vec<Column>> {
 fn mysql_error_kind(status_code: &StatusCode) -> ErrorKind {
     match status_code {
         StatusCode::Success => ErrorKind::ER_YES,
-        StatusCode::PartialFailure | StatusCode::Unknown | StatusCode::External => {
-            ErrorKind::ER_UNKNOWN_ERROR
-        }
+        StatusCode::PartialFailure
+        | StatusCode::Unknown
+        | StatusCode::External
+        | StatusCode::ResourceNotFound => ErrorKind::ER_UNKNOWN_ERROR,
         StatusCode::Unsupported => ErrorKind::ER_NOT_SUPPORTED_YET,
         StatusCode::Cancelled | StatusCode::DeadlineExceeded => ErrorKind::ER_QUERY_INTERRUPTED,
         StatusCode::RuntimeResourcesExhausted => ErrorKind::ER_OUT_OF_RESOURCES,
@@ -659,11 +671,14 @@ fn mysql_error_kind(status_code: &StatusCode) -> ErrorKind {
         | StatusCode::PlanQuery
         | StatusCode::EngineExecuteQuery
         | StatusCode::RegionNotReady
+        | StatusCode::NotLeader
         | StatusCode::RegionBusy
         | StatusCode::TableUnavailable
         | StatusCode::StorageUnavailable
         | StatusCode::RequestOutdated => ErrorKind::ER_INTERNAL_ERROR,
-        StatusCode::InvalidArguments => ErrorKind::ER_WRONG_ARGUMENTS,
+        StatusCode::InvalidArguments | StatusCode::SchemaTypeMismatch => {
+            ErrorKind::ER_WRONG_ARGUMENTS
+        }
         StatusCode::TableColumnNotFound => ErrorKind::ER_BAD_FIELD_ERROR,
         StatusCode::TableColumnExists => ErrorKind::ER_DUP_FIELDNAME,
         StatusCode::DatabaseAlreadyExists => ErrorKind::ER_DB_CREATE_EXISTS,
@@ -694,6 +709,14 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
+
+    #[test]
+    fn resource_not_found_maps_to_generic_mysql_error() {
+        assert_eq!(
+            mysql_error_kind(&StatusCode::ResourceNotFound),
+            ErrorKind::ER_UNKNOWN_ERROR
+        );
+    }
 
     fn time_column() -> Column {
         create_mysql_column(&ConcreteDataType::time_nanosecond_datatype(), "t").unwrap()
@@ -876,5 +899,13 @@ mod tests {
         staged_times[0].to_mysql_bin(&mut bin, &col).unwrap();
         assert_eq!(&[0u8], bin.as_slice());
         assert_eq!(Value::Time(false, 0, 0, 0, 0, 0), decode_bin_time(&bin));
+    }
+
+    #[test]
+    fn test_not_leader_maps_to_internal_error() {
+        assert_eq!(
+            ErrorKind::ER_INTERNAL_ERROR,
+            mysql_error_kind(&StatusCode::NotLeader)
+        );
     }
 }

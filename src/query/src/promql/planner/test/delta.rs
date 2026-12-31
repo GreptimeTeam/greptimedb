@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use common_query::logical_plan::SubstraitPlanDecoder;
-use common_query::prelude::set_default_prefix;
 use datafusion::arrow::array::{DictionaryArray, UInt32Array};
 use datafusion::arrow::datatypes::UInt32Type;
 use datafusion::catalog::SchemaProvider;
@@ -148,7 +147,6 @@ fn delta_temporality_table_provider() -> (DfTableSourceProvider, QueryEngineStat
 
 #[tokio::test]
 async fn rate_and_increase_select_raw_delta_math_per_series() {
-    set_default_prefix(Some("custom")).unwrap();
     assert_eq!(
         OTLP_AGGREGATION_TEMPORALITY_LABEL,
         "otlp_aggregation_temporality"

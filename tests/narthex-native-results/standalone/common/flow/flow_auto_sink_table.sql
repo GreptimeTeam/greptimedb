@@ -1,0 +1,1 @@
+../../../../cases/standalone/common/flow/flow_auto_sink_table.sql

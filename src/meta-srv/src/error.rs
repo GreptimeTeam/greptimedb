@@ -243,12 +243,6 @@ pub enum Error {
         server: String,
     },
 
-    #[snafu(display("Empty key is not allowed"))]
-    EmptyKey {
-        #[snafu(implicit)]
-        location: Location,
-    },
-
     #[snafu(display("Failed to connect to Etcd"))]
     ConnectEtcd {
         #[snafu(source)]
@@ -469,7 +463,7 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Metasrv has no leader at this moment"))]
+    #[snafu(display("Region has no leader at this moment"))]
     NoLeader {
         #[snafu(implicit)]
         location: Location,
@@ -505,16 +499,18 @@ pub enum Error {
 
     #[snafu(display("Failed to batch get KVs from leader's in_memory kv store"))]
     BatchGet {
-        #[snafu(source)]
-        error: tonic::Status,
+        is_io: bool,
+        #[snafu(source(from(tonic::Status, client::Error::from)))]
+        source: client::Error,
         #[snafu(implicit)]
         location: Location,
     },
 
     #[snafu(display("Failed to batch range KVs from leader's in_memory kv store"))]
     Range {
-        #[snafu(source)]
-        error: tonic::Status,
+        is_io: bool,
+        #[snafu(source(from(tonic::Status, client::Error::from)))]
+        source: client::Error,
         #[snafu(implicit)]
         location: Location,
     },
@@ -611,16 +607,8 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Failed to push message: {err_msg}"))]
+    #[snafu(display("Failed to push message: channel closed"))]
     PushMessage {
-        err_msg: String,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display("Mailbox already closed: {id}"))]
-    MailboxClosed {
-        id: u64,
         #[snafu(implicit)]
         location: Location,
     },
@@ -1079,21 +1067,13 @@ impl ErrorExt for Error {
             | Error::SerializeConfig { .. }
             | Error::SerializeToJson { .. }
             | Error::DeserializeFromJson { .. }
-            | Error::NoLeader { .. }
-            | Error::CreateChannel { .. }
-            | Error::BatchGet { .. }
-            | Error::Range { .. }
-            | Error::ResponseHeaderNotFound { .. }
             | Error::InvalidHttpBody { .. }
-            | Error::ExceededRetryLimit { .. }
+            | Error::ResponseHeaderNotFound { .. }
             | Error::SendShutdownSignal { .. }
-            | Error::PushMessage { .. }
-            | Error::MailboxClosed { .. }
             | Error::MailboxReceiver { .. }
             | Error::StartGrpc { .. }
             | Error::PublishMessage { .. }
             | Error::ChooseItems { .. }
-            | Error::FlowStateHandler { .. }
             | Error::BuildWalProvider { .. }
             | Error::BuildPartitionClient { .. }
             | Error::BuildKafkaClient { .. } => StatusCode::Internal,
@@ -1109,27 +1089,33 @@ impl ErrorExt for Error {
             Error::PruneTaskAlreadyRunning { .. }
             | Error::DrainDatanodeRunning { .. }
             | Error::RetryLater { .. }
-            | Error::MailboxChannelClosed { .. }
-            | Error::IsNotLeader { .. } => StatusCode::IllegalState,
+            | Error::PushMessage { .. }
+            | Error::MailboxChannelClosed { .. } => StatusCode::IllegalState,
+            // A transient rejection from an HA follower; clients should retry
+            // against the current leader instead of treating it as a conflict.
+            Error::IsNotLeader { .. } => StatusCode::NotLeader,
+            Error::NoLeader { .. } => StatusCode::TableUnavailable,
+            Error::ExceededRetryLimit { .. } => StatusCode::StorageUnavailable,
+            Error::CreateChannel { source, .. } => source.status_code(),
+            Error::BatchGet { source, .. } | Error::Range { source, .. } => source.status_code(),
             Error::RetryLaterWithSource { source, .. } => source.status_code(),
             Error::SerializePartitionExpr { source, .. }
             | Error::DeserializePartitionExpr { source, .. } => source.status_code(),
 
             Error::Unsupported { .. } => StatusCode::Unsupported,
+            Error::ProcedureNotFound { .. } => StatusCode::ResourceNotFound,
 
-            Error::EmptyKey { .. }
-            | Error::MissingRequiredParameter { .. }
+            Error::MissingRequiredParameter { .. }
             | Error::MissingRequestHeader { .. }
             | Error::InvalidLeaseKey { .. }
             | Error::InvalidInactiveRegionKey { .. }
             | Error::InvalidNodeSchedulingKey { .. }
-            | Error::ParseNum { .. }
             | Error::ParseBool { .. }
+            | Error::ParseNum { .. }
             | Error::ParseAddr { .. }
             | Error::UnsupportedSelectorType { .. }
             | Error::InvalidArguments { .. }
             | Error::ManualGcRejectedByMaintenanceMode { .. }
-            | Error::ProcedureNotFound { .. }
             | Error::TooManyPartitions { .. }
             | Error::TomlFormat { .. }
             | Error::HandlerNotFound { .. }
@@ -1156,6 +1142,7 @@ impl ErrorExt for Error {
             | Error::DrainDatanodeRescanExceeded { .. } => StatusCode::Unexpected,
             Error::TableNotFound { .. } => StatusCode::TableNotFound,
             Error::SaveClusterInfo { source, .. }
+            | Error::FlowStateHandler { source, .. }
             | Error::InvalidClusterInfoFormat { source, .. }
             | Error::InvalidDatanodeStatFormat { source, .. }
             | Error::InvalidNodeInfoFormat { source, .. } => source.status_code(),
@@ -1220,12 +1207,14 @@ impl ErrorExt for Error {
 
     fn retry_hint(&self) -> RetryHint {
         match self {
+            Error::BatchGet { source, .. } | Error::Range { source, .. } => source.retry_hint(),
             Error::RetryLater { .. }
             | Error::RetryLaterWithSource { .. }
             | Error::RepartitionPendingTails { .. }
             | Error::MailboxTimeout { .. }
             | Error::NoEnoughAvailableNode { .. }
             | Error::NoLeader { .. }
+            | Error::IsNotLeader { .. }
             | Error::PeerUnavailable { .. } => RetryHint::Retryable,
 
             Error::ConnectEtcd { error, .. } => {
@@ -1329,7 +1318,7 @@ pub(crate) fn match_for_io_error(err_status: &tonic::Status) -> Option<&std::io:
 mod tests {
     use std::time::Duration;
 
-    use common_error::ext::ErrorExt;
+    use common_error::ext::{ErrorExt, RetryHint};
     use common_error::mock::MockError;
     use common_error::status_code::StatusCode;
     use rskafka::BackoffError;
@@ -1337,8 +1326,35 @@ mod tests {
     use snafu::ResultExt;
 
     use super::{
-        BuildPartitionClientSnafu, DeallocateRegionsSnafu, DeleteRecordsSnafu, GetOffsetSnafu,
+        BuildPartitionClientSnafu, DeallocateRegionsSnafu, DeleteRecordsSnafu,
+        DrainDatanodeRunningSnafu, FlowStateHandlerSnafu, GetOffsetSnafu, RetryLaterSnafu,
     };
+
+    #[test]
+    fn test_flow_state_handler_preserves_metadata_error() {
+        let error = common_meta::error::NoLeaderSnafu { table_id: 1_u32 }
+            .fail::<()>()
+            .context(FlowStateHandlerSnafu)
+            .unwrap_err();
+        assert_eq!(error.status_code(), StatusCode::TableUnavailable);
+        assert_eq!(error.retry_hint(), RetryHint::Retryable);
+    }
+
+    #[test]
+    fn test_drain_errors_retry_hint() {
+        // The transient RetryLater and the business DrainDatanodeRunning both use
+        // IllegalState (1006) and are distinguished by their retry hint.
+        let retry_later = RetryLaterSnafu {
+            reason: "procedure manager has not completed recovery",
+        }
+        .build();
+        assert_eq!(RetryHint::Retryable, retry_later.retry_hint());
+        assert!(retry_later.is_retryable());
+
+        let drain_running = DrainDatanodeRunningSnafu { node_id: 7_u64 }.build();
+        assert_eq!(RetryHint::NonRetryable, drain_running.retry_hint());
+        assert!(!drain_running.is_retryable());
+    }
 
     fn retry_failed_kafka_error() -> KafkaClientError {
         KafkaClientError::RetryFailed(BackoffError::DeadlineExceded {

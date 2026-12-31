@@ -5,7 +5,7 @@ CREATE TABLE json2_index_evolution (
     ordinary STRING INVERTED INDEX
 ) WITH ('append_mode' = 'true', 'sst_format' = 'flat', 'index.inverted_index.segment_row_count' = '1');
 
-INSERT INTO json2_index_evolution VALUES (1, '{"value":42}', 'a');
+INSERT INTO json2_index_evolution VALUES (1, '{"value":42}', 'a'), (4, '{"value":44}', 'd');
 
 ADMIN FLUSH_TABLE('json2_index_evolution');
 
@@ -18,7 +18,7 @@ SELECT ts, json_get(attrs, '$.value') AS value FROM json2_index_evolution WHERE 
 
 SELECT ts FROM json2_index_evolution WHERE json_get(attrs, '$.value', NULL::BIGINT) = 42 ORDER BY ts;
 
-INSERT INTO json2_index_evolution VALUES (2, '{"value":42}', 'b');
+INSERT INTO json2_index_evolution VALUES (2, '{"value":42}', 'b'), (5, '{"value":44}', 'e');
 
 ADMIN FLUSH_TABLE('json2_index_evolution');
 
@@ -46,14 +46,14 @@ SELECT ts FROM json2_index_evolution WHERE json_get(attrs, '$.value', NULL::BIGI
 -- SQLNESS REPLACE "index_size":\d+ "index_size":REDACTED
 -- SQLNESS REPLACE "max_part_range":\s*\{[^}]*\} "max_part_range":REDACTED
 -- SQLNESS REPLACE "files":\s*\[.*\],\s*"flat_format" "files":REDACTED,"flat_format"
-EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_index_evolution WHERE json_get(attrs, '$.value') > 600;
+EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_index_evolution WHERE json_get(attrs, '$.value') > 42;
 
 -- Changing the hint type must not use old indexes with a different value encoding.
 ALTER TABLE json2_index_evolution MODIFY COLUMN attrs JSON2 (max_auto_expanded_paths = 0, value DOUBLE INVERTED INDEX);
 
 SHOW CREATE TABLE json2_index_evolution;
 
-INSERT INTO json2_index_evolution VALUES (3, '{"value":42.5}', 'c');
+INSERT INTO json2_index_evolution VALUES (3, '{"value":42.5}', 'c'), (6, '{"value":41.5}', 'f');
 
 ADMIN FLUSH_TABLE('json2_index_evolution');
 
@@ -67,7 +67,7 @@ SELECT ts, json_get(attrs, '$.value') AS value FROM json2_index_evolution WHERE 
 
 SELECT ts, json_get(attrs, '$.value') AS value FROM json2_index_evolution WHERE json_get(attrs, '$.value') = 42.5 ORDER BY ts;
 
--- Only the new DOUBLE index filters a row; older SSTs fall back to scanning.
+-- Only the new DOUBLE index filters rows; older SSTs fall back to scanning.
 -- SQLNESS REPLACE "metrics_per_partition":.*("rows_inverted_filtered":\d+).*metrics= "metrics_per_partition":{$1} metrics=
 -- SQLNESS REPLACE "metrics_per_partition":\s*\[.*metrics= "metrics_per_partition":REDACTED metrics=
 -- SQLNESS REPLACE (metrics=\{.*\}) metrics=REDACTED
@@ -116,7 +116,7 @@ SELECT ts, json_get(attrs, '$.value') AS value FROM json2_index_evolution WHERE 
 -- SQLNESS REPLACE "files":\s*\[.*\],\s*"flat_format" "files":REDACTED,"flat_format"
 EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_index_evolution WHERE json_get(attrs, '$.value') = 42.0;
 
--- Compaction replaces old indexes with DOUBLE indexes for all three rows.
+-- Compaction replaces old indexes with DOUBLE indexes for all six rows.
 ADMIN COMPACT_TABLE('json2_index_evolution', 'swcs', '86400');
 
 SELECT ts, json_get(attrs, '$.value') AS value FROM json2_index_evolution WHERE json_get(attrs, '$.value') = 42.0 ORDER BY ts;
@@ -146,7 +146,7 @@ GROUP BY target_type, target_json ORDER BY target_type, target_json;
 -- SQLNESS REPLACE "index_size":\d+ "index_size":REDACTED
 -- SQLNESS REPLACE "max_part_range":\s*\{[^}]*\} "max_part_range":REDACTED
 -- SQLNESS REPLACE "files":\s*\[.*\],\s*"flat_format" "files":REDACTED,"flat_format"
-EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_index_evolution WHERE json_get(attrs, '$.value') > 600.0;
+EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_index_evolution WHERE json_get(attrs, '$.value') > 42.5;
 
 DROP TABLE json2_index_evolution;
 
@@ -285,6 +285,6 @@ GROUP BY target_type, target_json ORDER BY target_type, target_json;
 -- SQLNESS REPLACE "index_size":\d+ "index_size":REDACTED
 -- SQLNESS REPLACE "max_part_range":\s*\{[^}]*\} "max_part_range":REDACTED
 -- SQLNESS REPLACE "files":\s*\[.*\],\s*"flat_format" "files":REDACTED,"flat_format"
-EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_index_disabled WHERE json_get(attrs, '$.value') > 600;
+EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_index_disabled WHERE json_get(attrs, '$.value') = 42;
 
 DROP TABLE json2_index_disabled;

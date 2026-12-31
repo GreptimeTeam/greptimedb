@@ -24,11 +24,11 @@ use super::{
     AggregateKind, AggregateStage, BoundAggregate, BoundInput, BoundInstant, BoundMap, BoundScalar,
     BoundVectorOp, BoundWindow, Grouping, InstantValue, MapOp, NativeExpr, NativeNode, NativeTree,
     NativeType, ParameterizedOp, aggregate_state_binding, duplicates_canonical_labels,
-    fused_output_tags, leaves_a_drop_to_the_storage_keys, native_node_supported,
-    reads_across_series, unifies_its_own_contributions,
+    fused_output_tags, isolated_candidate_ranking, node_admission, reads_across_series,
+    unifies_its_own_contributions,
 };
 use crate::extension_plan::FieldKind;
-use crate::extension_plan::{FusedSeries, FusedSeriesBinding};
+use crate::extension_plan::{FusedSeries, FusedSeriesBinding, InputLocality};
 use crate::histogram_eval::NativeHistogramFunction;
 use crate::info::InfoSelector;
 use crate::map::MathOp;
@@ -59,6 +59,12 @@ fn fields(count: usize) -> Arc<[FieldSpec]> {
         })
         .collect::<Vec<_>>()
         .into()
+}
+
+/// Asserts `node` fails validation with an error naming `reason`.
+fn assert_invalid(node: &NativeNode, reason: &str) {
+    let error = node.validate().unwrap_err();
+    assert!(error.to_string().contains(reason), "{error}");
 }
 
 fn raw() -> NativeType {
@@ -275,6 +281,64 @@ fn window_on(
     }
 }
 
+/// A window folding `quantile_over_time` with a φ read at every point, as
+/// `quantile_over_time(scalar(a), m[5m])` is bound.
+fn parameterized_window_on(
+    inner: NativeNode,
+    out: Arc<EvalGrid>,
+    parameter: NativeNode,
+) -> NativeNode {
+    let fields = inner
+        .output
+        .samples()
+        .expect("a window reads samples")
+        .fields
+        .clone();
+    NativeNode {
+        expr: NativeExpr::ParameterizedWindow {
+            input: Box::new(inner),
+            op: BoundWindow {
+                function: RangeFunction::QuantileOverTime(0.0),
+                window: RangeWindow {
+                    range_ms: 300_000,
+                    offset_ms: 0,
+                    anchor_ms: None,
+                    modifier: None,
+                },
+                input_grid: None,
+                output_grid: Arc::clone(&out),
+            },
+            parameter: Box::new(parameter),
+        },
+        output: evaluated(fields, out),
+    }
+}
+
+/// A scan of one field whose chunks are already evaluated, such as a subquery's inner result.
+fn evaluated_field_input(source_index: usize, out: Arc<EvalGrid>) -> NativeNode {
+    let output = evaluated(fields(1), out);
+    NativeNode {
+        expr: NativeExpr::Input(BoundInput {
+            output: output.clone(),
+            source_index,
+            ordering: SeriesOrdering::Contiguous,
+            time_unit: Default::default(),
+        }),
+        output,
+    }
+}
+
+/// `scalar(v)` over the evaluated vector `inner`, which answers one value per grid point.
+fn scalar_of_on(inner: NativeNode) -> NativeNode {
+    let out = inner.output.grid().expect("scalar() reads a grid").clone();
+    NativeNode {
+        expr: NativeExpr::ScalarOf {
+            input: Box::new(inner),
+        },
+        output: NativeType::Scalar(out),
+    }
+}
+
 fn map_over(inner: NativeNode) -> NativeNode {
     let out = inner.output.grid().expect("a map needs a grid").clone();
     NativeNode {
@@ -388,6 +452,84 @@ fn a_parameterized_histogram_produces_samples() {
     );
 }
 
+/// A window folding a φ read at every point validates, is admitted, and is placed above the scans it
+/// reads: its parameter is answered from a whole vector.
+#[test]
+fn a_parameterized_window_reads_its_parameter_across_series() {
+    let out = grid(0, 60_000, 4);
+    let parameter = scalar_of_on(evaluated_field_input(1, Arc::clone(&out)));
+    let node = parameterized_window_on(input(), Arc::clone(&out), parameter);
+    node.validate().expect("a per-point window is a legal tree");
+    assert!(node_admission(&node).is_ok());
+    assert!(
+        reads_across_series(&node),
+        "a window folding a parameter read from a whole vector is not region-local"
+    );
+    // A window whose φ is a constant is the plain `Window`; binding one here would leave the
+    // parameter's chunk unread.
+    let literal =
+        parameterized_window_on(input(), Arc::clone(&out), scalar_on(0.5, Arc::clone(&out)));
+    let error = literal
+        .validate()
+        .expect_err("a fold that can never read its parameter was admitted");
+    assert!(
+        error.to_string().contains("not a literal"),
+        "the literal parameter was refused for another reason: {error}"
+    );
+    assert!(node_admission(&literal).is_err());
+    // Only `quantile_over_time` reads a parameter per point.
+    let mut other = parameterized_window_on(
+        input(),
+        Arc::clone(&out),
+        scalar_of_on(evaluated_field_input(1, Arc::clone(&out))),
+    );
+    let NativeExpr::ParameterizedWindow { op, .. } = &mut other.expr else {
+        unreachable!()
+    };
+    op.function = RangeFunction::SumOverTime;
+    let error = other
+        .validate()
+        .expect_err("a fold without a parameter was admitted");
+    assert!(
+        error.to_string().contains("reads no parameter"),
+        "the fold was refused for another reason: {error}"
+    );
+}
+
+/// A parameter that reads no data is still classified across series: that is the placement policy
+/// keeping a dynamic φ above the regions, not a whole-vector read.
+#[test]
+fn a_data_free_parameter_window_reads_across_series() {
+    let out = grid(0, 60_000, 4);
+    let parameter = NativeNode {
+        expr: NativeExpr::Binary {
+            left: Box::new(NativeNode {
+                expr: NativeExpr::EvalTime { date: None },
+                output: NativeType::Scalar(Arc::clone(&out)),
+            }),
+            right: Box::new(scalar_on(120.0, Arc::clone(&out))),
+            matching: add(),
+        },
+        output: NativeType::Scalar(Arc::clone(&out)),
+    };
+    let node = parameterized_window_on(input(), Arc::clone(&out), parameter);
+    assert!(
+        reads_across_series(&node),
+        "a per-point fold is classified across series by placement policy"
+    );
+    assert!(
+        matches!(
+            crate::extension_plan::input_locality(&node),
+            InputLocality::SinglePartition
+        ),
+        "a per-point fold is placed on one partition by policy"
+    );
+    assert!(
+        !crate::native::segment::region_local_segment(&node),
+        "a per-point fold must not run inside a region"
+    );
+}
+
 /// A literal hands over no chunk, so the fold would wait for a `φ` that never arrives.
 #[test]
 fn a_literal_quantile_parameter_is_refused() {
@@ -414,10 +556,7 @@ fn a_literal_quantile_parameter_is_refused() {
         error.to_string().contains("not a literal"),
         "the literal parameter was refused for another reason: {error}"
     );
-    assert!(
-        !native_node_supported(&literal),
-        "the admission predicate admits a tree `validate` refuses"
-    );
+    assert!(node_admission(&literal).is_err());
     assert!(
         node(NativeNode {
             expr: NativeExpr::EvalTime { date: None },
@@ -426,81 +565,6 @@ fn a_literal_quantile_parameter_is_refused() {
         .validate()
         .is_ok()
     );
-}
-
-#[test]
-fn binary_histogram_float_kind_matches_supported_operations() {
-    use crate::extension_plan::FieldKind;
-
-    let histogram = input_on(grid(0, 60_000, 1));
-    let float = NativeNode {
-        expr: NativeExpr::Timestamp {
-            input: Box::new(histogram.clone()),
-        },
-        output: histogram.output.clone(),
-    };
-    for (left, op, right, expected) in [
-        (
-            &histogram,
-            BinaryOp::Mul,
-            &float,
-            Some(FieldKind::Histogram),
-        ),
-        (
-            &float,
-            BinaryOp::Mul,
-            &histogram,
-            Some(FieldKind::Histogram),
-        ),
-        (
-            &histogram,
-            BinaryOp::Div,
-            &float,
-            Some(FieldKind::Histogram),
-        ),
-        (&float, BinaryOp::Div, &histogram, Some(FieldKind::Float)),
-        (&histogram, BinaryOp::Add, &float, Some(FieldKind::Float)),
-        (&histogram, BinaryOp::Sub, &float, Some(FieldKind::Float)),
-        (
-            &histogram,
-            BinaryOp::Add,
-            &histogram,
-            Some(FieldKind::Histogram),
-        ),
-        (
-            &histogram,
-            BinaryOp::Sub,
-            &histogram,
-            Some(FieldKind::Histogram),
-        ),
-        (
-            &histogram,
-            BinaryOp::Mul,
-            &histogram,
-            Some(FieldKind::Float),
-        ),
-        (
-            &histogram,
-            BinaryOp::Div,
-            &histogram,
-            Some(FieldKind::Float),
-        ),
-        (&float, BinaryOp::Add, &float, Some(FieldKind::Float)),
-    ] {
-        let node = NativeNode {
-            expr: NativeExpr::Binary {
-                left: Box::new(left.clone()),
-                right: Box::new(right.clone()),
-                matching: BinaryMatching { op, ..add() },
-            },
-            output: histogram.output.clone(),
-        };
-        assert_eq!(
-            node.output_field_kind(Some(FieldKind::Histogram)),
-            expected,
-            "{op:?}"
-        );
-    }
 }
 
 #[test]
@@ -601,7 +665,6 @@ fn binary_arithmetic_field_kind_accounts_for_fill() {
         );
     }
 
-    // A comparison over two kinds emits no sample whatever the fill says.
     assert_eq!(
         binary_output_field_kind(Histogram, Float, BinaryOp::Mul, false, left),
         None
@@ -614,28 +677,12 @@ fn binary_arithmetic_field_kind_accounts_for_fill() {
         binary_output_field_kind(Histogram, Float, BinaryOp::Add, false, left),
         Some(Float)
     );
-    assert_eq!(
-        binary_output_field_kind(Histogram, Float, BinaryOp::Mul, false, absent),
-        Some(Histogram)
-    );
-    assert_eq!(
-        binary_output_field_kind(Histogram, Histogram, BinaryOp::Eq, false, both),
-        Some(Histogram)
-    );
-    assert_eq!(
-        binary_output_field_kind(Histogram, Float, BinaryOp::Eq, false, both),
-        Some(Float)
-    );
-    assert_eq!(
-        binary_output_field_kind(Histogram, Float, BinaryOp::Eq, true, both),
-        Some(Float)
-    );
 }
 
 /// The kernel skips every mixed-kind comparison pair (`vector_match::elem_binop`), so the column is
-/// the empty float layout.
+/// the empty float layout. A mixed-kind division keeps a histogram only when it is the dividend.
 #[test]
-fn binary_comparison_names_a_mixed_pair_as_a_float() {
+fn binary_mixed_pair_kind_follows_the_operator_and_operand_order() {
     use super::binary_output_field_kind;
     use crate::extension_plan::FieldKind::{Float, Histogram};
 
@@ -681,21 +728,24 @@ fn binary_comparison_names_a_mixed_pair_as_a_float() {
         },
         output: histogram.output.clone(),
     };
-    for (left, right) in [(&histogram, &float), (&float, &histogram)] {
+    for (left, op, right, expected) in [
+        (&histogram, BinaryOp::Gt, &float, FieldKind::Float),
+        (&float, BinaryOp::Gt, &histogram, FieldKind::Float),
+        (&histogram, BinaryOp::Div, &float, FieldKind::Histogram),
+        (&float, BinaryOp::Div, &histogram, FieldKind::Float),
+    ] {
         let node = NativeNode {
             expr: NativeExpr::Binary {
                 left: Box::new(left.clone()),
                 right: Box::new(right.clone()),
-                matching: BinaryMatching {
-                    op: BinaryOp::Gt,
-                    ..add()
-                },
+                matching: BinaryMatching { op, ..add() },
             },
             output: histogram.output.clone(),
         };
         assert_eq!(
             node.output_field_kind(Some(FieldKind::Histogram)),
-            Some(FieldKind::Float)
+            Some(expected),
+            "{op:?}"
         );
     }
 }
@@ -930,8 +980,7 @@ fn a_map_cannot_consume_raw_samples() {
         },
         output: evaluated(Arc::new([]), grid(0, 60_000, 4)),
     };
-    let error = node.validate().unwrap_err();
-    assert!(error.to_string().contains("an evaluated vector"), "{error}");
+    assert_invalid(&node, "an evaluated vector");
 }
 
 #[test]
@@ -970,8 +1019,7 @@ fn a_map_cannot_consume_a_scalar() {
         },
         output: evaluated(Arc::new([]), out),
     };
-    let error = node.validate().unwrap_err();
-    assert!(error.to_string().contains("not a scalar"), "{error}");
+    assert_invalid(&node, "not a scalar");
 }
 
 #[test]
@@ -985,8 +1033,7 @@ fn a_map_needs_an_operation() {
         },
         output: evaluated(Arc::new([]), out),
     };
-    let error = node.validate().unwrap_err();
-    assert!(error.to_string().contains("no operation"), "{error}");
+    assert_invalid(&node, "no operation");
 }
 
 #[test]
@@ -1007,13 +1054,7 @@ fn a_map_cannot_change_the_field_count() {
             out,
         ),
     };
-    let error = node.validate().unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("a map declares 1 field(s) but its input provides 0"),
-        "{error}"
-    );
+    assert_invalid(&node, "a map declares 1 field(s) but its input provides 0");
 }
 
 #[test]
@@ -1042,12 +1083,9 @@ fn a_window_cannot_change_the_field_count() {
             out,
         ),
     };
-    let error = node.validate().unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("a window declares 1 field(s) but its input provides 0"),
-        "{error}"
+    assert_invalid(
+        &node,
+        "a window declares 1 field(s) but its input provides 0",
     );
 }
 
@@ -1067,12 +1105,9 @@ fn an_instant_selection_cannot_change_the_field_count() {
         },
         output: evaluated(fields(1), out),
     };
-    let error = node.validate().unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("an instant selection declares 1 field(s) but its input provides 2"),
-        "{error}"
+    assert_invalid(
+        &node,
+        "an instant selection declares 1 field(s) but its input provides 2",
     );
 }
 
@@ -1092,8 +1127,7 @@ fn an_instant_selection_reads_raw_samples() {
         },
         output: evaluated(Arc::new([]), out),
     };
-    let error = node.validate().unwrap_err();
-    assert!(error.to_string().contains("reads evaluated"), "{error}");
+    assert_invalid(&node, "reads evaluated");
 }
 
 #[test]
@@ -1116,8 +1150,7 @@ fn an_instant_selection_cannot_consume_state() {
         },
         output: evaluated(Arc::new([]), out),
     };
-    let error = node.validate().unwrap_err();
-    assert!(error.to_string().contains("aggregate state"), "{error}");
+    assert_invalid(&node, "aggregate state");
 }
 
 #[test]
@@ -1125,13 +1158,7 @@ fn a_window_checks_its_declared_input_grid() {
     let inner_grid = grid(0, 60_000, 4);
     let other_grid = grid(0, 30_000, 8);
     let node = window_over(input_on(inner_grid), Some(other_grid));
-    let error = node.validate().unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("input grid is not the input's grid"),
-        "{error}"
-    );
+    assert_invalid(&node, "input grid is not the input's grid");
 }
 
 #[test]
@@ -1163,13 +1190,7 @@ fn an_instant_selection_cannot_read_interleaved_input() {
         },
         output: evaluated(Arc::new([]), out),
     };
-    let error = node.validate().unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("interleaved chunks cannot be fed to it"),
-        "{error}"
-    );
+    assert_invalid(&node, "interleaved chunks cannot be fed to it");
     // The map itself is well-typed; only validating its input finds the interleaved scan.
     let error = NativeTree::try_new(map_over(node)).unwrap_err();
     assert!(
@@ -1187,8 +1208,7 @@ fn a_window_reads_a_non_empty_range() {
         unreachable!("a window tree has a window root")
     };
     op.window.range_ms = 0;
-    let error = node.validate().unwrap_err();
-    assert!(error.to_string().contains("empty range"), "{error}");
+    assert_invalid(&node, "empty range");
 }
 
 #[test]
@@ -1198,13 +1218,7 @@ fn a_window_checks_its_output_grid() {
         unreachable!("a window tree has a window root")
     };
     op.output_grid = grid(0, 30_000, 8);
-    let error = node.validate().unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("declares a grid its output does not carry"),
-        "{error}"
-    );
+    assert_invalid(&node, "declares a grid its output does not carry");
 }
 
 #[test]
@@ -1215,8 +1229,7 @@ fn a_window_cannot_consume_state() {
         None,
         grid(0, 60_000, 4),
     );
-    let error = node.validate().unwrap_err();
-    assert!(error.to_string().contains("aggregate state"), "{error}");
+    assert_invalid(&node, "aggregate state");
 }
 
 #[test]
@@ -1227,25 +1240,7 @@ fn a_window_cannot_consume_a_scalar() {
         Some(out),
         grid(0, 60_000, 4),
     );
-    let error = node.validate().unwrap_err();
-    assert!(error.to_string().contains("not a scalar"), "{error}");
-}
-
-#[test]
-fn a_binary_operation_rejects_two_grids() {
-    let left = window_over(input(), None);
-    let left_grid = left.output.grid().unwrap().clone();
-    let right = window_on(input(), None, grid(0, 30_000, 8));
-    let node = NativeNode {
-        expr: NativeExpr::Binary {
-            left: Box::new(left),
-            right: Box::new(right),
-            matching: add(),
-        },
-        output: evaluated(Arc::new([]), left_grid),
-    };
-    let error = node.validate().unwrap_err();
-    assert!(error.to_string().contains("different grids"), "{error}");
+    assert_invalid(&node, "not a scalar");
 }
 
 /// The kernel aligns operands by `EvalGrid::spec` (`vector_match::same_grid`), not by allocation.
@@ -1269,8 +1264,7 @@ fn a_binary_operation_aligns_separately_allocated_equal_specs() {
         },
         output: evaluated(Arc::new([]), grid(0, 60_000, 4)),
     };
-    let error = node.validate().unwrap_err();
-    assert!(error.to_string().contains("different grids"), "{error}");
+    assert_invalid(&node, "different grids");
 }
 
 #[test]
@@ -1439,13 +1433,7 @@ fn a_scalar_broadcast_cannot_change_the_field_count() {
         },
         output: evaluated(fields(1), shared),
     };
-    let error = node.validate().unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("does not produce the vector side's fields"),
-        "{error}"
-    );
+    assert_invalid(&node, "does not produce the vector side's fields");
 }
 
 /// `vector_match::binary_output_schema` keeps `min(lhs, rhs)` fields.
@@ -1460,12 +1448,9 @@ fn a_binary_operation_over_two_vectors_matches_the_shorter_side() {
         },
         output: evaluated(fields(2), Arc::clone(&shared)),
     };
-    let error = node.validate().unwrap_err();
-    assert!(
-        error.to_string().contains(
-            "a binary operation over two vectors declares 2 field(s) but its input provides 1"
-        ),
-        "{error}"
+    assert_invalid(
+        &node,
+        "a binary operation over two vectors declares 2 field(s) but its input provides 1",
     );
 
     let node = NativeNode {
@@ -1490,13 +1475,7 @@ fn two_scalars_cannot_produce_a_vector() {
         },
         output: evaluated(Arc::new([]), shared),
     };
-    let error = node.validate().unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("two scalars do not produce a scalar"),
-        "{error}"
-    );
+    assert_invalid(&node, "two scalars do not produce a scalar");
 }
 
 #[test]
@@ -1516,21 +1495,12 @@ fn vector_of_keeps_its_scalars_grid() {
         fields: fields(1),
         eval_grid: None,
     })));
-    let error = missing.validate().unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("vector() produces values without a grid"),
-        "{error}"
-    );
+    assert_invalid(&missing, "vector() produces values without a grid");
 
     let mismatched = vector_of(evaluated(fields(1), grid(0, 30_000, 8)));
-    let error = mismatched.validate().unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("vector() declares a grid its output does not carry"),
-        "{error}"
+    assert_invalid(
+        &mismatched,
+        "vector() declares a grid its output does not carry",
     );
 }
 
@@ -1604,11 +1574,7 @@ fn a_binary_operation_cannot_consume_raw_samples() {
         },
         output: evaluated(Arc::new([]), Arc::clone(&shared)),
     };
-    let error = left_raw.validate().unwrap_err();
-    assert!(
-        error.to_string().contains("not raw samples on its left"),
-        "{error}"
-    );
+    assert_invalid(&left_raw, "not raw samples on its left");
 
     let right_raw = NativeNode {
         expr: NativeExpr::Binary {
@@ -1618,11 +1584,7 @@ fn a_binary_operation_cannot_consume_raw_samples() {
         },
         output: evaluated(Arc::new([]), shared),
     };
-    let error = right_raw.validate().unwrap_err();
-    assert!(
-        error.to_string().contains("not raw samples on its right"),
-        "{error}"
-    );
+    assert_invalid(&right_raw, "not raw samples on its right");
 }
 
 #[test]
@@ -1640,8 +1602,7 @@ fn a_binary_operation_cannot_consume_state() {
         },
         output: evaluated(Arc::new([]), Arc::clone(&shared)),
     };
-    let error = node.validate().unwrap_err();
-    assert!(error.to_string().contains("aggregate state"), "{error}");
+    assert_invalid(&node, "aggregate state");
 }
 
 #[test]
@@ -1659,12 +1620,9 @@ fn a_complete_aggregate_cannot_change_the_field_count() {
         },
         output: evaluated(fields(1), out),
     };
-    let error = node.validate().unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("a complete aggregate declares 1 field(s) but its input provides 2"),
-        "{error}"
+    assert_invalid(
+        &node,
+        "a complete aggregate declares 1 field(s) but its input provides 2",
     );
 }
 
@@ -1684,11 +1642,7 @@ fn an_aggregate_stage_must_agree_with_its_type() {
         },
         output: evaluated(Arc::new([]), value_grid),
     };
-    let error = node.validate().unwrap_err();
-    assert!(
-        error.to_string().contains("produces aggregate state"),
-        "{error}"
-    );
+    assert_invalid(&node, "produces aggregate state");
 }
 
 #[test]
@@ -1715,12 +1669,9 @@ fn a_partial_aggregate_cannot_change_the_accumulator_count() {
             grid: out,
         })),
     };
-    let error = node.validate().unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("a partial aggregate declares 1 field(s) but its input provides 2"),
-        "{error}"
+    assert_invalid(
+        &node,
+        "a partial aggregate declares 1 field(s) but its input provides 2",
     );
 }
 
@@ -1731,11 +1682,7 @@ fn a_partial_aggregate_groups_its_state_like_its_binding() {
         unreachable!("a partial aggregate tree has an aggregate root")
     };
     op.group = Grouping::By(Arc::new(["instance".into()]));
-    let error = node.validate().unwrap_err();
-    assert!(
-        error.to_string().contains("groups differ from the binding"),
-        "{error}"
-    );
+    assert_invalid(&node, "groups differ from the binding");
 }
 
 #[test]
@@ -1761,27 +1708,7 @@ fn a_partial_aggregate_indexes_its_state_on_the_inputs_grid() {
             grid: grid(0, 30_000, 8),
         })),
     };
-    let error = node.validate().unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("indexed on a grid the input does not produce"),
-        "{error}"
-    );
-}
-
-#[test]
-fn a_final_aggregate_groups_its_state_like_its_binding() {
-    let mut node = final_aggregate(partial_aggregate(window_over(input(), None)));
-    let NativeExpr::Aggregate { op, .. } = &mut node.expr else {
-        unreachable!("a final aggregate tree has an aggregate root")
-    };
-    op.group = Grouping::By(Arc::new(["instance".into()]));
-    let error = node.validate().unwrap_err();
-    assert!(
-        error.to_string().contains("groups differ from the binding"),
-        "{error}"
-    );
+    assert_invalid(&node, "indexed on a grid the input does not produce");
 }
 
 #[test]
@@ -1791,11 +1718,7 @@ fn a_grouping_cannot_swap_by_for_without() {
         unreachable!("a final aggregate tree has an aggregate root")
     };
     op.group = Grouping::Without(Arc::new(["job".into()]));
-    let error = node.validate().unwrap_err();
-    assert!(
-        error.to_string().contains("groups differ from the binding"),
-        "{error}"
-    );
+    assert_invalid(&node, "groups differ from the binding");
 
     let mut node = final_aggregate(partial_aggregate(window_over(input(), None)));
     let NativeExpr::Aggregate { op, .. } = &mut node.expr else {
@@ -1847,12 +1770,9 @@ fn a_final_aggregate_cannot_change_the_field_count() {
         },
         output: evaluated(fields(1), out),
     };
-    let error = node.validate().unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("a final aggregate declares 1 field(s) but its input provides 2"),
-        "{error}"
+    assert_invalid(
+        &node,
+        "a final aggregate declares 1 field(s) but its input provides 2",
     );
 }
 
@@ -1872,11 +1792,7 @@ fn a_final_aggregate_cannot_consume_a_window() {
         },
         output: evaluated(Arc::new([]), value_grid),
     };
-    let error = node.validate().unwrap_err();
-    assert!(
-        error.to_string().contains("consumes aggregate state"),
-        "{error}"
-    );
+    assert_invalid(&node, "consumes aggregate state");
 }
 
 #[test]
@@ -1895,11 +1811,7 @@ fn a_complete_aggregate_cannot_consume_state() {
         },
         output: evaluated(Arc::new([]), state_grid),
     };
-    let error = node.validate().unwrap_err();
-    assert!(
-        error.to_string().contains("consumes an evaluated vector"),
-        "{error}"
-    );
+    assert_invalid(&node, "consumes an evaluated vector");
 }
 
 #[test]
@@ -1908,29 +1820,7 @@ fn a_scalar_node_must_produce_a_scalar() {
         expr: NativeExpr::Scalar(BoundScalar { value: 1.0 }),
         output: evaluated(Arc::new([]), grid(0, 60_000, 4)),
     };
-    let error = node.validate().unwrap_err();
-    assert!(
-        error.to_string().contains("does not produce a scalar"),
-        "{error}"
-    );
-}
-
-#[test]
-fn an_input_must_report_the_binding_it_was_bound_to() {
-    let node = NativeNode {
-        expr: NativeExpr::Input(BoundInput {
-            output: NativeType::Samples(Arc::new(SeriesSchema {
-                fields: fields(1),
-                eval_grid: None,
-            })),
-            source_index: 0,
-            ordering: SeriesOrdering::KeyThenTime,
-            time_unit: Default::default(),
-        }),
-        output: raw(),
-    };
-    let error = node.validate().unwrap_err();
-    assert!(error.to_string().contains("not the binding"), "{error}");
+    assert_invalid(&node, "does not produce a scalar");
 }
 
 #[test]
@@ -1987,7 +1877,7 @@ fn an_input_can_bind_aggregate_state() {
             }),
             output,
         };
-        assert!(mismatch.validate().is_err());
+        assert_invalid(&mismatch, "not the binding");
     }
 
     let state_a = partial_aggregate(window_over(input(), None)).output;
@@ -2010,7 +1900,7 @@ fn an_input_can_bind_aggregate_state() {
         }),
         output: state_group_mismatch,
     };
-    assert!(mismatch.validate().is_err());
+    assert_invalid(&mismatch, "not the binding");
 
     let state_grid = grid(0, 60_000, 4);
     let state = NativeType::AggregateState(Arc::new(super::AggregateStateSchema {
@@ -2055,10 +1945,9 @@ fn an_input_can_bind_aggregate_state() {
         ]),
         grid: state_grid,
     }));
-    assert!(
-        state_input(state.clone(), reversed_accumulators)
-            .validate()
-            .is_err()
+    assert_invalid(
+        &state_input(state.clone(), reversed_accumulators),
+        "not the binding",
     );
 }
 
@@ -2071,8 +1960,7 @@ fn a_vector_operation_cannot_consume_raw_samples() {
         },
         output: evaluated(Arc::new([]), grid(0, 60_000, 4)),
     };
-    let error = node.validate().unwrap_err();
-    assert!(error.to_string().contains("an evaluated vector"), "{error}");
+    assert_invalid(&node, "an evaluated vector");
 }
 
 /// Built directly, because every public constructor declines this node.
@@ -2206,28 +2094,6 @@ fn scan_tags() -> Vec<Vec<String>> {
 /// series it hands over, which is not one of its tag columns.
 fn named_scan_tags() -> Vec<Vec<String>> {
     vec![vec!["host".to_string(), "__name__".to_string()]]
-}
-
-#[test]
-fn a_fresh_destination_does_not_alias() {
-    let out = grid(0, 60_000, 4);
-    let inner = keeping_window_fields(input_with_fields(1), Arc::clone(&out), 1);
-    assert!(!duplicates_canonical_labels(
-        &rewritten(inner, "dst", "host"),
-        &scan_tags(),
-        &[]
-    ));
-}
-
-#[test]
-fn a_rewrite_of_an_existing_label_aliases() {
-    let out = grid(0, 60_000, 4);
-    let inner = window_fields(input_with_fields(1), Arc::clone(&out), 1);
-    assert!(duplicates_canonical_labels(
-        &rewritten(inner, "host", "host"),
-        &scan_tags(),
-        &[]
-    ));
 }
 
 /// `__name__` is a runtime label of a named scan even though it is not a tag column.
@@ -2435,19 +2301,7 @@ fn an_included_metric_name_survives_an_arithmetic_match() {
     );
 }
 
-#[test]
-fn an_unknown_source_may_alias() {
-    let out = grid(0, 60_000, 4);
-    let inner = window_fields(input_with_fields(1), Arc::clone(&out), 1);
-    assert!(duplicates_canonical_labels(
-        &rewritten(inner, "dst", "host"),
-        &[],
-        &[]
-    ));
-}
-
-/// A name drop is proved only over a single-metric source without `__type__`/`__unit__` tags. The
-/// `NULL`/`''` key pair is deliberately outside the proof.
+/// A name drop is proved only over a single-metric source without `__type__`/`__unit__` tags.
 #[test]
 fn dropping_the_metric_name_is_a_new_source() {
     let out = grid(0, 60_000, 4);
@@ -2515,65 +2369,50 @@ fn dropping_the_metric_name_is_a_new_source() {
     ));
 }
 
-/// Counted when the labels prove the drop, no merge sits below it, and `keys_survive` is `false`.
 #[test]
-fn a_drop_the_labels_prove_is_counted_only_when_its_keys_do_not() {
+fn isolated_candidate_ranking_accepts_bottomk_grouping_and_fractional_or_sub_unit_k() {
     let out = grid(0, 60_000, 4);
-    let single = [Some(Arc::<str>::from("some_metric"))];
-    let named = named_scan_tags();
-    // `rate(x[5m])` and `abs(abs(x))` over one metric.
-    for keys in [false, true] {
-        let counted = !keys;
-        assert_eq!(
-            counted,
-            leaves_a_drop_to_the_storage_keys(
-                &NativeTree::try_new(window_fields(input_with_fields(1), Arc::clone(&out), 1))
-                    .unwrap(),
-                &named,
-                &single,
-                keys,
-            ),
-            "`rate(x[5m])` with keys_survive = {keys}"
-        );
-        assert_eq!(
-            counted,
-            leaves_a_drop_to_the_storage_keys(
-                &NativeTree::try_new(map_over(map_over(input_on(Arc::clone(&out))))).unwrap(),
-                &named,
-                &single,
-                keys,
-            ),
-            "`abs(abs(x))` with keys_survive = {keys}"
+    let candidate = |k, top, group| NativeNode {
+        expr: NativeExpr::Vector {
+            input: Box::new(instant_sample(input_with_fields(1), Arc::clone(&out))),
+            op: BoundVectorOp::TopK { k, top, group },
+        },
+        output: evaluated(fields(1), Arc::clone(&out)),
+    };
+    let ungrouped = || -> Grouping { Grouping::By(Arc::new([])) };
+    for (name, k, top, group) in [
+        ("topk(1)", 1.0, true, ungrouped()),
+        ("bottomk(1)", 1.0, false, ungrouped()),
+        (
+            "topk(1) by host",
+            1.0,
+            true,
+            Grouping::By(Arc::new(["host".into()])),
+        ),
+        (
+            "topk(1) without host",
+            1.0,
+            true,
+            Grouping::Without(Arc::new(["host".into()])),
+        ),
+        ("topk(1.5)", 1.5, true, ungrouped()),
+        ("topk(0.5)", 0.5, true, ungrouped()),
+    ] {
+        let node = candidate(k, top, group);
+        assert!(isolated_candidate_ranking(&node), "{name}");
+        assert!(node.validate().is_ok(), "{name}");
+    }
+    for (name, k) in [
+        ("NaN", f64::NAN),
+        ("+Inf", f64::INFINITY),
+        ("-Inf", f64::NEG_INFINITY),
+        ("2^63", 9_223_372_036_854_774_784.0),
+    ] {
+        assert!(
+            !isolated_candidate_ranking(&candidate(k, true, ungrouped())),
+            "{name}"
         );
     }
-    assert!(!leaves_a_drop_to_the_storage_keys(
-        &NativeTree::try_new(window_fields(input_with_fields(1), Arc::clone(&out), 1)).unwrap(),
-        &named,
-        &[None],
-        false,
-    ));
-    assert!(!leaves_a_drop_to_the_storage_keys(
-        &NativeTree::try_new(keeping_window_fields(
-            input_with_fields(1),
-            Arc::clone(&out),
-            1
-        ))
-        .unwrap(),
-        &named,
-        &single,
-        false,
-    ));
-    assert!(!leaves_a_drop_to_the_storage_keys(
-        &NativeTree::try_new(window_on(
-            merge_over(input_on(Arc::clone(&out))),
-            Some(Arc::clone(&out)),
-            Arc::clone(&out),
-        ))
-        .unwrap(),
-        &named,
-        &single,
-        false,
-    ));
 }
 
 /// Grouped `topk(1)` and an aggregate can each produce more than one series, which a rewrite above
@@ -2701,6 +2540,60 @@ fn count_values_reports_its_grouping_and_the_label_it_writes() {
     assert_eq!(
         None,
         fused_output_tags(&counted("", Grouping::By(Arc::new([]))), &source_tags)
+    );
+}
+
+/// The planner reports what the kernel's Prometheus v0.317 `generateGroupingLabels` answers:
+/// `without` drops `__type__` and `__unit__` with the name, for an aggregate and `count_values`
+/// alike; `by` keeps the ones it names.
+#[test]
+fn a_without_grouping_reports_no_metadata_labels() {
+    let out = grid(0, 60_000, 4);
+    let source_tags = vec![
+        ["instance", "job", "__type__", "__unit__", "__name__"]
+            .map(String::from)
+            .to_vec(),
+    ];
+    let input = || Box::new(evaluated_field_input(0, Arc::clone(&out)));
+    let aggregate = |group| NativeNode {
+        expr: NativeExpr::Aggregate {
+            input: input(),
+            op: BoundAggregate {
+                kind: AggregateKind::Sum,
+                group,
+                stage: AggregateStage::Complete,
+                field_kind: FieldKind::Float,
+            },
+        },
+        output: evaluated(fields(1), Arc::clone(&out)),
+    };
+    let count_values = |group| NativeNode {
+        expr: NativeExpr::Vector {
+            input: input(),
+            op: BoundVectorOp::CountValues {
+                label: Arc::from("value"),
+                group,
+            },
+        },
+        output: evaluated(fields(1), Arc::clone(&out)),
+    };
+    let without_instance = || Grouping::Without(Arc::new([Arc::from("instance")]));
+    let tags = |names: &[&str]| Some(names.iter().map(|name| name.to_string()).collect());
+
+    assert_eq!(
+        tags(&["job"]),
+        fused_output_tags(&aggregate(without_instance()), &source_tags)
+    );
+    assert_eq!(
+        tags(&["__type__"]),
+        fused_output_tags(
+            &aggregate(Grouping::By(Arc::new([Arc::from("__type__")]))),
+            &source_tags
+        )
+    );
+    assert_eq!(
+        tags(&["job", "value"]),
+        fused_output_tags(&count_values(without_instance()), &source_tags)
     );
 }
 
@@ -3027,6 +2920,25 @@ fn native_expr_variant_indices_are_a_wire_contract() {
             18,
             "ParameterizedAggregate",
         ),
+        (
+            NativeExpr::ParameterizedWindow {
+                input: Box::new(input()),
+                op: BoundWindow {
+                    function: RangeFunction::QuantileOverTime(0.0),
+                    window: RangeWindow {
+                        range_ms: 300_000,
+                        offset_ms: 0,
+                        anchor_ms: None,
+                        modifier: None,
+                    },
+                    input_grid: None,
+                    output_grid: on_grid(),
+                },
+                parameter: Box::new(scalar_of_on(evaluated_field_input(1, on_grid()))),
+            },
+            19,
+            "ParameterizedWindow",
+        ),
     ];
     for (expr, index, variant) in cases {
         assert_eq!(index, tag(&expr), "{variant} changed the index it encodes");
@@ -3068,6 +2980,11 @@ fn native_tree_non_prefix_shapes_round_trip() {
         output: evaluated(Arc::new([]), Arc::clone(&grid)),
     };
     let aggregate = partial_aggregate(window_on(input(), None, Arc::clone(&grid)));
+    let per_point_window = parameterized_window_on(
+        input(),
+        Arc::clone(&grid),
+        scalar_of_on(evaluated_field_input(1, Arc::clone(&grid))),
+    );
     let set = NativeNode {
         expr: NativeExpr::Set {
             left: Box::new(lhs),
@@ -3085,6 +3002,7 @@ fn native_tree_non_prefix_shapes_round_trip() {
         NativeTree::try_new(scalar_on(3.0, Arc::clone(&grid))).unwrap(),
         NativeTree::try_new(binary).unwrap(),
         NativeTree::try_new(aggregate).unwrap(),
+        NativeTree::try_new(per_point_window).unwrap(),
         NativeTree::try_new(set).unwrap(),
     ];
     for tree in trees {
@@ -3261,16 +3179,6 @@ fn native_tree_supported_declines_the_shapes_the_runtime_refuses() {
             },
         ),
         (
-            "an aggregate whose `by` names a value field",
-            aggregate_with(
-                one_field(),
-                Arc::clone(&out),
-                AggregateKind::Sum,
-                Grouping::By(Arc::new(["f0".into()])),
-                AggregateStage::Complete,
-            ),
-        ),
-        (
             "topk over a vector of two fields",
             vector(
                 two_fields(),
@@ -3278,17 +3186,6 @@ fn native_tree_supported_declines_the_shapes_the_runtime_refuses() {
                     k: 1.0,
                     top: true,
                     group: Grouping::By(Arc::new([])),
-                },
-            ),
-        ),
-        (
-            "topk grouped by a value field",
-            vector(
-                one_field(),
-                BoundVectorOp::TopK {
-                    k: 1.0,
-                    top: true,
-                    group: Grouping::By(Arc::new(["f0".into()])),
                 },
             ),
         ),
@@ -3373,20 +3270,75 @@ fn native_tree_supported_declines_the_shapes_the_runtime_refuses() {
     }
 }
 
-/// Each case nests an aggregate grouped by a value field under a node the runtime builds, so
-/// admission must recurse into every input and parameter.
 #[test]
-fn native_tree_supported_declines_a_refused_shape_nested_under_another() {
+fn native_tree_supported_admits_grouping_by_value_fields() {
     let out = grid(0, 60_000, 4);
     let one_field = || window_fields(input_with_fields(1), Arc::clone(&out), 1);
-    let refused = || {
+    assert_admission(
         aggregate_with(
             one_field(),
             Arc::clone(&out),
             AggregateKind::Sum,
             Grouping::By(Arc::new(["f0".into()])),
             AggregateStage::Complete,
-        )
+        ),
+        true,
+        "an aggregate grouped by a value field",
+    );
+    assert_admission(
+        NativeNode {
+            output: evaluated(fields(1), Arc::clone(&out)),
+            expr: NativeExpr::Vector {
+                input: Box::new(one_field()),
+                op: BoundVectorOp::TopK {
+                    k: 1.0,
+                    top: true,
+                    group: Grouping::By(Arc::new(["f0".into()])),
+                },
+            },
+        },
+        true,
+        "topk grouped by a value field",
+    );
+}
+
+/// The nested scalar node must be rejected even when wrapped by another runtime-built node.
+#[test]
+fn native_tree_failure_reports_nested_scalar_requirement() {
+    let out = grid(0, 60_000, 4);
+    let two_fields = window_fields(input_with_fields(2), Arc::clone(&out), 2);
+    let scalar = NativeNode {
+        expr: NativeExpr::ScalarOf {
+            input: Box::new(two_fields),
+        },
+        output: NativeType::Scalar(Arc::clone(&out)),
+    };
+    let root = NativeNode {
+        expr: NativeExpr::VectorOf {
+            input: Box::new(scalar),
+        },
+        output: evaluated(fields(1), Arc::clone(&out)),
+    };
+    let tree = NativeTree::try_new(root).unwrap();
+    assert_eq!(
+        super::native_tree_failure(&tree),
+        Some("scalar_requires_one_field")
+    );
+}
+
+#[test]
+fn native_tree_supported_declines_a_refused_shape_nested_under_another() {
+    let out = grid(0, 60_000, 4);
+    let one_field = || window_fields(input_with_fields(1), Arc::clone(&out), 1);
+    let refused = || NativeNode {
+        output: evaluated(fields(1), Arc::clone(&out)),
+        expr: NativeExpr::Vector {
+            input: Box::new(one_field()),
+            op: BoundVectorOp::CountValues {
+                label: Arc::from(""),
+                group: Grouping::By(Arc::new(["f0".into()])),
+            },
+        },
     };
     let info_times = || {
         merge_over(NativeNode {

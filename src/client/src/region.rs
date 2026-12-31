@@ -15,8 +15,9 @@
 mod codec;
 
 use std::borrow::Borrow;
+use std::error::Error as StdError;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use api::region::{BatchRegionResponse, RegionResponse};
 use api::v1::ResponseHeader;
@@ -26,31 +27,30 @@ use api::v1::region::{
     RemoteDynFilterUpdate, region_request, remote_dyn_filter_request,
 };
 use arc_swap::ArcSwapOption;
-use arrow_flight::Ticket;
+use arrow_flight::{FlightDescriptor, Ticket};
 use async_stream::stream;
 use async_trait::async_trait;
-use common_error::ext::{BoxedError, ErrorExt};
+use common_error::ext::{BoxedError, ErrorExt, SubmissionDisposition};
 use common_error::status_code::StatusCode;
 use common_grpc::flight::{FlightDecoder, FlightMessage};
 use common_meta::error::{self as meta_error, Result as MetaResult};
 use common_meta::node_manager::Datanode;
-use common_query::request::QueryRequest;
+use common_query::request::{BatchScanBoundsRequest, BatchScanBoundsResponse, QueryRequest};
 use common_recordbatch::error::ExternalSnafu;
 use common_recordbatch::{RecordBatch, RecordBatchStreamWrapper, SendableRecordBatchStream};
-use common_telemetry::error;
 use common_telemetry::tracing::Span;
 use common_telemetry::tracing_context::TracingContext;
+use common_telemetry::{debug, error};
 use futures_util::Stream;
 use prost::Message;
-use query::query_engine::DefaultSerializer;
 use snafu::{OptionExt, ResultExt, location};
-use substrait::{DFLogicalSubstraitConvertor, SubstraitPlan};
+use substrait::{DFLogicalSubstraitConvertor, DefaultSerializer, SubstraitPlan};
 use tokio_stream::StreamExt;
 use tonic::codec::CompressionEncoding;
 
 use crate::error::{
     self, FlightGetSnafu, IllegalDatabaseResponseSnafu, IllegalFlightMessagesSnafu,
-    MissingFieldSnafu, Result,
+    MissingFieldSnafu, MissingRegionRequestBodySnafu, Result,
 };
 use crate::flight::{FlightMessageReader, decode_flight_data};
 use crate::region::codec::RegionCodec;
@@ -94,6 +94,13 @@ impl Datanode for RegionRequester {
             .await
             .map_err(BoxedError::new)
             .context(meta_error::ExternalSnafu)
+    }
+
+    async fn handle_scan_bounds(
+        &self,
+        request: BatchScanBoundsRequest,
+    ) -> MetaResult<BatchScanBoundsResponse> {
+        Ok(self.get_scan_bounds_inner(request).await)
     }
 }
 
@@ -141,6 +148,72 @@ impl RegionRequester {
         recordbatches_from_flight_message_stream(addr, flight_message_stream).await
     }
 
+    /// Queries memory-resident scan upper bounds over `FlightService::get_flight_info`.
+    ///
+    /// Degrades expired budgets, `Status::unimplemented` from pre-upgrade datanodes, transport
+    /// errors, and malformed metadata cleanly to all-`None` bounds so planning never fails.
+    pub async fn get_scan_bounds_inner(
+        &self,
+        request: BatchScanBoundsRequest,
+    ) -> BatchScanBoundsResponse {
+        let fallback = || BatchScanBoundsResponse::unknown_for_regions(&request.region_ids);
+        if request.region_ids.is_empty() || Instant::now() >= request.deadline {
+            return fallback();
+        }
+        let Ok(cmd_bytes) = request.encode_flight_cmd() else {
+            return fallback();
+        };
+        let remaining = request.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return fallback();
+        }
+        let Ok(mut flight_client) = self
+            .client
+            .make_flight_client(self.send_compression, self.accept_compression)
+        else {
+            return fallback();
+        };
+        let addr = flight_client.addr().to_string();
+        let mut grpc_request = tonic::Request::new(FlightDescriptor::new_cmd(cmd_bytes));
+        grpc_request.set_timeout(remaining);
+        match tokio::time::timeout_at(
+            request.deadline.into(),
+            flight_client.mut_inner().get_flight_info(grpc_request),
+        )
+        .await
+        {
+            Ok(Ok(response)) => {
+                let info = response.into_inner();
+                match BatchScanBoundsResponse::decode_flight_metadata(info.app_metadata) {
+                    Ok(decoded) => decoded,
+                    Err(err) => {
+                        debug!(
+                            "Degrading Flight get_flight_info scan_bounds decode error from {}: {}",
+                            addr, err
+                        );
+                        fallback()
+                    }
+                }
+            }
+            Ok(Err(status)) => {
+                debug!(
+                    "Degrading Flight get_flight_info scan_bounds RPC from {} (code={}): {}",
+                    addr,
+                    status.code(),
+                    status.message()
+                );
+                fallback()
+            }
+            Err(_) => {
+                debug!(
+                    "Degrading Flight get_flight_info scan_bounds timeout from {}",
+                    addr
+                );
+                fallback()
+            }
+        }
+    }
+
     /// Sends an owned or shared request without deep-cloning its protobuf payload.
     ///
     /// Accepts both [`RegionRequest`] and [`Arc<RegionRequest>`]. Callers can retain a
@@ -152,6 +225,31 @@ impl RegionRequester {
         R: Borrow<RegionRequest> + Send + Sync + 'static,
     {
         self.handle_inner(request).await
+    }
+
+    /// Queries persisted sketch buckets and returns estimates with explicit gaps.
+    pub async fn sketch_query(
+        &self,
+        request: api::v1::region::SketchRequest,
+    ) -> Result<api::v1::region::SketchResponse> {
+        let sampled = request.sampling.is_some();
+        let response = self
+            .handle_inner(RegionRequest {
+                header: Some(RegionRequestHeader {
+                    tracing_context: TracingContext::from_current_span().to_w3c(),
+                    ..Default::default()
+                }),
+                body: Some(region_request::Body::SketchQuery(request)),
+            })
+            .await?
+            .sketch
+            .context(MissingFieldSnafu { field: "sketch" })?;
+        if sampled {
+            response.sampling_info.as_ref().context(MissingFieldSnafu {
+                field: "sketch.sampling_info",
+            })?;
+        }
+        Ok(response)
     }
 
     /// Sends a remote dynamic filter update to the region service.
@@ -184,7 +282,7 @@ impl RegionRequester {
             .borrow()
             .body
             .as_ref()
-            .context(MissingFieldSnafu { field: "body" })?;
+            .context(MissingRegionRequestBodySnafu)?;
         let write_entries = partial_write_entry_count(request.borrow());
         let is_insert = matches!(
             request_body,
@@ -234,12 +332,32 @@ impl RegionRequester {
 }
 
 fn map_region_error(status: tonic::Status, addr: String) -> error::Error {
+    let submission_disposition = submission_disposition_from_status(&status);
     error::Error::RegionServer {
         addr,
         code: status.code(),
+        submission_disposition,
         source: BoxedError::new(error::Error::from(status)),
         location: location!(),
     }
+}
+
+/// Returns [`SubmissionDisposition::NotSubmitted`] only when the status source
+/// chain contains tonic's typed [`tonic::ConnectError`].
+///
+/// tonic maps a connect failure to `Unavailable` and reattaches the original
+/// error as the status source, so the type remains recoverable. Status codes
+/// and messages are never inspected: `Unavailable`, `Unknown`, deadlines and
+/// disconnects may all describe a request the server already received.
+fn submission_disposition_from_status(status: &tonic::Status) -> SubmissionDisposition {
+    let mut source = StdError::source(status);
+    while let Some(err) = source {
+        if err.downcast_ref::<tonic::ConnectError>().is_some() {
+            return SubmissionDisposition::NotSubmitted;
+        }
+        source = StdError::source(err);
+    }
+    SubmissionDisposition::PotentiallySubmitted
 }
 
 async fn recordbatches_from_flight_message_stream<S>(
@@ -522,6 +640,7 @@ fn decode_write_response(response: PbRegionResponse, entry_count: usize) -> Resu
 #[allow(deprecated)]
 mod tests {
     use std::collections::VecDeque;
+    use std::io;
     use std::sync::Mutex;
 
     use api::v1::ResponseHeader;
@@ -557,6 +676,7 @@ mod tests {
     struct RecordingRegionService {
         requests: Arc<Mutex<Vec<(RegionRequest, bool, bool)>>>,
         responses: Arc<Mutex<VecDeque<std::result::Result<PbRegionResponse, Status>>>>,
+        entered: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
     }
 
     #[tonic::async_trait]
@@ -565,6 +685,11 @@ mod tests {
             &self,
             request: Request<RegionRequest>,
         ) -> std::result::Result<Response<PbRegionResponse>, Status> {
+            let entered = self.entered.lock().unwrap().take();
+            if let Some(entered) = entered {
+                let _ = entered.send(());
+                std::future::pending::<()>().await;
+            }
             let metadata = request.metadata();
             let sends_zstd = metadata.get("grpc-encoding").is_some_and(|v| v == "zstd");
             let accepts_zstd = metadata
@@ -637,6 +762,191 @@ mod tests {
         }
     }
 
+    fn requester_for(addr: String, manager: ChannelManager) -> RegionRequester {
+        RegionRequester::new(Client::with_manager_and_urls(manager, [addr]), false, false)
+    }
+
+    #[tokio::test]
+    async fn test_closed_port_connect_error_is_not_submitted() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        drop(listener);
+
+        let manager = ChannelManager::with_config(ChannelConfig::default(), None);
+        let requester = requester_for(addr, manager);
+
+        // The lazy channel may report ready before the connection is attempted,
+        // so the refusal can surface from `unary` as a typed `ConnectError`.
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            requester.handle_request(Arc::new(build_insert_request())),
+        )
+        .await
+        .expect("request must fail promptly")
+        .unwrap_err();
+
+        let meta_error::Error::External { .. } = &error else {
+            panic!("expected an external error: {error:?}");
+        };
+        assert_eq!(
+            error.submission_disposition(),
+            SubmissionDisposition::NotSubmitted
+        );
+    }
+
+    #[tokio::test]
+    async fn test_tcp_disconnect_after_accept_is_potentially_submitted() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        // Accepting then closing a TCP connection does not show whether the
+        // request reached the server and carries no typed `ConnectError`
+        // evidence of failure before submission, so the client must remain
+        // conservative. This says nothing about application-handler delivery.
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            drop(socket);
+        });
+        let requester = requester_for(
+            addr,
+            ChannelManager::with_config(ChannelConfig::default(), None),
+        );
+
+        // The timeout makes a stalled runtime fail the test instead of hanging.
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            requester.handle(build_insert_request()),
+        )
+        .await
+        .expect("request must fail promptly")
+        .unwrap_err();
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server should accept the client connection")
+            .unwrap();
+
+        assert_eq!(
+            error.submission_disposition(),
+            SubmissionDisposition::PotentiallySubmitted
+        );
+    }
+
+    #[tokio::test]
+    async fn test_timeout_after_handler_entry_is_potentially_submitted() {
+        let server = RegionTestServer::start().await;
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        *server.service.entered.lock().unwrap() = Some(entered_tx);
+        let requester = server.create_requester(
+            ChannelConfig {
+                timeout: Some(Duration::from_secs(1)),
+                ..Default::default()
+            },
+            false,
+            false,
+        );
+
+        // The timeout guards the test against hanging if the handler entry
+        // signal or the RPC stalls.
+        let error = tokio::time::timeout(Duration::from_secs(5), async {
+            let call = requester.handle(build_insert_request());
+            tokio::pin!(call);
+            tokio::select! {
+                entered = entered_rx => entered.expect("server handler must receive the request"),
+                result = &mut call => panic!("RPC settled before handler entry: {result:?}"),
+            }
+            call.await.unwrap_err()
+        })
+        .await
+        .expect("request must time out");
+
+        assert_eq!(error.tonic_code(), Some(tonic::Code::Cancelled));
+        assert_eq!(
+            error.submission_disposition(),
+            SubmissionDisposition::PotentiallySubmitted
+        );
+    }
+
+    #[test]
+    fn test_submission_disposition_propagates_through_error_wrappers() {
+        let connect_io = io::Error::new(io::ErrorKind::ConnectionRefused, "refused");
+        let cases = [
+            (
+                Status::from_error(Box::new(tonic::ConnectError(Box::new(connect_io)))),
+                SubmissionDisposition::NotSubmitted,
+            ),
+            (
+                Status::unavailable("transport failed"),
+                SubmissionDisposition::PotentiallySubmitted,
+            ),
+        ];
+
+        for (status, expected) in cases {
+            let region_error = map_region_error(status, "127.0.0.1:1".to_string());
+            assert_eq!(region_error.submission_disposition(), expected);
+
+            let client_external = Error::External {
+                source: BoxedError::new(region_error),
+                location: location!(),
+            };
+            assert_eq!(client_external.submission_disposition(), expected);
+
+            let external: meta_error::Error = client_external.into();
+            assert_eq!(external.submission_disposition(), expected);
+
+            let batch = meta_error::Error::BatchRequest {
+                source: Arc::new(external),
+            };
+            assert_eq!(batch.submission_disposition(), expected);
+        }
+    }
+
+    #[test]
+    fn test_error_without_evidence_is_potentially_submitted() {
+        let error = Error::from(Status::internal("boom"));
+        assert_eq!(
+            error.submission_disposition(),
+            SubmissionDisposition::PotentiallySubmitted
+        );
+
+        let external: meta_error::Error = error.into();
+        assert!(matches!(external, meta_error::Error::External { .. }));
+        assert_eq!(
+            external.submission_disposition(),
+            SubmissionDisposition::PotentiallySubmitted
+        );
+
+        let batch = meta_error::Error::BatchRequest {
+            source: Arc::new(external),
+        };
+        assert_eq!(
+            batch.submission_disposition(),
+            SubmissionDisposition::PotentiallySubmitted
+        );
+    }
+
+    #[test]
+    fn test_submission_disposition_requires_typed_connect_error() {
+        let io = io::Error::new(io::ErrorKind::ConnectionRefused, "refused");
+        let status = Status::from_error(Box::new(tonic::ConnectError(Box::new(io))));
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert_eq!(
+            submission_disposition_from_status(&status),
+            SubmissionDisposition::NotSubmitted
+        );
+
+        // No typed connect error: text, `Unavailable`, `Unknown` and deadline
+        // statuses must all stay potentially submitted.
+        for status in [
+            Status::unavailable("connection refused"),
+            Status::unknown("connect error"),
+            Status::deadline_exceeded("Timeout expired"),
+        ] {
+            assert_eq!(
+                submission_disposition_from_status(&status),
+                SubmissionDisposition::PotentiallySubmitted
+            );
+        }
+    }
+
     fn build_response(code: StatusCode) -> PbRegionResponse {
         PbRegionResponse {
             header: Some(ResponseHeader {
@@ -685,6 +995,118 @@ mod tests {
         assert_eq!(requests.len(), 2);
         for (actual, _, _) in requests.iter() {
             assert_eq!(actual.body, request.body);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_sketch_rpc_preserves_request_and_response() {
+        let server = RegionTestServer::start().await;
+        let requester = server.create_requester(ChannelConfig::default(), false, false);
+        let request = api::v1::region::SketchRequest {
+            sampling: Some(api::v1::region::SketchSamplingOptions {
+                max_files: 512,
+                seed: 42,
+            }),
+            region_id: 42,
+            time_range: Some(api::v1::region::SketchTimeRange {
+                start: 1001,
+                end: 2001,
+                time_unit: api::v1::TimeUnit::Microsecond as i32,
+            }),
+            items: vec![api::v1::region::ColumnSketchQuery {
+                column: "__table_id".into(),
+                op: Some(api::v1::region::SketchQuery {
+                    query: Some(api::v1::region::sketch_query::Query::DistinctCount(
+                        api::v1::region::SketchDistinctCountQuery {},
+                    )),
+                }),
+            }],
+        };
+        let expected = api::v1::region::SketchResponse {
+            sampling_info: Some(api::v1::region::SketchSamplingInfo {
+                candidate_files: 1000,
+                sampled_files: 512,
+                fingerprint: 42,
+                rows_squared_sum: 512.0,
+                max_file_rows: 1,
+            }),
+            groups: vec![api::v1::region::SketchResultGroup {
+                column_name: "__table_id".into(),
+                column_id: 42,
+                ..Default::default()
+            }],
+            results: vec![api::v1::region::ColumnSketchResult {
+                group_index: 0,
+                query: request.items[0].op.clone(),
+                value: None,
+            }],
+        };
+        let mut response = build_response(StatusCode::Success);
+        response.sketch = Some(expected.clone());
+        server
+            .service
+            .responses
+            .lock()
+            .unwrap()
+            .push_back(Ok(response));
+        assert_eq!(
+            requester.sketch_query(request.clone()).await.unwrap(),
+            expected
+        );
+        let requests = server.service.requests.lock().unwrap();
+        assert_eq!(
+            requests[0].0.body,
+            Some(region_request::Body::SketchQuery(request))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_missing_region_request_body_is_rejected_locally() {
+        let server = RegionTestServer::start().await;
+        let requester = server.create_requester(ChannelConfig::default(), false, false);
+        let err = requester
+            .handle(RegionRequest::default())
+            .await
+            .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+        assert_eq!(err.output_msg(), "Missing region request body");
+        assert!(!err.should_retry());
+        assert!(server.service.requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_sketch_rpc_rejects_missing_sampling_info() {
+        let server = RegionTestServer::start().await;
+        let requester = server.create_requester(ChannelConfig::default(), false, false);
+        for sampled in [false, true] {
+            let mut response = build_response(StatusCode::Success);
+            response.sketch = Some(Default::default());
+            server
+                .service
+                .responses
+                .lock()
+                .unwrap()
+                .push_back(Ok(response));
+            let request = api::v1::region::SketchRequest {
+                sampling: sampled.then_some(api::v1::region::SketchSamplingOptions {
+                    max_files: u32::MAX,
+                    seed: 0,
+                }),
+                ..Default::default()
+            };
+            let result = requester.sketch_query(request).await;
+            if sampled {
+                let err = result.unwrap_err();
+                assert_eq!(err.status_code(), StatusCode::Internal);
+                assert!(matches!(
+                    err,
+                    error::Error::MissingField {
+                        field, ..
+                    } if field == "sketch.sampling_info"
+                ));
+            } else {
+                assert_eq!(result.unwrap(), Default::default());
+            }
         }
     }
 
@@ -1015,7 +1437,7 @@ mod tests {
                 region_request::Body::RemoteDynFilter(Default::default()),
             ] {
                 let request_type = body.as_ref().to_string();
-                let mut status = Status::new(code, "request failed");
+                let mut status = Status::new(code, "connection refused");
                 // Metadata status is deliberately different from the transport status.
                 status.metadata_mut().insert(
                     common_error::GREPTIME_DB_HEADER_ERROR_CODE,
@@ -1064,6 +1486,11 @@ mod tests {
                         "{code:?}, {hint:?}, {request_type}"
                     );
                     assert_eq!(error.retry_hint().is_retryable(), original.should_retry());
+                    assert_eq!(
+                        error.submission_disposition(),
+                        SubmissionDisposition::PotentiallySubmitted,
+                        "{code:?}, {hint:?}, {request_type}"
+                    );
                     assert_eq!(error.status_code(), StatusCode::RegionNotReady);
                     let meta_error::Error::External { source, .. } = error else {
                         panic!("expected an external error");
@@ -1866,5 +2293,210 @@ mod tests {
             "unexpected error: {err}"
         );
         assert!(recordbatches.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_flight_scan_bounds_roundtrip_and_unimplemented_degradation() {
+        use std::pin::Pin;
+
+        use arrow_flight::flight_service_server::{FlightService, FlightServiceServer};
+        use arrow_flight::{
+            Action, ActionType, Criteria, Empty, FlightData, FlightInfo, HandshakeRequest,
+            HandshakeResponse, PollInfo, PutResult, SchemaResult,
+        };
+        use common_query::request::{BatchScanBoundsWireRequest, RegionScanBoundsEntry};
+        use store_api::region_engine::RegionScanBounds;
+        use store_api::storage::RegionId;
+
+        type FlightStream<T> =
+            Pin<Box<dyn futures_util::Stream<Item = std::result::Result<T, Status>> + Send>>;
+
+        #[derive(Clone)]
+        enum TestFlightBoundsService {
+            Upgraded,
+            Legacy,
+            Metadata(&'static [u8]),
+        }
+
+        #[tonic::async_trait]
+        impl FlightService for TestFlightBoundsService {
+            type HandshakeStream = FlightStream<HandshakeResponse>;
+            type ListFlightsStream = FlightStream<FlightInfo>;
+            type DoGetStream = FlightStream<FlightData>;
+            type DoPutStream = FlightStream<PutResult>;
+            type DoExchangeStream = FlightStream<FlightData>;
+            type DoActionStream = FlightStream<arrow_flight::Result>;
+            type ListActionsStream = FlightStream<ActionType>;
+
+            async fn handshake(
+                &self,
+                _: Request<tonic::Streaming<HandshakeRequest>>,
+            ) -> std::result::Result<Response<Self::HandshakeStream>, Status> {
+                Err(Status::unimplemented("unimplemented"))
+            }
+
+            async fn list_flights(
+                &self,
+                _: Request<Criteria>,
+            ) -> std::result::Result<Response<Self::ListFlightsStream>, Status> {
+                Err(Status::unimplemented("unimplemented"))
+            }
+
+            async fn get_flight_info(
+                &self,
+                request: Request<FlightDescriptor>,
+            ) -> std::result::Result<Response<FlightInfo>, Status> {
+                match self {
+                    Self::Legacy => return Err(Status::unimplemented("pre-upgrade datanode")),
+                    Self::Metadata(bytes) => {
+                        return Ok(Response::new(FlightInfo::new().with_app_metadata(*bytes)));
+                    }
+                    Self::Upgraded => {}
+                }
+                let wire_req =
+                    BatchScanBoundsWireRequest::from_cmd(request.into_inner().cmd).unwrap();
+                let req = wire_req.into_request(Instant::now()).unwrap();
+                let resp = BatchScanBoundsResponse {
+                    regions: req
+                        .region_ids
+                        .into_iter()
+                        .map(|id| RegionScanBoundsEntry {
+                            region_id: id,
+                            bounds: Some(RegionScanBounds {
+                                max_rows: 1024,
+                                scan_cost_bytes: 8192,
+                            }),
+                        })
+                        .collect(),
+                    consumed_work_units: 7,
+                };
+                let bytes = resp.encode_flight_metadata();
+                Ok(Response::new(FlightInfo::new().with_app_metadata(bytes)))
+            }
+
+            async fn poll_flight_info(
+                &self,
+                _: Request<FlightDescriptor>,
+            ) -> std::result::Result<Response<PollInfo>, Status> {
+                Err(Status::unimplemented("unimplemented"))
+            }
+
+            async fn get_schema(
+                &self,
+                _: Request<FlightDescriptor>,
+            ) -> std::result::Result<Response<SchemaResult>, Status> {
+                Err(Status::unimplemented("unimplemented"))
+            }
+
+            async fn do_get(
+                &self,
+                _: Request<Ticket>,
+            ) -> std::result::Result<Response<Self::DoGetStream>, Status> {
+                Err(Status::unimplemented("unimplemented"))
+            }
+
+            async fn do_put(
+                &self,
+                _: Request<tonic::Streaming<FlightData>>,
+            ) -> std::result::Result<Response<Self::DoPutStream>, Status> {
+                Err(Status::unimplemented("unimplemented"))
+            }
+
+            async fn do_exchange(
+                &self,
+                _: Request<tonic::Streaming<FlightData>>,
+            ) -> std::result::Result<Response<Self::DoExchangeStream>, Status> {
+                Err(Status::unimplemented("unimplemented"))
+            }
+
+            async fn do_action(
+                &self,
+                _: Request<Action>,
+            ) -> std::result::Result<Response<Self::DoActionStream>, Status> {
+                Err(Status::unimplemented("unimplemented"))
+            }
+
+            async fn list_actions(
+                &self,
+                _: Request<Empty>,
+            ) -> std::result::Result<Response<Self::ListActionsStream>, Status> {
+                Err(Status::unimplemented("unimplemented"))
+            }
+        }
+
+        async fn start_flight(
+            service: TestFlightBoundsService,
+        ) -> (RegionRequester, JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let task = tokio::spawn(async move {
+                tonic::transport::Server::builder()
+                    .add_service(FlightServiceServer::new(service))
+                    .serve_with_incoming(TcpListenerStream::new(listener))
+                    .await
+                    .unwrap();
+            });
+            let requester = RegionRequester::new(
+                Client::with_manager_and_urls(
+                    ChannelManager::with_config(ChannelConfig::default(), None),
+                    [addr],
+                ),
+                false,
+                false,
+            );
+            (requester, task)
+        }
+
+        let r0 = RegionId::new(77, 0);
+        let r1 = RegionId::new(77, 1);
+
+        // 1. Upgraded datanode returns real bounds and consumed_work_units.
+        let (upgraded_client, upgraded_task) =
+            start_flight(TestFlightBoundsService::Upgraded).await;
+        let resp = upgraded_client
+            .handle_scan_bounds(BatchScanBoundsRequest::empty_for_test(
+                77,
+                vec![r0, r1],
+                Duration::from_secs(2),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.consumed_work_units, 7);
+        assert_eq!(resp.regions.len(), 2);
+        assert_eq!(
+            resp.regions[0].bounds,
+            Some(RegionScanBounds {
+                max_rows: 1024,
+                scan_cost_bytes: 8192,
+            })
+        );
+        upgraded_task.abort();
+
+        // A valid estimate without work accounting must degrade just like an unsupported peer.
+        let missing_work = include_bytes!(
+            "../../../tests/compatibility/wire/flight_scan_bounds/response_v1_missing_consumed_work_units.pb"
+        );
+        let region_id = RegionId::new(1024, 0);
+        for service in [
+            TestFlightBoundsService::Legacy,
+            TestFlightBoundsService::Metadata(missing_work),
+            // Future envelope version with an opaque payload.
+            TestFlightBoundsService::Metadata(&[0x08, 0x02, 0x12, 0x01, 0xff]),
+        ] {
+            let (client, task) = start_flight(service).await;
+            let response = client
+                .handle_scan_bounds(BatchScanBoundsRequest::empty_for_test(
+                    1024,
+                    vec![region_id],
+                    Duration::from_secs(2),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                response,
+                BatchScanBoundsResponse::unknown_for_regions(&[region_id])
+            );
+            task.abort();
+        }
     }
 }

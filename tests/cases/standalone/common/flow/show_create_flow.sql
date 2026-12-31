@@ -120,7 +120,9 @@ SELECT 1;
 
 SELECT flow_name, table_catalog, flow_definition, source_table_names FROM INFORMATION_SCHEMA.FLOWS WHERE flow_name='filter_numbers_show';
 
-SELECT * FROM out_num_cnt_show;
+-- A scheduled tick of the '> -2' or '> -3' flow may add (3, 1); it is the only source row
+-- no flushed flow wrote, so this filter still checks every pre-restart row.
+SELECT * FROM out_num_cnt_show WHERE number > 3 ORDER BY number, ts;
 
 INSERT INTO numbers_input_show VALUES(-4,0), (-3,1), (-2,2), (-1,3);
 
@@ -158,7 +160,10 @@ INSERT INTO numbers_input_show VALUES (10, 0),(15, 1),(16, 2);
 -- SQLNESS REPLACE (ADMIN\sFLUSH_FLOW\('\w+'\)\s+\|\n\+-+\+\n\|\s+)[0-9]+\s+\| $1 FLOW_FLUSHED  |
 ADMIN FLUSH_FLOW('filter_numbers_show');
 
-SELECT number FROM out_num_cnt_show;
+-- The flow does not output `ts`, so each evaluation fills it with now() and appends its
+-- rows again. Besides the flush, the scheduled tick at the next whole UTC hour may
+-- evaluate it too, so only the distinct numbers are stable.
+SELECT DISTINCT number FROM out_num_cnt_show ORDER BY number;
 
 -- The sink schema mismatch is detected on the flownode. In distributed mode the
 -- error crosses gRPC and loses its source chain, so normalize the trailing chain
@@ -181,7 +186,7 @@ INSERT INTO numbers_input_show VALUES (10, 6),(11, 8),(15, 7),(18, 3);
 ADMIN FLUSH_FLOW('filter_numbers_show');
 
 -- sink table shows new 11 since old flow remains
-SELECT number FROM out_num_cnt_show;
+SELECT DISTINCT number FROM out_num_cnt_show ORDER BY number;
 
 DROP FLOW filter_numbers_show;
 

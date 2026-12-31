@@ -27,11 +27,16 @@ pub fn ensure_admin_privilege(
     func_ctx: &FunctionContext,
     fn_name: &str,
 ) -> datafusion_common::Result<()> {
-    // Database-less MySQL sessions have no authorized default scope. Admin targets
-    // are runtime function arguments, so frontend relation checks cannot authorize
-    // them, even when qualified. Require database selection before invoking a handler.
-    if func_ctx.query_ctx.channel() == session::context::Channel::Mysql
-        && func_ctx.query_ctx.current_schema().is_empty()
+    // Database-less MySQL/HTTP SQL/gRPC requests have no authorized default scope.
+    // Admin targets are runtime function arguments, so frontend relation checks
+    // cannot authorize them, even when qualified. Require database selection before
+    // invoking a handler.
+    if matches!(
+        func_ctx.query_ctx.channel(),
+        session::context::Channel::Mysql
+            | session::context::Channel::HttpSql
+            | session::context::Channel::Grpc
+    ) && func_ctx.query_ctx.current_schema().is_empty()
     {
         return Err(DataFusionError::External(Box::new(BoxedError::new(
             session::SessionError::NoDatabaseSelected {},
@@ -137,5 +142,42 @@ mod tests {
         let func_ctx = test_function_context(plugins, user("rw_user", "rw").await);
 
         ensure_admin_privilege(&func_ctx, "flush_table").unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_admin_privilege_requires_selected_database_except_postgres() {
+        use session::context::{Channel, QueryContext};
+
+        let rw_user = user("rw_user", "rw").await;
+        for channel in [Channel::Mysql, Channel::HttpSql, Channel::Grpc] {
+            let query_ctx =
+                std::sync::Arc::new(QueryContext::with_channel("greptime", "", channel));
+            query_ctx.set_current_user(rw_user.clone());
+            let func_ctx = FunctionContext {
+                query_ctx,
+                state: std::sync::Arc::new(crate::state::FunctionState::default()),
+            };
+            let error = ensure_admin_privilege(&func_ctx, "flush_table")
+                .expect_err("unselected database must fail");
+            assert_eq!(
+                StatusCode::DatabaseNotFound,
+                denied_status(&error),
+                "{channel:?}"
+            );
+            assert!(error.to_string().contains("No database selected"));
+        }
+
+        // PostgreSQL preserves empty search_path behavior.
+        let pg_ctx = std::sync::Arc::new(QueryContext::with_channel(
+            "greptime",
+            "",
+            Channel::Postgres,
+        ));
+        pg_ctx.set_current_user(rw_user);
+        let pg_func_ctx = FunctionContext {
+            query_ctx: pg_ctx,
+            state: std::sync::Arc::new(crate::state::FunctionState::default()),
+        };
+        ensure_admin_privilege(&pg_func_ctx, "flush_table").unwrap();
     }
 }

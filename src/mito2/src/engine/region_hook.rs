@@ -119,8 +119,9 @@
 //!   requests to other regions.
 //! - `on_region_files_removed` runs on the background drop GC task, outside the worker loop.
 //! - When global GC is enabled and a normal table region is dropped with `partial_drop`, its
-//!   directory is left for global reclamation and `on_region_files_removed` is **not** fired
-//!   by the drop worker (observe it via the global GC path instead).
+//!   directory is removed by the drop worker only if no SST is left, otherwise left for global
+//!   reclamation, and `on_region_files_removed` is **not** fired by the drop worker (observe it
+//!   via the global GC path instead).
 //! - The offline cleanup path (`handle_offline_cleanup_request`, reached by a soft-drop
 //!   `PURGE`) force-removes the region directory but has no `RegionMetadataRef` for the
 //!   offline region, so it cannot fire `on_region_files_removed`. It fires `on_region_gc`
@@ -138,17 +139,17 @@
 //! is committed.
 //!
 //! `on_manifest_updated` is funneled through the shared write that
-//! [`ManifestContext::update_locked`] makes after it checks the Leader lease; the
+//! [`RegionContext::update_locked`] makes after it checks the Leader lease; the
 //! write calls the low-level [`RegionManifestManager::update_with_verification`]
 //! and packages each successful write into a [`PendingManifestHook`]. The caller
 //! owns the write lock, drops it, and *then* fires the receipt — the hook must
-//! never run under the lock. [`ManifestContext::update_manifest`] is the common
+//! never run under the lock. [`RegionContext::update_manifest`] is the common
 //! case: it acquires the lock, delegates to `update_locked`, and fires the
 //! receipt in one go. The role-state backfill calls `update_locked` directly
 //! under its own held guard; a replay of pending tails makes the same write
 //! without the Leader lease check, the end of staging builds its receipt in
 //! `commit_staged_locked`, and the edit of a catchup builds its receipt in
-//! [`ManifestContext::commit_catchup_locked`].
+//! [`RegionContext::commit_catchup_locked`].
 //!
 //! Non-logical writes (GC, staging bookkeeping) call the manager's own methods
 //! directly and intentionally do not fire the hook.
@@ -171,9 +172,9 @@
 //! [`on_region_files_removed`]: RegionHook::on_region_files_removed
 //! [`on_region_gc`]: RegionHook::on_region_gc
 //! [`RegionManifestManager::update_with_verification`]: crate::manifest::manager::RegionManifestManager::update_with_verification
-//! [`ManifestContext::update_locked`]: crate::region::ManifestContext::update_locked
-//! [`ManifestContext::update_manifest`]: crate::region::ManifestContext::update_manifest
-//! [`ManifestContext::commit_catchup_locked`]: crate::region::ManifestContext::commit_catchup_locked
+//! [`RegionContext::update_locked`]: crate::region::RegionContext::update_locked
+//! [`RegionContext::update_manifest`]: crate::region::RegionContext::update_manifest
+//! [`RegionContext::commit_catchup_locked`]: crate::region::RegionContext::commit_catchup_locked
 
 use std::fmt::Debug;
 use std::sync::Arc;
@@ -190,7 +191,7 @@ use crate::sst::file::FileMeta;
 use crate::sst::parquet::SstInfo;
 
 /// A deferred [`RegionHook::on_manifest_updated`] notification produced by a
-/// logical manifest write via [`ManifestContext::update_locked`](crate::region::ManifestContext::update_locked),
+/// logical manifest write via [`RegionContext::update_locked`](crate::region::RegionContext::update_locked),
 /// a replay of pending tails or the end of staging.
 ///
 /// Must be [`fire`](Self::fire)d **after** the manifest write lock is released
@@ -412,9 +413,9 @@ pub trait RegionHook: Send + Sync + Debug {
     /// This is the terminal event in a region's file lifecycle; no further
     /// callbacks fire for this region id afterwards. Fires only when the drop
     /// worker itself deletes the directory. When global GC is enabled and the
-    /// region is a normal table region dropped with `partial_drop`, the
-    /// directory is left for global reclamation and this hook is **not** fired
-    /// by the drop worker.
+    /// region is a normal table region dropped with `partial_drop`, the drop
+    /// worker removes the directory only if no SST is left, otherwise leaves it
+    /// for global reclamation, and does **not** fire this hook in either case.
     ///
     /// Runs on a background task, outside the region worker loop.
     async fn on_region_files_removed(

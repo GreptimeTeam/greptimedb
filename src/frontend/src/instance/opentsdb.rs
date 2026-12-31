@@ -21,10 +21,10 @@ use auth::{
 };
 use common_error::ext::BoxedError;
 use common_telemetry::tracing;
-use servers::error::{AuthSnafu, ExecuteGrpcQuerySnafu, Result as ServerResult};
-use servers::opentsdb::codec::DataPoint;
-use servers::opentsdb::data_point_to_grpc_row_insert_requests;
-use servers::query_handler::OpentsdbProtocolHandler;
+use servers_api::error::{AuthSnafu, ExecuteGrpcQuerySnafu, Result as ServerResult};
+use servers_api::opentsdb::codec::DataPoint;
+use servers_api::opentsdb::data_point_to_grpc_row_insert_requests;
+use servers_api::query_handler::OpentsdbProtocolHandler;
 use session::context::QueryContextRef;
 use snafu::prelude::*;
 use table::requests::{SEMANTIC_SIGNAL_TYPE, SEMANTIC_SOURCE, SIGNAL_TYPE_METRIC, SOURCE_OPENTSDB};

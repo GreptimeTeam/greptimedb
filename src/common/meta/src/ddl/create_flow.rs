@@ -636,6 +636,15 @@ pub fn validate_flow_options(flow_task: &CreateFlowTask) -> Result<()> {
         .fail();
     }
 
+    if let Some(secs) = flow_task.expire_after
+        && secs < 0
+    {
+        return InvalidFlowOptionSnafu {
+            err_msg: format!("EXPIRE AFTER must not be negative, got {secs} seconds"),
+        }
+        .fail();
+    }
+
     for key in [
         INTERNAL_EVAL_OFFSET_KEY,
         INTERNAL_EVAL_SCHEDULE_KEY,

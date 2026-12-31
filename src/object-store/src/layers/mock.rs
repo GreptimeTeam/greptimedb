@@ -24,8 +24,8 @@ pub use opendal::raw::{
     RpCreateDir, RpPresign, RpRead, RpRename, RpStat, Service, Servicer, Timestamp, oio,
 };
 pub use opendal::{
-    Buffer, BytesRange, Capability, Error, ErrorKind, Metadata, MetadataBuilder, OperationContext,
-    Result,
+    Buffer, BytesRange, Capability, Error, ErrorKind, Hints, Metadata, MetadataBuilder,
+    OperationContext, Result,
 };
 
 pub type MockWriterFactory = Arc<dyn Fn(&str, OpWrite, oio::Writer) -> oio::Writer + Send + Sync>;
@@ -128,6 +128,10 @@ impl Service for MockService {
         self.inner.capability()
     }
 
+    fn hints(&self) -> Hints {
+        self.inner.hints()
+    }
+
     async fn create_dir(
         &self,
         ctx: &OperationContext,
@@ -226,6 +230,15 @@ impl Service for MockService {
         self.inner.rename(ctx, from, to, args).await
     }
 
+    async fn restore(
+        &self,
+        ctx: &OperationContext,
+        path: &str,
+        args: opendal::raw::OpRestore,
+    ) -> Result<opendal::raw::RpRestore> {
+        self.inner.restore(ctx, path, args).await
+    }
+
     async fn presign(
         &self,
         ctx: &OperationContext,
@@ -241,6 +254,10 @@ pub struct MockReader {
 }
 
 impl oio::Read for MockReader {
+    fn check_range(&self, range: BytesRange) -> Result<()> {
+        self.inner.check_range(range)
+    }
+
     async fn open(
         &self,
         range: opendal::BytesRange,
@@ -286,6 +303,10 @@ impl oio::Write for ObservedWriter {
         self.inner.write(bytes).await
     }
 
+    async fn copy_from(&mut self, path: &str, args: OpRead, range: BytesRange) -> Result<()> {
+        self.inner.copy_from(path, args, range).await
+    }
+
     async fn close(&mut self) -> Result<Metadata> {
         self.observations.lock().unwrap().close_calls += 1;
         self.inner.close().await
@@ -304,6 +325,10 @@ pub struct MockWriter {
 impl oio::Write for MockWriter {
     async fn write(&mut self, bs: Buffer) -> Result<()> {
         self.inner.write(bs).await
+    }
+
+    async fn copy_from(&mut self, path: &str, args: OpRead, range: BytesRange) -> Result<()> {
+        self.inner.copy_from(path, args, range).await
     }
 
     async fn close(&mut self) -> Result<Metadata> {

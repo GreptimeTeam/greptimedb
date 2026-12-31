@@ -15,8 +15,9 @@
 //! Export V2 CLI commands.
 
 use std::collections::HashSet;
+use std::fmt;
 use std::io::{self, Write};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use clap::{Parser, Subcommand};
@@ -482,8 +483,45 @@ impl Tool for ExportCreate {
     }
 }
 
+/// Wall time of each export phase, for one line at the end of the export.
+struct PhaseTimer {
+    started: Instant,
+    last: Instant,
+    phases: Vec<(String, Duration)>,
+}
+
+impl PhaseTimer {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            started: now,
+            last: now,
+            phases: Vec::new(),
+        }
+    }
+
+    /// Records the time since the previous phase ended as phase `name`.
+    fn record(&mut self, name: impl Into<String>) {
+        let now = Instant::now();
+        self.phases.push((name.into(), now - self.last));
+        self.last = now;
+    }
+}
+
+impl fmt::Display for PhaseTimer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:.2?}", self.started.elapsed())?;
+        for (idx, (name, elapsed)) in self.phases.iter().enumerate() {
+            let separator = if idx == 0 { ": " } else { ", " };
+            write!(f, "{separator}{name} {elapsed:.2?}")?;
+        }
+        Ok(())
+    }
+}
+
 impl ExportCreate {
     async fn run(&self) -> Result<()> {
+        let mut timer = PhaseTimer::new();
         // 1. Check if snapshot exists
         let exists = self.storage.exists().await?;
 
@@ -528,6 +566,7 @@ impl ExportCreate {
             // A snapshot created before this check may already hold colliding
             // schemas; refuse to keep writing into their shared directories.
             ensure_distinct_export_paths(&manifest.schemas)?;
+            timer.record("resume checks");
 
             let progress = build_progress_reporter(self.config.progress);
             export_data(
@@ -544,6 +583,8 @@ impl ExportCreate {
                 progress.as_ref(),
             )
             .await?;
+            timer.record("data export");
+            info!("Export resume finished in {timer}");
             return Ok(());
         }
 
@@ -557,20 +598,28 @@ impl ExportCreate {
             .map(|schema| schema.name.clone())
             .collect();
         ensure_distinct_export_paths(&schema_names)?;
+        timer.record("schema extraction");
 
         if exists {
             info!("Deleting existing snapshot (--force)");
             self.storage.delete_snapshot().await?;
+            timer.record("existing snapshot deletion");
         }
 
-        self.create_snapshot(schema_snapshot).await
+        self.create_snapshot(schema_snapshot, &mut timer).await?;
+        info!("Export finished in {timer}");
+        Ok(())
     }
 
     /// Writes the snapshot artifacts for the extracted schemas.
     ///
     /// Path collisions are rejected before the first write, so a rejected export
     /// leaves no partial output behind.
-    async fn create_snapshot(&self, schema_snapshot: SchemaSnapshot) -> Result<()> {
+    async fn create_snapshot(
+        &self,
+        schema_snapshot: SchemaSnapshot,
+        timer: &mut PhaseTimer,
+    ) -> Result<()> {
         let schema_names: Vec<String> = schema_snapshot
             .schemas
             .iter()
@@ -599,6 +648,7 @@ impl ExportCreate {
                     .prepare_export_chunk(&schema_names, chunk.id, false, manifest.is_packed())
                     .await?;
             }
+            timer.record("chunk preparation");
         }
 
         // 4. Write schema files
@@ -614,6 +664,10 @@ impl ExportCreate {
             self.storage.write_text(&ddl_path, &ddl).await?;
             info!("Exported DDL for schema {} to {}", schema, ddl_path);
         }
+        timer.record(format!(
+            "schema and DDL export ({} schemas)",
+            schema_snapshot.schemas.len()
+        ));
 
         // 6. Write manifest after schema artifacts and before any data export.
         //
@@ -623,6 +677,7 @@ impl ExportCreate {
         // still need the manifest before data copy starts, because chunk resume is
         // tracked by updating this manifest in place.
         self.storage.write_manifest(&manifest).await?;
+        timer.record("manifest write");
         info!("Snapshot created: {}", manifest.snapshot_id);
 
         if !self.config.schema_only {
@@ -641,6 +696,7 @@ impl ExportCreate {
                 progress.as_ref(),
             )
             .await?;
+            timer.record("data export");
         }
 
         Ok(())
@@ -862,7 +918,21 @@ fn validate_resume_config(manifest: &Manifest, config: &ExportConfig) -> Result<
         .fail();
     }
 
+    if let Some(warning) = packed_layout_warning(manifest, config) {
+        warn!("{warning}");
+    }
     Ok(())
+}
+
+/// Warns that a resume cannot switch a packed snapshot to the standalone layout.
+fn packed_layout_warning(manifest: &Manifest, config: &ExportConfig) -> Option<String> {
+    (manifest.is_packed() && !manifest.schema_only && !config.packed).then(|| {
+        format!(
+            "Resuming snapshot {} keeps its packed data layout although --pack-metric-data is not set. \
+             To export standalone files, use a new --to directory, or --force to recreate the snapshot.",
+            manifest.snapshot_id
+        )
+    })
 }
 
 /// Maps requested spellings onto the names the snapshot stores: an exact name
@@ -1196,7 +1266,7 @@ async fn verify_snapshot(storage: &OpenDalStorage) -> Result<VerifyReport> {
         }
         let mut first_data_file: Option<String> = None;
         storage
-            .for_each_file_recursive("data/", |path| {
+            .for_each_file_recursive("data/", |path, _| {
                 let should_update = match &first_data_file {
                     Some(current) => path.as_str() < current.as_str(),
                     None => true,
@@ -1382,7 +1452,7 @@ async fn scan_data_files(storage: &OpenDalStorage, plan: &VerifyPlan) -> Result<
     };
 
     storage
-        .for_each_file_recursive("data/", |path| {
+        .for_each_file_recursive("data/", |path, _| {
             if plan.claimed_data_files.contains(&path) {
                 scan.existing_claimed_data_files.insert(path);
             } else {
@@ -1942,6 +2012,65 @@ mod tests {
             snapshot_uri: "file:///tmp/snapshot".to_string(),
             storage_config: ObjectStoreConfig::default(),
         }
+    }
+
+    fn capture_logs(f: impl FnOnce()) -> String {
+        #[derive(Clone, Default)]
+        struct Buffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+        impl std::io::Write for Buffer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let buffer = Buffer::default();
+        let writer = buffer.clone();
+        let subscriber = common_telemetry::tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .finish();
+        common_telemetry::tracing::subscriber::with_default(subscriber, f);
+        let logs = buffer.0.lock().unwrap().clone();
+        String::from_utf8(logs).unwrap()
+    }
+
+    #[test]
+    fn test_validate_resume_config_warns_when_packed_layout_is_kept() {
+        let validate = |packed_snapshot: bool, schema_only: bool, packed_flag: bool| {
+            let mut manifest = Manifest::new_for_export(
+                "greptime".to_string(),
+                vec!["public".to_string()],
+                schema_only,
+                TimeRange::unbounded(),
+                DataFormat::Parquet,
+                None,
+            )
+            .unwrap();
+            if packed_snapshot {
+                manifest.version = 2;
+                manifest.data_layout =
+                    Some(common_datasource::packed_snapshot::PACKED_LAYOUT.into());
+            }
+            let mut config = resume_config(None);
+            config.schema_only = schema_only;
+            config.packed = packed_flag;
+            capture_logs(|| validate_resume_config(&manifest, &config).unwrap())
+        };
+
+        let logs = validate(true, false, false);
+        assert!(logs.contains("WARN"), "{logs}");
+        assert!(logs.contains("keeps its packed data layout"), "{logs}");
+        assert!(logs.contains("--to"), "{logs}");
+        assert!(logs.contains("--force"), "{logs}");
+
+        assert_eq!(validate(true, false, true), "");
+        assert_eq!(validate(true, true, false), "");
+        assert_eq!(validate(false, false, false), "");
     }
 
     /// The snapshot stores `Prod`; resuming with `--schemas prod` selects that

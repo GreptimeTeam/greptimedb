@@ -22,7 +22,9 @@ workspace = true
 ahash.workspace = true
 api.workspace = true
 arrow.workspace = true
+arrow-ipc.workspace = true
 arrow-schema.workspace = true
+arrow-select.workspace = true
 async-stream.workspace = true
 async-trait.workspace = true
 backon.workspace = true
@@ -31,6 +33,7 @@ catalog.workspace = true
 chrono.workspace = true
 client.workspace = true
 common-base.workspace = true
+common-batcher.workspace = true
 common-catalog.workspace = true
 common-datasource.workspace = true
 common-error.workspace = true
@@ -68,9 +71,11 @@ mito-codec.workspace = true
 moka = { workspace = true, features = ["future"] }
 mysql_async.workspace = true
 object-store.workspace = true
+parking_lot.workspace = true
 partition.workspace = true
 percent-encoding.workspace = true
 prometheus.workspace = true
+prost.workspace = true
 prost-types = { workspace = true, optional = true }
 query.workspace = true
 regex.workspace = true
@@ -91,6 +96,7 @@ tracing.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+auth.workspace = true
 axum.workspace = true
 cache.workspace = true
 catalog = { workspace = true, features = ["testing"] }
@@ -98,4 +104,5 @@ common-meta = { workspace = true, features = ["testing"] }
 common-test-util.workspace = true
 object-store = { workspace = true, features = ["testing"] }
 path-slash = "0.2"
+tokio = { workspace = true, features = ["test-util"] }
 tokio-stream = { workspace = true, features = ["net"] }

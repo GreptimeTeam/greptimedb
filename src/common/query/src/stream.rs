@@ -17,15 +17,15 @@ use std::sync::{Arc, Mutex};
 
 use common_recordbatch::SendableRecordBatchStream;
 use common_recordbatch::adapter::DfRecordBatchStreamAdapter;
-use datafusion::execution::SendableRecordBatchStream as DfSendableRecordBatchStream;
-use datafusion::execution::context::TaskContext;
-use datafusion::physical_expr::{EquivalenceProperties, Partitioning, PhysicalSortExpr};
-use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
-use datafusion::physical_plan::{
-    DisplayAs, DisplayFormatType, ExecutionPlan, PhysicalExpr, PlanProperties,
-};
 use datafusion_common::DataFusionError;
 use datafusion_common::tree_node::TreeNodeRecursion;
+use datafusion_execution::SendableRecordBatchStream as DfSendableRecordBatchStream;
+use datafusion_execution::TaskContext;
+use datafusion_physical_expr::{EquivalenceProperties, Partitioning, PhysicalSortExpr};
+use datafusion_physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion_physical_plan::{
+    DisplayAs, DisplayFormatType, ExecutionPlan, PhysicalExpr, PlanProperties,
+};
 use datatypes::arrow::datatypes::SchemaRef as ArrowSchemaRef;
 use datatypes::schema::SchemaRef;
 

@@ -492,3 +492,245 @@ async fn test_put_single_range_with_format(flat_format: bool) {
     let batches = RecordBatches::try_collect(stream).await.unwrap();
     assert_eq!(expected, sort_batches_and_print(&batches, &["tag_0", "ts"]));
 }
+
+#[tokio::test]
+async fn test_append_mode_query_without_time_index() {
+    test_append_mode_query_without_time_index_with_format(false).await;
+    test_append_mode_query_without_time_index_with_format(true).await;
+}
+
+/// Queries that don't read the time index mix SSTs read without the fixed columns,
+/// SSTs that need schema compatibility, and memtables.
+async fn test_append_mode_query_without_time_index_with_format(flat_format: bool) {
+    use api::v1::SemanticType;
+    use datafusion_expr::{col, lit};
+    use datatypes::prelude::ConcreteDataType;
+    use datatypes::schema::ColumnSchema;
+    use store_api::metadata::ColumnMetadata;
+    use store_api::region_request::AddColumn;
+
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            default_flat_format: flat_format,
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let request = CreateRequestBuilder::new()
+        .insert_option("append_mode", "true")
+        .build();
+    let column_schemas = rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+
+    // An SST without `field_1`, one with it, and rows in the memtable.
+    let put = |start, end| {
+        put_rows(
+            &engine,
+            region_id,
+            Rows {
+                schema: column_schemas.clone(),
+                rows: build_rows(start, end),
+            },
+        )
+    };
+    put(0, 3).await;
+    flush_region(&engine, region_id, None).await;
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Alter(RegionAlterRequest {
+                kind: AlterKind::AddColumns {
+                    columns: vec![AddColumn {
+                        column_metadata: ColumnMetadata {
+                            column_schema: ColumnSchema::new(
+                                "field_1",
+                                ConcreteDataType::float64_datatype(),
+                                true,
+                            ),
+                            semantic_type: SemanticType::Field,
+                            column_id: 3,
+                        },
+                        location: None,
+                    }],
+                },
+            }),
+        )
+        .await
+        .unwrap();
+    put(3, 5).await;
+    flush_region(&engine, region_id, None).await;
+    put(5, 6).await;
+
+    let scan = |projection: Vec<usize>, filters| {
+        engine.scan_to_stream(
+            region_id,
+            ScanRequest {
+                projection: Some(projection),
+                filters,
+                ..Default::default()
+            },
+        )
+    };
+    // Columns: tag_0, field_0, ts, field_1.
+    let stream = scan(vec![1, 3], vec![]).await.unwrap();
+    let batches = RecordBatches::try_collect(stream).await.unwrap();
+    let expected = "\
++---------+---------+
+| field_0 | field_1 |
++---------+---------+
+| 0.0     |         |
+| 1.0     |         |
+| 2.0     |         |
+| 3.0     |         |
+| 4.0     |         |
+| 5.0     |         |
++---------+---------+";
+    assert_eq!(expected, sort_batches_and_print(&batches, &["field_0"]));
+
+    let stream = scan(vec![0, 1], vec![col("tag_0").gt_eq(lit("4"))])
+        .await
+        .unwrap();
+    let batches = RecordBatches::try_collect(stream).await.unwrap();
+    let expected = "\
++-------+---------+
+| tag_0 | field_0 |
++-------+---------+
+| 4     | 4.0     |
+| 5     | 5.0     |
++-------+---------+";
+    assert_eq!(expected, sort_batches_and_print(&batches, &["tag_0"]));
+}
+
+/// Raw batches keep the time index and internal columns after the projected ones, even
+/// when an unordered scan of the query path would leave them out.
+#[tokio::test]
+async fn test_append_mode_scan_batch_keeps_fixed_columns() {
+    use futures::TryStreamExt;
+
+    use crate::read::stream::ScanBatch;
+
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            default_flat_format: true,
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let request = CreateRequestBuilder::new()
+        .insert_option("append_mode", "true")
+        .build();
+    let column_schemas = rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: column_schemas,
+            rows: build_rows(0, 3),
+        },
+    )
+    .await;
+    flush_region(&engine, region_id, None).await;
+
+    // Columns: tag_0, field_0, ts.
+    let request = ScanRequest {
+        projection: Some(vec![1]),
+        ..Default::default()
+    };
+    let batches: Vec<_> = engine
+        .scan_batch(region_id, request, true)
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    assert!(!batches.is_empty());
+    for batch in batches {
+        let ScanBatch::RecordBatch(batch) = batch else {
+            panic!("unordered scan returns record batches");
+        };
+        let names: Vec<_> = batch
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().clone())
+            .collect();
+        assert_eq!(
+            names,
+            ["field_0", "ts", "__primary_key", "__sequence", "__op_type"]
+        );
+    }
+}
+
+/// The query path picks the shortened SST layout on its own: a flushed flat file
+/// read for a field-only projection yields only that column.
+#[tokio::test]
+async fn test_append_mode_unordered_scan_reads_no_fixed_columns() {
+    use crate::sst::parquet::file_range::PreFilterMode;
+    use crate::sst::parquet::reader::ReaderMetrics;
+
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            default_flat_format: true,
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let request = CreateRequestBuilder::new()
+        .insert_option("append_mode", "true")
+        .build();
+    let column_schemas = rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: column_schemas,
+            rows: build_rows(0, 3),
+        },
+    )
+    .await;
+    flush_region(&engine, region_id, None).await;
+
+    // Columns: tag_0, field_0, ts.
+    for (projection, num_columns) in [(vec![1], 1), (vec![1, 2], 5)] {
+        let scan = engine
+            .scan_region(
+                region_id,
+                ScanRequest {
+                    projection: Some(projection),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unordered_scan()
+            .await
+            .unwrap();
+        let input = scan.input();
+        let builder = input
+            .prune_file(
+                &input.files[0],
+                PreFilterMode::All,
+                &mut ReaderMetrics::default(),
+            )
+            .await
+            .unwrap();
+        let mut ranges = smallvec::SmallVec::new();
+        builder.build_ranges(-1, &mut ranges);
+        let mut reader = ranges[0].flat_reader(None, None).await.unwrap().unwrap();
+        let batch = reader.next_batch().await.unwrap().unwrap();
+        assert_eq!(batch.num_columns(), num_columns);
+    }
+}

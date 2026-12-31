@@ -21,9 +21,7 @@ use std::time::Duration;
 use common_error::ext::BoxedError;
 use common_meta::cache_invalidator::KvCacheInvalidator;
 use common_meta::error::Error::CacheNotGet;
-use common_meta::error::{
-    CacheNotGetSnafu, Error, ExternalSnafu, GetKvCacheSnafu, Result, UnsupportedSnafu,
-};
+use common_meta::error::{CacheNotGetSnafu, Error, ExternalSnafu, Result, UnsupportedSnafu};
 use common_meta::kv_backend::read_only::ReadOnlyKvBackend;
 use common_meta::kv_backend::txn::{Txn, TxnResponse};
 use common_meta::kv_backend::{
@@ -303,12 +301,7 @@ impl KvBackend for CachedKvBackend {
                 _ => Err(e),
             },
         }
-        .map_err(|e| {
-            GetKvCacheSnafu {
-                err_msg: e.to_string(),
-            }
-            .build()
-        });
+        .map_err(|error| Error::GetKvCache { error });
 
         // "cache.invalidate_key" and "cache.try_get_with_by_ref" are not mutually exclusive. So we need
         // to use the version mechanism to prevent expired data from being put into the cache.
@@ -332,6 +325,12 @@ impl KvCacheInvalidator for CachedKvBackend {
         self.cache.invalidate(key).await;
         debug!("invalidated cache key: {}", String::from_utf8_lossy(key));
     }
+
+    fn invalidate_all(&self) {
+        self.create_new_version();
+        self.cache.invalidate_all();
+        debug!("invalidated all cache keys");
+    }
 }
 
 impl CachedKvBackend {
@@ -350,6 +349,11 @@ impl CachedKvBackend {
             name,
             version: AtomicUsize::new(0),
         }
+    }
+
+    /// Returns the underlying backend for reads that must bypass the frontend cache.
+    pub(crate) fn uncached_backend(&self) -> &KvBackendRef {
+        &self.kv_backend
     }
 
     pub fn cache(&self) -> &CacheBackend {
@@ -490,8 +494,11 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use async_trait::async_trait;
+    use common_meta::cache::{CacheRegistryBuilder, LayeredCacheRegistryBuilder};
+    use common_meta::cache_invalidator::{CacheInvalidator, KvCacheInvalidator};
     use common_meta::kv_backend::memory::MemoryKvBackend;
     use common_meta::kv_backend::read_only::ReadOnlyKvBackend;
+    use common_meta::kv_backend::test_util::MockKvBackendBuilder;
     use common_meta::kv_backend::txn::{Txn, TxnOp};
     use common_meta::kv_backend::{KvBackend, TxnService};
     use common_meta::rpc::KeyValue;
@@ -502,6 +509,7 @@ mod tests {
     };
     use dashmap::DashMap;
     use meta_client::client::MetaClientBuilder;
+    use tokio::sync::Barrier;
 
     use super::{CachedKvBackend, new_read_only_meta_kv_backend};
 
@@ -614,6 +622,91 @@ mod tests {
             assert_eq!(get_execute_times.load(Ordering::SeqCst), 3);
             assert_eq!(batch_get_execute_times.load(Ordering::SeqCst), 2);
         }
+    }
+
+    #[tokio::test]
+    async fn test_layered_registry_invalidates_all_cached_keys() {
+        let inner = Arc::new(MemoryKvBackend::new());
+        let cached = Arc::new(CachedKvBackend::wrap(inner.clone()));
+        let registry = LayeredCacheRegistryBuilder::default()
+            .add_cache_registry(
+                CacheRegistryBuilder::default()
+                    .add_cache(cached.clone())
+                    .build(),
+            )
+            .build();
+        add_some_vals(inner.as_ref()).await;
+        for key in [b"k1", b"k2"] {
+            assert!(cached.get(key).await.unwrap().is_some());
+            inner.delete(key, false).await.unwrap();
+            assert!(cached.get(key).await.unwrap().is_some());
+        }
+
+        registry.invalidate_all().unwrap();
+        for key in [b"k1", b"k2"] {
+            assert!(cached.get(key).await.unwrap().is_none());
+        }
+        assert!(inner.get(b"k3").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn test_cached_get_distinguishes_miss_from_backend_error() {
+        use common_error::ext::ErrorExt;
+        use common_error::status_code::StatusCode;
+        use common_meta::error::TableNotFoundSnafu;
+
+        let inner = MockKvBackendBuilder::default()
+            .range_fn(Arc::new(|req| {
+                if req.key == b"missing" {
+                    return Ok(RangeResponse {
+                        kvs: vec![],
+                        more: false,
+                    });
+                }
+                TableNotFoundSnafu {
+                    table_name: "metrics",
+                }
+                .fail()
+            }))
+            .build()
+            .unwrap();
+        let cached = CachedKvBackend::wrap(Arc::new(inner));
+        assert!(cached.get(b"missing").await.unwrap().is_none());
+        let err = cached.get(b"failed").await.unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::TableNotFound);
+        assert_eq!(err.output_msg(), "Failed to read cached metadata");
+    }
+
+    #[tokio::test]
+    async fn test_invalidate_all_evicts_in_flight_get() {
+        let barrier = Arc::new(Barrier::new(2));
+        let reader = barrier.clone();
+        let inner = MockKvBackendBuilder::default()
+            .range_async_fn(Arc::new(move |req| {
+                let reader = reader.clone();
+                Box::pin(async move {
+                    reader.wait().await;
+                    reader.wait().await;
+                    Ok(RangeResponse {
+                        kvs: vec![KeyValue {
+                            key: req.key,
+                            value: b"old".to_vec(),
+                        }],
+                        more: false,
+                    })
+                })
+            }))
+            .build()
+            .unwrap();
+        let cached = CachedKvBackend::wrap(Arc::new(inner));
+        let (result, ()) = tokio::join!(cached.get(b"k1"), async {
+            // Invalidate after the fetch starts, before its result can enter Moka.
+            barrier.wait().await;
+            KvCacheInvalidator::invalidate_all(&cached);
+            barrier.wait().await;
+        });
+        assert_eq!(result.unwrap().unwrap().value, b"old");
+        assert!(cached.cache().get(b"k1".as_slice()).await.is_none());
     }
 
     #[tokio::test]

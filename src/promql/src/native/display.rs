@@ -34,7 +34,7 @@ use crate::native::plan::{
 };
 use crate::range_eval::RangeFunction;
 use crate::select::{MatchOp, SortOrder};
-use crate::vector_match::{BinaryOp, Cardinality, FillValues, MatchingLabels, SetOp};
+use crate::vector_match::{Cardinality, FillValues, MatchingLabels, SetOp};
 
 /// The path the runtime registers a tree's root node under; descendants append the segments of
 /// [`child_segments`].
@@ -168,6 +168,10 @@ fn describe(node: &NativeNode) -> String {
             text
         }
         NativeExpr::Window { op, .. } => window(op),
+        // The bound `φ` is unused, so it is left out.
+        NativeExpr::ParameterizedWindow { op, .. } => {
+            format!("{}, parameter per point", unbound_window(op))
+        }
         NativeExpr::Merge { .. } => "canonical label-set merge".to_string(),
         NativeExpr::Timestamp { .. } => "evaluation time".to_string(),
         NativeExpr::Map { op, .. } => {
@@ -209,7 +213,7 @@ fn describe(node: &NativeNode) -> String {
         ),
         NativeExpr::Binary { matching, .. } => format!(
             "{}{} {} {}{}",
-            binary_op(matching.op),
+            matching.op,
             if matching.return_bool { " bool" } else { "" },
             matching_labels(&matching.labels),
             match &matching.cardinality {
@@ -319,9 +323,13 @@ fn aggregate_name(kind: AggregateKind) -> &'static str {
 
 /// A window: what it runs, over which range, and where it lands.
 fn window(op: &BoundWindow) -> String {
+    format!("{} {}", function(op.function), unbound_window(op))
+}
+
+/// The window's range, offset, anchor and output grid, without the function folded over it.
+fn unbound_window(op: &BoundWindow) -> String {
     format!(
-        "{} [{}ms]{} offset {} anchor {} on grid {}",
-        function(op.function),
+        "[{}ms]{} offset {} anchor {} on grid {}",
         op.window.range_ms,
         match op.window.modifier {
             Some(modifier) => format!(" {} lookback {}ms", modifier.name(), modifier.before_ms()),
@@ -392,25 +400,6 @@ fn math_op(op: &MathOp) -> String {
     }
 }
 
-/// The PromQL symbol of a binary operator.
-fn binary_op(op: BinaryOp) -> &'static str {
-    match op {
-        BinaryOp::Add => "+",
-        BinaryOp::Sub => "-",
-        BinaryOp::Mul => "*",
-        BinaryOp::Div => "/",
-        BinaryOp::Mod => "%",
-        BinaryOp::Pow => "^",
-        BinaryOp::Atan2 => "atan2",
-        BinaryOp::Eq => "==",
-        BinaryOp::Ne => "!=",
-        BinaryOp::Gt => ">",
-        BinaryOp::Lt => "<",
-        BinaryOp::Ge => ">=",
-        BinaryOp::Le => "<=",
-    }
-}
-
 /// The labels of `metric` as `name="value"` pairs, the metric name first.
 fn label_pairs(metric: &SeriesLabels) -> String {
     metric
@@ -442,6 +431,7 @@ fn kind(expr: &NativeExpr) -> &'static str {
         NativeExpr::Scalar(_) => "Scalar",
         NativeExpr::Instant { .. } => "Instant",
         NativeExpr::Window { .. } => "Window",
+        NativeExpr::ParameterizedWindow { .. } => "ParameterizedWindow",
         NativeExpr::Merge { .. } => "Merge",
         NativeExpr::Map { .. } => "Map",
         NativeExpr::Timestamp { .. } => "Timestamp",
@@ -489,6 +479,9 @@ fn child_segments(node: &NativeNode) -> Vec<(&NativeNode, Cow<'static, str>)> {
             child(&mut children, "parameter", parameter);
         }
         NativeExpr::ParameterizedAggregate {
+            input, parameter, ..
+        }
+        | NativeExpr::ParameterizedWindow {
             input, parameter, ..
         } => {
             child(&mut children, "input", input);

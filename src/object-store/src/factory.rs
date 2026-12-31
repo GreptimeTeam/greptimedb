@@ -62,15 +62,9 @@ pub async fn new_hdfs_object_store(hdfs_config: &HdfsConfig) -> Result<ObjectSto
     );
 
     let builder = HdfsNative::from(&hdfs_config.connection);
-    let compatibility_layer = HdfsCompatibilityLayer::new(
-        &hdfs_config.connection.name_node,
-        &hdfs_config.connection.root,
-        &hdfs_config.connection.options,
-    )
-    .context(error::InitBackendSnafu)?;
     let operator = ObjectStore::new(builder)
         .context(error::InitBackendSnafu)?
-        .layer(compatibility_layer);
+        .layer(HdfsCompatibilityLayer);
 
     Ok(operator)
 }

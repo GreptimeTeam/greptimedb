@@ -85,6 +85,11 @@ impl UserProvider for StaticUserProvider {
         // default allow all
         Ok(())
     }
+
+    async fn authorize_catalog(&self, _catalog: &str, _user_info: &UserInfoRef) -> Result<()> {
+        // default allow all, consistent with `authorize`
+        Ok(())
+    }
 }
 
 #[cfg(test)]

@@ -90,6 +90,7 @@ async fn create_carries_sketch_window_on_time_index() {
 #[cfg(feature = "enterprise")]
 #[tokio::test]
 async fn alter_sketch_window_survives_reopen() {
+    use store_api::index_snapshot::RegionIndexSnapshot;
     use store_api::mito_engine_options::SketchWindow;
     use store_api::region_request::{
         AlterKind, RegionAlterRequest, SetRegionOption, UnsetRegionOption,
@@ -140,7 +141,7 @@ async fn alter_sketch_window_survives_reopen() {
             Default::default(),
         )
         .await;
-        let snapshot = engine.index_snapshot(region_id).unwrap();
+        let snapshot = engine.build_index_snapshot(region_id).unwrap();
         let options = snapshot
             .metadata()
             .time_index_column()
@@ -175,7 +176,10 @@ async fn sync_columns_preserves_sketch_window() {
 
     let sync = |column_metadatas| {
         RegionRequest::Alter(RegionAlterRequest {
-            kind: AlterKind::SyncColumns { column_metadatas },
+            kind: AlterKind::SyncColumns {
+                primary_key: vec![],
+                column_metadatas,
+            },
         })
     };
     let region = engine.get_region(region_id).unwrap();
@@ -634,8 +638,8 @@ async fn test_engine_recover_json2_region(
     let region = engine.get_region(region_id).unwrap();
     // Reproduce the persisted state from older binaries, bypassing the new ALTER validation.
     region
-        .manifest_ctx
-        .manifest_manager
+        .region_ctx
+        .manifest_lock_for_test()
         .write()
         .await
         .update(
@@ -647,7 +651,7 @@ async fn test_engine_recover_json2_region(
             false,
         )
         .await?;
-    let manifest = region.manifest_ctx.manifest().await;
+    let manifest = region.region_ctx.manifest().await;
     assert_eq!(2, manifest.files.len());
     assert_eq!(persisted_format, manifest.sst_format);
     follower
@@ -663,7 +667,7 @@ async fn test_engine_recover_json2_region(
     );
     assert_eq!(
         manifest.files,
-        follower_region.manifest_ctx.manifest().await.files
+        follower_region.region_ctx.manifest().await.files
     );
     follower.stop().await?;
 
@@ -680,7 +684,7 @@ async fn test_engine_recover_json2_region(
     };
     engine.handle_request(region_id, recovery).await?;
     let region = engine.get_region(region_id).unwrap();
-    let recovered_manifest = region.manifest_ctx.manifest().await;
+    let recovered_manifest = region.region_ctx.manifest().await;
     assert_eq!(
         manifest.manifest_version,
         recovered_manifest.manifest_version
@@ -716,7 +720,7 @@ async fn test_engine_recover_json2_region(
             }),
         )
         .await?;
-    assert_eq!(1, region.manifest_ctx.manifest().await.files.len());
+    assert_eq!(1, region.region_ctx.manifest().await.files.len());
     assert_eq!(expected, scan_region_data(&engine, region_id).await);
     reopen_region(
         &engine,
@@ -767,7 +771,7 @@ async fn test_engine_create_preserves_manifest_on_open_error() -> WhateverResult
     let manifest = engine
         .get_region(region_id)
         .unwrap()
-        .manifest_ctx
+        .region_ctx
         .manifest()
         .await;
     engine
@@ -815,7 +819,7 @@ async fn test_engine_create_preserves_manifest_on_open_error() -> WhateverResult
     let recovered = engine
         .get_region(region_id)
         .unwrap()
-        .manifest_ctx
+        .region_ctx
         .manifest()
         .await;
     assert_eq!(manifest.manifest_version, recovered.manifest_version);
@@ -1242,13 +1246,13 @@ async fn create_with_partition_expr_persists_manifest_with_format(flat_format: b
         .unwrap();
 
     let region = engine.get_region(region_id).unwrap();
-    let manifest = region.manifest_ctx.manifest().await;
+    let manifest = region.region_ctx.manifest().await;
     assert_eq!(manifest.metadata.partition_expr.as_deref(), Some(expr_json));
 
     // Reopen the region with options containing partition.expr_json
     reopen_region(&engine, region_id, table_dir, false, Default::default()).await;
     let region = engine.get_region(region_id).unwrap();
-    let manifest = region.manifest_ctx.manifest().await;
+    let manifest = region.region_ctx.manifest().await;
     assert_eq!(manifest.metadata.partition_expr.as_deref(), Some(expr_json));
 }
 

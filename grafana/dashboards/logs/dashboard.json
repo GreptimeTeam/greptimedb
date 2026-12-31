@@ -177,9 +177,19 @@
             "selected": false,
             "text": "meta",
             "value": "meta"
+          },
+          {
+            "selected": false,
+            "text": "compactor",
+            "value": "compactor"
+          },
+          {
+            "selected": false,
+            "text": "flownode",
+            "value": "flownode"
           }
         ],
-        "query": "datanode,frontend,meta",
+        "query": "datanode,frontend,meta,compactor,flownode",
         "type": "custom"
       },
       {

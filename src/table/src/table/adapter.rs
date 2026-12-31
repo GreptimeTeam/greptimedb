@@ -13,22 +13,23 @@
 // limitations under the License.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use common_catalog::consts::{METRIC_ENGINE, MITO_ENGINE, MITO2_ENGINE};
 use common_query::stream::{StreamFactoryRef, StreamScanAdapter};
 use common_recordbatch::OrderOption;
-use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef as DfSchemaRef};
-use datafusion::catalog::Session;
-use datafusion::datasource::{TableProvider, TableType as DfTableType};
-use datafusion::error::Result as DfResult;
-use datafusion::physical_plan::ExecutionPlan;
+use datafusion_catalog::Session;
+use datafusion_catalog::TableProvider;
+use datafusion_common::Result as DfResult;
+use datafusion_common::arrow::datatypes::{DataType, Schema, SchemaRef as DfSchemaRef};
 use datafusion_common::internal_datafusion_err;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_expr::TableProviderFilterPushDown as DfTableProviderFilterPushDown;
+use datafusion_expr::TableType as DfTableType;
 use datafusion_expr::expr::Expr;
 use datafusion_physical_expr::PhysicalSortExpr;
 use datafusion_physical_expr::expressions::Column;
+use datafusion_physical_plan::ExecutionPlan;
 use datatypes::types::json_type::JsonNativeType;
 use snafu::ResultExt;
 use store_api::storage::ScanRequest;
@@ -36,21 +37,40 @@ use store_api::storage::ScanRequest;
 use crate::error::TablesRecordBatchSnafu;
 use crate::table::{TableRef, TableType};
 
+/// Type hints scoped to an independent table scan. Setters report whether the hint changed.
+pub trait ScanTypeHintTarget {
+    fn with_json_type_hint(&self, types: HashMap<String, JsonNativeType>) -> DfResult<bool>;
+    fn with_physical_type_hint(&self, name: String, ty: DataType) -> DfResult<bool>;
+}
+
 /// Adapt greptime's [TableRef] to DataFusion's [TableProvider].
 pub struct DfTableProviderAdapter {
     table: TableRef,
-    /// The DataFusion schema derived from the immutable table handle.
-    schema: OnceLock<DfSchemaRef>,
     scan_req: Arc<Mutex<ScanRequest>>,
 }
 
+impl ScanTypeHintTarget for DfTableProviderAdapter {
+    fn with_json_type_hint(&self, types: HashMap<String, JsonNativeType>) -> DfResult<bool> {
+        Ok(self.lock_request()?.set_json_type_hint(types))
+    }
+
+    fn with_physical_type_hint(&self, name: String, ty: DataType) -> DfResult<bool> {
+        Ok(self.lock_request()?.set_physical_type_hint(name, ty))
+    }
+}
+
 impl DfTableProviderAdapter {
+    fn lock_request(&self) -> DfResult<MutexGuard<'_, ScanRequest>> {
+        self.scan_req
+            .lock()
+            .map_err(|_| internal_datafusion_err!("Scan request lock is poisoned"))
+    }
+
     pub fn new(table: TableRef) -> Self {
         let preserve_pk_dictionary_encoding =
             supports_pk_dictionary_encoding(&table.table_info().meta.engine);
         Self {
             table,
-            schema: OnceLock::new(),
             scan_req: Arc::new(Mutex::new(ScanRequest {
                 preserve_pk_dictionary_encoding,
                 ..Default::default()
@@ -68,18 +88,10 @@ impl DfTableProviderAdapter {
 
     /// Copies existing scan hints into an independent request for this scan.
     pub fn clone_for_scan(&self) -> DfResult<Self> {
-        let request = self.scan_req.lock().map_err(|_| {
-            internal_datafusion_err!("Cannot clone scan request: request lock is poisoned")
-        })?;
         Ok(Self {
             table: self.table.clone(),
-            schema: self.schema.clone(),
-            scan_req: Arc::new(Mutex::new(request.clone())),
+            scan_req: Arc::new(Mutex::new(self.lock_request()?.clone())),
         })
-    }
-
-    pub fn with_json_type_hint(&self, hint: HashMap<String, JsonNativeType>) {
-        self.scan_req.lock().unwrap().json_type_hint = hint;
     }
 
     #[cfg(feature = "testing")]
@@ -134,17 +146,7 @@ impl std::fmt::Debug for DfTableProviderAdapter {
 #[async_trait::async_trait]
 impl TableProvider for DfTableProviderAdapter {
     fn schema(&self) -> DfSchemaRef {
-        self.schema
-            .get_or_init(|| {
-                let schema = self.table.schema_ref().arrow_schema();
-                let table_info = self.table.table_info();
-                if !supports_pk_dictionary_encoding(&table_info.meta.engine) {
-                    return schema.clone();
-                }
-                let primary_keys = &table_info.meta.primary_key_indices;
-                dictionary_encode_string_columns(schema, |index| primary_keys.contains(&index))
-            })
-            .clone()
+        self.table.scan_schema().clone()
     }
 
     fn table_type(&self) -> DfTableType {
@@ -271,7 +273,7 @@ mod tests {
     use crate::table::numbers::NumbersTable;
 
     #[test]
-    fn dictionary_schema_is_shared_with_an_independent_scan_request() {
+    fn dictionary_schema_matches_across_independent_scan_requests() {
         let mut table_info =
             NumbersTable::table_info(42, "metrics".to_string(), MITO_ENGINE.into());
         Arc::make_mut(&mut table_info).meta.schema = Arc::new(
@@ -295,9 +297,11 @@ mod tests {
             &DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Utf8))
         );
         assert_eq!(schema.field(1).data_type(), &DataType::Utf8);
-        assert!(Arc::ptr_eq(&schema, &adapter.schema()));
         let independent = adapter.clone_for_scan().unwrap();
+        // Every provider of one table shares the schema instead of building it again.
         assert!(Arc::ptr_eq(&schema, &independent.schema()));
+        let another = DfTableProviderAdapter::new(adapter.table());
+        assert!(Arc::ptr_eq(&schema, &another.schema()));
         assert!(!Arc::ptr_eq(&adapter.scan_req, &independent.scan_req));
     }
 

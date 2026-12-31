@@ -18,7 +18,7 @@ INSERT INTO test_alter_append_mode VALUES ('host1', 0, 10.0), ('host2', 1, 20.0)
 SELECT * FROM test_alter_append_mode ORDER BY host, ts;
 
 -- Alter append_mode from false to true
-ALTER TABLE test_alter_append_mode SET 'append_mode' = 'true';
+ALTER TABLE test_alter_append_mode SET 'APPEND_MODE' = 'True';
 
 -- Verify append_mode is set via SHOW CREATE TABLE
 SHOW CREATE TABLE test_alter_append_mode;

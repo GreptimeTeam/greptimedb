@@ -238,13 +238,32 @@ impl TryFrom<BigDecimal> for Decimal128 {
     type Error = Error;
 
     fn try_from(value: BigDecimal) -> Result<Self, Self::Error> {
-        let precision = value.digits();
-        let (big_int, scale) = value.as_bigint_and_exponent();
-        // convert big_int to i128, if convert failed, return error
-        big_int
-            .to_i128()
-            .map(|val| Self::try_new(val, precision as u8, scale as i8))
-            .unwrap_or_else(|| BigDecimalOutOfRangeSnafu { value }.fail())
+        // Bound the exponent before expanding it or narrowing the scale to i8.
+        let scale = value.fractional_digit_count();
+        if !(-i64::from(DECIMAL128_MAX_PRECISION)..=i64::from(DECIMAL128_MAX_SCALE))
+            .contains(&scale)
+        {
+            return InvalidPrecisionOrScaleSnafu {
+                reason: format!("scale {scale} is out of range for Decimal128"),
+            }
+            .fail();
+        }
+
+        // A negative scale represents trailing integer zeros. Decimal128 column
+        // types require a nonnegative scale, so include those zeros in the value.
+        let value = if scale < 0 {
+            value.with_scale(0)
+        } else {
+            value
+        };
+        let (integer, scale) = value.as_bigint_and_scale();
+        let Some(mantissa) = integer.to_i128() else {
+            return BigDecimalOutOfRangeSnafu { value }.fail();
+        };
+
+        // The mantissa fits in i128, but its digit count omits leading fractional zeros.
+        let precision = (value.digits() as u8).max(scale as u8);
+        Self::try_new(mantissa, precision, scale as i8)
     }
 }
 
@@ -380,6 +399,29 @@ mod tests {
         // precision > 38
         let decimal = Decimal128::from_str("1234567890.12345678901234567890123456789");
         assert!(decimal.is_err());
+    }
+
+    #[test]
+    fn test_decimal128_leading_fractional_zeros() {
+        for fraction in [1, -1, 0] {
+            let expected = Decimal128::new(fraction, 38, 38);
+            let decimal = Decimal128::from_str(&expected.to_string()).unwrap();
+            assert_eq!(decimal, expected);
+        }
+    }
+
+    #[test]
+    fn test_decimal128_bigdecimal_scale_bounds() {
+        // A scale of 256 used to wrap to 0, turning a tiny fraction into 1.
+        let tiny = format!("0.{}1", "0".repeat(255));
+        assert!(Decimal128::from_str(&tiny).is_err());
+        for scale in [39, 128, -256, i64::MIN, i64::MAX] {
+            assert!(Decimal128::try_from(BigDecimal::new(1.into(), scale)).is_err());
+        }
+
+        let decimal = Decimal128::try_from(BigDecimal::new((-9).into(), -37)).unwrap();
+        assert_eq!(decimal, Decimal128::new(-9 * 10_i128.pow(37), 38, 0));
+        assert!(Decimal128::try_from(BigDecimal::new(1.into(), -38)).is_err());
     }
 
     #[test]

@@ -54,7 +54,7 @@ fn files(add: Vec<FileMeta>, remove: Vec<FileMeta>) -> MergeOutput {
 
 fn edit_action(add: Vec<FileMeta>, remove: Vec<FileMeta>) -> RegionMetaAction {
     RegionMetaAction::Edit(RegionEdit {
-        files_to_add: add,
+        files_to_add: add.into_iter().map(Into::into).collect(),
         files_to_remove: remove,
         ..Default::default()
     })
@@ -63,11 +63,12 @@ fn edit_action(add: Vec<FileMeta>, remove: Vec<FileMeta>) -> RegionMetaAction {
 async fn region_with_files(env: &SchedulerEnv, files: &[FileMeta]) -> CompactionRegion {
     let region = test_compaction_region_in(env).await;
     region
-        .manifest_ctx
-        .update_manifest_for_compaction(RegionMetaActionList::with_action(edit_action(
-            files.to_vec(),
-            vec![],
-        )))
+        .region_ctx
+        .manifest_writer()
+        .compaction(RegionEdit {
+            files_to_add: files.iter().cloned().map(Into::into).collect(),
+            ..Default::default()
+        })
         .await
         .unwrap();
     region
@@ -87,10 +88,13 @@ fn submission(
             output_level: 1,
             inputs: inputs.clone(),
             filter_deleted: false,
+            flushed_sequence: 0,
             output_time_range: None,
+            unselected_ranges: None,
         })
         .collect();
     let unit = CompactionUnit {
+        cache_window_start: None,
         inputs,
         outputs,
         time_window_size: WINDOW,
@@ -179,7 +183,7 @@ async fn test_disjoint_children_publish_from_one_snapshot(#[values(false, true)]
     assert!(merge_state.commit_started());
     assert_eq!(selected.as_slice(), edit.files_to_remove.as_slice());
     assert_eq!(v + 1, next);
-    let manifest = base.manifest_ctx.manifest().await;
+    let manifest = base.region_ctx.manifest().await;
     assert_eq!(added.len(), manifest.files.len());
     for f in added {
         assert_eq!(manifest.files[&f.file_id].as_ref(), &f);
@@ -188,6 +192,68 @@ async fn test_disjoint_children_publish_from_one_snapshot(#[values(false, true)]
         2 * usize::from(with_hook),
         hook.calls.load(Ordering::Relaxed)
     );
+}
+
+#[tokio::test]
+async fn test_publish_original_output_after_add_column() {
+    use api::v1::SemanticType;
+    use datatypes::prelude::ConcreteDataType;
+    use datatypes::schema::ColumnSchema;
+    use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder};
+    use store_api::region_request::{AddColumn, AlterKind};
+
+    use crate::manifest::action::RegionChange;
+
+    let env = SchedulerEnv::new().await;
+    let input = file(0);
+    let base = region_with_files(&env, std::slice::from_ref(&input)).await;
+    let hook = Arc::new(SstHook::default());
+    base.plugins.insert::<RegionHookRef>(hook.clone());
+    let (region, _) = submission(&base, std::slice::from_ref(&input), 1);
+    let out = file(1);
+    let reply = files(vec![out.clone()], vec![input.clone()]);
+
+    let mut builder = RegionMetadataBuilder::from_existing((*base.region_metadata).clone());
+    builder
+        .bump_version()
+        .alter(AlterKind::AddColumns {
+            columns: vec![AddColumn {
+                column_metadata: ColumnMetadata {
+                    column_schema: ColumnSchema::new(
+                        "new_label",
+                        ConcreteDataType::string_datatype(),
+                        true,
+                    ),
+                    semantic_type: SemanticType::Tag,
+                    column_id: 123,
+                },
+                location: None,
+            }],
+        })
+        .unwrap();
+    let metadata = Arc::new(builder.build().unwrap());
+    let change = RegionChange {
+        metadata: metadata.clone(),
+        sst_format: FormatType::default(),
+        append_mode: Some(base.current_version.options.append_mode),
+    };
+    base.region_ctx
+        .manifest_lock_for_test()
+        .write()
+        .await
+        .update(
+            RegionMetaActionList::with_action(RegionMetaAction::Change(change)),
+            false,
+        )
+        .await
+        .unwrap();
+
+    publish(&region, reply).await.unwrap();
+    let manifest = base.region_ctx.manifest().await;
+    assert_eq!(metadata, manifest.metadata);
+    assert!(!manifest.files.contains_key(&input.file_id));
+    assert_eq!(&out, manifest.files[&out.file_id].as_ref());
+    assert_eq!(1, hook.calls.load(Ordering::Relaxed));
 }
 
 #[tokio::test]
@@ -209,8 +275,9 @@ async fn test_unguarded_hook_and_leader_policy() {
 
     let (unit, state) = submission(&base, &input, 1);
     assert!(
-        base.manifest_ctx
-            .set_role(RegionRole::Follower, base.region_id)
+        base.region_ctx
+            .state_control_for_test()
+            .set_role(RegionRole::Follower)
             .is_some()
     );
     assert!(matches!(
@@ -228,7 +295,7 @@ async fn test_revoke_and_cancel_fence_late_clones() {
     let base = region_with_files(&env, &input).await;
     let hook = Arc::new(SstHook::default());
     base.plugins.insert::<RegionHookRef>(hook.clone());
-    let before = base.manifest_ctx.manifest_version().await;
+    let before = base.region_ctx.manifest_version().await;
     for cancel in [false, true] {
         let (region, state) = submission(&base, &input, 1);
         let permit = region.remote_publication.as_ref().unwrap();
@@ -253,7 +320,7 @@ async fn test_revoke_and_cancel_fence_late_clones() {
             );
         }
     }
-    assert_eq!(before, base.manifest_ctx.manifest_version().await);
+    assert_eq!(before, base.region_ctx.manifest_version().await);
     assert_eq!(0, hook.calls.load(Ordering::Relaxed));
 }
 
@@ -264,7 +331,7 @@ async fn test_incomplete_or_mismatched_result_has_no_side_effects() {
     let base = region_with_files(&env, &inputs).await;
     let hook = Arc::new(SstHook::default());
     base.plugins.insert::<RegionHookRef>(hook.clone());
-    let before = base.manifest_ctx.manifest_version().await;
+    let before = base.region_ctx.manifest_version().await;
     let (a, b, out) = (inputs[0].clone(), inputs[1].clone(), file(1));
     let foreign = RegionId::new(1, 2);
     for invalid in [
@@ -328,14 +395,14 @@ async fn test_incomplete_or_mismatched_result_has_no_side_effects() {
             .is_err()
     );
     assert_eq!(0, hook.calls.load(Ordering::Relaxed));
-    assert_eq!(before, base.manifest_ctx.manifest_version().await);
+    assert_eq!(before, base.region_ctx.manifest_version().await);
 
     // A complete successful merge may filter every row; it still reports all removals.
     let (merge, _) = submission(&base, &inputs, 1);
     publish(&merge, files(vec![], inputs.to_vec()))
         .await
         .unwrap();
-    assert!(base.manifest_ctx.manifest().await.files.is_empty());
+    assert!(base.region_ctx.manifest().await.files.is_empty());
 }
 
 #[derive(Debug)]
@@ -343,6 +410,7 @@ enum RacingEdit {
     RemoveInput,
     UpdateInputSequence,
     ChangePartition,
+    ChangeFieldType,
     TakeOutputId,
 }
 
@@ -353,6 +421,7 @@ async fn test_revalidate_after_hook_without_truncate_marker(
         RacingEdit::RemoveInput,
         RacingEdit::UpdateInputSequence,
         RacingEdit::ChangePartition,
+        RacingEdit::ChangeFieldType,
         RacingEdit::TakeOutputId
     )]
     race: RacingEdit,
@@ -400,12 +469,35 @@ async fn test_revalidate_after_hook_without_truncate_marker(
                 partition_expr: Some(String::new()),
             })
         }
+        RacingEdit::ChangeFieldType => {
+            use datatypes::prelude::ConcreteDataType;
+            use store_api::metadata::RegionMetadataBuilder;
+            use store_api::region_request::{AlterKind, ModifyColumnType};
+
+            use crate::manifest::action::RegionChange;
+
+            let mut builder = RegionMetadataBuilder::from_existing((*base.region_metadata).clone());
+            builder
+                .bump_version()
+                .alter(AlterKind::ModifyColumnTypes {
+                    columns: vec![ModifyColumnType {
+                        column_name: "v0".into(),
+                        target_type: ConcreteDataType::boolean_datatype(),
+                    }],
+                })
+                .unwrap();
+            RegionMetaAction::Change(RegionChange {
+                metadata: Arc::new(builder.build().unwrap()),
+                sst_format: FormatType::default(),
+                append_mode: Some(base.current_version.options.append_mode),
+            })
+        }
         RacingEdit::TakeOutputId => edit_action(vec![out.clone()], vec![]),
     };
     let expected = {
         let mut manager = base
-            .manifest_ctx
-            .manifest_manager
+            .region_ctx
+            .manifest_lock_for_test()
             .try_write()
             .expect("SST hook must not hold the manifest lock");
         manager
@@ -416,8 +508,11 @@ async fn test_revalidate_after_hook_without_truncate_marker(
     };
     assert!(expected.truncated_entry_id.is_none());
     resume.notify_one();
-    assert!(commit.await.is_err());
-    assert_eq!(expected, base.manifest_ctx.manifest().await);
+    let error = commit.await.unwrap_err();
+    if matches!(race, RacingEdit::ChangeFieldType) {
+        assert!(matches!(error, Error::StaleCompactionExecution { .. }));
+    }
+    assert_eq!(expected, base.region_ctx.manifest().await);
     // A fresh permit also rejects an already-stale proposal *before* the hook.
     let (stale, state) = submission(&base, &inputs, 1);
     assert!(publish(&stale, reply()).await.is_err());
@@ -436,13 +531,14 @@ async fn test_index_only_update_keeps_remote_publication_valid() {
         ..Default::default()
     };
     let base = region_with_files(&env, std::slice::from_ref(&input)).await;
-    let schema_version = base.manifest_ctx.manifest().await.metadata.schema_version;
+    let schema_version = base.region_ctx.manifest().await.metadata.schema_version;
     let mut updated = input.clone();
     updated.index_version = 1;
     updated.index_file_size = 42;
     let publication = base
-        .manifest_ctx
-        .update_manifest_for_index(
+        .region_ctx
+        .manifest_writer()
+        .index(
             &crate::region::IndexBuildSource::new(input.clone(), schema_version),
             updated,
         )

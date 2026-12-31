@@ -37,11 +37,12 @@ use common_meta::rpc::procedure::{
     GcTableRequest as MetaGcTableRequest,
 };
 use common_procedure::ProcedureContext;
+use servers::error::InvalidParameterSnafu;
 use snafu::{OptionExt, ResultExt};
 use store_api::storage::RegionId;
 use table::table_reference::TableReference;
+use tonic::Request;
 use tonic::metadata::MetadataMap;
-use tonic::{Request, Status};
 
 use crate::error::{TableMetadataManagerSnafu, TableNotFoundSnafu};
 use crate::metasrv::Metasrv;
@@ -379,43 +380,37 @@ fn restore_create_database_creator(
     role: i32,
     task: &mut DdlTask,
     query_context: &mut QueryContext,
-) -> Result<(), Status> {
+) -> servers::error::Result<()> {
+    let invalid_metadata = || InvalidParameterSnafu {
+        reason: "Invalid internal creator metadata",
+    };
+    let untrusted_context = || InvalidParameterSnafu {
+        reason: "Untrusted create-database creator context",
+    };
     let forwarded = query_context
         .extensions
         .remove(CREATE_DATABASE_CREATOR_EXTENSION_KEY);
     let internal = metadata
         .get_bin(CREATE_DATABASE_CREATOR_METADATA_KEY)
-        .map(|value| {
-            value
-                .to_bytes()
-                .map_err(|_| Status::invalid_argument("Invalid internal creator metadata"))
-        })
+        .map(|value| value.to_bytes().map_err(|_| invalid_metadata().build()))
         .transpose()?;
 
     let (forwarded, internal) = match (forwarded, internal) {
         (None, None) => return Ok(()),
         (Some(forwarded), Some(internal)) => (forwarded, internal),
-        _ => {
-            return Err(Status::invalid_argument(
-                "Untrusted create-database creator context",
-            ));
-        }
+        _ => return untrusted_context().fail(),
     };
 
     let DdlTask::CreateDatabase(task) = task else {
-        return Err(Status::invalid_argument(
-            "Untrusted create-database creator context",
-        ));
+        return untrusted_context().fail();
     };
     if Role::try_from(role) != Ok(Role::Frontend) || forwarded.as_bytes() != internal.as_ref() {
-        return Err(Status::invalid_argument(
-            "Untrusted create-database creator context",
-        ));
+        return untrusted_context().fail();
     }
 
     task.creator = Some(
         serde_json::from_str::<CreatorGrantIntent>(&forwarded)
-            .map_err(|_| Status::invalid_argument("Invalid internal creator metadata"))?,
+            .map_err(|_| invalid_metadata().build())?,
     );
     Ok(())
 }
@@ -580,14 +575,42 @@ fn gc_response_to_table_pb(resp: GcResponse) -> GcTableResponse {
 mod tests {
     use std::time::Duration;
 
-    use api::v1::meta::Role;
+    use api::v1::meta::procedure_service_server::ProcedureService;
+    use api::v1::meta::{ProcedureId, QueryProcedureRequest, Role};
+    use common_error::GREPTIME_DB_HEADER_ERROR_CODE;
     use common_meta::rpc::ddl::{
         CREATE_DATABASE_CREATOR_EXTENSION_KEY, CREATE_DATABASE_CREATOR_METADATA_KEY,
         CreatorGrantIntent, DdlTask, QueryContext,
     };
     use tonic::metadata::{MetadataMap, MetadataValue};
+    use tonic::{Code, Request};
 
     use super::{Metasrv, restore_create_database_creator};
+    use crate::metasrv::builder::MetasrvBuilder;
+
+    #[tokio::test]
+    async fn test_query_procedure_errors() {
+        let metasrv = MetasrvBuilder::new().build().await.unwrap();
+        for (pid, expected, code) in [
+            ("bad", Code::InvalidArgument, "1004"),
+            (
+                "00000000-0000-0000-0000-000000000001",
+                Code::NotFound,
+                "1013",
+            ),
+        ] {
+            let err = metasrv
+                .query(Request::new(QueryProcedureRequest {
+                    header: Some(Default::default()),
+                    pid: Some(ProcedureId { key: pid.into() }),
+                }))
+                .await
+                .unwrap_err();
+            assert_eq!(expected, err.code());
+            let metadata_code = err.metadata().get(GREPTIME_DB_HEADER_ERROR_CODE).unwrap();
+            assert_eq!(code, metadata_code.to_str().unwrap());
+        }
+    }
 
     fn create_database_task() -> DdlTask {
         DdlTask::new_create_database(
@@ -697,15 +720,30 @@ mod tests {
                 DdlTask::new_drop_database("greptime".to_string(), "metrics".to_string(), false)
             };
             let mut context = creator_context(body);
+            let err = restore_create_database_creator(
+                &creator_metadata(metadata),
+                role as i32,
+                &mut task,
+                &mut context,
+            )
+            .expect_err(name);
+            let status = tonic::Status::from(err);
+            assert_eq!(status.code(), Code::InvalidArgument, "{name}");
+            assert_eq!(
+                status
+                    .metadata()
+                    .get(GREPTIME_DB_HEADER_ERROR_CODE)
+                    .unwrap(),
+                "1004",
+                "{name}"
+            );
             assert!(
-                restore_create_database_creator(
-                    &creator_metadata(metadata),
-                    role as i32,
-                    &mut task,
-                    &mut context,
-                )
-                .is_err(),
-                "{name} must fail closed"
+                matches!(
+                    status.message(),
+                    "Invalid request parameter: Invalid internal creator metadata"
+                        | "Invalid request parameter: Untrusted create-database creator context"
+                ),
+                "{name}"
             );
         }
 

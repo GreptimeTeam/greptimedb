@@ -21,19 +21,19 @@ use common_query::{Output, OutputData};
 use common_recordbatch::RecordBatch;
 use common_recordbatch::error::Result as RecordBatchResult;
 use common_telemetry::{debug, info, tracing};
-use datafusion::sql::sqlparser::ast::{CopyOption, CopyTarget, Statement as SqlParserStatement};
+use datafusion::sql::sqlparser::ast::{CopyTarget, Statement as SqlParserStatement};
 use datafusion_common::ParamValues;
 use datafusion_expr::LogicalPlan;
 use datafusion_pg_catalog::sql::PostgresCompatibilityParser;
 use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::{Schema, SchemaRef};
 use futures::{Sink, SinkExt, Stream, StreamExt, future, stream};
-use operator::statement::admin_output_schema;
+use operator::statement::{admin_output_schema, ddl_procedure_id_schema};
 use pgwire::api::portal::{Format, Portal};
 use pgwire::api::query::{ExtendedQueryHandler, SimpleQueryHandler};
 use pgwire::api::results::{
-    CopyCsvOptions, CopyEncoder, CopyResponse, CopyTextOptions, DataRowEncoder,
-    DescribePortalResponse, DescribeStatementResponse, FieldInfo, QueryResponse, Response, Tag,
+    CopyResponse, DataRowEncoder, DescribePortalResponse, DescribeStatementResponse, FieldInfo,
+    QueryResponse, Response, Tag,
 };
 use pgwire::api::stmt::{QueryParser, StoredStatement};
 use pgwire::api::{ClientInfo, ErrorHandler, Type};
@@ -49,6 +49,7 @@ use query::sql::{
     SHOW_CREATE_FLOW_OUTPUT_SCHEMA, SHOW_CREATE_TABLE_OUTPUT_SCHEMA,
     SHOW_CREATE_VIEW_OUTPUT_SCHEMA, show_variable_column_name,
 };
+use servers_api::error::{DataFusionSnafu, InferParameterTypesSnafu, Result};
 use session::Session;
 use session::context::QueryContextRef;
 use snafu::ResultExt;
@@ -57,7 +58,10 @@ use sql::parser::{ParseOptions, ParserContext};
 use sql::statements::statement::Statement;
 
 use crate::SqlPlan;
-use crate::error::{DataFusionSnafu, InferParameterTypesSnafu, Result};
+use crate::postgres::copy_out::{
+    ArrowCopyOutStream, CopyOutFormat, RowCopyFormat, arrow_copy_response,
+    reject_unparsable_copy_to_stdout,
+};
 use crate::postgres::types::*;
 use crate::postgres::utils::convert_err;
 use crate::postgres::{PostgresServerHandlerInner, copy_in, fixtures};
@@ -119,25 +123,38 @@ impl SimpleQueryHandler for PostgresServerHandlerInner {
                 if statements.is_empty() {
                     return Ok(vec![Response::EmptyQuery]);
                 }
-                statements
-                    .iter()
-                    .map(|statement| (statement_to_query(statement), Some(statement)))
-                    .collect::<Vec<_>>()
+                // Resolve every COPY OUT format before anything runs: an
+                // unsupported one must fail the whole batch here, not only
+                // its own statement after the rest of the batch executed.
+                let mut queries = Vec::with_capacity(statements.len());
+                for statement in statements {
+                    queries.push((
+                        statement_to_query(statement),
+                        copy_to_stdout_format(statement)?,
+                    ));
+                }
+                queries
             }
-            Err(_) => vec![(query.to_string(), None)],
+            Err(_) => {
+                // GreptimeDB's own parser may still run this batch, but it
+                // turns COPY ... TO STDOUT into its inner query: no COPY
+                // format can be resolved and no copy-out can be served.
+                reject_unparsable_copy_to_stdout(query)?;
+                vec![(query.to_string(), None)]
+            }
         };
 
         // Fixture statements are answered one by one; the statements between
         // them run as one batch, so a fixture never swallows its neighbours.
         let mut results = Vec::with_capacity(queries.len());
         let mut batch = Vec::new();
-        for (query, statement) in queries {
+        for (query, copy_format) in queries {
             if let Some(resps) = fixtures::process(&query, query_ctx.clone()) {
                 self.run_simple_batch(std::mem::take(&mut batch), &query_ctx, &mut results)
                     .await?;
                 results.extend(resps);
             } else {
-                batch.push((query, statement));
+                batch.push((query, copy_format));
             }
         }
         self.run_simple_batch(batch, &query_ctx, &mut results)
@@ -149,9 +166,12 @@ impl SimpleQueryHandler for PostgresServerHandlerInner {
 }
 
 impl PostgresServerHandlerInner {
+    /// Each entry carries the COPY OUT format `do_query` resolved for its
+    /// statement, so an unsupported format was already rejected before any
+    /// of the batch ran.
     async fn run_simple_batch(
         &self,
-        batch: Vec<(String, Option<&SqlParserStatement>)>,
+        batch: Vec<(String, Option<CopyOutFormat>)>,
         query_ctx: &QueryContextRef,
         results: &mut Vec<Response>,
     ) -> PgWireResult<()> {
@@ -165,11 +185,8 @@ impl PostgresServerHandlerInner {
             .join(";");
         let outputs = self.query_handler.do_query(&query, query_ctx.clone()).await;
         for (idx, output) in outputs.into_iter().enumerate() {
-            let copy_format = batch
-                .get(idx)
-                .and_then(|(_, statement)| *statement)
-                .and_then(check_copy_to_stdout);
-            let resp = if let Some(format) = &copy_format {
+            let copy_format = batch.get(idx).and_then(|(_, format)| *format);
+            let resp = if let Some(format) = copy_format {
                 output_to_copy_response(query_ctx.clone(), output, format)?
             } else {
                 output_to_query_response(query_ctx.clone(), output, &Format::UnifiedText)?
@@ -181,6 +198,29 @@ impl PostgresServerHandlerInner {
 }
 
 fn statement_to_query(statement: &SqlParserStatement) -> String {
+    // `copy_to_stdout_format` has resolved the options. GreptimeDB's parser
+    // only skips `[WITH] (...)` after STDOUT, and sqlparser does not round-trip
+    // every option value, so the reparsed query carries none of them.
+    if let SqlParserStatement::Copy {
+        target: CopyTarget::Stdout,
+        options,
+        legacy_options,
+        ..
+    } = statement
+        && (!options.is_empty() || !legacy_options.is_empty())
+    {
+        let mut statement = statement.clone();
+        if let SqlParserStatement::Copy {
+            options,
+            legacy_options,
+            ..
+        } = &mut statement
+        {
+            options.clear();
+            legacy_options.clear();
+        }
+        return statement.to_string();
+    }
     if let SqlParserStatement::ShowVariable { variable } = statement
         && variable.len() > 1
         && (variable[0].value.eq_ignore_ascii_case("query")
@@ -266,7 +306,6 @@ where
 
     let encoder = DataRowEncoder::new(pg_schema.clone());
     let row_stream = RecordBatchRowStream::new(
-        query_ctx.clone(),
         pg_schema.clone(),
         schema.clone(),
         recordbatches_stream,
@@ -291,7 +330,7 @@ where
 pub(crate) fn output_to_copy_response(
     query_ctx: QueryContextRef,
     output: Result<Output>,
-    format: &str,
+    format: CopyOutFormat,
 ) -> PgWireResult<Response> {
     match output {
         Ok(o) => match o.data {
@@ -313,11 +352,34 @@ pub(crate) fn output_to_copy_response(
     }
 }
 
+/// Routes a record batch stream to its COPY OUT encoder: Arrow is a
+/// self-describing byte stream; the row formats go through pgwire's
+/// per-row encoders.
 fn recordbatches_to_copy_response<S>(
     query_ctx: QueryContextRef,
     recordbatches_stream: S,
     schema: SchemaRef,
-    format: &str,
+    format: CopyOutFormat,
+) -> PgWireResult<Response>
+where
+    S: Stream<Item = RecordBatchResult<RecordBatch>> + Send + Unpin + 'static,
+{
+    match format.row() {
+        None => Ok(Response::CopyOut(arrow_copy_response(
+            schema.num_columns(),
+            ArrowCopyOutStream::try_new(schema, recordbatches_stream)?,
+        ))),
+        Some(row) => {
+            recordbatches_to_row_copy_response(query_ctx, recordbatches_stream, schema, row)
+        }
+    }
+}
+
+fn recordbatches_to_row_copy_response<S>(
+    query_ctx: QueryContextRef,
+    recordbatches_stream: S,
+    schema: SchemaRef,
+    format: RowCopyFormat,
 ) -> PgWireResult<Response>
 where
     S: Stream<Item = RecordBatchResult<RecordBatch>> + Send + Unpin + 'static,
@@ -325,11 +387,6 @@ where
     let format_options = format_options_from_query_ctx(&query_ctx);
     let pg_fields = schema_to_pg(schema.as_ref(), &Format::UnifiedText, Some(format_options))
         .map_err(convert_err)?;
-
-    let copy_format = match format.to_lowercase().as_str() {
-        "binary" => 1,
-        _ => 0,
-    };
 
     // Render timestamps with an explicit session-timezone offset so the
     // exported text carries the instant unambiguously: the timezone-aware
@@ -363,15 +420,10 @@ where
 
     let pg_schema = Arc::new(pg_fields);
     let num_columns = pg_schema.len();
-
-    let copy_encoder = match format.to_lowercase().as_str() {
-        "csv" => CopyEncoder::new_csv(pg_schema.clone(), CopyCsvOptions::default()),
-        "binary" => CopyEncoder::new_binary(pg_schema.clone()),
-        _ => CopyEncoder::new_text(pg_schema.clone(), CopyTextOptions::default()),
-    };
+    let header = format.header(&pg_schema)?;
+    let copy_encoder = format.encoder(pg_schema.clone());
 
     let row_stream = RecordBatchRowStream::new(
-        query_ctx.clone(),
         pg_schema.clone(),
         schema.clone(),
         recordbatches_stream,
@@ -379,17 +431,23 @@ where
     )
     .with_arrow_schema_override(arrow_schema_override);
 
+    // The header is its own CopyData message, as in PostgreSQL. pgwire counts
+    // it in the `COPY n` tag, so the tag is one more than the rows copied.
     let copy_stream: RowStream<CopyData> = Box::pin(
-        row_stream
-            .map(move |result| match result {
-                Ok(rows) => Box::pin(stream::iter(rows.into_iter().map(Ok))) as RowStream<CopyData>,
-                Err(e) => Box::pin(stream::once(future::ready(Err(e)))) as RowStream<CopyData>,
-            })
-            .flatten(),
+        stream::iter(header.map(Ok)).chain(
+            row_stream
+                .map(move |result| match result {
+                    Ok(rows) => {
+                        Box::pin(stream::iter(rows.into_iter().map(Ok))) as RowStream<CopyData>
+                    }
+                    Err(e) => Box::pin(stream::once(future::ready(Err(e)))) as RowStream<CopyData>,
+                })
+                .flatten(),
+        ),
     );
 
     Ok(Response::CopyOut(CopyResponse::new(
-        copy_format,
+        format.wire_format_code(),
         num_columns,
         copy_stream,
     )))
@@ -415,7 +473,7 @@ impl DefaultQueryParser {
 #[derive(Clone, Debug)]
 pub struct PgSqlPlan {
     pub(crate) plan: SqlPlan,
-    pub(crate) copy_to_stdout_format: Option<String>,
+    pub(crate) copy_to_stdout_format: Option<CopyOutFormat>,
     pub(crate) copy_from_stdin: Option<copy_in::CopyFromStdin>,
 }
 
@@ -470,11 +528,12 @@ impl QueryParser for DefaultQueryParser {
                 )));
             }
             let first_stmt = statements.remove(0);
-            let format = check_copy_to_stdout(&first_stmt);
-            (first_stmt.to_string(), format)
+            let format = copy_to_stdout_format(&first_stmt)?;
+            (statement_to_query(&first_stmt), format)
         } else {
             // bypass the error: it can run into error because of different
             // versions of sqlparser
+            reject_unparsable_copy_to_stdout(sql)?;
             (sql.to_string(), None)
         };
 
@@ -572,10 +631,6 @@ impl ExtendedQueryHandler for PostgresServerHandlerInner {
         }
 
         let output = match sql_plan {
-            SqlPlan::Empty => {
-                // early return if query is empty
-                return Ok(Response::EmptyQuery);
-            }
             SqlPlan::Shortcut(query) => {
                 if let Some(mut resps) = fixtures::process(query, query_ctx.clone()) {
                     send_warning_opt(client, query_ctx).await?;
@@ -615,7 +670,7 @@ impl ExtendedQueryHandler for PostgresServerHandlerInner {
         send_warning_opt(client, query_ctx.clone()).await?;
 
         if let Some(format) = &pg_sql_plan.copy_to_stdout_format {
-            output_to_copy_response(query_ctx, output, format)
+            output_to_copy_response(query_ctx, output, *format)
         } else {
             output_to_query_response(query_ctx, output, &portal.result_column_format)
         }
@@ -670,7 +725,7 @@ impl ExtendedQueryHandler for PostgresServerHandlerInner {
             })
             .collect::<Vec<_>>();
 
-        let fields = describe_fields(sql_plan, &Format::UnifiedText, &self.session)?;
+        let fields = describe_fields(&stmt.statement, &Format::UnifiedText, &self.session)?;
 
         Ok(DescribeStatementResponse::new(param_types, fields))
     }
@@ -683,20 +738,27 @@ impl ExtendedQueryHandler for PostgresServerHandlerInner {
     where
         C: ClientInfo + Unpin + Send + Sync,
     {
-        let sql_plan = &portal.statement.statement.plan;
         let format = &portal.result_column_format;
 
-        let fields = describe_fields(sql_plan, format, &self.session)?;
+        let fields = describe_fields(&portal.statement.statement, format, &self.session)?;
 
         Ok(DescribePortalResponse::new(fields))
     }
 }
 
 fn describe_fields(
-    sql_plan: &SqlPlan,
+    pg_sql_plan: &PgSqlPlan,
     format: &Format,
     session: &Arc<Session>,
 ) -> PgWireResult<Vec<FieldInfo>> {
+    // Only Arrow skips the field description: its payload is
+    // self-describing and may hold types the PostgreSQL wire cannot carry,
+    // so mapping its schema here would fail the prepare instead of the
+    // export. The row formats keep describing their fields.
+    if pg_sql_plan.copy_to_stdout_format == Some(CopyOutFormat::Arrow) {
+        return Ok(vec![]);
+    }
+    let sql_plan = &pg_sql_plan.plan;
     match sql_plan {
         // Execution swaps in DistAnalyzeExec (stage/node/plan), whose schema
         // differs from the logical `Analyze` plan's (plan_type/plan).
@@ -843,6 +905,11 @@ fn describe_fields(
                 None => Ok(vec![]),
             }
         }
+        // `TRUNCATE` and repartitioning `ALTER TABLE` with `wait = false`
+        // return the procedure ID as one row.
+        SqlPlan::Statement(stmt, _) if let Some(schema) = ddl_procedure_id_schema(stmt) => {
+            schema_to_pg(&schema, format, None).map_err(convert_err)
+        }
         // Describe from the declared cursor's schema.
         SqlPlan::Statement(Statement::FetchCursor(fetch), _) => {
             let cursor_name = fetch.cursor_name.to_string();
@@ -903,21 +970,22 @@ fn copy_out_schema_with_timezone(
     changed.then(|| Arc::new(arrow::datatypes::Schema::new(fields)))
 }
 
-fn check_copy_to_stdout(statement: &SqlParserStatement) -> Option<String> {
-    if let SqlParserStatement::Copy {
-        target, options, ..
+/// The format of a `COPY ... TO STDOUT` statement, `None` for any other
+/// statement.
+fn copy_to_stdout_format(statement: &SqlParserStatement) -> PgWireResult<Option<CopyOutFormat>> {
+    let SqlParserStatement::Copy {
+        target,
+        options,
+        legacy_options,
+        ..
     } = statement
-        && matches!(target, CopyTarget::Stdout)
-    {
-        for opt in options {
-            if let CopyOption::Format(format_ident) = opt {
-                return Some(format_ident.value.to_lowercase());
-            }
-        }
-        return Some("txt".to_string());
+    else {
+        return Ok(None);
+    };
+    if !matches!(target, CopyTarget::Stdout) {
+        return Ok(None);
     }
-
-    None
+    CopyOutFormat::from_options(options, legacy_options).map(Some)
 }
 
 #[cfg(test)]
@@ -925,6 +993,7 @@ mod tests {
     use datafusion_pg_catalog::sql::PostgresCompatibilityParser;
 
     use super::*;
+    use crate::postgres::copy_out::DelimitedOptions;
 
     fn parse_copy_statement(sql: &str) -> SqlParserStatement {
         let parser = PostgresCompatibilityParser::new();
@@ -932,56 +1001,228 @@ mod tests {
         statements.into_iter().next().unwrap()
     }
 
+    fn copy_out_format(sql: &str) -> Option<CopyOutFormat> {
+        copy_to_stdout_format(&parse_copy_statement(sql)).unwrap()
+    }
+
     #[test]
     fn test_check_copy_out_with_csv_format() {
-        let statement = parse_copy_statement("COPY (SELECT 1) TO STDOUT WITH (FORMAT CSV)");
-        assert_eq!(check_copy_to_stdout(&statement), Some("csv".to_string()));
+        assert_eq!(
+            copy_out_format("COPY (SELECT 1) TO STDOUT WITH (FORMAT CSV)"),
+            Some(CopyOutFormat::Csv(DelimitedOptions::CSV))
+        );
     }
 
     #[test]
     fn test_check_copy_out_with_txt_format() {
-        let statement = parse_copy_statement("COPY (SELECT 1) TO STDOUT WITH (FORMAT TXT)");
-        assert_eq!(check_copy_to_stdout(&statement), Some("txt".to_string()));
+        assert_eq!(
+            copy_out_format("COPY (SELECT 1) TO STDOUT WITH (FORMAT TXT)"),
+            Some(CopyOutFormat::Text(DelimitedOptions::TEXT))
+        );
     }
 
     #[test]
     fn test_check_copy_out_with_binary_format() {
-        let statement = parse_copy_statement("COPY (SELECT 1) TO STDOUT WITH (FORMAT BINARY)");
-        assert_eq!(check_copy_to_stdout(&statement), Some("binary".to_string()));
+        assert_eq!(
+            copy_out_format("COPY (SELECT 1) TO STDOUT WITH (FORMAT BINARY)"),
+            Some(CopyOutFormat::Binary)
+        );
+    }
+
+    #[test]
+    fn test_check_copy_out_with_arrow_format() {
+        assert_eq!(
+            copy_out_format("COPY (SELECT 1) TO STDOUT WITH (FORMAT ARROW)"),
+            Some(CopyOutFormat::Arrow)
+        );
+        assert_eq!(
+            copy_out_format("COPY (SELECT 1) TO STDOUT (FORMAT arrow)"),
+            Some(CopyOutFormat::Arrow)
+        );
+    }
+
+    #[test]
+    fn test_check_copy_out_rejects_unknown_format() {
+        // Never pass an unrecognized format off as a text export.
+        let err = copy_to_stdout_format(&parse_copy_statement(
+            "COPY (SELECT 1) TO STDOUT WITH (FORMAT parquet)",
+        ))
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("does not support format \"parquet\""),
+            "{err}"
+        );
     }
 
     #[test]
     fn test_check_copy_out_without_format() {
-        let statement = parse_copy_statement("COPY (SELECT 1) TO STDOUT");
-        assert_eq!(check_copy_to_stdout(&statement), Some("txt".to_string()));
+        assert_eq!(
+            copy_out_format("COPY (SELECT 1) TO STDOUT"),
+            Some(CopyOutFormat::Text(DelimitedOptions::TEXT))
+        );
     }
 
     #[test]
     fn test_check_copy_out_to_file() {
         let statement =
             parse_copy_statement("COPY (SELECT 1) TO '/path/to/file.csv' WITH (FORMAT CSV)");
-        assert_eq!(check_copy_to_stdout(&statement), None);
+        assert_eq!(copy_to_stdout_format(&statement).unwrap(), None);
     }
 
     #[test]
     fn test_check_copy_out_case_insensitive() {
-        let statement = parse_copy_statement("COPY (SELECT 1) TO STDOUT WITH (FORMAT csv)");
-        assert_eq!(check_copy_to_stdout(&statement), Some("csv".to_string()));
+        assert_eq!(
+            copy_out_format("COPY (SELECT 1) TO STDOUT WITH (FORMAT csv)"),
+            Some(CopyOutFormat::Csv(DelimitedOptions::CSV))
+        );
 
-        let statement = parse_copy_statement("COPY (SELECT 1) TO STDOUT WITH (FORMAT binary)");
-        assert_eq!(check_copy_to_stdout(&statement), Some("binary".to_string()));
+        assert_eq!(
+            copy_out_format("COPY (SELECT 1) TO STDOUT WITH (FORMAT binary)"),
+            Some(CopyOutFormat::Binary)
+        );
+    }
+
+    /// Runs the `COPY ... TO STDOUT` statement `sql` over a fixed two-column
+    /// result and returns the payload of each CopyData message.
+    async fn copy_out(sql: &str) -> Vec<String> {
+        use common_recordbatch::RecordBatches;
+        use datatypes::schema::ColumnSchema;
+        use datatypes::vectors::{Int64Vector, StringVector};
+        use session::context::QueryContext;
+
+        let format = copy_out_format(sql).unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            ColumnSchema::new("host", ConcreteDataType::string_datatype(), true),
+            ColumnSchema::new("v|al", ConcreteDataType::int64_datatype(), true),
+        ]));
+        let batches = RecordBatches::try_from_columns(
+            schema,
+            vec![
+                Arc::new(StringVector::from(vec!["a,b|c"])) as _,
+                Arc::new(Int64Vector::from_slice([1])) as _,
+            ],
+        )
+        .unwrap();
+        let Response::CopyOut(response) = output_to_copy_response(
+            QueryContext::arc(),
+            Ok(Output::new_with_record_batches(batches)),
+            format,
+        )
+        .unwrap() else {
+            panic!("expected a copy-out response");
+        };
+        response
+            .data_stream
+            .map(|data| String::from_utf8(data.unwrap().data.to_vec()).unwrap())
+            .collect()
+            .await
+    }
+
+    #[tokio::test]
+    async fn test_copy_out_honors_delimiter_and_header() {
+        // PostgreSQL sends the header and each row as separate CopyData messages.
+        assert_eq!(
+            copy_out("COPY (SELECT 1) TO STDOUT WITH (FORMAT csv, DELIMITER '|', HEADER)").await,
+            ["host|\"v|al\"\n", "\"a,b|c\"|1\n"]
+        );
+        assert_eq!(
+            copy_out("COPY (SELECT 1) TO STDOUT WITH (FORMAT csv, HEADER false)").await,
+            ["\"a,b|c\",1\n"]
+        );
+        assert_eq!(
+            copy_out("COPY (SELECT 1) TO STDOUT WITH (DELIMITER '|', HEADER true)").await,
+            ["host|v\\|al\n", "a,b\\|c|1\n"]
+        );
+        // psql's \copy forwards its options in the pre-9.0 syntax.
+        assert_eq!(
+            copy_out("COPY (SELECT 1) TO STDOUT CSV HEADER").await,
+            ["host,v|al\n", "\"a,b|c\",1\n"]
+        );
+        assert_eq!(
+            copy_out("COPY (SELECT 1) TO STDOUT DELIMITER ';' CSV").await,
+            ["a,b|c;1\n"]
+        );
     }
 
     #[test]
-    fn test_check_copy_out_with_multiple_options() {
-        let statement = parse_copy_statement(
-            "COPY (SELECT 1) TO STDOUT WITH (FORMAT csv, DELIMITER ',', HEADER)",
-        );
-        assert_eq!(check_copy_to_stdout(&statement), Some("csv".to_string()));
+    fn test_check_copy_out_rejects_options_it_cannot_honor() {
+        for (sql, message) in [
+            (
+                "COPY (SELECT 1) TO STDOUT WITH (FORMAT csv, QUOTE '''')",
+                "COPY TO STDOUT does not support option QUOTE",
+            ),
+            (
+                "COPY (SELECT 1) TO STDOUT WITH (NULL 'x')",
+                "COPY TO STDOUT does not support option NULL",
+            ),
+            (
+                "COPY (SELECT 1) TO STDOUT CSV QUOTE '|'",
+                "COPY TO STDOUT does not support option QUOTE",
+            ),
+            (
+                "COPY (SELECT 1) TO STDOUT WITH (DELIMITER ',', HEADER, FORMAT binary)",
+                "cannot specify DELIMITER in BINARY mode",
+            ),
+            (
+                "COPY (SELECT 1) TO STDOUT WITH (FORMAT binary, HEADER)",
+                "cannot specify HEADER in BINARY mode",
+            ),
+            (
+                "COPY (SELECT 1) TO STDOUT WITH (FORMAT arrow, HEADER)",
+                "cannot specify HEADER in ARROW mode",
+            ),
+            (
+                "COPY (SELECT 1) TO STDOUT WITH (DELIMITER 'a')",
+                "COPY delimiter cannot be \"a\"",
+            ),
+            (
+                "COPY (SELECT 1) TO STDOUT WITH (FORMAT csv, DELIMITER '\"')",
+                "COPY delimiter and quote must be different",
+            ),
+            (
+                "COPY (SELECT 1) TO STDOUT WITH (FORMAT csv, DELIMITER '|', DELIMITER ',')",
+                "conflicting or redundant options",
+            ),
+        ] {
+            let err = copy_to_stdout_format(&parse_copy_statement(sql)).unwrap_err();
+            assert!(err.to_string().contains(message), "{sql}: {err}");
+        }
 
-        let statement = parse_copy_statement(
-            "COPY (SELECT 1) TO STDOUT WITH (DELIMITER ',', HEADER, FORMAT binary)",
-        );
-        assert_eq!(check_copy_to_stdout(&statement), Some("binary".to_string()));
+        let err = copy_to_stdout_format(&parse_copy_statement(
+            "COPY (SELECT 1) TO STDOUT CREDENTIALS 'sentinel-secret'",
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("does not support option CREDENTIALS"), "{err}");
+        assert!(!err.contains("sentinel-secret"), "{err}");
+    }
+
+    #[test]
+    fn test_copy_to_stdout_reparses_without_its_options() {
+        for sql in [
+            "COPY (SELECT 1) TO STDOUT CSV HEADER",
+            "COPY (SELECT 1) TO STDOUT BINARY",
+            "COPY (SELECT 1) TO STDOUT DELIMITER ';' CSV",
+            "COPY (SELECT 1) TO STDOUT WITH (FORMAT csv, DELIMITER '''', HEADER)",
+        ] {
+            let statement = parse_copy_statement(sql);
+            assert!(
+                copy_to_stdout_format(&statement).unwrap().is_some(),
+                "{sql}"
+            );
+            let query = statement_to_query(&statement);
+            let statements = ParserContext::create_with_dialect(
+                &query,
+                &PostgreSqlDialect {},
+                ParseOptions::default(),
+            )
+            .unwrap_or_else(|e| panic!("{sql} -> {query}: {e}"));
+            assert_eq!(statements.len(), 1, "{sql} -> {query}");
+            assert!(
+                matches!(statements[0], Statement::Query(_)),
+                "{sql} -> {query}"
+            );
+        }
     }
 }

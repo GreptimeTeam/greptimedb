@@ -44,6 +44,22 @@ SHOW CREATE TABLE hint_table;
 
 DROP TABLE hint_table;
 
+CREATE TABLE multi_hint_table (
+  host STRING,
+  "zone" STRING,
+  ts TIMESTAMP TIME INDEX,
+  PRIMARY KEY(host, "zone")
+)
+WITH ('repartition.column.hint' = ' host, zone ');
+
+SHOW CREATE TABLE multi_hint_table;
+
+ALTER TABLE multi_hint_table SET 'repartition.column.hint' = 'host,,zone';
+
+SHOW CREATE TABLE multi_hint_table;
+
+DROP TABLE multi_hint_table;
+
 CREATE TABLE alter_hint_table (
   host STRING,
   ts TIMESTAMP TIME INDEX,
@@ -172,7 +188,7 @@ WITH(
   storage = 'S3'
 );
 
-CREATE TABLE phy (ts timestamp time index, val double) engine=metric with ("physical_metric_table" = "");
+CREATE TABLE phy (ts timestamp time index, val double) engine=metric with ("physical_metric_table" = "", "metric_table_partitions" = "1");
 
 CREATE TABLE t1 (ts timestamp time index, val double, host string primary key) engine = metric with ("on_physical_table" = "phy");
 
@@ -216,7 +232,7 @@ ENGINE=metric
 WITH(
   'index.granularity' = '8192',
   'index.type' = 'skipping',
-  physical_metric_table = ''
+  physical_metric_table = '', metric_table_partitions = '1'
 );
 
 show create table phy;

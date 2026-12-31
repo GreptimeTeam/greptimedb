@@ -20,8 +20,9 @@ use crate::function::{Function, find_function_context};
 use crate::system::define_nullary_udf;
 
 define_nullary_udf!(
-/// A function to return current session timezone.
-TimezoneFunction);
+    /// A function to return current session timezone.
+    TimezoneFunction
+);
 
 const NAME: &str = "timezone";
 

@@ -49,6 +49,48 @@ impl MitoIndexSnapshot {
         }
     }
 
+    /// Every format persists its statistics on the data files it describes. A Narthex
+    /// samples file owns the sketch of the rows it stores, so series indexes are never
+    /// candidates.
+    pub(crate) fn sketch_files(
+        &self,
+        range: TimestampRange,
+    ) -> Box<dyn Iterator<Item = Result<SnapshotFile, BoxedError>> + Send + '_> {
+        self.files(range, None)
+    }
+
+    fn snapshot_files<'a>(
+        files: impl Iterator<Item = &'a FileHandle> + Send + 'a,
+        range: TimestampRange,
+    ) -> Box<dyn Iterator<Item = Result<SnapshotFile, BoxedError>> + Send + 'a> {
+        if range.is_empty() {
+            return Box::new(std::iter::empty());
+        }
+        Box::new(
+            files
+                .map(|file| file.meta_ref())
+                .filter(move |meta| {
+                    range.start().is_none_or(|start| start <= meta.time_range.1)
+                        && range.end().is_none_or(|end| meta.time_range.0 < end)
+                })
+                .map(|meta| {
+                    Ok(SnapshotFile {
+                        file: FileRef::new(meta.region_id, meta.file_id, meta.index_version()),
+                        level: meta.level,
+                        time_range: meta.time_range,
+                        file_size: meta.file_size,
+                        num_rows: meta.num_rows,
+                        partition_expr: meta
+                            .partition_expr
+                            .as_ref()
+                            .map(|expr| expr.as_json_str())
+                            .transpose()
+                            .map_err(BoxedError::new)?,
+                    })
+                }),
+        )
+    }
+
     fn indexed_file(&self, file: &FileRef) -> Result<&FileHandle, BoxedError> {
         let version = file
             .index_version
@@ -57,15 +99,16 @@ impl MitoIndexSnapshot {
                 reason: format!("File reference {file:?} has no index version"),
             })
             .map_err(BoxedError::new)?;
+        let matches_ref = |handle: &&FileHandle| {
+            handle.region_id() == file.region_id
+                && handle.meta_ref().exists_index()
+                && handle.index_id().version == version
+        };
         self.ssts
             .levels()
             .iter()
             .filter_map(|level| level.files.get(&file.file_id))
-            .find(|handle| {
-                handle.region_id() == file.region_id
-                    && handle.meta_ref().exists_index()
-                    && handle.index_id().version == version
-            })
+            .find(matches_ref)
             .with_context(|| InvalidRequestSnafu {
                 region_id: self.metadata.region_id,
                 reason: format!("Index generation for {file:?} is absent from this snapshot"),
@@ -96,35 +139,13 @@ impl RegionIndexSnapshot for MitoIndexSnapshot {
         range: TimestampRange,
         max_level: Option<u8>,
     ) -> Box<dyn Iterator<Item = Result<SnapshotFile, BoxedError>> + Send + '_> {
-        Box::new(
-            self.ssts
-                .levels()
-                .iter()
-                .filter(move |level| {
-                    !range.is_empty() && max_level.is_none_or(|max| level.level <= max)
-                })
-                .flat_map(|level| level.files())
-                .map(|file| file.meta_ref())
-                .filter(move |meta| {
-                    range.start().is_none_or(|start| start <= meta.time_range.1)
-                        && range.end().is_none_or(|end| meta.time_range.0 < end)
-                })
-                .map(|meta| {
-                    Ok(SnapshotFile {
-                        file: FileRef::new(meta.region_id, meta.file_id, meta.index_version()),
-                        level: meta.level,
-                        time_range: meta.time_range,
-                        file_size: meta.file_size,
-                        num_rows: meta.num_rows,
-                        partition_expr: meta
-                            .partition_expr
-                            .as_ref()
-                            .map(|expr| expr.as_json_str())
-                            .transpose()
-                            .map_err(BoxedError::new)?,
-                    })
-                }),
-        )
+        let files = self
+            .ssts
+            .levels()
+            .iter()
+            .filter(move |level| max_level.is_none_or(|max| level.level <= max))
+            .flat_map(|level| level.files());
+        Self::snapshot_files(files, range)
     }
 
     fn index_file_key(&self, file: &FileRef) -> Result<StorageFileKey<FileRef>, BoxedError> {

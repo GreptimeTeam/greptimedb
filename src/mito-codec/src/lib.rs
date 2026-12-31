@@ -14,12 +14,14 @@
 
 //! Codec utilities for the Mito protocol.
 
+pub mod batch_modifier;
 pub mod error;
 pub mod index;
 pub mod key_values;
 pub mod labels;
 pub mod primary_key_filter;
 pub mod row_converter;
+pub mod tsid;
 
 #[cfg(any(test, feature = "testing"))]
 pub mod test_util;

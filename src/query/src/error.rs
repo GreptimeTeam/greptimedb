@@ -18,7 +18,7 @@ use std::time::{Duration, TryFromFloatSecsError};
 use common_error::ext::{BoxedError, ErrorExt, RetryHint};
 use common_error::status_code::StatusCode;
 use common_macro::stack_trace_debug;
-use common_query::error::datafusion_status_code;
+use common_query::error::{datafusion_retry_hint, datafusion_status_code};
 use datafusion::error::DataFusionError;
 use datatypes::prelude::ConcreteDataType;
 use datatypes::value::Value;
@@ -52,7 +52,7 @@ pub enum Error {
 
     #[snafu(display("General catalog error"))]
     Catalog {
-        source: catalog::error::Error,
+        source: catalog_api::error::Error,
         #[snafu(implicit)]
         location: Location,
     },
@@ -120,15 +120,6 @@ pub enum Error {
         raw: String,
         #[snafu(source)]
         error: chrono::ParseError,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display("Failed to parse float number `{}`", raw))]
-    ParseFloat {
-        raw: String,
-        #[snafu(source)]
-        error: std::num::ParseFloatError,
         #[snafu(implicit)]
         location: Location,
     },
@@ -310,6 +301,16 @@ pub enum Error {
         source: BoxedError,
     },
 
+    #[snafu(display(
+        "The routes of table {} changed during planning and no longer match the planned partition layout, which may split a series across regions",
+        table
+    ))]
+    RoutesChangedDuringPlanning {
+        table: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Cannot change read-only table: {}", table))]
     TableReadOnly {
         table: String,
@@ -418,7 +419,6 @@ impl ErrorExt for Error {
             | UnknownTable { .. }
             | TimeIndexNotFound { .. }
             | ParseTimestamp { .. }
-            | ParseFloat { .. }
             | MissingRequiredField { .. }
             | BuildRegex { .. }
             | ConvertSchema { .. }
@@ -461,6 +461,7 @@ impl ErrorExt for Error {
             MissingTableMutationHandler { .. } => StatusCode::Unexpected,
             GetRegionMetadata { .. } => StatusCode::RegionNotReady,
             TableReadOnly { .. } => StatusCode::Unsupported,
+            RoutesChangedDuringPlanning { .. } => StatusCode::RequestOutdated,
             NativeColumnsNotPublishable { .. } => StatusCode::Unsupported,
 
             GetFulltextOptions { source, .. }
@@ -478,7 +479,12 @@ impl ErrorExt for Error {
 
         match self {
             BuildBackend { source, .. } | ListObjects { source, .. } => source.retry_hint(),
-            GetRegionMetadata { .. } => RetryHint::Retryable,
+            GetRegionMetadata { source, .. } => match source.retry_hint() {
+                RetryHint::RetryAfterRouteRefresh => RetryHint::RetryAfterRouteRefresh,
+                RetryHint::Retryable | RetryHint::NonRetryable => RetryHint::Retryable,
+            },
+            RoutesChangedDuringPlanning { .. } => RetryHint::Retryable,
+            DataFusion { error, .. } => datafusion_retry_hint::<Self>(error),
             ParseFileFormat { source, .. } | InferSchema { source, .. } => source.retry_hint(),
             Catalog { source, .. } => source.retry_hint(),
             CreateRecordBatch { source, .. } => source.retry_hint(),
@@ -507,8 +513,32 @@ impl From<Error> for DataFusionError {
 #[cfg(test)]
 mod tests {
     use common_error::ext::PlainError;
+    use common_error::mock::MockError;
 
     use super::*;
+
+    #[test]
+    fn test_get_region_metadata_retry_hint() {
+        for (hint, expected) in [
+            (
+                RetryHint::RetryAfterRouteRefresh,
+                RetryHint::RetryAfterRouteRefresh,
+            ),
+            (RetryHint::Retryable, RetryHint::Retryable),
+            (RetryHint::NonRetryable, RetryHint::Retryable),
+        ] {
+            let error = Error::GetRegionMetadata {
+                engine: "mito".to_string(),
+                region_id: RegionId::new(1024, 1),
+                location: Location::default(),
+                source: BoxedError::new(
+                    MockError::new(StatusCode::RegionNotFound).with_retry_hint(hint),
+                ),
+            };
+            assert_eq!(error.status_code(), StatusCode::RegionNotReady);
+            assert_eq!(error.retry_hint(), expected);
+        }
+    }
 
     #[test]
     fn test_datafusion_external_boxed_error_status_code() {

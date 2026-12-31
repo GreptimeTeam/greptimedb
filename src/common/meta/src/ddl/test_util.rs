@@ -21,6 +21,8 @@ pub mod region_metadata;
 
 use std::assert_matches;
 use std::collections::HashMap;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use api::v1::meta::Partition;
 use api::v1::{ColumnDataType, SemanticType};
@@ -30,11 +32,13 @@ use datatypes::schema::ColumnSchema;
 use store_api::metadata::ColumnMetadata;
 use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME, LOGICAL_TABLE_METADATA_KEY,
-    METRIC_ENGINE_NAME,
+    METRIC_ENGINE_NAME, PHYSICAL_TABLE_METADATA_KEY,
 };
 use store_api::storage::consts::ReservedColumnId;
 use table::metadata::{TableId, TableInfo};
 
+#[cfg(test)]
+use crate::cache_invalidator::{CacheInvalidator, Context};
 use crate::ddl::create_logical_tables::CreateLogicalTablesProcedure;
 use crate::ddl::test_util::columns::TestColumnDefBuilder;
 use crate::ddl::test_util::create_table::{
@@ -42,22 +46,93 @@ use crate::ddl::test_util::create_table::{
 };
 use crate::ddl::{DdlContext, TableMetadata};
 use crate::key::node_address::{NodeAddressKey, NodeAddressValue};
+use crate::key::schema_name::SchemaNameKey;
 use crate::key::table_route::TableRouteValue;
 use crate::key::{MetadataKey, MetadataValue};
 use crate::peer::Peer;
 use crate::rpc::ddl::CreateTableTask;
 use crate::rpc::store::PutRequest;
 
+/// Fails the first targeted cache invalidation and accepts subsequent attempts.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct FailOnceInvalidator {
+    pub(crate) calls: AtomicUsize,
+}
+
+#[cfg(test)]
+#[async_trait::async_trait]
+impl CacheInvalidator for FailOnceInvalidator {
+    async fn invalidate(
+        &self,
+        _ctx: &Context,
+        _caches: &[crate::instruction::CacheIdent],
+    ) -> crate::error::Result<()> {
+        if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {
+            return crate::error::UnexpectedSnafu {
+                err_msg: "injected cache invalidation failure",
+            }
+            .fail();
+        }
+        Ok(())
+    }
+
+    fn invalidate_all(&self) -> crate::error::Result<()> {
+        Ok(())
+    }
+}
+
+pub(crate) async fn create_default_schema(ddl_context: &DdlContext) {
+    ddl_context
+        .table_metadata_manager
+        .schema_manager()
+        .create(SchemaNameKey::default(), None, true)
+        .await
+        .unwrap();
+}
+
 pub async fn create_physical_table_metadata(
     ddl_context: &DdlContext,
     table_info: TableInfo,
     table_route: TableRouteValue,
 ) {
+    create_default_schema(ddl_context).await;
+    let id = table_info.ident.table_id;
+    let metric = table_info.meta.engine == METRIC_ENGINE_NAME;
     ddl_context
         .table_metadata_manager
         .create_table_metadata(table_info, table_route, HashMap::default())
         .await
         .unwrap();
+    // The DDL fixtures have no real datanodes. Start their metric tables
+    // with a calibrated mapping, as after a successful first logical CREATE.
+    if metric {
+        let manager = &ddl_context.table_metadata_manager;
+        let current = manager.table_info_manager().get(id).await.unwrap().unwrap();
+        let mut value = current.with_update(|table| {
+            let meta = &mut table.meta;
+            if meta.column_ids.is_empty() {
+                let mut next = 0;
+                for column in meta.schema.column_schemas() {
+                    let id = match column.name.as_str() {
+                        DATA_SCHEMA_TABLE_ID_COLUMN_NAME => ReservedColumnId::table_id(),
+                        DATA_SCHEMA_TSID_COLUMN_NAME => ReservedColumnId::tsid(),
+                        _ => {
+                            next += 1;
+                            next - 1
+                        }
+                    };
+                    meta.column_ids.push(id);
+                }
+                meta.next_column_id = next;
+            }
+        });
+        value.column_ids_verified = true;
+        manager
+            .update_table_info_value(&current, None, value)
+            .await
+            .unwrap();
+    }
 }
 
 pub async fn put_datanode_address(ddl_context: &DdlContext, node_id: u64, addr: &str) {
@@ -193,6 +268,10 @@ pub fn test_create_physical_table_task(name: &str) -> CreateTableTask {
         .primary_keys(["value".into()])
         .table_name(name)
         .engine(METRIC_ENGINE_NAME)
+        .table_options(HashMap::from([(
+            PHYSICAL_TABLE_METADATA_KEY.to_string(),
+            "true".to_string(),
+        )]))
         .build()
         .unwrap()
         .into();

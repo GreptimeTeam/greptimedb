@@ -20,17 +20,18 @@
 //! integer and floating-point payloads to absolute `f64` counts.
 
 mod encoding;
+mod json;
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use datafusion::arrow::array::{
+use datafusion_common::arrow::array::{
     Array, ArrayRef, Float64Array, Int32Array, Int64Array, ListArray, PrimitiveArray, StructArray,
     TimestampMillisecondArray, UInt32Array,
 };
-use datafusion::arrow::buffer::NullBuffer;
-use datafusion::arrow::datatypes::{
+use datafusion_common::arrow::buffer::NullBuffer;
+use datafusion_common::arrow::datatypes::{
     ArrowPrimitiveType, DataType as ArrowDataType, Field, Float64Type, Int32Type, Int64Type,
     TimestampMillisecondType,
 };
@@ -43,6 +44,10 @@ use datatypes::types::{StructField, StructType};
 pub use encoding::{
     NativeHistogramError, decode_native_histogram_for_remote_read, encode_native_histogram,
     native_histogram_column_schema,
+};
+pub use json::{
+    decode_native_histogram_columns, decode_native_histogram_json_array,
+    encode_native_histogram_array_to_json, encode_native_histogram_columns,
 };
 use once_cell::sync::Lazy;
 
@@ -143,11 +148,98 @@ pub fn is_native_histogram_value_schema(name: &str, data_type: &ConcreteDataType
     name == greptime_native_histogram() && is_native_histogram_value_type(data_type)
 }
 
+// Keep integer counts out of the normalized PromQL representation.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredHistogram {
+    schema: i32,
+    #[serde(with = "json::float")]
+    zero_threshold: f64,
+    #[serde(with = "json::float")]
+    sum: f64,
+    reset_hint: i32,
+    #[serde(deserialize_with = "Option::deserialize")]
+    start_timestamp: Option<i64>,
+    #[serde(with = "json::floats")]
+    custom_values: Vec<f64>,
+    positive_span_offsets: Vec<i32>,
+    positive_span_lengths: Vec<i32>,
+    negative_span_offsets: Vec<i32>,
+    negative_span_lengths: Vec<i32>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    count_i64: Option<i64>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    zero_count_i64: Option<i64>,
+    positive_buckets_i64: Vec<i64>,
+    negative_buckets_i64: Vec<i64>,
+    #[serde(with = "json::optional_float")]
+    count_f64: Option<f64>,
+    #[serde(with = "json::optional_float")]
+    zero_count_f64: Option<f64>,
+    #[serde(with = "json::floats")]
+    positive_buckets_f64: Vec<f64>,
+    #[serde(with = "json::floats")]
+    negative_buckets_f64: Vec<f64>,
+}
+
+impl StoredHistogram {
+    fn read(array: &StructArray, row: usize) -> DfResult<Self> {
+        Ok(Self {
+            schema: required_primitive::<Int32Type>(array, SCHEMA_FIELD, row)?,
+            zero_threshold: required_primitive::<Float64Type>(array, ZERO_THRESHOLD_FIELD, row)?,
+            sum: required_primitive::<Float64Type>(array, SUM_FIELD, row)?,
+            reset_hint: required_primitive::<Int32Type>(array, RESET_HINT_FIELD, row)?,
+            start_timestamp: optional_primitive::<TimestampMillisecondType>(
+                array,
+                START_TIMESTAMP_FIELD,
+                row,
+            )?,
+            custom_values: list_values::<Float64Type>(array, CUSTOM_VALUES_FIELD, row)?,
+            positive_span_offsets: list_values::<Int32Type>(
+                array,
+                POSITIVE_SPAN_OFFSETS_FIELD,
+                row,
+            )?,
+            positive_span_lengths: list_values::<Int32Type>(
+                array,
+                POSITIVE_SPAN_LENGTHS_FIELD,
+                row,
+            )?,
+            negative_span_offsets: list_values::<Int32Type>(
+                array,
+                NEGATIVE_SPAN_OFFSETS_FIELD,
+                row,
+            )?,
+            negative_span_lengths: list_values::<Int32Type>(
+                array,
+                NEGATIVE_SPAN_LENGTHS_FIELD,
+                row,
+            )?,
+            count_i64: optional_primitive::<Int64Type>(array, COUNT_I64_FIELD, row)?,
+            zero_count_i64: optional_primitive::<Int64Type>(array, ZERO_COUNT_I64_FIELD, row)?,
+            positive_buckets_i64: list_values::<Int64Type>(array, POSITIVE_BUCKETS_I64_FIELD, row)?,
+            negative_buckets_i64: list_values::<Int64Type>(array, NEGATIVE_BUCKETS_I64_FIELD, row)?,
+            count_f64: optional_primitive::<Float64Type>(array, COUNT_F64_FIELD, row)?,
+            zero_count_f64: optional_primitive::<Float64Type>(array, ZERO_COUNT_F64_FIELD, row)?,
+            positive_buckets_f64: list_values::<Float64Type>(
+                array,
+                POSITIVE_BUCKETS_F64_FIELD,
+                row,
+            )?,
+            negative_buckets_f64: list_values::<Float64Type>(
+                array,
+                NEGATIVE_BUCKETS_F64_FIELD,
+                row,
+            )?,
+        })
+    }
+}
+
 #[cfg(any(test, feature = "testing"))]
 pub mod testing {
     use api::helper::pb_value_to_value_ref;
     use api::v1::{Value, value::ValueData};
-    use datafusion::arrow::array::{AsArray, StructArray};
+    use datafusion_common::arrow::array::{AsArray, StructArray};
     use datatypes::vectors::Helper;
 
     use crate::native_histogram::{native_histogram_column_schema, native_histogram_value_type};
@@ -158,12 +250,15 @@ pub mod testing {
         let rows = values
             .iter()
             .map(|value_data| {
-                datatypes::value::Value::from(pb_value_to_value_ref(
-                    &Value {
-                        value_data: value_data.clone(),
-                    },
-                    schema.datatype_extension.as_ref(),
-                ))
+                datatypes::value::Value::from(
+                    pb_value_to_value_ref(
+                        &Value {
+                            value_data: value_data.clone(),
+                        },
+                        schema.datatype_extension.as_ref(),
+                    )
+                    .unwrap(),
+                )
             })
             .collect::<Vec<_>>();
         Helper::try_from_row_into_vector(&rows, native_histogram_value_type())
@@ -606,105 +701,6 @@ impl NativeHistogram {
         )
     }
 
-    /// Estimates the value at quantile `q`.
-    ///
-    /// Returns negative or positive infinity outside `[0, 1]`, and `NaN` when
-    /// the quantile cannot be estimated.
-    pub fn quantile(&self, q: f64) -> f64 {
-        self.quantile_with_info(q).0
-    }
-
-    /// Estimates the value at quantile `q` and reports the effect of NaN observations.
-    pub fn quantile_with_info(&self, q: f64) -> (f64, Option<NativeHistogramQuantileInfo>) {
-        quantile_from_parts(
-            q,
-            self.schema,
-            self.count,
-            self.sum,
-            self.negative_buckets.is_empty(),
-            self.positive_buckets.is_empty(),
-            || self.all_buckets(),
-        )
-    }
-
-    /// Estimates the fraction of observations between `lower` and `upper`.
-    #[cfg(test)]
-    pub(crate) fn fraction(&self, lower: f64, upper: f64) -> f64 {
-        self.fraction_with_info(lower, upper).0
-    }
-
-    /// Estimates a fraction and reports whether NaN observations were excluded.
-    pub fn fraction_with_info(&self, lower: f64, upper: f64) -> (f64, bool) {
-        if self.count == 0.0 || lower.is_nan() || upper.is_nan() {
-            return (f64::NAN, false);
-        }
-        if lower >= upper {
-            return (0.0, false);
-        }
-
-        let Some(mut buckets) = self.all_buckets() else {
-            return (f64::NAN, false);
-        };
-        let count = if self.sum.is_nan() {
-            buckets.iter().map(|bucket| bucket.count).sum()
-        } else {
-            self.count
-        };
-
-        let mut rank = 0.0;
-        let mut lower_rank = 0.0;
-        let mut upper_rank = 0.0;
-        let mut lower_set = false;
-        let mut upper_set = false;
-
-        for bucket in &mut buckets {
-            let zero_bucket = bucket.lower <= 0.0 && bucket.upper >= 0.0;
-            if zero_bucket {
-                if self.negative_buckets.is_empty() && !self.positive_buckets.is_empty() {
-                    bucket.lower = 0.0;
-                } else if self.positive_buckets.is_empty() && !self.negative_buckets.is_empty() {
-                    bucket.upper = 0.0;
-                }
-            }
-
-            if !lower_set && bucket.lower >= lower {
-                lower_rank = rank;
-                lower_set = true;
-            }
-            if !upper_set && bucket.lower >= upper {
-                upper_rank = rank;
-                upper_set = true;
-            }
-            if lower_set && upper_set {
-                break;
-            }
-            if !lower_set && bucket.lower < lower && bucket.upper > lower {
-                lower_rank = self.interpolate_rank(bucket, rank, lower, zero_bucket);
-                lower_set = true;
-            }
-            if !upper_set && bucket.lower < upper && bucket.upper > upper {
-                upper_rank = self.interpolate_rank(bucket, rank, upper, zero_bucket);
-                upper_set = true;
-            }
-            if lower_set && upper_set {
-                break;
-            }
-            rank += bucket.count;
-        }
-
-        if !lower_set || lower_rank > count {
-            lower_rank = count;
-        }
-        if !upper_set || upper_rank > count {
-            upper_rank = count;
-        }
-
-        (
-            (upper_rank - lower_rank) / self.count,
-            self.sum.is_nan() && count < self.count,
-        )
-    }
-
     /// Converts populated buckets to `(boundary rule, lower, upper, count)` strings.
     pub fn to_prometheus_buckets(&self) -> Option<Vec<(u8, String, String, String)>> {
         Some(
@@ -721,25 +717,6 @@ impl NativeHistogram {
                 })
                 .collect(),
         )
-    }
-
-    fn interpolate_rank(&self, bucket: &Bucket, rank: f64, value: f64, zero_bucket: bool) -> f64 {
-        if self.uses_custom_buckets() || zero_bucket {
-            if bucket.lower == f64::NEG_INFINITY {
-                return bucket.count;
-            }
-            return rank + bucket.count * (value - bucket.lower) / (bucket.upper - bucket.lower);
-        }
-
-        let log_lower = bucket.lower.abs().log2();
-        let log_upper = bucket.upper.abs().log2();
-        let log_value = value.abs().log2();
-        let fraction = if value > 0.0 {
-            (log_value - log_lower) / (log_upper - log_lower)
-        } else {
-            1.0 - ((log_value - log_upper) / (log_lower - log_upper))
-        };
-        rank + bucket.count * fraction
     }
 
     fn bucket_midpoint(&self, bucket: &Bucket) -> f64 {
@@ -823,6 +800,9 @@ fn reconcile_exponential(
     left: &NativeHistogram,
     right: &NativeHistogram,
 ) -> Option<(NativeHistogram, NativeHistogram)> {
+    if left.zero_threshold.is_nan() || right.zero_threshold.is_nan() {
+        return None;
+    }
     let schema = left.schema.min(right.schema);
     let mut left = left.copy_to_schema(schema)?;
     let mut right = right.copy_to_schema(schema)?;
@@ -970,121 +950,6 @@ fn add_reset_hint(left: CounterResetHint, right: CounterResetHint) -> CounterRes
     }
 }
 
-/// Estimates a quantile from histogram metadata and a lazily materialized bucket sequence.
-///
-/// This is the estimator [`NativeHistogram::quantile_with_info`] and [`quantile_histogram_view`]
-/// expose, so it stays for callers of this crate. The PromQL `histogram_quantile` does not use it:
-/// that function reads the same histogram through the native kernel in the `promql` crate, which
-/// walks the buckets the way Prometheus does -- from the highest bucket down for a quantile above
-/// the median -- so one histogram has one answer instead of two that differ in their last places.
-/// The exponential boundary below interpolates with `2^x`, which likewise stays only for this
-/// estimator; the kernel interpolates with `exp2` over Prometheus's bound table.
-fn quantile_from_parts(
-    q: f64,
-    schema: i32,
-    count_total: f64,
-    sum: f64,
-    negative_empty: bool,
-    positive_empty: bool,
-    buckets: impl FnOnce() -> Option<Vec<Bucket>>,
-) -> (f64, Option<NativeHistogramQuantileInfo>) {
-    if q < 0.0 {
-        return (f64::NEG_INFINITY, None);
-    }
-    if q > 1.0 {
-        return (f64::INFINITY, None);
-    }
-    if count_total == 0.0 || q.is_nan() {
-        return (f64::NAN, None);
-    }
-    let Some(mut buckets) = buckets() else {
-        return (f64::NAN, None);
-    };
-    let bucket_total = buckets.iter().map(|bucket| bucket.count).sum::<f64>();
-    let has_nan_observations = sum.is_nan() && bucket_total < count_total;
-    let info = has_nan_observations.then_some(NativeHistogramQuantileInfo::NaNSkew);
-    let rank = q * count_total;
-    let mut count = 0.0;
-    for bucket in &mut buckets {
-        if bucket.count == 0.0 {
-            continue;
-        }
-        count += bucket.count;
-        if count < rank {
-            continue;
-        }
-        if schema != CUSTOM_BUCKETS_SCHEMA && bucket.lower < 0.0 && bucket.upper > 0.0 {
-            if negative_empty && !positive_empty {
-                bucket.lower = 0.0;
-            } else if positive_empty && !negative_empty {
-                bucket.upper = 0.0;
-            }
-        } else if schema == CUSTOM_BUCKETS_SCHEMA {
-            if bucket.lower == f64::NEG_INFINITY {
-                if bucket.upper <= 0.0 {
-                    return (bucket.upper, info);
-                }
-                bucket.lower = 0.0;
-            } else if bucket.upper == f64::INFINITY {
-                return (bucket.lower, info);
-            }
-        }
-        let rank_in_bucket = rank - (count - bucket.count);
-        let fraction = rank_in_bucket / bucket.count;
-        if schema == CUSTOM_BUCKETS_SCHEMA || (bucket.lower <= 0.0 && bucket.upper >= 0.0) {
-            return (
-                bucket.lower + (bucket.upper - bucket.lower) * fraction,
-                info,
-            );
-        }
-        let log_lower = bucket.lower.abs().log2();
-        let log_upper = bucket.upper.abs().log2();
-        if bucket.lower > 0.0 {
-            return (
-                2.0_f64.powf(log_lower + (log_upper - log_lower) * fraction),
-                info,
-            );
-        }
-        return (
-            -2.0_f64.powf(log_upper + (log_lower - log_upper) * (1.0 - fraction)),
-            info,
-        );
-    }
-    let info = if sum.is_nan() && count < count_total {
-        Some(if count < rank {
-            NativeHistogramQuantileInfo::NaNResult
-        } else {
-            NativeHistogramQuantileInfo::NaNSkew
-        })
-    } else {
-        None
-    };
-    (f64::NAN, info)
-}
-
-/// Quantile entrypoint operating directly on the columnar borrowed view.
-pub fn quantile_histogram_view(
-    view: &HistogramView<'_>,
-    q: f64,
-) -> (f64, Option<NativeHistogramQuantileInfo>) {
-    quantile_from_parts(
-        q,
-        view.schema,
-        view.count,
-        view.sum,
-        view.negative.buckets.is_empty(),
-        view.positive.buckets.is_empty(),
-        || {
-            Some(assemble_bucket_sides(
-                build_view_side(view.negative, view.schema, view.custom_values, false)?,
-                view.zero_threshold,
-                view.zero_count,
-                build_view_side(view.positive, view.schema, view.custom_values, true)?,
-            ))
-        },
-    )
-}
-
 fn assemble_bucket_sides(
     mut negative: Vec<Bucket>,
     zero_threshold: f64,
@@ -1102,39 +967,6 @@ fn assemble_bucket_sides(
     }
     negative.extend(positive);
     negative
-}
-
-fn build_view_side(
-    side: BucketSideView<'_>,
-    schema: i32,
-    custom_values: &[f64],
-    positive: bool,
-) -> Option<Vec<Bucket>> {
-    if side.span_offsets.len() != side.span_lengths.len() {
-        return None;
-    }
-    let mut total = 0usize;
-    for (span_index, (&offset, &length)) in
-        side.span_offsets.iter().zip(side.span_lengths).enumerate()
-    {
-        if length < 0 || (span_index > 0 && offset < 0) {
-            return None;
-        }
-        total = total.checked_add(length as usize)?;
-    }
-    if total != side.buckets.len() {
-        return None;
-    }
-    build_side_buckets(
-        side.span_offsets
-            .iter()
-            .copied()
-            .zip(side.span_lengths.iter().copied()),
-        side.buckets,
-        schema,
-        custom_values,
-        positive,
-    )
 }
 
 fn build_side_buckets(
@@ -1393,8 +1225,8 @@ pub fn exponential_overflow_bucket_index(schema: i32) -> Option<i32> {
 /// threshold that is compared exactly, and a computed one would not compare as the sender's did.
 /// So the computed bound here agrees with the table the native histogram kernel uses only to within
 /// an ulp. This function keeps serving the renderers and the estimators of this crate's public
-/// `NativeHistogram` API (`promql_string`, `estimated_stdvar`, the legacy quantile above, the
-/// zero-threshold reconciliation in `add`); the PromQL estimators read the kernel's `bound`.
+/// `NativeHistogram` API (`promql_string`, `estimated_stdvar`, the zero-threshold reconciliation
+/// in `add`); the PromQL estimators read the kernel's `bound`.
 fn get_bound(idx: i32, schema: i32, custom_values: &[f64]) -> Option<f64> {
     if schema == CUSTOM_BUCKETS_SCHEMA {
         return match idx {
@@ -1430,7 +1262,9 @@ fn get_bound(idx: i32, schema: i32, custom_values: &[f64]) -> Option<f64> {
 
 /// Returns the Arrow type for a complete native histogram value.
 pub fn native_histogram_arrow_type() -> ArrowDataType {
-    native_histogram_value_type().as_arrow_type()
+    static ARROW_TYPE: Lazy<ArrowDataType> =
+        Lazy::new(|| native_histogram_value_type().as_arrow_type());
+    ARROW_TYPE.clone()
 }
 
 fn struct_child<'a>(array: &'a StructArray, name: &str) -> DfResult<&'a ArrayRef> {
@@ -1547,25 +1381,13 @@ where
 }
 
 fn read_spans(offsets: Vec<i32>, lengths: Vec<i32>, name: &str) -> DfResult<Vec<Span>> {
-    if offsets.len() != lengths.len() {
-        return Err(DataFusionError::Execution(format!(
-            "native histogram {name} span offsets and lengths mismatch: {} vs {}",
-            offsets.len(),
-            lengths.len()
-        )));
-    }
-    offsets
+    encoding::validate_span_columns(name, &offsets, &lengths)
+        .map_err(|error| DataFusionError::Execution(error.to_string()))?;
+    Ok(offsets
         .into_iter()
         .zip(lengths)
-        .map(|(offset, length)| {
-            if length < 0 {
-                return Err(DataFusionError::Execution(format!(
-                    "native histogram {name} span has negative length {length}"
-                )));
-            }
-            Ok(Span { offset, length })
-        })
-        .collect()
+        .map(|(offset, length)| Span { offset, length })
+        .collect())
 }
 
 fn check_span_bucket_count(spans: &[Span], buckets: usize, name: &str) -> DfResult<()> {
@@ -2127,7 +1949,7 @@ mod tests {
     }
 
     #[test]
-    fn borrowed_quantile_matches_owned_through_batch_builder() {
+    fn borrowed_view_matches_owned_through_batch_builder() {
         let mut owned = histogram(
             vec![Span {
                 offset: 0,
@@ -2148,150 +1970,10 @@ mod tests {
         assert_eq!(owned.push_to(&mut builder).unwrap(), 0);
         let batch = builder.finish().unwrap();
         let view = batch.view(0).unwrap();
-        for q in [-0.1, 0.0, 0.1, 0.3, 0.5, 1.0, 1.1, f64::NAN] {
-            let expected = owned.quantile_with_info(q);
-            let actual = quantile_histogram_view(&view, q);
-            assert_eq!(actual.0.to_bits(), expected.0.to_bits());
-            assert_eq!(actual.1, expected.1);
-        }
         assert_eq!(view.reset_hint, owned.reset_hint);
         assert_eq!(view.start_timestamp, owned.start_timestamp);
         assert_eq!(view.count.to_bits(), owned.count.to_bits());
         assert_eq!(view.sum.to_bits(), owned.sum.to_bits());
-    }
-
-    #[test]
-    fn owned_malformed_spans_keep_truncating_behavior() {
-        let malformed = NativeHistogram {
-            schema: 0,
-            zero_threshold: 0.0,
-            sum: 3.0,
-            reset_hint: CounterResetHint::Unknown,
-            start_timestamp: None,
-            custom_values: Vec::new(),
-            positive_spans: vec![Span {
-                offset: 0,
-                length: 1,
-            }],
-            negative_spans: Vec::new(),
-            count: 3.0,
-            zero_count: 0.0,
-            positive_buckets: vec![1.0, 2.0],
-            negative_buckets: Vec::new(),
-        };
-        assert_eq!(malformed.quantile(0.0), 0.5);
-        assert_eq!(malformed.fraction(0.0, 1.0), 1.0);
-
-        let negative_length = NativeHistogram {
-            positive_spans: vec![
-                Span {
-                    offset: 0,
-                    length: -1,
-                },
-                Span {
-                    offset: 0,
-                    length: 1,
-                },
-            ],
-            positive_buckets: vec![1.0],
-            count: 1.0,
-            ..histogram(Vec::new(), Vec::new())
-        };
-        assert_eq!(negative_length.quantile(0.0), 0.5);
-    }
-
-    #[test]
-    fn borrowed_custom_quantile_and_nan_info_match_owned() {
-        let owned = NativeHistogram {
-            schema: CUSTOM_BUCKETS_SCHEMA,
-            zero_threshold: 0.0,
-            sum: f64::NAN,
-            reset_hint: CounterResetHint::Unrecognized(91),
-            start_timestamp: Some(987),
-            custom_values: vec![-1.0, 1.0],
-            positive_spans: vec![Span {
-                offset: 0,
-                length: 3,
-            }],
-            negative_spans: Vec::new(),
-            count: 4.0,
-            zero_count: 0.0,
-            positive_buckets: vec![1.0, 1.0, 1.0],
-            negative_buckets: Vec::new(),
-        };
-        let mut builder = HistogramBatchBuilder::new();
-        owned.push_to(&mut builder).unwrap();
-        let batch = builder.finish().unwrap();
-        let view = batch.view(0).unwrap();
-        for q in [0.0, 0.5, 0.99, 1.0] {
-            let expected = owned.quantile_with_info(q);
-            let actual = quantile_histogram_view(&view, q);
-            assert_eq!(actual.0.to_bits(), expected.0.to_bits());
-            assert_eq!(actual.1, expected.1);
-        }
-    }
-
-    #[test]
-    fn borrowed_quantile_rejects_malformed_and_overflowing_spans() {
-        let owned = histogram(
-            vec![Span {
-                offset: 0,
-                length: 1,
-            }],
-            vec![1.0],
-        );
-        let mut builder = HistogramBatchBuilder::new();
-        owned.push_to(&mut builder).unwrap();
-        let batch = builder.finish().unwrap();
-        let mut view = batch.view(0).unwrap();
-        let malformed = [
-            BucketSideView {
-                span_offsets: &[0],
-                span_lengths: &[],
-                buckets: &[1.0],
-            },
-            BucketSideView {
-                span_offsets: &[i32::MAX],
-                span_lengths: &[1],
-                buckets: &[1.0],
-            },
-            BucketSideView {
-                span_offsets: &[0],
-                span_lengths: &[-1],
-                buckets: &[],
-            },
-            BucketSideView {
-                span_offsets: &[0],
-                span_lengths: &[2],
-                buckets: &[1.0],
-            },
-            BucketSideView {
-                span_offsets: &[0],
-                span_lengths: &[0],
-                buckets: &[1.0],
-            },
-            BucketSideView {
-                span_offsets: &[0, -1],
-                span_lengths: &[0, 1],
-                buckets: &[1.0],
-            },
-            BucketSideView {
-                span_offsets: &[0],
-                span_lengths: &[i32::MAX],
-                buckets: &[1.0],
-            },
-        ];
-        for side in malformed {
-            view.positive = side;
-            let (value, info) = quantile_histogram_view(&view, 0.5);
-            assert!(value.is_nan());
-            assert_eq!(info, None);
-        }
-        assert_eq!(
-            quantile_histogram_view(&view, -1.0),
-            (f64::NEG_INFINITY, None)
-        );
-        assert_eq!(quantile_histogram_view(&view, 2.0), (f64::INFINITY, None));
     }
 
     #[test]
@@ -2314,7 +1996,6 @@ mod tests {
         second.custom_values = vec![10.0];
         second.reset_hint = CounterResetHint::Gauge;
         second.start_timestamp = Some(789);
-        let expected_quantile = second.quantile_with_info(0.5);
         let expected_bucket = second.positive_buckets[0];
         let mut builder = HistogramBatchBuilder::new();
         first.push_to(&mut builder).unwrap();
@@ -2332,7 +2013,6 @@ mod tests {
         assert_eq!(view.positive.buckets, &[expected_bucket]);
         assert_eq!(view.reset_hint, CounterResetHint::Gauge);
         assert_eq!(view.start_timestamp, Some(789));
-        assert_eq!(quantile_histogram_view(&view, 0.5), expected_quantile);
     }
 
     #[test]
@@ -2743,6 +2423,18 @@ mod tests {
     }
 
     #[test]
+    fn exponential_arithmetic_rejects_nan_zero_threshold() {
+        for (a, b) in [(f64::NAN, 0.0), (0.0, f64::NAN), (f64::NAN, f64::NAN)] {
+            let mut left = histogram(vec![], vec![]);
+            let mut right = left.clone();
+            left.zero_threshold = a;
+            right.zero_threshold = b;
+            assert!(left.add(&right).is_none());
+            assert!(left.sub(&right).is_none());
+        }
+    }
+
+    #[test]
     fn zero_threshold_expands_to_populated_bucket_boundary() {
         let left = NativeHistogram {
             zero_threshold: 0.5,
@@ -3037,71 +2729,6 @@ mod tests {
                 })
                 .is_nan()
         );
-    }
-
-    #[test]
-    fn fraction_excludes_nan_observations() {
-        let mut histogram = histogram(
-            vec![Span {
-                offset: 0,
-                length: 1,
-            }],
-            vec![8.0],
-        );
-        histogram.count = 10.0;
-        histogram.sum = f64::NAN;
-
-        assert_eq!(
-            histogram.fraction_with_info(f64::NEG_INFINITY, f64::INFINITY),
-            (0.8, true)
-        );
-    }
-
-    #[test]
-    fn quantile_reports_nan_observation_effect() {
-        let mut histogram = histogram(
-            vec![Span {
-                offset: 0,
-                length: 1,
-            }],
-            vec![8.0],
-        );
-        histogram.count = 10.0;
-        histogram.sum = f64::NAN;
-
-        let (skewed, info) = histogram.quantile_with_info(0.5);
-        assert!(skewed.is_finite());
-        assert_eq!(info, Some(NativeHistogramQuantileInfo::NaNSkew));
-
-        let (nan, info) = histogram.quantile_with_info(0.9);
-        assert!(nan.is_nan());
-        assert_eq!(info, Some(NativeHistogramQuantileInfo::NaNResult));
-
-        histogram.count = 8.0;
-        assert_eq!(histogram.quantile_with_info(0.5).1, None);
-
-        histogram.count = 3.0;
-        histogram.positive_spans.clear();
-        histogram.positive_buckets.clear();
-        let (nan, info) = histogram.quantile_with_info(0.0);
-        assert!(nan.is_nan());
-        assert_eq!(info, Some(NativeHistogramQuantileInfo::NaNSkew));
-
-        histogram.schema = CUSTOM_BUCKETS_SCHEMA;
-        histogram.count = 10.0;
-        histogram.positive_spans = vec![Span {
-            offset: 0,
-            length: 1,
-        }];
-        histogram.positive_buckets = vec![8.0];
-        for (bound, offset, expected) in [(-1.0, 0, -1.0), (1.0, 1, 1.0)] {
-            histogram.custom_values = vec![bound];
-            histogram.positive_spans[0].offset = offset;
-            assert_eq!(
-                histogram.quantile_with_info(0.5),
-                (expected, Some(NativeHistogramQuantileInfo::NaNSkew))
-            );
-        }
     }
 
     #[test]

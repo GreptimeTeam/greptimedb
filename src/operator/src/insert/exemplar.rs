@@ -24,7 +24,7 @@ use api::v1::{ColumnDataType, ColumnOptions, ColumnSchema, Row, Rows, SemanticTy
 use arrow_schema::extension::{
     EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY, ExtensionType,
 };
-use common_catalog::consts::METRICS_EXEMPLARS_TABLE;
+use common_catalog::consts::is_metrics_exemplar_table_name;
 use common_error::ext::BoxedError;
 use common_query::prelude::{
     EXEMPLAR_METRIC_COLUMN, greptime_exemplar_labels, greptime_timestamp, greptime_value,
@@ -36,7 +36,7 @@ use datatypes::extension::json::{Json2ExtensionType, JsonMetadata};
 use datatypes::json::{self, JsonSettings};
 use datatypes::types::json_type::JsonNativeType;
 use datatypes::value::Value as DataValue;
-use mito_codec::row_converter::TsidGenerator;
+pub use mito_codec::tsid::TsidHash;
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME,
@@ -59,9 +59,15 @@ pub struct Exemplar {
 }
 
 impl Exemplar {
+    /// The hash every exemplar row derives its source series id with.
+    ///
+    /// It is fixed rather than taken from the source's data region so that building a row
+    /// never reads the source table, and one label set always maps to one id.
+    pub const TSID_HASH: TsidHash = TsidHash::Xxh3;
+
     /// Computes the metric-engine series identifier from sorted `series_labels`.
     pub fn tsid(&self) -> u64 {
-        TsidGenerator::from_sorted_tags(
+        Self::TSID_HASH.tsid_from_sorted_tags(
             self.series_labels
                 .iter()
                 .map(|(k, v)| (k.as_str(), v.as_str())),
@@ -86,7 +92,7 @@ impl ExemplarBatch {
 
         for exemplar in &exemplars {
             ensure!(
-                !exemplar.metric.is_empty() && exemplar.metric.as_ref() != METRICS_EXEMPLARS_TABLE,
+                !exemplar.metric.is_empty() && !is_metrics_exemplar_table_name(&exemplar.metric),
                 InvalidInsertRequestSnafu {
                     reason: "invalid or reserved exemplar source metric name",
                 }
@@ -150,7 +156,59 @@ impl ExemplarBatch {
         &self.distinct_tags
     }
 
-    /// Builds the 0-row request schema used for schema reconciliation on `greptime_metrics_exemplars`.
+    /// Keeps only the exemplars matching `keep`, and returns how many were dropped.
+    pub(crate) fn retain(&mut self, keep: impl FnMut(&Exemplar) -> bool) -> usize {
+        let before = self.exemplars.len();
+        self.exemplars.retain(keep);
+        let dropped = before - self.exemplars.len();
+        if dropped == 0 {
+            return 0;
+        }
+        self.sources.clear();
+        self.distinct_tags.clear();
+        let mut last_series: Option<&BTreeMap<String, String>> = None;
+        for exemplar in &self.exemplars {
+            if !self.sources.contains(exemplar.metric.as_ref()) {
+                self.sources.insert(exemplar.metric.to_string());
+            }
+            let series: &BTreeMap<String, String> = &exemplar.series_labels;
+            if !last_series.is_some_and(|prev| std::ptr::eq(prev, series)) {
+                for name in series.keys() {
+                    if !self.distinct_tags.contains(name) {
+                        self.distinct_tags.insert(name.clone());
+                    }
+                }
+                last_series = Some(series);
+            }
+        }
+        dropped
+    }
+
+    /// Split by physical destination, retaining the validated batch on the common single-table path.
+    pub(crate) fn partition_by_destination<'a>(
+        self,
+        destination: impl Fn(&str) -> &'a str,
+    ) -> Result<BTreeMap<String, Self>> {
+        let mut names = self.sources.iter().map(|name| destination(name));
+        if let Some(first) = names.next()
+            && names.all(|name| name == first)
+        {
+            return Ok(BTreeMap::from([(first.to_owned(), self)]));
+        }
+        let mut groups = BTreeMap::<&str, Vec<Exemplar>>::new();
+        for exemplar in self.exemplars {
+            groups
+                .entry(destination(&exemplar.metric))
+                .or_default()
+                .push(exemplar);
+        }
+        groups
+            .into_iter()
+            .map(|(name, rows)| Ok((name.to_owned(), Self::try_new(rows)?)))
+            .collect()
+    }
+
+    /// Builds the zero-row schema for one `<phy>_metrics_exemplar` destination.
     pub(crate) fn request_schema(&self) -> Result<Vec<ColumnSchema>> {
         let mut schema = Vec::with_capacity(self.distinct_tags.len() + 6);
         schema.push(tag_column_schema(

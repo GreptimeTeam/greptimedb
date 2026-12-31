@@ -76,6 +76,11 @@ pub struct AlterTableProcedure {
     /// If we recover the procedure from json, then the table info value is not cached.
     /// But we already validated it in the prepare step.
     new_table_info: Option<TableInfo>,
+    /// A later failed attempt cannot rule out a write from an earlier attempt.
+    /// While this flag is `false`, we assume that an attempt with no successful
+    /// replies wrote nothing. A datanode could still have applied the ALTER
+    /// before its reply was lost.
+    regions_may_have_changed: bool,
     /// The alter table executor.
     executor: AlterTableExecutor,
 }
@@ -119,6 +124,7 @@ impl AlterTableProcedure {
             context,
             data,
             new_table_info: None,
+            regions_may_have_changed: false,
             executor,
         })
     }
@@ -128,6 +134,11 @@ impl AlterTableProcedure {
         let executor = build_executor_from_alter_expr(&data);
 
         Ok(AlterTableProcedure {
+            // Retries do not checkpoint the results of individual region requests.
+            regions_may_have_changed: matches!(
+                data.state,
+                AlterTableState::SubmitAlterRegionRequests
+            ),
             context,
             data,
             new_table_info: None,
@@ -144,7 +155,7 @@ impl AlterTableProcedure {
 
         // Safety: filled in `fill_table_info`.
         let table_info_value = self.data.table_info_value.as_ref().unwrap();
-        let new_table_info = AlterTableExecutor::validate_alter_table_expr(
+        let new_table_info = AlterTableExecutor::validate_and_build_new_table_info(
             &table_info_value.table_info,
             self.data.task.alter_table.clone(),
         )?;
@@ -206,7 +217,7 @@ impl AlterTableProcedure {
                     table_id: physical_table_id
                 }
             );
-            // validate_alter_table_expr() has already parsed this single skip-WAL option.
+            // validate_and_build_new_table_info() has already parsed this single skip-WAL option.
             let Some(skip_wal) = skip_wal_value(alter_kind) else {
                 return UnexpectedSnafu {
                     err_msg: "missing or invalid skip_wal value after validation".to_string(),
@@ -370,7 +381,7 @@ impl AlterTableProcedure {
 
         match handle_multiple_results(results) {
             MultipleResults::PartialRetryable(error) => {
-                // Just returns the error, and wait for the next try.
+                self.regions_may_have_changed = true;
                 Err(error)
             }
             MultipleResults::PartialNonRetryable(error) => {
@@ -382,10 +393,9 @@ impl AlterTableProcedure {
                 ))
             }
             MultipleResults::AllRetryable(error) => {
-                // Just returns the error, and wait for the next try.
                 let err = BoxedError::new(error);
                 Err(err).context(RetryLaterSnafu {
-                    clean_poisons: true,
+                    clean_poisons: !self.regions_may_have_changed,
                 })
             }
             MultipleResults::Ok(results) => {
@@ -396,12 +406,10 @@ impl AlterTableProcedure {
             }
             MultipleResults::AllNonRetryable(error) => {
                 error!(error; "All alter requests returned non-retryable errors for table {}, table_id: {}", self.data.table_ref(), self.data.table_id());
-                // It assumes the metadata on datanode is not changed.
-                // Case: The alter region request is sent but not applied. (e.g., InvalidArgument)
 
                 let err = BoxedError::new(error);
                 Err(err).context(AbortProcedureSnafu {
-                    clean_poisons: true,
+                    clean_poisons: !self.regions_may_have_changed,
                 })
             }
         }
@@ -453,16 +461,20 @@ impl AlterTableProcedure {
         let metadata_only_alter = flow == AlterTableFlow::MetadataOnly;
 
         // Gets the table info from the cache or builds it.
-        let  new_info = match &self.new_table_info {
+        let new_info = match &self.new_table_info {
             Some(cached) => cached.clone(),
-            None => AlterTableExecutor::validate_alter_table_expr(
+            // Recovery can reach this branch after the old metasrv already
+            // altered the regions. The check ran in `on_prepare` for new
+            // procedures, so rebuild without re-running it; rejecting here
+            // would leave regions and catalog with different schemas.
+            None => AlterTableExecutor::build_new_table_info(
                 &table_info_value.table_info,
                 self.data.task.alter_table.clone(),
-               )
-                .inspect_err(|e| {
-                    // We already check the table info in the prepare step so this should not happen.
-                    error!(e; "Unable to build info for table {} in update metadata step, table_id: {}", table_ref, table_id);
-                })?,
+            )
+            .inspect_err(|e| {
+                // We already check the table info in the prepare step so this should not happen.
+                error!(e; "Unable to build info for table {} in update metadata step, table_id: {}", table_ref, table_id);
+            })?,
         };
 
         // Safety: region distribution is set in `submit_alter_region_requests`.

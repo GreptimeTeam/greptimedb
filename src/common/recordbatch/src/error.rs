@@ -18,7 +18,7 @@ use std::any::Any;
 use common_error::ext::{BoxedError, ErrorExt, RetryHint};
 use common_error::status_code::StatusCode;
 use common_macro::stack_trace_debug;
-use datafusion_common::ScalarValue;
+use datafusion_common::{DataFusionError, ScalarValue};
 use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::SchemaRef;
 use snafu::{Location, Snafu};
@@ -33,6 +33,15 @@ pub enum Error {
     NewDfRecordBatch {
         #[snafu(source)]
         error: datatypes::arrow::error::ArrowError,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Column '{column}' type mismatch: expected {expected}, got {actual}"))]
+    SchemaTypeMismatch {
+        column: String,
+        expected: String,
+        actual: String,
         #[snafu(implicit)]
         location: Location,
     },
@@ -68,7 +77,7 @@ pub enum Error {
     #[snafu(transparent)]
     PollStream {
         #[snafu(source)]
-        error: datafusion::error::DataFusionError,
+        error: DataFusionError,
         #[snafu(implicit)]
         location: Location,
     },
@@ -76,7 +85,7 @@ pub enum Error {
     #[snafu(display("Create physical expr error"))]
     PhysicalExpr {
         #[snafu(source)]
-        error: datafusion::error::DataFusionError,
+        error: DataFusionError,
         #[snafu(implicit)]
         location: Location,
     },
@@ -93,7 +102,7 @@ pub enum Error {
     ToArrowScalar {
         v: ScalarValue,
         #[snafu(source)]
-        error: datafusion_common::DataFusionError,
+        error: DataFusionError,
         #[snafu(implicit)]
         location: Location,
     },
@@ -190,6 +199,22 @@ pub enum Error {
     },
 }
 
+fn stream_source(mut error: &DataFusionError) -> Option<&dyn ErrorExt> {
+    loop {
+        error = match error {
+            DataFusionError::Shared(inner) => inner,
+            DataFusionError::Context(_, inner) | DataFusionError::Diagnostic(_, inner) => inner,
+            DataFusionError::External(source) => {
+                if let Some(source) = source.downcast_ref::<BoxedError>() {
+                    return Some(source);
+                }
+                return source.downcast_ref::<Error>().map(|e| e as &dyn ErrorExt);
+            }
+            _ => return None,
+        };
+    }
+}
+
 impl ErrorExt for Error {
     fn status_code(&self) -> StatusCode {
         match self {
@@ -197,8 +222,9 @@ impl ErrorExt for Error {
             | Error::EmptyStream { .. }
             | Error::SchemaNotMatch { .. } => StatusCode::InvalidArguments,
 
-            Error::DataTypes { .. }
-            | Error::CreateRecordBatches { .. }
+            Error::SchemaTypeMismatch { .. } => StatusCode::SchemaTypeMismatch,
+
+            Error::CreateRecordBatches { .. }
             | Error::Format { .. }
             | Error::ToArrowScalar { .. }
             | Error::ProjectArrowRecordBatch { .. }
@@ -206,24 +232,7 @@ impl ErrorExt for Error {
             | Error::RecordBatchSliceIndexOverflow { .. } => StatusCode::Internal,
 
             Error::PollStream { error, .. } => {
-                let mut error = error;
-                loop {
-                    error = match error {
-                        datafusion::error::DataFusionError::Shared(inner) => inner,
-                        datafusion::error::DataFusionError::Context(_, inner)
-                        | datafusion::error::DataFusionError::Diagnostic(_, inner) => inner,
-                        _ => break,
-                    };
-                }
-
-                match error {
-                    datafusion::error::DataFusionError::External(source) => source
-                        .downcast_ref::<BoxedError>()
-                        .map_or(StatusCode::EngineExecuteQuery, |source| {
-                            source.status_code()
-                        }),
-                    _ => StatusCode::EngineExecuteQuery,
-                }
+                stream_source(error).map_or(StatusCode::EngineExecuteQuery, ErrorExt::status_code)
             }
 
             Error::ArrowCompute { .. } => StatusCode::IllegalState,
@@ -234,9 +243,9 @@ impl ErrorExt for Error {
 
             Error::UnsupportedOperation { .. } => StatusCode::Unsupported,
 
-            Error::SchemaConversion { source, .. } | Error::CastVector { source, .. } => {
-                source.status_code()
-            }
+            Error::DataTypes { source, .. }
+            | Error::SchemaConversion { source, .. }
+            | Error::CastVector { source, .. } => source.status_code(),
 
             Error::StreamTimeout { .. } => StatusCode::Cancelled,
 
@@ -252,11 +261,14 @@ impl ErrorExt for Error {
 
     fn retry_hint(&self) -> RetryHint {
         match self {
+            Error::PollStream { error, .. } => {
+                stream_source(error).map_or(RetryHint::NonRetryable, ErrorExt::retry_hint)
+            }
             Error::ExceedMemoryLimit { .. } => RetryHint::Retryable,
             Error::External { source, .. } => source.retry_hint(),
-            Error::SchemaConversion { source, .. } | Error::CastVector { source, .. } => {
-                source.retry_hint()
-            }
+            Error::DataTypes { source, .. }
+            | Error::SchemaConversion { source, .. }
+            | Error::CastVector { source, .. } => source.retry_hint(),
             _ => RetryHint::NonRetryable,
         }
     }
@@ -267,9 +279,40 @@ mod tests {
     use std::sync::Arc;
 
     use common_error::ext::PlainError;
+    use common_error::mock::MockError;
     use datafusion::error::DataFusionError;
 
     use super::*;
+
+    #[test]
+    fn poll_stream_preserves_retry_hint_through_repartition() {
+        let source = MockError::new(StatusCode::RegionNotReady)
+            .with_retry_hint(RetryHint::RetryAfterRouteRefresh);
+        let source = Error::External {
+            source: BoxedError::new(source),
+            location: Location::default(),
+        };
+        let error = Error::PollStream {
+            error: DataFusionError::Shared(Arc::new(DataFusionError::External(Box::new(source)))),
+            location: Location::default(),
+        };
+        assert_eq!(error.status_code(), StatusCode::RegionNotReady);
+        assert_eq!(error.retry_hint(), RetryHint::RetryAfterRouteRefresh);
+    }
+
+    #[test]
+    fn test_record_batch_preserves_unsupported_arrow_type() {
+        use datatypes::arrow::datatypes::DataType;
+        use snafu::IntoError;
+
+        let source = datatypes::error::UnsupportedArrowTypeSnafu {
+            arrow_type: DataType::Decimal64(10, 3),
+        }
+        .build();
+        let error = DataTypesSnafu.into_error(source);
+        assert_eq!(error.status_code(), StatusCode::Unsupported);
+        assert_eq!(error.retry_hint(), RetryHint::NonRetryable);
+    }
 
     #[test]
     fn poll_stream_status_code_preserves_boxed_error_through_wrappers() {

@@ -33,6 +33,7 @@ use crate::procedure::drain_datanode::{
     Context as DrainDatanodeContext, DEFAULT_DRAIN_TIMEOUT, DrainDatanodeProcedure,
     DrainDatanodeProcedureTask, MAX_PARALLELISM, PersistentContext,
 };
+use crate::procedure::ensure_procedure_manager_ready;
 use crate::procedure::region_migration::manager::RegionMigrationManagerRef;
 
 pub type DrainDatanodeManagerRef = Arc<DrainDatanodeManager>;
@@ -178,7 +179,7 @@ impl DrainDatanodeManager {
                 err_msg: "the timeout exceeds the supported deadline range",
             })?;
 
-        self.ensure_ready()?;
+        ensure_procedure_manager_ready(&self.procedure_manager)?;
         let Some(guard) = self.tracker.insert_running_procedure(&task) else {
             return error::DrainDatanodeRunningSnafu {
                 node_id: task.node_id,
@@ -214,7 +215,7 @@ impl DrainDatanodeManager {
     /// Restores scheduling only when no drain owns the node.
     pub async fn mark_schedulable(&self, node_id: DatanodeId) -> Result<()> {
         let _admission = self.admission.lock().await;
-        self.ensure_ready()?;
+        ensure_procedure_manager_ready(&self.procedure_manager)?;
         ensure!(
             !self.tracker.contains(node_id),
             error::DrainDatanodeRunningSnafu { node_id }
@@ -222,16 +223,6 @@ impl DrainDatanodeManager {
         self.node_scheduling_manager
             .mark_schedulable(NodeSchedulingRole::Datanode, node_id)
             .await?;
-        Ok(())
-    }
-
-    fn ensure_ready(&self) -> Result<()> {
-        ensure!(
-            self.procedure_manager.is_ready(),
-            error::RetryLaterSnafu {
-                reason: "procedure manager has not completed recovery",
-            }
-        );
         Ok(())
     }
 
@@ -283,7 +274,7 @@ mod tests {
     use common_error::ext::ErrorExt;
     use common_error::status_code::StatusCode;
     use common_procedure::store::state_store::StateStore;
-    use common_procedure::{Procedure, ProcedureId, ProcedureManagerRef, Status};
+    use common_procedure::{Procedure, ProcedureId, ProcedureManagerRef};
     use tokio::sync::Notify;
 
     use crate::error;
@@ -296,32 +287,7 @@ mod tests {
         DEFAULT_PARALLELISM, DrainDatanodeProcedure, DrainDatanodeProcedureTask,
         DrainDatanodeStrategy,
     };
-
-    struct HoldDrainLock {
-        entered: Arc<Notify>,
-        release: Arc<Notify>,
-    }
-
-    #[async_trait::async_trait]
-    impl Procedure for HoldDrainLock {
-        fn type_name(&self) -> &str {
-            "test-hold-drain-lock"
-        }
-        async fn execute(
-            &mut self,
-            _: &common_procedure::Context,
-        ) -> common_procedure::Result<Status> {
-            self.entered.notify_one();
-            self.release.notified().await;
-            Ok(Status::done())
-        }
-        fn dump(&self) -> common_procedure::Result<String> {
-            Ok(String::new())
-        }
-        fn lock_key(&self) -> common_procedure::LockKey {
-            common_procedure::LockKey::single_exclusive("__drain_datanode/1")
-        }
-    }
+    use crate::procedure::test_util::hold_lock;
 
     fn task() -> DrainDatanodeProcedureTask {
         DrainDatanodeProcedureTask {
@@ -334,21 +300,11 @@ mod tests {
     }
 
     async fn hold_drain_lock(procedure_manager: &ProcedureManagerRef) -> Arc<Notify> {
-        let entered = Arc::new(Notify::new());
-        let release = Arc::new(Notify::new());
-        procedure_manager
-            .submit(common_procedure::ProcedureWithId::with_random_id(Box::new(
-                HoldDrainLock {
-                    entered: entered.clone(),
-                    release: release.clone(),
-                },
-            )))
-            .await
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), entered.notified())
-            .await
-            .unwrap();
-        release
+        hold_lock(
+            procedure_manager,
+            common_procedure::LockKey::single_exclusive("__drain_datanode/1"),
+        )
+        .await
     }
 
     #[tokio::test]
@@ -408,42 +364,10 @@ mod tests {
         env.procedure_manager().stop().await.unwrap();
     }
 
-    struct RecoveryGate {
-        store: common_meta::state_store::KvStateStore,
-        entered: tokio::sync::Notify,
-        release: tokio::sync::Notify,
-    }
-
-    #[async_trait::async_trait]
-    impl common_procedure::store::state_store::StateStore for RecoveryGate {
-        async fn put(&self, key: &str, value: Vec<u8>) -> common_procedure::Result<()> {
-            self.store.put(key, value).await
-        }
-
-        async fn walk_top_down(
-            &self,
-            path: &str,
-        ) -> common_procedure::Result<common_procedure::store::state_store::KeyValueStream>
-        {
-            if path == "procedure/" {
-                self.entered.notify_one();
-                self.release.notified().await;
-            }
-            self.store.walk_top_down(path).await
-        }
-
-        async fn batch_delete(&self, keys: &[String]) -> common_procedure::Result<()> {
-            self.store.batch_delete(keys).await
-        }
-
-        async fn delete(&self, key: &str) -> common_procedure::Result<()> {
-            self.store.delete(key).await
-        }
-    }
-
     #[tokio::test]
     async fn test_drain_admission_waits_for_recovery_and_rejects_running_task() {
         use crate::procedure::region_migration::test_util::TestingEnv;
+        use crate::procedure::test_util::RecoveryGate;
         use common_procedure::local::{LocalManager, ManagerConfig};
         use common_procedure::store::ProcedureMessage;
         use common_procedure::test_util::InMemoryPoisonStore;
@@ -474,11 +398,7 @@ mod tests {
             context: Default::default(),
         };
         drop(original);
-        let store = Arc::new(RecoveryGate {
-            store: common_meta::state_store::KvStateStore::new(env.env.kv_backend()),
-            entered: tokio::sync::Notify::new(),
-            release: tokio::sync::Notify::new(),
-        });
+        let store = Arc::new(RecoveryGate::new(env.env.kv_backend()));
         store
             .put(
                 &format!("procedure/{id}/0000000000.step"),

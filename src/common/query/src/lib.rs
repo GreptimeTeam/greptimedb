@@ -13,7 +13,9 @@
 // limitations under the License.
 
 pub mod columnar_value;
+pub mod count_distinct_wildcard;
 pub mod error;
+pub mod json_get;
 pub mod logical_plan;
 pub mod native_histogram;
 pub mod prelude;
@@ -37,7 +39,7 @@ use common_recordbatch::{
     RecordBatches, SendableRecordBatchMapper, SendableRecordBatchStream, map_dictionary_to_values,
     map_dictionary_to_values_schema,
 };
-use datafusion::physical_plan::ExecutionPlan;
+use datafusion_physical_plan::ExecutionPlan;
 use serde::{Deserialize, Serialize};
 use snafu::IntoError;
 use sqlparser::ast::Ident;

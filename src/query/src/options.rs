@@ -22,8 +22,9 @@ use common_base::readable_size::ReadableSize;
 use common_stat::get_total_memory_readable;
 use datafusion::config::{ConfigEntry, ConfigExtension, ExtensionOptions};
 use serde::{Deserialize, Serialize};
-use session::context::QueryContextRef;
-use store_api::storage::RegionId;
+use session::context::{QueryContext, QueryContextRef};
+use session::hints::SCAN_READ_POLICY_EXTENSION_KEY;
+use store_api::storage::{RegionId, ScanReadPolicy};
 use table::metadata::TableId;
 
 use crate::error::{Error, InvalidQueryContextExtensionSnafu, Result};
@@ -58,6 +59,9 @@ pub const FLOW_SCHEDULED_TIME_MILLIS: &str = "flow.scheduled_time_millis";
 /// Enable by default, set to false to explicitly disable.
 pub const QUERY_ENABLE_REMOTE_DYNAMIC_FILTER_PUSHDOWN: &str =
     "query.enable_remote_dynamic_filter_pushdown";
+/// Frontend-only option controlling memory-only region scan upper bounds for Join planning.
+pub const QUERY_EXPERIMENTAL_ENABLE_JOIN_SCAN_BOUNDS: &str =
+    "query.experimental_enable_join_scan_bounds";
 
 pub const FLOW_INCREMENTAL_MODE_MEMTABLE_ONLY: &str = "memtable_only";
 pub const FLOW_INCREMENTAL_MODE_SEQUENCE_RANGE: &str = "sequence_range";
@@ -166,8 +170,7 @@ pub struct QueryOptions {
     /// - `fair`: Fair divides memory available after unspillable reservations
     ///   evenly among spillable reservations and may trigger earlier spills.
     pub experimental_memory_pool_policy: QueryMemoryPoolPolicy,
-    /// Enables the experimental native PromQL execution path for compatible queries. This
-    /// path currently applies only to standalone queries using in-process region transport.
+    /// Enables the experimental native PromQL execution path for compatible queries.
     ///
     /// This is the engine-wide default. A session `SET query.experimental_native_promql = true`
     /// or a per-request `query.experimental_native_promql` option overrides it, in that order, so
@@ -181,6 +184,11 @@ pub struct QueryOptions {
     /// Experimental: capacity of the slice aggregate cache. Default: 1/16 of the system
     /// memory, at most `512MiB`; `256MiB` if the system memory is unknown.
     pub experimental_slice_agg_cache_size: ReadableSize,
+    /// Experimental: slice width for every cached aggregation. If not set, the width follows
+    /// the window span: 5 minutes from 1 hour, 15 minutes from 6 hours and 30 minutes from 3
+    /// days; windows shorter than 1 hour are not cached.
+    #[serde(with = "humantime_serde")]
+    pub experimental_slice_agg_cache_slice_width: Option<Duration>,
     /// Experimental: slice aggregate cache entries not read for this long are dropped.
     /// Default: `1h`.
     #[serde(with = "humantime_serde")]
@@ -213,6 +221,7 @@ impl Default for QueryOptions {
                 .map_or(ReadableSize::mb(256), |memory| {
                     std::cmp::min(memory / 16, ReadableSize::mb(512))
                 }),
+            experimental_slice_agg_cache_slice_width: None,
             experimental_slice_agg_cache_idle_timeout: Duration::from_secs(3600),
             remote_allowed_hosts: Vec::new(),
             allow_server_credentials: true,
@@ -378,6 +387,37 @@ pub fn remote_dyn_filter_pushdown_enabled_from_extensions(
         .map(|value| parse_bool(QUERY_ENABLE_REMOTE_DYNAMIC_FILTER_PUSHDOWN, value.as_str()))
         .transpose()
         .map(|value| value.unwrap_or(true))
+}
+
+/// Returns the value of [`SCAN_READ_POLICY_EXTENSION_KEY`] for [`ScanReadPolicy::BulkOnce`].
+///
+/// Frontends that do not reserve the key forward it from clients. They do reserve the
+/// remote query ID, so only an internal query can carry the matching one.
+fn bulk_once_extension(query_ctx: &QueryContext) -> Option<String> {
+    let remote_query_id = query_ctx.remote_query_id_value()?;
+    Some(format!("bulk_once:{remote_query_id}"))
+}
+
+/// Returns a copy of `query_ctx` whose region scans use [`ScanReadPolicy::BulkOnce`].
+pub fn with_bulk_once_scans(query_ctx: &QueryContext) -> QueryContextRef {
+    let mut query_ctx = query_ctx.clone();
+    if let Some(value) = bulk_once_extension(&query_ctx) {
+        query_ctx.set_extension(SCAN_READ_POLICY_EXTENSION_KEY, value);
+    }
+    query_ctx.into()
+}
+
+/// Returns the read policy for the region scans of a query.
+///
+/// The policy is advisory, so any other value, from a client or a newer node, falls
+/// back to the default.
+pub fn scan_read_policy(query_ctx: &QueryContext) -> ScanReadPolicy {
+    let policy = query_ctx.extension(SCAN_READ_POLICY_EXTENSION_KEY);
+    if policy.is_some() && policy == bulk_once_extension(query_ctx).as_deref() {
+        ScanReadPolicy::BulkOnce
+    } else {
+        ScanReadPolicy::Default
+    }
 }
 
 /// Returns whether raw Flow query extensions request terminal region watermark collection.

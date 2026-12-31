@@ -43,12 +43,12 @@ impl HeadStore {
             return error::AuthorityCapabilitySnafu { scheme, reason }.fail();
         }
         let c = info.capability();
-        if !(c.read
-            && c.write
-            && c.list
-            && c.delete
-            && c.write_with_if_not_exists
-            && (c.write_with_if_version_match || c.write_with_if_match))
+        if !(c.read()
+            && c.write()
+            && c.list()
+            && c.delete()
+            && c.write_with_if_not_exists()
+            && (c.write_with_if_version_match() || c.write_with_if_match()))
         {
             return error::AuthorityCapabilitySnafu {
                 scheme,

@@ -25,6 +25,9 @@ SELECT id FROM csv_filter_declared WHERE host = 'a' ORDER BY host, ts LIMIT 1;
 -- File order can differ from primary-key and time-index order without a filter.
 SELECT id FROM csv_filter_declared ORDER BY host ASC NULLS FIRST, ts ASC NULLS FIRST LIMIT 1;
 
+-- The folded filter leaves `count(1)` with a scan that reads no column.
+SELECT count(*) FROM csv_filter_declared WHERE true;
+
 CREATE EXTERNAL TABLE csv_filter_inferred
 WITH (location = 'external_table_filter/rows.csv', format = 'csv');
 
@@ -46,6 +49,8 @@ CREATE EXTERNAL TABLE parquet_filter_declared (
 SELECT id FROM parquet_filter_declared WHERE host = 'b';
 
 SELECT id FROM parquet_filter_declared WHERE host = 'a' ORDER BY host, ts LIMIT 1;
+
+SELECT count(*) FROM parquet_filter_declared WHERE true;
 
 DROP TABLE parquet_filter_declared;
 

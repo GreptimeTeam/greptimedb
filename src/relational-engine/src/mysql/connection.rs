@@ -138,16 +138,18 @@ pub(crate) fn quote_ident(ident: &str) -> String {
     format!("`{}`", ident.replace('`', "``"))
 }
 
-/// Builds the `SELECT ... FROM ...` statement for a full-table scan.
+/// Builds the `SELECT ... FROM ... [WHERE ...]` statement for a scan.
 ///
 /// Only the remote columns in `select_names` (already in region-schema order,
-/// synthetic columns excluded) are selected; no `WHERE`/`LIMIT`/`ORDER BY` is
-/// appended (zero pushdown). The table is schema-qualified using the
+/// synthetic columns excluded) are selected; the optional `where_clause` (the
+/// rendered predicate body, without the `WHERE` keyword) is appended verbatim
+/// when pushdown produced one. The table is schema-qualified using the
 /// `remote_table` qualifier or, when absent, the connection's default database.
 pub(crate) fn build_select_sql(
     remote_table: &str,
     opts: &mysql_async::Opts,
     select_names: &[String],
+    where_clause: Option<&str>,
 ) -> Result<String> {
     let (schema, table) = split_remote_table(remote_table);
     ensure!(
@@ -180,8 +182,11 @@ pub(crate) fn build_select_sql(
             .collect::<Vec<_>>()
             .join(", ")
     };
+    let where_suffix = where_clause
+        .map(|clause| format!(" WHERE {clause}"))
+        .unwrap_or_default();
     Ok(format!(
-        "SELECT {cols} FROM {}.{}",
+        "SELECT {cols} FROM {}.{}{where_suffix}",
         quote_ident(&schema),
         quote_ident(table)
     ))
@@ -223,7 +228,7 @@ mod tests {
     #[test]
     fn test_build_select_sql_empty_projection() {
         let opts = mysql_async::Opts::from_url("mysql://user:pw@host:3306/mydb").unwrap();
-        let sql = build_select_sql("remote_table", &opts, &[]).unwrap();
+        let sql = build_select_sql("remote_table", &opts, &[], None).unwrap();
         assert_eq!(sql, "SELECT 1 FROM `mydb`.`remote_table`");
     }
 
@@ -231,7 +236,7 @@ mod tests {
     fn test_build_select_sql_quotes_reserved_and_backtick() {
         let opts = mysql_async::Opts::from_url("mysql://user:pw@host:3306/mydb").unwrap();
         let cols = vec!["from".to_string(), "a`b".to_string()];
-        let sql = build_select_sql("select", &opts, &cols).unwrap();
+        let sql = build_select_sql("select", &opts, &cols, None).unwrap();
         assert_eq!(sql, "SELECT `from`, `a``b` FROM `mydb`.`select`");
     }
 
@@ -239,7 +244,15 @@ mod tests {
     fn test_build_select_sql_schema_qualified() {
         let opts = mysql_async::Opts::from_url("mysql://user:pw@host:3306/mydb").unwrap();
         let cols = vec!["col".to_string()];
-        let sql = build_select_sql("schema.table", &opts, &cols).unwrap();
+        let sql = build_select_sql("schema.table", &opts, &cols, None).unwrap();
         assert_eq!(sql, "SELECT `col` FROM `schema`.`table`");
+    }
+
+    #[test]
+    fn test_build_select_sql_with_where() {
+        let opts = mysql_async::Opts::from_url("mysql://user:pw@host:3306/mydb").unwrap();
+        let cols = vec!["id".to_string()];
+        let sql = build_select_sql("orders", &opts, &cols, Some("`id` = ?")).unwrap();
+        assert_eq!(sql, "SELECT `id` FROM `mydb`.`orders` WHERE `id` = ?");
     }
 }

@@ -222,6 +222,36 @@ pub enum PermissionReq<'a> {
         catalog: &'a str,
         schema: &'a str,
     },
+    /// Reads one table's or view's catalog metadata (its row in
+    /// `information_schema.tables` / `columns` / `views`) without reading its
+    /// data. Checked per row while those tables are scanned.
+    TableMetadataRead {
+        catalog: &'a str,
+        schema: &'a str,
+        table: &'a str,
+        /// Physical metric tables back several logical tables; checkers that
+        /// distinguish them read this flag.
+        is_physical_metric_table: bool,
+    },
+    /// Like [`PermissionReq::TableMetadataRead`], for an object that lives in a
+    /// system schema (`information_schema`, `greptime_private`, `pg_catalog`).
+    /// Checkers decide it with the system-table policy (the rule that governs
+    /// `SELECT ... FROM <schema>.<table>`), not with ordinary table ACLs.
+    SystemTableMetadataRead {
+        catalog: &'a str,
+        schema: &'a str,
+        table: &'a str,
+    },
+    /// Reads the definition or statistics of a catalog-scoped flow.
+    FlowRead {
+        catalog: &'a str,
+        name: &'a str,
+    },
+    /// Reads the definition or active alerts of a catalog-scoped trigger.
+    TriggerRead {
+        catalog: &'a str,
+        name: &'a str,
+    },
     BulkInsert {
         catalog: &'a str,
         schema: &'a str,
@@ -240,7 +270,11 @@ impl<'a> PermissionReq<'a> {
             PermissionReq::Action(action)
             | PermissionReq::Pipeline { action, .. }
             | PermissionReq::Dashboard { action, .. } => action.access_mode() == AccessMode::Read,
-            PermissionReq::SchemaRead { .. } => true,
+            PermissionReq::SchemaRead { .. }
+            | PermissionReq::TableMetadataRead { .. }
+            | PermissionReq::SystemTableMetadataRead { .. }
+            | PermissionReq::FlowRead { .. }
+            | PermissionReq::TriggerRead { .. } => true,
 
             PermissionReq::GrpcRequest(_) | PermissionReq::BulkInsert { .. } => false,
         }

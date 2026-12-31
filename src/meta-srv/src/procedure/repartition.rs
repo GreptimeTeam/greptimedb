@@ -239,6 +239,28 @@ impl Metrics {
     }
 }
 
+async fn get_table_route_value(
+    manager: &TableMetadataManagerRef,
+    table_id: TableId,
+    group_id: Option<group::GroupId>,
+) -> Result<DeserializedValueWithBytes<TableRouteValue>> {
+    manager
+        .table_route_manager()
+        .table_route_storage()
+        .get_with_raw_bytes(table_id)
+        .await
+        .map_err(BoxedError::new)
+        .with_context(|_| error::RetryLaterWithSourceSnafu {
+            reason: match group_id {
+                Some(id) => format!(
+                    "Failed to get table route for table: {table_id}, repartition group: {id}"
+                ),
+                None => format!("Failed to get table route for table: {table_id}"),
+            },
+        })?
+        .context(error::TableRouteNotFoundSnafu { table_id })
+}
+
 impl Context {
     pub fn new(
         ddl_ctx: &DdlContext,
@@ -266,9 +288,7 @@ impl Context {
 
     /// Returns the next operation's timeout.
     pub fn next_operation_timeout(&self) -> Option<Duration> {
-        self.persistent_ctx
-            .timeout
-            .checked_sub(self.start_time.elapsed())
+        utils::remaining_timeout(self.start_time, self.persistent_ctx.timeout)
     }
 
     /// Updates the elapsed time of building plan.
@@ -307,20 +327,12 @@ impl Context {
     pub async fn get_table_route_value(
         &self,
     ) -> Result<DeserializedValueWithBytes<TableRouteValue>> {
-        let table_id = self.persistent_ctx.table_id;
-        let table_route_value = self
-            .table_metadata_manager
-            .table_route_manager()
-            .table_route_storage()
-            .get_with_raw_bytes(table_id)
-            .await
-            .map_err(BoxedError::new)
-            .with_context(|_| error::RetryLaterWithSourceSnafu {
-                reason: format!("Failed to get table route for table: {}", table_id),
-            })?
-            .context(error::TableRouteNotFoundSnafu { table_id })?;
-
-        Ok(table_route_value)
+        get_table_route_value(
+            &self.table_metadata_manager,
+            self.persistent_ctx.table_id,
+            None,
+        )
+        .await
     }
 
     async fn reserve_region_numbers(
@@ -446,17 +458,11 @@ impl Context {
         memory_region_keeper: &MemoryRegionKeeperRef,
         region_routes: &[RegionRoute],
     ) -> Result<Vec<OperatingRegionGuard>> {
-        let mut operating_guards = Vec::with_capacity(region_routes.len());
-        for (region_id, datanode_id, role) in operating_leader_region_roles(region_routes) {
-            let guard = memory_region_keeper
-                .register_with_role(datanode_id, region_id, role)
-                .context(error::RegionOperatingRaceSnafu {
-                    peer_id: datanode_id,
-                    region_id,
-                })?;
-            operating_guards.push(guard);
-        }
-        Ok(operating_guards)
+        memory_region_keeper
+            .register_regions(operating_leader_region_roles(region_routes))
+            .map_err(|(peer_id, region_id)| {
+                error::RegionOperatingRaceSnafu { peer_id, region_id }.build()
+            })
     }
 }
 
@@ -1323,6 +1329,7 @@ mod tests {
                 leader_state: None,
                 leader_down_since: None,
                 write_route_policy: None,
+                ..Default::default()
             },
             RegionRoute {
                 region: Region::new_test(RegionId::new(1024, 2)),
@@ -1331,6 +1338,7 @@ mod tests {
                 leader_state: Some(LeaderState::Staging),
                 leader_down_since: None,
                 write_route_policy: None,
+                ..Default::default()
             },
             RegionRoute {
                 region: Region::new_test(RegionId::new(1024, 3)),
@@ -1339,6 +1347,7 @@ mod tests {
                 leader_state: Some(LeaderState::Downgrading),
                 leader_down_since: None,
                 write_route_policy: None,
+                ..Default::default()
             },
         ];
 
@@ -2365,6 +2374,30 @@ mod tests {
         assert_eq!(numbers, [1, 4, 5]);
     }
 
+    fn expected_split_routes_after_allocation(table_id: TableId) -> Vec<RegionRoute> {
+        let mut routes = vec![
+            test_region_route(
+                RegionId::new(table_id, 1),
+                &range_expr("x", 0, 100).as_json_str().unwrap(),
+            ),
+            test_region_route(
+                RegionId::new(table_id, 2),
+                &range_expr("x", 100, 200).as_json_str().unwrap(),
+            ),
+            RegionRoute {
+                region: Region {
+                    id: RegionId::new(table_id, 3),
+                    partition_expr: range_expr("x", 50, 100).as_json_str().unwrap(),
+                    ..Default::default()
+                },
+                leader_peer: Some(Peer::empty(0)),
+                ..Default::default()
+            },
+        ];
+        routes[2].set_ignore_all_writes();
+        routes
+    }
+
     #[tokio::test]
     async fn test_repartition_procedure_flow_split_failed_and_full_rollback() {
         let env = TestingEnv::new();
@@ -2431,25 +2464,7 @@ mod tests {
         assert_eq!(plan.transition_map, expected_plan.transition_map);
         assert_eq!(
             current_parent_region_routes(&procedure.context).await,
-            vec![
-                test_region_route(
-                    RegionId::new(table_id, 1),
-                    &range_expr("x", 0, 100).as_json_str().unwrap(),
-                ),
-                test_region_route(
-                    RegionId::new(table_id, 2),
-                    &range_expr("x", 100, 200).as_json_str().unwrap(),
-                ),
-                RegionRoute {
-                    region: Region {
-                        id: RegionId::new(table_id, 3),
-                        partition_expr: range_expr("x", 50, 100).as_json_str().unwrap(),
-                        ..Default::default()
-                    },
-                    leader_peer: Some(Peer::empty(0)),
-                    ..Default::default()
-                },
-            ]
+            expected_split_routes_after_allocation(table_id)
         );
 
         let dispatch_status = procedure
@@ -2511,7 +2526,8 @@ mod tests {
         let to_exprs = vec![range_expr("col1", 0, 50), range_expr("col1", 50, 100)];
         let mut procedure = RepartitionProcedure::new(
             RepartitionFrom::Unpartitioned {
-                partition_columns: vec!["col1".to_string()],
+                // The first split uses col1, but col2 must remain legal for a later split.
+                partition_columns: vec!["col2".to_string(), "col1".to_string()],
             },
             to_exprs.clone(),
             context,
@@ -2531,7 +2547,7 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .target_partition_key_indices,
-            vec![0]
+            vec![2, 0]
         );
 
         let update_status = procedure
@@ -2542,7 +2558,7 @@ mod tests {
         assert_parent_state::<AllocateRegion>(&procedure);
         assert_eq!(
             table_partition_key_indices(&procedure.context).await,
-            vec![0]
+            vec![2, 0]
         );
 
         let build_allocate_status = procedure
@@ -2584,12 +2600,12 @@ mod tests {
                 .partition_expr(),
             ""
         );
+        let target = region_route_by_id(&region_routes, target_regions[1].region_id);
         assert_eq!(
-            region_route_by_id(&region_routes, target_regions[1].region_id)
-                .region
-                .partition_expr(),
+            target.region.partition_expr(),
             to_exprs[1].as_json_str().unwrap()
         );
+        assert!(!target.is_ignore_all_writes());
 
         let dispatch_status = procedure
             .execute(&TestingEnv::procedure_context())
@@ -2816,25 +2832,7 @@ mod tests {
         assert_eq!(plan.transition_map, expected_plan.transition_map);
         assert_eq!(
             current_parent_region_routes(&procedure.context).await,
-            vec![
-                test_region_route(
-                    RegionId::new(table_id, 1),
-                    &range_expr("x", 0, 100).as_json_str().unwrap(),
-                ),
-                test_region_route(
-                    RegionId::new(table_id, 2),
-                    &range_expr("x", 100, 200).as_json_str().unwrap(),
-                ),
-                RegionRoute {
-                    region: Region {
-                        id: RegionId::new(table_id, 3),
-                        partition_expr: range_expr("x", 50, 100).as_json_str().unwrap(),
-                        ..Default::default()
-                    },
-                    leader_peer: Some(Peer::empty(0)),
-                    ..Default::default()
-                },
-            ]
+            expected_split_routes_after_allocation(table_id)
         );
 
         let dispatch_status = procedure

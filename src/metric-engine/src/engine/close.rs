@@ -14,15 +14,16 @@
 
 //! Close a metric region
 
-use common_telemetry::{debug, info};
+use common_telemetry::{debug, info, warn};
 use snafu::ResultExt;
 use store_api::region_engine::{RegionEngine, RegionRole};
-use store_api::region_request::{AffectedRows, RegionCloseRequest, RegionRequest};
+use store_api::region_request::{
+    AffectedRows, RegionCloseRequest, RegionFlushRequest, RegionRequest,
+};
 use store_api::storage::RegionId;
 
 use crate::engine::MetricEngineInner;
 use crate::error::{CloseMitoRegionSnafu, Result};
-use crate::metrics::PHYSICAL_REGION_COUNT;
 use crate::utils;
 
 impl MetricEngineInner {
@@ -75,7 +76,15 @@ impl MetricEngineInner {
         // between. The close then releases the region's WAL only up to its flushed entry id, so
         // unflushed rows that are in a WAL are kept; a region without a WAL loses them, as on any
         // close of a region that cannot flush.
-        let data_region_closed = !self.mito.is_region_exists(data_region_id);
+        // Read before the close, which drops the region and its memtables. The block drops the
+        // handle of the region, so it doesn't outlive the close.
+        let (data_region_closed, rows_skip_wal) = {
+            let data_region = self.mito.find_region(data_region_id);
+            let rows_skip_wal = !flush_on_close
+                && (data_region.as_ref().is_some_and(|region| region.skip_wal())
+                    || self.mito.has_skip_wal_writes(data_region_id));
+            (data_region.is_none(), rows_skip_wal)
+        };
         self.mito
             .handle_request(
                 data_region_id,
@@ -92,6 +101,31 @@ impl MetricEngineInner {
                 metadata_region_id
             );
         }
+        // Flush the metadata of a data region that skips the WAL or holds rows written without it,
+        // so a node that opens the region without this node's local WAL finds the logical tables
+        // of the rows in its SSTs. The metadata is still in the WAL if that fails, so the close
+        // goes on. Metadata that has no WAL, or whose flush the caller requests, is left to the
+        // close below.
+        let flush_metadata = rows_skip_wal
+            && matches!(
+                self.mito.role(metadata_region_id),
+                Some(RegionRole::Leader | RegionRole::DowngradingLeader)
+            )
+            && self
+                .mito
+                .find_region(metadata_region_id)
+                .is_some_and(|region| !region.skip_wal());
+        if flush_metadata
+            && let Err(e) = self
+                .mito
+                .handle_request(
+                    metadata_region_id,
+                    RegionRequest::Flush(RegionFlushRequest::default()),
+                )
+                .await
+        {
+            warn!(e; "Failed to flush metadata region {} before closing it", metadata_region_id);
+        }
         self.mito
             .handle_request(
                 metadata_region_id,
@@ -101,8 +135,6 @@ impl MetricEngineInner {
             )
             .await
             .context(CloseMitoRegionSnafu { region_id })?;
-
-        PHYSICAL_REGION_COUNT.dec();
 
         Ok(0)
     }

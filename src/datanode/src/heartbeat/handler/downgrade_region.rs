@@ -145,7 +145,6 @@ impl DowngradeRegionsHandler {
     }
 }
 
-#[async_trait::async_trait]
 impl InstructionHandler for DowngradeRegionsHandler {
     type Instruction = Vec<DowngradeRegion>;
 
