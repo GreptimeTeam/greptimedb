@@ -68,6 +68,15 @@ FROM json2_query_respect_type_hint LIMIT 1;
 EXPLAIN SELECT j.a::STRING, json_get(j, 'a')::STRING
 FROM json2_query_respect_type_hint;
 
+-- A string cast on a STRING-hinted path keeps the type it names, also
+-- inside an enclosing function.
+SELECT arrow_cast(j.b, 'Utf8') AS utf8_cast,
+       arrow_cast(j.b, 'LargeUtf8') AS large_utf8_cast,
+       octet_length(arrow_cast(j.b, 'LargeUtf8')) AS large_utf8_len,
+       arrow_typeof(j.b::STRING) AS cast_type
+FROM json2_query_respect_type_hint
+ORDER BY ts;
+
 -- An explicit CAST changes the expression result type.
 SELECT
     j.a::STRING AS cast_string,
@@ -135,6 +144,23 @@ SELECT j.nested.a AS dotted_nested, json_get(j, '$.nested.a') AS direct_nested,
        arrow_typeof(j.unhinted) AS dotted_unhinted_type,
        arrow_typeof(json_get(j, 'unhinted')) AS direct_unhinted_type
 FROM json2_hint_paths;
+
+-- Each scan reads only its hinted path, even when the two paths differ only in quoting.
+-- SQLNESS REPLACE (?m)^.*Scan:\sregion=.*?"json_target_types":\s(\S+?),\s.*$ json_target_types=$1
+-- SQLNESS REPLACE (?m)^[|+].*(?:\n|$)
+EXPLAIN ANALYZE VERBOSE
+SELECT l.j.nested.a, json_get(r.j, '$."nested.a"')
+FROM json2_hint_paths l JOIN json2_hint_paths r ON l.ts = r.ts;
+
+-- The whole object includes unhinted keys and only requires Variant on the left.
+SELECT l.j AS left_json, r.j.nested.a AS right_a
+FROM json2_hint_paths l JOIN json2_hint_paths r ON l.ts = r.ts;
+
+-- SQLNESS REPLACE (?m)^.*Scan:\sregion=.*?"json_target_types":\s(\S+?),\s.*$ json_target_types=$1
+-- SQLNESS REPLACE (?m)^[|+].*(?:\n|$)
+EXPLAIN ANALYZE VERBOSE
+SELECT l.j AS left_json, r.j.nested.a AS right_a
+FROM json2_hint_paths l JOIN json2_hint_paths r ON l.ts = r.ts;
 
 DROP TABLE json2_hint_paths;
 

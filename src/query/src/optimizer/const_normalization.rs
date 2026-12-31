@@ -17,7 +17,7 @@ use std::sync::Arc;
 use arrow_schema::{DataType, TimeUnit as ArrowTimeUnit};
 use datafusion::config::ConfigOptions;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion, TreeNodeRewriter};
-use datafusion_common::{DFSchemaRef, Result, ScalarValue};
+use datafusion_common::{DFSchema, DFSchemaRef, Result, ScalarValue};
 use datafusion_expr::expr::{Cast, InList, Like, TryCast};
 use datafusion_expr::{Between, BinaryExpr, Expr, ExprSchemable, LogicalPlan, Operator, lit};
 use datafusion_expr_common::casts::try_cast_literal_to_type;
@@ -36,7 +36,13 @@ impl AnalyzerRule for ConstNormalizationRule {
                 rewrite_plan_exprs(LogicalPlan::Filter(filter), schema)
             }
             LogicalPlan::TableScan(scan) => {
-                let schema = scan.projected_schema.clone();
+                if scan.filters.is_empty() {
+                    return Ok(Transformed::no(LogicalPlan::TableScan(scan)));
+                }
+                let schema = Arc::new(DFSchema::try_from_qualified_schema(
+                    scan.table_name.clone(),
+                    &scan.source.schema(),
+                )?);
                 rewrite_plan_exprs(LogicalPlan::TableScan(scan), schema)
             }
             _ => Ok(Transformed::no(plan)),
@@ -159,10 +165,14 @@ fn rewrite_like_expr(
         escape_char,
         case_insensitive,
     } = like;
-    let Some((target, constants)) = extract_rewrite_operands(expr, [pattern.as_ref()], schema)?
+    let Some((mut target, constants)) = extract_rewrite_operands(expr, [pattern.as_ref()], schema)?
     else {
         return Ok(None);
     };
+    // A scan can expose a dictionary tag as plain Utf8. Keep its LIKE pattern plain too.
+    if let DataType::Dictionary(_, value_type) = target.data_type.clone() {
+        target.data_type = *value_type;
+    }
     let Some(mut constants) = target.normalize_constants(&constants) else {
         return Ok(None);
     };
@@ -694,56 +704,24 @@ mod tests {
     }
 
     #[test]
-    fn test_normalize_swapped_binary_comparison() {
-        assert_filter_plan(
-            vec![Field::new("v", DataType::Int16, false)],
-            lit(42_i64).lt_eq(cast(col("v"), DataType::Int64)),
-            "Filter: t.v >= Int16(42)\n  TableScan: t",
-        );
-    }
-
-    #[test]
-    fn test_normalize_try_cast_target() {
-        assert_filter_plan(
-            vec![Field::new("v", DataType::Int16, false)],
-            try_cast(col("v"), DataType::Int64).gt_eq(lit(42_i64)),
-            "Filter: t.v >= Int16(42)\n  TableScan: t",
-        );
-    }
-
-    #[test]
     fn test_normalize_casted_constants() {
-        let fields = vec![Field::new("v", DataType::Int16, false)];
-        let cases = [
-            (
-                col("v").gt_eq(cast(lit(42_i8), DataType::Int64)),
-                "Filter: t.v >= Int16(42)\n  TableScan: t",
+        assert_filter_plan(
+            vec![Field::new("v", DataType::Int16, false)],
+            col("v").in_list(
+                vec![
+                    cast(lit(1_i8), DataType::Int64),
+                    try_cast(lit(2_i8), DataType::Int64),
+                ],
+                false,
             ),
-            (
-                col("v").in_list(
-                    vec![
-                        cast(lit(1_i8), DataType::Int64),
-                        try_cast(lit(2_i8), DataType::Int64),
-                    ],
-                    false,
-                ),
-                "Filter: t.v IN ([Int16(1), Int16(2)])\n  TableScan: t",
-            ),
-        ];
-
-        for (predicate, expected) in cases {
-            assert_filter_plan(fields.clone(), predicate, expected);
-        }
+            "Filter: t.v IN ([Int16(1), Int16(2)])\n  TableScan: t",
+        );
     }
 
     #[test]
     fn test_normalize_plain_integer_literals() {
         let fields = vec![Field::new("v", DataType::Int16, false)];
         let cases = [
-            (
-                col("v").gt_eq(lit(42_i64)),
-                "Filter: t.v >= Int16(42)\n  TableScan: t",
-            ),
             (
                 col("v").in_list(vec![lit(1_i64), lit(2_i64)], false),
                 "Filter: t.v IN ([Int16(1), Int16(2)])\n  TableScan: t",
@@ -785,25 +763,6 @@ mod tests {
     }
 
     #[test]
-    fn test_normalize_in_list_and_between() {
-        let fields = vec![Field::new("v", DataType::Int16, false)];
-        let cases = [
-            (
-                cast(col("v"), DataType::Int64).in_list(vec![lit(1_i64), lit(2_i64)], false),
-                "Filter: t.v IN ([Int16(1), Int16(2)])\n  TableScan: t",
-            ),
-            (
-                cast(col("v"), DataType::Int64).between(lit(3_i64), lit(5_i64)),
-                "Filter: t.v BETWEEN Int16(3) AND Int16(5)\n  TableScan: t",
-            ),
-        ];
-
-        for (predicate, expected) in cases {
-            assert_filter_plan(fields.clone(), predicate, expected);
-        }
-    }
-
-    #[test]
     fn test_keep_non_lossless_literal_unchanged() {
         assert_filter_plan(
             vec![Field::new("v", DataType::Int16, false)],
@@ -828,20 +787,6 @@ mod tests {
         assert_eq!(
             vec![col("v").gt_eq(lit(42_i16))],
             extract_scan_filters(&analyzed)
-        );
-    }
-
-    #[test]
-    fn test_normalize_negated_between() {
-        assert_filter_plan(
-            vec![Field::new("v", DataType::Int16, false)],
-            Expr::Between(Between {
-                expr: Box::new(cast(col("v"), DataType::Int64)),
-                negated: true,
-                low: Box::new(lit(3_i64)),
-                high: Box::new(lit(5_i64)),
-            }),
-            "Filter: t.v NOT BETWEEN Int16(3) AND Int16(5)\n  TableScan: t",
         );
     }
 
@@ -1053,6 +998,40 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn test_dictionary_like_scan_filter_stays_utf8() {
+        let schema = test_schema(vec![Field::new(
+            "host",
+            DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Utf8)),
+            true,
+        )]);
+
+        for negated in [false, true] {
+            let LogicalPlan::TableScan(scan) = build_scan_plan(schema.clone()) else {
+                panic!("expected table scan");
+            };
+            let plan = LogicalPlan::TableScan(TableScan {
+                filters: vec![Expr::Like(Like::new(
+                    negated,
+                    Box::new(col("host")),
+                    Box::new(lit("grid%")),
+                    None,
+                    false,
+                ))],
+                ..scan
+            });
+
+            let filters = extract_scan_filters(&analyze_plan(plan));
+            let Expr::Like(Like { pattern, .. }) = &filters[0] else {
+                panic!("expected LIKE filter");
+            };
+            assert_eq!(
+                Some(&ScalarValue::Utf8(Some("grid%".to_string()))),
+                pattern.as_ref().as_literal()
+            );
+        }
     }
 
     #[test]

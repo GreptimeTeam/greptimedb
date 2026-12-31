@@ -223,6 +223,10 @@ impl ContextReq {
         self.req.values().flatten()
     }
 
+    pub fn all_req_mut(&mut self) -> impl Iterator<Item = &mut RowInsertRequest> {
+        self.req.values_mut().flatten()
+    }
+
     pub fn map_len(&self) -> usize {
         self.req.len()
     }

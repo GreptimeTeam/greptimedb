@@ -12,12 +12,36 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::{Arc, Mutex};
+
 use tokio::time::{Duration, sleep};
 
-use crate::{MemoryManager, NoOpMetrics, PermitGranularity};
+use crate::{MemoryManager, MemoryMetrics, NoOpMetrics, OnExhaustedPolicy, PermitGranularity};
 
 // Helper constant for tests - use default Megabyte granularity
 const PERMIT_GRANULARITY_BYTES: u64 = PermitGranularity::Megabyte.bytes();
+
+const SHORT_WAIT: OnExhaustedPolicy = OnExhaustedPolicy::Wait {
+    timeout: Duration::from_millis(10),
+};
+
+/// Records the reason of every rejection.
+#[derive(Clone, Default)]
+struct RejectionReasons(Arc<Mutex<Vec<String>>>);
+
+impl RejectionReasons {
+    fn take(&self) -> Vec<String> {
+        std::mem::take(&mut self.0.lock().unwrap())
+    }
+}
+
+impl MemoryMetrics for RejectionReasons {
+    fn set_limit(&self, _: i64) {}
+    fn set_in_use(&self, _: i64) {}
+    fn inc_exhausted(&self, reason: &str) {
+        self.0.lock().unwrap().push(reason.to_string());
+    }
+}
 
 #[test]
 fn test_try_acquire_unlimited() {
@@ -481,4 +505,111 @@ async fn test_acquire_additional_unlimited() {
         .unwrap();
     assert_eq!(guard.granted_bytes(), 1000 * PERMIT_GRANULARITY_BYTES);
     assert_eq!(manager.used_bytes(), 1000 * PERMIT_GRANULARITY_BYTES);
+}
+
+#[test]
+fn test_split_off_preserves_permits_until_each_guard_is_dropped() {
+    let unit = PERMIT_GRANULARITY_BYTES;
+    let manager = MemoryManager::new(3 * unit, NoOpMetrics);
+    let mut guard = manager.try_acquire(3 * unit).unwrap();
+    assert!(guard.split_off(3 * unit + 1).is_none());
+    assert_eq!(guard.granted_bytes(), 3 * unit);
+
+    let mut part = guard.split_off(unit + 1).unwrap();
+    assert_eq!(guard.granted_bytes(), unit);
+    assert_eq!(part.granted_bytes(), 2 * unit);
+    assert_eq!(manager.used_bytes(), 3 * unit);
+    assert!(manager.try_acquire(1).is_none());
+    drop(guard);
+    assert_eq!(manager.available_bytes(), unit);
+
+    let all = part.split_off(2 * unit).unwrap();
+    assert_eq!(part.granted_bytes(), 0);
+    drop(part);
+    assert_eq!(manager.used_bytes(), 2 * unit);
+    drop(all);
+    assert_eq!(manager.available_bytes(), 3 * unit);
+}
+
+#[test]
+fn test_split_off_unlimited_tracks_exact_bytes() {
+    let manager = MemoryManager::new(0, NoOpMetrics);
+    let mut grant = manager.try_acquire(37).unwrap();
+    assert_eq!(grant.split_off(0).unwrap().granted_bytes(), 0);
+    let part = grant.split_off(9).unwrap();
+    assert_eq!(part.granted_bytes(), 9);
+    assert!(grant.split_off(29).is_none());
+    assert_eq!(manager.used_bytes(), 37);
+    drop(part);
+    assert_eq!(manager.used_bytes(), 28);
+    drop(grant);
+    assert_eq!(manager.used_bytes(), 0);
+}
+
+#[tokio::test]
+async fn test_acquire_with_policy_records_rejections() {
+    let unit = PERMIT_GRANULARITY_BYTES;
+    let reasons = RejectionReasons::default();
+    let manager = MemoryManager::new(2 * unit, reasons.clone());
+
+    assert!(
+        manager
+            .acquire_with_policy(3 * unit, SHORT_WAIT)
+            .await
+            .is_err()
+    );
+    assert_eq!(reasons.take(), ["limit_exceeded"]);
+
+    let _held = manager.try_acquire(2 * unit).unwrap();
+    assert!(manager.acquire_with_policy(unit, SHORT_WAIT).await.is_err());
+    assert_eq!(reasons.take(), ["acquire_timeout"]);
+}
+
+#[tokio::test]
+async fn test_unqueued_admission_records_rejections() {
+    let unit = PERMIT_GRANULARITY_BYTES;
+    let reasons = RejectionReasons::default();
+    let manager = MemoryManager::new(2 * unit, reasons.clone());
+
+    assert!(
+        manager
+            .acquire_unqueued_with_policy(3 * unit, SHORT_WAIT)
+            .await
+            .is_err()
+    );
+    assert_eq!(reasons.take(), ["limit_exceeded"]);
+
+    let _held = manager.try_acquire(2 * unit).unwrap();
+    assert!(
+        manager
+            .acquire_unqueued_with_policy(unit, SHORT_WAIT)
+            .await
+            .is_err()
+    );
+    assert_eq!(reasons.take(), ["acquire_timeout"]);
+}
+
+#[tokio::test]
+async fn test_acquire_additional_with_policy_records_rejections() {
+    let unit = PERMIT_GRANULARITY_BYTES;
+    let reasons = RejectionReasons::default();
+    let manager = MemoryManager::new(2 * unit, reasons.clone());
+    let mut guard = manager.try_acquire(unit).unwrap();
+
+    assert!(
+        guard
+            .acquire_additional_with_policy(2 * unit, SHORT_WAIT)
+            .await
+            .is_err()
+    );
+    assert_eq!(reasons.take(), ["limit_exceeded"]);
+
+    let _held = manager.try_acquire(unit).unwrap();
+    assert!(
+        guard
+            .acquire_additional_with_policy(unit, SHORT_WAIT)
+            .await
+            .is_err()
+    );
+    assert_eq!(reasons.take(), ["acquire_timeout"]);
 }

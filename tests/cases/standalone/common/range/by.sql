@@ -84,3 +84,24 @@ SELECT ts, count(*) RANGE '5s' as h FROM grpc_latencies ALIGN '5s' by (method_na
 select date_bin(INTERVAL '5s', ts) as t, count(distinct host) as count from grpc_latencies group by t;
 
 DROP TABLE grpc_latencies;
+
+-- The default RANGE grouping uses all primary key columns, including the position of NULL.
+CREATE TABLE range_nullable_tags (
+  ts TIMESTAMP TIME INDEX,
+  host STRING,
+  src STRING,
+  dst STRING,
+  v BIGINT,
+  PRIMARY KEY (host, src, dst)
+);
+
+INSERT INTO range_nullable_tags VALUES
+  (1000, 'a', 'x', NULL, 1),
+  (1000, 'a', NULL, 'x', 10),
+  (2000, 'a', 'x', NULL, 2),
+  (2000, 'a', NULL, 'x', 20);
+
+SELECT host, src, dst, SUM(v) RANGE '10s' AS total
+FROM range_nullable_tags ALIGN '1m' ORDER BY total;
+
+DROP TABLE range_nullable_tags;

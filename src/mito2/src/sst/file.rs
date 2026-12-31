@@ -37,14 +37,16 @@ use store_api::metadata::ColumnMetadata;
 use store_api::region_request::PathType;
 use store_api::storage::{ColumnId, FileId, IndexVersion, RegionId, SequenceNumber};
 
-use crate::access_layer::AccessLayerRef;
+use crate::access_layer::{AccessLayerRef, TempFileCleaner};
 use crate::cache::CacheManagerRef;
 use crate::cache::file_cache::{FileType, IndexKey};
 use crate::region::options::IndexOptions;
+use crate::region::{WriteGuardRegistry, WriteGuardToken};
+use crate::series_index::samples::NarthexFlushOutputsHandle;
 use crate::sst::file_metadata::MetadataRef;
 use crate::sst::file_purger::FilePurgerRef;
 use crate::sst::file_ref::{FileReferenceManager, FileReferenceManagerRef};
-use crate::sst::index::fulltext_index::FULLTEXT_BLOOM_VERSION;
+use crate::sst::index::fulltext_index::{FULLTEXT_BLOOM_VERSION, FULLTEXT_NATIVE_VERSION};
 use crate::sst::location;
 use crate::sst::parquet::SstInfo;
 use crate::sst::parquet::writer::SstWriteGuard;
@@ -419,6 +421,11 @@ pub struct FileMeta {
     /// read guarantee rather than a statement about the encoded bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub row_sequence_provenance: Option<RowSequenceProvenance>,
+    /// Sequence that every row of a copied Narthex file had in the source region, if it was
+    /// not the encoded one. It only orders row versions: unlike [`Self::sequence`], it says
+    /// nothing about when this region admitted the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copied_row_sequence: Option<NonZeroU64>,
     /// Physical encoding, omitted for legacy Parquet files.
     #[serde(default, skip_serializing_if = "FileFormat::is_parquet")]
     pub format: FileFormat,
@@ -506,6 +513,9 @@ impl Debug for FileMeta {
         if let Some(provenance) = &self.row_sequence_provenance {
             debug_struct.field("row_sequence_provenance", provenance);
         }
+        if let Some(sequence) = &self.copied_row_sequence {
+            debug_struct.field("copied_row_sequence", sequence);
+        }
         if self.primary_key_min.is_some() || self.primary_key_max.is_some() {
             debug_struct
                 .field(
@@ -559,14 +569,21 @@ pub struct ColumnIndexMetadata {
     pub json_path: Option<Vec<String>>,
     /// Index types successfully created for this target.
     pub created_indexes: IndexTypes,
-    /// Version of the column's fulltext bloom index. `0` means not recorded: the column
-    /// has no bloom index, or its index is the legacy format, which `ssts_index_meta`
-    /// reports as version 1.
+    /// Format version of the column's fulltext index: [`FULLTEXT_NATIVE_VERSION`] for
+    /// native postings, [`FULLTEXT_BLOOM_VERSION`] or above for Bloom. `0` means not
+    /// recorded: the column has no fulltext index, or its index is a Tantivy or legacy
+    /// Bloom index, which `ssts_index_meta` reports as Bloom version 1.
     #[serde(skip_serializing_if = "is_zero")]
     pub fulltext_bloom_version: u8,
+    /// Whether the column's native fulltext index records term positions.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub fulltext_positions: bool,
 }
 
 /// A configured JSON path index that could not be built for this SST.
+///
+/// An empty `path` marks a whole-column native full-text index skipped because the
+/// SST's data exceeded the native index limits in effect when it was indexed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JsonPathIndexSkip {
     pub column_id: ColumnId,
@@ -775,8 +792,10 @@ impl FileMeta {
     /// - Each required whole-column index must be present. Extra whole-column indexes are allowed.
     /// - Each configured JSON path index must be present or have a matching [`JsonPathIndexSkip`]
     ///   for the same column, path, and index type.
-    /// - When the configuration requires Bloom full-text indexing, a built index must meet the
-    ///   minimum Bloom format version, even if the SST also records a skip for that target.
+    /// - A built full-text index must meet the minimum Bloom format version, or be native
+    ///   postings for other backends, even if the SST also records a skip for that target.
+    ///   Native postings of a target configured with positions must record them.
+    /// - A whole-column skip satisfies only a native full-text index.
     /// - A built JSON path index whose configuration was removed makes the SST inconsistent.
     ///   A skip left over from a removed configuration is harmless.
     pub fn is_index_consistent_with_region(
@@ -785,14 +804,14 @@ impl FileMeta {
         index_options: &IndexOptions,
     ) -> bool {
         let mut columns = HashMap::new();
-        let mut paths: HashMap<_, HashMap<&[String], u8>> = HashMap::new();
+        let mut paths: HashMap<_, HashMap<&[String], &ColumnIndexMetadata>> = HashMap::new();
         for index in &self.indexes {
             if let Some(path) = &index.json_path {
                 for &kind in &index.created_indexes {
                     paths
                         .entry((index.column_id, kind))
                         .or_default()
-                        .insert(path, index.fulltext_bloom_version);
+                        .insert(path, index);
                 }
             } else {
                 columns.insert(index.column_id, index);
@@ -811,11 +830,14 @@ impl FileMeta {
                                    inverted: bool,
                                    fulltext: Option<&FulltextOptions>,
                                    skipping: bool| {
+                let native = fulltext
+                    .is_some_and(|opts| opts.enable && opts.backend != FulltextBackend::Bloom);
+                let positions = native && fulltext.is_some_and(|opts| opts.positions);
                 let fulltext_version = fulltext.filter(|opts| opts.enable).map(|opts| {
                     if opts.backend == FulltextBackend::Bloom {
                         FULLTEXT_BLOOM_VERSION
                     } else {
-                        0
+                        FULLTEXT_NATIVE_VERSION
                     }
                 });
                 for (kind, required) in [
@@ -824,18 +846,37 @@ impl FileMeta {
                     (IndexType::BloomFilterIndex, skipping.then_some(0)),
                 ] {
                     let Some(required) = required else { continue };
-                    let version = match path {
+                    let built = match path {
                         Some(path) => paths
                             .get_mut(&(id, kind))
                             .and_then(|built| built.remove(path)),
                         None => columns
                             .get(&id)
                             .filter(|index| index.created_indexes.contains(&kind))
-                            .map(|index| index.fulltext_bloom_version),
+                            .copied(),
                     };
-                    match version {
-                        Some(version) if version >= required => continue,
+                    // Native and Bloom versions share one field, and every Bloom
+                    // version is above the native one.
+                    let exact = native && kind == IndexType::FulltextIndex;
+                    // An index with positions also serves a column without them.
+                    let missing_positions = positions
+                        && kind == IndexType::FulltextIndex
+                        && built.is_some_and(|index| !index.fulltext_positions);
+                    match built.map(|index| index.fulltext_bloom_version) {
+                        Some(version)
+                            if !missing_positions
+                                && (version == required || (!exact && version > required)) =>
+                        {
+                            continue;
+                        }
                         None if path.is_some_and(|path| skipped.contains(&(id, path, kind))) => {
+                            continue;
+                        }
+                        None if path.is_none()
+                            && native
+                            && kind == IndexType::FulltextIndex
+                            && skipped.contains(&(id, &[], kind)) =>
+                        {
                             continue;
                         }
                         _ => {}
@@ -1033,6 +1074,21 @@ impl FileHandle {
         self.inner.compacting.store(compacting, Ordering::Relaxed);
     }
 
+    pub(crate) fn mark_metadata_miss(&self) {
+        self.inner
+            .lifetime
+            .metadata_miss
+            .store(true, Ordering::Relaxed);
+    }
+
+    /// Returns whether the metadata missed the cache since the last call.
+    pub(crate) fn take_metadata_miss(&self) -> bool {
+        self.inner
+            .lifetime
+            .metadata_miss
+            .swap(false, Ordering::Relaxed)
+    }
+
     /// Atomically marks this file as compacting if it is currently available.
     pub fn try_set_compacting(&self) -> bool {
         self.inner
@@ -1222,6 +1278,7 @@ impl FileHandleInner {
         let lifetime = Arc::new(SstLifetime {
             meta: Mutex::new(meta.clone()),
             deleted: AtomicBool::new(false),
+            metadata_miss: AtomicBool::new(false),
             file_purger,
             file_ref_manager,
         });
@@ -1273,6 +1330,10 @@ struct SstLifetime {
     /// Latest metadata ensures final purge includes indexes newer than the last reader's view.
     meta: Mutex<FileMetaRef>,
     deleted: AtomicBool,
+    /// Whether a read of the file's metadata missed the cache since a read of
+    /// its data last took the flag to download the file into the write cache.
+    /// Kept here so handles with a newer index version share it.
+    metadata_miss: AtomicBool,
     file_purger: FilePurgerRef,
     /// Tracks each metadata view's readers independently for object-store index GC.
     file_ref_manager: Option<FileReferenceManagerRef>,
@@ -1356,17 +1417,47 @@ pub async fn delete_files(
     Ok(())
 }
 
-#[derive(Clone, Copy)]
-enum UncommittedFile {
-    Parquet { index_version: u64, has_index: bool },
-    Narthex { kind: NarthexFileKind, parts: usize },
-}
-
 /// The type of Narthex output registered before its manifest metadata is available.
 #[derive(Clone, Copy)]
 pub(crate) enum NarthexFileKind {
     Samples,
     SeriesIndex,
+}
+
+#[derive(Clone, Copy)]
+enum UncommittedFormat {
+    Parquet { index_version: u64, has_index: bool },
+    Narthex { kind: NarthexFileKind, parts: usize },
+}
+
+struct UncommittedFile {
+    format: UncommittedFormat,
+    /// The file ID registration held while this job owns the entry.
+    write_guard: Option<WriteGuardToken>,
+}
+
+/// Records an entry, registering its file ID only when this job does not already hold it.
+fn set_uncommitted_format(
+    files: &mut HashMap<FileId, UncommittedFile>,
+    registry: Option<&WriteGuardRegistry>,
+    file_id: FileId,
+    format: UncommittedFormat,
+) {
+    if let Some(file) = files.get_mut(&file_id) {
+        file.format = format;
+        if file.write_guard.is_none() {
+            file.write_guard = registry.map(|registry| registry.guard(file_id));
+        }
+        return;
+    }
+    let write_guard = registry.map(|registry| registry.guard(file_id));
+    files.insert(
+        file_id,
+        UncommittedFile {
+            format,
+            write_guard,
+        },
+    );
 }
 
 /// Tracks SSTs from creation until their manifest edit is committed.
@@ -1377,8 +1468,15 @@ pub(crate) enum NarthexFileKind {
 pub(crate) struct UncommittedSsts {
     region_id: RegionId,
     files: Arc<Mutex<HashMap<FileId, UncommittedFile>>>,
+    /// Reuse records of the encoded parts this job wrote, keyed by every file they name.
+    ///
+    /// A record is dropped when one of its files is deleted and when the edit that references
+    /// them is published, so it never outlives what it names.
+    series_index_records: Arc<Mutex<HashMap<FileId, NarthexFlushOutputsHandle>>>,
     access_layer: AccessLayerRef,
     cache_manager: Option<CacheManagerRef>,
+    /// The region registry that GC reads to keep this job's unpublished files.
+    write_guard: Option<WriteGuardRegistry>,
 }
 
 #[async_trait::async_trait]
@@ -1388,15 +1486,19 @@ impl SstWriteGuard for UncommittedSsts {
         file_id: RegionFileId,
         kind: NarthexFileKind,
     ) -> crate::error::Result<()> {
-        self.files.lock().unwrap().insert(
+        self.set_format(
             file_id.file_id(),
-            UncommittedFile::Narthex { kind, parts: 0 },
+            UncommittedFormat::Narthex { kind, parts: 0 },
         );
         Ok(())
     }
 
     fn narthex_samples_written(&self, info: &SstInfo) {
         self.track(std::slice::from_ref(info));
+    }
+
+    fn narthex_series_index_written(&self, file: &FileMeta) {
+        self.track_series_index(file);
     }
 
     async fn before_create(&self, file_id: RegionFileId) -> crate::error::Result<()> {
@@ -1415,53 +1517,81 @@ impl UncommittedSsts {
         Self {
             region_id,
             files: Arc::new(Mutex::new(HashMap::new())),
+            series_index_records: Arc::new(Mutex::new(HashMap::new())),
             access_layer,
             cache_manager,
+            write_guard: None,
         }
+    }
+
+    /// Lets GC see this job's unpublished files and their same-ID Puffin indexes.
+    pub(crate) fn with_write_guard(mut self, write_guard: WriteGuardRegistry) -> Self {
+        self.write_guard = Some(write_guard);
+        self
+    }
+
+    pub(crate) fn write_guard_registry(&self) -> Option<&WriteGuardRegistry> {
+        self.write_guard.as_ref()
+    }
+
+    /// Records `format` for `file_id`, keeping at most one registration per job.
+    fn set_format(&self, file_id: FileId, format: UncommittedFormat) {
+        let mut files = self.files.lock().unwrap();
+        set_uncommitted_format(&mut files, self.write_guard.as_ref(), file_id, format);
     }
 
     /// Tracks newly finalized SSTs before they become visible in the manifest.
     pub(crate) fn track(&self, ssts: &[SstInfo]) {
         let mut files = self.files.lock().unwrap();
         for sst in ssts {
-            files.insert(
-                sst.file_id,
-                match &sst.format {
-                    FileFormat::Parquet => UncommittedFile::Parquet {
-                        index_version: sst.index_metadata.version,
-                        has_index: sst.index_metadata.file_size > 0,
-                    },
-                    FileFormat::NarthexSamples(samples) => UncommittedFile::Narthex {
-                        kind: NarthexFileKind::Samples,
-                        parts: samples.parts.len(),
-                    },
-                    FileFormat::NarthexSeriesIndex(index) => UncommittedFile::Narthex {
-                        kind: NarthexFileKind::SeriesIndex,
-                        parts: index.parts.len(),
-                    },
+            let format = match &sst.format {
+                FileFormat::Parquet => UncommittedFormat::Parquet {
+                    index_version: sst.index_metadata.version,
+                    has_index: sst.index_metadata.file_size > 0,
                 },
-            );
+                FileFormat::NarthexSamples(samples) => UncommittedFormat::Narthex {
+                    kind: NarthexFileKind::Samples,
+                    parts: samples.parts.len(),
+                },
+                FileFormat::NarthexSeriesIndex(index) => UncommittedFormat::Narthex {
+                    kind: NarthexFileKind::SeriesIndex,
+                    parts: index.parts.len(),
+                },
+            };
+            set_uncommitted_format(&mut files, self.write_guard.as_ref(), sst.file_id, format);
         }
     }
 
     /// Records the parts of a finalized series index before publication.
     pub(crate) fn track_series_index(&self, file: &FileMeta) {
         if let FileFormat::NarthexSeriesIndex(index) = &file.format {
-            self.files.lock().unwrap().insert(
+            self.set_format(
                 file.file_id,
-                UncommittedFile::Narthex {
-                    parts: index.parts.len(),
+                UncommittedFormat::Narthex {
                     kind: NarthexFileKind::SeriesIndex,
+                    parts: index.parts.len(),
                 },
             );
         }
     }
 
+    /// Ties the retry record of `file` to the file itself.
+    pub(crate) fn track_series_index_record(
+        &self,
+        file_id: FileId,
+        record: NarthexFlushOutputsHandle,
+    ) {
+        self.series_index_records
+            .lock()
+            .unwrap()
+            .insert(file_id, record);
+    }
+
     /// Tracks an SST before it is uploaded, so a cancelled upload is still removed.
     pub(crate) fn track_before_upload(&self, file_id: FileId, with_index: bool) {
-        self.files.lock().unwrap().insert(
+        self.set_format(
             file_id,
-            UncommittedFile::Parquet {
+            UncommittedFormat::Parquet {
                 index_version: 0,
                 has_index: with_index,
             },
@@ -1473,7 +1603,19 @@ impl UncommittedSsts {
     /// A manifest update error does not guarantee that the edit was not persisted. Once an edit
     /// may become visible, its SSTs must be retained to avoid deleting referenced files.
     pub(crate) fn disarm_cleanup(&self) {
-        self.files.lock().unwrap().clear();
+        let files = std::mem::take(&mut *self.files.lock().unwrap());
+        drop(files);
+    }
+
+    /// Drops the retry records of the series indexes a published edit references.
+    ///
+    /// A published index is committed and applied, so no retry reuses it. Dropping the record
+    /// also releases the rows it kept and the reservation they still held.
+    pub(crate) fn release_series_index_records(&self) {
+        let records = std::mem::take(&mut *self.series_index_records.lock().unwrap());
+        for record in records.into_values() {
+            record.clear();
+        }
     }
 
     #[cfg(test)]
@@ -1500,8 +1642,8 @@ impl UncommittedSsts {
         let mut failure = None;
         let region_dir = self.access_layer.build_region_dir(self.region_id);
         for (id, file) in files {
-            let dir = match file {
-                UncommittedFile::Parquet {
+            let dir = match file.format {
+                UncommittedFormat::Parquet {
                     index_version,
                     has_index,
                 } => {
@@ -1509,7 +1651,7 @@ impl UncommittedSsts {
                     delete_index |= has_index;
                     continue;
                 }
-                UncommittedFile::Narthex { kind, parts } => {
+                UncommittedFormat::Narthex { kind, parts } => {
                     if let Some(cache) = self.cache_manager.as_ref().and_then(|c| c.write_cache()) {
                         for part in 0..parts as u32 {
                             let file_type = match kind {
@@ -1522,8 +1664,25 @@ impl UncommittedSsts {
                         }
                     }
                     match kind {
-                        NarthexFileKind::Samples => location::narthex_samples_dir(&region_dir, id),
+                        NarthexFileKind::Samples => {
+                            // The samples writer may have created its sidecar before the
+                            // index metadata reached the caller, so cleanup always covers
+                            // the initial Puffin of an uncommitted samples file.
+                            let index_id =
+                                RegionIndexId::new(RegionFileId::new(self.region_id, id), 0);
+                            if let Err(error) = self.access_layer.delete_index(index_id).await {
+                                failure = Some(error);
+                            }
+                            location::narthex_samples_dir(&region_dir, id)
+                        }
                         NarthexFileKind::SeriesIndex => {
+                            // A record that outlived the file it names would let a retry publish
+                            // a missing object.
+                            if let Some(record) =
+                                self.series_index_records.lock().unwrap().remove(&id)
+                            {
+                                record.clear();
+                            }
                             // Cancellation can leave the initial Puffin before its metadata is returned.
                             let index_id =
                                 RegionIndexId::new(RegionFileId::new(self.region_id, id), 0);
@@ -1543,6 +1702,18 @@ impl UncommittedSsts {
                 failure = Some(error);
             }
         }
+        if !file_ids.is_empty() {
+            // An aborted write leaves its temporary file behind.
+            let store = self
+                .cache_manager
+                .as_ref()
+                .and_then(|c| c.write_cache())
+                .map(|c| c.file_cache().local_store())
+                .unwrap_or_else(|| self.access_layer.object_store().clone());
+            TempFileCleaner::new(self.region_id, store)
+                .clean_uncommitted(file_ids.iter().map(|(id, _)| *id))
+                .await;
+        }
         delete_files(
             self.region_id,
             &file_ids,
@@ -1558,16 +1729,6 @@ impl UncommittedSsts {
     pub(crate) async fn cleanup_for_test(&self) -> crate::error::Result<()> {
         self.try_cleanup().await
     }
-}
-
-pub async fn delete_index(
-    region_index_id: RegionIndexId,
-    access_layer: &AccessLayerRef,
-    cache_manager: &Option<CacheManagerRef>,
-) -> crate::error::Result<()> {
-    delete_index_and_purge(region_index_id, access_layer, cache_manager).await?;
-
-    Ok(())
 }
 
 pub async fn delete_indexes(
@@ -1778,7 +1939,10 @@ mod tests {
         let mut updated = meta.as_ref().clone();
         updated.index_version = 1;
         let updated = FileMetaRef::from(updated);
+        second.mark_metadata_miss();
         let replacement = second.with_updated_index(updated.clone());
+        assert!(replacement.take_metadata_miss());
+        assert!(!second.take_metadata_miss());
         assert_eq!(second.meta_ref().index_version, 0);
         assert_eq!(replacement.meta_ref().index_version, 1);
         assert!(Arc::ptr_eq(
@@ -2379,6 +2543,151 @@ mod tests {
         assert!(file_meta.is_index_consistent_with_region(&region_meta, &index_options));
     }
 
+    #[tokio::test]
+    async fn test_uncommitted_narthex_registers_once_per_job_and_releases_after_last_owner() {
+        use crate::test_util::scheduler_util::SchedulerEnv;
+
+        let env = SchedulerEnv::new().await;
+        let region_id = RegionId::new(1, 1);
+        let registry = WriteGuardRegistry::new();
+        let first = UncommittedSsts::new(region_id, env.access_layer.clone(), None)
+            .with_write_guard(registry.clone());
+        let first_clone = first.clone();
+        let second = UncommittedSsts::new(region_id, env.access_layer.clone(), None)
+            .with_write_guard(registry.clone());
+        let id = FileId::random();
+        let info = SstInfo {
+            file_id: id,
+            format: FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta {
+                parts: smallvec::smallvec![NarthexSamplePartMeta {
+                    file_size: 1,
+                    tail_size: 1,
+                }],
+            })),
+            ..Default::default()
+        };
+        for tracker in [&first, &first_clone, &second] {
+            for _ in 0..2 {
+                tracker
+                    .before_create_narthex(
+                        RegionFileId::new(region_id, id),
+                        NarthexFileKind::Samples,
+                    )
+                    .await
+                    .unwrap();
+                tracker.track(std::slice::from_ref(&info));
+            }
+        }
+        assert!(registry.is_registered(id));
+
+        drop(first);
+        assert!(
+            registry.is_registered(id),
+            "a clone still owns the artifact"
+        );
+        drop(first_clone);
+        assert!(
+            registry.is_registered(id),
+            "another job still owns the artifact"
+        );
+        drop(second);
+        assert!(!registry.is_registered(id));
+    }
+
+    #[test]
+    fn test_index_consistency_requires_configured_positions() {
+        use datatypes::extension::json::JsonMetadata;
+        use datatypes::json::{JsonSettings, JsonTypeHint};
+        use datatypes::types::json_type::{JsonNativeType, JsonObjectType};
+
+        let native = |positions| {
+            FulltextOptions::new_unchecked(
+                true,
+                FulltextAnalyzer::English,
+                false,
+                FulltextBackend::Tantivy,
+                1000,
+                0.01,
+            )
+            .with_positions(positions)
+            .unwrap()
+        };
+        let hint = |path: &str, positions| JsonTypeHint {
+            path: vec![path.to_string()],
+            data_type: ConcreteDataType::string_datatype(),
+            inverted_index: false,
+            skipping_index: None,
+            fulltext_index: Some(native(positions)),
+        };
+        let mut json = ColumnSchema::new(
+            "data",
+            ConcreteDataType::json2(JsonNativeType::Object(JsonObjectType::new())),
+            true,
+        );
+        json.with_extension_type(&Json2ExtensionType::new(Arc::new(JsonMetadata::new(
+            JsonSettings::try_new(vec![hint("a", true), hint("b", false)], Some(0)).unwrap(),
+        ))));
+        let columns = |positions| {
+            vec![
+                ColumnMetadata {
+                    column_schema: ColumnSchema::new(
+                        "msg",
+                        ConcreteDataType::string_datatype(),
+                        true,
+                    )
+                    .with_fulltext_options(native(positions))
+                    .unwrap(),
+                    semantic_type: api::v1::SemanticType::Field,
+                    column_id: 1,
+                },
+                ColumnMetadata {
+                    column_schema: json.clone(),
+                    semantic_type: api::v1::SemanticType::Field,
+                    column_id: 2,
+                },
+            ]
+        };
+        let index = |column_id, path: Option<&str>, fulltext_positions| ColumnIndexMetadata {
+            column_id,
+            json_path: path.map(|path| vec![path.to_string()]),
+            created_indexes: SmallVec::from_iter([IndexType::FulltextIndex]),
+            fulltext_bloom_version: FULLTEXT_NATIVE_VERSION,
+            fulltext_positions,
+        };
+        // Positions of the column, of path `a` (configured with them) and of path
+        // `b` (configured without), or `None` if the target has no index.
+        let file = |column: bool, a: Option<bool>, b: bool| FileMeta {
+            indexes: [
+                Some(index(1, None, column)),
+                a.map(|a| index(2, Some("a"), a)),
+                Some(index(2, Some("b"), b)),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+            ..Default::default()
+        };
+        let consistent = |file: FileMeta, positions| {
+            file.is_index_consistent_with_region(&columns(positions), &IndexOptions::default())
+        };
+
+        assert!(consistent(file(true, Some(true), false), true));
+        assert!(!consistent(file(false, Some(true), false), true));
+        assert!(!consistent(file(true, Some(false), false), true));
+        assert!(!consistent(file(true, None, false), true));
+        // Positions beyond the configuration don't make a file outdated.
+        assert!(consistent(file(true, Some(true), true), true));
+        assert!(consistent(file(true, Some(true), false), false));
+        // A path skipped for this file needs no index.
+        let mut skipped = file(true, None, false);
+        skipped.json_path_index_skips.push(JsonPathIndexSkip {
+            column_id: 2,
+            path: vec!["a".to_string()],
+            index_type: IndexType::FulltextIndex,
+        });
+        assert!(consistent(skipped, true));
+    }
+
     #[test]
     fn test_index_consistency_requires_current_fulltext_bloom_version() {
         let fulltext_column = |backend| {
@@ -2400,6 +2709,7 @@ mod tests {
         };
         let file_meta = |fulltext_bloom_version| FileMeta {
             indexes: vec![ColumnIndexMetadata {
+                fulltext_positions: false,
                 column_id: 1,
                 created_indexes: SmallVec::from_iter([IndexType::FulltextIndex]),
                 fulltext_bloom_version,
@@ -2415,8 +2725,37 @@ mod tests {
             file_meta(FULLTEXT_BLOOM_VERSION)
                 .is_index_consistent_with_region(&bloom, &IndexOptions::default())
         );
-        // Tantivy indexes carry no bloom version.
+        // A newer Bloom blob still serves the Bloom backend; native requires an exact match.
+        assert!(
+            file_meta(FULLTEXT_BLOOM_VERSION + 1)
+                .is_index_consistent_with_region(&bloom, &IndexOptions::default())
+        );
+        // Tantivy blobs record 0 and must be rebuilt.
         let tantivy = fulltext_column(FulltextBackend::Tantivy);
-        assert!(file_meta(0).is_index_consistent_with_region(&tantivy, &IndexOptions::default()));
+        assert!(!file_meta(0).is_index_consistent_with_region(&tantivy, &IndexOptions::default()));
+        assert!(
+            file_meta(FULLTEXT_NATIVE_VERSION)
+                .is_index_consistent_with_region(&tantivy, &IndexOptions::default())
+        );
+        // Switching the backend either way rebuilds the index.
+        assert!(
+            !file_meta(FULLTEXT_NATIVE_VERSION)
+                .is_index_consistent_with_region(&bloom, &IndexOptions::default())
+        );
+        assert!(
+            !file_meta(FULLTEXT_BLOOM_VERSION)
+                .is_index_consistent_with_region(&tantivy, &IndexOptions::default())
+        );
+
+        let skipped = FileMeta {
+            json_path_index_skips: vec![JsonPathIndexSkip {
+                column_id: 1,
+                path: Vec::new(),
+                index_type: IndexType::FulltextIndex,
+            }],
+            ..Default::default()
+        };
+        assert!(skipped.is_index_consistent_with_region(&tantivy, &IndexOptions::default()));
+        assert!(!skipped.is_index_consistent_with_region(&bloom, &IndexOptions::default()));
     }
 }

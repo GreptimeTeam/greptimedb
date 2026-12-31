@@ -30,7 +30,7 @@ fn grid_specs_validate_and_ranges_are_inclusive_without_rounding_up() {
     assert!(GridSpec::try_from_range(i64::MIN, i64::MAX, 1).is_err());
     assert!(GridSpec::try_from_range(0, 1, 0).is_err());
     assert!(GridSpec::try_new(0, -1, 1).is_err());
-    assert!(GridSpec::try_new(0, 1, 0).is_err());
+    assert!(GridSpec::try_new(0, 0, 0).is_err());
     assert!(GridSpec::try_new(i64::MAX, 1, 2).is_err());
     let extreme =
         Arc::new(EvalGrid::try_new(GridSpec::try_new(i64::MIN, i64::MAX, 3).unwrap()).unwrap());
@@ -188,14 +188,6 @@ fn grid_materialization_revalidates_public_specs_and_shares_ranges_by_value() {
             start_ms: 0,
             step_ms: 0,
             len: 1
-        })
-        .is_err()
-    );
-    assert!(
-        EvalGrid::try_new(GridSpec {
-            start_ms: 0,
-            step_ms: 1,
-            len: 0
         })
         .is_err()
     );
@@ -1022,4 +1014,21 @@ mod acceptance {
         assert_eq!(axis.timestamp(rows - 1), Some(last as i64));
         assert_eq!(axis.timestamp(rows), None, "past the last row");
     }
+}
+
+/// An empty grid writes the same plain spec text as any other, and decoding it gives back a grid
+/// of no points rather than a refusal.
+#[test]
+fn zero_grid_survives_a_serde_round_trip() {
+    let spec = GridSpec::try_new(1_000, 5_000, 0).expect("a zero-length grid");
+    let text = serde_json::to_string(&spec).unwrap();
+    assert_eq!(text, r#"{"start_ms":1000,"step_ms":5000,"len":0}"#);
+    assert_eq!(serde_json::from_str::<GridSpec>(&text).unwrap(), spec);
+
+    let grid = EvalGrid::try_new(spec).expect("a materialized grid of no points");
+    let text = serde_json::to_string(&grid).unwrap();
+    let decoded: EvalGrid = serde_json::from_str(&text).expect("an empty grid decodes");
+    assert_eq!(decoded.spec(), spec);
+    assert!(!decoded.is_materialized());
+    assert_eq!(decoded.timestamps().unwrap().len(), 0);
 }

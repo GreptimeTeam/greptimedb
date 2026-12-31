@@ -14,12 +14,11 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::num::NonZeroUsize;
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
-use catalog::CatalogManagerRef;
-use catalog::information_schema::InformationExtensionRef;
+use catalog_api::CatalogManagerRef;
+use catalog_api::information_schema::InformationExtensionRef;
 use common_base::Plugins;
 use common_function::aggrs::aggr_wrapper::fix_order::FixStateUdafOrderingAnalyzer;
 use common_function::function_factory::ScalarFunctionFactory;
@@ -31,13 +30,13 @@ use common_function::state::FunctionState;
 use common_stat::get_total_memory_bytes;
 use common_telemetry::warn;
 use datafusion::catalog::{Session, TableFunction};
+use datafusion::config::ConfigOptions;
 use datafusion::dataframe::DataFrame;
 use datafusion::error::Result as DfResult;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::context::{QueryPlanner, SessionConfig, SessionContext, SessionState};
 use datafusion::execution::memory_pool::{
-    FairSpillPool, GreedyMemoryPool, MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
-    TrackConsumersPool,
+    FairSpillPool, MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
 };
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
@@ -54,12 +53,13 @@ use promql::extension_plan::PromExtensionPlanner;
 use session::context::QueryContextRef;
 use table::TableRef;
 use table::table::adapter::DfTableProviderAdapter;
+use table::table::scan::{AdaptiveScanParallelism, DEFAULT_MIN_ROWS_PER_SCAN_PARTITION};
 
 use crate::QueryEngineContext;
 use crate::dist_plan::{
     DistExtensionPlanner, DistPlannerAnalyzer, DistPlannerOptions, DynFilterRegistryManager,
     MergeSortExtensionPlanner, RemoteDynFilterReceiverExtensionPlanner,
-    RemoteDynFilterRegistryLease,
+    RemoteDynFilterRegistryLease, build_join_scan_bounds_query_scope,
 };
 use crate::error::InvalidQueryContextExtensionSnafu;
 use crate::metrics::{QUERY_MEMORY_POOL_REJECTED_TOTAL, QUERY_MEMORY_POOL_USAGE_BYTES};
@@ -68,6 +68,7 @@ use crate::optimizer::const_normalization::ConstNormalizationRule;
 use crate::optimizer::constant_term::MatchesConstantTermOptimizer;
 use crate::optimizer::count_nest_aggr::CountNestAggrRule;
 use crate::optimizer::count_wildcard::CountWildcardToTimeIndexRule;
+use crate::optimizer::dictionary_group::DictionaryGroupPhysicalRule;
 use crate::optimizer::enforce_sorting::EnforceSorting;
 use crate::optimizer::expr_depth;
 use crate::optimizer::factorized_join_agg::FactorizedJoinAggRule;
@@ -75,11 +76,15 @@ use crate::optimizer::global_limit::EnsureGlobalLimitForFetch;
 use crate::optimizer::global_topk::GlobalTopKOverFilteredScan;
 use crate::optimizer::infer_aggregate_input_bounds::InferAggregateInputBoundsRule;
 use crate::optimizer::json_schema_concretize::JsonSchemaConcretizeRule;
-use crate::optimizer::json_type_concretize::JsonTypeConcretizeRule;
+use crate::optimizer::json_type_concretize::{JsonTypeConcretizeRule, project_json_keys};
 use crate::optimizer::merge_scan_projection::MergeScanProjection;
-use crate::optimizer::parallelize_scan::ParallelizeScan;
+use crate::optimizer::parallelize_scan::{
+    ParallelizeScan, ParallelizeScanOptions, adaptive_scan_row_budget_target,
+    single_input_region_scan,
+};
 use crate::optimizer::promql_tsid_narrow_join::PromqlTsidNarrowJoin;
 use crate::optimizer::remove_duplicate::RemoveDuplicate;
+use crate::optimizer::reorder_partitioned_join::ReorderPartitionedJoin;
 use crate::optimizer::scan_hint::ScanHintRule;
 use crate::optimizer::series_frame_output::SeriesFrameOutput;
 use crate::optimizer::slice_agg_cache::SliceAggCache;
@@ -98,10 +103,12 @@ use crate::options::{
 use crate::promql::planner::NATIVE_PROMQL_EXTENSION_KEY;
 use crate::promql::planner::native::native_promql_requested;
 use crate::query_engine::DefaultSerializer;
+use crate::query_engine::greedy_pool::StockedGreedyPool;
 use crate::query_engine::options::QueryOptions;
 use crate::query_engine::runtime::{
     DefaultQueryRuntimeProvider, QueryRuntimeContext, QueryRuntimeProvider, QueryRuntimeProviderRef,
 };
+use crate::query_engine::tracked_pool::ShardedTrackConsumersPool;
 use crate::range_select::planner::RangeSelectPlanner;
 use crate::region_query::RegionQueryHandlerRef;
 
@@ -115,6 +122,7 @@ pub struct QueryEngineState {
     runtime_env: Arc<RuntimeEnv>,
     catalog_manager: CatalogManagerRef,
     partition_rule_manager: Option<PartitionRuleManagerRef>,
+    pub(crate) dist_planner: Option<Arc<DistExtensionPlanner>>,
     dyn_filter_registry_manager: Arc<DynFilterRegistryManager>,
     function_state: Arc<FunctionState>,
     scalar_functions: Arc<RwLock<HashMap<String, ScalarFunctionFactory>>>,
@@ -184,6 +192,11 @@ impl QueryEngineState {
         let mut session_config = SessionConfig::new().with_create_default_catalog_and_schema(false);
         if options.parallelism > 0 {
             session_config = session_config.with_target_partitions(options.parallelism);
+        } else {
+            // Only the default parallelism lets EnsureRequirements follow the scan's own budget.
+            let mut adaptive = AdaptiveScanParallelism::default();
+            adaptive.enabled = true;
+            session_config.options_mut().extensions.insert(adaptive);
         }
         if options.experimental_enable_factorized_join_agg {
             session_config
@@ -295,9 +308,25 @@ impl QueryEngineState {
         physical_optimizer
             .rules
             .insert(6, Arc::new(PromqlTsidNarrowJoin));
+        // Decide the join mode first. Reorder before enforcing distribution
+        // and before post-optimization pushdown wires filters to the probe.
+        if with_dist_planner {
+            physical_optimizer
+                .rules
+                .insert(7, Arc::new(ReorderPartitionedJoin));
+        }
         // Re-enforce sorting after custom rules update scan partitioning and distribution.
         // Keep it immediately before DataFusion's default EnsureRequirements.
-        physical_optimizer.rules.insert(7, Arc::new(EnforceSorting));
+        let ensure_requirements_index = physical_optimizer
+            .rules
+            .iter()
+            .position(|rule| rule.name() == "EnsureRequirements")
+            .ok_or_else(|| {
+                datafusion_common::internal_datafusion_err!("Missing EnsureRequirements rule")
+            })?;
+        physical_optimizer
+            .rules
+            .insert(ensure_requirements_index, Arc::new(EnforceSorting));
         // Add rule for windowed sort
         physical_optimizer
             .rules
@@ -334,6 +363,14 @@ impl QueryEngineState {
                 common_function::aggrs::aggr_wrapper::classify_builtin_stat_aggr,
             )),
         );
+        physical_optimizer.rules.insert(
+            aggregate_statistics_index + 2,
+            Arc::new(table::table::scan::TermSelectionRule),
+        );
+        // Let DataFusion select fused and bounded aggregates before specializing partial groups.
+        physical_optimizer
+            .rules
+            .push(Arc::new(DictionaryGroupPhysicalRule));
         // Add rule to remove duplicate nodes generated by other rules. Run this in the last.
         physical_optimizer.rules.push(Arc::new(RemoveDuplicate));
         // Place SanityCheckPlan at the end of the list to ensure that it runs after all other rules.
@@ -343,7 +380,33 @@ impl QueryEngineState {
         );
         physical_optimizer.rules.push(Arc::new(SeriesFrameOutput));
         physical_optimizer.rules.push(Arc::new(SanityCheckPlan {}));
+        // Wrap the default rule in place so every other rule keeps its position.
+        let ensure_requirements_index = physical_optimizer
+            .rules
+            .iter()
+            .position(|rule| rule.name() == "EnsureRequirements")
+            .ok_or_else(|| {
+                datafusion_common::internal_datafusion_err!("Missing EnsureRequirements rule")
+            })?;
+        let ensure_requirements = physical_optimizer.rules.remove(ensure_requirements_index);
+        physical_optimizer.rules.insert(
+            ensure_requirements_index,
+            Arc::new(AdaptiveEnsureRequirements {
+                inner: ensure_requirements,
+            }),
+        );
 
+        let dist_planner = partition_rule_manager
+            .clone()
+            .zip(region_query_handler)
+            .map(|(partitions, handler)| {
+                Arc::new(DistExtensionPlanner::new(
+                    catalog_list.clone(),
+                    partitions,
+                    handler,
+                    options.enable_per_region_metrics,
+                ))
+            });
         let session_state = SessionStateBuilder::new()
             .with_config(session_config)
             .with_runtime_env(runtime_env.clone())
@@ -352,9 +415,7 @@ impl QueryEngineState {
             .with_serializer_registry(Arc::new(DefaultSerializer))
             .with_query_planner(Arc::new(DfQueryPlanner::new(
                 catalog_list.clone(),
-                partition_rule_manager.clone(),
-                region_query_handler.clone(),
-                options.enable_per_region_metrics,
+                dist_planner.clone(),
             )))
             .with_optimizer_rules(optimizer.rules)
             .with_physical_optimizer_rules(physical_optimizer.rules)
@@ -368,6 +429,7 @@ impl QueryEngineState {
             runtime_env,
             catalog_manager: catalog_list,
             partition_rule_manager,
+            dist_planner,
             dyn_filter_registry_manager: Arc::new(DynFilterRegistryManager::default()),
             function_state: Arc::new(FunctionState {
                 plugins: plugins.clone(),
@@ -435,6 +497,11 @@ impl QueryEngineState {
                 .build()
             })?;
             *state.config_mut() = state.config().clone().with_target_partitions(partitions);
+            state
+                .config_mut()
+                .options_mut()
+                .extensions
+                .insert(AdaptiveScanParallelism::default());
         }
         let slice_agg_cache = options
             .get("query.experimental_slice_agg_cache")
@@ -482,6 +549,17 @@ impl QueryEngineState {
                 .insert(FactorizedJoinAggOptions {
                     enabled: enabled == "true",
                 });
+        }
+        if let Some(enabled) =
+            options.get(crate::options::QUERY_EXPERIMENTAL_ENABLE_JOIN_SCAN_BOUNDS)
+        {
+            let extensions = &mut state.config_mut().options_mut().extensions;
+            let mut bounds = extensions
+                .get::<crate::dist_plan::JoinScanBoundsOptions>()
+                .cloned()
+                .unwrap_or_default();
+            bounds.enabled = enabled == "true";
+            extensions.insert(bounds);
         }
         Ok(query_ctx)
     }
@@ -660,6 +738,11 @@ impl QueryEngineState {
         self.function_state.procedure_service_handler.as_ref()
     }
 
+    /// Returns the catalog table-function binder installed on this engine, if any.
+    pub fn table_function_binder(&self) -> Option<super::TableFunctionBinderRef> {
+        self.plugins.get()
+    }
+
     pub(crate) fn disallow_cross_catalog_query(&self) -> bool {
         self.plugins
             .map::<QueryOptions, _, _>(|x| x.disallow_cross_catalog_query)
@@ -713,6 +796,76 @@ impl QueryEngineState {
     }
 }
 
+#[derive(Debug)]
+struct AdaptiveEnsureRequirements {
+    inner: Arc<dyn PhysicalOptimizerRule + Send + Sync>,
+}
+
+impl PhysicalOptimizerRule for AdaptiveEnsureRequirements {
+    fn optimize(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        config: &ConfigOptions,
+    ) -> DfResult<Arc<dyn ExecutionPlan>> {
+        let Some(target_partitions) = adaptive_target_partitions(&plan, config) else {
+            return self.inner.optimize(plan, config);
+        };
+        let mut config = config.clone();
+        config.execution.target_partitions = target_partitions;
+        self.inner.optimize(plan, &config)
+    }
+
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn schema_check(&self) -> bool {
+        self.inner.schema_check()
+    }
+}
+
+// DataFusion re-expands a shrunk scan up to `target_partitions`. Give this rule
+// the scan's own target when the plan is a single-input chain to one assigned scan.
+fn adaptive_target_partitions(
+    plan: &Arc<dyn ExecutionPlan>,
+    config: &ConfigOptions,
+) -> Option<usize> {
+    if !config
+        .extensions
+        .get::<AdaptiveScanParallelism>()
+        .is_some_and(|adaptive| adaptive.enabled)
+    {
+        return None;
+    }
+    let scan = single_input_region_scan(plan)?;
+    if !scan.is_partition_set() {
+        return None;
+    }
+    let leaf_partitions = scan
+        .properties()
+        .output_partitioning()
+        .partition_count()
+        .max(1);
+    let original = config.execution.target_partitions;
+    let scanner_type = scan.scanner_type();
+    let row_budget_target = if scanner_type == "SeriesScan"
+        && scan.distribution() == Some(store_api::storage::TimeSeriesDistribution::PerSeries)
+    {
+        scan.scanner_target_partitions().min(original)
+    } else {
+        let ranges = scan.get_partition_ranges();
+        let min_rows_per_partition = config
+            .extensions
+            .get::<ParallelizeScanOptions>()
+            .map_or(DEFAULT_MIN_ROWS_PER_SCAN_PARTITION, |options| {
+                options.min_rows_per_scan_partition
+            });
+        adaptive_scan_row_budget_target(&ranges, min_rows_per_partition, original, leaf_partitions)
+    };
+    let target = row_budget_target.max(leaf_partitions).min(original);
+    (target < original).then_some(target)
+}
+
 struct DfQueryPlanner {
     physical_planner: DefaultPhysicalPlanner,
 }
@@ -730,6 +883,20 @@ impl QueryPlanner for DfQueryPlanner {
         logical_plan: &DfLogicalPlan,
         session: &dyn Session,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
+        let projected = project_json_keys(logical_plan)?;
+        let logical_plan = projected.as_ref().unwrap_or(logical_plan);
+        let rewritten = crate::optimizer::share_percentiles::share_percentiles(logical_plan)?;
+        let logical_plan = rewritten.as_ref().unwrap_or(logical_plan);
+        if let Some(session_state) = session.as_any().downcast_ref::<SessionState>()
+            && let Some(scope) = build_join_scan_bounds_query_scope(logical_plan, session_state)
+        {
+            let mut scoped_state = session_state.clone();
+            scoped_state.config_mut().set_extension(scope);
+            return self
+                .physical_planner
+                .create_physical_plan(logical_plan, &scoped_state)
+                .await;
+        }
         self.physical_planner
             .create_physical_plan(logical_plan, session)
             .await
@@ -789,18 +956,14 @@ fn register_pg_catalog_compat(ctx: &SessionContext) {
 
 fn inspect_query_extension(catalog_manager: &CatalogManagerRef) -> Option<InformationExtensionRef> {
     catalog_manager
-        .as_any()
-        .downcast_ref::<catalog::kvbackend::KvBackendCatalogManager>()
-        .map(|catalog| catalog.information_extension())
+        .information_extension()
         .filter(|extension| extension.supports_inspect_query_plan())
 }
 
 impl DfQueryPlanner {
     fn new(
         catalog_manager: CatalogManagerRef,
-        partition_rule_manager: Option<PartitionRuleManagerRef>,
-        region_query_handler: Option<RegionQueryHandlerRef>,
-        enable_per_region_metrics: bool,
+        dist_planner: Option<Arc<DistExtensionPlanner>>,
     ) -> Self {
         let mut planners: Vec<Arc<dyn ExtensionPlanner + Send + Sync>> = vec![
             Arc::new(PromExtensionPlanner),
@@ -810,15 +973,8 @@ impl DfQueryPlanner {
         if let Some(extension) = inspect_query_extension(&catalog_manager) {
             planners.push(Arc::new(SstManifestAggregatePlanner::new(extension)));
         }
-        if let (Some(region_query_handler), Some(partition_rule_manager)) =
-            (region_query_handler, partition_rule_manager)
-        {
-            planners.push(Arc::new(DistExtensionPlanner::new(
-                catalog_manager,
-                partition_rule_manager,
-                region_query_handler,
-                enable_per_region_metrics,
-            )));
+        if let Some(dist_planner) = dist_planner {
+            planners.push(dist_planner);
             planners.push(Arc::new(MergeSortExtensionPlanner {}));
         }
         Self {
@@ -853,15 +1009,15 @@ pub(crate) fn bounded_memory_pool(
     limit: usize,
     policy: QueryMemoryPoolPolicy,
 ) -> Arc<dyn MemoryPool> {
-    // `POOL_TOP_CONSUMERS` is non-zero; `MIN` keeps this panic-free.
-    let top_n = NonZeroUsize::new(POOL_TOP_CONSUMERS).unwrap_or(NonZeroUsize::MIN);
     match policy {
-        QueryMemoryPoolPolicy::Greedy => {
-            Arc::new(TrackConsumersPool::new(GreedyMemoryPool::new(limit), top_n))
-        }
-        QueryMemoryPoolPolicy::Fair => {
-            Arc::new(TrackConsumersPool::new(FairSpillPool::new(limit), top_n))
-        }
+        QueryMemoryPoolPolicy::Greedy => Arc::new(ShardedTrackConsumersPool::new(
+            StockedGreedyPool::new(limit),
+            POOL_TOP_CONSUMERS,
+        )),
+        QueryMemoryPoolPolicy::Fair => Arc::new(ShardedTrackConsumersPool::new(
+            FairSpillPool::new(limit),
+            POOL_TOP_CONSUMERS,
+        )),
     }
 }
 
@@ -893,7 +1049,7 @@ pub(crate) fn bounded_memory_pool(
 /// In both policies only [`MemoryPool::try_grow`] is enforced, because that is
 /// the only place DataFusion consults the pool before allocating. The infallible
 /// [`MemoryPool::grow`] is forwarded to both pools without any check or rollback
-/// (`GreedyMemoryPool::grow` and `FairSpillPool::grow` both add unconditionally),
+/// (`StockedGreedyPool::grow` and `FairSpillPool::grow` both add unconditionally),
 /// so it is charged but never rejected: the budget bounds tracked,
 /// spill-checkable reservations, not process RSS.
 ///
@@ -1079,31 +1235,56 @@ mod tests {
     use common_base::Plugins;
     use common_base::memory_limit::MemoryLimit;
     use common_base::readable_size::ReadableSize;
+    use common_error::ext::BoxedError;
     use common_function::aggrs::aggr_wrapper::StateWrapper;
+    use common_recordbatch::{RecordBatch, RecordBatches, SendableRecordBatchStream};
+    use common_time::Timestamp;
+    use common_time::timestamp::TimeUnit;
     use datafusion::error::DataFusionError;
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryLimit as DfMemoryLimit};
     use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
     use datafusion::functions_aggregate::count::{Count, count_udaf};
     use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
+    use datafusion::physical_plan::Partitioning;
     use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
     use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+    use datafusion::physical_plan::display::{DisplayAs, DisplayFormatType};
     use datafusion::physical_plan::expressions::lit;
-    use datafusion::physical_plan::{collect, displayable};
+    use datafusion::physical_plan::filter::FilterExec;
+    use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
+    use datafusion::physical_plan::repartition::RepartitionExec;
+    use datafusion::physical_plan::sorts::partial_sort::PartialSortExec;
+    use datafusion::physical_plan::sorts::sort::SortExec;
+    use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
+    use datafusion::physical_plan::{PhysicalExpr, collect, displayable};
     use datafusion_common::ScalarValue;
     use datafusion_common::config::SpillCompression;
-    use datafusion_expr::{Accumulator, Volatility, create_udaf};
+    use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+    use datafusion_expr::{Accumulator, Operator, Volatility, create_udaf};
     use datafusion_physical_expr::aggregate::AggregateExprBuilder;
+    use datafusion_physical_expr::expressions::{BinaryExpr, Column as PhysicalColumn};
+    use datafusion_physical_expr::{LexOrdering, PhysicalSortExpr};
     use datatypes::arrow::array::{ArrayRef, AsArray};
-    use datatypes::arrow::datatypes::{DataType, Int64Type};
+    use datatypes::arrow::compute::SortOptions;
+    use datatypes::arrow::datatypes::{DataType, Int64Type, TimestampMillisecondType};
+    use datatypes::schema::SchemaRef;
+    use datatypes::vectors::{Float64Vector, StringVector, TimestampMillisecondVector, VectorRef};
     use promql::extension_plan::{FusedSeries, RawSeriesSource};
     use session::context::QueryContext;
-    use store_api::region_engine::PrepareRequest;
-    use store_api::storage::ScanRequest;
+    use store_api::metadata::RegionMetadataRef;
+    use store_api::region_engine::{
+        PartitionRange, PrepareRequest, QueryScanContext, RegionScanner, ScanSplit, ScanSplitKind,
+        ScannerProperties,
+    };
+    use store_api::storage::{RegionId, ScanReadPolicy, ScanRequest, TimeSeriesDistribution};
     use table::table::scan::{PartialStatAggrExec, PartialStatAggrRule, RegionScanExec};
 
     use super::*;
     use crate::dist_plan::{MergeScanExec, MergeScanLogicalPlan};
-    use crate::optimizer::test_util::metadata_aggr_scanner;
+    use crate::optimizer::test_util::{
+        body_is_not_null, log_region_metadata, metadata_aggr_scanner, mock_table_provider,
+        unassigned_log_region_scan,
+    };
     use crate::options::{QueryOptions, QuerySpillCompression, QuerySpillMode};
     use crate::query_engine::runtime::{
         DefaultQueryRuntimeProvider, QueryRuntimeContext, QueryRuntimeProvider,
@@ -1232,7 +1413,9 @@ mod tests {
         let raw_plan = DfLogicalPlan::Extension(Extension {
             node: Arc::new(raw),
         });
-        for (disjoint, needs_router) in [(true, true), (false, true)] {
+        // Width one keeps the router from widening the two merge partitions, so a router here
+        // can only come from reconciling interleaved frames.
+        for (disjoint, needs_router) in [(true, false), (false, true)] {
             let fused = FusedSeries::try_new(
                 Arc::from("metric"),
                 tree.clone(),
@@ -1255,7 +1438,10 @@ mod tests {
                     &datafusion_common::config::ConfigOptions::default(),
                 )
                 .unwrap();
-            let session = SessionStateBuilder::new().with_default_features().build();
+            let session = SessionStateBuilder::new()
+                .with_default_features()
+                .with_config(SessionConfig::new().with_target_partitions(1))
+                .build();
             let physical = DefaultPhysicalPlanner::with_extension_planners(vec![
                 Arc::new(PromExtensionPlanner),
                 Arc::new(TestRawMergePlanner { disjoint }),
@@ -1264,19 +1450,30 @@ mod tests {
             .await
             .unwrap();
             let child = physical.children()[0];
-            assert_eq!(
-                child.downcast_ref::<SeriesRepartitionExec>().is_some(),
-                needs_router,
-                "disjoint={disjoint}: {analyzed}"
-            );
-            if let Some(router) = child.downcast_ref::<SeriesRepartitionExec>() {
-                // A router by the raw primary key reconciles interleaved frames into contiguous
-                // series; the ordering below it is whatever the region's read declared.
-                assert!(matches!(
-                    series_frame_ordering(router.children()[0].schema().as_ref()).unwrap(),
-                    SeriesOrdering::Contiguous | SeriesOrdering::Interleaved
-                ));
+            // One router reconciles interleaved frames into contiguous series; below it, only a
+            // merge over regions not proven disjoint declares its frames interleaved.
+            let mut merge = child;
+            let mut routers = 0;
+            while merge.downcast_ref::<MergeScanExec>().is_none() {
+                routers += usize::from(merge.downcast_ref::<SeriesRepartitionExec>().is_some());
+                merge = merge.children()[0];
             }
+            assert_eq!(
+                routers,
+                usize::from(needs_router),
+                "disjoint={disjoint}: {}",
+                datafusion::physical_plan::displayable(physical.as_ref()).indent(true)
+            );
+            let expected = if disjoint {
+                SeriesOrdering::Contiguous
+            } else {
+                SeriesOrdering::Interleaved
+            };
+            assert_eq!(
+                series_frame_ordering(merge.schema().as_ref()).unwrap(),
+                expected,
+                "disjoint={disjoint}"
+            );
             assert_eq!(
                 series_frame_ordering(child.schema().as_ref()).unwrap(),
                 SeriesOrdering::Contiguous
@@ -1426,10 +1623,11 @@ mod tests {
         scanner
             .prepare(PrepareRequest::default().with_ranges(partitions.clone()))
             .unwrap();
-        assert_eq!(
-            scanner.take_statistics_split().unwrap().exact_rows(),
-            Some(10)
-        );
+        let Some(ScanSplit::Statistics(split)) = scanner.take_split(ScanSplitKind::Statistics)
+        else {
+            panic!("the partitioned scanner keeps its split");
+        };
+        assert_eq!(split.exact_rows(), Some(10));
 
         let scan = Arc::new(scan.with_new_partitions(partitions, 2).unwrap());
         assert!(scan.is_partition_set());
@@ -1456,6 +1654,11 @@ mod tests {
             metadata_aggr_aggregate(metadata_aggr_scan(), AggregateMode::Partial, count_udaf());
         let mut config = session.config().options().as_ref().clone();
         config.execution.target_partitions = 2;
+        config
+            .extensions
+            .insert(crate::optimizer::parallelize_scan::ParallelizeScanOptions {
+                min_rows_per_scan_partition: 1,
+            });
         let rule = PartialStatAggrRule::new(
             common_function::aggrs::aggr_wrapper::classify_builtin_stat_aggr,
         );
@@ -2072,7 +2275,7 @@ mod tests {
 
     #[test]
     fn nested_memory_pool_with_unbounded_node_pool_enforces_only_the_flow_budget() {
-        // `query.memory_pool_size = 0` leaves the engine on DataFusion's
+        // `query.memory_pool_size = 0` leaves the engine on an
         // unbounded pool; the wrapper must then enforce nothing at node level
         // while still accounting every byte there.
         let node: Arc<dyn MemoryPool> =
@@ -2298,6 +2501,11 @@ mod tests {
             baseline + 120,
             "the granted 120 bytes are published"
         );
+        let exported = prometheus::gather()
+            .iter()
+            .find(|family| family.name() == "greptime_query_memory_pool_usage_bytes")
+            .map(|family| family.get_metric()[0].get_gauge().value());
+        assert_eq!(exported, Some((baseline + 120) as f64));
 
         reservation.try_grow(0).expect("a no-op reserves nothing");
         reservation
@@ -2418,13 +2626,9 @@ mod tests {
         }
     }
 
-    /// Builds a runtime with custom spill configuration and a bounded memory
-    /// pool, then runs sort queries that probe spill-to-disk behaviour:
-    ///
-    /// - A pool large enough for merge chunks but still much smaller
-    ///   than the total data.  Executes the physical plan directly so we can
-    ///   walk the plan tree afterwards and sum `spill_count` / `spilled_rows` /
-    ///   `spilled_bytes` on `SortExec` nodes.  All three must be > 0.
+    /// A runtime with the custom spill path and a bounded pool sorts a table much larger than the
+    /// pool: `SortExec` spills into a `datafusion-*` directory under the configured path, the
+    /// output stays sorted, and the pool is drained afterwards.
     #[tokio::test]
     async fn test_sort_spill_smoke_with_custom_runtime() {
         use arrow::array::Int32Array;
@@ -2444,7 +2648,6 @@ mod tests {
             experimental_memory_pool_policy: QueryMemoryPoolPolicy::Greedy,
             ..Default::default()
         };
-
         let session_config = SessionConfig::new()
             .with_target_partitions(1)
             .with_sort_in_place_threshold_bytes(0)
@@ -2455,151 +2658,486 @@ mod tests {
             Field::new("val", DataType::Int32, false),
         ]));
         let n_rows: i32 = 200_000;
-        let batch_size: i32 = 5_000;
-        let partitions = 1usize;
+        let batches = (0..n_rows)
+            .step_by(5_000)
+            .map(|start| {
+                let ids = start..(start + 5_000).min(n_rows);
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int32Array::from_iter_values(ids.clone())),
+                        Arc::new(Int32Array::from_iter_values(ids.map(|i| n_rows - 1 - i))),
+                    ],
+                )
+                .unwrap()
+            })
+            .collect();
 
-        let mut table_partitions: Vec<Vec<RecordBatch>> = Vec::with_capacity(partitions);
-        for _ in 0..partitions {
-            let mut batches = Vec::new();
-            let mut row_offset: i32 = 0;
-            while row_offset < n_rows {
-                let chunk_end = (row_offset + batch_size).min(n_rows);
-                let chunk_len = (chunk_end - row_offset) as usize;
-                let mut id_builder = Int32Array::builder(chunk_len);
-                let mut val_builder = Int32Array::builder(chunk_len);
-                for i in row_offset..chunk_end {
-                    id_builder.append_value(i);
-                    val_builder.append_value(n_rows - 1 - i);
-                }
-                batches.push(
-                    RecordBatch::try_new(
-                        Arc::clone(&schema),
-                        vec![
-                            Arc::new(id_builder.finish()),
-                            Arc::new(val_builder.finish()),
-                        ],
-                    )
-                    .unwrap(),
-                );
-                row_offset = chunk_end;
-            }
-            table_partitions.push(batches);
-        }
+        // A 512 KB pool, 64 KB of which is reserved for the merge.
+        let mem_limit: usize = 512 * 1024;
+        let runtime = build_runtime_env(&opts, mem_limit);
+        assert_eq!(runtime.memory_pool.reserved(), 0);
+        let session_state = SessionStateBuilder::new()
+            .with_config(session_config)
+            .with_runtime_env(Arc::clone(&runtime))
+            .with_default_features()
+            .build();
+        let ctx = SessionContext::new_with_state(session_state);
+        let table = MemTable::try_new(Arc::clone(&schema), vec![batches]).unwrap();
+        ctx.register_table("t", Arc::new(table)).unwrap();
 
-        fn build_ctx(
-            session_config: &SessionConfig,
-            runtime: &Arc<RuntimeEnv>,
-            schema: &Arc<Schema>,
-            partitions: &[Vec<RecordBatch>],
-        ) -> SessionContext {
-            let session_state = SessionStateBuilder::new()
-                .with_config(session_config.clone())
-                .with_runtime_env(Arc::clone(runtime))
-                .with_default_features()
-                .build();
-            let ctx = SessionContext::new_with_state(session_state);
-            let table = MemTable::try_new(Arc::clone(schema), partitions.to_vec()).unwrap();
-            ctx.register_table("t", Arc::new(table)).unwrap();
-            ctx
-        }
+        let plan = ctx
+            .sql("SELECT val FROM t ORDER BY val ASC")
+            .await
+            .expect("planning ORDER BY")
+            .create_physical_plan()
+            .await
+            .expect("creating physical plan");
+        let batches = df_collect(Arc::clone(&plan), ctx.task_ctx())
+            .await
+            .expect("executing ORDER BY");
 
-        {
-            let mem_limit: usize = 512 * 1024; // 512 KB pool, 64 KB reserved for merge
+        let (spill_count, spilled_rows, spilled_bytes) = sum_sort_spill_metrics(&plan);
+        assert!(
+            spill_count > 0 && spilled_rows > 0 && spilled_bytes > 0,
+            "expected SortExec to spill (pool={} KB, reservation=64 KB), got \
+             spill_count={spill_count}, spilled_rows={spilled_rows}, spilled_bytes={spilled_bytes}",
+            mem_limit / 1024,
+        );
 
-            let runtime = build_runtime_env(&opts, mem_limit);
-            assert_eq!(runtime.memory_pool.reserved(), 0);
-            let ctx = build_ctx(&session_config, &runtime, &schema, &table_partitions);
+        let vals: Vec<i32> = batches
+            .iter()
+            .flat_map(|b| {
+                let col = b.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+                col.values().to_vec()
+            })
+            .collect();
+        assert_eq!(vals.len(), n_rows as usize);
+        assert!(vals.is_sorted(), "sort order violation");
 
-            let df = ctx
-                .sql("SELECT val FROM t ORDER BY val ASC")
-                .await
-                .expect("planning ORDER BY");
-            let plan = df
-                .create_physical_plan()
-                .await
-                .expect("creating physical plan");
-            let task_ctx = ctx.task_ctx();
-
-            let batches = df_collect(Arc::clone(&plan), task_ctx)
-                .await
-                .expect("executing ORDER BY");
-
-            let (spill_count, spilled_rows, spilled_bytes) = sum_sort_spill_metrics(&plan);
-            assert!(
-                spill_count > 0,
-                "expected SortExec spill_count > 0 (pool={} KB, reservation=64 KB), got 0",
-                mem_limit / 1024,
-            );
-            assert!(
-                spilled_rows > 0,
-                "expected SortExec spilled_rows > 0, got 0 \
-                 (spill_count={spill_count}, spilled_bytes={spilled_bytes})",
-            );
-            assert!(
-                spilled_bytes > 0,
-                "expected SortExec spilled_bytes > 0, got 0 \
-                 (spill_count={spill_count}, spilled_rows={spilled_rows})",
-            );
-
-            let vals: Vec<i32> = batches
-                .iter()
-                .flat_map(|b| {
-                    let col = b.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
-                    (0..b.num_rows()).map(move |i| col.value(i))
-                })
-                .collect();
-            assert_eq!(vals.len(), n_rows as usize);
-            for w in vals.windows(2) {
-                assert!(w[0] <= w[1], "sort order violation: {} > {}", w[0], w[1]);
-            }
-
-            assert!(
-                std::fs::read_dir(&spill_dir)
-                    .ok()
-                    .map(|mut entries| entries.any(|e| {
-                        e.as_ref()
-                            .map(|de| de.file_name().to_string_lossy().starts_with("datafusion-"))
-                            .unwrap_or(false)
-                    }))
-                    .unwrap_or(false),
-                "Expected 'datafusion-*' directory in spill path {:?} \
-                 (DiskManager should create it on build).",
-                spill_dir,
-            );
-
-            assert_eq!(runtime.memory_pool.reserved(), 0);
-        }
+        assert!(
+            std::fs::read_dir(&spill_dir).unwrap().any(|e| e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("datafusion-")),
+            "Expected 'datafusion-*' directory in spill path {spill_dir:?} \
+             (DiskManager should create it on build).",
+        );
+        assert_eq!(runtime.memory_pool.reserved(), 0);
 
         let _ = std::fs::remove_dir_all(&spill_dir);
     }
 
-    /// Walk a physical plan tree, summing spill metrics for every node whose
-    /// name starts with `"SortExec"`.
     fn sum_sort_spill_metrics(plan: &Arc<dyn ExecutionPlan>) -> (usize, usize, usize) {
-        let mut spill_count = 0usize;
-        let mut spilled_rows = 0usize;
-        let mut spilled_bytes = 0usize;
+        let own = if plan.name().starts_with("SortExec")
+            && let Some(m) = plan.metrics()
+        {
+            (
+                m.spill_count().unwrap_or(0),
+                m.spilled_rows().unwrap_or(0),
+                m.spilled_bytes().unwrap_or(0),
+            )
+        } else {
+            (0, 0, 0)
+        };
+        plan.children()
+            .into_iter()
+            .map(sum_sort_spill_metrics)
+            .fold(own, |(c, r, b), (cc, cr, cb)| (c + cc, r + cr, b + cb))
+    }
 
-        fn walk(plan: &Arc<dyn ExecutionPlan>, sc: &mut usize, sr: &mut usize, sb: &mut usize) {
-            let name = plan.name();
-            if name.starts_with("SortExec")
-                && let Some(m) = plan.metrics()
-            {
-                *sc += m.spill_count().unwrap_or(0);
-                *sr += m.spilled_rows().unwrap_or(0);
-                *sb += m.spilled_bytes().unwrap_or(0);
-            }
-            for child in plan.children() {
-                walk(child, sc, sr, sb);
-            }
+    fn time_ranges(rows: &[usize]) -> Vec<PartitionRange> {
+        rows.iter()
+            .enumerate()
+            .map(|(i, &num_rows)| PartitionRange {
+                start: Timestamp::new(i as i64 * 10, TimeUnit::Millisecond),
+                end: Timestamp::new(i as i64 * 10 + 10, TimeUnit::Millisecond),
+                num_rows,
+                identifier: i,
+                num_rows_unknown: false,
+            })
+            .collect()
+    }
+
+    #[derive(Debug)]
+    struct AdaptiveTestScanner {
+        name: &'static str,
+        metadata: RegionMetadataRef,
+        properties: ScannerProperties,
+        partitions: Vec<Vec<RecordBatch>>,
+    }
+
+    impl DisplayAs for AdaptiveTestScanner {
+        fn fmt_as(&self, _format: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.name)
+        }
+    }
+
+    impl RegionScanner for AdaptiveTestScanner {
+        fn name(&self) -> &str {
+            self.name
         }
 
-        walk(
-            plan,
-            &mut spill_count,
-            &mut spilled_rows,
-            &mut spilled_bytes,
+        fn properties(&self) -> &ScannerProperties {
+            &self.properties
+        }
+
+        fn schema(&self) -> SchemaRef {
+            self.metadata.schema.clone()
+        }
+
+        fn metadata(&self) -> RegionMetadataRef {
+            self.metadata.clone()
+        }
+
+        fn prepare(&mut self, request: PrepareRequest) -> Result<(), BoxedError> {
+            self.properties.prepare(request);
+            Ok(())
+        }
+
+        fn scan_partition(
+            &self,
+            _ctx: &QueryScanContext,
+            _metrics: &ExecutionPlanMetricsSet,
+            partition: usize,
+        ) -> Result<SendableRecordBatchStream, BoxedError> {
+            assert!(partition < self.properties.num_partitions());
+            let batches = self.partitions.get(partition).cloned().unwrap_or_default();
+            Ok(RecordBatches::try_new(self.schema(), batches)
+                .unwrap()
+                .as_stream())
+        }
+
+        fn has_predicate_without_region(&self) -> bool {
+            false
+        }
+
+        fn add_dyn_filter_to_predicate(
+            &mut self,
+            filters: Vec<Arc<dyn PhysicalExpr>>,
+        ) -> Vec<bool> {
+            vec![false; filters.len()]
+        }
+
+        fn set_logical_region(&mut self, logical_region: bool) {
+            self.properties.set_logical_region(logical_region);
+        }
+
+        fn set_query_load_region_id(&mut self, region_id: RegionId) {
+            self.properties.set_query_load_region_id(region_id);
+        }
+    }
+
+    fn optimize_physical_pipeline(
+        session: &SessionState,
+        mut plan: Arc<dyn ExecutionPlan>,
+    ) -> Arc<dyn ExecutionPlan> {
+        let config = session.config().options().clone();
+        for rule in session.physical_optimizers() {
+            plan = rule.optimize(plan, &config).unwrap();
+        }
+        plan
+    }
+
+    fn filtered_scan_pipeline(
+        session: &SessionState,
+        ranges: Vec<PartitionRange>,
+    ) -> (Vec<usize>, Vec<Partitioning>) {
+        let plan = optimize_physical_pipeline(
+            session,
+            body_is_not_null(unassigned_log_region_scan(ranges, ScanReadPolicy::Default)),
         );
-        (spill_count, spilled_rows, spilled_bytes)
+        let mut leaf_partitions = Vec::new();
+        let mut repartitions = Vec::new();
+        plan.apply(|node| {
+            if let Some(scan) = node.downcast_ref::<RegionScanExec>() {
+                leaf_partitions.push(scan.properties().output_partitioning().partition_count());
+            }
+            if let Some(repartition) = node.downcast_ref::<RepartitionExec>() {
+                repartitions.push(repartition.partitioning().clone());
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        (leaf_partitions, repartitions)
+    }
+
+    fn adaptive_enabled(session: &SessionState) -> bool {
+        session
+            .config()
+            .options()
+            .extensions
+            .get::<AdaptiveScanParallelism>()
+            .is_some_and(|adaptive| adaptive.enabled)
+    }
+
+    #[test]
+    fn adaptive_parallelism_keeps_known_big_and_unknown_scans_expanded() {
+        let engine_state = new_query_engine_state();
+        let mut session = engine_state.session_state();
+        assert!(adaptive_enabled(&session));
+        *session.config_mut() = session.config().clone().with_target_partitions(184);
+
+        let unknown = vec![PartitionRange {
+            start: Timestamp::new_millisecond(0),
+            end: Timestamp::new_millisecond(10),
+            num_rows: 0,
+            identifier: 0,
+            num_rows_unknown: true,
+        }];
+        let (leaf_partitions, repartitions) =
+            filtered_scan_pipeline(&session, time_ranges(&[1_000_000]));
+        assert_eq!(leaf_partitions, vec![1]);
+        assert!(
+            repartitions
+                .iter()
+                .any(|partitioning| matches!(partitioning, Partitioning::RoundRobinBatch(123))),
+            "{repartitions:?}"
+        );
+
+        let (leaf_partitions, repartitions) = filtered_scan_pipeline(&session, unknown);
+        assert_eq!(leaf_partitions, vec![1]);
+        assert!(
+            repartitions
+                .iter()
+                .any(|partitioning| matches!(partitioning, Partitioning::RoundRobinBatch(184))),
+            "{repartitions:?}"
+        );
+    }
+
+    #[test]
+    fn adaptive_parallelism_collapses_many_small_disjoint_ranges() {
+        let mut session = new_query_engine_state().session_state();
+        assert!(adaptive_enabled(&session));
+        *session.config_mut() = session.config().clone().with_target_partitions(184);
+
+        let ranges = time_ranges(&[100; 64]);
+        assert_eq!(ranges.len(), 64);
+        assert!(ranges.windows(2).all(|pair| pair[0].end <= pair[1].start));
+        let (leaf_partitions, repartitions) = filtered_scan_pipeline(&session, ranges);
+        assert_eq!(leaf_partitions, vec![1]);
+        assert!(repartitions.is_empty(), "{repartitions:?}");
+    }
+
+    #[test]
+    fn adaptive_parallelism_keeps_overlapping_sst_scanner_budget_without_round_robin() {
+        let mut session = new_query_engine_state().session_state();
+        assert!(adaptive_enabled(&session));
+        *session.config_mut() = session.config().clone().with_target_partitions(184);
+
+        let ranges = time_ranges(&[200]);
+        let scanner = Box::new(AdaptiveTestScanner {
+            name: "SeqScan",
+            metadata: log_region_metadata(),
+            properties: ScannerProperties::new(vec![ranges.clone()], false, 200)
+                .with_num_sst_files(64),
+            partitions: vec![],
+        });
+        let scan: Arc<dyn ExecutionPlan> =
+            Arc::new(RegionScanExec::new(scanner, ScanRequest::default(), None).unwrap());
+        let plan = optimize_physical_pipeline(&session, body_is_not_null(scan));
+        let text = displayable(plan.as_ref()).indent(true).to_string();
+        let mut leaf_count = 0;
+        let mut round_robin = false;
+        plan.apply(|node| {
+            if let Some(scan) = node.downcast_ref::<RegionScanExec>() {
+                leaf_count += 1;
+                assert!(scan.is_partition_set(), "{text}");
+                assert_eq!(scan.num_sst_files(), 64, "{text}");
+                assert_eq!(scan.get_partition_ranges(), ranges, "{text}");
+                assert_eq!(scan.scanner_target_partitions(), 64, "{text}");
+                assert_eq!(
+                    scan.properties().output_partitioning().partition_count(),
+                    1,
+                    "{text}"
+                );
+            }
+            if let Some(repartition) = node.downcast_ref::<RepartitionExec>() {
+                round_robin |=
+                    matches!(repartition.partitioning(), Partitioning::RoundRobinBatch(_));
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        assert_eq!(leaf_count, 1, "{text}");
+        assert!(!round_robin, "{text}");
+    }
+
+    #[tokio::test]
+    async fn adaptive_ordered_filtered_series_scan_preserves_merge() {
+        let mut session = new_query_engine_state().session_state();
+        assert!(adaptive_enabled(&session));
+        *session.config_mut() = session.config().clone().with_target_partitions(184);
+
+        let metadata = mock_table_provider(RegionId::new(1, 1)).region_metadata();
+        let make_batch = |keys: Vec<Option<&str>>, times: Vec<i64>, values: Vec<f64>| {
+            let columns: Vec<VectorRef> = vec![
+                Arc::new(StringVector::from(keys)),
+                Arc::new(TimestampMillisecondVector::from_vec(times)),
+                Arc::new(Float64Vector::from_vec(values)),
+            ];
+            RecordBatch::new(metadata.schema.clone(), columns).unwrap()
+        };
+        let partitions = vec![
+            vec![make_batch(
+                vec![Some("a"), Some("a"), Some("c"), Some("c"), Some("e")],
+                vec![1, 4, 1, 3, 2],
+                vec![1.0, 2.0, 3.0, 4.0, 5.0],
+            )],
+            vec![make_batch(
+                vec![Some("b"), Some("b"), Some("d"), Some("d")],
+                vec![2, 3, 1, 4],
+                vec![6.0, 0.0, 8.0, 9.0],
+            )],
+        ];
+        let ranges = time_ranges(&[9]);
+        let scanner = Box::new(AdaptiveTestScanner {
+            name: "SeriesScan",
+            metadata,
+            properties: ScannerProperties::new(vec![ranges.clone()], false, 9)
+                .with_num_sst_files(1),
+            partitions,
+        });
+        let request = ScanRequest {
+            distribution: Some(TimeSeriesDistribution::PerSeries),
+            ..Default::default()
+        };
+        let scan: Arc<dyn ExecutionPlan> =
+            Arc::new(RegionScanExec::new(scanner, request, None).unwrap());
+        let options = SortOptions {
+            descending: false,
+            nulls_first: true,
+        };
+        let ordering = LexOrdering::new(vec![
+            PhysicalSortExpr::new(Arc::new(PhysicalColumn::new("k0", 0)), options),
+            PhysicalSortExpr::new(Arc::new(PhysicalColumn::new("ts", 1)), options),
+        ])
+        .unwrap();
+        assert!(
+            scan.properties()
+                .equivalence_properties()
+                .ordering_satisfy(ordering.clone())
+                .unwrap()
+        );
+        let predicate = Arc::new(BinaryExpr::new(
+            Arc::new(PhysicalColumn::new("v0", 2)),
+            Operator::Gt,
+            lit(2.0_f64),
+        ));
+        let filter: Arc<dyn ExecutionPlan> =
+            Arc::new(FilterExec::try_new(predicate, scan).unwrap());
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(SortExec::new(ordering.clone(), filter));
+        let plan = optimize_physical_pipeline(&session, plan);
+        let text = displayable(plan.as_ref()).indent(true).to_string();
+        let mut leaf_count = 0;
+        let mut merge_count = 0;
+        let mut filter_count = 0;
+        let mut sort_count = 0;
+        let mut round_robin = false;
+        plan.apply(|node| {
+            if let Some(scan) = node.downcast_ref::<RegionScanExec>() {
+                leaf_count += 1;
+                assert!(scan.is_partition_set(), "{text}");
+                assert_eq!(scan.scanner_type(), "SeriesScan", "{text}");
+                assert_eq!(
+                    scan.distribution(),
+                    Some(TimeSeriesDistribution::PerSeries),
+                    "{text}"
+                );
+                assert_eq!(scan.num_sst_files(), 1, "{text}");
+                assert_eq!(scan.get_partition_ranges(), ranges, "{text}");
+                assert_eq!(scan.scanner_target_partitions(), 2, "{text}");
+                assert_eq!(
+                    scan.properties().output_partitioning().partition_count(),
+                    2,
+                    "{text}"
+                );
+            }
+            if let Some(merge) = node.downcast_ref::<SortPreservingMergeExec>() {
+                merge_count += 1;
+                assert_eq!(merge.expr(), &ordering, "{text}");
+            }
+            filter_count += usize::from(node.is::<FilterExec>());
+            sort_count += usize::from(
+                node.is::<SortExec>()
+                    || node.is::<PartialSortExec>()
+                    || node.is::<crate::part_sort::PartSortExec>()
+                    || node.is::<crate::window_sort::WindowedSortExec>(),
+            );
+            if let Some(repartition) = node.downcast_ref::<RepartitionExec>() {
+                round_robin |=
+                    matches!(repartition.partitioning(), Partitioning::RoundRobinBatch(_));
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        assert_eq!(leaf_count, 1, "{text}");
+        assert_eq!(merge_count, 1, "{text}");
+        assert_eq!(filter_count, 1, "{text}");
+        assert_eq!(sort_count, 0, "{text}");
+        assert!(!round_robin, "{text}");
+        assert_eq!(
+            plan.properties().output_partitioning().partition_count(),
+            1,
+            "{text}"
+        );
+        assert!(
+            plan.properties()
+                .equivalence_properties()
+                .ordering_satisfy(ordering)
+                .unwrap(),
+            "{text}"
+        );
+
+        let batches = collect(plan, session.task_ctx()).await.unwrap();
+        let mut rows = Vec::new();
+        for batch in &batches {
+            let keys = batch.column(0).as_string::<i32>();
+            let times = batch.column(1).as_primitive::<TimestampMillisecondType>();
+            let values = batch
+                .column(2)
+                .as_primitive::<datatypes::arrow::datatypes::Float64Type>();
+            for row in 0..batch.num_rows() {
+                rows.push((
+                    keys.value(row).to_string(),
+                    times.value(row),
+                    values.value(row),
+                ));
+            }
+        }
+        assert_eq!(
+            rows,
+            vec![
+                ("b".to_string(), 2, 6.0),
+                ("c".to_string(), 1, 3.0),
+                ("c".to_string(), 3, 4.0),
+                ("d".to_string(), 1, 8.0),
+                ("d".to_string(), 4, 9.0),
+                ("e".to_string(), 2, 5.0),
+            ],
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn explicit_parallelism_hint_disables_adaptive_scan_parallelism() {
+        let engine_state = new_query_engine_state();
+        let mut session = engine_state.session_state();
+        let mut query_ctx = (*QueryContext::arc()).clone();
+        query_ctx.set_extension("query.parallelism", "8");
+        engine_state
+            .apply_query_options(&mut session, Arc::new(query_ctx))
+            .unwrap();
+        assert_eq!(session.config().target_partitions(), 8);
+        assert!(!adaptive_enabled(&session));
+        let (leaf_partitions, repartitions) = filtered_scan_pipeline(&session, time_ranges(&[100]));
+        assert_eq!(leaf_partitions, vec![1]);
+        assert!(
+            repartitions
+                .iter()
+                .any(|partitioning| matches!(partitioning, Partitioning::RoundRobinBatch(8))),
+            "{repartitions:?}"
+        );
     }
 }

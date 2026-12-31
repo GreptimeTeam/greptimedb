@@ -18,6 +18,7 @@ pub mod delete;
 pub mod error;
 pub mod expr_helper;
 pub mod flow;
+pub mod flow_notification;
 pub mod insert;
 pub mod metrics;
 pub mod procedure;

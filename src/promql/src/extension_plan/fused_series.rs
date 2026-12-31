@@ -45,6 +45,7 @@
 //! was not compiled against, or an output schema the conversion cannot classify.
 
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::fmt::{self, Formatter};
 use std::hash::{Hash, Hasher};
 use std::pin::Pin;
@@ -84,7 +85,6 @@ use datafusion::physical_plan::{
     Partitioning, PlanProperties, RecordBatchStream, SendableRecordBatchStream,
 };
 use datatypes::data_type::DataType as _;
-use datatypes::schema::ColumnSchema;
 use datatypes::series::SeriesOrdering;
 use datatypes::series::aggregate_state::{AggregateStateSchema as FrameStateSchema, StateSeries};
 use datatypes::series::frame::{
@@ -112,14 +112,13 @@ use crate::native::execute::{InputId, NativeExecutionState, NativeExecutor, Sour
 use crate::native::metrics::NodeMetricsSnapshot;
 use crate::native::plan::{
     AggregateStage, AggregateStateSchema, BoundInput, BoundMap, Grouping, InstantValue, MapOp,
-    NativeExpr, NativeNode, NativeTree, NativeType, reads_across_series,
+    NativeExpr, NativeNode, NativeTree, NativeType, isolated_candidate_ranking,
+    reads_across_series,
 };
 use crate::native::state::{StateChunk, state_row_from_frame_row};
 use crate::raw_time::RawTimeUnit;
 use crate::source::materialize_raw_labels;
-use crate::vector_match::{
-    BinaryMatching, BinaryOp, DuplicateCandidate, DuplicateEvidence, MatchingLabels,
-};
+use crate::vector_match::{BinaryMatching, DuplicateCandidate, DuplicateEvidence, MatchingLabels};
 
 #[cfg(test)]
 mod tests;
@@ -367,6 +366,37 @@ pub struct FusedSeries {
 /// payload reads every leaf in milliseconds.
 const FUSED_SERIES_ENVELOPE_VERSION: u32 = 2;
 
+/// Collects the tags an admitted local `Partial` prefix reads, or `None` when `tree` is not one.
+fn local_partial_reads<'a>(
+    tree: &'a NativeTree,
+    tags: &'a [String],
+    needed: &mut HashSet<&'a str>,
+) -> Option<()> {
+    let NativeExpr::Aggregate { input, op } = &tree.root().expr else {
+        return None;
+    };
+    if op.stage != AggregateStage::Partial || op.field_kind != FieldKind::Float {
+        return None;
+    }
+    match &op.group {
+        Grouping::By(labels) => {
+            needed.extend(labels.iter().map(AsRef::as_ref));
+        }
+        Grouping::Without(dropped) => {
+            for tag in tags {
+                if tag != METRIC_NAME && !dropped.iter().any(|label| label.as_ref() == tag.as_str())
+                {
+                    needed.insert(tag.as_str());
+                }
+            }
+        }
+    }
+    crate::native::split::admit_prefix_with(input, |label| {
+        needed.insert(label);
+    })
+    .ok()
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct FusedSeriesPayload {
     tree: NativeTree,
@@ -598,13 +628,11 @@ impl FusedSeries {
     ///
     /// The first runs where the series are read and answers the state each partition folded; the
     /// second runs where every partition's state has arrived and answers the statement's series.
-    /// `time_index` is the column the tree's grid points are reported under.
     pub fn split_aggregate(
         tree: &NativeTree,
-        time_index: &str,
+        _time_index: &str,
     ) -> DataFusionResult<Option<(NativeTree, NativeTree)>> {
-        let fields = crate::native::split::prefix_fields(tree)?;
-        let split = match crate::native::split::split(tree.root(), &fields, time_index) {
+        let split = match crate::native::split::split(tree.root()) {
             Ok(Some(split)) => split,
             Ok(None) => return Ok(None),
             // A shape the split cannot carry is not a failure: the caller keeps the plan it would
@@ -750,6 +778,38 @@ impl FusedSeries {
         &self.binding
     }
 
+    /// The labels an admitted local `Partial` aggregate tree reads, or `None` when `tree` is not
+    /// one.
+    pub fn local_partial_reads<'a>(
+        tree: &'a NativeTree,
+        tags: &'a [String],
+    ) -> Option<HashSet<&'a str>> {
+        let mut needed = HashSet::with_capacity(tags.len());
+        local_partial_reads(tree, tags, &mut needed)?;
+        Some(needed)
+    }
+
+    /// Whether `projected` is the full binding or includes labels needed by a local `Partial` projection.
+    pub(crate) fn local_projection_ok(
+        tree: &NativeTree,
+        tags: &[String],
+        projected: &[String],
+    ) -> bool {
+        let bound = move || {
+            tags.iter()
+                .map(String::as_str)
+                .filter(|t| *t != METRIC_NAME)
+        };
+        if projected.iter().map(String::as_str).eq(bound()) {
+            return true;
+        }
+        let Some(needed) = Self::local_partial_reads(tree, tags) else {
+            return false;
+        };
+        let projected: HashSet<&str> = projected.iter().map(String::as_str).collect();
+        bound().all(|tag| !needed.contains(tag) || projected.contains(tag))
+    }
+
     /// The physical node that runs raw frame sources as this node's inputs.
     ///
     /// Each tuple binds a frame producer to its label source and ordering. Building the node
@@ -789,7 +849,13 @@ impl FusedSeries {
         } else {
             self.output_tags()?
         };
-        let locality = execution_locality(self.tree.root(), self.canonical_producer);
+        let isolated_candidate =
+            isolated_candidate_context(self) && candidate_scan_proof(self.tree.root(), &inputs);
+        let locality = if isolated_candidate {
+            InputLocality::PartitionLocal
+        } else {
+            execution_locality(self.tree.root(), self.canonical_producer)
+        };
         let state_group = state_routing(self.tree.root());
         let normalize = matches!(locality, InputLocality::SinglePartition);
 
@@ -884,7 +950,13 @@ impl FusedSeries {
                     // route the raw frames by their stored key up to the width this execution was
                     // asked for, and each series still lands on exactly one owner.
                     let width = target_partitions.unwrap_or(count).max(1);
-                    if !normalize && count < width && matching_policy.is_none() {
+                    // An isolated candidate ranks the series its own scan partition holds, so it
+                    // keeps the scan's width instead of being widened to the session's.
+                    if !normalize
+                        && count < width
+                        && matching_policy.is_none()
+                        && !isolated_candidate
+                    {
                         return routed_frames(input, width, SeriesRouting::RawPrimaryKey);
                     }
                     if normalize && count != 1 {
@@ -903,8 +975,23 @@ impl FusedSeries {
                     }
                     return Ok((input, label_source, ordering));
                 }
+                // Evaluated frames keep their producer's width: routing them wider would wait for
+                // every region to finish before publishing a series only one region holds. A
+                // single input partition has no second region to wait for, so a per-series
+                // window can widen to the target and publish each series as its chain closes.
+                let widen_window = count == 1
+                    && target_partitions.is_some_and(|target| target > 1)
+                    && self.children.len() == 1
+                    && !self.canonical_producer
+                    && matches!(
+                        &self.tree.root().expr,
+                        NativeExpr::Window { op, .. } if op.input_grid.is_some()
+                    )
+                    && matches!(&locality, InputLocality::PartitionLocal);
                 let required = if normalize {
                     1
+                } else if widen_window {
+                    target_partitions.unwrap_or(count)
                 } else {
                     matching_partitions.unwrap_or(count)
                 };
@@ -912,6 +999,8 @@ impl FusedSeries {
                     // One partition is what a global tree needs; a router over one already there
                     // would change nothing.
                     (count != required).then_some(SeriesRouting::CanonicalLabels)
+                } else if widen_window {
+                    Some(SeriesRouting::CanonicalLabels)
                 } else {
                     // Either there is no router yet or the one there routes by another key. The
                     // second case re-routes what the first produced: a router's output is plain
@@ -946,6 +1035,7 @@ impl FusedSeries {
             self.binding.metric_name.clone(),
             self.format,
             self.canonical_producer,
+            isolated_candidate,
         )?);
         self.with_canonical_router(exec)
     }
@@ -1334,8 +1424,7 @@ fn preserves_matching_key(node: &NativeNode, matching: &MatchingLabels) -> bool 
             right,
             matching: binary,
         } if matches!(left.output, NativeType::Scalar(_)) => {
-            let drops_labels = binary.return_bool || !binary.op.is_comparison();
-            (!drops_labels || !labels_removed(&COMPUTED_LABELS))
+            (!binary.drops_metric_name() || !labels_removed(&COMPUTED_LABELS))
                 && preserves_matching_key(right, matching)
         }
         NativeExpr::Binary {
@@ -1343,8 +1432,7 @@ fn preserves_matching_key(node: &NativeNode, matching: &MatchingLabels) -> bool 
             right,
             matching: binary,
         } if matches!(right.output, NativeType::Scalar(_)) => {
-            let drops_labels = binary.return_bool || !binary.op.is_comparison();
-            (!drops_labels || !labels_removed(&COMPUTED_LABELS))
+            (!binary.drops_metric_name() || !labels_removed(&COMPUTED_LABELS))
                 && preserves_matching_key(left, matching)
         }
         // These operations can change labels or select/merge series; absent a node-specific
@@ -1465,6 +1553,45 @@ fn execution_locality(root: &NativeNode, canonical_producer: bool) -> InputLocal
     }
 }
 
+/// Whether `fused` is the isolated regional candidate of a paired global ranking: the one segment
+/// `regional_placement` cuts over a bare scan, which the analyzer pushes into a region only when
+/// the frontend keeps the same ranking over its frame.
+fn isolated_candidate_context(fused: &FusedSeries) -> bool {
+    let [child] = fused.children.as_slice() else {
+        return false;
+    };
+    !fused.canonical_producer
+        && fused.format == FusedOutputFormat::SeriesFrame
+        && fused.binding.metric_name.is_some()
+        && matches!(child, LogicalPlan::TableScan(_))
+        && isolated_candidate_ranking(fused.tree.root())
+}
+
+/// Whether the candidate's one input proves a complete per-series scan whose labels its prefix
+/// keeps apart; a fragment of a series, or a label two series differed by, would rank a value that
+/// is not the series' own.
+fn candidate_scan_proof(
+    root: &NativeNode,
+    inputs: &[(Arc<dyn ExecutionPlan>, RawLabelSource, SeriesOrdering)],
+) -> bool {
+    let [input] = inputs else {
+        return false;
+    };
+    let Ok(declaration) = SeriesFrameDeclaration::parse(input.0.schema().as_ref()) else {
+        return false;
+    };
+    if declaration.content() != FrameContent::Raw {
+        return false;
+    }
+    let Some(InputProof::Scan(labels)) = complete_series_input(input.0.as_ref()) else {
+        return false;
+    };
+    let NativeExpr::Vector { input: prefix, .. } = &root.expr else {
+        return false;
+    };
+    preserves_partition_identity(prefix, labels.as_ref())
+}
+
 /// Derives the partition contract from the bound root, not from a physical property registry.
 pub fn input_locality(root: &NativeNode) -> InputLocality {
     // A `Partial` aggregate folds only the rows its own partition reads and exports the state it
@@ -1522,7 +1649,8 @@ pub fn input_locality(root: &NativeNode) -> InputLocality {
 
 /// The owner count and routing policy required by a Final aggregate and its suffix.
 ///
-/// State rows already carry the cut's full group labels. Histogram suffixes need a coarser key:
+/// State rows already carry the cut's full group labels. A `without` Final drops `__type__` and
+/// `__unit__` from its results, so its rows route without them. Histogram suffixes need a coarser key:
 /// every bound of one histogram and every histogram whose metadata-free outputs collide must
 /// meet, while the Final kernel still folds separately by the original group labels.
 ///
@@ -1615,7 +1743,19 @@ fn state_routing(root: &NativeNode) -> Option<(StateGroup, SeriesRouting)> {
             Grouping::By(labels) if labels.is_empty() => StateGroup::Single,
             _ => StateGroup::Grouped,
         };
-        Some((owners, SeriesRouting::CanonicalLabels))
+        let routing = match group {
+            // The Final keeps groups apart by these labels and then drops them, so groups whose
+            // results share a label set must meet on one owner to be merged or refused there.
+            Grouping::Without(_) => SeriesRouting::CanonicalLabelsExcept(
+                ["__type__", "__unit__"]
+                    .into_iter()
+                    .map(Arc::from)
+                    .collect::<Vec<_>>()
+                    .into(),
+            ),
+            Grouping::By(_) => SeriesRouting::CanonicalLabels,
+        };
+        Some((owners, routing))
     }
 }
 
@@ -1742,6 +1882,7 @@ fn validate_physical_tree(
         if source_kinds.len() <= input.source_index {
             source_kinds.resize(input.source_index + 1, kind);
         }
+        source_kinds[input.source_index] = kind;
     }
     let root_kind = match &tree.root().output {
         NativeType::Scalar(_) => FusedInputKind::Evaluated,
@@ -2083,6 +2224,9 @@ pub struct FusedSeriesExec {
     format: FusedOutputFormat,
     /// Whether this node is a partition-local canonical producer.
     canonical_producer: bool,
+    /// Whether this node is the isolated regional candidate of a paired global ranking, as decided
+    /// when its logical node was built. A rebuild keeps the role and only re-proves its input.
+    isolated_candidate: bool,
     /// This node's partitioning, emission and boundedness.
     properties: Arc<PlanProperties>,
 }
@@ -2116,34 +2260,14 @@ fn register_tree_metric(tree: &Arc<NativeTree>, metric: &Arc<ExecutionPlanMetric
 struct StoredSeriesLabels {
     /// Every tag name a stored series reports besides its metric name.
     tags: Arc<[Arc<str>]>,
-    /// Whether the primary key keeps telling two stored series apart once a name-dropping kernel
-    /// has normalized their labels; see [`keys_survive_metadata_drop`] for the rule itself.
     keys_survive_metadata_drop: bool,
 }
 
-/// Whether the storage key of a scan keeps telling its stored series apart once a name-dropping
-/// kernel has normalized their labels.
-///
-/// `logical_tags` are the tag names every stored series of the scan reports, and `key_columns` are
-/// the columns the scan keys one series by. The drop is injective when:
-///
-/// - no tag or key column is a metadata label, since `__type__` and `__unit__` go with the name;
-/// - every key column is non-nullable. A kernel that drops the name also drops empty label values,
-///   so a series holding `NULL` and one holding `''` in a nullable key column would leave as one
-///   identity.
-///
-/// The physical scan and the planner's count of unproved drops
-/// ([`leaves_a_drop_to_the_storage_keys`](crate::native::plan::leaves_a_drop_to_the_storage_keys))
-/// share this rule so they cannot drift apart.
-pub fn keys_survive_metadata_drop<'a, 'b>(
-    logical_tags: impl IntoIterator<Item = &'a str>,
-    key_columns: impl IntoIterator<Item = &'b ColumnSchema>,
-) -> bool {
-    let metadata = |name: &str| METADATA_LABELS.contains(&name);
-    logical_tags.into_iter().all(|tag| !metadata(tag))
-        && key_columns
-            .into_iter()
-            .all(|column| !metadata(&column.name) && !column.is_nullable())
+/// A metadata drop preserves a metric's series key unless a logical tag is itself a metadata label.
+pub fn keys_survive_metadata_drop<'a>(logical_tags: impl IntoIterator<Item = &'a str>) -> bool {
+    logical_tags
+        .into_iter()
+        .all(|tag| !METADATA_LABELS.contains(&tag))
 }
 
 impl StoredSeriesLabels {
@@ -2151,12 +2275,7 @@ impl StoredSeriesLabels {
     fn of(label_source: &RawLabelSource) -> Option<Self> {
         // A `PrimaryKey` binding names one metric, which is what makes the name a name-dropping node
         // removes constant over the series below it.
-        let RawLabelSource::PrimaryKey {
-            physical_metadata,
-            logical_tags,
-            ..
-        } = label_source
-        else {
+        let RawLabelSource::PrimaryKey { logical_tags, .. } = label_source else {
             return None;
         };
         Some(Self {
@@ -2166,9 +2285,6 @@ impl StoredSeriesLabels {
                 .collect(),
             keys_survive_metadata_drop: keys_survive_metadata_drop(
                 logical_tags.iter().map(|tag| tag.name.as_ref()),
-                physical_metadata
-                    .primary_key_columns()
-                    .map(|column| &column.column_schema),
             ),
         })
     }
@@ -2190,11 +2306,7 @@ impl StoredSeriesLabels {
 /// selection of an info sample and a filtering comparison hand that series over under the labels it
 /// read.
 ///
-/// `labels` states what the scan below the tree proves about those labels. A node that drops the
-/// metric name - a range function such as `rate`, `timestamp`, a math or histogram map, a
-/// parameterized map, and an arithmetic or `bool` scalar broadcast - drops the name a single-metric
-/// scan binds for every series, so it keeps two series apart exactly when
-/// [`keys_survive_metadata_drop`] holds for the scan.
+/// Operations dropping metadata labels require [`keys_survive_metadata_drop`] for this scan.
 ///
 /// Everything else answers one series per group or set it names, or pairs several inputs, so an
 /// identity above it is not an identity of what it read.
@@ -2299,22 +2411,20 @@ fn broadcast_preserves_partition_identity(
     if !matches!(scalar.output, NativeType::Scalar(_)) || !scalar.is_data_free() {
         return false;
     }
-    let keeps_labels = !matching.return_bool
-        && matches!(
-            matching.op,
-            BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Gt | BinaryOp::Lt | BinaryOp::Ge | BinaryOp::Le
-        );
-    (keeps_labels || labels.is_some_and(|labels| labels.keys_survive_metadata_drop))
+    (!matching.drops_metric_name()
+        || labels.is_some_and(|labels| labels.keys_survive_metadata_drop))
         && preserves_partition_identity(vector, labels)
 }
 
-/// Returns whether the scan's bound logical tags cover every user-visible primary-key column.
+/// Returns whether the bound logical tags cover every user-visible primary-key column.
 ///
-/// Internal metric-engine keys are not output labels. The per-series scan guarantees `__tsid` is
-/// derived from user tags; within one logical table, distinct series are distinguished by their
-/// user-visible primary-key columns. Requiring all of those columns prevents distinct stored series
-/// from collapsing onto one output identity.
-fn bound_tags_cover_primary_key(label_source: &RawLabelSource) -> bool {
+/// A scan of one logical metric region reads one logical table of a shared physical table; its
+/// unbound physical key columns are siblings' tags, null on its rows and no part of its identity.
+/// Ordinary tables and direct physical scans keep the full check.
+fn bound_tags_cover_primary_key(
+    label_source: &RawLabelSource,
+    reads_one_logical_region: bool,
+) -> bool {
     let RawLabelSource::PrimaryKey {
         physical_metadata,
         logical_tags,
@@ -2323,12 +2433,22 @@ fn bound_tags_cover_primary_key(label_source: &RawLabelSource) -> bool {
     else {
         return false;
     };
+    let table_id = store_api::storage::consts::ReservedColumnId::table_id();
+    let tsid = store_api::storage::consts::ReservedColumnId::tsid();
+    if reads_one_logical_region
+        && physical_metadata
+            .primary_key_columns()
+            .any(|column| column.column_id == table_id)
+        && physical_metadata
+            .primary_key_columns()
+            .any(|column| column.column_id == tsid)
+    {
+        return true;
+    }
     let bound_ids = logical_tags
         .iter()
         .map(|tag| tag.column_id)
         .collect::<std::collections::HashSet<_>>();
-    let table_id = store_api::storage::consts::ReservedColumnId::table_id();
-    let tsid = store_api::storage::consts::ReservedColumnId::tsid();
     physical_metadata.primary_key_columns().all(|column| {
         column.column_id == table_id
             || column.column_id == tsid
@@ -2350,14 +2470,16 @@ enum InputProof {
 fn complete_series_input(plan: &dyn ExecutionPlan) -> Option<InputProof> {
     if let Some(scan) = plan.downcast_ref::<SeriesScanExec>() {
         let binding = scan.scan_binding();
-        return bound_tags_cover_primary_key(binding)
+        return bound_tags_cover_primary_key(binding, scan.is_logical_region())
             .then(|| InputProof::Scan(StoredSeriesLabels::of(binding)));
     }
     if let Some(source) = plan.downcast_ref::<RawSeriesSourceExec>() {
         // The provenance flag only says the child is a SeriesScanExec; it does not say the bound
         // tags cover the primary key. Check the child the same way the direct SeriesScanExec branch
-        // does, so a raw source cannot claim disjointness a bare scan would refuse.
-        if !source.is_per_series_scan() {
+        // does, so a raw source cannot claim disjointness a bare scan would refuse. A source that
+        // restores per-chunk metric names also invalidates the single-name proof of the child
+        // binding.
+        if !source.is_per_series_scan() || source.restores_bound_names() {
             return None;
         }
         return complete_series_input(source.children().first()?.as_ref());
@@ -2421,8 +2543,20 @@ impl FusedSeriesExec {
         metric_name: Option<Arc<str>>,
         format: FusedOutputFormat,
         canonical_producer: bool,
+        isolated_candidate: bool,
     ) -> DataFusionResult<Self> {
-        let locality = execution_locality(tree.root(), canonical_producer);
+        if isolated_candidate && !candidate_scan_proof(tree.root(), &inputs) {
+            return Err(DataFusionError::Plan(
+                "FusedSeries isolated candidate requires one complete per-series scan whose \
+                 labels its prefix keeps apart"
+                    .into(),
+            ));
+        }
+        let locality = if isolated_candidate {
+            InputLocality::PartitionLocal
+        } else {
+            execution_locality(tree.root(), canonical_producer)
+        };
         let (raw_schemas, source_kinds, root_kind) = validate_physical_tree(&tree)?;
         if inputs.len() != raw_schemas.len() {
             return Err(DataFusionError::Plan(format!(
@@ -2616,6 +2750,7 @@ impl FusedSeriesExec {
             properties,
             format,
             canonical_producer,
+            isolated_candidate,
         })
     }
 
@@ -2741,6 +2876,8 @@ impl ExecutionPlan for FusedSeriesExec {
             .collect();
         // Rebuilt rather than patched: the new child's schema is what the frame is validated
         // against, so a child that changed shape is refused instead of decoded with a stale layout.
+        // The candidate role is the one this node was built with, never re-read from the new
+        // children; `build` re-proves the scan below it and refuses an input that lost the proof.
         Ok(Arc::new(Self::build(
             Arc::clone(&self.promql),
             children,
@@ -2751,6 +2888,7 @@ impl ExecutionPlan for FusedSeriesExec {
             self.metric_name.clone(),
             self.format,
             self.canonical_producer,
+            self.isolated_candidate,
         )?))
     }
 

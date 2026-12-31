@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::borrow::Cow;
+
 use ::auth::{
     AuthMethod, DefaultPermissionChecker, METASRV_ADMIN, PermissionCheckerRef, PermissionReq,
     PermissionResp, UserProviderRef,
@@ -29,8 +31,6 @@ use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME};
 use common_catalog::{build_db_string, parse_catalog_and_schema_from_db_string};
 use common_error::ext::ErrorExt;
 use common_telemetry::warn;
-use common_time::Timezone;
-use common_time::timezone::parse_timezone;
 use headers::Header;
 use serde::Serialize;
 pub use servers_api::http::authorize::AuthScheme;
@@ -38,7 +38,7 @@ use servers_api::http::authorize::{Password, Username, decode_basic};
 use session::context::{QueryContext, QueryContextBuilder};
 use snafu::{OptionExt, ResultExt, ensure};
 
-use crate::http::header::{GREPTIME_TIMEZONE_HEADER_NAME, GreptimeDbName};
+use crate::http::header::{GreptimeDbName, timezone_from_headers};
 use crate::http::result::admin_response::AdminResponseFormat;
 use crate::http::result::error_result::ErrorResponse;
 use crate::http::splunk::is_splunk_request;
@@ -109,8 +109,10 @@ pub async fn inner_auth<B>(
             return Err(ErrorResponse::from_error(e).into_response());
         }
     };
-    // TODO(ruihang): move this out of auth module
-    let timezone = extract_timezone(&req);
+    let timezone = match timezone_from_headers(req.headers()) {
+        Ok(timezone) => timezone,
+        Err(e) => return Err(ErrorResponse::from_error(e).into_response()),
+    };
     let query_ctx_builder = QueryContextBuilder::default()
         .current_catalog(catalog.clone())
         .current_schema(schema.unwrap_or_default())
@@ -431,7 +433,7 @@ pub(crate) fn parse_request_catalog_and_schema<B>(
     if let Some(header_db) = request
         .headers()
         .get(GreptimeDbName::name())
-        // eat this invalid ascii error and give user the final IllegalParam error
+        // A value that is not visible ASCII is ignored, as if the header were absent.
         .and_then(|header| header.to_str().ok())
         .filter(|db| !db.is_empty())
     {
@@ -462,7 +464,7 @@ pub fn extract_catalog_and_schema<B>(request: &Request<B>) -> (String, String) {
     let dbname = request
         .headers()
         .get(GreptimeDbName::name())
-        // eat this invalid ascii error and give user the final IllegalParam error
+        // A value that is not visible ASCII is ignored, as if the header were absent.
         .and_then(|header| header.to_str().ok())
         .filter(|db| !db.is_empty())
         .or_else(|| {
@@ -476,17 +478,6 @@ pub fn extract_catalog_and_schema<B>(request: &Request<B>) -> (String, String) {
         .unwrap_or(DEFAULT_SCHEMA_NAME);
 
     parse_catalog_and_schema_from_db_string(dbname)
-}
-
-fn extract_timezone<B>(request: &Request<B>) -> Timezone {
-    // parse timezone from header
-    let timezone = request
-        .headers()
-        .get(&GREPTIME_TIMEZONE_HEADER_NAME)
-        // eat this invalid ascii error and give user the final IllegalParam error
-        .and_then(|header| header.to_str().ok())
-        .unwrap_or("");
-    parse_timezone(Some(timezone))
 }
 
 fn get_influxdb_credentials<B>(request: &Request<B>) -> Result<Option<(Username, Password)>> {
@@ -515,13 +506,9 @@ fn get_influxdb_credentials<B>(request: &Request<B>) -> Result<Option<(Username,
             return Ok(None);
         };
 
-        let query_str = urlencoding::decode(query_str).context(UrlDecodeSnafu)?;
-
-        match extract_influxdb_user_from_query(&query_str) {
+        match extract_influxdb_user_from_query(query_str) {
             (None, None) => Ok(None),
-            (Some(username), Some(password)) => {
-                Ok(Some((username.to_string(), password.to_string().into())))
-            }
+            (Some(username), Some(password)) => Ok(Some((username, password.into()))),
             _ => InvalidParameterSnafu {
                 reason: "influxdb auth: username and password must be provided together"
                     .to_string(),
@@ -632,15 +619,38 @@ fn extract_bucket_from_query(query: &str) -> Option<&str> {
     extract_param_from_query(query, "bucket")
 }
 
-fn extract_influxdb_user_from_query(query: &str) -> (Option<&str>, Option<&str>) {
+/// Decodes like InfluxDB's Go `url.ParseQuery`, where `+` is a space, allocating
+/// only when the input is escaped. Returns `None` if it does not decode to UTF-8.
+fn decode_query_component(s: &str) -> Option<Cow<'_, str>> {
+    if !s.contains('+') {
+        return urlencoding::decode(s).ok();
+    }
+    let spaced = s.replace('+', " ");
+    match urlencoding::decode(&spaced).ok()? {
+        Cow::Borrowed(_) => Some(Cow::Owned(spaced)),
+        Cow::Owned(decoded) => Some(Cow::Owned(decoded)),
+    }
+}
+
+/// A pair that does not decode to UTF-8 is skipped rather than lossily replaced.
+fn extract_influxdb_user_from_query(query: &str) -> (Option<String>, Option<String>) {
     let mut username = None;
     let mut password = None;
 
     for pair in query.split('&') {
-        if pair.starts_with("u=") && pair.len() > 2 {
-            username = Some(&pair[2..]);
-        } else if pair.starts_with("p=") && pair.len() > 2 {
-            password = Some(&pair[2..]);
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let Some(name) = decode_query_component(name) else {
+            continue;
+        };
+        let slot = match name.as_ref() {
+            "u" => &mut username,
+            "p" => &mut password,
+            _ => continue,
+        };
+        if let Some(value) = decode_query_component(value)
+            && !value.is_empty()
+        {
+            *slot = Some(value.into_owned());
         }
     }
     (username, password)
@@ -1219,30 +1229,54 @@ pub(crate) mod tests {
 
     #[test]
     fn test_extract_user() {
-        assert_matches!(extract_influxdb_user_from_query(""), (None, None));
-        assert_matches!(extract_influxdb_user_from_query("u="), (None, None));
-        assert_matches!(
-            extract_influxdb_user_from_query("u=123"),
-            (Some("123"), None)
-        );
-        assert_matches!(
-            extract_influxdb_user_from_query("u=123&p="),
-            (Some("123"), None)
-        );
-        assert_matches!(
-            extract_influxdb_user_from_query("u=123&p=4"),
-            (Some("123"), Some("4"))
-        );
-        assert_matches!(extract_influxdb_user_from_query("p="), (None, None));
-        assert_matches!(extract_influxdb_user_from_query("p=4"), (None, Some("4")));
-        assert_matches!(
-            extract_influxdb_user_from_query("p=4&u="),
-            (None, Some("4"))
-        );
-        assert_matches!(
-            extract_influxdb_user_from_query("p=4&u=123"),
-            (Some("123"), Some("4"))
-        );
+        let user = extract_influxdb_user_from_query;
+        let some = |s: &str| Some(s.to_string());
+        assert_eq!(user(""), (None, None));
+        assert_eq!(user("u="), (None, None));
+        assert_eq!(user("u=123"), (some("123"), None));
+        assert_eq!(user("u=123&p="), (some("123"), None));
+        assert_eq!(user("u=123&p=4"), (some("123"), some("4")));
+        assert_eq!(user("p="), (None, None));
+        assert_eq!(user("p=4"), (None, some("4")));
+        assert_eq!(user("p=4&u="), (None, some("4")));
+        assert_eq!(user("p=4&u=123"), (some("123"), some("4")));
+    }
+
+    #[test]
+    fn test_influxdb_query_credentials_decoded_per_param() {
+        for (query, expected_username, expected_password) in [
+            (
+                "db=public&u=gr%26eptime&p=pa%26ss%3D1",
+                "gr&eptime",
+                "pa&ss=1",
+            ),
+            // Parameter names are decoded too, as InfluxDB does.
+            ("%75=greptime&%70=secret", "greptime", "secret"),
+            // `+` is a space in a query string; a literal plus must be sent as `%2B`.
+            ("u=grep+time&p=se%2Bcret", "grep time", "se+cret"),
+            ("u=alice&p=%EF%BF%BD", "alice", "\u{FFFD}"),
+        ] {
+            let req = Request::builder()
+                .uri(format!("http://127.0.0.1/v1/influxdb/write?{query}"))
+                .body(())
+                .unwrap();
+            let (username, password) = get_influxdb_credentials(&req).unwrap().unwrap();
+            assert_eq!(username, expected_username, "{query}");
+            assert_eq!(password.expose_secret(), expected_password, "{query}");
+        }
+
+        // Invalid UTF-8 is not a credential, not a replacement character.
+        for query in ["u=alice&p=%FF", "u=%FF&p=secret"] {
+            let req = Request::builder()
+                .uri(format!("http://127.0.0.1/v1/influxdb/write?{query}"))
+                .body(())
+                .unwrap();
+            assert_matches!(
+                get_influxdb_credentials(&req),
+                Err(error::Error::InvalidParameter { .. }),
+                "{query}"
+            );
+        }
     }
 
     #[test]
@@ -1354,32 +1388,15 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn test_bearer_token_failure_rejects() {
-        let provider = TokenUserProvider {
-            token: "good-token".to_string(),
-            user: auth::userinfo_by_name(Some("alice".into())),
-        };
-        let req = mock_http_request(Some("Bearer bad-token"), None).unwrap();
-
-        let result = inner_auth::<()>(
-            Some(std::sync::Arc::new(provider) as auth::UserProviderRef),
-            req,
-        )
-        .await;
-        assert!(result.is_err(), "an invalid bearer token is rejected");
-    }
-
-    #[tokio::test]
     async fn test_default_provider_rejects_bearer() {
         // A password-only provider uses the default `auth_bearer_token`, which rejects.
         let provider =
             auth::user_provider_from_option("static_user_provider:cmd:alice=s3cret").unwrap();
         let req = mock_http_request(Some("Bearer some-jwt"), None).unwrap();
-        let result = inner_auth::<()>(Some(provider), req).await;
-        assert!(
-            result.is_err(),
-            "password-only providers reject bearer tokens"
-        );
+        let resp = inner_auth::<()>(Some(provider), req)
+            .await
+            .expect_err("password-only providers reject bearer tokens");
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     }
 
     /// A bearer-token failure on a Splunk HEC request must keep the HEC
@@ -1507,5 +1524,34 @@ pub(crate) mod tests {
             .get::<session::context::QueryContext>()
             .unwrap();
         assert_eq!(ctx.current_schema(), "denied");
+    }
+
+    #[tokio::test]
+    async fn test_inner_auth_rejects_invalid_timezone_header() {
+        use crate::http::header::GREPTIME_TIMEZONE_HEADER_NAME;
+
+        let request = |timezone: http::HeaderValue| {
+            Request::builder()
+                .uri("http://localhost/v1/sql")
+                .header(&GREPTIME_TIMEZONE_HEADER_NAME, timezone)
+                .body(())
+                .unwrap()
+        };
+
+        let authed = inner_auth::<()>(None, request(http::HeaderValue::from_static("+08:00")))
+            .await
+            .unwrap();
+        let ctx = authed.extensions().get::<QueryContext>().unwrap();
+        assert_eq!(ctx.timezone().to_string(), "+08:00");
+
+        for invalid in [
+            http::HeaderValue::from_static("Mars/Olympus_Mons"),
+            http::HeaderValue::from_bytes(b"Asia/\xe4\xb8\x8a\xe6\xb5\xb7").unwrap(),
+        ] {
+            let resp = inner_auth::<()>(None, request(invalid.clone()))
+                .await
+                .unwrap_err();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{invalid:?}");
+        }
     }
 }

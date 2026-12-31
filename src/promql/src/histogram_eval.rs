@@ -29,6 +29,7 @@ mod tests;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use common_query::native_histogram::NativeHistogramQuantileInfo;
 use common_query::promql_annotations::PromqlAnnotationCollector;
 use datafusion::error::{DataFusionError, Result};
 use datatypes::series::SeriesLabels;
@@ -43,7 +44,7 @@ use crate::go_sort;
 use crate::grid_series::{
     GridSeriesBuilder, LabelSet, METADATA_LABELS, external, label_set, merge_same_labelset,
 };
-use crate::map::validate_grid_series;
+use crate::map::{drop_metric_name, validate_grid_series};
 
 pub(crate) const BUCKET_LABEL: &str = "le";
 
@@ -246,14 +247,24 @@ pub(crate) fn evaluate_histograms_with_annotations(
                         None
                     }
                     (None, true) => None,
-                    (Some(h), true) => Some(match function {
-                        HistogramFunction::Quantile(q) => {
-                            native::quantile(q, &h, &mut native_buckets)?
+                    (Some(h), true) => {
+                        let (estimate, info) = match function {
+                            HistogramFunction::Quantile(q) => {
+                                let (estimate, info) =
+                                    native::quantile(q, &h, &mut native_buckets)?;
+                                (estimate, info.map(quantile_nan_info_message))
+                            }
+                            HistogramFunction::Fraction { lower, upper } => {
+                                let (estimate, excluded) =
+                                    native::fraction(lower, upper, &h, &mut native_buckets)?;
+                                (estimate, excluded.then(fraction_nan_info_message))
+                            }
+                        };
+                        if let (Some(collector), Some(info)) = (collector, info) {
+                            collector.record_info(info);
                         }
-                        HistogramFunction::Fraction { lower, upper } => {
-                            native::fraction(lower, upper, &h, &mut native_buckets)?
-                        }
-                    }),
+                        Some(estimate)
+                    }
                     (None, false) => Some(match function {
                         HistogramFunction::Quantile(q) => {
                             classic::bucket_quantile(q, &mut classic_buckets)
@@ -270,6 +281,23 @@ pub(crate) fn evaluate_histograms_with_annotations(
         output.extend(builder.finish(group.metric)?);
     }
     merge_same_labelset(schema, output)
+}
+
+/// The info recorded for a quantile's NaN-observation note.
+pub(crate) fn quantile_nan_info_message(info: NativeHistogramQuantileInfo) -> &'static str {
+    match info {
+        NativeHistogramQuantileInfo::NaNSkew => {
+            "input to histogram_quantile has NaN observations, result is skewed higher"
+        }
+        NativeHistogramQuantileInfo::NaNResult => {
+            "input to histogram_quantile has NaN observations, result is NaN"
+        }
+    }
+}
+
+/// The info recorded when a fraction excludes NaN observations.
+pub(crate) fn fraction_nan_info_message() -> &'static str {
+    "input to histogram_fraction has NaN observations, which are excluded from all fractions"
 }
 
 /// The series of one label set (`le` aside): classic buckets, and the series of exactly that
@@ -326,8 +354,9 @@ pub enum NativeHistogramFunction {
 }
 
 /// Applies `function` to the native histogram samples of `series`; float samples are dropped and
-/// so is `__name__`. `None` when the series has no histogram sample. Series that share a label
-/// set once their names are dropped must then go through [`merge_same_labelset`].
+/// so are `__name__`, `__type__` and `__unit__`. `None` when the series has no histogram sample.
+/// Series that share a label set once these labels are dropped must then go through
+/// [`merge_same_labelset`].
 pub fn map_native_histogram(
     function: NativeHistogramFunction,
     schema: &Arc<SeriesSchema>,
@@ -351,10 +380,7 @@ pub fn map_native_histogram(
         }
         builder.push(point, &values)?;
     }
-    let mut metric = series.metric.clone();
-    // Prometheus `simpleHistogramFunc` drops only `__name__`, unlike `histogram_quantile`.
-    metric.remove("__name__");
-    builder.finish(metric)
+    builder.finish(drop_metric_name(&series.metric)?)
 }
 
 impl NativeHistogramFunction {

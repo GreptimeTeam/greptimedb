@@ -18,15 +18,14 @@ use arrow::record_batch::RecordBatch;
 use common_meta::cache::TableFlownodeSetCacheRef;
 use common_meta::node_manager::NodeManagerRef;
 use common_telemetry::error;
+use datatypes::timestamp::append_timestamps;
 use lazy_static::lazy_static;
-use operator::req_convert::insert::extract_timestamps;
 use prometheus::{IntCounterVec, register_int_counter_vec};
 use table::metadata::TableInfoRef;
 
 use crate::batcher::flow_notifier::{
     FlowNotifier as NotificationQueue, start_flow_notification_worker,
 };
-use crate::batcher::flow_sender::FlowNotification;
 
 lazy_static! {
     static ref FLOW_NOTIFICATION_DROPPED: IntCounterVec = register_int_counter_vec!(
@@ -66,26 +65,32 @@ impl FlowNotifier {
         let Some(timestamp_column) = table_info.meta.schema.timestamp_column() else {
             return;
         };
-        let mut timestamps = Vec::new();
-        for batch in batches {
-            match extract_timestamps(batch, &timestamp_column.name) {
-                Ok(batch_timestamps) => timestamps.extend(batch_timestamps),
-                Err(error) => {
-                    error!(error; "Failed to extract flow notification timestamps, table_id: {}", table_info.table_id());
+        let table_id = table_info.table_id();
+        let mut columns = batches.into_iter().filter_map(|batch| {
+            let Some(column) = batch.column_by_name(&timestamp_column.name) else {
+                error!(
+                    "Missing time index for flow notification, table_id: {}",
+                    table_id
+                );
+                return None;
+            };
+            (column.null_count() < column.len()).then_some(column)
+        });
+        let Some(first) = columns.next() else {
+            return;
+        };
+        self.notifier.try_notify(table_id, || {
+            let mut timestamps = Vec::with_capacity(first.len());
+            for column in std::iter::once(first).chain(columns) {
+                if append_timestamps(column, &mut timestamps).is_none() {
+                    error!(
+                        "Failed to extract flow notification timestamps, table_id: {}",
+                        table_id
+                    );
                 }
             }
-        }
-        if timestamps.is_empty() {
-            return;
-        }
-        self.enqueue(FlowNotification {
-            table_id: table_info.table_id(),
-            timestamps,
+            timestamps.into()
         });
-    }
-
-    fn enqueue(&self, notification: FlowNotification) {
-        self.notifier.try_notify(notification);
     }
 }
 
@@ -123,9 +128,7 @@ mod tests {
 
     use crate::batcher::flow_notifier::FlowNotifier as NotificationQueue;
     use crate::batcher::table::batch::{Batch, flush_batch};
-    use crate::batcher::table::flow_notifier::{
-        FLOW_NOTIFICATION_DROPPED, FlowNotification, FlowNotifier,
-    };
+    use crate::batcher::table::flow_notifier::{FLOW_NOTIFICATION_DROPPED, FlowNotifier};
     use crate::batcher::table::metrics;
     use crate::batcher::table::pending_batch::PendingBatch;
     use crate::batcher::test_util::mock_table_flownode_cache;
@@ -310,29 +313,6 @@ mod tests {
     }
 
     #[test]
-    fn test_full_and_closed_queues_do_not_block() {
-        let (notifier, receiver) =
-            NotificationQueue::try_new(1, FLOW_NOTIFICATION_DROPPED.clone()).unwrap();
-        let notifier = FlowNotifier { notifier };
-        let full = FLOW_NOTIFICATION_DROPPED.with_label_values(&["full"]);
-        let closed = FLOW_NOTIFICATION_DROPPED.with_label_values(&["closed"]);
-        let before_full = full.get();
-        let before_closed = closed.get();
-        for _ in 0..2 {
-            notifier.enqueue(FlowNotification {
-                table_id: 1,
-                timestamps: vec![42],
-            });
-        }
-        assert!(full.get() > before_full);
-        drop(receiver);
-        notifier.enqueue(FlowNotification {
-            table_id: 1,
-            timestamps: vec![42],
-        });
-        assert!(closed.get() > before_closed);
-    }
-    #[test]
     fn test_notification_preserves_native_timestamp_units() {
         let cases: Vec<(ColumnDataType, ArrayRef)> = vec![
             (
@@ -365,7 +345,13 @@ mod tests {
                 .unwrap();
             let (notifier, mut receiver) =
                 NotificationQueue::try_new(1, FLOW_NOTIFICATION_DROPPED.clone()).unwrap();
-            FlowNotifier { notifier }.notify(Arc::new(table), [&batch, &batch]);
+            let notifier = FlowNotifier { notifier };
+            let table = Arc::new(table);
+            notifier.notify(table.clone(), [&batch, &batch]);
+            let full = FLOW_NOTIFICATION_DROPPED.with_label_values(&["full"]);
+            let before = full.get();
+            notifier.notify(table, [&batch.slice(1, 1)]);
+            assert_eq!(full.get(), before);
             let notification = receiver.try_recv().unwrap();
             assert_eq!(notification.table_id, 1);
             assert_eq!(notification.timestamps, vec![42, 42]);

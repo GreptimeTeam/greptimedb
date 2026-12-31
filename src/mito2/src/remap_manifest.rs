@@ -17,11 +17,13 @@ use std::sync::Arc;
 
 use partition::expr::PartitionExpr;
 use snafu::{OptionExt, ResultExt, ensure};
+use store_api::metadata::RegionMetadataRef;
 use store_api::storage::{FileId, RegionId};
 
 use crate::error;
 pub use crate::error::{Error, Result};
 use crate::manifest::action::{RegionManifest, RemovedFilesRecord};
+use crate::sst::FormatType;
 use crate::sst::file::FileFormat;
 
 /// Staging manifests with either shared or per-target files.
@@ -32,6 +34,141 @@ pub(crate) enum StagingManifests {
         target_manifests: HashMap<RegionId, RegionManifest>,
     },
     PerTargetFiles(HashMap<RegionId, RegionManifest>),
+}
+
+/// Returns whether `targets` are at least two distinct regions, exactly the keys of
+/// `partition_exprs`.
+pub(crate) fn is_split_target_set(
+    targets: &[RegionId],
+    partition_exprs: &HashMap<RegionId, PartitionExpr>,
+) -> bool {
+    if targets.len() < 2 || targets.len() != partition_exprs.len() {
+        return false;
+    }
+    let mut seen = HashSet::with_capacity(targets.len());
+    targets
+        .iter()
+        .all(|id| partition_exprs.contains_key(id) && seen.insert(id))
+}
+
+/// Rejects a source whose rows a split cannot hand over as Parquet files alone.
+pub(crate) fn ensure_split_source(source: &RegionManifest) -> Result<()> {
+    ensure!(
+        source.sst_format != FormatType::Narthex
+            && source.series_indexes.is_empty()
+            && source.pending_tails.is_empty(),
+        error::InvalidRequestSnafu {
+            region_id: source.metadata.region_id,
+            reason: "A split export requires a Parquet source without series indexes or pending tails",
+        }
+    );
+    Ok(())
+}
+
+/// Returns the files that the source of a split added after `base`, with its sequences.
+///
+/// The targets already hold the files of `base`, and importing the delta cannot remove any of them
+/// or change the metadata of a target.
+pub(crate) fn split_delta(
+    base: &RegionManifest,
+    current: &RegionManifest,
+) -> Result<RegionManifest> {
+    let region_id = current.metadata.region_id;
+    ensure!(
+        current.metadata == base.metadata
+            && current.sst_format == base.sst_format
+            && current.append_mode == base.append_mode
+            && current.truncated_entry_id == base.truncated_entry_id,
+        error::InvalidRequestSnafu {
+            region_id,
+            reason: "The source metadata changed after the split base",
+        }
+    );
+    ensure!(
+        base.files.keys().all(|id| current.files.contains_key(id)),
+        error::InvalidRequestSnafu {
+            region_id,
+            reason: "The source lost files after the split base",
+        }
+    );
+
+    let mut delta = empty_manifest(current.metadata.clone(), current.sst_format);
+    delta.flushed_sequence = current.flushed_sequence;
+    delta.committed_sequence = current.committed_sequence;
+    for (&file_id, file) in &current.files {
+        match base.files.get(&file_id) {
+            Some(original) if original == file => continue,
+            // An index build that finished after the base. The targets replace their entry.
+            Some(original) => ensure!(
+                original.same_compaction_data(file),
+                error::InconsistentFileSnafu {
+                    file_id,
+                    reason: "The file changed after the split base",
+                }
+            ),
+            None => {}
+        }
+        delta.files.insert(file_id, file.clone());
+    }
+    Ok(delta)
+}
+
+/// Returns the manifests of the new regions that split `source`, without the files that they share.
+/// The new regions continue the sequences of the source, but not its WAL.
+///
+/// Their sequence covers the files of `source` only. The source may already have committed more rows
+/// to its memtable: the split flushes them before the delta, whose sequence covers them.
+pub(crate) fn split_targets(
+    source: &RegionManifest,
+    targets: &HashMap<RegionId, PartitionExpr>,
+) -> Result<HashMap<RegionId, RegionManifest>> {
+    // Importing files can raise the committed sequence of the source above the flushed one.
+    let sequence = source
+        .flushed_sequence
+        .max(source.committed_sequence.unwrap_or_default());
+    targets
+        .iter()
+        .map(|(&id, expr)| {
+            let mut target = target_manifest(source, id, expr)?;
+            target.committed_sequence = Some(sequence);
+            Ok((id, target))
+        })
+        .collect()
+}
+
+/// Returns a manifest without files for a new region with the schema and format of `template`.
+fn target_manifest(
+    template: &RegionManifest,
+    region_id: RegionId,
+    expr: &PartitionExpr,
+) -> Result<RegionManifest> {
+    let mut metadata = (*template.metadata).clone();
+    metadata.region_id = region_id;
+    let expr = expr
+        .as_json_str()
+        .context(error::SerializePartitionExprSnafu)?;
+    metadata.set_partition_expr(Some(expr));
+    Ok(empty_manifest(Arc::new(metadata), template.sst_format))
+}
+
+fn empty_manifest(metadata: RegionMetadataRef, sst_format: FormatType) -> RegionManifest {
+    RegionManifest {
+        metadata,
+        files: Default::default(),
+        removed_files: RemovedFilesRecord::default(),
+        flushed_entry_id: 0,
+        flushed_sequence: 0,
+        committed_sequence: None,
+        manifest_version: 0,
+        truncated_entry_id: None,
+        compaction_time_window: None,
+        sst_format,
+        append_mode: None,
+        pending_tails: Default::default(),
+        series_indexes: Default::default(),
+        handoff_floors: Default::default(),
+        owner: None,
+    }
 }
 
 /// Remaps file references from old region manifests to new region manifests.
@@ -126,14 +263,7 @@ impl RemapManifest {
         }
         let &source = self.old_manifests.keys().next()?;
         let targets = self.region_mapping.get(&source)?;
-        if targets.len() < 2 || targets.len() != self.new_partition_exprs.len() {
-            return None;
-        }
-        let mut seen = HashSet::with_capacity(targets.len());
-        targets
-            .iter()
-            .all(|id| self.new_partition_exprs.contains_key(id) && seen.insert(id))
-            .then_some(source)
+        is_split_target_set(targets, &self.new_partition_exprs).then_some(source)
     }
 
     /// Rejects a merge while a participant holds a file another region produced.
@@ -206,43 +336,11 @@ impl RemapManifest {
             .values()
             .next()
             .context(error::NoOldManifestsSnafu)?;
-        let template_metadata = (*template_manifest.metadata).clone();
-        let sst_format = template_manifest.sst_format;
 
         // Create empty manifest for each new region
-        for region_id in self.new_partition_exprs.keys() {
-            // Derive region metadata from any old manifest as template
-            let mut new_metadata = template_metadata.clone();
-
-            new_metadata.region_id = *region_id;
-            let new_partition_expr = self
-                .new_partition_exprs
-                .get(region_id)
-                .context(error::MissingPartitionExprSnafu {
-                    region_id: *region_id,
-                })?
-                .as_json_str()
-                .context(error::SerializePartitionExprSnafu)?;
-            new_metadata.set_partition_expr(Some(new_partition_expr));
-
-            let manifest = RegionManifest {
-                metadata: Arc::new(new_metadata),
-                files: HashMap::new(),
-                removed_files: RemovedFilesRecord::default(),
-                flushed_entry_id: 0,
-                flushed_sequence: 0,
-                committed_sequence: None,
-                manifest_version: 0,
-                truncated_entry_id: None,
-                compaction_time_window: None,
-                sst_format,
-                append_mode: None,
-                pending_tails: Default::default(),
-                series_indexes: Default::default(),
-                handoff_floors: Default::default(),
-            };
-
-            new_manifests.insert(*region_id, manifest);
+        for (&region_id, expr) in &self.new_partition_exprs {
+            let manifest = target_manifest(template_manifest, region_id, expr)?;
+            new_manifests.insert(region_id, manifest);
         }
 
         self.new_manifests = new_manifests;
@@ -617,6 +715,7 @@ mod tests {
     use crate::manifest::action::RegionManifest;
     use crate::sst::FormatType;
     use crate::sst::file::{FileMeta, FileTimeRange};
+    use crate::sst::file_map::FileMap;
     use crate::wal::EntryId;
 
     /// Helper to create a basic region metadata for testing.
@@ -684,7 +783,7 @@ mod tests {
         flushed_entry_id: EntryId,
         flushed_sequence: SequenceNumber,
     ) -> RegionManifest {
-        let mut files = HashMap::new();
+        let mut files = FileMap::default();
         for _ in 0..num_files {
             let file_id = FileId::random();
             let file_meta = create_file_meta(region_id, file_id, partition_expr.clone());
@@ -715,6 +814,7 @@ mod tests {
             pending_tails: Default::default(),
             series_indexes: Default::default(),
             handoff_floors: Default::default(),
+            owner: None,
         }
     }
 
@@ -751,6 +851,92 @@ mod tests {
         col(col_name)
             .gt_eq(Value::Int64(start))
             .and(col(col_name).lt(Value::Int64(end)))
+    }
+
+    #[test]
+    fn test_split_delta() {
+        let source = RegionId::new(1, 0);
+        let base = Arc::new(create_manifest(source, 1, None, 1, 1));
+        let original = *base.files.keys().next().unwrap();
+        assert!(split_delta(&base, &base).unwrap().files.is_empty());
+
+        let mut current = base.clone();
+        let added = FileId::random();
+        let next = Arc::make_mut(&mut current);
+        next.flushed_entry_id = 2;
+        next.flushed_sequence = 5;
+        next.committed_sequence = Some(7);
+        next.files
+            .insert(added, create_file_meta(source, added, None).into());
+        let delta = split_delta(&base, &current).unwrap();
+        assert_eq!(0, delta.flushed_entry_id);
+        assert_eq!(5, delta.flushed_sequence);
+        assert_eq!(Some(7), delta.committed_sequence);
+        assert_eq!(
+            delta.files,
+            FromIterator::from_iter([(added, current.files[&added].clone())])
+        );
+        let targets = [1, 2].map(|number| (RegionId::new(1, number), range_expr("x", 0, 50)));
+        for target in split_targets(&delta, &targets.into()).unwrap().values() {
+            assert_eq!(Some(7), target.committed_sequence);
+        }
+
+        // Only index metadata of a base file may change.
+        let change = |change: fn(&mut FileMeta)| {
+            let mut changed = current.clone();
+            Arc::make_mut(&mut changed)
+                .files
+                .entry(original)
+                .and_modify(|file| change(file.make_mut()));
+            split_delta(&base, &changed)
+        };
+        let reindexed = change(|file| file.index_version += 1).unwrap();
+        assert_eq!(2, reindexed.files.len());
+        assert_eq!(1, reindexed.files[&original].index_version);
+        assert!(matches!(
+            change(|file| file.level += 1),
+            Err(Error::InconsistentFile { file_id, .. }) if file_id == original
+        ));
+
+        let altered: [fn(&mut RegionManifest); 4] = [
+            |manifest| Arc::make_mut(&mut manifest.metadata).schema_version += 1,
+            |manifest| manifest.sst_format = FormatType::Narthex,
+            |manifest| manifest.append_mode = Some(true),
+            |manifest| manifest.truncated_entry_id = Some(1),
+        ];
+        for alter in altered {
+            let mut changed = current.clone();
+            alter(Arc::make_mut(&mut changed));
+            assert!(matches!(
+                split_delta(&base, &changed),
+                Err(Error::InvalidRequest { .. })
+            ));
+        }
+        // Removing one file and adding another keeps the number of files.
+        Arc::make_mut(&mut current).files.remove(&original);
+        assert!(matches!(
+            split_delta(&base, &current),
+            Err(Error::InvalidRequest { .. })
+        ));
+    }
+
+    #[test]
+    fn test_ensure_split_source() {
+        let source = create_manifest(RegionId::new(1, 0), 1, None, 1, 1);
+        ensure_split_source(&source).unwrap();
+        let unsupported: [fn(&mut RegionManifest); 3] = [
+            |manifest| manifest.sst_format = FormatType::Narthex,
+            |manifest| manifest.series_indexes = manifest.files.clone(),
+            |manifest| manifest.pending_tails = vec![crate::test_util::tail(1, 0, 1)],
+        ];
+        for change in unsupported {
+            let mut source = source.clone();
+            change(&mut source);
+            assert!(matches!(
+                ensure_split_source(&source),
+                Err(Error::InvalidRequest { .. })
+            ));
+        }
     }
 
     #[test]
@@ -832,6 +1018,7 @@ mod tests {
         manifest.truncated_entry_id = Some(50);
         manifest.compaction_time_window = Some(Duration::from_secs(3600));
         manifest.committed_sequence = Some(205);
+        manifest.owner = crate::test_util::owner_edit().owner;
         manifest
             .removed_files
             .add_removed_files(vec![RemovedFile::Narthex(FileId::default())], 123);
@@ -902,7 +1089,16 @@ mod tests {
                 Err(Error::StagingPartitionExprMismatch { .. })
             ));
         }
+        // A full manifest staged for the target may hold an owner, which the import leaves out.
+        let mut full = expected[&child].clone();
+        full.owner = source_manifest.owner;
+        let full = RemapStagingBlob::decode_staged("full", &serde_json::to_vec(&full).unwrap())
+            .unwrap()
+            .into_region_edit(child, &expr)
+            .unwrap();
+        assert_eq!(full.owner, None);
         let imported = shared.into_region_edit(child, &expr).unwrap();
+        assert_eq!(imported.owner, None);
         assert_eq!(imported.files_to_add.len(), source_manifest.files.len());
         assert_eq!(
             imported.series_indexes_to_add.len(),
@@ -916,6 +1112,7 @@ mod tests {
             let actual = RegionManifest::decode(&blob.to_vec()).unwrap();
             let expected = &expected[&id];
             assert_eq!(expected, &actual);
+            assert_eq!(actual.owner, None);
             // RegionManifest's PartialEq ignores these fields.
             assert_eq!(expected.sst_format, actual.sst_format);
             assert_eq!(expected.append_mode, actual.append_mode);

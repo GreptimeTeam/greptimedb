@@ -30,6 +30,7 @@ use auth::{
     PermissionChecker, PermissionCheckerRef, PermissionReq, PermissionResp, PermissionTableTarget,
     PermissionTableTargets,
 };
+use common_error::GREPTIME_DB_HEADER_ERROR_CODE;
 use common_error::ext::BoxedError;
 use common_grpc::flight::do_put::DoPutResponse;
 use common_meta::rpc::ddl::TriggerReason;
@@ -45,7 +46,8 @@ use servers_api::http::prom_store::PHYSICAL_TABLE_PARAM;
 use servers_api::interceptor::{GrpcQueryInterceptor, GrpcQueryInterceptorRef};
 use servers_api::query_handler::grpc::GrpcQueryHandler;
 use session::context::QueryContextRef;
-use snafu::{OptionExt, ResultExt, ensure};
+use session::hints::PROMQL_SERIES_FRAME;
+use snafu::{IntoError, OptionExt, ResultExt, ensure};
 use table::TableRef;
 use table::table::adapter::DfTableProviderAdapter;
 use table::table_name::TableName;
@@ -203,8 +205,12 @@ impl GrpcQueryHandler for Instance {
                                 lookback: promql.lookback,
                                 alias: None,
                             };
+                            let mut prom_ctx = ctx.clone();
+                            if ctx.extension(PROMQL_SERIES_FRAME) == Some("v1") {
+                                Arc::make_mut(&mut prom_ctx).request_promql_series_frame();
+                            }
                             let mut result =
-                                self.do_promql_query_inner(&prom_query, ctx.clone()).await;
+                                self.do_promql_query_inner(&prom_query, prom_ctx).await;
                             ensure!(
                                 result.len() == 1,
                                 NotSupportedSnafu {
@@ -471,8 +477,11 @@ impl Instance {
             // Process each request in the stream
             while let Some(request_result) = stream.next().await {
                 let request = request_result.map_err(|e| {
-                    let error_msg = format!("Stream error: {:?}", e);
-                    IncompleteGrpcRequestSnafu { err_msg: error_msg }.build()
+                    if e.metadata().contains_key(GREPTIME_DB_HEADER_ERROR_CODE) {
+                        ExternalSnafu.into_error(BoxedError::new(client::Error::from(e)))
+                    } else {
+                        IncompleteGrpcRequestSnafu { err_msg: format!("Stream error: {e:?}") }.build()
+                    }
                 })?;
 
                 // Resolve table and check permissions on first RecordBatch (after schema is received)
@@ -548,17 +557,23 @@ impl Instance {
 
                 let request_id = request.request_id;
                 let start = Instant::now();
-                let rows = inserter
-                    .handle_bulk_insert(
-                        table_ref.clone().unwrap(),
-                        request.flight_data,
-                        request.record_batch,
-                        request.schema_bytes,
-                        ctx.skip_wal(),
-                        ctx.channel(),
-                    )
-                    .await
-                    .context(TableOperationSnafu)?;
+                let rows = {
+                    // Owning the request in this block releases its memory guard once the
+                    // insert finishes. Otherwise the guard lives across the `yield` until the
+                    // consumer polls again, which a client that reads responses late delays.
+                    let request = request;
+                    inserter
+                        .handle_bulk_insert(
+                            table_ref.clone().unwrap(),
+                            request.flight_data,
+                            request.record_batch,
+                            request.schema_bytes,
+                            ctx.skip_wal(),
+                            ctx.channel(),
+                        )
+                        .await
+                        .context(TableOperationSnafu)?
+                };
                 let elapsed_secs = start.elapsed().as_secs_f64();
                 yield DoPutResponse::new(request_id, rows, elapsed_secs);
             }

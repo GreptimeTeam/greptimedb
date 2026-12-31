@@ -95,5 +95,6 @@ reqwest.workspace = true
 serde_json.workspace = true
 servers.workspace = true
 strfmt = "0.2"
+table = { workspace = true, features = ["testing"] }
 temp-env.workspace = true
 tower.workspace = true

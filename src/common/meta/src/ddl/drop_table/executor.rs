@@ -384,9 +384,13 @@ impl DropTableExecutor {
             error!(err; "Failed to close follower regions on datanodes, table_id: {}", table_id);
         }
 
-        // Deletes the leader region from registry.
-        let region_ids = operating_leader_regions(region_routes);
-        leader_region_registry.batch_delete(region_ids.into_iter().map(|(region_id, _)| region_id));
+        // Deletes the dropped leader regions from registry. The routes of a logical table name the
+        // regions of its physical table, which are not dropped.
+        let region_ids = operating_leader_regions(region_routes)
+            .into_iter()
+            .map(|(region_id, _)| region_id)
+            .filter(|region_id| region_id.table_id() == table_id);
+        leader_region_registry.batch_delete(region_ids);
 
         Ok(())
     }

@@ -14,7 +14,6 @@
 
 use std::{fmt, mem};
 
-use snafu::ensure;
 use tokio::sync::{OwnedSemaphorePermit, TryAcquireError};
 
 use crate::error::{MemoryAcquireTimeoutSnafu, MemoryLimitExceededSnafu, Result};
@@ -83,6 +82,33 @@ impl<M: MemoryMetrics> MemoryGuard<M> {
         }
     }
 
+    /// Transfer a grant to an independently owned guard without releasing it to waiters.
+    /// Limited quotas round up to whole permits, just as acquisition does.
+    /// Returns `None` without changing the guard if the grant is insufficient.
+    pub fn split_off(&mut self, bytes: u64) -> Option<Self> {
+        if bytes > self.granted_bytes() {
+            return None;
+        }
+        let state = match &mut self.state {
+            GuardState::Limited { quota, permit } => GuardState::Limited {
+                quota: quota.clone(),
+                permit: permit.split(quota.bytes_to_permits(bytes) as usize)?,
+            },
+            GuardState::Unlimited {
+                quota,
+                granted_bytes,
+            } => {
+                *granted_bytes -= bytes;
+                GuardState::Unlimited {
+                    quota: quota.clone(),
+                    granted_bytes: bytes,
+                }
+            }
+            GuardState::Released => return None,
+        };
+        Some(Self { state })
+    }
+
     /// Acquires additional memory, waiting if necessary until enough is available.
     ///
     /// On success, merges the new memory into this guard.
@@ -112,13 +138,9 @@ impl<M: MemoryMetrics> MemoryGuard<M> {
                 let additional_permits = quota.bytes_to_permits(bytes);
                 let current_permits = permit.num_permits() as u32;
 
-                ensure!(
-                    current_permits.saturating_add(additional_permits) <= quota.limit_permits,
-                    MemoryLimitExceededSnafu {
-                        requested_bytes: bytes,
-                        limit_bytes: quota.permits_to_bytes(quota.limit_permits)
-                    }
-                );
+                if current_permits.saturating_add(additional_permits) > quota.limit_permits {
+                    return Err(quota.reject_over_limit(bytes));
+                }
 
                 let additional_permit = quota.acquire_permits(additional_permits).await?;
 
@@ -192,11 +214,17 @@ impl<M: MemoryMetrics> MemoryGuard<M> {
                 match tokio::time::timeout(timeout, self.acquire_additional(bytes)).await {
                     Ok(Ok(())) => Ok(()),
                     Ok(Err(e)) => Err(e),
-                    Err(_elapsed) => MemoryAcquireTimeoutSnafu {
-                        requested_bytes: bytes,
-                        waited: timeout,
+                    Err(_elapsed) => {
+                        // Unlimited quotas never wait.
+                        if let GuardState::Limited { quota, .. } = &self.state {
+                            quota.metrics.inc_exhausted("acquire_timeout");
+                        }
+                        MemoryAcquireTimeoutSnafu {
+                            requested_bytes: bytes,
+                            waited: timeout,
+                        }
+                        .fail()
                     }
-                    .fail(),
                 }
             }
             OnExhaustedPolicy::Fail => {

@@ -44,8 +44,8 @@ use store_api::region_request::{
     RegionCompactRequest, RegionFlushRequest, RegionOpenRequest, RegionPutRequest, RegionRequest,
     ReplayCheckpoint, SetRegionOption, UnsetRegionOption,
 };
-use store_api::storage::{RegionId, ScanRequest, consts};
-use tokio::sync::Notify;
+use store_api::storage::{FileId, RegionId, ScanRequest, consts};
+use tokio::sync::{Notify, Semaphore, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::access_layer::AccessLayerRef;
@@ -57,6 +57,7 @@ use crate::engine::region_hook::{RegionGcInfo, RegionHook, RegionHookRef, SstFil
 use crate::error::Error;
 use crate::manifest::action::RegionMetaActionList;
 use crate::memtable::RangesOptions;
+use crate::region::WriteGuardRegistry;
 use crate::series_index::format::{SamplesFormatReader, SamplesReadRequest};
 use crate::series_index::samples::reader::SamplesReader;
 use crate::test_util::sst_util::new_sparse_primary_key;
@@ -218,7 +219,7 @@ async fn direct_narthex_flush_manifest_failure(
         &region.access_layer.build_region_dir(id),
         file_id,
     );
-    let before = region.manifest_ctx.manifest().await;
+    let before = region.region_ctx.manifest().await;
     armed.store(true, Ordering::SeqCst);
     let result = engine
         .handle_request(id, RegionRequest::Flush(RegionFlushRequest::default()))
@@ -226,7 +227,7 @@ async fn direct_narthex_flush_manifest_failure(
     assert!(!armed.load(Ordering::SeqCst));
     let landed = matches!(failure, ManifestWriteFailure::AfterWrite);
     assert!(result.is_err());
-    let after = region.manifest_ctx.manifest().await;
+    let after = region.region_ctx.manifest().await;
     assert_eq!(after.manifest_version, before.manifest_version);
     assert!(after.series_indexes.is_empty());
     assert_eq!(before.flushed_entry_id, after.flushed_entry_id);
@@ -910,7 +911,7 @@ async fn test_ingested_parquet_bytes() {
             let manifest = engine
                 .get_region(region_id)
                 .unwrap()
-                .manifest_ctx
+                .region_ctx
                 .manifest()
                 .await;
             let parquet_bytes: u64 = manifest.files.values().map(|file| file.file_size).sum();
@@ -925,7 +926,7 @@ async fn test_ingested_parquet_bytes() {
         let file = engine
             .get_region(region_id)
             .unwrap()
-            .manifest_ctx
+            .region_ctx
             .manifest()
             .await
             .files
@@ -2373,7 +2374,7 @@ async fn test_topic_latest_entry_id_of_promoted_follower(factory: Option<LogStor
     flush_region(&engine, region_id, None).await;
     let leader = engine.get_region(region_id).unwrap();
     let flushed_entry_id = leader.version().flushed_entry_id;
-    let manifest_version = leader.manifest_ctx.manifest_version().await;
+    let manifest_version = leader.region_ctx.manifest_version().await;
     follower_engine
         .sync_region(
             region_id,
@@ -2434,6 +2435,12 @@ async fn wait_flush_begin(listener: &AlterFlushListener, flush: &mut JoinHandle<
     }
 }
 
+type SstWriteGate = (
+    oneshot::Sender<Vec<FileId>>,
+    WriteGuardRegistry,
+    Arc<Semaphore>,
+);
+
 #[derive(Debug)]
 pub(super) struct MockRegionHook {
     pub(super) sst_written_count: AtomicUsize,
@@ -2448,6 +2455,7 @@ pub(super) struct MockRegionHook {
     /// When set, `on_region_gc` returns `Err` (after recording the call), to
     /// exercise the callers' retry/propagation behavior.
     pub(super) gc_should_fail: AtomicBool,
+    sst_write_gate: std::sync::Mutex<Option<SstWriteGate>>,
     notify: Notify,
     dropped_notify: Notify,
     files_removed_notify: Notify,
@@ -2466,10 +2474,21 @@ impl MockRegionHook {
             last_gc_is_region_dropped: AtomicBool::new(false),
             last_gc_full_file_listing: AtomicBool::new(false),
             gc_should_fail: AtomicBool::new(false),
+            sst_write_gate: std::sync::Mutex::new(None),
             notify: Notify::new(),
             dropped_notify: Notify::new(),
             files_removed_notify: Notify::new(),
         }
+    }
+
+    pub(super) fn gate_next_sst_write(
+        &self,
+        registry: WriteGuardRegistry,
+        release: Arc<Semaphore>,
+    ) -> oneshot::Receiver<Vec<FileId>> {
+        let (sender, receiver) = oneshot::channel();
+        *self.sst_write_gate.lock().unwrap() = Some((sender, registry, release));
+        receiver
     }
 
     async fn wait_for_manifest_update(&self) {
@@ -2497,6 +2516,16 @@ impl RegionHook for MockRegionHook {
     ) {
         self.sst_written_count
             .fetch_add(files.len(), Ordering::Relaxed);
+        let gate = self.sst_write_gate.lock().unwrap().take();
+        if let Some((sender, registry, release)) = gate {
+            let file_ids: Vec<FileId> = files.iter().map(|file| file.file_meta.file_id).collect();
+            assert!(
+                file_ids.iter().all(|id| registry.is_registered(*id)),
+                "every actual output must remain protected before its manifest commit"
+            );
+            sender.send(file_ids).unwrap();
+            release.acquire().await.unwrap().forget();
+        }
         common_telemetry::info!(
             "MockRegionHook::on_sst_files_written: region={}, files={}",
             region_id,
@@ -2896,7 +2925,7 @@ async fn test_bulk_encoded_flush_proves_row_sequences() {
     let manifest = engine
         .get_region(region_id)
         .unwrap()
-        .manifest_ctx
+        .region_ctx
         .manifest()
         .await;
     assert_eq!(
@@ -3224,5 +3253,288 @@ async fn test_flush_bounds_row_group_bytes_of_wide_rows() {
         );
         // A row group holds up to 32 rows of 4 MiB.
         assert!(meta.max_row_group_decoded_size >= 4 << 20, "{meta:?}");
+    }
+}
+
+#[rstest]
+#[case::primary_key(false, false)]
+#[case::flat_unordered_bulk(true, false)]
+#[case::flat_encoded_bulk(true, true)]
+#[tokio::test]
+async fn test_flush_manifest_time_range_covers_delete_tombstones(
+    #[case] flat_format: bool,
+    #[case] encode_bulk_parts: bool,
+) {
+    use common_time::Timestamp;
+    use store_api::storage::FileId;
+
+    use crate::test_util::batch_util::sort_batches_and_print;
+
+    // Reaches BulkMemtable's 1,024-row unordered threshold so each batch forms a regular part.
+    const BULK_REGULAR_PART_ROWS: usize = 1024;
+
+    async fn assert_flushed_sst_time_range(
+        engine: &MitoEngine,
+        region_id: RegionId,
+        expected_ranges: &mut HashMap<FileId, (Timestamp, Timestamp)>,
+        expected_range: (Timestamp, Timestamp),
+    ) {
+        let region = engine.get_region(region_id).unwrap();
+        let version_files: HashMap<FileId, (Timestamp, Timestamp)> = region
+            .version()
+            .ssts
+            .levels()
+            .iter()
+            .flat_map(|level| level.files.values())
+            .map(|file| {
+                let meta = file.meta_ref();
+                (meta.file_id, meta.time_range)
+            })
+            .collect();
+        let new_ids: Vec<FileId> = version_files
+            .keys()
+            .copied()
+            .filter(|id| !expected_ranges.contains_key(id))
+            .collect();
+        assert_eq!(new_ids.len(), 1, "expected one newly flushed SST");
+        let file_id = new_ids[0];
+
+        let manifest = region.region_ctx.manifest().await;
+        let entries: HashMap<String, (Timestamp, Timestamp)> = engine
+            .all_ssts_from_manifest()
+            .await
+            .into_iter()
+            .filter(|entry| entry.region_id == region_id)
+            .map(|entry| (entry.file_id, (entry.min_ts, entry.max_ts)))
+            .collect();
+
+        assert_eq!(version_files[&file_id], expected_range);
+        assert_eq!(manifest.files[&file_id].time_range, expected_range);
+        assert_eq!(entries[&file_id.to_string()], expected_range);
+        expected_ranges.insert(file_id, expected_range);
+    }
+
+    fn compact_and_assert_encoded(engine: &MitoEngine, region_id: RegionId) {
+        compact_bulk_memtables(engine, region_id);
+        let version = engine.get_region(region_id).unwrap().version();
+        let (total_ranges, encoded_ranges) = version.memtables.list_memtables().into_iter().fold(
+            (0usize, 0usize),
+            |(total, encoded), mem| {
+                let mem_ranges = mem.ranges(None, RangesOptions::for_flush()).unwrap();
+                let mem_total = mem_ranges.ranges.len();
+                let mem_encoded = mem_ranges
+                    .ranges
+                    .values()
+                    .filter(|range| range.encoded().is_some())
+                    .count();
+                (total + mem_total, encoded + mem_encoded)
+            },
+        );
+        assert!(
+            encoded_ranges > 0 && encoded_ranges == total_ranges,
+            "expected bulk compaction to produce only encoded parts, got {encoded_ranges}/{total_ranges}"
+        );
+    }
+
+    fn pad_put_rows(prefix: &str, count: usize, ts_sec: usize) -> Vec<api::v1::Row> {
+        (0..count)
+            .flat_map(|i| build_rows_for_key(&format!("{prefix}_{i}"), ts_sec, ts_sec + 1, 0))
+            .collect()
+    }
+
+    fn pad_delete_rows(prefix: &str, count: usize, ts_sec: usize) -> Vec<api::v1::Row> {
+        (0..count)
+            .flat_map(|i| build_delete_rows_for_key(&format!("{prefix}_{i}"), ts_sec, ts_sec + 1))
+            .collect()
+    }
+
+    let mut env = TestEnv::new().await;
+    let config = MitoConfig {
+        default_flat_format: flat_format,
+        min_compaction_interval: Duration::from_secs(3600),
+        ..Default::default()
+    };
+    let engine = env.create_engine(config.clone()).await;
+
+    let region_id = RegionId::new(1, 1);
+    let mut builder = CreateRequestBuilder::new();
+    if encode_bulk_parts {
+        builder = builder
+            .insert_option("memtable.type", "bulk")
+            .insert_option("memtable.bulk.merge_threshold", "2")
+            .insert_option("memtable.bulk.encode_row_threshold", "1");
+    }
+    let request = builder.build();
+    let put_schema = rows_schema(&request);
+    let delete_schema = delete_rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request.clone()))
+        .await
+        .unwrap();
+
+    let ts = |secs: i64| Timestamp::new_millisecond(secs * 1000);
+    let mut expected_ranges = HashMap::new();
+
+    // Seed an older SST with rows that later tombstones will delete.
+    let mut seed_rows = build_rows_for_key("k", 2, 3, 2);
+    seed_rows.extend(build_rows_for_key("k", 5, 6, 5));
+    seed_rows.extend(build_rows_for_key("k", 20, 21, 20));
+    put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: put_schema.clone(),
+            rows: seed_rows,
+        },
+    )
+    .await;
+    flush_region(&engine, region_id, None).await;
+    assert_flushed_sst_time_range(&engine, region_id, &mut expected_ranges, (ts(2), ts(20))).await;
+
+    // Mixed memtable: puts at 10s..11s + earlier delete tombstone at 2s.
+    let mut earlier_puts = build_rows_for_key("k", 10, 12, 10);
+    let mut earlier_deletes = build_delete_rows_for_key("k", 2, 3);
+    if encode_bulk_parts {
+        let pad_count = BULK_REGULAR_PART_ROWS - earlier_puts.len();
+        earlier_puts.extend(pad_put_rows("pad_early", pad_count, 10));
+        earlier_deletes.extend(pad_delete_rows("pad_early", pad_count, 10));
+        earlier_deletes.extend(build_delete_rows_for_key("pad_early_extra", 10, 11));
+    }
+    put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: put_schema.clone(),
+            rows: earlier_puts,
+        },
+    )
+    .await;
+    delete_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: delete_schema.clone(),
+            rows: earlier_deletes,
+        },
+    )
+    .await;
+    if encode_bulk_parts {
+        compact_and_assert_encoded(&engine, region_id);
+    }
+    flush_region(&engine, region_id, None).await;
+    assert_flushed_sst_time_range(&engine, region_id, &mut expected_ranges, (ts(2), ts(11))).await;
+
+    // Mixed memtable: puts at 12s..13s + later delete tombstone at 20s.
+    let mut later_puts = build_rows_for_key("k", 12, 14, 12);
+    let mut later_deletes = build_delete_rows_for_key("k", 20, 21);
+    if encode_bulk_parts {
+        let pad_count = BULK_REGULAR_PART_ROWS - later_puts.len();
+        later_puts.extend(pad_put_rows("pad_late", pad_count, 12));
+        later_deletes.extend(pad_delete_rows("pad_late", pad_count, 12));
+        later_deletes.extend(build_delete_rows_for_key("pad_late_extra", 12, 13));
+    }
+    put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: put_schema.clone(),
+            rows: later_puts,
+        },
+    )
+    .await;
+    delete_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: delete_schema.clone(),
+            rows: later_deletes,
+        },
+    )
+    .await;
+    if encode_bulk_parts {
+        compact_and_assert_encoded(&engine, region_id);
+    }
+    flush_region(&engine, region_id, None).await;
+    assert_flushed_sst_time_range(&engine, region_id, &mut expected_ranges, (ts(12), ts(20))).await;
+
+    // Tombstone-only memtable deleting a row already flushed in the seed SST.
+    let mut delete_only_part1 = build_delete_rows_for_key("k", 5, 6);
+    if encode_bulk_parts {
+        delete_only_part1.extend(pad_delete_rows(
+            "pad_del_a",
+            BULK_REGULAR_PART_ROWS - delete_only_part1.len(),
+            5,
+        ));
+    }
+    delete_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: delete_schema.clone(),
+            rows: delete_only_part1,
+        },
+    )
+    .await;
+    if encode_bulk_parts {
+        delete_rows(
+            &engine,
+            region_id,
+            Rows {
+                schema: delete_schema,
+                rows: pad_delete_rows("pad_del_b", BULK_REGULAR_PART_ROWS, 5),
+            },
+        )
+        .await;
+        compact_and_assert_encoded(&engine, region_id);
+    }
+    flush_region(&engine, region_id, None).await;
+    assert_flushed_sst_time_range(&engine, region_id, &mut expected_ranges, (ts(5), ts(5))).await;
+
+    let stream = engine
+        .scan_to_stream(region_id, ScanRequest::default())
+        .await
+        .unwrap();
+    let batches = RecordBatches::try_collect(stream).await.unwrap();
+    let expected = "\
++-------+---------+---------------------+
+| tag_0 | field_0 | ts                  |
++-------+---------+---------------------+
+| k     | 10.0    | 1970-01-01T00:00:10 |
+| k     | 11.0    | 1970-01-01T00:00:11 |
+| k     | 12.0    | 1970-01-01T00:00:12 |
+| k     | 13.0    | 1970-01-01T00:00:13 |
++-------+---------+---------------------+";
+    assert_eq!(expected, sort_batches_and_print(&batches, &["ts"]));
+
+    let engine = env.reopen_engine(engine, config).await;
+    reopen_region(
+        &engine,
+        region_id,
+        request.table_dir,
+        false,
+        request.options,
+    )
+    .await;
+    let after_reopen: HashMap<FileId, (Timestamp, Timestamp)> = engine
+        .get_region(region_id)
+        .unwrap()
+        .region_ctx
+        .manifest()
+        .await
+        .files
+        .iter()
+        .map(|(id, meta)| (*id, meta.time_range))
+        .collect();
+    assert_eq!(expected_ranges, after_reopen);
+    let reopened_entries: HashMap<String, (Timestamp, Timestamp)> = engine
+        .all_ssts_from_manifest()
+        .await
+        .into_iter()
+        .filter(|entry| entry.region_id == region_id)
+        .map(|entry| (entry.file_id, (entry.min_ts, entry.max_ts)))
+        .collect();
+    assert_eq!(reopened_entries.len(), expected_ranges.len());
+    for (file_id, time_range) in &expected_ranges {
+        assert_eq!(reopened_entries[&file_id.to_string()], *time_range);
     }
 }

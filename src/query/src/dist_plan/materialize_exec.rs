@@ -639,11 +639,11 @@ fn find_materialize_exec(plan: &Arc<dyn ExecutionPlan>) -> Option<Arc<Materializ
 }
 
 /// The occurrence-id column of a batch of the remote join output at `id_index`.
-fn preserved_build_ids<'a>(
-    batch: &'a RecordBatch,
+fn preserved_build_ids(
+    batch: &RecordBatch,
     id_index: usize,
     expected_columns: usize,
-) -> Result<&'a UInt64Array> {
+) -> Result<&UInt64Array> {
     if batch.num_columns() != expected_columns || id_index >= expected_columns {
         return Err(DataFusionError::Internal(format!(
             "PreservedBuildJoinExec expects {expected_columns} columns with the occurrence id at \

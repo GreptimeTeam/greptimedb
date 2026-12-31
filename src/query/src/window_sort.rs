@@ -454,7 +454,8 @@ impl WindowedSortStream {
             let mut last_remaining = None;
             let mut run_iter = runs_with_batch.into_iter();
             loop {
-                let Some((sorted_rb, run_info)) = last_remaining.take().or(run_iter.next()) else {
+                let Some((sorted_rb, run_info)) = last_remaining.take().or_else(|| run_iter.next())
+                else {
                     break;
                 };
                 if sorted_rb.num_rows() == 0 {
@@ -1278,16 +1279,13 @@ fn get_timestamp_from_idx(
 
 #[cfg(test)]
 mod test {
-    use std::io::Write;
     use std::sync::Arc;
 
     use arrow::array::{ArrayRef, TimestampMillisecondArray};
     use arrow::compute::concat_batches;
-    use arrow::json::ArrayWriter;
     use arrow_schema::{Field, Schema, TimeUnit};
     use futures::StreamExt;
     use pretty_assertions::assert_eq;
-    use serde_json::json;
 
     use super::*;
     use crate::test_util::{MockInputExec, new_ts_array};
@@ -1319,6 +1317,7 @@ mod test {
                 end: Timestamp::new_millisecond(end),
                 num_rows,
                 identifier: id,
+                num_rows_unknown: false,
             }
         }
 
@@ -1530,6 +1529,7 @@ mod test {
             end: Timestamp::new_nanosecond(1_000_001),
             num_rows: 1,
             identifier: 0,
+            num_rows_unknown: false,
         };
 
         let projected = project_partition_range_for_sort(
@@ -1999,18 +1999,15 @@ mod test {
 
     #[test]
     fn test_split_overlap_range() {
+        use helpers::partition_range;
+
         let testcases = vec![
             // simple one range
             (
-                vec![PartitionRange {
-                    start: Timestamp::new_second(1),
-                    end: Timestamp::new_second(2),
-                    num_rows: 2,
-                    identifier: 0,
-                }],
+                vec![partition_range(1, 2, 2, 0)],
                 BTreeMap::from_iter(
                     vec![(
-                        (Timestamp::new_second(1), Timestamp::new_second(2)),
+                        (Timestamp::new_millisecond(1), Timestamp::new_millisecond(2)),
                         vec![0],
                     )]
                     .into_iter(),
@@ -2018,55 +2015,29 @@ mod test {
             ),
             // two overlapping range
             (
-                vec![
-                    PartitionRange {
-                        start: Timestamp::new_second(1),
-                        end: Timestamp::new_second(2),
-                        num_rows: 2,
-                        identifier: 0,
-                    },
-                    PartitionRange {
-                        start: Timestamp::new_second(1),
-                        end: Timestamp::new_second(2),
-                        num_rows: 2,
-                        identifier: 1,
-                    },
-                ],
+                vec![partition_range(1, 2, 2, 0), partition_range(1, 2, 2, 1)],
                 BTreeMap::from_iter(
                     vec![(
-                        (Timestamp::new_second(1), Timestamp::new_second(2)),
+                        (Timestamp::new_millisecond(1), Timestamp::new_millisecond(2)),
                         vec![0, 1],
                     )]
                     .into_iter(),
                 ),
             ),
             (
-                vec![
-                    PartitionRange {
-                        start: Timestamp::new_second(1),
-                        end: Timestamp::new_second(3),
-                        num_rows: 2,
-                        identifier: 0,
-                    },
-                    PartitionRange {
-                        start: Timestamp::new_second(2),
-                        end: Timestamp::new_second(4),
-                        num_rows: 2,
-                        identifier: 1,
-                    },
-                ],
+                vec![partition_range(1, 3, 2, 0), partition_range(2, 4, 2, 1)],
                 BTreeMap::from_iter(
                     vec![
                         (
-                            (Timestamp::new_second(1), Timestamp::new_second(2)),
+                            (Timestamp::new_millisecond(1), Timestamp::new_millisecond(2)),
                             vec![0],
                         ),
                         (
-                            (Timestamp::new_second(2), Timestamp::new_second(3)),
+                            (Timestamp::new_millisecond(2), Timestamp::new_millisecond(3)),
                             vec![0, 1],
                         ),
                         (
-                            (Timestamp::new_second(3), Timestamp::new_second(4)),
+                            (Timestamp::new_millisecond(3), Timestamp::new_millisecond(4)),
                             vec![1],
                         ),
                     ]
@@ -2076,37 +2047,22 @@ mod test {
             // three or more overlapping range
             (
                 vec![
-                    PartitionRange {
-                        start: Timestamp::new_second(1),
-                        end: Timestamp::new_second(3),
-                        num_rows: 2,
-                        identifier: 0,
-                    },
-                    PartitionRange {
-                        start: Timestamp::new_second(2),
-                        end: Timestamp::new_second(4),
-                        num_rows: 2,
-                        identifier: 1,
-                    },
-                    PartitionRange {
-                        start: Timestamp::new_second(1),
-                        end: Timestamp::new_second(4),
-                        num_rows: 2,
-                        identifier: 2,
-                    },
+                    partition_range(1, 3, 2, 0),
+                    partition_range(2, 4, 2, 1),
+                    partition_range(1, 4, 2, 2),
                 ],
                 BTreeMap::from_iter(
                     vec![
                         (
-                            (Timestamp::new_second(1), Timestamp::new_second(2)),
+                            (Timestamp::new_millisecond(1), Timestamp::new_millisecond(2)),
                             vec![0, 2],
                         ),
                         (
-                            (Timestamp::new_second(2), Timestamp::new_second(3)),
+                            (Timestamp::new_millisecond(2), Timestamp::new_millisecond(3)),
                             vec![0, 1, 2],
                         ),
                         (
-                            (Timestamp::new_second(3), Timestamp::new_second(4)),
+                            (Timestamp::new_millisecond(3), Timestamp::new_millisecond(4)),
                             vec![1, 2],
                         ),
                     ]
@@ -2115,37 +2071,22 @@ mod test {
             ),
             (
                 vec![
-                    PartitionRange {
-                        start: Timestamp::new_second(1),
-                        end: Timestamp::new_second(3),
-                        num_rows: 2,
-                        identifier: 0,
-                    },
-                    PartitionRange {
-                        start: Timestamp::new_second(1),
-                        end: Timestamp::new_second(4),
-                        num_rows: 2,
-                        identifier: 1,
-                    },
-                    PartitionRange {
-                        start: Timestamp::new_second(2),
-                        end: Timestamp::new_second(4),
-                        num_rows: 2,
-                        identifier: 2,
-                    },
+                    partition_range(1, 3, 2, 0),
+                    partition_range(1, 4, 2, 1),
+                    partition_range(2, 4, 2, 2),
                 ],
                 BTreeMap::from_iter(
                     vec![
                         (
-                            (Timestamp::new_second(1), Timestamp::new_second(2)),
+                            (Timestamp::new_millisecond(1), Timestamp::new_millisecond(2)),
                             vec![0, 1],
                         ),
                         (
-                            (Timestamp::new_second(2), Timestamp::new_second(3)),
+                            (Timestamp::new_millisecond(2), Timestamp::new_millisecond(3)),
                             vec![0, 1, 2],
                         ),
                         (
-                            (Timestamp::new_second(3), Timestamp::new_second(4)),
+                            (Timestamp::new_millisecond(3), Timestamp::new_millisecond(4)),
                             vec![1, 2],
                         ),
                     ]
@@ -2376,7 +2317,7 @@ mod test {
                     start: Timestamp::new_millisecond(2),
                     end: Timestamp::new_millisecond(4),
                 },
-                Ok((1, 2)),
+                (1, 2),
             ),
             (
                 Arc::new(TimestampMillisecondArray::from_iter_values([
@@ -2387,7 +2328,7 @@ mod test {
                     start: Timestamp::new_millisecond(-1),
                     end: Timestamp::new_millisecond(4),
                 },
-                Ok((1, 5)),
+                (1, 5),
             ),
             (
                 Arc::new(TimestampMillisecondArray::from_iter_values([1, 3, 4, 6])) as ArrayRef,
@@ -2396,7 +2337,7 @@ mod test {
                     start: Timestamp::new_millisecond(2),
                     end: Timestamp::new_millisecond(5),
                 },
-                Ok((1, 2)),
+                (1, 2),
             ),
             (
                 Arc::new(TimestampMillisecondArray::from_iter_values([1, 2, 3, 4, 6])) as ArrayRef,
@@ -2405,7 +2346,7 @@ mod test {
                     start: Timestamp::new_millisecond(2),
                     end: Timestamp::new_millisecond(5),
                 },
-                Ok((1, 3)),
+                (1, 3),
             ),
             (
                 Arc::new(TimestampMillisecondArray::from_iter_values([1, 3, 4, 5, 6])) as ArrayRef,
@@ -2414,7 +2355,7 @@ mod test {
                     start: Timestamp::new_millisecond(2),
                     end: Timestamp::new_millisecond(5),
                 },
-                Ok((1, 2)),
+                (1, 2),
             ),
             (
                 Arc::new(TimestampMillisecondArray::from_iter_values([1, 2, 3, 4, 5])) as ArrayRef,
@@ -2423,7 +2364,7 @@ mod test {
                     start: Timestamp::new_millisecond(6),
                     end: Timestamp::new_millisecond(7),
                 },
-                Ok((5, 0)),
+                (5, 0),
             ),
             // descending off by one cases
             (
@@ -2433,7 +2374,7 @@ mod test {
                     end: Timestamp::new_millisecond(4),
                     start: Timestamp::new_millisecond(1),
                 },
-                Ok((1, 3)),
+                (1, 3),
             ),
             (
                 Arc::new(TimestampMillisecondArray::from_iter_values([
@@ -2444,7 +2385,7 @@ mod test {
                     end: Timestamp::new_millisecond(4),
                     start: Timestamp::new_millisecond(1),
                 },
-                Ok((2, 3)),
+                (2, 3),
             ),
             (
                 Arc::new(TimestampMillisecondArray::from_iter_values([5, 3, 2, 0])) as ArrayRef,
@@ -2453,7 +2394,7 @@ mod test {
                     end: Timestamp::new_millisecond(4),
                     start: Timestamp::new_millisecond(1),
                 },
-                Ok((1, 2)),
+                (1, 2),
             ),
             (
                 Arc::new(TimestampMillisecondArray::from_iter_values([5, 4, 3, 2, 0])) as ArrayRef,
@@ -2462,7 +2403,7 @@ mod test {
                     end: Timestamp::new_millisecond(4),
                     start: Timestamp::new_millisecond(1),
                 },
-                Ok((2, 2)),
+                (2, 2),
             ),
             (
                 Arc::new(TimestampMillisecondArray::from_iter_values([5, 4, 3, 2, 1])) as ArrayRef,
@@ -2471,7 +2412,7 @@ mod test {
                     end: Timestamp::new_millisecond(5),
                     start: Timestamp::new_millisecond(2),
                 },
-                Ok((1, 3)),
+                (1, 3),
             ),
             (
                 Arc::new(TimestampMillisecondArray::from_iter_values([5, 4, 3, 1])) as ArrayRef,
@@ -2480,7 +2421,7 @@ mod test {
                     end: Timestamp::new_millisecond(5),
                     start: Timestamp::new_millisecond(2),
                 },
-                Ok((1, 2)),
+                (1, 2),
             ),
             (
                 Arc::new(TimestampMillisecondArray::from_iter_values([6, 4, 3, 2, 1])) as ArrayRef,
@@ -2489,7 +2430,7 @@ mod test {
                     end: Timestamp::new_millisecond(5),
                     start: Timestamp::new_millisecond(2),
                 },
-                Ok((1, 3)),
+                (1, 3),
             ),
             (
                 Arc::new(TimestampMillisecondArray::from_iter_values([6, 4, 3, 1])) as ArrayRef,
@@ -2498,7 +2439,7 @@ mod test {
                     end: Timestamp::new_millisecond(5),
                     start: Timestamp::new_millisecond(2),
                 },
-                Ok((1, 2)),
+                (1, 2),
             ),
             (
                 Arc::new(TimestampMillisecondArray::from_iter_values([
@@ -2509,7 +2450,7 @@ mod test {
                     end: Timestamp::new_millisecond(5),
                     start: Timestamp::new_millisecond(2),
                 },
-                Ok((5, 0)),
+                (5, 0),
             ),
             // test off by one case
             (
@@ -2519,7 +2460,7 @@ mod test {
                     end: Timestamp::new_millisecond(4),
                     start: Timestamp::new_millisecond(3),
                 },
-                Ok((0, 1)),
+                (0, 1),
             ),
             (
                 Arc::new(TimestampMillisecondArray::from_iter_values([5, 3, 2])) as ArrayRef,
@@ -2528,7 +2469,7 @@ mod test {
                     end: Timestamp::new_millisecond(4),
                     start: Timestamp::new_millisecond(3),
                 },
-                Ok((1, 1)),
+                (1, 1),
             ),
             (
                 Arc::new(TimestampMillisecondArray::from_iter_values([5, 4, 3, 2])) as ArrayRef,
@@ -2537,7 +2478,7 @@ mod test {
                     end: Timestamp::new_millisecond(4),
                     start: Timestamp::new_millisecond(3),
                 },
-                Ok((2, 1)),
+                (2, 1),
             ),
         ];
 
@@ -2549,26 +2490,11 @@ mod test {
                     ..Default::default()
                 }),
             };
-            let ret = find_slice_from_range(&sort_column, &range);
-            match (ret, expected) {
-                (Ok(ret), Ok(expected)) => {
-                    assert_eq!(
-                        ret, expected,
-                        "sort_vals: {:?}, range: {:?}",
-                        sort_column, range
-                    )
-                }
-                (Err(err), Err(expected)) => {
-                    let expected: &str = expected;
-                    assert!(
-                        err.to_string().contains(expected),
-                        "err: {:?}, expected: {:?}",
-                        err,
-                        expected
-                    );
-                }
-                (r, e) => panic!("unexpected result: {:?}, expected: {:?}", r, e),
-            }
+            let ret = find_slice_from_range(&sort_column, &range).unwrap();
+            assert_eq!(
+                ret, expected,
+                "sort_vals: {sort_column:?}, range: {range:?}"
+            );
         }
     }
 
@@ -2881,6 +2807,7 @@ mod test {
                     end,
                     num_rows: arr.len(),
                     identifier: part_id,
+                    num_rows_unknown: false,
                 };
                 input_ranged_data.push((range, vec![arr]));
             }
@@ -2903,61 +2830,75 @@ mod test {
             let expected = test_stream.output;
             let expected_concat = concat_batches(&test_stream.schema, &expected).unwrap();
 
-            if res_concat != expected_concat {
-                {
-                    let mut f_input = std::io::stderr();
-                    f_input.write_all(b"[").unwrap();
-                    for (input_range, input_arr) in test_stream.input {
-                        let range_json = json!({
-                            "start": input_range.start.to_chrono_datetime().unwrap().to_string(),
-                            "end": input_range.end.to_chrono_datetime().unwrap().to_string(),
-                            "num_rows": input_range.num_rows,
-                            "identifier": input_range.identifier,
-                        });
-                        let buf = Vec::new();
-                        let mut input_writer = ArrayWriter::new(buf);
-                        input_writer.write(&input_arr).unwrap();
-                        input_writer.finish().unwrap();
-                        let res_str =
-                            String::from_utf8_lossy(&input_writer.into_inner()).to_string();
-                        let whole_json =
-                            format!(r#"{{"range": {}, "data": {}}},"#, range_json, res_str);
-                        f_input.write_all(whole_json.as_bytes()).unwrap();
-                    }
-                    f_input.write_all(b"]").unwrap();
-                }
-                {
-                    let mut f_res = std::io::stderr();
-                    f_res.write_all(b"[").unwrap();
-                    for batch in &res {
-                        let mut res_writer = ArrayWriter::new(f_res);
-                        res_writer.write(batch).unwrap();
-                        res_writer.finish().unwrap();
-                        f_res = res_writer.into_inner();
-                        f_res.write_all(b",").unwrap();
-                    }
-                    f_res.write_all(b"]").unwrap();
-
-                    let f_res_concat = std::io::stderr();
-                    let mut res_writer = ArrayWriter::new(f_res_concat);
-                    res_writer.write(&res_concat).unwrap();
-                    res_writer.finish().unwrap();
-
-                    let f_expected = std::io::stderr();
-                    let mut expected_writer = ArrayWriter::new(f_expected);
-                    expected_writer.write(&expected_concat).unwrap();
-                    expected_writer.finish().unwrap();
-                }
-                panic!(
-                    "case failed, case id: {0}, output and expected output to stderr",
-                    case_id
-                );
-            }
             assert_eq!(
                 res_concat, expected_concat,
                 "case failed, case id: {}, rng seed: {}",
                 case_id, rng_seed
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_windowed_sort_preserves_all_runs_in_coalesced_overlapping_batch() {
+        use datafusion_physical_expr::expressions::Column;
+        use helpers::partition_range;
+
+        let unit = TimeUnit::Millisecond;
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "ts",
+            DataType::Timestamp(unit, None),
+            false,
+        )]));
+
+        let cases = [
+            // Ascending two overlapping ranges coalesced into one batch: [1, 3] + [2, 4]
+            (
+                false,
+                vec![partition_range(1, 4, 2, 0), partition_range(2, 5, 2, 1)],
+                vec![1, 3, 2, 4],
+                vec![1, 2, 3, 4],
+            ),
+            // Descending two overlapping ranges coalesced into one batch: [4, 2] + [3, 1]
+            (
+                true,
+                vec![partition_range(2, 5, 2, 0), partition_range(1, 4, 2, 1)],
+                vec![4, 2, 3, 1],
+                vec![4, 3, 2, 1],
+            ),
+            // Ascending three overlapping runs coalesced into one batch
+            (
+                false,
+                vec![
+                    partition_range(1, 4, 2, 0),
+                    partition_range(2, 6, 2, 1),
+                    partition_range(4, 7, 2, 2),
+                ],
+                vec![1, 3, 2, 5, 4, 6],
+                vec![1, 2, 3, 4, 5, 6],
+            ),
+        ];
+
+        for (descending, ranges, input_ts, expected_ts) in cases {
+            let input_batch =
+                DfRecordBatch::try_new(schema.clone(), vec![new_ts_array(unit, input_ts)]).unwrap();
+            let mock_input = Arc::new(MockInputExec::new(vec![vec![input_batch]], schema.clone()));
+            let sort_expr = PhysicalSortExpr {
+                expr: Arc::new(Column::new("ts", 0)),
+                options: SortOptions {
+                    descending,
+                    nulls_first: false,
+                },
+            };
+            let exec = WindowedSortExec::try_new(sort_expr, vec![ranges], mock_input).unwrap();
+            let stream = exec.execute(0, Arc::new(TaskContext::default())).unwrap();
+            let batches = datafusion::physical_plan::common::collect(stream)
+                .await
+                .unwrap();
+            let combined = concat_batches(&schema, &batches).unwrap();
+            let expected =
+                DfRecordBatch::try_new(schema.clone(), vec![new_ts_array(unit, expected_ts)])
+                    .unwrap();
+            assert_eq!(combined, expected, "descending={descending}");
         }
     }
 }

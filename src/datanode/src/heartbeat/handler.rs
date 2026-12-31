@@ -17,12 +17,12 @@ use common_meta::error::{InvalidHeartbeatResponseSnafu, Result as MetaResult};
 use common_meta::heartbeat::handler::{
     HandleControl, HeartbeatResponseHandler, HeartbeatResponseHandlerContext,
 };
-use common_meta::instruction::{Instruction, InstructionReply};
+use common_meta::instruction::{Instruction, InstructionError, InstructionReply};
 use common_meta::kv_backend::KvBackendRef;
-use common_telemetry::error;
 use common_telemetry::tracing_context::FutureExt;
+use common_telemetry::{error, warn};
 use snafu::OptionExt;
-use store_api::storage::GcReport;
+use store_api::storage::RegionId;
 use strum::AsRefStr;
 
 mod apply_staging_manifest;
@@ -44,7 +44,9 @@ use crate::heartbeat::handler::downgrade_region::DowngradeRegionsHandler;
 use crate::heartbeat::handler::enter_staging::EnterStagingRegionsHandler;
 use crate::heartbeat::handler::file_ref::{GetFileRefsHandler, GetPackedFileRefsHandler};
 use crate::heartbeat::handler::flush_region::FlushRegionsHandler;
-use crate::heartbeat::handler::gc_worker::{GcRegionsHandler, PackedGcRegionsHandler};
+use crate::heartbeat::handler::gc_worker::{
+    GcRegionTracker, GcRegionsHandler, PackedGcRegionsHandler,
+};
 use crate::heartbeat::handler::metadata_compaction::MetadataCompactionHandler;
 use crate::heartbeat::handler::open_region::OpenRegionsHandler;
 use crate::heartbeat::handler::remap_manifest::RemapManifestHandler;
@@ -61,7 +63,7 @@ pub struct RegionHeartbeatResponseHandler {
     flush_tasks: TaskTracker<()>,
     metadata_compaction: MetadataCompactionHandler,
     open_region_parallelism: usize,
-    gc_tasks: TaskTracker<GcReport>,
+    gc_tasks: GcRegionTracker,
     kv_backend: KvBackendRef,
 }
 
@@ -80,18 +82,42 @@ pub struct HandlerContext {
     pub region_server: RegionServer,
     pub downgrade_tasks: TaskTracker<()>,
     pub flush_tasks: TaskTracker<()>,
-    pub gc_tasks: TaskTracker<GcReport>,
+    pub gc_tasks: GcRegionTracker,
     pub kv_backend: KvBackendRef,
 }
 
 impl HandlerContext {
+    /// Builds a negative reply only when the target is missing or cannot accept
+    /// a leader instruction. Each instruction retains its own error text.
+    fn check_region_leader<R>(
+        &self,
+        region_id: RegionId,
+        not_leader: &'static str,
+        reply: impl FnOnce(bool, Option<InstructionError>) -> R,
+    ) -> Result<(), R> {
+        match self.region_server.is_region_leader(region_id) {
+            Some(true) => Ok(()),
+            Some(false) => {
+                warn!("Region {region_id}: {not_leader}");
+                Err(reply(
+                    true,
+                    Some(InstructionError::legacy_internal_retryable(not_leader)),
+                ))
+            }
+            None => {
+                warn!("Region: {} is not found", region_id);
+                Err(reply(false, None))
+            }
+        }
+    }
+
     #[cfg(test)]
     pub fn new_for_test(region_server: RegionServer, kv_backend: KvBackendRef) -> Self {
         Self {
             region_server,
             downgrade_tasks: TaskTracker::new(),
             flush_tasks: TaskTracker::new(),
-            gc_tasks: TaskTracker::new(),
+            gc_tasks: GcRegionTracker::default(),
             kv_backend,
         }
     }
@@ -107,7 +133,7 @@ impl RegionHeartbeatResponseHandler {
             metadata_compaction: MetadataCompactionHandler::default(),
             // Default to half of the number of CPUs.
             open_region_parallelism: (num_cpus::get() / 2).max(1),
-            gc_tasks: TaskTracker::new(),
+            gc_tasks: GcRegionTracker::default(),
             kv_backend,
         }
     }
@@ -232,7 +258,11 @@ macro_rules! dispatch_instr {
                         (
                             InstructionHandlers::$handler_variant(handler),
                             Instruction::$instr_variant(instr),
-                        ) => Box::pin(handler.handle(ctx, instr)).await,
+                        ) => {
+                            let fut: futures::future::BoxFuture<'_, Option<InstructionReply>> =
+                                Box::pin(handler.handle(ctx, instr));
+                            fut.await
+                        }
                     )*
                     // Safety: must be used in pairs with `build_handler`.
                     _ => unreachable!(),
