@@ -206,6 +206,10 @@ impl RegionRequest {
                 reason: "ListMetadata request should be handled separately by RegionServer",
             }
             .fail(),
+            region_request::Body::WarmupTable(_) => UnexpectedSnafu {
+                reason: "Warmup requests must be handled separately by RegionServer",
+            }
+            .fail(),
             region_request::Body::SketchQuery(_) => UnexpectedSnafu {
                 reason: "Sketch requests must be handled separately by RegionServer",
             }
@@ -2629,6 +2633,32 @@ mod tests {
                 assert_eq!(column.semantic_type, SemanticType::Tag);
             }
         }
+    }
+
+    #[test]
+    fn test_warmup_wire() {
+        use api::v1::region::{
+            RegionRequest as PbRegionRequest, WarmupTableRequest, region_request::Body,
+        };
+        use prost::Message;
+
+        let bytes =
+            include_bytes!("../../../tests/compatibility/wire/warmup_table/warmup_table.pb")
+                .as_slice();
+        let request = PbRegionRequest::decode(bytes).unwrap();
+        let body = Body::WarmupTable(WarmupTableRequest {
+            region_ids: vec![
+                RegionId::new(1024, 1).as_u64(),
+                RegionId::new(1024, 2).as_u64(),
+            ],
+            time_range: Some(api::v1::TimeRange {
+                start: -1,
+                end: 123456789,
+            }),
+        });
+        assert_eq!(request.encode_to_vec(), bytes);
+        assert_eq!(request.body.as_ref(), Some(&body));
+        assert!(RegionRequest::try_from_request_body(body).is_err());
     }
 
     #[test]
