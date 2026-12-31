@@ -1,0 +1,35 @@
+src/catalog/src/system_schema/information_schema/columns.rs
+  s_c46c7c7f917381::t_11a0474a29c4ef 56,193,490
+src/catalog/src/system_schema/information_schema/key_column_usage.rs
+  s_c46c7c7f917381::t_16027df356f9f2 46,205,413
+src/catalog/src/system_schema/information_schema/partitions.rs
+  s_c46c7c7f917381::t_9d46ba0b4ec840 52,211,504
+src/catalog/src/system_schema/information_schema/region_peers.rs
+  s_c46c7c7f917381::t_3129c0fd07a775 51,137,336
+src/catalog/src/system_schema/information_schema/schemata.rs
+  s_c46c7c7f917381::t_b815505aba8011 44,133,280
+src/catalog/src/system_schema/information_schema/statistics.rs
+  s_c46c7c7f917381::t_292151c535db0f 63,175,503
+src/catalog/src/system_schema/information_schema/table_constraints.rs
+  s_c46c7c7f917381::t_7cf276d217b1c7 50,148,315
+src/catalog/src/system_schema/information_schema/table_semantics.rs
+  s_c46c7c7f917381::t_baebedb6efb4bb 280,465
+src/catalog/src/system_schema/utils.rs
+  s_c46c7c7f917381::t_29b0a6fcab098f 47-49,209-211,215-251,254
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "2c1f67f7bd649f51267bea7cb32dcf4fe0d684ea",
+  "prompts": {},
+  "sessions": {
+    "s_c46c7c7f917381": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2bb49-02de-79f3-a7d9-13d226c38c38",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
