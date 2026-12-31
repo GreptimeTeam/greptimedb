@@ -297,11 +297,9 @@ mod test {
     use std::time::Duration;
 
     use common_meta::key::topic_name::TopicNameKey;
-    use common_meta::key::topic_region::TopicRegionKey;
     use common_meta::leadership_notifier::LeadershipChangeListener;
     use common_wal::maybe_skip_kafka_integration_test;
     use common_wal::test_util::get_kafka_endpoints;
-    use store_api::storage::RegionId;
     use tokio::time::{sleep, timeout};
 
     use super::*;
@@ -438,45 +436,5 @@ mod test {
         .unwrap()
         .unwrap();
         assert_eq!(prunable_entry_id, expected_prunable_entry_id);
-    }
-
-    #[tokio::test]
-    async fn test_find_pruneable_entry_id_for_topic_deletes_orphan_keys() {
-        let test_env = TestEnv::new();
-        let topic = "test_topic";
-        let expected_prunable_entry_id = new_wal_prune_metadata(
-            test_env.table_metadata_manager.clone(),
-            test_env.leader_region_registry.clone(),
-            2,
-            5,
-            &[3, 10, 23, 50, 52, 82, 130],
-            topic.to_string(),
-        )
-        .await;
-        // Keys left behind by a dropped table and by a region its table no longer routes.
-        let topic_region_manager = test_env.table_metadata_manager.topic_region_manager();
-        let orphans = [RegionId::new(100, 0), RegionId::new(0, 5)];
-        for region_id in orphans {
-            topic_region_manager
-                .put(TopicRegionKey::new(region_id, topic))
-                .await
-                .unwrap();
-        }
-
-        let prunable_entry_id = find_pruneable_entry_id_for_topic(
-            &test_env.table_metadata_manager,
-            &test_env.leader_region_registry,
-            topic,
-        )
-        .await
-        .unwrap();
-        assert_eq!(prunable_entry_id, Some(expected_prunable_entry_id));
-        let regions = topic_region_manager.regions(topic).await.unwrap();
-        assert_eq!(regions.len(), 10);
-        assert!(
-            orphans
-                .iter()
-                .all(|region_id| !regions.contains_key(region_id))
-        );
     }
 }
