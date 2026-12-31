@@ -423,9 +423,10 @@ fn infer_expanded_type(
         // Explicit paths are already in the output schema and do not consume the dynamic
         // expansion budget.
         .filter(|(_, stat)| !stat.is_explicit && stat.is_leaf)
-        // Parquet cannot store empty structs, while widening an empty object to a non-empty struct
-        // loses its shape. Keep paths containing empty objects in the Variant remainder.
-        .filter(|(_, stat)| !stat.contains_empty_object)
+        // Parquet cannot store empty structs, while widening an empty object or merging array
+        // objects with different key sets loses object shape or synthesizes null fields. Keep
+        // those paths in the Variant remainder.
+        .filter(|(_, stat)| !stat.keep_in_remainder)
         // A leaf is eligible only when both itself and every object prefix have one stable
         // role and type across all observed values.
         .filter(|(path, _)| {
@@ -473,8 +474,9 @@ struct PathStats {
     expected_leaf_type: JsonNativeType,
     /// Number of compatible observations used to rank dynamic leaves.
     seen_count: usize,
-    /// Whether any observed value contains an empty object that requires lossless Variant storage.
-    contains_empty_object: bool,
+    /// Whether any observed value must stay in the lossless Variant remainder (empty object or
+    /// array containing objects with different key sets).
+    keep_in_remainder: bool,
     /// Whether the path has ever had inconsistent roles or leaf types.
     conflicts: bool,
 }
@@ -503,7 +505,7 @@ fn init_explicit_path_stats<'a>(
                 is_leaf,
                 expected_leaf_type,
                 seen_count: 0,
-                contains_empty_object: false,
+                keep_in_remainder: false,
                 conflicts: false,
             },
         );
@@ -524,30 +526,37 @@ fn count_dynamic_paths<'a>(
 
     if !path.is_empty() {
         let is_leaf = !matches!(value, JsonVariant::Object(_));
-        let contains_empty_object = is_leaf && value.contains_empty_object();
-        let conflicts = if let Some(stats) = stats.get_mut(path.as_slice()) {
-            stats.contains_empty_object |= contains_empty_object;
-            if !stats.conflicts {
-                let role_conflict = stats.is_leaf != is_leaf;
-                let type_conflict = || match (&stats.expected_leaf_type, value) {
-                    // If both objects, they are compatible.
-                    (JsonNativeType::Null | JsonNativeType::Object(_), JsonVariant::Object(_)) => {
-                        false
-                    }
-                    _ => stats.expected_leaf_type != value.native_type(),
-                };
-                if role_conflict || type_conflict() {
-                    stats.conflicts = true;
-                } else {
-                    stats.seen_count += 1;
-                }
+        if let Some(stats) = stats.get_mut(path.as_slice()) {
+            if stats.conflicts {
+                return;
             }
-            stats.conflicts
+            if stats.is_leaf != is_leaf {
+                stats.conflicts = true;
+                return;
+            }
+            if (stats.is_explicit || stats.keep_in_remainder) && is_leaf {
+                return;
+            }
+            if is_leaf {
+                match value.dynamic_leaf_type() {
+                    None => stats.keep_in_remainder = true,
+                    Some(leaf_type) if stats.expected_leaf_type != leaf_type => {
+                        stats.conflicts = true;
+                        return;
+                    }
+                    Some(_) => stats.seen_count += 1,
+                }
+            } else if !stats.is_explicit {
+                stats.seen_count += 1;
+            }
         } else {
-            let expected_leaf_type = if is_leaf {
-                value.native_type()
+            let (expected_leaf_type, keep_in_remainder) = if is_leaf {
+                match value.dynamic_leaf_type() {
+                    Some(leaf_type) => (leaf_type, false),
+                    None => (JsonNativeType::default(), true),
+                }
             } else {
-                JsonNativeType::default()
+                (JsonNativeType::default(), false)
             };
             stats.insert(
                 path.clone(),
@@ -556,14 +565,10 @@ fn count_dynamic_paths<'a>(
                     is_leaf,
                     expected_leaf_type,
                     seen_count: 1,
-                    contains_empty_object,
+                    keep_in_remainder,
                     conflicts: false,
                 },
             );
-            false
-        };
-        if conflicts {
-            return;
         }
     }
 
@@ -1571,6 +1576,133 @@ mod tests {
                 struct_type,
             ))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_heterogeneous_array_objects_stay_in_remainder() -> Result<()> {
+        let build_and_check = |values: &[serde_json::Value]| -> Result<arrow::array::StructArray> {
+            let settings = JsonSettings::default();
+            let mut builder = JsonVectorBuilder::with_settings(
+                &settings,
+                values.len(),
+                JsonStringEncoding::Utf8View,
+            );
+            for value in values {
+                let encoded = settings.encode(value.clone())?;
+                builder.try_push_value_ref(&encoded.as_value_ref())?;
+            }
+            let array = builder.to_vector().to_arrow_array();
+            let field = Field::new("data", array.data_type().clone(), true).with_extension_type(
+                Json2ExtensionType::new(Arc::new(JsonMetadata::new(settings))),
+            );
+            let reconstructed = JsonArray::from(&array).project_to_v2(&field, &DataType::Binary)?;
+            let reconstructed = reconstructed.as_binary::<i32>();
+            for (i, expected) in values.iter().enumerate() {
+                assert_eq!(
+                    expected,
+                    &decode_json_variant(reconstructed.value(i)).unwrap(),
+                    "row {i} round-trip mismatch"
+                );
+            }
+            Ok(array.as_struct().clone())
+        };
+
+        let values = [
+            json!({"list": [{"x": 1}, {"y": "b"}]}),
+            json!({"subset": [{"x": 1}, {"x": 1, "y": "b"}]}),
+            json!({"explicit_null": [{"x": 1}, {"x": 1, "y": null}]}),
+            json!({"nested_obj": [{"meta": {"a": 1}}, {"meta": {"b": 2}}]}),
+            json!({"nested_obj_null_then_mismatch": [{"a": {"x": 1}}, {"a": null}, {"a": {"y": 2}}]}),
+            json!({"key_null_then_mismatch": [{"x": 1}, {"x": null}, {"y": 2}]}),
+            json!({"nested_arr": [[{"a": 1}], [{"b": 2}]]}),
+            json!({"nested_arr_with_null_mismatch": [[{"a": 1}], null, [{"b": 2}]]}),
+            json!({"inner_list": [{"sub": [{"a": 1}, {"b": 2}]}]}),
+            json!({"field_variant_still_checks_later": [{"x": 1}, {"x": "s"}, [{"a": 1}, {"b": 2}]]}),
+            json!({"same_keys_order": [{"a": 1, "b": 2}, {"b": 3, "a": 4}]}),
+            json!({"same_keys_types": [{"x": 1}, {"x": "a"}]}),
+            json!({"with_null": [{"x": 1}, null]}),
+            json!({"nested_obj_with_null": [{"a": {"x": 1}}, {"a": null}]}),
+            json!({"mixed_scalar": [{"x": 1}, "scalar", {"y": 2}]}),
+            json!({"variant_break_skips_later": [{"x": 1}, "scalar", [{"a": 1}, {"b": 2}]]}),
+        ];
+        let structs = build_and_check(&values)?;
+        for key in [
+            "list",
+            "subset",
+            "explicit_null",
+            "nested_obj",
+            "nested_obj_null_then_mismatch",
+            "key_null_then_mismatch",
+            "nested_arr",
+            "nested_arr_with_null_mismatch",
+            "inner_list",
+        ] {
+            assert!(
+                structs.column_by_name(key).is_none(),
+                "expected '{key}' to stay in remainder"
+            );
+        }
+
+        let list_item = |key: &str| {
+            let DataType::List(item) = structs
+                .column_by_name(key)
+                .unwrap_or_else(|| panic!("expected '{key}' to remain auto-expanded"))
+                .data_type()
+            else {
+                panic!("expected '{key}' to be a List");
+            };
+            item.data_type().clone()
+        };
+        let struct_type = |fields: Vec<(&str, DataType)>| {
+            DataType::Struct(
+                fields
+                    .into_iter()
+                    .map(|(name, dt)| Field::new(name, dt, true))
+                    .collect(),
+            )
+        };
+        assert_eq!(
+            list_item("same_keys_order"),
+            struct_type(vec![("a", DataType::Int64), ("b", DataType::Int64)])
+        );
+        assert_eq!(
+            list_item("same_keys_types"),
+            struct_type(vec![("x", DataType::Binary)])
+        );
+        assert_eq!(
+            list_item("with_null"),
+            struct_type(vec![("x", DataType::Int64)])
+        );
+        assert_eq!(
+            list_item("nested_obj_with_null"),
+            struct_type(vec![("a", struct_type(vec![("x", DataType::Int64)]))])
+        );
+        assert_eq!(list_item("mixed_scalar"), DataType::Binary);
+        assert_eq!(list_item("variant_break_skips_later"), DataType::Binary);
+        // `JsonSettings::encode` already collapses mixed object/array items into Variant bytes.
+        assert_eq!(
+            list_item("field_variant_still_checks_later"),
+            DataType::Binary
+        );
+        // Unencoded `JsonVariant` with a Variant field still checks later nested arrays.
+        let unencoded = JsonVariant::Array(vec![
+            JsonVariant::from([("x", JsonVariant::from(1_i64))]),
+            JsonVariant::from([("x", JsonVariant::from("s"))]),
+            JsonVariant::Array(vec![
+                JsonVariant::from([("a", JsonVariant::from(1_i64))]),
+                JsonVariant::from([("b", JsonVariant::from(2_i64))]),
+            ]),
+        ]);
+        assert_eq!(unencoded.dynamic_leaf_type(), None);
+
+        // Row 1 homogeneous, row 2 heterogeneous: the whole path stays in remainder.
+        let rows = [
+            json!({"list": [{"x": 1}]}),
+            json!({"list": [{"x": 1}, {"y": "b"}]}),
+        ];
+        assert!(build_and_check(&rows)?.column_by_name("list").is_none());
+
         Ok(())
     }
 }
