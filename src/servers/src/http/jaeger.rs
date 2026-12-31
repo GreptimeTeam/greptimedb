@@ -711,12 +711,14 @@ fn handle_query_error(
 }
 
 fn error_response(err: Error) -> (HttpStatusCode, axum::Json<JaegerAPIResponse>) {
+    let status = status_code_to_http_status(&err.status_code());
     (
-        status_code_to_http_status(&err.status_code()),
+        status,
         axum::Json(JaegerAPIResponse {
             errors: vec![JaegerAPIError {
-                code: err.status_code() as i32,
-                msg: err.to_string(),
+                // Jaeger reports the HTTP status as the error code.
+                code: status.as_u16() as i32,
+                msg: err.output_msg(),
                 ..Default::default()
             }],
             ..Default::default()
@@ -1198,6 +1200,26 @@ mod tests {
 
     use super::*;
     use crate::http::{ColumnSchema, HttpRecordsOutput, OutputSchema};
+
+    #[test]
+    fn test_error_response_masks_internal_errors() {
+        let err = servers_api::error::InternalSnafu {
+            err_msg: "region worker crashed",
+        }
+        .build();
+        let masked = err.output_msg();
+        let (status, axum::Json(response)) = error_response(err);
+        assert_eq!(status, HttpStatusCode::INTERNAL_SERVER_ERROR);
+        // The Jaeger UI reads `code` as an HTTP status.
+        assert_eq!(
+            response.errors,
+            vec![JaegerAPIError {
+                code: 500,
+                msg: masked,
+                trace_id: None,
+            }]
+        );
+    }
 
     #[test]
     fn test_numeric_tag_types() {

@@ -227,7 +227,7 @@ impl CompactionSstReaderBuilder<'_> {
             )
             .await;
         match metadata {
-            Ok(metadata) => Ok(Some(metadata.0.parquet_metadata())),
+            Ok(metadata) => Ok(Some(metadata.parquet_metadata())),
             Err(error) if self.ignore_file_not_found && error.is_object_not_found() => {
                 error!(
                     error; "Compaction input is missing and is read as empty; its rows are lost when the edit commits, file: {}",

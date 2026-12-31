@@ -27,7 +27,7 @@ use auth::{
 };
 use axum::Router;
 use catalog::kvbackend::KvBackendCatalogManager;
-use client::{Client, Database};
+use client::{Client, DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, Database};
 use common_base::Plugins;
 use common_catalog::consts::MIN_USER_TABLE_ID;
 use common_config::Configurable;
@@ -37,6 +37,7 @@ use common_meta::DatanodeId;
 use common_meta::key::TableMetadataManager;
 use common_meta::key::catalog_name::CatalogNameKey;
 use common_meta::key::schema_name::SchemaNameKey;
+use common_meta::key::table_name::TableNameKey;
 use common_meta::kv_backend::KvBackendRef;
 use common_query::Output;
 use common_runtime::runtime::BuilderBuild;
@@ -49,7 +50,6 @@ use datanode::config::{DatanodeOptions, StorageConfig};
 use datanode::datanode::Datanode;
 use frontend::instance::Instance;
 use frontend::service_config::{MysqlOptions, PostgresOptions};
-#[cfg(test)]
 use meta_srv::metasrv::Metasrv;
 use mito2::engine::MitoEngine;
 use mito2::gc::GcConfig;
@@ -77,7 +77,7 @@ use session::context::QueryContext;
 use store_api::metric_engine_consts::METRIC_METADATA_REGION_GROUP;
 use store_api::region_engine::RegionEngine;
 use store_api::region_request::{RegionFlushRequest, RegionRequest};
-use store_api::storage::RegionId;
+use store_api::storage::{RegionId, TableId};
 
 use crate::cluster::{GreptimeDbCluster, GreptimeDbClusterBuilder};
 use crate::standalone::{GreptimeDbStandalone, GreptimeDbStandaloneBuilder};
@@ -1370,6 +1370,22 @@ pub async fn create_legacy_narthex_table(instance: &Instance, sql: &str, ctx: Ar
         .submit_ddl_task(executor_ctx, SubmitDdlTaskRequest::new(task))
         .await
         .unwrap();
+}
+
+/// Looks up a table in the default catalog and schema on metasrv.
+pub async fn get_table_id(metasrv: &Metasrv, table_name: &str) -> TableId {
+    metasrv
+        .table_metadata_manager()
+        .table_name_manager()
+        .get(TableNameKey::new(
+            DEFAULT_CATALOG_NAME,
+            DEFAULT_SCHEMA_NAME,
+            table_name,
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .table_id()
 }
 
 pub async fn execute_sql(instance: &Arc<Instance>, sql: &str) -> Output {

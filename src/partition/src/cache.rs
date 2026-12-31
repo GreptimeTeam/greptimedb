@@ -199,6 +199,7 @@ mod tests {
                 leader_state: None,
                 leader_down_since: None,
                 write_route_policy: Some(WriteRoutePolicy::IgnoreAllWrites),
+                ..Default::default()
             },
             RegionRoute {
                 region: Region {

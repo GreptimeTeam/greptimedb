@@ -33,6 +33,7 @@ catalog.workspace = true
 chrono.workspace = true
 client.workspace = true
 common-base.workspace = true
+common-batcher.workspace = true
 common-catalog.workspace = true
 common-datasource.workspace = true
 common-error.workspace = true
@@ -74,6 +75,7 @@ parking_lot.workspace = true
 partition.workspace = true
 percent-encoding.workspace = true
 prometheus.workspace = true
+prost.workspace = true
 prost-types = { workspace = true, optional = true }
 query.workspace = true
 regex.workspace = true
@@ -94,6 +96,7 @@ tracing.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+auth.workspace = true
 axum.workspace = true
 cache.workspace = true
 catalog = { workspace = true, features = ["testing"] }

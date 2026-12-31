@@ -561,7 +561,7 @@ WITH(
 
 Error: 1004(InvalidArguments), Object store not found: S3
 
-CREATE TABLE phy (ts timestamp time index, val double) engine=metric with ("physical_metric_table" = "");
+CREATE TABLE phy (ts timestamp time index, val double) engine=metric with ("physical_metric_table" = "", "metric_table_partitions" = "1");
 
 Affected Rows: 0
 
@@ -581,9 +581,9 @@ show create table phy;
 |       |   TIME INDEX ("ts"),               |
 |       |   PRIMARY KEY ("host")             |
 |       | )                                  |
-|       |                                    |
 |       | ENGINE=metric                      |
 |       | WITH(                              |
+|       |   metric_table_partitions = '1',   |
 |       |   physical_metric_table = ''       |
 |       | )                                  |
 +-------+------------------------------------+
@@ -683,7 +683,7 @@ ENGINE=metric
 WITH(
   'index.granularity' = '8192',
   'index.type' = 'skipping',
-  physical_metric_table = ''
+  physical_metric_table = '', metric_table_partitions = '1'
 );
 
 Affected Rows: 0
@@ -700,11 +700,11 @@ show create table phy;
 |       |   TIME INDEX ("ts"),                                                                                          |
 |       |   PRIMARY KEY ("host")                                                                                        |
 |       | )                                                                                                             |
-|       |                                                                                                               |
 |       | ENGINE=metric                                                                                                 |
 |       | WITH(                                                                                                         |
 |       |   'index.granularity' = '8192',                                                                               |
 |       |   'index.type' = 'skipping',                                                                                  |
+|       |   metric_table_partitions = '1',                                                                              |
 |       |   physical_metric_table = ''                                                                                  |
 |       | )                                                                                                             |
 +-------+---------------------------------------------------------------------------------------------------------------+

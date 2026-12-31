@@ -134,3 +134,10 @@ error!(e; "Failed to do something");
 - Avoid manual `unsafe impl Send` or `unsafe impl Sync`. Prefer expressing the
   required bounds in trait declarations or redesigning ownership so Rust can
   derive the auto traits safely.
+- Narrow compile-time exception: explicit `unsafe impl Send` / `unsafe impl Sync`
+  is permitted on large non-generic error enums (via `#[stack_trace_debug]`) or
+  high-fanout hub types when `-Zself-profile` shows repeated `rustc` auto-trait
+  obligation traversal is a material compile-time bottleneck. Each such impl
+  must include a `SAFETY` comment and an accompanying compile-time `const`
+  assertion that exhaustively destructures every field and variant (no `..` or
+  `_` wildcards) and checks the corresponding `Send` / `Sync` bounds.

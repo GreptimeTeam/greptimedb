@@ -466,6 +466,16 @@ lazy_static! {
         prometheus::register(Box::new(metrics.clone())).unwrap();
         metrics
     };
+    /// Decoded SST metadata cache size by kind of entry.
+    pub static ref SST_META_DECODED_BYTES: common_cache::metrics::CacheSizeMetrics = decoded_meta_metrics(
+        "greptime_mito_sst_meta_decoded_bytes",
+        "weight of decoded SST metadata cache entries by kind",
+    );
+    /// Decoded SST metadata cache entries by kind.
+    pub static ref SST_META_DECODED_ENTRIES: common_cache::metrics::CacheSizeMetrics = decoded_meta_metrics(
+        "greptime_mito_sst_meta_decoded_entries",
+        "number of decoded SST metadata cache entries by kind",
+    );
     /// Download bytes counter in the write cache.
     pub static ref WRITE_CACHE_DOWNLOAD_BYTES_TOTAL: IntCounter = register_int_counter!(
         "mito_write_cache_download_bytes_total",
@@ -567,6 +577,29 @@ lazy_static! {
     pub static ref NARTHEX_OUT_OF_ORDER_SAMPLES_SKIPPED: IntCounter = register_int_counter!(
         "greptime_mito_narthex_out_of_order_samples_skipped_total",
         "Narthex samples skipped for timestamp or sequence order violations",
+    ).unwrap();
+    /// Column chunks written to sample blocks, without the timestamps that a block reuses. The Arrow IPC
+    /// layout has no such chunks.
+    pub static ref NARTHEX_SAMPLE_CHUNKS: IntCounterVec = register_int_counter_vec!(
+        "greptime_mito_narthex_sample_chunks_total",
+        "Column chunks written to Narthex sample blocks",
+        &["column", "encoding"],
+    ).unwrap();
+    /// Stored bytes of the chunks in `NARTHEX_SAMPLE_CHUNKS`.
+    pub static ref NARTHEX_SAMPLE_CHUNK_BYTES: IntCounterVec = register_int_counter_vec!(
+        "greptime_mito_narthex_sample_chunk_bytes_total",
+        "Stored bytes of column chunks written to Narthex sample blocks",
+        &["column", "encoding"],
+    ).unwrap();
+    /// Blocks that refer to the timestamps of an earlier block.
+    pub static ref NARTHEX_REUSED_TIMESTAMPS: IntCounter = register_int_counter!(
+        "greptime_mito_narthex_reused_timestamps_total",
+        "Narthex sample blocks that reuse the timestamps of an earlier block",
+    ).unwrap();
+    /// Stored bytes that the blocks in `NARTHEX_REUSED_TIMESTAMPS` did not write again.
+    pub static ref NARTHEX_REUSED_TIMESTAMP_BYTES: IntCounter = register_int_counter!(
+        "greptime_mito_narthex_reused_timestamp_bytes_total",
+        "Stored bytes saved by reusing Narthex sample timestamps",
     ).unwrap();
     /// Series rows by the decision the series index cache returned for them.
     pub static ref NARTHEX_SERIES_CACHE_SERIES_TOTAL: IntCounterVec = register_int_counter_vec!(
@@ -1129,6 +1162,14 @@ pub(crate) fn cache_page_fetch_metrics(
             .with_label_values(&[cache_type, kind])
             .inc_by(value);
     }
+}
+
+fn decoded_meta_metrics(name: &str, help: &str) -> common_cache::metrics::CacheSizeMetrics {
+    let metrics =
+        common_cache::metrics::CacheSizeMetrics::new(prometheus::Opts::new(name, help), &["kind"])
+            .unwrap();
+    prometheus::register(Box::new(metrics.clone())).unwrap();
+    metrics
 }
 
 #[cfg(test)]

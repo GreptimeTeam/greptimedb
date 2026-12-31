@@ -285,6 +285,14 @@ SHOW INDEX FROM test;
 | test  | 1          | TIME INDEX             | 1            | time        | A         |             |          |        |      | TIME       |         |               | YES     |            |
 +-------+------------+------------------------+--------------+-------------+-----------+-------------+----------+--------+------+------------+---------+---------------+---------+------------+
 
+ADMIN FLUSH_TABLE('test');
+
++---------------------------+
+| ADMIN FLUSH_TABLE('test') |
++---------------------------+
+| 0                         |
++---------------------------+
+
 ALTER TABLE test MODIFY COLUMN message SET FULLTEXT INDEX WITH(analyzer = 'Chinese', case_sensitive = 'true', backend = 'tantivy');
 
 Affected Rows: 0
@@ -314,6 +322,86 @@ SHOW INDEX FROM test;
 | test  | 1          | FULLTEXT_INDEX_message | 1            | message     | A         |             |          |        | YES  | FULLTEXT   |         |               | YES     |            |
 | test  | 1          | TIME INDEX             | 1            | time        | A         |             |          |        |      | TIME       |         |               | YES     |            |
 +-------+------------+------------------------+--------------+-------------+-----------+-------------+----------+--------+------+------------+---------+---------------+---------+------------+
+
+SELECT column_name, greptime_index_type FROM information_schema.statistics WHERE table_schema = 'public' AND table_name = 'test' AND index_name = 'FULLTEXT_INDEX_message';
+
++-------------+---------------------+
+| column_name | greptime_index_type |
++-------------+---------------------+
+| message     | fulltext_inverted   |
++-------------+---------------------+
+
+SELECT DISTINCT index_type FROM information_schema.ssts_index_meta WHERE table_id = (SELECT table_id FROM information_schema.tables WHERE table_name = 'test');
+
++----------------+
+| index_type     |
++----------------+
+| fulltext_bloom |
++----------------+
+
+-- A rebuild replaces the Bloom index of the flushed files with native postings.
+ADMIN BUILD_INDEX('test');
+
++---------------------------+
+| ADMIN BUILD_INDEX('test') |
++---------------------------+
+| 0                         |
++---------------------------+
+
+SELECT DISTINCT index_type FROM information_schema.ssts_index_meta WHERE table_id = (SELECT table_id FROM information_schema.tables WHERE table_name = 'test');
+
++-------------------+
+| index_type        |
++-------------------+
+| fulltext_inverted |
++-------------------+
+
+SELECT * FROM test WHERE matches_term(message, 'hello') ORDER BY time;
+
++-------------+---------------------+
+| message     | time                |
++-------------+---------------------+
+| hello       | 2020-01-01T00:00:00 |
+| hello world | 2020-01-02T00:00:00 |
+| world hello | 2020-01-02T00:00:01 |
+| hello NiKo  | 2020-01-03T00:00:00 |
+| NiKo hello  | 2020-01-03T00:00:01 |
+| hello hello | 2020-01-04T00:00:00 |
++-------------+---------------------+
+
+-- The rebuilt native index drops the rows without the term.
+-- SQLNESS REPLACE "metrics_per_partition":.*("rows_fulltext_filtered":\d+).*metrics= "metrics_per_partition":{$1} metrics=
+-- SQLNESS REPLACE "metrics_per_partition":\s*\[.*metrics= "metrics_per_partition":REDACTED metrics=
+-- SQLNESS REPLACE (metrics=\{.*\}) metrics=REDACTED
+-- SQLNESS REPLACE (metrics=\[[^\]]*\]) metrics=REDACTED
+-- SQLNESS REPLACE (RoundRobinBatch.*) REDACTED
+-- SQLNESS REPLACE (-+) -
+-- SQLNESS REPLACE (\s\s+) _
+-- SQLNESS REPLACE "(file_id|time_range_start|time_range_end)":"[^"]+" "$1":"REDACTED"
+-- SQLNESS REPLACE ("[a-z_]+":"[0-9\.]+(ns|us|µs|ms|s)") "DURATION": REDACTED
+-- SQLNESS REPLACE "(size|flat_format)":\s*(\d+|true|false) "$1":REDACTED
+-- SQLNESS REPLACE ,\s*filter=.*?metrics=  metrics=
+-- SQLNESS REPLACE Total\s+rows:\s+\d+ Total rows: REDACTED
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE region=\d+\(\d+,\s+\d+\) region=REDACTED
+-- SQLNESS REPLACE ,\s"dyn_filters":\s\[.* REDACTED
+-- SQLNESS REPLACE "index_size":\d+ "index_size":REDACTED
+-- SQLNESS REPLACE "max_part_range":\s*\{[^}]*\} "max_part_range":REDACTED
+EXPLAIN ANALYZE VERBOSE SELECT * FROM test WHERE matches_term(message, 'hello') ORDER BY time;
+
++-+-+-+
+| stage | node | plan_|
++-+-+-+
+| 0_| 0_|_CooperativeExec metrics=REDACTED_|
+|_|_|_MergeScanExec: REDACTED
+|_|_|_|
+| 1_| 0_|_SortPreservingMergeExec: [time@1 ASC NULLS LAST] metrics=REDACTED_|
+|_|_|_WindowedSortExec: expr=time@1 ASC NULLS LAST num_ranges=4 metrics=REDACTED_|
+|_|_|_FilterExec: MatchesConstTerm(message@0, term: "hello", probes: ["hello"]) metrics=REDACTED_|
+|_|_|_UnorderedScan: region=REDACTED, {"partition_count":{"count":4, "mem_ranges":0, "files":4, "file_ranges":4}, "projection": ["message", "time"], "filters": ["matches_term(message, Utf8(\"hello\"))"], "time_range": "TimestampRange{{[#,#)}}", "file_summary": {"files":4,"rows":8,"row_groups":4,"size":REDACTED,"index_size":REDACTED}, "max_part_range":REDACTED, "files": [{"file_id":"REDACTED","level":0,"time_range_start":"REDACTED","time_range_end":"REDACTED","rows":2,"size":REDACTED,"index_size":REDACTED}, {"file_id":"REDACTED","level":0,"time_range_start":"REDACTED","time_range_end":"REDACTED","rows":2,"size":REDACTED,"index_size":REDACTED}, {"file_id":"REDACTED","level":0,"time_range_start":"REDACTED","time_range_end":"REDACTED","rows":2,"size":REDACTED,"index_size":REDACTED}, {"file_id":"REDACTED","level":0,"time_range_start":"REDACTED","time_range_end":"REDACTED","rows":2,"size":REDACTED,"index_size":REDACTED}], "flat_format":REDACTED, "metrics_per_partition":{"rows_fulltext_filtered":1} metrics=REDACTED |
+|_|_|_|
+|_|_| Total rows: REDACTED_|
++-+-+-+
 
 -- Invalid options
 ALTER TABLE test MODIFY COLUMN message SET FULLTEXT INDEX WITH(analyzer = 'Chinglish', case_sensitive = 'false');

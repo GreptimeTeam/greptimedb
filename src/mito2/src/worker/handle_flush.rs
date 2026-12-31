@@ -28,11 +28,11 @@ use store_api::storage::RegionId;
 use crate::config::{IndexBuildMode, MitoConfig};
 use crate::error::{FlushRegionSnafu, RegionBusySnafu, RegionNotFoundSnafu, Result};
 use crate::flush::{FlushReason, MemtableSstWriter, RegionFlushTask};
-use crate::manifest::action::cap_wal_release;
 use crate::region::version::VersionRef;
-use crate::region::{MitoRegion, MitoRegionRef};
+use crate::region::{Admission, MitoRegion, MitoRegionRef, RegionAction};
 use crate::request::{BuildIndexRequest, FlushFailed, FlushFinished, OnFailure, OptionOutputTx};
 use crate::sst::index::IndexBuildType;
+use crate::wal::WalRelease;
 use crate::worker::RegionWorkerLoop;
 
 #[derive(Debug, Default)]
@@ -89,9 +89,20 @@ fn resolve_flush_reason(
 }
 
 impl<S: LogStore> RegionWorkerLoop<S> {
+    /// Pressure and periodic checks share the same state and drop fence.
+    fn can_start_background_flush(&self, region: &MitoRegion) -> bool {
+        !self.request_queue.has_drop(region.region_id)
+            && matches!(
+                region
+                    .state()
+                    .admission(region.region_id, RegionAction::BackgroundFlush),
+                Admission::Proceed
+            )
+    }
+
     /// On region flush job failed.
     pub(crate) async fn handle_flush_failed(&mut self, region_id: RegionId, request: FlushFailed) {
-        let mut pending_ddls = self
+        let pending_ddls = self
             .flush_scheduler
             .on_flush_failed(region_id, request.err.clone());
         for sender in request.senders {
@@ -103,7 +114,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 region_id,
                 pending_ddls.len()
             );
-            self.handle_ddl_requests(&mut pending_ddls).await;
+            Self::resume_ddls(pending_ddls);
+            self.dispatch_pending_region_requests(region_id).await;
         }
         // Maybe flush worker again.
         self.maybe_flush_worker();
@@ -136,7 +148,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 
         for region in &regions {
             if self.flush_scheduler.is_flush_requested(region.region_id)
-                || !region.is_writable()
+                || !self.can_start_background_flush(region)
                 || region.defers_background_flush()
             {
                 // Already flushing, not writable, staging, whose rows must stay in the WAL, or
@@ -222,7 +234,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             let Some(region) = self.regions.get_region(region_id) else {
                 continue;
             };
-            if !region.is_writable() {
+            if !region.is_staging() && !self.can_start_background_flush(&region) {
                 continue;
             }
 
@@ -248,7 +260,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 
             // A region that awaits its Leader lease cannot commit a flush yet, so it rejects the
             // writes it would stall, from its write buffer on: only the lease would release them.
-            if region.manifest_ctx.awaits_leader_lease() {
+            if region.state_control().awaits_leader_lease() {
                 if status.should_stall || status.should_reject {
                     pressure.rejected_region_ids.insert(region_id);
                 }
@@ -295,7 +307,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             senders: Vec::new(),
             request_sender: self.sender.clone(),
             listener: self.listener.clone(),
-            manifest_ctx: region.manifest_ctx.clone(),
+            region_ctx: region.region_ctx.clone(),
             sst_writer: MemtableSstWriter::new_flush(
                 region,
                 reason,
@@ -344,7 +356,7 @@ fn region_write_buffer_status(
     };
 
     let mutable_usage = version.memtables.mutable_usage();
-    let memory_usage = region_memtable_usage(version);
+    let memory_usage = mutable_usage + version.memtables.immutables_usage();
     region_write_buffer_status_from_usage(
         write_buffer_size,
         mutable_usage,
@@ -382,7 +394,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         request: RegionFlushRequest,
         sender: OptionOutputTx,
     ) {
-        let region = match self.regions.flushable_region(region_id) {
+        let region = match self.get_region_for_action(region_id, RegionAction::Flush) {
             Ok(region) => region,
             Err(e) => {
                 sender.send(Err(e));
@@ -397,16 +409,16 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             return;
         }
 
-        // `update_topic_latest_entry_id` also updates `topic_latest_entry_id` when memtables are empty.
-        // But the flush is skipped if memtables are empty. Thus should update the `topic_latest_entry_id`
-        // when handling flush request instead of in `schedule_flush` or `flush_finished`.
+        // Even an empty flush advances the WAL watermark before skipping task creation.
         self.update_topic_latest_entry_id(&region);
+        if region.version().memtables.is_empty() {
+            sender.send(Ok(0));
+            return;
+        }
 
         // A staging region must keep its WAL until staging ends, and a region that awaits its
         // Leader lease cannot commit a flush before it is downgraded, so they flush nothing.
-        if (region.is_staging() || region.manifest_ctx.refuses_commits_awaiting_leader_lease())
-            && !region.version().memtables.is_empty()
-        {
+        if region.is_staging() || region.state_control().is_commit_blocked_by_lease_wait() {
             sender.send(match request.reason {
                 // These only ask to advance the flushed position, which can wait.
                 Some(RegionFlushReason::RegionMigration | RegionFlushReason::RemoteWalPrune) => {
@@ -447,7 +459,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             let release_capped = version.pending_tails.iter().any(|tail| {
                 Some(tail.node_id) == node_id && tail.after <= version.flushed_entry_id
             });
-            if !region.is_writable()
+            if !self.can_start_background_flush(&region)
                 || region.defers_background_flush()
                 || self.flush_scheduler.is_flush_requested(region_id)
                 || region_memtable_usage(&version) == 0
@@ -469,7 +481,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         let now = self.time_provider.current_time_millis();
 
         for region in &regions {
-            if self.flush_scheduler.is_flush_requested(region.region_id) || !region.is_writable() {
+            if self.flush_scheduler.is_flush_requested(region.region_id)
+                || (!region.is_staging() && !self.can_start_background_flush(region))
+            {
                 // Already flushing or not writable.
                 continue;
             }
@@ -558,18 +572,19 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         self.update_topic_latest_entry_id(&region);
 
         // Delete wal.
-        let obsolete_entry_id = cap_wal_release(
+        let release = WalRelease::keeping_tails(
             &region.version().pending_tails,
             self.file_ref_manager.node_id(),
             request.flushed_entry_id,
         );
         info!(
             "Region {} flush finished, tries to bump wal to {}",
-            region_id, obsolete_entry_id
+            region_id,
+            release.upto()
         );
         if let Err(e) = self
             .wal
-            .obsolete(region_id, obsolete_entry_id, &region.provider)
+            .obsolete(region_id, release, &region.provider)
             .await
         {
             let err = Arc::new(e);
@@ -579,6 +594,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             self.handle_flush_failed(
                 region_id,
                 FlushFailed {
+                    origin: region.region_ctx.clone(),
                     err,
                     senders: Vec::new(),
                 },
@@ -619,12 +635,13 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // Notifies waiters and observes the flush timer.
         request.on_success();
         // Handle pending requests for the region.
-        if let Some((mut ddl_requests, mut write_requests, mut bulk_writes)) =
+        if let Some((ddl_requests, mut write_requests, mut bulk_writes)) =
             self.flush_scheduler.on_flush_success(region_id)
         {
             // Perform DDLs first because they require empty memtables.
-            // Scheduler-owned requests bypass initial admission but retain handler validation.
-            self.handle_ddl_requests(&mut ddl_requests).await;
+            // Return completed prerequisites to the worker queue in their original positions.
+            Self::resume_ddls(ddl_requests);
+            self.dispatch_pending_region_requests(region_id).await;
             if self.flush_scheduler.is_flush_requested(region_id) {
                 // The DDL may schedule another flush, e.g. a close-time flush after writes
                 // arrived in the mutable memtable during the previous flush. Keep pending

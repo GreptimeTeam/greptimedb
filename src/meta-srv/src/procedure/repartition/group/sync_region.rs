@@ -14,34 +14,27 @@
 
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use api::v1::meta::MailboxMessage;
-use common_meta::instruction::{
-    Instruction, InstructionReply, MetadataCompaction, SyncRegionReply, SyncRegionsReply,
-};
+use common_meta::instruction::{Instruction, InstructionReply, SyncRegionReply, SyncRegionsReply};
 use common_meta::peer::Peer;
 use common_meta::rpc::router::RegionRoute;
 use common_procedure::{Context as ProcedureContext, Status};
-use common_telemetry::tracing_context::TracingContext;
-use common_telemetry::{info, warn};
+use common_telemetry::info;
 use futures::future::join_all;
 use serde::{Deserialize, Serialize};
-use snafu::{OptionExt, ResultExt, ensure};
+use snafu::OptionExt;
 use store_api::region_engine::SyncRegionFromRequest;
 use store_api::region_request::RegionFlushReason;
 use store_api::storage::RegionId;
 
-use crate::error::{self, Error, Result};
-use crate::handler::HeartbeatMailbox;
+use crate::error::{self, Result};
 use crate::procedure::repartition::group::update_metadata::UpdateMetadata;
 use crate::procedure::repartition::group::utils::{
-    HandleMultipleResult, group_region_routes_by_peer, handle_multiple_results,
-    validate_merge_sources,
+    RegionReply, check_peer_results, group_region_routes_by_peer, validate_merge_sources,
 };
 use crate::procedure::repartition::group::{Context, State};
-use crate::procedure::utils::{ErrorStrategy, instruction_error_result};
-use crate::service::mailbox::{Channel, MailboxRef};
+use crate::procedure::utils::{self, ErrorStrategy, MetadataCompactionPause};
 
 const DEFAULT_SYNC_REGION_PARALLELISM: usize = 3;
 
@@ -105,64 +98,36 @@ impl SyncRegion {
             .context(error::ExceededDeadlineSnafu {
                 operation: "Pause source metadata compaction",
             })?;
-        let pause = Instruction::MetadataCompaction(MetadataCompaction::Pause {
+        let MetadataCompactionPause::Paused(lease) = MetadataCompactionPause::acquire(
+            &ctx.mailbox,
+            &ctx.server_addr,
+            &source,
             region_id,
             remaining,
-        });
-        let reply =
-            Self::request(&ctx.mailbox, &ctx.server_addr, &source, pause, remaining).await?;
-        let InstructionReply::MetadataCompaction(reply) = reply else {
-            return error::UnexpectedInstructionReplySnafu {
-                mailbox_message: reply.to_string(),
-                reason: "expected source metadata compaction pause acknowledgement",
+        )
+        .await?
+        else {
+            return error::RetryLaterSnafu {
+                reason: format!("Source {region_id} is a follower"),
             }
             .fail();
         };
-        if let Some(err) = reply.error {
-            return instruction_error_result(
-                &err,
-                format!(
-                    "Failed to pause compaction for {}: {}",
-                    region_id, err.message
-                ),
-            );
-        }
-        ensure!(
-            reply.result,
-            error::RetryLaterSnafu {
-                reason: format!(
-                    "Source {} did not confirm metadata compaction pause",
-                    region_id
-                )
-            }
-        );
 
         // A lost reply may leave a target copying. The source releases its guard
         // at the deadline if we cannot confirm that every target finished.
         let mut all_replied = true;
         let result = self.sync_regions(ctx, &mut all_replied).await;
         if all_replied {
-            let release =
-                Instruction::MetadataCompaction(MetadataCompaction::Release { region_id });
-            if let Err(err) = Self::release_source(ctx, &source, release).await {
-                warn!(err; "Failed to release source metadata compaction for {region_id}");
-            }
+            lease
+                .release(
+                    &ctx.mailbox,
+                    &ctx.server_addr,
+                    &source,
+                    ctx.next_operation_timeout().unwrap_or_default(),
+                )
+                .await;
         }
         result
-    }
-
-    async fn release_source(ctx: &Context, source: &Peer, release: Instruction) -> Result<()> {
-        let msg = Self::message(&ctx.server_addr, source, &release)?;
-        let channel = Channel::Datanode(source.id);
-        tokio::time::timeout(
-            ctx.next_operation_timeout().unwrap_or_default(),
-            ctx.mailbox.send_oneway(&channel, msg),
-        )
-        .await
-        .ok()
-        .context(error::ExceededDeadlineSnafu {
-            operation: "Release source metadata compaction",
-        })?
     }
 
     /// Builds instructions to sync regions on datanodes.
@@ -209,7 +174,7 @@ impl SyncRegion {
             .map(|(peer, sync_regions)| {
                 (
                     peer,
-                    Self::request(
+                    utils::request_datanode(
                         &ctx.mailbox,
                         &ctx.server_addr,
                         peer,
@@ -225,14 +190,6 @@ impl SyncRegion {
             peers, table_id
         );
 
-        let format_err_msg = |idx: usize, error: &Error| {
-            let peer = peers[idx];
-            format!(
-                "Failed to sync regions on datanode {:?}, error: {:?}",
-                peer, error
-            )
-        };
-
         let now = Instant::now();
         let replies = join_all(tasks).await;
         let results = replies
@@ -244,7 +201,7 @@ impl SyncRegion {
                 {
                     replies
                         .iter()
-                        .try_for_each(|reply| Self::handle_sync_region_reply(reply, &now, peer))
+                        .try_for_each(|reply| RegionReply::Sync(reply).check(peer, &now))
                 }
                 Ok(reply) => {
                     *all_replied = false;
@@ -260,122 +217,12 @@ impl SyncRegion {
                 }
             })
             .collect::<Vec<_>>();
-        let result = handle_multiple_results(&results);
-
-        match result {
-            HandleMultipleResult::AllSuccessful => Ok(()),
-            HandleMultipleResult::AllRetryable(retryable_errors) => error::RetryLaterSnafu {
-                reason: format!(
-                    "All retryable errors during syncing regions for repartition table {}: {:?}",
-                    table_id,
-                    retryable_errors
-                        .iter()
-                        .map(|(idx, error)| format_err_msg(*idx, error))
-                        .collect::<Vec<_>>()
-                        .join(",")
-                ),
-            }
-            .fail(),
-            HandleMultipleResult::AllNonRetryable(non_retryable_errors) => error::UnexpectedSnafu {
-                violated: format!(
-                    "All non retryable errors during syncing regions for repartition table {}: {:?}",
-                    table_id,
-                    non_retryable_errors
-                        .iter()
-                        .map(|(idx, error)| format_err_msg(*idx, error))
-                        .collect::<Vec<_>>()
-                        .join(",")
-                ),
-            }
-            .fail(),
-            HandleMultipleResult::PartialRetryable {
-                retryable_errors,
-                non_retryable_errors,
-            } => error::UnexpectedSnafu {
-                violated: format!(
-                    "Partial retryable errors during syncing regions for repartition table {}: {:?}, non retryable errors: {:?}",
-                    table_id,
-                    retryable_errors
-                        .iter()
-                        .map(|(idx, error)| format_err_msg(*idx, error))
-                        .collect::<Vec<_>>()
-                        .join(","),
-                    non_retryable_errors
-                        .iter()
-                        .map(|(idx, error)| format_err_msg(*idx, error))
-                        .collect::<Vec<_>>()
-                        .join(","),
-                ),
-            }
-            .fail(),
-        }
-    }
-
-    fn message(
-        server_addr: &str,
-        peer: &Peer,
-        instruction: &Instruction,
-    ) -> Result<MailboxMessage> {
-        MailboxMessage::json_message(
-            &instruction.to_string(),
-            &format!("Metasrv@{server_addr}"),
-            &format!("Datanode-{}@{}", peer.id, peer.addr),
-            common_time::util::current_time_millis(),
-            instruction,
-            Some(TracingContext::from_current_span().to_w3c()),
+        check_peer_results(
+            &peers,
+            &results,
+            "sync regions",
+            format_args!("syncing regions for repartition table {table_id}"),
         )
-        .with_context(|_| error::SerializeToJsonSnafu {
-            input: instruction.to_string(),
-        })
-    }
-
-    async fn request(
-        mailbox: &MailboxRef,
-        server_addr: &str,
-        peer: &Peer,
-        instruction: Instruction,
-        timeout: Duration,
-    ) -> Result<InstructionReply> {
-        let ch = Channel::Datanode(peer.id);
-        let message = Self::message(server_addr, peer, &instruction)?;
-        let now = std::time::Instant::now();
-        let receiver = mailbox.send(&ch, message, timeout).await;
-
-        let receiver = match receiver {
-            Ok(receiver) => receiver,
-            Err(error::Error::PusherNotFound { .. }) => error::RetryLaterSnafu {
-                reason: format!(
-                    "Pusher not found for sync regions on datanode {:?}, elapsed: {:?}",
-                    peer,
-                    now.elapsed()
-                ),
-            }
-            .fail()?,
-            Err(err) => {
-                return Err(err);
-            }
-        };
-
-        match receiver.await {
-            Ok(msg) => HeartbeatMailbox::json_reply(&msg),
-            Err(error::Error::MailboxChannelClosed { .. }) => error::RetryLaterSnafu {
-                reason: format!(
-                    "Mailbox closed when sending sync region to datanode {:?}, elapsed: {:?}",
-                    peer,
-                    now.elapsed()
-                ),
-            }
-            .fail()?,
-            Err(error::Error::MailboxTimeout { .. }) => {
-                let reason = format!(
-                    "Mailbox received timeout for sync regions on datanode {:?}, elapsed: {:?}",
-                    peer,
-                    now.elapsed()
-                );
-                error::RetryLaterSnafu { reason }.fail()
-            }
-            Err(err) => Err(err),
-        }
     }
 
     fn received_all(
@@ -389,56 +236,6 @@ impl SyncRegion {
         requests
             .iter()
             .all(|request| ids.contains(&request.region_id))
-    }
-
-    fn handle_sync_region_reply(
-        SyncRegionReply {
-            region_id,
-            ready,
-            exists,
-            error,
-        }: &SyncRegionReply,
-        now: &Instant,
-        peer: &Peer,
-    ) -> Result<()> {
-        ensure!(
-            exists,
-            error::UnexpectedSnafu {
-                violated: format!(
-                    "Region {} doesn't exist on datanode {:?}, elapsed: {:?}",
-                    region_id,
-                    peer,
-                    now.elapsed()
-                )
-            }
-        );
-
-        if let Some(error) = error {
-            return instruction_error_result(
-                error,
-                format!(
-                    "Failed to sync region {} on datanode {:?}, error: {:?}, elapsed: {:?}",
-                    region_id,
-                    peer,
-                    error,
-                    now.elapsed()
-                ),
-            );
-        }
-
-        ensure!(
-            ready,
-            error::RetryLaterSnafu {
-                reason: format!(
-                    "Region {} failed to sync on datanode {:?}, elapsed: {:?}",
-                    region_id,
-                    peer,
-                    now.elapsed()
-                ),
-            }
-        );
-
-        Ok(())
     }
 }
 
@@ -509,7 +306,13 @@ mod tests {
             Instruction, InstructionReply, MetadataCompaction, SimpleReply,
         };
 
-        for outcome in ["success", "region_error", "lost_reply", "pause_rejected"] {
+        for outcome in [
+            "success",
+            "region_error",
+            "lost_reply",
+            "pause_rejected",
+            "follower",
+        ] {
             let mut env = TestingEnv::new();
             let mut persistent = new_persistent_context(1024, vec![], vec![]);
             persistent.group_prepare_result = Some(test_prepare_result(1024));
@@ -556,13 +359,19 @@ mod tests {
                 let mut ack = msg.clone();
                 ack.payload = Some(api::v1::meta::mailbox_message::Payload::Json(
                     serde_json::to_string(&InstructionReply::MetadataCompaction(SimpleReply {
-                        result: outcome != "pause_rejected",
-                        error: None,
+                        result: !matches!(outcome, "pause_rejected" | "follower"),
+                        error: (outcome == "follower").then(|| {
+                            InstructionError::new(
+                                StatusCode::NotLeader,
+                                "source is a follower",
+                                RetryHint::Retryable,
+                            )
+                        }),
                     }))
                     .unwrap(),
                 ));
                 mailbox.on_recv(msg.id, Ok(ack)).await.unwrap();
-                if outcome == "pause_rejected" {
+                if matches!(outcome, "pause_rejected" | "follower") {
                     return region_id;
                 }
                 let msg = target_rx
@@ -597,10 +406,11 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(result.is_ok(), outcome == "success");
-            if outcome == "pause_rejected" {
+            if matches!(outcome, "pause_rejected" | "follower") {
                 assert!(target_rx.try_recv().is_err());
+                assert_matches!(result, Err(Error::RetryLater { .. }));
             }
-            if matches!(outcome, "lost_reply" | "pause_rejected") {
+            if matches!(outcome, "lost_reply" | "pause_rejected" | "follower") {
                 assert!(source_rx.try_recv().is_err());
             } else {
                 let msg = source_rx

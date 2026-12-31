@@ -179,5 +179,7 @@ mod record;
 mod settlement;
 mod state;
 
+pub(crate) use self::record::FirstRoundOutcome;
+
 #[cfg(test)]
 pub(crate) mod tests;

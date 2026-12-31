@@ -338,6 +338,7 @@ impl Encoder {
                 payload_end,
                 key_end,
                 logical_key_end: key_end,
+                shared_bytes: 0,
             },
             runs,
         }))
@@ -415,8 +416,7 @@ async fn read_range(
         return Ok((bytes, stats));
     }
     let bytes = area
-        .reader
-        .read(range.clone())
+        .read_reserved(range.clone(), reservation)
         .await
         .context(OpenDalSnafu)?;
     let stats = PageFetchStats {

@@ -16,19 +16,13 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use axum::Router;
-use common_query::Output;
-use datafusion_expr::LogicalPlan;
-use query::parser::PromQuery;
-use query::query_engine::DescribeResult;
 use servers::error::{self, Result};
 use servers::http::test_helpers::TestClient;
 use servers::http::{HttpOptions, HttpServerBuilder};
 use servers::opentsdb::codec::DataPoint;
 use servers::query_handler::OpentsdbProtocolHandler;
-use servers::query_handler::sql::SqlQueryHandler;
 use session::context::QueryContextRef;
 use snafu::IntoError;
-use sql::statements::statement::Statement;
 use tokio::sync::mpsc;
 
 struct DummyInstance {
@@ -62,48 +56,11 @@ impl OpentsdbProtocolHandler for DummyInstance {
     }
 }
 
-#[async_trait]
-impl SqlQueryHandler for DummyInstance {
-    async fn do_query(&self, _: &str, _: QueryContextRef) -> Vec<Result<Output>> {
-        unimplemented!()
-    }
-
-    async fn do_analyze_stream_query(&self, _: &str, _: QueryContextRef) -> Result<Output> {
-        unimplemented!()
-    }
-
-    async fn do_exec_plan(
-        &self,
-        _plan: LogicalPlan,
-        _stmt: Option<Statement>,
-        _query_ctx: QueryContextRef,
-    ) -> Result<Output> {
-        unimplemented!()
-    }
-
-    async fn do_promql_query(&self, _: &PromQuery, _: QueryContextRef) -> Vec<Result<Output>> {
-        unimplemented!()
-    }
-
-    async fn do_describe(
-        &self,
-        _stmt: sql::statements::statement::Statement,
-        _query_ctx: QueryContextRef,
-    ) -> Result<Option<DescribeResult>> {
-        unimplemented!()
-    }
-
-    async fn is_valid_schema(&self, _catalog: &str, _schema: &str) -> Result<bool> {
-        Ok(true)
-    }
-}
-
 fn make_test_app(tx: mpsc::Sender<String>) -> Router {
     let http_opts = HttpOptions::default();
 
     let instance = Arc::new(DummyInstance { tx });
     let server = HttpServerBuilder::new(http_opts)
-        .with_sql_handler(instance.clone())
         .with_opentsdb_handler(instance)
         .build();
     server.build(server.make_app()).unwrap()

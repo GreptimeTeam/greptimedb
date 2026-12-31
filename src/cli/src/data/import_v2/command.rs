@@ -951,7 +951,7 @@ mod tests {
         server.await.unwrap();
     }
 
-    /// Serializes tests that override `HOME`, which decides the default
+    /// Serializes tests that override or read `HOME`, which decides the default
     /// checkpoint directory.
     static HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -1307,6 +1307,7 @@ mod tests {
 
     #[test]
     fn test_resolve_state_path_uses_default_when_absent() {
+        let _guard = HOME_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let resolved = resolve_state_paths(
             None,
             "snapshot-1",
@@ -1330,6 +1331,7 @@ mod tests {
 
     #[test]
     fn test_resolve_state_paths_adds_legacy_candidate_only_when_it_differs() {
+        let _guard = HOME_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let resolved = resolve_state_paths(
             None,
             "snapshot-1",
@@ -1445,6 +1447,7 @@ CREATE VIEW v AS SELECT 1;
 
     #[test]
     fn test_canonicalize_schema_filter_accepts_a_unique_legacy_match() {
+        let _guard = HOME_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let filter = vec!["TEST_DB".to_string()];
         let manifest_schemas = vec!["test_db".to_string(), "public".to_string()];
 
