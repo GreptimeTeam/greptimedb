@@ -739,15 +739,16 @@ mod tests {
             .create_table_metadata(bar, TableRouteValue::physical(vec![]), HashMap::new())
             .await
             .unwrap();
-        // The first record is of another table, and the second one has the regions of another table.
+        // The first record has the regions of another table, and the second one is of another table.
         for (key, table_id) in [
-            ("__dropped_table/1", TABLE_ID + 1),
-            ("__dropped_table/2", 2),
+            ("__dropped_table/1", 1),
+            ("__dropped_table/2", TABLE_ID + 1),
         ] {
             record.table_id = table_id;
             let value = record.try_as_raw_value().unwrap();
             let request = PutRequest::new().with_key(key).with_value(value);
             env.kv_backend.put(request).await.unwrap();
+            record.table_route.region_routes.clear();
         }
         for key in ["+1024", "01024", "3", "broken"] {
             let request = PutRequest::new()

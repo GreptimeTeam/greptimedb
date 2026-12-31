@@ -1618,7 +1618,7 @@ mod tests {
             ..Default::default()
         };
         assert!(!options.gc.enable);
-        let mut metasrv = crate::metasrv::builder::MetasrvBuilder::new()
+        let metasrv = crate::metasrv::builder::MetasrvBuilder::new()
             .options(options)
             .build()
             .await
