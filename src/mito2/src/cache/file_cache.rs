@@ -122,8 +122,8 @@ struct DownloadRequest<'a> {
 struct FileCacheIndex {
     cache: Cache<IndexKey, IndexValue>,
     bytes_per_unit: u64,
-    /// Normal publishers proceed concurrently. Manual admission takes exclusive
-    /// access only for the final free-space check and insertion, never during download.
+    /// Publishers share the lock. Exclusive operations serialize with publication,
+    /// never with the download itself.
     publication: tokio::sync::RwLock<()>,
     /// Bytes the entries of this index hold, reported while the instance is alive.
     bytes: Arc<AtomicU64>,

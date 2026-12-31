@@ -380,29 +380,20 @@ pub(crate) struct EditPreloadScheduler {
     notify: Arc<Notify>,
     max_queued: usize,
     file_cache: FileCacheRef,
-    bandwidth: Option<Arc<ByteBucket>>,
     workers: PreloadWorkers,
 }
 
 impl EditPreloadScheduler {
     /// Creates a scheduler, or `None` when `concurrency` is zero (edit preloads disabled).
-    pub(crate) fn new(
+    pub(super) fn new(
         concurrency: usize,
-        bandwidth: ReadableSize,
+        bandwidth: Option<Arc<ByteBucket>>,
         file_cache: FileCacheRef,
     ) -> Option<Self> {
         if concurrency == 0 {
             return None;
         }
-        Some(Self::start(
-            concurrency.min(MAX_EDIT_PRELOAD_CONCURRENCY),
-            bandwidth,
-            file_cache,
-        ))
-    }
-
-    fn start(concurrency: usize, bandwidth: ReadableSize, file_cache: FileCacheRef) -> Self {
-        let bandwidth = ByteBucket::new(bandwidth).map(Arc::new);
+        let concurrency = concurrency.min(MAX_EDIT_PRELOAD_CONCURRENCY);
         let state = Arc::new(Mutex::new(SchedulerState::default()));
         let notify = Arc::new(Notify::new());
         let cancel = CancellationToken::new();
@@ -418,14 +409,13 @@ impl EditPreloadScheduler {
                 run_preload_worker(state, notify, cancel, file_cache, bandwidth).await;
             }));
         }
-        Self {
+        Some(Self {
             state,
             notify,
             max_queued,
             file_cache,
-            bandwidth,
             workers: PreloadWorkers::new(cancel, workers),
-        }
+        })
     }
 
     fn update_queued_gauge(before: usize, after: usize) {
@@ -675,9 +665,7 @@ impl WriteCache {
         range: Option<TimestampRange>,
     ) -> Job {
         let cache = self.file_cache();
-        let bandwidth = self
-            .edit_preload_scheduler()
-            .and_then(|s| s.bandwidth.clone());
+        let bandwidth = self.preload_bandwidth.clone();
         let cancel = self.warmup_scheduler.workers.cancel.clone();
         Box::pin(warmup_files(cache, regions, range, bandwidth, cancel))
     }
@@ -1298,7 +1286,7 @@ impl PreloadPermit {
 /// request, hand the next waiter a recomputed deadline instead of leaving the link idle until a
 /// deadline that is no longer valid.
 #[derive(Debug)]
-struct ByteBucket {
+pub(super) struct ByteBucket {
     /// Bytes the bucket refills per second.
     rate: f64,
     /// Most bytes the bucket can hold, and the largest single reservation.
@@ -1324,7 +1312,7 @@ struct QueuedWaiter {
 }
 
 impl ByteBucket {
-    fn new(bandwidth: ReadableSize) -> Option<Self> {
+    pub(super) fn new(bandwidth: ReadableSize) -> Option<Self> {
         let rate = bandwidth.as_bytes();
         if rate == 0 {
             return None;
@@ -1546,7 +1534,7 @@ mod tests {
             None,
             false,
         ));
-        assert!(EditPreloadScheduler::new(0, ReadableSize::mb(0), cache).is_none());
+        assert!(EditPreloadScheduler::new(0, None, cache).is_none());
     }
 
     #[test]

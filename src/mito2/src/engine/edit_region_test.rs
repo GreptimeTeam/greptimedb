@@ -478,10 +478,12 @@ async fn create_warmup_engine(
     cache_dir: &std::path::Path,
     files: &[(u32, u64)],
     capacity: u64,
+    bandwidth: ReadableSize,
 ) -> MitoEngine {
     let engine = env
         .create_engine(MitoConfig {
             ingested_file_preload_concurrency: 0,
+            ingested_file_preload_max_bandwidth: bandwidth,
             schedule_compaction_after_edit: false,
             ..MitoConfig::default().enable_write_cache(
                 cache_dir.to_string_lossy().into_owned(),
@@ -545,6 +547,33 @@ async fn create_warmup_engine(
 }
 
 #[tokio::test]
+async fn test_warmup_respects_bandwidth_without_edit_workers() {
+    let mut env = TestEnv::new().await;
+    let cache_dir = create_temp_dir("");
+    // The first MiB can use the initial burst. The remainder must wait for a refill.
+    let size = ReadableSize::mb(1).as_bytes() * 5 / 4;
+    let engine = create_warmup_engine(
+        &mut env,
+        cache_dir.path(),
+        &[(1, size)],
+        size * 2,
+        ReadableSize::mb(1),
+    )
+    .await;
+    let region = engine.get_region(RegionId::new(11, 1)).unwrap();
+    let manager = engine.cache_manager();
+    let write = manager.write_cache().unwrap();
+    assert!(write.edit_preload_scheduler().is_none());
+    let start = tokio::time::Instant::now();
+    write
+        .build_warmup_job(vec![Arc::downgrade(&region)], None)
+        .await;
+    assert_eq!(write.file_cache().stats().0.used, size);
+    assert!(start.elapsed() >= Duration::from_millis(250));
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
 async fn test_stop_cancels_manual_warmup_without_edit_preload() {
     use object_store::layers::mock;
 
@@ -599,7 +628,8 @@ async fn test_stop_cancels_manual_warmup_without_edit_preload() {
     let cache_dir = create_temp_dir("");
     // Each region contributes one data file and one index to the same window.
     let files: Vec<_> = (1..=5).map(|n| (n, 4)).collect();
-    let engine = create_warmup_engine(&mut env, cache_dir.path(), &files, 40).await;
+    let engine =
+        create_warmup_engine(&mut env, cache_dir.path(), &files, 40, ReadableSize(0)).await;
     let ids: Vec<_> = files.iter().map(|&(n, _)| RegionId::new(11, n)).collect();
     let manager = engine.cache_manager();
     let write = manager.write_cache().unwrap();
@@ -639,7 +669,8 @@ async fn test_cache_inspect_warmup_newest_first() {
     // Two 10-byte budgets. Once the 5-byte file fails to fit after the newest
     // 6 bytes, the older 4-byte file must not be read. Its index still fits.
     let files = [(1, 4), (2, 5), (3, 6), (4, 10)];
-    let engine = create_warmup_engine(&mut env, cache_dir.path(), &files, 20).await;
+    let engine =
+        create_warmup_engine(&mut env, cache_dir.path(), &files, 20, ReadableSize(0)).await;
     let regions: Vec<_> = files
         .iter()
         .map(|&(n, _)| Arc::downgrade(&engine.get_region(RegionId::new(11, n)).unwrap()))
