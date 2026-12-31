@@ -3191,6 +3191,8 @@ pub(crate) fn series_to_record_batch(
     .map_err(|error| DataFusionError::Execution(error.to_string()))?;
     let rows = timestamps.len();
     let mut columns: Vec<ArrayRef> = Vec::with_capacity(classification.len());
+    // A wide `or` can leave many tags absent from the same series.
+    let mut absent_tag: Option<ArrayRef> = None;
     for (position, column) in classification.iter().enumerate() {
         match column {
             OutputColumn::Time => columns.push(Arc::new(TimestampMillisecondArray::new(
@@ -3218,8 +3220,12 @@ pub(crate) fn series_to_record_batch(
                         "output column {position} declares unavailable tag {index}"
                     ))
                 })?;
-                let value = series.metric.get(name);
-                columns.push(Arc::new(StringArray::from(vec![value; rows])));
+                columns.push(match series.metric.get(name) {
+                    Some(value) => Arc::new(StringArray::from(vec![value; rows])),
+                    None => Arc::clone(
+                        absent_tag.get_or_insert_with(|| Arc::new(StringArray::new_null(rows))),
+                    ),
+                });
             }
         }
     }
