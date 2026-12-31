@@ -7306,8 +7306,12 @@ pub async fn test_remote_write_v2_histogram_native_composition(store_type: Stora
         // lost offset at the second point. Neither expected series carries its metric name.
         let matched = r#"clamp(histogram_count(native_comp_h @ end() offset 1m), 1, 2) + on(job) native_comp_f{job=~"api|anchor"} @ start()"#;
         // sqrt changes the matched value, so skipping the outer call cannot pass.
-        for (wrapper, value) in [("ceil", "4.0"), ("sqrt", "2.0")] {
-            let query = format!("{wrapper}({matched})");
+        for (query, value) in [
+            (format!("ceil({matched})"), "4.0"),
+            (format!("sqrt({matched})"), "2.0"),
+            (format!("sqrt(abs(({matched}) - 8))"), "2.0"),
+            (format!("sqrt(4 * ({matched}))"), "4.0"),
+        ] {
             let (status, body) = native_histogram_composition_query(
                 &client,
                 &observer,
@@ -7360,9 +7364,27 @@ pub async fn test_remote_write_v2_histogram_native_composition(store_type: Stora
             "{body}"
         );
 
+        // Filtering first leaves just one sample for the name-dropping map.
+        let filtered = format!("ceil(({bare}) > 1)");
+        let (status, body) = native_histogram_composition_query(
+            &client,
+            &observer,
+            &route,
+            &filtered,
+            "query?time=1",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{phase}: {filtered}: {body}");
+        assert_eq!(
+            body["data"]["result"],
+            json!([{"metric":{"job":"api"}, "value":[1.0,"10.0"]}])
+        );
+
         // Dropping the only distinguishing label must report a collision, not lose a sample.
         for query in [
             format!("ceil({bare})"),
+            format!("ceil(({bare}) >= 0)"),
+            format!("clamp(ceil({bare}), 2, 1)"),
             format!("({bare}) * 1"),
             format!("1 * ({bare})"),
             format!("({bare}) > bool 1"),

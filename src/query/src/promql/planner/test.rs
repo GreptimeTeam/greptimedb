@@ -8676,6 +8676,25 @@ async fn native_fused_binary_inside_legacy_math_preserves_anchors() {
     }
 }
 
+#[tokio::test]
+async fn native_mixed_math_preserves_broadcast_order() {
+    for query in [
+        "ceil((histogram_count(hist) + on(tag_0) floats) * 1)",
+        "sqrt(abs((histogram_count(hist) + on(tag_0) floats) - 8))",
+        "sqrt(4 * (histogram_count(hist) + on(tag_0) floats))",
+    ] {
+        let plan =
+            build_native_fused_plan_with_provider(query, true, native_mixed_kind_provider().await)
+                .await;
+        assert_eq!(2, table_scans(&plan).len(), "{query}: {plan}");
+        assert_eq!(
+            expected_native_column_names(query, &["tag_0", "__name__"]),
+            sorted_column_names(&plan),
+            "{query}: {plan}"
+        );
+    }
+}
+
 /// A wrapper over a mixed-kind shape whose type or grid cannot compose keeps its named refusal.
 #[tokio::test]
 async fn native_fused_unsupported_wrapped_mixed_shape_is_declined() {
@@ -8694,10 +8713,6 @@ async fn native_fused_unsupported_wrapped_mixed_shape_is_declined() {
             "selectors_disagree_on_field_kind",
         ),
         ("ceil(hist * on(tag_0) floats)", "math_requires_float_match"),
-        (
-            "ceil((histogram_count(hist) + on(tag_0) floats) * 1)",
-            "selectors_disagree_on_field_kind",
-        ),
         // The composed pair itself has no single output kind for these fills.
         (
             "ceil(hist * on(tag_0) fill(0) floats)",

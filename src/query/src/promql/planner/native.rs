@@ -93,8 +93,8 @@ use crate::promql::error::{
 };
 use crate::promql::native_compile::{
     CompiledInput, CompiledInputOrigin, CompiledTree, InfoInput, bind_evaluated_binary,
-    bind_evaluated_broadcast, compile_selectors_with_grid, compile_statement_with_grid, info_input,
-    map_evaluated_match, math_over_match, statement_grid, subquery_child_grid,
+    bind_evaluated_broadcast, compile_selectors_with_grid, compile_statement_with_grid,
+    composed_binary, info_input, map_evaluated_match, statement_grid, subquery_child_grid,
 };
 use crate::promql::planner::{
     DB_COLUMN_MATCHER, DEFAULT_FIELD_COLUMN, DEFAULT_TIME_INDEX_COLUMN, FIELD_COLUMN_MATCHER,
@@ -1458,16 +1458,8 @@ impl PromPlanner {
         if self.ctx.start != self.ctx.stmt_start || self.ctx.end != self.ctx.stmt_end {
             return Ok(None);
         }
-        let mut inner = expr;
-        while let PromExpr::Paren(paren) = inner {
-            inner = &paren.expr;
-        }
-        let (binary, math) = match inner {
-            PromExpr::Binary(binary) => (binary, None),
-            _ => match math_over_match(inner) {
-                Some((binary, op)) => (binary, Some(op)),
-                None => return Ok(None),
-            },
+        let Some((binary, math)) = composed_binary(expr) else {
+            return Ok(None);
         };
         let saved = self.ctx.clone();
         // Only vector sides are offered as frames below: a scalar is bound afterwards, against the
@@ -1610,11 +1602,11 @@ impl PromPlanner {
         ) else {
             return Ok(declined("no_output_kind_for_the_pair"));
         };
-        let tree = if let Some(op) = math {
+        let tree = if !math.is_empty() {
             if root_kind != FieldKind::Float {
                 return Ok(declined("math_requires_float_match"));
             }
-            map_evaluated_match(&tree, op).context(DataFusionPlanningSnafu)?
+            map_evaluated_match(&tree, &math).context(DataFusionPlanningSnafu)?
         } else {
             tree
         };
@@ -1627,12 +1619,12 @@ impl PromPlanner {
                 .map(|tags| with_row_name_column(tree.root(), tags))
                 .collect::<Vec<_>>()
         };
-        let vector_match = !left_scalar && !right_scalar && math.is_none();
+        let vector_match = !left_scalar && !right_scalar && math.is_empty();
         let metadata_free_match = format == FusedOutputFormat::SeriesFrame
             && vector_match
             && fused_output_tags(tree.root(), &runtime_tags())
                 .is_some_and(|tags| keys_survive_metadata_drop(tags.iter().map(String::as_str)));
-        let tree = if math.is_some() || broadcast_needs_check {
+        let tree = if !math.is_empty() || broadcast_needs_check {
             promql::native::canonicalize::merge_label_rewrites(&tree, &runtime_tags(), &[])
                 .context(DataFusionPlanningSnafu)?
         } else {
