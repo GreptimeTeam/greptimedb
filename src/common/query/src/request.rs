@@ -24,6 +24,8 @@ pub use self::batch_scan_bounds::{
 };
 
 use std::cell::Cell;
+use std::collections::HashSet;
+use std::hash::Hash;
 use std::sync::Arc;
 
 use api::v1::region::RegionRequestHeader;
@@ -740,19 +742,24 @@ fn string_list_literals(
     if values.is_empty() || values.null_count() != 0 || values.len() > max_values {
         return None;
     }
+    Some(distinct_literals(values.iter().flatten(), |value| {
+        ScalarValue::Utf8(Some(value.to_owned()))
+    }))
+}
+
+/// Keep first-occurrence order for deterministic frames. The input bounds still
+/// apply before hashing, so a refresh never walks an unbounded build side.
+fn distinct_literals<T: Eq + Hash + Copy>(
+    values: impl Iterator<Item = T>,
+    to_scalar: impl Fn(T) -> ScalarValue,
+) -> Vec<Arc<dyn PhysicalExpr>> {
+    let mut seen = HashSet::new();
     values
-        .iter()
-        .map(|value| {
-            value.map(|value| {
-                Arc::new(Literal::new(ScalarValue::Utf8(Some(value.to_owned()))))
-                    as Arc<dyn PhysicalExpr>
-            })
-        })
+        .filter(|v| seen.insert(*v))
+        .map(|v| Arc::new(Literal::new(to_scalar(v))) as Arc<dyn PhysicalExpr>)
         .collect()
 }
 
-/// Integer membership literals, one `Literal` per build key; see
-/// [`membership_list_literals`].
 fn primitive_list_literals<T>(
     values: &ArrayRef,
     max_values: usize,
@@ -760,17 +767,16 @@ fn primitive_list_literals<T>(
 ) -> Option<Vec<Arc<dyn PhysicalExpr>>>
 where
     T: ArrowPrimitiveType,
+    T::Native: Eq + Hash,
 {
     let values = values.as_any().downcast_ref::<PrimitiveArray<T>>()?;
     if values.is_empty() || values.null_count() != 0 || values.len() > max_values {
         return None;
     }
-    values
-        .iter()
-        .map(|value| {
-            value.map(|value| Arc::new(Literal::new(to_scalar(value))) as Arc<dyn PhysicalExpr>)
-        })
-        .collect()
+    Some(distinct_literals(
+        values.values().iter().copied(),
+        to_scalar,
+    ))
 }
 
 pub(crate) fn decode_physical_expr_from_bytes(
@@ -1663,6 +1669,11 @@ mod tests {
                 ScalarValue::Utf8(Some("c".to_string())),
             ]
         );
+        let repeated: ArrayRef = Arc::new(StringArray::from(vec!["b", "a", "b"]));
+        assert_eq!(
+            literal_scalars(membership_list_literals(&repeated, 3)),
+            vec![ScalarValue::from("b"), ScalarValue::from("a")]
+        );
         // The count is bounded before a single `Literal` is built.
         assert!(membership_list_literals(&values, 2).is_none());
         assert!(membership_list_literals(&values, 0).is_none());
@@ -2068,6 +2079,28 @@ mod remote_membership_tests {
         )
         .await;
         (schema, filter)
+    }
+
+    #[tokio::test]
+    async fn repeated_build_keys_fit_the_wire_budget_as_distinct_literals() {
+        let build = Int32Array::from_iter_values((0..80_000).map(|i| i % 200));
+        let probe = Int32Array::from(vec![0, 199, 200]);
+        let (_, filter) =
+            real_integer_join(DataType::Int32, Arc::new(build), Arc::new(probe)).await;
+        assert!(has_expr::<HashTableLookupExpr>(&filter.expr));
+        let decoded = decode(
+            &filter.expr,
+            &filter.probe_schema,
+            REMOTE_DYN_FILTER_PAYLOAD_MAX_BYTES,
+        );
+        let lists = in_lists(&decoded);
+        assert_eq!(lists.len(), 1);
+        assert_eq!(
+            in_list_scalars(&lists[0]),
+            (0..200)
+                .map(|i| ScalarValue::Int32(Some(i)))
+                .collect::<Vec<_>>()
+        );
     }
 
     #[tokio::test]
