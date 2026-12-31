@@ -232,9 +232,9 @@ where
             "Receiving heartbeat request"
         );
 
-        let sender_id = self.sender_id.to_string();
+        let pusher_key = heartbeat_recv_metric_key(self.sender_id);
         METRIC_META_HEARTBEAT_RECV
-            .with_label_values(&[sender_id.as_str()])
+            .with_label_values(&[pusher_key.as_str()])
             .inc();
 
         // A datanode's requests that carry an epoch are checked and handled one at a time, so
@@ -459,6 +459,18 @@ async fn handle_ask_leader(_req: AskLeaderRequest, ctx: Context) -> Result<AskLe
 
     let header = Some(ResponseHeader::success());
     Ok(AskLeaderResponse { header, leader })
+}
+
+/// Returns the pusher_key label of greptime_meta_heartbeat_recv for a heartbeat sender.
+///
+/// A frontend gets a new node id on every heartbeat stream, so frontends share one label
+/// value per role. Otherwise each frontend reconnect would add a series that the counter
+/// never drops. Datanodes and flownodes keep their member id.
+fn heartbeat_recv_metric_key(sender_id: PusherId) -> String {
+    match sender_id.role {
+        Role::Frontend => format!("{:?}", sender_id.role),
+        _ => sender_id.to_string(),
+    }
 }
 
 fn get_node_id(header: &RequestHeader) -> u64 {
@@ -887,6 +899,43 @@ mod tests {
         for i in 10..20 {
             assert_eq!(i, get_node_id(&header));
         }
+    }
+
+    /// Returns the pusher_key label values of greptime_meta_heartbeat_recv.
+    fn heartbeat_recv_label_values() -> Vec<String> {
+        prometheus::gather()
+            .iter()
+            .filter(|family| family.name() == "greptime_meta_heartbeat_recv")
+            .flat_map(|family| family.get_metric())
+            .flat_map(|metric| metric.get_label())
+            .filter(|label| label.name() == "pusher_key")
+            .map(|label| label.value().to_string())
+            .collect()
+    }
+
+    async fn open_heartbeat_session(role: Role, member_id: u64) {
+        let (tx, _rx) = mpsc::channel(8);
+        let session = init_session(
+            MockHeartbeatRequestStream::pending_after(vec![Ok(heartbeat_request(role, member_id))]),
+            tx,
+            None::<MockLeaderStepDown>,
+            test_handler_group(),
+        )
+        .await;
+        assert!(session.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_heartbeat_recv_metric_counts_frontends_under_one_label() {
+        // Two frontend streams stand for a frontend that reconnects: each one gets a new node id.
+        open_heartbeat_session(Role::Frontend, 0).await;
+        open_heartbeat_session(Role::Frontend, 0).await;
+        open_heartbeat_session(Role::Datanode, 7).await;
+        open_heartbeat_session(Role::Flownode, 9).await;
+
+        let mut labels = heartbeat_recv_label_values();
+        labels.sort();
+        assert_eq!(vec!["Datanode-7", "Flownode-9", "Frontend"], labels);
     }
 
     mod node_epoch {
