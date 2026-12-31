@@ -592,7 +592,17 @@ mod tests {
             .unwrap();
         cache.remove_parquet_meta_data(update_id).await;
         cache.put_compact_sst_meta(update_id, compact);
+        // Without the historical file there is no candidate to verify. Even
+        // the full planning path must leave the residual compact entry alone.
+        let no_history = input
+            .with_sources(input.files[1..].to_vec(), Vec::new())
+            .unwrap();
         for compact in [true, false] {
+            assert!(
+                aggr::prepare(&no_history, &request, &hint, true)
+                    .await
+                    .is_none()
+            );
             assert!(
                 refine(
                     &input,

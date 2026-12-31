@@ -185,12 +185,15 @@ async fn verify_candidates(
     if classification.terms.is_some() && time_flags.is_some() {
         return None;
     }
-    // With no candidate, only row groups can contribute. Leave compact
-    // footers alone so the additional pass uses decoded entries only.
-    if classification.exact.is_empty() {
-        return Some(classification);
-    }
     if !allow_partial && !classification.remaining.is_empty() {
+        return None;
+    }
+    if classification.exact.is_empty() {
+        // Without a whole-file candidate, only row groups can contribute.
+        // They need a memtable-free scan and already-decoded footers.
+        if input.memtables.is_empty() {
+            return Some(classification);
+        }
         return None;
     }
     let check_overlap =
