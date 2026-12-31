@@ -1724,6 +1724,9 @@ mod tests {
     use std::sync::Arc;
     use store_api::codec::PrimaryKeyEncoding;
 
+    use api::v1::helper::{tag_column_schema, time_index_column_schema};
+    use api::v1::value::ValueData;
+    use api::v1::{ColumnDataType, Mutation, OpType, Row, Rows, WalEntry};
     use arrow_schema::extension::ExtensionType;
     use common_base::readable_size::ReadableSize;
     use common_error::ext::WhateverResult;
@@ -1737,6 +1740,7 @@ mod tests {
     use datatypes::prelude::ConcreteDataType;
     use datatypes::schema::ColumnSchema;
     use datatypes::types::json_type::{JsonNativeType, JsonObjectType};
+    use futures::FutureExt;
     use log_store::ObjectStoreLogStore;
     use log_store::kafka::log_store::KafkaLogStore;
     use log_store::noop::log_store::NoopLogStore;
@@ -1746,7 +1750,9 @@ mod tests {
     use parquet::arrow::ArrowWriter;
     use parquet::file::metadata::{KeyValue, PageIndexPolicy};
     use parquet::file::properties::WriterProperties;
+    use prost::Message;
     use store_api::logstore::LogStore;
+    use store_api::logstore::entry::{Entry, NaiveEntry};
     use store_api::logstore::provider::Provider;
     use store_api::metadata::RegionMetadataBuilder;
     use store_api::region_request::PathType;
@@ -1754,20 +1760,25 @@ mod tests {
 
     use super::{
         initial_pruned_entry_id, maybe_upgrade_json2_layout, preload_sst_meta_cache_for_files,
-        provider_from_wal_options, sanitize_region_options,
+        provider_from_wal_options, replay_memtable, sanitize_region_options,
         supports_open_region_object_storage_requirement,
     };
     use crate::cache::CacheManager;
     use crate::cache::file_cache::{FileType, IndexKey};
     use crate::error;
     use crate::manifest::action::{RegionManifest, RemovedFilesRecord};
-    use crate::region::options::RegionOptions;
+    use crate::memtable::time_series::TimeSeriesMemtableBuilder;
+    use crate::region::options::{MergeMode, RegionOptions};
     use crate::sst::FormatType;
     use crate::sst::file::{FileHandle, FileMeta};
     use crate::sst::file_purger::NoopFilePurger;
     use crate::sst::parquet::PARQUET_METADATA_KEY;
-    use crate::test_util::TestEnv;
     use crate::test_util::sst_util::sst_region_metadata;
+    use crate::test_util::version_util::VersionControlBuilder;
+    use crate::test_util::wal_util::MockRawEntryStream;
+    use crate::test_util::{TestEnv, ts_ms_value};
+    use crate::wal::WalRelease;
+    use crate::wal::entry_reader::LogStoreEntryReader;
 
     fn build_test_manifest(sst_format: FormatType) -> RegionManifest {
         RegionManifest {
@@ -2408,5 +2419,80 @@ mod tests {
                 .is_some();
             assert_eq!(i < loaded, cached, "file {i} from the newest");
         }
+    }
+
+    /// A mutation whose primary key value can't be encoded: the schema declares
+    /// `tag_0` as a string but the row carries an i64. `WriteRequest::new` rejects
+    /// such rows, but replay doesn't validate WAL contents again.
+    fn poison_mutation(sequence: u64) -> Mutation {
+        Mutation {
+            op_type: OpType::Put as i32,
+            sequence,
+            rows: Some(Rows {
+                schema: vec![
+                    time_index_column_schema("ts", ColumnDataType::TimestampMillisecond),
+                    tag_column_schema("tag_0", ColumnDataType::String),
+                ],
+                rows: vec![Row {
+                    values: vec![
+                        ts_ms_value(1),
+                        api::v1::Value {
+                            value_data: Some(ValueData::I64Value(42)),
+                        },
+                    ],
+                }],
+            }),
+            write_hint: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_replay_fails_on_entry_that_cannot_be_applied() {
+        let mut builder = VersionControlBuilder::new();
+        builder.set_memtable_builder(Arc::new(TimeSeriesMemtableBuilder::new(
+            None,
+            true,
+            MergeMode::LastRow,
+        )));
+        let region_id = builder.region_id();
+        let version_control = Arc::new(builder.build());
+        let provider = Provider::raft_engine_provider(region_id.as_u64());
+        let entry = WalEntry {
+            mutations: vec![poison_mutation(1)],
+            bulk_entries: vec![],
+        };
+        let reader = Box::new(LogStoreEntryReader::new(MockRawEntryStream {
+            entries: vec![Entry::Naive(NaiveEntry {
+                provider: provider.clone(),
+                region_id,
+                entry_id: 1,
+                data: entry.encode_to_vec(),
+            })],
+        }));
+
+        let result = replay_memtable(
+            &provider,
+            reader,
+            region_id,
+            0,
+            WalRelease::keeping_tails(&[], None, 0),
+            &version_control,
+            false,
+            |_, _, _| async { Ok(()) }.boxed(),
+        )
+        .await;
+
+        let current = version_control.current();
+        // The open fails, and the watermark doesn't move past the entry.
+        assert_eq!(
+            (true, 0, 0),
+            (
+                result.is_err(),
+                current.committed_sequence,
+                current.last_entry_id
+            ),
+            "replay returned {result:?}, mutable memtable empty: {}",
+            current.version.memtables.mutable.is_empty()
+        );
     }
 }
