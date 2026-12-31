@@ -36,8 +36,8 @@ use session::context::QueryContext;
 use crate::error::{Error, status_code_to_http_status};
 use crate::http::extractor::TraceTableName;
 use crate::http::jaeger::{
-    QueryTraceParams, convert_string_to_boolean, convert_string_to_number, covert_to_records,
-    empty_string_as_none, operations_from_records, services_from_records, update_query_context,
+    QueryTraceParams, covert_to_records, empty_string_as_none, operations_from_records,
+    services_from_records, update_query_context,
 };
 use crate::metrics::METRIC_JAEGER_QUERY_ELAPSED;
 use crate::query_handler::JaegerQueryHandlerRef;
@@ -174,13 +174,7 @@ impl FindTracesParams {
                 Ok::<_, ApiError>(
                     values
                         .into_iter()
-                        .map(|(key, value)| {
-                            let value = Value::String(value);
-                            let value = convert_string_to_number(&value)
-                                .or_else(|| convert_string_to_boolean(&value))
-                                .unwrap_or(value);
-                            (key, value)
-                        })
+                        .map(|(key, value)| (key, Value::String(value)))
                         .collect(),
                 )
             })
@@ -452,7 +446,7 @@ mod tests {
             assert_eq!(query.min_duration, Some(1_500_000));
             assert_eq!(query.start_time, Some(1767225600000000001));
             assert_eq!(query.end_time, Some(1767225600999999999));
-            assert_eq!(query.tags.unwrap()["error"], json!(true));
+            assert_eq!(query.tags.unwrap()["error"], json!("true"));
             assert!(query.fetch_full_trace);
         }
         let uri = "/api/v3/traces?query.startTimeMin=2026-01-01T00:00:00Z&query.startTimeMax=2026-01-01T01:00:00Z&query.durationMin=&query.durationMax=&query.searchDepth=&query.rawTraces=&query.attributes=".parse().unwrap();

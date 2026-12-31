@@ -23010,6 +23010,91 @@ pub async fn test_jaeger_search_limit_returns_latest_traces(store_type: StorageT
         assert_eq!(found, expected);
     }
 
+    // Trace A matches at `now - 30s` and has an unrelated later span at `now - 10s`;
+    // Trace B matches at `now - 20s`. Stage 2 must preserve Stage 1 ranking (`B` before `A`).
+    let trace_a = "a0000000000000000000000000000001";
+    let trace_b = "b0000000000000000000000000000002";
+    let rank_req: ExportTraceServiceRequest = serde_json::from_value(json!({
+        "resourceSpans": [{
+            "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "svc_rank"}}]},
+            "scopeSpans": [{
+                "scope": {"name": "s"},
+                "spans": [
+                    {
+                        "traceId": trace_a,
+                        "spanId": "0000000000000001",
+                        "name": "target",
+                        "kind": 2,
+                        "startTimeUnixNano": (now - 30_000_000_000).to_string(),
+                        "endTimeUnixNano": (now - 30_000_000_000 + 1_000).to_string(),
+                    },
+                    {
+                        "traceId": trace_a,
+                        "spanId": "0000000000000002",
+                        "name": "unrelated_later",
+                        "kind": 2,
+                        "startTimeUnixNano": (now - 10_000_000_000).to_string(),
+                        "endTimeUnixNano": (now - 10_000_000_000 + 1_000).to_string(),
+                    },
+                    {
+                        "traceId": trace_b,
+                        "spanId": "0000000000000003",
+                        "name": "target",
+                        "kind": 2,
+                        "startTimeUnixNano": (now - 20_000_000_000).to_string(),
+                        "endTimeUnixNano": (now - 20_000_000_000 + 1_000).to_string(),
+                    },
+                ],
+            }],
+        }]
+    }))
+    .unwrap();
+    let res = send_req(
+        &client,
+        vec![
+            (
+                HeaderName::from_static("content-type"),
+                HeaderValue::from_static("application/x-protobuf"),
+            ),
+            (
+                HeaderName::from_static("x-greptime-pipeline-name"),
+                HeaderValue::from_static(GREPTIME_INTERNAL_TRACE_PIPELINE_V1_NAME),
+            ),
+        ],
+        "/v1/otlp/v1/traces",
+        rank_req.encode_to_vec(),
+        false,
+    )
+    .await;
+    assert_eq!(StatusCode::OK, res.status());
+
+    for user_agent in ["Jaeger", "Grafana"] {
+        for (limit, expected_order) in [(1, vec![trace_b]), (2, vec![trace_b, trace_a])] {
+            let rank_path = format!(
+                "/v1/jaeger/api/traces?service=svc_rank&operation=target&start={}&end={}&limit={limit}",
+                (now - 60_000_000_000) / 1_000,
+                now / 1_000
+            );
+            let res = client
+                .get(&rank_path)
+                .header("user-agent", user_agent)
+                .send()
+                .await;
+            assert_eq!(StatusCode::OK, res.status());
+            let resp: Value = serde_json::from_str(&res.text().await).unwrap();
+            let found = resp["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|trace| trace["traceID"].as_str().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                found, expected_order,
+                "user_agent={user_agent} limit={limit}"
+            );
+        }
+    }
+
     guard.remove_all().await;
 }
 
@@ -23889,7 +23974,7 @@ pub async fn test_jaeger_query_api_for_trace_v1(store_type: StorageType) {
     assert_eq!(StatusCode::OK, res.status());
 
     let expected = r#"
-{"data":[{"processes":{"p1":{"serviceName":"test-jaeger-query-api","tags":[]}},"spans":[{"duration":100000,"logs":[],"operationName":"access-redis","processID":"p1","references":[],"spanID":"ffa03416a7b9ea48","startTime":1738726754492422,"tags":[{"key":"net.peer.ip","type":"string","value":"1.2.3.4"},{"key":"operation.type","type":"string","value":"access-redis"},{"key":"otel.scope.name","type":"string","value":"test-jaeger-query-api"},{"key":"otel.scope.version","type":"string","value":"1.0.0"},{"key":"otel.status_description","type":"string","value":"success"},{"key":"peer.service","type":"string","value":"test-jaeger-query-api"},{"key":"span.kind","type":"string","value":"server"}],"traceID":"5611dce1bc9ebed65352d99a027b08ea"}],"traceID":"5611dce1bc9ebed65352d99a027b08ea"},{"processes":{"p1":{"serviceName":"test-jaeger-query-api","tags":[]}},"spans":[{"duration":100000,"logs":[],"operationName":"access-pg","processID":"p1","references":[],"spanID":"ffa03416a7b9ea49","startTime":1738726754492423,"tags":[{"key":"operation.type","type":"string","value":"access-pg"},{"key":"otel.scope.name","type":"string","value":"test-jaeger-find-traces"},{"key":"otel.scope.version","type":"string","value":"1.0.0"},{"key":"otel.status_description","type":"string","value":"success"},{"key":"span.kind","type":"string","value":"server"}],"traceID":"5611dce1bc9ebed65352d99a027b08fa"}],"traceID":"5611dce1bc9ebed65352d99a027b08fa"}],"errors":[],"limit":0,"offset":0,"total":0}
+{"data":[{"processes":{"p1":{"serviceName":"test-jaeger-query-api","tags":[]}},"spans":[{"duration":100000,"logs":[],"operationName":"access-pg","processID":"p1","references":[],"spanID":"ffa03416a7b9ea49","startTime":1738726754492423,"tags":[{"key":"operation.type","type":"string","value":"access-pg"},{"key":"otel.scope.name","type":"string","value":"test-jaeger-find-traces"},{"key":"otel.scope.version","type":"string","value":"1.0.0"},{"key":"otel.status_description","type":"string","value":"success"},{"key":"span.kind","type":"string","value":"server"}],"traceID":"5611dce1bc9ebed65352d99a027b08fa"}],"traceID":"5611dce1bc9ebed65352d99a027b08fa"},{"processes":{"p1":{"serviceName":"test-jaeger-query-api","tags":[]}},"spans":[{"duration":100000,"logs":[],"operationName":"access-redis","processID":"p1","references":[],"spanID":"ffa03416a7b9ea48","startTime":1738726754492422,"tags":[{"key":"net.peer.ip","type":"string","value":"1.2.3.4"},{"key":"operation.type","type":"string","value":"access-redis"},{"key":"otel.scope.name","type":"string","value":"test-jaeger-query-api"},{"key":"otel.scope.version","type":"string","value":"1.0.0"},{"key":"otel.status_description","type":"string","value":"success"},{"key":"peer.service","type":"string","value":"test-jaeger-query-api"},{"key":"span.kind","type":"string","value":"server"}],"traceID":"5611dce1bc9ebed65352d99a027b08ea"}],"traceID":"5611dce1bc9ebed65352d99a027b08ea"}],"errors":[],"limit":0,"offset":0,"total":0}
     "#;
 
     let resp: Value = serde_json::from_str(&res.text().await).unwrap();
