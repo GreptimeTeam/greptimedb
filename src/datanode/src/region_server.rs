@@ -1761,6 +1761,10 @@ impl RegionServerInner {
         region_id: RegionId,
         region_change: &RegionChange,
     ) -> Result<CurrentEngine> {
+        // Check before reading region_map so a concurrent background open cannot register
+        // logical regions and remove its physical region from initializing_regions in between.
+        let initializing =
+            matches!(region_change, RegionChange::Drop) && !self.initializing_regions.is_empty();
         let current_region_status = self.region_map.get(&region_id);
 
         let engine = match region_change {
@@ -1816,6 +1820,11 @@ impl RegionServerInner {
                     }
                     RegionEngineWithStatus::Ready(_) => status.clone().into_engine(),
                 },
+                // Logical regions are registered only after their physical region finishes opening,
+                // and queued regions are not in region_map yet.
+                None if initializing => {
+                    return error::RegionBusySnafu { region_id }.fail();
+                }
                 None => return Ok(CurrentEngine::EarlyReturn(0)),
             },
             RegionChange::None | RegionChange::Catchup | RegionChange::Ingest => {
@@ -2354,24 +2363,25 @@ impl RegionServerInner {
                 );
                 self.region_map
                     .insert(region_id, RegionEngineWithStatus::Ready(engine.clone()));
-                self.initializing_regions.remove(&region_id);
 
-                match attribute {
-                    RegionAttribute::Metric { physical } => {
-                        if physical {
-                            // Registers the logical regions belong to the physical region (`region_id`).
-                            self.register_logical_regions(&engine, region_id).await?;
-                            // We only send the `on_region_registered` event of the physical region.
-                            self.event_listener.on_region_registered(region_id);
-                        }
-                    }
-                    RegionAttribute::Mito => self.event_listener.on_region_registered(region_id),
-                    RegionAttribute::File => {
-                        // do nothing
-                    }
-                    RegionAttribute::Relational => {
-                        // do nothing
-                    }
+                let register_result =
+                    if matches!(attribute, RegionAttribute::Metric { physical: true }) {
+                        // Registers the logical regions belong to the physical region (`region_id`).
+                        self.register_logical_regions(&engine, region_id).await
+                    } else {
+                        Ok(())
+                    };
+                // Remove after logical regions are in region_map so a concurrent Drop cannot
+                // observe both an absent region and no initializing regions.
+                self.initializing_regions.remove(&region_id);
+                register_result?;
+
+                if matches!(
+                    attribute,
+                    RegionAttribute::Metric { physical: true } | RegionAttribute::Mito
+                ) {
+                    // We only send the `on_region_registered` event of the physical region.
+                    self.event_listener.on_region_registered(region_id);
                 }
             }
             RegionChange::Close | RegionChange::Drop => {
@@ -5341,5 +5351,353 @@ mod tests {
         for region_id in [physical, ready, deregistering, registering] {
             assert!(region_map.get(&region_id).is_none(), "{region_id}");
         }
+    }
+
+    #[tokio::test]
+    async fn test_drop_logical_region_during_background_initialization() {
+        let mut env = TestEnv::with_prefix("region-server-bg-init-logical-drop").await;
+        let mito = env.create_engine(MitoConfig::default()).await;
+        let metric = Arc::new(
+            MetricEngine::try_new(mito.clone(), metric_engine::config::EngineConfig::default())
+                .unwrap(),
+        );
+        let mut server = mock_region_server();
+        server.register_engine(metric.clone());
+        let physical = RegionId::new(10, 0);
+        let logical = RegionId::new(11, 0);
+        let physical_dir = "bg-init-logical-drop/10/".to_string();
+        let mut create = metric_physical_create_request(physical_dir.clone());
+        server
+            .handle_request(physical, RegionRequest::Create(create.clone()))
+            .await
+            .unwrap();
+        create.table_dir = "bg-init-logical-drop/11/".to_string();
+        create.options = HashMap::from([(
+            store_api::metric_engine_consts::LOGICAL_TABLE_METADATA_KEY.to_string(),
+            physical.as_u64().to_string(),
+        )]);
+        server
+            .handle_request(logical, RegionRequest::Create(create))
+            .await
+            .unwrap();
+        // Close the physical region to simulate a restart before background open registers it.
+        server
+            .handle_request(
+                physical,
+                RegionRequest::Close(RegionCloseRequest {
+                    flush_on_close: true,
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(!server.inner.region_map.contains_key(&physical));
+        assert!(!server.inner.region_map.contains_key(&logical));
+
+        let drop_request = || {
+            RegionRequest::Drop(RegionDropRequest {
+                fast_path: false,
+                force: false,
+                partial_drop: false,
+            })
+        };
+        let guard = server.track_region_initialization([physical]);
+        let err = server
+            .handle_request(logical, drop_request())
+            .await
+            .unwrap_err();
+        assert_eq!(StatusCode::RegionBusy, err.status_code(), "{err:?}");
+        assert_eq!(RetryHint::Retryable, err.retry_hint(), "{err:?}");
+
+        // Close of an absent region remains a no-op during background initialization.
+        let close = server
+            .handle_request(
+                logical,
+                RegionRequest::Close(RegionCloseRequest {
+                    flush_on_close: false,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(0, close.affected_rows);
+
+        // Once the physical region opens, its logical region is registered and can be dropped.
+        let open = RegionOpenRequest {
+            engine: METRIC_ENGINE_NAME.to_string(),
+            table_dir: physical_dir,
+            path_type: PathType::Bare,
+            options: HashMap::from([(
+                store_api::metric_engine_consts::PHYSICAL_TABLE_METADATA_KEY.to_string(),
+                String::new(),
+            )]),
+            skip_wal_replay: false,
+            checkpoint: None,
+            requirements: Default::default(),
+        };
+        server
+            .handle_batch_open_requests(1, vec![(physical, open)], false)
+            .await
+            .unwrap();
+        server
+            .set_region_role(physical, RegionRole::Leader)
+            .unwrap();
+        assert!(!server.has_initializing_regions());
+        drop(guard);
+        assert!(server.inner.region_map.contains_key(&logical));
+
+        assert_eq!(
+            0,
+            server
+                .handle_request(logical, drop_request())
+                .await
+                .unwrap()
+                .affected_rows
+        );
+        assert!(metric.loaded_logical_regions(physical).is_empty());
+        assert_eq!(
+            0,
+            server
+                .handle_request(physical, drop_request())
+                .await
+                .unwrap()
+                .affected_rows
+        );
+
+        // After initialization finishes, dropping an absent region succeeds as before.
+        assert_eq!(
+            0,
+            server
+                .handle_request(RegionId::new(99, 0), drop_request())
+                .await
+                .unwrap()
+                .affected_rows
+        );
+        server.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_drop_logical_region_while_registering_logical_regions() {
+        use std::sync::atomic::AtomicBool;
+
+        use object_store::layers::mock::{Buffer, BytesRange, MockLayerBuilder, RpRead, oio};
+        use tokio::sync::Notify;
+
+        struct GatedReader {
+            inner: oio::Reader,
+            gate_open: Arc<AtomicBool>,
+            entered: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+
+        impl oio::Read for GatedReader {
+            fn check_range(&self, range: BytesRange) -> object_store::Result<()> {
+                self.inner.check_range(range)
+            }
+
+            async fn open(
+                &self,
+                range: BytesRange,
+            ) -> object_store::Result<(RpRead, Box<dyn oio::ReadStreamDyn>)> {
+                if self.gate_open.swap(false, Ordering::SeqCst) {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                }
+                self.inner.open(range).await
+            }
+
+            async fn read(&self, range: BytesRange) -> object_store::Result<(RpRead, Buffer)> {
+                if self.gate_open.swap(false, Ordering::SeqCst) {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                }
+                self.inner.read(range).await
+            }
+        }
+
+        let gate_open = Arc::new(AtomicBool::new(false));
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let mock_layer = MockLayerBuilder::default()
+            .reader_factory(Arc::new({
+                let gate_open = gate_open.clone();
+                let entered = entered.clone();
+                let release = release.clone();
+                move |path, _args, inner| {
+                    if path.ends_with(".parquet") {
+                        Box::new(GatedReader {
+                            inner,
+                            gate_open: gate_open.clone(),
+                            entered: entered.clone(),
+                            release: release.clone(),
+                        })
+                    } else {
+                        inner
+                    }
+                }
+            }))
+            .build()
+            .unwrap();
+
+        let mut env = TestEnv::with_prefix("region-server-bg-init-window-b")
+            .await
+            .with_mock_layer(mock_layer);
+        let mito = env
+            .create_engine(MitoConfig {
+                sst_meta_cache_size: common_base::readable_size::ReadableSize(0),
+                vector_cache_size: common_base::readable_size::ReadableSize(0),
+                page_cache_size: common_base::readable_size::ReadableSize(0),
+                selector_result_cache_size: common_base::readable_size::ReadableSize(0),
+                range_result_cache_size: common_base::readable_size::ReadableSize(0),
+                prefilter_result_cache_size: common_base::readable_size::ReadableSize(0),
+                ..MitoConfig::default()
+            })
+            .await;
+        let metric = Arc::new(
+            MetricEngine::try_new(mito.clone(), metric_engine::config::EngineConfig::default())
+                .unwrap(),
+        );
+        let mut server = mock_region_server();
+        server.register_engine(metric.clone());
+        let physical = RegionId::new(10, 0);
+        let logical = RegionId::new(11, 0);
+        let mut create = metric_physical_create_request("bg-init-window-b/10/".to_string());
+        server
+            .handle_request(physical, RegionRequest::Create(create.clone()))
+            .await
+            .unwrap();
+        create.table_dir = "bg-init-window-b/11/".to_string();
+        create.options = HashMap::from([(
+            store_api::metric_engine_consts::LOGICAL_TABLE_METADATA_KEY.to_string(),
+            physical.as_u64().to_string(),
+        )]);
+        server
+            .handle_request(logical, RegionRequest::Create(create))
+            .await
+            .unwrap();
+        // Flush the metadata region to a parquet file via Close(flush_on_close: true) so
+        // `register_logical_regions` reads it from object storage.
+        server
+            .handle_request(
+                physical,
+                RegionRequest::Close(RegionCloseRequest {
+                    flush_on_close: true,
+                }),
+            )
+            .await
+            .unwrap();
+        metric
+            .handle_request(
+                physical,
+                RegionRequest::Open(RegionOpenRequest {
+                    engine: METRIC_ENGINE_NAME.to_string(),
+                    table_dir: "bg-init-window-b/10/".to_string(),
+                    path_type: PathType::Bare,
+                    options: HashMap::from([(
+                        store_api::metric_engine_consts::PHYSICAL_TABLE_METADATA_KEY.to_string(),
+                        String::new(),
+                    )]),
+                    skip_wal_replay: false,
+                    checkpoint: None,
+                    requirements: Default::default(),
+                }),
+            )
+            .await
+            .unwrap();
+
+        // Simulate `phy` having just been inserted into `region_map` while `register_logical_regions`
+        // is still running during startup background initialization.
+        assert!(!server.inner.region_map.contains_key(&logical));
+        server.inner.region_map.insert(
+            physical,
+            RegionEngineWithStatus::Registering(metric.clone()),
+        );
+        let guard = server.track_region_initialization([physical]);
+        gate_open.store(true, Ordering::SeqCst);
+
+        let server_clone = server.clone();
+        let metric_clone: RegionEngineRef = metric.clone();
+        let set_ready = tokio::spawn(async move {
+            server_clone
+                .inner
+                .set_region_status_ready(
+                    physical,
+                    metric_clone,
+                    RegionChange::Register(RegionAttribute::Metric { physical: true }),
+                )
+                .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(10), entered.notified())
+            .await
+            .unwrap();
+        assert!(matches!(
+            server.inner.region_map.get(&physical).as_deref(),
+            Some(RegionEngineWithStatus::Ready(_))
+        ));
+        assert!(!server.inner.region_map.contains_key(&logical));
+        assert!(server.has_initializing_regions());
+
+        let err = server
+            .handle_request(
+                logical,
+                RegionRequest::Drop(RegionDropRequest {
+                    fast_path: false,
+                    force: false,
+                    partial_drop: false,
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(StatusCode::RegionBusy, err.status_code(), "{err:?}");
+        assert_eq!(RetryHint::Retryable, err.retry_hint(), "{err:?}");
+
+        release.notify_one();
+        set_ready.await.unwrap().unwrap();
+        assert!(!server.has_initializing_regions());
+        drop(guard);
+        assert!(server.inner.region_map.contains_key(&logical));
+        server.stop().await.unwrap();
+    }
+
+    #[test]
+    fn test_get_engine_drop_during_background_initialization() {
+        let mut server = mock_region_server();
+        let (engine, _receiver) = MockRegionEngine::new(MITO_ENGINE_NAME);
+        server.register_engine(engine.clone());
+        let queued = RegionId::new(1, 1);
+        let ready = RegionId::new(1, 2);
+        let absent = RegionId::new(1, 3);
+        server
+            .inner
+            .region_map
+            .insert(ready, RegionEngineWithStatus::Ready(engine.clone()));
+
+        let guard = server.track_region_initialization([queued]);
+        let err = server
+            .inner
+            .get_engine(absent, &RegionChange::Drop)
+            .unwrap_err();
+        assert_eq!(StatusCode::RegionBusy, err.status_code());
+        assert_eq!(RetryHint::Retryable, err.retry_hint());
+        assert_matches!(
+            server
+                .inner
+                .get_engine(absent, &RegionChange::Close)
+                .unwrap(),
+            CurrentEngine::EarlyReturn(0)
+        );
+        // Already-ready regions remain droppable while other regions initialize.
+        assert_matches!(
+            server.inner.get_engine(ready, &RegionChange::Drop).unwrap(),
+            CurrentEngine::Engine(_)
+        );
+
+        drop(guard);
+        assert_matches!(
+            server
+                .inner
+                .get_engine(absent, &RegionChange::Drop)
+                .unwrap(),
+            CurrentEngine::EarlyReturn(0)
+        );
     }
 }
