@@ -35,7 +35,7 @@ use common_telemetry::{debug, info};
 use common_wal::options::WalOptions;
 use serde::{Deserialize, Deserializer, Serialize};
 use snafu::{OptionExt, ResultExt};
-use store_api::region_request::RegionRequirements;
+use store_api::region_request::{PRIVATE_SPLIT_OPTION, RegionRequirements};
 use store_api::storage::{RegionId, RegionNumber, TableId};
 use table::metadata::TableInfo;
 use table::table_reference::TableReference;
@@ -281,6 +281,7 @@ impl ExecutePlan {
             &table_info_value.table_info,
             &new_allocated_region_routes,
             &wal_options,
+            false,
         )
         .await?;
 
@@ -455,11 +456,12 @@ impl AllocateRegion {
             .sum()
     }
 
-    async fn allocate_regions(
+    pub(crate) async fn allocate_regions(
         node_manager: &NodeManagerRef,
         raw_table_info: &TableInfo,
         region_routes: &[RegionRoute],
         wal_options: &RegionWalOptions,
+        private_split: bool,
     ) -> Result<()> {
         let table_ref = TableReference::full(
             &raw_table_info.catalog_name,
@@ -469,8 +471,13 @@ impl AllocateRegion {
         let table_id = raw_table_info.ident.table_id;
         // Repartition allocation targets physical regions, so exclude metric internal columns
         // and derive primary keys from tag semantics.
-        let request = build_template_from_raw_table_info_for_physical_table(raw_table_info)
+        let mut request = build_template_from_raw_table_info_for_physical_table(raw_table_info)
             .context(error::BuildCreateRequestSnafu { table_id })?;
+        if private_split {
+            request
+                .options
+                .insert(PRIVATE_SPLIT_OPTION.to_string(), "true".to_string());
+        }
         common_telemetry::debug!(
             "Allocating regions request, table_id: {}, request: {:?}",
             table_id,

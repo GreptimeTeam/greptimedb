@@ -16,13 +16,16 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use common_meta::instruction::{Instruction, InstructionReply, RemapManifestReply};
+use common_meta::instruction::{
+    Instruction, InstructionReply, RemapManifestReply, split_phase_of_manifest,
+};
 use common_meta::peer::Peer;
 use common_procedure::{Context as ProcedureContext, Status};
 use common_telemetry::tracing_context::TracingContext;
 use common_telemetry::{info, warn};
 use serde::{Deserialize, Serialize};
 use snafu::{OptionExt, ResultExt, ensure};
+use store_api::region_engine::SplitPhase;
 use store_api::storage::RegionId;
 
 use crate::error::{self, Result};
@@ -44,6 +47,22 @@ impl State for RemapManifest {
         ctx: &mut Context,
         _procedure_ctx: &ProcedureContext,
     ) -> Result<(Box<dyn State>, Status)> {
+        let phase = ctx
+            .persistent_ctx
+            .is_private_split()
+            .then_some(SplitPhase::Delta);
+        Self::remap(ctx, phase).await?;
+        Ok((Box::new(ApplyStagingManifest), Status::executing(true)))
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+impl RemapManifest {
+    /// Remaps the ordinary staging manifest or one phase of a private split.
+    pub(crate) async fn remap(ctx: &mut Context, split_phase: Option<SplitPhase>) -> Result<()> {
         let timer = Instant::now();
         let prepare_result = ctx.persistent_ctx.group_prepare_result.as_ref().unwrap();
         let remap = Self::build_remap_manifest_instructions(
@@ -52,6 +71,7 @@ impl State for RemapManifest {
             &ctx.persistent_ctx.region_mapping,
             prepare_result.central_region,
             ctx.volatile_ctx.use_remap_staging_blob,
+            split_phase,
         )?;
         let operation_timeout =
             ctx.next_operation_timeout()
@@ -86,24 +106,30 @@ impl State for RemapManifest {
             );
         }
 
+        if let Some(phase) = split_phase {
+            ensure!(
+                ctx.persistent_ctx.targets.iter().all(|target| {
+                    manifest_paths
+                        .get(&target.region_id)
+                        .is_some_and(|path| split_phase_of_manifest(path) == Some(phase))
+                }),
+                error::UnexpectedSnafu {
+                    violated: format!("Missing or stale {phase:?} split manifest")
+                }
+            );
+        }
         ctx.persistent_ctx.staging_manifest_paths = manifest_paths;
         ctx.update_remap_manifest_elapsed(timer.elapsed());
-
-        Ok((Box::new(ApplyStagingManifest), Status::executing(true)))
+        Ok(())
     }
 
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-
-impl RemapManifest {
     fn build_remap_manifest_instructions(
         source_regions: &[SourceRegionDescriptor],
         target_regions: &[TargetRegionDescriptor],
         region_mapping: &HashMap<RegionId, Vec<RegionId>>,
         central_region_id: RegionId,
         use_remap_staging_blob: bool,
+        split_phase: Option<SplitPhase>,
     ) -> Result<common_meta::instruction::RemapManifest> {
         let new_partition_exprs = target_regions
             .iter()
@@ -123,8 +149,9 @@ impl RemapManifest {
             region_mapping: region_mapping.clone(),
             new_partition_exprs,
             validate_only: false,
-            use_remap_staging_blob,
-            split_phase: None,
+            // Private targets do not negotiate staging blobs. Both phases need full manifests.
+            use_remap_staging_blob: split_phase.is_none() && use_remap_staging_blob,
+            split_phase,
         })
     }
 
@@ -208,5 +235,83 @@ impl RemapManifest {
         }
 
         Ok(manifest_paths)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use api::v1::meta::mailbox_message::Payload;
+    use common_meta::instruction::{SPLIT_BASE_PREFIX, SPLIT_DELTA_PREFIX};
+
+    use super::*;
+    use crate::procedure::repartition::group::GroupPrepareResult;
+    use crate::procedure::repartition::test_util::{
+        TestingEnv, new_private_split, test_region_route,
+    };
+    use crate::service::mailbox::Channel;
+
+    #[tokio::test]
+    async fn test_remap_requires_the_exported_phase_for_every_private_target() {
+        let mut env = TestingEnv::new();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        env.mailbox_ctx
+            .insert_heartbeat_response_receiver(Channel::Datanode(1), tx)
+            .await;
+        let (mut persistent_ctx, split) = new_private_split(&env, 1024).await;
+        let source = persistent_ctx.sources[0].region_id();
+        persistent_ctx.group_prepare_result = Some(GroupPrepareResult {
+            source_routes: vec![test_region_route(source, "")],
+            target_routes: split.target_routes,
+            central_region: source,
+            central_region_datanode: Peer::empty(1),
+        });
+        let mut ctx = env.create_context(persistent_ctx);
+        ctx.volatile_ctx.use_remap_staging_blob = true;
+        let mailbox = ctx.mailbox.clone();
+
+        // A datanode that predates the phases returns the path of an ordinary remap.
+        for (is_private, prefix, exported, accepted) in [
+            (true, "staging/", &[2, 3, 4][..], false),
+            (true, SPLIT_BASE_PREFIX, &[2, 3, 4], false),
+            (true, SPLIT_DELTA_PREFIX, &[2, 3], false),
+            (true, SPLIT_DELTA_PREFIX, &[2, 3, 5], false),
+            (true, SPLIT_DELTA_PREFIX, &[2, 3, 4], true),
+            (false, "staging/", &[2, 3, 4], true),
+        ] {
+            // An ordinary split does not retire its source.
+            let retired = is_private.then_some(source).into_iter().collect();
+            ctx.persistent_ctx.pending_deallocate_region_ids = retired;
+            let respond = async {
+                let mut msg = rx.recv().await.unwrap().unwrap().mailbox_message.unwrap();
+                let instruction = HeartbeatMailbox::json_instruction(&msg).unwrap();
+                let Instruction::RemapManifest(remap) = instruction else {
+                    panic!("unexpected instruction: {instruction}");
+                };
+                assert_eq!(remap.split_phase, is_private.then_some(SplitPhase::Delta));
+                assert_eq!(remap.use_remap_staging_blob, !is_private);
+                let reply = InstructionReply::RemapManifest(RemapManifestReply {
+                    exists: true,
+                    manifest_paths: exported
+                        .iter()
+                        .map(|number| (RegionId::new(1024, *number), format!("{prefix}{number}")))
+                        .collect(),
+                    error: None,
+                });
+                msg.payload = Some(Payload::Json(serde_json::to_string(&reply).unwrap()));
+                mailbox.on_recv(msg.id, Ok(msg)).await.unwrap();
+            };
+            let mut state = RemapManifest;
+            let procedure_ctx = TestingEnv::procedure_context();
+            let export = async { tokio::join!(state.next(&mut ctx, &procedure_ctx), respond) };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(10), export)
+                .await
+                .unwrap_or_else(|_| panic!("no request was sent for {prefix} {exported:?}"));
+            let result = result.map(|_| ());
+            assert_eq!(
+                result.is_ok(),
+                accepted,
+                "{prefix} {exported:?}: {result:?}"
+            );
+        }
     }
 }

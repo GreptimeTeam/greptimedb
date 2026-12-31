@@ -15,6 +15,8 @@
 use std::collections::HashMap;
 
 use common_error::ext::BoxedError;
+use common_meta::key::DeserializedValueWithBytes;
+use common_meta::key::table_route::TableRouteValue;
 use common_meta::rpc::router::RegionRoute;
 use common_telemetry::{error, info, warn};
 use snafu::{OptionExt, ResultExt};
@@ -26,7 +28,10 @@ use crate::procedure::repartition::deallocate_region::DeallocateRegion;
 use crate::procedure::repartition::group::update_metadata::UpdateMetadata;
 use crate::procedure::repartition::group::{Context, GroupId, region_routes};
 use crate::procedure::repartition::plan::{SourceRegionDescriptor, TargetRegionDescriptor};
-use crate::procedure::repartition::utils::update_table_route;
+use crate::procedure::repartition::utils::{
+    build_split_metadata_txn, is_private_split_committed, prepare_table_route_update,
+    update_split_metadata, update_table_route,
+};
 
 impl UpdateMetadata {
     /// Clears the staging mark of the group's routes and removes the routes of
@@ -74,22 +79,31 @@ impl UpdateMetadata {
     }
 
     /// Exits the staging regions and removes the routes of the sources pending deallocation in
-    /// one route update, the group's commit point. The region mapping is recorded before it,
-    /// since global GC finds the retired regions only through it. Returns the routes of the
+    /// one route update, the group's commit point. Global GC needs the region mapping by
+    /// the time a source disappears from the routes. Returns the routes of the
     /// retired regions, which the caller drops on a best-effort basis.
     ///
     /// Abort:
     /// - Table route is not physical.
     /// - Target region not found.
     /// - Source region not found.
-    /// - Failed to update the table route.
     /// - Central region datanode table value not found.
+    /// - The route holds only some of the targets of a private split, or changed after the source
+    ///   became staging without publishing all of them.
+    ///
+    /// Retry:
+    /// - Failed to update the table route. If a private split only lost the reply, the next attempt
+    ///   finds its targets in the route.
     pub(crate) async fn exit_staging_regions(&self, ctx: &mut Context) -> Result<Vec<RegionRoute>> {
         let table_id = ctx.persistent_ctx.table_id;
         let group_id = ctx.persistent_ctx.group_id;
         let retiring_region_ids = &ctx.persistent_ctx.pending_deallocate_region_ids;
-        ctx.update_table_repart_mapping().await?;
+        if ctx.persistent_ctx.is_private_split() {
+            let current = ctx.get_table_route_value().await?;
+            return Self::publish_private_split(ctx, &current).await;
+        }
 
+        ctx.update_table_repart_mapping().await?;
         let current_table_route_value = ctx.get_table_route_value().await?;
         let region_routes = region_routes(table_id, current_table_route_value.get_inner_ref())?;
         let new_region_routes = Self::exit_staging_region_routes(
@@ -142,6 +156,80 @@ impl UpdateMetadata {
             .collect())
     }
 
+    /// Replaces the fenced source with its targets and records the source for GC in one CAS.
+    async fn publish_private_split(
+        ctx: &Context,
+        current: &DeserializedValueWithBytes<TableRouteValue>,
+    ) -> Result<Vec<RegionRoute>> {
+        let table_id = ctx.persistent_ctx.table_id;
+        let prepared =
+            ctx.persistent_ctx
+                .group_prepare_result
+                .as_ref()
+                .context(error::UnexpectedSnafu {
+                    violated: "Missing prepared private split routes",
+                })?;
+        let source = prepared.central_region;
+        let routes = region_routes(table_id, current)?;
+        // A previous CAS may have succeeded even though its response was lost.
+        if is_private_split_committed(routes, source, &prepared.target_routes)? {
+            return Ok(prepared.source_routes.clone());
+        }
+
+        let split = ctx
+            .volatile_ctx
+            .private_split
+            .as_ref()
+            .context(error::UnexpectedSnafu {
+                violated: "Missing private split preparation",
+            })?;
+        // Any update after the source became staging, such as a rollback, raised the version.
+        split.check_version(current, true)?;
+
+        let targets = prepared.target_routes.iter().cloned().map(|mut route| {
+            route.clear_leader_staging();
+            route
+        });
+        let published = routes
+            .iter()
+            .filter(|r| r.region.id != source)
+            .cloned()
+            .chain(targets)
+            .collect::<Vec<_>>();
+
+        let manager = &ctx.table_metadata_manager;
+        let (region_info, wal_options) = prepare_table_route_update(
+            manager,
+            table_id,
+            current,
+            &published,
+            split.wal_options.clone(),
+        )
+        .await?;
+        let options = region_info.region_options.clone();
+        let (route_txn, _) = manager
+            .build_update_table_route_txn(
+                table_id,
+                region_info,
+                current,
+                published,
+                &options,
+                &wal_options,
+            )
+            .context(error::TableMetadataManagerSnafu)?;
+
+        let target_ids: Vec<_> = prepared.target_routes.iter().map(|r| r.region.id).collect();
+        let txn =
+            build_split_metadata_txn(manager, table_id, route_txn, source, &target_ids).await?;
+        // Include the lock wait and all metadata reads in the cutover budget.
+        ctx.next_operation_timeout()
+            .context(error::ExceededDeadlineSnafu {
+                operation: "Commit private split",
+            })?;
+        update_split_metadata(manager, table_id, txn).await?;
+        Ok(prepared.source_routes.clone())
+    }
+
     /// Returns the drop of the regions retired by the group. A region the drop misses has no
     /// route, so it gets no lease and its datanode closes it; GC reclaims its files.
     pub(crate) fn drop_retired_regions(
@@ -176,24 +264,29 @@ impl UpdateMetadata {
 #[cfg(test)]
 mod tests {
     use std::assert_matches;
-    use std::collections::HashMap;
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
     use std::sync::Arc;
+    use std::time::Duration;
 
     use api::v1::region::region_request::Body;
     use common_meta::ddl::test_util::datanode_handler::DatanodeWatcher;
     use common_meta::error;
+    use common_meta::key::datanode_table::DatanodeTableKey;
     use common_meta::peer::Peer;
     use common_meta::rpc::router::{LeaderState, Region, RegionOwnership, RegionRoute};
     use common_meta::test_util::MockDatanodeManager;
+    use common_meta::wal_provider::RegionWalOptions;
+    use common_wal::options::WalOptions;
     use store_api::storage::RegionId;
     use tokio::sync::mpsc;
     use uuid::Uuid;
 
-    use crate::procedure::repartition::group::GroupPrepareResult;
+    use crate::procedure::repartition::group::repartition_start::RepartitionStart;
     use crate::procedure::repartition::group::update_metadata::UpdateMetadata;
+    use crate::procedure::repartition::group::{Context, GroupPrepareResult, State};
     use crate::procedure::repartition::plan::{SourceRegionDescriptor, TargetRegionDescriptor};
     use crate::procedure::repartition::test_util::{
-        TestingEnv, new_persistent_context, range_expr, test_region_route,
+        TestingEnv, new_persistent_context, new_private_split, range_expr, test_region_route,
     };
 
     #[test]
@@ -357,5 +450,152 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(mapping.src_to_dst[&retiring_id].contains(&kept_id));
+    }
+
+    const TABLE_ID: u32 = 1024;
+
+    /// Returns the context of a split whose new regions exist and whose source is staging.
+    async fn staged_private_split(env: &TestingEnv) -> Context {
+        let (persistent_ctx, split) = new_private_split(env, TABLE_ID).await;
+        let mut ctx = env.create_context(persistent_ctx);
+        ctx.volatile_ctx.private_split = Some(Box::new(split));
+        RepartitionStart
+            .next(&mut ctx, &TestingEnv::procedure_context())
+            .await
+            .unwrap();
+        UpdateMetadata::ApplyStaging
+            .apply_staging_regions(&mut ctx)
+            .await
+            .unwrap();
+        ctx
+    }
+
+    async fn region_mapping(ctx: &Context) -> Option<BTreeMap<RegionId, BTreeSet<RegionId>>> {
+        ctx.table_metadata_manager
+            .table_repart_manager()
+            .get(TABLE_ID)
+            .await
+            .unwrap()
+            .map(|value| value.src_to_dst)
+    }
+
+    /// Returns the regions and the WAL options that each datanode of the split is assigned.
+    async fn assigned_regions(ctx: &Context) -> Vec<Option<(Vec<u32>, RegionWalOptions)>> {
+        let mut assigned = vec![];
+        for datanode in [1, 12, 14] {
+            let value = ctx
+                .table_metadata_manager
+                .datanode_table_manager()
+                .get(&DatanodeTableKey::new(datanode, TABLE_ID))
+                .await
+                .unwrap();
+            assigned.push(value.map(|value| (value.regions, value.region_info.region_wal_options)));
+        }
+        assigned
+    }
+
+    #[tokio::test]
+    async fn test_private_split_publishes_every_target_once() {
+        let env = TestingEnv::new();
+        let mut ctx = staged_private_split(&env).await;
+        let staged = ctx.get_table_route_value().await.unwrap();
+        let mut expected = staged.region_routes().unwrap()[1..].to_vec();
+        let prepared = ctx.persistent_ctx.group_prepare_result.as_ref().unwrap();
+        expected.extend(prepared.target_routes.clone());
+        for route in &mut expected {
+            route.clear_leader_staging();
+        }
+        // The source is a target of an earlier split, which GC still has to clean up.
+        let [earlier, source] = [0, 1].map(|number| RegionId::new(TABLE_ID, number));
+        ctx.table_metadata_manager
+            .table_repart_manager()
+            .update_mappings(TABLE_ID, &HashMap::from([(earlier, vec![source])]))
+            .await
+            .unwrap();
+        let retired = UpdateMetadata::ExitStaging
+            .exit_staging_regions(&mut ctx)
+            .await
+            .unwrap();
+        let retired_ids: Vec<_> = retired.iter().map(|r| r.region.id).collect();
+        assert_eq!(retired_ids, [source]);
+
+        let published = ctx.get_table_route_value().await.unwrap();
+        assert_eq!(published.region_routes().unwrap(), &expected);
+        // Every datanode gets the WAL options of the whole table, without the retired source.
+        let wal_options = HashMap::from([2, 3, 4, 7].map(|n| (n, WalOptions::RaftEngine)));
+        assert_eq!(
+            assigned_regions(&ctx).await,
+            [vec![2], vec![3], vec![4, 7]].map(|regions| Some((regions, wal_options.clone())))
+        );
+        let targets = [2, 3, 4].map(|number| RegionId::new(TABLE_ID, number));
+        assert_eq!(
+            region_mapping(&ctx).await.unwrap(),
+            BTreeMap::from([
+                (earlier, BTreeSet::from([source])),
+                (source, BTreeSet::from(targets)),
+            ])
+        );
+
+        // The reply of the committed transaction was lost, and the split has run out of time since.
+        ctx.persistent_ctx.timeout = Duration::ZERO;
+        let replayed = UpdateMetadata::ExitStaging
+            .exit_staging_regions(&mut ctx)
+            .await
+            .unwrap();
+        assert_eq!(replayed, retired);
+        let current = ctx.get_table_route_value().await.unwrap();
+        assert_eq!(current.get_raw_bytes(), published.get_raw_bytes());
+    }
+
+    #[tokio::test]
+    async fn test_private_split_does_not_publish_after_its_deadline() {
+        let env = TestingEnv::new();
+        let mut ctx = staged_private_split(&env).await;
+        let staged = ctx.get_table_route_value().await.unwrap();
+        ctx.persistent_ctx.timeout = Duration::ZERO;
+        ctx.start_time -= Duration::from_millis(1);
+        let err = UpdateMetadata::ExitStaging
+            .exit_staging_regions(&mut ctx)
+            .await
+            .unwrap_err();
+        assert_matches!(err, crate::error::Error::ExceededDeadline { .. });
+        let current = ctx.get_table_route_value().await.unwrap();
+        assert_eq!(current.get_raw_bytes(), staged.get_raw_bytes());
+        assert!(region_mapping(&ctx).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_private_split_does_not_publish_over_a_rollback() {
+        let env = TestingEnv::new();
+        let mut ctx = staged_private_split(&env).await;
+        let staged = ctx.get_table_route_value().await.unwrap();
+        let assigned = assigned_regions(&ctx).await;
+        // The parent rolls the split back while its commit is on the way, and the next
+        // repartition of the table makes the source staging again.
+        let mut current = staged.get_raw_bytes();
+        for state in [None, Some(LeaderState::Staging)] {
+            let route = ctx.get_table_route_value().await.unwrap();
+            ctx.table_metadata_manager
+                .update_leader_region_status(TABLE_ID, &route, |_| Some(state))
+                .await
+                .unwrap();
+            let updated = ctx.get_table_route_value().await.unwrap().get_raw_bytes();
+            assert_ne!(updated, current);
+            current = updated;
+
+            let err = UpdateMetadata::publish_private_split(&ctx, &staged)
+                .await
+                .unwrap_err();
+            assert!(err.is_retryable());
+            let err = UpdateMetadata::ExitStaging
+                .exit_staging_regions(&mut ctx)
+                .await
+                .unwrap_err();
+            assert!(!err.is_retryable());
+            let route = ctx.get_table_route_value().await.unwrap();
+            assert_eq!(route.get_raw_bytes(), current);
+        }
+        assert!(region_mapping(&ctx).await.is_none());
+        assert_eq!(assigned_regions(&ctx).await, assigned);
     }
 }

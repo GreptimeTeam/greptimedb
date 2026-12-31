@@ -15,10 +15,12 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+use common_error::ext::BoxedError;
 use common_meta::ddl::utils::get_region_wal_options;
 use common_meta::key::datanode_table::RegionInfo;
 use common_meta::key::table_route::TableRouteValue;
 use common_meta::key::{DeserializedValueWithBytes, TableMetadataManagerRef};
+use common_meta::kv_backend::txn::Txn;
 use common_meta::rpc::router::RegionRoute;
 use common_meta::wal_provider::RegionWalOptions;
 use common_telemetry::info;
@@ -45,23 +47,64 @@ pub async fn update_table_route(
     new_region_routes: Vec<RegionRoute>,
     new_region_wal_options: RegionWalOptions,
 ) -> Result<()> {
+    let (region_info, wal_options) = prepare_table_route_update(
+        table_metadata_manager,
+        table_id,
+        current_table_route_value,
+        &new_region_routes,
+        new_region_wal_options,
+    )
+    .await?;
+    let region_options = region_info.region_options.clone();
+    table_metadata_manager
+        .update_table_route(
+            table_id,
+            region_info,
+            current_table_route_value,
+            new_region_routes,
+            &region_options,
+            &wal_options,
+        )
+        .await
+        .context(error::TableMetadataManagerSnafu)
+}
+
+/// Collects the storage and WAL options for the post-repartition routes.
+pub(crate) async fn prepare_table_route_update(
+    table_metadata_manager: &TableMetadataManagerRef,
+    table_id: TableId,
+    current_table_route_value: &TableRouteValue,
+    new_region_routes: &[RegionRoute],
+    new_region_wal_options: RegionWalOptions,
+) -> Result<(RegionInfo, RegionWalOptions)> {
     if new_region_routes.is_empty() {
         return error::UnexpectedSnafu {
             violated: format!("new_region_routes is empty for table: {}", table_id),
         }
         .fail();
     }
-    let datanode_id = new_region_routes
-        .first()
-        .unwrap()
+    // Read storage options from an existing assignment. New leaders may not have
+    // a datanode-table entry until this transaction creates it.
+    let current_routes = current_table_route_value
+        .region_routes()
+        .context(error::TableMetadataManagerSnafu)?;
+    let first_leader = new_region_routes[0]
         .leader_peer
         .as_ref()
-        .context(error::NoLeaderSnafu)?
-        .id;
+        .context(error::NoLeaderSnafu)?;
+    let datanode_id = {
+        let mut assigned = current_routes
+            .iter()
+            .flat_map(|route| route.leader_peer.iter().chain(&route.follower_peers));
+        assigned
+            .clone()
+            .find(|peer| peer.id == first_leader.id)
+            .or_else(|| assigned.next())
+            .context(error::NoLeaderSnafu)?
+            .id
+    };
     let datanode_table_value =
         get_datanode_table_value(table_metadata_manager, table_id, datanode_id).await?;
-
-    let RegionInfo { region_options, .. } = &datanode_table_value.region_info;
 
     let mut region_wal_options =
         get_region_wal_options(table_metadata_manager, current_table_route_value, table_id)
@@ -69,7 +112,7 @@ pub async fn update_table_route(
             .context(error::TableMetadataManagerSnafu)?;
     // Legacy regions without a persisted WAL option use RaftEngine. Only
     // existing routes get this default; allocated regions must supply one.
-    for route in current_table_route_value.region_routes().unwrap() {
+    for route in current_routes {
         region_wal_options
             .entry(route.region.id.region_number())
             .or_default();
@@ -79,24 +122,93 @@ pub async fn update_table_route(
     let validated_region_wal_options = merge_and_validate_region_wal_options(
         &region_wal_options,
         new_region_wal_options,
-        &new_region_routes,
+        new_region_routes,
         table_id,
     )?;
     info!(
         "Updating table route for table: {}, new region routes: {:?}",
         table_id, new_region_routes
     );
-    table_metadata_manager
-        .update_table_route(
-            table_id,
-            datanode_table_value.region_info.clone(),
-            current_table_route_value,
-            new_region_routes,
-            region_options,
-            &validated_region_wal_options,
-        )
+    Ok((
+        datanode_table_value.region_info,
+        validated_region_wal_options,
+    ))
+}
+
+/// Adds the record that GC needs to find the retired `source` to `route_txn`. The transaction
+/// writes nothing if the route or the repartition mapping changed after it was read.
+pub(crate) async fn build_split_metadata_txn(
+    manager: &TableMetadataManagerRef,
+    table_id: TableId,
+    route_txn: Txn,
+    source: RegionId,
+    targets: &[RegionId],
+) -> Result<Txn> {
+    let mappings = manager.table_repart_manager();
+    let mut current = mappings
+        .get_with_raw_bytes(table_id)
+        .await
+        .context(error::TableMetadataManagerSnafu)?;
+    // The CAS compares the original bytes, so we can reuse the decoded map.
+    let mut next = current
+        .as_deref_mut()
+        .map(std::mem::take)
+        .unwrap_or_default();
+    next.update_mappings(source, targets);
+    let mapping_txn = match &current {
+        Some(current) => {
+            mappings
+                .build_update_txn(table_id, current, &next)
+                .context(error::TableMetadataManagerSnafu)?
+                .0
+        }
+        None => {
+            mappings
+                .build_create_txn(table_id, &next)
+                .context(error::TableMetadataManagerSnafu)?
+                .0
+        }
+    };
+    let txn = route_txn.merge(mapping_txn);
+    let max_ops = manager
+        .max_txn_ops()
+        .context(error::TableMetadataManagerSnafu)?;
+    ensure!(
+        txn.max_operations() <= max_ops,
+        error::InvalidArgumentsSnafu {
+            err_msg: format!(
+                "Split of table {table_id} requires {} transaction operations, limit: {max_ops}",
+                txn.max_operations()
+            ),
+        }
+    );
+    Ok(txn)
+}
+
+/// Commits a transaction of [build_split_metadata_txn]. An error does not tell whether it was
+/// applied, because the reply may be lost. Every error is retryable, so that the caller reads the
+/// route again.
+pub(crate) async fn update_split_metadata(
+    manager: &TableMetadataManagerRef,
+    table_id: TableId,
+    txn: Txn,
+) -> Result<()> {
+    let response = manager
+        .kv_backend()
+        .txn(txn)
         .await
         .context(error::TableMetadataManagerSnafu)
+        .map_err(BoxedError::new)
+        .with_context(|_| error::RetryLaterWithSourceSnafu {
+            reason: format!("Failed to commit the split of table {table_id}"),
+        })?;
+    ensure!(
+        response.succeeded,
+        error::RetryLaterSnafu {
+            reason: format!("Route or repartition mapping changed for table {table_id}"),
+        }
+    );
+    Ok(())
 }
 
 /// Merges and validates region WAL options for repartition.
@@ -166,10 +278,11 @@ pub fn merge_and_validate_region_wal_options(
     Ok(new_region_wal_options)
 }
 
-/// Returns whether a repartition group committed, which only a merge leaves evidence of: its
-/// ExitStaging removes the routes of the retiring sources, and nothing else removes them
+/// Returns whether an ordinary repartition group committed, which only a merge leaves evidence
+/// of: its ExitStaging removes the routes of the retiring sources, and nothing else removes them
 /// while the parent runs. Expressions and staging flags can't tell: after a restart releases
 /// the group's locks, a migration can end staging on a route that ApplyStaging updated.
+/// [`is_private_split_committed`] checks a private split.
 pub(crate) fn is_group_committed(
     region_routes: &[RegionRoute],
     retiring_region_ids: &[RegionId],
@@ -178,6 +291,32 @@ pub(crate) fn is_group_committed(
         && retiring_region_ids
             .iter()
             .all(|region_id| !region_routes.iter().any(|r| r.region.id == *region_id))
+}
+
+/// The CAS replaces the source with all `targets`, of which a split has at least two. Anything
+/// else is unsafe to clean up.
+pub(crate) fn is_private_split_committed(
+    routes: &[RegionRoute],
+    source: RegionId,
+    targets: &[RegionRoute],
+) -> Result<bool> {
+    let mut missing: HashSet<_> = targets.iter().map(|t| t.region.id).collect();
+    let mut has_source = false;
+    for route in routes {
+        has_source |= route.region.id == source;
+        missing.remove(&route.region.id);
+    }
+    match (has_source, missing.len()) {
+        (true, count) if count == targets.len() => Ok(false),
+        (false, 0) => Ok(true),
+        _ => error::UnexpectedSnafu {
+            violated: format!(
+                "Ambiguous split routes for source {source}, targets: {:?}",
+                targets.iter().map(|t| t.region.id).collect::<Vec<_>>()
+            ),
+        }
+        .fail(),
+    }
 }
 
 /// Restores group staging metadata in-place for parent repartition rollback.
@@ -243,10 +382,17 @@ pub fn rollback_group_metadata_routes(
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::collections::HashSet;
+    use std::sync::Arc;
 
+    use common_meta::key::datanode_table::DatanodeTableKey;
+    use common_meta::key::{MetadataKey, MetadataValue, TableMetadataManager};
+    use common_meta::kv_backend::test_util::MockKvBackendBuilder;
+    use common_meta::kv_backend::txn::TxnOp;
     use common_meta::peer::Peer;
     use common_meta::rpc::router::{LeaderState, Region, RegionOwnership, RegionRoute};
+    use common_meta::rpc::store::{PutRequest, RangeResponse};
     use common_wal::options::{KafkaWalOptions, WalOptions};
     use store_api::storage::RegionId;
     use uuid::Uuid;
@@ -254,7 +400,9 @@ mod tests {
     use super::*;
     use crate::procedure::repartition::group::update_metadata::UpdateMetadata;
     use crate::procedure::repartition::plan::{SourceRegionDescriptor, TargetRegionDescriptor};
-    use crate::procedure::repartition::test_util::range_expr;
+    use crate::procedure::repartition::test_util::{
+        TestingEnv, new_private_split, range_expr, test_region_route,
+    };
 
     /// Helper function to create a Kafka WAL option from a topic name.
     fn kafka_wal_option(topic: &str) -> WalOptions {
@@ -417,6 +565,143 @@ mod tests {
         let error_msg = result.unwrap_err().to_string();
         assert!(error_msg.contains("Mismatch"));
         assert!(error_msg.contains(&table_id.to_string()));
+    }
+
+    #[test]
+    fn test_private_split_commit_replaces_the_source_with_every_target() {
+        let route = |number| test_region_route(RegionId::new(1024, number), "");
+        let source = RegionId::new(1024, 1);
+        let targets = [route(2), route(3), route(4)];
+        let committed = |visible: &[u32]| {
+            let routes = visible.iter().map(|n| route(*n)).collect::<Vec<_>>();
+            is_private_split_committed(&routes, source, &targets)
+        };
+        assert!(!committed(&[1, 5]).unwrap());
+        assert!(committed(&[2, 3, 4, 5]).unwrap());
+        for partial in [&[2, 3][..], &[2, 2, 3], &[1, 2, 3, 4], &[1, 4], &[5]] {
+            committed(partial).unwrap_err();
+        }
+    }
+
+    #[tokio::test]
+    async fn test_split_metadata_txn_requires_an_unchanged_mapping() {
+        let env = TestingEnv::new();
+        let (group, split) = new_private_split(&env, 1024).await;
+        let manager = &env.table_metadata_manager;
+        let route_storage = manager.table_route_manager().table_route_storage();
+        let mappings = manager.table_repart_manager();
+        let assignments = || async {
+            let mut assignments = vec![];
+            for datanode in [1, 12, 14] {
+                let key = DatanodeTableKey::new(datanode, 1024);
+                let value = manager.datanode_table_manager().get(&key).await;
+                assignments.push(value.unwrap());
+            }
+            assignments
+        };
+        let assigned = assignments().await;
+        let current = route_storage.get_with_raw_bytes(1024).await.unwrap();
+        let current = current.unwrap();
+        let (info, wal_options) = prepare_table_route_update(
+            manager,
+            1024,
+            &current,
+            &split.target_routes,
+            split.wal_options.clone(),
+        )
+        .await
+        .unwrap();
+        let source = RegionId::new(1024, 1);
+
+        // The first round creates the mapping, the second one updates it.
+        for other in [8, 9] {
+            let (route_txn, _) = manager
+                .build_update_table_route_txn(
+                    1024,
+                    info.clone(),
+                    &current,
+                    split.target_routes.clone(),
+                    &info.region_options,
+                    &wal_options,
+                )
+                .unwrap();
+            let targets = &group.allocated_region_ids;
+            let txn = build_split_metadata_txn(manager, 1024, route_txn, source, targets)
+                .await
+                .unwrap();
+            let other = HashMap::from([(RegionId::new(1024, other), vec![source])]);
+            mappings.update_mappings(1024, &other).await.unwrap();
+            let expected = mappings.get(1024).await.unwrap();
+
+            let err = update_split_metadata(manager, 1024, txn).await.unwrap_err();
+            assert!(err.is_retryable());
+            assert_eq!(mappings.get(1024).await.unwrap(), expected);
+            assert_eq!(assignments().await, assigned);
+            let route = route_storage.get_with_raw_bytes(1024).await.unwrap();
+            assert_eq!(route.unwrap().get_raw_bytes(), current.get_raw_bytes());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_split_metadata_txn_fits_the_operation_limit() {
+        let [source, target] = [1, 2].map(|number| RegionId::new(1024, number));
+        for (limit, fits) in [(3, true), (2, false)] {
+            let kv = MockKvBackendBuilder::default()
+                .range_fn(Arc::new(|_| {
+                    Ok(RangeResponse {
+                        kvs: vec![],
+                        more: false,
+                    })
+                }))
+                .max_txn_ops(limit)
+                .build()
+                .unwrap();
+            let manager = Arc::new(TableMetadataManager::new(Arc::new(kv)));
+            // The mapping adds the third operation.
+            let puts = [1, 2].map(|key| TxnOp::Put(vec![key], vec![]));
+            let route_txn = Txn::new().and_then(puts);
+            let txn = build_split_metadata_txn(&manager, 1024, route_txn, source, &[target]).await;
+            if fits {
+                assert_eq!(txn.unwrap().max_operations(), limit);
+            } else {
+                assert_matches!(txn.unwrap_err(), error::Error::InvalidArguments { .. });
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_route_update_reads_the_assignment_of_the_first_new_leader() {
+        let env = TestingEnv::new();
+        let mut route = test_region_route(RegionId::new(1024, 1), "");
+        route.follower_peers = vec![Peer::empty(2)];
+        env.create_physical_table_metadata(1024, vec![route.clone()])
+            .await;
+        let manager = &env.table_metadata_manager;
+        // Marks the assignment of the follower.
+        let key = DatanodeTableKey::new(2, 1024);
+        let assignments = manager.datanode_table_manager();
+        let mut value = assignments.get(&key).await.unwrap().unwrap();
+        let path = value.region_info.region_storage_path;
+        value.region_info.region_storage_path = "follower".to_string();
+        let put = PutRequest::new()
+            .with_key(key.to_bytes())
+            .with_value(value.try_as_raw_value().unwrap());
+        manager.kv_backend().put(put).await.unwrap();
+
+        let current = TableRouteValue::physical(vec![route.clone()]);
+        for (leader, path) in [(2, "follower"), (3, path.as_str())] {
+            route.leader_peer = Some(Peer::empty(leader));
+            let (info, _) = prepare_table_route_update(
+                manager,
+                1024,
+                &current,
+                &[route.clone()],
+                HashMap::new(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(info.region_storage_path, path);
+        }
     }
 
     #[test]

@@ -105,6 +105,10 @@ the HTTP admin routes require authentication and the `metasrv.admin` permission.
   in `handler/region_lease_handler.rs` and `region/supervisor.rs`.
 - **Procedures**: state must stay persisted in the KV backend and `execute()`
   must be idempotent for crash recovery.
+- **Private split** (`procedure/repartition/group/`): only metadata requests are retried. A
+  failed request to create, fill or fence a region ends the group, because the source rejects
+  writes from its fence until the routes switch or the parent restores it. Cache invalidation
+  and the drop of the source after the commit stay best effort.
 - **Cache invalidation**: new metadata types need matching invalidation in
   `cache_invalidator.rs` and the heartbeat publish handler.
 - **Affinity**: `common-meta/affinity.rs` defines requirements, matching, batch
