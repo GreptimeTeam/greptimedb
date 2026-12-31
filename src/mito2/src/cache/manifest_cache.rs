@@ -52,9 +52,19 @@ pub struct ManifestCache {
     local_store: ObjectStore,
     /// Index to track cached manifest files.
     index: Cache<String, IndexValue>,
+    bytes_per_unit: u64,
 }
 
 impl ManifestCache {
+    /// Samples cache occupancy without touching the admission policy.
+    pub(crate) fn stats(&self) -> common_cache::CacheStats {
+        common_cache::CacheStats {
+            capacity: self.index.policy().max_capacity().unwrap_or_default() * self.bytes_per_unit,
+            used: self.index.weighted_size() * self.bytes_per_unit,
+            entries: self.index.entry_count(),
+        }
+    }
+
     /// Creates a new manifest cache and recovers the index from local store.
     pub async fn new(
         local_store: ObjectStore,
@@ -71,7 +81,11 @@ impl ManifestCache {
 
         let index = Self::build_cache(local_store.clone(), total_capacity, ttl);
 
-        let cache = ManifestCache { local_store, index };
+        let cache = ManifestCache {
+            local_store,
+            index,
+            bytes_per_unit: disk_cache_bytes_per_unit(total_capacity),
+        };
 
         // Recovers the cache index from local store.
         cache.recover(recover_sync).await;
