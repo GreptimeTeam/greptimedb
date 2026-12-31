@@ -41,6 +41,7 @@ use table::requests::{
 };
 use vrl::value::Value as VrlValue;
 
+use crate::http::HttpResponse;
 use crate::http::event::{
     LogIngesterQueryParams, LogState, PipelineIngestRequest,
     extract_pipeline_params_map_from_headers, ingest_logs_inner,
@@ -203,8 +204,13 @@ async fn do_handle_bulk_api(
     };
     let log_num = requests.len();
 
-    let pipeline_result = to_pipeline_version(pipeline_version)
-        .and_then(|version| PipelineDefinition::from_name(pipeline_name, version, None));
+    let ignore_errors = params
+        .ignore_errors
+        .unwrap_or(log_state.log_handler.pipeline_options().ignore_errors);
+    let custom_time_index = params.custom_time_index.map(|s| (s, ignore_errors));
+    let pipeline_result = to_pipeline_version(pipeline_version).and_then(|version| {
+        PipelineDefinition::from_name(pipeline_name, version, custom_time_index)
+    });
     let pipeline = match pipeline_result {
         Ok(pipeline) => pipeline,
         Err(e) => {
@@ -214,7 +220,7 @@ async fn do_handle_bulk_api(
     };
     let pipeline_params =
         GreptimePipelineParams::from_map(extract_pipeline_params_map_from_headers(&headers));
-    if let Err(e) = ingest_logs_inner(
+    match ingest_logs_inner(
         log_state.log_handler,
         pipeline,
         requests,
@@ -223,8 +229,17 @@ async fn do_handle_bulk_api(
     )
     .await
     {
-        error!(e; "Failed to ingest logs");
-        return bulk_error_response(start, &e);
+        Err(e) => {
+            error!(e; "Failed to ingest logs");
+            return bulk_error_response(start, &e);
+        }
+        // Insert failures come back as `Ok(HttpResponse::Error)`.
+        Ok(HttpResponse::Error(resp)) => {
+            let code = common_error::status_code::StatusCode::from_u32(resp.code())
+                .unwrap_or(common_error::status_code::StatusCode::Unknown);
+            return bulk_failure_response(start, code, resp.error());
+        }
+        Ok(_) => {}
     }
 
     // Record the number of documents ingested.
@@ -295,9 +310,17 @@ fn bulk_error_response(
     start: Instant,
     error: &impl ErrorExt,
 ) -> (StatusCode, HeaderMap, axum::Json<Value>) {
+    bulk_failure_response(start, error.status_code(), &error.output_msg())
+}
+
+fn bulk_failure_response(
+    start: Instant,
+    code: common_error::status_code::StatusCode,
+    reason: &str,
+) -> (StatusCode, HeaderMap, axum::Json<Value>) {
     // Elasticsearch clients inspect `items[].create.status`, so report the
     // HTTP status rather than GreptimeDB's internal status code.
-    let http_status = status_code_to_http_status(&error.status_code());
+    let http_status = status_code_to_http_status(&code);
     (
         http_status,
         elasticsearch_headers(),
@@ -305,7 +328,7 @@ fn bulk_error_response(
             start.elapsed().as_millis() as i64,
             0,
             http_status.as_u16() as u32,
-            error.output_msg().as_str(),
+            reason,
         )),
     )
 }
