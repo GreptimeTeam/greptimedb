@@ -796,12 +796,11 @@ impl DatanodeBuilder {
         plugins: Plugins,
     ) -> Result<MitoEngine> {
         let opts = &self.opts;
-        if config.enable_write_cache.is_none()
-            && should_enable_mito_write_cache(&config, &opts.storage, &plugins)
-        {
-            config.enable_write_cache = Some(true);
+        let enable_write_cache = should_enable_mito_write_cache(&config, &opts.storage, &plugins);
+        if enable_write_cache && config.enable_write_cache.is_none() {
             info!("Configured 'enable_write_cache=true' for mito engine.");
         }
+        config.enable_write_cache = Some(enable_write_cache);
 
         let mito_engine = match &opts.wal {
             DatanodeWalConfig::RaftEngine(raft_engine_config) => {
