@@ -49,6 +49,7 @@ use common_meta::peer::Peer;
 use common_meta::rpc::router::{Region, RegionRoute};
 use common_query::request::QueryRequest;
 use common_recordbatch::SendableRecordBatchStream;
+use common_telemetry::tracing_context::TracingContext;
 use datatypes::data_type::ConcreteDataType;
 use datatypes::schema::{ColumnDefaultConstraint, ColumnSchema, Schema, SchemaBuilder};
 use datatypes::value::Value as DatatypesValue;
@@ -62,10 +63,12 @@ use table::metadata::{TableInfo, TableInfoBuilder, TableInfoRef, TableMetaBuilde
 
 use crate::error;
 use crate::insert::InstantAndNormalInsertRequests;
+use crate::region_req_factory::RegionRequestFactory;
 use crate::req_convert::insert::{RowToRegion, fill_reqs_with_impure_default};
 use crate::write_dispatcher::queue::{
-    PreparedWriteCall, WriteQueueRuntime, eligible_snapshot, header_bytes, records_fit,
-    retained_bytes, string_map_bytes, table_metadata_bytes,
+    INITIAL_MAP_BYTES, PreparedWriteCall, WriteQueueRuntime, add_column_schema,
+    compatibility_metadata, eligible_snapshot, header_bytes, records_fit, retained_bytes,
+    table_metadata_bytes,
 };
 use crate::write_dispatcher::{EntryNotifications, WriteDispatcher, WriteRetryOptions};
 
@@ -440,19 +443,23 @@ async fn test_per_record_limit_precedes_owner_selection() {
         .await
         .unwrap()
         .unwrap();
-    let header = header_bytes(None).unwrap();
-    // Even a missing header gains a partial-result extension during capture.
-    assert!(header > api::region::ACCEPT_PARTIAL_RESULT.len() as u64);
+    let header = header_bytes(pair[0].0.header.as_ref()).unwrap();
     let limit = retained_bytes(&inserts[0], header, &snapshot, false).unwrap();
     for (max, fits) in [(limit - 1, false), (limit, true), (limit + 1, true)] {
         assert_eq!(
-            records_fit(&inserts[..1], None, &snapshot, false, max),
+            records_fit(&inserts[..1], Some(header), &snapshot, false, max),
             fits
         );
     }
-    assert!(records_fit(inserts, None, &snapshot, false, limit));
-    assert!(!records_fit(inserts, None, &snapshot, false, limit - 1));
-    assert!(!records_fit(inserts, None, &snapshot, true, limit));
+    assert!(records_fit(inserts, Some(header), &snapshot, false, limit));
+    assert!(!records_fit(
+        inserts,
+        Some(header),
+        &snapshot,
+        false,
+        limit - 1
+    ));
+    assert!(!records_fit(inserts, Some(header), &snapshot, true, limit));
 
     // A larger allocation with unchanged contents must increase the charge.
     let mut spare = inserts[0].clone();
@@ -467,25 +474,14 @@ async fn test_per_record_limit_precedes_owner_selection() {
     );
     let runtime = Arc::new(WriteQueueRuntime::new(limit));
     let dispatcher = env.dispatcher(handler.clone(), &runtime, 0);
-    // Each fits exactly even though the sum exceeds the configured limit.
-    let first_rows = inserts[0].rows.as_ref().unwrap().rows.as_ptr();
-    let PreparedWriteCall::Queue(prepared) = dispatcher
-        .prepare_write_call(pair, Some(&env.table_infos), None)
-        .await
-        .unwrap()
-    else {
-        panic!("records fit individually")
-    };
-    assert_eq!(
-        prepared.attempts()[1]
-            .request
-            .rows
-            .as_ref()
-            .unwrap()
-            .rows
-            .as_ptr(),
-        first_rows
-    );
+    // Each record fits exactly, even though their sum exceeds the limit.
+    assert!(matches!(
+        dispatcher
+            .prepare_write_call(pair, Some(&env.table_infos), None)
+            .await
+            .unwrap(),
+        PreparedWriteCall::Queue(_)
+    ));
     runtime.close();
     let mut mixed = env.request(&[(TABLE_1, 2, 10), (TABLE_1, 1, 1)]);
     mixed.header = Some(RegionRequestHeader::default());
@@ -515,6 +511,38 @@ async fn test_per_record_limit_precedes_owner_selection() {
 }
 
 #[tokio::test]
+async fn test_queue_preparation_retains_original_rows() {
+    let env = two_regions(1).await;
+    let dispatcher = env.dispatcher(
+        RecordingHandler::new(vec![]),
+        &Arc::new(WriteQueueRuntime::new(u64::MAX)),
+        0,
+    );
+    let pair = prepare_requests(env.request(&[(TABLE_1, 2, 1), (TABLE_1, 1, 1)]));
+    let Some(Body::Inserts(inserts)) = &pair[0].0.body else {
+        unreachable!()
+    };
+    let first_rows = inserts.requests[0].rows.as_ref().unwrap().rows.as_ptr();
+    let PreparedWriteCall::Queue(prepared) = dispatcher
+        .prepare_write_call(pair, Some(&env.table_infos), None)
+        .await
+        .unwrap()
+    else {
+        panic!("ordinary inserts must reach queue preparation")
+    };
+    assert_eq!(
+        prepared.attempts()[1]
+            .request
+            .rows
+            .as_ref()
+            .unwrap()
+            .rows
+            .as_ptr(),
+        first_rows
+    );
+}
+
+#[tokio::test]
 async fn test_unmeasurable_column_options_exclude_the_whole_call() {
     let env = two_regions(1).await;
     let handler = RecordingHandler::new(vec![]);
@@ -529,15 +557,28 @@ async fn test_unmeasurable_column_options_exclude_the_whole_call() {
     reused.clear();
     reused.extend(options.clone());
     assert_eq!(options, reused);
-    assert_eq!(options.capacity(), reused.capacity());
+    let mut cleared = options.clone();
+    cleared.clear();
 
-    for map in [options, reused] {
+    for map in [
+        options,
+        reused,
+        HashMap::new(),
+        cleared,
+        empty_map_with_deleted_slots(),
+    ] {
         let mut request = env.request(&[(TABLE_1, 2, 1), (TABLE_1, 1, 1)]);
         let Some(Body::Inserts(inserts)) = &mut request.body else {
             unreachable!()
         };
         let rows = inserts.requests[1].rows.as_mut().unwrap();
-        rows.schema[0].options.get_or_insert_default().options = map;
+        let column = &mut rows.schema[0];
+        assert_eq!(
+            add_column_schema(column, 0),
+            Some(column.column_name.capacity() as u64)
+        );
+        column.options.get_or_insert_default().options = map;
+        assert_eq!(add_column_schema(column, 0), None);
         let original = request.clone();
         let PreparedWriteCall::Legacy { writes } = dispatcher
             .prepare_write_call(prepare_requests(request), Some(&env.table_infos), None)
@@ -552,35 +593,72 @@ async fn test_unmeasurable_column_options_exclude_the_whole_call() {
     }
 }
 
-#[test]
-fn test_empty_map_with_retained_storage_is_unmeasurable() {
-    let mut map = HashMap::new();
-    assert_eq!(string_map_bytes(&map), Some(0));
-    map.insert("traceparent".to_string(), "value".to_string());
-    map.clear();
+fn empty_map_with_deleted_slots() -> HashMap<String, String> {
+    use std::hash::BuildHasher;
+
+    // Fill consecutive slots on the pinned toolchain so retain leaves
+    // tombstones regardless of the random hash seed.
+    let mut map = HashMap::with_capacity(28);
+    let mask = map.capacity().next_power_of_two() - 1;
+    let mut keys = (0..=u16::MAX).map(|n| n.to_string());
+    for slot in 0..map.capacity() {
+        let key = keys
+            .find(|key| map.hasher().hash_one(key) as usize & mask == slot)
+            .unwrap();
+        map.insert(key, String::new());
+    }
+    assert!(!map.is_empty());
+    map.retain(|_, _| false);
     assert!(map.is_empty());
-    assert!(map.capacity() > 0);
-    assert_eq!(string_map_bytes(&map), None);
+    assert_eq!(map.capacity(), 0);
+    map
 }
 
 #[test]
-fn test_column_metadata_with_removed_entries_is_unmeasurable() {
-    let mut info = Arc::new(table_info(&TableSpec {
-        table_id: TABLE_1,
-        engine: MITO2_ENGINE,
-        table_version: 5,
-        regions: vec![(1, 1)],
-    }));
-    assert!(table_metadata_bytes(&info).is_some());
-    let mut columns = info.meta.schema.column_schemas().to_vec();
-    let metadata = columns[1].mut_metadata();
-    for i in 0..27 {
-        metadata.insert(i.to_string(), String::new());
-    }
-    metadata.retain(|key, _| key == datatypes::schema::TIME_INDEX_KEY);
-    assert_eq!(&columns, info.meta.schema.column_schemas());
-    Arc::make_mut(&mut info).meta.schema = Arc::new(Schema::new(columns));
-    assert_eq!(table_metadata_bytes(&info), None);
+fn test_capture_extension_charge_without_a_header() {
+    let mut header = RegionRequestHeader::default();
+    let partial = header_bytes(None).unwrap();
+    assert_eq!(header_bytes(Some(&header)), Some(partial));
+    api::region::set_accept_partial_result(&mut header);
+    let extensions = &header.query_context.as_ref().unwrap().extensions;
+    assert_eq!(extensions.len(), 1);
+    let (key, value) = extensions
+        .get_key_value(api::region::ACCEPT_PARTIAL_RESULT)
+        .unwrap();
+    assert_eq!(value, "true");
+    assert_eq!(
+        partial,
+        (INITIAL_MAP_BYTES + key.capacity() + value.capacity()) as u64
+    );
+    // A pre-existing context has no such construction guarantee.
+    assert_eq!(header_bytes(Some(&header)), None);
+}
+
+#[test]
+fn test_direct_insert_header_charges_w3c_context() {
+    let trace = HashMap::from([
+        (
+            "traceparent".into(),
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".into(),
+        ),
+        ("tracestate".into(), "vendor=value".into()),
+    ]);
+    let header = RegionRequestHeader {
+        tracing_context: TracingContext::from_w3c(&trace).to_w3c(),
+        dbname: "public".into(),
+        ..Default::default()
+    };
+    assert_eq!(header.tracing_context, trace);
+    let buffers = header.dbname.capacity()
+        + header
+            .tracing_context
+            .iter()
+            .map(|(k, v)| k.capacity() + v.capacity())
+            .sum::<usize>();
+    assert_eq!(
+        header_bytes(Some(&header)).unwrap() - header_bytes(None).unwrap(),
+        (buffers + INITIAL_MAP_BYTES) as u64
+    );
 }
 
 #[tokio::test]
@@ -736,10 +814,12 @@ async fn test_routed_ordinals_and_first_error_are_independent_of_peer_grouping()
             if reverse {
                 routed.normal_requests.requests.swap(1, 2);
             }
-            let request = RegionRequest {
-                header: None,
-                body: Some(Body::Inserts(routed.normal_requests)),
-            };
+            let request = RegionRequestFactory::new(RegionRequestHeader {
+                tracing_context: TracingContext::from_current_span().to_w3c(),
+                dbname: "public".into(),
+                ..Default::default()
+            })
+            .build_insert(routed.normal_requests);
             let PreparedWriteCall::Queue(prepared) = dispatcher
                 .prepare_write_call(prepare_requests(request), Some(&env.table_infos), None)
                 .await
@@ -762,7 +842,15 @@ async fn test_routed_ordinals_and_first_error_are_independent_of_peer_grouping()
                         (i % 2) as u32
                     }
                 );
-                let Some(Body::Inserts(inserts)) = &entry.candidate.as_ref().unwrap().1.body else {
+                let retained = &entry.candidate.as_ref().unwrap().1;
+                let header = retained.header.as_ref().unwrap();
+                assert_eq!(header.dbname, "public");
+                assert_eq!(
+                    header.query_context.as_ref().unwrap().extensions
+                        [api::region::ACCEPT_PARTIAL_RESULT],
+                    "true"
+                );
+                let Some(Body::Inserts(inserts)) = &retained.body else {
                     panic!("expected retained insert")
                 };
                 let rows = inserts.requests[0].rows.as_ref().unwrap();
@@ -779,9 +867,8 @@ async fn test_routed_ordinals_and_first_error_are_independent_of_peer_grouping()
     }
 }
 
-#[tokio::test]
-async fn test_full_region_order_and_peer_slots_across_tables() {
-    let env = create_env(
+async fn two_tables() -> TestEnv {
+    create_env(
         [TABLE_1, TABLE_2]
             .into_iter()
             .map(|table_id| TableSpec {
@@ -792,7 +879,61 @@ async fn test_full_region_order_and_peer_slots_across_tables() {
             })
             .collect(),
     )
-    .await;
+    .await
+}
+
+#[test]
+fn test_compatibility_metadata_does_not_retain_catalog_storage() {
+    let mut column = ColumnSchema::new("a", ConcreteDataType::int32_datatype(), false);
+    *column.mut_metadata() = empty_map_with_deleted_slots();
+    let empty = compatibility_metadata(&column).unwrap();
+    assert_eq!(empty, column.metadata());
+    assert!(!std::ptr::eq(empty, column.metadata()));
+
+    let mut ts = ColumnSchema::new(
+        "ts",
+        ConcreteDataType::timestamp_millisecond_datatype(),
+        false,
+    )
+    .with_time_index(true);
+    let original = ts.metadata().clone();
+    ts.mut_metadata().reserve(1000);
+    let planned = compatibility_metadata(&ts).unwrap();
+    assert_eq!(planned, &original);
+    assert!(planned.capacity() < ts.metadata().capacity());
+}
+
+#[tokio::test]
+async fn test_opaque_column_metadata_excludes_both_tables() {
+    let env = two_tables().await;
+    let handler = RecordingHandler::new(vec![]);
+    let dispatcher = env.dispatcher(
+        handler.clone(),
+        &Arc::new(WriteQueueRuntime::new(u64::MAX)),
+        0,
+    );
+    let mut planning = env.table_infos.clone();
+    let mut columns = planning[&TABLE_1].meta.schema.column_schemas().to_vec();
+    columns[0].mut_metadata().insert("k".into(), "v".into());
+    let info = planning.get_mut(&TABLE_1).unwrap();
+    Arc::make_mut(info).meta.schema = Arc::new(Schema::new(columns));
+    assert_eq!(table_metadata_bytes(info), None);
+    let original = prepare_requests(env.request(&[(TABLE_2, 1, 2), (TABLE_1, 1, 1)]));
+    let PreparedWriteCall::Legacy { writes } = dispatcher
+        .prepare_write_call(original.clone(), Some(&planning), None)
+        .await
+        .unwrap()
+    else {
+        panic!("unmeasurable table metadata must exclude both tables")
+    };
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].1, original[0].0);
+    assert_eq!(handler.call_count(), 0);
+}
+
+#[tokio::test]
+async fn test_full_region_order_and_peer_slots_across_tables() {
+    let env = two_tables().await;
     let handler = RecordingHandler::new(vec![]);
     let dispatcher = WriteDispatcher::new(Arc::new(handler.clone()), env.partition_manager.clone());
     let batch = || prepare_requests(env.request(&[(TABLE_2, 1, 2), (TABLE_1, 1, 1)]));
@@ -1058,8 +1199,13 @@ async fn test_preparation_rejects_leader_drift_and_releases_cancelled_call() {
     };
     let barrier = runtime.preparation_barrier.as_ref().unwrap();
     for (leader, reason) in [(1, "route changed"), (99, "prepared attempt")] {
-        let (result, ()) = tokio::join!(prepare(), async {
-            barrier.wait().await;
+        let preparing = prepare();
+        tokio::pin!(preparing);
+        tokio::select! {
+            _ = &mut preparing => panic!("preparation finished before peer resolution"),
+            _ = barrier.wait() => {}
+        }
+        let (result, ()) = tokio::join!(preparing, async {
             update_table_leader(&env.backend, TABLE_1, Some(peer(leader))).await;
             env.registry
                 .invalidate(
@@ -1090,7 +1236,12 @@ async fn test_preflight_metadata_failure_does_not_fall_back_to_legacy() {
     let mut env = two_regions(1).await;
     let handler = RecordingHandler::new(vec![]);
     let runtime = Arc::new(WriteQueueRuntime::new(1 << 20));
-    let request = env.request(&[(TABLE_1, 1, 1)]);
+    let mut request = env.request(&[(TABLE_1, 1, 1)]);
+    // Unknown retained cost must not hide either preparation error below.
+    let Some(Body::Inserts(inserts)) = &mut request.body else {
+        unreachable!()
+    };
+    inserts.requests[0].rows.as_mut().unwrap().schema[0].options = Some(Default::default());
 
     // Legacy can still resolve the leader when only the partition lookup fails.
     let routes = env.registry.get::<TableRouteCacheRef>().unwrap();

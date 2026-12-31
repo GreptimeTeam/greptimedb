@@ -17,8 +17,8 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::mem::size_of;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 
 use ahash::HashMap as AHashMap;
 use api::v1::region::{
@@ -33,7 +33,7 @@ use common_meta::error::Error as MetaError;
 use common_meta::error::Result as MetaResult;
 use common_meta::peer::{Peer, PeerRef};
 use datatypes::data_type::ConcreteDataType;
-use datatypes::schema::ColumnDefaultConstraint;
+use datatypes::schema::{ColumnDefaultConstraint, ColumnSchema, Metadata, TIME_INDEX_KEY};
 use datatypes::value::Value as DatatypesValue;
 use partition::manager::PartitionRuleManager;
 use session::write_progress::WriteProgress;
@@ -94,7 +94,7 @@ struct RegionExpectation {
 struct TablePlanSnapshot {
     table_version: u64,
     route_version: u64,
-    metadata_bytes: u64,
+    metadata_bytes: Option<u64>,
     regions: HashMap<RegionId, RegionExpectation>,
 }
 
@@ -104,6 +104,8 @@ struct QueueCallSnapshot {
 
 impl WriteDispatcher {
     /// Selects one retry owner for this insert batch before any Region write RPC.
+    /// Only the direct-insert producer may provide planning metadata. Its
+    /// header comes from RegionRequestFactory with a fresh W3C context.
     pub(crate) async fn prepare_write_call(
         &self,
         mut requests: Vec<(RegionRequest, EntryNotifications)>,
@@ -136,7 +138,7 @@ impl WriteDispatcher {
         };
         if !records_fit(
             &inserts.requests,
-            request.header.as_ref(),
+            header_bytes(request.header.as_ref()),
             &snapshot,
             progress.is_some(),
             runtime.max_bytes,
@@ -259,7 +261,7 @@ async fn eligible_snapshot(
         };
         let region_id = RegionId::from_u64(insert.region_id);
         let table_id = region_id.table_id();
-        let (_, _, regions) = match region_requests.entry(table_id) {
+        let (_, regions) = match region_requests.entry(table_id) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
                 let info = planning.get(&table_id).ok_or_else(|| {
@@ -273,10 +275,7 @@ async fn eligible_snapshot(
                 if !eligible_table(info) || !eligible_schema(info) {
                     return Ok(None);
                 }
-                let Some(bytes) = table_metadata_bytes(info) else {
-                    return Ok(None);
-                };
-                entry.insert((info, bytes, HashMap::new()))
+                entry.insert((info, HashMap::new()))
             }
         };
         if let Some(existing) = regions.insert(region_id, version)
@@ -289,7 +288,7 @@ async fn eligible_snapshot(
     }
 
     let mut tables = HashMap::with_capacity(region_requests.len());
-    for (table_id, (info, metadata_bytes, regions)) in region_requests {
+    for (table_id, (info, regions)) in region_requests {
         let (physical_id, route) = partition_manager
             .find_physical_table_route_with_id(table_id)
             .await
@@ -349,7 +348,9 @@ async fn eligible_snapshot(
             TablePlanSnapshot {
                 table_version: info.ident.version,
                 route_version: route.version(),
-                metadata_bytes,
+                // Only records_fit can exclude the call on size. Finish every
+                // table's route checks even if an earlier estimate is unknown.
+                metadata_bytes: table_metadata_bytes(info),
                 regions: expectations,
             },
         );
@@ -445,6 +446,28 @@ fn shared_progress_bytes() -> Option<u64> {
         .and_then(|bytes| u64::try_from(bytes).ok())
 }
 
+// Rust 1.100.1: hashbrown 0.17.1 capacity_to_buckets, TableLayout and RawTable::clone
+// https://docs.rs/crate/hashbrown/0.17.1/source/src/raw.rs
+// One or two inserts into a fresh string map allocate four buckets. Cloning
+// preserves them. Allow up to 16-byte alignment and one extra control group.
+const INITIAL_MAP_BYTES: usize = (4 * size_of::<(String, String)>()).next_multiple_of(16) + 4 + 16;
+
+// Plan the metadata owned by ColumnCompatibility.schema from immutable,
+// insert-only templates. Its map must come from this source, never a clone
+// of the catalog map (which can retain arbitrary deleted slots). Require
+// exact equality so no planning-time schema property is dropped.
+fn compatibility_metadata(column: &ColumnSchema) -> Option<&'static Metadata> {
+    static EMPTY: LazyLock<Metadata> = LazyLock::new(Metadata::new);
+    static TIME_INDEX: LazyLock<Metadata> =
+        LazyLock::new(|| Metadata::from([(TIME_INDEX_KEY.to_string(), "true".to_string())]));
+    let metadata = if column.is_time_index() {
+        &*TIME_INDEX
+    } else {
+        &*EMPTY
+    };
+    (column.metadata() == metadata).then_some(metadata)
+}
+
 // RecordCharge covers owned buffers. Admission adds fixed inline/handle costs separately.
 fn table_metadata_bytes(info: &TableInfoRef) -> Option<u64> {
     let columns = info.meta.schema.column_schemas();
@@ -470,63 +493,50 @@ fn table_metadata_bytes(info: &TableInfoRef) -> Option<u64> {
         };
         bytes = bytes
             .checked_add(default_bytes)?
-            .checked_add(column.name.capacity())?
-            .checked_add(cloned_metadata_bytes(column.metadata())?)?;
+            .checked_add(column.name.capacity())?;
+        let metadata = compatibility_metadata(column)?;
+        if !metadata.is_empty() {
+            bytes = bytes.checked_add(initial_map_bytes(metadata)?)?;
+        }
     }
     bytes.try_into().ok()
 }
 
-// Opaque request maps must be allocation-free. Never copy request contents
-// just to estimate their size.
-fn string_map_bytes(map: &HashMap<String, String>) -> Option<usize> {
-    if !map.is_empty() || map.capacity() != 0 {
-        return None;
-    }
-    cloned_metadata_bytes(map)
+// Only for known one- or two-insert constructions, never for request options.
+fn initial_map_bytes(map: &HashMap<String, String>) -> Option<usize> {
+    map.iter().try_fold(INITIAL_MAP_BYTES, |bytes, (k, v)| {
+        bytes.checked_add(k.capacity())?.checked_add(v.capacity())
+    })
 }
 
-// Even zero capacity can hide deleted slots. In the pinned Rust 1.100.1
-// (hashbrown 0.17.1), RawTable::clone preserves the bucket count and dropping
-// RawDrain resets growth_left without freeing the table. Recheck both on upgrade.
-fn cloned_metadata_bytes(map: &HashMap<String, String>) -> Option<usize> {
-    if map.capacity() > 3 {
-        return None;
-    }
-    let mut copy = map.clone();
-    drop(copy.drain());
-    match (map.is_empty(), copy.capacity()) {
-        (true, 0) => Some(0),
-        // Only the initial four-bucket table has full capacity three. Its
-        // four String pairs and control bytes fit in the existing page charge.
-        (false, 3) => map.iter().try_fold(4096usize, |total, (k, v)| {
-            total.checked_add(k.capacity())?.checked_add(v.capacity())
-        }),
-        _ => None,
-    }
-}
-
-// The original envelope is still needed unchanged if a sibling fails preflight.
-// Capture adds accept_partial_result even when there was no header or context.
 fn header_bytes(header: Option<&RegionRequestHeader>) -> Option<u64> {
-    let mut total = 0usize;
+    // set_accept_partial_result inserts into a fresh QueryContext. The peer
+    // batch and split_request clone it, leaving one header per retained Region.
+    let mut total = INITIAL_MAP_BYTES + api::region::ACCEPT_PARTIAL_RESULT.len() + "true".len();
     if let Some(header) = header {
-        total = header
-            .dbname
-            .capacity()
-            .checked_add(string_map_bytes(&header.tracing_context)?)?;
         // Direct inserts create a fresh header with no query context. Do not
         // guess the cost of extending/replacing an arbitrary context's maps.
         if header.query_context.is_some() {
             return None;
         }
+        // dispatch_normal_region_requests uses TracingContext::to_w3c, which
+        // injects only traceparent and tracestate into a new map, or neither.
+        let trace = &header.tracing_context;
+        total = total.checked_add(header.dbname.capacity())?;
+        // Reject inputs inconsistent with that producer. These checks alone
+        // cannot establish the allocation history of an arbitrary map.
+        match trace.len() {
+            0 if trace.capacity() == 0 => (),
+            2 if trace.capacity() == 3
+                && trace.contains_key("traceparent")
+                && trace.contains_key("tracestate") =>
+            {
+                total = total.checked_add(initial_map_bytes(trace)?)?;
+            }
+            _ => return None,
+        }
     }
-    let mut partial = RegionRequestHeader::default();
-    api::region::set_accept_partial_result(&mut partial);
-    let extensions = &partial.query_context.as_ref()?.extensions;
-    total
-        .checked_add(cloned_metadata_bytes(extensions)?)?
-        .try_into()
-        .ok()
+    total.try_into().ok()
 }
 
 fn retained_bytes(
@@ -547,7 +557,7 @@ fn retained_bytes(
         .checked_add(peer.addr.capacity())?;
     let mut bytes = header
         .checked_add(u64::try_from(fixed).ok()?)?
-        .checked_add(table.metadata_bytes)?
+        .checked_add(table.metadata_bytes?)?
         .checked_add(REQUEST_HANDLE_ALLOWANCE)?
         .checked_add(RECORD_STATE_ALLOWANCE)?
         .checked_add(COMPLETION_STATE_ALLOWANCE)?;
@@ -563,12 +573,12 @@ fn retained_bytes(
 
 fn records_fit(
     inserts: &[RegionInsertRequest],
-    header: Option<&RegionRequestHeader>,
+    header_bytes: Option<u64>,
     snapshot: &QueueCallSnapshot,
     has_progress: bool,
     max_bytes: u64,
 ) -> bool {
-    let Some(header) = header_bytes(header) else {
+    let Some(header) = header_bytes else {
         return false;
     };
     inserts.iter().all(|insert| {
@@ -615,11 +625,10 @@ fn add_column_schema(schema: &ProtoColumnSchema, mut total: u64) -> Option<u64> 
     if let Some(extension) = &schema.datatype_extension {
         total = add_extension_contents(extension, total)?;
     }
-    if let Some(options) = &schema.options {
-        total = add(
-            total,
-            u64::try_from(string_map_bytes(&options.options)?).ok()?,
-        )?;
+    // The materialized request retains the caller's options, including any
+    // opaque backing storage even after all entries have been removed.
+    if schema.options.is_some() {
+        return None;
     }
     Some(total)
 }
