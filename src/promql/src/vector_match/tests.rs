@@ -1115,6 +1115,30 @@ fn a_failed_pair_leaves_its_sample_to_the_fill() {
     ));
 }
 
+/// A group that meets only a fill value has no one-side series to name it in the error.
+#[test]
+fn implicit_many_to_one_names_the_group_without_a_one_side_series() {
+    let schema = field_schema(1, &budget_grid(2));
+    let lhs = [
+        jobbed_operand(&schema, "a", "matched", &[0, 1]),
+        jobbed_operand(&schema, "a", "absent1", &[0, 1]),
+        jobbed_operand(&schema, "a", "absent2", &[0, 1]),
+        jobbed_operand(&schema, "b", "absent2", &[1]),
+    ];
+    let rhs = [jobbed_operand(&schema, "c", "matched", &[0, 1])];
+    let mut matching = budget_matching(BinaryOp::Add, MatchingLabels::On(vec![Arc::from("job")]));
+    matching.fill.rhs = Some(0.0);
+    let error = binary_vectors(&matching, &schema, &lhs, &schema, &rhs)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(
+            r#"multiple matches for labels {job="absent2"} at 1 ms: many-to-one matching must be explicit"#
+        ),
+        "{error}"
+    );
+}
+
 /// A pair a fill value made is a pair the operation is run on, so an unsupported histogram pairing
 /// it makes reports the same dropped-samples Info a matched pair does.
 ///
