@@ -251,6 +251,21 @@ async fn test_remote_dyn_filter_sparse_int_membership_e2e() {
             "-2900000",
         ],
     );
+    // Only the first SST contains a build key. 8195 is in the last region's
+    // memtable, beyond that region's flushed keys (7168..=8191).
+    let pruned = explain
+        .lines()
+        .filter(|line| {
+            line.contains("SeqScan: region=")
+                && line.contains("\"dyn_filters\"")
+                && (line.contains("\"files_manifest_pruned\":1")
+                    || line.contains("\"rg_minmax_filtered\":1"))
+        })
+        .count();
+    assert_eq!(
+        pruned, 7,
+        "expected all seven disjoint SSTs to be pruned: {explain}"
+    );
 }
 
 async fn prepare_remote_dyn_filter_tables(frontend: &Arc<Instance>) {
