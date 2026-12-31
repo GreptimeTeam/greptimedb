@@ -1444,6 +1444,18 @@ async fn test_fulltext_tokenizer_ddl() {
     .await;
     assert!(indexes.contains("fulltext_inverted"), "{indexes}");
 
+    // A tokenizer index always records positions, so a rebuild leaves a
+    // column that asks for them consistent.
+    for sql in [
+        "CREATE TABLE ft_tok_pos (ts TIMESTAMP TIME INDEX, msg STRING FULLTEXT INDEX \
+         WITH (backend = 'inverted', tokenizer = 'test_alnum', positions = 'true')) ENGINE=mito",
+        "INSERT INTO ft_tok_pos VALUES (1000, 'connection reset')",
+        "ADMIN FLUSH_TABLE('ft_tok_pos')",
+        "ADMIN BUILD_INDEX('ft_tok_pos')",
+    ] {
+        execute_sql(frontend, sql).await;
+    }
+
     // ALTER can't carry a tokenizer, so setting the index again keeps it,
     // also after the index was unset.
     for sql in [
@@ -1461,7 +1473,8 @@ async fn test_fulltext_tokenizer_ddl() {
     assert!(show.contains("tokenizer = 'test_alnum'"), "{show}");
 
     // DDL that would leave a column indexed with an unknown tokenizer, set
-    // one through ALTER, or give a JSON path one, fails.
+    // one through ALTER, move an inherited one to Bloom, or give a JSON path
+    // one, fails.
     for (sql, expected) in [
         (
             "CREATE TABLE ft_tok_unknown (ts TIMESTAMP TIME INDEX, msg STRING \
@@ -1472,6 +1485,10 @@ async fn test_fulltext_tokenizer_ddl() {
             "ALTER TABLE ft_tok_truth MODIFY COLUMN msg SET FULLTEXT INDEX \
              WITH (backend = 'inverted', tokenizer = 'test_alnum')",
             "setting 'tokenizer'",
+        ),
+        (
+            "ALTER TABLE ft_tok MODIFY COLUMN msg SET FULLTEXT INDEX WITH (backend = 'bloom')",
+            "tokenizer requires backend 'inverted'",
         ),
         (
             "CREATE TABLE ft_tok_json (ts TIMESTAMP TIME INDEX, j JSON2 (msg STRING \

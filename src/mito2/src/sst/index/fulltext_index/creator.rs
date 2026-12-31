@@ -343,14 +343,19 @@ impl FulltextIndexer {
             .map(|c| &c.target)
     }
 
-    /// Returns the targets whose native index records term positions.
+    /// Returns the targets whose native index records term positions. The
+    /// index of a tokenizer always does.
     pub fn positioned_targets(&self) -> impl Iterator<Item = &IndexTarget> {
         self.creators
             .values()
             .filter(|c| {
                 matches!(
                     c.inner,
-                    AltFulltextCreator::Native(_, _, NativeKind::Positioned)
+                    AltFulltextCreator::Native(
+                        _,
+                        _,
+                        NativeKind::Positioned | NativeKind::Tokenizer(_)
+                    )
                 )
             })
             .map(|c| &c.target)

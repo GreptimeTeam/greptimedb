@@ -1399,6 +1399,10 @@ fn set_column_fulltext_options(
         );
     }
 
+    // An inherited tokenizer must still fit the requested backend.
+    options
+        .check_native_options()
+        .context(SetFulltextOptionsSnafu { column_name })?;
     column_meta
         .column_schema
         .set_fulltext_options(&options)
