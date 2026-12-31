@@ -143,7 +143,7 @@ pub use schema_metadata_manager::{SchemaMetadataManager, SchemaMetadataManagerRe
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use snafu::{OptionExt, ResultExt, ensure};
-use store_api::storage::RegionNumber;
+use store_api::storage::{RegionId, RegionNumber};
 use table::metadata::{TableId, TableInfo};
 use table::table_name::TableName;
 use table_info::{TableInfoKey, TableInfoManager, TableInfoValue};
@@ -169,10 +169,10 @@ use crate::key::table_route::TableRouteKey;
 use crate::key::topic_region::TopicRegionValue;
 use crate::key::txn_helper::TxnOpGetResponseSet;
 use crate::kv_backend::KvBackendRef;
-use crate::kv_backend::txn::{Txn, TxnOp};
+use crate::kv_backend::txn::{Compare, CompareOp, Txn, TxnOp};
 use crate::rpc::KeyValue;
 use crate::rpc::router::{LeaderState, RegionRoute, region_distribution};
-use crate::rpc::store::{BatchDeleteRequest, PutRequest};
+use crate::rpc::store::{BatchDeleteRequest, BatchGetRequest, PutRequest};
 use crate::state_store::PoisonValue;
 use crate::wal_provider::RegionWalOptions;
 
@@ -1702,6 +1702,121 @@ impl TableMetadataManager {
             .txn_capability()
             .context(error::UnsupportedSnafu { operation: "txn" })?
             .max_ops)
+    }
+
+    /// Deletes the topic-region keys of `region_ids` in `topic` that no table can use again, and
+    /// returns the deleted region ids. A key is deleted when:
+    /// - the table route no longer holds the region, or
+    /// - the table is destroyed: neither the route nor its tombstone exists, or
+    /// - the table is dropped and the tombstone holds the same key, so the live key was written
+    ///   back after the drop and would block restoring the table.
+    ///
+    /// Each delete is guarded by the keys it was decided on, so a concurrent CREATE, DROP, UNDROP
+    /// or route change keeps the keys. A DROP moving its keys to the tombstone in several
+    /// transactions has moved the route but not yet this key, so the key is kept.
+    pub async fn delete_orphan_topic_regions(
+        &self,
+        topic: &str,
+        region_ids: &[RegionId],
+    ) -> Result<Vec<RegionId>> {
+        // Leaves room for the route compares of each transaction.
+        let max_orphans_per_txn = self.max_txn_ops()?.saturating_sub(2).max(1);
+        let mut regions_by_table = BTreeMap::<TableId, Vec<RegionId>>::new();
+        for region_id in region_ids {
+            regions_by_table
+                .entry(region_id.table_id())
+                .or_default()
+                .push(*region_id);
+        }
+
+        let mut deleted = Vec::new();
+        for (table_id, region_ids) in regions_by_table {
+            let route_key = TableRouteKey::new(table_id).to_bytes();
+            let mut compares = Vec::new();
+            // The orphans and the compare each one's delete is additionally guarded by.
+            let mut orphans = Vec::<(RegionId, Option<Compare>)>::new();
+            if let Some(route) = self.kv_backend.get(&route_key).await? {
+                let TableRouteValue::Physical(route_value) =
+                    TableRouteValue::try_from_raw_value(&route.value)?
+                else {
+                    continue;
+                };
+                let routed = route_value
+                    .region_routes
+                    .iter()
+                    .map(|route| route.region.id)
+                    .collect::<HashSet<_>>();
+                orphans.extend(
+                    region_ids
+                        .into_iter()
+                        .filter(|id| !routed.contains(id))
+                        .map(|id| (id, None)),
+                );
+                compares.push(Compare::with_value(
+                    route_key,
+                    CompareOp::Equal,
+                    route.value,
+                ));
+            } else {
+                let tombstone_route_key = self.tombstone_manager.to_tombstone(&route_key);
+                compares.push(Compare::with_value_not_exists(route_key, CompareOp::Equal));
+                match self.kv_backend.get(&tombstone_route_key).await? {
+                    None => {
+                        orphans.extend(region_ids.into_iter().map(|id| (id, None)));
+                        compares.push(Compare::with_value_not_exists(
+                            tombstone_route_key,
+                            CompareOp::Equal,
+                        ));
+                    }
+                    Some(tombstone_route) => {
+                        let tombstone_keys = region_ids
+                            .iter()
+                            .map(|id| {
+                                self.tombstone_manager
+                                    .to_tombstone(&TopicRegionKey::new(*id, topic).to_bytes())
+                            })
+                            .collect::<Vec<_>>();
+                        let existing = self
+                            .kv_backend
+                            .batch_get(BatchGetRequest::new().with_keys(tombstone_keys.clone()))
+                            .await?
+                            .kvs
+                            .into_iter()
+                            .map(|kv| kv.key)
+                            .collect::<HashSet<_>>();
+                        for (region_id, tombstone_key) in region_ids.into_iter().zip(tombstone_keys)
+                        {
+                            if existing.contains(&tombstone_key) {
+                                let compare = Compare::with_value_not_exists(
+                                    tombstone_key,
+                                    CompareOp::NotEqual,
+                                );
+                                orphans.push((region_id, Some(compare)));
+                            }
+                        }
+                        compares.push(Compare::with_value(
+                            tombstone_route_key,
+                            CompareOp::Equal,
+                            tombstone_route.value,
+                        ));
+                    }
+                }
+            }
+            for chunk in orphans.chunks(max_orphans_per_txn) {
+                let mut chunk_compares = compares.clone();
+                chunk_compares.extend(chunk.iter().filter_map(|(_, compare)| compare.clone()));
+                let deletes = chunk
+                    .iter()
+                    .map(|(id, _)| TxnOp::Delete(TopicRegionKey::new(*id, topic).to_bytes()))
+                    .collect::<Vec<_>>();
+                let txn = Txn::new().when(chunk_compares).and_then(deletes);
+                if !self.kv_backend.txn(txn).await?.succeeded {
+                    break;
+                }
+                deleted.extend(chunk.iter().map(|(id, _)| *id));
+            }
+        }
+        Ok(deleted)
     }
 
     pub async fn batch_update_table_info_values(
@@ -3408,6 +3523,108 @@ mod tests {
             .unwrap();
         let kvs = mem_kv.dump();
         assert_eq!(kvs, expected_result);
+    }
+
+    #[tokio::test]
+    async fn test_delete_orphan_topic_regions() {
+        let mem_kv = Arc::new(MemoryKvBackend::default());
+        let table_metadata_manager = TableMetadataManager::new(mem_kv.clone());
+        let topic = "topic";
+        let wal_options = |regions: &[RegionNumber]| {
+            regions
+                .iter()
+                .map(|region| {
+                    (
+                        *region,
+                        WalOptions::Kafka(KafkaWalOptions::new(topic.to_string())),
+                    )
+                })
+                .collect::<HashMap<_, _>>()
+        };
+        let route = |table_id: TableId, regions: &[RegionNumber]| {
+            TableRouteValue::physical(
+                regions
+                    .iter()
+                    .map(|region| RegionRoute {
+                        region: Region::new_test(RegionId::new(table_id, *region)),
+                        leader_peer: Some(Peer::empty(1)),
+                        ..Default::default()
+                    })
+                    .collect(),
+            )
+        };
+        let (dropped_table, live_table, destroyed_table) = (1025, 1026, 2000);
+        // The live table's route no longer holds region 2, which still has a key.
+        for (table_id, name, routed) in [
+            (dropped_table, "dropped", &[1, 2][..]),
+            (live_table, "live", &[1][..]),
+        ] {
+            table_metadata_manager
+                .create_table_metadata(
+                    test_create_table_task(name, table_id).table_info,
+                    route(table_id, routed),
+                    wal_options(&[1, 2]),
+                )
+                .await
+                .unwrap();
+        }
+        let dropped_name = TableName::new(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, "dropped");
+        table_metadata_manager
+            .delete_table_metadata(
+                dropped_table,
+                &dropped_name,
+                &route(dropped_table, &[1, 2]),
+                &wal_options(&[1, 2]),
+                None,
+            )
+            .await
+            .unwrap();
+        let resurrected = RegionId::new(dropped_table, 1);
+        // No tombstone copy: a DROP that has moved the route but not yet this key.
+        let not_moved = RegionId::new(dropped_table, 3);
+        let destroyed = RegionId::new(destroyed_table, 1);
+        let routed = RegionId::new(live_table, 1);
+        let unrouted = RegionId::new(live_table, 2);
+        let topic_region_manager = table_metadata_manager.topic_region_manager();
+        for region_id in [resurrected, not_moved, destroyed] {
+            topic_region_manager
+                .put(TopicRegionKey::new(region_id, topic))
+                .await
+                .unwrap();
+        }
+
+        let mut deleted = table_metadata_manager
+            .delete_orphan_topic_regions(
+                topic,
+                &[resurrected, not_moved, destroyed, routed, unrouted],
+            )
+            .await
+            .unwrap();
+        deleted.sort();
+        assert_eq!(deleted, vec![resurrected, unrouted, destroyed]);
+        let mut remaining = topic_region_manager
+            .regions(topic)
+            .await
+            .unwrap()
+            .into_keys()
+            .collect::<Vec<_>>();
+        remaining.sort();
+        assert_eq!(remaining, vec![not_moved, routed]);
+
+        topic_region_manager
+            .delete(TopicRegionKey::new(not_moved, topic))
+            .await
+            .unwrap();
+        // The resurrected key would make the restore fail with `TombstoneTargetAlreadyExists`.
+        table_metadata_manager
+            .restore_table_metadata(
+                dropped_table,
+                &dropped_name,
+                &route(dropped_table, &[1, 2]),
+                &wal_options(&[1, 2]),
+            )
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

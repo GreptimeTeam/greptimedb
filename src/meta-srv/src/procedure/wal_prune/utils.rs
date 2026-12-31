@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use common_meta::key::TableMetadataManagerRef;
 use common_meta::region_registry::LeaderRegionRegistryRef;
-use common_telemetry::warn;
+use common_telemetry::{info, warn};
 use itertools::{Itertools, MinMaxResult};
 use rskafka::client::Client;
 use rskafka::client::partition::{OffsetAt, PartitionClient, UnknownTopicHandling};
@@ -79,7 +79,22 @@ pub(crate) async fn find_pruneable_entry_id_for_topic(
             (region_id, prunable_entry_id)
         })
         .collect();
-    let missing_region_ids = missing_region_ids(&region_ids, &prunable_entry_ids_map);
+    let mut missing_region_ids = missing_region_ids(&region_ids, &prunable_entry_ids_map);
+    if !missing_region_ids.is_empty() {
+        // A key no table can use again never gets heartbeats and would block pruning of the
+        // topic forever.
+        let orphans = table_metadata_manager
+            .delete_orphan_topic_regions(topic, &missing_region_ids)
+            .await
+            .context(TableMetadataManagerSnafu)?;
+        if !orphans.is_empty() {
+            info!(
+                "Deleted orphan topic-region keys, topic: {}, regions: {:?}",
+                topic, orphans
+            );
+            missing_region_ids.retain(|region_id| !orphans.contains(region_id));
+        }
+    }
     if !missing_region_ids.is_empty() {
         warn!(
             "Cannot determine prunable entry id: missing region info from heartbeat. Topic: {}, missing region ids: {:?}",
