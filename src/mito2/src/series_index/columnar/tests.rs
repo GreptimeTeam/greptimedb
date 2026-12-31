@@ -947,13 +947,13 @@ fn tag_value<'a>(column: &'a ArrayRef, row: usize) -> Option<&'a str> {
     (!values.is_null(row)).then(|| values.value(row))
 }
 
-/// Checks every cell of a wide read against `rows` and returns its row count.
+/// Checks every cell of a wide read against `rows` and returns the selected TSIDs.
 fn check_wide_rows(
     batches: &[RecordBatch],
     rows: &[Vec<(u32, String)>],
     projection: &[&str],
-) -> usize {
-    let mut seen = 0;
+) -> Vec<u64> {
+    let mut seen = Vec::new();
     for batch in batches {
         assert_eq!(
             batch
@@ -993,7 +993,7 @@ fn check_wide_rows(
                     }
                 }
             }
-            seen += 1;
+            seen.push(tsid);
         }
     }
     seen
@@ -1095,7 +1095,7 @@ async fn wide_grouped_projection_serves_shuffled_partial_reads() {
         .try_collect::<Vec<_>>()
         .await
         .unwrap();
-    assert_eq!(check_wide_rows(&batches, &rows, &complete), rows.len());
+    assert_eq!(check_wide_rows(&batches, &rows, &complete), [1, 2, 3, 4]);
     // The complete read fetches its tags group by group, not once per tag: one read per
     // group plus the metadata pages and the TSID's own entry.
     let part = part_path(&handle, 0);
@@ -1106,7 +1106,7 @@ async fn wide_grouped_projection_serves_shuffled_partial_reads() {
         .count();
     let groups = tags.len().div_ceil(64);
     assert!(
-        part_reads <= groups + 4,
+        (1..=groups + 4).contains(&part_reads),
         "a wide read of {} tags in {groups} groups issued {part_reads} part reads",
         tags.len()
     );
@@ -1129,7 +1129,7 @@ async fn wide_grouped_projection_serves_shuffled_partial_reads() {
             .try_collect::<Vec<_>>()
             .await
             .unwrap();
-        assert_eq!(check_wide_rows(&batches, &rows, &projection), rows.len());
+        assert_eq!(check_wide_rows(&batches, &rows, &projection), [1, 2, 3, 4]);
         assert!(
             reads.take().is_empty(),
             "{projection:?} read payloads again"
@@ -1137,32 +1137,22 @@ async fn wide_grouped_projection_serves_shuffled_partial_reads() {
     }
     // Another predicate selects rows from the same cached groups, including its filter column.
     let predicate = [TSID_COLUMN, "label_100", "label_131", TABLE_ID_COLUMN];
-    let mut req = request(&predicate);
-    req.filters
-        .push(SimpleFilterEvaluator::new("tag_0".into(), "keep", Operator::Eq).unwrap());
-    let batches = reader
-        .read(req)
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-    assert_eq!(check_wide_rows(&batches, &rows, &predicate), 2);
-    assert!(reads.take().is_empty(), "the predicate read payloads again");
-    // Switching the predicate reuses the filter column and the groups.
-    let mut req = request(&predicate);
-    req.filters
-        .push(SimpleFilterEvaluator::new("tag_0".into(), "drop", Operator::Eq).unwrap());
-    let batches = reader
-        .read(req)
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-    assert_eq!(check_wide_rows(&batches, &rows, &predicate), 2);
-    assert!(
-        reads.take().is_empty(),
-        "the switched predicate read payloads again"
-    );
+    for (value, expected) in [("keep", [1, 3]), ("drop", [2, 4])] {
+        let mut req = request(&predicate);
+        req.filters
+            .push(SimpleFilterEvaluator::new("tag_0".into(), value, Operator::Eq).unwrap());
+        let batches = reader
+            .read(req)
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(check_wide_rows(&batches, &rows, &predicate), expected);
+        assert!(
+            reads.take().is_empty(),
+            "predicate {value} read payloads again"
+        );
+    }
     // Dictionary output comes from the same cached groups.
     let dictionary = [TSID_COLUMN, "tag_0", "label_129", "label_131"];
     let mut req = request(&dictionary);
@@ -1186,7 +1176,7 @@ async fn wide_grouped_projection_serves_shuffled_partial_reads() {
             }
         }
     }
-    assert_eq!(check_wide_rows(&batches, &rows, &dictionary), rows.len());
+    assert_eq!(check_wide_rows(&batches, &rows, &dictionary), [1, 2, 3, 4]);
     assert!(
         reads.take().is_empty(),
         "the dictionary read payloads again"
@@ -1243,9 +1233,11 @@ async fn independent_partial_read_does_not_load_uncached_groups() {
         .try_collect::<Vec<_>>()
         .await
         .unwrap();
-    assert_eq!(check_wide_rows(&batches, &rows, &partial), rows.len());
+    assert_eq!(check_wide_rows(&batches, &rows, &partial), [1, 2, 3, 4]);
     let part = part_path(&handle, 0);
-    for (path, range) in reads.take() {
+    let observed = reads.take();
+    assert!(observed.iter().any(|(path, _)| *path == part));
+    for (path, range) in observed {
         if path != part {
             continue;
         }
@@ -1267,7 +1259,7 @@ async fn independent_partial_read_does_not_load_uncached_groups() {
         .try_collect::<Vec<_>>()
         .await
         .unwrap();
-    assert_eq!(check_wide_rows(&batches, &rows, &partial), rows.len());
+    assert_eq!(check_wide_rows(&batches, &rows, &partial), [1, 2, 3, 4]);
     assert!(
         reads.take().is_empty(),
         "the repeated partial read fetched payloads again"
