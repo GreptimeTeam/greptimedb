@@ -18,7 +18,7 @@
 //! still exists or can be restored. Entries in a Kafka topic are left to the pruning of the topic, which
 //! skips a topic that no region uses, and to the retention of Kafka, as after every drop.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -39,7 +39,7 @@ const GC_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
 pub type DroppedTableGcRef = Arc<DroppedTableGc>;
 
-/// Calls [`clean_up_dropped_tables`] periodically while started. No option turns it off, because
+/// Cleans up dropped tables periodically while started. No option turns it off, because
 /// everything that dropped tables leave would pile up.
 pub struct DroppedTableGc {
     ddl_manager: DdlManagerRef,
@@ -65,15 +65,18 @@ impl DroppedTableGc {
             self.ddl_manager.clone(),
             self.runtime_switch_manager.clone(),
         ));
-        if let Some(previous) = self.task.lock().unwrap().replace(task) {
-            previous.abort();
-        }
+        self.replace_task(Some(task));
     }
 
     /// Stops the rounds. Cleanups that are already submitted go on.
     pub fn stop(&self) {
-        if let Some(task) = self.task.lock().unwrap().take() {
-            task.abort();
+        self.replace_task(None);
+    }
+
+    fn replace_task(&self, task: Option<JoinHandle<()>>) {
+        let mut current = self.task.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(previous) = std::mem::replace(&mut *current, task) {
+            previous.abort();
         }
     }
 
@@ -124,7 +127,7 @@ async fn run_rounds(ddl_manager: DdlManagerRef, runtime_switch_manager: RuntimeS
 
 /// Cleans up the tables that were dropped before `dropped_before`, in milliseconds since the Unix
 /// epoch. A table that fails stays recorded, so the next call tries it again.
-pub async fn clean_up_dropped_tables(
+async fn clean_up_dropped_tables(
     ddl_manager: &DdlManagerRef,
     runtime_switch_manager: &RuntimeSwitchManagerRef,
     dropped_before: i64,
@@ -145,6 +148,15 @@ pub async fn clean_up_dropped_tables(
         }
     }
     Ok(())
+}
+
+/// Cleans up every dropped table, also those that queries may still read.
+#[cfg(any(test, feature = "testing"))]
+pub async fn clean_up_all_dropped_tables(
+    ddl_manager: &DdlManagerRef,
+    runtime_switch_manager: &RuntimeSwitchManagerRef,
+) -> Result<()> {
+    clean_up_dropped_tables(ddl_manager, runtime_switch_manager, i64::MAX).await
 }
 
 /// A drop that has just started may hold the table lock for minutes, so this looks at the record
@@ -180,7 +192,7 @@ mod tests {
     use common_error::status_code::StatusCode;
     use common_procedure::local::LocalManager;
     use common_procedure::test_util::InMemoryPoisonStore;
-    use common_procedure::{ProcedureContext, ProcedureManager, ProcedureManagerRef};
+    use common_procedure::{LockKey, ProcedureContext, ProcedureManager, ProcedureManagerRef};
     use common_query::request::QueryRequest;
     use common_recordbatch::SendableRecordBatchStream;
     use common_wal::options::{KafkaWalOptions, WAL_OPTIONS_KEY, WalOptions};
@@ -191,6 +203,7 @@ mod tests {
 
     use super::*;
     use crate::cache_invalidator::{CacheInvalidator, Context};
+    use crate::ddl::clean_up_dropped_table::CleanUpDroppedTableProcedure;
     use crate::ddl::drop_table::DropTableProcedure;
     use crate::ddl::test_util::create_table::test_create_table_task;
     use crate::ddl_manager::DdlManager;
@@ -203,6 +216,7 @@ mod tests {
     use crate::key::{MetadataValue, TableMetadataManager};
     use crate::kv_backend::KvBackend;
     use crate::kv_backend::memory::MemoryKvBackend;
+    use crate::lock_key::TableLock;
     use crate::peer::Peer;
     use crate::rpc::ddl::DropTableTask;
     use crate::rpc::router::{Region, RegionRoute};
@@ -429,18 +443,10 @@ mod tests {
                 .map(|_| ())
         }
 
-        /// Creates and drops table `foo`, which is due for the cleanup then.
-        async fn drop_table_long_ago(&self) {
-            self.create_table(MITO_ENGINE).await;
-            self.drop_table("foo", TABLE_ID).await.unwrap();
-            let dropped_table_manager = self.table_metadata_manager().dropped_table_manager();
-            let mut record = dropped_table_manager.get(TABLE_ID).await.unwrap().unwrap();
-            record.dropped_at = 0;
-            dropped_table_manager.put(&record).await.unwrap();
-        }
-
         async fn clean_up(&self) {
-            self.clean_up_before(i64::MAX).await;
+            clean_up_all_dropped_tables(&self.ddl_manager, &self.runtime_switch_manager)
+                .await
+                .unwrap();
         }
 
         async fn clean_up_before(&self, dropped_before: i64) {
@@ -453,12 +459,11 @@ mod tests {
             .unwrap();
         }
 
-        async fn num_procedures(&self) -> usize {
-            self.procedure_manager
-                .list_procedures()
-                .await
-                .unwrap()
-                .len()
+        /// Returns the lock keys of the cleanups that were submitted.
+        async fn cleanups(&self) -> Vec<String> {
+            let mut procedures = self.procedure_manager.list_procedures().await.unwrap();
+            procedures.retain(|p| p.type_name == CleanUpDroppedTableProcedure::TYPE_NAME);
+            procedures.into_iter().flat_map(|p| p.lock_keys).collect()
         }
 
         /// Returns the keys of everything but the procedures.
@@ -774,18 +779,32 @@ mod tests {
         assert_eq!(env.metadata().await, metadata);
     }
 
+    /// The first round comes after ten minutes, and skips a table that was dropped less than ten minutes
+    /// before it.
     #[tokio::test(start_paused = true)]
-    async fn test_first_round_comes_after_interval() {
+    async fn test_cleanup_waits_ten_minutes() {
+        const MINUTE: Duration = Duration::from_secs(60);
+
         let env = TestEnv::new().await;
-        // Cleaning it up is due right away.
-        env.drop_table_long_ago().await;
-        let num_procedures = env.num_procedures().await;
+        env.create_table(MITO_ENGINE).await;
+        env.drop_table("foo", TABLE_ID).await.unwrap();
+        let dropped_table_manager = env.table_metadata_manager().dropped_table_manager();
+        let mut record = dropped_table_manager.get(TABLE_ID).await.unwrap().unwrap();
+        record.table_route.region_routes.clear();
+        // Paused time doesn't change the time that the age of a drop is measured with.
+        let now = current_time_millis();
+        for (table_id, age) in [(TABLE_ID, 9 * MINUTE), (TABLE_ID + 1, 11 * MINUTE)] {
+            record.table_id = table_id;
+            record.dropped_at = now - age.as_millis() as i64;
+            dropped_table_manager.put(&record).await.unwrap();
+        }
 
         let margin = Duration::from_millis(1);
-        for (time, num_cleanups) in [(GC_INTERVAL - margin, 0), (GC_INTERVAL + margin, 1)] {
+        let due = LockKey::new(vec![TableLock::Write(TABLE_ID + 1).into()]).get_keys();
+        for (time, cleanups) in [(10 * MINUTE - margin, vec![]), (10 * MINUTE + margin, due)] {
             let rounds = run_rounds(env.ddl_manager.clone(), env.runtime_switch_manager.clone());
             tokio::time::timeout(time, rounds).await.unwrap_err();
-            assert_eq!(env.num_procedures().await, num_procedures + num_cleanups);
+            assert_eq!(env.cleanups().await, cleanups);
         }
     }
 

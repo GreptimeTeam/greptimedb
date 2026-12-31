@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use common_meta::dropped_table_gc::clean_up_dropped_tables;
+use common_meta::dropped_table_gc::clean_up_all_dropped_tables;
 use common_meta::key::runtime_switch::RuntimeSwitchManager;
 use common_procedure::options::ProcedureConfig;
 use common_query::Output;
@@ -243,7 +243,7 @@ async fn clean_up_dropped_table(standalone: &GreptimeDbStandalone, table_dir: &P
     assert!(has_files(table_dir), "{table_dir:?}");
     assert!(count_wal_objects(standalone).await >= BATCHES);
     let runtime_switch_manager = Arc::new(RuntimeSwitchManager::new(standalone.kv_backend.clone()));
-    clean_up_dropped_tables(&standalone.ddl_manager, &runtime_switch_manager, i64::MAX)
+    clean_up_all_dropped_tables(&standalone.ddl_manager, &runtime_switch_manager)
         .await
         .unwrap();
     assert!(!has_files(table_dir), "{table_dir:?}");
