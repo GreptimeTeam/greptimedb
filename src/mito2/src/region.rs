@@ -1743,22 +1743,19 @@ impl MitoRegion {
                 .apply_edit(Some(staged_edit), &[], self.file_purger.clone());
         }
         let result = result.map(|(pending, _)| pending);
-        let next_state = self
+        match self
             .state_control()
-            .finish_staging_commit(StagingCommitOutcome::from_result(&result));
-        if next_state != RegionState::Leader(LeaderState::STAGING) {
-            // Only a retry commits the staged actions. The listings gate on the state and do not
-            // rely on this.
-            manager.unset_staging_manifest();
-        }
-
-        match result {
-            // A retry of the request commits the kept edits.
-            Err(e) if next_state == RegionState::Leader(LeaderState::STAGING) => Err(Arc::new(e))
-                .context(EndStagingSnafu {
+            .finish_staging_commit(StagingCommitOutcome::from_result(&result))
+        {
+            state_control::StagingCommitDecision::Retry => {
+                result.map(Some).map_err(Arc::new).context(EndStagingSnafu {
                     region_id: self.region_id,
-                }),
-            result => result.map(Some),
+                })
+            }
+            state_control::StagingCommitDecision::Finish(_) => {
+                manager.unset_staging_manifest();
+                result.map(Some)
+            }
         }
     }
 

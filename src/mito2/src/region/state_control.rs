@@ -302,20 +302,24 @@ impl RegionStateControl {
     /// 3. [RegionState::Follower] if the leader lease has expired.
     /// 4. [LeaderState::NORMAL] (writable) if the commit succeeded.
     /// 5. [LeaderState::STAGING] otherwise. Only this case retains the partition info for a retry.
-    pub(crate) fn finish_staging_commit(&self, outcome: StagingCommitOutcome) -> RegionState {
+    pub(crate) fn finish_staging_commit(
+        &self,
+        outcome: StagingCommitOutcome,
+    ) -> StagingCommitDecision {
         let fence = self.promotion_fence.lock().unwrap();
         let lease_expired = self.node_lease.is_enabled() && self.is_leader_lease_expired();
-        let next_state = outcome.next_state(fence.downgrade_during_commit, lease_expired);
+        let decision = outcome.resolve(fence.downgrade_during_commit, lease_expired);
+        let next_state = decision.next_state();
         // Role changes leave a region that is ending staging alone.
         self.state.store(next_state);
-        if next_state != RegionState::Leader(LeaderState::STAGING) {
+        if let StagingCommitDecision::Finish(_) = decision {
             self.clear_staging_partition_info();
         }
         info!(
             "Region {} finished staging commit with {:?}, next state: {:?}",
             self.region_id, outcome, next_state
         );
-        next_state
+        decision
     }
 
     /// Returns the partition information for the current staging session.
@@ -454,6 +458,21 @@ impl RegionStateControl {
         }
     }
 
+    /// Blocks lease and catchup promotions before the region cancels its tasks.
+    pub(crate) fn mark_stopped(&self) {
+        self.promotion_fence.lock().unwrap().stopped = true;
+    }
+
+    /// Prevents a lease from ending the split while the caller prepares its checkpoint wait.
+    pub(crate) fn with_current_split_base<T>(
+        &self,
+        export: &Arc<SplitExport>,
+        prepare: impl FnOnce() -> T,
+    ) -> Result<T> {
+        let _fence = self.lock_for_split_base(export)?;
+        Ok(prepare())
+    }
+
     /// Records the start of a downgrade and requests the Downgrading role.
     pub(crate) fn begin_downgrade(&self) {
         let mut fence = self.promotion_fence.lock().unwrap();
@@ -487,11 +506,6 @@ impl RegionStateControl {
     /// Returns whether the region is waiting for a reload after [Self::fence_for_reload].
     pub(crate) fn is_reload_pending(&self) -> bool {
         self.promotion_fence.lock().unwrap().reload_pending
-    }
-
-    /// Blocks lease and catchup promotions before replay cancellation.
-    pub(crate) fn mark_stopped(&self) {
-        self.promotion_fence.lock().unwrap().stopped = true;
     }
 
     /// Returns whether the region was stopped, so no catchup promotes it.
@@ -694,16 +708,6 @@ impl RegionStateControl {
         drop(fence);
         drop(replaced);
         Ok(SplitBase::Started(export))
-    }
-
-    /// Prevents a lease from ending the split while the caller prepares its checkpoint wait.
-    pub(crate) fn with_current_split_base<T>(
-        &self,
-        export: &Arc<SplitExport>,
-        prepare: impl FnOnce() -> T,
-    ) -> Result<T> {
-        let _fence = self.lock_for_split_base(export)?;
-        Ok(prepare())
     }
 
     /// Fails if the base of `export` can no longer complete.
@@ -996,13 +1000,35 @@ impl StagingCommitOutcome {
         }
     }
 
-    fn next_state(self, downgrade_started: bool, lease_expired: bool) -> RegionState {
+    fn resolve(self, downgrade_started: bool, lease_expired: bool) -> StagingCommitDecision {
         match self {
-            Self::MustBecomeFollower => RegionState::Follower,
-            _ if downgrade_started => RegionState::Leader(LeaderState::DOWNGRADING),
-            _ if lease_expired => RegionState::Follower,
-            Self::Committed => RegionState::Leader(LeaderState::NORMAL),
-            Self::MayResumeStaging => RegionState::Leader(LeaderState::STAGING),
+            Self::MustBecomeFollower => StagingCommitDecision::Finish(RegionState::Follower),
+            _ if downgrade_started => {
+                StagingCommitDecision::Finish(RegionState::Leader(LeaderState::DOWNGRADING))
+            }
+            _ if lease_expired => StagingCommitDecision::Finish(RegionState::Follower),
+            Self::Committed => {
+                StagingCommitDecision::Finish(RegionState::Leader(LeaderState::NORMAL))
+            }
+            Self::MayResumeStaging => StagingCommitDecision::Retry,
+        }
+    }
+}
+
+/// Only a retry retains both the partition information and the staged manifest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StagingCommitDecision {
+    /// Keeps the staging session intact for another commit attempt.
+    Retry,
+    /// Ends the session and transitions to the supplied state.
+    Finish(RegionState),
+}
+
+impl StagingCommitDecision {
+    fn next_state(self) -> RegionState {
+        match self {
+            Self::Retry => RegionState::Leader(LeaderState::STAGING),
+            Self::Finish(state) => state,
         }
     }
 }
@@ -1078,7 +1104,7 @@ mod tests {
             let source = RegionState::Leader(idle);
             state_control.store_state_for_test(source);
             let active = begin(&state_control).unwrap();
-            assert_eq!(idle.mode(), active.mode());
+            assert_eq!(Some(idle), active.resume());
             assert_eq!(Some(operation), active.operation());
             assert_eq!(RegionState::Leader(active), state_control.current_state());
 
@@ -1191,7 +1217,7 @@ mod tests {
             (StagingCommitOutcome::MustBecomeFollower, [follower; 4]),
         ] {
             let actual = [(false, false), (false, true), (true, false), (true, true)]
-                .map(|(downgrade, expired)| outcome.next_state(downgrade, expired));
+                .map(|(downgrade, expired)| outcome.resolve(downgrade, expired).next_state());
             assert_eq!(actual, expected, "{outcome:?}");
         }
     }
@@ -1259,8 +1285,10 @@ mod tests {
                 state_control.current_state(),
                 RegionState::Leader(LeaderState::ENDING_STAGING)
             );
-            let state =
+            let decision =
                 state_control.finish_staging_commit(StagingCommitOutcome::from_result(result));
+            let state = state_control.current_state();
+            assert_eq!(decision == StagingCommitDecision::Retry, state == staging);
             // Only a return to staging keeps the partition info for the retry.
             assert_eq!(
                 state_control.staging_partition_info().is_some(),
