@@ -138,6 +138,11 @@ pub const INFORMATION_SCHEMA_COMPACTION_TASKS_TABLE_ID: u32 = 50;
 /// Id for information_schema.compaction_progress.
 pub const INFORMATION_SCHEMA_COMPACTION_PROGRESS_TABLE_ID: u32 = 51;
 
+/// Local cache budgets and occupancy.
+pub const INFORMATION_SCHEMA_CACHES_TABLE_ID: u32 = 52;
+/// Local residency of visible SSTs.
+pub const INFORMATION_SCHEMA_SSTS_CACHE_TABLE_ID: u32 = 53;
+
 // ----- End of information_schema tables -----
 
 // Computed system tables under `greptime_private` (same virtual-table id space
