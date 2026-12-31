@@ -25,7 +25,7 @@ mod purge_table;
 mod reconcile_catalog;
 mod reconcile_database;
 mod reconcile_table;
-mod warmup_table;
+mod warmup_table_cache;
 
 use flush_compact_region::{CompactRegionFunction, FlushRegionFunction};
 use flush_compact_table::{CompactTableFunction, FlushTableFunction};
@@ -68,7 +68,7 @@ impl AdminFunction {
 
     /// Register functions that must only be resolved by an ADMIN statement.
     pub fn register_admin_only(registry: &FunctionRegistry) {
-        registry.register(warmup_table::WarmupTableFunction::factory());
+        registry.register(warmup_table_cache::WarmupTableCacheFunction::factory());
         registry.register(DiscardUnflushedDataFunction::factory());
         registry.register(DiscardPendingTailsFunction::factory());
         #[cfg(feature = "enterprise")]

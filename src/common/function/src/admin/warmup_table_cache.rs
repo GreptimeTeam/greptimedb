@@ -32,13 +32,13 @@ use crate::handlers::TableMutationHandlerRef;
 
 /// Queues asynchronous table warmup and returns the number of accepted leader regions.
 #[admin_fn(
-    name = WarmupTableFunction,
-    display_name = warmup_table,
+    name = WarmupTableCacheFunction,
+    display_name = warmup_table_cache,
     sig_fn = warmup_signature,
     ret = uint64,
     single_row
 )]
-pub(crate) async fn warmup_table(
+pub(crate) async fn warmup_table_cache(
     table_mutation_handler: &TableMutationHandlerRef,
     query_ctx: &QueryContextRef,
     params: &[ValueRef<'_>],
@@ -84,8 +84,8 @@ mod tests {
     use crate::function_registry::{FUNCTION_REGISTRY, get_admin_function};
 
     #[test]
-    fn test_warmup_table_is_admin_only() {
-        let name = "warmup_table";
+    fn test_warmup_table_cache_is_admin_only() {
+        let name = "warmup_table_cache";
         assert!(get_admin_function(name).is_some());
         assert!(FUNCTION_REGISTRY.get_function(name).is_none());
     }
