@@ -680,7 +680,12 @@ impl AccessLayer {
             .filter(|ctx| ctx.matches_window(sst_info.time_range.1))
             .map(|ctx| {
                 let path = path_provider.build_sst_file_path(region_file_id);
-                crate::cache::remote_write::RemoteSstBypass::open(ctx, path, region_id)
+                crate::cache::remote_write::RemoteSstBypass::open_with_cancellation(
+                    ctx,
+                    path,
+                    region_id,
+                    context.bypass_cancellation(),
+                )
             });
         if let Some(write_cache) = cache_manager.write_cache() {
             // Write to cache and upload to remote store
@@ -741,7 +746,7 @@ impl AccessLayer {
         #[cfg(feature = "enterprise")]
         if let Some(bypass) = bypass {
             if context
-                .cancellation
+                .bypass_cancellation()
                 .as_ref()
                 .is_some_and(|token| token.is_cancelled())
             {
@@ -1461,8 +1466,7 @@ mod tests {
                 SstWriteContext {
                     guard: Some(Arc::new(uncommitted.clone())),
                     cancellation: Some(cancellation),
-                    #[cfg(feature = "enterprise")]
-                    remote_write: None,
+                    ..Default::default()
                 },
             )
             .await;

@@ -173,6 +173,25 @@ static RESIDENT_SAMPLES: Semaphore = Semaphore::const_new(512 * 1024 * 1024);
 /// across every concurrent flush and compaction.
 static STREAMED_WRITES: Semaphore = Semaphore::const_new(512 * 1024 * 1024);
 
+#[cfg(test)]
+type RecordedOutcomesMap = std::collections::HashMap<usize, Vec<(&'static str, &'static str)>>;
+
+#[cfg(test)]
+static RECORDED_OUTCOMES: std::sync::LazyLock<Mutex<RecordedOutcomesMap>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+#[cfg(test)]
+pub(crate) fn take_recorded_outcomes<T: crate::cache::remote_cache::RemoteCache + ?Sized>(
+    cache: &Arc<T>,
+) -> Vec<(&'static str, &'static str)> {
+    let key = (Arc::as_ptr(cache) as *const ()) as usize;
+    RECORDED_OUTCOMES
+        .lock()
+        .unwrap()
+        .remove(&key)
+        .unwrap_or_default()
+}
+
 /// One bypass stream of one physical SST.
 pub(crate) struct RemoteSstBypass {
     state: Mutex<BypassState>,
@@ -180,11 +199,16 @@ pub(crate) struct RemoteSstBypass {
     pending: Arc<AtomicUsize>,
     /// Stops the forwarding task, which drops the stream and every queued frame.
     cancel: CancellationToken,
+    /// Optional cancellation token of the owning write task so direct task aborts
+    /// still classify unfinished bypass drops as `cancelled`.
+    owner_cancellation: Option<CancellationToken>,
     stream_budget: &'static Semaphore,
     object_kind: &'static str,
     max_pending_bytes: usize,
     cache_window_start: i64,
     time_window_size: i64,
+    #[cfg(test)]
+    cache_id: usize,
 }
 
 impl RemoteSstBypass {
@@ -192,22 +216,47 @@ impl RemoteSstBypass {
     ///
     /// The object is registered under the authorized window; a file
     /// that ends elsewhere is discarded by [Self::finish].
+    #[cfg(test)]
     pub(crate) fn open(
         ctx: &RemoteWriteContext,
         path: String,
         physical_region_id: RegionId,
     ) -> Arc<Self> {
-        Self::open_object(ctx, path, physical_region_id, ObjectKind::Parquet)
+        Self::open_with_cancellation(ctx, path, physical_region_id, None)
     }
 
-    /// Opens a stream for one physical object, using its authoritative path.
-    pub(crate) fn open_object(
+    /// Opens a bypass for a Parquet output, retaining the owning task's cancellation token.
+    pub(crate) fn open_with_cancellation(
+        ctx: &RemoteWriteContext,
+        path: String,
+        physical_region_id: RegionId,
+        owner_cancellation: Option<CancellationToken>,
+    ) -> Arc<Self> {
+        Self::open_object_with_cancellation(
+            ctx,
+            path,
+            physical_region_id,
+            ObjectKind::Parquet,
+            owner_cancellation,
+        )
+    }
+
+    /// Opens a stream for one physical object, retaining the owning task's cancellation token.
+    pub(crate) fn open_object_with_cancellation(
         ctx: &RemoteWriteContext,
         path: String,
         physical_region_id: RegionId,
         object_kind: ObjectKind,
+        owner_cancellation: Option<CancellationToken>,
     ) -> Arc<Self> {
-        Self::open_object_charged(&STREAMED_WRITES, ctx, path, physical_region_id, object_kind)
+        Self::open_object_charged(
+            &STREAMED_WRITES,
+            ctx,
+            path,
+            physical_region_id,
+            object_kind,
+            owner_cancellation,
+        )
     }
 
     fn open_object_charged(
@@ -216,6 +265,7 @@ impl RemoteSstBypass {
         path: String,
         physical_region_id: RegionId,
         object_kind: ObjectKind,
+        owner_cancellation: Option<CancellationToken>,
     ) -> Arc<Self> {
         let object = RemoteObjectInfo {
             storage_name: ctx.storage_name.as_deref().map(str::to_lowercase),
@@ -293,24 +343,35 @@ impl RemoteSstBypass {
             }),
             pending,
             cancel,
+            owner_cancellation,
             stream_budget,
             object_kind: kind_label,
             max_pending_bytes: ctx.max_pending_bytes.max(1),
             cache_window_start: ctx.cache_window_start,
             time_window_size: ctx.time_window_size,
+            #[cfg(test)]
+            cache_id: (Arc::as_ptr(&ctx.cache) as *const ()) as usize,
         })
     }
 
     /// A bulk memtable already owns the entire part. Unlike streamed writes
     /// it cannot pace the producer by flushing smaller buffers. Bound the
     /// additional lifetime of these allocations across all concurrent flushes.
-    pub(crate) fn open_resident_samples(
+    pub(crate) fn open_resident_samples_with_cancellation(
         ctx: &RemoteWriteContext,
         path: String,
         owner: RegionId,
         bytes: &Bytes,
+        owner_cancellation: Option<CancellationToken>,
     ) -> Option<Arc<Self>> {
-        Self::open_resident_samples_charged(&RESIDENT_SAMPLES, ctx, path, owner, bytes)
+        Self::open_resident_samples_charged(
+            &RESIDENT_SAMPLES,
+            ctx,
+            path,
+            owner,
+            bytes,
+            owner_cancellation,
+        )
     }
 
     /// Charges `bytes` to `budget` before queueing the part, so the cap and the
@@ -321,6 +382,7 @@ impl RemoteSstBypass {
         path: String,
         owner: RegionId,
         bytes: &Bytes,
+        owner_cancellation: Option<CancellationToken>,
     ) -> Option<Arc<Self>> {
         let Some(resident) = ChargedBytes::reserve(budget, BUDGET_RESIDENT, bytes) else {
             REMOTE_CACHE_WRITE_BYPASS_TOTAL
@@ -331,7 +393,13 @@ impl RemoteSstBypass {
                 .inc();
             return None;
         };
-        let stream = Self::open_object(ctx, path, owner, ObjectKind::NarthexSamples);
+        let stream = Self::open_object_with_cancellation(
+            ctx,
+            path,
+            owner,
+            ObjectKind::NarthexSamples,
+            owner_cancellation,
+        );
         {
             let Ok(mut state) = stream.state.lock() else {
                 stream.cancel.cancel();
@@ -479,6 +547,13 @@ impl RemoteSstBypass {
             REMOTE_CACHE_WRITE_BYPASS_TOTAL
                 .with_label_values(&[self.object_kind, outcome])
                 .inc();
+            #[cfg(test)]
+            if let Ok(mut outcomes) = RECORDED_OUTCOMES.lock() {
+                outcomes
+                    .entry(self.cache_id)
+                    .or_default()
+                    .push((self.object_kind, outcome));
+            }
         }
     }
 }
@@ -492,7 +567,16 @@ impl Drop for RemoteSstBypass {
         let finished = match self.state.lock() {
             Ok(mut state) => {
                 if !state.finished {
-                    self.record_outcome_locked(&mut state, "abandoned");
+                    let reason = if self
+                        .owner_cancellation
+                        .as_ref()
+                        .is_some_and(CancellationToken::is_cancelled)
+                    {
+                        "cancelled"
+                    } else {
+                        "abandoned"
+                    };
+                    self.record_outcome_locked(&mut state, reason);
                 }
                 state.finished
             }
@@ -542,12 +626,14 @@ impl RemoteParts {
         {
             evicted.abandon_with_reason("part_evicted");
         }
-        self.streams.push_back(RemoteSstBypass::open_object(
-            &self.context,
-            path.to_owned(),
-            self.owner,
-            self.kind,
-        ));
+        self.streams
+            .push_back(RemoteSstBypass::open_object_with_cancellation(
+                &self.context,
+                path.to_owned(),
+                self.owner,
+                self.kind,
+                self.cancellation.clone(),
+            ));
     }
 
     pub(crate) fn write(&self, bytes: &Buffer) {
@@ -1187,6 +1273,7 @@ mod tests {
                 path.to_string(),
                 cache_owner(),
                 &part,
+                None,
             )
         };
 
@@ -1243,6 +1330,7 @@ mod tests {
                 path.to_string(),
                 cache_owner(),
                 ObjectKind::NarthexSamples,
+                None,
             )
         };
 

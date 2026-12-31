@@ -429,15 +429,21 @@ impl WriteCache {
             // Mirror the existing upload stream under its authoritative name, one
             // rolled SST at a time. A local close alone never publishes a copy.
             #[cfg(feature = "enterprise")]
+            let bypass_cancellation = context
+                .remote_write_cancellation
+                .clone()
+                .or_else(|| context.cancellation.clone());
+            #[cfg(feature = "enterprise")]
             let bypass = context
                 .remote_write
                 .as_ref()
                 .filter(|ctx| ctx.matches_window(sst.time_range.1))
                 .map(|ctx| {
-                    crate::cache::remote_write::RemoteSstBypass::open(
+                    crate::cache::remote_write::RemoteSstBypass::open_with_cancellation(
                         ctx,
                         parquet_path.clone(),
                         region_id,
+                        bypass_cancellation.clone(),
                     )
                 });
             let start = Instant::now();
@@ -470,8 +476,7 @@ impl WriteCache {
             }
             #[cfg(feature = "enterprise")]
             if let Some(bypass) = bypass {
-                if context
-                    .cancellation
+                if bypass_cancellation
                     .as_ref()
                     .is_some_and(CancellationToken::is_cancelled)
                 {

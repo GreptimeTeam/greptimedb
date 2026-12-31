@@ -366,6 +366,7 @@ async fn bulk_upload_rejects_a_short_staged_part() {
             Some(bulk::NarthexPartWriteThrough {
                 ctx: &ctx,
                 file_time_end: end,
+                cancellation: None,
             }),
         )
         .await

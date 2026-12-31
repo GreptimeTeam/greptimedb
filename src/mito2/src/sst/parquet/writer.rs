@@ -282,6 +282,20 @@ pub(crate) struct SstWriteContext {
     /// Authorization of a remote-cache bypass for outputs of this write.
     #[cfg(feature = "enterprise")]
     pub(crate) remote_write: Option<Arc<RemoteWriteContext>>,
+    /// Optional cancellation signal observed exclusively by remote-cache bypasses so direct
+    /// task aborts classify unfinished bypass drops as `cancelled` without altering write behavior.
+    #[cfg(feature = "enterprise")]
+    pub(crate) remote_write_cancellation: Option<CancellationToken>,
+}
+
+#[cfg(feature = "enterprise")]
+impl SstWriteContext {
+    /// Returns the cancellation token that bypass metrics should observe for this write.
+    pub(crate) fn bypass_cancellation(&self) -> Option<CancellationToken> {
+        self.remote_write_cancellation
+            .clone()
+            .or_else(|| self.cancellation.clone())
+    }
 }
 
 pub trait WriterFactory {
@@ -888,7 +902,12 @@ where
             #[cfg(feature = "enterprise")]
             {
                 self.bypass = self.remote_write.as_ref().map(|context| {
-                    RemoteSstBypass::open(context, sst_file_path.clone(), self.metadata.region_id)
+                    RemoteSstBypass::open_with_cancellation(
+                        context,
+                        sst_file_path.clone(),
+                        self.metadata.region_id,
+                        self.cancellation.clone(),
+                    )
                 });
             }
             let writer = SizeAwareWriter::new(
@@ -1970,8 +1989,8 @@ mod tests {
         use crate::cache::remote_cache::{
             DEFAULT_BYPASS_PENDING_BYTES, DEFAULT_BYPASS_QUEUE_CAPACITY, RemoteWriteContext,
         };
+        use crate::cache::remote_write::take_recorded_outcomes;
         use crate::cache::test_util::InMemoryRemoteCache;
-        use crate::metrics::REMOTE_CACHE_WRITE_BYPASS_TOTAL;
 
         let mut env = TestEnv::new().await;
         let metadata = Arc::new(sst_region_metadata());
@@ -1986,12 +2005,6 @@ mod tests {
             max_pending_bytes: DEFAULT_BYPASS_PENDING_BYTES,
             queue_capacity: DEFAULT_BYPASS_QUEUE_CAPACITY,
         });
-        let cancelled_before = REMOTE_CACHE_WRITE_BYPASS_TOTAL
-            .with_label_values(&["parquet", "cancelled"])
-            .get();
-        let abandoned_before = REMOTE_CACHE_WRITE_BYPASS_TOTAL
-            .with_label_values(&["parquet", "abandoned"])
-            .get();
 
         let mut metrics = Metrics::new(WriteType::Compaction);
         let mut writer = ParquetWriter::new_with_object_store(
@@ -2028,17 +2041,9 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, Error::SstWriteCancelled { .. }));
         remote_cache.wait_idle().await;
-        assert!(
-            REMOTE_CACHE_WRITE_BYPASS_TOTAL
-                .with_label_values(&["parquet", "cancelled"])
-                .get()
-                > cancelled_before
-        );
         assert_eq!(
-            REMOTE_CACHE_WRITE_BYPASS_TOTAL
-                .with_label_values(&["parquet", "abandoned"])
-                .get(),
-            abandoned_before
+            take_recorded_outcomes(&remote_cache),
+            vec![("parquet", "cancelled")]
         );
     }
 

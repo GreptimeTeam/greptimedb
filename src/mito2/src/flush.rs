@@ -1230,6 +1230,8 @@ impl MemtableSstWriter {
             });
             #[cfg(feature = "enterprise")]
             let narthex_remote_write = narthex_remote_write.clone();
+            #[cfg(feature = "enterprise")]
+            let bypass_cancellation = state.cancel_token();
             let task = common_runtime::spawn_global(async move {
                 let _permit = semaphore.acquire().await.unwrap();
                 let mut metrics = Metrics::new(write_type);
@@ -1245,6 +1247,8 @@ impl MemtableSstWriter {
                     } else {
                         remote_write
                     },
+                    #[cfg(feature = "enterprise")]
+                    remote_write_cancellation: Some(bypass_cancellation),
                     #[cfg(feature = "enterprise")]
                     cancellation,
                     #[cfg(not(feature = "enterprise"))]
@@ -1282,9 +1286,12 @@ impl MemtableSstWriter {
         let build_index = self.engine_config.index.build_mode == IndexBuildMode::Sync;
         for (mut encoded, max_sequence) in flat_sources.encoded {
             #[cfg(feature = "enterprise")]
+            let bypass_cancellation = state.cancel_token();
+            #[cfg(feature = "enterprise")]
             let context = SstWriteContext {
                 remote_write: parquet_write.cloned(),
                 cancellation: parquet_write.map(|_| state.cancel_token()),
+                remote_write_cancellation: Some(bypass_cancellation.clone()),
                 ..Default::default()
             };
             let access_layer = self.access_layer.clone();
@@ -1350,6 +1357,7 @@ impl MemtableSstWriter {
                             remote_write.as_deref().map(|ctx| NarthexPartWriteThrough {
                                 ctx,
                                 file_time_end: encoded.sst_info.time_range.1,
+                                cancellation: Some(&bypass_cancellation),
                             });
                         let start = Instant::now();
                         access_layer
@@ -3175,6 +3183,7 @@ mod tests {
         env: &SchedulerEnv,
         cache_manager: CacheManagerRef,
         state: &CancellableTaskState,
+        #[cfg(feature = "enterprise")] expect_bypass: bool,
     ) -> UncommittedSsts {
         let mut builder = VersionControlBuilder::new();
         builder.set_memtable_builder(Arc::new(TimeSeriesMemtableBuilder::default()));
@@ -3219,7 +3228,18 @@ mod tests {
         );
         assert_eq!(1, uncommitted.num_tracked_files());
         #[cfg(feature = "enterprise")]
-        shared.assert_nothing_published().await;
+        {
+            shared.assert_nothing_published().await;
+            let expected = if expect_bypass {
+                vec![("parquet", "cancelled")]
+            } else {
+                vec![]
+            };
+            assert_eq!(
+                crate::cache::remote_write::take_recorded_outcomes(&shared),
+                expected
+            );
+        }
         uncommitted
     }
 
@@ -3256,7 +3276,14 @@ mod tests {
         )
         .await;
 
-        let uncommitted = write_until_cancelled(&env, cache_manager, &state).await;
+        let uncommitted = write_until_cancelled(
+            &env,
+            cache_manager,
+            &state,
+            #[cfg(feature = "enterprise")]
+            true,
+        )
+        .await;
         let remote_store = env.access_layer.object_store();
         assert_eq!(1, count_parquet_files(remote_store).await);
         assert_eq!(1, count_parquet_files(&local_store).await);
@@ -3293,7 +3320,14 @@ mod tests {
                 .count()
         };
 
-        let uncommitted = write_until_cancelled(&env, cache_manager, &state).await;
+        let uncommitted = write_until_cancelled(
+            &env,
+            cache_manager,
+            &state,
+            #[cfg(feature = "enterprise")]
+            !with_write_cache,
+        )
+        .await;
         assert_eq!(1, count_temp_files());
 
         uncommitted.cleanup_for_test().await.unwrap();
