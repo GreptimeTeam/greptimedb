@@ -213,10 +213,10 @@ impl<K: Send + 'static, V: Send + 'static> CrossRequestBatchLoader<K, V> {
                 }
             }
             Err(err) => {
-                let source = Arc::new(err);
+                let error = Arc::new(err);
                 for reply in replies {
                     let _ = reply.send(Err(Error::GetCache {
-                        source: source.clone(),
+                        error: error.clone(),
                     }));
                 }
             }

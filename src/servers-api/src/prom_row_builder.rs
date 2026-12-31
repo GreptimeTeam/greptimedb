@@ -851,23 +851,25 @@ mod tests {
 
     #[test]
     fn test_build_prom_create_table_schema_from_proto() {
+        // Input semantic types are deliberately wrong: the builder must derive
+        // them from the datatype instead of copying them.
         let rows_schema = vec![
             ColumnSchema {
                 column_name: "greptime_timestamp".to_string(),
                 datatype: ColumnDataType::TimestampMillisecond as i32,
-                semantic_type: SemanticType::Timestamp as i32,
+                semantic_type: SemanticType::Tag as i32,
                 ..Default::default()
             },
             ColumnSchema {
                 column_name: "job".to_string(),
                 datatype: ColumnDataType::String as i32,
-                semantic_type: SemanticType::Tag as i32,
+                semantic_type: SemanticType::Field as i32,
                 ..Default::default()
             },
             ColumnSchema {
                 column_name: "greptime_value".to_string(),
                 datatype: ColumnDataType::Float64 as i32,
-                semantic_type: SemanticType::Field as i32,
+                semantic_type: SemanticType::Timestamp as i32,
                 ..Default::default()
             },
         ];

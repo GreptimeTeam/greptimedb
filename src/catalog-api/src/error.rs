@@ -15,7 +15,7 @@
 use std::any::Any;
 use std::fmt::Debug;
 
-use common_error::ext::{BoxedError, ErrorExt};
+use common_error::ext::{BoxedError, ErrorExt, RetryHint};
 use common_error::status_code::StatusCode;
 use common_macro::stack_trace_debug;
 use common_query::error::datafusion_status_code;
@@ -383,6 +383,29 @@ impl ErrorExt for Error {
         }
     }
 
+    fn retry_hint(&self) -> RetryHint {
+        match self {
+            Error::ListCatalogs { source, .. }
+            | Error::ListSchemas { source, .. }
+            | Error::ListTables { source, .. }
+            | Error::ListFlows { source, .. }
+            | Error::ListNodes { source, .. }
+            | Error::ListProcedures { source, .. }
+            | Error::ListRegionStats { source, .. }
+            | Error::ListFlowStats { source, .. } => source.retry_hint(),
+            // Only propagate cache read failures, not arbitrary metadata mutations.
+            Error::GetTableCache { source, .. }
+            | Error::GetViewCache { source, .. }
+            | Error::TableMetadataManager {
+                source:
+                    source @ (common_meta::error::Error::GetKvCache { .. }
+                    | common_meta::error::Error::GetCache { .. }),
+                ..
+            } => source.retry_hint(),
+            _ => RetryHint::NonRetryable,
+        }
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -397,8 +420,64 @@ impl From<Error> for DataFusionError {
 #[cfg(test)]
 mod tests {
     use snafu::GenerateImplicitData;
+    use snafu::IntoError;
 
     use super::*;
+
+    #[test]
+    fn test_catalog_read_retry_hint() {
+        use common_error::mock::MockError;
+
+        for hint in [RetryHint::NonRetryable, RetryHint::Retryable] {
+            let source = || {
+                BoxedError::new(
+                    MockError::new(StatusCode::StorageUnavailable).with_retry_hint(hint),
+                )
+            };
+            for read in [
+                ListCatalogsSnafu.into_error(source()),
+                ListSchemasSnafu { catalog: "c" }.into_error(source()),
+                ListTablesSnafu {
+                    catalog: "c",
+                    schema: "s",
+                }
+                .into_error(source()),
+                ListFlowsSnafu { catalog: "c" }.into_error(source()),
+                ListNodesSnafu.into_error(source()),
+                ListProceduresSnafu.into_error(source()),
+                ListRegionStatsSnafu.into_error(source()),
+                ListFlowStatsSnafu.into_error(source()),
+            ] {
+                assert_eq!(read.status_code(), StatusCode::StorageUnavailable);
+                assert_eq!(read.retry_hint(), hint);
+            }
+        }
+    }
+
+    #[test]
+    fn test_metadata_cache_read_retry_hint() {
+        use common_meta::error::Error as MetaError;
+
+        let source = || common_meta::error::NoLeaderSnafu { table_id: 42_u32 }.build();
+        let cache = || MetaError::GetCache {
+            error: source().into(),
+        };
+        for read in [
+            TableMetadataManagerSnafu.into_error(MetaError::GetKvCache {
+                error: source().into(),
+            }),
+            TableMetadataManagerSnafu.into_error(cache()),
+            GetTableCacheSnafu.into_error(cache()),
+            GetViewCacheSnafu.into_error(cache()),
+        ] {
+            assert_eq!(read.status_code(), source().status_code());
+            assert_eq!(read.retry_hint(), RetryHint::Retryable);
+        }
+        assert_eq!(
+            TableMetadataManagerSnafu.into_error(source()).retry_hint(),
+            RetryHint::NonRetryable
+        );
+    }
 
     #[test]
     pub fn test_errors_to_datafusion_error() {

@@ -119,11 +119,10 @@ impl ErrorExt for Error {
             | Error::InvalidTimezoneOffset { .. }
             | Error::Format { .. }
             | Error::ParseOffsetStr { .. }
-            | Error::ParseTimezoneName { .. } => StatusCode::InvalidArguments,
-            Error::TimestampOverflow { .. } => StatusCode::Internal,
-            Error::InvalidDateStr { .. } | Error::ArithmeticOverflow { .. } => {
-                StatusCode::InvalidArguments
-            }
+            | Error::ParseTimezoneName { .. }
+            | Error::TimestampOverflow { .. }
+            | Error::InvalidDateStr { .. }
+            | Error::ArithmeticOverflow { .. } => StatusCode::InvalidArguments,
         }
     }
 

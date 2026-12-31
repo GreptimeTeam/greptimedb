@@ -295,7 +295,7 @@ async fn test_engine_add_json2_format_validation(
     let expected_metadata = region.metadata();
     assert_eq!(
         expected_metadata,
-        region.manifest_ctx.manifest().await.metadata
+        region.region_ctx.manifest().await.metadata
     );
     reopen_region(&engine, region_id, request.table_dir, true, request.options).await;
     assert_eq!(
@@ -335,7 +335,7 @@ async fn test_engine_rejects_json2_primary_key_format_change(
         put_rows(&engine, region_id, json_rows(1)).await;
     }
     let region = engine.get_region(region_id).unwrap();
-    let manifest_version = region.manifest_ctx.manifest_version().await;
+    let manifest_version = region.region_ctx.manifest_version().await;
     let err = engine
         .handle_request(
             region_id,
@@ -355,13 +355,10 @@ async fn test_engine_rejects_json2_primary_key_format_change(
     assert_eq!(Some(FormatType::Flat), region.version().options.sst_format);
     assert_eq!(
         FormatType::Flat,
-        region.manifest_ctx.manifest().await.sst_format
+        region.region_ctx.manifest().await.sst_format
     );
     if !write_before_alter {
-        assert_eq!(
-            manifest_version,
-            region.manifest_ctx.manifest_version().await
-        );
+        assert_eq!(manifest_version, region.region_ctx.manifest_version().await);
     }
     put_rows(&engine, region_id, json_rows(2)).await;
     let batches = RecordBatches::try_collect(

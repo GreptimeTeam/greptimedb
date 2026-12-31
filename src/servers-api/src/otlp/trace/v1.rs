@@ -957,232 +957,88 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_keep_mixed_numeric_values_until_frontend_reconciliation() {
+    fn write_val_attribute_rows(values: [OtlpValue; 2]) -> (i32, Vec<Option<ValueData>>) {
         let mut writer = TableData::new(4, 2);
-
-        let attrs1 = Attributes::from(vec![make_kv("val", OtlpValue::DoubleValue(1.5))]);
-        let mut row1 = writer.alloc_one_row();
-        write_attributes(&mut writer, "attr", attrs1, &mut row1).unwrap();
-        writer.add_row(row1);
-
-        let attrs2 = Attributes::from(vec![make_kv("val", OtlpValue::IntValue(42))]);
-        let mut row2 = writer.alloc_one_row();
-        write_attributes(&mut writer, "attr", attrs2, &mut row2).unwrap();
-        writer.add_row(row2);
+        for value in values {
+            let attrs = Attributes::from(vec![make_kv("val", value)]);
+            let mut row = writer.alloc_one_row();
+            write_attributes(&mut writer, "attr", attrs, &mut row).unwrap();
+            writer.add_row(row);
+        }
 
         let (schema, rows) = writer.into_schema_and_rows();
-
         let col_idx = schema
             .iter()
             .position(|c| c.column_name == "attr.val")
             .unwrap();
-        assert_eq!(schema[col_idx].datatype, ColumnDataType::Float64 as i32);
-
-        assert_eq!(
-            rows[0].values[col_idx].value_data,
-            Some(ValueData::F64Value(1.5))
-        );
-        assert_eq!(
-            rows[1].values[col_idx].value_data,
-            Some(ValueData::I64Value(42))
-        );
+        let values = rows
+            .into_iter()
+            .map(|row| row.values[col_idx].value_data.clone())
+            .collect();
+        (schema[col_idx].datatype, values)
     }
 
     #[test]
-    fn test_keep_mixed_string_and_int_values_until_frontend_reconciliation() {
-        let mut writer = TableData::new(4, 2);
+    fn test_keep_mixed_values_until_frontend_reconciliation() {
+        let string = |v: &str| OtlpValue::StringValue(v.to_string());
+        let string_data = |v: &str| ValueData::StringValue(v.to_string());
+        let cases = [
+            (
+                [OtlpValue::DoubleValue(1.5), OtlpValue::IntValue(42)],
+                ColumnDataType::Float64,
+                [ValueData::F64Value(1.5), ValueData::I64Value(42)],
+            ),
+            (
+                [OtlpValue::IntValue(10), string("20")],
+                ColumnDataType::Int64,
+                [ValueData::I64Value(10), string_data("20")],
+            ),
+            (
+                [string("10"), OtlpValue::IntValue(20)],
+                ColumnDataType::String,
+                [string_data("10"), ValueData::I64Value(20)],
+            ),
+            (
+                [OtlpValue::DoubleValue(1.5), string("1.5")],
+                ColumnDataType::Float64,
+                [ValueData::F64Value(1.5), string_data("1.5")],
+            ),
+            (
+                [string("true"), OtlpValue::BoolValue(false)],
+                ColumnDataType::String,
+                [string_data("true"), ValueData::BoolValue(false)],
+            ),
+            (
+                [OtlpValue::BytesValue(vec![1_u8, 2, 3]), string("false")],
+                ColumnDataType::Binary,
+                [
+                    ValueData::BinaryValue(vec![1_u8, 2, 3]),
+                    string_data("false"),
+                ],
+            ),
+        ];
 
-        let attrs1 = Attributes::from(vec![make_kv("val", OtlpValue::IntValue(10))]);
-        let mut row1 = writer.alloc_one_row();
-        write_attributes(&mut writer, "attr", attrs1, &mut row1).unwrap();
-        writer.add_row(row1);
-
-        let attrs2 = Attributes::from(vec![make_kv(
-            "val",
-            OtlpValue::StringValue("20".to_string()),
-        )]);
-        let mut row2 = writer.alloc_one_row();
-        write_attributes(&mut writer, "attr", attrs2, &mut row2).unwrap();
-        writer.add_row(row2);
-
-        let (schema, rows) = writer.into_schema_and_rows();
-        let col_idx = schema
-            .iter()
-            .position(|c| c.column_name == "attr.val")
-            .unwrap();
-        assert_eq!(schema[col_idx].datatype, ColumnDataType::Int64 as i32);
-        assert_eq!(
-            rows[1].values[col_idx].value_data,
-            Some(ValueData::StringValue("20".to_string()))
-        );
-    }
-
-    #[test]
-    fn test_keep_first_seen_schema_until_frontend_reconciliation() {
-        let mut writer = TableData::new(4, 2);
-
-        let attrs1 = Attributes::from(vec![make_kv(
-            "val",
-            OtlpValue::StringValue("10".to_string()),
-        )]);
-        let mut row1 = writer.alloc_one_row();
-        write_attributes(&mut writer, "attr", attrs1, &mut row1).unwrap();
-        writer.add_row(row1);
-
-        let attrs2 = Attributes::from(vec![make_kv("val", OtlpValue::IntValue(20))]);
-        let mut row2 = writer.alloc_one_row();
-        write_attributes(&mut writer, "attr", attrs2, &mut row2).unwrap();
-        writer.add_row(row2);
-
-        let (schema, rows) = writer.into_schema_and_rows();
-        let col_idx = schema
-            .iter()
-            .position(|c| c.column_name == "attr.val")
-            .unwrap();
-        assert_eq!(schema[col_idx].datatype, ColumnDataType::String as i32);
-        assert_eq!(
-            rows[0].values[col_idx].value_data,
-            Some(ValueData::StringValue("10".to_string()))
-        );
-        assert_eq!(
-            rows[1].values[col_idx].value_data,
-            Some(ValueData::I64Value(20))
-        );
-    }
-
-    #[test]
-    fn test_keep_mixed_string_and_float_values_until_frontend_reconciliation() {
-        let mut writer = TableData::new(4, 2);
-
-        let attrs1 = Attributes::from(vec![make_kv("val", OtlpValue::DoubleValue(1.5))]);
-        let mut row1 = writer.alloc_one_row();
-        write_attributes(&mut writer, "attr", attrs1, &mut row1).unwrap();
-        writer.add_row(row1);
-
-        let attrs2 = Attributes::from(vec![make_kv(
-            "val",
-            OtlpValue::StringValue("1.5".to_string()),
-        )]);
-        let mut row2 = writer.alloc_one_row();
-        write_attributes(&mut writer, "attr", attrs2, &mut row2).unwrap();
-        writer.add_row(row2);
-
-        let (schema, rows) = writer.into_schema_and_rows();
-        let col_idx = schema
-            .iter()
-            .position(|c| c.column_name == "attr.val")
-            .unwrap();
-        assert_eq!(schema[col_idx].datatype, ColumnDataType::Float64 as i32);
-        assert_eq!(
-            rows[1].values[col_idx].value_data,
-            Some(ValueData::StringValue("1.5".to_string()))
-        );
-    }
-
-    #[test]
-    fn test_keep_mixed_string_and_bool_values_until_frontend_reconciliation() {
-        let mut writer = TableData::new(4, 2);
-
-        let attrs1 = Attributes::from(vec![make_kv(
-            "val",
-            OtlpValue::StringValue("true".to_string()),
-        )]);
-        let mut row1 = writer.alloc_one_row();
-        write_attributes(&mut writer, "attr", attrs1, &mut row1).unwrap();
-        writer.add_row(row1);
-
-        let attrs2 = Attributes::from(vec![make_kv("val", OtlpValue::BoolValue(false))]);
-        let mut row2 = writer.alloc_one_row();
-        write_attributes(&mut writer, "attr", attrs2, &mut row2).unwrap();
-        writer.add_row(row2);
-
-        let (schema, rows) = writer.into_schema_and_rows();
-        let col_idx = schema
-            .iter()
-            .position(|c| c.column_name == "attr.val")
-            .unwrap();
-        assert_eq!(schema[col_idx].datatype, ColumnDataType::String as i32);
-        assert_eq!(
-            rows[0].values[col_idx].value_data,
-            Some(ValueData::StringValue("true".to_string()))
-        );
-        assert_eq!(
-            rows[1].values[col_idx].value_data,
-            Some(ValueData::BoolValue(false))
-        );
-    }
-
-    #[test]
-    fn test_keep_mixed_binary_and_string_values_until_frontend_reconciliation() {
-        let mut writer = TableData::new(4, 2);
-
-        let attrs1 = Attributes::from(vec![make_kv(
-            "val",
-            OtlpValue::BytesValue(vec![1_u8, 2, 3]),
-        )]);
-        let mut row1 = writer.alloc_one_row();
-        write_attributes(&mut writer, "attr", attrs1, &mut row1).unwrap();
-        writer.add_row(row1);
-
-        let attrs2 = Attributes::from(vec![make_kv(
-            "val",
-            OtlpValue::StringValue("false".to_string()),
-        )]);
-        let mut row2 = writer.alloc_one_row();
-        write_attributes(&mut writer, "attr", attrs2, &mut row2).unwrap();
-        writer.add_row(row2);
-
-        let (schema, rows) = writer.into_schema_and_rows();
-        let col_idx = schema
-            .iter()
-            .position(|c| c.column_name == "attr.val")
-            .unwrap();
-        assert_eq!(schema[col_idx].datatype, ColumnDataType::Binary as i32);
-        assert_eq!(
-            rows[0].values[col_idx].value_data,
-            Some(ValueData::BinaryValue(vec![1_u8, 2, 3]))
-        );
-        assert_eq!(
-            rows[1].values[col_idx].value_data,
-            Some(ValueData::StringValue("false".to_string()))
-        );
+        for (input, datatype, expected) in cases {
+            let label = format!("{input:?}");
+            let (actual_datatype, values) = write_val_attribute_rows(input);
+            assert_eq!(actual_datatype, datatype as i32, "{label}");
+            assert_eq!(values, expected.map(Some), "{label}");
+        }
     }
 
     #[test]
     fn test_keep_mixed_binary_and_json_values_until_frontend_reconciliation() {
-        let mut writer = TableData::new(4, 2);
-
-        let attrs1 = Attributes::from(vec![make_kv(
-            "val",
+        let (datatype, values) = write_val_attribute_rows([
             OtlpValue::BytesValue(vec![1_u8, 2, 3]),
-        )]);
-        let mut row1 = writer.alloc_one_row();
-        write_attributes(&mut writer, "attr", attrs1, &mut row1).unwrap();
-        writer.add_row(row1);
-
-        let attrs2 = Attributes::from(vec![make_kv(
-            "val",
             OtlpValue::ArrayValue(ArrayValue {
                 values: vec![AnyValue {
                     value: Some(OtlpValue::IntValue(1)),
                 }],
             }),
-        )]);
-        let mut row2 = writer.alloc_one_row();
-        write_attributes(&mut writer, "attr", attrs2, &mut row2).unwrap();
-        writer.add_row(row2);
-
-        let (schema, rows) = writer.into_schema_and_rows();
-        let col_idx = schema
-            .iter()
-            .position(|c| c.column_name == "attr.val")
-            .unwrap();
-        assert_eq!(schema[col_idx].datatype, ColumnDataType::Binary as i32);
-        assert!(matches!(
-            rows[1].values[col_idx].value_data.as_ref(),
-            Some(ValueData::BinaryValue(_))
-        ));
+        ]);
+        assert_eq!(datatype, ColumnDataType::Binary as i32);
+        assert_eq!(values[0], Some(ValueData::BinaryValue(vec![1_u8, 2, 3])));
+        assert!(matches!(values[1], Some(ValueData::BinaryValue(_))));
     }
 
     #[test]

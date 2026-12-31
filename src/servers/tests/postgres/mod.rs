@@ -46,7 +46,6 @@ use servers::error::Result;
 use servers::install_default_crypto_provider;
 use servers::postgres::COPY_IN_MAX_PAYLOAD_BYTES;
 use servers::postgres::PostgresServer;
-use servers::query_handler::OpenTelemetryProtocolHandlerRef;
 use servers::request_memory_limiter::ServerMemoryLimiter;
 use servers::server::Server;
 use servers::tls::{ReloadableTlsServerConfig, TlsOption};
@@ -216,36 +215,12 @@ impl UserProvider for MixedAuthProvider {
 
 fn create_postgres_server(
     table: TableRef,
-    check_pwd: bool,
-    tls: TlsOption,
-    auth_info: Option<DatabaseAuthInfo>,
-) -> Result<Box<dyn Server>> {
-    let user_provider: Option<UserProviderRef> = if check_pwd {
-        let mut provider = MockUserProvider::default();
-        if let Some(info) = auth_info {
-            provider.set_authorization_info(info);
-        }
-        Some(Arc::new(provider))
-    } else {
-        None
-    };
-    create_postgres_server_with_user_provider(table, tls, user_provider)
-}
-
-fn create_postgres_server_with_user_provider(
-    table: TableRef,
     tls: TlsOption,
     user_provider: Option<UserProviderRef>,
-) -> Result<Box<dyn Server>> {
-    create_postgres_server_inner(table, tls, user_provider, None).map(|(server, _)| server)
-}
+) -> (PostgresServer, Arc<crate::RecordingCopyInHandler>) {
+    common_telemetry::init_default_ut_logging();
+    let _ = install_default_crypto_provider();
 
-fn create_postgres_server_inner(
-    table: TableRef,
-    tls: TlsOption,
-    user_provider: Option<UserProviderRef>,
-    otlp_handler: Option<OpenTelemetryProtocolHandlerRef>,
-) -> Result<(Box<dyn Server>, Arc<crate::RecordingCopyInHandler>)> {
     let instance = Arc::new(create_testing_instance(table));
     let copy_in_handler = Arc::new(crate::RecordingCopyInHandler::new(
         instance.catalog_manager(),
@@ -255,13 +230,11 @@ fn create_postgres_server_inner(
         .thread_name("postgres-io-handlers")
         .build()
         .unwrap();
-
     let tls_server_config = Arc::new(
         ReloadableTlsServerConfig::try_new(tls.clone())
             .expect("Failed to load certificates and keys"),
     );
-
-    let mut server = PostgresServer::new(
+    let server = PostgresServer::new(
         instance,
         copy_in_handler.clone(),
         tls.should_force_tls(),
@@ -271,34 +244,35 @@ fn create_postgres_server_inner(
         user_provider,
         None,
     );
-    if let Some(otlp_handler) = otlp_handler {
-        server = server.with_otlp_handler(otlp_handler, false);
-    }
-
-    Ok((Box::new(server), copy_in_handler))
+    (server, copy_in_handler)
 }
 
-async fn start_test_server_with_user_provider(
-    user_provider: UserProviderRef,
-    tls: TlsOption,
-) -> Result<(Box<dyn Server>, u16)> {
-    common_telemetry::init_default_ut_logging();
-    let _ = install_default_crypto_provider();
+async fn start_postgres_server(mut server: PostgresServer) -> (PostgresServer, u16) {
+    server
+        .start("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+        .await
+        .unwrap();
+    let port = server.bind_addr().unwrap().port();
+    (server, port)
+}
 
-    let table = MemTable::default_numbers_table();
-    let mut postgres_server =
-        create_postgres_server_with_user_provider(table, tls, Some(user_provider))?;
-    let listening = "127.0.0.1:0".parse::<SocketAddr>().unwrap();
-    postgres_server.start(listening).await.unwrap();
-    let server_addr = postgres_server.bind_addr().unwrap();
-    Ok((postgres_server, server_addr.port()))
+/// Starts a server over the default `numbers` table.
+async fn start_test_server(
+    tls: TlsOption,
+    user_provider: Option<UserProviderRef>,
+) -> (PostgresServer, u16) {
+    let (server, _) = create_postgres_server(MemTable::default_numbers_table(), tls, user_provider);
+    start_postgres_server(server).await
+}
+
+fn password_provider() -> Option<UserProviderRef> {
+    Some(Arc::new(MockUserProvider::default()))
 }
 
 #[tokio::test]
 pub async fn test_start_postgres_server() -> Result<()> {
-    let table = MemTable::default_numbers_table();
-
-    let mut pg_server = create_postgres_server(table, false, Default::default(), None)?;
+    let (mut pg_server, _) =
+        create_postgres_server(MemTable::default_numbers_table(), Default::default(), None);
     let listening = "127.0.0.1:0".parse::<SocketAddr>().unwrap();
     pg_server.start(listening).await.unwrap();
 
@@ -321,26 +295,22 @@ async fn test_shutdown_pg_server_range() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_schema_validating() -> Result<()> {
-    async fn generate_server(auth_info: DatabaseAuthInfo<'_>) -> Result<(Box<dyn Server>, u16)> {
-        let table = MemTable::default_numbers_table();
-        let mut postgres_server =
-            create_postgres_server(table, true, Default::default(), Some(auth_info))?;
-        let listening = "127.0.0.1:0".parse::<SocketAddr>().unwrap();
-        postgres_server.start(listening).await.unwrap();
-        let server_addr = postgres_server.bind_addr().unwrap();
-        let server_port = server_addr.port();
-        Ok((postgres_server, server_port))
+    async fn generate_server(auth_info: DatabaseAuthInfo<'_>) -> (PostgresServer, u16) {
+        let mut provider = MockUserProvider::default();
+        provider.set_authorization_info(auth_info);
+        start_test_server(Default::default(), Some(Arc::new(provider))).await
     }
 
-    common_telemetry::init_default_ut_logging();
     let (pg_server, server_port) = generate_server(DatabaseAuthInfo {
         catalog: DEFAULT_CATALOG_NAME,
         schema: DEFAULT_SCHEMA_NAME,
         username: "greptime",
     })
-    .await?;
+    .await;
 
-    let _ = create_plain_connection(server_port, true).await.unwrap();
+    let _ = connect_as(server_port, "greptime", "greptime")
+        .await
+        .unwrap();
     pg_server.shutdown().await.unwrap();
 
     let (pg_server, server_port) = generate_server(DatabaseAuthInfo {
@@ -348,9 +318,9 @@ async fn test_schema_validating() -> Result<()> {
         schema: DEFAULT_SCHEMA_NAME,
         username: "no_right_user",
     })
-    .await?;
+    .await;
 
-    let fail = create_plain_connection(server_port, true).await;
+    let fail = connect_as(server_port, "greptime", "greptime").await;
     assert!(fail.is_err());
     pg_server.shutdown().await.unwrap();
 
@@ -369,7 +339,7 @@ async fn test_database_existence_is_checked_after_authentication_and_authorizati
         selections: Mutex::new(HashMap::new()),
         authorize_calls: Mutex::new(HashMap::new()),
     });
-    let (server, port) = start_test_server_with_user_provider(provider, Default::default()).await?;
+    let (server, port) = start_test_server(Default::default(), Some(provider)).await;
     for database in [DEFAULT_SCHEMA_NAME, "missing", "missing_catalog-public"] {
         for (user, password, authenticated) in [
             (MIXED_AUTH_CLEARTEXT_USER, "wrong", false),
@@ -433,7 +403,7 @@ async fn test_startup_database_backend_error_closes_connection() -> Result<()> {
         selections: Mutex::new(HashMap::new()),
         authorize_calls: Mutex::new(HashMap::new()),
     });
-    let (server, port) = start_test_server_with_user_provider(provider, Default::default()).await?;
+    let (server, port) = start_test_server(Default::default(), Some(provider)).await;
     let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     // The in-memory catalog reports an error for an unknown catalog, exercising
     // the backend-error path after successful authentication and authorization.
@@ -491,9 +461,9 @@ async fn test_pg_scram_sha256_auth() -> Result<()> {
         user_provider_from_option(&format!("static_user_provider:cmd:greptime={verifier}"))
             .unwrap();
     let (postgres_server, server_port) =
-        start_test_server_with_user_provider(user_provider, Default::default()).await?;
+        start_test_server(Default::default(), Some(user_provider)).await;
 
-    let client = create_plain_connection_with_credentials(server_port, "greptime", "greptime")
+    let client = connect_as(server_port, "greptime", "greptime")
         .await
         .unwrap();
     let rows = client
@@ -501,12 +471,10 @@ async fn test_pg_scram_sha256_auth() -> Result<()> {
         .await;
     assert_eq!(unwrap_results(rows.unwrap().as_ref())[0], "0");
 
-    let wrong_password =
-        create_plain_connection_with_credentials(server_port, "greptime", "wrong").await;
+    let wrong_password = connect_as(server_port, "greptime", "wrong").await;
     assert!(wrong_password.is_err());
 
-    let unknown_user =
-        create_plain_connection_with_credentials(server_port, "not_found", "greptime").await;
+    let unknown_user = connect_as(server_port, "not_found", "greptime").await;
     assert!(unknown_user.is_err());
 
     postgres_server.shutdown().await.unwrap();
@@ -523,7 +491,7 @@ async fn test_pg_scram_rejects_channel_binding_request() -> Result<()> {
         user_provider_from_option(&format!("static_user_provider:cmd:greptime={verifier}"))
             .unwrap();
     let (postgres_server, server_port) =
-        start_test_server_with_user_provider(user_provider, Default::default()).await?;
+        start_test_server(Default::default(), Some(user_provider)).await;
 
     // "p" flag: rejected with an error
     let response = raw_scram_client_first(
@@ -601,14 +569,10 @@ async fn raw_scram_client_first(port: u16, client_first: &[u8]) -> Result<u8> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_pg_cleartext_auth_fallback() -> Result<()> {
-    common_telemetry::init_default_ut_logging();
-    let table = MemTable::default_numbers_table();
-    let mut postgres_server = create_postgres_server(table, true, Default::default(), None)?;
-    let listening = "127.0.0.1:0".parse::<SocketAddr>().unwrap();
-    postgres_server.start(listening).await.unwrap();
-    let server_port = postgres_server.bind_addr().unwrap().port();
+    let (postgres_server, server_port) =
+        start_test_server(Default::default(), password_provider()).await;
 
-    let client = create_plain_connection_with_credentials(server_port, "greptime", "greptime")
+    let client = connect_as(server_port, "greptime", "greptime")
         .await
         .unwrap();
     let rows = client
@@ -616,8 +580,7 @@ async fn test_pg_cleartext_auth_fallback() -> Result<()> {
         .await;
     assert_eq!(unwrap_results(rows.unwrap().as_ref())[0], "0");
 
-    let wrong_password =
-        create_plain_connection_with_credentials(server_port, "greptime", "wrong").await;
+    let wrong_password = connect_as(server_port, "greptime", "wrong").await;
     assert!(wrong_password.is_err());
 
     postgres_server.shutdown().await.unwrap();
@@ -637,16 +600,12 @@ async fn test_pg_mixed_auth_scram_and_cleartext() -> Result<()> {
         authorize_calls: Mutex::new(HashMap::new()),
     });
     let (postgres_server, server_port) =
-        start_test_server_with_user_provider(provider.clone(), Default::default()).await?;
+        start_test_server(Default::default(), Some(provider.clone())).await;
 
     // SCRAM-selected user
-    let client = create_plain_connection_with_credentials(
-        server_port,
-        MIXED_AUTH_SCRAM_USER,
-        "scram-password",
-    )
-    .await
-    .unwrap();
+    let client = connect_as(server_port, MIXED_AUTH_SCRAM_USER, "scram-password")
+        .await
+        .unwrap();
     let rows = client
         .simple_query("SELECT uint32s FROM numbers LIMIT 1")
         .await
@@ -654,13 +613,13 @@ async fn test_pg_mixed_auth_scram_and_cleartext() -> Result<()> {
     assert_eq!("0", unwrap_results(&rows)[0]);
 
     assert!(
-        create_plain_connection_with_credentials(server_port, MIXED_AUTH_SCRAM_USER, "wrong")
+        connect_as(server_port, MIXED_AUTH_SCRAM_USER, "wrong")
             .await
             .is_err()
     );
 
     // cleartext-selected user
-    let client = create_plain_connection_with_credentials(
+    let client = connect_as(
         server_port,
         MIXED_AUTH_CLEARTEXT_USER,
         MIXED_AUTH_CLEARTEXT_PASSWORD,
@@ -674,29 +633,21 @@ async fn test_pg_mixed_auth_scram_and_cleartext() -> Result<()> {
     assert_eq!("0", unwrap_results(&rows)[0]);
 
     assert!(
-        create_plain_connection_with_credentials(server_port, MIXED_AUTH_CLEARTEXT_USER, "wrong",)
+        connect_as(server_port, MIXED_AUTH_CLEARTEXT_USER, "wrong",)
             .await
             .is_err()
     );
 
     // unknown user falls back to cleartext and fails authentication
-    assert!(
-        create_plain_connection_with_credentials(server_port, "nobody", "whatever")
-            .await
-            .is_err()
-    );
+    assert!(connect_as(server_port, "nobody", "whatever").await.is_err());
 
     // SCRAM-selected user denied by authorization: the client proof
     // verifies, authorize rejects, and the failure reaches the client as
     // 28P01 before SASLFinal/AuthenticationOk/ReadyForQuery were sent —
     // had the completion fired first, this connection would succeed.
-    let denied = create_plain_connection_with_credentials(
-        server_port,
-        MIXED_AUTH_DENIED_USER,
-        "scram-password",
-    )
-    .await
-    .unwrap_err();
+    let denied = connect_as(server_port, MIXED_AUTH_DENIED_USER, "scram-password")
+        .await
+        .unwrap_err();
     assert_eq!(Some(&SqlState::INVALID_PASSWORD), denied.code());
 
     // both mechanisms were served by the same endpoint
@@ -724,10 +675,9 @@ async fn test_pg_mixed_auth_scram_and_cleartext() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_bearer_token_auth_over_cleartext() -> Result<()> {
     let provider = Arc::new(BearerProvider::default());
-    let (server, port) =
-        start_test_server_with_user_provider(provider.clone(), TlsOption::default()).await?;
+    let (server, port) = start_test_server(TlsOption::default(), Some(provider.clone())).await;
 
-    let client = create_plain_connection_with_credentials(port, BEARER_TOKEN_USER, "signed-token")
+    let client = connect_as(port, BEARER_TOKEN_USER, "signed-token")
         .await
         .unwrap();
     let rows = client
@@ -744,10 +694,11 @@ async fn test_bearer_token_auth_over_cleartext() -> Result<()> {
 
 // #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_shutdown_pg_server(with_pwd: bool) -> Result<()> {
-    common_telemetry::init_default_ut_logging();
-
-    let table = MemTable::default_numbers_table();
-    let mut postgres_server = create_postgres_server(table, with_pwd, Default::default(), None)?;
+    let (postgres_server, _) = create_postgres_server(
+        MemTable::default_numbers_table(),
+        Default::default(),
+        if with_pwd { password_provider() } else { None },
+    );
     let result = postgres_server.shutdown().await;
     assert!(
         result
@@ -756,16 +707,18 @@ async fn test_shutdown_pg_server(with_pwd: bool) -> Result<()> {
             .contains("Postgres server is not started.")
     );
 
-    let listening = "127.0.0.1:0".parse::<SocketAddr>().unwrap();
-    postgres_server.start(listening).await.unwrap();
-    let server_addr = postgres_server.bind_addr().unwrap();
-    let server_port = server_addr.port();
+    let (postgres_server, server_port) = start_postgres_server(postgres_server).await;
 
     let mut join_handles = vec![];
     for _ in 0..2 {
         join_handles.push(tokio::spawn(async move {
             for _ in 0..1000 {
-                match create_plain_connection(server_port, with_pwd).await {
+                let connection = if with_pwd {
+                    connect_as(server_port, "greptime", "greptime").await
+                } else {
+                    connect(server_port, "dbname=public").await
+                };
+                match connection {
                     Ok(connection) => {
                         match connection
                             .simple_query("SELECT uint32s FROM numbers LIMIT 1")
@@ -804,14 +757,14 @@ async fn test_shutdown_pg_server(with_pwd: bool) -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_query_pg_concurrently() -> Result<()> {
-    let server_port = start_test_server(Default::default()).await?;
+    let (_server, server_port) = start_test_server(Default::default(), None).await;
 
     let threads = 4;
     let expect_executed_queries_per_worker = 300;
     let mut join_handles = vec![];
     for _i in 0..threads {
         join_handles.push(tokio::spawn(async move {
-            let mut client = create_plain_connection(server_port, false).await.unwrap();
+            let mut client = connect(server_port, "dbname=public").await.unwrap();
 
             for _k in 0..expect_executed_queries_per_worker {
                 let expected: u32 = rand::rng().random_range(0..100);
@@ -831,7 +784,7 @@ async fn test_query_pg_concurrently() -> Result<()> {
                 // 1/100 chance to reconnect
                 let should_recreate_conn = expected == 1;
                 if should_recreate_conn {
-                    client = create_plain_connection(server_port, false).await.unwrap();
+                    client = connect(server_port, "dbname=public").await.unwrap();
                 }
             }
             expect_executed_queries_per_worker
@@ -884,8 +837,8 @@ async fn test_server_secure_require_client_plain() -> Result<()> {
         ca_cert_path: String::new(),
         watch: false,
     };
-    let server_port = start_test_server(server_tls).await?;
-    let r = create_plain_connection(server_port, false).await;
+    let (_server, server_port) = start_test_server(server_tls, None).await;
+    let r = connect(server_port, "dbname=public").await;
     assert!(r.is_err());
     Ok(())
 }
@@ -901,44 +854,33 @@ async fn test_server_secure_require_client_plain_with_pkcs8_priv_key() -> Result
         ca_cert_path: String::new(),
         watch: false,
     };
-    let server_port = start_test_server(server_tls).await?;
-    let r = create_plain_connection(server_port, false).await;
+    let (_server, server_port) = start_test_server(server_tls, None).await;
+    let r = connect(server_port, "dbname=public").await;
     assert!(r.is_err());
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_using_db() -> Result<()> {
-    let server_port = start_test_server(TlsOption::default()).await?;
+    let (_server, server_port) = start_test_server(TlsOption::default(), None).await;
 
-    let client = create_connection_with_given_db(server_port, "testdb").await;
+    let client = connect(server_port, "dbname=testdb").await;
     assert!(client.is_err());
 
-    let client = create_connection_without_db(server_port).await;
+    let client = connect(server_port, "").await;
     assert!(client.is_err());
 
-    let client = create_connection_with_given_db(server_port, DEFAULT_SCHEMA_NAME)
-        .await
-        .unwrap();
+    let client = connect(server_port, "dbname=public").await.unwrap();
     let result = client.simple_query("SELECT uint32s FROM numbers").await;
     let _ = result.unwrap();
 
-    let client = create_connection_with_given_catalog_schema(
-        server_port,
-        DEFAULT_CATALOG_NAME,
-        DEFAULT_SCHEMA_NAME,
-    )
-    .await;
+    let client = connect(server_port, "dbname=greptime-public").await;
     let _ = client.unwrap();
 
-    let client =
-        create_connection_with_given_catalog_schema(server_port, "notfound", DEFAULT_SCHEMA_NAME)
-            .await;
+    let client = connect(server_port, "dbname=notfound-public").await;
     assert!(client.is_err());
 
-    let client =
-        create_connection_with_given_catalog_schema(server_port, DEFAULT_CATALOG_NAME, "notfound")
-            .await;
+    let client = connect(server_port, "dbname=greptime-notfound").await;
     assert!(client.is_err());
     Ok(())
 }
@@ -973,10 +915,8 @@ impl<'a> FromSql<'a> for RegprocOid {
 
 #[tokio::test]
 async fn test_extended_query_rejects_multiple_statements() -> Result<()> {
-    let server_port = start_test_server(TlsOption::default()).await?;
-    let client = create_connection_with_given_db(server_port, DEFAULT_SCHEMA_NAME)
-        .await
-        .unwrap();
+    let (_server, server_port) = start_test_server(TlsOption::default(), None).await;
+    let client = connect(server_port, "dbname=public").await.unwrap();
     for sql in ["SELECT 1; SELECT 2", "BEGIN; SELECT 1", "COMMIT; SELECT 1"] {
         let error = client.prepare(sql).await.unwrap_err();
         assert_eq!(error.code().map(|code| code.code()), Some("42601"), "{sql}");
@@ -987,10 +927,8 @@ async fn test_extended_query_rejects_multiple_statements() -> Result<()> {
 
 #[tokio::test]
 async fn test_extended_query_show_variables_dotted_options() -> Result<()> {
-    let server_port = start_test_server(TlsOption::default()).await?;
-    let client = create_connection_with_given_db(server_port, DEFAULT_SCHEMA_NAME)
-        .await
-        .unwrap();
+    let (_server, server_port) = start_test_server(TlsOption::default(), None).await;
+    let client = connect(server_port, "dbname=public").await.unwrap();
 
     for (sql, expected_col) in [
         ("SHOW VARIABLES query.parallelism", "query.parallelism"),
@@ -1032,10 +970,8 @@ async fn test_extended_query_show_variables_dotted_options() -> Result<()> {
 
 #[tokio::test]
 async fn test_extended_query_regproc_response() -> Result<()> {
-    let server_port = start_test_server(TlsOption::default()).await?;
-    let client = create_connection_with_given_db(server_port, DEFAULT_SCHEMA_NAME)
-        .await
-        .unwrap();
+    let (_server, server_port) = start_test_server(TlsOption::default(), None).await;
+    let client = connect(server_port, "dbname=public").await.unwrap();
     let stmt = client
         .prepare("SELECT typreceive FROM pg_catalog.pg_type WHERE oid = 16")
         .await
@@ -1064,10 +1000,8 @@ async fn test_extended_query_regproc_response() -> Result<()> {
 
 #[tokio::test]
 async fn test_extended_query() -> Result<()> {
-    let server_port = start_test_server(TlsOption::default()).await?;
-    let client = create_connection_with_given_db(server_port, DEFAULT_SCHEMA_NAME)
-        .await
-        .unwrap();
+    let (_server, server_port) = start_test_server(TlsOption::default(), None).await;
+    let client = connect(server_port, "dbname=public").await.unwrap();
     let stmt = client
         .prepare_typed(
             "SELECT uint32s, uint32s+1 FROM numbers WHERE uint32s = $1",
@@ -1086,18 +1020,6 @@ async fn test_extended_query() -> Result<()> {
     Ok(())
 }
 
-async fn start_test_server(server_tls: TlsOption) -> Result<u16> {
-    common_telemetry::init_default_ut_logging();
-    let _ = install_default_crypto_provider();
-
-    let table = MemTable::default_numbers_table();
-    let mut pg_server = create_postgres_server(table, false, server_tls, None)?;
-    let listening = "127.0.0.1:0".parse::<SocketAddr>().unwrap();
-    pg_server.start(listening).await.unwrap();
-    let server_addr = pg_server.bind_addr().unwrap();
-    Ok(server_addr.port())
-}
-
 const EMPTY_QUERIES: &[&str] = &[
     "",
     " \t\r\n",
@@ -1112,8 +1034,8 @@ const EMPTY_QUERIES: &[&str] = &[
 
 #[tokio::test]
 async fn test_simple_query_empty_statements() -> Result<()> {
-    let server_port = start_test_server(Default::default()).await?;
-    let client = create_plain_connection(server_port, false).await.unwrap();
+    let (_server, server_port) = start_test_server(Default::default(), None).await;
+    let client = connect(server_port, "dbname=public").await.unwrap();
 
     for query in EMPTY_QUERIES {
         let messages = client
@@ -1137,8 +1059,8 @@ async fn test_simple_query_empty_statements() -> Result<()> {
 
 #[tokio::test]
 async fn test_simple_query_runs_statements_around_transaction_fixtures() -> Result<()> {
-    let server_port = start_test_server(Default::default()).await?;
-    let client = create_plain_connection(server_port, false).await.unwrap();
+    let (_server, server_port) = start_test_server(Default::default(), None).await;
+    let client = connect(server_port, "dbname=public").await.unwrap();
 
     for (query, expected) in [
         ("BEGIN; SELECT 1; COMMIT", vec!["1"]),
@@ -1162,8 +1084,8 @@ async fn test_simple_query_runs_statements_around_transaction_fixtures() -> Resu
 
 #[tokio::test]
 async fn test_extended_query_empty_statements() -> Result<()> {
-    let server_port = start_test_server(Default::default()).await?;
-    let client = create_plain_connection(server_port, false).await.unwrap();
+    let (_server, server_port) = start_test_server(Default::default(), None).await;
+    let client = connect(server_port, "dbname=public").await.unwrap();
 
     for query in EMPTY_QUERIES {
         let statement = client
@@ -1184,8 +1106,8 @@ async fn test_extended_query_empty_statements() -> Result<()> {
 
 #[tokio::test]
 async fn test_simple_query_with_comments() -> Result<()> {
-    let server_port = start_test_server(Default::default()).await?;
-    let client = create_plain_connection(server_port, false).await.unwrap();
+    let (_server, server_port) = start_test_server(Default::default(), None).await;
+    let client = connect(server_port, "dbname=public").await.unwrap();
 
     for (query, expected) in [
         ("-- ping\nSELECT 1", vec!["1"]),
@@ -1210,14 +1132,14 @@ async fn test_simple_query_with_comments() -> Result<()> {
 }
 
 async fn do_simple_query(server_tls: TlsOption, client_tls: bool) -> Result<()> {
-    let server_port = start_test_server(server_tls).await?;
+    let (_server, server_port) = start_test_server(server_tls, None).await;
 
     if !client_tls {
-        let client = create_plain_connection(server_port, false).await.unwrap();
+        let client = connect(server_port, "dbname=public").await.unwrap();
         let result = client.simple_query("SELECT uint32s FROM numbers").await;
         let _ = result.unwrap();
     } else {
-        let client = create_secure_connection(server_port, None).await.unwrap();
+        let client = create_secure_connection(server_port).await.unwrap();
         let result = client.simple_query("SELECT uint32s FROM numbers").await;
         let _ = result.unwrap();
     }
@@ -1225,18 +1147,8 @@ async fn do_simple_query(server_tls: TlsOption, client_tls: bool) -> Result<()> 
     Ok(())
 }
 
-async fn create_secure_connection(
-    port: u16,
-    credentials: Option<(&str, &str)>,
-) -> std::result::Result<Client, PgError> {
-    let url = match credentials {
-        Some((user, password)) => format!(
-            "sslmode=require host=127.0.0.1 port={port} user={user} password={password} connect_timeout=2 dbname={DEFAULT_SCHEMA_NAME}",
-        ),
-        None => {
-            format!("host=127.0.0.1 port={port} connect_timeout=2 dbname={DEFAULT_SCHEMA_NAME}")
-        }
-    };
+async fn create_secure_connection(port: u16) -> std::result::Result<Client, PgError> {
+    let url = format!("host=127.0.0.1 port={port} connect_timeout=2 dbname={DEFAULT_SCHEMA_NAME}");
 
     let mut config = rustls::ClientConfig::builder()
         .with_root_certificates(rustls::RootCertStore::empty())
@@ -1252,61 +1164,24 @@ async fn create_secure_connection(
     Ok(client)
 }
 
-async fn create_plain_connection(
-    port: u16,
-    with_pwd: bool,
-) -> std::result::Result<Client, PgError> {
-    let url = if with_pwd {
-        format!(
-            "host=127.0.0.1 port={port} user=greptime password=greptime connect_timeout=2 dbname={DEFAULT_SCHEMA_NAME}",
-        )
-    } else {
-        format!("host=127.0.0.1 port={port} connect_timeout=2 dbname={DEFAULT_SCHEMA_NAME}")
-    };
+/// Connects without TLS; `params` are appended to the connection string.
+async fn connect(port: u16, params: &str) -> std::result::Result<Client, PgError> {
+    let url = format!("host=127.0.0.1 port={port} connect_timeout=2 {params}");
     let (client, conn) = tokio_postgres::connect(&url, NoTls).await?;
     let _handle = tokio::spawn(conn);
     Ok(client)
 }
 
-async fn create_plain_connection_with_credentials(
+async fn connect_as(
     port: u16,
     username: &str,
     password: &str,
 ) -> std::result::Result<Client, PgError> {
-    let url = format!(
-        "host=127.0.0.1 port={port} user={username} password={password} connect_timeout=2 dbname={DEFAULT_SCHEMA_NAME}",
-    );
-    let (client, conn) = tokio_postgres::connect(&url, NoTls).await?;
-    let _handle = tokio::spawn(conn);
-    Ok(client)
-}
-
-async fn create_connection_with_given_db(
-    port: u16,
-    db: &str,
-) -> std::result::Result<Client, PgError> {
-    let url = format!("host=127.0.0.1 port={port} connect_timeout=2 dbname={db}");
-    let (client, conn) = tokio_postgres::connect(&url, NoTls).await?;
-    let _handle = tokio::spawn(conn);
-    Ok(client)
-}
-
-async fn create_connection_with_given_catalog_schema(
-    port: u16,
-    catalog: &str,
-    schema: &str,
-) -> std::result::Result<Client, PgError> {
-    let url = format!("host=127.0.0.1 port={port} connect_timeout=2 dbname={catalog}-{schema}");
-    let (client, conn) = tokio_postgres::connect(&url, NoTls).await?;
-    let _handle = tokio::spawn(conn);
-    Ok(client)
-}
-
-async fn create_connection_without_db(port: u16) -> std::result::Result<Client, PgError> {
-    let url = format!("host=127.0.0.1 port={port} connect_timeout=2");
-    let (client, conn) = tokio_postgres::connect(&url, NoTls).await?;
-    let _handle = tokio::spawn(conn);
-    Ok(client)
+    connect(
+        port,
+        &format!("user={username} password={password} dbname={DEFAULT_SCHEMA_NAME}"),
+    )
+    .await
 }
 
 fn resolve_result(resp: &SimpleQueryMessage, col_index: usize) -> Option<&str> {
@@ -1423,15 +1298,10 @@ fn copy_in_test_table() -> TableRef {
 
 async fn start_copy_in_test_server(
     table: TableRef,
-) -> Result<(Box<dyn Server>, u16, Arc<crate::RecordingCopyInHandler>)> {
-    common_telemetry::init_default_ut_logging();
-    let _ = install_default_crypto_provider();
-    let (mut server, handler) =
-        create_postgres_server_inner(table, Default::default(), None, None)?;
-    let listening = "127.0.0.1:0".parse::<SocketAddr>().unwrap();
-    server.start(listening).await.unwrap();
-    let port = server.bind_addr().unwrap().port();
-    Ok((server, port, handler))
+) -> (PostgresServer, u16, Arc<crate::RecordingCopyInHandler>) {
+    let (server, handler) = create_postgres_server(table, Default::default(), None);
+    let (server, port) = start_postgres_server(server).await;
+    (server, port, handler)
 }
 
 fn recorded_rows(handler: &crate::RecordingCopyInHandler) -> Vec<api::v1::Row> {
@@ -1470,28 +1340,18 @@ async fn feed_copy_in(
 /// session's scope.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_copy_in_otlp_target_authorization() -> Result<()> {
-    common_telemetry::init_default_ut_logging();
-    let _ = install_default_crypto_provider();
-
     let otlp_handler = Arc::new(crate::CountingOtlpHandler::new());
-    let table = MemTable::default_numbers_table();
-    let (server, server_port) = {
-        let mut postgres_server = create_postgres_server_inner(
-            table,
-            Default::default(),
-            // The mock provider authorizes only greptime.public for
-            // user greptime, exactly like a scoped login database.
-            Some(Arc::new(MockUserProvider::default())),
-            Some(otlp_handler.clone()),
-        )?
-        .0;
-        let listening = "127.0.0.1:0".parse::<SocketAddr>().unwrap();
-        postgres_server.start(listening).await.unwrap();
-        let port = postgres_server.bind_addr().unwrap().port();
-        (postgres_server, port)
-    };
+    // The mock provider authorizes only greptime.public for user greptime,
+    // exactly like a scoped login database.
+    let (server, _) = create_postgres_server(
+        MemTable::default_numbers_table(),
+        Default::default(),
+        password_provider(),
+    );
+    let (server, server_port) =
+        start_postgres_server(server.with_otlp_handler(otlp_handler.clone(), false)).await;
 
-    let client = create_plain_connection_with_credentials(server_port, "greptime", "greptime")
+    let client = connect_as(server_port, "greptime", "greptime")
         .await
         .unwrap();
 
@@ -1540,8 +1400,8 @@ async fn test_copy_in_otlp_target_authorization() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_copy_in_csv() -> Result<()> {
-    let (server, port, handler) = start_copy_in_test_server(copy_in_test_table()).await?;
-    let client = create_plain_connection(port, false).await.unwrap();
+    let (server, port, handler) = start_copy_in_test_server(copy_in_test_table()).await;
+    let client = connect(port, "dbname=public").await.unwrap();
 
     let rows = feed_copy_in(
         &client,
@@ -1579,8 +1439,8 @@ async fn test_copy_in_csv() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_copy_in_column_list_and_batches() -> Result<()> {
-    let (server, port, handler) = start_copy_in_test_server(copy_in_test_table()).await?;
-    let client = create_plain_connection(port, false).await.unwrap();
+    let (server, port, handler) = start_copy_in_test_server(copy_in_test_table()).await;
+    let client = connect(port, "dbname=public").await.unwrap();
 
     let mut chunks = Vec::new();
     let mut payload = String::new();
@@ -1628,8 +1488,8 @@ async fn test_copy_in_column_list_and_batches() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_copy_in_unknown_table() -> Result<()> {
-    let (server, port, _handler) = start_copy_in_test_server(copy_in_test_table()).await?;
-    let client = create_plain_connection(port, false).await.unwrap();
+    let (server, port, _handler) = start_copy_in_test_server(copy_in_test_table()).await;
+    let client = connect(port, "dbname=public").await.unwrap();
 
     let err = match client
         .copy_in::<_, bytes::Bytes>("COPY not_exist FROM STDIN WITH (FORMAT csv)")
@@ -1647,8 +1507,8 @@ async fn test_copy_in_unknown_table() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_copy_in_bad_value() -> Result<()> {
-    let (server, port, handler) = start_copy_in_test_server(copy_in_test_table()).await?;
-    let client = create_plain_connection(port, false).await.unwrap();
+    let (server, port, handler) = start_copy_in_test_server(copy_in_test_table()).await;
+    let client = connect(port, "dbname=public").await.unwrap();
 
     let err = match feed_copy_in(
         &client,
@@ -1671,8 +1531,8 @@ async fn test_copy_in_bad_value() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_copy_in_multi_statement_rejected() -> Result<()> {
-    let (server, port, _handler) = start_copy_in_test_server(copy_in_test_table()).await?;
-    let client = create_plain_connection(port, false).await.unwrap();
+    let (server, port, _handler) = start_copy_in_test_server(copy_in_test_table()).await;
+    let client = connect(port, "dbname=public").await.unwrap();
 
     let err = match feed_copy_in(
         &client,
@@ -1704,36 +1564,16 @@ const OTLP_LOGS_COPY: &str = "COPY FROM STDIN WITH (FORMAT otlp, signal 'logs')"
 async fn start_table_less_copy_server(
     limiter: ServerMemoryLimiter,
     max_copy_in_payload: ReadableSize,
-) -> Result<(Box<dyn Server>, u16, Arc<crate::CountingOtlpHandler>)> {
-    common_telemetry::init_default_ut_logging();
-    let _ = install_default_crypto_provider();
+) -> (PostgresServer, u16, Arc<crate::CountingOtlpHandler>) {
     let otlp_handler = Arc::new(crate::CountingOtlpHandler::new());
-    let instance = Arc::new(create_testing_instance(MemTable::default_numbers_table()));
-    let copy_in_handler = Arc::new(crate::RecordingCopyInHandler::new(
-        instance.catalog_manager(),
-    ));
-    let io_runtime = RuntimeBuilder::default()
-        .worker_threads(2)
-        .thread_name("postgres-io-handlers")
-        .build()
-        .unwrap();
-    let mut server = PostgresServer::new(
-        instance,
-        copy_in_handler,
-        false,
-        Arc::new(ReloadableTlsServerConfig::try_new(Default::default()).unwrap()),
-        0,
-        io_runtime,
-        None,
-        None,
-    )
-    .with_otlp_handler(otlp_handler.clone(), false)
-    .with_memory_limiter(limiter)
-    .with_max_copy_in_payload(max_copy_in_payload);
-    let listening = "127.0.0.1:0".parse::<SocketAddr>().unwrap();
-    server.start(listening).await.unwrap();
-    let port = server.bind_addr().unwrap().port();
-    Ok((Box::new(server), port, otlp_handler))
+    let (server, _) =
+        create_postgres_server(MemTable::default_numbers_table(), Default::default(), None);
+    let server = server
+        .with_otlp_handler(otlp_handler.clone(), false)
+        .with_memory_limiter(limiter)
+        .with_max_copy_in_payload(max_copy_in_payload);
+    let (server, port) = start_postgres_server(server).await;
+    (server, port, otlp_handler)
 }
 
 /// A valid OTLP logs payload of exactly `bytes` bytes: one log record
@@ -1801,8 +1641,8 @@ async fn test_copy_in_payload_bound_default() -> Result<()> {
         ServerMemoryLimiter::default(),
         ReadableSize(COPY_IN_MAX_PAYLOAD_BYTES),
     )
-    .await?;
-    let client = create_plain_connection(port, false).await.unwrap();
+    .await;
+    let client = connect(port, "dbname=public").await.unwrap();
 
     feed_copy_in(
         &client,
@@ -1843,8 +1683,8 @@ async fn test_copy_in_payload_bound_default() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_copy_in_payload_bound_configurable() -> Result<()> {
     let (server, port, otlp_handler) =
-        start_table_less_copy_server(ServerMemoryLimiter::default(), ReadableSize::mb(8)).await?;
-    let client = create_plain_connection(port, false).await.unwrap();
+        start_table_less_copy_server(ServerMemoryLimiter::default(), ReadableSize::mb(8)).await;
+    let client = connect(port, "dbname=public").await.unwrap();
 
     feed_copy_in(
         &client,
@@ -1867,8 +1707,8 @@ async fn test_copy_in_payload_bound_configurable() -> Result<()> {
     server.shutdown().await.unwrap();
 
     let (server, port, otlp_handler) =
-        start_table_less_copy_server(ServerMemoryLimiter::default(), ReadableSize(0)).await?;
-    let client = create_plain_connection(port, false).await.unwrap();
+        start_table_less_copy_server(ServerMemoryLimiter::default(), ReadableSize(0)).await;
+    let client = connect(port, "dbname=public").await.unwrap();
     feed_copy_in(
         &client,
         OTLP_LOGS_COPY,
@@ -1900,8 +1740,8 @@ async fn test_copy_in_payload_bound_precedes_memory_quota() -> Result<()> {
     let held = limiter.acquire(15 * MIB as u64).await.unwrap();
     let (server, port, otlp_handler) =
         start_table_less_copy_server(limiter.clone(), ReadableSize(COPY_IN_MAX_PAYLOAD_BYTES))
-            .await?;
-    let client = create_plain_connection(port, false).await.unwrap();
+            .await;
+    let client = connect(port, "dbname=public").await.unwrap();
 
     let payload = otlp_logs_payload_of_size(70 * MIB);
     let mut chunks = chunks_of(payload.slice(..60 * MIB), MIB);
@@ -1928,10 +1768,8 @@ async fn test_copy_in_payload_bound_precedes_memory_quota() -> Result<()> {
 
 #[tokio::test]
 async fn test_extended_query_explain_analyze_verbose_format_json() -> Result<()> {
-    let server_port = start_test_server(TlsOption::default()).await?;
-    let client = create_connection_with_given_db(server_port, DEFAULT_SCHEMA_NAME)
-        .await
-        .unwrap();
+    let (_server, server_port) = start_test_server(TlsOption::default(), None).await;
+    let client = connect(server_port, "dbname=public").await.unwrap();
 
     let stmt = client
         .prepare("EXPLAIN ANALYZE VERBOSE FORMAT JSON SELECT uint32s FROM numbers LIMIT 5")

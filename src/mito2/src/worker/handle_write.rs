@@ -717,6 +717,14 @@ impl<S> RegionWorkerLoop<S> {
 
                 continue;
             }
+            // After the last fill, as the time index may come from its default value.
+            if let Err(e) = sender_req
+                .request
+                .check_time_index(&region_ctx.version().metadata)
+            {
+                sender_req.sender.send(Err(e));
+                continue;
+            }
 
             // The write buffer limits count estimated bytes, so a write without rows adds nothing
             // and must not wait in the queue of writes in flight.

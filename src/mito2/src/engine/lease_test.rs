@@ -461,7 +461,7 @@ async fn test_local_remap_rechecks_lease_before_upload(#[case] expire: bool) {
 
     // Allow the snapshot read. Tokio's write-preferring lock blocks new readers
     // once the remap queues for the write lock after the version lookup.
-    let manager = &region.manifest_ctx.manifest_manager;
+    let manager = region.region_ctx.manifest_lock_for_test();
     let guard = manager.read().await;
     let remap_engine = engine.clone();
     let remap = tokio::spawn(async move { remap_engine.remap_manifests(request).await });
@@ -517,7 +517,7 @@ async fn test_split_base_needs_leader_lease() {
             .unwrap_err();
         assert_eq!(StatusCode::RegionBusy, err.status_code(), "{err:?}");
         let region = engine.get_region(REGION_ID).unwrap();
-        let manager = region.manifest_ctx.manifest_manager.read().await;
+        let manager = region.region_ctx.manifest_lock_for_test().read().await;
         assert!(!manager.checkpointer().paused().load(Ordering::Relaxed));
         grant(&engine, RegionRole::Leader, deadline + LEASE);
         listener.wake();
@@ -748,7 +748,7 @@ async fn manifest_files(engine: &MitoEngine) -> Vec<u64> {
     let manifest = engine
         .get_region(REGION_ID)
         .unwrap()
-        .manifest_ctx
+        .region_ctx
         .manifest()
         .await;
     manifest.files.values().map(|file| file.num_rows).collect()
@@ -818,7 +818,7 @@ async fn test_region_awaiting_leader_lease_commits_no_change(#[case] alter: bool
     let (_listener, engine, _schema) = create_region(&mut env, None).await;
     promote_to_await_leader_lease(&engine, REGION_ID).await;
     let region = engine.get_region(REGION_ID).unwrap();
-    let version = region.manifest_ctx.manifest_version().await;
+    let version = region.region_ctx.manifest_version().await;
     let change = || match alter {
         true => add_field_request(),
         false => RegionRequest::Truncate(RegionTruncateRequest::All),
@@ -828,12 +828,12 @@ async fn test_region_awaiting_leader_lease_commits_no_change(#[case] alter: bool
         engine.handle_request(REGION_ID, change()).await,
         lease_not_received,
     );
-    assert_eq!(region.manifest_ctx.manifest_version().await, version);
+    assert_eq!(region.region_ctx.manifest_version().await, version);
     assert_eq!(region.state(), RegionState::Leader(LeaderState::NORMAL));
 
     grant_at(&engine, RegionRole::Leader, Instant::now(), None);
     engine.handle_request(REGION_ID, change()).await.unwrap();
-    assert_eq!(region.manifest_ctx.manifest_version().await, version + 1);
+    assert_eq!(region.region_ctx.manifest_version().await, version + 1);
 }
 
 #[tokio::test]
@@ -946,7 +946,7 @@ async fn test_staging_of_region_awaiting_leader_lease_ends_after_lease() {
     )
     .await
     .unwrap();
-    let version = region.manifest_ctx.manifest_version().await;
+    let version = region.region_ctx.manifest_version().await;
     let end_staging =
         || engine.set_region_role_state_gracefully(REGION_ID, SettableRegionRoleState::Leader);
 
@@ -959,7 +959,7 @@ async fn test_staging_of_region_awaiting_leader_lease_ends_after_lease() {
         "{err:?}"
     );
     assert!(region.is_staging());
-    assert_eq!(region.manifest_ctx.manifest_version().await, version);
+    assert_eq!(region.region_ctx.manifest_version().await, version);
 
     grant_at(&engine, RegionRole::StagingLeader, Instant::now(), None);
     assert!(matches!(
@@ -967,7 +967,7 @@ async fn test_staging_of_region_awaiting_leader_lease_ends_after_lease() {
         SetRegionRoleStateResponse::Success(_)
     ));
     assert!(!region.is_staging());
-    assert!(region.manifest_ctx.manifest_version().await > version);
+    assert!(region.region_ctx.manifest_version().await > version);
 }
 
 #[tokio::test]
@@ -1118,7 +1118,7 @@ async fn catchup_region_with_backfill(
 async fn persisted_partition_expr(engine: &MitoEngine) -> Option<String> {
     let region = engine.get_region(REGION_ID).unwrap();
     region
-        .manifest_ctx
+        .region_ctx
         .manifest()
         .await
         .metadata
@@ -1329,7 +1329,7 @@ async fn test_lease_during_change_defers_work_to_its_end(#[case] change: HeldCha
         put(&engine, REGION_ID, &schema, 0).await.unwrap().unwrap();
     }
     // The change takes the lock after the lease, so it commits as the region's Leader.
-    let manager = region.manifest_ctx.manifest_manager.write().await;
+    let manager = region.region_ctx.manifest_lock_for_test().write().await;
     let request = {
         let engine = engine.clone();
         tokio::spawn(async move { change.send(&engine).await })
@@ -1442,7 +1442,7 @@ async fn test_leader_leases_of_writable_leader_notify_no_worker() {
     let region = engine.get_region(REGION_ID).unwrap();
     let notifications = || {
         region
-            .manifest_ctx
+            .region_ctx
             .writable_notifications
             .load(Ordering::Relaxed)
     };
@@ -1502,7 +1502,7 @@ async fn test_duplicate_backfill_deferrals_run_work_once() {
     let listener = Arc::new(LeaseWaitEndedListener::default());
     let (engine, _) = catchup_region_with_backfill(&mut env, Some(listener.clone())).await;
     let region = engine.get_region(REGION_ID).unwrap();
-    let manager = region.manifest_ctx.manifest_manager.write().await;
+    let manager = region.region_ctx.manifest_lock_for_test().write().await;
     let alter = {
         let engine = engine.clone();
         tokio::spawn(async move { HeldChange::Alter.send(&engine).await })
@@ -2147,7 +2147,7 @@ async fn test_index_build_retry_refused_awaiting_leader_lease_runs_after_it(
             put_rows(&engine, REGION_ID, rows).await;
         }
         let region = engine.get_region(REGION_ID).unwrap();
-        let manager = region.manifest_ctx.manifest_manager.write().await;
+        let manager = region.region_ctx.manifest_lock_for_test().write().await;
         let request = {
             let engine = engine.clone();
             tokio::spawn(async move { change.send(&engine).await })

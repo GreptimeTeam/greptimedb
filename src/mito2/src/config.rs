@@ -159,8 +159,15 @@ pub struct MitoConfig {
     pub range_result_cache_size: ReadableSize,
     /// Cache size for prefilter results. Setting it to 0 to disable the cache.
     pub prefilter_result_cache_size: ReadableSize,
-    /// Whether to enable the write cache.
-    pub enable_write_cache: bool,
+    /// Whether to enable the local write cache.
+    ///
+    /// When `None`, datanode and standalone enable it only if the default store is object
+    /// storage and no remote cache plugin is installed.
+    ///
+    /// On upgrade, `enable_write_cache = false` from older example configs disables the cache
+    /// even on object storage. Remove the key for automatic selection or set it to `true` to
+    /// keep the local cache even with a remote cache plugin.
+    pub enable_write_cache: Option<bool>,
     /// File system path for write cache dir's root, defaults to `{data_home}`.
     pub write_cache_path: String,
     /// Capacity for the local write cache. Parquet files and index files share it according to
@@ -287,7 +294,7 @@ impl Default for MitoConfig {
             selector_result_cache_size: ReadableSize::mb(512),
             range_result_cache_size: ReadableSize::mb(512),
             prefilter_result_cache_size: ReadableSize::mb(128),
-            enable_write_cache: false,
+            enable_write_cache: None,
             write_cache_path: String::new(),
             write_cache_size: ReadableSize::gb(5),
             write_cache_ttl: None,
@@ -497,7 +504,7 @@ impl MitoConfig {
         size: ReadableSize,
         ttl: Option<Duration>,
     ) -> Self {
-        self.enable_write_cache = true;
+        self.enable_write_cache = Some(true);
         self.write_cache_path = path;
         self.write_cache_size = size;
         self.write_cache_ttl = ttl;

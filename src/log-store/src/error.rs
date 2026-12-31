@@ -587,16 +587,13 @@ impl ErrorExt for Error {
             StartWalTask { .. }
             | StopWalTask { .. }
             | Join { .. }
-            | IllegalState { .. }
             | NoMaxValue { .. }
             | EncodeJson { .. }
             | DecodeJson { .. }
             | IllegalSequence { .. }
             | DiscontinuousLogIndex { .. }
-            | OrderedBatchProducerStopped { .. }
             | WaitProduceResultReceiver { .. }
             | MetaLengthExceededLimit { .. }
-            | ObjectStoreWalStopped { .. }
             | WalStartWithdrawn { .. }
             | WalSegmentFetch { .. } => StatusCode::Internal,
 
@@ -604,9 +601,11 @@ impl ErrorExt for Error {
             | WalObjectConflict { .. }
             | WalObjectSequenceExhausted { .. }
             | WalEntryPositionExhausted { .. } => StatusCode::Unexpected,
-            WalObjectSequenceUnsettled { .. } | WalIoPermitAlreadyInstalled { .. } => {
-                StatusCode::IllegalState
-            }
+            IllegalState { .. }
+            | ObjectStoreWalStopped { .. }
+            | OrderedBatchProducerStopped { .. }
+            | WalObjectSequenceUnsettled { .. }
+            | WalIoPermitAlreadyInstalled { .. } => StatusCode::IllegalState,
 
             InvalidWalObject { source, .. } => source.status_code(),
             ObjectStoreWal { source, .. } => source.status_code(),
@@ -652,6 +651,23 @@ impl ErrorExt for Error {
             | GetOffset { error, .. }
             | ConsumeRecord { error, .. } => rskafka_client_error_to_retry_hint(error),
             _ => RetryHint::NonRetryable,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_wal_lifecycle_errors_are_non_retryable() {
+        for error in [
+            IllegalStateSnafu.build(),
+            OrderedBatchProducerStoppedSnafu.build(),
+            ObjectStoreWalStoppedSnafu.build(),
+        ] {
+            assert_eq!(error.status_code(), StatusCode::IllegalState);
+            assert_eq!(error.retry_hint(), RetryHint::NonRetryable);
         }
     }
 }

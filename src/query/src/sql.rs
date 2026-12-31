@@ -938,6 +938,13 @@ fn query_option_value(context: &crate::QueryEngineContext, canonical: &str) -> R
             .get::<crate::options::SliceAggCacheExtension>()
             .is_some_and(|options| options.enabled)
             .to_string(),
+        "query.experimental_enable_join_scan_bounds" => context
+            .state()
+            .config_options()
+            .extensions
+            .get::<crate::dist_plan::JoinScanBoundsOptions>()
+            .is_some_and(|options| options.enabled)
+            .to_string(),
         "datafusion.optimizer.filter_null_join_keys"
             if context
                 .state()
@@ -2091,6 +2098,27 @@ mod test {
             assert_eq!(
                 (!default).to_string(),
                 exec_show_option(engine.as_ref(), query_ctx, SLICE_AGG_CACHE)
+            );
+        }
+    }
+
+    #[test]
+    fn test_show_experimental_enable_join_scan_bounds() {
+        const JOIN_SCAN_BOUNDS: &str = "query.experimental_enable_join_scan_bounds";
+        let engine = native_promql_engine(false);
+        let query_ctx = Arc::new(QueryContextBuilder::default().build());
+        assert_eq!(
+            "false",
+            exec_show_option(engine.as_ref(), query_ctx.clone(), JOIN_SCAN_BOUNDS)
+        );
+        for value in ["true", "false"] {
+            query_ctx
+                .configuration_parameter()
+                .set_query_option(JOIN_SCAN_BOUNDS, value)
+                .unwrap();
+            assert_eq!(
+                value,
+                exec_show_option(engine.as_ref(), query_ctx.clone(), JOIN_SCAN_BOUNDS)
             );
         }
     }
