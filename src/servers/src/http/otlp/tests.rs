@@ -259,6 +259,31 @@ async fn otlp_handler_error_statuses() {
 }
 
 #[tokio::test]
+async fn metrics_route_can_be_mounted_independently() {
+    let app = Router::new()
+        .route("/metrics", metrics_route())
+        .with_state(OtlpState {
+            handler: Arc::new(UnreachableHandler),
+            with_metric_engine: true,
+        })
+        .layer(Extension(QueryContext::arc().fork()));
+    let request = Request::post("/metrics")
+        .body(Body::from(vec![0xff]))
+        .unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    let message = decode_status(
+        response,
+        StatusCode::BAD_REQUEST,
+        tonic::Code::InvalidArgument,
+    )
+    .await;
+    assert!(
+        message.contains("Failed to decode OTLP request"),
+        "{message}"
+    );
+}
+
+#[tokio::test]
 async fn otlp_route_encodes_extractor_and_decode_errors() {
     let app = crate::http::HttpServer::route_otlp::<()>(
         Arc::new(UnreachableHandler),
