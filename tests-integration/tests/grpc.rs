@@ -37,6 +37,7 @@ use base64::prelude::{BASE64_STANDARD, Engine as _};
 use catalog::process_manager::{ProcessManager, ProcessManagerRef};
 use client::{Client, DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, Database, OutputData};
 use common_catalog::consts::{DEFAULT_PRIVATE_SCHEMA_NAME, MITO_ENGINE};
+use common_error::{GREPTIME_DB_HEADER_ERROR_CODE, GREPTIME_DB_HEADER_ERROR_RETRY_HINT};
 use common_event_recorder::DEFAULT_EVENTS_TABLE_NAME;
 use common_frontend::slow_query_event::SLOW_QUERY_TABLE_NAME;
 use common_grpc::channel_manager::ClientTlsOption;
@@ -145,6 +146,7 @@ macro_rules! grpc_tests {
                 test_private_system_tables_auto_create_table_with_global_disabled,
                 test_private_system_tables_bypass_auto_create_hint,
                 test_otel_arrow_auth,
+                test_otel_arrow_terminal_error_is_non_retryable,
                 test_otel_arrow_delta_histogram,
                 test_otel_arrow_exponential_histogram,
                 test_insert_and_select,
@@ -160,6 +162,7 @@ macro_rules! grpc_tests {
                 test_grpc_tls_config,
                 test_grpc_memory_limit,
                 test_grpc_compressed_memory_reservation,
+                test_grpc_decompressed_message_size_limit,
             );
         )*
     };
@@ -477,6 +480,70 @@ pub async fn test_grpc_compressed_memory_reservation(store_type: StorageType) {
         .unwrap()
         .send_compressed(CompressionEncoding::Zstd);
     compressed.handle(insert_request()).await.unwrap();
+    let _ = fe_grpc_server.shutdown().await;
+}
+
+/// The receive limit also bounds the decompressed size of a request that fits on the wire.
+pub async fn test_grpc_decompressed_message_size_limit(store_type: StorageType) {
+    use api::v1::query_request::Query;
+    use api::v1::{GreptimeRequest, QueryRequest};
+
+    let max_recv_message_size = 1024 * 1024;
+    let config = GrpcServerConfig {
+        max_recv_message_size,
+        ..Default::default()
+    };
+    let (_db, fe_grpc_server) = setup_grpc_server_with(
+        store_type,
+        "test_grpc_decompressed_message_size_limit",
+        None,
+        Some(config),
+        None,
+    )
+    .await;
+    let addr = fe_grpc_server.bind_addr().unwrap().to_string();
+    let db = Database::new_with_dbname(
+        format!("{}-{}", DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME),
+        Client::with_urls(vec![addr.clone()]),
+    );
+    db.sql("CREATE TABLE grpc_decompress(ts TIMESTAMP TIME INDEX, v DOUBLE)")
+        .await
+        .unwrap();
+
+    let insert_request = |comment_len: usize| {
+        let sql = format!(
+            "INSERT INTO grpc_decompress VALUES (1000, 1.0) -- {}",
+            "a".repeat(comment_len)
+        );
+        tonic::Request::new(GreptimeRequest {
+            header: Some(RequestHeader {
+                catalog: DEFAULT_CATALOG_NAME.to_string(),
+                schema: DEFAULT_SCHEMA_NAME.to_string(),
+                ..Default::default()
+            }),
+            request: Some(RequestBody::Query(QueryRequest {
+                query: Some(Query::Sql(sql)),
+            })),
+        })
+    };
+
+    for encoding in [CompressionEncoding::Gzip, CompressionEncoding::Zstd] {
+        let mut client = GreptimeDatabaseClient::connect(format!("http://{addr}"))
+            .await
+            .unwrap()
+            .send_compressed(encoding);
+        client.handle(insert_request(1024)).await.unwrap();
+        let status = client
+            .handle(insert_request(2 * max_recv_message_size))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            status.code(),
+            tonic::Code::ResourceExhausted,
+            "{encoding:?}: {status}"
+        );
+    }
+
     let _ = fe_grpc_server.shutdown().await;
 }
 
@@ -925,50 +992,127 @@ pub async fn test_otel_arrow_auth(store_type: StorageType) {
         let error = response.unwrap_err();
         assert_eq!(error.code(), tonic::Code::Unauthenticated);
     }
-    // test auth
-    {
-        let records = batch_arrow_records.clone();
-        let stream = futures::stream::once(async { records });
+    for authorization in [
+        basic_auth("greptime_user", "greptime_pwd"),
+        basic_auth_credentials("greptime_user", "greptime_pwd"),
+    ] {
+        let stream = futures::stream::iter([batch_arrow_records.clone()]);
         let mut request = Request::new(stream);
         request.metadata_mut().insert(
             "authorization",
-            MetadataValue::try_from(basic_auth("greptime_user", "greptime_pwd")).unwrap(),
+            MetadataValue::try_from(authorization).unwrap(),
         );
-        let response = client.arrow_metrics(request).await;
-        assert!(response.is_ok());
-
-        let mut response_stream = response.unwrap().into_inner();
-        let resp = response_stream.message().await;
-        assert!(resp.is_err());
-        let error = resp.unwrap_err();
-        assert_eq!(
-            error.message(),
-            "Failed to handle otel-arrow request, error message: Batch is empty"
-        );
-    }
-    // test old auth
-    {
-        let stream = futures::stream::once(async { batch_arrow_records });
-        let mut request = Request::new(stream);
-        request.metadata_mut().insert(
-            "authorization",
-            MetadataValue::try_from(basic_auth_credentials("greptime_user", "greptime_pwd"))
-                .unwrap(),
-        );
-        let response = client.arrow_metrics(request).await;
-        assert!(response.is_ok());
-
-        let mut response_stream = response.unwrap().into_inner();
-        let resp = response_stream.message().await;
-        assert!(resp.is_err());
-        let error = resp.unwrap_err();
-        assert_eq!(
-            error.message(),
-            "Failed to handle otel-arrow request, error message: Batch is empty"
+        let mut response = client.arrow_metrics(request).await.unwrap().into_inner();
+        assert_otel_arrow_terminal_error(
+            &response.message().await.unwrap_err(),
+            tonic::Code::InvalidArgument,
+            "1004",
+            "Invalid OTLP metric input: empty OTel Arrow batch",
         );
     }
 
     let _ = fe_grpc_server.shutdown().await;
+}
+
+pub async fn test_otel_arrow_terminal_error_is_non_retryable(store_type: StorageType) {
+    use servers::interceptor::{
+        OpenTelemetryProtocolInterceptor, OpenTelemetryProtocolInterceptorRef,
+    };
+    use tokio_stream::wrappers::ReceiverStream;
+
+    struct RejectWrites(ServerMemoryLimiter);
+
+    impl OpenTelemetryProtocolInterceptor for RejectWrites {
+        type Error = servers::error::Error;
+
+        fn pre_execute(&self, _: session::context::QueryContextRef) -> servers::error::Result<()> {
+            self.0.check_request_fits(2048, 0)
+        }
+    }
+
+    let (db, server) = setup_grpc_server(store_type, "otel_arrow_terminal_error").await;
+    let mut client =
+        ArrowMetricsServiceClient::connect(format!("http://{}", server.bind_addr().unwrap()))
+            .await
+            .unwrap();
+    // Reusing a schema exercises the record reader after its initial schema was accepted.
+    let first = gauge_arrow_batch(18, false);
+    let mut truncated = first.clone();
+    truncated.batch_id = 19;
+    truncated.arrow_payloads[0].record.truncate(4);
+    let mut stream = client
+        .arrow_metrics(futures::stream::iter([first, truncated]))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        stream.message().await.unwrap().unwrap().status_code,
+        ArrowStatusCode::Ok as i32
+    );
+    assert_otel_arrow_terminal_error(
+        &stream.message().await.unwrap_err(),
+        tonic::Code::InvalidArgument,
+        "1004",
+        "Invalid OTLP metric input: truncated Arrow IPC stream",
+    );
+
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    tx.send(gauge_arrow_batch(20, false)).await.unwrap();
+    let mut response = client
+        .arrow_metrics(ReceiverStream::new(rx))
+        .await
+        .unwrap()
+        .into_inner();
+    let first = response.message().await.unwrap().unwrap();
+    assert_eq!(first.batch_id, 20);
+    assert_eq!(first.status_code, ArrowStatusCode::Ok as i32);
+
+    // Fail the next write with a normally retryable error after batch 20 was acknowledged.
+    let limiter = ServerMemoryLimiter::new(1024, OnExhaustedPolicy::Fail);
+    db.fe_instance()
+        .plugins()
+        .insert::<OpenTelemetryProtocolInterceptorRef<servers::error::Error>>(Arc::new(
+            RejectWrites(limiter),
+        ));
+    tx.send(gauge_arrow_batch(21, false)).await.unwrap();
+    let second = response.message().await.unwrap_err();
+
+    // A single batch can also fail after some writes have been applied.
+    let mut single = client
+        .arrow_metrics(futures::stream::iter([gauge_arrow_batch(22, false)]))
+        .await
+        .unwrap()
+        .into_inner();
+    for error in [second, single.message().await.unwrap_err()] {
+        assert_otel_arrow_terminal_error(
+            &error,
+            tonic::Code::ResourceExhausted,
+            "6001",
+            "Memory limit exceeded: requested 2048 bytes, limit 1024 bytes",
+        );
+    }
+    server.shutdown().await.unwrap();
+}
+
+fn assert_otel_arrow_terminal_error(
+    error: &tonic::Status,
+    grpc_code: tonic::Code,
+    code: &str,
+    message: &str,
+) {
+    assert_eq!(error.code(), grpc_code);
+    assert_eq!(error.message(), message);
+    assert_eq!(
+        error.metadata().get(GREPTIME_DB_HEADER_ERROR_CODE).unwrap(),
+        code
+    );
+    assert_eq!(
+        error
+            .metadata()
+            .get(GREPTIME_DB_HEADER_ERROR_RETRY_HINT)
+            .unwrap(),
+        "non_retryable"
+    );
 }
 
 // The pinned otel-arrow Producer cannot hash List-typed bucket schemas yet, so
@@ -1966,6 +2110,22 @@ async fn test_grpc_json2_row_inserts(distributed: bool) {
     assert_eq!(pretty, expected);
     server.shutdown().await.unwrap();
     env.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_grpc_rejects_metric_column_ids_marker() {
+    use store_api::metric_engine_consts::METRIC_ASSIGNED_COLUMN_IDS_KEY;
+
+    let (_instance, server) = setup_grpc_server(StorageType::File, "grpc_metric_column_ids").await;
+    let client = Client::with_urls(vec![server.bind_addr().unwrap().to_string()]);
+    let db = Database::new(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, client);
+    let mut create = testing_create_expr();
+    create
+        .table_options
+        .insert(METRIC_ASSIGNED_COLUMN_IDS_KEY.into(), "true".into());
+    let err = db.create(create).await.unwrap_err().to_string();
+    assert!(err.contains(METRIC_ASSIGNED_COLUMN_IDS_KEY), "{err}");
+    server.shutdown().await.unwrap();
 }
 
 #[cfg(not(feature = "enterprise"))]

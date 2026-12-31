@@ -15,6 +15,7 @@
 use std::str::Utf8Error;
 use std::sync::Arc;
 
+use api::v1::meta::ErrorCode;
 use common_error::ext::{BoxedError, ErrorExt, RetryHint, SubmissionDisposition};
 use common_error::status_code::StatusCode;
 use common_macro::stack_trace_debug;
@@ -537,8 +538,10 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Failed to get kv cache, err: {}", err_msg))]
-    GetKvCache { err_msg: String },
+    // Keep the backend error for diagnostics without putting its message in the
+    // public error chain. GetCache uses the same boundary for shared lookups.
+    #[snafu(display("Failed to read cached metadata"))]
+    GetKvCache { error: Arc<Error> },
 
     #[snafu(display("Get null from cache, key: {}", key))]
     CacheNotGet {
@@ -807,8 +810,8 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Failed to get cache"))]
-    GetCache { source: Arc<Error> },
+    #[snafu(display("Failed to read cached metadata"))]
+    GetCache { error: Arc<Error> },
 
     #[cfg(feature = "pg_kvbackend")]
     #[snafu(display("Failed to execute via Postgres, sql: {}", sql))]
@@ -1317,6 +1320,9 @@ impl ErrorExt for Error {
                 .first_failure()
                 .map_or(StatusCode::Internal, |(_, error)| error.status_code()),
             Error::BatchRequest { source } => source.status_code(),
+            IllegalServerState { code, .. } if *code == ErrorCode::NotLeader as i32 => {
+                StatusCode::NotLeader
+            }
             IllegalServerState { .. }
             | EtcdTxnOpResponse { .. }
             | EtcdFailed { .. }
@@ -1324,12 +1330,14 @@ impl ErrorExt for Error {
             | ConnectEtcd { .. }
             | MoveValues { .. }
             | TombstoneTargetAlreadyExists { .. }
-            | GetCache { .. }
             | SerializeToJson { .. }
-            | DeserializeFromJson { .. }
-            | ElectionNoLeader { .. }
+            | DeserializeFromJson { .. } => StatusCode::Internal,
+
+            // A lease change is not a redirect. Keep gRPC Internal so a procedure
+            // client does not resubmit a request on an ambiguous outcome.
+            ElectionNoLeader { .. }
             | ElectionLeaderLeaseExpired { .. }
-            | ElectionLeaderLeaseChanged { .. } => StatusCode::Internal,
+            | ElectionLeaderLeaseChanged { .. } => StatusCode::IllegalState,
 
             AuthorityFormat { .. } | AuthorityVersion { .. } | AuthorityOverflow { .. } => {
                 StatusCode::IllegalState
@@ -1397,7 +1405,8 @@ impl ErrorExt for Error {
             | DeserializeFlexbuffers { .. }
             | ConvertTimeRanges { .. } => StatusCode::Unexpected,
 
-            GetKvCache { .. } | CacheNotGet { .. } => StatusCode::Internal,
+            GetCache { error } | GetKvCache { error } => error.status_code(),
+            CacheNotGet { .. } => StatusCode::Internal,
 
             SchemaAlreadyExists { .. } => StatusCode::DatabaseAlreadyExists,
 
@@ -1503,6 +1512,9 @@ impl ErrorExt for Error {
                 RetryHint::RetryAfterRouteRefresh => RetryHint::RetryAfterRouteRefresh,
                 RetryHint::Retryable | RetryHint::NonRetryable => RetryHint::Retryable,
             },
+            IllegalServerState { code, .. } if *code == ErrorCode::NotLeader as i32 => {
+                RetryHint::Retryable
+            }
             NoLeader { .. }
             | ElectionNoLeader { .. }
             | ElectionLeaderLeaseExpired { .. }
@@ -1537,7 +1549,7 @@ impl ErrorExt for Error {
             Table { source, .. } => source.retry_hint(),
             ConvertAlterTableRequest { source, .. } => source.retry_hint(),
             ConvertColumnDef { source, .. } => source.retry_hint(),
-            GetCache { source, .. } => source.retry_hint(),
+            GetCache { error } | GetKvCache { error } => error.retry_hint(),
             #[cfg(feature = "pg_kvbackend")]
             PostgresExecution { error, .. } | PostgresTransaction { error, .. } => {
                 retry_hint_from_postgres_error(error)
@@ -1605,6 +1617,22 @@ impl Error {
         matches!(self, Error::RetryLater { .. })
     }
 
+    /// Preserves the retry policy when the procedure can safely release its poisons.
+    pub(crate) fn with_clean_poisons(self) -> Self {
+        if self.retry_hint().is_retryable() {
+            Self::RetryLater {
+                source: BoxedError::new(self),
+                clean_poisons: true,
+            }
+        } else {
+            Self::AbortProcedure {
+                source: BoxedError::new(self),
+                clean_poisons: true,
+                location: snafu::location!(),
+            }
+        }
+    }
+
     /// Determine whether it needs to clean poisons.
     pub fn need_clean_poisons(&self) -> bool {
         matches!(
@@ -1650,19 +1678,20 @@ mod retry_hint_tests {
         for (error, expected) in [
             (
                 NoLeaderSnafu { table_id: 1_u32 }.build(),
-                RetryHint::Retryable,
+                StatusCode::TableUnavailable,
             ),
-            (ElectionNoLeaderSnafu.build(), RetryHint::Retryable),
+            (ElectionNoLeaderSnafu.build(), StatusCode::IllegalState),
             (
                 ElectionLeaderLeaseExpiredSnafu.build(),
-                RetryHint::Retryable,
+                StatusCode::IllegalState,
             ),
             (
                 ElectionLeaderLeaseChangedSnafu.build(),
-                RetryHint::Retryable,
+                StatusCode::IllegalState,
             ),
         ] {
-            assert_eq!(error.retry_hint(), expected, "{error:?}");
+            assert_eq!(error.status_code(), expected, "{error:?}");
+            assert_eq!(error.retry_hint(), RetryHint::Retryable, "{error:?}");
         }
     }
 
@@ -1682,11 +1711,37 @@ mod retry_hint_tests {
     }
 
     #[test]
-    fn test_get_cache_forwards_retry_hint() {
-        let source = Arc::new(Error::retry_later(MockError::new(StatusCode::Internal)));
-        let err = Error::GetCache { source };
+    fn test_cache_errors_preserve_status_and_retry_policy() {
+        use common_error::ext::PlainError;
 
-        assert_eq!(err.retry_hint(), RetryHint::Retryable);
+        for code in [
+            StatusCode::StorageUnavailable,
+            StatusCode::DeadlineExceeded,
+            StatusCode::InvalidArguments,
+            StatusCode::Internal,
+            StatusCode::Unknown,
+        ] {
+            let error = Arc::new(Error::retry_later(PlainError::new(
+                "private backend address".into(),
+                code,
+            )));
+            let cache = Error::GetCache {
+                error: error.clone(),
+            };
+            let kv = Error::GetKvCache { error };
+            assert_eq!(cache.retry_hint(), RetryHint::Retryable);
+            assert_eq!(kv.retry_hint(), RetryHint::Retryable);
+            for err in [cache, kv] {
+                assert_eq!(err.status_code(), code);
+                let expected = match code {
+                    StatusCode::Internal => "Internal error: 1003",
+                    StatusCode::Unknown => "Internal error: 1000",
+                    _ => "Failed to read cached metadata",
+                };
+                assert_eq!(err.output_msg(), expected);
+                assert!(format!("{err:?}").contains("private backend address"));
+            }
+        }
     }
 
     #[cfg(any(feature = "pg_kvbackend", feature = "mysql_kvbackend"))]

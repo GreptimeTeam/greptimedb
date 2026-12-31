@@ -218,7 +218,7 @@ async fn test_sync_after_flush_region_with_format(flat_format: bool) {
     let manifest_version = engine
         .get_region(region_id)
         .unwrap()
-        .manifest_ctx
+        .region_ctx
         .manifest_version()
         .await;
     follower_engine

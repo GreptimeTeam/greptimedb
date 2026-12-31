@@ -384,19 +384,26 @@ impl MultiDimPartitionRule {
             })
             .collect::<error::Result<_>>()?;
 
-        let selected = if result.len() == 1 {
-            result.values().next().unwrap().array().clone()
-        } else {
-            let mut selected = BooleanArray::new(BooleanBuffer::new_unset(num_rows), None);
-            for region_mask in result.values() {
-                selected = arrow::compute::kernels::boolean::or(&selected, region_mask.array())
-                    .context(error::ComputeArrowKernelSnafu)?;
-            }
-            selected
+        let mut masks = result.values();
+        let (mut selected, mut matched_rows) = match masks.next() {
+            Some(mask) => (mask.array().clone(), mask.selected_rows()),
+            None => (
+                BooleanArray::new(BooleanBuffer::new_unset(num_rows), None),
+                0,
+            ),
         };
+        for mask in masks {
+            matched_rows += mask.selected_rows();
+            selected = arrow::compute::kernels::boolean::or(&selected, mask.array())
+                .context(error::ComputeArrowKernelSnafu)?;
+        }
 
-        // fast path: all rows are selected
-        if selected.true_count() == num_rows {
+        // Before default routing, a double match raises the sum above the union size.
+        ensure!(
+            result.len() <= 1 || matched_rows == selected.true_count(),
+            error::OverlappingPartitionRoutesSnafu
+        );
+        if matched_rows == num_rows {
             return Ok(result);
         }
 
@@ -1338,6 +1345,48 @@ mod test_split_record_batch {
         let host_array = StringArray::from(host_array);
         let value_array = Int64Array::from(value_array);
         RecordBatch::try_new(schema, vec![Arc::new(host_array), Arc::new(value_array)]).unwrap()
+    }
+
+    #[test]
+    fn test_split_record_batch_rejects_overlapping_routes() {
+        use common_error::ext::{ErrorExt, RetryHint};
+        use common_error::status_code::StatusCode;
+        use datatypes::arrow::array::ArrayRef;
+
+        let rule = MultiDimPartitionRule::try_new(
+            vec!["id".to_string()],
+            vec![1, 2, 0],
+            vec![
+                col("id").lt_eq(Value::UInt32(10)),
+                col("id")
+                    .gt_eq(Value::UInt32(10))
+                    .and(col("id").lt(Value::UInt32(20))),
+            ],
+            false,
+        )
+        .unwrap();
+        let batch = |ids: &[u32]| {
+            RecordBatch::try_from_iter([(
+                "id",
+                Arc::new(UInt32Array::from_iter_values(ids.iter().copied())) as ArrayRef,
+            )])
+            .unwrap()
+        };
+
+        // A gap can cancel a double match when counting rows before default routing.
+        for ids in [&[10][..], &[9, 10, 11, 20]] {
+            let Err(err) = rule.split_record_batch(&batch(ids)) else {
+                panic!("overlapping routes must not duplicate rows")
+            };
+            assert_eq!(err.status_code(), StatusCode::RegionNotReady);
+            assert_eq!(err.retry_hint(), RetryHint::RetryAfterRouteRefresh);
+        }
+        let masks = rule.split_record_batch(&batch(&[9, 11, 20])).unwrap();
+        assert_eq!(masks.len(), 3);
+        for (row, region) in [1, 2, 0].into_iter().enumerate() {
+            assert_eq!(masks[&region].selected_rows(), 1);
+            assert!(masks[&region].array().value(row));
+        }
     }
 
     #[test]

@@ -33,8 +33,9 @@ use serde::{Deserialize, Serialize};
 pub use store_api::metric_engine_consts::LOGICAL_TABLE_METADATA_KEY;
 use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME,
-    MEMTABLE_PARTITION_TREE_PRIMARY_KEY_ENCODING, METRIC_INTERNAL_KLL_KEY,
-    PHYSICAL_TABLE_METADATA_KEY, PRIMARY_KEY_ENCODING, is_metric_engine_option_key,
+    MEMTABLE_PARTITION_TREE_PRIMARY_KEY_ENCODING, METRIC_ASSIGNED_COLUMN_IDS_KEY,
+    METRIC_INTERNAL_KLL_KEY, PHYSICAL_TABLE_METADATA_KEY, PRIMARY_KEY_ENCODING,
+    is_metric_engine_option_key,
 };
 #[cfg(feature = "enterprise")]
 pub use store_api::mito_engine_options::SketchWindow;
@@ -135,7 +136,7 @@ impl std::fmt::Debug for RelationalOptions {
     }
 }
 
-pub const TABLE_DATA_MODEL: &str = "table_data_model";
+pub use common_catalog::consts::TABLE_DATA_MODEL;
 pub const TABLE_DATA_MODEL_TRACE_V1: &str = "greptime_trace_v1";
 /// Table data model used by the JSON2-based OTLP trace pipeline.
 pub const TABLE_DATA_MODEL_TRACE_V2: &str = "greptime_trace_v2";
@@ -155,8 +156,7 @@ pub fn is_trace_table(table_info: &crate::metadata::TableInfo) -> bool {
     )
 }
 
-/// Retained table metadata; OTLP metrics always use Prometheus-compatible conversion.
-pub const OTLP_METRIC_COMPAT_KEY: &str = "otlp_metric_compat";
+pub use common_catalog::consts::OTLP_METRIC_COMPAT_KEY;
 pub const OTLP_METRIC_COMPAT_PROM: &str = "prom";
 
 pub const VALID_TABLE_OPTION_KEYS: [&str; 17] = [
@@ -387,7 +387,10 @@ pub fn validate_database_option_value(
 
 /// Region request markers that must never be accepted as table options.
 fn is_reserved_table_option(key: &str) -> bool {
-    matches!(key, METRIC_INTERNAL_KLL_KEY)
+    matches!(
+        key,
+        METRIC_INTERNAL_KLL_KEY | METRIC_ASSIGNED_COLUMN_IDS_KEY
+    )
 }
 
 /// Returns true if the `key` is a valid key for any engine or storage.
@@ -1319,11 +1322,13 @@ mod tests {
 
     #[test]
     fn test_reserved_table_options() {
-        assert!(!validate_table_option(METRIC_INTERNAL_KLL_KEY));
-        let err = TableOptions::try_from_iter([(METRIC_INTERNAL_KLL_KEY, "")]).unwrap_err();
-        assert!(
-            matches!(err, crate::error::Error::ReservedTableOption { key, .. } if key == METRIC_INTERNAL_KLL_KEY)
-        );
+        for marker in [METRIC_INTERNAL_KLL_KEY, METRIC_ASSIGNED_COLUMN_IDS_KEY] {
+            assert!(!validate_table_option(marker));
+            let err = TableOptions::try_from_iter([(marker, "true")]).unwrap_err();
+            assert!(
+                matches!(err, crate::error::Error::ReservedTableOption { key, .. } if key == marker)
+            );
+        }
 
         let options = TableOptions::try_from_iter([("extension.key", "value")]).unwrap();
         assert_eq!(options.extra_options["extension.key"], "value");

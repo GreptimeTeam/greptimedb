@@ -46,7 +46,6 @@ use datafusion_expr::utils::expr_to_columns;
 use datatypes::arrow::array::{ArrayRef, BooleanArray, UInt64Array};
 use datatypes::arrow::datatypes::DataType as ArrowType;
 use datatypes::extension::json::is_json2_extension_type;
-use datatypes::prelude::ConcreteDataType;
 use datatypes::types::json_type::JsonNativeType;
 use datatypes::value::timestamp_to_scalar_value;
 use futures::{FutureExt, StreamExt};
@@ -88,7 +87,7 @@ use crate::read::flat_projection::FlatProjectionMapper;
 use crate::read::key_order::KeyOrderedRanges;
 use crate::read::range::{FileRangeBuilder, MemRangeBuilder, RangeMeta, RowGroupIndex};
 use crate::read::range_cache::{ScanRequestFingerprint, implied_time_range_from_exprs};
-use crate::read::read_columns::ReadColumns;
+use crate::read::read_columns::{JsonReadTarget, ReadColumns};
 use crate::read::scan_util::PartitionMetricsList;
 use crate::read::seq_scan::SeqScan;
 use crate::read::series_scan::SeriesScan;
@@ -107,7 +106,7 @@ use crate::sst::index::inverted_index::applier::InvertedIndexApplierRef;
 use crate::sst::index::inverted_index::applier::builder::InvertedIndexApplierBuilder;
 use crate::sst::parquet::Json2RewriteTargets;
 use crate::sst::parquet::file_range::PreFilterMode;
-use crate::sst::parquet::reader::ReaderMetrics;
+use crate::sst::parquet::reader::{ReaderMetrics, TermFileMetrics};
 use crate::sst::primary_key::PrimaryKeyRangeMapper;
 
 const QUERY_IGNORE_FILE_NOT_FOUND_ENV: &str = "GREPTIME_QUERY_IGNORE_FILE_NOT_FOUND";
@@ -441,15 +440,18 @@ impl ScanRegion {
     /// Returns a [Scanner] to scan the region.
     #[tracing::instrument(skip_all, fields(region_id = %self.region_id()))]
     pub(crate) async fn scanner(self) -> Result<Scanner> {
-        if self.use_series_scan() {
-            self.series_scan().await.map(Scanner::Series)
-        } else if self.use_unordered_scan() {
-            // If table is append only and there is no series row selector, we use unordered scan in query.
-            // We still use seq scan in compaction.
-            self.unordered_scan().await.map(Scanner::Unordered)
-        } else {
-            self.seq_scan().await.map(Scanner::Seq)
-        }
+        let fut: futures::future::BoxFuture<'_, Result<Scanner>> = Box::pin(async move {
+            if self.use_series_scan() {
+                self.series_scan().await.map(Scanner::Series)
+            } else if self.use_unordered_scan() {
+                // If table is append only and there is no series row selector, we use unordered scan in query.
+                // We still use seq scan in compaction.
+                self.unordered_scan().await.map(Scanner::Unordered)
+            } else {
+                self.seq_scan().await.map(Scanner::Seq)
+            }
+        });
+        fut.await
     }
 
     /// Returns a [RegionScanner] to scan the region.
@@ -459,17 +461,20 @@ impl ScanRegion {
         fields(region_id = %self.region_id())
     )]
     pub(crate) async fn region_scanner(self) -> Result<RegionScannerRef> {
-        if self.use_series_scan() {
-            self.series_scan()
-                .await
-                .map(|scanner| Box::new(scanner) as _)
-        } else if self.use_unordered_scan() {
-            self.unordered_scan()
-                .await
-                .map(|scanner| Box::new(scanner) as _)
-        } else {
-            self.seq_scan().await.map(|scanner| Box::new(scanner) as _)
-        }
+        let fut: futures::future::BoxFuture<'_, Result<RegionScannerRef>> = Box::pin(async move {
+            if self.use_series_scan() {
+                self.series_scan()
+                    .await
+                    .map(|scanner| Box::new(scanner) as _)
+            } else if self.use_unordered_scan() {
+                self.unordered_scan()
+                    .await
+                    .map(|scanner| Box::new(scanner) as _)
+            } else {
+                self.seq_scan().await.map(|scanner| Box::new(scanner) as _)
+            }
+        });
+        fut.await
     }
 
     /// Scan sequentially.
@@ -728,10 +733,12 @@ impl ScanRegion {
             if !memtable_range.intersects(&time_range) {
                 continue;
             }
-            let options = RangesOptions::default().with_sequence(SequenceRange::new(
-                self.request.memtable_min_sequence,
-                self.request.memtable_max_sequence,
-            ));
+            let options = RangesOptions::default()
+                .with_metadata(&self.version.metadata)
+                .with_sequence(SequenceRange::new(
+                    self.request.memtable_min_sequence,
+                    self.request.memtable_max_sequence,
+                ));
             let ranges_in_memtable = if keys_only {
                 m.ranges(None, options.with_keys_only(true))?
             } else {
@@ -1102,7 +1109,7 @@ impl ScanRegion {
             .iter()
             .any(is_json2_extension_type);
 
-        if !has_json2 && json_type_hint.is_empty() {
+        if !has_json2 && json_type_hint.is_empty() && self.request.json_key_projections.is_empty() {
             return Ok(ReadColumns::new(col_ids.iter().copied()));
         }
 
@@ -1113,9 +1120,10 @@ impl ScanRegion {
             };
             let col_name = &col.column_schema.name;
             let hint = json_type_hint.get(col_name);
+            let keys = self.request.json_key_projections.get(col_name);
             if !col.column_schema.data_type.is_json2() {
                 ensure!(
-                    hint.is_none(),
+                    hint.is_none() && keys.is_none(),
                     InvalidRequestSnafu {
                         region_id: metadata.region_id,
                         reason: format!(
@@ -1126,10 +1134,23 @@ impl ScanRegion {
                 );
                 continue;
             }
-            let target_type = hint.cloned().unwrap_or(JsonNativeType::Variant);
+            let target_type = if let Some(projection) = keys {
+                ensure!(
+                    hint.is_none(),
+                    InvalidRequestSnafu {
+                        region_id: metadata.region_id,
+                        reason: format!(
+                            "conflicting JSON key and value projections for {col_name}"
+                        ),
+                    }
+                );
+                JsonReadTarget::ObjectKeys(projection.clone())
+            } else {
+                JsonReadTarget::Value(hint.cloned().unwrap_or(JsonNativeType::Variant))
+            };
             json_target_types.insert(col_id, target_type);
         }
-        Ok(ReadColumns::new(col_ids.iter().copied()).with_json_target_types(json_target_types))
+        Ok(ReadColumns::new(col_ids.iter().copied()).with_json_targets(json_target_types))
     }
 
     fn region_id(&self) -> RegionId {
@@ -1388,7 +1409,14 @@ pub(crate) fn take_split(
                 .map(|&index| input.files[index].clone())
                 .collect();
             let mut residual = input.with_sources(files, input.memtables.clone())?;
-            residual.split = plan.term_selection.map(ScanSplitPlan::TermRows);
+            let mut term_selection = plan.term_selection;
+            // A term selection replaces the residual by its parts, so the
+            // count shows on the part that scans what postings didn't decide.
+            match &mut term_selection {
+                Some(selection) => selection.residual.term_count = plan.term_count,
+                None => residual.term_count = plan.term_count,
+            }
+            residual.split = term_selection.map(ScanSplitPlan::TermRows);
             // Narrow only the consumed part. FileRows also disables cache reuse
             // and time-range fingerprints for this masked read.
             residual.file_rows = plan.counted_groups.map(aggr::FileRows::CountResidual);
@@ -1414,6 +1442,9 @@ pub struct ScanInput {
     pub(crate) split: Option<ScanSplitPlan>,
     /// How the scan narrows the rows it reads of each file, if it does.
     pub(crate) file_rows: Option<aggr::FileRows>,
+    /// How native postings counted the term filters of the statistics split
+    /// this scan is the residual of.
+    term_count: Option<TermFileMetrics>,
     /// Region SST access layer.
     pub(crate) access_layer: AccessLayerRef,
     /// Maps projected Batches to RecordBatches.
@@ -1562,6 +1593,7 @@ impl ScanInput {
             row_preserving_request: self.row_preserving_request,
             split: None,
             file_rows: None,
+            term_count: None,
             metadata_tag_scan: self.metadata_tag_scan.clone(),
             access_layer: self.access_layer.clone(),
             mapper: self.mapper.clone(),
@@ -1616,6 +1648,7 @@ impl ScanInput {
                 row_preserving_request: true,
                 split: None,
                 file_rows: None,
+                term_count: None,
                 metadata_tag_scan: None,
                 access_layer,
                 read_cols: mapper.read_columns().clone(),
@@ -1800,9 +1833,9 @@ impl ScanInputBuilder {
                     .column_ids_iter()
                     .map(|id| {
                         read_columns
-                            .json_target_type(id)
-                            .cloned()
-                            .map(ConcreteDataType::json2)
+                            .json_target_types()
+                            .get(&id)
+                            .map(JsonReadTarget::output_type)
                             .or_else(|| {
                                 metadata
                                     .column_by_id(id)
@@ -2250,15 +2283,15 @@ impl ScanInput {
         predicate: Option<Predicate>,
         reader_metrics: &mut ReaderMetrics,
     ) -> Result<FileRangeBuilder> {
-        let (proven_rows, footer_cache_miss, remaining_rows) = match &self.file_rows {
-            None => (None, false, None),
-            Some(file_rows) => match file_rows.select(file).await {
+        let (proven_rows, remaining_rows) = match &self.file_rows {
+            None => (None, None),
+            Some(file_rows) => match file_rows
+                .select(file, &mut reader_metrics.filter_metrics.term_files)
+                .await
+            {
                 aggr::FileSelection::Skip => return Ok(FileRangeBuilder::default()),
-                aggr::FileSelection::RemainingRowsByGroup(rows) => (None, false, Some(rows)),
-                aggr::FileSelection::Read {
-                    rows,
-                    footer_cache_miss,
-                } => (rows, footer_cache_miss, None),
+                aggr::FileSelection::Read { rows } => (rows, None),
+                aggr::FileSelection::RemainingRowsByGroup(rows) => (None, Some(rows)),
             },
         };
         let may_build_selective_row_selection = predicate.is_some() || proven_rows.is_some();
@@ -2292,7 +2325,6 @@ impl ScanInput {
                 (self.skip_fixed_columns && !self.compaction).then(|| self.mapper.clone()),
             )
             .proven_rows(proven_rows)
-            .footer_cache_miss(footer_cache_miss)
             .build_reader_input(reader_metrics)
             .await;
         let read_input = match res {
@@ -3178,7 +3210,13 @@ impl StreamContext {
                 let mut named_targets = BTreeMap::new();
                 for (&id, target) in targets.iter() {
                     let column = metadata.column_by_id(id).ok_or(fmt::Error)?;
-                    named_targets.insert(&column.column_schema.name, explain_json_type(target));
+                    let description = match target {
+                        JsonReadTarget::Value(ty) => explain_json_type(ty),
+                        JsonReadTarget::ObjectKeys(projection) => {
+                            json!({"object_keys": projection.path, "strings": projection.strings})
+                        }
+                    };
+                    named_targets.insert(&column.column_schema.name, description);
                 }
                 write!(
                     f,
@@ -3196,6 +3234,13 @@ impl StreamContext {
                     f,
                     ", \"physical_field_overrides\": {}",
                     serde_json::to_string(&fields).map_err(|_| fmt::Error)?
+                )?;
+            }
+            if let Some(count) = &self.input.term_count {
+                write!(
+                    f,
+                    r#", "term_count":{{"files_proven":{}, "rows_proven":{}, "files_undecided":{}}}"#,
+                    count.files_proven, count.rows_proven, count.files_undecided
                 )?;
             }
             self.format_verbose_content(f)?;
@@ -3386,6 +3431,23 @@ impl StreamContext {
         self.input.predicate.add_dyn_filters(filter_expr);
         supported
     }
+
+    /// Returns dynamic filter expressions installed on this scan context.
+    pub(crate) fn dyn_filters(&self) -> Vec<Arc<dyn datafusion::physical_plan::PhysicalExpr>> {
+        self.input
+            .predicate
+            .predicate()
+            .map(|predicate| {
+                predicate
+                    .dyn_filters()
+                    .iter()
+                    .map(|filter| {
+                        Arc::clone(filter) as Arc<dyn datafusion::physical_plan::PhysicalExpr>
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
 }
 
 /// Predicates to evaluate.
@@ -3548,7 +3610,9 @@ mod tests {
     use datatypes::value::Value;
     use partition::expr::col as partition_col;
     use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder};
-    use store_api::storage::{RegionId, TimeSeriesDistribution, TimeSeriesRowSelector};
+    use store_api::storage::{
+        JsonKeyProjection, RegionId, TimeSeriesDistribution, TimeSeriesRowSelector,
+    };
 
     use super::*;
     use crate::cache::CacheManager;
@@ -4175,8 +4239,8 @@ mod tests {
 
         let make_input = |target_type| async {
             let env = SchedulerEnv::new().await;
-            let read_cols = ReadColumns::new([0, 1, 2])
-                .with_json_target_types(BTreeMap::from([(2, target_type)]));
+            let read_cols =
+                ReadColumns::new([0, 1, 2]).with_json_targets(BTreeMap::from([(2, target_type)]));
             let mapper =
                 FlatProjectionMapper::new_with_read_columns(&metadata, vec![0, 1, 2], read_cols)
                     .unwrap();
@@ -4200,8 +4264,8 @@ mod tests {
         let int_target = JsonNativeType::i64();
         let string_target =
             JsonNativeType::Object([("collection".into(), JsonNativeType::String)].into());
-        let int_input = make_input(int_target.clone()).await;
-        let string_input = make_input(string_target).await;
+        let int_input = make_input(JsonReadTarget::Value(int_target.clone())).await;
+        let string_input = make_input(JsonReadTarget::Value(string_target)).await;
         let int_fingerprint = int_input
             .scan_fingerprint()
             .ok_or("expected integer scan fingerprint")?;
@@ -4209,6 +4273,39 @@ mod tests {
             .scan_fingerprint()
             .ok_or("expected string scan fingerprint")?;
         assert_ne!(string_fingerprint, int_fingerprint);
+        let keys = make_input(JsonReadTarget::ObjectKeys(Default::default())).await;
+        let joint = make_input(JsonReadTarget::ObjectKeys(JsonKeyProjection {
+            strings: ["collection".into()].into(),
+            ..Default::default()
+        }))
+        .await;
+        let nested = make_input(JsonReadTarget::ObjectKeys(JsonKeyProjection {
+            path: vec!["a".into(), "b".into()],
+            ..Default::default()
+        }))
+        .await;
+        let dotted = make_input(JsonReadTarget::ObjectKeys(JsonKeyProjection {
+            path: vec!["a.b".into()],
+            ..Default::default()
+        }))
+        .await;
+        let full = make_input(JsonReadTarget::Value(JsonNativeType::Variant)).await;
+        let keys = keys.scan_fingerprint().ok_or("expected keys fingerprint")?;
+        let joint = joint
+            .scan_fingerprint()
+            .ok_or("expected joint fingerprint")?;
+        let full = full.scan_fingerprint().ok_or("expected full fingerprint")?;
+        let nested = nested
+            .scan_fingerprint()
+            .ok_or("expected nested fingerprint")?;
+        let dotted = dotted
+            .scan_fingerprint()
+            .ok_or("expected dotted fingerprint")?;
+        assert_ne!(nested, dotted);
+        assert_ne!(keys, nested);
+        assert_ne!(keys, joint);
+        assert_ne!(keys, full);
+        assert_ne!(joint, full);
         assert_eq!(
             Some(&Some(ConcreteDataType::json2(int_target))),
             int_fingerprint.read_column_types().get(2)

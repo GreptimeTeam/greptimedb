@@ -20,7 +20,7 @@ pub(crate) const PROCESSOR_REGEX: &str = "regex";
 
 use std::collections::BTreeMap;
 
-use lazy_static::lazy_static;
+use itertools::Itertools;
 use regex::Regex;
 use snafu::{OptionExt, ResultExt};
 use vrl::prelude::Bytes;
@@ -37,17 +37,6 @@ use crate::etl::processor::{
     yaml_new_field, yaml_new_fields, yaml_string, yaml_strings,
 };
 
-lazy_static! {
-    static ref GROUPS_NAME_REGEX: Regex = Regex::new(r"\(\?P?<([[:word:]]+)>.+?\)").unwrap();
-}
-
-fn get_regex_group_names(s: &str) -> Vec<String> {
-    GROUPS_NAME_REGEX
-        .captures_iter(s)
-        .filter_map(|c| c.get(1).map(|m| m.as_str().to_string()))
-        .collect()
-}
-
 fn generate_key(prefix: &str, group: &str) -> String {
     format!("{prefix}_{group}")
 }
@@ -56,12 +45,12 @@ fn generate_key(prefix: &str, group: &str) -> String {
 struct GroupRegex {
     origin: String,
     regex: Regex,
-    groups: Vec<String>,
+    groups: Vec<(usize, String)>,
 }
 
 impl std::fmt::Display for GroupRegex {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        let groups = self.groups.join(", ");
+        let groups = self.groups.iter().map(|(_, name)| name).format(", ");
         write!(f, "{}, groups: [{groups}]", self.origin)
     }
 }
@@ -70,12 +59,17 @@ impl std::str::FromStr for GroupRegex {
     type Err = Error;
 
     fn from_str(origin: &str) -> Result<Self> {
-        let groups = get_regex_group_names(origin);
+        let regex = Regex::new(origin).context(RegexSnafu { pattern: origin })?;
+        // Unnamed captures also occupy slots, so keep the original capture indices.
+        let groups: Vec<_> = regex
+            .capture_names()
+            .enumerate()
+            .filter_map(|(index, name)| name.map(|name| (index, name.to_string())))
+            .collect();
         if groups.is_empty() {
             return RegexNamedGroupNotFoundSnafu { origin }.fail();
         }
 
-        let regex = Regex::new(origin).context(RegexSnafu { pattern: origin })?;
         Ok(GroupRegex {
             origin: origin.into(),
             regex,
@@ -173,8 +167,8 @@ impl RegexProcessor {
         let mut result = BTreeMap::new();
         for gr in self.patterns.iter() {
             if let Some(captures) = gr.regex.captures(val) {
-                for group in gr.groups.iter() {
-                    if let Some(capture) = captures.name(group) {
+                for (index, group) in &gr.groups {
+                    if let Some(capture) = captures.get(*index) {
                         let value = capture.as_str().to_string();
                         result.insert(
                             KeyString::from(generate_key(prefix, group)),
@@ -231,11 +225,31 @@ impl Processor for RegexProcessor {
 }
 #[cfg(test)]
 mod tests {
-    use itertools::Itertools;
     use vrl::value::Value as VrlValue;
 
     use super::*;
     use crate::etl::processor::regex::RegexProcessor;
+
+    #[test]
+    fn test_nested_named_captures() {
+        let mut processor = RegexProcessor::default();
+        processor
+            .try_with_patterns(vec![
+                r"(GET|POST) (?<path>/(?P<resource>\w+)(?:/(?<id>\d+))?)".into(),
+            ])
+            .unwrap();
+
+        let result = processor.process("req", "GET /users").unwrap();
+        assert_eq!(result.len(), 2);
+        assert_eq!(result["req_path"], VrlValue::Bytes(Bytes::from("/users")));
+        assert_eq!(
+            result["req_resource"],
+            VrlValue::Bytes(Bytes::from("users"))
+        );
+
+        let result = processor.process("req", "POST /users/42").unwrap();
+        assert_eq!(result["req_id"], VrlValue::Bytes(Bytes::from("42")));
+    }
 
     #[test]
     fn test_simple_parse() {

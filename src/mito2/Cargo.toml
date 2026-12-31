@@ -6,7 +6,7 @@ license.workspace = true
 
 [features]
 default = []
-test = ["common-test-util", "rstest_reuse", "rskafka"]
+test = ["common-test-util", "dotenv", "object-store/testing", "rstest_reuse", "rskafka"]
 testing = ["test"]
 test-shared-fs-region-migration = []
 enterprise = ["datatypes/enterprise", "store-api/enterprise"]
@@ -51,7 +51,7 @@ datafusion-common.workspace = true
 datafusion-expr.workspace = true
 datatypes.workspace = true
 derive_more.workspace = true
-dotenv.workspace = true
+dotenv = { workspace = true, optional = true }
 either.workspace = true
 futures.workspace = true
 greptime-proto.workspace = true
@@ -65,7 +65,7 @@ lazy_static = "1.4"
 log-store = { workspace = true }
 mito-codec.workspace = true
 moka = { workspace = true, features = ["sync", "future"] }
-object-store = { workspace = true, features = ["testing"] }
+object-store.workspace = true
 parquet = { workspace = true, features = ["async", "variant_experimental"] }
 partition.workspace = true
 pin-project.workspace = true
@@ -103,7 +103,7 @@ criterion = { workspace = true, features = ["async", "async_tokio"] }
 dotenv.workspace = true
 log-store = { workspace = true, features = ["testing"] }
 mito-codec = { workspace = true, features = ["testing"] }
-object-store = { workspace = true, features = ["services-memory"] }
+object-store = { workspace = true, features = ["services-memory", "testing"] }
 rskafka.workspace = true
 rstest.workspace = true
 rstest_reuse.workspace = true

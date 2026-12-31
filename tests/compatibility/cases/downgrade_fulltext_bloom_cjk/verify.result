@@ -1,0 +1,24 @@
+-- v1.3.3 would probe 出, エラー and 오류가, none of which the current bloom blob stores.
+SELECT ts, msg FROM t_fulltext_bloom_cjk_downgrade WHERE msg LIKE '%が出る%' ORDER BY ts;
+
++-------------------------+--------------+
+| ts                      | msg          |
++-------------------------+--------------+
+| 1970-01-01T00:00:00.001 | エラーが出る |
++-------------------------+--------------+
+
+SELECT ts, msg FROM t_fulltext_bloom_cjk_downgrade WHERE matches_term(msg, 'エラー') ORDER BY ts;
+
++-------------------------+-------------+
+| ts                      | msg         |
++-------------------------+-------------+
+| 1970-01-01T00:00:00.002 | エラー 発生 |
++-------------------------+-------------+
+
+SELECT ts, msg FROM t_fulltext_bloom_cjk_downgrade WHERE matches_term(msg, '오류가') ORDER BY ts;
+
++-------------------------+--------+
+| ts                      | msg    |
++-------------------------+--------+
+| 1970-01-01T00:00:00.003 | 오류가 |
++-------------------------+--------+

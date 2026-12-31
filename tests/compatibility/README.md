@@ -73,6 +73,13 @@ layout before them:
 cargo nextest run -p common-meta -E 'test(test_downgrade_region_reply_flags_wire)'
 ```
 
+The [remap manifest fixture](wire/remap_manifest_split_phase/README.md) checks that a request
+without a split phase keeps its encoding, and that an older datanode decodes one with a phase:
+
+```shell
+cargo nextest run -p common-meta -E 'test(test_remap_manifest_split_phase_wire)'
+```
+
 The [table watermark fixture](wire/table_watermark/README.md) checks that the metrics of a
 record batch stream without a table watermark decode and encode as before the field existed,
 and that a watermark only adds its own key:
@@ -87,6 +94,15 @@ the versioned Protobuf envelope, the Arrow IPC schema and DataFusion predicates 
 
 ```shell
 cargo nextest run -p common-query -E 'test(scan_bounds)'
+```
+
+The [`RecordBatchMetrics` estimated-rows fixtures](wire/record_batch_metrics_estimated_rows/README.md)
+check that Flight Stage 1 metrics payloads without `PlanMetrics::estimated_rows` decode and
+re-encode byte-for-byte unchanged, and that payloads carrying `Exact`/`Inexact` row estimates
+remain readable by older Frontends:
+
+```shell
+cargo nextest run -p common-recordbatch -E 'test(test_record_batch_metrics_estimated_rows_wire)'
 ```
 
 ### Schema mismatch status metadata
@@ -115,6 +131,15 @@ not affect HTTP clients querying the upgraded metasrv directly.
 The [legacy TWCS options](meta/twcs_options/compaction.json) are checked by mito2's
 `test_legacy_twcs_options_default_to_one_group`: an absent per-window group limit
 keeps the previous one-group behavior and encoding.
+
+## Region route fixtures
+
+The [region route with an ownership](meta/region_route/ownership.json) checks that the shape
+before the field existed ignores it, and that a route without it encodes as before:
+
+```shell
+cargo nextest run -p common-meta -E 'test(test_region_route_ownership_compatibility)'
+```
 
 ## Object store WAL fixtures
 
@@ -167,6 +192,9 @@ the current version.
 Frozen region manifests that carry pending WAL tails are checked by the manifest tests of `mito2`.
 No SQL statement records a pending tail. See the [fixture notes](manifest/pending_tails/README.md).
 
+Frozen region manifests that carry the owner of the region are checked by the manifest tests of
+`mito2`. No SQL statement records an owner. See the [fixture notes](manifest/region_owner/README.md).
+
 ## Quick Start
 
 ```shell
@@ -212,6 +240,8 @@ my_case/
   setup.sql       # SQL to run on the from version (required)
   verify.sql      # SQL to run on the to version (required)
   verify.result   # Expected output from verify.sql
+  return.sql      # SQL to run on the from version again (optional)
+  return.result   # Expected output from return.sql
 ```
 
 ### `case.toml` — Required Metadata
@@ -308,8 +338,9 @@ to `.github/scripts/run-compat.py`; the workflow YAML should stay as a thin
 wrapper around artifact download/extraction and this script.
 
 `downgrade_to_versions` optionally lists releases that CI restarts after the
-PR-built cluster. Those runs select only the `downgrade_compatibility` case in
-both distributed and standalone topologies. The oldest supported target is
+PR-built cluster. Those runs select the cases named `downgrade_*`, exactly one
+per target version through their `to_range`, in both distributed and standalone
+topologies. The oldest supported target is
 v1.2.0: SSTs written since #10528 can have inverted index segments that cross
 row group boundaries, and older readers return fewer rows for indexed queries
 on them without an error.
@@ -342,6 +373,12 @@ Expected output in sqlness format. If this file is missing, the runner generates
 ```
 
 If output differs from expected, the run fails and `verify.result` is updated with actual output.
+
+### `return.sql` — Return Phase (From Version)
+
+When a case has `return.sql` and its verify phase passes, the runner restarts the cluster
+with the from binary and its old-stage overlay on the same state and runs `return.sql`. Output is compared against
+`return.result` the same way as `verify.result`. A downgrade case uses it to upgrade again.
 
 ## PR1 Limitations
 

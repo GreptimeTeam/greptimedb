@@ -93,6 +93,9 @@ pub(crate) async fn refine(
             rows = rows.checked_add(n)?;
             remaining_rows.push(n);
 
+            // A delete or a partially covered group still contributes to the
+            // bounds used to rule out overlap with groups in other files.
+            let key = file.group_keys(input, group)?;
             // The scan range alone can be wider than the exact predicate.
             let (start, end) = file.group_time(group)?;
             if i128::from(start.value()) < window.low
@@ -103,7 +106,6 @@ pub(crate) async fn refine(
             {
                 continue;
             }
-            let key = file.group_keys(input, group)?;
             let candidate = Bounds {
                 time: (start, end),
                 key,
@@ -146,6 +148,7 @@ pub(crate) async fn refine(
         counted_groups: (!counted_groups.is_empty()).then(|| Box::new(counted_groups)),
         uncounted_file_indices: Vec::new(),
         term_selection: None,
+        term_count: None,
     })
 }
 
@@ -190,9 +193,6 @@ fn check_key_budget(files: &[PinnedFile<'_>], mut remaining: usize) -> Option<()
             remaining = remaining
                 .checked_sub(first.len())?
                 .checked_sub(last.len())?;
-            if first > last {
-                return None;
-            }
         }
     }
     Some(())
@@ -293,10 +293,14 @@ impl Bounds {
 #[cfg(test)]
 mod tests {
     use common_time::range::TimestampRange;
+    use datafusion_common::ScalarValue;
     use datafusion_expr::{col, lit};
+    use datatypes::arrow::array::{BinaryDictionaryBuilder, RecordBatch};
+    use datatypes::arrow::datatypes::UInt32Type;
     use parquet::arrow::ArrowWriter;
     use parquet::file::metadata::KeyValue;
     use parquet::file::properties::WriterProperties;
+    use store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
     use store_api::storage::{
         ColumnStatFlags, FileId, MetadataAggrHint, ScanReadPolicy, ScanRequest,
     };
@@ -313,12 +317,18 @@ mod tests {
     use crate::sst::parquet::metadata::{DEDUPED_SST_KEY, extract_primary_key_range};
     use crate::test_util::new_noop_file_purger;
     use crate::test_util::scheduler_util::SchedulerEnv;
-    use crate::test_util::sst_util::{new_record_batch_by_range, sst_region_metadata};
+    use crate::test_util::sst_util::{
+        new_primary_key, new_record_batch_by_range, sst_region_metadata,
+    };
 
     // No data file exists. Only the footer is available to the planner.
     fn file(start: usize, end: usize) -> (FileHandle, PreparedSstMeta) {
+        file_from_batch(start, new_record_batch_by_range(&["a", "b"], start, end))
+    }
+
+    fn file_from_batch(start: usize, batch: RecordBatch) -> (FileHandle, PreparedSstMeta) {
         let metadata = Arc::new(sst_region_metadata());
-        let batch = new_record_batch_by_range(&["a", "b"], start, end);
+        let end = start + batch.num_rows();
         let props = WriterProperties::builder()
             .set_max_row_group_row_count(Some(2))
             .set_key_value_metadata(Some(vec![
@@ -409,9 +419,10 @@ mod tests {
         assert!(check_key_budget(&files, bytes - 1).is_none());
     }
 
-    #[tokio::test]
-    async fn test_metadata_aggr_row_group_refinement_preserves_file_split() {
-        let env = SchedulerEnv::new().await;
+    async fn cached_input(
+        env: &SchedulerEnv,
+        files: Vec<(FileHandle, PreparedSstMeta)>,
+    ) -> (ScanInput, Arc<CacheManager>) {
         let metadata = Arc::new(sst_region_metadata());
         let mapper = FlatProjectionMapper::new(&metadata, [0, 1, 2, 3]).unwrap();
         let cache = Arc::new(
@@ -419,22 +430,98 @@ mod tests {
                 .sst_meta_cache_size(1024 * 1024)
                 .build(),
         );
-        let (history, old) = file(0, 2);
-        let (base, recent) = file(10, 15);
-        let (update, last) = file(12, 13);
-        let update_id = update.file_id();
-        cache
-            .put_sst_meta_data(history.file_id(), old.decoded)
-            .await;
-        cache
-            .put_sst_meta_data(base.file_id(), recent.decoded)
-            .await;
-        cache.put_sst_meta_data(update_id, last.decoded).await;
-        let mut input = ScanInput::builder(env.access_layer.clone(), mapper)
-            .with_files(vec![history, base, update.clone()])
+        let mut handles = Vec::with_capacity(files.len());
+        for (handle, footer) in files {
+            cache
+                .put_sst_meta_data(handle.file_id(), footer.decoded)
+                .await;
+            handles.push(handle);
+        }
+        let input = ScanInput::builder(env.access_layer.clone(), mapper)
+            .with_files(handles)
             .with_cache(CacheStrategy::EnableAll(cache.clone()))
             .with_time_range(Some(TimestampRange::min_to_max()))
             .build();
+        (input, cache)
+    }
+
+    fn assert_history_only(result: Option<MetadataAggr>) {
+        let Some(MetadataAggr::Split(split)) = result else {
+            panic!("expected whole-file contribution");
+        };
+        assert_eq!(split.stats.exact_rows, Some(2));
+        assert_eq!(split.remaining_file_indices, [1, 2]);
+        assert!(split.counted_groups.is_none());
+        assert!(split.term_count.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_metadata_aggr_row_group_rejects_incomplete_key_in_partial_group() {
+        let env = SchedulerEnv::new().await;
+        // A partially covered group cannot contribute, but its file bounds still
+        // block other groups. A key ending between the two fields must not be
+        // padded with a default and treated as disjoint from the base file.
+        let batch = new_record_batch_by_range(&["a", "b"], 11, 13);
+        let mut keys = BinaryDictionaryBuilder::<UInt32Type>::new();
+        let prefix = new_primary_key(&["a"]);
+        for _ in 0..batch.num_rows() {
+            keys.append(&prefix).unwrap();
+        }
+        let mut columns = batch.columns().to_vec();
+        columns[batch.schema().index_of(PRIMARY_KEY_COLUMN_NAME).unwrap()] =
+            Arc::new(keys.finish());
+        let partial = file_from_batch(11, RecordBatch::try_new(batch.schema(), columns).unwrap());
+        let (mut clipped, _) = cached_input(&env, vec![file(0, 2), file(10, 15), partial]).await;
+        let hint = MetadataAggrHint::row_count();
+        clipped.time_range = Some(TimestampRange::new_inclusive(
+            None,
+            Some(Timestamp::new_millisecond(11)),
+        ));
+        let through_first_group = ScanRequest {
+            filters: vec![col("ts").lt_eq(lit(ScalarValue::TimestampMillisecond(Some(11), None)))],
+            ..Default::default()
+        };
+        let verified = aggr::verify_candidates(&clipped, &through_first_group, None, true, 0)
+            .await
+            .unwrap();
+        assert_eq!(verified.exact_rows, 2);
+        assert_eq!(verified.remaining, [1, 2]);
+        assert_history_only(aggr::prepare(&clipped, &through_first_group, &hint, true).await);
+    }
+
+    #[tokio::test]
+    async fn test_metadata_aggr_row_group_append_count_verifies_candidates() {
+        let env = SchedulerEnv::new().await;
+        let (mut input, _) = cached_input(&env, vec![file(0, 2), file(10, 15), file(12, 13)]).await;
+        let request = ScanRequest::default();
+        let hint = MetadataAggrHint::row_count();
+        input.append_mode = true;
+        assert!(matches!(aggr::prepare(&input, &request, &hint, true).await,
+            Some(MetadataAggr::Exact(stats)) if stats.exact_rows == Some(8)));
+        // Only the two verified rows may count in an unfiltered append split.
+        // One file reports an unknown count and another overstates its footer.
+        for (index, num_rows) in [(1, 0), (2, 2)] {
+            input.files[index] = FileHandle::new(
+                FileMeta {
+                    num_rows,
+                    ..input.files[index].meta_ref().clone()
+                },
+                new_noop_file_purger(),
+            );
+        }
+        assert_history_only(
+            aggr::prepare_with_cold_footer_budget(&input, &request, &hint, true, 0).await,
+        );
+    }
+
+    #[tokio::test]
+    async fn test_metadata_aggr_row_group_refinement_preserves_file_split() {
+        let env = SchedulerEnv::new().await;
+        let (update, last) = file(12, 13);
+        let update_id = update.file_id();
+        let compact = last.compact.clone();
+        let (mut input, cache) =
+            cached_input(&env, vec![file(0, 2), file(10, 15), (update.clone(), last)]).await;
         let request = ScanRequest::default();
         let hint = MetadataAggrHint::row_count();
         let Some(MetadataAggr::Split(warm)) = aggr::prepare(&input, &request, &hint, true).await
@@ -443,6 +530,7 @@ mod tests {
         };
         // [10, 11] and [14, 14] count, [12, 13] touches the overwrite.
         assert_eq!(warm.stats.exact_rows, Some(2 + 3));
+        assert!(warm.term_count.is_none());
         assert_eq!(
             warm.counted_groups.unwrap()[&input.files[1].file_id()]
                 .remaining_rows
@@ -450,14 +538,6 @@ mod tests {
             &[0, 2, 0]
         );
 
-        let check_original = |result| {
-            let Some(MetadataAggr::Split(split)) = result else {
-                panic!("expected whole-file contribution");
-            };
-            assert_eq!(split.stats.exact_rows, Some(2));
-            assert_eq!(split.remaining_file_indices, vec![1, 2]);
-            assert!(split.counted_groups.is_none());
-        };
         let bulk = ScanRequest {
             read_policy: ScanReadPolicy::BulkOnce,
             ..Default::default()
@@ -467,27 +547,27 @@ mod tests {
             ..Default::default()
         };
         let mixed = hint.clone().with_column(
-            metadata.time_index_column().column_id,
+            input.region_metadata().time_index_column().column_id,
             ColumnStatFlags::min(),
         );
         for (request, hint) in [(&bulk, &hint), (&keyed, &hint), (&request, &mixed)] {
-            check_original(aggr::prepare(&input, request, hint, true).await);
+            assert_history_only(aggr::prepare(&input, request, hint, true).await);
         }
         assert!(
             aggr::prepare(&input, &request, &hint, false)
                 .await
                 .is_none()
         );
-        input.append_mode = true;
-        assert!(matches!(aggr::prepare(&input, &request, &hint, true).await,
-            Some(MetadataAggr::Exact(stats)) if stats.exact_rows == Some(8)));
-        input.append_mode = false;
         input.merge_mode = MergeMode::LastNonNull;
-        check_original(aggr::prepare(&input, &request, &hint, true).await);
+        assert_history_only(aggr::prepare(&input, &request, &hint, true).await);
         input.merge_mode = MergeMode::LastRow;
 
         // An invalid last file must not lose the verified historical rows.
         for change in [
+            FileMeta {
+                num_row_groups: MAX_GROUPS,
+                ..update.meta_ref().clone()
+            },
             FileMeta {
                 num_row_groups: 2,
                 ..update.meta_ref().clone()
@@ -502,17 +582,16 @@ mod tests {
             },
         ] {
             input.files[2] = FileHandle::new(change, new_noop_file_purger());
-            check_original(aggr::prepare(&input, &request, &hint, true).await);
+            assert_history_only(aggr::prepare(&input, &request, &hint, true).await);
         }
         input.files[2] = update;
         // Evict a footer after file-level verification. Neither the compact
         // entry nor a missing entry should cause any decode by the refinement.
-        let mut verified = aggr::classify(&input, &request, true).unwrap();
-        aggr::verify_candidates(&input, &mut verified, true, 0)
+        let verified = aggr::verify_candidates(&input, &request, None, true, 0)
             .await
             .unwrap();
         cache.remove_parquet_meta_data(update_id).await;
-        cache.put_compact_sst_meta(update_id, last.compact);
+        cache.put_compact_sst_meta(update_id, compact);
         for compact in [true, false] {
             assert!(
                 refine(
@@ -534,6 +613,6 @@ mod tests {
             ));
             cache.remove_parquet_meta_data(update_id).await;
         }
-        check_original(aggr::resolve(&input, verified, None, true, false));
+        assert_history_only(aggr::resolve(&input, verified, None, true, false));
     }
 }

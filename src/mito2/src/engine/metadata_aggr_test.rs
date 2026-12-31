@@ -63,7 +63,7 @@ use crate::read::scan_region::aggr::{FileRows, FileSelection, TimeTopKRows};
 use crate::read::scan_region::{ScanInput, ScanRegion, ScanSplitPlan, StreamContext};
 use crate::sst::file::{FileHandle, RegionFileId};
 use crate::sst::parquet::file_range::PreFilterMode;
-use crate::sst::parquet::reader::ReaderMetrics;
+use crate::sst::parquet::reader::{ProvenRows, ReaderMetrics};
 use crate::test_util::{self, CreateRequestBuilder, TestEnv};
 
 /// Takes the statistics split of a scanner under test.
@@ -543,7 +543,7 @@ async fn test_metadata_aggr_replacement_with_duplicate_rows_falls_back(#[case] m
                 .await;
         }
         let region = engine.get_region(region_id).unwrap();
-        let manifest = region.manifest_ctx.manifest().await;
+        let manifest = region.region_ctx.manifest().await;
         assert!(!manifest.files[&replacement_id].dedup_marker_trusted);
         let scan = engine
             .handle_query(region_id, request.clone())
@@ -588,7 +588,7 @@ async fn test_metadata_aggr_replacement_with_duplicate_rows_falls_back(#[case] m
 
     compact(&engine, region_id).await;
     let region = engine.get_region(region_id).unwrap();
-    let manifest = region.manifest_ctx.manifest().await;
+    let manifest = region.region_ctx.manifest().await;
     assert!(!manifest.files.contains_key(&replacement_id));
     assert_eq!(manifest.files.len(), 1);
     assert!(manifest.files.values().next().unwrap().dedup_marker_trusted);
@@ -653,7 +653,7 @@ async fn test_metadata_aggr_preserves_dedup_across_residual_row_groups() {
         .find(|file| file.time_range() == (time, time))
         .unwrap();
     let replacement = replace_sst_rows(&engine, file, vec![0, 0], true, Some(1)).await;
-    let manifest = region.manifest_ctx.manifest().await;
+    let manifest = region.region_ctx.manifest().await;
     assert_eq!(manifest.files.len(), 4);
     let imported = &manifest.files[&replacement.file_id()];
     assert_eq!(imported.num_row_groups, 2);
@@ -848,7 +848,7 @@ async fn test_metadata_aggr_external_reimport_revokes_trust_on_indexed_sst(
     };
 
     let region = engine.get_region(region_id).unwrap();
-    let manifest = region.manifest_ctx.manifest().await;
+    let manifest = region.region_ctx.manifest().await;
     let file = manifest.files.values().next().unwrap().as_ref().clone();
     assert!(file.dedup_marker_trusted && file.exists_index());
     let request = ScanRequest {
@@ -883,7 +883,7 @@ async fn test_metadata_aggr_external_reimport_revokes_trust_on_indexed_sst(
                 .await;
         }
         let region = engine.get_region(region_id).unwrap();
-        let manifest = region.manifest_ctx.manifest().await;
+        let manifest = region.region_ctx.manifest().await;
         let version = region.version();
         let handle = &version.ssts.levels()[0].files[&file.file_id];
         assert!(!manifest.files[&file.file_id].dedup_marker_trusted);
@@ -990,7 +990,7 @@ async fn test_metadata_aggr_falls_back_after_legacy_checkpoint_rewrite() {
 
     let (version, mut file) = {
         let region = engine.get_region(region_id).unwrap();
-        let manager = region.manifest_ctx.manifest_manager.read().await;
+        let manager = region.region_ctx.manifest_lock_for_test().read().await;
         let manifest = manager.manifest();
         let version = manifest.manifest_version;
         assert_eq!(manifest.files.len(), 1);
@@ -1025,7 +1025,7 @@ async fn test_metadata_aggr_falls_back_after_legacy_checkpoint_rewrite() {
 
     test_util::reopen_region(&engine, region_id, table_dir, true, options).await;
     let region = engine.get_region(region_id).unwrap();
-    let recovered = region.manifest_ctx.manifest().await;
+    let recovered = region.region_ctx.manifest().await;
     assert_eq!(recovered.manifest_version, version);
     file.dedup_marker_trusted = false;
     assert_eq!(recovered.files[&file.file_id].as_ref(), &file);
@@ -1377,57 +1377,6 @@ async fn test_metadata_aggr_replacement_with_stale_bounds_falls_back(
     engine.stop().await.unwrap();
 }
 
-#[tokio::test]
-async fn test_metadata_aggr_cold_residual_footer_falls_back_without_reads() {
-    let reads = Arc::new(AtomicUsize::new(0));
-    let observed = reads.clone();
-    let layer = MockLayerBuilder::default()
-        .reader_factory(Arc::new(move |path, _, inner| {
-            if path.ends_with(".parquet") {
-                observed.fetch_add(1, Ordering::Relaxed);
-            }
-            inner
-        }))
-        .build()
-        .unwrap();
-    let mut env = TestEnv::new().await.with_mock_layer(layer);
-    let engine = env
-        .create_engine(MitoConfig {
-            experimental_metadata_aggr: true,
-            enable_write_cache: false,
-            ..Default::default()
-        })
-        .await;
-    let region_id = RegionId::new(1, 1);
-    let residual_file = flush_disjoint_ssts(&engine, region_id).await;
-    let request = partial_time_request();
-    assert_eq!(
-        split_rows(&engine, region_id, request.clone()).await,
-        Some((3, 1))
-    );
-
-    let cache = engine.cache_manager();
-    cache.remove_parquet_meta_data(residual_file).await;
-    assert!(
-        cache
-            .get_parquet_meta_data_from_mem_cache(residual_file)
-            .await
-            .is_none()
-    );
-    reads.store(0, Ordering::Relaxed);
-    let mut scanner = engine
-        .handle_query(region_id, request.clone())
-        .await
-        .unwrap();
-    assert!(scanner.take_statistics_split().is_none());
-    assert_eq!(scanner.properties().exact_num_rows(), None);
-    assert_eq!(reads.load(Ordering::Relaxed), 0);
-
-    let plan = Arc::new(RegionScanExec::new(scanner, request, None).unwrap());
-    assert_eq!(count_rows(plan).await, 4);
-    engine.stop().await.unwrap();
-}
-
 async fn create_row_group_count_region(
     env: &mut TestEnv,
     region_id: RegionId,
@@ -1481,7 +1430,7 @@ async fn test_metadata_aggr_row_group_count_with_history(
         if history > 0 {
             put_and_flush(&engine, region_id, &schema, 0..history).await;
         }
-        let manifest = region.manifest_ctx.manifest().await;
+        let manifest = region.region_ctx.manifest().await;
         wait_for_sst_meta_prewarm(&engine, &manifest).await;
 
         let exact = 13 + history;
@@ -1531,9 +1480,68 @@ async fn test_metadata_aggr_row_group_count_with_history(
     // A new file spanning all groups prevents any refinement. The five
     // historical rows still count, and the full overwrite restores the delete.
     put_and_flush(&engine, region_id, &schema, 100..117).await;
-    let manifest = region.manifest_ctx.manifest().await;
+    let manifest = region.region_ctx.manifest().await;
     wait_for_sst_meta_prewarm(&engine, &manifest).await;
     assert_eq!(split_rows(&engine, region_id, request).await, Some((5, 17)));
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_metadata_aggr_row_group_count_late_put_and_backfill() {
+    let mut env = TestEnv::new().await;
+    let region_id = RegionId::new(1, 1);
+    let (engine, schema) = create_row_group_count_region(&mut env, region_id).await;
+    put_and_flush(&engine, region_id, &schema, 0..5).await;
+    // The base file has a gap at 108 between two groups and a one-row tail at 113.
+    let mut rows = test_util::build_rows_for_key("a", 100, 108, 0);
+    rows.extend(test_util::build_rows_for_key("a", 109, 114, 0));
+    put_and_flush_rows(
+        &engine,
+        region_id,
+        api::v1::Rows {
+            schema: schema.clone(),
+            rows,
+        },
+    )
+    .await;
+    let region = engine.get_region(region_id).unwrap();
+    let request = ScanRequest {
+        metadata_aggr_hint: Some(MetadataAggrHint::row_count()),
+        ..Default::default()
+    };
+    for (delete, times, exact, weight, visible) in [
+        // A late insert in the gap lets all base groups count.
+        (false, 108..109, 18, 1, 19),
+        // The backfill touches both group edges and overwrites the late insert.
+        (false, 107..110, 10, 12, 19),
+        (true, 113..114, 9, 14, 18),
+        (false, 113..114, 9, 15, 19),
+    ] {
+        if delete {
+            delete_and_flush(&engine, region_id, &schema, times).await;
+        } else {
+            put_and_flush(&engine, region_id, &schema, times).await;
+        }
+        let manifest = region.region_ctx.manifest().await;
+        wait_for_sst_meta_prewarm(&engine, &manifest).await;
+        assert_eq!(
+            plain_rows(&engine, region_id, request.clone()).await,
+            visible
+        );
+        let mut scanner = engine
+            .handle_query(region_id, request.clone())
+            .await
+            .unwrap();
+        let split = scanner.take_statistics_split().unwrap();
+        assert_eq!(split.exact_rows(), Some(exact));
+        let ranges = &split.residual.properties().partitions[0];
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(ranges[0].num_rows, weight);
+        assert_eq!(
+            scanned_rows(split.residual, request.clone()).await,
+            visible - exact
+        );
+    }
     engine.stop().await.unwrap();
 }
 
@@ -1570,7 +1578,7 @@ async fn test_metadata_aggr_row_group_count_with_time_and_key_bounds() {
         if deleted {
             delete_and_flush(&engine, region_id, &schema, 4..5).await;
         }
-        let manifest = region.manifest_ctx.manifest().await;
+        let manifest = region.region_ctx.manifest().await;
         wait_for_sst_meta_prewarm(&engine, &manifest).await;
         assert_eq!(
             plain_rows(&engine, region_id, request.clone()).await,
@@ -1590,6 +1598,57 @@ async fn test_metadata_aggr_row_group_count_with_time_and_key_bounds() {
             residual
         );
     }
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_metadata_aggr_cold_residual_footer_falls_back_without_reads() {
+    let reads = Arc::new(AtomicUsize::new(0));
+    let observed = reads.clone();
+    let layer = MockLayerBuilder::default()
+        .reader_factory(Arc::new(move |path, _, inner| {
+            if path.ends_with(".parquet") {
+                observed.fetch_add(1, Ordering::Relaxed);
+            }
+            inner
+        }))
+        .build()
+        .unwrap();
+    let mut env = TestEnv::new().await.with_mock_layer(layer);
+    let engine = env
+        .create_engine(MitoConfig {
+            experimental_metadata_aggr: true,
+            enable_write_cache: false,
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let residual_file = flush_disjoint_ssts(&engine, region_id).await;
+    let request = partial_time_request();
+    assert_eq!(
+        split_rows(&engine, region_id, request.clone()).await,
+        Some((3, 1))
+    );
+
+    let cache = engine.cache_manager();
+    cache.remove_parquet_meta_data(residual_file).await;
+    assert!(
+        cache
+            .get_parquet_meta_data_from_mem_cache(residual_file)
+            .await
+            .is_none()
+    );
+    reads.store(0, Ordering::Relaxed);
+    let mut scanner = engine
+        .handle_query(region_id, request.clone())
+        .await
+        .unwrap();
+    assert!(scanner.take_statistics_split().is_none());
+    assert_eq!(scanner.properties().exact_num_rows(), None);
+    assert_eq!(reads.load(Ordering::Relaxed), 0);
+
+    let plan = Arc::new(RegionScanExec::new(scanner, request, None).unwrap());
+    assert_eq!(count_rows(plan).await, 4);
     engine.stop().await.unwrap();
 }
 
@@ -1707,7 +1766,7 @@ async fn flush_disjoint_ssts(engine: &MitoEngine, region_id: RegionId) -> Region
     }
 
     let region = engine.get_region(region_id).unwrap();
-    let manifest = region.manifest_ctx.manifest().await;
+    let manifest = region.region_ctx.manifest().await;
     assert_eq!(manifest.files.len(), 2);
     assert!(
         manifest
@@ -2519,6 +2578,10 @@ impl RegionScanner for CountingScanner {
         filter_exprs: Vec<Arc<dyn datafusion::physical_plan::PhysicalExpr>>,
     ) -> Vec<bool> {
         self.inner.add_dyn_filter_to_predicate(filter_exprs)
+    }
+
+    fn dyn_filters(&self) -> Vec<Arc<dyn datafusion::physical_plan::PhysicalExpr>> {
+        self.inner.dyn_filters()
     }
 
     fn reset_state(&mut self) {
@@ -3734,7 +3797,7 @@ async fn test_metadata_aggr_min_max_ts_exact_empty_and_split() {
     let manifest = region
         .get_region(region_id)
         .unwrap()
-        .manifest_ctx
+        .region_ctx
         .manifest()
         .await;
     assert_eq!(manifest.files.len(), 2);
@@ -3827,7 +3890,7 @@ async fn test_metadata_aggr_min_max_ts_exact_empty_and_split() {
     let manifest = region
         .get_region(region_id)
         .unwrap()
-        .manifest_ctx
+        .region_ctx
         .manifest()
         .await;
     assert_eq!(manifest.files.len(), 3);
@@ -4083,6 +4146,10 @@ async fn test_metadata_aggr_counts_term_postings() {
     )
     .await;
     assert!(plan.contains("PartialStatAggrExec: exact_rows=5"), "{plan}");
+    assert!(
+        plan.contains(r#""term_count":{"files_proven":2, "rows_proven":5, "files_undecided":0}"#),
+        "{plan}"
+    );
     assert_eq!(rows, 6);
 
     let (plan, rows) = count(
@@ -4224,15 +4291,20 @@ async fn test_metadata_aggr_counts_term_postings() {
     assert_eq!(proven_rows, 6);
     // The proven part has no predicate left, and its rows skip pages only
     // with the offset index.
+    let mut metrics = ReaderMetrics::default();
+    let file = &decision.files()[0];
     let range = selection
         .proven
-        .prune_file(
-            &decision.files()[0],
-            PreFilterMode::All,
-            &mut ReaderMetrics::default(),
-        )
+        .prune_file(file, PreFilterMode::All, &mut metrics)
         .await
         .unwrap();
+    let terms = metrics.filter_metrics.term_files;
+    assert_eq!(terms.files_proven, 1);
+    assert_eq!(
+        terms.rows_proven as u64,
+        decision.rows(file).await.unwrap().len()
+    );
+    assert_eq!(terms.files_undecided, 0);
     let context = range.context().unwrap();
     assert!(
         context
@@ -4306,12 +4378,46 @@ async fn test_metadata_aggr_counts_term_postings() {
         .clone();
     let topk_select = async |input: &ScanInput, file: &FileHandle| {
         let topk = TimeTopKRows::new(input, &topk_request).unwrap();
-        FileRows::TimeTopK(Arc::new(topk)).select(file).await
+        FileRows::TimeTopK(Arc::new(topk))
+            .select(file, &mut Default::default())
+            .await
     };
     input.files = vec![file.clone()];
     assert!(matches!(
         topk_select(&input, &file).await,
         FileSelection::Read { rows: Some(_), .. }
+    ));
+    // A file whose postings prove no row matches is not read at all.
+    let absent = ScanRequest {
+        filters: vec![term("absent")],
+        ..topk_request.clone()
+    };
+    let topk = TimeTopKRows::new(&input, &absent).unwrap();
+    assert!(matches!(
+        FileRows::TimeTopK(Arc::new(topk))
+            .select(&file, &mut Default::default())
+            .await,
+        FileSelection::Skip
+    ));
+    // Pruning ignores NOT, so a Top-K reads just the proven rows of a negated
+    // word, even fewer than it keeps.
+    let negated = ScanRequest {
+        filters: vec![term("error"), Expr::Not(Box::new(term("disk")))],
+        time_topk: Some(TimeTopK {
+            fetch: 10,
+            descending: true,
+        }),
+        ..topk_request.clone()
+    };
+    let topk = TimeTopKRows::new(&input, &negated).unwrap();
+    assert!(matches!(
+        FileRows::TimeTopK(Arc::new(topk))
+            .select(&file, &mut Default::default())
+            .await,
+        FileSelection::Read {
+            rows: Some(ProvenRows::Exact(_)),
+            ..
+        }
     ));
     let stale_keys = FileHandle::new_with_primary_key_range(
         file.meta_ref().clone(),
@@ -4375,6 +4481,45 @@ async fn test_metadata_aggr_counts_term_postings() {
     .await
     .unwrap();
 
+    // A footer read for metadata only, such as the evidence of a count, warms
+    // the metadata cache too; the next read of the file downloads it.
+    let write_cache = env
+        .create_write_cache_from_path(
+            &env.data_home().join("refill_footer").display().to_string(),
+            ReadableSize::mb(32),
+        )
+        .await;
+    let cold = CacheStrategy::EnableAll(Arc::new(
+        CacheManager::builder()
+            .sst_meta_cache_size(1 << 20)
+            .write_cache(Some(write_cache.clone()))
+            .build(),
+    ));
+    let fresh = FileHandle::new(file.meta_ref().clone(), file.file_purger());
+    region
+        .access_layer
+        .read_sst(fresh.clone())
+        .cache(cold.clone())
+        .read_statistics()
+        .await
+        .unwrap();
+    assert!(!write_cache.file_cache().contains_key(&key));
+    region
+        .access_layer
+        .read_sst(fresh)
+        .cache(cold)
+        .build()
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !write_cache.file_cache().contains_key(&key) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
     // A count over a time range that covers the third file and cuts the
     // second counts the third from metadata and selects the rows of the
     // second; neither part reads the third.
@@ -4428,6 +4573,228 @@ async fn test_metadata_aggr_counts_term_postings() {
     assert_eq!(scanner.name(), "UnorderedScan");
     let mut residual = scanner.take_statistics_split().unwrap().residual;
     assert!(residual.take_split(ScanSplitKind::TermRows).is_some());
+}
+
+/// A phrase is counted and selected from the file written with positions;
+/// the file written before they were enabled is left to the residual scan.
+#[tokio::test]
+async fn test_metadata_aggr_phrase_in_mixed_files() {
+    use api::v1::value::ValueData;
+    use datatypes::prelude::ConcreteDataType;
+    use datatypes::schema::{ColumnSchema, FulltextBackend, FulltextOptions};
+    use store_api::region_request::{AlterKind, RegionAlterRequest, SetIndexOption};
+
+    use crate::test_util::{build_rows, flush_region, put_rows, rows_schema};
+
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            experimental_metadata_aggr: true,
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    env.get_schema_metadata_manager()
+        .register_region_table_info(
+            region_id.table_id(),
+            "phrase_count",
+            "greptime",
+            "public",
+            None,
+            env.get_kv_backend(),
+        )
+        .await;
+    let mut request = CreateRequestBuilder::new()
+        .insert_option("append_mode", "true")
+        .build();
+    request.column_metadatas[1].column_schema =
+        ColumnSchema::new("field_0", ConcreteDataType::string_datatype(), true);
+    let options = FulltextOptions {
+        enable: true,
+        backend: FulltextBackend::Tantivy,
+        ..Default::default()
+    };
+    request.column_metadatas[1]
+        .column_schema
+        .set_fulltext_options(&options)
+        .unwrap();
+    let schema = rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+
+    let texts = [
+        // Without positions.
+        "could not connect",
+        "could  not",
+        "not could",
+        // With positions.
+        "Could Not open",
+        "could-not",
+        "x could not y",
+        // Memtable.
+        "could not",
+        "fine",
+    ];
+    let put = async |start: usize, end: usize| {
+        let mut rows = build_rows(start, end);
+        for (row, text) in rows.iter_mut().zip(&texts[start..end]) {
+            row.values[1] = api::v1::Value {
+                value_data: Some(ValueData::StringValue(text.to_string())),
+            };
+        }
+        put_rows(
+            &engine,
+            region_id,
+            api::v1::Rows {
+                schema: schema.clone(),
+                rows,
+            },
+        )
+        .await;
+    };
+    put(0, 3).await;
+    flush_region(&engine, region_id, None).await;
+    // Only the async build mode rebuilds existing files on ALTER, so with the
+    // default the file above keeps its index without positions.
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Alter(RegionAlterRequest {
+                kind: AlterKind::SetIndexes {
+                    options: vec![SetIndexOption::Fulltext {
+                        column_name: "field_0".to_string(),
+                        options: options.with_positions(true).unwrap(),
+                    }],
+                },
+            }),
+        )
+        .await
+        .unwrap();
+    let phrase = matches_term_udf().call(vec![
+        datafusion::functions::string::lower().call(vec![col("field_0")]),
+        lit("could not"),
+    ]);
+    let cache = Arc::new(
+        crate::cache::CacheManager::builder()
+            .index_metadata_size(1 << 20)
+            .index_content_size(1 << 20)
+            .index_content_page_size(64)
+            .puffin_metadata_size(1 << 20)
+            .index_result_cache_size(1 << 20)
+            .build(),
+    );
+    let region = engine.get_region(region_id).unwrap();
+    let scan_region = |request: ScanRequest| {
+        crate::read::scan_region::ScanRegion::new(
+            region.version(),
+            region.access_layer.clone(),
+            request,
+            crate::cache::CacheStrategy::EnableAll(cache.clone()),
+        )
+        .with_experimental_metadata_aggr(true)
+    };
+
+    let request = ScanRequest {
+        filters: vec![phrase.clone()],
+        metadata_aggr_hint: Some(MetadataAggrHint::row_count()),
+        ..Default::default()
+    };
+    let count_sql = "SELECT count(*) FROM t WHERE matches_term(lower(field_0), 'could not')";
+
+    // No file decides the phrase yet, so nothing is split off and the whole
+    // scan is read without a merge.
+    let scanner = scan_region(request.clone()).region_scanner().await.unwrap();
+    assert_eq!(scanner.name(), "UnorderedScan");
+    let (_, count) = sql_aggregate_on(scanner, request.clone(), count_sql).await;
+    assert_eq!(count, ScalarValue::Int64(Some(1)));
+
+    put(3, 6).await;
+    flush_region(&engine, region_id, None).await;
+    put(6, 8).await;
+
+    let scanner = scan_region(request.clone()).region_scanner().await.unwrap();
+    let (plan, count) = sql_aggregate_on(scanner, request, count_sql).await;
+    assert!(plan.contains("PartialStatAggrExec: exact_rows=2"), "{plan}");
+    // The append-only residual is read without a merge.
+    assert!(plan.contains("UnorderedScan"), "{plan}");
+    assert_eq!(count, ScalarValue::Int64(Some(4)));
+
+    let metadata = region.version().metadata.clone();
+    let input = scan_region(ScanRequest {
+        filters: vec![phrase.clone()],
+        projection: Some(vec![metadata.column_index_by_name("ts").unwrap()]),
+        select_term_rows: true,
+        ..Default::default()
+    })
+    .scan_input()
+    .await
+    .unwrap();
+    let Some(ScanSplitPlan::TermRows(selection)) = input.split else {
+        unreachable!()
+    };
+    let Some(FileRows::Proven(decision)) = &selection.proven.file_rows else {
+        unreachable!()
+    };
+    // The file without positions is left to the residual part unread.
+    let [file] = decision.files() else {
+        unreachable!("{:?}", decision.files())
+    };
+    assert_eq!(decision.rows(file).await.map(|rows| rows.len()), Some(2));
+    // A Top-K reads just the proven rows of a phrase, even fewer than it keeps:
+    // pruning would keep the rows with the words apart.
+    let topk_request = ScanRequest {
+        filters: vec![phrase.clone()],
+        time_topk: Some(TimeTopK {
+            fetch: 10,
+            descending: true,
+        }),
+        ..Default::default()
+    };
+    let input = scan_region(topk_request.clone())
+        .scan_input()
+        .await
+        .unwrap();
+    let topk = TimeTopKRows::new(&input, &topk_request).unwrap();
+    assert!(matches!(
+        FileRows::TimeTopK(Arc::new(topk))
+            .select(file, &mut Default::default())
+            .await,
+        FileSelection::Read {
+            rows: Some(ProvenRows::Exact(_)),
+            ..
+        }
+    ));
+
+    // A rebuild adds positions to the first file, which then counts too.
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::BuildIndex(store_api::region_request::RegionBuildIndexRequest::default()),
+        )
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while region
+        .all_manifest_files()
+        .await
+        .0
+        .iter()
+        .all(|file| file.index_version == 0)
+    {
+        assert!(tokio::time::Instant::now() < deadline, "index not rebuilt");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let request = ScanRequest {
+        filters: vec![phrase],
+        metadata_aggr_hint: Some(MetadataAggrHint::row_count()),
+        ..Default::default()
+    };
+    let scanner = scan_region(request.clone()).region_scanner().await.unwrap();
+    let (plan, count) = sql_aggregate_on(scanner, request, count_sql).await;
+    assert!(plan.contains("PartialStatAggrExec: exact_rows=3"), "{plan}");
+    assert_eq!(count, ScalarValue::Int64(Some(4)));
 }
 
 /// A file whose postings fail to read once stays residual for the whole scan,

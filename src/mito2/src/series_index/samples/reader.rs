@@ -443,6 +443,7 @@ impl SamplesReader {
         let mut directories = Vec::with_capacity(samples.parts.len());
         let mut readers = Vec::with_capacity(samples.parts.len());
         let mut reporter = SamplesReadMetrics::for_scan(reporter);
+        let io = reporter.source_io();
         let metrics = &mut reporter.data;
         for (index, part) in samples.parts.iter().enumerate() {
             let tail_size = part.tail_size;
@@ -469,7 +470,8 @@ impl SamplesReader {
                 &path,
                 part.file_size,
             )
-            .await?;
+            .await?
+            .with_io(io.clone());
             metrics.samples_part_reader += started.elapsed();
             let started = Instant::now();
             let tail = reader
@@ -522,7 +524,7 @@ impl SamplesReader {
                 manifest = Some(descriptor);
             }
             directories.push(directory);
-            readers.push(OnceCell::new_with(Some(reader)));
+            readers.push(OnceCell::new_with(Some(reader.with_io(None))));
             metrics.samples_part_index_decode += started.elapsed();
         }
         let manifest = manifest.ok_or_else(|| invalid("missing sample part tail"))?;
@@ -617,6 +619,7 @@ impl SamplesFormatReader for SamplesReader {
                     request.memory_pool.as_ref().map(|pool| MemoryConsumer::new(name).register(pool))
                 };
                 let mut reporter = SamplesReadMetrics::for_scan(request.metrics.as_ref());
+                let io = reporter.source_io();
                 let metrics = &mut reporter.data;
                 for part in &manifest.files {
                     let bounds = Bounds { first: part.first, last: part.last, min: part.min_timestamp, max: part.max_timestamp };
@@ -629,7 +632,7 @@ impl SamplesFormatReader for SamplesReader {
                         metrics.samples_part_reader += part_open_started.elapsed();
                         result
                     }).await?;
-                    let reader = reader.clone().with_refill();
+                    let reader = reader.clone().with_io(io.clone()).with_refill();
                     let object = NarthexPartKey { samples_location: Some((handle.region_id(), prefix.clone())), generation: manifest.file_id, part_id: part.part_id };
                     let descriptor = part.clone();
                     let meta = &samples.parts[part.part_id as usize];
@@ -728,6 +731,7 @@ impl SamplesFormatReader for SamplesReader {
         }
         Ok(Box::pin(async_stream::try_stream! {
             let mut reporter = SamplesReadMetrics::for_scan(request.metrics.as_ref());
+            let io = reporter.source_io();
             let metrics = &mut reporter.data;
             if empty { return; }
             let ids = request.selection.ids();
@@ -778,6 +782,7 @@ impl SamplesFormatReader for SamplesReader {
                 let reader = parts[part.part_id as usize].get_or_try_init(|| async {
                     ObjectReader::open(cache.as_ref(), Some(&handle), crate::cache::file_cache::FileType::Samples(part.part_id), &store, &path, samples.parts[part.part_id as usize].file_size).await
                 }).await?;
+                let reader = &reader.clone().with_io(io.clone());
                 let object = NarthexPartKey { samples_location: Some((handle.region_id(), prefix.clone())), generation: manifest.file_id, part_id: part.part_id };
                 let metadata_started = Instant::now();
                 let directories = tail_groups.clone();
