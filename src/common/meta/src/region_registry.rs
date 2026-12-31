@@ -91,19 +91,6 @@ impl LeaderRegionManifestInfo {
         }
     }
 
-    /// Returns the flushed entry id of the leader region.
-    pub fn flushed_entry_id(&self) -> u64 {
-        match self {
-            LeaderRegionManifestInfo::Mito {
-                flushed_entry_id, ..
-            } => *flushed_entry_id,
-            LeaderRegionManifestInfo::Metric {
-                data_flushed_entry_id,
-                ..
-            } => *data_flushed_entry_id,
-        }
-    }
-
     /// Returns prunable entry id of the leader region.
     /// It is used to determine the entry id that can be pruned in remote wal.
     ///
@@ -161,32 +148,6 @@ impl LeaderRegionManifestInfo {
                 ..
             } => Some((*metadata_flushed_entry_id).max(*metadata_topic_latest_entry_id)),
             _ => None,
-        }
-    }
-
-    /// A region is considered inactive if the flushed entry id is less than the topic's latest entry id.
-    ///
-    /// The `topic_latest_entry_id` of a region is updated only when its memtable is empty during a flush.
-    /// This means that within the range `[flushed_entry_id, topic_latest_entry_id]`,
-    /// there is no data written to the memtable.
-    /// Therefore, such a region can be considered inactive.
-    pub fn is_inactive(&self) -> bool {
-        match *self {
-            LeaderRegionManifestInfo::Mito {
-                flushed_entry_id,
-                topic_latest_entry_id,
-                ..
-            } => flushed_entry_id < topic_latest_entry_id,
-            LeaderRegionManifestInfo::Metric {
-                data_flushed_entry_id,
-                data_topic_latest_entry_id,
-                metadata_flushed_entry_id,
-                metadata_topic_latest_entry_id,
-                ..
-            } => {
-                data_flushed_entry_id < data_topic_latest_entry_id
-                    || metadata_flushed_entry_id < metadata_topic_latest_entry_id
-            }
         }
     }
 }
@@ -298,38 +259,6 @@ mod tests {
             data_manifest_version: 1,
             metadata_manifest_version: 1,
         }
-    }
-
-    #[test]
-    fn test_is_inactive_mito() {
-        // inactive: flushed_entry_id < topic_latest_entry_id
-        let info = mito_manifest_info(10, 20);
-        assert!(info.is_inactive());
-        // active: flushed_entry_id == topic_latest_entry_id
-        let info = mito_manifest_info(20, 20);
-        assert!(!info.is_inactive());
-        // active: flushed_entry_id > topic_latest_entry_id
-        let info = mito_manifest_info(30, 20);
-        assert!(!info.is_inactive());
-    }
-
-    #[test]
-    fn test_is_inactive_metric() {
-        // inactive: data_flushed_entry_id < data_topic_latest_entry_id
-        let info = metric_manifest_info(5, 10, 20, 20);
-        assert!(info.is_inactive());
-        // inactive: metadata_flushed_entry_id < metadata_topic_latest_entry_id
-        let info = metric_manifest_info(10, 10, 15, 20);
-        assert!(info.is_inactive());
-        // inactive: both are less
-        let info = metric_manifest_info(1, 2, 3, 4);
-        assert!(info.is_inactive());
-        // active: both are equal
-        let info = metric_manifest_info(10, 10, 20, 20);
-        assert!(!info.is_inactive());
-        // active: both are greater
-        let info = metric_manifest_info(30, 20, 40, 20);
-        assert!(!info.is_inactive());
     }
 
     #[test]

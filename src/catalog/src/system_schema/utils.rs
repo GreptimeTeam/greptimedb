@@ -16,11 +16,13 @@ pub mod tables;
 
 use std::sync::{Arc, Weak};
 
+use common_error::ext::BoxedError;
 #[cfg(feature = "enterprise")]
 use common_meta::key::TableMetadataManagerRef;
-use common_query::logical_plan::is_lossless_substrait_type;
+use common_query::logical_plan::{is_lossless_substrait_type, is_substrait_encodable_expr};
 use datafusion::common::DFSchema;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::error::DataFusionError;
 use datafusion::logical_expr::ExprSchemable;
 use datafusion::physical_plan::ExecutionPlan;
 use datatypes::schema::SchemaRef;
@@ -29,13 +31,37 @@ use store_api::storage::ScanRequest;
 
 use crate::CatalogManager;
 use crate::error::{
-    GetInformationExtensionSnafu, ProjectSchemaSnafu, Result, UpgradeWeakCatalogManagerRefSnafu,
+    Error, GetInformationExtensionSnafu, ProjectSchemaSnafu, Result,
+    UpgradeWeakCatalogManagerRefSnafu,
 };
 use crate::information_schema::{
     DatanodeInspectKind, DatanodeInspectRequest, InformationExtensionRef,
+    QueryOptionValueProviderRef,
 };
 use crate::kvbackend::KvBackendCatalogManager;
 use crate::system_schema::semantic_graph::EntityGraphProviderRef;
+
+/// Preserves Metasrv read errors across the DataFusion stream boundary.
+pub(crate) fn map_stream_error(error: Error) -> DataFusionError {
+    use common_meta::error::Error as MetaError;
+
+    match error {
+        Error::ListSchemas { .. }
+        | Error::ListTables { .. }
+        | Error::ListNodes { .. }
+        | Error::ListProcedures { .. }
+        | Error::ListRegionStats { .. }
+        | Error::ListFlowStats { .. }
+        | Error::ListFlows { .. }
+        | Error::GetTableCache { .. }
+        | Error::GetViewCache { .. }
+        | Error::TableMetadataManager {
+            source: MetaError::GetCache { .. } | MetaError::GetKvCache { .. },
+            ..
+        } => DataFusionError::External(Box::new(BoxedError::new(error))),
+        _ => error.into(),
+    }
+}
 
 /// Adapts incremental system-table output, including one schema-bearing batch for an empty scan.
 pub(crate) fn record_batch_stream(
@@ -49,7 +75,7 @@ pub(crate) fn record_batch_stream(
     let stream = async_stream::try_stream!({
         let mut batches = std::pin::pin!(batches);
         let mut emitted = false;
-        while let Some(batch) = batches.try_next().await? {
+        while let Some(batch) = batches.try_next().await.map_err(map_stream_error)? {
             if batch.num_rows() > 0 {
                 emitted = true;
                 yield batch.into_df_record_batch();
@@ -86,7 +112,8 @@ pub(crate) fn inspect_plan(
 }
 
 /// System table predicates are inexact: the frontend keeps a residual filter. Dropping
-/// an unsafe remote filter preserves correctness only if no remote limit truncates it.
+/// a filter the remote side cannot evaluate or encode preserves correctness only if no
+/// remote limit truncates the residual result.
 pub(crate) fn inspect_request(
     kind: DatanodeInspectKind,
     schema: &SchemaRef,
@@ -98,9 +125,10 @@ pub(crate) fn inspect_request(
     scan.filters.retain(|filter| {
         let mut supported = true;
         let visited = filter.apply(|expr| {
-            if !expr
-                .get_type(&schema)
-                .is_ok_and(|data_type| is_lossless_substrait_type(&data_type))
+            if !is_substrait_encodable_expr(expr)
+                || !expr
+                    .get_type(&schema)
+                    .is_ok_and(|data_type| is_lossless_substrait_type(&data_type))
             {
                 supported = false;
                 return Ok(TreeNodeRecursion::Stop);
@@ -129,6 +157,18 @@ pub fn entity_graph_provider(
         .as_any()
         .downcast_ref::<KvBackendCatalogManager>()
         .and_then(|manager| manager.entity_graph_provider()))
+}
+
+/// Returns the `query.*` option resolver, or `None` before the frontend injects
+/// it; `information_schema.session_variables` then omits those options.
+pub fn query_option_value_provider(
+    catalog_manager: &Weak<dyn CatalogManager>,
+) -> Option<QueryOptionValueProviderRef> {
+    catalog_manager
+        .upgrade()?
+        .as_any()
+        .downcast_ref::<KvBackendCatalogManager>()?
+        .query_option_value_provider()
 }
 
 /// Try to get the `[InformationExtension]` from `[CatalogManager]` weak reference.
@@ -161,4 +201,76 @@ pub fn table_meta_manager(
         .as_any()
         .downcast_ref::<KvBackendCatalogManager>()
         .map(|manager| manager.table_metadata_manager_ref().clone()))
+}
+
+#[cfg(test)]
+mod tests {
+    use common_error::ext::{BoxedError, ErrorExt, RetryHint};
+    use common_error::mock::MockError;
+    use common_error::status_code::StatusCode;
+    use common_recordbatch::adapter::RecordBatchStreamAdapter;
+    use datatypes::schema::Schema;
+    use futures::StreamExt;
+    use snafu::IntoError;
+
+    use super::*;
+    use crate::error::{
+        GetTableCacheSnafu, GetViewCacheSnafu, ListFlowsSnafu, ListSchemasSnafu, ListTablesSnafu,
+        PartitionManagerNotFoundSnafu, TableMetadataManagerSnafu,
+    };
+
+    #[tokio::test]
+    async fn test_catalog_stream_error() {
+        let source = || {
+            BoxedError::new(
+                MockError::new(StatusCode::StorageUnavailable)
+                    .with_retry_hint(RetryHint::Retryable),
+            )
+        };
+        let metadata = || common_meta::error::ExternalSnafu.into_error(source());
+        for error in [
+            GetTableCacheSnafu.into_error(metadata()),
+            GetViewCacheSnafu.into_error(metadata()),
+            TableMetadataManagerSnafu.into_error(common_meta::error::Error::GetKvCache {
+                error: metadata().into(),
+            }),
+            ListFlowsSnafu { catalog: "c" }.into_error(source()),
+            ListSchemasSnafu { catalog: "c" }.into_error(source()),
+            ListTablesSnafu {
+                catalog: "c",
+                schema: "s",
+            }
+            .into_error(source()),
+        ] {
+            let error = poll_stream_error(error).await;
+            assert_eq!(error.status_code(), StatusCode::StorageUnavailable);
+            assert_eq!(error.retry_hint(), RetryHint::Retryable);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_catalog_stream_error_fallback() {
+        let source = common_meta::error::NoLeaderSnafu { table_id: 42_u32 }.build();
+        let error = poll_stream_error(TableMetadataManagerSnafu.into_error(source)).await;
+        assert_eq!(error.status_code(), StatusCode::EngineExecuteQuery);
+        assert_eq!(error.retry_hint(), RetryHint::NonRetryable);
+
+        for error in [
+            UpgradeWeakCatalogManagerRefSnafu.build(),
+            PartitionManagerNotFoundSnafu.build(),
+        ] {
+            let message = error.to_string();
+            let error = poll_stream_error(error).await;
+            assert_eq!(error.status_code(), StatusCode::EngineExecuteQuery);
+            assert_eq!(error.retry_hint(), RetryHint::NonRetryable);
+            assert_eq!(error.output_msg(), message);
+        }
+    }
+
+    async fn poll_stream_error(error: Error) -> common_recordbatch::error::Error {
+        let schema = Arc::new(Schema::new(vec![]));
+        let stream = record_batch_stream(&schema, futures::stream::iter([Err(error)]));
+        let mut stream = RecordBatchStreamAdapter::try_new(stream).unwrap();
+        stream.next().await.unwrap().unwrap_err()
+    }
 }

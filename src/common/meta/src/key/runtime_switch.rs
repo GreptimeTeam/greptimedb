@@ -18,9 +18,8 @@ use std::time::Duration;
 use common_error::ext::BoxedError;
 use common_procedure::local::PauseAware;
 use moka::future::Cache;
-use snafu::ResultExt;
 
-use crate::error::{GetCacheSnafu, Result};
+use crate::error::{Error, Result};
 use crate::key::{LEGACY_MAINTENANCE_KEY, MAINTENANCE_KEY, PAUSE_PROCEDURE_KEY, RECOVERY_MODE_KEY};
 use crate::kv_backend::KvBackendRef;
 use crate::rpc::store::{BatchDeleteRequest, PutRequest};
@@ -86,7 +85,7 @@ impl RuntimeSwitchManager {
                 kv_backend.get(&key).await.map(|v| v.map(|v| v.value))
             })
             .await
-            .context(GetCacheSnafu)?;
+            .map_err(|error| Error::GetCache { error })?;
 
         Ok(value.is_some())
     }
@@ -109,12 +108,7 @@ impl RuntimeSwitchManager {
             return Ok(true);
         }
 
-        let exists = self.exists(LEGACY_MAINTENANCE_KEY).await?;
-        if exists {
-            return Ok(true);
-        }
-
-        Ok(false)
+        self.exists(LEGACY_MAINTENANCE_KEY).await
     }
 
     // Pauses handling of incoming procedure requests.

@@ -34,7 +34,7 @@ use crate::config::MitoConfig;
 use crate::error::Result;
 use crate::flush::FlushScheduler;
 use crate::manifest::manager::{RegionManifestManager, RegionManifestOptions};
-use crate::region::{ManifestContext, ManifestContextRef, RegionLeaderState, RegionRoleState};
+use crate::region::{LeaderState, RegionContext, RegionContextRef, RegionState};
 use crate::request::WorkerRequestWithTime;
 use crate::schedule::scheduler::{Job, LocalScheduler, Scheduler, SchedulerRef};
 use crate::sst::FormatType;
@@ -139,12 +139,12 @@ impl SchedulerEnv {
         IndexBuildScheduler::new(scheduler, files_limit)
     }
 
-    /// Creates a new manifest context.
-    pub(crate) async fn mock_manifest_context(
+    /// Creates a new region context.
+    pub(crate) async fn mock_region_context(
         &self,
         metadata: RegionMetadataRef,
-    ) -> ManifestContextRef {
-        Arc::new(ManifestContext::new(
+    ) -> RegionContextRef {
+        Arc::new(RegionContext::new(
             RegionManifestManager::new(
                 metadata,
                 0,
@@ -164,7 +164,7 @@ impl SchedulerEnv {
             )
             .await
             .unwrap(),
-            RegionRoleState::Leader(RegionLeaderState::Writable),
+            RegionState::Leader(LeaderState::NORMAL),
             None,
             Default::default(),
         ))

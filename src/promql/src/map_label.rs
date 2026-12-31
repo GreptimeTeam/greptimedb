@@ -20,61 +20,18 @@ use std::sync::{Arc, LazyLock};
 
 use datafusion::error::{DataFusionError, Result};
 use datatypes::series::SeriesLabels;
-use datatypes::series::samples::{Series, SeriesSchema};
 use regex::Regex;
-
-use crate::grid_series::merge_same_labelset;
 
 #[cfg(test)]
 mod tests;
 
-/// `label_replace(v, dst, replacement, src, regex)`: where `regex` matches the whole value of
-/// `src`, `dst` is set to `replacement` with `$1`, `${name}` and `$$` expanded.
-///
-/// `regex` compiles with the `regex` crate, whose dialect differs from Go's RE2 used by
-/// Prometheus: Perl classes (`\d`, `\w`, `\s`, `\b`) are Unicode-aware, `\Q...\E` is rejected,
-/// `(?x)` and repeat counts above 1000 are accepted, and `\<`, `\>` are word boundaries instead
-/// of literal characters.
-pub fn label_replace(
-    schema: &Arc<SeriesSchema>,
-    series: Vec<Series>,
-    dst: &str,
-    replacement: &str,
-    src: &str,
-    regex: &str,
-) -> Result<Vec<Series>> {
-    rewrite_all(
-        schema,
-        series,
-        &LabelRewrite::replace(dst, replacement, src, regex)?,
-    )
-}
-
-/// `label_join(v, dst, separator, src...)`: `dst` is set to the values of `src` joined by
-/// `separator`, an absent label joining as the empty string.
-pub fn label_join(
-    schema: &Arc<SeriesSchema>,
-    series: Vec<Series>,
-    dst: &str,
-    separator: &str,
-    src: &[&str],
-) -> Result<Vec<Series>> {
-    rewrite_all(schema, series, &LabelRewrite::join(dst, separator, src)?)
-}
-
-fn rewrite_all(
-    schema: &Arc<SeriesSchema>,
-    mut series: Vec<Series>,
-    rewrite: &LabelRewrite,
-) -> Result<Vec<Series>> {
-    for series in &mut series {
-        rewrite.apply(&mut series.metric)?;
-    }
-    merge_same_labelset(schema, series)
-}
-
 /// The validated, compiled label change of `label_replace` or `label_join`, applied per series.
 /// Merging series that end up with one label set is left to the caller.
+///
+/// The `label_replace` regex compiles with the `regex` crate, whose dialect differs from Go's RE2
+/// used by Prometheus: Perl classes (`\d`, `\w`, `\s`, `\b`) are Unicode-aware, `\Q...\E` is
+/// rejected, `(?x)` and repeat counts above 1000 are accepted, and `\<`, `\>` are word boundaries
+/// instead of literal characters.
 #[derive(Debug)]
 pub struct LabelRewrite(Change);
 impl serde::Serialize for LabelRewrite {
@@ -245,6 +202,23 @@ impl std::hash::Hash for LabelRewrite {
 }
 
 impl LabelRewrite {
+    /// The labels whose values this rewrite reads from the input series.
+    pub(crate) fn source_labels(&self) -> impl Iterator<Item = &str> + '_ {
+        let (single, multiple): (Option<&str>, &[Arc<str>]) = match &self.0 {
+            Change::Replace { src, .. } => (Some(src.as_ref()), &[]),
+            Change::Join { src, .. } => (None, src.as_ref()),
+        };
+        single
+            .into_iter()
+            .chain(multiple.iter().map(|label| label.as_ref()))
+    }
+
+    /// Whether the destination keeps its input value when the rewrite does not match. Only
+    /// `label_replace` can leave its destination unchanged.
+    pub(crate) fn keeps_destination(&self) -> bool {
+        matches!(&self.0, Change::Replace { .. })
+    }
+
     /// The label this rewrite writes.
     pub fn destination(&self) -> &str {
         match &self.0 {

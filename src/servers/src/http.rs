@@ -12,11 +12,43 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub mod authorize;
+mod client_ip;
+#[cfg(feature = "dashboard")]
+mod dashboard;
+pub mod dyn_log;
+pub mod dyn_trace;
+pub mod event;
+pub mod extractor;
+pub mod handler;
+mod hints;
+pub mod influxdb;
+pub mod jaeger;
+mod listener;
+pub mod logs;
+pub mod loki;
+pub mod mem_prof;
+mod memory_limit;
+pub mod opentsdb;
+pub mod otlp;
+pub mod pprof;
+pub mod prom_store;
+pub mod prometheus;
+mod read_preference;
+pub mod result;
+mod skip_wal;
+pub mod splunk;
+#[cfg(any(test, feature = "testing"))]
+pub mod test_helpers;
+mod timeout;
+pub mod utils;
+mod workload_scheduler;
+
 use std::collections::HashMap;
 use std::convert::Infallible;
-use std::fmt::Display;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex as StdMutex};
+#[cfg(test)]
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -40,15 +72,21 @@ use futures::FutureExt;
 use http::{HeaderValue, Method};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use servers_api::error::{
+    AlreadyStartedSnafu, Error, InternalIoSnafu, InvalidHeaderValueSnafu, Result,
+};
+pub use servers_api::http::{AUTHORIZATION_HEADER, HttpOptions, header};
 use session::context::QueryContext;
 use snafu::{ResultExt, ensure};
 use tokio::sync::Mutex;
 use tokio::sync::oneshot::{self, Sender};
+use tokio::task::JoinHandle;
 use tonic::codegen::Service;
 use tower::{Layer, ServiceBuilder};
 use tower_http::compression::CompressionLayer;
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tower_http::decompression::RequestDecompressionLayer;
+use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::trace::TraceLayer;
 
 use self::authorize::AuthState;
@@ -56,7 +94,6 @@ use self::result::table_result::TableResponse;
 use crate::batcher::BatchingProtocol;
 use crate::batcher::logical_table::LogicalTablePendingRowsBatcher;
 use crate::elasticsearch;
-use crate::error::{AlreadyStartedSnafu, Error, InternalIoSnafu, InvalidHeaderValueSnafu, Result};
 use crate::http::influxdb::{influxdb_health, influxdb_ping, influxdb_write_v1, influxdb_write_v2};
 use crate::http::listener::HttpListener;
 use crate::http::otlp::OtlpState;
@@ -76,6 +113,7 @@ use crate::http::utils::router::{RouterConfigurator, scope_v1_routes};
 use crate::interceptor::LogIngestInterceptorRef;
 use crate::metrics::http_metrics_layer;
 use crate::metrics_handler::MetricsHandler;
+use crate::prom_remote_write::validation::PromValidationMode;
 use crate::prometheus_handler::PrometheusHandlerRef;
 use crate::query_handler::sql::ServerSqlQueryHandlerRef;
 use crate::query_handler::{
@@ -84,51 +122,13 @@ use crate::query_handler::{
     PromStoreProtocolHandlerRef,
 };
 use crate::request_memory_limiter::ServerMemoryLimiter;
-use crate::server::Server;
-use crate::tls::TlsOption;
-
-pub mod authorize;
-#[cfg(feature = "dashboard")]
-mod dashboard;
-pub mod dyn_log;
-pub mod dyn_trace;
-pub mod event;
-pub mod extractor;
-pub mod handler;
-pub mod header;
-pub mod influxdb;
-pub mod jaeger;
-mod listener;
-pub mod logs;
-pub mod loki;
-pub mod mem_prof;
-mod memory_limit;
-pub mod opentsdb;
-pub mod otlp;
-pub mod pprof;
-pub mod prom_store;
-pub mod prometheus;
-pub mod result;
-pub mod splunk;
-mod timeout;
-pub mod utils;
-mod workload_scheduler;
-
+use crate::server::{Server, drain_serve_task};
 pub use memory_limit::decoded_body_accounting_middleware;
 pub(crate) use memory_limit::memory_limit_middleware;
 use result::HttpOutputWriter;
 pub(crate) use timeout::DynamicTimeoutLayer;
 
-mod client_ip;
-use crate::prom_remote_write::validation::PromValidationMode;
-mod hints;
-mod read_preference;
-mod skip_wal;
-#[cfg(any(test, feature = "testing"))]
-pub mod test_helpers;
-
 pub const HTTP_API_VERSION: &str = "v1";
-pub const HTTP_API_PREFIX: &str = "/v1/";
 pub const HTTP_API_PREFIX_WITHOUT_TRAILING_SLASH: &str = "/v1";
 
 /// Provides an extra router to merge into an HTTP server.
@@ -162,14 +162,6 @@ impl ExtraHttpRouterProviders {
     }
 }
 
-/// Default http body limit (64M).
-const DEFAULT_BODY_LIMIT: ReadableSize = ReadableSize::mb(64);
-/// Default address port for the public HTTP API server.
-const DEFAULT_HTTP_API_ADDR_PORT: u16 = 4006;
-
-/// Authorization header
-pub const AUTHORIZATION_HEADER: &str = "x-greptime-auth";
-
 // TODO(fys): This is a temporary workaround, it will be improved later
 // these APIs will bypass authentication.
 pub static PUBLIC_API_PREFIX: [&str; 5] = [
@@ -199,6 +191,8 @@ pub(crate) enum HttpServerKind {
 pub struct HttpServer {
     router: StdMutex<Router>,
     shutdown_tx: Mutex<Option<Sender<()>>>,
+    /// The task serving connections; [Server::shutdown] waits for it to drain.
+    serve_task: Mutex<Option<JoinHandle<()>>>,
     user_provider: Option<UserProviderRef>,
     admin_checker: Option<PermissionCheckerRef>,
     memory_limiter: ServerMemoryLimiter,
@@ -278,77 +272,15 @@ impl HttpServer {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct HttpOptions {
-    pub addr: String,
-
-    /// TLS options, using the same mode semantics as gRPC.
-    pub tls: TlsOption,
-
-    /// Request timeout; zero disables it. Frontend raises a nonzero timeout to at least
-    /// the largest active synchronous Prom or shared table batch flush interval plus one second.
-    #[serde(with = "humantime_serde")]
-    pub timeout: Duration,
-
-    #[serde(skip)]
-    pub disable_dashboard: bool,
-
-    pub body_limit: ReadableSize,
-
-    pub cors_allowed_origins: Vec<String>,
-
-    pub enable_cors: bool,
-
-    /// Whether to start the dedicated public HTTP **API** server, which serves
-    /// only the `v1` interfaces plus the dashboard. It shares every other
-    /// `[http]` option with the main server and only differs by its bound
-    /// address (see `api_server_addr`).
-    pub enable_api_server: bool,
-    /// The address to bind the dedicated HTTP API server, in the same form as
-    /// `addr` (e.g. `127.0.0.1:4006`).
-    pub api_server_addr: String,
-}
-
-impl Default for HttpOptions {
-    fn default() -> Self {
-        Self {
-            addr: "127.0.0.1:4000".to_string(),
-            tls: TlsOption::default(),
-            timeout: Duration::from_secs(0),
-            disable_dashboard: false,
-            body_limit: DEFAULT_BODY_LIMIT,
-            cors_allowed_origins: Vec::new(),
-            enable_cors: true,
-            enable_api_server: false,
-            api_server_addr: format!("127.0.0.1:{}", DEFAULT_HTTP_API_ADDR_PORT),
-        }
-    }
-}
-
 #[derive(Debug, Serialize, Deserialize, Eq, PartialEq)]
 pub struct ColumnSchema {
     name: String,
     data_type: String,
 }
 
-impl ColumnSchema {
-    pub fn new(name: String, data_type: String) -> ColumnSchema {
-        ColumnSchema { name, data_type }
-    }
-}
-
 #[derive(Debug, Serialize, Deserialize, Eq, PartialEq)]
 pub struct OutputSchema {
     column_schemas: Vec<ColumnSchema>,
-}
-
-impl OutputSchema {
-    pub fn new(columns: Vec<ColumnSchema>) -> OutputSchema {
-        OutputSchema {
-            column_schemas: columns,
-        }
-    }
 }
 
 impl From<SchemaRef> for OutputSchema {
@@ -513,17 +445,6 @@ impl Epoch {
     }
 }
 
-impl Display for Epoch {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Epoch::Nanosecond => write!(f, "Epoch::Nanosecond"),
-            Epoch::Microsecond => write!(f, "Epoch::Microsecond"),
-            Epoch::Millisecond => write!(f, "Epoch::Millisecond"),
-            Epoch::Second => write!(f, "Epoch::Second"),
-        }
-    }
-}
-
 #[derive(Serialize, Deserialize, Debug)]
 pub enum HttpResponse {
     Arrow(ArrowResponse),
@@ -549,35 +470,6 @@ impl HttpResponse {
             HttpResponse::Error(resp) => resp.with_execution_time(execution_time).into(),
         }
     }
-
-    pub fn with_limit(self, limit: usize) -> Self {
-        match self {
-            HttpResponse::Csv(resp) => resp.with_limit(limit).into(),
-            HttpResponse::Table(resp) => resp.with_limit(limit).into(),
-            HttpResponse::GreptimedbV1(resp) => resp.with_limit(limit).into(),
-            HttpResponse::Json(resp) => resp.with_limit(limit).into(),
-            _ => self,
-        }
-    }
-}
-
-pub fn process_with_limit(
-    mut outputs: Vec<GreptimeQueryOutput>,
-    limit: usize,
-) -> Vec<GreptimeQueryOutput> {
-    outputs
-        .drain(..)
-        .map(|data| match data {
-            GreptimeQueryOutput::Records(mut records) => {
-                if records.rows.len() > limit {
-                    records.rows.truncate(limit);
-                    records.total_rows = limit;
-                }
-                GreptimeQueryOutput::Records(records)
-            }
-            _ => data,
-        })
-        .collect()
 }
 
 impl IntoResponse for HttpResponse {
@@ -940,6 +832,7 @@ impl HttpServerBuilder {
             user_provider: self.user_provider,
             admin_checker: self.admin_checker,
             shutdown_tx: Mutex::new(None),
+            serve_task: Mutex::new(None),
             router: StdMutex::new(self.router),
             bind_addr: None,
             memory_limiter: self.memory_limiter,
@@ -976,6 +869,7 @@ impl HttpServerBuilder {
             user_provider: self.user_provider.clone(),
             admin_checker: self.admin_checker.clone(),
             shutdown_tx: Mutex::new(None),
+            serve_task: Mutex::new(None),
             router: StdMutex::new(self.router.clone()),
             bind_addr: None,
             memory_limiter: self.memory_limiter.clone(),
@@ -996,6 +890,7 @@ impl HttpServerBuilder {
                 user_provider: self.user_provider.clone(),
                 admin_checker: self.admin_checker.clone(),
                 shutdown_tx: Mutex::new(None),
+                serve_task: Mutex::new(None),
                 router: StdMutex::new(self.router),
                 bind_addr: None,
                 memory_limiter: self.memory_limiter,
@@ -1132,6 +1027,9 @@ impl HttpServer {
                     // and we have impl IntoResponse for Error. It will print out more detailed error messages
                     .layer(TraceLayer::new_for_http().on_failure(()))
                     .option_layer(cors_layer)
+                    .layer(middleware::from_fn(
+                        otlp::otlp_path_error_response_middleware,
+                    ))
                     .layer(timeout_layer)
                     .option_layer(body_limit_layer)
                     // memory limit layer - must be before body is consumed
@@ -1464,6 +1362,9 @@ impl HttpServer {
     }
 
     fn route_sql<S>(api_state: ApiState, batch_body_limit: usize) -> Router<S> {
+        let hostname = hostname::get()
+            .ok()
+            .and_then(|name| HeaderValue::from_str(&name.to_string_lossy()).ok());
         Router::new()
             .route(
                 "/capabilities",
@@ -1483,12 +1384,17 @@ impl HttpServer {
             )
             .route(
                 "/sql",
-                routing::get(handler::sql).post(handler::sql).layer(
-                    middleware::from_fn_with_state(
+                routing::get(handler::sql)
+                    .post(handler::sql)
+                    .layer::<_, Infallible>(middleware::from_fn_with_state(
                         BatchingProtocol::HttpSql,
                         set_http_write_batching,
-                    ),
-                ),
+                    ))
+                    // Tells clients behind a load balancer whose logs to read.
+                    .layer(SetResponseHeaderLayer::overriding(
+                        header::GREPTIME_DB_HEADER_HOSTNAME.clone(),
+                        hostname,
+                    )),
             )
             .route(
                 "/sql/parse",
@@ -1613,7 +1519,7 @@ impl HttpServer {
         memory_limiter: ServerMemoryLimiter,
     ) -> Router<S> {
         Router::new()
-            .route("/v1/metrics", routing::post(otlp::metrics))
+            .route("/v1/metrics", otlp::metrics_route())
             .route("/v1/traces", routing::post(otlp::traces))
             .route("/v1/logs", routing::post(otlp::logs))
             .layer(middleware::from_fn_with_state(
@@ -1629,6 +1535,7 @@ impl HttpServer {
                 set_http_write_batching,
             ))
             .route_layer(middleware::from_fn(authorize::bind_schema_scope))
+            .layer(middleware::from_fn(otlp::otlp_error_response_middleware))
             .with_state(OtlpState {
                 with_metric_engine,
                 handler: otlp_handler,
@@ -1730,11 +1637,14 @@ pub(crate) fn cors_allow_origin(origins: &[String]) -> Result<AllowOrigin> {
 #[async_trait]
 impl Server for HttpServer {
     async fn shutdown(&self) -> Result<()> {
-        let mut shutdown_tx = self.shutdown_tx.lock().await;
-        if let Some(tx) = shutdown_tx.take()
+        if let Some(tx) = self.shutdown_tx.lock().await.take()
             && tx.send(()).is_err()
         {
             info!("Receiver dropped, the HTTP server has already exited");
+        }
+        let serve_task = self.serve_task.lock().await.take();
+        if let Some(serve_task) = serve_task {
+            drain_serve_task(self.kind(), serve_task).await;
         }
         info!("Shutdown {}", self.kind());
 
@@ -1785,7 +1695,7 @@ impl Server for HttpServer {
         let listening = serve.local_addr().context(InternalIoSnafu)?;
         info!("{} server is bound to {}", self.kind(), listening);
 
-        common_runtime::spawn_global(async move {
+        let serve_task = common_runtime::spawn_global(async move {
             if let Err(e) = serve
                 .with_graceful_shutdown(rx.map(drop))
                 .await
@@ -1794,6 +1704,7 @@ impl Server for HttpServer {
                 error!(e; "Failed to shutdown http server");
             }
         });
+        *self.serve_task.lock().await = Some(serve_task);
 
         self.bind_addr = Some(listening);
         Ok(())
@@ -1827,10 +1738,11 @@ mod test {
     use axum::routing::{get, post};
     use common_query::{Output, OutputData};
     use common_recordbatch::RecordBatches;
+    use common_time::IntervalMonthDayNano;
     use datafusion_expr::LogicalPlan;
     use datatypes::prelude::*;
     use datatypes::schema::{ColumnSchema, Schema};
-    use datatypes::vectors::{StringVector, UInt32Vector};
+    use datatypes::vectors::{IntervalMonthDayNanoVector, StringVector, UInt32Vector};
     use header::constants::GREPTIME_DB_HEADER_TIMEOUT;
     use query::parser::PromQuery;
     use query::query_engine::DescribeResult;
@@ -1937,6 +1849,36 @@ mod test {
         assert_eq!(
             response.json::<serde_json::Value>().await,
             serde_json::json!({"auth_required": false, "methods": []})
+        );
+    }
+
+    #[tokio::test]
+    async fn test_sql_response_names_host_only_after_auth() {
+        let (tx, _rx) = mpsc::channel(100);
+        let provider =
+            auth::static_user_provider_from_option("static_user_provider:cmd:user=password")
+                .unwrap();
+        let server = HttpServerBuilder::new(HttpOptions::default())
+            .with_sql_handler(Arc::new(DummyInstance { _tx: tx }))
+            .with_user_provider(Arc::new(provider))
+            .build();
+        let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
+        let host_header = &header::GREPTIME_DB_HEADER_HOSTNAME;
+
+        let response = client.post("/v1/sql").send().await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(!response.headers().contains_key(host_header));
+
+        // The missing `sql` parameter fails the request, and errors name the host too.
+        let response = client
+            .get("/v1/sql")
+            .header("Authorization", "Basic dXNlcjpwYXNzd29yZA==")
+            .send()
+            .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            response.headers().get(host_header).unwrap(),
+            hostname::get().unwrap().to_str().unwrap()
         );
     }
 
@@ -2667,6 +2609,63 @@ mod test {
     }
 
     #[tokio::test]
+    async fn test_shutdown_waits_for_in_flight_requests() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::sync::Notify;
+
+        use crate::server::Server;
+
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let router = {
+            let (entered, release) = (entered.clone(), release.clone());
+            Router::new().route(
+                "/status/hold",
+                get(move || async move {
+                    entered.notify_one();
+                    release.notified().await;
+                    "done"
+                }),
+            )
+        };
+        let mut server = HttpServerBuilder::new(HttpOptions::default())
+            .with_extra_router(router)
+            .build();
+        server.start("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let addr = server.bind_addr().unwrap();
+        let server = Arc::new(server);
+
+        let request = tokio::spawn(async move {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            stream
+                .write_all(
+                    b"GET /status/hold HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).await.unwrap();
+            response
+        });
+        entered.notified().await;
+
+        let shutdown = tokio::spawn({
+            let server = server.clone();
+            async move { server.shutdown().await }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !shutdown.is_finished(),
+            "shutdown returned while a request was in flight"
+        );
+
+        release.notify_one();
+        shutdown.await.unwrap().unwrap();
+        let response = request.await.unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    }
+
+    #[tokio::test]
     async fn test_schema_for_empty_response() {
         let column_schemas = vec![
             ColumnSchema::new("numbers", ConcreteDataType::uint32_datatype(), false),
@@ -2824,6 +2823,43 @@ mod test {
                 HttpResponse::Error(err) => unreachable!("{err:?}"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn test_interval_month_day_nano_to_json() {
+        let column_schemas = vec![ColumnSchema::new(
+            "i",
+            ConcreteDataType::interval_month_day_nano_datatype(),
+            true,
+        )];
+        let schema = Arc::new(Schema::new(column_schemas));
+        let columns: Vec<VectorRef> = vec![Arc::new(IntervalMonthDayNanoVector::from(vec![
+            Some(IntervalMonthDayNano::new(0, 1, 0).into()),
+            Some(IntervalMonthDayNano::new(1, 0, 0).into()),
+            Some(IntervalMonthDayNano::new(0, 0, 3_600_000_000_000).into()),
+            None,
+        ]))];
+        let recordbatch = RecordBatch::new(schema.clone(), columns).unwrap();
+        let recordbatches = RecordBatches::try_new(schema, vec![recordbatch]).unwrap();
+        let outputs = vec![Ok(Output::new_with_record_batches(recordbatches))];
+
+        let HttpResponse::GreptimedbV1(resp) = GreptimedbV1Response::from_output(outputs).await
+        else {
+            panic!("invalid format");
+        };
+        let GreptimeQueryOutput::Records(r) = &resp.output[0] else {
+            panic!("invalid output type");
+        };
+        let values: Vec<_> = r.rows.iter().map(|row| row[0].clone()).collect();
+        assert_eq!(
+            values,
+            vec![
+                serde_json::Value::from("P0Y0M1DT0H0M0S"),
+                serde_json::Value::from("P0Y1M0DT0H0M0S"),
+                serde_json::Value::from("P0Y0M0DT1H0M0S"),
+                serde_json::Value::Null,
+            ]
+        );
     }
 
     #[test]

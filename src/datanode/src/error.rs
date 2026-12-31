@@ -96,7 +96,7 @@ pub enum Error {
     StartServer {
         #[snafu(implicit)]
         location: Location,
-        source: servers::error::Error,
+        source: servers_api::error::Error,
     },
 
     #[snafu(display("Failed to parse address {}", addr))]
@@ -159,7 +159,7 @@ pub enum Error {
         #[snafu(implicit)]
         location: Location,
         #[snafu(source)]
-        source: servers::error::Error,
+        source: servers_api::error::Error,
     },
 
     #[snafu(display("Failed to shutdown instance"))]
@@ -479,9 +479,11 @@ impl ErrorExt for Error {
 
             AsyncTaskExecute { source, .. } => source.status_code(),
 
-            CreateDir { .. } | ShutdownInstance { .. } | DataFusion { .. } | RuntimeJoin { .. } => {
-                StatusCode::Internal
-            }
+            CreateDir { .. } | ShutdownInstance { .. } | RuntimeJoin { .. } => StatusCode::Internal,
+            DataFusion { error, .. } => common_query::error::datafusion_status_code::<Self>(
+                error,
+                Some(StatusCode::Internal),
+            ),
 
             RegionNotFound { .. } => StatusCode::RegionNotFound,
             RegionNotReady { .. } => StatusCode::RegionNotReady,
@@ -525,6 +527,9 @@ impl ErrorExt for Error {
         use Error::*;
 
         match self {
+            Self::DataFusion { error, .. } => {
+                common_query::error::datafusion_retry_hint::<Self>(error)
+            }
             Self::BatchWrite { source } => source.retry_hint(),
             RegionNotReady { .. } | RegionNotFound { .. } => RetryHint::RetryAfterRouteRefresh,
             RegionBusy { .. }
@@ -568,6 +573,20 @@ mod tests {
     use common_error::ext::RetryHint;
 
     use super::*;
+
+    #[test]
+    fn test_plan_rewrite_preserves_region_error() {
+        use datafusion::error::DataFusionError;
+        use snafu::IntoError;
+
+        let source = RegionNotFoundSnafu {
+            region_id: RegionId::new(1024, 1),
+        }
+        .build();
+        let err = DataFusionSnafu.into_error(DataFusionError::External(Box::new(source)));
+        assert_eq!(err.status_code(), StatusCode::RegionNotFound);
+        assert_eq!(err.retry_hint(), RetryHint::RetryAfterRouteRefresh);
+    }
 
     #[test]
     fn test_region_state_retry_hints() {

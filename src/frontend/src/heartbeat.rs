@@ -757,8 +757,9 @@ impl HeartbeatTask {
         self.supervisor.lock().await.is_some()
     }
 
-    #[cfg(test)]
-    pub(crate) fn is_shutdown(&self) -> bool {
+    /// Returns whether shutdown has been requested for the heartbeat task.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn is_shutdown(&self) -> bool {
         self.runner.cancellation.is_cancelled()
     }
 }

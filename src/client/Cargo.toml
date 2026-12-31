@@ -36,7 +36,6 @@ moka = { workspace = true, features = ["future"] }
 parking_lot.workspace = true
 prometheus.workspace = true
 prost.workspace = true
-query.workspace = true
 rand.workspace = true
 serde_json.workspace = true
 snafu.workspace = true

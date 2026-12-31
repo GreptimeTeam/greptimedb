@@ -23,7 +23,6 @@ use crate::heartbeat::handler::{HandlerContext, InstructionHandler};
 
 pub struct GetFileRefsHandler;
 
-#[async_trait::async_trait]
 impl InstructionHandler for GetFileRefsHandler {
     type Instruction = GetFileRefs;
 
@@ -71,7 +70,6 @@ impl InstructionHandler for GetFileRefsHandler {
 
 pub struct GetPackedFileRefsHandler;
 
-#[async_trait::async_trait]
 impl InstructionHandler for GetPackedFileRefsHandler {
     type Instruction = GetPackedFileRefs;
 

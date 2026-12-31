@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::error::Error;
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -24,10 +25,11 @@ use common_frontend::slow_query_event::{
     SLOW_QUERY_TABLE_NAME, SLOW_QUERY_TABLE_QUERY_COLUMN_NAME,
     SLOW_QUERY_TABLE_SCHEMA_NAME_COLUMN_NAME, SLOW_QUERY_TABLE_THRESHOLD_COLUMN_NAME,
 };
+use serde_json::{Value as JsonValue, json};
 use sqlx::mysql::{MySqlConnection, MySqlDatabaseError, MySqlPoolOptions};
-use sqlx::postgres::{PgDatabaseError, PgPoolOptions};
+use sqlx::postgres::{PgConnection, PgDatabaseError, PgPoolOptions};
 use sqlx::types::Decimal;
-use sqlx::{Connection, Executor, Row};
+use sqlx::{AssertSqlSafe, Connection, Executor, Row};
 use tests_integration::test_util::{
     StorageType, setup_mysql_server, setup_mysql_server_with_slow_query_threshold,
     setup_mysql_server_with_user_provider, setup_pg_server,
@@ -86,12 +88,14 @@ macro_rules! sql_tests {
                 test_postgres_datestyle,
                 test_postgres_intervalstyle,
                 test_postgres_parameter_inference,
+                test_postgres_prepare_stmt_insert_literal,
                 test_postgres_expression_depth,
                 test_postgres_regclass_bind_parameter,
                 test_postgres_uint64_parameter,
                 test_postgres_explain_bind_parameter,
                 test_postgres_array_types,
                 test_mysql_prepare_stmt_insert_timestamp,
+                test_mysql_prepare_stmt_insert_literal,
                 test_mysql_prepare_stmt_timezone,
                 test_mysql_federated_prepare_stmt,
                 test_mysql_prepare_tql_and_show,
@@ -1046,6 +1050,53 @@ pub async fn test_postgres_native_histogram(store_type: StorageType) {
     guard.remove_all().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn test_postgres_json2_escaped_keys() -> Result<(), Box<dyn Error>> {
+    let (mut guard, server) =
+        setup_pg_server(StorageType::File, "test_postgres_json2_escaped_keys").await;
+    let addr = server.bind_addr().ok_or("missing PostgreSQL address")?;
+    let mut conn = PgConnection::connect(&format!("postgres://{addr}/public")).await?;
+
+    let expected = json!({
+        "q\"uote": "value",
+        "a\\b": {"line\nbreak": [{"tab\tkey": "a\"b\\c", "ctrl\u{1}": true}]},
+        "\\u0061": 42,
+    });
+    conn.execute(
+        "CREATE TABLE t (ts TIMESTAMP TIME INDEX, attrs JSON2) WITH ('append_mode'='true')",
+    )
+    .await?;
+    let insert = format!("INSERT INTO t VALUES (1, '{expected}')");
+    conn.execute(AssertSqlSafe(insert)).await?;
+
+    // Select the whole column so the PostgreSQL encoder must escape the keys (#10110).
+    let select = "SELECT attrs FROM t";
+    for flushed in [false, true] {
+        if flushed {
+            conn.execute("ADMIN FLUSH_TABLE('t')").await?;
+        }
+
+        // SQLx sends raw SQL via Simple Query and prepared queries via Extended Query.
+        let text: JsonValue = conn
+            .fetch_one(select)
+            .await
+            .and_then(|row| row.try_get(0))
+            .map_err(|err| format!("simple query, flushed={flushed}: {err}"))?;
+        assert_eq!(text, expected, "simple query, flushed={flushed}");
+
+        let binary: JsonValue = sqlx::query_scalar(select)
+            .fetch_one(&mut conn)
+            .await
+            .map_err(|err| format!("extended query, flushed={flushed}: {err}"))?;
+        assert_eq!(binary, expected, "extended query, flushed={flushed}");
+    }
+
+    conn.close().await?;
+    server.shutdown().await?;
+    guard.remove_all().await;
+    Ok(())
+}
+
 pub async fn test_postgres_struct_types(store_type: StorageType) {
     let (mut guard, fe_pg_server) = setup_pg_server(store_type, "test_postgres_struct_types").await;
     let addr = fe_pg_server.bind_addr().unwrap().to_string();
@@ -1557,6 +1608,86 @@ pub async fn test_postgres_timezone(store_type: StorageType) {
     drop(client);
     rx.await.unwrap();
 
+    let _ = fe_pg_server.shutdown().await;
+    guard.remove_all().await;
+}
+
+/// Epoch millis a direct insert stores for the #3500 literal
+/// `'-202168-11-16 18:40:39.918853+0000'`.
+const PREPARED_INSERT_TS_MILLIS: i64 = -6441945398360082;
+// Cannot round-trip through Float64, which would change the stored key.
+const PREPARED_INSERT_LARGE_INT: i64 = (1 << 53) + 1;
+
+pub async fn test_postgres_prepare_stmt_insert_literal(store_type: StorageType) {
+    let (mut guard, fe_pg_server) =
+        setup_pg_server(store_type, "test_postgres_prepare_stmt_insert_literal").await;
+    let addr = fe_pg_server.bind_addr().unwrap().to_string();
+
+    let (client, connection) = tokio_postgres::connect(&format!("postgres://{addr}/public"), NoTls)
+        .await
+        .unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        connection.await.unwrap();
+        tx.send(()).unwrap();
+    });
+
+    let _ = client
+        .simple_query("create table demo(i bigint primary key, ts timestamp time index)")
+        .await
+        .unwrap();
+
+    // Prepared inserts must parse literals the same way a direct insert does,
+    // with or without bind parameters next to them.
+    let _ = client
+        .simple_query("insert into demo values(0, '-202168-11-16 18:40:39.918853+0000')")
+        .await
+        .unwrap();
+    let literal_only = client
+        .prepare("insert into demo values(1, '-202168-11-16 18:40:39.918853+0000')")
+        .await
+        .unwrap();
+    assert_eq!(client.execute(&literal_only, &[]).await.unwrap(), 1);
+    let mixed = client
+        .prepare("insert into demo values($1, '-202168-11-16 18:40:39.918853+0000')")
+        .await
+        .unwrap();
+    assert_eq!(client.execute(&mixed, &[&2i64]).await.unwrap(), 1);
+    let expression = client
+        .prepare_typed(
+            "insert into demo values(abs($1), '-202168-11-16 18:40:39.918853+0000')",
+            &[tokio_postgres::types::Type::INT8],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .execute(&expression, &[&PREPARED_INSERT_LARGE_INT])
+            .await
+            .unwrap(),
+        1
+    );
+
+    let rows = client
+        .query("select i, cast(ts as bigint) from demo order by i", &[])
+        .await
+        .unwrap();
+    let stored = rows
+        .iter()
+        .map(|row| (row.get::<_, i64>(0), row.get::<_, i64>(1)))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        stored,
+        vec![
+            (0, PREPARED_INSERT_TS_MILLIS),
+            (1, PREPARED_INSERT_TS_MILLIS),
+            (2, PREPARED_INSERT_TS_MILLIS),
+            (PREPARED_INSERT_LARGE_INT, PREPARED_INSERT_TS_MILLIS),
+        ]
+    );
+
+    drop(client);
+    rx.await.unwrap();
     let _ = fe_pg_server.shutdown().await;
     guard.remove_all().await;
 }
@@ -2537,6 +2668,72 @@ pub async fn test_mysql_prepare_stmt_insert_timestamp(store_type: StorageType) {
     guard.remove_all().await;
 }
 
+pub async fn test_mysql_prepare_stmt_insert_literal(store_type: StorageType) {
+    let (mut guard, server) =
+        setup_mysql_server(store_type, "test_mysql_prepare_stmt_insert_literal").await;
+    let addr = server.bind_addr().unwrap().to_string();
+
+    let pool = MySqlPoolOptions::new()
+        .max_connections(2)
+        .connect(&format!("mysql://{addr}/public"))
+        .await
+        .unwrap();
+
+    sqlx::query("create table demo(i bigint primary key, ts timestamp time index)")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Prepared inserts must parse literals the same way a direct insert does,
+    // with or without bind parameters next to them. `sqlx::query` prepares.
+    let unprepared = pool
+        .execute("insert into demo values(0, '-202168-11-16 18:40:39.918853+0000')")
+        .await
+        .unwrap();
+    assert_eq!(unprepared.rows_affected(), 1);
+    let literal_only =
+        sqlx::query("insert into demo values(1, '-202168-11-16 18:40:39.918853+0000')")
+            .execute(&pool)
+            .await
+            .unwrap();
+    assert_eq!(literal_only.rows_affected(), 1);
+    let mixed = sqlx::query("insert into demo values(?, '-202168-11-16 18:40:39.918853+0000')")
+        .bind(2i64)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(mixed.rows_affected(), 1);
+    let expression =
+        sqlx::query("insert into demo values(abs(?), '-202168-11-16 18:40:39.918853+0000')")
+            .bind(PREPARED_INSERT_LARGE_INT)
+            .execute(&pool)
+            .await
+            .unwrap();
+    assert_eq!(expression.rows_affected(), 1);
+
+    // Year -202168 cannot be encoded as a MySQL DATETIME, so read epoch millis.
+    let rows = sqlx::query("select i, cast(ts as bigint) as ts_millis from demo order by i")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    let stored = rows
+        .iter()
+        .map(|row| (row.get::<i64, _>("i"), row.get::<i64, _>("ts_millis")))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        stored,
+        vec![
+            (0, PREPARED_INSERT_TS_MILLIS),
+            (1, PREPARED_INSERT_TS_MILLIS),
+            (2, PREPARED_INSERT_TS_MILLIS),
+            (PREPARED_INSERT_LARGE_INT, PREPARED_INSERT_TS_MILLIS),
+        ]
+    );
+
+    let _ = server.shutdown().await;
+    guard.remove_all().await;
+}
+
 pub async fn test_mysql_prepare_stmt_timezone(store_type: StorageType) {
     let (mut guard, server) =
         setup_mysql_server(store_type, "test_mysql_prepare_stmt_timezone").await;
@@ -2817,8 +3014,8 @@ pub async fn test_declare_fetch_close_cursor(store_type: StorageType) {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_sql_batcher_alignment() {
     use common_telemetry::{dump_metrics, info, init_default_ut_logging};
-    use frontend::server::Services;
     use frontend::service_config::BatcherOptions;
+    use frontend_server::FrontendServerBuilder;
     use servers::batcher::BatchingProtocol;
     use servers::mysql::server::MYSQL_SERVER;
     use tests_integration::standalone::GreptimeDbStandaloneBuilder;
@@ -2856,9 +3053,10 @@ async fn test_sql_batcher_alignment() {
         opts.grpc.bind_addr = "127.0.0.1:0".into();
         opts.mysql.addr = "127.0.0.1:0".into();
         opts.postgres.addr = "127.0.0.1:0".into();
-        let mut servers = Services::new(opts, instance.fe_instance().clone(), Default::default())
-            .build()
-            .unwrap();
+        let mut servers =
+            FrontendServerBuilder::new(opts, instance.fe_instance().clone(), Default::default())
+                .build()
+                .unwrap();
         servers.start_all().await.unwrap();
         let mysql_url = format!("mysql://{}/public", servers.addr(MYSQL_SERVER).unwrap());
         let mut mysql = MySqlConnection::connect(&mysql_url).await.unwrap();
@@ -3001,8 +3199,8 @@ async fn test_sql_batcher_alignment() {
 async fn test_postgres_copy_in_with_batching() {
     use bytes::Bytes;
     use common_telemetry::{dump_metrics, init_default_ut_logging};
-    use frontend::server::Services;
     use frontend::service_config::BatcherOptions;
+    use frontend_server::FrontendServerBuilder;
     use futures::SinkExt;
     use servers::batcher::BatchingProtocol;
     use tests_integration::standalone::GreptimeDbStandaloneBuilder;
@@ -3049,9 +3247,10 @@ async fn test_postgres_copy_in_with_batching() {
         opts.http.addr = "127.0.0.1:0".into();
         opts.grpc.bind_addr = "127.0.0.1:0".into();
         opts.postgres.addr = "127.0.0.1:0".into();
-        let mut servers = Services::new(opts, instance.fe_instance().clone(), Default::default())
-            .build()
-            .unwrap();
+        let mut servers =
+            FrontendServerBuilder::new(opts, instance.fe_instance().clone(), Default::default())
+                .build()
+                .unwrap();
         servers.start_all().await.unwrap();
         let (pg, connection) = tokio_postgres::connect(
             &format!(
@@ -3106,7 +3305,7 @@ async fn test_postgres_copy_in_with_batching() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_create_partitioned_on_value_column_rejected() {
     use common_telemetry::init_default_ut_logging;
-    use frontend::server::Services;
+    use frontend_server::FrontendServerBuilder;
     use tests_integration::standalone::GreptimeDbStandaloneBuilder;
 
     init_default_ut_logging();
@@ -3118,9 +3317,10 @@ async fn test_create_partitioned_on_value_column_rejected() {
     opts.grpc.bind_addr = "127.0.0.1:0".into();
     opts.mysql.addr = "127.0.0.1:0".into();
     opts.postgres.addr = "127.0.0.1:0".into();
-    let mut servers = Services::new(opts, instance.fe_instance().clone(), Default::default())
-        .build()
-        .unwrap();
+    let mut servers =
+        FrontendServerBuilder::new(opts, instance.fe_instance().clone(), Default::default())
+            .build()
+            .unwrap();
     servers.start_all().await.unwrap();
     let (pg, connection) = tokio_postgres::connect(
         &format!(

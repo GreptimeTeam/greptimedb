@@ -21,10 +21,10 @@ use axum::http::StatusCode as HttpStatusCode;
 use axum::{Extension, Json};
 use common_error::ext::ErrorExt;
 use serde::{Deserialize, Serialize};
+use servers_api::error::{self, Result};
 use session::context::{Channel, QueryContext};
 use snafu::ResultExt;
 
-use crate::error::{self, Result};
 use crate::opentsdb::codec::DataPoint;
 use crate::query_handler::OpentsdbProtocolHandlerRef;
 

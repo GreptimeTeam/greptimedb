@@ -20,14 +20,17 @@ use common_base::Plugins;
 use common_telemetry::info;
 use common_version::{short_version, verbose_version};
 use datanode::datanode::DatanodeBuilder;
-use datanode::service::DatanodeServiceBuilder;
+use datanode_server::DatanodeServerBuilder;
 use meta_client::MetaClientType;
 use snafu::{OptionExt, ResultExt};
 use tracing_appender::non_blocking::WorkerGuard;
 
 use crate::datanode::{APP_NAME, DatanodeOptions, Instance};
 use crate::error::{MetaClientInitSnafu, MissingConfigSnafu, Result, StartDatanodeSnafu};
-use crate::{create_resource_limit_metrics, log_versions, maybe_activate_heap_profile};
+use crate::{
+    create_resource_limit_metrics, log_versions, maybe_activate_heap_profile,
+    maybe_enable_jemalloc_background_threads,
+};
 
 /// Builder for Datanode instance.
 pub struct InstanceBuilder {
@@ -74,6 +77,7 @@ impl InstanceBuilder {
 
         crate::options::flush_deferred_config_diagnostics();
         log_versions(verbose_version(), short_version(), APP_NAME);
+        maybe_enable_jemalloc_background_threads();
         maybe_activate_heap_profile(&dn_opts.memory);
         create_resource_limit_metrics(APP_NAME);
 
@@ -134,7 +138,7 @@ impl InstanceBuilder {
             .await
             .context(StartDatanodeSnafu)?;
 
-        let services = DatanodeServiceBuilder::new(&self.opts.component)
+        let services = DatanodeServerBuilder::new(&self.opts.component)
             .with_default_grpc_server(&datanode.region_server())
             .enable_http_service()
             .build()

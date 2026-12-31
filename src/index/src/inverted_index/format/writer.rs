@@ -28,7 +28,7 @@ pub use crate::inverted_index::format::writer::blob::InvertedIndexBlobWriter;
 pub type ValueStream = Box<dyn Stream<Item = Result<(Bytes, Bitmap)>> + Send + Unpin>;
 
 /// Trait for writing inverted index data to underlying storage.
-#[mockall::automock]
+#[cfg_attr(test, mockall::automock)]
 #[async_trait]
 pub trait InvertedIndexWriter: Send {
     /// Adds entries to an index.

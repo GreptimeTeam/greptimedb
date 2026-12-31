@@ -43,7 +43,8 @@ struct ProcedureStateJson {
     name = ProcedureStateFunction,
     display_name = procedure_state,
     sig_fn = signature,
-    ret = string
+    ret = string,
+    preserve_error
 )]
 pub(crate) async fn procedure_state(
     procedure_service_handler: &ProcedureServiceHandlerRef,
@@ -108,15 +109,112 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use api::v1::meta::ReconcileRequest;
     use arrow::array::StringArray;
     use arrow::datatypes::{DataType, Field};
+    use async_trait::async_trait;
+    use common_error::ext::{BoxedError, ErrorExt};
+    use common_error::mock::MockError;
+    use common_error::status_code::StatusCode;
+    use common_meta::rpc::procedure::{
+        GcRegionsRequest, GcResponse, GcTableRequest, ManageRegionFollowerRequest,
+        MigrateRegionRequest,
+    };
+    use common_query::error::ProcedureServiceSnafu;
+    use datafusion_common::DataFusionError;
     use datafusion_expr::ColumnarValue;
     use datafusion_expr::type_coercion::functions::fields_with_udf;
+    use snafu::ResultExt;
+    use table::table_name::TableName;
 
     use super::*;
     use crate::function::FunctionContext;
     use crate::function_factory::ScalarFunctionFactory;
+    use crate::handlers::ProcedureServiceHandler;
     use crate::state::FunctionState;
+
+    struct MissingProcedureHandler;
+
+    #[async_trait]
+    impl ProcedureServiceHandler for MissingProcedureHandler {
+        async fn query_procedure_state(&self, _: &str) -> Result<ProcedureStateResponse> {
+            Err(BoxedError::new(MockError::new(
+                StatusCode::ResourceNotFound,
+            )))
+            .context(ProcedureServiceSnafu)
+        }
+
+        async fn purge_table(&self, _: QueryContextRef, _: TableName) -> Result<()> {
+            unreachable!()
+        }
+
+        async fn migrate_region(
+            &self,
+            _: QueryContextRef,
+            _: MigrateRegionRequest,
+        ) -> Result<Option<String>> {
+            unreachable!()
+        }
+
+        async fn reconcile(&self, _: ReconcileRequest) -> Result<Option<String>> {
+            unreachable!()
+        }
+
+        async fn manage_region_follower(
+            &self,
+            _: QueryContextRef,
+            _: ManageRegionFollowerRequest,
+        ) -> Result<()> {
+            unreachable!()
+        }
+
+        async fn gc_regions(&self, _: QueryContextRef, _: GcRegionsRequest) -> Result<GcResponse> {
+            unreachable!()
+        }
+
+        async fn gc_table(&self, _: QueryContextRef, _: GcTableRequest) -> Result<GcResponse> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_procedure_state_preserves_error_status_code() {
+        let context = FunctionContext {
+            state: Arc::new(FunctionState {
+                procedure_service_handler: Some(Arc::new(MissingProcedureHandler)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let factory: ScalarFunctionFactory = ProcedureStateFunction::factory().into();
+        let function = factory.provide(context);
+        let f = function.as_async().unwrap();
+
+        for (args, arg_fields, expected) in [
+            (
+                vec![ColumnarValue::Array(Arc::new(StringArray::from(vec![
+                    "missing-pid",
+                ])))],
+                vec![Arc::new(Field::new("pid", DataType::Utf8, false))],
+                StatusCode::ResourceNotFound,
+            ),
+            (vec![], vec![], StatusCode::InvalidArguments),
+        ] {
+            let args = datafusion_expr::ScalarFunctionArgs {
+                args,
+                arg_fields,
+                return_field: Arc::new(Field::new("result", DataType::Utf8, true)),
+                number_rows: 1,
+                config_options: Arc::new(datafusion_common::config::ConfigOptions::default()),
+            };
+            let err = f.invoke_async_with_args(args).await.unwrap_err();
+            let DataFusionError::External(ext) = err else {
+                panic!("expected external error, got {err:?}");
+            };
+            let error = ext.downcast_ref::<BoxedError>().unwrap();
+            assert_eq!(error.status_code(), expected);
+        }
+    }
 
     #[test]
     fn test_procedure_state_misc() {

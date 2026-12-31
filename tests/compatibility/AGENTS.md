@@ -57,6 +57,8 @@ This file is intended for AI agents editing compat cases or the compat runner. F
   output is not compared to any file.
 - `verify.sql` runs on the **new (to)** binary. Output is compared against
   `verify.result`.
+- An optional `return.sql` runs on the **from** binary again, with the
+  old-stage overlay, after a passing verify phase, against `return.result`.
 - Overlays apply only to old-stage datanodes and survive old-stage setup
   restarts; the current stage uses a clean configuration.
 - The baseline profile runs first. Cases with semantically equivalent datanode

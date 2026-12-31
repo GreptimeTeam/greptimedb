@@ -56,6 +56,10 @@ pub const RELATIONAL_ENGINE_NAME: &str = "relational";
 /// ```
 pub const PHYSICAL_TABLE_METADATA_KEY: &str = "physical_metric_table";
 
+/// Internal CREATE request marker for KLL on newly generated metric identity columns.
+/// Not a table option. The metric engine consumes it before creating the data region.
+pub const METRIC_INTERNAL_KLL_KEY: &str = "__metric_internal_kll";
+
 /// Metadata key present in the `CREATE TABLE ... WITH ()` clause. This key is
 /// used to identify a logical table and associate it with a corresponding physical
 /// table . E.g.:
@@ -78,6 +82,9 @@ pub const ALTER_PHYSICAL_EXTENSION_KEY: &str = "ALTER_PHYSICAL";
 /// HashMap key to be used in the region server's extension response.
 /// Represent the column metadata of a table.
 pub const TABLE_COLUMN_METADATA_EXTENSION_KEY: &str = "TABLE_COLUMN_METADATA";
+
+/// Indicates that the datanode honors an explicit primary key in SyncColumns.
+pub const SYNC_COLUMNS_PRIMARY_KEY_EXTENSION_KEY: &str = "SYNC_COLUMNS_PRIMARY_KEY";
 
 /// HashMap key to be used in the region server's extension response.
 /// Represent the manifest info of a region.
@@ -154,3 +161,7 @@ pub fn is_metric_engine_option_key(key: &str) -> bool {
     ]
     .contains(&key)
 }
+
+/// Advertised in ListMetadata replies and set on logical CREATE requests whose
+/// column IDs belong to the shared physical table.
+pub const METRIC_ASSIGNED_COLUMN_IDS_KEY: &str = "greptime:metric_column_ids";

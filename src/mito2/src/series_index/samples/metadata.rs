@@ -17,11 +17,12 @@
 use crate::error::Result;
 use crate::series_index::samples::codec::{self, Cursor, put_u32, put_u64};
 use crate::series_index::samples::{
-    FLOAT64_ENCODING, Manifest, MetricSeriesId, SHUFFLED_FLOAT64_ENCODING, ValueColumn, histogram,
-    invalid, require, unsupported, valid_rows,
+    DECIMAL_FLOAT64_ENCODING, FLOAT64_ENCODING, GRID_TIME_ENCODING, Manifest, MetricSeriesId,
+    SHUFFLED_FLOAT64_ENCODING, ValueColumn, histogram, invalid, is_dense_float, require,
+    unsupported, valid_rows,
 };
 
-pub(super) const HEADER_SIZE: u64 = 16;
+pub(crate) const HEADER_SIZE: u64 = 16;
 /// Limit a single directory fetch even for a malformed footer.
 pub(super) const MAX_GROUPS: usize = (8 * 1024 * 1024) / GROUP_BYTES;
 pub(super) const PAGE_LIMIT: usize = 65536;
@@ -133,7 +134,10 @@ pub(super) fn pack_chunk_tail(
         "sample encoded payload exceeds limit",
     )?;
     let mut compression = 0;
-    if decoded > SMALL_CHUNK_BYTES {
+    // One Zstd frame would make a reader decompress every run to decode one.
+    if decoded > SMALL_CHUNK_BYTES
+        && !matches!(encoding, DECIMAL_FLOAT64_ENCODING | GRID_TIME_ENCODING)
+    {
         compressed.clear();
         compressed.reserve(zstd::zstd_safe::compress_bound(decoded));
         compressor
@@ -253,7 +257,7 @@ impl PageReference {
         Ok(reference)
     }
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Column {
     pub role: u32,
     pub id: u32,
@@ -320,13 +324,15 @@ pub(super) struct Areas {
     pub payload_start: u64,
     /// End of the column payload area and start of the key area.
     pub payload_end: u64,
+    /// Start of the shared timestamps, which end the payload area. `None` when unknown.
+    pub shared_start: Option<u64>,
     /// The key area every block descriptor references.
     pub keys: KeyArea,
     /// Start of the metadata area, which is the end of the key area.
     pub metadata_start: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Block {
     /// Coarse `(table_id, tsid)` prefix decoded from the block's exact key.
     ///
@@ -390,7 +396,7 @@ impl BlockOrder {
             "sample key references compared across groups",
         )?;
         require(self.id <= next.id, "unordered sample series keys")?;
-        if next.key == self.key {
+        if next.key == self.key && next.id == self.id {
             self.continues(next, adjacent)?;
         } else {
             // A different series must place its one key copy after the previous series' copy.
@@ -428,6 +434,25 @@ impl BlockOrder {
 }
 
 impl Block {
+    /// A placeholder that a reader overwrites block by block.
+    pub(super) fn empty() -> Self {
+        Self {
+            id: MetricSeriesId {
+                table_id: 0,
+                tsid: 0,
+            },
+            key: KeyRef {
+                offset: 0,
+                length: 0,
+            },
+            min: 0,
+            max: 0,
+            ordinal: 0,
+            rows: 0,
+            columns: Vec::new(),
+        }
+    }
+
     /// Finds a value column using the projection's position in the validated manifest.
     pub(super) fn field_column(
         &self,
@@ -472,6 +497,26 @@ impl Block {
             .precedes(&self.order(PAGE_SCOPE), adjacent)
     }
 
+    /// Whether the timestamps are in the shared area behind the blocks of the group, and not in
+    /// front of the other columns.
+    pub(crate) fn shares_time(&self) -> bool {
+        matches!(&self.columns[..], [time, next, ..] if time.payload.offset > next.payload.offset)
+    }
+
+    /// Checks that the block's own payloads follow `start` in column order and returns their end.
+    /// Shared timestamps have to lie between them and `end`.
+    pub(crate) fn validate_payloads(&self, mut start: u64, end: u64) -> Result<u64> {
+        let shared = usize::from(self.shares_time());
+        for column in &self.columns[shared..] {
+            column.payload.validate(start, end, false)?;
+            start = column.payload.end()?;
+        }
+        for column in &self.columns[..shared] {
+            column.payload.validate(start, end, false)?;
+        }
+        Ok(start)
+    }
+
     /// The coarse bounds used for pruning. Exact ownership lives in `key`.
     pub fn bounds(&self) -> Bounds {
         Bounds {
@@ -481,10 +526,12 @@ impl Block {
             max: self.max,
         }
     }
-    pub fn encode(&self, out: &mut Vec<u8>) {
+    fn encode(&self, out: &mut Vec<u8>, by_id: bool) {
         put_u32(out, self.id.table_id);
         put_u64(out, self.id.tsid);
-        self.key.encode(out);
+        if !by_id {
+            self.key.encode(out);
+        }
         put_u64(out, self.min as u64);
         put_u64(out, self.max as u64);
         put_u64(out, self.ordinal);
@@ -511,8 +558,17 @@ impl Block {
         // descriptor never grows with the key and a request that prunes this block never
         // reads it; the reader validates the reference and its `(table_id, tsid)` prefix
         // when it fetches the key for a block it actually selects.
-        let key = KeyRef::decode(c)?;
-        key.validate(areas.keys)?;
+        let key = if manifest.schema.layout.by_id() {
+            require(areas.keys.start == areas.keys.end, "unexpected sample keys")?;
+            KeyRef {
+                offset: 0,
+                length: 0,
+            }
+        } else {
+            let key = KeyRef::decode(c)?;
+            key.validate(areas.keys)?;
+            key
+        };
         let min = c.u64()? as i64;
         let max = c.u64()? as i64;
         let ordinal = c.u64()?;
@@ -534,7 +590,8 @@ impl Block {
             let payload = PayloadReference::decode(c)?;
             let nulls = c.u32()?;
             let known_encoding = payload.encoding <= histogram::ENCODING
-                || payload.encoding == SHUFFLED_FLOAT64_ENCODING;
+                || is_dense_float(payload.encoding)
+                || payload.encoding == GRID_TIME_ENCODING;
             if index < 3 {
                 require(
                     role == index as u32 + 1
@@ -564,29 +621,28 @@ impl Block {
                     let field_encoding = manifest.schema.fields[position].encoding()?;
                     require(
                         payload.encoding == field_encoding
-                            || (payload.encoding == SHUFFLED_FLOAT64_ENCODING
+                            || (is_dense_float(payload.encoding)
                                 && field_encoding == FLOAT64_ENCODING
                                 && nulls == 0
-                                && payload.decoded == rows * 8),
+                                && (payload.encoding != SHUFFLED_FLOAT64_ENCODING
+                                    || payload.decoded == rows * 8)),
                         "sample field codec does not match its field type, null count, or length",
                     )?;
                 }
             }
             if known_encoding {
                 let valid = match role {
-                    1 => matches!(payload.encoding, 1 | 2),
+                    1 => matches!(payload.encoding, 1 | 2 | GRID_TIME_ENCODING),
                     2 => matches!(payload.encoding, 3 | 4),
                     3 => matches!(payload.encoding, 6 | 7),
-                    4 => matches!(
-                        payload.encoding,
-                        FLOAT64_ENCODING | histogram::ENCODING | SHUFFLED_FLOAT64_ENCODING
-                    ),
+                    4 => {
+                        matches!(payload.encoding, FLOAT64_ENCODING | histogram::ENCODING)
+                            || is_dense_float(payload.encoding)
+                    }
                     _ => false,
                 };
                 require(valid, "sample codec role mismatch")?;
             }
-            payload.validate(*previous_end, areas.payload_end, false)?;
-            *previous_end = payload.end()?;
             columns.push(Column {
                 role,
                 id: column_id,
@@ -594,7 +650,7 @@ impl Block {
                 nulls,
             });
         }
-        Ok(Self {
+        let block = Self {
             id,
             key,
             min,
@@ -602,7 +658,9 @@ impl Block {
             ordinal,
             rows,
             columns,
-        })
+        };
+        *previous_end = block.validate_payloads(*previous_end, areas.payload_end)?;
+        Ok(block)
     }
 }
 #[derive(Debug)]
@@ -643,18 +701,18 @@ impl Page {
     #[cfg(test)]
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        self.encode_into(&mut out);
+        self.encode_into(&mut out, false);
         out
     }
 
-    pub(super) fn encode_into(&self, out: &mut Vec<u8>) {
+    pub(super) fn encode_into(&self, out: &mut Vec<u8>, by_id: bool) {
         out.clear();
         match self {
             Self::Leaf(v) => {
                 put_u32(out, 0);
                 put_u64(out, v.len() as u64);
                 for block in v {
-                    block.encode(out);
+                    block.encode(out, by_id);
                 }
             }
             Self::Internal(v) => {
@@ -686,7 +744,13 @@ impl Page {
         let page = match (kind, depth) {
             (0, 1) => {
                 require(
-                    count <= c.remaining() / MIN_BLOCK_BYTES,
+                    count
+                        <= c.remaining()
+                            / if manifest.schema.layout.by_id() {
+                                MIN_BLOCK_BYTES - 12
+                            } else {
+                                MIN_BLOCK_BYTES
+                            },
                     "sample block count exceeds page",
                 )?;
                 let mut blocks: Vec<Block> = Vec::with_capacity(count);
@@ -698,6 +762,22 @@ impl Page {
                     }
                     blocks.push(block);
                 }
+                // A query may select a block without the blocks its timestamps would overlap.
+                let shared_start = areas.shared_start.unwrap_or(end);
+                let valid_time = |block: &Block| {
+                    let time = &block.columns[0].payload;
+                    if block.shares_time() {
+                        time.offset >= shared_start
+                    } else {
+                        areas.shared_start.is_none()
+                            || time.offset + u64::from(time.stored)
+                                == block.columns[1].payload.offset
+                    }
+                };
+                require(
+                    end <= shared_start && blocks.iter().all(valid_time),
+                    "sample timestamps overlap other columns",
+                )?;
                 Self::Leaf(blocks)
             }
             (1, 2) => {
@@ -748,6 +828,9 @@ pub(crate) struct Group {
     pub payload_end: u64,
     pub key_end: u64,
     pub logical_key_end: u64,
+    /// Bytes of shared timestamps before `payload_end`. Zero if there are none, and in files
+    /// that do not record it.
+    pub shared_bytes: u32,
 }
 impl Group {
     pub fn keys(&self) -> KeyArea {
@@ -762,6 +845,8 @@ impl Group {
         Areas {
             payload_start: self.start,
             payload_end: self.payload_end,
+            shared_start: (self.shared_bytes > 0)
+                .then(|| self.payload_end - u64::from(self.shared_bytes)),
             keys: self.keys(),
             metadata_start: self.key_end,
         }
@@ -769,6 +854,9 @@ impl Group {
 
     fn encode(&self, out: &mut Vec<u8>) {
         self.root.encode(out);
+        // The reserved field of the root reference.
+        let reserved = out.len() - 4;
+        out[reserved..].copy_from_slice(&self.shared_bytes.to_le_bytes());
         put_u32(out, self.depth);
         for value in [
             self.payload_end,
@@ -880,7 +968,7 @@ fn decode_group(entry: &[u8; GROUP_BYTES], start: u64, end: u64) -> Result<Group
         },
     };
     root.bounds.validate()?;
-    require(u32_at(60) == 0, "nonzero sample payload reserved field")?;
+    let shared_bytes = u32_at(60);
     if root.payload.encoding != 1 || root.payload.compression > 1 {
         return Err(unsupported("samples metadata codec"));
     }
@@ -896,8 +984,9 @@ fn decode_group(entry: &[u8; GROUP_BYTES], start: u64, end: u64) -> Result<Group
             && rows >= blocks
             && blocks > 0
             && start < payload_end
-            && payload_end < key_end
-            && payload_end < logical_key_end
+            && u64::from(shared_bytes) < payload_end - start
+            && ((payload_end < key_end && payload_end < logical_key_end)
+                || (payload_end == key_end && payload_end == logical_key_end))
             && next <= end,
         "invalid sample group boundaries",
     )?;
@@ -911,10 +1000,13 @@ fn decode_group(entry: &[u8; GROUP_BYTES], start: u64, end: u64) -> Result<Group
         payload_end,
         key_end,
         logical_key_end,
+        shared_bytes,
     })
 }
 
-pub(super) struct PartTailIndex {
+/// The immutable part directory of one samples part, retained as its raw tail bytes.
+#[derive(Debug, Clone)]
+pub(crate) struct PartTailIndex {
     bytes: bytes::Bytes,
     end: u64,
 }
@@ -954,6 +1046,46 @@ impl PartTailIndex {
             .ok_or_else(|| invalid("sample group offset overflow"))
     }
 
+    /// Byte where one group starts, which is where the previous group's metadata ends.
+    fn group_start(entries: &[[u8; GROUP_BYTES]], index: usize) -> Result<u64> {
+        match index.checked_sub(1) {
+            None => Ok(HEADER_SIZE),
+            Some(previous) => Self::group_end(&entries[previous]),
+        }
+    }
+
+    /// Decodes the groups holding the bytes at or after `position`, in order.
+    ///
+    /// The first group is located by binary search over the fixed-width entries, so a
+    /// read that covers one group decodes that group only, and a position past the last
+    /// group decodes nothing without searching. Group offsets are checked, so a corrupt
+    /// entry is an error.
+    pub(crate) fn groups_from(
+        &self,
+        position: u64,
+    ) -> Result<impl Iterator<Item = Result<Group>> + '_> {
+        let (entries, _) = self.bytes.as_chunks::<GROUP_BYTES>();
+        let first = if position >= self.end {
+            entries.len()
+        } else {
+            // The first group whose metadata page ends after `position` holds it.
+            let (mut low, mut high) = (0, entries.len());
+            while low < high {
+                let middle = (low + high) / 2;
+                if Self::group_end(&entries[middle])? > position {
+                    high = middle;
+                } else {
+                    low = middle + 1;
+                }
+            }
+            low
+        };
+        Ok((first..entries.len()).map(move |index| {
+            let start = Self::group_start(entries, index)?;
+            decode_group(&entries[index], start, self.end)
+        }))
+    }
+
     pub(super) fn point(&self, id: MetricSeriesId) -> Result<Vec<Group>> {
         let (entries, _) = self.bytes.as_chunks::<GROUP_BYTES>();
         let start = entries.partition_point(|entry| Self::id(entry, 12) < id);
@@ -961,12 +1093,11 @@ impl PartTailIndex {
         require(start <= end, "unordered sample groups")?;
         (start..end)
             .map(|index| {
-                let offset = if index == 0 {
-                    HEADER_SIZE
-                } else {
-                    Self::group_end(&entries[index - 1])?
-                };
-                decode_group(&entries[index], offset, self.end)
+                decode_group(
+                    &entries[index],
+                    Self::group_start(entries, index)?,
+                    self.end,
+                )
             })
             .collect()
     }

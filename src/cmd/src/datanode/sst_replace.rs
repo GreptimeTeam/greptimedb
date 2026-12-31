@@ -292,7 +292,7 @@ impl SstReplaceCommand {
             })?;
 
         let edit = RegionEdit {
-            files_to_add: vec![new_file],
+            files_to_add: vec![new_file.into()],
             files_to_remove: vec![old_file.as_ref().clone()],
             ..Default::default()
         };

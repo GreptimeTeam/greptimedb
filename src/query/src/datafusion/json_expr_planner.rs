@@ -28,7 +28,9 @@ use datafusion_expr::planner::{
     RawWindowExpr,
 };
 use datafusion_expr::type_coercion::functions::{UDFCoercionExt, fields_with_udf};
-use datafusion_expr::{Expr, ExprSchemable, GetFieldAccess, Operator, WindowFunctionDefinition};
+use datafusion_expr::{
+    Expr, ExprSchemable, GetFieldAccess, Operator, WindowFunctionDefinition, try_cast,
+};
 use datatypes::extension::json::{
     Json2ExtensionType, is_any_json_extension_type, is_json2_extension_type,
     parse_legacy_json2_settings,
@@ -188,7 +190,14 @@ impl ExprPlanner for JsonExprPlanner {
                 apply_json_type_hint(&field, &path, &mut expr.args)?;
             }
         }
-        push_function_arg_types(expr.func.as_ref(), &mut expr.args)?;
+        // Object keys require the actual JSON value. Stringifying a subtree would
+        // make a string containing "{}" indistinguishable from an empty object.
+        if expr.func.name() == "json_object_keys"
+            && let [arg] = expr.args.as_mut_slice()
+        {
+            push_json_get_type_arg(arg, &DataType::Binary)?;
+        }
+        push_function_arg_types(expr.func.as_ref(), &mut expr.args, schema)?;
         Ok(PlannerResult::Original(expr))
     }
 
@@ -197,7 +206,7 @@ impl ExprPlanner for JsonExprPlanner {
         &self,
         mut expr: RawAggregateExpr,
     ) -> Result<PlannerResult<RawAggregateExpr>> {
-        push_function_arg_types(expr.func.as_ref(), &mut expr.args)?;
+        push_function_arg_types(expr.func.as_ref(), &mut expr.args, DFSchema::empty_ref())?;
         Ok(PlannerResult::Original(expr))
     }
 
@@ -205,10 +214,10 @@ impl ExprPlanner for JsonExprPlanner {
     fn plan_window(&self, mut expr: RawWindowExpr) -> Result<PlannerResult<RawWindowExpr>> {
         match &expr.func_def {
             WindowFunctionDefinition::AggregateUDF(func) => {
-                push_function_arg_types(func.as_ref(), &mut expr.args)?;
+                push_function_arg_types(func.as_ref(), &mut expr.args, DFSchema::empty_ref())?;
             }
             WindowFunctionDefinition::WindowUDF(func) => {
-                push_function_arg_types(func.as_ref(), &mut expr.args)?;
+                push_function_arg_types(func.as_ref(), &mut expr.args, DFSchema::empty_ref())?;
             }
         }
         Ok(PlannerResult::Original(expr))
@@ -272,7 +281,7 @@ fn json_type_hint(field: &Field, path: &[String]) -> Result<Option<JsonNativeTyp
             .type_hints()
             .iter()
             .find(|hint| hint.path == path)
-            .map(|hint| JsonNativeType::from(&hint.data_type))
+            .map(|hint| hint.native_type())
     }))
 }
 
@@ -299,12 +308,10 @@ enum JsonGetTypeResolution {
 /// Variant-like data type and Variant-aware functions instead. Maybe we can wait for
 /// https://github.com/apache/datafusion/issues/16116
 ///
-/// This helper uses the function's coercion rules to select a supported output type, then appends
-/// a typed NULL argument to each relevant `json_get`. The typed argument makes `json_get` project
-/// compatible JSON values to that type and return NULL for incompatible values. Functions that
-/// accept json_get's default `Utf8View` output keep the two-argument form so later rewrites can
-/// still push down an outer cast.
-fn push_function_arg_types<F>(func: &F, args: &mut [Expr]) -> Result<()>
+/// Use the function's coercion rules to select a type. For native JSON projections, a typed
+/// NULL argument makes `json_get` return NULL for incompatible values. Keep the two-argument
+/// form for strings and cast its text output with `TRY_CAST` for decimals.
+fn push_function_arg_types<F>(func: &F, args: &mut [Expr], schema: &DFSchema) -> Result<()>
 where
     F: UDFCoercionExt,
 {
@@ -312,7 +319,10 @@ where
         return Ok(());
     }
 
-    let fields = args.iter().map(function_arg_field).collect::<Vec<_>>();
+    let fields = args
+        .iter()
+        .map(|arg| function_arg_field(arg, schema))
+        .collect::<Vec<_>>();
     match infer_json_get_types(func, args, &fields) {
         JsonGetTypeResolution::Fallback => {
             let Some(data_type) = fallback_json_get_type(func, args, &fields) else {
@@ -326,7 +336,14 @@ where
         }
         JsonGetTypeResolution::Typed(types) => {
             for (index, data_type) in types {
-                let _ = push_json_get_type_arg(&mut args[index], &data_type)?;
+                let arg = &mut args[index];
+                if data_type.is_decimal() {
+                    // JSON2 has no native Decimal projection. Parse the text directly to avoid
+                    // rounding through Float64 and keep incompatible values nullable.
+                    *arg = try_cast(std::mem::take(arg), data_type);
+                } else {
+                    let _ = push_json_get_type_arg(arg, &data_type)?;
+                }
             }
         }
     }
@@ -337,10 +354,9 @@ fn infer_json_get_types<F>(func: &F, args: &[Expr], fields: &[Arc<Field>]) -> Js
 where
     F: UDFCoercionExt,
 {
-    // Only untyped json_get arguments use Null placeholders; preserve every other known argument
-    // type. fields_with_udf performs contextual coercion rather than reverse inference from a
-    // signature alone. Numeric signatures may preserve all-Null inputs, while Comparable
-    // signatures may default them to Utf8. For example, retaining the Float64 peer in
+    // Preserve known argument types because fields_with_udf performs contextual coercion.
+    // Numeric signatures may preserve all-Null inputs, while Comparable signatures may default
+    // them to Utf8. For example, retaining the Float64 peer in
     // coalesce(json_get(...), 1.0) lets DataFusion resolve json_get to Float64 instead of Utf8.
     //
     // This is a best-effort probe: a failure does not mean the actual function call is invalid, so
@@ -396,18 +412,16 @@ where
     None
 }
 
-fn function_arg_field(expr: &Expr) -> Arc<Field> {
+fn function_arg_field(expr: &Expr, schema: &DFSchema) -> Arc<Field> {
     let data_type = if is_untyped_json_get(expr) {
         DataType::Null
     } else if let Some(data_type) = extract_json_get_type(expr) {
         data_type
     } else {
-        // Treat unresolved expressions as untyped NULL. This lets signatures such as `power`
-        // infer a JSON type, while functions such as `coalesce` can leave it untyped for default
-        // planning. This is only best-effort: overloaded or user-defined functions may select a
-        // different signature for NULL than for the expression's actual type.
-        // TODO(LFC): Use the input schema once DataFusion passes it to ExprPlanner::plan_*().
-        expr.get_type(&DFSchema::empty()).unwrap_or(DataType::Null)
+        // Resolve peers before coercion. For example, nvl(json_get(...), double_col)
+        // would otherwise match the Boolean overload for two Null inputs.
+        // Aggregate and window planners still lack a schema, so inference is best effort.
+        expr.get_type(schema).unwrap_or(DataType::Null)
     };
     Arc::new(Field::new("", data_type, true))
 }
@@ -415,9 +429,10 @@ fn function_arg_field(expr: &Expr) -> Arc<Field> {
 fn json_get_output_type(data_type: &DataType) -> Option<DataType> {
     let output_type = match data_type {
         DataType::Boolean => DataType::Boolean,
-        data_type if data_type.is_integer() => DataType::Int64,
+        data_type if data_type.is_signed_integer() => DataType::Int64,
+        data_type if data_type.is_unsigned_integer() => DataType::UInt64,
         data_type if data_type.is_floating() => DataType::Float64,
-        DataType::Decimal128(_, _) | DataType::Decimal256(_, _) => DataType::Float64,
+        data_type if data_type.is_decimal() => data_type.clone(),
         data_type if data_type.is_string() => DataType::Utf8View,
         _ => return None,
     };
@@ -509,10 +524,11 @@ fn parse_sql_op(op: &BinaryOperator) -> Option<Operator> {
 #[cfg(test)]
 mod tests {
     use arrow_schema::Fields;
+    use common_function::function_registry::FUNCTION_REGISTRY;
     use datafusion::functions_aggregate::count::count_udaf;
     use datafusion::functions_aggregate::sum::sum_udaf;
-    use datafusion_expr::WindowFrame;
-    use datafusion_functions::core::coalesce;
+    use datafusion_expr::{WindowFrame, col, lit};
+    use datafusion_functions::core::{coalesce, nvl};
     use datafusion_functions::math::{abs, power};
     use datatypes::extension::json::{Json2ExtensionType, JsonExtensionType, JsonMetadata};
     use datatypes::json::{JsonSettings, JsonTypeHint};
@@ -899,6 +915,30 @@ mod tests {
     }
 
     #[test]
+    fn test_plan_nested_json_object_keys() -> Result<()> {
+        let keys = FUNCTION_REGISTRY
+            .get_function("json_object_keys")
+            .ok_or_else(|| plan_datafusion_err!("missing json_object_keys"))?
+            .provide(Default::default());
+        let base = Expr::Column(Column::new_unqualified("j"));
+        let PlannerResult::Original(scalar) = JsonExprPlanner.plan_scalar(
+            RawScalarExpr {
+                func: Arc::new(keys),
+                args: vec![json_get_expr(base, "$.a.b")],
+            },
+            &DFSchema::empty(),
+        )?
+        else {
+            return Err(plan_datafusion_err!("expected default scalar planning"));
+        };
+        assert_eq!(
+            extract_json_get_type(&scalar.args[0]),
+            Some(DataType::Binary)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn test_plan_functions() -> Result<()> {
         let planner = JsonExprPlanner;
         let json_get = || json_get_expr(Expr::Column(Column::new_unqualified("j")), "a.b");
@@ -982,6 +1022,38 @@ mod tests {
             Some(DataType::Float64),
             extract_json_get_type(&window.args[0])
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_plan_scalar_resolves_json_get_peers() -> Result<()> {
+        let schema = DFSchema::from_unqualified_fields(
+            Fields::from(vec![
+                Field::new("fallback", DataType::Float64, true),
+                Field::new("counter", DataType::UInt64, true),
+                Field::new("enabled", DataType::Boolean, true),
+            ]),
+            Default::default(),
+        )?;
+
+        for (func, peer, expected) in [
+            (nvl(), col("fallback"), DataType::Float64),
+            (nvl(), col("fallback") + lit(1.0), DataType::Float64),
+            (coalesce(), col("enabled"), DataType::Boolean),
+            (coalesce(), col("counter"), DataType::UInt64),
+        ] {
+            let PlannerResult::Original(scalar) = JsonExprPlanner.plan_scalar(
+                RawScalarExpr {
+                    func,
+                    args: vec![json_get_expr(col("j"), "a"), peer],
+                },
+                &schema,
+            )?
+            else {
+                unreachable!();
+            };
+            assert_eq!(Some(expected), extract_json_get_type(&scalar.args[0]));
+        }
         Ok(())
     }
 

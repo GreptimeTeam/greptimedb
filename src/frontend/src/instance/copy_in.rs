@@ -21,8 +21,8 @@ use auth::{
 use common_error::ext::BoxedError;
 use common_query::Output;
 use query::query_engine::options::{QueryOptions, validate_catalog_and_schema};
-use servers::error::{AuthSnafu, ExecuteGrpcRequestSnafu, ExecuteQuerySnafu, Result};
-use servers::query_handler::CopyInHandler;
+use servers_api::error::{AuthSnafu, ExecuteGrpcRequestSnafu, ExecuteQuerySnafu, Result};
+use servers_api::query_handler::CopyInHandler;
 use session::context::QueryContextRef;
 use snafu::ResultExt;
 use table::metadata::TableInfoRef;
@@ -98,7 +98,7 @@ impl CopyInHandler for Instance {
             .table(catalog, schema, table, None)
             .await
             .map(|table| table.map(|table| table.table_info()))
-            .map_err(servers::error::Error::from)?;
+            .map_err(servers_api::error::Error::from)?;
         let target = PermissionTableTarget::new(catalog, schema, table).with_physical_metric_table(
             table_info
                 .as_ref()
@@ -119,13 +119,13 @@ impl CopyInHandler for Instance {
 
     fn copy_in_arrow(
         &self,
-        stream: servers::grpc::flight::PutRecordBatchRequestStream,
+        stream: servers_api::grpc::flight::PutRecordBatchRequestStream,
         query_ctx: QueryContextRef,
     ) -> Result<
         futures::stream::BoxStream<'static, Result<common_grpc::flight::do_put::DoPutResponse>>,
     > {
         Ok(
-            servers::query_handler::grpc::GrpcQueryHandler::handle_put_record_batch_stream(
+            servers_api::query_handler::grpc::GrpcQueryHandler::handle_put_record_batch_stream(
                 self, stream, query_ctx,
             ),
         )

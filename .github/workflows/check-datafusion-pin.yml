@@ -1,0 +1,33 @@
+name: Check DataFusion Pin
+
+on:
+    pull_request:
+        types: [opened, synchronize, reopened, ready_for_review]
+        branches: [main, 'release/v*']
+        paths:
+            - 'Cargo.toml'
+            - 'scripts/check-datafusion-pin.py'
+    push:
+        branches: [main, 'release/v*']
+        paths:
+            - 'Cargo.toml'
+            - 'scripts/check-datafusion-pin.py'
+
+permissions:
+    contents: read
+
+jobs:
+    check-datafusion-pin:
+        if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
+        runs-on: ubuntu-latest
+
+        steps:
+            - name: Checkout repository
+              uses: actions/checkout@v6
+              with:
+                  persist-credentials: false
+
+            - name: Check the DataFusion pin is on an allowed fork branch
+              env:
+                  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+              run: python3 scripts/check-datafusion-pin.py Cargo.toml

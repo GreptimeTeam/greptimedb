@@ -35,7 +35,7 @@ use datatypes::data_type::ConcreteDataType;
 use datatypes::error::InvalidSeriesSnafu;
 use datatypes::schema::{ColumnSchema, Schema, SchemaRef};
 use datatypes::series::SeriesOrdering;
-use datatypes::series::frame::{FrameLabelMode, LabelDecodeSpec};
+use datatypes::series::frame::{FrameLabelMode, LabelDecodeSpec, SeriesIdentityEncoding};
 use datatypes::series::raw::{RawSeriesChunk, RawTimestamps};
 use datatypes::series::samples::{FieldSpec, Samples, SeriesFields, SeriesSchema};
 use datatypes::vectors::{Int32Vector, TimestampMillisecondVector, VectorRef};
@@ -68,6 +68,7 @@ struct State {
     resets: usize,
     planned_ordering: Option<SeriesOrdering>,
     stream_ordering: Option<SeriesOrdering>,
+    identity_encoding: SeriesIdentityEncoding,
 }
 
 fn raw_error(reason: &str) -> BoxedError {
@@ -153,8 +154,8 @@ impl fmt::Display for TestScanner {
     }
 }
 impl DisplayAs for TestScanner {
-    fn fmt_as(&self, _format: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{self}")
+    fn fmt_as(&self, format: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self} ({format:?})")
     }
 }
 impl RegionScanner for TestScanner {
@@ -204,6 +205,9 @@ impl RegionScanner for TestScanner {
     }
     fn raw_series_has_explicit_labels(&self, _source: &RawLabelSource) -> Result<bool, BoxedError> {
         Ok(self.state.lock().unwrap().explicit_labels)
+    }
+    fn raw_series_identity_encoding(&self) -> SeriesIdentityEncoding {
+        self.state.lock().unwrap().identity_encoding
     }
     fn scan_series_partition(
         &self,
@@ -464,6 +468,22 @@ fn context() -> Arc<TaskContext> {
 }
 
 #[test]
+fn partial_label_projection_support_requires_logical_metric_scan() {
+    let (mut scan, state, _) = named_fixture();
+    assert!(!scan.supports_partial_label_projection());
+
+    scan.scanner.write().unwrap().set_logical_region(true);
+    assert!(!scan.supports_partial_label_projection());
+
+    state.lock().unwrap().identity_encoding = SeriesIdentityEncoding::MetricId;
+    assert!(scan.supports_partial_label_projection());
+
+    Arc::get_mut(&mut scan).unwrap().query_memory_tracker =
+        Some(QueryMemoryTracker::builder(1024 * 1024).build());
+    assert!(scan.supports_partial_label_projection());
+}
+
+#[test]
 fn named_series_scan_uses_actual_metadata_and_requested_field_order() {
     let (scan, state, metadata) = named_fixture();
     let scan = Arc::new(scan.with_new_partitions(vec![vec![]], 1).unwrap());
@@ -592,6 +612,23 @@ async fn unsupported_native_scan_preserves_ordinary_data() {
     assert_eq!(scan.metrics().unwrap().output_rows(), Some(1));
 }
 
+#[test]
+fn series_scan_displays_scanner_details_only_in_verbose_mode() {
+    let (scan, _) = fixture(Some(series_schema()), vec![]);
+    let plan = scan
+        .try_to_series_scan(RawLabelSource::Explicit)
+        .unwrap()
+        .unwrap();
+    let display = |format| fmt::from_fn(|f| plan.fmt_as(format, f)).to_string();
+    let summary = "SeriesScanExec: source=explicit, fields=1, partitions=1";
+    assert_eq!(display(DisplayFormatType::Default), summary);
+    assert_eq!(display(DisplayFormatType::TreeRender), summary);
+    assert_eq!(
+        display(DisplayFormatType::Verbose),
+        format!("{summary}, TestScanner (Verbose)")
+    );
+}
+
 #[tokio::test]
 async fn native_raw_frame_executes_and_decodes_bound_data() {
     let schema = series_schema();
@@ -618,7 +655,10 @@ async fn native_raw_frame_executes_and_decodes_bound_data() {
     )
     .unwrap();
     assert_eq!(decoded.len(), 1);
-    assert_eq!(decoded[0].primary_key.as_slice(), b"complete-key");
+    assert_eq!(
+        decoded[0].identity.primary_key().unwrap().as_slice(),
+        b"complete-key"
+    );
     assert_eq!(
         decoded[0].metric.as_ref().unwrap().name(),
         Some("cpu_usage")
@@ -955,7 +995,7 @@ async fn malformed_returned_stream_binding_fails_before_poll_even_when_empty() {
         .unwrap();
     state.lock().unwrap().stream_source = Some(RawLabelSource::PrimaryKey {
         metric_name: Arc::from("other"),
-        physical_metadata: scan.scanner.lock().unwrap().metadata(),
+        physical_metadata: scan.scanner.read().unwrap().metadata(),
         logical_tags: Arc::from([]),
     });
     assert!(plan.execute(0, context()).is_err());
@@ -1112,7 +1152,10 @@ async fn error_after_emitted_frame_is_not_replayed() {
     )
     .unwrap();
     assert_eq!(decoded.len(), 1);
-    assert_eq!(decoded[0].primary_key.as_slice(), b"complete-key");
+    assert_eq!(
+        decoded[0].identity.primary_key().unwrap().as_slice(),
+        b"complete-key"
+    );
     assert_eq!(
         decoded[0].metric.as_ref().unwrap().name(),
         Some("cpu_usage")
@@ -1310,7 +1353,7 @@ async fn tracked_native_frame_holds_and_releases_quota_on_cancel() {
 async fn memory_quota_failure_does_not_replay_raw_scan() {
     let schema = series_schema();
     let mut oversized = chunk(&schema);
-    oversized.primary_key = Buffer::from(vec![0; 2048]);
+    oversized.identity = Buffer::from(vec![0; 2048]).into();
     let (scan, state) = fixture(Some(schema.clone()), vec![oversized]);
     let tracker = QueryMemoryTracker::builder(1).build();
     let tracker_for_assertion = tracker.clone();
@@ -1334,7 +1377,7 @@ fn native_series_scan_forwards_query_load_region_id() {
     let (scan, _) = fixture(Some(schema), vec![]);
     let region_id = RegionId::new(1, 99);
     scan.scanner
-        .lock()
+        .write()
         .unwrap()
         .set_query_load_region_id(region_id);
     let plan = scan
@@ -1404,7 +1447,7 @@ async fn bound_source_can_declare_explicit_labels_and_detect_representation_chan
     let (scan, state) = fixture(Some(schema.clone()), vec![chunk(&schema)]);
     let source = RawLabelSource::PrimaryKey {
         metric_name: Arc::from("cpu_usage"),
-        physical_metadata: scan.scanner.lock().unwrap().metadata(),
+        physical_metadata: scan.scanner.read().unwrap().metadata(),
         logical_tags: Arc::from([]),
     };
     state.lock().unwrap().explicit_labels = true;

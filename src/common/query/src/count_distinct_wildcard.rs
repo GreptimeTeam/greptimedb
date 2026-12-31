@@ -14,12 +14,12 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::DataType;
-use datafusion::functions_aggregate::count::Count;
+use datafusion_common::arrow::datatypes::DataType;
 use datafusion_common::{Result, ScalarValue};
 use datafusion_expr::expr::{AggregateFunctionParams, WindowFunctionParams};
 use datafusion_expr::function::AccumulatorArgs;
 use datafusion_expr::{Accumulator, AggregateUDF, AggregateUDFImpl, Expr, Signature};
+use datafusion_functions_aggregate::count::Count;
 
 /// The `count` of a `count(DISTINCT *)`. DataFusion expands the wildcard to
 /// `Int64(1)`, after which it equals a user-written `count(DISTINCT 1)`, so the

@@ -1,4 +1,4 @@
-CREATE TABLE phy (ts timestamp time index, val double, a_label STRING, PRIMARY KEY(a_label)) engine=metric with ("physical_metric_table" = "");
+CREATE TABLE phy (ts timestamp time index, val double, a_label STRING, PRIMARY KEY(a_label)) engine=metric with ("physical_metric_table" = "", "metric_table_partitions" = "1");
 
 ALTER TABLE phy ADD COLUMN b_label STRING PRIMARY KEY;
 

@@ -22,7 +22,7 @@ async-recursion = "1.0"
 async-stream.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
-catalog.workspace = true
+catalog-api.workspace = true
 chrono.workspace = true
 common-base.workspace = true
 common-catalog.workspace = true
@@ -67,7 +67,6 @@ prometheus.workspace = true
 promql.workspace = true
 promql-parser.workspace = true
 prost.workspace = true
-rand.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -95,12 +94,11 @@ common-query = { workspace = true, features = ["testing"] }
 criterion = { workspace = true, features = ["async", "async_tokio"] }
 fastrand = "2.0"
 moka = { workspace = true, features = ["future"] }
-nalgebra.workspace = true
 paste.workspace = true
 pretty_assertions.workspace = true
-rand.workspace = true
 store-api.workspace = true
 table = { workspace = true, features = ["testing"] }
+tokio = { workspace = true, features = ["test-util"] }
 toml.workspace = true
 
 [[bench]]

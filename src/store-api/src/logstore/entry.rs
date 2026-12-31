@@ -22,7 +22,7 @@ use crate::storage::RegionId;
 /// Different log store implementations may interpret the id to different meanings.
 pub type Id = u64;
 
-/// The [Entry::Naive] is used in RaftEngineLogStore and KafkaLogStore.
+/// The [Entry::Naive] is used in RaftEngineLogStore, KafkaLogStore and ObjectStoreLogStore.
 ///
 /// The [Entry::MultiplePart] contains multiple parts of data that split from a large entry, is used in KafkaLogStore,
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,6 +168,14 @@ impl Entry {
         match self {
             Entry::Naive(_) => true,
             Entry::MultiplePart(entry) => entry.is_complete(),
+        }
+    }
+
+    /// Returns the length of what [`into_bytes`](Self::into_bytes) returns.
+    pub fn payload_len(&self) -> usize {
+        match self {
+            Entry::Naive(entry) => entry.data.len(),
+            Entry::MultiplePart(entry) => entry.parts.iter().map(Vec::len).sum(),
         }
     }
 
