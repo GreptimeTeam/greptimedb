@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use chrono::Utc;
+use common_error::ext::ErrorExt;
 use snafu::OptionExt;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -428,6 +429,18 @@ struct PendingPut {
     conflict: Option<&'static str>,
 }
 
+impl PendingPut {
+    fn check_observation(&self, head: &AuthorityHead) -> std::result::Result<(), &'static str> {
+        if self.target.write_seq() == head.write_seq() {
+            if self.target != *head {
+                return Err("Observed Head conflicts with PUT at the same write_seq");
+            }
+            return Ok(());
+        }
+        SnapshotFloor::check_commit_history(&self.target, head)
+    }
+}
+
 impl Control {
     fn track_put(&mut self, target: &AuthorityHead) {
         debug_assert!(self.pending_put.is_none());
@@ -441,7 +454,7 @@ impl Control {
         if let Some(put) = &mut self.pending_put
             && put.conflict.is_none()
         {
-            put.conflict = SnapshotFloor::check_commit_history(&put.target, head).err();
+            put.conflict = put.check_observation(head).err();
         }
     }
 
@@ -491,10 +504,30 @@ impl Control {
         let Some(floor) = &self.snapshot else {
             return Ok(());
         };
-        if let Err(reason) = SnapshotFloor::check_commit_history(floor.head(), state.head()) {
+        let head = state.head();
+        let floor_head = floor.head();
+        if let Err(reason) = SnapshotFloor::check_commit_history(floor_head, head) {
             return Err(self.fail_history_conflict(reason));
         }
-        floor.validate_snapshot(store, state)
+        if head.write_seq() == floor_head.write_seq() && head != floor_head {
+            if self
+                .pending_put
+                .as_ref()
+                .is_some_and(|put| put.target.write_seq() == head.write_seq())
+                && floor.validate_version(store, state).is_ok()
+            {
+                self.record_observation(head);
+            }
+            return Err(invalid_snapshot(
+                "Head moved behind an observed or applied write",
+            ));
+        }
+        if head.epoch() < floor_head.epoch() || head.write_seq() < floor_head.write_seq() {
+            return Err(invalid_snapshot(
+                "Head moved behind an observed or applied write",
+            ));
+        }
+        floor.validate_version(store, state)
     }
 }
 
@@ -527,21 +560,9 @@ impl SnapshotFloor {
         }
     }
 
-    fn validate_snapshot(&self, store: &HeadStore, state: &AuthorityState) -> Result<()> {
-        let head = state.head();
-        let floor = self.head();
-        if head.epoch() < floor.epoch()
-            || head.write_seq() < floor.write_seq()
-            || (head.write_seq() == floor.write_seq() && head != floor)
-        {
-            return Err(invalid_snapshot(
-                "Head moved behind an observed or applied write",
-            ));
-        }
+    fn validate_version(&self, store: &HeadStore, state: &AuthorityState) -> Result<()> {
         let (metadata, expect_same_version) = match self {
-            Self::Observed(previous) => {
-                (previous.metadata(), head.write_seq() == floor.write_seq())
-            }
+            Self::Observed(previous) => (previous.metadata(), state.head() == previous.head()),
             Self::Applied { base, .. } => (base.metadata(), false),
         };
         if store.same_version(metadata, state.metadata())? != expect_same_version {
@@ -628,10 +649,22 @@ impl Inner {
             result = self.store.read_head() => result,
             _ = sleep_until(stop) => return Err(timeout("read")),
         };
-        if let Err(error @ Error::AuthorityMissing { .. }) = &result
-            && self.update(|control, _| control.enter_recovery())
-        {
-            common_telemetry::warn!(error; "Authority entered operator recovery");
+        if let Err(error) = &result {
+            match error {
+                Error::AuthorityMissing { .. } => {
+                    if self.update(|control, _| control.enter_recovery()) {
+                        common_telemetry::warn!(error; "Authority entered operator recovery");
+                    }
+                }
+                Error::AuthorityReadHead { source, .. } => {
+                    if let Some(Error::AuthorityHistoryConflict { reason, .. }) =
+                        source.as_any().downcast_ref::<Error>()
+                    {
+                        return Err(self.update(|control, _| control.fail_history_conflict(reason)));
+                    }
+                }
+                _ => {}
+            }
         }
         let state = result?;
         if Instant::now() >= stop {

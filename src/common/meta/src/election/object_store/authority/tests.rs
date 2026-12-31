@@ -128,6 +128,19 @@ impl Fixture {
         })
         .await;
     }
+
+    fn put_raw_head_bytes(&self, bytes: Vec<u8>, version: &str) {
+        let mut data = self.backend.data.lock().unwrap();
+        let (body, metadata) = data.objects.get_mut(&self.store.head_path).unwrap();
+        let mut builder = metadata.clone().into_builder();
+        builder
+            .set_file(bytes.len() as u64)
+            .etag(format!("\"{version}\""))
+            .version(version);
+        *body = bytes;
+        *metadata = builder.build();
+        data.calls.clear();
+    }
 }
 
 async fn acquire(node: &Authority) -> FencingToken {
@@ -1523,8 +1536,215 @@ async fn confirmed_renewal_halts_on_conflicting_observed_history() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn confirmed_renewal_halts_on_conflicting_resignation() {
+    #[derive(Clone, Copy)]
+    enum Scenario {
+        Resigned,
+        ResignedThenTakeover,
+        ExactThenResigned,
+        IncoherentVersion,
+        DeadlineChanged,
+    }
+
+    for scenario in [
+        Scenario::Resigned,
+        Scenario::ResignedThenTakeover,
+        Scenario::ExactThenResigned,
+        Scenario::IncoherentVersion,
+        Scenario::DeadlineChanged,
+    ] {
+        let fixture = Fixture::new().await;
+        let node = fixture.node("a");
+        let token = acquire(&node).await;
+        let mut put = fixture.backend.defer_next_write();
+        let renewal = renew_task(&node, token);
+        put.arrived.notified().await;
+        assert!(put.commit(true).await);
+
+        let exact = if matches!(
+            scenario,
+            Scenario::ExactThenResigned | Scenario::IncoherentVersion
+        ) {
+            let exact = node.head().await.unwrap();
+            assert_eq!(exact.head().write_seq(), 2);
+            assert_eq!(exact.head().owner.as_ref(), Some(&node.inner.identity));
+            assert_eq!(node.head().await.unwrap().head(), exact.head());
+            Some(exact)
+        } else {
+            None
+        };
+
+        // A conflicting payload reusing the observed conditional version is not recovery evidence.
+        if matches!(scenario, Scenario::IncoherentVersion) {
+            let exact = exact.as_ref().unwrap();
+            let mut bogus = exact.head().clone();
+            bogus.owner = None;
+            bogus.lease_deadline_ms = 0;
+            fixture
+                .put_raw_head_bytes(bogus.encode().unwrap(), exact.metadata().version().unwrap());
+        } else {
+            fixture
+                .write_head_for_test(|mut head| {
+                    if matches!(scenario, Scenario::DeadlineChanged) {
+                        head.lease_deadline_ms ^= 1;
+                    } else {
+                        head.owner = None;
+                        head.lease_deadline_ms = 0;
+                    }
+                    head
+                })
+                .await;
+        }
+
+        let latest = if let Some(exact) = exact {
+            assert!(matches!(
+                node.head().await,
+                Err(Error::AuthorityMetadata { .. })
+            ));
+            assert_eq!(node.if_active_epoch(token.epoch(), || ()), Some(()));
+            exact
+        } else {
+            let observed = node.head().await.unwrap();
+            if matches!(scenario, Scenario::DeadlineChanged) {
+                assert_eq!(node.if_active_epoch(token.epoch(), || ()), Some(()));
+            } else {
+                assert!(observed.head().owner.is_none());
+                assert_eq!(node.status(), AuthorityStatus::Follower);
+                assert_eq!(node.if_active_epoch(token.epoch(), || ()), None);
+            }
+            if matches!(scenario, Scenario::ResignedThenTakeover) {
+                fixture
+                    .write_head_for_test(|head| {
+                        let mut next = head
+                            .with_next_epoch()
+                            .unwrap()
+                            .with_next_write_seq()
+                            .unwrap();
+                        next.owner = Some(NodeIdentity::new("b".into()));
+                        next
+                    })
+                    .await;
+                let latest = node.head().await.unwrap();
+                assert_eq!(latest.head().epoch(), token.epoch() + 1);
+                assert_eq!(node.status(), AuthorityStatus::Follower);
+                latest
+            } else {
+                observed
+            }
+        };
+        assert_ne!(node.status(), AuthorityStatus::RecoveryRequired);
+        let status = node.subscribe_status();
+
+        assert!(put.respond());
+        renewal.await.unwrap().unwrap();
+        assert_eq!(fixture.order(), ["GET"]);
+        node.inner.update(|control, _| {
+            assert_eq!(control.snapshot.as_ref().unwrap().head(), latest.head())
+        });
+        if matches!(scenario, Scenario::IncoherentVersion) {
+            assert_eq!(node.if_active_epoch(token.epoch(), || ()), Some(()));
+        } else {
+            assert_eq!(*status.borrow(), AuthorityStatus::RecoveryRequired);
+            assert_halted(&fixture, &node, token).await;
+        }
+        node.shutdown().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn impossible_head_history_halts_authority_on_read() {
+    // Ordinary decode failures preserve their read context without halting the leader.
+    let fixture = Fixture::new().await;
+    let node = fixture.node("a");
+    let token = acquire(&node).await;
+    let valid_json = serde_json::to_value(fixture.store.read_head().await.unwrap().head()).unwrap();
+    let mut bad_version = valid_json.clone();
+    bad_version["format_version"] = 2.into();
+    let mut bad_tail = valid_json;
+    bad_tail["committed_sequence"] = 1.into();
+    for raw in [
+        b"{".to_vec(),
+        serde_json::to_vec(&bad_version).unwrap(),
+        serde_json::to_vec(&bad_tail).unwrap(),
+    ] {
+        fixture.put_raw_head_bytes(raw, "corrupt");
+        let error = node.head().await.unwrap_err();
+        assert!(
+            matches!(error, Error::AuthorityReadHead { .. }),
+            "{error:?}"
+        );
+        assert_eq!(error.status_code(), StatusCode::IllegalState);
+        assert!(error.to_string().contains(&fixture.store.head_path));
+        assert_eq!(node.if_active_epoch(token.epoch(), || ()), Some(()));
+    }
+    node.shutdown().await;
+
+    // Impossible write counts halt the authority whether caught in decode or against the floor.
+    for (renew_first, resign, write_seq, commits) in [
+        (false, false, 2_u64, 2_u64),
+        (true, false, 3, 2),
+        (false, true, 2, 1),
+    ] {
+        let fixture = Fixture::new().await;
+        let node = fixture.node("a");
+        let token = acquire(&node).await;
+        if renew_first {
+            renew(&node, token, AuthorityPrecondition::Any)
+                .await
+                .unwrap();
+        }
+        let trusted = fixture.store.read_head().await.unwrap().head().clone();
+        let mut payload = serde_json::to_value(&trusted).unwrap();
+        if resign {
+            payload["owner"] = serde_json::Value::Null;
+            payload["lease_deadline_ms"] = 0.into();
+        }
+        payload["write_seq"] = write_seq.into();
+        payload["committed_sequence"] = commits.into();
+        payload["last_batch"] = serde_json::json!({
+            "sequence": commits,
+            "epoch": token.epoch(),
+            "length": 296,
+            "sha256": SAMPLE_SHA256,
+        });
+        let mut status_rx = node.subscribe_status();
+        fixture.put_raw_head_bytes(serde_json::to_vec(&payload).unwrap(), "impossible");
+
+        let error = node.head().await.unwrap_err();
+        assert_eq!(fixture.order(), ["GET"]);
+        assert!(
+            matches!(error, Error::AuthorityHistoryConflict { .. }),
+            "{error:?}"
+        );
+        assert_eq!(error.status_code(), StatusCode::IllegalState);
+        assert_eq!(error.retry_hint(), RetryHint::NonRetryable);
+        assert_eq!(
+            *status_rx.borrow_and_update(),
+            AuthorityStatus::RecoveryRequired
+        );
+        node.inner
+            .update(|control, _| assert_eq!(control.snapshot.as_ref().unwrap().head(), &trusted));
+        assert_halted(&fixture, &node, token).await;
+        node.shutdown().await;
+        status_rx.changed().await.unwrap();
+        assert_eq!(*status_rx.borrow_and_update(), AuthorityStatus::Closed);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn renewal_readback_checks_observations_while_the_response_is_delayed() {
-    for conflict in [false, true] {
+    #[derive(Clone, Copy)]
+    enum Scenario {
+        CompatibleCommit,
+        ConflictingCommitThenAdvance,
+        ResignedThenTakeover,
+    }
+
+    for scenario in [
+        Scenario::CompatibleCommit,
+        Scenario::ConflictingCommitThenAdvance,
+        Scenario::ResignedThenTakeover,
+    ] {
         let fixture = Fixture::new().await;
         let node = fixture.node("a");
         let token = acquire(&node).await;
@@ -1536,26 +1756,47 @@ async fn renewal_readback_checks_observations_while_the_response_is_delayed() {
         drop(put);
         readback.arrived.notified().await;
 
-        // A commit at the renewal's write_seq conflicts. One write later it is legal.
-        let tail = sample_tail(1, token.epoch(), 296, SAMPLE_SHA256);
-        fixture
-            .write_tail_for_test(u64::from(!conflict), tail)
-            .await;
+        // A distinct Head at the renewal's write_seq conflicts. A commit one write later is legal.
+        match scenario {
+            Scenario::CompatibleCommit | Scenario::ConflictingCommitThenAdvance => {
+                let extra_writes = u64::from(matches!(scenario, Scenario::CompatibleCommit));
+                let tail = sample_tail(1, token.epoch(), 296, SAMPLE_SHA256);
+                fixture.write_tail_for_test(extra_writes, tail).await;
+            }
+            Scenario::ResignedThenTakeover => {
+                fixture
+                    .write_head_for_test(|mut head| {
+                        head.owner = None;
+                        head.lease_deadline_ms = 0;
+                        head
+                    })
+                    .await;
+            }
+        }
         node.head().await.unwrap();
         fixture
-            .write_head_for_test(|head| head.with_next_write_seq().unwrap())
+            .write_head_for_test(|head| {
+                let mut next = head.with_next_write_seq().unwrap();
+                if matches!(scenario, Scenario::ResignedThenTakeover) {
+                    next = next.with_next_epoch().unwrap();
+                    next.owner = Some(NodeIdentity::new("b".into()));
+                }
+                next
+            })
             .await;
         let latest = node.head().await.unwrap();
+        let status = node.subscribe_status();
         readback.release.notify_one();
         renewal.await.unwrap().unwrap();
         assert_eq!(fixture.order(), ["GET"]);
-        if conflict {
-            assert_halted(&fixture, &node, token).await;
-        } else {
+        node.inner.update(|control, _| {
+            assert_eq!(control.snapshot.as_ref().unwrap().head(), latest.head())
+        });
+        if matches!(scenario, Scenario::CompatibleCommit) {
             assert_eq!(node.status(), AuthorityStatus::Follower);
-            node.inner.update(|control, _| {
-                assert_eq!(control.snapshot.as_ref().unwrap().head(), latest.head())
-            });
+        } else {
+            assert_eq!(*status.borrow(), AuthorityStatus::RecoveryRequired);
+            assert_halted(&fixture, &node, token).await;
         }
         node.shutdown().await;
     }
@@ -1593,6 +1834,37 @@ async fn unconfirmed_renewal_cannot_poison_the_next_takeover() {
         assert_eq!(node.head().await.unwrap().head().commit_tail(), &tail);
         node.shutdown().await;
     }
+
+    // A candidate conflict captured on a rejected same-sequence GET must also clear if
+    // the PUT response is lost and read-back never confirms the target.
+    let fixture = Fixture::new().await;
+    let node = fixture.node("a");
+    let other = fixture.node("b");
+    let token = acquire(&node).await;
+    let mut put = fixture.backend.defer_next_write();
+    let renewal = renew_task(&node, token);
+    put.arrived.notified().await;
+    assert!(put.commit(true).await);
+    assert_eq!(node.head().await.unwrap().head().write_seq(), 2);
+    fixture
+        .write_head_for_test(|mut head| {
+            head.owner = None;
+            head.lease_deadline_ms = 0;
+            head
+        })
+        .await;
+    assert!(matches!(
+        node.head().await,
+        Err(Error::AuthorityMetadata { .. })
+    ));
+    drop(put);
+    assert_unknown(renewal.await.unwrap());
+    assert!(fixture.puts().is_empty());
+    assert_eq!(node.status(), AuthorityStatus::Follower);
+    assert_eq!(acquire(&other).await.epoch(), token.epoch() + 1);
+    assert_eq!(node.head().await.unwrap().head().epoch(), token.epoch() + 1);
+    node.shutdown().await;
+    other.shutdown().await;
 }
 
 #[tokio::test(start_paused = true)]

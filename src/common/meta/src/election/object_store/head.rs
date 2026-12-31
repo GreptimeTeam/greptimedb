@@ -75,11 +75,11 @@ impl BatchRef {
         })
     }
 
-    pub(crate) fn sequence(&self) -> u64 {
+    fn sequence(&self) -> u64 {
         self.sequence
     }
 
-    pub(crate) fn epoch(&self) -> u64 {
+    fn epoch(&self) -> u64 {
         self.epoch
     }
 }
@@ -120,11 +120,11 @@ impl CommitTail {
         }
     }
 
-    pub(crate) fn committed_sequence(&self) -> u64 {
+    fn committed_sequence(&self) -> u64 {
         self.last_batch.as_ref().map_or(0, |batch| batch.sequence())
     }
 
-    pub(crate) fn last_batch(&self) -> Option<&BatchRef> {
+    fn last_batch(&self) -> Option<&BatchRef> {
         self.last_batch.as_ref()
     }
 
@@ -196,7 +196,7 @@ impl AuthorityHead {
             .checked_sub(self.epoch)
             .and_then(|writes| writes.checked_sub(self.commit_tail.committed_sequence()))
             .and_then(|writes| writes.checked_sub(u64::from(resigned)))
-            .context(error::AuthorityInvalidHeadSnafu {
+            .context(error::AuthorityHistoryConflictSnafu {
                 reason: "Head write_seq cannot cover takeovers, commits and resignation",
             })?;
         Ok(())

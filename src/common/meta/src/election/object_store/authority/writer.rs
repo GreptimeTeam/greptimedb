@@ -543,9 +543,9 @@ impl Writer {
                 return false;
             };
             let current = control.snapshot.as_ref().map(SnapshotFloor::head);
-            let conflict = pending.conflict.or_else(|| {
-                current.and_then(|head| SnapshotFloor::check_commit_history(head, &put.next).err())
-            });
+            let conflict = pending
+                .conflict
+                .or_else(|| current.and_then(|head| pending.check_observation(head).err()));
             if let Some(reason) = conflict {
                 control.halt_on_history_conflict(reason);
                 return false;

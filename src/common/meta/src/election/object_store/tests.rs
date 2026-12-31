@@ -807,6 +807,7 @@ fn test_head_minimum_writes() {
         (false, 1, u64::MAX, u64::MAX - 2, true),
         (false, 1, 1, 0, false),
         (false, 1, 2, 1, false),
+        (true, 1, 2, 2, false),
         (false, 7, 17, 10, false),
         (false, u64::MAX, u64::MAX, 0, false),
         (false, 1, u64::MAX, u64::MAX - 1, false),
@@ -837,7 +838,7 @@ fn test_head_minimum_writes() {
             assert!(
                 matches!(
                     decoded,
-                    Err(crate::error::Error::AuthorityInvalidHead { .. })
+                    Err(crate::error::Error::AuthorityHistoryConflict { .. })
                 ),
                 "{value}: {decoded:?}"
             );
@@ -853,7 +854,7 @@ fn test_head_minimum_writes() {
     for invalid in [missing_takeover_write, missing_resign_write] {
         assert!(matches!(
             invalid.encode(),
-            Err(crate::error::Error::AuthorityInvalidHead { .. })
+            Err(crate::error::Error::AuthorityHistoryConflict { .. })
         ));
         assert!(serde_json::to_value(invalid).is_err());
     }
