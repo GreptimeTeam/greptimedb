@@ -45,8 +45,8 @@ use table::requests::{BuildIndexTableRequest, CompactTableRequest, FlushTableReq
 use table::table_name::TableName;
 
 use crate::error::{
-    CatalogSnafu, FindRegionLeaderSnafu, FindTablePartitionRuleSnafu, JoinTaskSnafu,
-    NotSupportedSnafu, RequestRegionSnafu, Result, TableNotFoundSnafu,
+    CatalogSnafu, FindRegionLeaderSnafu, FindTablePartitionRuleSnafu, InvalidSqlSnafu,
+    JoinTaskSnafu, NotSupportedSnafu, RequestRegionSnafu, Result, TableNotFoundSnafu,
     UnsupportedRegionRequestSnafu,
 };
 use crate::region_req_factory::RegionRequestFactory;
@@ -109,6 +109,7 @@ impl Requester {
 
     pub(crate) async fn handle_clear_cache(
         &self,
+        node_id: Option<u64>,
         target: CacheTarget,
         ctx: QueryContextRef,
     ) -> Result<AffectedRows> {
@@ -123,6 +124,7 @@ impl Requester {
             .context(CatalogSnafu)?;
         self.clear_cache_on_nodes(
             nodes.iter().map(|node| (&node.peer, &node.status)),
+            node_id,
             target,
             &ctx,
         )
@@ -132,22 +134,34 @@ impl Requester {
     async fn clear_cache_on_nodes<'a>(
         &self,
         nodes: impl Iterator<Item = (&'a Peer, &'a NodeStatus)>,
+        node_id: Option<u64>,
         target: CacheTarget,
         ctx: &QueryContextRef,
     ) -> Result<AffectedRows> {
         let name: &'static str = target.into();
-        let requests = nodes
-            .filter(|(_, status)| {
+        let peers = nodes
+            .filter(|(peer, status)| {
                 matches!(status, NodeStatus::Datanode(_) | NodeStatus::Standalone)
+                    && node_id.is_none_or(|id| peer.id == id)
             })
-            .map(|(peer, _)| {
-                (
-                    peer,
-                    RegionRequestBody::ClearCache(api::v1::region::ClearCacheRequest {
-                        cache_name: name.to_string(),
-                    }),
-                )
-            });
+            .map(|(peer, _)| peer)
+            .collect::<Vec<_>>();
+        if let Some(id) = node_id {
+            ensure!(
+                !peers.is_empty(),
+                InvalidSqlSnafu {
+                    err_msg: format!("Datanode {id} not found"),
+                }
+            );
+        }
+        let requests = peers.into_iter().map(|peer| {
+            (
+                peer,
+                RegionRequestBody::ClearCache(api::v1::region::ClearCacheRequest {
+                    cache_name: name.to_string(),
+                }),
+            )
+        });
         self.send_to_datanodes(requests, ctx).await
     }
 
@@ -695,8 +709,7 @@ mod tests {
         let backend = test_util::prepare_mocked_backend().await;
         let partitions = test_util::create_partition_rule_manager(backend).await;
         let (sender, mut requests) = tokio::sync::mpsc::channel(8);
-        let watcher = DatanodeWatcher::new(sender)
-            .with_handler(|peer, _| Ok(RegionResponse::new(peer.id as usize)));
+        let watcher = DatanodeWatcher::new(sender).with_handler(|_, _| Ok(RegionResponse::new(1)));
         let requester = Requester::new(
             catalog::memory::MemoryCatalogManager::new(),
             partitions,
@@ -715,29 +728,37 @@ mod tests {
             (Peer::new(3, ""), datanode),
             (Peer::new(4, ""), NodeStatus::Standalone),
         ];
-        let count = requester
-            .clear_cache_on_nodes(
+        let ctx = QueryContext::arc();
+        let clear = |id| {
+            requester.clear_cache_on_nodes(
                 nodes.iter().map(|(peer, status)| (peer, status)),
+                id,
                 CacheTarget::WriteCacheData,
-                &QueryContext::arc(),
+                &ctx,
             )
-            .await
-            .unwrap();
-        assert_eq!(count, 8);
-        let mut ids = Vec::new();
-        while let Ok((peer, request)) = requests.try_recv() {
-            assert_eq!(
-                request.body,
-                Some(RegionRequestBody::ClearCache(
-                    api::v1::region::ClearCacheRequest {
-                        cache_name: "write_cache_data".into()
-                    }
-                ))
-            );
-            ids.push(peer.id);
+        };
+        for (id, expected) in [(None, vec![1, 3, 4]), (Some(3), vec![3])] {
+            let count = clear(id).await.unwrap();
+            assert_eq!(count, expected.len());
+            let mut ids = Vec::new();
+            while let Ok((peer, request)) = requests.try_recv() {
+                assert_eq!(
+                    request.body,
+                    Some(RegionRequestBody::ClearCache(
+                        api::v1::region::ClearCacheRequest {
+                            cache_name: "write_cache_data".into()
+                        }
+                    ))
+                );
+                ids.push(peer.id);
+            }
+            ids.sort_unstable();
+            assert_eq!(ids, expected);
         }
-        ids.sort_unstable();
-        assert_eq!(ids, [1, 3, 4]);
+        for id in [2, 99] {
+            assert!(clear(Some(id)).await.is_err());
+            assert!(requests.try_recv().is_err());
+        }
     }
 
     #[tokio::test]

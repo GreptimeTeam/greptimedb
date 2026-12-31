@@ -1,49 +1,84 @@
 -- SQLNESS REPLACE \|\s+[1-9][0-9]*\s+\| NODES
-ADMIN CLEAR_CACHE('memory');
+ADMIN CLEAR_NODE_CACHE('all', 'memory');
 
-+-----------------------------+
-| ADMIN CLEAR_CACHE('memory') |
-+-----------------------------+
++-----------------------------------------+
+| ADMIN CLEAR_NODE_CACHE('all', 'memory') |
++-----------------------------------------+
 NODES
-+-----------------------------+
++-----------------------------------------+
 
 -- SQLNESS REPLACE \|\s+[1-9][0-9]*\s+\| NODES
-ADMIN CLEAR_CACHE('write_cache_data');
+ADMIN CLEAR_NODE_CACHE('all', 'write_cache_data');
+
++---------------------------------------------------+
+| ADMIN CLEAR_NODE_CACHE('all', 'write_cache_data') |
++---------------------------------------------------+
+NODES
++---------------------------------------------------+
+
+-- SQLNESS REPLACE \|\s+[1-9][0-9]*\s+\| NODES
+ADMIN CLEAR_NODE_CACHE('all', 'disk');
 
 +---------------------------------------+
-| ADMIN CLEAR_CACHE('write_cache_data') |
+| ADMIN CLEAR_NODE_CACHE('all', 'disk') |
 +---------------------------------------+
 NODES
 +---------------------------------------+
 
 -- SQLNESS REPLACE \|\s+[1-9][0-9]*\s+\| NODES
-ADMIN CLEAR_CACHE('disk');
+ADMIN CLEAR_NODE_CACHE('all', 'all');
 
-+---------------------------+
-| ADMIN CLEAR_CACHE('disk') |
-+---------------------------+
++--------------------------------------+
+| ADMIN CLEAR_NODE_CACHE('all', 'all') |
++--------------------------------------+
 NODES
-+---------------------------+
++--------------------------------------+
 
--- SQLNESS REPLACE \|\s+[1-9][0-9]*\s+\| NODES
-ADMIN CLEAR_CACHE('all');
+ADMIN CLEAR_NODE_CACHE(0, 'disk');
 
-+--------------------------+
-| ADMIN CLEAR_CACHE('all') |
-+--------------------------+
-NODES
-+--------------------------+
++-----------------------------------+
+| ADMIN CLEAR_NODE_CACHE(0, 'disk') |
++-----------------------------------+
+| 1                                 |
++-----------------------------------+
 
--- SQLNESS REPLACE \|\s+[1-9][0-9]*\s+\| NODES
-ADMIN CLEAR_CACHE();
+ADMIN CLEAR_NODE_CACHE(0, 'all');
 
-+---------------------+
-| ADMIN CLEAR_CACHE() |
-+---------------------+
-NODES
-+---------------------+
++----------------------------------+
+| ADMIN CLEAR_NODE_CACHE(0, 'all') |
++----------------------------------+
+| 1                                |
++----------------------------------+
 
-ADMIN CLEAR_CACHE('unknown_cache');
+ADMIN CLEAR_NODE_CACHE();
 
-Error: 1002(Unexpected), Failed to execute admin function clear_cache: Execution error: Invalid function args: Unknown cache: unknown_cache
+Error: 1004(InvalidArguments), Failed to build admin function args: function signature not match
+
+ADMIN CLEAR_NODE_CACHE('disk');
+
+Error: 1004(InvalidArguments), Failed to build admin function args: function signature not match
+
+ADMIN CLEAR_NODE_CACHE(0);
+
+Error: 1004(InvalidArguments), Failed to build admin function args: function signature not match
+
+ADMIN CLEAR_NODE_CACHE(NULL, 'disk');
+
+Error: 1002(Unexpected), Failed to execute admin function clear_node_cache: Execution error: Invalid function args: Expected a node ID or 'all', followed by a cache name, 'disk', 'memory' or 'all'
+
+ADMIN CLEAR_NODE_CACHE('all', NULL);
+
+Error: 1002(Unexpected), Failed to execute admin function clear_node_cache: Execution error: Invalid function args: Expected a node ID or 'all', followed by a cache name, 'disk', 'memory' or 'all'
+
+ADMIN CLEAR_NODE_CACHE('unknown', 'disk');
+
+Error: 1002(Unexpected), Failed to execute admin function clear_node_cache: Execution error: Invalid function args: Expected a node ID or 'all', followed by a cache name, 'disk', 'memory' or 'all'
+
+ADMIN CLEAR_NODE_CACHE(999999, 'disk');
+
+Error: 1002(Unexpected), Failed to execute admin function clear_node_cache: Execution error: Invalid SQL, error: Datanode 999999 not found
+
+ADMIN CLEAR_NODE_CACHE('all', 'unknown_cache');
+
+Error: 1002(Unexpected), Failed to execute admin function clear_node_cache: Execution error: Invalid function args: Unknown cache: unknown_cache
 

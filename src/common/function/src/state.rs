@@ -175,6 +175,7 @@ impl FunctionState {
 
             async fn clear_cache(
                 &self,
+                _node_id: Option<u64>,
                 _target: store_api::cache_inspect::CacheTarget,
                 _ctx: QueryContextRef,
             ) -> Result<AffectedRows> {
