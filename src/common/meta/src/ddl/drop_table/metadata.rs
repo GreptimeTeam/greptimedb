@@ -20,7 +20,7 @@ use store_api::metric_engine_consts::METRIC_ENGINE_NAME;
 use table::metadata::TableInfo;
 
 use crate::ddl::drop_table::DropTableProcedure;
-use crate::ddl::utils::extract_region_wal_options;
+use crate::ddl::utils::get_region_wal_options_for_drop;
 #[cfg(feature = "enterprise")]
 use crate::ddl::utils::is_metric_engine_logical_table;
 use crate::error::{self, Result};
@@ -69,7 +69,6 @@ impl DropTableProcedure {
                 table: format_full_table_name(&task.catalog, &task.schema, &task.table),
             })?
             .into_inner();
-        #[cfg(feature = "enterprise")]
         let table_route_value = TableRouteValue::new(
             self.data.table_id(),
             physical_table_id,
@@ -88,24 +87,12 @@ impl DropTableProcedure {
             self.data.allow_rollback = engine.as_str() == METRIC_ENGINE_NAME;
 
             // Deletes topic-region mapping if dropping physical table
-            let datanode_table_values = self
-                .context
-                .table_metadata_manager
-                .datanode_table_manager()
-                .regions(physical_table_id, &physical_table_route_value)
-                .await?;
-            self.data.region_wal_options = if datanode_table_values.is_empty() {
-                // The rollback of an earlier drop that failed halfway left them in the tombstones.
-                self.context
-                    .table_metadata_manager
-                    .dropped_region_wal_options(
-                        physical_table_id,
-                        &TableRouteValue::Physical(physical_table_route_value.clone()),
-                    )
-                    .await?
-            } else {
-                extract_region_wal_options(&datanode_table_values)?
-            };
+            self.data.region_wal_options = get_region_wal_options_for_drop(
+                &self.context.table_metadata_manager,
+                &table_route_value,
+                physical_table_id,
+            )
+            .await?;
         }
 
         self.data.physical_region_routes = physical_table_route_value.region_routes;

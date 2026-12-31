@@ -27,7 +27,8 @@ use crate::ddl::DdlContext;
 use crate::ddl::drop_table::executor::DropTableExecutor;
 use crate::ddl::utils::convert_region_routes_to_detecting_regions;
 use crate::error::Result;
-use crate::lock_key::TableLock;
+use crate::key::dropped_table::DroppedTableValue;
+use crate::lock_key::{CatalogLock, SchemaLock, TableLock};
 
 /// Deletes everything that a table recorded by
 /// [`DroppedTableManager::record`](crate::key::dropped_table::DroppedTableManager::record) left.
@@ -41,6 +42,8 @@ pub(crate) struct CleanUpDroppedTableProcedure {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct CleanUpDroppedTableData {
+    catalog: String,
+    schema: String,
     table_id: TableId,
     /// Leaves the table alone if it was dropped later, in milliseconds since the Unix epoch.
     dropped_before: i64,
@@ -49,11 +52,13 @@ struct CleanUpDroppedTableData {
 impl CleanUpDroppedTableProcedure {
     pub(crate) const TYPE_NAME: &'static str = "metasrv-procedure::CleanUpDroppedTable";
 
-    pub(crate) fn new(table_id: TableId, dropped_before: i64, context: DdlContext) -> Self {
+    pub(crate) fn new(table: &DroppedTableValue, dropped_before: i64, context: DdlContext) -> Self {
         Self {
             context,
             data: CleanUpDroppedTableData {
-                table_id,
+                catalog: table.table_name.catalog_name.clone(),
+                schema: table.table_name.schema_name.clone(),
+                table_id: table.table_id,
                 dropped_before,
             },
         }
@@ -143,6 +148,12 @@ impl Procedure for CleanUpDroppedTableProcedure {
     }
 
     fn lock_key(&self) -> LockKey {
-        LockKey::new(vec![TableLock::Write(self.data.table_id).into()])
+        let data = &self.data;
+        // `DROP DATABASE` holds the lock of the schema, but not those of the tables.
+        LockKey::new(vec![
+            CatalogLock::Read(&data.catalog).into(),
+            SchemaLock::read(&data.catalog, &data.schema).into(),
+            TableLock::Write(data.table_id).into(),
+        ])
     }
 }

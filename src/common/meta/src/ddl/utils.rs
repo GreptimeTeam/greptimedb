@@ -231,6 +231,23 @@ pub async fn get_region_wal_options(
     Ok(region_wal_options)
 }
 
+/// Gets the WAL options of a table that is about to be dropped. The rollback of an earlier drop that
+/// failed halfway may have left some of them in the tombstones.
+pub(crate) async fn get_region_wal_options_for_drop(
+    table_metadata_manager: &TableMetadataManager,
+    table_route_value: &TableRouteValue,
+    physical_table_id: TableId,
+) -> Result<RegionWalOptions> {
+    let mut region_wal_options = table_metadata_manager
+        .dropped_region_wal_options(physical_table_id, table_route_value)
+        .await?;
+    region_wal_options.extend(
+        get_region_wal_options(table_metadata_manager, table_route_value, physical_table_id)
+            .await?,
+    );
+    Ok(region_wal_options)
+}
+
 /// Extracts region wal options from [DatanodeTableValue]s.
 pub fn extract_region_wal_options(
     datanode_table_values: &Vec<DatanodeTableValue>,
