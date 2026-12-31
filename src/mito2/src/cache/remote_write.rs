@@ -561,20 +561,34 @@ impl RemoteParts {
     }
 
     /// The retained streams are a suffix of the inventory, in physical part order.
-    pub(crate) fn commit(self, sizes: impl DoubleEndedIterator<Item = u64>) {
+    pub(crate) fn commit(mut self, sizes: impl DoubleEndedIterator<Item = u64>) {
         let Some(end) = self.time_end else { return };
         if self
             .cancellation
             .as_ref()
             .is_some_and(CancellationToken::is_cancelled)
         {
-            for stream in self.streams {
-                stream.abandon_with_reason("cancelled");
+            for stream in self.streams.drain(..) {
+                stream.cancel();
             }
             return;
         }
-        for (stream, size) in self.streams.into_iter().rev().zip(sizes.rev()) {
+        for (stream, size) in self.streams.drain(..).rev().zip(sizes.rev()) {
             stream.finish(size, end);
+        }
+    }
+}
+
+impl Drop for RemoteParts {
+    fn drop(&mut self) {
+        if self
+            .cancellation
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            for stream in self.streams.drain(..) {
+                stream.cancel();
+            }
         }
     }
 }
@@ -945,7 +959,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_bypass_records_finish_queued_window_mismatch_cancel_and_closed_metrics() {
-        struct DropImmediateCache;
+        struct DropImmediateCache {
+            closed: Arc<tokio::sync::Notify>,
+        }
 
         #[async_trait::async_trait]
         impl RemoteCache for DropImmediateCache {
@@ -975,8 +991,10 @@ mod tests {
             async fn put_object(
                 &self,
                 _obj: &CacheObject<'_>,
-                _frames: crate::cache::remote_cache::BoxWriteFrameStream,
+                frames: crate::cache::remote_cache::BoxWriteFrameStream,
             ) {
+                drop(frames);
+                self.closed.notify_one();
             }
         }
 
@@ -1015,13 +1033,28 @@ mod tests {
         cancel_bypass.cancel();
         cache.wait_idle().await;
 
-        let drop_cache: RemoteCacheRef = Arc::new(DropImmediateCache);
-        let closed_bypass =
-            RemoteSstBypass::open(&context(drop_cache), "m4".to_string(), cache_owner());
-        // Wait for the spawned task to drop the stream immediately.
-        tokio::task::yield_now().await;
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        // Chunk write hitting a deterministically closed receiver.
+        let closed = Arc::new(tokio::sync::Notify::new());
+        let drop_cache: RemoteCacheRef = Arc::new(DropImmediateCache {
+            closed: closed.clone(),
+        });
+        let closed_bypass = RemoteSstBypass::open(
+            &context(drop_cache.clone()),
+            "m4".to_string(),
+            cache_owner(),
+        );
+        timeout(Duration::from_secs(5), closed.notified())
+            .await
+            .expect("drop cache should close receiver");
         closed_bypass.write(&Bytes::from_static(b"abcd"));
+
+        // Finish hitting a deterministically closed receiver.
+        let closed_finish_bypass =
+            RemoteSstBypass::open(&context(drop_cache), "m5".to_string(), cache_owner());
+        timeout(Duration::from_secs(5), closed.notified())
+            .await
+            .expect("drop cache should close receiver");
+        closed_finish_bypass.finish(0, Timestamp::new_second(125));
 
         assert!(
             REMOTE_CACHE_WRITE_BYPASS_TOTAL
@@ -1051,7 +1084,89 @@ mod tests {
             REMOTE_CACHE_WRITE_BYPASS_TOTAL
                 .with_label_values(&["parquet", "receiver_closed"])
                 .get()
-                > closed_before
+                >= closed_before + 2
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_parts_preserves_cancelled_and_evicted_outcomes_before_and_at_commit() {
+        let cache = Arc::new(InMemoryRemoteCache::default());
+        let ctx = Arc::new(context(cache.clone()));
+        let cancelled_before = REMOTE_CACHE_WRITE_BYPASS_TOTAL
+            .with_label_values(&["narthex_samples", "cancelled"])
+            .get();
+        let evicted_before = REMOTE_CACHE_WRITE_BYPASS_TOTAL
+            .with_label_values(&["narthex_samples", "part_evicted"])
+            .get();
+        let abandoned_before = REMOTE_CACHE_WRITE_BYPASS_TOTAL
+            .with_label_values(&["narthex_samples", "abandoned"])
+            .get();
+
+        // 1. Pre-commit cancellation after opening 5 parts (1 evicted + 4 cancelled).
+        let token = CancellationToken::new();
+        let mut parts = RemoteParts::new(
+            ctx.clone(),
+            cache_owner(),
+            ObjectKind::NarthexSamples,
+            Some(token.clone()),
+        );
+        for i in 0..5 {
+            parts.open(&format!("pre-cancel-{i}"));
+            parts.write(&Buffer::from(Bytes::from_static(b"data")));
+        }
+        token.cancel();
+        drop(parts);
+        cache.wait_idle().await;
+
+        assert!(
+            REMOTE_CACHE_WRITE_BYPASS_TOTAL
+                .with_label_values(&["narthex_samples", "part_evicted"])
+                .get()
+                > evicted_before
+        );
+        assert!(
+            REMOTE_CACHE_WRITE_BYPASS_TOTAL
+                .with_label_values(&["narthex_samples", "cancelled"])
+                .get()
+                >= cancelled_before + 4
+        );
+
+        // 2. Commit-time cancellation records `cancelled`.
+        let token = CancellationToken::new();
+        let mut parts = RemoteParts::new(
+            ctx.clone(),
+            cache_owner(),
+            ObjectKind::NarthexSamples,
+            Some(token.clone()),
+        );
+        parts.open("at-commit-0");
+        parts.write(&Buffer::from(Bytes::from_static(b"data")));
+        parts.set_time_end(Timestamp::new_second(125));
+        token.cancel();
+        parts.commit([4].into_iter());
+        cache.wait_idle().await;
+
+        assert!(
+            REMOTE_CACHE_WRITE_BYPASS_TOTAL
+                .with_label_values(&["narthex_samples", "cancelled"])
+                .get()
+                >= cancelled_before + 5
+        );
+
+        // 3. Uncancelled abort still records `abandoned`.
+        let token = CancellationToken::new();
+        let mut parts =
+            RemoteParts::new(ctx, cache_owner(), ObjectKind::NarthexSamples, Some(token));
+        parts.open("plain-abort-0");
+        parts.write(&Buffer::from(Bytes::from_static(b"data")));
+        drop(parts);
+        cache.wait_idle().await;
+
+        assert!(
+            REMOTE_CACHE_WRITE_BYPASS_TOTAL
+                .with_label_values(&["narthex_samples", "abandoned"])
+                .get()
+                > abandoned_before
         );
     }
 

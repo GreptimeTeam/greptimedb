@@ -457,6 +457,14 @@ impl WriteCache {
                 )
                 .await
             {
+                #[cfg(feature = "enterprise")]
+                if let Some(bypass) = bypass {
+                    if matches!(e, crate::error::Error::SstWriteCancelled { .. }) {
+                        bypass.cancel();
+                    } else {
+                        bypass.abandon();
+                    }
+                }
                 err = Some(e);
                 break;
             }

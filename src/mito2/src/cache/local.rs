@@ -159,11 +159,14 @@ impl LocalFileEvictionCause {
 /// The calls describe the files of one instance for as long as it lives: a file reports
 /// `occupied` when the instance charges it, including when recovery finds it on disk, and
 /// `released` when its bytes leave the budget, including a file that was evicted while a reader
-/// held it. `released` follows the `occupied` of the same file at most once. `evicted` fires when
-/// the index drops an entry before physical unlinking; `released` may happen later once every
-/// reader closes its handle. Observer callbacks must not block or rely on unwinding, as panics are
-/// caught and logged to keep file reclamation running. Calls for different files may arrive in any
-/// order: use the events to mirror byte totals, not to reconstruct a sequence across files.
+/// held it. `released` follows the `occupied` of the same file at most once. The `evicted` event
+/// is recorded when the index drops an entry before physical unlinking; `released` may happen
+/// later once every reader closes its handle. During startup recovery, observer notifications are
+/// buffered and delivered after initialization succeeds, so an evicted file may already have been
+/// unlinked by the time `evicted` runs. Observer callbacks must not block or rely on unwinding, as
+/// panics are caught and logged to keep file reclamation running. Calls for different files may
+/// arrive in any order: use the events to mirror byte totals, not to reconstruct a sequence across
+/// files.
 ///
 /// The events end with the instance. A cache dropped with files still on disk does not report
 /// them as released, because the bytes are still there, and the next instance on the same
@@ -200,17 +203,21 @@ pub struct LocalFileUsage {
 }
 
 /// Extended point-in-time accounting snapshot of one [`LocalFileCache`].
+///
+/// Byte and file totals exclude staging files of in-progress writes, matching [`LocalFileUsage`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LocalFileStats {
     /// Capacity the cache was created with.
     pub capacity_bytes: u64,
-    /// Total bytes on disk (indexed plus unlinked generations still pinned by readers).
+    /// Total bytes on disk, excluding staging files. Includes indexed generations, evicted
+    /// generations awaiting unlink, and unlinked generations still pinned by active readers.
     pub occupied_bytes: u64,
     /// Bytes of currently indexed generations.
     pub indexed_bytes: u64,
     /// Bytes of evicted/unlinked generations kept on disk by active readers.
     pub pinned_evicted_bytes: u64,
-    /// Total files on disk (indexed plus pinned evicted generations).
+    /// Total files on disk, excluding staging files. Includes indexed generations, evicted
+    /// generations awaiting unlink, and unlinked generations still pinned by active readers.
     pub files: u64,
     /// Files currently indexed.
     pub indexed_files: u64,

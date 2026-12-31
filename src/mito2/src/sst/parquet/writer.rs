@@ -639,9 +639,10 @@ where
                 .with_override_sequence(override_sequence),
         );
         let res = self.write_all_flat_inner(source, &converter, opts).await;
-        if res.is_err() {
+        if let Err(err) = &res {
             self.abort_current_indexer().await;
-            self.abort_current_file().await;
+            self.abort_current_file(matches!(err, crate::error::Error::SstWriteCancelled { .. }))
+                .await;
         }
         res
     }
@@ -665,9 +666,10 @@ where
             num_fields,
         };
         let res = self.write_all_flat_inner(source, &converter, opts).await;
-        if res.is_err() {
+        if let Err(err) = &res {
             self.abort_current_indexer().await;
-            self.abort_current_file().await;
+            self.abort_current_file(matches!(err, crate::error::Error::SstWriteCancelled { .. }))
+                .await;
         }
         res
     }
@@ -813,10 +815,14 @@ where
     }
 
     /// Joins encoders before dropping the writer and deleting its failed output.
-    async fn abort_current_file(&mut self) {
+    async fn abort_current_file(&mut self, #[allow(unused_variables)] cancelled: bool) {
         #[cfg(feature = "enterprise")]
         if let Some(bypass) = self.bypass.take() {
-            bypass.abandon();
+            if cancelled {
+                bypass.cancel();
+            } else {
+                bypass.abandon();
+            }
         }
         if let Some(writer) = self.writer.take() {
             let output = writer.abort().await;
@@ -1956,6 +1962,84 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, Error::SstWriteCancelled { .. }));
         assert!(writer.writer.is_none());
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[tokio::test]
+    async fn test_cancel_pending_source_records_bypass_cancelled() {
+        use crate::cache::remote_cache::{
+            DEFAULT_BYPASS_PENDING_BYTES, DEFAULT_BYPASS_QUEUE_CAPACITY, RemoteWriteContext,
+        };
+        use crate::cache::test_util::InMemoryRemoteCache;
+        use crate::metrics::REMOTE_CACHE_WRITE_BYPASS_TOTAL;
+
+        let mut env = TestEnv::new().await;
+        let metadata = Arc::new(sst_region_metadata());
+        let cancellation = CancellationToken::new();
+        let remote_cache = Arc::new(InMemoryRemoteCache::default());
+        let remote_ctx = Arc::new(RemoteWriteContext {
+            cache: remote_cache.clone(),
+            storage_name: None,
+            logical_region_id: metadata.region_id,
+            cache_window_start: 0,
+            time_window_size: 3600,
+            max_pending_bytes: DEFAULT_BYPASS_PENDING_BYTES,
+            queue_capacity: DEFAULT_BYPASS_QUEUE_CAPACITY,
+        });
+        let cancelled_before = REMOTE_CACHE_WRITE_BYPASS_TOTAL
+            .with_label_values(&["parquet", "cancelled"])
+            .get();
+        let abandoned_before = REMOTE_CACHE_WRITE_BYPASS_TOTAL
+            .with_label_values(&["parquet", "abandoned"])
+            .get();
+
+        let mut metrics = Metrics::new(WriteType::Compaction);
+        let mut writer = ParquetWriter::new_with_object_store(
+            env.init_object_store_manager(),
+            metadata,
+            IndexConfig::default(),
+            NoopIndexBuilder,
+            RegionFilePathFactory::new(String::new(), PathType::Bare),
+            &mut metrics,
+        )
+        .await
+        .with_cancellation(Some(cancellation.clone()))
+        .with_remote_write(Some(remote_ctx));
+        let batch = new_record_batch_by_range(&["a", "b"], 0, 4);
+        let schema = batch.schema();
+        let source = FlatSource::new_stream(
+            schema,
+            Box::pin(async_stream::try_stream! {
+                yield batch;
+                futures::future::pending::<()>().await;
+            }),
+        );
+        let opts = WriteOptions {
+            row_group_size: 8,
+            encode_parallelism: 1,
+            ..Default::default()
+        };
+        let mut write = Box::pin(writer.write_all_flat(source, None, &opts));
+        assert!(futures::poll!(write.as_mut()).is_pending());
+        cancellation.cancel();
+        let error = timeout(Duration::from_secs(5), write)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(error, Error::SstWriteCancelled { .. }));
+        remote_cache.wait_idle().await;
+        assert!(
+            REMOTE_CACHE_WRITE_BYPASS_TOTAL
+                .with_label_values(&["parquet", "cancelled"])
+                .get()
+                > cancelled_before
+        );
+        assert_eq!(
+            REMOTE_CACHE_WRITE_BYPASS_TOTAL
+                .with_label_values(&["parquet", "abandoned"])
+                .get(),
+            abandoned_before
+        );
     }
 
     /// Controlled comparison: identical batches and cancellation point, changing
