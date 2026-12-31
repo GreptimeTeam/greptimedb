@@ -631,6 +631,23 @@ impl RegionScanExec {
         rows == Some(0)
     }
 
+    /// Checks whether [`Self::with_adaptive_partitions`] would prepare its scanner
+    /// with `partitions`, without consuming scanner state or recording metrics.
+    ///
+    /// Forwards to [`store_api::region_engine::RegionScanner::preflight_prepare`],
+    /// whose default is conservative and rejects requests a scanner has not
+    /// explicitly allowed.
+    pub fn preflight_adaptive_partitions(
+        &self,
+        partitions: &[Vec<PartitionRange>],
+        scanner_target_partitions: usize,
+    ) -> Result<(), BoxedError> {
+        let output_partitions = partitions.len().max(1);
+        let scanner_target_partitions = scanner_target_partitions.max(output_partitions);
+        let scanner = self.scanner.read().unwrap();
+        scanner.preflight_prepare(partitions, scanner_target_partitions)
+    }
+
     /// Updates partition ranges while decoupling DataFusion's output partition count
     /// (`partitions.len().max(1)`) from the scanner's internal concurrency budget
     /// (`scanner_target_partitions`).

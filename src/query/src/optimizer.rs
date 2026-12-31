@@ -28,6 +28,7 @@ pub(crate) mod json_schema_concretize;
 pub(crate) mod json_type_concretize;
 pub(crate) mod merge_scan_projection;
 pub mod parallelize_scan;
+pub(crate) mod partition_wise_aggregate;
 pub mod promql_tsid_narrow_join;
 pub mod remove_duplicate;
 pub(crate) mod reorder_partitioned_join;

@@ -670,21 +670,16 @@ impl SeqScan {
             .unwrap_or(0)
     }
 
-    /// Checks resource limit for the scanner.
-    pub(crate) fn check_scan_limit(&self) -> Result<()> {
-        // Check max file count limit for all partitions since we scan them in parallel.
-        let total_max_files: usize = self
-            .properties
-            .partitions
+    /// Finds the maximum number of files read in parallel across all partitions.
+    fn total_max_files(ranges: &[RangeMeta], partition_ranges: &[Vec<PartitionRange>]) -> usize {
+        partition_ranges
             .iter()
-            .map(|partition| Self::max_files_in_partition(&self.stream_ctx.ranges, partition))
-            .sum();
+            .map(|partition| Self::max_files_in_partition(ranges, partition))
+            .sum()
+    }
 
-        if !self.stream_ctx.input.compaction {
-            SCAN_MAX_CONCURRENT_FILES
-                .with_label_values(&["query"])
-                .observe(total_max_files as f64);
-        }
+    /// Checks the concurrent scan file limit for `total_max_files`.
+    fn check_scan_file_limit(&self, total_max_files: usize) -> Result<()> {
         if self.stream_ctx.input.uses_scan_memory_limit() {
             return Ok(());
         }
@@ -699,6 +694,20 @@ impl SeqScan {
         }
 
         Ok(())
+    }
+
+    /// Checks resource limit for the scanner.
+    pub(crate) fn check_scan_limit(&self) -> Result<()> {
+        // Check max file count limit for all partitions since we scan them in parallel.
+        let total_max_files =
+            Self::total_max_files(&self.stream_ctx.ranges, &self.properties.partitions);
+
+        if !self.stream_ctx.input.compaction {
+            SCAN_MAX_CONCURRENT_FILES
+                .with_label_values(&["query"])
+                .observe(total_max_files as f64);
+        }
+        self.check_scan_file_limit(total_max_files)
     }
 }
 
@@ -756,6 +765,18 @@ impl RegionScanner for SeqScan {
         self.check_scan_limit().map_err(BoxedError::new)?;
 
         Ok(())
+    }
+
+    fn preflight_prepare(
+        &self,
+        partitions: &[Vec<PartitionRange>],
+        _target_partitions: usize,
+    ) -> Result<(), BoxedError> {
+        // Reuse the concurrent file limit `check_scan_limit` enforces, without
+        // observing the scan metric that `prepare` records for the chosen assignment.
+        let total_max_files = Self::total_max_files(&self.stream_ctx.ranges, partitions);
+        self.check_scan_file_limit(total_max_files)
+            .map_err(BoxedError::new)
     }
 
     fn has_predicate_without_region(&self) -> bool {

@@ -1007,6 +1007,27 @@ pub trait RegionScanner: Debug + DisplayAs + Send + Sync {
     /// This method is for the planner to adjust the scanner's behavior based on the partition ranges.
     fn prepare(&mut self, request: PrepareRequest) -> Result<(), BoxedError>;
 
+    /// Checks without consuming scanner state whether [`Self::prepare`] would
+    /// accept these partition `ranges` and `target_partitions`.
+    ///
+    /// A planner uses this non-consuming preflight to validate a candidate
+    /// range assignment before preparing the scanner. The default is
+    /// conservative and rejects every request, so a scanner that does not
+    /// support the preflight keeps the caller's ordinary assignment. An
+    /// implementation must return an error wherever [`Self::prepare`] would
+    /// reject a request with these fields, and must not mutate state, take a
+    /// split, or record metrics that `prepare` records.
+    fn preflight_prepare(
+        &self,
+        _ranges: &[Vec<PartitionRange>],
+        _target_partitions: usize,
+    ) -> Result<(), BoxedError> {
+        Err(BoxedError::new(PlainError::new(
+            "scanner does not support prepare preflight".to_string(),
+            StatusCode::Unsupported,
+        )))
+    }
+
     /// Scans the partition and returns a stream of record batches.
     ///
     /// # Panics

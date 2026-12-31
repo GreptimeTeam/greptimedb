@@ -335,8 +335,26 @@ pub(crate) fn unassigned_log_region_scan(
     ranges: Vec<PartitionRange>,
     read_policy: ScanReadPolicy,
 ) -> Arc<dyn ExecutionPlan> {
+    unassigned_region_scan(ranges, read_policy, "RangesScanner")
+}
+
+/// Same as [`unassigned_log_region_scan`] but presenting a `SeqScan`, as the
+/// aggregate time-range chunk candidate requires.
+pub(crate) fn unassigned_seq_region_scan(
+    ranges: Vec<PartitionRange>,
+    read_policy: ScanReadPolicy,
+) -> Arc<dyn ExecutionPlan> {
+    unassigned_region_scan(ranges, read_policy, "SeqScan")
+}
+
+fn unassigned_region_scan(
+    ranges: Vec<PartitionRange>,
+    read_policy: ScanReadPolicy,
+    scanner_name: &'static str,
+) -> Arc<dyn ExecutionPlan> {
     let metadata = log_region_metadata();
     let scanner = Box::new(RangesScanner {
+        scanner_name,
         schema: metadata.schema.clone(),
         metadata,
         properties: ScannerProperties::new(vec![ranges], false, 0),
@@ -380,6 +398,7 @@ pub(crate) fn metadata_aggr_scanner(
             })
             .collect();
         RangesScanner {
+            scanner_name: "RangesScanner",
             metadata: log_region_metadata(),
             schema: schema.clone(),
             properties: ScannerProperties::new(vec![ranges], false, rows)
@@ -430,6 +449,7 @@ pub(crate) fn metadata_aggr_ts_scanner(
         let mut residual_batches = HashMap::new();
         residual_batches.insert(1, make_batch(residual_ts));
         let residual = RangesScanner {
+            scanner_name: "RangesScanner",
             metadata: metadata.clone(),
             schema: schema.clone(),
             properties: ScannerProperties::new(vec![vec![residual_range]], true, residual_len)
@@ -448,6 +468,7 @@ pub(crate) fn metadata_aggr_ts_scanner(
         let mut whole_batches = HashMap::new();
         whole_batches.insert(0, make_batch(vec![]));
         Box::new(RangesScanner {
+            scanner_name: "RangesScanner",
             metadata,
             schema,
             properties: ScannerProperties::new(vec![vec![whole_range]], false, 0),
@@ -468,6 +489,7 @@ pub(crate) fn metadata_aggr_ts_scanner(
         let mut batches = HashMap::new();
         batches.insert(0, make_batch(vec![9_999]));
         Box::new(RangesScanner {
+            scanner_name: "RangesScanner",
             metadata,
             schema,
             properties: ScannerProperties::new(vec![vec![range]], false, 1)
@@ -480,6 +502,7 @@ pub(crate) fn metadata_aggr_ts_scanner(
 
 #[derive(Debug)]
 struct RangesScanner {
+    scanner_name: &'static str,
     metadata: RegionMetadataRef,
     schema: SchemaRef,
     properties: ScannerProperties,
@@ -493,13 +516,13 @@ impl DisplayAs for RangesScanner {
         _format: DisplayFormatType,
         f: &mut std::fmt::Formatter<'_>,
     ) -> std::fmt::Result {
-        write!(f, "RangesScanner")
+        write!(f, "{}", self.scanner_name)
     }
 }
 
 impl RegionScanner for RangesScanner {
     fn name(&self) -> &str {
-        "RangesScanner"
+        self.scanner_name
     }
 
     fn properties(&self) -> &ScannerProperties {
@@ -517,6 +540,15 @@ impl RegionScanner for RangesScanner {
     fn prepare(&mut self, request: PrepareRequest) -> Result<(), BoxedError> {
         // Leave the split available so a test can exercise RegionScanExec's guard.
         self.properties.prepare(request);
+        Ok(())
+    }
+
+    fn preflight_prepare(
+        &self,
+        _ranges: &[Vec<PartitionRange>],
+        _target_partitions: usize,
+    ) -> Result<(), BoxedError> {
+        // The mock has no resource limits, so it explicitly allows every assignment.
         Ok(())
     }
 

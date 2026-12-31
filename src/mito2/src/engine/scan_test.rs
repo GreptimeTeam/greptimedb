@@ -2626,12 +2626,20 @@ async fn test_max_concurrent_scan_files_with_format(flat_format: bool, estimated
     let Scanner::Seq(scanner) = scanner else {
         panic!("Scanner should be seq scan");
     };
+    let properties = scanner.properties();
+    let preflight =
+        scanner.preflight_prepare(&properties.partitions, properties.target_partitions());
     if estimated {
+        preflight.unwrap();
         scanner.check_scan_limit().unwrap();
         RecordBatches::try_collect(scanner.build_stream().unwrap())
             .await
             .unwrap();
     } else {
+        assert_eq!(
+            StatusCode::RateLimited,
+            preflight.unwrap_err().status_code()
+        );
         let error = scanner.check_scan_limit().unwrap_err();
         assert_eq!(StatusCode::RateLimited, error.status_code());
     }

@@ -1158,6 +1158,29 @@ fn test_load_trace_aux_cache_size() {
 }
 
 #[test]
+fn test_load_partition_wise_aggregate_max_active() {
+    let config = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(
+        config.path(),
+        "[query]\nexperimental_partition_wise_aggregate_max_active = 4\n",
+    )
+    .unwrap();
+
+    let datanode =
+        GreptimeOptions::<DatanodeOptions>::load_layered_options(config.path().to_str(), "")
+            .unwrap();
+    let standalone =
+        GreptimeOptions::<StandaloneOptions>::load_layered_options(config.path().to_str(), "")
+            .unwrap();
+    for options in [
+        datanode.component.query,
+        standalone.component.datanode_options().query,
+    ] {
+        assert_eq!(4, options.experimental_partition_wise_aggregate_max_active);
+    }
+}
+
+#[test]
 fn test_load_slice_agg_cache_slice_width() {
     let config = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(

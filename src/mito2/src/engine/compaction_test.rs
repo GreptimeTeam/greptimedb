@@ -5228,6 +5228,24 @@ async fn test_scan_skips_rows_written_into_a_fingerprinted_range() {
             .scanner(region_id, ScanRequest::default())
             .await
             .unwrap();
+        // Hold a second ordinary scan open across both writes to check each
+        // original range independently, not just the merged result.
+        let Scanner::Seq(mut partitioned) = engine
+            .scanner(region_id, ScanRequest::default())
+            .await
+            .unwrap()
+        else {
+            panic!("expected SeqScan");
+        };
+        let ranges = partitioned.properties().partitions[0].clone();
+        assert_eq!(ranges.len(), 2);
+        partitioned
+            .prepare(
+                PrepareRequest::default()
+                    .with_ranges(ranges.iter().map(|r| vec![*r]).collect())
+                    .with_target_partitions(ranges.len()),
+            )
+            .unwrap();
         let range = [(Timestamp::new_second(0), Timestamp::new_second(10))];
         let fingerprint = match &scanner {
             Scanner::Seq(s) => s.time_range_fingerprints(&range),
@@ -5241,6 +5259,24 @@ async fn test_scan_skips_rows_written_into_a_fingerprinted_range() {
         // Into a series the memtable holds, and into a new one.
         put("20", 3, 4, 7777).await;
         put("late", 4, 5, 8888).await;
+        let mut seen = Vec::new();
+        for (index, bounds) in ranges.iter().enumerate() {
+            let stream = partitioned
+                .scan_partition(&Default::default(), &Default::default(), index)
+                .unwrap();
+            for value in collect_stream_ts(stream).await {
+                let ts = Timestamp::new_millisecond(value);
+                assert!(
+                    bounds.start <= ts && ts < bounds.end,
+                    "{ts:?} outside {bounds:?}"
+                );
+                seen.push(value);
+            }
+        }
+        seen.sort_unstable();
+        let expected: Vec<_> = (0..10).chain(20..22).map(|s| s * 1000_i64).collect();
+        assert_eq!(seen, expected, "{memtable:?} {tag_num}");
+
         scanner.set_target_partitions(1);
         let output = RecordBatches::try_collect(scanner.scan().await.unwrap())
             .await

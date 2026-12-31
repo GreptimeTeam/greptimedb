@@ -82,6 +82,7 @@ use crate::optimizer::parallelize_scan::{
     ParallelizeScan, ParallelizeScanOptions, adaptive_scan_row_budget_target,
     single_input_region_scan,
 };
+use crate::optimizer::partition_wise_aggregate::{PartitionWiseAggregate, PartitionWiseOptions};
 use crate::optimizer::promql_tsid_narrow_join::PromqlTsidNarrowJoin;
 use crate::optimizer::remove_duplicate::RemoveDuplicate;
 use crate::optimizer::reorder_partitioned_join::ReorderPartitionedJoin;
@@ -197,6 +198,13 @@ impl QueryEngineState {
             let mut adaptive = AdaptiveScanParallelism::default();
             adaptive.enabled = true;
             session_config.options_mut().extensions.insert(adaptive);
+        }
+        let max_active = options.experimental_partition_wise_aggregate_max_active;
+        if max_active > 0 {
+            session_config
+                .options_mut()
+                .extensions
+                .insert(PartitionWiseOptions { max_active });
         }
         if options.experimental_enable_factorized_join_agg {
             session_config
@@ -379,6 +387,11 @@ impl QueryEngineState {
             SanityCheckPlan {}.name(),
         );
         physical_optimizer.rules.push(Arc::new(SeriesFrameOutput));
+        if max_active > 0 {
+            physical_optimizer
+                .rules
+                .push(Arc::new(PartitionWiseAggregate));
+        }
         physical_optimizer.rules.push(Arc::new(SanityCheckPlan {}));
         // Wrap the default rule in place so every other rule keeps its position.
         let ensure_requirements_index = physical_optimizer

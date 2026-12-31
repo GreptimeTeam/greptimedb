@@ -16,6 +16,7 @@ use std::any::Any;
 use std::sync::Arc;
 
 use common_telemetry::debug;
+use common_time::timestamp::TimeUnit;
 use datafusion::config::{ConfigEntry, ConfigExtension, ConfigOptions, ExtensionOptions};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_optimizer::output_requirements::OutputRequirementExec;
@@ -39,6 +40,9 @@ use table::table::scan::{
 };
 
 use crate::optimizer::global_topk::filtered_scan_below_topk;
+use crate::optimizer::partition_wise_aggregate::{
+    PartitionWiseOptions, aggregate_chunk_candidate_scan, physical_partitions_are_chunkable,
+};
 
 /// Optional per-plan configuration override for [`ParallelizeScan`].
 #[derive(Debug, Clone)]
@@ -272,6 +276,15 @@ impl ParallelizeScan {
             .is_some_and(|options| options.enabled);
         let single_input_chain =
             adaptive_scan_parallelism && single_input_region_scan(&plan).is_some();
+        let aggregate_chunk_scan = if config
+            .extensions
+            .get::<PartitionWiseOptions>()
+            .is_some_and(|o| o.max_active > 0)
+        {
+            aggregate_chunk_candidate_scan(&plan)
+        } else {
+            None
+        };
 
         let mut first_order_expr = None;
         // Scans read by a TopK that keeps one heap, with whether the TopK is descending
@@ -337,6 +350,11 @@ impl ParallelizeScan {
                     let expected_partition_num = parallelism.output_partitions;
                     let by_key = region_scan_exec.request().read_policy == ScanReadPolicy::BulkOnce
                         && region_scan_exec.table_progress().is_some();
+                    let aggregate_chunk_unit = aggregate_chunk_scan
+                        .filter(|(scan, _)| {
+                            std::ptr::eq(*scan, region_scan_exec as *const RegionScanExec)
+                        })
+                        .map(|(_, unit)| unit);
 
                     // assign ranges to each partition
                     let global_topk_descending =
@@ -369,14 +387,42 @@ impl ParallelizeScan {
                                 min_rows_per_partition,
                             )
                         }
-                        None => assign_partition_ranges_with_min_rows(
-                            ranges,
-                            expected_partition_num,
-                            min_rows_per_partition,
-                        ),
+                        None => {
+                            let grouped = aggregate_chunk_unit.and_then(|unit| {
+                                let partitions = assign_partition_ranges_by_time_groups(
+                                    &ranges,
+                                    expected_partition_num,
+                                    min_rows_per_partition,
+                                    unit,
+                                )?;
+                                // Validate scanner limits before `prepare` consumes
+                                // scanner state. A rejected grouped assignment falls
+                                // back to the ordinary assignment so the scanner is
+                                // still prepared only once.
+                                if let Err(err) = region_scan_exec.preflight_adaptive_partitions(
+                                    &partitions,
+                                    parallelism.scanner_target_partitions,
+                                ) {
+                                    debug!(
+                                        "Time-grouped partition ranges rejected by scanner preflight; using ordinary assignment: {err}"
+                                    );
+                                    return None;
+                                }
+                                Some(partitions)
+                            });
+                            match grouped {
+                                Some(partitions) => partitions,
+                                None => assign_partition_ranges_with_min_rows(
+                                    ranges,
+                                    expected_partition_num,
+                                    min_rows_per_partition,
+                                ),
+                            }
+                        }
                     };
                     debug!(
-                        "Assign {total_range_num} ranges to {expected_partition_num} output partitions (scanner_target_partitions={})",
+                        "Assign {total_range_num} ranges to {} output partitions (expected={expected_partition_num}, scanner_target_partitions={})",
+                        partition_ranges.len(),
                         parallelism.scanner_target_partitions
                     );
 
@@ -501,6 +547,170 @@ fn assign_ranges_to_partitions_with_min_rows(
     partition_ranges
 }
 
+/// One indivisible block of overlapping time ranges.
+struct TimeGroup {
+    /// Exclusive upper bound of the group's time envelope.
+    end: i64,
+    weight: usize,
+    ranges: Vec<PartitionRange>,
+}
+
+/// Re-partitions the raw ranges for a time-range aggregate candidate.
+///
+/// Ranges whose half-open time envelopes overlap form one indivisible group, so
+/// overlapping row groups are never split across scan partitions. Groups are
+/// dealt in time order into at most `expected_partition_num` contiguous,
+/// non-empty partitions while minimizing the largest partition's effective row
+/// weight. The result must pass [`physical_partitions_are_chunkable`]; `None`
+/// falls back to the ordinary row-balanced assignment.
+fn assign_partition_ranges_by_time_groups(
+    ranges: &[PartitionRange],
+    expected_partition_num: usize,
+    min_rows_per_partition: usize,
+    unit: TimeUnit,
+) -> Option<Vec<Vec<PartitionRange>>> {
+    if expected_partition_num < 2 || ranges.is_empty() {
+        return None;
+    }
+    let unknown_weight = unknown_partition_range_weight(ranges, min_rows_per_partition);
+    let mut sorted = ranges.to_vec();
+    sorted.sort_by(|a, b| {
+        a.start
+            .value()
+            .cmp(&b.start.value())
+            .then_with(|| a.end.value().cmp(&b.end.value()))
+            .then_with(|| a.identifier.cmp(&b.identifier))
+    });
+    let mut groups: Vec<TimeGroup> = Vec::new();
+    let mut current: Option<TimeGroup> = None;
+    for range in sorted {
+        let weight = effective_partition_range_weight(&range, unknown_weight);
+        if let Some(group) = current.as_mut()
+            && range.start.value() < group.end
+        {
+            group.end = group.end.max(range.end.value());
+            group.weight = group.weight.saturating_add(weight);
+            group.ranges.push(range);
+        } else {
+            if let Some(group) = current.take() {
+                groups.push(group);
+            }
+            current = Some(TimeGroup {
+                end: range.end.value(),
+                weight,
+                ranges: vec![range],
+            });
+        }
+    }
+    if let Some(group) = current {
+        groups.push(group);
+    }
+    let partition_count = expected_partition_num.min(groups.len());
+    if partition_count < 2 {
+        return None;
+    }
+    let weights: Vec<usize> = groups.iter().map(|group| group.weight).collect();
+    let blocks = split_time_groups_by_rows(&weights, partition_count)?;
+    let partitions: Vec<Vec<PartitionRange>> = blocks
+        .into_iter()
+        .map(|(start, end)| {
+            let mut partition = Vec::new();
+            for group in &groups[start..end] {
+                partition.extend_from_slice(&group.ranges);
+            }
+            partition
+        })
+        .collect();
+    if !physical_partitions_are_chunkable(&partitions, unit) {
+        return None;
+    }
+    Some(partitions)
+}
+
+/// Splits `weights` into `partition_count` contiguous non-empty blocks,
+/// minimizing the largest block sum. Returns the half-open block index ranges.
+fn split_time_groups_by_rows(
+    weights: &[usize],
+    partition_count: usize,
+) -> Option<Vec<(usize, usize)>> {
+    let unit_count = weights.len();
+    if partition_count == 0 || partition_count > unit_count {
+        return None;
+    }
+    if partition_count == 1 {
+        return Some(vec![(0, unit_count)]);
+    }
+    let total = weights
+        .iter()
+        .fold(0usize, |sum, &weight| sum.saturating_add(weight));
+    if total == 0 {
+        return Some(split_time_groups_by_count(unit_count, partition_count));
+    }
+    let mut low = weights.iter().copied().max().unwrap_or(0);
+    let mut high = total;
+    while low < high {
+        let mid = low + (high - low) / 2;
+        if can_split_time_groups(weights, partition_count, mid) {
+            high = mid;
+        } else {
+            low = mid + 1;
+        }
+    }
+    let mut blocks = Vec::with_capacity(partition_count);
+    let mut start = 0usize;
+    let mut remaining = partition_count;
+    while remaining > 1 {
+        let max_end = unit_count - (remaining - 1);
+        let mut end = start;
+        let mut sum = 0usize;
+        while end < max_end && sum.saturating_add(weights[end]) <= low {
+            sum = sum.saturating_add(weights[end]);
+            end += 1;
+        }
+        if end == start {
+            return None;
+        }
+        blocks.push((start, end));
+        start = end;
+        remaining -= 1;
+    }
+    blocks.push((start, unit_count));
+    Some(blocks)
+}
+
+fn can_split_time_groups(weights: &[usize], partition_count: usize, max_weight: usize) -> bool {
+    let mut chunks = 1usize;
+    let mut sum = 0usize;
+    for &weight in weights {
+        if weight > max_weight {
+            return false;
+        }
+        if sum.saturating_add(weight) > max_weight {
+            chunks += 1;
+            if chunks > partition_count {
+                return false;
+            }
+            sum = weight;
+        } else {
+            sum = sum.saturating_add(weight);
+        }
+    }
+    true
+}
+
+fn split_time_groups_by_count(unit_count: usize, partition_count: usize) -> Vec<(usize, usize)> {
+    let base = unit_count / partition_count;
+    let extra = unit_count % partition_count;
+    let mut blocks = Vec::with_capacity(partition_count);
+    let mut start = 0usize;
+    for partition in 0..partition_count {
+        let len = if partition < extra { base + 1 } else { base };
+        blocks.push((start, start + len));
+        start += len;
+    }
+    blocks
+}
+
 #[cfg(test)]
 mod test {
     use common_time::Timestamp;
@@ -511,7 +721,9 @@ mod test {
     use store_api::region_engine::PartitionRange;
 
     use super::*;
-    use crate::optimizer::test_util::{body_is_not_null, sort_by, unassigned_log_region_scan};
+    use crate::optimizer::test_util::{
+        body_is_not_null, sort_by, unassigned_log_region_scan, unassigned_seq_region_scan,
+    };
 
     /// Consecutive ten-millisecond ranges with the given row counts, oldest first.
     fn time_ranges(rows: &[usize]) -> Vec<PartitionRange> {
@@ -774,6 +986,484 @@ mod test {
             .collect();
         members.sort();
         members
+    }
+
+    /// Builds a config whose partition-wise options use `max_active`.
+    /// Zero disables the partition-wise assignment; a positive value bounds
+    /// active execution streams without changing the physical partition count.
+    fn partition_wise_config(max_active: usize) -> ConfigOptions {
+        let mut config = ConfigOptions::default();
+        config.execution.target_partitions = 4;
+        config.extensions.insert(ParallelizeScanOptions {
+            min_rows_per_scan_partition: 1,
+        });
+        config
+            .extensions
+            .insert(PartitionWiseOptions { max_active });
+        config
+    }
+
+    fn aggregate_chunk_plan(
+        scan: Arc<dyn ExecutionPlan>,
+        group_column: (&str, usize),
+    ) -> Arc<dyn ExecutionPlan> {
+        let (name, index) = group_column;
+        let partial = AggregateExec::try_new(
+            AggregateMode::Partial,
+            PhysicalGroupBy::new_single(vec![(
+                Arc::new(Column::new(name, index)) as _,
+                name.to_string(),
+            )]),
+            vec![],
+            vec![],
+            scan.clone(),
+            scan.schema(),
+        )
+        .unwrap();
+        let final_group = partial.group_expr().as_final();
+        let partial: Arc<dyn ExecutionPlan> = Arc::new(partial);
+        Arc::new(
+            AggregateExec::try_new(
+                AggregateMode::FinalPartitioned,
+                final_group,
+                vec![],
+                vec![],
+                Arc::clone(&partial),
+                scan.schema(),
+            )
+            .unwrap(),
+        )
+    }
+
+    fn optimized_region_scan(plan: &Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
+        let mut found = None;
+        plan.apply(|node| {
+            if node.is::<RegionScanExec>() {
+                found = Some(Arc::clone(node));
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        found.expect("region scan")
+    }
+
+    /// Twelve non-overlapping SSTs, each holding eleven row groups with the same
+    /// half-open time span.
+    fn same_time_sst_ranges(sst_count: usize, ranges_per_sst: usize) -> Vec<PartitionRange> {
+        let mut ranges = Vec::with_capacity(sst_count * ranges_per_sst);
+        for sst in 0..sst_count {
+            let start = sst as i64 * 10;
+            for rg in 0..ranges_per_sst {
+                ranges.push(PartitionRange {
+                    start: Timestamp::new(start, TimeUnit::Millisecond),
+                    end: Timestamp::new(start + 10, TimeUnit::Millisecond),
+                    num_rows: 1,
+                    identifier: sst * ranges_per_sst + rg,
+                    num_rows_unknown: false,
+                });
+            }
+        }
+        ranges
+    }
+
+    #[test]
+    fn test_time_group_assignment_keeps_overlap_together_and_balances_rows() {
+        let ranges = vec![
+            PartitionRange {
+                start: Timestamp::new(0, TimeUnit::Millisecond),
+                end: Timestamp::new(10, TimeUnit::Millisecond),
+                num_rows: 8,
+                identifier: 0,
+                num_rows_unknown: false,
+            },
+            PartitionRange {
+                start: Timestamp::new(5, TimeUnit::Millisecond),
+                end: Timestamp::new(15, TimeUnit::Millisecond),
+                num_rows: 8,
+                identifier: 1,
+                num_rows_unknown: false,
+            },
+            PartitionRange {
+                start: Timestamp::new(20, TimeUnit::Millisecond),
+                end: Timestamp::new(30, TimeUnit::Millisecond),
+                num_rows: 8,
+                identifier: 2,
+                num_rows_unknown: false,
+            },
+            PartitionRange {
+                start: Timestamp::new(30, TimeUnit::Millisecond),
+                end: Timestamp::new(40, TimeUnit::Millisecond),
+                num_rows: 8,
+                identifier: 3,
+                num_rows_unknown: false,
+            },
+        ];
+        let partitions =
+            assign_partition_ranges_by_time_groups(&ranges, 2, 1, TimeUnit::Millisecond)
+                .expect("grouped partitions");
+        let identifiers: Vec<Vec<usize>> = partitions
+            .iter()
+            .map(|partition| partition.iter().map(|range| range.identifier).collect())
+            .collect();
+        // The overlapping pair is one weight-16 group; the only contiguous
+        // two-partition split minimizing the largest weight is [0,1] | [2,3].
+        assert_eq!(identifiers, vec![vec![0, 1], vec![2, 3]]);
+
+        // Fewer indivisible groups than the original partition count emits fewer
+        // non-empty partitions.
+        let capped = assign_partition_ranges_by_time_groups(&ranges, 4, 1, TimeUnit::Millisecond)
+            .expect("capped partitions");
+        assert_eq!(capped.len(), 3);
+        assert!(capped.iter().all(|partition| !partition.is_empty()));
+
+        // A range that the existing physical chunk validation rejects makes the
+        // grouped allocation fall back instead of returning invalid partitions.
+        let invalid = vec![
+            ranges[0],
+            PartitionRange {
+                start: Timestamp::new(10, TimeUnit::Millisecond),
+                end: Timestamp::new(10, TimeUnit::Millisecond),
+                ..ranges[1]
+            },
+        ];
+        assert!(
+            assign_partition_ranges_by_time_groups(&invalid, 2, 1, TimeUnit::Millisecond).is_none()
+        );
+        assert_eq!(
+            split_time_groups_by_rows(&[0, 0, 0, 0, 0], 2),
+            Some(vec![(0, 3), (3, 5)])
+        );
+    }
+
+    #[test]
+    fn test_parallelize_scan_groups_overlapping_ranges_only_for_aggregate_candidate() {
+        let ranges = same_time_sst_ranges(12, 11);
+        let expected = members(&assign_partition_ranges_with_min_rows(ranges.clone(), 4, 1));
+
+        // `max_active = 0` keeps the ordinary row-balanced assignment.
+        let scan = unassigned_seq_region_scan(ranges.clone(), ScanReadPolicy::Default);
+        let plan = ParallelizeScan
+            .optimize(
+                aggregate_chunk_plan(scan, ("ts", 1)),
+                &partition_wise_config(0),
+            )
+            .unwrap();
+        let scan = optimized_region_scan(&plan);
+        let disabled = scan
+            .downcast_ref::<RegionScanExec>()
+            .unwrap()
+            .get_uncollapsed_partition_ranges();
+        assert_eq!(members(&disabled), expected);
+        assert!(!physical_partitions_are_chunkable(
+            &disabled,
+            TimeUnit::Millisecond
+        ));
+
+        // Enabled partition-wise assignment on a timestamp-grouped SeqScan candidate
+        // splits the twelve disjoint SST groups into four contiguous, row-balanced
+        // partitions. `max_active = 2` bounds active streams, not physical partitions.
+        let scan = unassigned_seq_region_scan(ranges.clone(), ScanReadPolicy::Default);
+        let plan = ParallelizeScan
+            .optimize(
+                aggregate_chunk_plan(scan, ("ts", 1)),
+                &partition_wise_config(2),
+            )
+            .unwrap();
+        let scan = optimized_region_scan(&plan);
+        let grouped = scan
+            .downcast_ref::<RegionScanExec>()
+            .unwrap()
+            .get_uncollapsed_partition_ranges();
+        assert_eq!(grouped.len(), 4);
+        assert_eq!(
+            grouped.iter().map(Vec::len).collect::<Vec<_>>(),
+            vec![33, 33, 33, 33]
+        );
+        for (partition_idx, partition) in grouped.iter().enumerate() {
+            let start = partition_idx as i64 * 30;
+            assert!(
+                partition
+                    .iter()
+                    .all(|range| range.start.value() >= start && range.end.value() <= start + 30),
+                "partition {partition_idx} is not time-contiguous: {partition:?}"
+            );
+        }
+        assert!(physical_partitions_are_chunkable(
+            &grouped,
+            TimeUnit::Millisecond
+        ));
+        assert_ne!(members(&grouped), expected);
+
+        // A bare scan with the partition-wise option enabled still uses the ordinary assignment.
+        let scan = unassigned_seq_region_scan(ranges.clone(), ScanReadPolicy::Default);
+        let plan = ParallelizeScan
+            .optimize(scan, &partition_wise_config(2))
+            .unwrap();
+        let bare = optimized_region_scan(&plan);
+        let bare = bare
+            .downcast_ref::<RegionScanExec>()
+            .unwrap()
+            .get_uncollapsed_partition_ranges();
+        assert_eq!(members(&bare), expected);
+
+        // Grouping by anything other than the raw time column is not a candidate.
+        let scan = unassigned_seq_region_scan(ranges, ScanReadPolicy::Default);
+        let plan = ParallelizeScan
+            .optimize(
+                aggregate_chunk_plan(scan, ("body", 0)),
+                &partition_wise_config(2),
+            )
+            .unwrap();
+        let scan = optimized_region_scan(&plan);
+        let other_group = scan
+            .downcast_ref::<RegionScanExec>()
+            .unwrap()
+            .get_uncollapsed_partition_ranges();
+        assert_eq!(members(&other_group), expected);
+    }
+
+    #[test]
+    fn test_parallelize_scan_falls_back_when_time_groups_cannot_split() {
+        let ranges: Vec<PartitionRange> = (0..6)
+            .map(|identifier| PartitionRange {
+                start: Timestamp::new(0, TimeUnit::Millisecond),
+                end: Timestamp::new(10, TimeUnit::Millisecond),
+                num_rows: 1,
+                identifier,
+                num_rows_unknown: false,
+            })
+            .collect();
+        let scan = unassigned_seq_region_scan(ranges.clone(), ScanReadPolicy::Default);
+        let plan = ParallelizeScan
+            .optimize(
+                aggregate_chunk_plan(scan, ("ts", 1)),
+                &partition_wise_config(2),
+            )
+            .unwrap();
+        let scan = optimized_region_scan(&plan);
+        let actual = scan
+            .downcast_ref::<RegionScanExec>()
+            .unwrap()
+            .get_uncollapsed_partition_ranges();
+        let expected = members(&assign_partition_ranges_with_min_rows(ranges, 4, 1));
+        assert_eq!(members(&actual), expected);
+    }
+
+    /// Three disjoint ranges with rows `[2, 10, 2]` and source counts
+    /// `[2, 1, 2]`. At `target = 2`, `scan_memory_limit = 0` and
+    /// `max_concurrent_scan_files = 3`, the ordinary row-balanced assignment
+    /// needs `max(2, 2) + 1 = 3` concurrent files while the contiguous
+    /// time-grouped assignment needs `max(2, 1) + 2 = 4`. The grouped
+    /// assignment must fail its non-consuming preflight and fall back without a
+    /// second prepare.
+    #[test]
+    fn test_time_grouped_assignment_falls_back_when_scan_file_limit_rejects_it() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use common_error::ext::{BoxedError, PlainError};
+        use common_error::status_code::StatusCode;
+        use common_recordbatch::{EmptyRecordBatchStream, SendableRecordBatchStream};
+        use datafusion::physical_plan::display::{DisplayAs, DisplayFormatType};
+        use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
+        use datatypes::schema::SchemaRef;
+        use store_api::metadata::RegionMetadataRef;
+        use store_api::region_engine::{
+            PrepareRequest, QueryScanContext, RegionScanner, ScannerProperties,
+        };
+        use store_api::storage::{RegionId, ScanRequest};
+
+        use crate::optimizer::test_util::log_region_metadata;
+
+        #[derive(Debug)]
+        struct LimitedSeqScan {
+            metadata: RegionMetadataRef,
+            properties: ScannerProperties,
+            sources_per_range: Vec<usize>,
+            max_concurrent_scan_files: usize,
+            scan_memory_limit: usize,
+            preflight_calls: Arc<AtomicUsize>,
+            prepare_calls: Arc<AtomicUsize>,
+        }
+
+        impl LimitedSeqScan {
+            /// Mirrors Mito `SeqScan::check_scan_limit`: partitions scan in
+            /// parallel, so their per-partition maximum file counts sum.
+            fn exceeds_file_limit(&self, partitions: &[Vec<PartitionRange>]) -> bool {
+                if self.scan_memory_limit > 0 {
+                    return false;
+                }
+                let total_max_files: usize = partitions
+                    .iter()
+                    .map(|partition| {
+                        partition
+                            .iter()
+                            .map(|range| self.sources_per_range[range.identifier])
+                            .max()
+                            .unwrap_or(0)
+                    })
+                    .sum();
+                total_max_files > self.max_concurrent_scan_files
+            }
+
+            fn too_many_files() -> BoxedError {
+                BoxedError::new(PlainError::new(
+                    "Too many files to read concurrently".to_string(),
+                    StatusCode::RateLimited,
+                ))
+            }
+        }
+
+        impl DisplayAs for LimitedSeqScan {
+            fn fmt_as(
+                &self,
+                _t: DisplayFormatType,
+                f: &mut std::fmt::Formatter<'_>,
+            ) -> std::fmt::Result {
+                f.write_str("SeqScan")
+            }
+        }
+
+        impl RegionScanner for LimitedSeqScan {
+            fn name(&self) -> &str {
+                "SeqScan"
+            }
+
+            fn properties(&self) -> &ScannerProperties {
+                &self.properties
+            }
+
+            fn schema(&self) -> SchemaRef {
+                self.metadata.schema.clone()
+            }
+
+            fn metadata(&self) -> RegionMetadataRef {
+                self.metadata.clone()
+            }
+
+            fn preflight_prepare(
+                &self,
+                partitions: &[Vec<PartitionRange>],
+                _target_partitions: usize,
+            ) -> Result<(), BoxedError> {
+                self.preflight_calls.fetch_add(1, Ordering::Relaxed);
+                if self.exceeds_file_limit(partitions) {
+                    return Err(Self::too_many_files());
+                }
+                Ok(())
+            }
+
+            fn prepare(&mut self, request: PrepareRequest) -> Result<(), BoxedError> {
+                self.prepare_calls.fetch_add(1, Ordering::Relaxed);
+                if request
+                    .ranges
+                    .as_deref()
+                    .is_some_and(|partitions| self.exceeds_file_limit(partitions))
+                {
+                    return Err(Self::too_many_files());
+                }
+                self.properties.prepare(request);
+                Ok(())
+            }
+
+            fn scan_partition(
+                &self,
+                _ctx: &QueryScanContext,
+                _metrics_set: &ExecutionPlanMetricsSet,
+                _partition: usize,
+            ) -> Result<SendableRecordBatchStream, BoxedError> {
+                Ok(Box::pin(EmptyRecordBatchStream::new(self.schema())))
+            }
+
+            fn has_predicate_without_region(&self) -> bool {
+                false
+            }
+
+            fn add_dyn_filter_to_predicate(
+                &mut self,
+                filter_exprs: Vec<Arc<dyn datafusion_physical_expr::PhysicalExpr>>,
+            ) -> Vec<bool> {
+                vec![false; filter_exprs.len()]
+            }
+
+            fn set_logical_region(&mut self, _logical_region: bool) {}
+
+            fn set_query_load_region_id(&mut self, _region_id: RegionId) {}
+        }
+
+        let ranges = vec![
+            PartitionRange {
+                start: Timestamp::new(0, TimeUnit::Millisecond),
+                end: Timestamp::new(10, TimeUnit::Millisecond),
+                num_rows: 2,
+                identifier: 0,
+                num_rows_unknown: false,
+            },
+            PartitionRange {
+                start: Timestamp::new(10, TimeUnit::Millisecond),
+                end: Timestamp::new(20, TimeUnit::Millisecond),
+                num_rows: 10,
+                identifier: 1,
+                num_rows_unknown: false,
+            },
+            PartitionRange {
+                start: Timestamp::new(20, TimeUnit::Millisecond),
+                end: Timestamp::new(30, TimeUnit::Millisecond),
+                num_rows: 2,
+                identifier: 2,
+                num_rows_unknown: false,
+            },
+        ];
+        let sources_per_range = [2usize, 1, 2];
+        let max_files = |partitions: &[Vec<PartitionRange>]| -> usize {
+            partitions
+                .iter()
+                .map(|partition| {
+                    partition
+                        .iter()
+                        .map(|range| sources_per_range[range.identifier])
+                        .max()
+                        .unwrap_or(0)
+                })
+                .sum()
+        };
+
+        // The contiguous split is 2 + 2 files and would fail; the ordinary
+        // row-balanced split is 2 + 1 files and succeeds.
+        let grouped =
+            assign_partition_ranges_by_time_groups(&ranges, 2, 1, TimeUnit::Millisecond).unwrap();
+        assert_eq!(members(&grouped), vec![vec![0, 1], vec![2]]);
+        assert_eq!(max_files(&grouped), 4);
+        let ordinary = assign_partition_ranges_with_min_rows(ranges.clone(), 2, 1);
+        assert_eq!(members(&ordinary), vec![vec![0, 2], vec![1]]);
+        assert_eq!(max_files(&ordinary), 3);
+
+        let preflight_calls = Arc::new(AtomicUsize::new(0));
+        let prepare_calls = Arc::new(AtomicUsize::new(0));
+        let scanner = Box::new(LimitedSeqScan {
+            metadata: log_region_metadata(),
+            properties: ScannerProperties::new(vec![ranges.clone()], false, 0),
+            sources_per_range: sources_per_range.to_vec(),
+            max_concurrent_scan_files: 3,
+            scan_memory_limit: 0,
+            preflight_calls: Arc::clone(&preflight_calls),
+            prepare_calls: Arc::clone(&prepare_calls),
+        });
+        let scan: Arc<dyn ExecutionPlan> =
+            Arc::new(RegionScanExec::new(scanner, ScanRequest::default(), None).unwrap());
+        let mut config = partition_wise_config(2);
+        config.execution.target_partitions = 2;
+
+        let plan = ParallelizeScan
+            .optimize(aggregate_chunk_plan(scan, ("ts", 1)), &config)
+            .unwrap();
+        let optimized = optimized_region_scan(&plan);
+        let actual = optimized
+            .downcast_ref::<RegionScanExec>()
+            .unwrap()
+            .get_uncollapsed_partition_ranges();
+        assert_eq!(members(&actual), members(&ordinary));
+        assert_eq!(preflight_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(prepare_calls.load(Ordering::Relaxed), 1);
     }
 
     #[test]
