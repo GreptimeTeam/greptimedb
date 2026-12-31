@@ -12,12 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::fmt::Display;
+
 use common_catalog::consts::{METRIC_ENGINE, MITO_ENGINE};
 use common_telemetry::warn;
 use common_time::util::current_time_millis;
 use futures::{TryStreamExt, future};
 use serde::{Deserialize, Serialize};
-use snafu::ensure;
+use snafu::{OptionExt, ensure};
 use table::metadata::{TableId, TableInfo};
 use table::table_name::TableName;
 
@@ -34,6 +36,44 @@ use crate::range_stream::{DEFAULT_PAGE_SIZE, PaginationStream};
 use crate::rpc::router::RegionRoute;
 use crate::rpc::store::{BatchDeleteRequest, PutRequest, RangeRequest};
 use crate::wal_provider::RegionWalOptions;
+
+/// The key of a [`DroppedTableValue`].
+///
+/// The layout: `__dropped_table/{table_id}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DroppedTableKey {
+    table_id: TableId,
+}
+
+impl DroppedTableKey {
+    pub fn new(table_id: TableId) -> Self {
+        Self { table_id }
+    }
+}
+
+impl Display for DroppedTableKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", DROPPED_TABLE_KEY_PREFIX, self.table_id)
+    }
+}
+
+impl MetadataKey<'_, DroppedTableKey> for DroppedTableKey {
+    fn to_bytes(&self) -> Vec<u8> {
+        self.to_string().into_bytes()
+    }
+
+    fn from_bytes(bytes: &[u8]) -> Result<DroppedTableKey> {
+        let key = String::from_utf8_lossy(bytes);
+        key.strip_prefix(DROPPED_TABLE_KEY_PREFIX)
+            .and_then(|key| key.strip_prefix('/')?.parse().ok())
+            .map(DroppedTableKey::new)
+            // Other spellings of an id, such as `01024`, parse too.
+            .filter(|parsed| parsed.to_bytes() == bytes)
+            .with_context(|| error::InvalidMetadataSnafu {
+                err_msg: format!("Invalid DroppedTableKey '{key}'"),
+            })
+    }
+}
 
 /// Everything that [`DroppedTableGc`](crate::dropped_table_gc::DroppedTableGc) needs to delete what
 /// a dropped physical table may leave. It doesn't depend on any other metadata, which the drop
@@ -52,8 +92,6 @@ pub struct DroppedTableValue {
 }
 
 /// Manages the [`DroppedTableValue`]s.
-///
-/// The layout: `__dropped_table/{table_id}`.
 pub struct DroppedTableManager {
     kv_backend: KvBackendRef,
 }
@@ -63,13 +101,9 @@ impl DroppedTableManager {
         Self { kv_backend }
     }
 
-    fn key(table_id: TableId) -> Vec<u8> {
-        format!("{DROPPED_TABLE_KEY_PREFIX}/{table_id}").into_bytes()
-    }
-
     pub async fn put(&self, value: &DroppedTableValue) -> Result<()> {
         let request = PutRequest::new()
-            .with_key(Self::key(value.table_id))
+            .with_key(DroppedTableKey::new(value.table_id).to_bytes())
             .with_value(value.try_as_raw_value()?);
         self.kv_backend.put(request).await?;
         Ok(())
@@ -77,7 +111,8 @@ impl DroppedTableManager {
 
     /// Fails if the record is broken, or doesn't tell where to find every region of the table.
     pub async fn get(&self, table_id: TableId) -> Result<Option<DroppedTableValue>> {
-        let Some(kv) = self.kv_backend.get(&Self::key(table_id)).await? else {
+        let key = DroppedTableKey::new(table_id).to_bytes();
+        let Some(kv) = self.kv_backend.get(&key).await? else {
             return Ok(None);
         };
         let value = DroppedTableValue::try_from_raw_value(&kv.value)?;
@@ -96,7 +131,8 @@ impl DroppedTableManager {
     }
 
     pub async fn delete(&self, table_id: TableId) -> Result<()> {
-        self.kv_backend.delete(&Self::key(table_id), false).await?;
+        let key = DroppedTableKey::new(table_id).to_bytes();
+        self.kv_backend.delete(&key, false).await?;
         Ok(())
     }
 
@@ -107,14 +143,10 @@ impl DroppedTableManager {
             .with_prefix(format!("{DROPPED_TABLE_KEY_PREFIX}/"))
             .with_keys_only();
         PaginationStream::new(self.kv_backend.clone(), request, DEFAULT_PAGE_SIZE, |kv| {
-            let key = String::from_utf8_lossy(&kv.key);
-            let table_id = key
-                .strip_prefix(DROPPED_TABLE_KEY_PREFIX)
-                .and_then(|key| key.strip_prefix('/')?.parse::<TableId>().ok())
-                .filter(|table_id| Self::key(*table_id) == kv.key);
-            if table_id.is_none() {
-                warn!("Invalid dropped table key: {key}");
-            }
+            let table_id = DroppedTableKey::from_bytes(&kv.key)
+                .inspect_err(|err| warn!(err; "Skipped a key that no dropped table has"))
+                .ok()
+                .map(|key| key.table_id);
             Ok(table_id)
         })
         .into_stream()
@@ -235,7 +267,10 @@ mod tests {
         let value =
             include_bytes!("../../../../../tests/compatibility/meta/dropped_table/value.json");
 
-        assert_eq!(DroppedTableManager::key(1024), b"__dropped_table/1024");
+        assert_eq!(
+            DroppedTableKey::new(1024).to_bytes(),
+            b"__dropped_table/1024"
+        );
         assert_eq!(
             DroppedTableValue::try_from_raw_value(value).unwrap(),
             DroppedTableValue {

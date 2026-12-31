@@ -56,12 +56,13 @@ use crate::ddl::test_util::{
 use crate::ddl::undrop_table::UndropTableProcedure;
 use crate::ddl::{DetectingRegion, RegionFailureDetectorController, TableMetadata};
 use crate::error::{self, Error};
+use crate::key::dropped_table::DroppedTableKey;
 #[cfg(feature = "enterprise")]
 use crate::key::schema_name::SchemaNameKey;
 #[cfg(feature = "enterprise")]
 use crate::key::table_name::TableNameKey;
 use crate::key::table_route::{TableRouteKey, TableRouteValue};
-use crate::key::{DROPPED_TABLE_KEY_PREFIX, MetadataKey, MetadataValue};
+use crate::key::{MetadataKey, MetadataValue};
 #[cfg(feature = "enterprise")]
 use crate::kv_backend::KvBackend;
 use crate::kv_backend::memory::MemoryKvBackend;
@@ -2737,8 +2738,8 @@ async fn test_on_rollback() {
         procedure.rollback(&ctx).await.unwrap();
         let mut kvs = kv_backend.dump();
         // GC deletes the record of a table that still exists.
-        let record = format!("{DROPPED_TABLE_KEY_PREFIX}/{physical_table_id}");
-        assert!(kvs.remove(record.as_bytes()).is_some());
+        let record = DroppedTableKey::new(physical_table_id).to_bytes();
+        assert!(kvs.remove(&record).is_some());
         assert_eq!(kvs, expected_kvs);
     }
 
