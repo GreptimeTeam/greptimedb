@@ -26,9 +26,7 @@ use crate::key::{MetadataKey, MetadataValue, TOPIC_REGION_PATTERN, TOPIC_REGION_
 use crate::kv_backend::KvBackendRef;
 use crate::kv_backend::txn::{Compare, CompareOp, Txn, TxnOp};
 use crate::rpc::KeyValue;
-use crate::rpc::store::{
-    BatchDeleteRequest, BatchGetRequest, BatchPutRequest, PutRequest, RangeRequest,
-};
+use crate::rpc::store::{BatchDeleteRequest, BatchGetRequest, PutRequest, RangeRequest};
 use crate::wal_provider::RegionWalOptions;
 
 // The TopicRegionKey is a key for the topic-region mapping in the kvbackend.
@@ -234,31 +232,6 @@ impl TopicRegionManager {
             .transpose()?;
 
         Ok(value)
-    }
-
-    pub async fn batch_put(
-        &self,
-        keys: &[(TopicRegionKey<'_>, Option<TopicRegionValue>)],
-    ) -> Result<()> {
-        let req = BatchPutRequest {
-            kvs: keys
-                .iter()
-                .map(|(key, value)| {
-                    let value = value
-                        .map(|v| v.try_as_raw_value())
-                        .transpose()?
-                        .unwrap_or_default();
-
-                    Ok(KeyValue {
-                        key: key.to_bytes(),
-                        value,
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?,
-            prev_kv: false,
-        };
-        self.kv_backend.batch_put(req).await?;
-        Ok(())
     }
 
     /// Overwrites the values of existing keys in one transaction. Writes nothing and returns
@@ -474,15 +447,12 @@ mod tests {
 
         let topics = (0..16).map(|i| format!("topic_{}", i)).collect::<Vec<_>>();
         let keys = (0..64)
-            .map(|i| {
-                (
-                    TopicRegionKey::new(RegionId::from_u64(i), &topics[(i % 16) as usize]),
-                    None,
-                )
-            })
+            .map(|i| TopicRegionKey::new(RegionId::from_u64(i), &topics[(i % 16) as usize]))
             .collect::<Vec<_>>();
 
-        manager.batch_put(&keys).await.unwrap();
+        for key in &keys {
+            manager.put(key.clone()).await.unwrap();
+        }
         let mut key_values = manager
             .regions(&topics[0])
             .await
@@ -491,7 +461,7 @@ mod tests {
             .collect::<Vec<_>>();
         let expected = keys
             .iter()
-            .filter_map(|(key, _)| {
+            .filter_map(|key| {
                 if key.topic == topics[0] {
                     Some(key.region_id)
                 } else {
@@ -512,7 +482,7 @@ mod tests {
             .collect::<Vec<_>>();
         let expected = keys
             .iter()
-            .filter_map(|(key, _)| {
+            .filter_map(|key| {
                 if key.topic == topics[0] && key.region_id != RegionId::from_u64(0) {
                     Some(key.region_id)
                 } else {

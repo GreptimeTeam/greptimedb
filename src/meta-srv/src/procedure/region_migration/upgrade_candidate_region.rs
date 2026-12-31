@@ -450,14 +450,16 @@ mod tests {
         let region_id = ctx.persistent_ctx.region_ids[0];
         let topic = "test_topic";
         prepare_table_metadata(&ctx, kafka_wal_options(topic)).await;
-        ctx.table_metadata_manager
+        let written = ctx
+            .table_metadata_manager
             .topic_region_manager()
-            .batch_put(&[(
+            .batch_update_existing(&[(
                 TopicRegionKey::new(region_id, topic),
-                Some(TopicRegionValue::new(Some(ReplayCheckpoint::new(10, None)))),
+                TopicRegionValue::new(Some(ReplayCheckpoint::new(10, None))),
             )])
             .await
             .unwrap();
+        assert!(written);
         ctx.table_metadata_manager
             .topic_name_manager()
             .batch_put(vec![TopicNameKey::new(topic)])
@@ -544,17 +546,16 @@ mod tests {
         let topic = "test_topic";
         prepare_table_metadata_with_engine(&ctx, kafka_wal_options(topic), METRIC_ENGINE_NAME)
             .await;
-        ctx.table_metadata_manager
+        let written = ctx
+            .table_metadata_manager
             .topic_region_manager()
-            .batch_put(&[(
+            .batch_update_existing(&[(
                 TopicRegionKey::new(region_id, topic),
-                Some(TopicRegionValue::new(Some(ReplayCheckpoint::new(
-                    10,
-                    Some(5),
-                )))),
+                TopicRegionValue::new(Some(ReplayCheckpoint::new(10, Some(5)))),
             )])
             .await
             .unwrap();
+        assert!(written);
         ctx.table_metadata_manager
             .topic_name_manager()
             .batch_put(vec![TopicNameKey::new(topic)])
