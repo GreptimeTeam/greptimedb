@@ -292,7 +292,7 @@ impl InformationSchemaProvider {
                     self.catalog_manager.clone(),
                 ),
             ) as _),
-            cache_name @ (CACHES | SSTS_CACHE) => Some(Arc::new(
+            cache_name @ (NODE_CACHES | SSTS_CACHE) => Some(Arc::new(
                 caches::InformationSchemaCache::new(cache_name, self.catalog_manager.clone()),
             ) as _),
             COMPACTION_TASKS => Some(Arc::new(InformationSchemaCompactionTasks::new(
@@ -374,7 +374,7 @@ impl InformationSchemaProvider {
                 CLUSTER_INFO,
                 PROCEDURE_INFO,
                 REGION_STATISTICS,
-                CACHES,
+                NODE_CACHES,
                 SSTS_CACHE,
                 COMPACTION_TASKS,
                 COMPACTION_PROGRESS,

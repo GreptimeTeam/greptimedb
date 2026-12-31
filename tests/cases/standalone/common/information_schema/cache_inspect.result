@@ -1,4 +1,4 @@
-DESC TABLE information_schema.caches;
+DESC TABLE information_schema.node_caches;
 
 +------------+--------+-----+------+---------+---------------+
 | Column     | Type   | Key | Null | Default | Semantic Type |
@@ -70,7 +70,7 @@ SELECT count(*) FROM information_schema.ssts_cache WHERE region_id = 18446744073
 | 0        |
 +----------+
 
-SELECT count(*) FROM information_schema.caches WHERE cache_name = 'sst_meta' AND node_id = 18446744073709551615;
+SELECT count(*) FROM information_schema.node_caches WHERE cache_name = 'sst_meta' AND node_id = 18446744073709551615;
 
 +----------+
 | count(*) |

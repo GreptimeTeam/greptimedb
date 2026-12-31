@@ -1,4 +1,4 @@
-DESC TABLE information_schema.caches;
+DESC TABLE information_schema.node_caches;
 
 DESC TABLE information_schema.ssts_cache;
 
@@ -22,6 +22,6 @@ WHERE table_id = (SELECT table_id FROM information_schema.tables
 
 SELECT count(*) FROM information_schema.ssts_cache WHERE region_id = 18446744073709551615;
 
-SELECT count(*) FROM information_schema.caches WHERE cache_name = 'sst_meta' AND node_id = 18446744073709551615;
+SELECT count(*) FROM information_schema.node_caches WHERE cache_name = 'sst_meta' AND node_id = 18446744073709551615;
 
 DROP TABLE cache_inspect_demo;

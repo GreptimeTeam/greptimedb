@@ -28,7 +28,6 @@ SHOW TABLES;
 | Tables_in_information_schema          |
 +---------------------------------------+
 | build_info                            |
-| caches                                |
 | character_sets                        |
 | check_constraints                     |
 | cluster_info                          |
@@ -46,6 +45,7 @@ SHOW TABLES;
 | flows                                 |
 | global_status                         |
 | key_column_usage                      |
+| node_caches                           |
 | optimizer_trace                       |
 | parameters                            |
 | partitions                            |
@@ -90,7 +90,6 @@ SHOW FULL TABLES;
 | Tables_in_information_schema          | Table_type      |
 +---------------------------------------+-----------------+
 | build_info                            | LOCAL TEMPORARY |
-| caches                                | LOCAL TEMPORARY |
 | character_sets                        | LOCAL TEMPORARY |
 | check_constraints                     | LOCAL TEMPORARY |
 | cluster_info                          | LOCAL TEMPORARY |
@@ -108,6 +107,7 @@ SHOW FULL TABLES;
 | flows                                 | LOCAL TEMPORARY |
 | global_status                         | LOCAL TEMPORARY |
 | key_column_usage                      | LOCAL TEMPORARY |
+| node_caches                           | LOCAL TEMPORARY |
 | optimizer_trace                       | LOCAL TEMPORARY |
 | parameters                            | LOCAL TEMPORARY |
 | partitions                            | LOCAL TEMPORARY |
@@ -146,7 +146,6 @@ SHOW TABLE STATUS;
 |Name|Engine|Version|Row_format|Rows|Avg_row_length|Data_length|Max_data_length|Index_length|Data_free|Auto_increment|Create_time|Update_time|Check_time|Collation|Checksum|Create_options|Comment|
 +++++++++++++++++++
 |build_info||11|Fixed|0|0|0|0|0|0|0|DATETIME|DATETIME||utf8_bin|0|greptime.semantic.table_scope=public_global||
-|caches||11|Fixed|0|0|0|0|0|0|0|DATETIME|DATETIME||utf8_bin|0|greptime.semantic.table_scope=global||
 |character_sets||11|Fixed|0|0|0|0|0|0|0|DATETIME|DATETIME||utf8_bin|0|greptime.semantic.table_scope=public_global||
 |check_constraints||11|Fixed|0|0|0|0|0|0|0|DATETIME|DATETIME||utf8_bin|0|greptime.semantic.table_scope=global||
 |cluster_info||11|Fixed|0|0|0|0|0|0|0|DATETIME|DATETIME||utf8_bin|0|greptime.semantic.table_scope=global||
@@ -164,6 +163,7 @@ SHOW TABLE STATUS;
 |flows||11|Fixed|0|0|0|0|0|0|0|DATETIME|DATETIME||utf8_bin|0|greptime.semantic.table_scope=catalog||
 |global_status||11|Fixed|0|0|0|0|0|0|0|DATETIME|DATETIME||utf8_bin|0|greptime.semantic.table_scope=global||
 |key_column_usage||11|Fixed|0|0|0|0|0|0|0|DATETIME|DATETIME||utf8_bin|0|greptime.semantic.table_scope=catalog||
+|node_caches||11|Fixed|0|0|0|0|0|0|0|DATETIME|DATETIME||utf8_bin|0|greptime.semantic.table_scope=global||
 |optimizer_trace||11|Fixed|0|0|0|0|0|0|0|DATETIME|DATETIME||utf8_bin|0|greptime.semantic.table_scope=global||
 |parameters||11|Fixed|0|0|0|0|0|0|0|DATETIME|DATETIME||utf8_bin|0|greptime.semantic.table_scope=global||
 |partitions||11|Fixed|0|0|0|0|0|0|0|DATETIME|DATETIME||utf8_bin|0|greptime.semantic.table_scope=catalog||

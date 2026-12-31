@@ -15,7 +15,7 @@
 use std::sync::{Arc, Weak};
 
 use common_catalog::consts::{
-    INFORMATION_SCHEMA_CACHES_TABLE_ID, INFORMATION_SCHEMA_SSTS_CACHE_TABLE_ID,
+    INFORMATION_SCHEMA_NODE_CACHES_TABLE_ID, INFORMATION_SCHEMA_SSTS_CACHE_TABLE_ID,
 };
 use common_recordbatch::SendableRecordBatchStream;
 use datafusion::physical_plan::ExecutionPlan;
@@ -26,7 +26,7 @@ use store_api::storage::{ScanRequest, TableId};
 use crate::CatalogManager;
 use crate::error::Result;
 use crate::information_schema::{
-    CACHES, DatanodeInspectKind, InformationSchemaTableScope, InformationTable, SSTS_CACHE,
+    DatanodeInspectKind, InformationSchemaTableScope, InformationTable, NODE_CACHES, SSTS_CACHE,
 };
 use crate::system_schema::SystemTable;
 use crate::system_schema::utils;
@@ -43,9 +43,9 @@ pub(crate) struct InformationSchemaCache {
 impl InformationSchemaCache {
     pub(crate) fn new(name: &str, catalog_manager: Weak<dyn CatalogManager>) -> Self {
         let (name, id, kind, schema) = match name {
-            CACHES => (
-                CACHES,
-                INFORMATION_SCHEMA_CACHES_TABLE_ID,
+            NODE_CACHES => (
+                NODE_CACHES,
+                INFORMATION_SCHEMA_NODE_CACHES_TABLE_ID,
                 DatanodeInspectKind::Caches,
                 CacheEntry::schema(),
             ),

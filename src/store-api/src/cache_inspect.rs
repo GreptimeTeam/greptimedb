@@ -108,7 +108,7 @@ impl CacheEntry {
     }
 }
 
-/// Builds projected batches for information_schema.caches.
+/// Builds projected batches for information_schema.node_caches.
 pub struct CacheBatchBuilder {
     projected: ProjectedBatchBuilder,
 }
@@ -141,7 +141,7 @@ impl CacheBatchBuilder {
 
                 _ => {
                     return Err(ArrowError::SchemaError(format!(
-                        "Unknown caches column: {name}"
+                        "Unknown node_caches column: {name}"
                     )));
                 }
             };
