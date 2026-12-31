@@ -572,13 +572,12 @@ impl ScanRegion {
         // We use unordered scan when:
         // 1. The region is in append mode.
         // 2. There is no series row selector.
-        // 3. The required distribution is None or TimeSeriesDistribution::TimeWindowed.
+        // 3. No distribution is requested.
         //
         // We still use seq scan in compaction.
         self.version.options.append_mode
             && self.request.series_row_selector.is_none()
-            && (self.request.distribution.is_none()
-                || self.request.distribution == Some(TimeSeriesDistribution::TimeWindowed))
+            && self.request.distribution.is_none()
     }
 
     /// Returns true if the request is a row count that the term postings of

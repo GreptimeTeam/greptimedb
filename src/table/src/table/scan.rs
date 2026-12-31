@@ -103,7 +103,6 @@ pub struct RegionScanExec {
     append_mode: bool,
     total_rows: usize,
     is_partition_set: bool,
-    // TODO(ruihang): handle TimeWindowed dist via this parameter
     distribution: Option<TimeSeriesDistribution>,
     explain_verbose: bool,
     query_memory_tracker: Option<QueryMemoryTracker>,
@@ -406,16 +405,6 @@ impl RegionScanExec {
 
                 EquivalenceProperties::new_with_orderings(arrow_schema.clone(), orderings)
             }
-            Some(TimeSeriesDistribution::TimeWindowed) => {
-                let mut pk_time_ordering = pk_sort_columns.clone();
-                if let Some(ts) = ts_col.clone() {
-                    pk_time_ordering.insert(0, ts);
-                }
-                EquivalenceProperties::new_with_orderings(
-                    arrow_schema.clone(),
-                    vec![pk_time_ordering],
-                )
-            }
             None => EquivalenceProperties::new(arrow_schema.clone()),
         };
 
@@ -431,9 +420,7 @@ impl RegionScanExec {
                     _ => Partitioning::UnknownPartitioning(num_output_partition),
                 }
             }
-            Some(TimeSeriesDistribution::TimeWindowed) | None => {
-                Partitioning::UnknownPartitioning(num_output_partition)
-            }
+            None => Partitioning::UnknownPartitioning(num_output_partition),
         };
 
         let properties = Arc::new(PlanProperties::new(

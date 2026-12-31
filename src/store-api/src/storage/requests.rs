@@ -41,9 +41,6 @@ pub enum TimeSeriesRowSelector {
 /// A hint on how to distribute time-series data on the scan output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Display)]
 pub enum TimeSeriesDistribution {
-    /// Data are distributed by time window first. The scanner will
-    /// return all data within one time window before moving to the next one.
-    TimeWindowed,
     /// Data are organized by time-series first. The scanner will return
     /// all data for one time-series before moving to the next one.
     PerSeries,

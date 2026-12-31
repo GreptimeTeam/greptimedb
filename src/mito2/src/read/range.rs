@@ -167,10 +167,6 @@ impl RangeMeta {
         Self::push_extension_ranges(input, &mut ranges);
 
         let per_series = input.distribution == Some(TimeSeriesDistribution::PerSeries);
-        // Scans with a distribution keep grouping ranges by time only. `RegionScanExec`
-        // declares `(ts, primary key)` ordering for `TimeWindowed`; SeqScan already breaks it
-        // for files that overlap in keys, and splitting by key would break it for disjoint ones.
-        let split_by_key = input.distribution.is_none();
         let file_for_source = |index: usize| {
             index
                 .checked_sub(input.num_memtables())
@@ -180,8 +176,9 @@ impl RangeMeta {
         let ranges = ranges
             .into_iter()
             .map(|range| {
+                // Per-series scans group ranges by time only.
                 let primary_keys = file_for_source(range.indices[0].index)
-                    .filter(|_| split_by_key)
+                    .filter(|_| !per_series)
                     .and_then(|file| file.primary_key_range(mapper));
                 (range, primary_keys)
             })
