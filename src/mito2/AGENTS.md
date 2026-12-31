@@ -18,7 +18,7 @@ snapshot isolation). It implements the `RegionEngine` trait from `store-api`.
 | --- | --- | --- |
 | `engine` | `src/mito2/src/engine.rs` | `MitoEngine` (the `RegionEngine` impl) and request dispatch |
 | `worker` | `src/mito2/src/worker.rs`, `src/mito2/src/worker/` | Per-region worker loop; write/alter/flush handlers |
-| `region/context` | `src/mito2/src/region/context.rs`, `src/mito2/src/region/context/manifest.rs` | `RegionContext` coordinates state and publication. Raw manager guards stay in the region module. Catchup and GC use `PinnedManifest` to exclude commits across steps. |
+| `region/context` | `src/mito2/src/region/context.rs`, `src/mito2/src/region/context/manifest.rs` | `RegionContext` coordinates state and publication. Its `ManifestWriter` accepts operation-specific inputs. The private fields and raw manager guards stay in the region module. Catchup and GC use `PinnedManifest` to exclude commits across steps. |
 | `region` | `src/mito2/src/region.rs`, `src/mito2/src/region/{state,state_control,version}.rs` | `RegionState` predicates, `RegionStateControl` transitions and copy-on-write `VersionControl` snapshots |
 | `request` | `src/mito2/src/request.rs` | `WriteRequest`/`RegionRequest` types and result channels |
 | `wal` | `src/mito2/src/wal.rs` | Write-ahead log wrapper over `log-store` |
@@ -324,7 +324,7 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   role change makes the region writable, or when it registers a region created or opened
   as a writable leader. Each tail goes into its own SSTs, since an
   SST can give all its rows its largest sequence. The task commits outside the edit queue
-  (`RegionContext::update_manifest_for_tails`) and always reports its end, which
+  (`ManifestWriter::replay_tails`) and always reports its end, which
   lets the worker start the next replay or reload a fenced region. The edit that records
   tails must raise the committed sequence to theirs, or writes accepted during the replay
   lose to replayed rows. This node's later entry ids must be above every tail's `upto`, and
@@ -333,7 +333,7 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   from flushes, and their chunk memory within the global write buffer (`TailReplayLimits`).
   Replayed SSTs build indexes as flushed ones (`IndexBuildType::Flush`), under
   `create_on_flush`. `RegionRequest::DiscardPendingTails` discards one node's tails
-  without replaying them; it commits through `update_manifest_for_tails` too
+  without replaying them; it commits through `ManifestWriter::discard_tails`
   (`worker/handle_tail_replay.rs`) and raises the flushed entry id to the largest
   discarded `upto`, so the same entry id rule applies.
 - Lock ordering: take the manifest lock before updating `version_control`; the

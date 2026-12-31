@@ -1076,7 +1076,8 @@ async fn test_split_export_stages_base_then_delta() {
     let schema_version = region.version().metadata.schema_version;
     let published = region
         .region_ctx
-        .update_manifest_for_index(
+        .manifest_writer()
+        .index(
             &IndexBuildSource::new(indexed.clone(), schema_version),
             updated.clone(),
         )

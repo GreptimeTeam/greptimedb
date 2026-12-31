@@ -22,11 +22,9 @@ use tokio::sync::mpsc::Sender;
 
 use crate::config::IndexBuildMode;
 use crate::error::{RegionBusySnafu, RegionStateSnafu};
-use crate::manifest::action::{
-    PendingTail, RegionEdit, RegionMetaAction, RegionMetaActionList, WalRecoveryEdit,
-};
+use crate::manifest::action::{PendingTail, RegionEdit, WalRecoveryEdit};
 use crate::region::{
-    LeaderState, MitoRegion, MitoRegionRef, RegionAction, RegionState, TailPublication, TailsEditor,
+    LeaderState, MitoRegion, MitoRegionRef, RegionAction, RegionState, TailPublication,
 };
 use crate::request::{BackgroundNotify, BuildIndexRequest, OptionOutputTx, WorkerRequestWithTime};
 use crate::schedule::CancellableTaskState;
@@ -102,7 +100,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     /// a replay or a sync that changed them first makes it fail as busy, and a running replay
     /// of the region is left to find the tails changed. Without conditional publication it also
     /// fails as busy while a replay's update has an uncertain result, see
-    /// [RegionContext::update_manifest_for_tails](crate::region::RegionContext::update_manifest_for_tails).
+    /// `ManifestWriter::discard_tails`.
     pub(crate) fn handle_discard_pending_tails(
         &mut self,
         region_id: RegionId,
@@ -146,11 +144,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         let request_sender = self.sender.clone();
         let listener = self.listener.clone();
         common_runtime::spawn_global(async move {
-            let action_list =
-                RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
             match region
                 .region_ctx
-                .update_manifest_for_tails(&tails, action_list, TailsEditor::Discard)
+                .manifest_writer()
+                .discard_tails(&tails, edit.clone())
                 .await
             {
                 Ok(TailPublication::Committed(manifest_version)) => {

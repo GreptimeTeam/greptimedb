@@ -344,7 +344,8 @@ impl<S> RegionWorkerLoop<S> {
         region.region_ctx.intern_edit_partition_exprs(&mut edit);
         let version = region
             .region_ctx
-            .update_manifest_for_copy(edit.clone())
+            .manifest_writer()
+            .copy(edit.clone())
             .await?;
         info!(
             "Successfully update manifest version to {version}, region: {target_region_id}, reason: CopyRegionFrom"

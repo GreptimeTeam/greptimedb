@@ -129,19 +129,16 @@ impl CandidateLease<'_> {
     }
 }
 
-/// Returns the source of a takeover: a catchup that makes `region`, whose manifest is published
-/// conditionally, writable and names a source but no entry the source reported.
+/// A writable catchup hands over the WAL only when manifest publication can detect conflicts.
+pub(crate) fn requires_handover(request: &RegionCatchupRequest, region: &MitoRegion) -> bool {
+    request.set_writable && region.region_ctx.is_conditional_publication()
+}
+
+/// A takeover must prepare an upper bound because the source reported no entry.
 pub(crate) fn takeover_source(request: &RegionCatchupRequest, region: &MitoRegion) -> Option<u64> {
-    match (
-        request.set_writable,
-        request.entry_id,
-        request.source_node_id,
-    ) {
-        (true, None, Some(source)) if region.region_ctx.is_conditional_publication() => {
-            Some(source)
-        }
-        _ => None,
-    }
+    request
+        .source_node_id
+        .filter(|_| request.entry_id.is_none() && requires_handover(request, region))
 }
 
 /// Hands a region whose manifest is published conditionally over to this node `node_id`, which

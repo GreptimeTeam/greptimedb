@@ -64,12 +64,11 @@ async fn region_with_files(env: &SchedulerEnv, files: &[FileMeta]) -> Compaction
     let region = test_compaction_region_in(env).await;
     region
         .region_ctx
-        .update_manifest_for_compaction(RegionMetaActionList::with_action(RegionMetaAction::Edit(
-            RegionEdit {
-                files_to_add: files.iter().cloned().map(Into::into).collect(),
-                ..Default::default()
-            },
-        )))
+        .manifest_writer()
+        .compaction(RegionEdit {
+            files_to_add: files.iter().cloned().map(Into::into).collect(),
+            ..Default::default()
+        })
         .await
         .unwrap();
     region
@@ -538,7 +537,8 @@ async fn test_index_only_update_keeps_remote_publication_valid() {
     updated.index_file_size = 42;
     let publication = base
         .region_ctx
-        .update_manifest_for_index(
+        .manifest_writer()
+        .index(
             &crate::region::IndexBuildSource::new(input.clone(), schema_version),
             updated,
         )

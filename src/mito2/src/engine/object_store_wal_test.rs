@@ -1794,7 +1794,7 @@ async fn test_catchup_commit_of_a_stopping_region_commits_nothing() {
         .unwrap();
     let region = engine.get_region(region_id).unwrap();
     let version = next_manifest_version(&region).await;
-    region.region_ctx.mark_stopped();
+    region.region_ctx.mark_stopped_for_test();
 
     let error = region
         .region_ctx

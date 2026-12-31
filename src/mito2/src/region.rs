@@ -41,7 +41,7 @@ use datafusion_common::ScalarValue;
 use futures::stream::BoxStream;
 use partition::expr::PartitionExpr;
 use snafu::{OptionExt, ResultExt, ensure};
-pub(crate) use state::{Admission, LeaderMode, RegionAction, RegionOperation, WriteAdmission};
+pub(crate) use state::{Admission, RegionAction, RegionOperation, WriteAdmission};
 pub use state::{LeaderState, RegionState};
 use store_api::ManifestVersion;
 use store_api::codec::PrimaryKeyEncoding;
@@ -723,8 +723,8 @@ impl MitoRegion {
         self.state().is_normal_or_staging()
     }
 
-    /// Keep publication excluded until the exact file recorded by the manifest
-    /// is installed. An older rebuild may finish after a newer edit.
+    /// Installs the rebuilt index only if the manifest still records the same file.
+    /// Holds the manifest read lock through installation to exclude newer edits.
     pub(crate) async fn install_index_if_current(&self, file: &FileMeta) -> bool {
         let manager = self.region_ctx.manager.read().await;
         let manifest = manager.manifest();
@@ -1095,8 +1095,7 @@ impl MitoRegion {
     /// Returns whether the region is a writable leader with its Leader lease, which may run the
     /// work due once it is one.
     pub(crate) fn may_finish_deferred_lease_work(&self) -> bool {
-        self.state() == RegionState::Leader(LeaderState::NORMAL)
-            && !self.state_control().awaits_leader_lease()
+        self.state().is_normal() && !self.state_control().awaits_leader_lease()
     }
 
     /// Persists the backfilled metadata of a writable leader that may commit, under the
@@ -1811,15 +1810,6 @@ pub(crate) enum TailPublication {
     Stale,
 }
 
-/// Who publishes an edit of the pending tails.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TailsEditor {
-    /// A tail replay, which commits its own uncertain update again.
-    Replay,
-    /// A discard of one node's tails.
-    Discard,
-}
-
 /// Why an index publication became stale.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum IndexPublicationStale {
@@ -1899,7 +1889,7 @@ pub(crate) struct RegionContext {
     /// File IDs a writer of this region has not published yet.
     pub(crate) write_guard_registry: WriteGuardRegistry,
     /// Cancelled once the region is stopped, see [crate::region::MitoRegion::stop].
-    pub(crate) stopped: CancellationToken,
+    stopped: CancellationToken,
     /// Notifications that the region became writable sent to its worker.
     #[cfg(test)]
     pub(crate) writable_notifications: AtomicUsize,
@@ -2255,8 +2245,8 @@ mod tests {
     use crate::region::{
         IndexBuildSource, IndexPublication, IndexPublicationStale, LeaderState, ManifestStats,
         MitoRegion, RegionAction, RegionContext, RegionState, RegionStats, TailPublication,
-        TailsEditor,
     };
+    use crate::series_index::SeriesIndexPublication;
     use crate::sst::FormatType;
     use crate::sst::file::{FileHandle, FileMeta};
     use crate::sst::index::intermediate::IntermediateManager;
@@ -2646,11 +2636,9 @@ mod tests {
         region_ctx
             .state_control
             .start_leader_lease_wait_for_test(None);
-        let action_list =
-            RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit::default()));
-
         let publication = region_ctx
-            .update_manifest_for_tails(&[], action_list, TailsEditor::Replay)
+            .manifest_writer()
+            .replay_tails(&[], RegionEdit::default())
             .await
             .unwrap();
 
@@ -2668,24 +2656,23 @@ mod tests {
         ctx.state_control
             .store_state_for_test(RegionState::Leader(LeaderState::STAGING));
         let editing = region.state_control().begin_edit(false).unwrap();
-        let add_file = |file_id| {
-            RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
-                files_to_add: vec![
-                    FileMeta {
-                        region_id: region.region_id,
-                        file_id,
-                        level: 1,
-                        ..Default::default()
-                    }
-                    .into(),
-                ],
-                ..Default::default()
-            }))
+        let add_file = |file_id| RegionEdit {
+            files_to_add: vec![
+                FileMeta {
+                    region_id: region.region_id,
+                    file_id,
+                    level: 1,
+                    ..Default::default()
+                }
+                .into(),
+            ],
+            ..Default::default()
         };
         let staged = FileId::random();
         let visible = FileId::random();
         let version = ctx.manifest_version().await;
-        ctx.update_manifest_for_edit(editing, add_file(staged))
+        ctx.manifest_writer()
+            .edit(editing, add_file(staged))
             .await
             .unwrap();
         assert_eq!(version, ctx.manifest_version().await);
@@ -2697,7 +2684,8 @@ mod tests {
                 .contains_key(&staged)
         );
 
-        ctx.update_manifest_for_compaction(add_file(visible))
+        ctx.manifest_writer()
+            .compaction(add_file(visible))
             .await
             .unwrap();
         let manifest = ctx.manifest().await;
@@ -2724,11 +2712,10 @@ mod tests {
         let stale = region.state_control().begin_edit(false).unwrap();
         let current = RegionState::Leader(current);
         ctx.state_control.store_state_for_test(current);
-        let actions =
-            RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit::default()));
         let version = ctx.manifest_version().await;
         let err = ctx
-            .update_manifest_for_edit(stale, actions)
+            .manifest_writer()
+            .edit(stale, RegionEdit::default())
             .await
             .unwrap_err();
         assert!(matches!(err, Error::UpdateManifest { .. }));
@@ -2752,7 +2739,8 @@ mod tests {
         let publish = || {
             region
                 .region_ctx
-                .update_manifest_for_partial_truncate(truncate.clone(), &[])
+                .manifest_writer()
+                .partial_truncate(truncate.clone(), &[])
         };
 
         for state in [
@@ -2802,9 +2790,8 @@ mod tests {
 
         region
             .region_ctx
-            .update_manifest_for_compaction(RegionMetaActionList::with_action(
-                RegionMetaAction::Edit(edit),
-            ))
+            .manifest_writer()
+            .compaction(edit)
             .await
             .unwrap();
 
@@ -2862,12 +2849,13 @@ mod tests {
         };
         region
             .region_ctx
-            .update_manifest_for_edit(
+            .manifest_writer()
+            .edit(
                 LeaderState::EDITING,
-                RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
+                RegionEdit {
                     series_indexes_to_add: vec![ingested.clone().into()],
                     ..Default::default()
-                })),
+                },
             )
             .await
             .unwrap();
@@ -2882,19 +2870,18 @@ mod tests {
         };
         region
             .region_ctx
-            .publish_series_indexes(
-                &RegionEdit {
-                    series_indexes_to_add: vec![output.clone().into()],
-                    series_indexes_to_remove: vec![input_id],
-                    ..Default::default()
-                },
-                None,
-                &metadata,
-                &[input],
-                false,
+            .manifest_writer()
+            .series_indexes(
+                &SeriesIndexPublication::local_for_test(
+                    RegionEdit {
+                        series_indexes_to_add: vec![output.clone().into()],
+                        series_indexes_to_remove: vec![input_id],
+                        ..Default::default()
+                    },
+                    &metadata,
+                    &[input],
+                ),
                 || true,
-                None,
-                None,
             )
             .await
             .unwrap();
@@ -2932,19 +2919,18 @@ mod tests {
         };
         let error = region
             .region_ctx
-            .publish_series_indexes(
-                &RegionEdit {
-                    series_indexes_to_add: vec![output.clone().into()],
-                    series_indexes_to_remove: vec![input_id],
-                    ..Default::default()
-                },
-                None,
-                &metadata,
-                &[input],
-                false,
+            .manifest_writer()
+            .series_indexes(
+                &SeriesIndexPublication::local_for_test(
+                    RegionEdit {
+                        series_indexes_to_add: vec![output.clone().into()],
+                        series_indexes_to_remove: vec![input_id],
+                        ..Default::default()
+                    },
+                    &metadata,
+                    &[input],
+                ),
                 || true,
-                None,
-                None,
             )
             .await
             .unwrap_err();
@@ -2980,19 +2966,18 @@ mod tests {
         };
         let error = region
             .region_ctx
-            .publish_series_indexes(
-                &RegionEdit {
-                    series_indexes_to_add: vec![output.clone().into()],
-                    series_indexes_to_remove: vec![input_id],
-                    ..Default::default()
-                },
-                None,
-                &metadata,
-                &[stale_input],
-                false,
+            .manifest_writer()
+            .series_indexes(
+                &SeriesIndexPublication::local_for_test(
+                    RegionEdit {
+                        series_indexes_to_add: vec![output.clone().into()],
+                        series_indexes_to_remove: vec![input_id],
+                        ..Default::default()
+                    },
+                    &metadata,
+                    &[stale_input],
+                ),
                 || true,
-                None,
-                None,
             )
             .await
             .unwrap_err();
@@ -3045,7 +3030,11 @@ mod tests {
         let mut updated = source.clone();
         updated.index_version = 1;
         updated.index_file_size = 128;
-        let publish = || region_ctx.update_manifest_for_index(&index_source, updated.clone());
+        let publish = || {
+            region_ctx
+                .manifest_writer()
+                .index(&index_source, updated.clone())
+        };
 
         if downgrading {
             // A downgrade is asked only of the leader in the route.
@@ -3103,7 +3092,8 @@ mod tests {
         let initial_source = IndexBuildSource::new(source.clone(), schema_version);
         let first_committed = match region
             .region_ctx
-            .update_manifest_for_index(&initial_source, first_update)
+            .manifest_writer()
+            .index(&initial_source, first_update)
             .await
             .unwrap()
         {
@@ -3122,7 +3112,8 @@ mod tests {
             ready_tx.send(()).unwrap();
             release_rx.await.unwrap();
             delayed_region_ctx
-                .update_manifest_for_index(&delayed_source, delayed_update)
+                .manifest_writer()
+                .index(&delayed_source, delayed_update)
                 .await
         });
         ready_rx.await.unwrap();
@@ -3133,7 +3124,8 @@ mod tests {
         let newer_source = IndexBuildSource::new(first_committed, schema_version);
         let newer_committed = match region
             .region_ctx
-            .update_manifest_for_index(&newer_source, newer_update)
+            .manifest_writer()
+            .index(&newer_source, newer_update)
             .await
             .unwrap()
         {
@@ -3204,7 +3196,8 @@ mod tests {
         assert!(matches!(
             region
                 .region_ctx
-                .update_manifest_for_index(&source, updated)
+                .manifest_writer()
+                .index(&source, updated)
                 .await
                 .unwrap(),
             IndexPublication::Stale(IndexPublicationStale::SchemaChanged)

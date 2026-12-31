@@ -153,7 +153,8 @@ impl RemotePublication {
         // An older executor may not echo newer FileMeta fields. Only its input
         // identities are evidence of completion; the edit uses the DN's snapshot.
         let (edit, version) = ctx
-            .update_manifest_for_remote_compaction(output.into_region_edit(), |manifest, edit| {
+            .manifest_writer()
+            .remote_compaction(output.into_region_edit(), |manifest, edit| {
                 self.validate_current(
                     region,
                     manifest,

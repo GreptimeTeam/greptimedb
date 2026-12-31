@@ -30,12 +30,10 @@ use crate::config::IndexBuildMode;
 use crate::error::{self, Result};
 use crate::region::catchup::{
     CandidateLease, CatchupPreparation, RegionCatchupTask, TakeoverPrepared, hand_over,
-    takeover_source,
+    requires_handover, takeover_source,
 };
 use crate::region::opener::{RegionOpener, maybe_preload_caches};
-use crate::region::{
-    AwaitedPromotion, CatchupRegionsRef, LeaderState, MitoRegion, MitoRegionRef, RegionState,
-};
+use crate::region::{AwaitedPromotion, CatchupRegionsRef, MitoRegion, MitoRegionRef};
 use crate::request::{
     BackgroundNotify, BuildIndexRequest, CaughtUpAgain, HandedOver, OptionOutputTx,
     WorkerRequestWithTime,
@@ -174,10 +172,11 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // region was reopened without those rows. A takeover is a handover whose source reported no
         // entry: the engine prepared it, and it commits after the manifest version it began from
         // once its candidate lease arrives.
-        let conditional = request.set_writable && region.region_ctx.is_conditional_publication();
         let handover = match (request.entry_id, takeover) {
             (_, Some(prepared)) => Some((prepared.bound, Some(prepared))),
-            (Some(entry_id), None) if conditional => Some((entry_id, None)),
+            (Some(entry_id), None) if requires_handover(&request, &region) => {
+                Some((entry_id, None))
+            }
             _ => None,
         };
         let handover_has_rows = handover.is_some() && !region.version().memtables.is_empty();
@@ -251,7 +250,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         let replay = (handover.is_some() && region.replays_source_before_writable()).then(|| {
             self.tail_replay_task(
                 region.clone(),
-                CancellableTaskState::child_of(&region.region_ctx.stopped),
+                CancellableTaskState::with_token(region.region_ctx.child_token()),
             )
         });
         let wal = self.wal.clone();
@@ -790,12 +789,12 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // As for any flush, the completion of these handles the stalled writes.
         self.maybe_flush_worker();
         self.maybe_flush_write_regions(HashSet::from([region_id]));
-        if region.state() == RegionState::Leader(LeaderState::NORMAL) {
+        let state = region.state();
+        if state.is_normal() {
             self.schedule_compaction(&region).await;
         } else {
             info!(
-                "Region {region_id} is {:?} when its Leader lease wait ends, starting no compaction",
-                region.state()
+                "Region {region_id} is {state:?} when its Leader lease wait ends, starting no compaction"
             );
         }
         // The sweep after the batch runs it, after the requests the batch started, or once the

@@ -34,14 +34,12 @@ use crate::error::{
     Error, FlushCancelledSnafu, ReplayNodeWalSnafu, Result, TailEntryMissingSnafu, UnexpectedSnafu,
 };
 use crate::flush::{FlushedSsts, MemtableSstWriter};
-use crate::manifest::action::{
-    PendingTail, RegionEdit, RegionMetaAction, RegionMetaActionList, UptoKind, WalRecoveryEdit,
-};
+use crate::manifest::action::{PendingTail, RegionEdit, UptoKind, WalRecoveryEdit};
 use crate::memtable::time_partition::TimePartitions;
 use crate::metrics::TAIL_REPLAY_FAILURE_TOTAL;
 use crate::region::opener::replay_entry;
 use crate::region::version::{VersionBuilder, VersionControl, VersionControlRef};
-use crate::region::{MitoRegion, MitoRegionRef, TailPublication, TailsEditor};
+use crate::region::{MitoRegion, MitoRegionRef, TailPublication};
 use crate::request::{BackgroundNotify, WorkerRequest, WorkerRequestWithTime};
 use crate::schedule::CancellableTaskState;
 use crate::sst::file::{FileMeta, UncommittedSsts};
@@ -482,7 +480,6 @@ impl<S: LogStore> TailReplayTask<S> {
         self.region
             .region_ctx
             .intern_edit_partition_exprs(&mut edit);
-        let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
         let mut backoff = MIN_BACKOFF;
         // Whether an attempt may have persisted the edit, which only the same content confirms.
         let mut uncertain = false;
@@ -496,7 +493,8 @@ impl<S: LogStore> TailReplayTask<S> {
             match self
                 .region
                 .region_ctx
-                .update_manifest_for_tails(tails, action_list.clone(), TailsEditor::Replay)
+                .manifest_writer()
+                .replay_tails(tails, edit.clone())
                 .await
             {
                 Ok(TailPublication::Committed(manifest_version)) => {

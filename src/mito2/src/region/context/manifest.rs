@@ -173,17 +173,6 @@ impl RegionContext {
         self.manager.write().await.clear_deleted_files(files);
     }
 
-    /// Entering staging blocks new checkpoints. Wait for any earlier cleanup before remap.
-    pub(crate) async fn prepare_staging(&self) -> Result<()> {
-        let mut manager = self.manager.write().await;
-        manager.cancel_pending_checkpoint().await;
-        manager.clear_staging_manifest_and_dir().await
-    }
-
-    pub(crate) async fn unset_staging_manifest(&self) {
-        self.manager.write().await.unset_staging_manifest();
-    }
-
     /// Exposes the lock for tests that control publication order or inject manager state.
     /// Snapshot reads use [Self::manifest] or [Self::manifest_version].
     #[cfg(test)]
