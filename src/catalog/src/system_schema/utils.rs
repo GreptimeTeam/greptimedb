@@ -16,9 +16,12 @@ pub mod tables;
 
 use std::sync::{Arc, Weak};
 
+use common_error::ext::BoxedError;
 #[cfg(feature = "enterprise")]
 use common_meta::key::TableMetadataManagerRef;
 use common_query::logical_plan::{is_lossless_substrait_type, is_substrait_encodable_expr};
+use common_recordbatch::SendableRecordBatchStream;
+use common_recordbatch::adapter::AsyncRecordBatchStreamAdapter;
 use datafusion::common::DFSchema;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::logical_expr::ExprSchemable;
@@ -70,6 +73,29 @@ pub(crate) fn projected_schema(schema: &SchemaRef, request: &ScanRequest) -> Res
     } else {
         Ok(schema.clone())
     }
+}
+
+/// Opens a projected datanode inspection stream on first poll.
+pub(crate) fn inspect_stream(
+    catalog_manager: &Weak<dyn CatalogManager>,
+    kind: DatanodeInspectKind,
+    schema: &SchemaRef,
+    request: ScanRequest,
+) -> Result<SendableRecordBatchStream> {
+    let projected = projected_schema(schema, &request)?;
+    let extension = information_extension(catalog_manager)?;
+    let request = inspect_request(kind, schema, request)?;
+    let future = async move {
+        extension
+            .inspect_datanode(request)
+            .await
+            .map_err(BoxedError::new)
+            .context(common_recordbatch::error::ExternalSnafu)
+    };
+    Ok(Box::pin(AsyncRecordBatchStreamAdapter::new(
+        projected,
+        Box::pin(future),
+    )))
 }
 
 /// Builds a datanode inspection plan with the requested output schema.

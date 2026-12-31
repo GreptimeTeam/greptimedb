@@ -1,0 +1,84 @@
+DESC TABLE information_schema.caches;
+
++------------+--------+-----+------+---------+---------------+
+| Column     | Type   | Key | Null | Default | Semantic Type |
++------------+--------+-----+------+---------+---------------+
+| node_id    | UInt64 |     | YES  |         | FIELD         |
+| cache_name | String |     | NO   |         | FIELD         |
+| capacity   | UInt64 |     | NO   |         | FIELD         |
+| used       | UInt64 |     | NO   |         | FIELD         |
+| entries    | UInt64 |     | NO   |         | FIELD         |
++------------+--------+-----+------+---------+---------------+
+
+DESC TABLE information_schema.ssts_cache;
+
++-------------------+---------------------+-----+------+---------+---------------+
+| Column            | Type                | Key | Null | Default | Semantic Type |
++-------------------+---------------------+-----+------+---------+---------------+
+| node_id           | UInt64              |     | YES  |         | FIELD         |
+| table_id          | UInt32              |     | NO   |         | FIELD         |
+| region_id         | UInt64              |     | NO   |         | FIELD         |
+| file_id           | String              |     | NO   |         | FIELD         |
+| file_format       | String              |     | NO   |         | FIELD         |
+| min_ts            | TimestampNanosecond |     | YES  |         | FIELD         |
+| max_ts            | TimestampNanosecond |     | YES  |         | FIELD         |
+| file_size         | UInt64              |     | NO   |         | FIELD         |
+| cached_size       | UInt64              |     | NO   |         | FIELD         |
+| index_file_size   | UInt64              |     | NO   |         | FIELD         |
+| cached_index_size | UInt64              |     | NO   |         | FIELD         |
++-------------------+---------------------+-----+------+---------+---------------+
+
+CREATE TABLE cache_inspect_demo (
+    host STRING PRIMARY KEY,
+    ts TIMESTAMP TIME INDEX,
+    val DOUBLE
+) ENGINE=mito;
+
+Affected Rows: 0
+
+INSERT INTO cache_inspect_demo VALUES ('a', 1000, 1.0), ('b', 2000, 2.0);
+
+Affected Rows: 2
+
+ADMIN FLUSH_TABLE('cache_inspect_demo');
+
++-----------------------------------------+
+| ADMIN FLUSH_TABLE('cache_inspect_demo') |
++-----------------------------------------+
+| 0                                       |
++-----------------------------------------+
+
+SELECT file_format, min_ts, max_ts, cached_size <= file_size AS data_valid,
+       cached_index_size <= index_file_size AS index_valid
+FROM information_schema.ssts_cache
+WHERE table_id = (SELECT table_id FROM information_schema.tables
+                  WHERE table_schema = 'public' AND table_name = 'cache_inspect_demo')
+  AND max_ts >= '1970-01-01T00:00:02Z'
+  AND min_ts < '1970-01-01T00:00:02Z';
+
++-------------+---------------------+---------------------+------------+-------------+
+| file_format | min_ts              | max_ts              | data_valid | index_valid |
++-------------+---------------------+---------------------+------------+-------------+
+| parquet     | 1970-01-01T00:00:01 | 1970-01-01T00:00:02 | true       | true        |
++-------------+---------------------+---------------------+------------+-------------+
+
+SELECT count(*) FROM information_schema.ssts_cache WHERE region_id = 18446744073709551615;
+
++----------+
+| count(*) |
++----------+
+| 0        |
++----------+
+
+SELECT count(*) FROM information_schema.caches WHERE cache_name = 'sst_meta' AND node_id = 18446744073709551615;
+
++----------+
+| count(*) |
++----------+
+| 0        |
++----------+
+
+DROP TABLE cache_inspect_demo;
+
+Affected Rows: 0
+
