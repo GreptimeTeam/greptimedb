@@ -142,7 +142,8 @@ mod tests {
             owner_term: 1 << 60,
             leader_start_term: 5,
         };
-        let region_routes = vec![
+        let target_expr = range_expr("x", 0, 10);
+        let mut region_routes = vec![
             RegionRoute {
                 region: Region {
                     id: RegionId::new(table_id, 1),
@@ -157,7 +158,7 @@ mod tests {
             RegionRoute {
                 region: Region {
                     id: RegionId::new(table_id, 2),
-                    partition_expr: String::new(),
+                    partition_expr: target_expr.as_json_str().unwrap(),
                     ..Default::default()
                 },
                 leader_peer: Some(Peer::empty(1)),
@@ -174,13 +175,14 @@ mod tests {
                 ..Default::default()
             },
         ];
+        region_routes[1].set_ignore_all_writes();
         let source_region = SourceRegionDescriptor::partitioned(
             RegionId::new(table_id, 1),
             range_expr("x", 0, 100),
         );
         let target_region = TargetRegionDescriptor {
             region_id: RegionId::new(table_id, 2),
-            partition_expr: range_expr("x", 0, 10),
+            partition_expr: target_expr,
         };
 
         let new_region_routes = UpdateMetadata::apply_staging_region_routes(
@@ -201,6 +203,7 @@ mod tests {
             range_expr("x", 0, 10).as_json_str().unwrap()
         );
         assert!(new_region_routes[1].is_leader_staging());
+        assert!(!new_region_routes[1].is_ignore_all_writes());
         assert!(!new_region_routes[2].is_leader_staging());
         assert_eq!(
             new_region_routes[0].ownership,
@@ -217,7 +220,7 @@ mod tests {
         let group_id = Uuid::new_v4();
         let table_id = 1024;
         let default_region_id = RegionId::new(table_id, 1);
-        let mut region_routes = vec![
+        let region_routes = vec![
             RegionRoute {
                 region: Region {
                     id: default_region_id,
@@ -237,7 +240,6 @@ mod tests {
                 ..Default::default()
             },
         ];
-        region_routes[1].set_ignore_all_writes();
         let source_region = SourceRegionDescriptor::Default {
             region_id: default_region_id,
         };
@@ -273,7 +275,6 @@ mod tests {
             range_expr("x", 10, 20).as_json_str().unwrap()
         );
         assert!(new_region_routes[1].is_leader_staging());
-        assert!(!new_region_routes[1].is_ignore_all_writes());
     }
 
     #[test]
