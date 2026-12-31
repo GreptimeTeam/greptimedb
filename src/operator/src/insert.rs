@@ -19,9 +19,8 @@ pub use exemplar::{Exemplar, ExemplarBatch, TsidHash, is_reserved_exemplar_tag};
 pub use otlp::MetricInsertPreflight;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock};
-use std::time::{Duration, Instant};
 
 use ahash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use api::v1::alter_table_expr::Kind;
@@ -44,7 +43,7 @@ use catalog::CatalogManagerRef;
 use client::{OutputData, OutputMeta};
 use common_base::readable_size::ReadableSize;
 use common_catalog::consts::{
-    DEFAULT_PRIVATE_SCHEMA_NAME, PARENT_SPAN_ID_COLUMN, SERVICE_NAME_COLUMN, SPAN_ID_COLUMN,
+    DEFAULT_PRIVATE_SCHEMA_NAME, PARENT_SPAN_ID_COLUMN, SPAN_ID_COLUMN, SPAN_NAME_COLUMN,
     TIMESTAMP_END_COLUMN, TRACE_ID_COLUMN, TRACE_TABLE_NAME, TRACE_TABLE_NAME_SESSION_KEY,
     default_engine, is_ddl_reserved_table, metrics_exemplar_table_name,
     metrics_native_histogram_table_name, trace_operations_table_name, trace_services_table_name,
@@ -97,10 +96,11 @@ use table::TableRef;
 use table::metadata::{TableInfo, TableInfoRef};
 use table::requests::{
     AUTO_CREATE_TABLE_KEY, InsertRequest as TableInsertRequest, SEMANTIC_PER_TABLE_INDEX_KEY,
-    SEMANTIC_PIPELINE, TABLE_DATA_MODEL, TABLE_DATA_MODEL_TRACE_V1, TABLE_DATA_MODEL_TRACE_V2,
-    TRACE_TABLE_PARTITIONS_HINT_KEY, VALID_TABLE_OPTION_KEYS, is_semantic_option_key,
-    validate_semantic_option,
+    SEMANTIC_PIPELINE, TABLE_DATA_MODEL, TABLE_DATA_MODEL_METRICS_EXEMPLAR_V1,
+    TABLE_DATA_MODEL_TRACE_V1, TABLE_DATA_MODEL_TRACE_V2, TRACE_TABLE_PARTITIONS_HINT_KEY,
+    VALID_TABLE_OPTION_KEYS, is_semantic_option_key, validate_semantic_option,
 };
+use table::table_name::TableName;
 use table::table_reference::TableReference;
 use tokio_util::sync::CancellationToken;
 
@@ -110,6 +110,7 @@ use crate::error::{
     JoinTaskSnafu, RequestInsertsSnafu, Result, TableNotFoundSnafu, WriteRejectedSnafu,
 };
 use crate::expr_helper;
+use crate::flow_notification::{self, NotificationLog, report_notification_failure};
 use crate::region_req_factory::RegionRequestFactory;
 use crate::req_convert::TablePartitioner;
 use crate::req_convert::common::partitioner::{Partitioner, PendingKeys};
@@ -148,6 +149,37 @@ pub struct Inserter {
 }
 
 pub type InserterRef = Arc<Inserter>;
+
+const _: fn(&Inserter) = |this| {
+    fn assert_send_sync<T: Send + Sync>(_: &T) {}
+    let Inserter {
+        catalog_manager,
+        partition_manager,
+        node_manager,
+        write_dispatcher,
+        table_flownode_set_cache,
+        auto_create_table,
+        auto_create_physical_table_timestamp_unit,
+        pending_rows_batcher,
+        conversion_memory_limiter,
+        notification_pending_timestamps,
+    } = this;
+    assert_send_sync(catalog_manager);
+    assert_send_sync(partition_manager);
+    assert_send_sync(node_manager);
+    assert_send_sync(write_dispatcher);
+    assert_send_sync(table_flownode_set_cache);
+    assert_send_sync(auto_create_table);
+    assert_send_sync(auto_create_physical_table_timestamp_unit);
+    assert_send_sync(pending_rows_batcher);
+    assert_send_sync(conversion_memory_limiter);
+    assert_send_sync(notification_pending_timestamps);
+};
+
+// SAFETY: Every field of `Inserter` is verified `Send + Sync` by the exhaustive
+// destructuring above.
+unsafe impl Send for Inserter {}
+unsafe impl Sync for Inserter {}
 
 /// Hint for the table type to create automatically.
 #[derive(Clone)]
@@ -228,9 +260,15 @@ impl Inserter {
         ctx: &QueryContextRef,
         physical_table: &str,
     ) -> Result<bool> {
-        if self.auto_create_disabled_reason(ctx)?.is_some() || ctx.extension(TTL_KEY).is_some() {
+        if self.auto_create_disabled_reason(ctx)?.is_some()
+            || ctx
+                .extension(TTL_KEY)
+                .is_some_and(|ttl| !is_retention_ttl(ttl))
+        {
             return Ok(false);
         }
+        let schema = ctx.current_schema();
+        let mut names = Vec::with_capacity(requests.inserts.len());
         for request in &requests.inserts {
             // The logical bulk encoder only supports scalar metric schemas;
             // any time index unit is accepted — requests are converted to the
@@ -253,26 +291,20 @@ impl Inserter {
                 return Ok(false);
             }
 
-            let Some(table) = self
-                .get_table(
-                    ctx.current_catalog(),
-                    &ctx.current_schema(),
-                    &request.table_name,
-                )
-                .await?
-            else {
-                continue;
-            };
+            names.push(TableName::new(
+                ctx.current_catalog(),
+                &schema,
+                &request.table_name,
+            ));
+        }
+        let tables = self
+            .catalog_manager
+            .tables_by_names(&names, None)
+            .await
+            .context(CatalogSnafu)?;
+        for table in tables.into_iter().flatten() {
             let info = table.table_info();
-            if info.meta.engine != METRIC_ENGINE_NAME
-                || info.is_ttl_instant_table()
-                || info
-                    .meta
-                    .options
-                    .extra_options
-                    .get(LOGICAL_TABLE_METADATA_KEY)
-                    .map(String::as_str)
-                    != Some(physical_table)
+            if !is_bulk_logical_table(&info, physical_table)
                 || info
                     .meta
                     .schema
@@ -422,15 +454,16 @@ impl Inserter {
         is_single_value: bool,
     ) -> Result<Output> {
         preprocess_row_insert_requests(&mut requests.inserts)?;
-        self.handle_row_inserts_with_create_type(
-            requests,
-            ctx,
-            statement_executor,
-            AutoCreateTableType::Physical,
-            accommodate_existing_schema,
-            is_single_value,
-        )
-        .await
+        let fut: futures::future::BoxFuture<'_, Result<Output>> =
+            Box::pin(self.handle_row_inserts_with_create_type(
+                requests,
+                ctx,
+                statement_executor,
+                AutoCreateTableType::Physical,
+                accommodate_existing_schema,
+                is_single_value,
+            ));
+        fut.await
     }
 
     /// Inserts exemplars using sparse bulk ingestion, Flow dirty-window notification, and
@@ -2458,7 +2491,7 @@ impl Inserter {
                         // - parent_span_id: when searching root span
                         // - span_name: when searching certain types of span
                         let index_columns =
-                            [TRACE_ID_COLUMN, PARENT_SPAN_ID_COLUMN, SERVICE_NAME_COLUMN];
+                            [TRACE_ID_COLUMN, PARENT_SPAN_ID_COLUMN, SPAN_NAME_COLUMN];
                         for index_column in index_columns {
                             if let Some(col) = create_table
                                 .column_defs
@@ -3441,6 +3474,17 @@ fn exemplar_source_add_columns(
 pub fn validate_exemplar_table(table: &TableInfo) -> Result<()> {
     let meta = &table.meta;
     let options = &meta.options.extra_options;
+    if let Some(actual) = meta.options.data_model() {
+        ensure!(
+            actual == TABLE_DATA_MODEL_METRICS_EXEMPLAR_V1,
+            InvalidInsertRequestSnafu {
+                reason: format!(
+                    "Exemplar table `{}` uses {actual}, expected {TABLE_DATA_MODEL_METRICS_EXEMPLAR_V1}",
+                    table.name,
+                ),
+            }
+        );
+    }
     ensure!(
         meta.engine == default_engine()
             && options
@@ -3671,6 +3715,10 @@ pub fn fill_table_options_for_create(
                 store_api::metric_engine_consts::PRIMARY_KEY_ENCODING.to_string(),
                 "sparse".to_string(),
             );
+            table_options.insert(
+                TABLE_DATA_MODEL.to_string(),
+                TABLE_DATA_MODEL_METRICS_EXEMPLAR_V1.to_string(),
+            );
         }
         AutoCreateTableType::Physical => {
             if let Some(append_mode) = ctx.extension(APPEND_MODE_KEY) {
@@ -3702,6 +3750,19 @@ pub fn fill_table_options_for_create(
             table_options.insert(APPEND_MODE_KEY.to_string(), "true".to_string());
         }
     }
+}
+
+/// Checks the binding required to encode a logical table directly into physical regions.
+pub fn is_bulk_logical_table(info: &TableInfo, physical_table: &str) -> bool {
+    info.meta.engine == METRIC_ENGINE_NAME
+        && !info.is_ttl_instant_table()
+        && info
+            .meta
+            .options
+            .extra_options
+            .get(LOGICAL_TABLE_METADATA_KEY)
+            .map(String::as_str)
+            == Some(physical_table)
 }
 
 /// The parsed per-table semantic index: `{schema -> {table -> {key -> value}}}`,
@@ -4116,53 +4177,7 @@ struct CreateAlterTableResult {
 /// write continues, because the write has already been acknowledged.
 const MAX_PENDING_NOTIFICATION_TIMESTAMPS: usize = 1_000_000;
 
-/// How often at most each notification event is reported.
-const NOTIFICATION_LOG_INTERVAL: Duration = Duration::from_secs(10);
-const NOTIFICATION_LOG_NEVER_REPORTED: u64 = u64::MAX;
-
-struct NotificationLog {
-    last_log_millis: AtomicU64,
-    events: AtomicU64,
-}
-
-impl NotificationLog {
-    const fn new() -> Self {
-        Self {
-            last_log_millis: AtomicU64::new(NOTIFICATION_LOG_NEVER_REPORTED),
-            events: AtomicU64::new(0),
-        }
-    }
-
-    /// Returns the count since the previous report, including this event, to
-    /// the single caller that claims the interval.
-    fn claim_report(&self, now_millis: u64) -> Option<u64> {
-        self.events.fetch_add(1, Ordering::Relaxed);
-        let last = self.last_log_millis.load(Ordering::Relaxed);
-        if last != NOTIFICATION_LOG_NEVER_REPORTED
-            && now_millis.saturating_sub(last) < NOTIFICATION_LOG_INTERVAL.as_millis() as u64
-        {
-            return None;
-        }
-        if self
-            .last_log_millis
-            .compare_exchange(last, now_millis, Ordering::Relaxed, Ordering::Relaxed)
-            .is_err()
-        {
-            return None;
-        }
-        Some(self.events.swap(0, Ordering::Relaxed))
-    }
-}
-
 static NOTIFICATION_DROP_LOG: NotificationLog = NotificationLog::new();
-static NOTIFICATION_FAILURE_LOG: NotificationLog = NotificationLog::new();
-
-/// Milliseconds since the first call, so the drop log is rate limited on a
-/// monotonic clock instead of the wall clock, which can jump.
-fn notification_log_millis() -> u64 {
-    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
-    START.elapsed().as_millis() as u64
-}
 
 // A cold table needs a prefix scan to discover its flow partitions.
 const MAX_CONCURRENT_FLOW_LOOKUPS: usize = 8;
@@ -4481,26 +4496,15 @@ async fn resolve_flow_peers(
 ) -> HashMap<TableId, Vec<Peer>> {
     let table_ids = table_ids.collect::<HashSet<_>>();
     let mut lookups = stream::iter(table_ids)
-        .map(|table_id| async move { (table_id, cache.get(table_id).await) })
+        .map(|table_id| async move {
+            (
+                table_id,
+                flow_notification::resolve_peers(cache, table_id).await,
+            )
+        })
         .buffer_unordered(MAX_CONCURRENT_FLOW_LOOKUPS);
     let mut flows: HashMap<TableId, Vec<Peer>> = HashMap::new();
-    while let Some((table_id, result)) = lookups.next().await {
-        let peers = match result {
-            Ok(peers) => peers.unwrap_or_default(),
-            Err(err) => {
-                report_notification_failure(|| {
-                    format!("failed to look up the flows of table {table_id}: {err}")
-                });
-                continue;
-            }
-        };
-        // Several flow partitions of one table may share a flownode.
-        let peers = peers
-            .values()
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .cloned()
-            .collect::<Vec<_>>();
+    while let Some((table_id, peers)) = lookups.next().await {
         if !peers.is_empty() {
             flows.insert(table_id, peers);
         }
@@ -4536,7 +4540,7 @@ fn notify_flows(
                 num_timestamps,
             );
             crate::metrics::DIST_MIRROR_DROPPED_ROW_COUNT.inc_by(num_timestamps);
-            if let Some(events) = NOTIFICATION_DROP_LOG.claim_report(notification_log_millis()) {
+            if let Some(events) = NOTIFICATION_DROP_LOG.claim() {
                 warn!(
                     "Flow dirty-window notification dropped: {} pending timestamps exceeds limit {}, {} drop events since last report",
                     pending, MAX_PENDING_NOTIFICATION_TIMESTAMPS, events
@@ -4548,25 +4552,8 @@ fn notify_flows(
         let node_manager = node_manager.clone();
         let notification_pending_timestamps = notification_pending_timestamps.clone();
         common_runtime::spawn_global(async move {
-            let result = node_manager
-                .flownode(&peer)
-                .await
-                .handle_mark_window_dirty(requests)
-                .await;
-
-            match result {
-                Ok(_) => {
-                    crate::metrics::DIST_MIRROR_ROW_COUNT.inc_by(num_timestamps);
-                }
-                Err(err) => {
-                    if let Some(events) = claim_notification_failure_report() {
-                        error!(
-                            err;
-                            "Failed to mark flow windows dirty on flownode {} ({}), {} notification failures since last report",
-                            peer.id, peer.addr, events
-                        );
-                    }
-                }
+            if flow_notification::send_to_peer(&node_manager, &peer, requests).await {
+                crate::metrics::DIST_MIRROR_ROW_COUNT.inc_by(num_timestamps);
             }
             // Release the reservation on both the success and the failure
             // path, otherwise a broken flownode would fill the budget forever.
@@ -4575,23 +4562,6 @@ fn notify_flows(
                 num_timestamps,
             );
         });
-    }
-}
-
-/// Claims the failure report interval, returning the events since the last report.
-///
-/// Callers must claim before formatting, so a suppressed report costs nothing.
-fn claim_notification_failure_report() -> Option<u64> {
-    NOTIFICATION_FAILURE_LOG.claim_report(notification_log_millis())
-}
-
-/// Reports a failed best-effort flow notification at most once per interval.
-fn report_notification_failure(message: impl FnOnce() -> String) {
-    if let Some(events) = claim_notification_failure_report() {
-        error!(
-            "Failed to mark flow windows dirty: {} ({events} notification failures since last report)",
-            message()
-        );
     }
 }
 
@@ -4778,6 +4748,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::task::Poll;
+    use std::time::Duration;
 
     use api::helper::ColumnDataTypeWrapper;
     use api::region::RegionResponse;
@@ -5471,6 +5442,10 @@ mod tests {
             store_api::metric_engine_consts::PRIMARY_KEY_ENCODING.to_string(),
             "sparse".to_string(),
         );
+        info.meta.options.extra_options.insert(
+            TABLE_DATA_MODEL.to_string(),
+            TABLE_DATA_MODEL_METRICS_EXEMPLAR_V1.to_string(),
+        );
         if instant {
             info.meta.options.ttl = Some(TimeToLive::Instant);
         }
@@ -5505,6 +5480,7 @@ mod tests {
                         leader_state: None,
                         leader_down_since: None,
                         write_route_policy: None,
+                        ..Default::default()
                     },
                 ]),
                 std::collections::HashMap::new(),
@@ -5680,7 +5656,10 @@ mod tests {
             let error = result.unwrap_err();
             assert_eq!(error.status_code(), StatusCode::RateLimited);
             assert_eq!(error.retry_hint(), RetryHint::Retryable);
-            assert!(error.to_string().contains("database row quota exhausted"));
+            assert_eq!(
+                error.output_msg(),
+                "Write rejected: database row quota exhausted"
+            );
             assert!(dispatched.try_recv().is_err());
             assert!(
                 !flow_cache.contains_key(&1),
@@ -6229,6 +6208,7 @@ mod tests {
             ("otlp_metric_compat", "prometheus"),
             (table::requests::SEMANTIC_SIGNAL_TYPE, "metric"),
             (SEMANTIC_PER_TABLE_INDEX_KEY, "{}"),
+            (TABLE_DATA_MODEL, TABLE_DATA_MODEL_TRACE_V1),
             ("ttl", "7d"),
             ("compaction.twcs.time_window", "1h"),
         ] {
@@ -6244,10 +6224,41 @@ mod tests {
                     store_api::metric_engine_consts::PRIMARY_KEY_ENCODING.into(),
                     "sparse".into()
                 ),
+                (
+                    TABLE_DATA_MODEL.into(),
+                    TABLE_DATA_MODEL_METRICS_EXEMPLAR_V1.into()
+                ),
                 ("ttl".into(), "7d".into()),
                 (COMPACTION_TYPE.into(), "twcs".into()),
                 ("compaction.twcs.time_window".into(), "1h".into()),
             ])
+        );
+    }
+
+    #[test]
+    fn test_validate_exemplar_table_data_model() {
+        let stamped =
+            test_exemplar_table_info(1, DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, &[], false);
+        validate_exemplar_table(&stamped).unwrap();
+
+        let mut unstamped = (*stamped).clone();
+        unstamped
+            .meta
+            .options
+            .extra_options
+            .remove(TABLE_DATA_MODEL);
+        validate_exemplar_table(&unstamped).unwrap();
+
+        let mut mismatched = (*stamped).clone();
+        mismatched.meta.options.extra_options.insert(
+            TABLE_DATA_MODEL.to_string(),
+            TABLE_DATA_MODEL_TRACE_V1.to_string(),
+        );
+        let err = validate_exemplar_table(&mismatched).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("expected greptime_metrics_exemplar_v1"),
+            "{err}"
         );
     }
 
@@ -6521,6 +6532,26 @@ mod tests {
             )),
             true,
         )
+    }
+
+    #[tokio::test]
+    async fn test_metric_batching_ttl_hints() {
+        let (inserter, _, _, _, _) = make_ddl_test_harness(&[], true).await;
+        let requests = RowInsertRequests {
+            inserts: vec![prom_float_request("cpu", &[("host", "a")])],
+        };
+        for (ttl, eligible) in [("7d", true), ("instant", false), ("not_a_ttl", false)] {
+            let mut ctx = default_ctx().fork();
+            ctx.set_extension(TTL_KEY, ttl);
+            assert_eq!(
+                inserter
+                    .can_batch_metric_rows(&requests, &Arc::new(ctx), "physical")
+                    .await
+                    .unwrap(),
+                eligible,
+                "{ttl}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -8504,37 +8535,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn notification_logs_are_rate_limited() {
-        let log = Arc::new(NotificationLog::new());
-        assert_eq!(Some(1), log.claim_report(1_000));
-        assert_eq!(None, log.claim_report(1_500));
-        assert_eq!(None, log.claim_report(10_999));
-        assert_eq!(Some(3), log.claim_report(11_000));
-        assert_eq!(None, log.claim_report(11_001));
-        assert_eq!(Some(2), log.claim_report(21_000));
-
-        let concurrent = Arc::new(NotificationLog::new());
-        assert_eq!(Some(1), concurrent.claim_report(50_000));
-        let barrier = Arc::new(std::sync::Barrier::new(8));
-        let threads = (0..8)
-            .map(|_| {
-                let log = concurrent.clone();
-                let barrier = barrier.clone();
-                std::thread::spawn(move || {
-                    barrier.wait();
-                    log.claim_report(60_000)
-                })
-            })
-            .collect::<Vec<_>>();
-        let winners = threads
-            .into_iter()
-            .filter_map(|thread| thread.join().unwrap())
-            .collect::<Vec<_>>();
-        assert_eq!(winners.len(), 1);
-        assert!(concurrent.events.swap(0, Ordering::Relaxed) + winners[0] == 8);
-    }
-
     async fn recording_inserter(
         kv_backend: &common_meta::kv_backend::KvBackendRef,
     ) -> (
@@ -8939,6 +8939,43 @@ mod tests {
             catalog,
             kv_backend,
         )
+    }
+
+    #[tokio::test]
+    async fn test_trace_auto_create_skipping_indexes() {
+        let (inserter, executor, ddl, _, _) = make_ddl_test_harness(&[], true).await;
+        let schema = vec![
+            time_index_column_schema("timestamp", ColumnDataType::TimestampNanosecond),
+            api::v1::helper::tag_column_schema("service_name", ColumnDataType::String),
+            field_column_schema("trace_id", ColumnDataType::String),
+            field_column_schema("parent_span_id", ColumnDataType::String),
+            field_column_schema("span_name", ColumnDataType::String),
+        ];
+        // The recorder captures physical DDL without publishing it to the catalog.
+        let result = inserter
+            .ensure_trace_table_on_demand(TRACE_TABLE_NAME, schema, true, &default_ctx(), &executor)
+            .await;
+        assert!(
+            matches!(result, Err(crate::error::Error::TableNotFound { .. })),
+            "{result:?}"
+        );
+        let requests = ddl.requests.lock().unwrap();
+        let common_meta::rpc::ddl::DdlTask::CreateTable(task) = &requests[0].task else {
+            panic!("expected a create table task");
+        };
+        for name in ["trace_id", "parent_span_id", "span_name", "service_name"] {
+            let column = task
+                .create_table
+                .column_defs
+                .iter()
+                .find(|c| c.name == name)
+                .unwrap();
+            assert_eq!(
+                api::v1::column_def::contains_skipping(&column.options),
+                name != "service_name",
+                "{name}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -11019,6 +11056,7 @@ mod tests {
             leader_state: None,
             leader_down_since: None,
             write_route_policy: None,
+            ..Default::default()
         };
         let below = PartitionExpr::new(
             Operand::Column("a".to_string()),

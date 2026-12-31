@@ -233,6 +233,9 @@ pub const SPAN_KIND_SERVER: &str = "SPAN_KIND_SERVER";
 pub const SPAN_STATUS_ERROR: &str = "STATUS_CODE_ERROR";
 pub const TRACE_TABLE_NAME: &str = "opentelemetry_traces";
 pub const TRACE_TABLE_NAME_SESSION_KEY: &str = "trace_table_name";
+pub const TABLE_DATA_MODEL: &str = "table_data_model";
+/// Retained table metadata; OTLP metrics always use Prometheus-compatible conversion.
+pub const OTLP_METRIC_COMPAT_KEY: &str = "otlp_metric_compat";
 pub const METRICS_EXEMPLAR_TABLE_SUFFIX: &str = "_metrics_exemplar";
 pub const METRICS_NATIVE_HISTOGRAM_TABLE_SUFFIX: &str = "_metrics_native_histogram";
 
@@ -256,6 +259,13 @@ pub fn metrics_exemplar_table_name(physical_table: &str) -> String {
 pub fn is_metrics_exemplar_table_name(table_name: &str) -> bool {
     table_name
         .strip_suffix(METRICS_EXEMPLAR_TABLE_SUFFIX)
+        .is_some_and(|prefix| !prefix.is_empty())
+}
+
+/// Returns whether the table name is reserved for Narthex native histogram companions.
+pub fn is_metrics_native_histogram_table_name(table_name: &str) -> bool {
+    table_name
+        .strip_suffix(METRICS_NATIVE_HISTOGRAM_TABLE_SUFFIX)
         .is_some_and(|prefix| !prefix.is_empty())
 }
 // ---- End of special table and fields ----
@@ -352,8 +362,14 @@ mod tests {
             assert_eq!(metrics_exemplar_table_name(&hist), dest);
             assert!(is_metrics_exemplar_table_name(&dest));
             assert!(!is_metrics_exemplar_table_name(&hist));
+            assert!(is_metrics_native_histogram_table_name(&hist));
+            assert!(!is_metrics_native_histogram_table_name(&dest));
+            assert!(!is_metrics_native_histogram_table_name(base));
         }
         assert!(!is_metrics_exemplar_table_name("_metrics_exemplar"));
+        assert!(!is_metrics_native_histogram_table_name(
+            "_metrics_native_histogram"
+        ));
         assert_eq!(
             metrics_exemplar_table_name("_metrics_native_histogram"),
             "_metrics_native_histogram_metrics_exemplar"

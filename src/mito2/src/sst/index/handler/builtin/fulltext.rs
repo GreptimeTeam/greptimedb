@@ -159,6 +159,7 @@ impl IndexCreator for FulltextIndexer {
             return Ok(Vec::new());
         }
         let bloom_targets: HashSet<_> = self.bloom_indexed_targets().collect();
+        let positioned_targets: HashSet<_> = self.positioned_targets().collect();
         Ok(Self::indexed_targets(self)
             .map(|target| CompletedEntry {
                 target: target.clone(),
@@ -168,6 +169,7 @@ impl IndexCreator for FulltextIndexer {
                 } else {
                     u32::from(fulltext_index::FULLTEXT_NATIVE_VERSION)
                 },
+                fulltext_positions: positioned_targets.contains(target),
             })
             .collect())
     }

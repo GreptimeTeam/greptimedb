@@ -85,6 +85,12 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("Missing region request body"))]
+    MissingRegionRequestBody {
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Failed to create gRPC channel, peer address: {}", addr))]
     CreateChannel {
         addr: String,
@@ -191,7 +197,9 @@ impl ErrorExt for Error {
             | Error::ConvertFlightData { source, .. }
             | Error::CreateTlsChannel { source, .. } => source.status_code(),
             Error::IllegalGrpcClientState { .. } => StatusCode::Unexpected,
-            Error::InvalidTonicMetadataValue { .. } => StatusCode::InvalidArguments,
+            Error::InvalidTonicMetadataValue { .. } | Error::MissingRegionRequestBody { .. } => {
+                StatusCode::InvalidArguments
+            }
             Error::ConvertSchema { source, .. } => source.status_code(),
             Error::External { source, .. } => source.status_code(),
         }

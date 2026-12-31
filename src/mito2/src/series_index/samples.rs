@@ -25,7 +25,7 @@ mod key_pages;
 mod metadata;
 #[cfg(test)]
 pub(crate) use histogram::tests::{TestHistogram, histogram_array};
-pub(crate) use metadata::{Group, PageReference};
+pub(crate) use metadata::{Group, HEADER_SIZE, PageReference, PartTailIndex};
 pub(crate) mod reader;
 #[cfg(test)]
 mod tests;
@@ -45,6 +45,7 @@ use serde::{Deserialize, Serialize};
 use store_api::storage::FileId;
 
 use crate::error::Result;
+use crate::region::WriteGuardToken;
 use crate::series_index::columnar::{invalid, require, unsupported};
 use crate::series_index::{MetricSeriesId, TABLE_ID_COLUMN, TSID_COLUMN};
 use crate::sst::file::{FileMeta, NarthexSamplePartMeta};
@@ -353,6 +354,8 @@ pub(crate) struct MemoryArtifact {
     file_id: FileId,
     /// Artifacts one attempt produced for this encoded part, reused by a retry.
     flush_outputs: Mutex<Option<NarthexFlushOutputs>>,
+    /// Keeps GC away from this artifact across retries until its last owner drops.
+    write_guard: Mutex<Option<WriteGuardToken>>,
     parts: Vec<MemorySamplePart>,
     series: crate::series_index::columnar::writer::EncodedSeries,
     blocks: Vec<(usize, metadata::Block)>,

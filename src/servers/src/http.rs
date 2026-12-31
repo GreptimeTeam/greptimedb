@@ -1027,6 +1027,9 @@ impl HttpServer {
                     // and we have impl IntoResponse for Error. It will print out more detailed error messages
                     .layer(TraceLayer::new_for_http().on_failure(()))
                     .option_layer(cors_layer)
+                    .layer(middleware::from_fn(
+                        otlp::otlp_path_error_response_middleware,
+                    ))
                     .layer(timeout_layer)
                     .option_layer(body_limit_layer)
                     // memory limit layer - must be before body is consumed
@@ -1516,7 +1519,7 @@ impl HttpServer {
         memory_limiter: ServerMemoryLimiter,
     ) -> Router<S> {
         Router::new()
-            .route("/v1/metrics", routing::post(otlp::metrics))
+            .route("/v1/metrics", otlp::metrics_route())
             .route("/v1/traces", routing::post(otlp::traces))
             .route("/v1/logs", routing::post(otlp::logs))
             .layer(middleware::from_fn_with_state(
@@ -1532,6 +1535,7 @@ impl HttpServer {
                 set_http_write_batching,
             ))
             .route_layer(middleware::from_fn(authorize::bind_schema_scope))
+            .layer(middleware::from_fn(otlp::otlp_error_response_middleware))
             .with_state(OtlpState {
                 with_metric_engine,
                 handler: otlp_handler,
@@ -1734,10 +1738,11 @@ mod test {
     use axum::routing::{get, post};
     use common_query::{Output, OutputData};
     use common_recordbatch::RecordBatches;
+    use common_time::IntervalMonthDayNano;
     use datafusion_expr::LogicalPlan;
     use datatypes::prelude::*;
     use datatypes::schema::{ColumnSchema, Schema};
-    use datatypes::vectors::{StringVector, UInt32Vector};
+    use datatypes::vectors::{IntervalMonthDayNanoVector, StringVector, UInt32Vector};
     use header::constants::GREPTIME_DB_HEADER_TIMEOUT;
     use query::parser::PromQuery;
     use query::query_engine::DescribeResult;
@@ -2818,6 +2823,43 @@ mod test {
                 HttpResponse::Error(err) => unreachable!("{err:?}"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn test_interval_month_day_nano_to_json() {
+        let column_schemas = vec![ColumnSchema::new(
+            "i",
+            ConcreteDataType::interval_month_day_nano_datatype(),
+            true,
+        )];
+        let schema = Arc::new(Schema::new(column_schemas));
+        let columns: Vec<VectorRef> = vec![Arc::new(IntervalMonthDayNanoVector::from(vec![
+            Some(IntervalMonthDayNano::new(0, 1, 0).into()),
+            Some(IntervalMonthDayNano::new(1, 0, 0).into()),
+            Some(IntervalMonthDayNano::new(0, 0, 3_600_000_000_000).into()),
+            None,
+        ]))];
+        let recordbatch = RecordBatch::new(schema.clone(), columns).unwrap();
+        let recordbatches = RecordBatches::try_new(schema, vec![recordbatch]).unwrap();
+        let outputs = vec![Ok(Output::new_with_record_batches(recordbatches))];
+
+        let HttpResponse::GreptimedbV1(resp) = GreptimedbV1Response::from_output(outputs).await
+        else {
+            panic!("invalid format");
+        };
+        let GreptimeQueryOutput::Records(r) = &resp.output[0] else {
+            panic!("invalid output type");
+        };
+        let values: Vec<_> = r.rows.iter().map(|row| row[0].clone()).collect();
+        assert_eq!(
+            values,
+            vec![
+                serde_json::Value::from("P0Y0M1DT0H0M0S"),
+                serde_json::Value::from("P0Y1M0DT0H0M0S"),
+                serde_json::Value::from("P0Y0M0DT1H0M0S"),
+                serde_json::Value::Null,
+            ]
+        );
     }
 
     #[test]

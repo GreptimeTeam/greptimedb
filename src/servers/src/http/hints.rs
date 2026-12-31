@@ -145,6 +145,27 @@ mod tests {
     }
 
     #[test]
+    fn test_apply_hints_ignores_otlp_extensions() {
+        let mut ctx = QueryContextBuilder::default().build();
+        let keys = [
+            "table_data_model",
+            "otlp_metric_compat",
+            "trace_table_name",
+            "greptime.internal.semantic.per_table_index",
+            "greptime.semantic.pipeline",
+            "greptime.semantic.signal_type",
+            "greptime.semantic.entity.service.id",
+        ];
+        let hints = keys
+            .map(|key| (key.to_string(), "spoofed".to_string()))
+            .into();
+        apply_hints(&mut ctx, hints, false).unwrap();
+        for key in keys {
+            assert!(ctx.extension(key).is_none(), "{key}");
+        }
+    }
+
+    #[test]
     fn test_initial_dyn_filter_registration_key_matches_common_query_constant() {
         assert_eq!(
             INITIAL_REMOTE_DYN_FILTER_REGISTRATIONS_EXTENSION_KEY,

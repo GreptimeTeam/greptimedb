@@ -45,7 +45,8 @@ use crate::region::{LeaderState, MitoRegionRef, RegionState};
 use crate::region_write_ctx::test_hooks::arm_bulk_install_barrier;
 use crate::request::WorkerRequest;
 use crate::test_util::{
-    CheckpointTaskBlocker, CreateRequestBuilder, TestEnv, build_rows, put_rows, rows_schema,
+    CheckpointTaskBlocker, CreateRequestBuilder, TestEnv, build_rows, flush_region, put_rows,
+    rows_schema,
 };
 
 /// Helper function to assert a successful response with expected entry id
@@ -235,6 +236,62 @@ async fn test_write_downgrading_region_with_format(flat_format: bool) {
     assert_eq!(err.status_code(), StatusCode::RegionNotReady)
 }
 
+#[rstest]
+#[case::downgrading(
+    SettableRegionRoleState::DowngradingLeader,
+    RegionRole::DowngradingLeader
+)]
+#[case::follower(SettableRegionRoleState::Follower, RegionRole::Follower)]
+#[tokio::test]
+async fn test_downgrading_cancels_unpublished_checkpoint(
+    #[case] state: SettableRegionRoleState,
+    #[case] role: RegionRole,
+) {
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            manifest_checkpoint_distance: 1,
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let request = CreateRequestBuilder::new().build();
+    let schema = rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    let region = engine.get_region(region_id).unwrap();
+    let manager = region.region_ctx.manifest_lock_for_test();
+    let before_publish = manager.read().await.checkpointer().before_publish();
+    before_publish.arm();
+    put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema,
+            rows: build_rows(0, 1),
+        },
+    )
+    .await;
+    flush_region(&engine, region_id, None).await;
+    before_publish.wait_entered().await;
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        engine.set_region_role_state_gracefully(region_id, state),
+    )
+    .await;
+    before_publish.release();
+    result
+        .expect("downgrade waited for an unpublished checkpoint")
+        .unwrap();
+    assert_eq!(Some(role), engine.role(region_id));
+    let mut manager = manager.write().await;
+    manager.wait_for_pending_checkpoint().await;
+    assert_eq!(0, manager.checkpointer().last_checkpoint_version());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn test_downgrading_waits_for_checkpoint_and_stops_new_checkpoints() {
     let (blocker, mock_layer) = CheckpointTaskBlocker::block_cleanup();
@@ -286,8 +343,8 @@ async fn test_downgrading_waits_for_checkpoint_and_stops_new_checkpoints() {
 
     let region = engine.get_region(region_id).unwrap();
     let wait_started = region
-        .manifest_ctx
-        .manifest_manager
+        .region_ctx
+        .manifest_lock_for_test()
         .read()
         .await
         .checkpointer()
@@ -312,7 +369,11 @@ async fn test_downgrading_waits_for_checkpoint_and_stops_new_checkpoints() {
         "downgrade returned before checkpoint cleanup finished"
     );
     assert!(
-        region.manifest_ctx.manifest_manager.try_read().is_ok(),
+        region
+            .region_ctx
+            .manifest_lock_for_test()
+            .try_read()
+            .is_ok(),
         "downgrade held the manifest lock while waiting for the checkpoint"
     );
 
@@ -331,20 +392,20 @@ async fn test_downgrading_waits_for_checkpoint_and_stops_new_checkpoints() {
         .unwrap();
     assert!(
         !region
-            .manifest_ctx
-            .manifest_manager
+            .region_ctx
+            .manifest_lock_for_test()
             .read()
             .await
             .checkpointer()
             .is_doing_checkpoint(),
         "final flush started a checkpoint while Downgrading"
     );
-    assert_eq!(2, region.manifest_ctx.manifest().await.manifest_version);
+    assert_eq!(2, region.region_ctx.manifest().await.manifest_version);
     assert_eq!(
         1,
         region
-            .manifest_ctx
-            .manifest_manager
+            .region_ctx
+            .manifest_lock_for_test()
             .read()
             .await
             .checkpointer()
@@ -377,8 +438,8 @@ async fn test_downgrading_waits_for_checkpoint_and_stops_new_checkpoints() {
         .expect("checkpoint scheduling did not resume after leaving Downgrading");
     blocker.release();
     region
-        .manifest_ctx
-        .manifest_manager
+        .region_ctx
+        .manifest_lock_for_test()
         .write()
         .await
         .wait_for_pending_checkpoint()
@@ -424,8 +485,8 @@ async fn test_direct_follower_waits_for_pending_checkpoint() {
 
     let region = engine.get_region(region_id).unwrap();
     let wait_started = region
-        .manifest_ctx
-        .manifest_manager
+        .region_ctx
+        .manifest_lock_for_test()
         .read()
         .await
         .checkpointer()
@@ -448,7 +509,11 @@ async fn test_direct_follower_waits_for_pending_checkpoint() {
         "follower transition returned before checkpoint cleanup finished"
     );
     assert!(
-        region.manifest_ctx.manifest_manager.try_read().is_ok(),
+        region
+            .region_ctx
+            .manifest_lock_for_test()
+            .try_read()
+            .is_ok(),
         "follower transition held the manifest lock while waiting for the checkpoint"
     );
 
@@ -459,8 +524,8 @@ async fn test_direct_follower_waits_for_pending_checkpoint() {
         SettableRegionRoleState::DowngradingLeader,
     ] {
         let wait_started = region
-            .manifest_ctx
-            .manifest_manager
+            .region_ctx
+            .manifest_lock_for_test()
             .read()
             .await
             .checkpointer()
@@ -529,8 +594,8 @@ async fn test_retried_downgrade_waits_after_first_request_is_cancelled() {
 
     let region = engine.get_region(region_id).unwrap();
     let first_wait_started = region
-        .manifest_ctx
-        .manifest_manager
+        .region_ctx
+        .manifest_lock_for_test()
         .read()
         .await
         .checkpointer()
@@ -571,8 +636,8 @@ async fn test_retried_downgrade_waits_after_first_request_is_cancelled() {
     );
 
     let second_wait_started = region
-        .manifest_ctx
-        .manifest_manager
+        .region_ctx
+        .manifest_lock_for_test()
         .read()
         .await
         .checkpointer()
@@ -595,7 +660,11 @@ async fn test_retried_downgrade_waits_after_first_request_is_cancelled() {
         "retried downgrade did not wait for checkpoint cleanup"
     );
     assert!(
-        region.manifest_ctx.manifest_manager.try_read().is_ok(),
+        region
+            .region_ctx
+            .manifest_lock_for_test()
+            .try_read()
+            .is_ok(),
         "retried downgrade held the manifest lock while waiting for the checkpoint"
     );
 
@@ -778,7 +847,7 @@ async fn test_direct_set_region_role_exits_staging_state_only() {
         engine
             .get_region(region_id)
             .unwrap()
-            .manifest_ctx
+            .state_control()
             .staging_partition_info()
             .is_some()
     );
@@ -791,7 +860,7 @@ async fn test_direct_set_region_role_exits_staging_state_only() {
         engine
             .get_region(region_id)
             .unwrap()
-            .manifest_ctx
+            .state_control()
             .staging_partition_info()
             .is_none()
     );
@@ -825,7 +894,7 @@ async fn test_set_region_role_can_exit_staging_to_leader() {
         engine
             .get_region(region_id)
             .unwrap()
-            .manifest_ctx
+            .state_control()
             .staging_partition_info()
             .is_none()
     );
@@ -855,7 +924,7 @@ async fn test_set_region_role_leader_clears_staging_partition_info() {
         .unwrap();
 
     let region = engine.get_region(region_id).unwrap();
-    assert!(region.manifest_ctx.staging_partition_info().is_some());
+    assert!(region.state_control().staging_partition_info().is_some());
 
     engine
         .set_region_role(region_id, RegionRole::Leader)
@@ -863,7 +932,7 @@ async fn test_set_region_role_leader_clears_staging_partition_info() {
 
     let region = engine.get_region(region_id).unwrap();
     assert_eq!(engine.role(region_id), Some(RegionRole::Leader));
-    assert!(region.manifest_ctx.staging_partition_info().is_none());
+    assert!(region.state_control().staging_partition_info().is_none());
 }
 
 #[tokio::test]
@@ -890,7 +959,7 @@ async fn test_set_region_role_follower_clears_staging_partition_info() {
         .unwrap();
 
     let region = engine.get_region(region_id).unwrap();
-    assert!(region.manifest_ctx.staging_partition_info().is_some());
+    assert!(region.state_control().staging_partition_info().is_some());
 
     engine
         .set_region_role(region_id, RegionRole::Follower)
@@ -898,7 +967,7 @@ async fn test_set_region_role_follower_clears_staging_partition_info() {
 
     let region = engine.get_region(region_id).unwrap();
     assert_eq!(engine.role(region_id), Some(RegionRole::Follower));
-    assert!(region.manifest_ctx.staging_partition_info().is_none());
+    assert!(region.state_control().staging_partition_info().is_none());
 }
 
 #[tokio::test]
@@ -925,7 +994,7 @@ async fn test_set_region_role_downgrading_leader_clears_staging_partition_info()
         .unwrap();
 
     let region = engine.get_region(region_id).unwrap();
-    assert!(region.manifest_ctx.staging_partition_info().is_some());
+    assert!(region.state_control().staging_partition_info().is_some());
 
     engine
         .set_region_role(region_id, RegionRole::DowngradingLeader)
@@ -933,7 +1002,7 @@ async fn test_set_region_role_downgrading_leader_clears_staging_partition_info()
 
     let region = engine.get_region(region_id).unwrap();
     assert_eq!(engine.role(region_id), Some(RegionRole::DowngradingLeader));
-    assert!(region.manifest_ctx.staging_partition_info().is_none());
+    assert!(region.state_control().staging_partition_info().is_none());
 }
 
 #[tokio::test]
@@ -977,7 +1046,7 @@ async fn test_can_reenter_staging_after_direct_exit_cleanup() {
 
     let region = engine.get_region(region_id).unwrap();
     assert_eq!(engine.role(region_id), Some(RegionRole::StagingLeader));
-    assert!(region.manifest_ctx.staging_partition_info().is_some());
+    assert!(region.state_control().staging_partition_info().is_some());
 }
 
 async fn test_restricted_state_transitions_with_format(flat_format: bool) {
@@ -1192,7 +1261,7 @@ async fn test_set_follower_gracefully_covers_inflight_bulk_write() {
     .await;
 
     let region = engine.get_region(region_id).unwrap();
-    let manifest_guard = region.manifest_ctx.manifest_manager.read().await;
+    let manifest_guard = region.region_ctx.manifest_lock_for_test().read().await;
     let role_change =
         submit_role_change(&engine, region_id, SettableRegionRoleState::Follower).await;
     // An accepted write pauses after its WAL append, before installing its rows.
@@ -1238,7 +1307,7 @@ async fn test_set_follower_gracefully_covers_inflight_row_write() {
     .await;
 
     let region = engine.get_region(region_id).unwrap();
-    let manifest_guard = region.manifest_ctx.manifest_manager.read().await;
+    let manifest_guard = region.region_ctx.manifest_lock_for_test().read().await;
     let role_change =
         submit_role_change(&engine, region_id, SettableRegionRoleState::Follower).await;
     store.hold_creates();
@@ -1655,7 +1724,10 @@ async fn test_abandoned_downgrade_is_dropped_under_the_manifest_lock(
     #[case] state: SettableRegionRoleState,
 ) {
     let (_env, engine, region, rows) = create_leader_region("abandoned-downgrade-lock").await;
-    let (region_id, manifest) = (region.region_id, &region.manifest_ctx.manifest_manager);
+    let (region_id, manifest) = (
+        region.region_id,
+        &region.region_ctx.manifest_lock_for_test(),
+    );
     let read_guard = manifest.read().await;
     let role_change = submit_role_change(&engine, region_id, state).await;
     // The worker fenced writes at pickup; its step queued for the fair lock refuses readers.
@@ -1680,12 +1752,18 @@ async fn test_abandoned_downgrade_is_checked_under_the_manifest_lock() {
     // rollback, may arrive only after the change is dropped.
     let (region_id, before_pickup) = (region.region_id, Instant::now());
     tick_past(before_pickup);
-    region.manifest_ctx.begin_downgrade(region_id);
+    region.state_control().begin_downgrade();
     let after_pickup = Instant::now();
     tick_past(after_pickup);
     let mut under_lock = None;
     let abandoned = || {
-        under_lock = Some(region.manifest_ctx.manifest_manager.try_read().is_err());
+        under_lock = Some(
+            region
+                .region_ctx
+                .manifest_lock_for_test()
+                .try_read()
+                .is_err(),
+        );
         true
     };
     let state = SettableRegionRoleState::Follower;

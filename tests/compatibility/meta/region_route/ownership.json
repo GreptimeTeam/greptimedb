@@ -1,0 +1,1 @@
+{"region":{"id":4398046511105,"name":"","attrs":{},"partition_expr":""},"leader_peer":{"id":1,"addr":"a1"},"follower_peers":[{"id":2,"addr":"a2"}],"leader_state":"Downgrading","leader_down_since":1766880000000,"ownership":{"owner_term":1766880000000,"leader_start_term":1766793600000}}

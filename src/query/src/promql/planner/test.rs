@@ -114,6 +114,40 @@ async fn build_set_operator_test_planner() -> PromPlanner {
     }
 }
 
+#[tokio::test]
+async fn binary_join_pairs_differently_named_time_columns() {
+    let planner = build_set_operator_test_planner().await;
+    let left = LogicalPlanBuilder::from(scan(&job_source("a", DirectOrValue::Float64(1.0))))
+        .project([col("ts").alias("event_ts"), col("job"), col("v")])
+        .unwrap()
+        .build()
+        .unwrap();
+    let right = scan(&job_source("b", DirectOrValue::Float64(2.0)));
+    let mut lhs = direct_or_context("a", &["job"], "v");
+    lhs.time_index_column = Some("event_ts".to_string());
+    let rhs = direct_or_context("b", &["job"], "v");
+    let plan = planner
+        .join_on_non_field_columns(
+            left,
+            right,
+            "lhs".into(),
+            "rhs".into(),
+            lhs.time_index_column.clone(),
+            rhs.time_index_column.clone(),
+            false,
+            &None,
+            &lhs,
+            &rhs,
+        )
+        .unwrap();
+    let LogicalPlan::Join(join) = plan else {
+        panic!("expected an inner join");
+    };
+    assert_eq!(join.on.len(), 2);
+    assert!(join.on.contains(&(col("lhs.event_ts"), col("rhs.ts"))));
+    assert!(join.on.contains(&(col("lhs.job"), col("rhs.job"))));
+}
+
 fn build_query_engine_state() -> QueryEngineState {
     QueryEngineState::new(
         new_memory_catalog_manager().unwrap(),
@@ -4775,6 +4809,90 @@ async fn native_named_selector_over_a_missing_table_answers_what_prometheus_answ
     }
 }
 
+/// A skipped scan retains the bound table-key order for the aliased answer.
+#[tokio::test]
+async fn native_aliased_absent_keeps_key_order_for_typed_empty_input() {
+    let stmt = QueryLanguageParser::apply_alias_extension(
+        operator_eval_stmt(r#"absent(m{a="x",z="y",missing=~".+"})"#),
+        "v",
+    );
+    let plan = PromPlanner::stmt_to_plan_with_annotations(
+        native_tables_provider(&[("m", &["z", "a"], "event_ts", "value")]),
+        &stmt,
+        &build_query_engine_state(),
+        None,
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(find_fused_series(&plan).is_some(), "{plan}");
+    assert!(contains_typed_empty_input(&plan), "{plan}");
+    assert_eq!(
+        vec!["v", "z", "a", "event_ts"],
+        plan.schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().as_str())
+            .collect::<Vec<_>>()
+    );
+}
+
+/// An alias on `absent` still requires one Native output field.
+#[tokio::test]
+async fn native_aliased_absent_rejects_multiple_value_fields() {
+    let state = build_query_engine_state();
+    for query in [
+        "absent(metric)",
+        "(absent(metric))",
+        "absent_over_time(metric[5m])",
+    ] {
+        let stmt = QueryLanguageParser::apply_alias_extension(operator_eval_stmt(query), "v");
+        let error = PromPlanner::stmt_to_plan_with_annotations(
+            native_two_value_field_provider(),
+            &stmt,
+            &state,
+            None,
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("alias on multi-value result"),
+            "{query}: {error}"
+        );
+    }
+}
+
+/// Preserve the time index chosen for a binary expression, but only publish native labels.
+#[tokio::test]
+async fn native_alias_uses_native_labels_and_preserves_existing_time_index() {
+    let state = build_query_engine_state();
+    for (query, expected) in [
+        ("absent(m1 + m2)", vec!["v", "t2"]),
+        ("first_over_time(m[5m])", vec!["v", "a", "rack", "ts"]),
+        (r#"absent(m{a="x"}) == 1"#, vec!["v", "a", "ts"]),
+        (r#"absent(rate(m{a="x"}[5m]))"#, vec!["v", "ts"]),
+    ] {
+        let stmt = QueryLanguageParser::apply_alias_extension(operator_eval_stmt(query), "v");
+        let provider = native_tables_provider(&[
+            ("m1", &[], "t1", "v1"),
+            ("m2", &[], "t2", "v2"),
+            ("m", &["a", "rack"], "ts", "val"),
+        ]);
+        let plan = PromPlanner::stmt_to_plan_with_annotations(provider, &stmt, &state, None, true)
+            .await
+            .unwrap();
+        assert!(find_fused_series(&plan).is_some(), "`{query}`: {plan}");
+        let columns = plan
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(expected, columns, "`{query}`: {plan}");
+    }
+}
+
 /// A matcher named after the grid column does not make a missing table fall back.
 ///
 /// `absent(missing{time="x"})` publishes a label named `time` while the route would name its grid
@@ -4820,6 +4938,31 @@ async fn native_absent_over_a_missing_table_names_its_grid_beside_a_time_label()
     let (_, batches) = execute(plan, &build_query_engine_state()).await;
     assert_eq!(1, batch_rows(&batches), "`{query}`: {batches:?}");
     assert_eq!(vec![1.0], numeric_values(&batches, &value), "`{query}`");
+
+    // Legacy's synthetic column names must not displace matcher labels in an aliased answer.
+    for (query, expected) in [
+        (query, vec!["v", "time", "native_time_0"]),
+        (r#"absent(missing{value="x"})"#, vec!["v", "value", "time"]),
+        (r#"absent(missing{value=""})"#, vec!["v", "time"]),
+    ] {
+        let stmt = QueryLanguageParser::apply_alias_extension(operator_eval_stmt(query), "v");
+        let plan = PromPlanner::stmt_to_plan_with_annotations(
+            named_missing_table_provider().await,
+            &stmt,
+            &build_query_engine_state(),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        let columns = plan
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(expected, columns, "`{query}` AS v: {plan:?}");
+    }
 }
 
 /// A field selection over a missing table is empty, so a `__field__` matcher answers the empty

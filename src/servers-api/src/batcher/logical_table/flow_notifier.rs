@@ -12,22 +12,26 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#[cfg(test)]
-use common_meta::cache::TableFlownodeSetCacheRef;
-#[cfg(test)]
-use common_meta::node_manager::NodeManagerRef;
+use arrow::array::Array;
+use arrow::buffer::ScalarBuffer;
 use common_telemetry::error;
-use datatypes::timestamp::append_timestamps;
+use datatypes::timestamp::{append_timestamps, timestamp_array_to_primitive};
 
 use crate::batcher::flow_notifier::FlowNotifier;
-#[cfg(test)]
-use crate::batcher::flow_notifier::start_flow_notification_worker;
-use crate::batcher::flow_sender::FlowNotification;
 use crate::batcher::logical_table::batch_convert::TableBatch;
-#[cfg(test)]
-use crate::metrics::FLOW_NOTIFICATION_DROPPED;
 
-pub(in crate::batcher::logical_table) fn extract_timestamps(table_batch: &TableBatch) -> Vec<i64> {
+pub(in crate::batcher::logical_table) fn extract_timestamps(
+    table_batch: &TableBatch,
+) -> ScalarBuffer<i64> {
+    // Keep only a compact, null-free time index. A slice can otherwise pin an entire RPC buffer.
+    if let [batch] = table_batch.batches.as_slice()
+        && let Some((values, _)) =
+            timestamp_array_to_primitive(batch.batch.column(batch.timestamp_index))
+        && values.null_count() == 0
+        && values.values().inner().capacity() == values.values().inner().len()
+    {
+        return values.into_parts().1;
+    }
     let mut timestamps = Vec::with_capacity(table_batch.row_count);
     for batch in &table_batch.batches {
         let timestamp_column = batch.batch.column(batch.timestamp_index);
@@ -39,7 +43,7 @@ pub(in crate::batcher::logical_table) fn extract_timestamps(table_batch: &TableB
             continue;
         };
     }
-    timestamps
+    timestamps.into()
 }
 
 pub(in crate::batcher::logical_table) fn enqueue_flow_notifications(
@@ -47,30 +51,14 @@ pub(in crate::batcher::logical_table) fn enqueue_flow_notifications(
     tx: &FlowNotifier,
 ) {
     for table_batch in table_batches {
-        let timestamps = extract_timestamps(&table_batch);
-        if timestamps.is_empty() {
-            continue;
+        // An empty payload is not a drop, even if the queue is full.
+        if table_batch.batches.iter().any(|batch| {
+            let column = batch.batch.column(batch.timestamp_index);
+            column.null_count() < column.len()
+        }) {
+            tx.try_notify(table_batch.table_id, || extract_timestamps(&table_batch));
         }
-        tx.try_notify(FlowNotification {
-            table_id: table_batch.table_id,
-            timestamps,
-        });
     }
-}
-
-#[cfg(test)]
-pub(in crate::batcher::logical_table) fn notify_flow_dirty_windows_after_flush(
-    table_batches: Vec<TableBatch>,
-    table_flownode_set_cache: TableFlownodeSetCacheRef,
-    node_manager: NodeManagerRef,
-) {
-    let (tx, rx) = FlowNotifier::try_new(
-        table_batches.len().max(1),
-        FLOW_NOTIFICATION_DROPPED.clone(),
-    )
-    .unwrap();
-    start_flow_notification_worker(rx, table_flownode_set_cache, node_manager);
-    enqueue_flow_notifications(table_batches, &tx);
 }
 
 #[cfg(test)]
@@ -81,7 +69,7 @@ mod tests {
 
     use api::v1::meta::Peer;
     use async_trait::async_trait;
-    use common_meta::cache::new_table_flownode_set_cache;
+    use common_meta::cache::{TableFlownodeSetCacheRef, new_table_flownode_set_cache};
     use common_meta::error::Result as MetaResult;
     use common_meta::instruction::{CacheIdent, CreateFlow};
     use common_meta::kv_backend::{KvBackend, TxnService};
@@ -91,15 +79,57 @@ mod tests {
         BatchPutRequest, BatchPutResponse, DeleteRangeRequest, DeleteRangeResponse, PutRequest,
         PutResponse, RangeRequest, RangeResponse,
     };
+    use datatypes::timestamp::timestamp_array_to_primitive;
     use moka::future::CacheBuilder;
     use tokio::sync::{Notify, mpsc, oneshot};
 
+    use crate::batcher::flow_notifier::{FlowNotifier, start_flow_notification_worker};
     use crate::batcher::logical_table::batch_convert::TableBatch;
-    use crate::batcher::logical_table::flow_notifier::notify_flow_dirty_windows_after_flush;
+    use crate::batcher::logical_table::flow_notifier::{
+        enqueue_flow_notifications, extract_timestamps,
+    };
     use crate::batcher::logical_table::test_util::{
         FlowNotificationMockNodeManager, RecordingFlownode, mock_aligned_tag_batch,
     };
     use crate::batcher::test_util::mock_table_flownode_cache;
+    use crate::metrics::FLOW_NOTIFICATION_DROPPED;
+
+    #[test]
+    fn test_notification_shares_only_compact_timestamp_buffers() {
+        let mut batch = mock_aligned_tag_batch("tag", "value", 42, 1.0);
+        let column = batch.batch.column(batch.timestamp_index);
+        let (values, _) = timestamp_array_to_primitive(column).unwrap();
+        let mut table = TableBatch {
+            table_name: "cpu".to_string(),
+            table_id: 42,
+            batches: vec![batch.clone()],
+            row_count: 1,
+        };
+        assert!(extract_timestamps(&table).ptr_eq(values.values()));
+
+        let combined =
+            arrow::compute::concat_batches(&batch.batch.schema(), [&batch.batch, &batch.batch])
+                .unwrap();
+        batch.batch = combined.slice(1, 1);
+        table.batches = vec![batch];
+        let timestamps = extract_timestamps(&table);
+        assert_eq!(timestamps, [42]);
+        assert_eq!(timestamps.inner().capacity(), size_of::<i64>());
+    }
+
+    fn notify_flow_dirty_windows_after_flush(
+        table_batches: Vec<TableBatch>,
+        table_flownode_set_cache: TableFlownodeSetCacheRef,
+        node_manager: NodeManagerRef,
+    ) {
+        let (tx, rx) = FlowNotifier::try_new(
+            table_batches.len().max(1),
+            FLOW_NOTIFICATION_DROPPED.clone(),
+        )
+        .unwrap();
+        start_flow_notification_worker(rx, table_flownode_set_cache, node_manager);
+        enqueue_flow_notifications(table_batches, &tx);
+    }
 
     #[tokio::test]
     async fn test_flow_notifications_do_not_block_on_previous_table_cache_lookup() {

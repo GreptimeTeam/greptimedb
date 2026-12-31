@@ -87,11 +87,15 @@ impl IndexApplier for PredicatesIndexApplier {
         }
 
         let fsts = reader.fst_vec(&fst_ranges, metrics.as_deref_mut()).await?;
-        let value_and_meta_vec = fsts
-            .into_iter()
-            .zip(appliers)
-            .map(|(fst, (fst_applier, meta))| (fst_applier.apply(&fst), meta))
-            .collect::<Vec<_>>();
+        let mut value_and_meta_vec = Vec::with_capacity(appliers.len());
+        for (fst, (fst_applier, meta)) in fsts.into_iter().zip(appliers) {
+            let values = fst_applier.apply(&fst);
+            // The predicates are intersected, so one empty match rules out every segment.
+            if values.is_empty() {
+                return Ok(output);
+            }
+            value_and_meta_vec.push((values, meta));
+        }
 
         let mut mapper = ParallelFstValuesMapper::new(reader);
         let bm_vec = mapper.map_values_vec(&value_and_meta_vec, metrics).await?;
@@ -327,6 +331,39 @@ mod tests {
             output.matched_segment_ids,
             Bitmap::from_lsb0_bytes(&[0b10001010], BitmapType::Roaring)
         );
+    }
+
+    #[tokio::test]
+    async fn test_empty_intersection_skips_remaining_predicates_and_bitmaps() {
+        let mut last = MockFstApplier::new();
+        last.expect_apply().never();
+        let applier = PredicatesIndexApplier {
+            fst_appliers: vec![
+                (s("host"), key_fst_applier("host-0")),
+                (s("region"), key_fst_applier("missing")),
+                (s("service"), Box::new(last)),
+            ],
+        };
+        let mut reader = MockInvertedIndexReader::new();
+        reader
+            .expect_metadata()
+            .returning(|_| Ok(mock_metas([("host", 0), ("region", 1), ("service", 2)])));
+        reader.expect_fst_vec().returning(|_, _| {
+            Ok(vec![
+                FstMap::from_iter([(b"host-0", fst_value(1, 1))]).unwrap(),
+                FstMap::from_iter([(b"west", fst_value(2, 1))]).unwrap(),
+                FstMap::from_iter([(b"api", fst_value(3, 1))]).unwrap(),
+            ])
+        });
+        reader.expect_bitmap_deque().never();
+
+        let output = applier
+            .apply(SearchContext::default(), &mut reader, None)
+            .await
+            .unwrap();
+        assert!(output.matched_segment_ids.is_empty());
+        assert_eq!(output.total_row_count, 8);
+        assert_eq!(output.segment_row_count, 1);
     }
 
     #[tokio::test]

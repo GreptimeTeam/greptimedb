@@ -43,7 +43,7 @@ use super::metadata::{self, PayloadReference, Trailer};
 use super::writer::ColumnarWriterOutput;
 use super::{Catalog, ColumnarSeriesFormat};
 use crate::access_layer::AccessLayer;
-use crate::cache::columnar::NarthexCache;
+use crate::cache::columnar::{NarthexCache, SliceKind};
 use crate::cache::{CacheManager, CacheStrategy};
 use crate::series_index::format::SeriesReadRequest;
 use crate::series_index::format::{FormatReader, FormatWriter, TableIdSelection};
@@ -364,10 +364,12 @@ fn dictionary_rejects_malformed_entries() {
 #[test]
 fn references_beyond_four_gib_and_bounded_decode() {
     let offset = (1u64 << 32) + 19;
+    let decoded = [42u8; metadata::MIN_ZSTD_COLUMN_BYTES];
     for compression in [Compression::None, Compression::Zstd] {
         let (reference, bytes) =
-            metadata::pack(&[2, 4, 1], offset, 1, compression, 9, false).unwrap();
-        assert_eq!(reference.unpack(&bytes).unwrap(), [2, 4, 1]);
+            metadata::pack(&decoded, offset, 1, compression, 9, false).unwrap();
+        assert_eq!(reference.compression, compression as u16);
+        assert_eq!(reference.unpack(&bytes).unwrap(), decoded);
         reference
             .validate(metadata::HEADER_SIZE, reference.end().unwrap(), false)
             .unwrap();
@@ -393,9 +395,30 @@ fn references_beyond_four_gib_and_bounded_decode() {
         invalid.compression = 42;
         assert!(invalid.unpack(&bytes).is_err());
     }
+
     let bomb = codec::compress(&vec![0; 1024 * 1024], Compression::Zstd, 3).unwrap();
     assert_eq!(bomb[4] & 4, 0, "Zstd frame content checksum flag");
     assert!(codec::decompress(&bomb, 1, 16).is_err());
+}
+
+#[test]
+fn zstd_threshold_applies_to_columns_but_not_pages() {
+    for (len, expected) in [
+        (191, Compression::None),
+        (192, Compression::Zstd),
+        (193, Compression::Zstd),
+    ] {
+        let decoded = vec![7; len];
+        for (page, compression) in [(false, expected), (true, Compression::Zstd)] {
+            let (reference, bytes) =
+                metadata::pack(&decoded, 0, 1, Compression::Zstd, 1, page).unwrap();
+            assert_eq!(
+                reference.compression, compression as u16,
+                "len {len}, page {page}"
+            );
+            assert_eq!(reference.unpack(&bytes).unwrap(), decoded);
+        }
+    }
 }
 
 #[tokio::test]
@@ -3300,6 +3323,82 @@ async fn schema_evolution_rejects_non_nullable_and_renamed_tags() {
     );
 }
 
+/// A shared-cache-only series read takes its metadata and index slices from the
+/// cache, keeps no local file cache, and never asks for a data slice.
+#[cfg(feature = "enterprise")]
+#[tokio::test]
+async fn remote_only_series_read_uses_metadata_and_index_slices() {
+    use crate::cache::remote_cache::{CacheSlice, ObjectKind, RemoteReadContext};
+    use crate::cache::test_util::{InMemoryRemoteCache, test_narthex_object};
+
+    let store = store();
+    let meta = metadata();
+    let dir = region_dir();
+    let keys = [
+        new_sparse_primary_key(&["a", "west"], &meta, 1, 1),
+        new_sparse_primary_key(&["b", "east"], &meta, 2, 2),
+    ];
+    let handle = build(
+        &ColumnarSeriesFormat::default(),
+        &store,
+        &[batch(&keys, false, 0)],
+    )
+    .await;
+    let request = request(&[TSID_COLUMN, ROW_COUNT_COLUMN, "tag_0"]);
+    let expected = super::reader::ColumnarReader::open(store.clone(), handle.clone(), &dir)
+        .await
+        .unwrap()
+        .read(request.clone())
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+
+    let remote = Arc::new(InMemoryRemoteCache::default());
+    for (path, size) in handle.meta_ref().narthex_objects(&dir).unwrap() {
+        let bytes = store.read(&path).await.unwrap().to_bytes();
+        let object = test_narthex_object(&path, size, ObjectKind::NarthexSeriesIndex);
+        remote.insert(&object, bytes);
+    }
+    let cache = NarthexCache::with_remote(
+        None,
+        Some(remote.clone()),
+        RemoteReadContext {
+            storage_name: None,
+            time_window_size: Some(60),
+            logical_region_id: Some(meta.region_id),
+        },
+    );
+
+    let (store, reads) = record_reads(store);
+    let reader = super::reader::ColumnarReader::open_cached(store, handle, &dir, cache)
+        .await
+        .unwrap();
+    let batches = reader
+        .read(request)
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(batches, expected);
+    assert!(
+        reads.take().is_empty(),
+        "a full shared-cache hit must not read the object store"
+    );
+
+    let slices = remote
+        .reads()
+        .into_iter()
+        .flat_map(|read| read.slices)
+        .collect::<Vec<_>>();
+    assert!(slices.iter().any(|s| matches!(s, CacheSlice::Metadata(_))));
+    assert!(slices.iter().any(|s| matches!(s, CacheSlice::Index(_))));
+    assert!(
+        !slices.iter().any(|s| matches!(s, CacheSlice::Data(_))),
+        "a series part carries no data slices"
+    );
+}
+
 /// A merge can borrow the query's payload page, but its own sequential scan must
 /// leave a cold page cold. Replacing the input must also change the page identity.
 #[tokio::test]
@@ -3360,12 +3459,44 @@ async fn series_merge_reuses_only_query_warmed_payload_pages() {
 
         for warm in [false, false, true] {
             if warm {
-                reader
-                    .read(request(&["tag_0"]))
-                    .unwrap()
-                    .try_collect::<Vec<_>>()
-                    .await
-                    .unwrap();
+                for cold in [true, false] {
+                    let metrics = crate::read::scan_util::PartitionMetrics::new(
+                        meta.region_id,
+                        0,
+                        "test",
+                        std::time::Instant::now(),
+                        true,
+                        &Default::default(),
+                    );
+                    let mut req = request(&["tag_0"]);
+                    req.metrics = Some(metrics.clone());
+                    reads.clear();
+                    let mut stream = reader.read(req).unwrap();
+                    assert!(stream.try_next().await.unwrap().is_some());
+                    // A partial consumer must publish completed fetches on drop.
+                    drop(stream);
+                    let report: serde_json::Value =
+                        serde_json::from_str(&format!("{metrics:?}")).unwrap();
+                    let io = &report["metrics"]["narthex_metrics"];
+                    let counts = &io["counts"];
+                    assert_eq!(
+                        cold,
+                        counts["series_payload_cache_misses"].is_number(),
+                        "{report}"
+                    );
+                    assert_eq!(
+                        !cold,
+                        counts["series_payload_cache_hits"].is_number(),
+                        "{report}"
+                    );
+                    assert_eq!(cold, io["bytes"]["series_store"].is_number(), "{report}");
+                    assert_eq!(
+                        cold,
+                        io["elapsed"]["series_store_fetch_elapsed"].is_string()
+                    );
+                    assert_eq!(cold, !reads.take().is_empty());
+                    assert!(io["bytes"]["samples_store"].is_null());
+                }
             }
             reads.clear();
             let merged = merge_input(&layer).await.unwrap();
@@ -3448,7 +3579,7 @@ async fn series_merge_batches_misses_across_file_cache_eviction(
             part_id: 0,
             samples_location: None,
         };
-        PartArea::new(reader, Some(cache), part, 0..size)
+        PartArea::new(reader, Some(cache), part, 0..size, SliceKind::Index)
     };
     let query = area(
         CacheStrategy::EnableAll(manager.clone())
@@ -3497,7 +3628,15 @@ async fn series_merge_batches_misses_across_file_cache_eviction(
         for start in [0, edge] {
             local_reads.clear();
             remote_reads.clear();
+            let mut merge = merge.clone();
+            let io = crate::read::scan_util::SourceIoRef::default();
+            merge.reader = merge.reader.with_io(Some(io.clone()));
             let (result, fetched) = merge.read_payload(start..size).await.unwrap();
+            let io = io.lock().unwrap();
+            assert_eq!(io.write_cache.bytes, if resident { fetched } else { 0 });
+            assert_eq!(io.store.bytes, if resident { 0 } else { fetched });
+            assert_eq!(io.page_hits > 0, !resident || start == 0);
+            assert_eq!(io.page_misses > 0, !resident || start == 0);
             assert!(
                 result.as_ref() == &bytes[start as usize..],
                 "wrong payload from {start} with resident={resident}"
@@ -3696,6 +3835,119 @@ fn assert_reads_tile(
         cursor = range.end;
     }
     assert_eq!(cursor, area.end, "incomplete coverage: {ranges:?}");
+}
+
+#[tokio::test]
+async fn small_multi_table_blocks_use_uncompressed_columns_and_round_trip() {
+    let meta = metadata();
+    let store = store();
+    let format = ColumnarSeriesFormat::default();
+    let file = entry();
+    let dir = &region_dir();
+    let ts = Timestamp::new_millisecond(1_000);
+    let mut writer = format
+        .narthex_writer(meta.clone(), store.clone(), file.file_id, dir)
+        .unwrap();
+
+    // 40 tiny per-table micro-blocks (3 series each -> inline DictionaryBuilder + Compression::None)
+    // followed by 1 larger table block (200 series -> spills DictionaryBuilder + uses Compression::Zstd).
+    let mut expected_rows = Vec::new();
+    for table_id in 1..=40u32 {
+        for tsid in 1..=3u64 {
+            let tag0 = format!("h{tsid}");
+            let tag1 = format!("e{}", table_id % 5);
+            let key = new_sparse_primary_key(&[&tag0, &tag1], &meta, table_id, tsid);
+            writer.append_key(&key, 2, ts, ts).await.unwrap();
+            expected_rows.push((table_id, tsid, tag0, tag1));
+        }
+    }
+    for tsid in 1..=200u64 {
+        let tag0 = format!("host-large-{tsid:04}");
+        let tag1 = format!("env-large-{:02}", tsid % 16);
+        let key = new_sparse_primary_key(&[&tag0, &tag1], &meta, 100, tsid);
+        writer.append_key(&key, 5, ts, ts).await.unwrap();
+        expected_rows.push((100, tsid, tag0, tag1));
+    }
+
+    let handle = handle_of(file, writer).await;
+    let reader = super::reader::ColumnarReader::open(store.clone(), handle.clone(), dir)
+        .await
+        .unwrap();
+
+    // Tiny per-table blocks keep raw columns; the 200-series block crosses
+    // MIN_ZSTD_COLUMN_BYTES and keeps Zstd. Both are decoded from the same leaf.
+    let catalog = reader.catalog();
+    let bytes = store.read(&part_path(&handle, 0)).await.unwrap().to_bytes();
+    let trailer = catalog.final_trailer;
+    let root = trailer.root.payload;
+    let page = metadata::Page::decode(
+        &root
+            .unpack(&bytes[root.offset as usize..root.end().unwrap() as usize])
+            .unwrap(),
+        &trailer.root,
+        trailer.depth,
+        trailer.payload_end,
+        &catalog.tags,
+        catalog.time_bounds.is_some(),
+    )
+    .unwrap();
+    let blocks = page.blocks().unwrap();
+    assert_eq!(blocks.len(), 41);
+    for block in blocks {
+        let expected = if block.table_id == 100 {
+            Compression::Zstd
+        } else {
+            Compression::None
+        };
+        for column in &block.columns {
+            assert_eq!(
+                column.payload.compression, expected as u16,
+                "table {} column {}",
+                block.table_id, column.name
+            );
+        }
+    }
+
+    let mut actual_rows = Vec::new();
+    let mut stream = reader
+        .read(request(&[
+            crate::series_index::TABLE_ID_COLUMN,
+            TSID_COLUMN,
+            "tag_0",
+            "tag_1",
+        ]))
+        .unwrap();
+    while let Some(batch) = stream.try_next().await.unwrap() {
+        let table_ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<datatypes::arrow::array::UInt32Array>()
+            .unwrap();
+        let tsids = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<datatypes::arrow::array::UInt64Array>()
+            .unwrap();
+        let tag0 = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<datatypes::arrow::array::StringArray>()
+            .unwrap();
+        let tag1 = batch
+            .column(3)
+            .as_any()
+            .downcast_ref::<datatypes::arrow::array::StringArray>()
+            .unwrap();
+        for row in 0..batch.num_rows() {
+            actual_rows.push((
+                table_ids.value(row),
+                tsids.value(row),
+                tag0.value(row).to_string(),
+                tag1.value(row).to_string(),
+            ));
+        }
+    }
+    assert_eq!(actual_rows, expected_rows);
 }
 
 /// Synthetic tag-decode benchmark: four overlapping inputs with high-cardinality

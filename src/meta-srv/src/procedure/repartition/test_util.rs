@@ -32,10 +32,9 @@ use common_meta::test_util::new_ddl_context_with_kv_backend;
 use common_meta::wal_provider::RegionWalOptions;
 use common_procedure::{Context as ProcedureContext, ProcedureId, Status};
 use common_procedure_test::MockContextProvider;
-use common_wal::options::{KafkaWalOptions, WalOptions};
 use datatypes::value::Value;
 use partition::expr::{PartitionExpr, col};
-use store_api::storage::{RegionId, RegionNumber, TableId};
+use store_api::storage::{RegionId, TableId};
 use table::table_name::TableName;
 use uuid::Uuid;
 
@@ -46,6 +45,7 @@ use crate::procedure::repartition::plan::{SourceRegionDescriptor, TargetRegionDe
 use crate::procedure::repartition::{
     Context as ParentContext, PersistentContext as ParentPersistentContext, RepartitionProcedure,
 };
+pub use crate::procedure::test_util::test_region_wal_options;
 use crate::procedure::test_util::{MailboxContext, new_leader_region};
 
 /// `TestingEnv` provides components during the tests.
@@ -175,15 +175,6 @@ pub fn range_expr(col_name: &str, start: i64, end: i64) -> PartitionExpr {
     col(col_name)
         .gt_eq(Value::Int64(start))
         .and(col(col_name).lt(Value::Int64(end)))
-}
-
-pub fn test_region_wal_options(region_numbers: &[RegionNumber]) -> RegionWalOptions {
-    let wal_options = WalOptions::Kafka(KafkaWalOptions::new("test_topic".to_string()));
-
-    region_numbers
-        .iter()
-        .map(|region_number| (*region_number, wal_options.clone()))
-        .collect()
 }
 
 pub fn new_persistent_context(

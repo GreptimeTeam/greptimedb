@@ -11523,14 +11523,19 @@ async fn native_promql_binary_join_uses_two_independent_scans() {
             .sum::<usize>();
         assert_eq!(actual, expected, "{metric_name}: {sql}");
     }
-    for child in plan.children() {
-        let scan = through_native_edge(child);
-        assert_eq!(
-            scan.metrics().and_then(|metrics| metrics.output_rows()),
-            Some(HOSTS),
-            "each independent scan outputs one row per host: {sql}"
-        );
-    }
+    let scan_output_rows = plan
+        .children()
+        .into_iter()
+        .map(|child| {
+            let scan = through_native_edge(child);
+            scan.metrics().and_then(|metrics| metrics.output_rows())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        scan_output_rows,
+        [Some(HOSTS * 4), Some(HOSTS * 2)],
+        "independent scans output raw samples: {sql}"
+    );
     let expected = (0..HOSTS)
         .map(|host| (5_000, format!("h{host:04}"), -3.0))
         .collect::<Vec<_>>();
@@ -17753,35 +17758,36 @@ async fn native_answer(output: Output) -> Answer {
         OutputData::RecordBatches(batches) => batches,
         _ => unreachable!("TQL EVAL returns record batches"),
     };
-    let mut value_types: Option<Vec<DataType>> = None;
+    let declared = batches.schema();
+    let schema = declared.arrow_schema();
+    let mut time = None;
+    let mut labels = Vec::new();
+    let mut values = Vec::new();
+    for (index, field) in schema.fields().iter().enumerate() {
+        match field.data_type() {
+            DataType::Timestamp(..) => time = Some(index),
+            DataType::Utf8 | DataType::Dictionary(_, _) => {
+                if !datatypes::schema::is_metric_name_field(field) {
+                    labels.push((index, field.name().clone()));
+                }
+            }
+            _ => values.push(index),
+        }
+    }
+    let time = time.expect("the answer reports a time index");
+    assert!(!values.is_empty(), "the answer reports a value column");
+    let value_types = values
+        .iter()
+        .map(|index| schema.field(*index).data_type().clone())
+        .collect();
     let mut rows = Vec::new();
     for batch in batches.iter() {
         let batch = batch.df_record_batch();
-        let schema = batch.schema();
-        let mut time = None;
-        let mut labels = Vec::new();
-        let mut values = Vec::new();
-        for (index, (field, _)) in schema.fields().iter().zip(batch.columns()).enumerate() {
-            match field.data_type() {
-                DataType::Timestamp(..) => time = Some(index),
-                DataType::Utf8 | DataType::Dictionary(_, _) => {
-                    if !datatypes::schema::is_metric_name_field(field) {
-                        labels.push((index, field.name().clone()));
-                    }
-                }
-                _ => values.push(index),
-            }
-        }
-        let time = time.expect("the answer reports a time index");
-        assert!(!values.is_empty(), "the answer reports a value column");
-        let types = values
-            .iter()
-            .map(|index| schema.field(*index).data_type().clone())
-            .collect::<Vec<_>>();
-        match &value_types {
-            Some(seen) => assert_eq!(seen, &types, "every batch declares the same values"),
-            None => value_types = Some(types),
-        }
+        assert_eq!(
+            schema.fields(),
+            batch.schema().fields(),
+            "every batch declares the same fields"
+        );
         let timestamps = cast(batch.column(time).as_ref(), &DataType::Int64)
             .expect("the time index is a timestamp")
             .as_any()
@@ -17808,10 +17814,7 @@ async fn native_answer(output: Output) -> Answer {
         }
     }
     rows.sort();
-    Answer {
-        value_types: value_types.expect("the answer reports a value column"),
-        rows,
-    }
+    Answer { value_types, rows }
 }
 
 /// A numeric field is answered as `Float64` under every shape, with the existing plan's values.
@@ -18131,8 +18134,10 @@ async fn native_promql_answers_an_aliased_statement_in_the_existing_layout() {
         let _ = native_output_text(native_tql_output(&instance, sql, false).await).await;
     }
 
+    let ordered_absent = r#"(absent(sensor_readings{loc="A",sensor="missing"})) AS v"#;
     for query in [
         r#"{__name__="alias_metric"} AS test_series"#,
+        ordered_absent,
         "count by (k) (alias_metric) AS c",
         // `by` reports its labels in the order it names them.
         "sum by (l, k) (alias_metric) AS s",
@@ -18157,23 +18162,63 @@ async fn native_promql_answers_an_aliased_statement_in_the_existing_layout() {
             observer.answering_node(),
             "`{query}` must answer from the fused node, not the existing plan"
         );
+        if query == ordered_absent {
+            assert_eq!(native_columns, ["v", "sensor", "loc", "ts"], "`{query}`");
+        }
         let (legacy_columns, legacy) =
             native_columns_and_answer(native_tql_output(&instance, &sql, false).await).await;
         assert_eq!(native_columns, legacy_columns, "`{query}`: the columns");
-        let values = |answer: &Answer| {
-            answer
-                .rows
-                .iter()
-                .map(|(time, labels, values)| {
-                    let values = values
-                        .iter()
-                        .map(|value| value.parse::<f64>().unwrap())
-                        .collect::<Vec<_>>();
-                    (*time, labels.clone(), values)
-                })
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(values(&native), values(&legacy), "`{query}`: the rows");
+        assert_eq!(
+            numeric_rows(&native),
+            numeric_rows(&legacy),
+            "`{query}`: the rows"
+        );
+    }
+
+    let explain = r#"TQL EXPLAIN (0, 0, '1s') absent(alias_metric{k="missing"}) == 1 AS v"#;
+    let text = native_output_text(native_tql_output(&instance, explain, true).await).await;
+    assert!(
+        text.contains("FusedSeries") && text.contains(" AS v"),
+        "{text}"
+    );
+
+    // Equality matchers supply absent's labels; regex matchers do not.
+    let missing_rows = [0, 5000]
+        .into_iter()
+        .map(|time| {
+            (
+                time,
+                BTreeMap::from([("k".to_string(), "missing".to_string())]),
+                vec![1.0],
+            )
+        })
+        .collect::<Vec<_>>();
+    for (query, expected) in [
+        (
+            r#"absent(alias_metric{k="missing",l=~".+"}) AS v"#,
+            missing_rows.as_slice(),
+        ),
+        (
+            r#"absent_over_time(alias_metric{k="missing",l=~".+"}[5s]) AS v"#,
+            missing_rows.as_slice(),
+        ),
+        (r#"absent(alias_metric{k="a",l=~".+"}) AS v"#, &[]),
+        (
+            r#"absent_over_time(alias_metric{k="a",l=~".+"}[5s]) AS v"#,
+            &[],
+        ),
+    ] {
+        let sql = format!("TQL EVAL (0, 5, '5s') {query}");
+        observer.clear();
+        let (columns, answer) =
+            native_columns_and_answer(native_tql_output(&instance, &sql, true).await).await;
+        assert_eq!(
+            observer.answering_node().as_deref(),
+            Some("FusedSeriesExec"),
+            "`{query}` must answer from the fused node"
+        );
+        assert_eq!(columns, ["v", "k", "ts"], "`{query}`: the columns");
+        assert_eq!(numeric_rows(&answer), expected, "`{query}`: the rows");
     }
 }
 

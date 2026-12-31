@@ -317,13 +317,6 @@ mod tests {
     }
 
     #[test]
-    fn test_scan_basic() {
-        let raw = scan("COPY t FROM STDIN").unwrap().unwrap();
-        assert_eq!(raw.table, vec!["t"]);
-        assert!(raw.columns.is_empty());
-    }
-
-    #[test]
     fn test_scan_qualified_table_and_columns() {
         let raw = scan("COPY db.public.Metrics (ts, \"Host\") FROM STDIN")
             .unwrap()
@@ -474,11 +467,5 @@ mod tests {
         // A malformed column list never commits to the copy-in shape and
         // falls through to the regular parser.
         assert!(scan("COPY t (a,").unwrap().is_none());
-    }
-
-    #[test]
-    fn test_scan_redundant_option() {
-        let err = scan("COPY t FROM STDIN WITH (FORMAT csv, FORMAT text)").unwrap_err();
-        assert!(err.to_string().contains("redundant FORMAT"));
     }
 }

@@ -145,6 +145,23 @@ SELECT j.nested.a AS dotted_nested, json_get(j, '$.nested.a') AS direct_nested,
        arrow_typeof(json_get(j, 'unhinted')) AS direct_unhinted_type
 FROM json2_hint_paths;
 
+-- Each scan reads only its hinted path, even when the two paths differ only in quoting.
+-- SQLNESS REPLACE (?m)^.*Scan:\sregion=.*?"json_target_types":\s(\S+?),\s.*$ json_target_types=$1
+-- SQLNESS REPLACE (?m)^[|+].*(?:\n|$)
+EXPLAIN ANALYZE VERBOSE
+SELECT l.j.nested.a, json_get(r.j, '$."nested.a"')
+FROM json2_hint_paths l JOIN json2_hint_paths r ON l.ts = r.ts;
+
+-- The whole object includes unhinted keys and only requires Variant on the left.
+SELECT l.j AS left_json, r.j.nested.a AS right_a
+FROM json2_hint_paths l JOIN json2_hint_paths r ON l.ts = r.ts;
+
+-- SQLNESS REPLACE (?m)^.*Scan:\sregion=.*?"json_target_types":\s(\S+?),\s.*$ json_target_types=$1
+-- SQLNESS REPLACE (?m)^[|+].*(?:\n|$)
+EXPLAIN ANALYZE VERBOSE
+SELECT l.j AS left_json, r.j.nested.a AS right_a
+FROM json2_hint_paths l JOIN json2_hint_paths r ON l.ts = r.ts;
+
 DROP TABLE json2_hint_paths;
 
 -- Hint lookup must defer unqualified JOIN USING columns to DataFusion, even for legacy JSON.
