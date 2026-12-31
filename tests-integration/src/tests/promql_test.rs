@@ -27329,3 +27329,50 @@ async fn distributed_native_promql_narthex_count_projects_only_its_labels() {
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_same_aggregate_scalar_filters() {
+    common_telemetry::init_default_ut_logging();
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_same_aggregate_scalar_filters",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    execute_all(
+        &instance,
+        "CREATE TABLE filter_metric (host STRING, job STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY(host, job)); \
+         INSERT INTO filter_metric (host, job, ts, val) VALUES \
+         ('h-a', 'api', 0, 1), ('h-b', 'api', 0, 2), ('h-a', 'api', 60000, 15), ('h-b', 'api', 60000, 15), \
+         ('h-c', 'web', 0, 5), ('h-c', 'web', 60000, 40);",
+        QueryContext::arc(),
+    )
+    .await;
+    let aggregate = r#"sum by (job) (filter_metric{host=~".+",job=~".+"})"#;
+    let run = |query: &str| {
+        let sql = format!("TQL EVAL (0, 60, '1m') {query}");
+        let instance = instance.clone();
+        async move { native_labelled_rows(native_tql_output(&instance, &sql, true).await).await }
+    };
+    let range = format!("{aggregate} >= 5 and {aggregate} <= 30");
+    observer.clear();
+    let (_, rows) = run(&range).await;
+    assert_eq!(1, observed_series_scans(&observer).len(), "{range}");
+    assert_eq!(
+        rows,
+        vec![
+            (60_000, labelled(&[("job", "api")]), 30.0),
+            (0, labelled(&[("job", "web")]), 5.0),
+        ],
+        "{range}"
+    );
+    let empty = format!("{aggregate} == 5 and {aggregate} == 3000");
+    observer.clear();
+    let (_, rows) = run(&empty).await;
+    assert_eq!(1, observed_series_scans(&observer).len(), "{empty}");
+    assert!(rows.is_empty(), "{empty}: {rows:?}");
+    let signed = "sum(filter_metric / 0) > 0 and sum(filter_metric / -0) > 0";
+    observer.clear();
+    let (_, rows) = run(signed).await;
+    assert_eq!(2, observed_series_scans(&observer).len(), "{signed}");
+    assert!(rows.is_empty(), "{signed}: {rows:?}");
+}

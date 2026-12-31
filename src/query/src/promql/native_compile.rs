@@ -52,7 +52,7 @@ use promql::vector_match::{
     BinaryKind, BinaryMatching, BinaryOp, Cardinality, FillValues, MatchingLabels, SetOp,
     binary_output_schema,
 };
-use promql_parser::label::{MatchOp as ParserMatchOp, Matcher, Matchers};
+use promql_parser::label::{METRIC_NAME, MatchOp as ParserMatchOp, Matcher, Matchers};
 use promql_parser::parser::token::TokenType;
 use promql_parser::parser::value::ValueType;
 use promql_parser::parser::{
@@ -638,6 +638,83 @@ fn set_operation(context: &Context, binary: &BinaryExpr, op: SetOp) -> Result<Na
         },
         output,
     })
+}
+
+/// Chains two bool-free scalar filters on the same `sum` of a bare selector under a default `and`.
+///
+/// Default matching pairs the two identical `sum` outputs by label set; an allowed grouping omits
+/// `__name__`, so each group has one series per match key and both filters only drop samples. The
+/// filters are pointwise conjunctions on one evaluation, regardless of constants, NaN or missing
+/// samples. Only a parameterless `sum` directly over a `VectorSelector` qualifies (a computed
+/// subtree such as `sum(m / 0)` can equal `sum(m / -0)` as ASTs), and a constant scalar side lets
+/// the split aggregate carry both filters above its `Partial` stage.
+pub(crate) fn chain_same_aggregate_scalar_filters(expr: &PromExpr) -> Option<PromExpr> {
+    let PromExpr::Binary(and) = unparen(expr) else {
+        return None;
+    };
+    if and.op.id() != token::T_LAND
+        || !and.modifier.as_ref().is_none_or(|modifier| {
+            modifier.card == VectorMatchCardinality::ManyToMany
+                && modifier.matching.is_none()
+                && !modifier.return_bool
+                && modifier.fill_values == VectorMatchFillValues::default()
+        })
+    {
+        return None;
+    }
+    let (PromExpr::Binary(left), PromExpr::Binary(right)) = (unparen(&and.lhs), unparen(&and.rhs))
+    else {
+        return None;
+    };
+    let (left_vector, right_vector) = (filter_vector(left)?, filter_vector(right)?);
+    if !same_sum_target(left_vector) || left_vector != right_vector {
+        return None;
+    }
+    let mut chained = right.clone();
+    if chained.lhs.value_type() == ValueType::Vector {
+        chained.lhs = Box::new(unparen(&and.lhs).to_owned());
+    } else {
+        chained.rhs = Box::new(unparen(&and.lhs).to_owned());
+    }
+    Some(PromExpr::Binary(chained))
+}
+
+/// The vector side of a constant scalar filtering comparison.
+fn filter_vector(comparison: &BinaryExpr) -> Option<&PromExpr> {
+    if !comparison.op.is_comparison_operator()
+        || comparison.return_bool()
+        || refuses_modifier(comparison.modifier.as_ref())
+    {
+        return None;
+    }
+    let (vector, scalar) = match (comparison.lhs.value_type(), comparison.rhs.value_type()) {
+        (ValueType::Vector, ValueType::Scalar) => {
+            (comparison.lhs.as_ref(), comparison.rhs.as_ref())
+        }
+        (ValueType::Scalar, ValueType::Vector) => {
+            (comparison.rhs.as_ref(), comparison.lhs.as_ref())
+        }
+        _ => return None,
+    };
+    constant_value(scalar)?;
+    Some(unparen(vector))
+}
+
+fn same_sum_target(vector: &PromExpr) -> bool {
+    let PromExpr::Aggregate(aggregate) = unparen(vector) else {
+        return false;
+    };
+    aggregate.param.is_none()
+        && aggregate.op.id() == token::T_SUM
+        && matches!(unparen(&aggregate.expr), PromExpr::VectorSelector(_))
+        && match &aggregate.modifier {
+            None => true,
+            Some(LabelModifier::Include(labels)) => labels
+                .labels
+                .iter()
+                .all(|label| label.as_str() != METRIC_NAME),
+            Some(LabelModifier::Exclude(_)) => false,
+        }
 }
 
 /// Binds `op` between two operands, at least one of them a scalar, in written order.

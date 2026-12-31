@@ -93,8 +93,8 @@ use crate::promql::error::{
 };
 use crate::promql::native_compile::{
     CompiledInput, CompiledInputOrigin, CompiledTree, InfoInput, bind_evaluated_binary,
-    bind_evaluated_broadcast, compile_selectors_with_grid, compile_statement_with_grid, info_input,
-    statement_grid, subquery_child_grid,
+    bind_evaluated_broadcast, chain_same_aggregate_scalar_filters, compile_selectors_with_grid,
+    compile_statement_with_grid, info_input, statement_grid, subquery_child_grid,
 };
 use crate::promql::planner::{
     DB_COLUMN_MATCHER, DEFAULT_FIELD_COLUMN, DEFAULT_TIME_INDEX_COLUMN, FIELD_COLUMN_MATCHER,
@@ -1789,6 +1789,21 @@ impl PromPlanner {
         else {
             return Ok(None);
         };
+        // Only a known Float, one-field selector chains; Histogram or unknown kinds keep the plan
+        // they had, and a multi-field vector keeps the set operator's refusal.
+        let chained_expr = (statement_kind == Some(FieldKind::Float)
+            && selectors.len() == 2
+            && inputs.len() == 2
+            && inputs.iter().all(|input| input.schema.fields.len() == 1))
+        .then(|| chain_same_aggregate_scalar_filters(effective_expr))
+        .flatten();
+        if chained_expr.is_some() {
+            // Reuse the left selector's prepared binding; the right occurrence is the same scan.
+            selectors.truncate(1);
+            inputs.truncate(1);
+            set_operations.clear();
+        }
+        let effective_expr = chained_expr.as_ref().unwrap_or(effective_expr);
         Self::push_scan_matching_filters(effective_expr, &mut inputs)?;
         // `absent_over_time` keeps `__name__`, which a bare scan takes from the binding's metric. A
         // nameless input that is neither sourced nor empty has no name to bind.

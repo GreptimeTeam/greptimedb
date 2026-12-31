@@ -8849,6 +8849,71 @@ async fn native_ceil_maps_raw_float_input() {
     );
 }
 
+/// Two scalar filters on the same grouped aggregation of a bare selector read it once.
+#[tokio::test]
+async fn native_fused_same_aggregate_scalar_filters_scan_once() {
+    let provider = || native_tables_provider(&[("metric", &["host", "job"], "timestamp", "value")]);
+    let aggregate = r#"sum by (host, job) (metric{host=~".+",job="api"})"#;
+    for query in [
+        format!("{aggregate} == 5 and {aggregate} == 3000"),
+        format!("{aggregate} >= 5 and {aggregate} <= 30"),
+        format!("{aggregate} == 5 and {aggregate} == 5"),
+        format!("5 == {aggregate} and 3000 == {aggregate}"),
+    ] {
+        let plan = build_native_fused_plan_with_provider(&query, true, provider()).await;
+        assert_eq!(1, table_scans(&plan).len(), "{query}: {plan}");
+        assert_eq!(
+            expected_native_column_names(&query, &["host", "job", "__name__"]),
+            sorted_column_names(&plan),
+            "{query}: {plan}"
+        );
+        assert!(find_final_split(&plan).is_some(), "{query}: {plan}");
+    }
+}
+
+/// Shapes the chain cannot prove stay on their original plan.
+#[tokio::test]
+async fn native_fused_same_aggregate_scalar_filters_keeps_other_shapes() {
+    let provider = || native_tables_provider(&[("metric", &["host", "job"], "timestamp", "value")]);
+    let aggregate = r#"sum by (host, job) (metric)"#;
+    for query in [
+        format!("{aggregate} == bool 5 and {aggregate} == bool 3000"),
+        format!("{aggregate} == 5 and on() {aggregate} == 3000"),
+        format!("{aggregate} == 5 and ignoring() {aggregate} == 3000"),
+        format!("{aggregate} == 5 and avg by (host, job) (metric) == 5"),
+        "sum by (__name__, host, job) (metric) == 5 and sum by (__name__, host, job) (metric) == 5"
+            .to_string(),
+        format!("{aggregate} == 5 and sum by (host, job) (metric offset 1m) == 5"),
+        "sum(metric / 0) > 0 and sum(metric / -0) > 0".to_string(),
+    ] {
+        let plan = build_native_fused_plan_with_provider(&query, true, provider()).await;
+        assert_eq!(2, table_scans(&plan).len(), "{query}: {plan}");
+    }
+    // A multi-field timestamp aggregate and a native histogram filter keep their original plan.
+    for (query, provider) in [
+        (
+            "sum(timestamp(metric)) > 0 and sum(timestamp(metric)) < 100",
+            native_two_value_field_provider(),
+        ),
+        (
+            "sum(hist) > 0 and sum(hist) < 10",
+            native_mixed_kind_provider().await,
+        ),
+    ] {
+        let plan = build_native_fused_plan_with_provider(query, true, provider).await;
+        assert_eq!(2, table_scans(&plan).len(), "{query}: {plan}");
+    }
+    // A bare sum over a multi-field selector keeps the set operator's refusal.
+    assert_eq!(
+        "no_kernel_for_the_operator_pair",
+        native_decline_reason(
+            "sum(metric) > 0 and sum(metric) < 10",
+            native_two_value_field_provider(),
+        )
+        .await
+    );
+}
+
 /// Independent selector occurrences remain distinct scans in the native tree.
 #[tokio::test]
 async fn native_fused_binary_keeps_independent_scan_occurrences() {
