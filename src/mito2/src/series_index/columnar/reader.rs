@@ -1130,6 +1130,16 @@ impl Decoded {
                 }
             }
             Self::Strings(dict) => {
+                // A lone candidate needs one dictionary value: slice it by its code, keeping nulls.
+                if selected.len() == 1 && dict.len() > 1 {
+                    let values =
+                        Array::slice(dict.values.as_ref(), dict.codes[selected[0]] as usize, 1);
+                    let mask = filter.evaluate_array(&values).context(RecordBatchSnafu)?;
+                    if !mask.value(0) {
+                        selected.clear();
+                    }
+                    return Ok(());
+                }
                 let values: ArrayRef = dict.values.clone();
                 let mask = filter.evaluate_array(&values).context(RecordBatchSnafu)?;
                 selected.retain(|&i| mask.value(dict.codes[i] as usize));
@@ -2085,5 +2095,47 @@ impl super::writer::EncodedSeries {
             .binary_search(&id.tsid)
             .map_err(|_| invalid("missing bulk TSID"))?;
         decoded.sparse_key(row)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use common_recordbatch::filter::SimpleFilterEvaluator;
+    use datafusion_expr::Operator;
+
+    use super::Decoded;
+    use crate::series_index::columnar::codec;
+
+    #[test]
+    fn one_row_filters_only_its_own_dictionary_value() {
+        // Rows hold "mid", the null slot, "" and "mid" again, so codes (1, 0, 2, 1) are not row
+        // indexes and the empty string is not null.
+        let bytes = codec::encode_dictionary(&[Some("mid"), None, Some(""), Some("mid")]).unwrap();
+        let dict = Decoded::Strings(codec::decode_dictionary(&bytes, 4).unwrap());
+        let eq =
+            |value: &str| SimpleFilterEvaluator::new("tag".into(), value, Operator::Eq).unwrap();
+        // `new` admits comparison operators only, so regex predicates come from an expression.
+        let regex = |pattern: &str| {
+            SimpleFilterEvaluator::try_new(&datafusion_expr::binary_expr(
+                datafusion_expr::col("tag"),
+                Operator::RegexMatch,
+                datafusion_expr::lit(pattern),
+            ))
+            .unwrap()
+        };
+        for (row, filter, keep) in [
+            (1, eq(""), false),
+            (2, eq(""), true),
+            (3, eq("mid"), true),
+            (0, eq("mid"), true),
+            (3, regex("^mi"), true),
+            (2, regex("^mi"), false),
+        ] {
+            let mut selected = vec![row];
+            dict.filter(&filter, &mut selected).unwrap();
+            assert_eq!(selected, if keep { vec![row] } else { vec![] }, "row {row}");
+        }
+        // An invalid pattern still fails on the one-row path.
+        assert!(dict.filter(&regex("("), &mut vec![3]).is_err());
     }
 }
