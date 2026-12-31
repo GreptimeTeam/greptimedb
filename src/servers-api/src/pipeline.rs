@@ -214,19 +214,17 @@ async fn run_custom_pipeline(
     // Process transformed outputs. Rows are grouped by context first, then table suffix.
     let column_schemas = schema_info.column_schemas()?;
     for (opt, rows_by_suffix) in transformed_map {
-        let row_requests =
-            rows_by_suffix
-                .into_iter()
-                .map(|(table_suffix, rows)| RowInsertRequest {
-                    rows: Some(project_rows_to_populated_columns(
-                        &column_schemas,
-                        rows,
-                        base_column_count,
-                    )),
+        for (table_suffix, rows) in rows_by_suffix {
+            let rows = project_rows_to_populated_columns(&column_schemas, rows, base_column_count)
+                .context(PipelineSnafu)?;
+            results.add_row(
+                &opt,
+                RowInsertRequest {
+                    rows: Some(rows),
                     table_name: table_suffix_to_table_name(&table_name, &table_suffix),
-                });
-
-        results.add_rows(opt, row_requests);
+                },
+            );
+        }
     }
 
     // if current pipeline contains dispatcher and has several rules, we may

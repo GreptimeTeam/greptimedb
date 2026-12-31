@@ -458,6 +458,13 @@ pub enum Error {
         #[snafu(implicit)]
         location: Location,
     },
+    #[snafu(display("Row has {value_count} values but schema has only {column_count} columns"))]
+    RowTooWide {
+        value_count: usize,
+        column_count: usize,
+        #[snafu(implicit)]
+        location: Location,
+    },
     #[snafu(display("Column name must be unique, but got duplicated: {duplicates}"))]
     TransformColumnNameMustBeUnique {
         duplicates: String,
@@ -993,6 +1000,7 @@ impl ErrorExt for Error {
             | TransformIndexTypeMismatch { .. }
             | TransformIndexOption { .. }
             | TransformIndexStateMismatch { .. }
+            | RowTooWide { .. }
             | TransformColumnNameMustBeUnique { .. }
             | TransformMultipleTimestampIndex { .. }
             | TransformTimestampIndexCount { .. }

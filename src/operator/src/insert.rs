@@ -2383,7 +2383,8 @@ impl Inserter {
                     &mut pending_create_extras[create_idx],
                     can_alter(&req.table_name),
                     align_timestamp,
-                    is_first || (!accommodate_existing_schema && !is_single_value),
+                    is_first || !accommodate_existing_schema,
+                    is_single_value,
                 )?;
             }
         }
@@ -10344,6 +10345,48 @@ mod tests {
             &[("val", ConcreteDataType::float64_datatype())],
             &["host"],
         )
+    }
+
+    #[tokio::test]
+    async fn pending_create_rejects_single_value_conflicts_before_ddl() {
+        use catalog::CatalogManager;
+
+        let mut conflicting_tag = float_request("cpu", greptime_value(), &[("host", "h2")]);
+        let rows = conflicting_tag.rows.as_mut().unwrap();
+        rows.schema[2].datatype = ColumnDataType::Int64 as i32;
+        rows.rows[0].values[2] = ValueData::I64Value(2).into();
+
+        let mixed = "cannot mix native histogram and float sample fields";
+        for (accommodate, second, expected) in [
+            (false, prom_histogram_request("cpu"), mixed),
+            (true, prom_histogram_request("cpu"), mixed),
+            (false, conflicting_tag, "Datatype differs for column 'host'"),
+        ] {
+            let (inserter, executor, ddl, catalog, _) = make_ddl_test_harness(&[], true).await;
+            let mut requests = RowInsertRequests {
+                inserts: vec![prom_float_request("cpu", &[("host", "h1")]), second],
+            };
+            let err = inserter
+                .create_or_alter_tables_on_demand(
+                    &mut requests,
+                    &default_ctx(),
+                    AutoCreateTableType::Physical,
+                    &executor,
+                    accommodate,
+                    true,
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
+            assert!(ddl.requests.lock().unwrap().is_empty());
+            assert!(
+                !catalog
+                    .table_exists(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, "cpu", None)
+                    .await
+                    .unwrap()
+            );
+        }
     }
 
     #[tokio::test]

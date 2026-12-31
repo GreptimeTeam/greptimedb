@@ -37,7 +37,7 @@ use jsonb::Number;
 use once_cell::sync::OnceCell;
 use serde_json as serde_json_crate;
 use session::context::Channel;
-use snafu::OptionExt;
+use snafu::{OptionExt, ensure};
 use table::Table;
 use vrl::prelude::{Bytes, VrlValueConvert};
 use vrl::value::value::StdError;
@@ -45,7 +45,7 @@ use vrl::value::{KeyString, Value as VrlValue};
 
 use crate::error::{
     ArrayElementMustBeObjectSnafu, CoerceIncompatibleTypesSnafu,
-    IdentifyPipelineColumnTypeMismatchSnafu, InvalidTimestampSnafu, Result,
+    IdentifyPipelineColumnTypeMismatchSnafu, InvalidTimestampSnafu, Result, RowTooWideSnafu,
     TimeIndexMustBeNonNullSnafu, TransformColumnNameMustBeUniqueSnafu,
     TransformMultipleTimestampIndexSnafu, TransformTimestampIndexCountSnafu, ValueMustBeMapSnafu,
 };
@@ -942,17 +942,8 @@ fn identity_pipeline_inner(
     }
 
     let column_count = schema_info.schema.len();
-    for row in opt_map.values_mut() {
-        for row in row.iter_mut() {
-            assert!(
-                column_count >= row.values.len(),
-                "column_count: {}, row.values.len(): {}",
-                column_count,
-                row.values.len()
-            );
-            row.values
-                .resize(column_count, GreptimeValue { value_data: None });
-        }
+    for rows in opt_map.values_mut() {
+        pad_rows(rows, column_count)?;
     }
 
     Ok((schema_info, opt_map))
@@ -989,34 +980,33 @@ pub fn identity_pipeline(
         return Ok(result);
     }
 
-    Ok(opt_map
+    opt_map
         .into_iter()
         .map(|(opt, rows)| {
-            (
-                opt,
-                project_rows_to_populated_columns(&column_schemas, rows, 1),
-            )
+            let rows = project_rows_to_populated_columns(&column_schemas, rows, 1)?;
+            Ok((opt, rows))
         })
-        .collect())
+        .collect()
 }
 
-/// Keeps declared columns and inferred columns populated in this destination group.
-/// Short rows are padded to account for columns inferred from later rows.
+/// Projects rows onto the declared columns and the inferred columns populated in this group.
+///
+/// Columns in `0..base_column_count.min(column_schemas.len())` are always kept.
+/// A base count larger than the schema width keeps every column. At indices
+/// `>= base_column_count`, at least one row must have a non-null (`Some`) value
+/// for the column to be kept. Short rows are padded with nulls before projection.
+/// Values are compacted in column order and truncated to the projected schema width.
+///
+/// # Errors
+///
+/// Returns an error if any row has more values than `column_schemas.len()`.
 pub fn project_rows_to_populated_columns(
     column_schemas: &[ColumnSchema],
     mut rows: Vec<Row>,
     base_column_count: usize,
-) -> Rows {
+) -> Result<Rows> {
     let column_count = column_schemas.len();
-    for row in &mut rows {
-        assert!(
-            column_count >= row.values.len(),
-            "column_count: {}, row.values.len(): {}",
-            column_count,
-            row.values.len()
-        );
-        row.values.resize(column_count, GreptimeValue::default());
-    }
+    pad_rows(&mut rows, column_count)?;
 
     let mut schema = Vec::with_capacity(column_count);
     for (index, column) in column_schemas.iter().enumerate() {
@@ -1039,7 +1029,21 @@ pub fn project_rows_to_populated_columns(
             row.values.truncate(schema.len());
         }
     }
-    Rows { schema, rows }
+    Ok(Rows { schema, rows })
+}
+
+fn pad_rows(rows: &mut [Row], column_count: usize) -> Result<()> {
+    for row in rows {
+        ensure!(
+            row.values.len() <= column_count,
+            RowTooWideSnafu {
+                value_count: row.values.len(),
+                column_count,
+            }
+        );
+        row.values.resize(column_count, GreptimeValue::default());
+    }
+    Ok(())
 }
 
 /// Consumes the JSON object and consumes it into a single-level object.
@@ -1140,6 +1144,31 @@ mod tests {
 
     use super::*;
     use crate::{Content, PipelineDefinition, identity_pipeline, parse, setup_pipeline};
+
+    #[test]
+    fn project_rows_rejects_wide_row() {
+        let row = Row {
+            values: vec![GreptimeValue::default()],
+        };
+        let err = project_rows_to_populated_columns(&[], vec![row], 0).unwrap_err();
+        assert!(matches!(
+            err,
+            crate::error::Error::RowTooWide {
+                value_count: 1,
+                column_count: 0,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn project_rows_keeps_all_columns_when_base_exceeds_width() {
+        let schema = [ColumnSchema::default()];
+        let projected =
+            project_rows_to_populated_columns(&schema, vec![Row::default()], 2).unwrap();
+        assert_eq!(projected.schema, schema);
+        assert_eq!(projected.rows[0].values, [GreptimeValue::default()]);
+    }
 
     #[test]
     fn test_auto_transform_existing_json_column()

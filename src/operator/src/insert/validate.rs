@@ -19,6 +19,7 @@ use api::v1::{
     AlterTableExpr, ColumnDataTypeExtension, ColumnDef, ColumnSchema, CreateTableExpr, Rows,
     SemanticType,
 };
+use common_query::native_histogram::is_native_histogram_value_type;
 use datatypes::data_type::ConcreteDataType;
 use snafu::{OptionExt, ensure};
 use store_api::metric_engine_consts::LOGICAL_TABLE_METADATA_KEY;
@@ -26,21 +27,8 @@ use store_api::mito_engine_options::TTL_KEY;
 use table::metadata::TableInfo;
 
 use crate::error::{InvalidInsertRequestSnafu, Result};
+use crate::insert;
 use crate::req_convert::insert::value_matches_type;
-
-fn invalid(reason: String) -> InvalidInsertRequestSnafu<String> {
-    InvalidInsertRequestSnafu { reason }
-}
-
-fn datatype(name: &str, ty: i32, ext: Option<ColumnDataTypeExtension>) -> Result<ConcreteDataType> {
-    ColumnDataTypeWrapper::try_new(ty, ext)
-        .and_then(ConcreteDataType::try_from)
-        .map_err(|_| invalid(format!("Invalid datatype for column '{name}'")).build())
-}
-
-fn def_type(def: &ColumnDef) -> Result<ConcreteDataType> {
-    datatype(&def.name, def.data_type, def.datatype_extension.clone())
-}
 
 /// Checks the write against the catalog before automatic DDL changes the table.
 pub(crate) fn validate_rows_for_existing_table(
@@ -111,6 +99,7 @@ pub(crate) fn validate_rows_for_pending_create(
     can_alter: bool,
     align_timestamp: bool,
     check_column_names: bool,
+    is_single_value: bool,
 ) -> Result<()> {
     let table = &create_expr.table_name;
     let options = &create_expr.table_options;
@@ -155,7 +144,61 @@ pub(crate) fn validate_rows_for_pending_create(
             ensure!(matches, mismatch("Datatype"));
             Ok(Some(nullable(def)))
         },
-    )
+    )?;
+    if is_single_value {
+        let request_is_histogram = insert::single_request_field_column(&rows.schema)
+            .is_some_and(insert::is_native_histogram_request_column);
+        ensure!(
+            request_is_histogram == has_single_histogram_field(&create_expr.column_defs)?,
+            invalid(format!(
+                "Table `{table}` cannot mix native histogram and float sample fields"
+            ))
+        );
+    }
+    Ok(())
+}
+
+/// Logical ALTER reads each table once, so combine compatible additions per table.
+pub(crate) fn merge_alter_table_expr(
+    alter_tables: &mut Vec<AlterTableExpr>,
+    alter_expr: AlterTableExpr,
+) -> Result<()> {
+    let pending = alter_tables
+        .iter_mut()
+        .find(|pending| pending.table_name == alter_expr.table_name)
+        .and_then(|pending| pending.kind.as_mut());
+    if let Some(Kind::AddColumns(pending)) = pending
+        && let Some(Kind::AddColumns(add_columns)) = alter_expr.kind
+    {
+        for column in add_columns.add_columns {
+            let def = column
+                .column_def
+                .as_ref()
+                .context(InvalidInsertRequestSnafu {
+                    reason: "Missing column definition",
+                })?;
+            if let Some(previous) = pending
+                .add_columns
+                .iter()
+                .filter_map(|c| c.column_def.as_ref())
+                .find(|c| c.name == def.name)
+            {
+                ensure!(
+                    def_type(previous)? == def_type(def)?
+                        && previous.semantic_type == def.semantic_type,
+                    invalid(format!(
+                        "Conflicting definitions for column '{}' in table '{}'",
+                        def.name, alter_expr.table_name
+                    ))
+                );
+            } else {
+                pending.add_columns.push(column);
+            }
+        }
+    } else {
+        alter_tables.push(alter_expr);
+    }
+    Ok(())
 }
 
 fn validate_rows<'a>(
@@ -242,47 +285,28 @@ fn validate_rows<'a>(
     Ok(())
 }
 
-/// Logical ALTER reads each table once, so combine compatible additions per table.
-pub(crate) fn merge_alter_table_expr(
-    alter_tables: &mut Vec<AlterTableExpr>,
-    alter_expr: AlterTableExpr,
-) -> Result<()> {
-    let pending = alter_tables
-        .iter_mut()
-        .find(|pending| pending.table_name == alter_expr.table_name)
-        .and_then(|pending| pending.kind.as_mut());
-    if let Some(Kind::AddColumns(pending)) = pending
-        && let Some(Kind::AddColumns(add_columns)) = alter_expr.kind
-    {
-        for column in add_columns.add_columns {
-            let def = column
-                .column_def
-                .as_ref()
-                .context(InvalidInsertRequestSnafu {
-                    reason: "Missing column definition",
-                })?;
-            if let Some(previous) = pending
-                .add_columns
-                .iter()
-                .filter_map(|c| c.column_def.as_ref())
-                .find(|c| c.name == def.name)
-            {
-                ensure!(
-                    def_type(previous)? == def_type(def)?
-                        && previous.semantic_type == def.semantic_type,
-                    invalid(format!(
-                        "Conflicting definitions for column '{}' in table '{}'",
-                        def.name, alter_expr.table_name
-                    ))
-                );
-            } else {
-                pending.add_columns.push(column);
-            }
-        }
-    } else {
-        alter_tables.push(alter_expr);
-    }
-    Ok(())
+fn has_single_histogram_field(columns: &[ColumnDef]) -> Result<bool> {
+    let mut fields = columns
+        .iter()
+        .filter(|def| def.semantic_type == SemanticType::Field as i32);
+    let Some(field) = fields.next() else {
+        return Ok(false);
+    };
+    Ok(fields.next().is_none() && is_native_histogram_value_type(&def_type(field)?))
+}
+
+fn def_type(def: &ColumnDef) -> Result<ConcreteDataType> {
+    datatype(&def.name, def.data_type, def.datatype_extension.clone())
+}
+
+fn datatype(name: &str, ty: i32, ext: Option<ColumnDataTypeExtension>) -> Result<ConcreteDataType> {
+    ColumnDataTypeWrapper::try_new(ty, ext)
+        .and_then(ConcreteDataType::try_from)
+        .map_err(|_| invalid(format!("Invalid datatype for column '{name}'")).build())
+}
+
+fn invalid(reason: String) -> InvalidInsertRequestSnafu<String> {
+    InvalidInsertRequestSnafu { reason }
 }
 
 #[cfg(test)]
@@ -424,12 +448,67 @@ mod tests {
         };
         let mut extras = HashMap::default();
         let mut validate = |rows: &Rows| {
-            validate_rows_for_pending_create(rows, &expr, &mut extras, true, true, true)
+            validate_rows_for_pending_create(rows, &expr, &mut extras, true, true, true, false)
         };
         validate(&rows).unwrap();
         rows.rows[0].values[0] = Value::default();
         let err = validate(&rows).unwrap_err();
         assert!(err.to_string().contains("Null supplied"), "{err}");
+    }
+
+    #[test]
+    fn pending_create_single_value_sample_kind() {
+        let float = field_column_schema("value", ColumnDataType::Float64);
+        let histogram = common_query::native_histogram::native_histogram_column_schema().unwrap();
+        for (field, schema) in [
+            (&float, vec![histogram.clone()]),
+            (&histogram, vec![float.clone()]),
+            (&histogram, vec![]),
+            (&histogram, vec![histogram.clone(), float.clone()]),
+        ] {
+            let mut expr = CreateTableExpr {
+                table_name: "cpu".into(),
+                column_defs: vec![ColumnDef {
+                    name: field.column_name.clone(),
+                    data_type: field.datatype,
+                    datatype_extension: field.datatype_extension.clone(),
+                    semantic_type: field.semantic_type,
+                    is_nullable: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let mut rows = Rows {
+                schema,
+                rows: vec![],
+            };
+            for instant in [false, true] {
+                if instant {
+                    expr.table_options.insert(TTL_KEY.into(), "instant".into());
+                    rows.rows.push(Row {
+                        values: vec![Value::default(); rows.schema.len()],
+                    });
+                }
+                for check_names in [false, true] {
+                    let err = validate_rows_for_pending_create(
+                        &rows,
+                        &expr,
+                        &mut HashMap::default(),
+                        true,
+                        false,
+                        check_names,
+                        true,
+                    )
+                    .unwrap_err();
+                    assert!(
+                        err.to_string().contains(
+                            "Table `cpu` cannot mix native histogram and float sample fields"
+                        ),
+                        "{err}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -448,14 +527,15 @@ mod tests {
         };
         let mut extras = HashMap::default();
         rows.schema[0].semantic_type = 99;
-        let err = validate_rows_for_pending_create(&rows, &expr, &mut extras, true, false, true)
-            .unwrap_err();
+        let err =
+            validate_rows_for_pending_create(&rows, &expr, &mut extras, true, false, true, false)
+                .unwrap_err();
         assert!(err.to_string().contains("Invalid semantic type"), "{err}");
 
         expr.column_defs.clear();
         rows.schema[0].semantic_type = SemanticType::Field as i32;
         let mut validate = |rows: &Rows| {
-            validate_rows_for_pending_create(rows, &expr, &mut extras, true, false, true)
+            validate_rows_for_pending_create(rows, &expr, &mut extras, true, false, true, false)
         };
         validate(&rows).unwrap();
         validate(&rows).unwrap();
