@@ -82,7 +82,6 @@ use crate::{Error, FlowId};
 mod ckpt;
 mod inc;
 
-// Max error-message length. In general, output_msg() won’t be longer than this.
 const MAX_LAST_EXECUTION_ERROR_BYTES: usize = 1024;
 
 /// Returns the current wall-clock Unix timestamp in seconds.

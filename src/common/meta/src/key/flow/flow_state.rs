@@ -322,6 +322,7 @@ impl FlowStateManager {
                     .or_insert(ts);
             }
         }
+
         // 3. Write the aggregated value to the global key.
         let aggregated = FlowStateValue::new(state_size, last_exec_time_map, start_time_map);
         let key = FlowStateKey::new().to_bytes();

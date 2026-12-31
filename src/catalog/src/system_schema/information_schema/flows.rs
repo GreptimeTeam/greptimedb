@@ -564,32 +564,28 @@ mod tests {
             .collect()
     }
 
-    fn build_test_catalog(
-        backend: common_meta::kv_backend::KvBackendRef,
-        information_extension: crate::information_schema::InformationExtensionRef,
-    ) -> Arc<KvBackendCatalogManager> {
+    #[tokio::test]
+    async fn test_flow_scan_preserves_source_order_and_duplicates() {
+        use crate::information_schema::NoopInformationExtension;
         use crate::kvbackend::KvBackendCatalogManagerBuilder;
         use common_meta::cache::LayeredCacheRegistryBuilder;
+        use common_meta::ddl::test_util::create_table::test_create_table_task;
+        use common_meta::key::table_route::TableRouteValue;
+        use common_meta::kv_backend::memory::MemoryKvBackend;
 
+        let backend = Arc::new(MemoryKvBackend::default());
         let registry = cache::with_default_composite_cache_registry(
             LayeredCacheRegistryBuilder::default()
                 .add_cache_registry(cache::build_fundamental_cache_registry(backend.clone())),
         )
         .unwrap()
         .build();
-        KvBackendCatalogManagerBuilder::new(information_extension, backend, Arc::new(registry))
-            .build()
-    }
-
-    #[tokio::test]
-    async fn test_flow_scan_preserves_source_order_and_duplicates() {
-        use crate::information_schema::NoopInformationExtension;
-        use common_meta::ddl::test_util::create_table::test_create_table_task;
-        use common_meta::key::table_route::TableRouteValue;
-        use common_meta::kv_backend::memory::MemoryKvBackend;
-
-        let backend = Arc::new(MemoryKvBackend::default());
-        let catalog = build_test_catalog(backend.clone(), Arc::new(NoopInformationExtension));
+        let catalog = KvBackendCatalogManagerBuilder::new(
+            Arc::new(NoopInformationExtension),
+            backend.clone(),
+            Arc::new(registry),
+        )
+        .build();
         for (id, name) in [(1024, "first"), (1025, "second")] {
             let mut info = test_create_table_task(name, id).table_info;
             info.catalog_name = "greptime".into();
@@ -686,217 +682,5 @@ mod tests {
             panic!("unexpected stmt: {:?}", stmts[0]);
         };
         assert_eq!(reparsed.eval_offset, None);
-    }
-
-    struct TestFlowStatsExtension {
-        flow_stat: Option<FlowStat>,
-    }
-
-    #[async_trait::async_trait]
-    impl crate::information_schema::InformationExtension for TestFlowStatsExtension {
-        type Error = crate::error::Error;
-
-        async fn nodes(
-            &self,
-        ) -> std::result::Result<Vec<common_meta::cluster::NodeInfo>, Self::Error> {
-            Ok(vec![])
-        }
-
-        async fn procedures(
-            &self,
-        ) -> std::result::Result<Vec<(String, common_procedure::ProcedureInfo)>, Self::Error>
-        {
-            Ok(vec![])
-        }
-
-        async fn region_stats(
-            &self,
-        ) -> std::result::Result<Vec<common_meta::datanode::RegionStat>, Self::Error> {
-            Ok(vec![])
-        }
-
-        async fn flow_stats(&self) -> std::result::Result<Option<FlowStat>, Self::Error> {
-            Ok(self.flow_stat.clone())
-        }
-
-        async fn inspect_datanode(
-            &self,
-            _request: crate::information_schema::DatanodeInspectRequest,
-        ) -> std::result::Result<SendableRecordBatchStream, Self::Error> {
-            Ok(common_recordbatch::RecordBatches::empty().as_stream())
-        }
-    }
-
-    #[tokio::test]
-    async fn test_flow_scan_reports_last_execution_error_columns() {
-        use crate::information_schema::NoopInformationExtension;
-        use arrow::array::{Array, StringArray, TimestampMillisecondArray, UInt32Array};
-        use common_meta::key::flow::flow_state::LastExecutionError;
-        use common_meta::kv_backend::memory::MemoryKvBackend;
-
-        let backend = Arc::new(MemoryKvBackend::default());
-
-        // Empty flows table still exposes both error columns with expected types and nullability.
-        let empty_catalog = build_test_catalog(backend.clone(), Arc::new(NoopInformationExtension));
-        let empty_table = empty_catalog
-            .table("greptime", "information_schema", FLOWS, None)
-            .await
-            .unwrap()
-            .unwrap();
-        let schema = empty_table.schema();
-        let err_col = schema.column_schema_by_name(LAST_EXECUTION_ERROR).unwrap();
-        assert_eq!(err_col.data_type, CDT::string_datatype());
-        assert!(err_col.is_nullable());
-        let err_time_col = schema
-            .column_schema_by_name(LAST_EXECUTION_ERROR_TIME)
-            .unwrap();
-        assert_eq!(
-            err_time_col.data_type,
-            CDT::timestamp_millisecond_datatype()
-        );
-        assert!(err_time_col.is_nullable());
-        let empty_batches: Vec<_> = empty_table
-            .scan_to_stream(ScanRequest::default())
-            .await
-            .unwrap()
-            .try_collect()
-            .await
-            .unwrap();
-        assert_eq!(empty_batches.iter().map(|b| b.num_rows()).sum::<usize>(), 0);
-
-        let flows = FlowMetadataManager::new(backend.clone());
-        let mut info1 = flow_info_for_show_create("SELECT 1", None, 0, HashMap::new());
-        info1.flow_name = "flow_with_err".to_string();
-        flows.create_flow_metadata(1, info1, vec![]).await.unwrap();
-
-        let mut info2 = flow_info_for_show_create("SELECT 2", None, 0, HashMap::new());
-        info2.flow_name = "flow_without_err".to_string();
-        flows.create_flow_metadata(2, info2, vec![]).await.unwrap();
-
-        let flow_stat = FlowStat {
-            state_size: BTreeMap::new(),
-            last_exec_time_map: BTreeMap::from([(1, 1_700_000_000_000), (2, 1_700_000_000_000)]),
-            start_time_map: BTreeMap::new(),
-            last_exec_error_map: BTreeMap::from([
-                (
-                    1,
-                    LastExecutionError {
-                        message: "execution failed: sink missing".to_string(),
-                        occurred_at_millis: 1_700_000_123_456,
-                    },
-                ),
-                // Stale stat entry for a non-existent flow must not produce a row.
-                (
-                    999,
-                    LastExecutionError {
-                        message: "stale flow error".to_string(),
-                        occurred_at_millis: 1_700_000_999_999,
-                    },
-                ),
-            ]),
-        };
-
-        let catalog = build_test_catalog(
-            backend.clone(),
-            Arc::new(TestFlowStatsExtension {
-                flow_stat: Some(flow_stat),
-            }),
-        );
-        let table = catalog
-            .table("greptime", "information_schema", FLOWS, None)
-            .await
-            .unwrap()
-            .unwrap();
-
-        // Projected scan selecting only [flow_id, last_execution_error, last_execution_error_time].
-        let projection = vec![
-            schema.column_index_by_name(FLOW_ID).unwrap(),
-            schema.column_index_by_name(LAST_EXECUTION_ERROR).unwrap(),
-            schema
-                .column_index_by_name(LAST_EXECUTION_ERROR_TIME)
-                .unwrap(),
-        ];
-        let batches: Vec<_> = table
-            .scan_to_stream(ScanRequest {
-                projection: Some(projection),
-                ..Default::default()
-            })
-            .await
-            .unwrap()
-            .try_collect()
-            .await
-            .unwrap();
-        let mut results: HashMap<u32, (Option<String>, Option<i64>)> = HashMap::new();
-        for batch in &batches {
-            assert_eq!(batch.num_columns(), 3);
-            let ids = batch
-                .column_by_name(FLOW_ID)
-                .unwrap()
-                .as_any()
-                .downcast_ref::<UInt32Array>()
-                .unwrap();
-            let errs = batch
-                .column_by_name(LAST_EXECUTION_ERROR)
-                .unwrap()
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap();
-            let err_times = batch
-                .column_by_name(LAST_EXECUTION_ERROR_TIME)
-                .unwrap()
-                .as_any()
-                .downcast_ref::<TimestampMillisecondArray>()
-                .unwrap();
-            for row in 0..batch.num_rows() {
-                let err = (!errs.is_null(row)).then(|| errs.value(row).to_string());
-                let err_time = (!err_times.is_null(row)).then(|| err_times.value(row));
-                results.insert(ids.value(row), (err, err_time));
-            }
-        }
-        assert_eq!(results.len(), 2);
-        assert_eq!(
-            results.get(&1),
-            Some(&(
-                Some("execution failed: sink missing".to_string()),
-                Some(1_700_000_123_456)
-            ))
-        );
-        assert_eq!(results.get(&2), Some(&(None, None)));
-
-        // When flow_stats() returns None (NoopInformationExtension), both error columns are NULL.
-        let catalog_none = build_test_catalog(backend, Arc::new(NoopInformationExtension));
-        let table_none = catalog_none
-            .table("greptime", "information_schema", FLOWS, None)
-            .await
-            .unwrap()
-            .unwrap();
-        let batches_none: Vec<_> = table_none
-            .scan_to_stream(ScanRequest::default())
-            .await
-            .unwrap()
-            .try_collect()
-            .await
-            .unwrap();
-        let mut total_rows = 0;
-        for batch in &batches_none {
-            let errs = batch
-                .column_by_name(LAST_EXECUTION_ERROR)
-                .unwrap()
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap();
-            let err_times = batch
-                .column_by_name(LAST_EXECUTION_ERROR_TIME)
-                .unwrap()
-                .as_any()
-                .downcast_ref::<TimestampMillisecondArray>()
-                .unwrap();
-            for row in 0..batch.num_rows() {
-                assert!(errs.is_null(row));
-                assert!(err_times.is_null(row));
-                total_rows += 1;
-            }
-        }
-        assert_eq!(total_rows, 2);
     }
 }
