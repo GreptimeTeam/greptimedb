@@ -14,19 +14,23 @@
 
 use std::ops::Range;
 use std::result::Result as StdResult;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use api::v1::OpType;
 use bytes::Bytes;
+use common_datasource::file_format::parquet::LazyParquetFileReader;
 use common_time::Timestamp;
 use common_time::timestamp::TimeUnit;
-use datatypes::arrow::datatypes::DataType;
-use futures::FutureExt;
+use datatypes::arrow::array::{Array, AsArray};
+use datatypes::arrow::datatypes::{DataType, UInt64Type};
 use futures::future::BoxFuture;
+use futures::{FutureExt, TryStreamExt};
 use object_store::ObjectStore;
 use object_store::util::is_object_storage;
+use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 use parquet::arrow::async_reader::MetadataFetch;
-use parquet::arrow::parquet_to_arrow_schema;
+use parquet::arrow::{ParquetRecordBatchStreamBuilder, ProjectionMask, parquet_to_arrow_schema};
 use parquet::basic::{ConvertedType, LogicalType, TimeUnit as ParquetTimeUnit, Type};
 use parquet::errors::{ParquetError, Result as ParquetResult};
 use parquet::file::metadata::{
@@ -34,9 +38,12 @@ use parquet::file::metadata::{
 };
 use parquet::file::statistics::Statistics;
 use parquet::schema::types::SchemaDescriptor;
-use snafu::{IntoError as _, ResultExt};
+use snafu::{IntoError as _, OptionExt, ResultExt, ensure};
 use store_api::metadata::{ColumnMetadata, RegionMetadata};
-use store_api::storage::consts::{OP_TYPE_COLUMN_NAME, PRIMARY_KEY_COLUMN_NAME};
+use store_api::storage::SequenceNumber;
+use store_api::storage::consts::{
+    OP_TYPE_COLUMN_NAME, PRIMARY_KEY_COLUMN_NAME, SEQUENCE_COLUMN_NAME,
+};
 
 use crate::error::{self, Result};
 use crate::region::options::MergeMode;
@@ -164,6 +171,50 @@ impl<'a> MetadataLoader<'a> {
 
         Ok(metadata)
     }
+
+    /// Reads the sequence column when the footer cannot bound its stored values.
+    pub(crate) async fn read_max_row_sequence(
+        &self,
+        metadata: ParquetMetaData,
+        sequence_column: usize,
+    ) -> Result<SequenceNumber> {
+        let metadata = ArrowReaderMetadata::try_new(Arc::new(metadata), ArrowReaderOptions::new())
+            .context(error::ReadParquetSnafu {
+                path: self.file_path,
+            })?;
+        let reader =
+            LazyParquetFileReader::new(self.object_store.clone(), self.file_path.to_string(), None);
+        let builder = ParquetRecordBatchStreamBuilder::new_with_metadata(reader, metadata);
+        let projection = ProjectionMask::leaves(builder.parquet_schema(), [sequence_column]);
+        let mut batches =
+            builder
+                .with_projection(projection)
+                .build()
+                .context(error::ReadParquetSnafu {
+                    path: self.file_path,
+                })?;
+        let mut max_sequence = 0;
+        while let Some(batch) = batches.try_next().await.context(error::ReadParquetSnafu {
+            path: self.file_path,
+        })? {
+            let sequences = batch
+                .column_by_name(SEQUENCE_COLUMN_NAME)
+                .and_then(|column| column.as_primitive_opt::<UInt64Type>())
+                .with_context(|| error::InvalidRecordBatchSnafu {
+                    reason: format!("Expected a UInt64 sequence column in {}", self.file_path),
+                })?;
+            ensure!(
+                sequences.null_count() == 0,
+                error::InvalidRecordBatchSnafu {
+                    reason: format!("Unexpected null sequence in {}", self.file_path),
+                }
+            );
+            if let Some(&max) = sequences.values().iter().max() {
+                max_sequence = max_sequence.max(max);
+            }
+        }
+        Ok(max_sequence)
+    }
 }
 
 /// Unpack ParquetError to get object_store::Error if possible.
@@ -181,6 +232,17 @@ fn unbox_external_error(e: ParquetError) -> StdResult<object_store::Error, Parqu
 /// matches nested fields, such as a JSON child named `__primary_key`.
 pub(crate) fn primary_key_leaf_index(schema: &SchemaDescriptor) -> Option<usize> {
     top_level_leaf_index(schema, PRIMARY_KEY_COLUMN_NAME, Type::BYTE_ARRAY)
+}
+
+/// Returns the leaf index of the unsigned sequence column in a Parquet SST.
+pub(crate) fn sequence_leaf_index(schema: &SchemaDescriptor) -> Option<usize> {
+    let index = top_level_leaf_index(schema, SEQUENCE_COLUMN_NAME, Type::INT64)?;
+    let column = schema.column(index);
+    let is_uint64 = match column.logical_type_ref() {
+        Some(logical_type) => *logical_type == LogicalType::integer(64, false),
+        None => column.converted_type() == ConvertedType::UINT_64,
+    };
+    is_uint64.then_some(index)
 }
 
 /// Returns a leaf only if exactly one top-level column has this name and type.
@@ -564,6 +626,50 @@ mod tests {
         .metadata()
         .as_ref()
         .clone()
+    }
+
+    #[tokio::test]
+    async fn test_read_max_row_sequence_without_statistics() {
+        use datatypes::arrow::array::UInt64Array;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("field", ArrowDataType::Int64, false),
+            Field::new(SEQUENCE_COLUMN_NAME, ArrowDataType::UInt64, false),
+        ]));
+        let properties = WriterProperties::builder()
+            .set_statistics_enabled(EnabledStatistics::None)
+            .build();
+        let mut writer =
+            ArrowWriter::try_new(Vec::new(), schema.clone(), Some(properties)).unwrap();
+        for sequences in [[3, 9], [5, 7]] {
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int64Array::from(vec![100, 200])),
+                    Arc::new(UInt64Array::from(sequences.to_vec())),
+                ],
+            )
+            .unwrap();
+            writer.write(&batch).unwrap();
+            writer.flush().unwrap();
+        }
+        let bytes = writer.into_inner().unwrap();
+        let file_size = bytes.len() as u64;
+        let store = ObjectStore::new(Memory::default()).unwrap();
+        store.write("sequences.parquet", bytes).await.unwrap();
+        let loader = MetadataLoader::new(store, "sequences.parquet", file_size);
+        let metadata = loader
+            .load(&mut MetadataCacheMetrics::default())
+            .await
+            .unwrap();
+        let sequence_column = sequence_leaf_index(metadata.file_metadata().schema_descr()).unwrap();
+        assert_eq!(
+            loader
+                .read_max_row_sequence(metadata, sequence_column)
+                .await
+                .unwrap(),
+            9
+        );
     }
 
     #[tokio::test]

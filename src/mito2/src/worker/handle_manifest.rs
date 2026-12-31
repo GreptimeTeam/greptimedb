@@ -26,7 +26,7 @@ use common_telemetry::{info, warn};
 use snafu::{OptionExt, ResultExt};
 use store_api::logstore::LogStore;
 use store_api::metadata::RegionMetadataRef;
-use store_api::storage::SequenceNumber;
+use store_api::storage::{RegionId, SequenceNumber};
 
 use crate::cache::preload::{AddedPreloadFile, schedule_edit_preloads};
 use crate::config::IndexBuildMode;
@@ -41,12 +41,13 @@ use crate::memtable::MemtableBuilderProvider;
 use crate::metrics::{EDIT_STAGE_ELAPSED, NARTHEX_INGEST_PAIRS};
 use crate::region::opener::{sanitize_region_options, version_builder_from_manifest_fields};
 use crate::region::options::RegionOptions;
-use crate::region::version::VersionControlRef;
+use crate::region::version::{NEW_REGION_IMPORT_SEQUENCE, VersionControlRef};
 use crate::region::{LeaderMode, LeaderState, MitoRegionRef, RegionState, parse_partition_expr};
 use crate::request::{
     BackgroundNotify, BuildIndexRequest, DiscardUnflushedResult, OptionOutputTx,
     RegionChangeResult, RegionEditKind, RegionEditOutcome, RegionEditRequest, RegionEditResult,
-    RegionSyncRequest, TruncateResult, WorkerRequest, WorkerRequestWithTime,
+    RegionSyncRequest, SplitFileSequence, SplitSourceSequences, TruncateResult, WorkerRequest,
+    WorkerRequestWithTime,
 };
 use crate::sst::file;
 use crate::sst::index::IndexBuildType;
@@ -282,6 +283,48 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         import_sequence: Option<SequenceNumber>,
     ) -> RegionEditDispatch {
         let region_id = request.region_id;
+        let split_staging = request
+            .staging_partition_expr
+            .as_ref()
+            .and_then(|_| region.state_control().split_import_staging());
+        let split_order = request.split_import_order.as_ref();
+
+        if let Some(order) = split_order
+            && split_staging.as_ref().map(|(session, _)| *session) != Some(order.staging_session)
+        {
+            request
+                .waiters
+                .reply_with(|| RegionBusySnafu { region_id }.fail());
+            return RegionEditDispatch::Rejected;
+        }
+
+        let split_order = if let Some(reserved) = split_staging
+            .as_ref()
+            .and_then(|(_, info)| info.split_import_sequences.as_deref())
+        {
+            // A failed staging commit can only be retried with the same source order.
+            if split_order.map(|order| order.sequences.as_ref()) != Some(reserved) {
+                request
+                    .waiters
+                    .reply_with(|| RegionBusySnafu { region_id }.fail());
+                return RegionEditDispatch::Rejected;
+            }
+            split_order
+        } else {
+            split_order.filter(|_| {
+                let current = region.version_control.current();
+                import_sequence == Some(NEW_REGION_IMPORT_SEQUENCE)
+                    && current.last_sequence == NEW_REGION_IMPORT_SEQUENCE
+                    && current.version.memtables.is_empty()
+                    && current
+                        .version
+                        .ssts
+                        .levels()
+                        .iter()
+                        .all(|level| level.files.is_empty())
+            })
+        };
+
         let prepare = EDIT_STAGE_ELAPSED
             .with_label_values(&["prepare"])
             .start_timer();
@@ -293,8 +336,16 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             waiters,
             preload_sst_cache,
             staging_partition_expr: staging_binding,
+            split_import_order: _,
         } = request;
-        let ingested_bytes = match prepare_region_edit(&region, &mut edit, kind, import_sequence) {
+        let prepared =
+            prepare_region_edit(&region, &mut edit, kind, import_sequence).and_then(|bytes| {
+                if let Some(order) = split_order {
+                    apply_split_import_order(region_id, &mut edit, &order.sequences)?;
+                }
+                Ok(bytes)
+            });
+        let ingested_bytes = match prepared {
             Ok(bytes) => bytes,
             Err(error) => {
                 let error = Arc::new(error);
@@ -308,7 +359,14 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             return RegionEditDispatch::Completed;
         }
 
-        let editing = match region.state_control().begin_edit(staging_binding.is_some()) {
+        let start_edit = if let Some(order) = split_order {
+            region
+                .state_control()
+                .begin_split_import_edit(order.staging_session, order.sequences.clone())
+        } else {
+            region.state_control().begin_edit(staging_binding.is_some())
+        };
+        let editing = match start_edit {
             Ok(editing) => editing,
             Err(e) => {
                 let e = Arc::new(e);
@@ -904,6 +962,65 @@ fn prepare_region_edit(
             })?);
     }
     Ok(ingested_bytes)
+}
+
+/// Assigns target sequences while preserving the source's order across files.
+fn apply_split_import_order(
+    region_id: RegionId,
+    edit: &mut RegionEdit,
+    source_sequences: &SplitSourceSequences,
+) -> Result<()> {
+    let preserve_stored = source_sequences
+        .values()
+        .any(|sequence| matches!(sequence, SplitFileSequence::Stored { .. }));
+    let mut groups = Vec::new();
+    let mut max_sequence = NEW_REGION_IMPORT_SEQUENCE;
+    if !preserve_stored {
+        groups.extend(
+            source_sequences
+                .values()
+                .filter_map(|sequence| match sequence {
+                    SplitFileSequence::Uniform(sequence) => Some(*sequence),
+                    SplitFileSequence::Stored { .. } => None,
+                }),
+        );
+        groups.sort_unstable();
+        groups.dedup();
+    }
+
+    for file in &mut edit.files_to_add {
+        let source_sequence =
+            source_sequences
+                .get(&file.file_id)
+                .with_context(|| crate::error::UnexpectedSnafu {
+                    reason: format!(
+                        "Missing source sequence for split import file {}",
+                        file.file_id
+                    ),
+                })?;
+        let (file_sequence, file_max) = match *source_sequence {
+            // All files must stay in the same domain if one keeps its stored row sequences.
+            SplitFileSequence::Uniform(sequence) if preserve_stored => (Some(sequence), sequence),
+            SplitFileSequence::Uniform(sequence) => {
+                let rank = groups.partition_point(|&group| group < sequence) as u64 + 1;
+                (Some(rank), rank)
+            }
+            // A foreign Parquet SST without an admission sequence reads its stored column.
+            SplitFileSequence::Stored { max } => (None, max),
+        };
+        file.make_mut().sequence = file_sequence.and_then(NonZeroU64::new);
+        max_sequence = max_sequence.max(file_max);
+    }
+
+    snafu::ensure!(
+        max_sequence < SequenceNumber::MAX,
+        crate::error::InvalidRequestSnafu {
+            region_id,
+            reason: "Region sequence exhausted",
+        }
+    );
+    edit.committed_sequence = Some(max_sequence);
+    Ok(())
 }
 
 /// Checks the edit, writes and applies it.

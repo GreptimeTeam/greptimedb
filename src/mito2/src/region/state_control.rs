@@ -40,6 +40,8 @@ use crate::region::{
     StagingPartitionInfo, StagingReentry,
 };
 
+use crate::request::SplitSourceSequences;
+
 /// Owns the state and promotion fence of one open region. Callers perform
 /// manifest I/O outside the fence and report its result to this instance.
 #[derive(Debug)]
@@ -170,6 +172,28 @@ impl RegionStateControl {
             (LeaderState::NORMAL, LeaderState::EDITING)
         };
         self.compare_exchange_state(expected, RegionState::Leader(editing))?;
+        Ok(editing)
+    }
+
+    /// Starts an ordered split import only in the session that supplied its staging edit.
+    pub(crate) fn begin_split_import_edit(
+        &self,
+        staging_session: u64,
+        sequences: Arc<SplitSourceSequences>,
+    ) -> Result<LeaderState> {
+        let fence = self.promotion_fence.lock().unwrap();
+        let busy = || RegionBusySnafu {
+            region_id: self.region_id,
+        };
+        ensure!(
+            !fence.stopped && fence.staging_session_id == staging_session,
+            busy()
+        );
+        let mut staging = self.lock_staging_partition_info();
+        let info = staging.as_mut().with_context(busy)?;
+        let editing = self.begin_edit(true)?;
+        // Keep the source order if publishing the staging manifest needs to be retried.
+        info.split_import_sequences = Some(sequences);
         Ok(editing)
     }
 
@@ -322,6 +346,16 @@ impl RegionStateControl {
     /// Returns the partition information for the current staging session.
     pub(crate) fn staging_partition_info(&self) -> Option<StagingPartitionInfo> {
         self.lock_staging_partition_info().clone()
+    }
+
+    /// Captures the staging session and its partition information together.
+    pub(crate) fn split_import_staging(&self) -> Option<(u64, StagingPartitionInfo)> {
+        let fence = self.promotion_fence.lock().unwrap();
+        if fence.stopped || self.current_state() != RegionState::Leader(LeaderState::STAGING) {
+            return None;
+        }
+        self.staging_partition_info()
+            .map(|info| (fence.staging_session_id, info))
     }
 
     /// Returns the staged expression version, or zero when staging has no directive.

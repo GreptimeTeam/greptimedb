@@ -87,7 +87,7 @@ pub(crate) use crate::region::state_control::{
 use crate::region::version::{
     NEW_REGION_IMPORT_SEQUENCE, VersionControlData, VersionControlRef, VersionRef,
 };
-use crate::request::{OnFailure, OptionOutputTx};
+use crate::request::{OnFailure, OptionOutputTx, SplitSourceSequences};
 use crate::sst::file::{
     FileFormat, FileHandle, FileMeta, FileMetaRef, FileTimeRange, RegionFileId, overlaps,
 };
@@ -288,6 +288,8 @@ pub(crate) struct StagingPartitionInfo {
     /// preserves row sequences: an exact sequence scan of it finds the imported files by a
     /// sequence above its checkpoint.
     pub(crate) import_sequence: Option<SequenceNumber>,
+    /// The source ordering already reserved for this staging session.
+    pub(crate) split_import_sequences: Option<Arc<SplitSourceSequences>>,
 }
 
 impl StagingPartitionInfo {
@@ -308,6 +310,7 @@ impl StagingPartitionInfo {
             partition_directive,
             partition_expr_version,
             import_sequence: None,
+            split_import_sequences: None,
         }
     }
 }

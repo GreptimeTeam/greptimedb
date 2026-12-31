@@ -777,37 +777,65 @@ pub(crate) fn parquet_row_group_time_range(
     Some((Timestamp::new(min, unit), Timestamp::new(max, unit)))
 }
 
-/// Checks if sequence override is needed based on all row groups' statistics.
-/// Returns true if ALL row groups have sequence min-max values of 0.
+/// Legacy SSTs with all-zero stored sequences use their manifest sequence.
 pub(crate) fn need_override_sequence(parquet_meta: &ParquetMetaData) -> bool {
+    uniform_row_sequence(parquet_meta, Some(0)).is_some()
+}
+
+/// Returns the shared stored sequence when every row group proves the same value.
+/// When `expected_sequence` is set, a different value ends the check immediately.
+pub(crate) fn uniform_row_sequence(
+    parquet_meta: &ParquetMetaData,
+    expected_sequence: Option<SequenceNumber>,
+) -> Option<SequenceNumber> {
     let num_columns = parquet_meta.file_metadata().schema_descr().num_columns();
-    if num_columns < FIXED_POS_COLUMN_NUM {
-        return false;
+    if num_columns < FIXED_POS_COLUMN_NUM || parquet_meta.row_groups().is_empty() {
+        return None;
     }
 
-    // The sequence column is the second-to-last column (before op_type)
+    // The sequence column is immediately before the operation type.
     let sequence_pos = num_columns - 2;
-
-    // Check all row groups - all must have sequence min-max of 0
+    let mut uniform = expected_sequence;
     for row_group in parquet_meta.row_groups() {
-        if let Some(Statistics::Int64(value_stats)) = row_group.column(sequence_pos).statistics() {
-            if let (Some(min_val), Some(max_val)) = (value_stats.min_opt(), value_stats.max_opt()) {
-                // If any row group doesn't have min=0 and max=0, return false
-                if *min_val != 0 || *max_val != 0 {
-                    return false;
-                }
-            } else {
-                // If any row group doesn't have statistics, return false
-                return false;
-            }
-        } else {
-            // If any row group doesn't have Int64 statistics, return false
-            return false;
+        let (sequence, max) = row_group_sequence_bounds(row_group, sequence_pos)?;
+        if sequence != max {
+            return None;
         }
+        if uniform.is_some_and(|expected| expected != sequence) {
+            return None;
+        }
+        uniform = Some(sequence);
     }
 
-    // All row groups have sequence min-max of 0, or there are no row groups
-    !parquet_meta.row_groups().is_empty()
+    uniform
+}
+
+/// Returns the bounds of the stored sequence column when all row groups supply statistics.
+pub(crate) fn stored_row_sequence_bounds(
+    parquet_meta: &ParquetMetaData,
+    sequence_pos: usize,
+) -> Option<(SequenceNumber, SequenceNumber)> {
+    let mut groups = parquet_meta.row_groups().iter();
+    let (mut min, mut max) = row_group_sequence_bounds(groups.next()?, sequence_pos)?;
+    for group in groups {
+        let (group_min, group_max) = row_group_sequence_bounds(group, sequence_pos)?;
+        min = min.min(group_min);
+        max = max.max(group_max);
+    }
+    Some((min, max))
+}
+
+fn row_group_sequence_bounds(
+    row_group: &RowGroupMetaData,
+    sequence_pos: usize,
+) -> Option<(SequenceNumber, SequenceNumber)> {
+    let Some(Statistics::Int64(stats)) = row_group.column(sequence_pos).statistics() else {
+        return None;
+    };
+    // Parquet stores the UInt64 sequence column as physical INT64.
+    let min = *stats.min_opt()? as SequenceNumber;
+    let max = *stats.max_opt()? as SequenceNumber;
+    (min <= max).then_some((min, max))
 }
 
 #[cfg(test)]
@@ -1815,6 +1843,81 @@ mod tests {
         let expected = RecordBatch::try_new(sst_schema, columns).unwrap();
 
         assert_eq!(expected, result);
+    }
+
+    #[test]
+    fn test_uniform_row_sequence_from_parquet_footer() {
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::metadata::ParquetMetaDataReader;
+        use parquet::file::properties::{EnabledStatistics, WriterProperties};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "ts",
+                ArrowDataType::Timestamp(TimeUnit::Millisecond, None),
+                false,
+            ),
+            Field::new("__primary_key", ArrowDataType::Binary, false),
+            Field::new("__sequence", ArrowDataType::UInt64, false),
+            Field::new("__op_type", ArrowDataType::UInt8, false),
+        ]));
+        let write_metadata = |groups: &[&[u64]], statistics| {
+            let properties = WriterProperties::builder()
+                .set_statistics_enabled(statistics)
+                .build();
+            let mut writer =
+                ArrowWriter::try_new(Vec::new(), schema.clone(), Some(properties)).unwrap();
+
+            for &sequences in groups {
+                let rows = sequences.len();
+                let batch = RecordBatch::try_new(
+                    schema.clone(),
+                    vec![
+                        Arc::new(TimestampMillisecondArray::from(vec![0; rows])),
+                        Arc::new(BinaryArray::from_iter_values(std::iter::repeat_n(
+                            b"key", rows,
+                        ))),
+                        Arc::new(UInt64Array::from(sequences.to_vec())),
+                        Arc::new(UInt8Array::from_value(TEST_OP_TYPE, rows)),
+                    ],
+                )
+                .unwrap();
+                writer.write(&batch).unwrap();
+                writer.flush().unwrap();
+            }
+
+            let bytes = bytes::Bytes::from(writer.into_inner().unwrap());
+            ParquetMetaDataReader::new()
+                .parse_and_finish(&bytes)
+                .unwrap()
+        };
+
+        let zero = write_metadata(&[&[0, 0], &[0]], EnabledStatistics::Chunk);
+        assert_eq!(uniform_row_sequence(&zero, None), Some(0));
+        assert!(need_override_sequence(&zero));
+
+        let uniform = write_metadata(&[&[3, 3], &[3]], EnabledStatistics::Chunk);
+        assert_eq!(uniform_row_sequence(&uniform, None), Some(3));
+        assert!(!need_override_sequence(&uniform));
+
+        let mixed = write_metadata(&[&[3, 5]], EnabledStatistics::Chunk);
+        assert_eq!(uniform_row_sequence(&mixed, None), None);
+        assert_eq!(stored_row_sequence_bounds(&mixed, 2), Some((3, 5)));
+
+        let different_groups = write_metadata(&[&[3], &[5]], EnabledStatistics::Chunk);
+        assert_eq!(uniform_row_sequence(&different_groups, None), None);
+        assert_eq!(
+            stored_row_sequence_bounds(&different_groups, 2),
+            Some((3, 5))
+        );
+
+        let missing = write_metadata(&[&[3]], EnabledStatistics::None);
+        assert_eq!(uniform_row_sequence(&missing, None), None);
+        assert_eq!(stored_row_sequence_bounds(&missing, 2), None);
+
+        let empty = write_metadata(&[], EnabledStatistics::Chunk);
+        assert_eq!(uniform_row_sequence(&empty, None), None);
+        assert!(!need_override_sequence(&empty));
     }
 
     #[test]

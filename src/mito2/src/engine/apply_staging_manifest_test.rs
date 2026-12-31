@@ -1957,9 +1957,31 @@ async fn import_files(
     sources: &[RegionId],
     targets: &[(RegionId, &str)],
 ) {
+    let paths = stage_import_files(engine, sources, targets).await;
+    let central_region_id = targets[0].0;
+    for (region_id, partition_expr) in targets.iter().rev() {
+        engine
+            .handle_request(
+                *region_id,
+                RegionRequest::ApplyStagingManifest(ApplyStagingManifestRequest {
+                    partition_expr: partition_expr.to_string(),
+                    central_region_id,
+                    manifest_path: paths[region_id].clone(),
+                }),
+            )
+            .await
+            .unwrap();
+    }
+}
+
+async fn stage_import_files(
+    engine: &crate::engine::MitoEngine,
+    sources: &[RegionId],
+    targets: &[(RegionId, &str)],
+) -> std::collections::HashMap<RegionId, String> {
     let central_region_id = targets[0].0;
     let target_ids = targets.iter().map(|(id, _)| *id).collect::<Vec<_>>();
-    let paths = engine
+    engine
         .remap_manifests(RemapManifestsRequest {
             region_id: central_region_id,
             input_regions: sources.to_vec(),
@@ -1977,20 +1999,7 @@ async fn import_files(
         })
         .await
         .unwrap()
-        .manifest_paths;
-    for (region_id, partition_expr) in targets.iter().rev() {
-        engine
-            .handle_request(
-                *region_id,
-                RegionRequest::ApplyStagingManifest(ApplyStagingManifestRequest {
-                    partition_expr: partition_expr.to_string(),
-                    central_region_id,
-                    manifest_path: paths[region_id].clone(),
-                }),
-            )
-            .await
-            .unwrap();
-    }
+        .manifest_paths
 }
 
 /// Splits `source` into itself and `new_region` without concurrent writes.
@@ -2044,6 +2053,299 @@ async fn scan_values(
         .collect::<Vec<_>>();
     values.sort_by(f64::total_cmp);
     values
+}
+
+#[rstest::rstest]
+#[case::flat(true)]
+#[case::primary_key(false)]
+#[tokio::test]
+async fn test_split_preserves_source_overwrite_order(#[case] flat_format: bool) {
+    let mut env = TestEnv::with_prefix("split-source-overwrite-order").await;
+    let engine = env
+        .create_engine(MitoConfig {
+            default_flat_format: flat_format,
+            schedule_compaction_after_edit: false,
+            ..Default::default()
+        })
+        .await;
+
+    let (source, target) = (RegionId::new(1, 1), RegionId::new(1, 2));
+    let (all, low, high) = (tag_below("z"), tag_below("m"), tag_between("m", "z"));
+    let options = [
+        ("compaction.type", "twcs"),
+        ("compaction.twcs.active_window.trigger_file_num", "100"),
+        ("compaction.twcs.inactive_window.trigger_file_num", "100"),
+    ];
+
+    create_partition(&engine, source, &all, &options).await;
+    for (low_value, high_value) in [(10, 11), (20, 21)] {
+        put_partition(&engine, source, &all, "a", low_value).await;
+        put_partition(&engine, source, &all, "x", high_value).await;
+        flush_region(&engine, source, None).await;
+    }
+
+    let source_manifest = engine
+        .get_region(source)
+        .unwrap()
+        .manifest_ctx
+        .manifest()
+        .await;
+    assert_eq!(
+        source_manifest.files.len(),
+        2,
+        "the two versions must still be in separate SSTs"
+    );
+    assert_eq!(
+        scan_values(&engine, source, ScanRequest::default()).await,
+        [20.0, 21.0]
+    );
+
+    create_partition(&engine, target, &low, &options).await;
+    split_region(&engine, (source, &high), (target, &low)).await;
+
+    for (region_id, expected) in [(source, 21.0), (target, 20.0)] {
+        let after_split = scan_values(&engine, region_id, ScanRequest::default()).await;
+        reopen_region(
+            &engine,
+            region_id,
+            "test".to_string(),
+            true,
+            Default::default(),
+        )
+        .await;
+        let after_reopen = scan_values(&engine, region_id, ScanRequest::default()).await;
+
+        assert_eq!(
+            after_split,
+            [expected],
+            "after splitting region {region_id}"
+        );
+        assert_eq!(
+            after_reopen,
+            [expected],
+            "after reopening region {region_id}"
+        );
+    }
+
+    let mut source_files = source_manifest.files.values().collect::<Vec<_>>();
+    source_files.sort_unstable_by_key(|file| file.sequence);
+    let target_manifest = engine
+        .get_region(target)
+        .unwrap()
+        .manifest_ctx
+        .manifest()
+        .await;
+    let imported_sequences = source_files
+        .iter()
+        .map(|file| {
+            target_manifest.files[&file.file_id]
+                .sequence
+                .map(|seq| seq.get())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(imported_sequences, [Some(1), Some(2)]);
+    assert_eq!(target_manifest.committed_sequence, Some(2));
+
+    put_partition(&engine, target, &low, "a", 30).await;
+    assert_target_value(&engine, target, 30.0).await;
+    flush_region(&engine, target, None).await;
+    reopen_region(
+        &engine,
+        target,
+        "test".to_string(),
+        true,
+        Default::default(),
+    )
+    .await;
+    assert_target_value(&engine, target, 30.0).await;
+}
+
+#[rstest::rstest]
+#[case::lost_response(true)]
+#[case::failed_write(false)]
+#[tokio::test]
+async fn test_split_preserves_import_order_on_commit_retry(#[case] landed: bool) {
+    let faults = DeltaFaults::default();
+    let mut env = TestEnv::with_prefix("split-import-commit-retry")
+        .await
+        .with_mock_layer(faults.layer());
+    let engine = env
+        .create_engine(MitoConfig {
+            schedule_compaction_after_edit: false,
+            ..Default::default()
+        })
+        .await;
+    let (source, target) = (RegionId::new(1, 1), RegionId::new(1, 2));
+    let (all, low, high) = (tag_below("z"), tag_below("m"), tag_between("m", "z"));
+    create_partition(&engine, source, &all, &[]).await;
+    for value in [10, 20] {
+        put_partition(&engine, source, &all, "a", value).await;
+        put_partition(&engine, source, &all, "x", value).await;
+        flush_region(&engine, source, None).await;
+    }
+    create_partition(&engine, target, &low, &[]).await;
+    for (id, expr) in [(source, &high), (target, &low)] {
+        enter_staging(
+            &engine,
+            id,
+            StagingPartitionDirective::UpdatePartitionExpr(expr.clone()),
+        )
+        .await;
+    }
+
+    let paths = stage_import_files(&engine, &[source], &[(source, &high), (target, &low)]).await;
+    let apply = || {
+        RegionRequest::ApplyStagingManifest(ApplyStagingManifestRequest {
+            partition_expr: low.clone(),
+            central_region_id: source,
+            manifest_path: paths[&target].clone(),
+        })
+    };
+    if landed {
+        faults.lose_next_response();
+    } else {
+        faults.fail_next_write();
+    }
+    let error = engine.handle_request(target, apply()).await.unwrap_err();
+    assert_eq!(error.retry_hint(), RetryHint::Retryable);
+
+    engine.handle_request(target, apply()).await.unwrap();
+    reopen_region(
+        &engine,
+        target,
+        "test".to_string(),
+        true,
+        Default::default(),
+    )
+    .await;
+    assert_eq!(
+        scan_values(&engine, target, ScanRequest::default()).await,
+        [20.0]
+    );
+
+    let region = engine.get_region(target).unwrap();
+    let manifest = region.manifest_ctx.manifest().await;
+    let mut sequences = manifest
+        .files
+        .values()
+        .map(|file| file.sequence.unwrap().get())
+        .collect::<Vec<_>>();
+    sequences.sort_unstable();
+    assert_eq!(sequences, [1, 2]);
+    assert_eq!(manifest.committed_sequence, Some(2));
+}
+
+#[rstest::rstest]
+#[case::flat(true)]
+#[case::primary_key(false)]
+#[tokio::test]
+async fn test_split_preserves_mixed_row_sequences(#[case] flat_format: bool) {
+    let mut env = TestEnv::with_prefix("split-mixed-row-sequences").await;
+    let engine = env
+        .create_engine(MitoConfig {
+            default_flat_format: flat_format,
+            schedule_compaction_after_edit: false,
+            ..Default::default()
+        })
+        .await;
+    let [source, target, child] = [1, 2, 3].map(|number| RegionId::new(1, number));
+    let (all, low, high) = (tag_below("z"), tag_below("m"), tag_between("m", "z"));
+    let (left, middle) = (tag_below("f"), tag_between("f", "m"));
+    let options = [
+        ("merge_mode", "last_non_null"),
+        ("compaction.type", "twcs"),
+        ("compaction.twcs.active_window.trigger_file_num", "100"),
+        ("compaction.twcs.inactive_window.trigger_file_num", "100"),
+    ];
+    create_partition(&engine, source, &all, &options).await;
+
+    // LastNonNull flushes retain the per-row sequences of this first SST.
+    for (tag, value) in [("a", 10), ("b", 11), ("x", 12)] {
+        put_partition(&engine, source, &all, tag, value).await;
+    }
+    flush_region(&engine, source, None).await;
+    let first_files = current_file_ids(&engine, source);
+    assert_eq!(first_files.len(), 1);
+    let mixed_file_id = *first_files.iter().next().unwrap();
+
+    put_partition(&engine, source, &all, "a", 20).await;
+    flush_region(&engine, source, None).await;
+    assert_eq!(current_file_ids(&engine, source).len(), 2);
+    let source_frontier = engine
+        .get_region(source)
+        .unwrap()
+        .version_control
+        .committed_sequence();
+    assert_eq!(
+        scan_values(&engine, source, ScanRequest::default()).await,
+        [11.0, 12.0, 20.0]
+    );
+
+    create_partition(&engine, target, &low, &options).await;
+    split_region(&engine, (source, &high), (target, &low)).await;
+    for (id, expected) in [(source, vec![12.0]), (target, vec![11.0, 20.0])] {
+        reopen_region(&engine, id, "test".to_string(), true, Default::default()).await;
+        assert_eq!(
+            scan_values(&engine, id, ScanRequest::default()).await,
+            expected
+        );
+    }
+
+    let manifest = engine
+        .get_region(target)
+        .unwrap()
+        .manifest_ctx
+        .manifest()
+        .await;
+    assert_eq!(manifest.files[&mixed_file_id].sequence, None);
+    assert_eq!(manifest.committed_sequence, Some(source_frontier));
+    assert!(manifest.files.values().any(|file| {
+        file.file_id != mixed_file_id && file.sequence.map(|seq| seq.get()) == Some(source_frontier)
+    }));
+
+    // A later write and another split mix the inherited files with a local SST.
+    put_partition(&engine, target, &low, "a", 30).await;
+    flush_region(&engine, target, None).await;
+    create_partition(&engine, child, &left, &options).await;
+    split_region(&engine, (target, &middle), (child, &left)).await;
+    reopen_region(&engine, child, "test".to_string(), true, Default::default()).await;
+    assert_eq!(
+        scan_values(&engine, child, ScanRequest::default()).await,
+        [11.0, 30.0]
+    );
+    let manifest = engine
+        .get_region(child)
+        .unwrap()
+        .manifest_ctx
+        .manifest()
+        .await;
+    assert_eq!(manifest.files[&mixed_file_id].sequence, None);
+
+    engine
+        .handle_request(
+            child,
+            RegionRequest::Compact(RegionCompactRequest {
+                options: compact_request::Options::StrictWindow(StrictWindow {
+                    window_seconds: 60,
+                }),
+                parallelism: None,
+                time_range: None,
+            }),
+        )
+        .await
+        .unwrap();
+    let manifest = engine
+        .get_region(child)
+        .unwrap()
+        .manifest_ctx
+        .manifest()
+        .await;
+    assert!(!manifest.files.contains_key(&mixed_file_id));
+    reopen_region(&engine, child, "test".to_string(), true, Default::default()).await;
+    assert_eq!(
+        scan_values(&engine, child, ScanRequest::default()).await,
+        [11.0, 30.0]
+    );
 }
 
 #[rstest::rstest]

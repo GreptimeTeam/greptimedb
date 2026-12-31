@@ -1767,6 +1767,22 @@ pub(crate) enum RegionEditKind {
     Import { external: bool },
 }
 
+/// Effective sequence information for the rows of a split input file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SplitFileSequence {
+    Uniform(SequenceNumber),
+    Stored { max: SequenceNumber },
+}
+
+pub(crate) type SplitSourceSequences = HashMap<FileId, SplitFileSequence>;
+
+/// Proven source sequences for an ordinary split into a new target.
+#[derive(Debug)]
+pub(crate) struct SplitImportOrder {
+    pub(crate) staging_session: u64,
+    pub(crate) sequences: Arc<SplitSourceSequences>,
+}
+
 /// Request to edit a region directly.
 #[derive(Debug)]
 pub(crate) struct RegionEditRequest {
@@ -1781,6 +1797,7 @@ pub(crate) struct RegionEditRequest {
     /// The partition expression of the staging this edit belongs to, if any.
     /// The edit must not run unless the region is staging for that expression.
     pub(crate) staging_partition_expr: Option<String>,
+    pub(crate) split_import_order: Option<SplitImportOrder>,
 }
 
 impl RegionEditRequest {
@@ -1798,6 +1815,7 @@ impl RegionEditRequest {
             kind: RegionEditKind::Import { external: true },
             waiters: Waiters::one(waiter),
             staging_partition_expr: None,
+            split_import_order: None,
         }
     }
 
