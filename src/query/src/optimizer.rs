@@ -34,6 +34,7 @@ pub mod remove_duplicate;
 pub(crate) mod reorder_partitioned_join;
 pub mod scan_hint;
 pub mod series_frame_output;
+pub(crate) mod share_percentiles;
 pub mod slice_agg_cache;
 pub(crate) mod sst_manifest_aggregate;
 pub mod string_normalization;

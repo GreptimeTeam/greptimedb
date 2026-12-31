@@ -1615,7 +1615,7 @@ mod tests {
         let table_info = test_util::new_test_table_info(1, "table_1", [1].into_iter());
         for (backend_unavailable, expected_status, expected_hint) in [
             (false, StatusCode::TableNotFound, RetryHint::NonRetryable),
-            (true, StatusCode::Internal, RetryHint::Retryable),
+            (true, StatusCode::TableUnavailable, RetryHint::Retryable),
         ] {
             let backend = Arc::new(
                 MockKvBackendBuilder::default()

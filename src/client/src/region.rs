@@ -50,7 +50,7 @@ use tonic::codec::CompressionEncoding;
 
 use crate::error::{
     self, FlightGetSnafu, IllegalDatabaseResponseSnafu, IllegalFlightMessagesSnafu,
-    MissingFieldSnafu, Result,
+    MissingFieldSnafu, MissingRegionRequestBodySnafu, Result,
 };
 use crate::flight::{FlightMessageReader, decode_flight_data};
 use crate::region::codec::RegionCodec;
@@ -282,7 +282,7 @@ impl RegionRequester {
             .borrow()
             .body
             .as_ref()
-            .context(MissingFieldSnafu { field: "body" })?;
+            .context(MissingRegionRequestBodySnafu)?;
         let write_entries = partial_write_entry_count(request.borrow());
         let is_insert = matches!(
             request_body,
@@ -1061,6 +1061,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_missing_region_request_body_is_rejected_locally() {
+        let server = RegionTestServer::start().await;
+        let requester = server.create_requester(ChannelConfig::default(), false, false);
+        let err = requester
+            .handle(RegionRequest::default())
+            .await
+            .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+        assert_eq!(err.output_msg(), "Missing region request body");
+        assert!(!err.should_retry());
+        assert!(server.service.requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn test_sketch_rpc_rejects_missing_sampling_info() {
         let server = RegionTestServer::start().await;
         let requester = server.create_requester(ChannelConfig::default(), false, false);
@@ -1082,11 +1096,13 @@ mod tests {
             };
             let result = requester.sketch_query(request).await;
             if sampled {
+                let err = result.unwrap_err();
+                assert_eq!(err.status_code(), StatusCode::Internal);
                 assert!(matches!(
-                    result,
-                    Err(error::Error::MissingField {
+                    err,
+                    error::Error::MissingField {
                         field, ..
-                    }) if field == "sketch.sampling_info"
+                    } if field == "sketch.sampling_info"
                 ));
             } else {
                 assert_eq!(result.unwrap(), Default::default());

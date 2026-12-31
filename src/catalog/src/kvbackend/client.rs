@@ -21,9 +21,7 @@ use std::time::Duration;
 use common_error::ext::BoxedError;
 use common_meta::cache_invalidator::KvCacheInvalidator;
 use common_meta::error::Error::CacheNotGet;
-use common_meta::error::{
-    CacheNotGetSnafu, Error, ExternalSnafu, GetKvCacheSnafu, Result, UnsupportedSnafu,
-};
+use common_meta::error::{CacheNotGetSnafu, Error, ExternalSnafu, Result, UnsupportedSnafu};
 use common_meta::kv_backend::read_only::ReadOnlyKvBackend;
 use common_meta::kv_backend::txn::{Txn, TxnResponse};
 use common_meta::kv_backend::{
@@ -303,12 +301,7 @@ impl KvBackend for CachedKvBackend {
                 _ => Err(e),
             },
         }
-        .map_err(|e| {
-            GetKvCacheSnafu {
-                err_msg: e.to_string(),
-            }
-            .build()
-        });
+        .map_err(|error| Error::GetKvCache { error });
 
         // "cache.invalidate_key" and "cache.try_get_with_by_ref" are not mutually exclusive. So we need
         // to use the version mechanism to prevent expired data from being put into the cache.
@@ -654,6 +647,34 @@ mod tests {
             assert!(cached.get(key).await.unwrap().is_none());
         }
         assert!(inner.get(b"k3").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn test_cached_get_distinguishes_miss_from_backend_error() {
+        use common_error::ext::ErrorExt;
+        use common_error::status_code::StatusCode;
+        use common_meta::error::TableNotFoundSnafu;
+
+        let inner = MockKvBackendBuilder::default()
+            .range_fn(Arc::new(|req| {
+                if req.key == b"missing" {
+                    return Ok(RangeResponse {
+                        kvs: vec![],
+                        more: false,
+                    });
+                }
+                TableNotFoundSnafu {
+                    table_name: "metrics",
+                }
+                .fail()
+            }))
+            .build()
+            .unwrap();
+        let cached = CachedKvBackend::wrap(Arc::new(inner));
+        assert!(cached.get(b"missing").await.unwrap().is_none());
+        let err = cached.get(b"failed").await.unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::TableNotFound);
+        assert_eq!(err.output_msg(), "Failed to read cached metadata");
     }
 
     #[tokio::test]
