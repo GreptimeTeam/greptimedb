@@ -409,7 +409,7 @@ mod tests {
             let wal_options = WalOptions::Kafka(KafkaWalOptions::new("topic".to_string()));
             let region_routes = REGIONS.map(|region_id| RegionRoute {
                 region: Region::new_test(region_id),
-                leader_peer: Some(Peer::empty(1)),
+                leader_peer: Some(Peer::empty(region_id.region_number().into())),
                 ..Default::default()
             });
             self.table_metadata_manager()
@@ -583,21 +583,26 @@ mod tests {
         assert_eq!(env.metadata().await, metadata);
     }
 
-    /// The rollback of an earlier drop restored nothing but the identity of the table.
+    /// The rollback of an earlier drop restored only some of the datanode entries, or none.
     #[tokio::test]
     async fn test_clean_up_table_without_datanode_entries() {
-        let env = TestEnv::new().await;
-        env.create_table(METRIC_ENGINE_NAME).await;
-        TombstoneManager::new(env.kv_backend.clone())
-            .create(vec![b"__dn_table/1/1024".to_vec()])
-            .await
-            .unwrap();
+        let datanode_keys = ["__dn_table/1/1024", "__dn_table/0/1024"];
+        for num_missing in [1, 2] {
+            let env = TestEnv::new().await;
+            env.create_table(METRIC_ENGINE_NAME).await;
+            let missing = datanode_keys[..num_missing].iter().copied().map(Vec::from);
+            let num_moved = TombstoneManager::new(env.kv_backend.clone())
+                .create(missing.collect())
+                .await
+                .unwrap();
+            assert_eq!(num_moved, num_missing);
 
-        env.drop_table("foo", TABLE_ID).await.unwrap();
-        env.clean_up().await;
+            env.drop_table("foo", TABLE_ID).await.unwrap();
+            env.clean_up().await;
 
-        assert!(env.datanodes.stored().is_empty());
-        assert_eq!(env.metadata().await, [""; 0]);
+            assert!(env.datanodes.stored().is_empty());
+            assert_eq!(env.metadata().await, [""; 0]);
+        }
     }
 
     /// The engine doesn't support the cleanup, so it would fail in every round.

@@ -95,7 +95,8 @@ impl DropTableProcedure {
                 .regions(physical_table_id, &physical_table_route_value)
                 .await?;
             self.data.region_wal_options = if datanode_table_values.is_empty() {
-                // The rollback of an earlier drop that failed halfway left them in the tombstones.
+                // The rollback of an earlier drop that failed halfway left them in the tombstones. An
+                // entry has the options of every region, so any entry that is left is enough.
                 self.context
                     .table_metadata_manager
                     .dropped_region_wal_options(
