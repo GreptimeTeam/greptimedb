@@ -622,37 +622,22 @@ mod test {
             Json2ExtensionType::new(Arc::new(JsonMetadata::new(JsonSettings::default()))),
         );
 
+        let full = JsonArray::from(&array).json2_values()?;
         assert_eq!(
             json!({
                 "cold": 1,
                 "count": 42,
                 "nested": {"left": "value", "right": true}
             }),
-            JsonArray::from(&array).json2_values()?[0]
+            full[0]
         );
         assert_eq!(
             json!({
                 "!__remainder__!": "user value",
                 "nested": {}
             }),
-            JsonArray::from(&array).json2_values()?[1]
+            full[1]
         );
-        let full = JsonArray::from(&array).json2_values()?;
-        for key in [
-            "cold",
-            "count",
-            "nested",
-            "missing",
-            JSON2_REMAINDER_FIELD_NAME,
-        ] {
-            let partial = JsonArray::from(&array).project_json2_member(&field, key)?;
-            for (row, doc) in full.iter().enumerate() {
-                let expected = doc
-                    .get(key)
-                    .map_or_else(|| json!({}), |v| json!({(key): v}));
-                assert_eq!(expected, JsonArray::from(&partial).try_get_value(row)?);
-            }
-        }
         let target = DataType::Struct(
             vec![
                 Arc::new(Field::new("cold", DataType::UInt64, true)),
@@ -669,6 +654,22 @@ mod test {
             json!({"cold": null, "count": null}),
             JsonArray::from(&projected).try_get_value(1)?
         );
+
+        for key in [
+            "cold",
+            "count",
+            "nested",
+            "missing",
+            JSON2_REMAINDER_FIELD_NAME,
+        ] {
+            let partial = JsonArray::from(&array).project_json2_member(&field, key)?;
+            for (row, doc) in full.iter().enumerate() {
+                let expected = doc
+                    .get(key)
+                    .map_or_else(|| json!({}), |v| json!({(key): v}));
+                assert_eq!(expected, JsonArray::from(&partial).try_get_value(row)?);
+            }
+        }
         Ok(())
     }
 

@@ -38,7 +38,6 @@ use store_api::metadata::RegionMetadata;
 use crate::error::{
     CastColumnSnafu, DataTypeMismatchSnafu, NewRecordBatchSnafu, Result, UnexpectedSnafu,
 };
-use crate::read::read_columns::JsonTargetTypes;
 use crate::sst::parquet::Json2TargetLayout;
 
 pub(crate) type ProjectedRecordBatchStream = BoxStream<'static, Result<RecordBatch>>;
@@ -150,14 +149,15 @@ where
 /// Resolve scan column IDs against the input layout, which may predate a rename.
 pub(crate) fn projected_members(
     metadata: &RegionMetadata,
-    targets: &JsonTargetTypes,
+    read_cols: &crate::read::read_columns::ReadColumns,
 ) -> HashMap<String, String> {
     use datatypes::types::json_type::JsonNativeType;
 
-    targets
-        .iter()
-        .filter_map(|(id, target)| {
-            let JsonNativeType::ProjectedVariant(key) = target else {
+    read_cols
+        .json_target_types()
+        .keys()
+        .filter_map(|id| {
+            let JsonNativeType::ProjectedVariant(key) = read_cols.json_target_type(*id)? else {
                 return None;
             };
             let name = &metadata.column_by_id(*id)?.column_schema.name;
@@ -203,21 +203,33 @@ where
     }
 }
 
-#[cfg(test)]
+pub(crate) fn align_query_batch_with_members(
+    batch: RecordBatch,
+    query_schema: &SchemaRef,
+    members: &HashMap<String, String>,
+) -> Result<RecordBatch> {
+    if members.is_empty() {
+        return align_query_batch(batch, query_schema);
+    }
+    align_query_batch_by(batch, query_schema, |array, source, target| {
+        align_projected_array(array, source, target, members)
+    })
+}
+
 pub(crate) fn align_query_batch(
     batch: RecordBatch,
     query_schema: &SchemaRef,
 ) -> Result<RecordBatch> {
-    align_query_batch_with_members(batch, query_schema, &HashMap::new())
+    align_query_batch_by(batch, query_schema, align_array)
 }
 
 /// Aligns existing JSON2 columns to the Arrow types of matching fields in
 /// `query_schema`, matching columns by name.
 /// Preserves column order and skips columns absent from the batch.
-pub(crate) fn align_query_batch_with_members(
+fn align_query_batch_by(
     batch: RecordBatch,
     query_schema: &SchemaRef,
-    members: &HashMap<String, String>,
+    align_array: impl Fn(&ArrayRef, &Field, &FieldRef) -> Result<ArrayRef>,
 ) -> Result<RecordBatch> {
     let mut aligned = None;
     for target in query_schema
@@ -230,7 +242,7 @@ pub(crate) fn align_query_batch_with_members(
         };
         let source = batch.schema_ref().field(index);
         if source.data_type() != target.data_type() {
-            let array = align_projected_array(batch.column(index), source, target, members)?;
+            let array = align_array(batch.column(index), source, target)?;
             let (fields, columns) = aligned.get_or_insert_with(|| {
                 (
                     batch.schema_ref().fields().to_vec(),
@@ -249,6 +261,25 @@ pub(crate) fn align_query_batch_with_members(
         batch.schema().metadata().clone(),
     ));
     RecordBatch::try_new(schema, columns).context(NewRecordBatchSnafu)
+}
+
+fn align_projected_array(
+    source_array: &ArrayRef,
+    source_field: &Field,
+    target_field: &FieldRef,
+    members: &HashMap<String, String>,
+) -> Result<ArrayRef> {
+    if target_field.data_type() == &DataType::Binary
+        && let Some(member) = members.get(target_field.name())
+        && is_json2_extension_type(target_field)
+        && is_json2_extension_type(source_field)
+        && source_array.data_type() != target_field.data_type()
+    {
+        return JsonArray::from(source_array)
+            .project_json2_member(source_field, member)
+            .context(DataTypeMismatchSnafu);
+    }
+    align_array(source_array, source_field, target_field)
 }
 
 fn align_projected_batch(
@@ -294,25 +325,6 @@ fn align_projected_batch(
     }
 
     RecordBatch::try_new(output_schema.clone(), cols).context(NewRecordBatchSnafu)
-}
-
-fn align_projected_array(
-    source_array: &ArrayRef,
-    source_field: &Field,
-    target_field: &FieldRef,
-    members: &HashMap<String, String>,
-) -> Result<ArrayRef> {
-    if target_field.data_type() == &DataType::Binary
-        && let Some(member) = members.get(target_field.name())
-        && is_json2_extension_type(target_field)
-        && is_json2_extension_type(source_field)
-        && source_array.data_type() != target_field.data_type()
-    {
-        return JsonArray::from(source_array)
-            .project_json2_member(source_field, member)
-            .context(DataTypeMismatchSnafu);
-    }
-    align_array(source_array, source_field, target_field)
 }
 
 fn align_array(

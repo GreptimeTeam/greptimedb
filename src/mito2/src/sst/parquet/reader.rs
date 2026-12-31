@@ -485,6 +485,8 @@ impl ParquetReaderBuilder {
             )
         };
 
+        let json2_projected_members =
+            super::json_align::projected_members(&region_meta, &read_cols);
         let file_metadata = parquet_meta.file_metadata();
         let parquet_schema_desc = file_metadata.schema_descr();
         let file_schema = Arc::new(
@@ -667,10 +669,7 @@ impl ParquetReaderBuilder {
             parquet_metadata_size,
             arrow_metadata,
             output_schema,
-            json2_projected_members: Arc::new(super::json_align::projected_members(
-                &region_meta,
-                read_format.json_target_types(),
-            )),
+            json2_projected_members: Arc::new(json2_projected_members),
             json2_rewrite_targets,
             object_store: self.object_store.clone(),
             projection: projection_plan,

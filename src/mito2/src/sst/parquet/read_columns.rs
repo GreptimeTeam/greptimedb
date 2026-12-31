@@ -173,6 +173,18 @@ impl NestedSelectionPolicy {
         col: &ParquetReadColumn,
         selected: &mut HashSet<usize>,
     ) {
+        // A member projection requests the remainder explicitly. On legacy
+        // layouts read the full root to retain its validity bitmap even when
+        // the requested member is absent.
+        if col
+            .nested_paths()
+            .iter()
+            .any(|p| p.get(1).is_some_and(|k| k == JSON2_REMAINDER_FIELD_NAME))
+            && find_remainder_leaves(schema, col.root_index()).is_empty()
+        {
+            selected.extend(leaf_range);
+            return;
+        }
         select_json2_leaves(schema, leaf_range, col, selected);
     }
 }
@@ -323,18 +335,6 @@ fn select_json2_leaves(
     col: &ParquetReadColumn,
     selected: &mut HashSet<usize>,
 ) {
-    // Presence-sensitive projections request the remainder explicitly. Older
-    // layouts lack it; read the full root to preserve its validity bitmap even
-    // when the requested member does not exist in this file.
-    if col
-        .nested_paths
-        .iter()
-        .any(|p| p.get(1).is_some_and(|k| k == JSON2_REMAINDER_FIELD_NAME))
-        && find_remainder_leaves(schema, col.root_index).is_empty()
-    {
-        selected.extend(leaf_range);
-        return;
-    }
     let prefix_matched = select_prefix_leaves(schema, leaf_range, col, selected);
     let mut needs_remainder = false;
     for (matched, path) in prefix_matched.iter().zip(&col.nested_paths) {
