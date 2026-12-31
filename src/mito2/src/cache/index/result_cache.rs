@@ -238,10 +238,8 @@ impl IndexResultCache {
         .await
     }
 
-    #[cfg(test)]
     pub(crate) async fn invalidate_all(&self) {
-        self.cache.invalidate_if(|_, _| true).unwrap();
-        self.cache.run_pending_tasks().await;
+        self.cache.invalidate_all().await;
     }
 
     /// Removes cached results for the given file.

@@ -506,6 +506,15 @@ pub(crate) struct FileCache {
 pub(crate) type FileCacheRef = Arc<FileCache>;
 
 impl FileCache {
+    pub(crate) async fn invalidate_all(&self, data: bool, index: bool) {
+        if data {
+            crate::cache::invalidate_disk_cache(&self.inner.parquet_index.cache).await;
+        }
+        if index {
+            crate::cache::invalidate_disk_cache(&self.inner.puffin_index.cache).await;
+        }
+    }
+
     pub(crate) fn stats(&self) -> (common_cache::CacheStats, common_cache::CacheStats) {
         (
             self.inner.parquet_index.stats(),
@@ -1597,6 +1606,41 @@ mod tests {
         // The file also not exists.
         assert!(!local_store.exists(&file_path).await.unwrap());
         assert_eq!(0, cache.inner.parquet_index.cache.weighted_size());
+    }
+
+    #[tokio::test]
+    async fn test_clear_cache_preserves_unselected_files() {
+        let dir = create_temp_dir("");
+        let store = new_fs_store(dir.path().to_str().unwrap());
+        let cache = FileCache::new(store.clone(), ReadableSize::mb(10), None, None, false);
+        let region = RegionId::new(2000, 0);
+        for (data, index) in [(true, false), (false, true), (true, true)] {
+            let file = FileId::random();
+            let keys = [
+                IndexKey::new(region, file, FileType::Parquet),
+                IndexKey::new(region, file, FileType::Puffin(3)),
+            ];
+            for key in keys {
+                store
+                    .write(&cache.cache_file_path(key), b"hello".as_slice())
+                    .await
+                    .unwrap();
+                cache.put(key, IndexValue::new(5)).await;
+            }
+            cache.invalidate_all(data, index).await;
+            for (key, cleared) in keys.into_iter().zip([data, index]) {
+                assert_eq!(cache.get(key).await.is_some(), !cleared);
+                assert_eq!(
+                    store.exists(&cache.cache_file_path(key)).await.unwrap(),
+                    !cleared
+                );
+            }
+        }
+        drop(cache);
+        let recovered = FileCache::new(store, ReadableSize::mb(10), None, None, false);
+        recovered.recover(true, None).await;
+        let (data, index) = recovered.stats();
+        assert_eq!((data.entries, index.entries), (0, 0));
     }
 
     #[tokio::test]

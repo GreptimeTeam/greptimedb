@@ -56,6 +56,11 @@ pub struct ManifestCache {
 }
 
 impl ManifestCache {
+    /// Invalidates all resident entries. Existing readers may retain their values.
+    pub(crate) async fn invalidate_all(&self) {
+        crate::cache::invalidate_disk_cache(&self.index).await;
+    }
+
     /// Samples cache occupancy without touching the admission policy.
     pub(crate) fn stats(&self) -> common_cache::CacheStats {
         common_cache::CacheStats {
@@ -516,6 +521,23 @@ mod tests {
     fn new_fs_store(path: &str) -> ObjectStore {
         let builder = Fs::default().root(path);
         ObjectStore::new(builder).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_clear_cache_removes_manifests_before_recovery() {
+        let dir = create_temp_dir("");
+        let store = new_fs_store(dir.path().to_str().unwrap());
+        let cache = ManifestCache::new(store.clone(), ReadableSize::mb(10), None, true).await;
+        let key = "region_1/manifest/00000000000000000007.json";
+        cache
+            .put_file(key.to_string(), b"manifest".as_slice())
+            .await;
+        assert!(cache.get(key).await.is_some());
+        cache.invalidate_all().await;
+        assert!(!store.exists(&cache.cache_file_path(key)).await.unwrap());
+        drop(cache);
+        let recovered = ManifestCache::new(store, ReadableSize::mb(10), None, true).await;
+        assert_eq!(recovered.stats().entries, 0);
     }
 
     #[tokio::test]
