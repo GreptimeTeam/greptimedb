@@ -168,7 +168,7 @@ pub(crate) async fn compaction_region_with_ssts(
     // Match the table used by new_file_handle* and default FileMeta fixtures.
     metadata.region_id = 0.into();
     let metadata = Arc::new(metadata);
-    let manifest_ctx = env.mock_manifest_context(metadata.clone()).await;
+    let region_ctx = env.mock_region_context(metadata.clone()).await;
     let mut ssts = SstVersion::new(metadata.clone());
     ssts.add_files(
         Arc::new(crate::sst::file_purger::NoopFilePurger),
@@ -182,7 +182,7 @@ pub(crate) async fn compaction_region_with_ssts(
             engine_config: Arc::new(MitoConfig::default()),
             region_metadata: metadata.clone(),
             access_layer: env.access_layer,
-            manifest_ctx,
+            region_ctx,
             plugins: Plugins::new(),
         },
         cache_manager: Arc::new(CacheManager::default()),

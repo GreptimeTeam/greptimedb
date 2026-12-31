@@ -27,7 +27,7 @@ use util::to_pipeline_version;
 use vrl::value::Value as VrlValue;
 
 use crate::error::{
-    CastTypeSnafu, InvalidCustomTimeIndexSnafu, InvalidTimestampSnafu, PipelineMissingSnafu, Result,
+    InvalidCustomTimeIndexSnafu, InvalidTimestampSnafu, PipelineMissingSnafu, Result,
 };
 use crate::etl::value::{MS_RESOLUTION, NS_RESOLUTION, S_RESOLUTION, US_RESOLUTION};
 use crate::table::PipelineTable;
@@ -269,7 +269,7 @@ impl IdentityTimeIndex {
 
     pub fn get_timestamp_value(&self, value: Option<&VrlValue>) -> Result<ValueData> {
         match self {
-            IdentityTimeIndex::Epoch(_, unit, ignore_errors) => {
+            IdentityTimeIndex::Epoch(name, unit, ignore_errors) => {
                 let v = match value {
                     Some(VrlValue::Integer(v)) => *v,
                     Some(VrlValue::Bytes(s)) => match String::from_utf8_lossy(s).parse::<i64>() {
@@ -297,13 +297,13 @@ impl IdentityTimeIndex {
                         return if_ignore_errors(
                             *ignore_errors,
                             *unit,
-                            "missing field".to_string(),
+                            format!("missing field {name}"),
                         );
                     }
                 };
                 Ok(time_unit_to_value_data(*unit, v))
             }
-            IdentityTimeIndex::DateStr(_, format, ignore_errors) => {
+            IdentityTimeIndex::DateStr(name, format, ignore_errors) => {
                 let v = match value {
                     Some(VrlValue::Bytes(s)) => String::from_utf8_lossy(s),
                     Some(v) => {
@@ -317,7 +317,7 @@ impl IdentityTimeIndex {
                         return if_ignore_errors(
                             *ignore_errors,
                             TimeUnit::Nanosecond,
-                            "missing field".to_string(),
+                            format!("missing field {name}"),
                         );
                     }
                 };
@@ -366,7 +366,7 @@ fn if_ignore_errors(ignore_errors: bool, unit: TimeUnit, msg: String) -> Result<
             Timestamp::current_time(unit).value(),
         ))
     } else {
-        CastTypeSnafu { msg }.fail()
+        InvalidTimestampSnafu { input: msg }.fail()
     }
 }
 

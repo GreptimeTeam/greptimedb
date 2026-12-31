@@ -130,16 +130,15 @@ impl RemotePublication {
         output: MergeOutput,
     ) -> Result<(RegionEdit, ManifestVersion)> {
         self.validate_result(region, &output)?;
-        let ctx = &region.manifest_ctx;
+        let ctx = &region.region_ctx;
         let hook = region.plugins.get::<RegionHookRef>();
         let claim_at_write = hook.is_none();
         if let Some(hook) = hook {
-            {
-                let manager = ctx.manifest_manager.read().await;
-                let manifest = ctx.remote_compaction_manifest(&manager)?;
-                self.validate_current(region, &manifest, output.files_to_add.iter())?;
-                self.claim(region.region_id)?;
-            }
+            ctx.claim_remote_compaction(|manifest| {
+                self.validate_current(region, manifest, output.files_to_add.iter())?;
+                self.claim(region.region_id)
+            })
+            .await?;
             // Hooks can themselves take the manifest lock. The manifest may change
             // while reporting these SSTs; only the check below authorizes the write.
             invoke_sst_hook(
@@ -154,7 +153,8 @@ impl RemotePublication {
         // An older executor may not echo newer FileMeta fields. Only its input
         // identities are evidence of completion; the edit uses the DN's snapshot.
         let (edit, version) = ctx
-            .update_manifest_for_remote_compaction(output.into_region_edit(), |manifest, edit| {
+            .manifest_writer()
+            .remote_compaction(output.into_region_edit(), |manifest, edit| {
                 self.validate_current(
                     region,
                     manifest,

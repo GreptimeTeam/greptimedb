@@ -47,7 +47,9 @@ pub use crate::series_index::remote::{
 pub(crate) use crate::series_index::remote::{
     validate_merged_series_index, validate_remote_removed,
 };
-pub(crate) use crate::series_index::task::{SeriesIndexTaskState, spawn_series_index_tasks};
+pub(crate) use crate::series_index::task::{
+    SeriesIndexPublication, SeriesIndexTaskState, spawn_series_index_tasks,
+};
 
 const DEFAULT_MERGE_FAN_IN: usize = 4;
 // A merge must reduce the file count, and the size balance of the smallest useful group

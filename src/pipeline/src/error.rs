@@ -14,7 +14,7 @@
 
 use std::any::Any;
 
-use common_error::ext::ErrorExt;
+use common_error::ext::{ErrorExt, RetryHint};
 use common_error::status_code::StatusCode;
 use common_macro::stack_trace_debug;
 use datatypes::timestamp::TimestampNanosecond;
@@ -924,7 +924,13 @@ impl ErrorExt for Error {
             | ValueMustBeMap { .. }
             | ArrayElementMustBeObject { .. } => StatusCode::IllegalState,
             TransformArrayElement { source, .. } => source.status_code(),
-            BuildDfLogicalPlan { .. } | RecordBatchLenNotMatch { .. } => StatusCode::Internal,
+            BuildDfLogicalPlan { error, .. } => {
+                common_query::error::datafusion_status_code::<Self>(
+                    error,
+                    Some(StatusCode::Internal),
+                )
+            }
+            RecordBatchLenNotMatch { .. } => StatusCode::Internal,
             ExecuteInternalStatement { source, .. } => source.status_code(),
             DataFrame { source, .. } => source.status_code(),
             Catalog { source, .. } => source.status_code(),
@@ -1041,7 +1047,34 @@ impl ErrorExt for Error {
         }
     }
 
+    fn retry_hint(&self) -> RetryHint {
+        match self {
+            Self::BuildDfLogicalPlan { error, .. } => {
+                common_query::error::datafusion_retry_hint::<Self>(error)
+            }
+            _ => RetryHint::NonRetryable,
+        }
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion_common::DataFusionError;
+    use snafu::IntoError;
+
+    use super::*;
+
+    #[test]
+    fn test_pipeline_plan_preserves_datafusion_status() {
+        let error =
+            BuildDfLogicalPlanSnafu.into_error(DataFusionError::Plan("invalid plan".into()));
+        assert_eq!(error.status_code(), StatusCode::PlanQuery);
+
+        let error = BuildDfLogicalPlanSnafu.into_error(DataFusionError::Internal("private".into()));
+        assert_eq!(error.output_msg(), "Internal error: 1003");
     }
 }

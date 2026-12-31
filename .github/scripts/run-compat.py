@@ -225,7 +225,7 @@ def run_downgrade_for_version(
             "--topology",
             topology,
             "--test-filter",
-            "^downgrade_compatibility$",
+            "^downgrade_",
             "--expect-cases",
             "1",
         ]

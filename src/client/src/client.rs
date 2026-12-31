@@ -558,7 +558,9 @@ impl Client {
 
     pub fn make_prometheus_gateway_client(&self) -> Result<PrometheusGatewayClient<Channel>> {
         let (_, channel) = self.find_channel()?;
+        // tonic applies the decoding limit (4 MiB unless set) to decompressed messages.
         let client = PrometheusGatewayClient::new(channel)
+            .max_decoding_message_size(self.max_grpc_recv_message_size())
             .accept_compressed(CompressionEncoding::Gzip)
             .accept_compressed(CompressionEncoding::Zstd)
             .send_compressed(CompressionEncoding::Gzip)

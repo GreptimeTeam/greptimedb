@@ -16,7 +16,10 @@ use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serializer};
 use strum::{AsRefStr, EnumIter, EnumString, FromRepr};
-use tonic::Code;
+use tonic::{Code, Status};
+
+use crate::ext::RetryHint;
+use crate::{GREPTIME_DB_HEADER_ERROR_CODE, GREPTIME_DB_HEADER_ERROR_RETRY_HINT};
 
 /// Common status code for public API.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, EnumString, AsRefStr, EnumIter, FromRepr)]
@@ -292,45 +295,36 @@ macro_rules! define_from_tonic_status {
     };
 }
 
+/// Attaches the Greptime classification without changing the RPC's public code or message.
+/// Use this for protocols with a specific gRPC status, such as a failed stream precondition.
+pub fn with_error_metadata(mut status: Status, code: StatusCode, retry_hint: RetryHint) -> Status {
+    let metadata = status.metadata_mut();
+    metadata.insert(GREPTIME_DB_HEADER_ERROR_CODE, (code as u32).into());
+    metadata.insert(
+        GREPTIME_DB_HEADER_ERROR_RETRY_HINT,
+        tonic::metadata::MetadataValue::from_static(retry_hint.as_str()),
+    );
+    status
+}
+
 #[macro_export]
 macro_rules! define_into_tonic_status {
     ($Error: ty) => {
         impl From<$Error> for tonic::Status {
             fn from(err: $Error) -> Self {
-                use tonic::codegen::http::{HeaderMap, HeaderValue};
-                use tonic::metadata::MetadataMap;
-                use $crate::{
-                    GREPTIME_DB_HEADER_ERROR_CODE, GREPTIME_DB_HEADER_ERROR_RETRY_HINT,
-                };
-
                 // Choose the log level before mapping to tonic. For example, RegionNotReady
                 // and StorageUnavailable both map to Unavailable but log at different levels.
-                if err.status_code().should_log_error() {
+                let code = err.status_code();
+                if code.should_log_error() {
                     common_telemetry::error!(err; "Failed to handle request");
                 } else {
                     common_telemetry::debug!("Failed to handle request, err: {:?}", err);
                 }
 
-                let mut headers = HeaderMap::<HeaderValue>::with_capacity(3);
-
-                // If either of the status_code or error msg cannot convert to valid HTTP header value
-                // (which is a very rare case), just ignore. Client will use Tonic status code and message.
-                let status_code = err.status_code();
-                headers.insert(
-                    GREPTIME_DB_HEADER_ERROR_CODE,
-                    HeaderValue::from(status_code as u32),
-                );
-                headers.insert(
-                    GREPTIME_DB_HEADER_ERROR_RETRY_HINT,
-                    HeaderValue::from_static(err.retry_hint().as_str()),
-                );
-                let root_error = err.output_msg();
-
-                let metadata = MetadataMap::from_headers(headers);
-                tonic::Status::with_metadata(
-                    $crate::status_code::status_to_tonic_code(status_code),
-                    root_error,
-                    metadata,
+                $crate::status_code::with_error_metadata(
+                    tonic::Status::new($crate::status_code::status_to_tonic_code(code), err.output_msg()),
+                    code,
+                    err.retry_hint(),
                 )
             }
         }
@@ -395,6 +389,32 @@ mod tests {
     fn assert_status_code_display(code: StatusCode, msg: &str) {
         let code_msg = format!("{code}");
         assert_eq!(msg, code_msg);
+    }
+
+    #[test]
+    fn test_with_error_metadata_preserves_rpc_status() {
+        let mut status = Status::aborted("leader changed");
+        status
+            .metadata_mut()
+            .insert("request-id", "abc".parse().unwrap());
+        let status = with_error_metadata(status, StatusCode::NotLeader, RetryHint::Retryable);
+        assert_eq!(status.code(), Code::Aborted);
+        assert_eq!(status.message(), "leader changed");
+        assert_eq!(status.metadata().get("request-id").unwrap(), "abc");
+        assert_eq!(
+            status
+                .metadata()
+                .get(GREPTIME_DB_HEADER_ERROR_CODE)
+                .unwrap(),
+            "1012"
+        );
+        assert_eq!(
+            status
+                .metadata()
+                .get(GREPTIME_DB_HEADER_ERROR_RETRY_HINT)
+                .unwrap(),
+            RetryHint::Retryable.as_str()
+        );
     }
 
     #[test]

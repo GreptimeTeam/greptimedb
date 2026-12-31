@@ -192,3 +192,114 @@ fn assert_schema(schema: &[ColumnSchema]) {
         })
     );
 }
+
+#[derive(Schema)]
+#[allow(dead_code)]
+struct AllSupportedTypes {
+    f_bool: bool,
+    f_i8: i8,
+    f_i16: i16,
+    f_i32: i32,
+    f_i64: i64,
+    f_u8: u8,
+    f_u16: u16,
+    f_u32: u32,
+    f_u64: u64,
+    f_f32: f32,
+    f_f64: f64,
+    #[col(datatype = "string", semantic = "tag")]
+    f_string: String,
+    #[col(datatype = "date")]
+    f_date: i32,
+    #[col(datatype = "datetime")]
+    f_datetime: i64,
+    #[col(datatype = "TimestampSecond", semantic = "timestamp")]
+    f_ts_s: i64,
+    #[col(datatype = "TimestampMillisecond")]
+    f_ts_ms: i64,
+    #[col(datatype = "TimestampMicrosecond")]
+    f_ts_us: i64,
+    #[col(datatype = "TimestampNanosecond")]
+    f_ts_ns: i64,
+    #[col(datatype = "TimeSecond")]
+    f_t_s: i32,
+    #[col(datatype = "TimeMillisecond")]
+    f_t_ms: i32,
+    #[col(datatype = "TimeMicrosecond")]
+    f_t_us: i64,
+    #[col(datatype = "TimeNanosecond")]
+    f_t_ns: i64,
+    #[col(datatype = "json")]
+    f_json: String,
+}
+
+#[test]
+fn test_schema_discriminant_parity_with_proto() {
+    let schema = AllSupportedTypes::schema();
+    let expected: &[(&str, ColumnDataType, SemanticType)] = &[
+        ("f_bool", ColumnDataType::Boolean, SemanticType::Field),
+        ("f_i8", ColumnDataType::Int8, SemanticType::Field),
+        ("f_i16", ColumnDataType::Int16, SemanticType::Field),
+        ("f_i32", ColumnDataType::Int32, SemanticType::Field),
+        ("f_i64", ColumnDataType::Int64, SemanticType::Field),
+        ("f_u8", ColumnDataType::Uint8, SemanticType::Field),
+        ("f_u16", ColumnDataType::Uint16, SemanticType::Field),
+        ("f_u32", ColumnDataType::Uint32, SemanticType::Field),
+        ("f_u64", ColumnDataType::Uint64, SemanticType::Field),
+        ("f_f32", ColumnDataType::Float32, SemanticType::Field),
+        ("f_f64", ColumnDataType::Float64, SemanticType::Field),
+        ("f_string", ColumnDataType::String, SemanticType::Tag),
+        ("f_date", ColumnDataType::Date, SemanticType::Field),
+        ("f_datetime", ColumnDataType::Datetime, SemanticType::Field),
+        (
+            "f_ts_s",
+            ColumnDataType::TimestampSecond,
+            SemanticType::Timestamp,
+        ),
+        (
+            "f_ts_ms",
+            ColumnDataType::TimestampMillisecond,
+            SemanticType::Field,
+        ),
+        (
+            "f_ts_us",
+            ColumnDataType::TimestampMicrosecond,
+            SemanticType::Field,
+        ),
+        (
+            "f_ts_ns",
+            ColumnDataType::TimestampNanosecond,
+            SemanticType::Field,
+        ),
+        ("f_t_s", ColumnDataType::TimeSecond, SemanticType::Field),
+        (
+            "f_t_ms",
+            ColumnDataType::TimeMillisecond,
+            SemanticType::Field,
+        ),
+        (
+            "f_t_us",
+            ColumnDataType::TimeMicrosecond,
+            SemanticType::Field,
+        ),
+        (
+            "f_t_ns",
+            ColumnDataType::TimeNanosecond,
+            SemanticType::Field,
+        ),
+        ("f_json", ColumnDataType::Json, SemanticType::Field),
+    ];
+
+    assert_eq!(schema.len(), expected.len());
+    for (col, (name, dt, st)) in schema.iter().zip(expected.iter()) {
+        assert_eq!(col.column_name, *name);
+        assert_eq!(col.datatype, *dt as i32, "mismatch for {name}");
+        assert_eq!(col.semantic_type, *st as i32, "mismatch for {name}");
+    }
+    assert_eq!(
+        schema.last().unwrap().datatype_extension,
+        Some(ColumnDataTypeExtension {
+            type_ext: Some(TypeExt::JsonType(JsonTypeExtension::JsonBinary as i32))
+        })
+    );
+}

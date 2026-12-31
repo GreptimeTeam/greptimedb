@@ -890,6 +890,9 @@ impl FloatHistogram {
         other: &Self,
         mut c: Option<&mut Self>,
     ) -> Result<(f64, f64)> {
+        if self.zero_threshold.is_nan() || other.zero_threshold.is_nan() {
+            return Err(invalid_zero_threshold());
+        }
         let mut other_zero_count = other.zero_count;
         let mut other_zero_threshold = other.zero_threshold;
         let mut other_c_zero_count = 0.0;
@@ -1072,9 +1075,16 @@ fn incompatible_schema() -> DataFusionError {
     )
 }
 
+fn invalid_zero_threshold() -> DataFusionError {
+    DataFusionError::Execution("exponential native histogram zero_threshold must not be NaN".into())
+}
+
 fn check_schemas(a: &FloatHistogram, b: &FloatHistogram) -> Result<()> {
     if a.uses_custom_buckets() != b.uses_custom_buckets() {
         return Err(incompatible_schema());
+    }
+    if !a.uses_custom_buckets() && (a.zero_threshold.is_nan() || b.zero_threshold.is_nan()) {
+        return Err(invalid_zero_threshold());
     }
     Ok(())
 }

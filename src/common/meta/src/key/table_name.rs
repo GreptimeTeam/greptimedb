@@ -226,6 +226,14 @@ impl TableNameManager {
         &self,
         keys: Vec<TableNameKey<'_>>,
     ) -> Result<Vec<Option<TableNameValue>>> {
+        self.batch_get_results(keys).await?.collect()
+    }
+
+    /// Preserves key order and isolates malformed records from other lookups.
+    pub(crate) async fn batch_get_results(
+        &self,
+        keys: Vec<TableNameKey<'_>>,
+    ) -> Result<impl Iterator<Item = Result<Option<TableNameValue>>> + use<>> {
         let raw_keys = keys
             .into_iter()
             .map(|key| key.to_bytes())
@@ -237,14 +245,11 @@ impl TableNameManager {
             .into_iter()
             .map(|kv| (kv.key, kv.value))
             .collect::<HashMap<_, _>>();
-        let mut array = vec![None; raw_keys.len()];
-        for (i, key) in raw_keys.into_iter().enumerate() {
-            let v = kvs.get(&key);
-            array[i] = v
+        Ok(raw_keys.into_iter().map(move |key| {
+            kvs.get(&key)
                 .map(|v| TableNameValue::try_from_raw_value(v))
-                .transpose()?;
-        }
-        Ok(array)
+                .transpose()
+        }))
     }
 
     pub async fn exists(&self, key: TableNameKey<'_>) -> Result<bool> {

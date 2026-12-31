@@ -15,11 +15,10 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use snafu::ensure;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 use crate::error::{
-    MemoryAcquireTimeoutSnafu, MemoryLimitExceededSnafu, MemorySemaphoreClosedSnafu, Result,
+    Error, MemoryAcquireTimeoutSnafu, MemoryLimitExceededSnafu, MemorySemaphoreClosedSnafu, Result,
 };
 use crate::granularity::PermitGranularity;
 use crate::guard::MemoryGuard;
@@ -29,7 +28,7 @@ use crate::policy::OnExhaustedPolicy;
 pub trait MemoryMetrics: Clone + Send + Sync + 'static {
     fn set_limit(&self, bytes: i64);
     fn set_in_use(&self, bytes: i64);
-    /// Record that immediate memory acquisition failed due to exhausted quota.
+    /// Record that a memory acquisition was rejected, either immediately or after waiting.
     fn inc_exhausted(&self, reason: &str);
 }
 
@@ -40,8 +39,10 @@ pub struct MemoryManager<M: MemoryMetrics> {
 }
 
 impl<M: MemoryMetrics + Default> Default for MemoryManager<M> {
+    /// Creates an unlimited manager without publishing its limit, so that a placeholder
+    /// does not overwrite the limit reported by a configured manager sharing the metrics.
     fn default() -> Self {
-        Self::new(0, M::default())
+        Self::unlimited(M::default())
     }
 }
 
@@ -78,12 +79,7 @@ impl<M: MemoryMetrics> MemoryManager<M> {
     pub fn with_granularity(limit_bytes: u64, granularity: PermitGranularity, metrics: M) -> Self {
         if limit_bytes == 0 {
             metrics.set_limit(0);
-            return Self {
-                quota: MemoryQuotaState::Unlimited(UnlimitedMemoryQuota {
-                    current_bytes: Arc::new(AtomicU64::new(0)),
-                    metrics,
-                }),
-            };
+            return Self::unlimited(metrics);
         }
 
         let limit_permits = granularity.bytes_to_permits(limit_bytes);
@@ -96,6 +92,15 @@ impl<M: MemoryMetrics> MemoryManager<M> {
                 released: Arc::default(),
                 limit_permits,
                 granularity,
+                metrics,
+            }),
+        }
+    }
+
+    fn unlimited(metrics: M) -> Self {
+        Self {
+            quota: MemoryQuotaState::Unlimited(UnlimitedMemoryQuota {
+                current_bytes: Arc::new(AtomicU64::new(0)),
                 metrics,
             }),
         }
@@ -140,13 +145,9 @@ impl<M: MemoryMetrics> MemoryManager<M> {
             MemoryQuotaState::Limited(quota) => {
                 let permits = quota.bytes_to_permits(bytes);
 
-                ensure!(
-                    permits <= quota.limit_permits,
-                    MemoryLimitExceededSnafu {
-                        requested_bytes: bytes,
-                        limit_bytes: self.limit_bytes()
-                    }
-                );
+                if permits > quota.limit_permits {
+                    return Err(quota.reject_over_limit(bytes));
+                }
 
                 let permit = quota.acquire_permits(permits).await?;
                 quota.update_in_use_metric();
@@ -199,13 +200,9 @@ impl<M: MemoryMetrics> MemoryManager<M> {
         else {
             return self.acquire_with_policy(bytes, policy).await;
         };
-        ensure!(
-            bytes <= self.limit_bytes(),
-            MemoryLimitExceededSnafu {
-                requested_bytes: bytes,
-                limit_bytes: self.limit_bytes()
-            }
-        );
+        if bytes > self.limit_bytes() {
+            return Err(quota.reject_over_limit(bytes));
+        }
         if let Some(guard) = self.probe(bytes) {
             return Ok(guard);
         }
@@ -223,6 +220,7 @@ impl<M: MemoryMetrics> MemoryManager<M> {
         })
         .await
         .map_err(|_| {
+            quota.metrics.inc_exhausted("acquire_timeout");
             MemoryAcquireTimeoutSnafu {
                 requested_bytes: bytes,
                 waited: timeout,
@@ -251,7 +249,10 @@ impl<M: MemoryMetrics> MemoryManager<M> {
                     Ok(Ok(guard)) => Ok(guard),
                     Ok(Err(e)) => Err(e),
                     Err(_elapsed) => {
-                        // Timeout elapsed while waiting
+                        // Timeout elapsed while waiting. Unlimited quotas never wait.
+                        if let MemoryQuotaState::Limited(quota) = &self.quota {
+                            quota.metrics.inc_exhausted("acquire_timeout");
+                        }
                         MemoryAcquireTimeoutSnafu {
                             requested_bytes: bytes,
                             waited: timeout,
@@ -294,6 +295,16 @@ impl<M: MemoryMetrics> MemoryQuota<M> {
     pub(crate) fn update_in_use_metric(&self) {
         let bytes = self.permits_to_bytes(self.used_permits());
         self.metrics.set_in_use(bytes as i64);
+    }
+
+    /// Records the rejection of a request that can never fit in the limit and returns its error.
+    pub(crate) fn reject_over_limit(&self, requested_bytes: u64) -> Error {
+        self.metrics.inc_exhausted("limit_exceeded");
+        MemoryLimitExceededSnafu {
+            requested_bytes,
+            limit_bytes: self.permits_to_bytes(self.limit_permits),
+        }
+        .build()
     }
 
     pub(crate) async fn acquire_permits(&self, permits: u32) -> Result<OwnedSemaphorePermit> {

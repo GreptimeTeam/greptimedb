@@ -12,10 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::future::Future;
 use std::hash::Hash;
+use std::time::Duration;
 
 use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
+use tokio::sync::broadcast;
 use tokio::sync::mpsc::{self, Receiver, Sender};
 
 /// Registers worker senders by key, without owning workers or their execution.
@@ -92,6 +95,79 @@ impl<K: Eq + Hash, T> WorkerRegistry<K, T> {
         }
     }
 
+    /// Enqueues an item, retrying with the original payload if a worker retires.
+    /// The callback starts the worker synchronously so cancellation cannot strand its receiver.
+    ///
+    /// # Panics
+    ///
+    /// Panics when creating or replacing a worker if `capacity` is zero or exceeds
+    /// [`tokio::sync::Semaphore::MAX_PERMITS`].
+    pub async fn submit(
+        &self,
+        key: &K,
+        capacity: usize,
+        mut item: T,
+        mut start: impl FnMut(Sender<T>, Receiver<T>),
+    ) where
+        K: Clone,
+    {
+        loop {
+            let (tx, rx) = self.get_or_create(key.clone(), capacity).await;
+            if let Some(rx) = rx {
+                start(tx.clone(), rx);
+            }
+            match tx.send(item).await {
+                Ok(()) => return,
+                Err(err) => item = err.0,
+            }
+        }
+    }
+
+    /// Executes one batch at a time, taking up to the channel capacity without
+    /// waiting for more items. Submissions during execution form the next batch.
+    ///
+    /// Signal shutdown after stopping submissions. A signal or a closed
+    /// shutdown channel closes admission and drains accepted sends, including
+    /// outstanding permits, without interrupting an executing batch.
+    ///
+    /// On idle expiry, reserving the whole channel excludes both queued items
+    /// and outstanding send permits. Close it while holding the reservation so
+    /// a replacement can never execute alongside a draining worker.
+    pub async fn run_serial_worker<F, Fut>(
+        &self,
+        key: K,
+        tx: Sender<T>,
+        mut rx: Receiver<T>,
+        idle_timeout: Duration,
+        mut shutdown: broadcast::Receiver<()>,
+        mut execute: F,
+    ) where
+        F: FnMut(Vec<T>) -> Fut,
+        Fut: Future<Output = ()>,
+    {
+        let capacity = tx.max_capacity();
+        loop {
+            let mut batch = Vec::new();
+            tokio::select! {
+                biased;
+                _ = shutdown.recv(), if !rx.is_closed() => rx.close(),
+                count = rx.recv_many(&mut batch, capacity) => {
+                    if count == 0 {
+                        break;
+                    }
+                    execute(batch).await;
+                }
+                _ = tokio::time::sleep(idle_timeout), if !rx.is_closed() => {
+                    if let Ok(_reservation) = tx.try_reserve_many(capacity) {
+                        rx.close();
+                        break;
+                    }
+                }
+            }
+        }
+        self.remove_if_same(&key, &tx).await;
+    }
+
     /// Removes the key only if it still points to this worker's channel.
     pub async fn remove_if_same(&self, key: &K, tx: &Sender<T>) -> bool {
         self.workers
@@ -113,10 +189,28 @@ impl<K: Eq + Hash, T> WorkerRegistry<K, T> {
 mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
-    use tokio::sync::{Barrier, mpsc};
+    use tokio::sync::{Barrier, broadcast, mpsc};
 
     use crate::worker_registry::WorkerRegistry;
+
+    #[tokio::test]
+    async fn test_submit_retries_after_blocked_send_loses_receiver() {
+        let workers = WorkerRegistry::new();
+        let (old, receiver) = workers.get_or_create(1, 1).await;
+        old.send(1).await.unwrap();
+        let mut replacement = None;
+        {
+            let send = workers.submit(&1, 1, 2, |_, rx| replacement = Some(rx));
+            tokio::pin!(send);
+            assert!(futures::poll!(&mut send).is_pending());
+            drop(receiver);
+            send.await;
+        }
+        assert_eq!(replacement.unwrap().recv().await, Some(2));
+        assert!(!workers.remove_if_same(&1, &old).await);
+    }
 
     #[tokio::test]
     async fn test_live_lookup_uses_read_lock() {
@@ -261,5 +355,96 @@ mod tests {
         assert!(first.0.same_channel(&second.0));
         assert_ne!(first.1.is_some(), second.1.is_some());
         assert_eq!(1, registry.len().await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_send_at_idle_deadline_keeps_worker_registered() {
+        let registry = WorkerRegistry::new();
+        let (tx, rx) = registry.get_or_create(1, 2).await;
+        let (_shutdown, shutdown_rx) = broadcast::channel(1);
+        let idle = Duration::from_secs(1);
+        let (observed, mut batches) = mpsc::unbounded_channel();
+        let worker =
+            registry.run_serial_worker(1, tx.clone(), rx.unwrap(), idle, shutdown_rx, |items| {
+                observed.send(items).unwrap();
+                std::future::ready(())
+            });
+        tokio::pin!(worker);
+        assert!(futures::poll!(&mut worker).is_pending());
+        tokio::time::advance(idle).await;
+        tx.try_send(1).unwrap();
+        tx.try_send(2).unwrap();
+        assert!(futures::poll!(&mut worker).is_pending());
+        assert_eq!(batches.try_recv().unwrap(), vec![1, 2]);
+        assert!(registry.get(&1).await.unwrap().same_channel(&tx));
+        worker.await;
+        assert!(registry.is_empty().await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_serial_worker_preserves_reserved_send_and_retires() {
+        let registry = WorkerRegistry::new();
+        let (tx, rx) = registry.get_or_create(1, 3).await;
+        let permit = tx.clone().reserve_owned().await.unwrap();
+        tx.send(1).await.unwrap();
+        tx.send(2).await.unwrap();
+        let mut batches = vec![];
+        let idle = Duration::from_secs(1);
+        {
+            let (_shutdown, shutdown_rx) = broadcast::channel(1);
+            let worker = registry.run_serial_worker(
+                1,
+                tx.clone(),
+                rx.unwrap(),
+                idle,
+                shutdown_rx,
+                |items| {
+                    batches.push(items);
+                    std::future::ready(())
+                },
+            );
+            tokio::pin!(worker);
+            assert!(futures::poll!(&mut worker).is_pending());
+            tokio::time::advance(idle).await;
+            assert!(futures::poll!(&mut worker).is_pending());
+            assert!(!tx.is_closed());
+            permit.send(3);
+            worker.await;
+        }
+        assert_eq!(vec![vec![1, 2], vec![3]], batches);
+        assert!(tx.is_closed());
+        assert!(registry.is_empty().await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_serial_worker_shutdown_drains_reserved_send() {
+        let registry = WorkerRegistry::new();
+        let (tx, rx) = registry.get_or_create(1, 3).await;
+        let permit = tx.clone().reserve_owned().await.unwrap();
+        tx.send(1).await.unwrap();
+        let (shutdown, shutdown_rx) = broadcast::channel(1);
+        let mut delivered = Vec::new();
+        let idle = Duration::from_secs(60);
+        {
+            let worker = registry.run_serial_worker(
+                1,
+                tx.clone(),
+                rx.unwrap(),
+                idle,
+                shutdown_rx,
+                |batch| {
+                    delivered.extend(batch);
+                    std::future::ready(())
+                },
+            );
+            tokio::pin!(worker);
+            shutdown.send(()).unwrap();
+            assert!(futures::poll!(&mut worker).is_pending());
+            assert!(tx.is_closed());
+            permit.send(2);
+            assert!(futures::poll!(&mut worker).is_ready());
+        }
+        assert_eq!(vec![1, 2], delivered);
+        assert!(registry.is_empty().await);
     }
 }

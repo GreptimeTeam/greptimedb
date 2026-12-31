@@ -172,90 +172,136 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_coerce_int64_to_float64() {
-        let result = coerce_value_data(
-            &Some(ValueData::I64Value(42)),
-            ColumnDataType::Float64,
-            ColumnDataType::Int64,
-        );
-        assert_eq!(result, Ok(Some(ValueData::F64Value(42.0))));
-    }
+    fn test_coerce_value_data() {
+        use {ColumnDataType as C, TraceCoerceError as E, ValueData as V};
 
-    #[test]
-    fn test_coerce_string_to_int64() {
-        let result = coerce_value_data(
-            &Some(ValueData::StringValue("123".to_string())),
-            ColumnDataType::Int64,
-            ColumnDataType::String,
-        );
-        assert_eq!(result, Ok(Some(ValueData::I64Value(123))));
-    }
-
-    #[test]
-    fn test_coerce_int64_to_string() {
-        let result = coerce_value_data(
-            &Some(ValueData::I64Value(123)),
-            ColumnDataType::String,
-            ColumnDataType::Int64,
-        );
-        assert_eq!(result, Ok(Some(ValueData::StringValue("123".to_string()))));
-    }
-
-    #[test]
-    fn test_coerce_string_to_float64() {
-        let result = coerce_value_data(
-            &Some(ValueData::StringValue("1.5".to_string())),
-            ColumnDataType::Float64,
-            ColumnDataType::String,
-        );
-        assert_eq!(result, Ok(Some(ValueData::F64Value(1.5))));
-    }
-
-    #[test]
-    fn test_coerce_float64_to_string() {
-        let result = coerce_value_data(
-            &Some(ValueData::F64Value(1.5)),
-            ColumnDataType::String,
-            ColumnDataType::Float64,
-        );
-        assert_eq!(result, Ok(Some(ValueData::StringValue("1.5".to_string()))));
-    }
-
-    #[test]
-    fn test_coerce_string_to_boolean() {
-        let result = coerce_value_data(
-            &Some(ValueData::StringValue("true".to_string())),
-            ColumnDataType::Boolean,
-            ColumnDataType::String,
-        );
-        assert_eq!(result, Ok(Some(ValueData::BoolValue(true))));
-
-        let result = coerce_value_data(
-            &Some(ValueData::StringValue("false".to_string())),
-            ColumnDataType::Boolean,
-            ColumnDataType::String,
-        );
-        assert_eq!(result, Ok(Some(ValueData::BoolValue(false))));
-    }
-
-    #[test]
-    fn test_coerce_boolean_to_string() {
-        let result = coerce_value_data(
-            &Some(ValueData::BoolValue(true)),
-            ColumnDataType::String,
-            ColumnDataType::Boolean,
-        );
-        assert_eq!(result, Ok(Some(ValueData::StringValue("true".to_string()))));
-    }
-
-    #[test]
-    fn test_coerce_unparsable_string() {
-        let result = coerce_value_data(
-            &Some(ValueData::StringValue("not_a_number".to_string())),
-            ColumnDataType::Int64,
-            ColumnDataType::String,
-        );
-        assert_eq!(result, Err(TraceCoerceError::Unsupported));
+        let str_value = |s: &str| Some(V::StringValue(s.to_string()));
+        // (request type, target type, value, coerced value, is_supported_trace_coercion)
+        let cases = [
+            (
+                C::Int64,
+                C::Float64,
+                Some(V::I64Value(42)),
+                Ok(Some(V::F64Value(42.0))),
+                true,
+            ),
+            (
+                C::String,
+                C::Int64,
+                str_value("123"),
+                Ok(Some(V::I64Value(123))),
+                true,
+            ),
+            (
+                C::Int64,
+                C::String,
+                Some(V::I64Value(123)),
+                Ok(str_value("123")),
+                true,
+            ),
+            (
+                C::String,
+                C::Float64,
+                str_value("1.5"),
+                Ok(Some(V::F64Value(1.5))),
+                true,
+            ),
+            (
+                C::Float64,
+                C::String,
+                Some(V::F64Value(1.5)),
+                Ok(str_value("1.5")),
+                true,
+            ),
+            (
+                C::String,
+                C::Boolean,
+                str_value("true"),
+                Ok(Some(V::BoolValue(true))),
+                true,
+            ),
+            (
+                C::String,
+                C::Boolean,
+                str_value("false"),
+                Ok(Some(V::BoolValue(false))),
+                true,
+            ),
+            (
+                C::Boolean,
+                C::String,
+                Some(V::BoolValue(true)),
+                Ok(str_value("true")),
+                true,
+            ),
+            (
+                C::String,
+                C::Int64,
+                str_value("not_a_number"),
+                Err(E::Unsupported),
+                true,
+            ),
+            (
+                C::Float64,
+                C::Int64,
+                Some(V::F64Value(1.5)),
+                Err(E::Unsupported),
+                false,
+            ),
+            (
+                C::Binary,
+                C::Json,
+                Some(V::BinaryValue(vec![1])),
+                Err(E::Unsupported),
+                false,
+            ),
+            // Non-negative durations coerce losslessly into an existing UInt64
+            // column, so built-in fields moving to signed keep accepting writes.
+            (
+                C::Int64,
+                C::Uint64,
+                Some(V::I64Value(123)),
+                Ok(Some(V::U64Value(123))),
+                true,
+            ),
+            // Negative values must not wrap into the unsigned column.
+            (
+                C::Int64,
+                C::Uint64,
+                Some(V::I64Value(-1)),
+                Err(E::Unsupported),
+                true,
+            ),
+            (
+                C::Int32,
+                C::Uint32,
+                Some(V::I32Value(7)),
+                Ok(Some(V::U32Value(7))),
+                true,
+            ),
+            // Only the signed -> unsigned direction the no-ALTER transition needs;
+            // the reverse would be lossy above the signed range.
+            (
+                C::Uint64,
+                C::Int64,
+                Some(V::U64Value(9)),
+                Err(E::Unsupported),
+                false,
+            ),
+            (C::Int64, C::Float64, None, Ok(None), true),
+        ];
+        for (request_type, target, value, expected, supported) in cases {
+            assert_eq!(
+                coerce_value_data(&value, target, request_type),
+                expected,
+                "{request_type:?} -> {target:?}: {value:?}"
+            );
+            assert_eq!(
+                is_supported_trace_coercion(request_type, target),
+                supported,
+                "{request_type:?} -> {target:?}"
+            );
+        }
     }
 
     #[test]
@@ -274,121 +320,6 @@ mod tests {
                 assert_eq!(result, Ok(None), "{s:?} to {target:?}");
             }
         }
-    }
-
-    #[test]
-    fn test_coerce_float64_to_int64_not_supported() {
-        let result = coerce_value_data(
-            &Some(ValueData::F64Value(1.5)),
-            ColumnDataType::Int64,
-            ColumnDataType::Float64,
-        );
-        assert_eq!(result, Err(TraceCoerceError::Unsupported));
-    }
-
-    #[test]
-    fn test_coerce_int64_to_uint64() {
-        // Non-negative durations coerce losslessly into an existing UInt64
-        // column, so built-in fields moving to signed keep accepting writes.
-        let result = coerce_value_data(
-            &Some(ValueData::I64Value(123)),
-            ColumnDataType::Uint64,
-            ColumnDataType::Int64,
-        );
-        assert_eq!(result, Ok(Some(ValueData::U64Value(123))));
-    }
-
-    #[test]
-    fn test_coerce_negative_int64_to_uint64_rejected() {
-        // Negative values must not wrap into the unsigned column: the
-        // signed -> unsigned coercion is only lossless for non-negative
-        // inputs, so anything else is rejected instead of silently wrapping
-        // to a huge number.
-        let result = coerce_value_data(
-            &Some(ValueData::I64Value(-1)),
-            ColumnDataType::Uint64,
-            ColumnDataType::Int64,
-        );
-        assert_eq!(result, Err(TraceCoerceError::Unsupported));
-    }
-
-    #[test]
-    fn test_coerce_int32_to_uint32() {
-        let result = coerce_value_data(
-            &Some(ValueData::I32Value(7)),
-            ColumnDataType::Uint32,
-            ColumnDataType::Int32,
-        );
-        assert_eq!(result, Ok(Some(ValueData::U32Value(7))));
-    }
-
-    #[test]
-    fn test_coerce_uint_to_int_not_supported() {
-        // Only the signed -> unsigned direction is supported (the direction
-        // the no-ALTER transition needs); the reverse would be lossy for
-        // values above the signed range and is intentionally rejected.
-        let result = coerce_value_data(
-            &Some(ValueData::U64Value(9)),
-            ColumnDataType::Int64,
-            ColumnDataType::Uint64,
-        );
-        assert_eq!(result, Err(TraceCoerceError::Unsupported));
-    }
-
-    #[test]
-    fn test_coerce_none_value() {
-        let result = coerce_value_data(&None, ColumnDataType::Float64, ColumnDataType::Int64);
-        assert_eq!(result, Ok(None));
-    }
-
-    #[test]
-    fn test_is_supported_trace_coercion() {
-        assert!(is_supported_trace_coercion(
-            ColumnDataType::Int64,
-            ColumnDataType::Float64
-        ));
-        assert!(is_supported_trace_coercion(
-            ColumnDataType::Int64,
-            ColumnDataType::String
-        ));
-        assert!(is_supported_trace_coercion(
-            ColumnDataType::Float64,
-            ColumnDataType::String
-        ));
-        assert!(is_supported_trace_coercion(
-            ColumnDataType::Boolean,
-            ColumnDataType::String
-        ));
-        assert!(is_supported_trace_coercion(
-            ColumnDataType::String,
-            ColumnDataType::Int64
-        ));
-        assert!(is_supported_trace_coercion(
-            ColumnDataType::String,
-            ColumnDataType::Float64
-        ));
-        assert!(is_supported_trace_coercion(
-            ColumnDataType::String,
-            ColumnDataType::Boolean
-        ));
-        assert!(!is_supported_trace_coercion(
-            ColumnDataType::Binary,
-            ColumnDataType::Json
-        ));
-        // Signed -> unsigned casts are supported (built-in no-ALTER transition).
-        assert!(is_supported_trace_coercion(
-            ColumnDataType::Int64,
-            ColumnDataType::Uint64
-        ));
-        assert!(is_supported_trace_coercion(
-            ColumnDataType::Int32,
-            ColumnDataType::Uint32
-        ));
-        // The reverse direction is intentionally not supported (lossy).
-        assert!(!is_supported_trace_coercion(
-            ColumnDataType::Uint64,
-            ColumnDataType::Int64
-        ));
     }
 
     #[test]
