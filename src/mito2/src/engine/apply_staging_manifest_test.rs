@@ -74,13 +74,14 @@ async fn test_apply_staging_manifest_preserves_metadata_aggr_evidence(
     #[case] existing_index: bool,
 ) {
     let mut env = TestEnv::new().await;
-    let engine = env
-        .create_engine(MitoConfig {
-            experimental_metadata_aggr: true,
-            schedule_compaction_after_edit: false,
-            ..Default::default()
-        })
-        .await;
+    let mut config = MitoConfig {
+        experimental_metadata_aggr: true,
+        schedule_compaction_after_edit: false,
+        ..Default::default()
+    };
+    // The test inspects the flushed index metadata immediately.
+    config.index.build_mode = crate::config::IndexBuildMode::Sync;
+    let engine = env.create_engine(config).await;
     let source = RegionId::new(1, 1);
     let target = RegionId::new(1, 2);
     let source_expr = col("field_0").lt(Value::from(10.0));

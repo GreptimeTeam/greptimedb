@@ -116,12 +116,13 @@ async fn test_reimport_of_copied_file_id_replaces_the_copy_handle() {
     use crate::test_util::{build_rows_for_key, flush_region};
 
     let mut env = TestEnv::with_prefix("copy-region-reimport").await;
-    let engine = env
-        .create_engine(MitoConfig {
-            schedule_compaction_after_edit: false,
-            ..Default::default()
-        })
-        .await;
+    let mut config = MitoConfig {
+        schedule_compaction_after_edit: false,
+        ..Default::default()
+    };
+    // The test copies the index the flush produced.
+    config.index.build_mode = crate::config::IndexBuildMode::Sync;
+    let engine = env.create_engine(config).await;
     let source_id = RegionId::new(1, 1);
     let target_id = RegionId::new(1, 2);
     let request = CreateRequestBuilder::new()
@@ -245,12 +246,13 @@ async fn test_engine_copy_region_from() {
 
 async fn test_engine_copy_region_from_with_format(flat_format: bool, with_index: bool) {
     let mut env = TestEnv::with_prefix("copy-region-from").await;
-    let engine = env
-        .create_engine(MitoConfig {
-            default_flat_format: flat_format,
-            ..Default::default()
-        })
-        .await;
+    let mut config = MitoConfig {
+        default_flat_format: flat_format,
+        ..Default::default()
+    };
+    // The test checks the index files the flush produced are copied.
+    config.index.build_mode = crate::config::IndexBuildMode::Sync;
+    let engine = env.create_engine(config).await;
     // Creates a source region and adds some data
     let source_region_id = RegionId::new(1, 1);
     let mut request = CreateRequestBuilder::new().build();
@@ -360,12 +362,13 @@ async fn test_engine_copy_region_failure_with_format(flat_format: bool) {
         .build()
         .unwrap();
     let mut env = TestEnv::new().await.with_mock_layer(mock_layer);
-    let engine = env
-        .create_engine(MitoConfig {
-            default_flat_format: flat_format,
-            ..Default::default()
-        })
-        .await;
+    let mut config = MitoConfig {
+        default_flat_format: flat_format,
+        ..Default::default()
+    };
+    // The test checks the index files the flush produced exist before copying.
+    config.index.build_mode = crate::config::IndexBuildMode::Sync;
+    let engine = env.create_engine(config).await;
     // Creates a source region and adds some data
     let source_region_id = RegionId::new(1, 1);
     let mut request = CreateRequestBuilder::new().build();

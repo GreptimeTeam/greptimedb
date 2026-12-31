@@ -831,10 +831,12 @@ staging_size = "2GB"
 staging_ttl = "7d"
 
 ## When to build indexes for new SST files.
+## - `auto` (default): build indexes asynchronously for normal flushes. Build them synchronously
+##   during compaction and when flushing to close, downgrade, or enter staging for repartition.
 ## - `sync`: build indexes while writing SST files during flush and compaction.
-## - `async`: build indexes in the background after the SST files are written. Queries read
-##   these files without indexes until the build finishes.
-build_mode = "sync"
+## - `async`: build indexes asynchronously for both flush and compaction.
+## Queries can read an SST before its asynchronous indexes are available.
+build_mode = "auto"
 
 ## Cache size for inverted index metadata.
 metadata_cache_size = "64MiB"

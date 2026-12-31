@@ -567,6 +567,22 @@ mod tests {
     }
 
     #[test]
+    fn test_default_index_build_mode() {
+        assert_eq!(IndexBuildMode::default(), IndexBuildMode::Auto);
+        let config: MitoConfig = toml::from_str("").unwrap();
+        assert_eq!(config.index.build_mode, IndexBuildMode::Auto);
+        for (value, expected) in [
+            ("sync", IndexBuildMode::Sync),
+            ("async", IndexBuildMode::Async),
+            ("auto", IndexBuildMode::Auto),
+        ] {
+            let config: MitoConfig =
+                toml::from_str(&format!("index = {{ build_mode = '{value}' }}")).unwrap();
+            assert_eq!(expected, config.index.build_mode, "{value}");
+        }
+    }
+
+    #[test]
     fn test_adjust_sst_metadata_and_prefilter_cache_caps_independently() {
         let mut config = MitoConfig::default();
 
@@ -687,11 +703,26 @@ mod tests {
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum IndexBuildMode {
-    /// Build index synchronously.
+    /// Stream a flush's batches to asynchronous index builders and build
+    /// compaction indexes synchronously. This is the default.
     #[default]
+    Auto,
+    /// Build index synchronously.
     Sync,
     /// Build index asynchronously.
     Async,
+}
+
+impl IndexBuildMode {
+    /// Whether a compaction builds its indexes in the background after writing.
+    pub(crate) fn builds_compaction_async(&self) -> bool {
+        matches!(self, Self::Async)
+    }
+
+    /// Whether the mode can leave new SSTs without indexes for a background build.
+    pub(crate) fn builds_index_async(&self) -> bool {
+        matches!(self, Self::Auto | Self::Async)
+    }
 }
 
 #[serde_as]

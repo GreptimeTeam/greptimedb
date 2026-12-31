@@ -80,7 +80,7 @@ mod tests {
     use futures_util::TryStreamExt;
     use itertools::Itertools as _;
     use log_store::ObjectStoreLogStore;
-    use mito2::config::MitoConfig;
+    use mito2::config::{IndexBuildMode, MitoConfig};
     use mito2::test_util::TestEnv as MitoTestEnv;
     use object_store::ObjectStore;
     use object_store::services::Memory;
@@ -94,7 +94,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_list_ssts_after_write_and_flush_metric() {
-        let env = TestEnv::new().await;
+        // The manifest snapshot includes every index path immediately after flush.
+        let mut config = MitoConfig::default();
+        config.index.build_mode = IndexBuildMode::Sync;
+        let env = TestEnv::with_mito_config("", config, Default::default()).await;
         let engine = env.metric();
 
         let phy_to_logi = vec![

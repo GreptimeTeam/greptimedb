@@ -1396,12 +1396,13 @@ async fn test_reimport_of_own_l0_meta_keeps_the_visible_proof() {
     use crate::test_util::{build_rows_for_key, flush_region, reopen_region};
 
     let mut env = TestEnv::new().await;
-    let engine = env
-        .create_engine(MitoConfig {
-            schedule_compaction_after_edit: false,
-            ..Default::default()
-        })
-        .await;
+    let mut config = MitoConfig {
+        schedule_compaction_after_edit: false,
+        ..Default::default()
+    };
+    // The test checks the index metadata of the flushed file immediately.
+    config.index.build_mode = crate::config::IndexBuildMode::Sync;
+    let engine = env.create_engine(config).await;
     let region_id = RegionId::new(1, 1);
     let request = CreateRequestBuilder::new()
         .insert_option("append_mode", "true")

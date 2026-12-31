@@ -345,6 +345,8 @@ async fn encoded_flush_retry_preserves_committed_sst(
         enable_refill_cache_on_read: false,
         ..Default::default()
     };
+    // The retry injects a failure while flush writes the index (`.puffin`).
+    config.index.build_mode = crate::config::IndexBuildMode::Sync;
     let write_cache = failure_suffix == ".puffin";
     if write_cache {
         config = config.enable_write_cache(
