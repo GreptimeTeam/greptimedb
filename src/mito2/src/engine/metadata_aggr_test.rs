@@ -4352,12 +4352,13 @@ async fn test_metadata_aggr_phrase_in_mixed_files() {
     use crate::test_util::{build_rows, flush_region, put_rows, rows_schema};
 
     let mut env = TestEnv::new().await;
-    let engine = env
-        .create_engine(MitoConfig {
-            experimental_metadata_aggr: true,
-            ..Default::default()
-        })
-        .await;
+    let mut config = MitoConfig {
+        experimental_metadata_aggr: true,
+        ..Default::default()
+    };
+    // Each file must have the index settings in effect at its flush, before and after ALTER.
+    config.index.build_mode = crate::config::IndexBuildMode::Sync;
+    let engine = env.create_engine(config).await;
     let region_id = RegionId::new(1, 1);
     env.get_schema_metadata_manager()
         .register_region_table_info(
@@ -4421,8 +4422,7 @@ async fn test_metadata_aggr_phrase_in_mixed_files() {
     };
     put(0, 3).await;
     flush_region(&engine, region_id, None).await;
-    // Only the async build mode rebuilds existing files on ALTER, so with the
-    // default the file above keeps its index without positions.
+    // In sync mode ALTER leaves the first file without positions.
     engine
         .handle_request(
             region_id,

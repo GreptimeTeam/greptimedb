@@ -1265,7 +1265,7 @@ async fn test_auto_flush_without_index_plan_skips_background_build() {
 #[tokio::test]
 async fn test_index_build_type_flush() {
     let mut env = TestEnv::with_prefix("test_index_build_type_flush_").await;
-    let listener = Arc::new(IndexBuildListener::default());
+    let listener = Arc::new(GateIndexBuildListener::default());
     let engine = env
         .create_engine_with(
             async_build_mode_config(true),
@@ -1312,7 +1312,7 @@ async fn test_index_build_type_flush() {
 
     flush_region(&engine, region_id, None).await;
 
-    // When first flush is just finished, index file should not exist.
+    // Hold publication so the first scan observes the SST without its index.
     let scanner = engine
         .scanner(region_id, ScanRequest::default())
         .await
@@ -1320,6 +1320,8 @@ async fn test_index_build_type_flush() {
     assert_eq!(scanner.num_memtables(), 0);
     assert_eq!(scanner.num_files(), 1);
     assert_eq!(num_of_index_files(&engine, &scanner, region_id).await, 0);
+
+    listener.release_begin();
 
     let rows = Rows {
         schema: column_schemas.clone(),
@@ -1329,7 +1331,7 @@ async fn test_index_build_type_flush() {
 
     flush_region(&engine, region_id, None).await;
 
-    // After 2 index build task are finished, 2 index files should exist.
+    listener.release_begin();
     listener.wait_finish(2).await;
     let scanner = engine
         .scanner(region_id, ScanRequest::default())
