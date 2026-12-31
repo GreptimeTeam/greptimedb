@@ -162,8 +162,8 @@ pub(crate) struct RegionWriteCtx {
     /// The region and its Leader deadline when the write was prepared, if the write needs a
     /// lease.
     pub(crate) lease: Option<(MitoRegionRef, u64)>,
-    /// The fewest parts [Self::write_mutations] makes, if there are as many mutations.
-    min_parts: usize,
+    /// The fewest conversion tasks of [Self::write_mutations], if there are as many mutations.
+    min_tasks: usize,
 }
 
 impl RegionWriteCtx {
@@ -204,7 +204,7 @@ impl RegionWriteCtx {
             bulk_parts: vec![],
             written_bytes,
             lease: None,
-            min_parts: MIN_PARTS,
+            min_tasks: MIN_TASKS,
         }
     }
 
@@ -363,11 +363,11 @@ impl RegionWriteCtx {
         self.version = current.version;
     }
 
-    /// Gives the region its share of [MIN_PARTS]: of the `engine_bytes` of writes in flight in the
+    /// Gives the region its share of [MIN_TASKS]: of the `engine_bytes` of writes in flight in the
     /// engine, `region_bytes` are for this region. Without this call it gets all of them.
     pub(crate) fn set_load(&mut self, region_bytes: usize, engine_bytes: usize) {
-        let min_parts = (MIN_PARTS * region_bytes).div_ceil(engine_bytes.max(1));
-        self.min_parts = min_parts.clamp(1, MIN_PARTS);
+        let min_tasks = (MIN_TASKS * region_bytes).div_ceil(engine_bytes.max(1));
+        self.min_tasks = min_tasks.clamp(1, MIN_TASKS);
     }
 
     pub(crate) fn version(&self) -> &VersionRef {
@@ -607,7 +607,7 @@ impl RegionWriteCtx {
             let mut notifiers = &mut notifiers[..];
             let mut tasks = FuturesUnordered::new();
             let partitions = mutable_memtable.partitions();
-            for mutations in split_mutations(mutations, partitions, self.min_parts) {
+            for mutations in split_mutations(mutations, partitions, self.min_tasks) {
                 let (task_notifiers, rest) = notifiers.split_at_mut(mutations.len());
                 notifiers = rest;
                 let mutable = mutable_memtable.clone();
@@ -813,14 +813,14 @@ struct GroupSize {
 /// at most `i32::MAX` bytes.
 const MAX_SHARED_BYTES: usize = 1 << 30;
 
-/// The most rows of the mutations that share a part in [RegionWriteCtx::write_mutations], so that a
+/// The most rows of the mutations that share a task in [RegionWriteCtx::write_mutations], so that a
 /// region with more rows still converts them in parallel.
 const MAX_MERGED_ROWS: usize = 256;
 
-/// The target for the parts of all regions with writes in flight, so that merging the mutations of a
-/// few small requests leaves some to convert in parallel. A region keeps at least its share of the
-/// target, see [RegionWriteCtx::set_load], unless it has fewer mutations.
-const MIN_PARTS: usize = 4;
+/// The target for the conversion tasks of all regions with writes in flight, so that merging the
+/// mutations of a few small requests leaves some to convert in parallel. A region keeps at least its
+/// share of the target, see [RegionWriteCtx::set_load], unless it has fewer mutations.
+const MIN_TASKS: usize = 4;
 
 /// Groups adjacent mutations of one time partition that have fewer than [UNORDERED_PART_THRESHOLD]
 /// rows each, until a group has [UNORDERED_COMPACT_THRESHOLD] rows. These are the default row
@@ -864,19 +864,19 @@ fn group_writes(
 }
 
 /// Splits mutations among tasks by their rows. A task gets one mutation, or adjacent ones that have
-/// at most [MAX_MERGED_ROWS] rows together. At least `min_parts` tasks remain if there are as many
+/// at most [MAX_MERGED_ROWS] rows together. At least `min_tasks` tasks remain if there are as many
 /// mutations. Which mutations of a task share a part is up to [group_writes].
 fn split_mutations(
     mutations: Vec<KeyValues>,
     partitions: &TimePartitions,
-    min_parts: usize,
+    min_tasks: usize,
 ) -> impl Iterator<Item = SmallVec<[KeyValues; 1]>> {
-    let can_join = mutations.len() > min_parts && partitions.can_share_parts();
+    let can_join = mutations.len() > min_tasks && partitions.can_share_parts();
     let (mut max_joins, max_rows) = if can_join {
         let num_rows = mutations.iter().map(|kvs| kvs.num_rows()).sum::<usize>();
         // Each join leaves one task less.
-        let max_joins = mutations.len() - min_parts;
-        (max_joins, MAX_MERGED_ROWS.min(num_rows / min_parts))
+        let max_joins = mutations.len() - min_tasks;
+        (max_joins, MAX_MERGED_ROWS.min(num_rows / min_tasks))
     } else {
         (0, 0)
     };
@@ -2484,7 +2484,7 @@ mod tests {
                 let builder = Arc::new(BulkMemtableBuilder::default());
                 let region = new_region_with(builder, MergeMode::LastRow);
                 let mut ctx = new_object_wal_ctx(&region);
-                ctx.set_load(1, MIN_PARTS);
+                ctx.set_load(1, MIN_TASKS);
                 let mut waiters = vec![push_value(&mut ctx, Via::Wal, &[0], Some(1.0))];
                 for i in 0..4 {
                     // No time partition can hold the largest timestamp.
@@ -2545,7 +2545,7 @@ mod tests {
             (1, 1, &[50; 7], 7),
             (1, 1, &[50; 8], 4),
             (1, 1, &[31; 32], 4),
-            // More rows than the fewest parts can take.
+            // More rows than the fewest tasks can take.
             (1, 1, &[31; 80], 10),
             (1, 1, &[250; 32], 32),
             // One write has most of the rows.
