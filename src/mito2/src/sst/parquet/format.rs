@@ -28,6 +28,7 @@
 
 use std::borrow::Borrow;
 use std::collections::HashMap;
+use std::iter::once;
 use std::sync::Arc;
 
 use api::v1::SemanticType;
@@ -47,7 +48,7 @@ use store_api::metadata::{ColumnMetadata, RegionMetadataRef};
 use store_api::storage::{ColumnId, NestedPath, SequenceNumber};
 
 use crate::error::{NewRecordBatchSnafu, Result};
-use crate::read::read_columns::ReadColumns;
+use crate::read::read_columns::{JsonReadTarget, ReadColumns};
 use crate::sst::file::{FileMeta, FileTimeRange};
 use crate::sst::parquet::read_columns::{ParquetReadColumn, ParquetReadColumns};
 use crate::sst::to_sst_arrow_schema;
@@ -640,14 +641,28 @@ fn json_target_nested_paths(
     read_columns: &ReadColumns,
     column_id: ColumnId,
 ) -> Vec<NestedPath> {
-    let Some(target_type) = read_columns.json_target_type(column_id) else {
+    let Some(target) = read_columns.json_target_types().get(&column_id) else {
         return Vec::new();
     };
     let Some(column) = metadata.column_by_id(column_id) else {
         return Vec::new();
     };
 
-    json_nested_paths(&column.column_schema.name, target_type)
+    let root = &column.column_schema.name;
+    if let JsonReadTarget::ObjectKeys(keys) = target
+        && !keys.path.is_empty()
+    {
+        // Select the entire object, including any children in the remainder.
+        // Residual predicates can also need top-level fields outside this subtree.
+        let object = once(root).chain(&keys.path).cloned().collect();
+        let predicates = keys
+            .strings
+            .iter()
+            .map(|name| vec![root.clone(), name.clone()]);
+        return once(object).chain(predicates).collect();
+    }
+
+    json_nested_paths(root, target.source_type())
 }
 
 fn json_nested_paths(column_name: &str, json_type: &JsonNativeType) -> Vec<NestedPath> {

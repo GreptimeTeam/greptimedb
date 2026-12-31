@@ -271,8 +271,8 @@ impl JsonArray<'_> {
     /// Projects sorted object keys and optional top-level STRING predicates.
     /// An empty path selects the root. Each path segment and predicate name is
     /// literal, including any dots. Missing or non-object paths yield a null list
-    /// without masking predicates from the root. The caller must read
-    /// the complete root, including every expanded field.
+    /// without masking predicates from the root. The caller must read the
+    /// complete selected subtree, predicate fields and their fallback data.
     pub fn project_object_keys(
         &self,
         field: &Field,
