@@ -17,6 +17,7 @@ use sqlness::interceptor::{Interceptor, InterceptorFactory, InterceptorRef};
 
 pub const PROTOCOL_KEY: &str = "protocol";
 pub const POSTGRES: &str = "postgres";
+pub const POSTGRES_EXTENDED: &str = "postgres_extended";
 pub const MYSQL: &str = "mysql";
 pub const PREFIX: &str = "PROTOCOL";
 
@@ -38,7 +39,7 @@ impl InterceptorFactory for ProtocolInterceptorFactory {
     fn try_new(&self, ctx: &str) -> Result<InterceptorRef, SqlnessError> {
         let protocol = ctx.to_lowercase();
         match protocol.as_str() {
-            POSTGRES | MYSQL => Ok(Box::new(ProtocolInterceptor { protocol })),
+            POSTGRES | POSTGRES_EXTENDED | MYSQL => Ok(Box::new(ProtocolInterceptor { protocol })),
             _ => Err(SqlnessError::InvalidContext {
                 prefix: PREFIX.to_string(),
                 msg: format!("Unsupported protocol: {}", ctx),

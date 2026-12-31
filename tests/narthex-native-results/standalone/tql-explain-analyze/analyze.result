@@ -138,7 +138,7 @@ TQL ANALYZE VERBOSE (0, 10, '5s') test;
 |_|_|_Input: raw samples source=0, contiguous, REDACTED
 |_|_|_]_|
 |_|_|_CooperativeExec REDACTED
-|_|_|_SeriesScanExec: source=primary_key, fields=1, partitions=4 REDACTED
+|_|_|_SeriesScanExec: source=primary_key, fields=1, partitions=4, SeriesScan: region=REDACTED, {"partition_count":{"count":1, "mem_ranges":1, "files":0, "file_ranges":0}, "distribution":"PerSeries", "projection": ["i", "j", "k"], "filters": ["j > TimestampMillisecond(-300000, None) AND j <= TimestampMillisecond(10000, None)"], "time_range":REDACTED
 |_|_|_|
 |_|_| Total rows: 4_|
 +-+-+-+

@@ -67,7 +67,7 @@ async fn catch_up(engine: &MitoEngine, region_id: RegionId, request: RegionCatch
 async fn wait_for_catchup_end(engine: &MitoEngine, region_id: RegionId) -> MitoRegionRef {
     let region = || engine.get_region(region_id).unwrap();
     wait_until(|| {
-        !region().manifest_ctx.is_catching_up() && !engine.is_region_catching_up(region_id)
+        !region().state_control().is_catching_up() && !engine.is_region_catching_up(region_id)
     })
     .await;
     region()
@@ -112,10 +112,7 @@ async fn create_region(env: &mut TestEnv, conditional: bool) -> (MitoEngine, Vec
         (engine, schema)
     };
     let region = engine.get_region(region_id).unwrap();
-    assert_eq!(
-        conditional,
-        region.manifest_ctx.is_conditional_publication()
-    );
+    assert_eq!(conditional, region.region_ctx.is_conditional_publication());
     (engine, schema)
 }
 
@@ -190,11 +187,11 @@ async fn test_catchup_abandoned_at_the_manifest_lock(#[values(false, true)] cond
     engine
         .set_region_role(REGION_ID, RegionRole::Follower)
         .unwrap();
-    let version = region.manifest_ctx.manifest_version().await;
+    let version = region.region_ctx.manifest_version().await;
     let abandoned = AtomicBool::new(false);
-    let manager = region.manifest_ctx.manifest_manager.write().await;
+    let manager = region.region_ctx.manifest_manager.write().await;
     let commit = region
-        .manifest_ctx
+        .region_ctx
         .commit_catchup(|| abandoned.load(Ordering::Relaxed));
     tokio::pin!(commit);
     assert!(futures::poll!(&mut commit).is_pending());
@@ -203,7 +200,7 @@ async fn test_catchup_abandoned_at_the_manifest_lock(#[values(false, true)] cond
 
     let error = commit.await.err().unwrap();
     assert!(matches!(error, Error::CatchupAbandoned { .. }), "{error:?}");
-    assert_eq!(version, region.manifest_ctx.manifest_version().await);
+    assert_eq!(version, region.region_ctx.manifest_version().await);
 }
 
 /// Gives up on a catchup that the worker began and holds where it reads the manifest of `region`.
@@ -212,8 +209,8 @@ async fn give_up_before_manifest_read(
     region: &MitoRegionRef,
     request: RegionCatchupRequest,
 ) {
-    let _manager = region.manifest_ctx.manifest_manager.write().await;
-    let delayed = wait_until(|| region.manifest_ctx.is_catching_up());
+    let _manager = region.region_ctx.manifest_manager.write().await;
+    let delayed = wait_until(|| region.state_control().is_catching_up());
     give_up(engine, region.region_id, request, delayed).await;
 }
 
@@ -228,9 +225,9 @@ async fn assert_abandoned_then_retried(
     again: bool,
 ) {
     let region = engine.get_region(region_id).unwrap();
-    let version = region.manifest_ctx.manifest_version().await;
+    let version = region.region_ctx.manifest_version().await;
     // A catchup again commits through its unregistered replacement, so read the storage.
-    let stored = || async { region.manifest_ctx.latest_stored_version().await.unwrap() };
+    let stored = || async { region.region_ctx.latest_stored_version().await.unwrap() };
     assert_eq!(version, stored().await);
     let mut request = upgrade_request();
     request.source_node_id = source;
@@ -262,7 +259,7 @@ async fn assert_abandoned_then_retried(
     assert!(promoted.is_writable());
     assert_eq!(
         version + ManifestVersion::from(commits),
-        promoted.manifest_ctx.manifest_version().await
+        promoted.region_ctx.manifest_version().await
     );
     assert_eq!(3, count_rows(engine, region_id).await);
 }

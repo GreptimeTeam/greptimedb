@@ -192,6 +192,8 @@ struct CollectedParts {
 /// All parts in a bulk memtable.
 #[derive(Default)]
 struct BulkParts {
+    /// Latest tag dictionary, if extended after memtable creation.
+    narthex_metadata: Option<RegionMetadataRef>,
     /// Unordered small parts.
     unordered_part: UnorderedPart,
     /// All parts (raw and encoded).
@@ -621,7 +623,7 @@ impl Memtable for BulkMemtable {
 
         // TODO(yingwen): Filter ranges by sequence.
         let context = Arc::new(BulkIterContext::new_with_pre_filter_mode(
-            self.metadata.clone(),
+            options.metadata.unwrap_or_else(|| self.metadata.clone()),
             projection,
             predicate.predicate().cloned(),
             options.for_flush,
@@ -892,6 +894,15 @@ impl Memtable for BulkMemtable {
 
     fn fork(&self, id: MemtableId, metadata: &RegionMetadataRef) -> MemtableRef {
         self.fork_inner(id, metadata)
+    }
+
+    fn update_narthex_tags(&self, metadata: &RegionMetadataRef) {
+        debug_assert!(self.narthex_format);
+        let mut parts = self
+            .parts
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        parts.narthex_metadata = Some(metadata.clone());
     }
 
     fn compact(&self, for_flush: bool) -> Result<()> {
@@ -1565,13 +1576,17 @@ impl MemtableCompactor {
     ) -> Result<()> {
         let start = Instant::now();
 
-        let collected = {
+        // A queued task may predate an ADD. Capture the dictionary and the parts
+        // under the same lock so a new key is never encoded with old ordinals.
+        let (metadata, collected) = {
             let mut parts = bulk_parts.write().unwrap();
-            parts.collect_parts_to_merge(
+            let metadata = parts.narthex_metadata.as_ref().unwrap_or(metadata).clone();
+            let collected = parts.collect_parts_to_merge(
                 self.config.merge_threshold,
                 self.config.max_merge_groups,
                 self.config.encode_bytes_threshold,
-            )
+            );
+            (metadata, collected)
         };
 
         if collected.groups.is_empty() {
@@ -1602,7 +1617,7 @@ impl MemtableCompactor {
             .map(|group| {
                 Self::merge_parts_group(
                     group,
-                    metadata,
+                    &metadata,
                     dedup,
                     merge_mode,
                     encode_row_threshold,

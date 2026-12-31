@@ -281,6 +281,8 @@ pub type MemtableId = u32;
 /// Options for querying ranges from a memtable.
 #[derive(Clone)]
 pub struct RangesOptions {
+    /// Scan snapshot for sparse tags added after this memtable was created.
+    pub metadata: Option<RegionMetadataRef>,
     /// Whether the ranges are being queried for flush.
     pub for_flush: bool,
     /// Mode to pre-filter columns in ranges.
@@ -298,6 +300,7 @@ pub struct RangesOptions {
 impl Default for RangesOptions {
     fn default() -> Self {
         Self {
+            metadata: None,
             for_flush: false,
             pre_filter_mode: PreFilterMode::All,
             predicate: PredicateGroup::default(),
@@ -312,6 +315,7 @@ impl RangesOptions {
     /// Creates a new [RangesOptions] for flushing.
     pub fn for_flush() -> Self {
         Self {
+            metadata: None,
             for_flush: true,
             pre_filter_mode: PreFilterMode::All,
             predicate: PredicateGroup::default(),
@@ -319,6 +323,12 @@ impl RangesOptions {
             batch_size: crate::sst::parquet::DEFAULT_READ_BATCH_SIZE,
             keys_only: false,
         }
+    }
+
+    /// Use the region snapshot rather than the original memtable tag list.
+    pub(crate) fn with_metadata(mut self, metadata: &RegionMetadataRef) -> Self {
+        self.metadata = Some(metadata.clone());
+        self
     }
 
     /// Sets the pre-filter mode.
@@ -560,6 +570,9 @@ pub trait Memtable: Send + Sync + fmt::Debug {
     ///
     /// A region must freeze the memtable before invoking this method.
     fn fork(&self, id: MemtableId, metadata: &RegionMetadataRef) -> MemtableRef;
+
+    /// Publish an extended tag dictionary to Narthex background encoders.
+    fn update_narthex_tags(&self, _metadata: &RegionMetadataRef) {}
 
     /// Compacts the memtable.
     ///

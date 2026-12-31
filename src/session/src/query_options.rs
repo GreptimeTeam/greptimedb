@@ -36,6 +36,7 @@ const QUERY_OPTIONS: &[(&str, &[&str])] = &[
     // TODO(narthex-merge): drop the public alias once the native route is GA.
     ("query.experimental_native_promql", &[]),
     ("query.experimental_slice_agg_cache", &[]),
+    ("query.experimental_enable_join_scan_bounds", &[]),
     ("query.experimental_time_range_join_chunk", &[]),
 ];
 
@@ -52,7 +53,9 @@ const DATAFUSION_OPTIMIZER_OPTIONS: &[&str] = &[
 /// Returns a canonical query option alias or a supported DataFusion optimizer option name.
 pub fn canonical_query_option_name(key: &str) -> Option<String> {
     let key = key.to_ascii_lowercase();
-    if DATAFUSION_OPTIMIZER_OPTIONS.contains(&key.as_str()) {
+    if key == "datafusion.explain.show_statistics"
+        || DATAFUSION_OPTIMIZER_OPTIONS.contains(&key.as_str())
+    {
         return Some(key);
     }
     QUERY_OPTIONS
@@ -65,6 +68,19 @@ pub fn canonical_query_option_name(key: &str) -> Option<String> {
 /// order it reports them.
 pub fn reported_query_options() -> impl Iterator<Item = &'static str> {
     QUERY_OPTIONS.iter().map(|(canonical, _)| *canonical)
+}
+
+/// Returns whether a query option is consumed solely on the Frontend and must be
+/// stripped from outgoing wire [`api::v1::QueryContext::extensions`] and
+/// [`crate::context::QueryContext::remote_extensions`].
+///
+/// Rolling upgrades follow `metasrv -> datanode -> frontend`, so a Datanode is
+/// never older than the calling Frontend. These options are stripped because Flow
+/// metadata persists extensions, and an older version would reject an unknown
+/// option name after a downgrade.
+pub fn is_frontend_only_query_option(key: &str) -> bool {
+    key.eq_ignore_ascii_case("query.experimental_enable_join_scan_bounds")
+        || key.eq_ignore_ascii_case("datafusion.explain.show_statistics")
 }
 
 /// Maximum query parallelism accepted through public query-option inputs.
@@ -188,6 +204,14 @@ mod tests {
             parse_query_option(
                 "datafusion.optimizer.max_passes",
                 "7",
+                MAX_PUBLIC_PARALLELISM
+            )
+            .is_err()
+        );
+        assert!(
+            parse_query_option(
+                "datafusion.optimizer.join_reordering",
+                "false",
                 MAX_PUBLIC_PARALLELISM
             )
             .is_err()

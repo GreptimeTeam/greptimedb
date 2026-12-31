@@ -512,3 +512,170 @@ DROP TABLE zh_logs;
 
 Affected Rows: 0
 
+-- A non-CJK term next to CJK characters matches, and still fails next to
+-- other letters, with or without an index. Kana terms match as substrings.
+CREATE TABLE mt_cjk_plain (ts TIMESTAMP TIME INDEX, msg STRING);
+
+Affected Rows: 0
+
+INSERT INTO mt_cjk_plain VALUES (1, '用户José登录'), (2, '用户Josée登录'), (3, 'ユーザーJoséがログイン'), (4, 'サーバーエラー発生');
+
+Affected Rows: 4
+
+ADMIN FLUSH_TABLE('mt_cjk_plain');
+
++-----------------------------------+
+| ADMIN FLUSH_TABLE('mt_cjk_plain') |
++-----------------------------------+
+| 0                                 |
++-----------------------------------+
+
+SELECT ts FROM mt_cjk_plain WHERE matches_term(msg, 'José') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.003 |
++-------------------------+
+
+SELECT ts FROM mt_cjk_plain WHERE matches(msg, 'José') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.003 |
++-------------------------+
+
+SELECT ts FROM mt_cjk_plain WHERE msg @@ 'José' ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.003 |
++-------------------------+
+
+SELECT ts FROM mt_cjk_plain WHERE msg @@ 'エラー' ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.004 |
++-------------------------+
+
+DROP TABLE mt_cjk_plain;
+
+Affected Rows: 0
+
+CREATE TABLE mt_cjk_bloom (ts TIMESTAMP TIME INDEX, msg STRING FULLTEXT INDEX WITH (backend = 'bloom'));
+
+Affected Rows: 0
+
+INSERT INTO mt_cjk_bloom VALUES (1, '用户José登录'), (2, '用户Josée登录'), (3, 'ユーザーJoséがログイン'), (4, 'サーバーエラー発生');
+
+Affected Rows: 4
+
+ADMIN FLUSH_TABLE('mt_cjk_bloom');
+
++-----------------------------------+
+| ADMIN FLUSH_TABLE('mt_cjk_bloom') |
++-----------------------------------+
+| 0                                 |
++-----------------------------------+
+
+SELECT ts FROM mt_cjk_bloom WHERE matches_term(msg, 'José') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.003 |
++-------------------------+
+
+SELECT ts FROM mt_cjk_bloom WHERE matches(msg, 'José') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.003 |
++-------------------------+
+
+SELECT ts FROM mt_cjk_bloom WHERE msg @@ 'José' ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.003 |
++-------------------------+
+
+SELECT ts FROM mt_cjk_bloom WHERE msg @@ 'エラー' ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.004 |
++-------------------------+
+
+DROP TABLE mt_cjk_bloom;
+
+Affected Rows: 0
+
+CREATE TABLE mt_cjk_native (ts TIMESTAMP TIME INDEX, msg STRING FULLTEXT INDEX WITH (backend = 'inverted'));
+
+Affected Rows: 0
+
+INSERT INTO mt_cjk_native VALUES (1, '用户José登录'), (2, '用户Josée登录'), (3, 'ユーザーJoséがログイン'), (4, 'サーバーエラー発生');
+
+Affected Rows: 4
+
+ADMIN FLUSH_TABLE('mt_cjk_native');
+
++------------------------------------+
+| ADMIN FLUSH_TABLE('mt_cjk_native') |
++------------------------------------+
+| 0                                  |
++------------------------------------+
+
+SELECT ts FROM mt_cjk_native WHERE matches_term(msg, 'José') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.003 |
++-------------------------+
+
+SELECT ts FROM mt_cjk_native WHERE matches(msg, 'José') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.003 |
++-------------------------+
+
+SELECT ts FROM mt_cjk_native WHERE msg @@ 'José' ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.003 |
++-------------------------+
+
+SELECT ts FROM mt_cjk_native WHERE msg @@ 'エラー' ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.004 |
++-------------------------+
+
+DROP TABLE mt_cjk_native;
+
+Affected Rows: 0
+

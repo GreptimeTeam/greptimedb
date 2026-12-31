@@ -1463,7 +1463,7 @@ async fn test_narthex_compaction_after_import_keeps_row_visibility(
     let manifest = engine
         .get_region(source)
         .unwrap()
-        .manifest_ctx
+        .region_ctx
         .manifest()
         .await;
     engine
@@ -1662,7 +1662,7 @@ async fn test_compaction_unit_newest_window_starts_first_with_one_available_slot
         .await
         .unwrap();
     assert_eq!(1, gate.target_started.load(Ordering::SeqCst));
-    let manifest = region.manifest_ctx.manifest_manager.read().await.manifest();
+    let manifest = region.region_ctx.manifest_manager.read().await.manifest();
     assert!(
         newest
             .iter()
@@ -2171,7 +2171,7 @@ async fn test_compaction_unit_manifest_failure_preserves_outputs(
     assert_eq!(2, original.len());
     let region = engine.get_region(region_id).unwrap();
     let version = region
-        .manifest_ctx
+        .region_ctx
         .manifest_manager
         .read()
         .await
@@ -2232,7 +2232,7 @@ async fn test_compaction_unit_manifest_failure_preserves_outputs(
     assert_eq!(
         version,
         region
-            .manifest_ctx
+            .region_ctx
             .manifest_manager
             .read()
             .await
@@ -2299,7 +2299,7 @@ async fn test_remote_manifest_failure_fences_only_ambiguous_writes(
         .await
         .unwrap();
     let region = engine.get_region(region_id).unwrap();
-    let manifest = &region.manifest_ctx;
+    let manifest = &region.region_ctx;
     let edit = || RegionEdit {
         compaction_time_window: Some(Duration::from_secs(3600)),
         ..Default::default()
@@ -2315,7 +2315,7 @@ async fn test_remote_manifest_failure_fences_only_ambiguous_writes(
         .await
         .unwrap_err();
     assert!(stale.may_have_persisted_manifest_update());
-    assert!(!manifest.is_reload_pending());
+    assert!(!manifest.state_control.is_reload_pending());
 
     armed.store(true, Ordering::SeqCst);
     let error = manifest
@@ -2324,7 +2324,7 @@ async fn test_remote_manifest_failure_fences_only_ambiguous_writes(
         .unwrap_err();
     let ambiguous = matches!(failure, ManifestWriteFailure::AfterWrite);
     assert_eq!(ambiguous, error.may_have_persisted_manifest_update());
-    assert_eq!(ambiguous, manifest.is_reload_pending());
+    assert_eq!(ambiguous, manifest.state_control.is_reload_pending());
     let store = {
         let manager = manifest.manifest_manager.read().await;
         assert!(!manager.is_conditional_publication());
@@ -2783,7 +2783,7 @@ async fn preview_regular_compaction(
             engine_config: Arc::new(MitoConfig::default()),
             region_metadata: version.metadata.clone(),
             access_layer: region.access_layer.clone(),
-            manifest_ctx: region.manifest_ctx.clone(),
+            region_ctx: region.region_ctx.clone(),
             plugins: common_base::Plugins::new(),
         },
         cache_manager: engine.cache_manager(),
@@ -5412,12 +5412,14 @@ async fn test_remote_twcs_publishes_second_group_before_first_fails() {
     let plan = std::mem::take(&mut second.job.picker_output);
     let target = &second.job.compaction_region;
     let merged = compactor.merge_ssts(target, plan).await.unwrap();
-    region.begin_alter().unwrap();
+    region.state_control().begin_alter().unwrap();
     let (edit, _) = timeout(WAIT, compactor.update_manifest(target, merged))
         .await
         .unwrap()
         .unwrap();
-    region.finish_operation(crate::region::LeaderState::ALTERING);
+    region
+        .state_control()
+        .finish_operation(crate::region::LeaderState::ALTERING);
     assert!(!edit.files_to_add.is_empty());
     let mut expected = &original - &removed;
     expected.extend(edit.files_to_add.iter().map(|f| f.file_id));
@@ -5441,7 +5443,7 @@ async fn test_remote_twcs_publishes_second_group_before_first_fails() {
     .await
     .expect("worker did not release the published unit independently");
     let assert_files = || async {
-        let manifest = region.manifest_ctx.manifest().await;
+        let manifest = region.region_ctx.manifest().await;
         assert_eq!(expected, manifest.files.keys().copied().collect());
         assert_eq!(expected, live_ids());
     };
@@ -5560,7 +5562,7 @@ async fn test_compaction_fails_closed_on_missing_input_sst() {
     assert_eq!(
         before,
         region
-            .manifest_ctx
+            .region_ctx
             .manifest()
             .await
             .files
@@ -5577,5 +5579,89 @@ async fn test_compaction_fails_closed_on_missing_input_sst() {
         (0..4).map(|ts| ts * 1000).collect::<Vec<_>>(),
         sorted_scan_timestamps(&engine, region_id).await
     );
+    engine.stop().await.unwrap();
+}
+
+/// Local compaction protects the real Parquet outputs through the manifest
+/// publication, then releases the job's final ownership.
+#[tokio::test]
+async fn test_local_compaction_output_guard_lifetime() {
+    use crate::engine::flush_test::MockRegionHook;
+    use crate::engine::region_hook::RegionHookRef;
+    use crate::sst::file::FileFormat;
+    use crate::sst::location::sst_file_path;
+
+    let mut env = TestEnv::new().await;
+    let hook = Arc::new(MockRegionHook::new());
+    let plugins = common_base::Plugins::new();
+    plugins.insert(hook.clone() as RegionHookRef);
+    let engine = env
+        .create_engine_with_plugins(MitoConfig::default(), plugins)
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let request = CreateRequestBuilder::new().build();
+    let columns = rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    put_and_flush(&engine, region_id, &columns, 0..1).await;
+    put_and_flush(&engine, region_id, &columns, 10..11).await;
+    let region = engine.get_region(region_id).unwrap();
+    let registry = region.region_ctx.write_guard_registry.clone();
+    let release = Arc::new(Semaphore::new(0));
+    let written = hook.gate_next_sst_write(registry.clone(), release.clone());
+    let compact_engine = engine.clone();
+    let compaction = tokio::spawn(async move { compact(&compact_engine, region_id).await });
+
+    let outputs = tokio::time::timeout(Duration::from_secs(30), written)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!outputs.is_empty());
+    assert!(outputs.iter().all(|id| registry.is_registered(*id)));
+    {
+        let version = region.version();
+        for id in &outputs {
+            assert!(
+                !version
+                    .ssts
+                    .levels()
+                    .iter()
+                    .any(|level| level.files.contains_key(id)),
+                "the compaction output must remain unpublished while its hook is parked"
+            );
+        }
+    }
+    for id in &outputs {
+        assert!(
+            region
+                .access_layer
+                .object_store()
+                .exists(&sst_file_path(
+                    region.access_layer.table_dir(),
+                    RegionFileId::new(region_id, *id),
+                    region.access_layer.path_type(),
+                ))
+                .await
+                .unwrap()
+        );
+    }
+    release.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(30), compaction)
+        .await
+        .unwrap()
+        .unwrap();
+    let version = region.version();
+    for id in outputs {
+        let file = version
+            .ssts
+            .levels()
+            .iter()
+            .find_map(|level| level.files.get(&id))
+            .unwrap_or_else(|| panic!("compaction output {id} must be published"));
+        assert!(matches!(file.meta_ref().format, FileFormat::Parquet));
+        assert!(!registry.is_registered(id));
+    }
     engine.stop().await.unwrap();
 }

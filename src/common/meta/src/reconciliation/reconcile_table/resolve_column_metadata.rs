@@ -18,12 +18,12 @@ use common_procedure::{Context as ProcedureContext, Status};
 use common_telemetry::info;
 use serde::{Deserialize, Serialize};
 use snafu::OptionExt;
-use store_api::metadata::RegionMetadata;
+use store_api::metadata::{ColumnMetadata, RegionMetadata};
+use store_api::storage::RegionId;
 use strum::AsRefStr;
 
 use crate::error::{self, MissingColumnIdsSnafu, Result};
 use crate::reconciliation::reconcile_table::reconcile_regions::ReconcileRegions;
-use crate::reconciliation::reconcile_table::update_table_info::UpdateTableInfo;
 use crate::reconciliation::reconcile_table::{ReconcileTableContext, State, TableMetadataState};
 use crate::reconciliation::utils::{
     ResolveColumnMetadataResult, build_reconciliation_column_metadata,
@@ -69,6 +69,23 @@ impl ResolveColumnMetadata {
             region_metadata,
         }
     }
+
+    fn reconcile_regions(
+        &self,
+        ctx: &mut ReconcileTableContext,
+        columns: Vec<ColumnMetadata>,
+        region_ids: Vec<RegionId>,
+    ) -> Result<(Box<dyn State>, Status)> {
+        let state = if ctx.supports_sync_columns_primary_key() == Some(true) {
+            let meta = ctx.build_table_meta(&columns)?;
+            let state = ReconcileRegions::from_table_meta(columns, &meta, &self.region_metadata)?;
+            ctx.volatile_ctx.table_meta = Some(meta);
+            state
+        } else {
+            ReconcileRegions::new(columns, region_ids)
+        };
+        Ok(state.into_next_state(ctx))
+    }
 }
 
 #[async_trait]
@@ -99,8 +116,7 @@ impl State for ResolveColumnMetadata {
             // comes from the stored `TableInfo`; see `build_table_meta_from_column_metadatas`.
             let column_metadatas =
                 reorder_tag_columns(&column_metadatas, &self.region_metadata[0].primary_key)?;
-            // Safety: fetched in the above.
-            let table_info_value = ctx.persistent_ctx.table_info_value.clone().unwrap();
+
             info!(
                 "Column metadatas are consistent for table: {}, table_id: {}.",
                 table_name, table_id
@@ -115,10 +131,11 @@ impl State for ResolveColumnMetadata {
             // Update metrics.
             ctx.mut_metrics().resolve_column_metadata_result =
                 Some(ResolveColumnMetadataResult::Consistent);
-            return Ok((
-                Box::new(UpdateTableInfo::new(table_info_value, column_metadatas)),
-                Status::executing(false),
-            ));
+            // A partial reorder would make AbortOnConflict reject its own changes on recovery.
+            if matches!(self.strategy, ResolveStrategy::AbortOnConflict) {
+                return Ok(ReconcileRegions::new(column_metadatas, vec![]).into_next_state(ctx));
+            }
+            return self.reconcile_regions(ctx, column_metadatas, vec![]);
         };
 
         ctx.volatile_ctx
@@ -151,10 +168,7 @@ impl State for ResolveColumnMetadata {
                 let metrics = ctx.mut_metrics();
                 metrics.resolve_column_metadata_result =
                     Some(ResolveColumnMetadataResult::Inconsistent(self.strategy));
-                Ok((
-                    Box::new(ReconcileRegions::new(column_metadata, region_ids)),
-                    Status::executing(true),
-                ))
+                self.reconcile_regions(ctx, column_metadata, region_ids)
             }
             ResolveStrategy::UseLatest => {
                 let (column_metadatas, mut region_ids) =
@@ -181,10 +195,7 @@ impl State for ResolveColumnMetadata {
                 let metrics = ctx.mut_metrics();
                 metrics.resolve_column_metadata_result =
                     Some(ResolveColumnMetadataResult::Inconsistent(self.strategy));
-                Ok((
-                    Box::new(ReconcileRegions::new(column_metadatas, region_ids)),
-                    Status::executing(true),
-                ))
+                self.reconcile_regions(ctx, column_metadatas, region_ids)
             }
             ResolveStrategy::AbortOnConflict => {
                 let table_name = table_name.to_string();
