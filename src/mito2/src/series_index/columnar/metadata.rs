@@ -223,18 +223,15 @@ pub(crate) struct Block {
     pub(crate) columns: Vec<Column>,
 }
 impl Block {
-    pub(crate) fn column(&self, name: &str) -> Option<&Column> {
+    /// Index of the column `name` among the block's columns.
+    pub(crate) fn column_index(&self, name: &str) -> Option<usize> {
         self.columns
             .iter()
-            .find(|column| column.name.as_ref() == name)
+            .position(|column| column.name.as_ref() == name)
     }
 
-    pub(crate) fn tag_column(&self, ordinal: usize) -> Option<&Column> {
-        self.tag_column_index(ordinal)
-            .and_then(|index| self.columns.get(index))
-    }
-
-    /// Index of the tag column with `ordinal` among the block's columns.
+    /// Index of the tag column with `ordinal`, located in one search even when the catalog
+    /// ordinals are sparse.
     pub(crate) fn tag_column_index(&self, ordinal: usize) -> Option<usize> {
         // Fixed columns have no ordinal; tag ordinals are validated as strictly increasing.
         let ordinal = u32::try_from(ordinal).ok()?;

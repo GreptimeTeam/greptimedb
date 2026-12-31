@@ -110,17 +110,17 @@ enum Uncached<T> {
 }
 
 fn series_column(value: &IndexResultValue) -> Arc<Decoded> {
-    match value {
-        IndexResultValue::SeriesColumn(column) => column.clone(),
-        _ => unreachable!("series column key contains a different payload"),
-    }
+    let IndexResultValue::SeriesColumn(column) = value else {
+        unreachable!("series column key contains a different payload");
+    };
+    column.clone()
 }
 
 fn series_block(value: &IndexResultValue) -> Arc<DecodedProjection> {
-    match value {
-        IndexResultValue::SeriesBlock(block) => block.clone(),
-        _ => unreachable!("series block key contains a different payload"),
-    }
+    let IndexResultValue::SeriesBlock(block) = value else {
+        unreachable!("series block key contains a different payload");
+    };
+    block.clone()
 }
 
 /// A shared cache for Parquet predicate results and immutable decoded series index payloads.
@@ -198,32 +198,14 @@ impl IndexResultCache {
             .is_some()
     }
 
-    /// Loads a decoded column in the calling scan and shares it with concurrent readers.
-    pub(crate) async fn load_series_column(
-        &self,
-        key: SeriesIndexKey,
-        loader: impl Future<Output = Result<Decoded>> + Send,
-    ) -> Result<Arc<Decoded>> {
-        self.load_series(
-            IndexResultKey::SeriesColumn(key),
-            &self.series_column_metrics,
-            Decoded::retained_size,
-            IndexResultValue::SeriesColumn,
-            series_column,
-            loader,
-        )
-        .await
-    }
-
-    /// Returns a cached column without loading one, charging the lookup that
-    /// [`Self::load_series_column`] would charge. A caller that loads after this miss must
-    /// use [`Self::fill_series_column`], so one column probe costs one lookup.
+    /// Returns a cached column without loading one. A caller that loads after this miss
+    /// must use [`Self::fill_series_column`], so one probe costs one lookup.
     pub(crate) async fn lookup_series_column(&self, key: SeriesIndexKey) -> Option<Arc<Decoded>> {
         self.lookup_series(IndexResultKey::SeriesColumn(key), series_column)
             .await
     }
 
-    /// Loads a column whose cache entry [`Self::lookup_series_column`] missed.
+    /// Loads the column whose [`Self::lookup_series_column`] probe missed.
     pub(crate) async fn fill_series_column(
         &self,
         key: SeriesIndexKey,
@@ -238,6 +220,17 @@ impl IndexResultCache {
             loader,
         )
         .await
+    }
+
+    /// Test helper: fills a column without the probe that lets readers answer a miss from
+    /// a resident tag slice.
+    #[cfg(test)]
+    pub(crate) async fn load_series_column(
+        &self,
+        key: SeriesIndexKey,
+        loader: impl Future<Output = Result<Decoded>> + Send,
+    ) -> Result<Arc<Decoded>> {
+        self.fill_series_column(key, loader).await
     }
 
     /// Returns an already resident block projection without loading one.
@@ -255,8 +248,12 @@ impl IndexResultCache {
         key: SeriesIndexKey,
         loader: impl Future<Output = Result<DecodedProjection>> + Send,
     ) -> Result<Arc<DecodedProjection>> {
-        self.load_series(
-            IndexResultKey::SeriesBlock(key),
+        let key = IndexResultKey::SeriesBlock(key);
+        if let Some(entry) = self.lookup(&key).await {
+            return Ok(series_block(&entry.value));
+        }
+        self.fill_series(
+            key,
             &self.series_block_metrics,
             |columns: &DecodedProjection| {
                 // The block can outlive separately cached entries for these columns.
@@ -307,22 +304,6 @@ impl IndexResultCache {
     ) -> Option<Arc<T>> {
         let entry = self.lookup(&key).await?;
         Some(extract(&entry.value))
-    }
-
-    async fn load_series<T: Send + Sync + 'static>(
-        &self,
-        key: IndexResultKey,
-        metrics: &CacheMetrics,
-        retained_size: fn(&T) -> usize,
-        wrap: fn(Arc<T>) -> IndexResultValue,
-        extract: fn(&IndexResultValue) -> Arc<T>,
-        loader: impl Future<Output = Result<T>> + Send,
-    ) -> Result<Arc<T>> {
-        if let Some(entry) = self.lookup(&key).await {
-            return Ok(extract(&entry.value));
-        }
-        self.fill_series(key, metrics, retained_size, wrap, extract, loader)
-            .await
     }
 
     /// Fills an entry whose lookup already missed, merging concurrent loads of one key
@@ -836,13 +817,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn series_column_probe_returns_the_filled_entry() {
+    async fn series_probes_return_the_filled_entry_and_load_nothing() {
         let key = SeriesIndexKey {
             generation: FileId::random(),
             part_id: 0,
             offset: 8,
         };
         let cache = IndexResultCache::new(1024 * 1024);
+        assert!(cache.lookup_series_column(key).await.is_none());
         assert!(
             cache
                 .cache
@@ -850,8 +832,6 @@ mod tests {
                 .await
                 .is_none()
         );
-        assert!(cache.lookup_series_column(key).await.is_none());
-
         let filled = cache
             .fill_series_column(key, async { Ok(Decoded::Null(2)) })
             .await
@@ -862,16 +842,8 @@ mod tests {
             .await
             .expect("a filled column is resident");
         assert!(Arc::ptr_eq(&filled, &probed));
-    }
 
-    #[tokio::test]
-    async fn series_block_probe_loads_nothing() {
-        let key = SeriesIndexKey {
-            generation: FileId::random(),
-            part_id: 1,
-            offset: 16,
-        };
-        let cache = IndexResultCache::new(1024 * 1024);
+        let key = SeriesIndexKey { part_id: 1, ..key };
         assert!(cache.lookup_series_block(key).await.is_none());
         assert!(
             cache
@@ -880,7 +852,6 @@ mod tests {
                 .await
                 .is_none()
         );
-
         let projection = DecodedProjection::from([("tag".into(), Arc::new(Decoded::Null(2)))]);
         let loaded = cache
             .load_series_block(key, async { Ok(projection) })

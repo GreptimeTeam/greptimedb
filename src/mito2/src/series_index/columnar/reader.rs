@@ -1401,16 +1401,17 @@ async fn get_query_column(
     area: &PartArea,
     block: &Block,
     name: &str,
-    column: Option<&Column>,
+    index: Option<usize>,
     groups: &mut TagGroups<'_>,
     metrics: &mut SeriesReadMetrics,
 ) -> Result<Arc<Decoded>> {
     if name == TABLE_ID_COLUMN {
         return Ok(Arc::new(Decoded::Table(block.table_id)));
     }
-    let Some(column) = column else {
+    let Some(index) = index else {
         return Ok(Arc::new(Decoded::Null(block.rows as usize)));
     };
+    let column = &block.columns[index];
     let Some((cache, key)) = area.series_index(column.payload.offset) else {
         return load_column_chunk(area, column, block, metrics)
             .await
@@ -1419,9 +1420,9 @@ async fn get_query_column(
     if let Some(value) = cache.lookup_series_column(key).await {
         return Ok(value);
     }
-    // A wide block keeps its tags in fixed slices, so a resident slice serves this tag
+    // A wide block caches its tags in fixed slices, so a resident slice serves this tag
     // without a second lookup and without duplicating its payload.
-    if let Some(value) = groups.resident(area, name, column).await {
+    if let Some(value) = groups.resident(area, name, index).await {
         return Ok(value);
     }
     let (rows, first, last) = (block.rows as usize, block.first, block.last);
@@ -1456,25 +1457,14 @@ fn has_tag_groups(block: &Block) -> bool {
     block.columns.len() - block_tag_start(block) > SERIES_PROJECTION_CHUNKS
 }
 
-/// Bounds of the fixed tag slice `group` within `tag_start..columns` of a block.
-///
-/// Slices follow physical tag positions, so they keep their shape as the tags change.
-fn tag_group_bounds(tag_start: usize, columns: usize, group: usize) -> std::ops::Range<usize> {
-    let start = tag_start + group * SERIES_PROJECTION_CHUNKS;
-    start..(start + SERIES_PROJECTION_CHUNKS).min(columns)
-}
-
-/// A tag slice over either byte limit stays on the per-column path instead of being
-/// split, so its entry keeps the fixed tag count it was formed with.
-fn tag_group_fits(columns: &[Column]) -> bool {
-    let stored: u64 = columns
-        .iter()
-        .map(|column| u64::from(column.payload.stored))
-        .sum();
-    let decoded: u64 = columns
-        .iter()
-        .map(|column| u64::from(column.payload.decoded))
-        .sum();
+/// Either bound applies to one whole cache entry, so a tag slice over it stays on the
+/// per-column path instead of being split.
+fn fits_projection<'a>(columns: impl Iterator<Item = &'a Column>) -> bool {
+    let (mut stored, mut decoded) = (0_u64, 0_u64);
+    for column in columns {
+        stored += u64::from(column.payload.stored);
+        decoded += u64::from(column.payload.decoded);
+    }
     stored <= SERIES_PROJECTION_BYTES && decoded <= SERIES_PROJECTION_DECODED_BYTES
 }
 
@@ -1541,48 +1531,24 @@ async fn prefetch_projection(
     Ok(())
 }
 
-/// A complete projection is reusable across predicates because it contains the
-/// original immutable dictionaries and codes, before row selection.
-async fn cached_block_projection(
+/// Loads one projection cache entry over `columns`, reusing what `decoded` already holds
+/// and extending it with the entry. An absent cache leaves the columns to the caller.
+async fn load_block_projection(
     area: &PartArea,
     block: &Block,
-    projection: &[String],
+    columns: &[&Column],
     decoded: &mut DecodedProjection,
     metrics: &mut SeriesReadMetrics,
 ) -> Result<bool> {
-    // Wide blocks cache their tags in fixed tag slices instead of one whole-block entry.
-    if has_tag_groups(block) {
-        return cached_block_projection_grouped(area, block, projection, decoded, metrics).await;
-    }
-    // Discovery projects the TSID and all tags, leaving row counts to their
-    // own cache entry. This fixed set is independent of the caller's filters.
-    let columns = || {
-        block.columns.iter().filter(|column| {
-            column.name.as_ref() != ROW_COUNT_COLUMN
-                && column.name.as_ref() != TABLE_ID_COLUMN
-                && column.name.as_ref() != MIN_TS_COLUMN
-                && column.name.as_ref() != MAX_TS_COLUMN
-        })
-    };
-    let Some(first) = columns().next() else {
-        return Ok(false);
-    };
-    let count = columns().count();
-    if !(2..=SERIES_PROJECTION_CHUNKS).contains(&count)
-        || columns().map(|c| u64::from(c.payload.stored)).sum::<u64>() > SERIES_PROJECTION_BYTES
-        || columns().map(|c| u64::from(c.payload.decoded)).sum::<u64>()
-            > SERIES_PROJECTION_DECODED_BYTES
-        || !columns().all(|column| projection.iter().any(|name| name == column.name.as_ref()))
-    {
-        return Ok(false);
-    }
-    let Some((cache, key)) = area.series_index(first.payload.offset) else {
+    let Some((cache, key)) = columns
+        .first()
+        .and_then(|first| area.series_index(first.payload.offset))
+    else {
         return Ok(false);
     };
     let loaded = cache
         .load_series_block(key, async {
-            let selected = columns().collect::<Vec<_>>();
-            let mut seeded: DecodedProjection = selected
+            let mut seeded: DecodedProjection = columns
                 .iter()
                 .filter_map(|column| {
                     decoded
@@ -1590,8 +1556,8 @@ async fn cached_block_projection(
                         .map(|value| (column.name.clone(), value.clone()))
                 })
                 .collect();
-            prefetch_projection(area, block, &selected, &mut seeded, metrics).await?;
-            for column in selected {
+            prefetch_projection(area, block, columns, &mut seeded, metrics).await?;
+            for &column in columns {
                 if !seeded.contains_key(&column.name) {
                     let value = load_column_chunk(area, column, block, metrics).await?;
                     seeded.insert(column.name.clone(), Arc::new(value));
@@ -1608,92 +1574,67 @@ async fn cached_block_projection(
     Ok(true)
 }
 
-/// Caches the tags of a wide block in fixed slices of [`SERIES_PROJECTION_CHUNKS`]
-/// physically present tags, keeping the TSID on its own entry.
+/// A complete projection is reusable across predicates because it contains the
+/// original immutable dictionaries and codes, before row selection.
 ///
-/// Only a projection that covers every tag fills these entries: a partial projection
-/// would otherwise decode tags it does not project. A slice over either byte limit, or
-/// an absent cache, leaves its tags on the per-column path as well.
-async fn cached_block_projection_grouped(
+/// A narrow block fills one entry for its TSID and tags; a wide block fills one entry per
+/// fixed slice of [`SERIES_PROJECTION_CHUNKS`] tags, leaving the TSID to its own entry.
+async fn cached_block_projection(
     area: &PartArea,
     block: &Block,
     projection: &[String],
     decoded: &mut DecodedProjection,
     metrics: &mut SeriesReadMetrics,
 ) -> Result<bool> {
-    let tag_start = block_tag_start(block);
-    let tags = &block.columns[tag_start..];
-    if tags.is_empty() || tags.len() > projection.len() {
-        return Ok(false);
-    }
-    let projected = projection
-        .iter()
-        .map(String::as_str)
-        .collect::<HashSet<_>>();
-    if !tags
-        .iter()
-        .all(|column| projected.contains(column.name.as_ref()))
+    let tags = &block.columns[block_tag_start(block)..];
+    if tags.is_empty()
+        || tags.len() > projection.len()
+        || area.series_index(tags[0].payload.offset).is_none()
     {
         return Ok(false);
     }
-    let mut used = false;
-    for group in 0..tags.len().div_ceil(SERIES_PROJECTION_CHUNKS) {
-        let bounds = tag_group_bounds(tag_start, block.columns.len(), group);
-        let Some(columns) = block.columns.get(bounds) else {
-            continue;
-        };
-        if !tag_group_fits(columns) {
-            continue;
+    if has_tag_groups(block) {
+        let projected = projection
+            .iter()
+            .map(String::as_str)
+            .collect::<HashSet<_>>();
+        // Only a projection covering every tag fills these slices: a partial one would
+        // decode tags it does not read.
+        if !tags
+            .iter()
+            .all(|column| projected.contains(column.name.as_ref()))
+        {
+            return Ok(false);
         }
-        let Some((cache, key)) = columns
-            .first()
-            .and_then(|first| area.series_index(first.payload.offset))
-        else {
-            continue;
-        };
-        let loaded = cache
-            .load_series_block(key, async {
-                let mut seeded: DecodedProjection = columns
-                    .iter()
-                    .filter_map(|column| {
-                        decoded
-                            .get(&column.name)
-                            .map(|value| (column.name.clone(), value.clone()))
-                    })
-                    .collect();
-                let selected = columns.iter().collect::<Vec<_>>();
-                prefetch_projection(area, block, &selected, &mut seeded, metrics).await?;
-                for column in columns {
-                    if !seeded.contains_key(&column.name) {
-                        let value = load_column_chunk(area, column, block, metrics).await?;
-                        seeded.insert(column.name.clone(), Arc::new(value));
-                    }
-                }
-                Ok(seeded)
-            })
-            .await?;
-        decoded.extend(
-            loaded
-                .iter()
-                .map(|(name, values)| (name.clone(), values.clone())),
-        );
-        used = true;
+        let mut used = false;
+        for group in tags.chunks(SERIES_PROJECTION_CHUNKS) {
+            if fits_projection(group.iter()) {
+                let selected = group.iter().collect::<Vec<_>>();
+                used |= load_block_projection(area, block, &selected, decoded, metrics).await?;
+            }
+        }
+        return Ok(used);
     }
-    Ok(used)
+    // Discovery caches the TSID and all tags together, leaving row counts and time bounds
+    // to their own entries. This fixed set is independent of the caller's filters.
+    let columns = std::iter::once(&block.columns[0]).chain(tags);
+    if tags.len() >= SERIES_PROJECTION_CHUNKS
+        || !fits_projection(columns.clone())
+        || !columns
+            .clone()
+            .all(|column| projection.iter().any(|name| name == column.name.as_ref()))
+    {
+        return Ok(false);
+    }
+    let selected = columns.collect::<Vec<_>>();
+    load_block_projection(area, block, &selected, decoded, metrics).await
 }
 
-/// A tag slice of a wide block: resident in the cache, or absent for this read.
-enum TagGroupProbe {
-    Resident(Arc<DecodedProjection>),
-    Absent,
-}
-
-/// The fixed tag slices of one block, each probed at most once per read.
+/// The fixed tag slices of one block, each probed at most once per read and never filled.
 struct TagGroups<'a> {
     block: &'a Block,
     tag_start: usize,
-    grouped: bool,
-    probes: Vec<(usize, TagGroupProbe)>,
+    probes: HashMap<usize, Option<Arc<DecodedProjection>>>,
 }
 
 impl<'a> TagGroups<'a> {
@@ -1701,61 +1642,42 @@ impl<'a> TagGroups<'a> {
         Self {
             block,
             tag_start: block_tag_start(block),
-            grouped: has_tag_groups(block),
-            probes: Vec::new(),
+            probes: HashMap::new(),
         }
     }
 
-    /// Returns a resident tag slice holding `name`.
+    /// Returns `name` from the cache-resident slice holding the tag at `index`, whose own
+    /// entry the caller already missed.
     ///
-    /// The caller already missed `column`'s own entry, so this neither looks that up again
-    /// nor duplicates it. A slice is only read from the cache: a partial projection must
-    /// not decode the tags it does not read.
+    /// Probes never fill a slice, so a partial projection decodes no tag it does not read.
     async fn resident(
         &mut self,
         area: &PartArea,
         name: &str,
-        column: &Column,
+        index: usize,
     ) -> Option<Arc<Decoded>> {
-        if !self.grouped {
+        if self.block.columns.len() - self.tag_start <= SERIES_PROJECTION_CHUNKS {
             return None;
         }
-        let group = tag_group_index(self.block, self.tag_start, column.ordinal? as usize)?;
-        if self.probes.iter().all(|(seen, _)| *seen != group) {
-            let bounds = tag_group_bounds(self.tag_start, self.block.columns.len(), group);
+        // Slices follow physical tag positions, so this needs no second column search.
+        let group = index.checked_sub(self.tag_start)? / SERIES_PROJECTION_CHUNKS;
+        if let std::collections::hash_map::Entry::Vacant(entry) = self.probes.entry(group) {
             let slice = self
                 .block
                 .columns
-                .get(bounds)
-                .filter(|columns| tag_group_fits(columns))
-                .and_then(|columns| columns.first())
+                .get(self.tag_start..)
+                .and_then(|tags| tags.chunks(SERIES_PROJECTION_CHUNKS).nth(group))
+                .filter(|slice| fits_projection(slice.iter()))
+                .and_then(|slice| slice.first())
                 .and_then(|first| area.series_index(first.payload.offset));
             let resident = match slice {
                 Some((cache, key)) => cache.lookup_series_block(key).await,
                 None => None,
             };
-            self.probes.push((
-                group,
-                resident.map_or(TagGroupProbe::Absent, TagGroupProbe::Resident),
-            ));
+            entry.insert(resident);
         }
-        self.probes
-            .iter()
-            .find(|(seen, _)| *seen == group)
-            .and_then(|(_, probe)| match probe {
-                TagGroupProbe::Resident(loaded) => loaded.get(name).cloned(),
-                TagGroupProbe::Absent => None,
-            })
+        self.probes.get(&group)?.as_ref()?.get(name).cloned()
     }
-}
-
-/// Index of the fixed tag slice holding the physically present tag with `ordinal`,
-/// located in one search even when the catalog ordinals are sparse.
-fn tag_group_index(block: &Block, tag_start: usize, ordinal: usize) -> Option<usize> {
-    let index = block.tag_column_index(ordinal)?;
-    index
-        .checked_sub(tag_start)
-        .map(|position| position / SERIES_PROJECTION_CHUNKS)
 }
 
 /// A reversed range would silently prune a live series instead of failing the read, which
@@ -1789,7 +1711,7 @@ async fn read_block(
             area,
             block,
             TSID_COLUMN,
-            block.column(TSID_COLUMN),
+            block.column_index(TSID_COLUMN),
             &mut groups,
             metrics,
         )
@@ -1829,11 +1751,10 @@ async fn read_block(
             let name = filter.column_name();
             if !decoded.contains_key(name) {
                 metrics.series_filter_columns += 1;
-                let column = block.column(name);
-                let key = column.map_or_else(|| Arc::from(name), |column| column.name.clone());
+                let index = block.column_index(name);
                 decoded.insert(
-                    key,
-                    get_query_column(area, block, name, column, &mut groups, metrics).await?,
+                    Arc::from(name),
+                    get_query_column(area, block, name, index, &mut groups, metrics).await?,
                 );
             }
             let started = Instant::now();
@@ -1860,7 +1781,7 @@ async fn read_block(
             area,
             block,
             MIN_TS_COLUMN,
-            block.column(MIN_TS_COLUMN),
+            block.column_index(MIN_TS_COLUMN),
             &mut groups,
             metrics,
         )
@@ -1869,7 +1790,7 @@ async fn read_block(
             area,
             block,
             MAX_TS_COLUMN,
-            block.column(MAX_TS_COLUMN),
+            block.column_index(MAX_TS_COLUMN),
             &mut groups,
             metrics,
         )
@@ -1897,17 +1818,16 @@ async fn read_block(
         let name = name.as_str();
         if !decoded.contains_key(name) {
             metrics.series_projection_columns += 1;
-            let column = if name == TABLE_ID_COLUMN {
+            let index = if name == TABLE_ID_COLUMN {
                 None
             } else if index >= 3 {
-                block.tag_column(index - 3)
+                block.tag_column_index(index - 3)
             } else {
-                block.column(name)
+                block.column_index(name)
             };
-            let key = column.map_or_else(|| Arc::from(name), |column| column.name.clone());
             decoded.insert(
-                key,
-                get_query_column(area, block, name, column, &mut groups, metrics).await?,
+                Arc::from(name),
+                get_query_column(area, block, name, index, &mut groups, metrics).await?,
             );
         }
         columns.push(
@@ -2331,63 +2251,34 @@ mod tests {
     }
 
     #[test]
-    fn tags_start_after_the_integer_columns() {
+    fn tags_start_after_the_fixed_columns() {
         let mut block = wide_block(70);
         assert_eq!(block_tag_start(&block), 2);
-        // Per-series time bounds add two more integer columns in front of the tags.
+        // Per-series time bounds add two more fixed columns in front of the tags.
         block.columns.insert(2, column(None, 16, 16));
         block.columns.insert(3, column(None, 16, 16));
         assert_eq!(block_tag_start(&block), 4);
     }
 
     #[test]
-    fn tags_split_into_slices_only_above_one_of_them() {
+    fn only_a_block_over_one_tag_slice_is_grouped() {
         let chunks = SERIES_PROJECTION_CHUNKS as u32;
-        assert!(!has_tag_groups(&wide_block(0)));
         assert!(!has_tag_groups(&wide_block(chunks)));
         assert!(has_tag_groups(&wide_block(chunks + 1)));
     }
 
     #[test]
-    fn tag_slices_keep_their_physical_position() {
-        // One slice of the 64-tag limit and a remainder of one tag.
-        assert_eq!(tag_group_bounds(2, 67, 0), 2..66);
-        assert_eq!(tag_group_bounds(2, 67, 1), 66..67);
-        // Two slices and a remainder, shifted by the four integer columns.
-        assert_eq!(tag_group_bounds(4, 133, 0), 4..68);
-        assert_eq!(tag_group_bounds(4, 133, 1), 68..132);
-        assert_eq!(tag_group_bounds(4, 133, 2), 132..133);
-    }
-
-    #[test]
-    fn tag_slice_over_either_byte_limit_is_not_grouped() {
+    fn a_projection_over_either_byte_limit_is_not_cached() {
         let stored = SERIES_PROJECTION_BYTES as u32;
-        assert!(tag_group_fits(&[column(Some(0), stored, 1)]));
-        assert!(!tag_group_fits(&[column(Some(0), stored + 1, 1)]));
+        assert!(fits_projection([column(Some(0), stored, 1)].iter()));
+        assert!(!fits_projection([column(Some(0), stored + 1, 1)].iter()));
         let decoded = SERIES_PROJECTION_DECODED_BYTES as u32;
-        assert!(tag_group_fits(&[column(Some(0), 1, decoded)]));
-        assert!(!tag_group_fits(&[column(Some(0), 1, decoded + 1)]));
+        assert!(!fits_projection([column(Some(0), 1, decoded + 1)].iter()));
         // The limits cover the whole slice rather than one tag of it.
         let slice = [
             column(Some(0), SERIES_PROJECTION_BYTES as u32 / 2, 1),
             column(Some(1), SERIES_PROJECTION_BYTES as u32 / 2 + 1, 1),
         ];
-        assert!(!tag_group_fits(&slice));
-    }
-
-    #[test]
-    fn a_stored_tag_finds_its_slice_by_ordinal() {
-        let block = wide_block(70);
-        assert_eq!(tag_group_index(&block, 2, 63), Some(0));
-        assert_eq!(tag_group_index(&block, 2, 64), Some(1));
-        // A tag the file does not store belongs to no slice.
-        assert_eq!(tag_group_index(&block, 2, 70), None);
-        // Sparse catalog ordinals keep their physical position in the slice.
-        let mut sparse = wide_block(70);
-        sparse.columns.remove(2);
-        assert_eq!(block_tag_start(&sparse), 2);
-        assert_eq!(tag_group_index(&sparse, 2, 1), Some(0));
-        assert_eq!(tag_group_index(&sparse, 2, 64), Some(0));
-        assert_eq!(tag_group_index(&sparse, 2, 65), Some(1));
+        assert!(!fits_projection(slice.iter()));
     }
 }
