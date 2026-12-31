@@ -122,6 +122,9 @@ struct DownloadRequest<'a> {
 struct FileCacheIndex {
     cache: Cache<IndexKey, IndexValue>,
     bytes_per_unit: u64,
+    /// Publishers share the lock. Exclusive operations serialize with publication,
+    /// never with the download itself.
+    publication: tokio::sync::RwLock<()>,
     /// Bytes the entries of this index hold, reported while the instance is alive.
     bytes: Arc<AtomicU64>,
     /// Withdraws this instance's contribution when it is dropped.
@@ -139,6 +142,10 @@ impl std::fmt::Debug for FileCacheIndex {
 }
 
 impl FileCacheIndex {
+    async fn invalidate_all(&self) {
+        crate::cache::invalidate_disk_cache(&self.cache, &self.publication).await;
+    }
+
     fn stats(&self) -> common_cache::CacheStats {
         common_cache::CacheStats {
             capacity: self.cache.policy().max_capacity().unwrap_or_default() * self.bytes_per_unit,
@@ -213,6 +220,7 @@ impl FileCacheInner {
     /// Registers a file already written to its final cache path.
     async fn put(&self, key: IndexKey, value: IndexValue) {
         let index = self.index(key.file_type);
+        let _publish = index.publication.read().await;
         index
             .insert(key, value, &self.local_store, self.ledger.as_ref())
             .await;
@@ -282,6 +290,7 @@ impl FileCacheInner {
                 }
                 continue;
             }
+            let _publish = index.publication.read().await;
             index
                 .insert(
                     key,
@@ -508,10 +517,10 @@ pub(crate) type FileCacheRef = Arc<FileCache>;
 impl FileCache {
     pub(crate) async fn invalidate_all(&self, data: bool, index: bool) {
         if data {
-            crate::cache::invalidate_disk_cache(&self.inner.parquet_index.cache).await;
+            self.inner.parquet_index.invalidate_all().await;
         }
         if index {
-            crate::cache::invalidate_disk_cache(&self.inner.puffin_index.cache).await;
+            self.inner.puffin_index.invalidate_all().await;
         }
     }
 
@@ -753,6 +762,7 @@ impl FileCache {
             builder = builder.time_to_idle(ttl);
         }
         FileCacheIndex {
+            publication: tokio::sync::RwLock::new(()),
             cache: builder.build(),
             bytes_per_unit,
             bytes,
@@ -1606,6 +1616,70 @@ mod tests {
         // The file also not exists.
         assert!(!local_store.exists(&file_path).await.unwrap());
         assert_eq!(0, cache.inner.parquet_index.cache.weighted_size());
+    }
+
+    #[tokio::test]
+    async fn test_clear_cache_waits_for_slow_disk_evictions() {
+        use object_store::layers::mock;
+
+        struct SlowDelete(mock::Deleter);
+
+        impl mock::Delete for SlowDelete {
+            async fn delete(&mut self, path: &str, args: mock::OpDelete) -> mock::Result<()> {
+                // Exceed Moka's maintenance deadline in the first batch.
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                self.0.delete(path, args).await
+            }
+
+            async fn close(&mut self) -> mock::Result<()> {
+                self.0.close().await
+            }
+        }
+
+        for ttl in [None, Some(Duration::from_secs(1))] {
+            let deletes = Arc::new(AtomicUsize::new(0));
+            let counter = deletes.clone();
+            let layer = MockLayerBuilder::default()
+                .deleter_factory(Arc::new(move |inner| {
+                    if counter.fetch_add(1, Ordering::Relaxed) == 0 {
+                        Box::new(SlowDelete(inner))
+                    } else {
+                        inner
+                    }
+                }))
+                .build()
+                .unwrap();
+            let store = ObjectStore::new(object_store::services::Memory::default())
+                .unwrap()
+                .layer(layer);
+            let capacity = ReadableSize::mb(10);
+            let cache = FileCache::new(store.clone(), capacity, ttl, None, false);
+            for i in 0..1536 {
+                let key =
+                    IndexKey::new(RegionId::new(2000, i), FileId::random(), FileType::Parquet);
+                store.write(&cache.cache_file_path(key), "x").await.unwrap();
+            }
+            cache.recover(true, None).await;
+            assert_eq!(cache.stats().0.entries, 1536);
+            if ttl.is_some() {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while cache.inner.parquet_index.cache.iter().next().is_some() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                assert_eq!(deletes.load(Ordering::Relaxed), 0);
+            }
+            cache.invalidate_all(true, false).await;
+            assert_eq!(deletes.load(Ordering::Relaxed), 1536);
+            assert_eq!(cache.stats().0.entries, 0);
+            drop(cache);
+
+            let recovered = FileCache::new(store, capacity, None, None, false);
+            recovered.recover(true, None).await;
+            assert_eq!(recovered.stats().0.entries, 0);
+        }
     }
 
     #[tokio::test]

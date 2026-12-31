@@ -52,13 +52,14 @@ pub struct ManifestCache {
     local_store: ObjectStore,
     /// Index to track cached manifest files.
     index: Cache<String, IndexValue>,
+    publication: Arc<tokio::sync::RwLock<()>>,
     bytes_per_unit: u64,
 }
 
 impl ManifestCache {
     /// Invalidates all resident entries. Existing readers may retain their values.
     pub(crate) async fn invalidate_all(&self) {
-        crate::cache::invalidate_disk_cache(&self.index).await;
+        crate::cache::invalidate_disk_cache(&self.index, &self.publication).await;
     }
 
     /// Samples cache occupancy without touching the admission policy.
@@ -89,6 +90,7 @@ impl ManifestCache {
         let cache = ManifestCache {
             local_store,
             index,
+            publication: Arc::default(),
             bytes_per_unit: disk_cache_bytes_per_unit(total_capacity),
         };
 
@@ -161,6 +163,7 @@ impl ManifestCache {
             )
             .await;
         } else {
+            let _publish = self.publication.read().await;
             self.index.insert(key, value).await;
         }
     }

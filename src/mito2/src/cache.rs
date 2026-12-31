@@ -2583,23 +2583,26 @@ type SelectorResultCache = Cache<SelectorResultKey, Arc<SelectorResultValue>>;
 /// Maps partition-range scan key to cached flat batches.
 type RangeResultCacheRef = Arc<range_cache::RangeResultCache>;
 
-/// Waits for eviction listeners for the keys observed at the start of a disk clear.
-async fn invalidate_disk_cache<K, V>(cache: &moka::future::Cache<K, V>)
-where
+/// Drains disk evictions, including expired entries that Moka hides from iterators.
+/// Publishers take a shared lock so new fills cannot prolong the drain.
+async fn invalidate_disk_cache<K, V>(
+    cache: &moka::future::Cache<K, V>,
+    publication: &tokio::sync::RwLock<()>,
+) where
     K: std::hash::Hash + Eq + Send + Sync + 'static,
     V: Clone + Send + Sync + 'static,
 {
-    // Bulk invalidation can leave listener work pending after Moka's maintenance
-    // deadline. Snapshot once so concurrent fills cannot prolong the clear.
-    let mut keys = Vec::new();
-    for (key, _) in cache.iter() {
-        keys.push(key);
-        tokio::task::consume_budget().await;
+    let _clear = publication.write().await;
+    loop {
+        // Slow file deletions can exhaust a single maintenance pass before all
+        // eviction listeners have run. Refresh the cutoff on each pass.
+        cache.invalidate_all();
+        cache.run_pending_tasks().await;
+        if cache.entry_count() == 0 {
+            break;
+        }
+        tokio::task::yield_now().await;
     }
-    for key in keys {
-        cache.invalidate(key.as_ref()).await;
-    }
-    cache.run_pending_tasks().await;
 }
 
 #[cfg(test)]
@@ -3658,35 +3661,6 @@ mod tests {
         let value = SstMetaLoadResult::new(cached.clone(), false, SstMetaResolution::default());
 
         assert_eq!(u32::MAX, decoded_meta_cache_weight(&key, &value));
-    }
-
-    #[tokio::test]
-    async fn test_clear_cache_waits_for_slow_disk_evictions() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::time::Duration;
-
-        let removed = Arc::new(AtomicUsize::new(0));
-        let counter = removed.clone();
-        let cache = moka::future::Cache::builder()
-            .max_capacity(2048)
-            .eviction_policy(moka::policy::EvictionPolicy::lru())
-            .async_eviction_listener(move |_, _, _| {
-                let counter = counter.clone();
-                Box::pin(async move {
-                    // Exceed the maintenance deadline in the first eviction batch.
-                    if counter.fetch_add(1, Ordering::Relaxed) == 0 {
-                        tokio::time::sleep(Duration::from_millis(150)).await;
-                    }
-                })
-            })
-            .build();
-        for key in 0..1536 {
-            cache.insert(key, ()).await;
-        }
-        cache.run_pending_tasks().await;
-        invalidate_disk_cache(&cache).await;
-        assert_eq!(removed.load(Ordering::Relaxed), 1536);
-        assert_eq!(cache.entry_count(), 0);
     }
 
     #[tokio::test]
