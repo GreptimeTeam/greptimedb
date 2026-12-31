@@ -15086,6 +15086,7 @@ dependencies = [
  "common-error",
  "common-event-recorder",
  "common-frontend",
+ "common-function",
  "common-grpc",
  "common-memory-manager",
  "common-meta",

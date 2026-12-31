@@ -71,6 +71,7 @@ wkt = { version = "0.11", optional = true }
 [dev-dependencies]
 approx = "0.5"
 axum.workspace = true
+common-base = { workspace = true, features = ["testing"] }
 criterion.workspace = true
 futures.workspace = true
 pretty_assertions.workspace = true

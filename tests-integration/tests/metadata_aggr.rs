@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use common_base::readable_size::ReadableSize;
 use common_base::tokenizer::testing::LowercaseAlnum;
+use common_function::scalars::token_phrase::register_phrase_function;
 use common_query::{Output, OutputData};
 use common_recordbatch::RecordBatches;
 use datatypes::arrow::array::Int64Array;
@@ -1382,8 +1383,8 @@ async fn check_fulltext_time_topk(frontend: &Instance) {
     }
 }
 
-/// Registers the tokenizer `test_alnum`. Must run before any instance is
-/// built.
+/// Registers the tokenizer `test_alnum` and its phrase function
+/// `test_phrase`. Must run before any instance is built.
 fn register_test_tokenizer() {
     static REGISTER: Once = Once::new();
     REGISTER.call_once(|| {
@@ -1391,6 +1392,7 @@ fn register_test_tokenizer() {
             "test_alnum",
             Arc::new(LowercaseAlnum)
         ));
+        assert!(register_phrase_function("test_phrase", "test_alnum"));
     });
 }
 
@@ -1487,3 +1489,118 @@ async fn test_fulltext_tokenizer_ddl() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fulltext_tokenizer_standalone() {
+    common_telemetry::init_default_ut_logging();
+    register_test_tokenizer();
+    let standalone = GreptimeDbStandaloneBuilder::new("fulltext_tokenizer")
+        .with_mito_config(term_count_config())
+        .build()
+        .await;
+    check_fulltext_tokenizer(standalone.fe_instance()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fulltext_tokenizer_distributed() {
+    common_telemetry::init_default_ut_logging();
+    register_test_tokenizer();
+    let cluster = GreptimeDbClusterBuilder::new("fulltext_tokenizer_dist")
+        .await
+        .with_datanodes(2)
+        .with_mito_config(term_count_config())
+        .build(false)
+        .await;
+    check_fulltext_tokenizer(cluster.fe_instance()).await;
+}
+
+/// Phrase function calls on a column indexed with their tokenizer must return
+/// the rows of the same table without an index, over files and memtables.
+async fn check_fulltext_tokenizer(frontend: &Instance) {
+    for (table, index) in [
+        (
+            "ft_tok",
+            "FULLTEXT INDEX WITH (backend = 'inverted', tokenizer = 'test_alnum')",
+        ),
+        ("ft_tok_truth", ""),
+    ] {
+        execute_sql(
+            frontend,
+            &format!(
+                "CREATE TABLE {table} (
+                    host STRING PRIMARY KEY, ts TIMESTAMP TIME INDEX, msg STRING {index}
+                ) PARTITION ON COLUMNS (host) (host < 'm', host >= 'm')
+                ENGINE=mito WITH (append_mode = 'true')"
+            ),
+        )
+        .await;
+        execute_sql(
+            frontend,
+            &format!(
+                "INSERT INTO {table} VALUES
+                    ('a', 1000, 'Connection reset by peer'), ('a', 2000, 'connection, RESET!'),
+                    ('a', 3000, NULL), ('z', 1000, 'reset connection'),
+                    ('z', 2000, 'connection connection reset'), ('z', 3000, 'resetting connections')"
+            ),
+        )
+        .await;
+        execute_sql(frontend, &format!("ADMIN FLUSH_TABLE('{table}')")).await;
+        execute_sql(
+            frontend,
+            &format!(
+                "INSERT INTO {table} VALUES
+                    ('a', 4000, 'connection reset again'), ('z', 4000, 'Connection-Reset')"
+            ),
+        )
+        .await;
+    }
+
+    // (filter, whether the postings count the flushed file)
+    for (filter, counted) in [
+        ("test_phrase(msg, 'connection reset')", true),
+        ("test_phrase(msg, 'CONNECTION')", true),
+        (
+            "test_phrase(msg, 'reset') AND NOT test_phrase(msg, 'connection reset')",
+            true,
+        ),
+        (
+            "test_phrase(msg, 'connection reset') OR test_phrase(msg, 'reset connection')",
+            true,
+        ),
+        ("test_phrase(msg, 'connection reset') AND host = 'a'", true),
+        // The postings of a tokenizer don't decide other term functions.
+        ("matches_term(lower(msg), 'connection')", false),
+        (
+            "test_phrase(msg, 'connection') AND matches_term(lower(msg), 'reset')",
+            false,
+        ),
+        // A phrase without tokens matches nothing.
+        ("test_phrase(msg, '...')", true),
+    ] {
+        let truth = count_rows(
+            frontend,
+            &format!("SELECT count(*) FROM ft_tok_truth WHERE {filter}"),
+        )
+        .await;
+        let sql = format!("SELECT count(*) FROM ft_tok WHERE {filter}");
+        assert_count(frontend, &sql, truth).await;
+        let plan = explain_count(frontend, &sql).await;
+        assert_eq!(
+            plan.contains("PartialStatAggrExec"),
+            counted,
+            "{sql}: {plan}"
+        );
+    }
+
+    let query =
+        "SELECT host, ts FROM {t} WHERE test_phrase(msg, 'connection reset') ORDER BY host, ts";
+    let truth = execute_sql(frontend, &query.replace("{t}", "ft_tok_truth"))
+        .await
+        .data
+        .pretty_print()
+        .await;
+    let sql = query.replace("{t}", "ft_tok");
+    let output = execute_sql(frontend, &sql).await.data.pretty_print().await;
+    assert_eq!(output, truth, "{sql}");
+    let plan = explain_count(frontend, &sql).await;
+    assert!(plan.contains("UnionExec"), "{sql}: {plan}");
+}

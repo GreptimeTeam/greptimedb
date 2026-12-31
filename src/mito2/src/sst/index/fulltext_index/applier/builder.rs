@@ -45,6 +45,11 @@ pub struct FulltextRequest {
     /// every leaf probe of it must be present. Groups are conjoined with each other
     /// and with `terms`/`likes`.
     pub or_groups: Vec<Vec<OrBranch>>,
+    /// Conjuncts `phrase_function(column, phrase)`, or disjunctions of them,
+    /// of a registered phrase function whose tokenizer indexes the column,
+    /// decided from the column's postings of that tokenizer. Each inner `Vec`
+    /// holds the phrases of one disjunction.
+    pub phrases: Vec<Vec<String>>,
 }
 
 /// A term to be matched in fulltext index.
@@ -214,6 +219,10 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
         metadata: &RegionMetadata,
         requests: &mut BTreeMap<IndexTarget, FulltextRequest>,
     ) -> Result<()> {
+        if let Some((target, phrases)) = Self::phrase_disjunction(metadata, expr)? {
+            requests.entry(target).or_default().phrases.push(phrases);
+            return Ok(());
+        }
         let mut branches = Vec::new();
         if !Self::flatten_or_branches(metadata, expr, &mut branches)? {
             return Ok(());
@@ -234,6 +243,29 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
             .or_groups
             .push(branches.into_iter().map(|(_, branch)| branch).collect());
         Ok(())
+    }
+
+    /// Returns the phrases of an `OR` chain whose operands are all phrase
+    /// function calls on one target (see [`Self::expr_to_phrase`]).
+    fn phrase_disjunction(
+        metadata: &RegionMetadata,
+        expr: &Expr,
+    ) -> Result<Option<(IndexTarget, Vec<String>)>> {
+        let mut target = None;
+        let mut phrases = Vec::new();
+        for operand in datafusion_expr::utils::split_binary(expr, Operator::Or) {
+            let Expr::ScalarFunction(func) = operand else {
+                return Ok(None);
+            };
+            let Some((operand_target, phrase)) = Self::expr_to_phrase(metadata, func)? else {
+                return Ok(None);
+            };
+            if *target.get_or_insert_with(|| operand_target.clone()) != operand_target {
+                return Ok(None);
+            }
+            phrases.push(phrase);
+        }
+        Ok(target.map(|target| (target, phrases)))
     }
 
     /// Collects the branches of an `OR` chain in order.
@@ -337,6 +369,12 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
             Expr::ScalarFunction(func) => {
                 if let Some((target, term)) = Self::expr_to_term(metadata, func)? {
                     requests.entry(target).or_default().terms.push(term);
+                } else if let Some((target, phrase)) = Self::expr_to_phrase(metadata, func)? {
+                    requests
+                        .entry(target)
+                        .or_default()
+                        .phrases
+                        .push(vec![phrase]);
                 }
             }
             _ => {}
@@ -380,6 +418,31 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
                 term: term.clone(),
             },
         )))
+    }
+
+    fn expr_to_phrase(
+        metadata: &RegionMetadata,
+        f: &ScalarFunction,
+    ) -> Result<Option<(IndexTarget, String)>> {
+        let [column, Expr::Literal(phrase, _)] = f.args.as_slice() else {
+            return Ok(None);
+        };
+        let Some(tokenizer) = common_base::tokenizer::phrase_function_tokenizer(f.name()) else {
+            return Ok(None);
+        };
+        let (ScalarValue::Utf8(Some(phrase))
+        | ScalarValue::LargeUtf8(Some(phrase))
+        | ScalarValue::Utf8View(Some(phrase))) = phrase
+        else {
+            return Ok(None);
+        };
+        let Some(target) = Self::index_target_from_expr(metadata, column)? else {
+            return Ok(None);
+        };
+        let indexed = fulltext_target_options(metadata, &target)?.is_some_and(|options| {
+            options.enable && options.tokenizer.as_deref() == Some(tokenizer.as_str())
+        });
+        Ok(indexed.then(|| (target, phrase.clone())))
     }
 
     fn expr_to_like(

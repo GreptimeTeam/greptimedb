@@ -1,0 +1,195 @@
+// Copyright 2023 Greptime Team
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Phrase functions over the tokens of a registered tokenizer.
+//!
+//! `<name>(text, phrase)` is true when the terms of `phrase` occur in `text` as
+//! consecutive tokens. A phrase without tokens matches nothing. The native
+//! index of a column with the same tokenizer decides these calls, so this
+//! evaluation and the index must agree on every input.
+
+use std::fmt;
+use std::sync::Arc;
+
+use common_base::tokenizer::{self, Tokenizer, TokenizerRef};
+use datafusion_common::ScalarValue;
+use datafusion_common::arrow::array::{Array, AsArray, BooleanArray, BooleanBuilder};
+use datafusion_common::arrow::compute;
+use datafusion_common::arrow::datatypes::DataType;
+use datafusion_expr::{ColumnarValue, ScalarFunctionArgs, Signature, Volatility};
+
+use crate::function::{Function, FunctionRef};
+use crate::function_registry::{FUNCTION_REGISTRY, FunctionRegistrationResult};
+
+/// Registers `function` as the phrase function of the registered tokenizer
+/// `tokenizer`. Returns false, registering nothing, if the tokenizer is not
+/// registered or the function name is taken.
+///
+/// Call it at startup, before the query engine is built, on every node.
+pub fn register_phrase_function(function: &str, tokenizer: &str) -> bool {
+    let Some(tokens_of) = tokenizer::tokenizer(tokenizer) else {
+        return false;
+    };
+    let udf = Arc::new(TokenPhraseFunction {
+        name: function.to_string(),
+        tokenizer: tokens_of,
+        signature: Signature::string(2, Volatility::Immutable),
+    }) as FunctionRef;
+    if FUNCTION_REGISTRY.register_if_absent(udf) == FunctionRegistrationResult::AlreadyExists {
+        return false;
+    }
+    // A phrase function name is only recorded after its function, so the name
+    // is free here.
+    tokenizer::register_phrase_function(function, tokenizer)
+}
+
+struct TokenPhraseFunction {
+    name: String,
+    tokenizer: TokenizerRef,
+    signature: Signature,
+}
+
+impl fmt::Display for TokenPhraseFunction {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{}", self.name.to_ascii_uppercase())
+    }
+}
+
+struct PhraseMatcher<'a> {
+    tokenizer: &'a dyn Tokenizer,
+    terms: Vec<String>,
+}
+
+impl<'a> PhraseMatcher<'a> {
+    fn new(tokenizer: &'a dyn Tokenizer, phrase: &str) -> Self {
+        let terms = tokenizer
+            .tokens(phrase)
+            .into_iter()
+            .map(|term| term.into_owned())
+            .collect();
+        Self { tokenizer, terms }
+    }
+
+    fn matches(&self, text: &str) -> bool {
+        if self.terms.is_empty() {
+            return false;
+        }
+        self.tokenizer
+            .tokens(text)
+            .windows(self.terms.len())
+            .any(|window| window.iter().zip(&self.terms).all(|(a, b)| a == b))
+    }
+}
+
+fn as_str(v: &ScalarValue) -> Option<&str> {
+    match v {
+        ScalarValue::Utf8View(Some(x))
+        | ScalarValue::Utf8(Some(x))
+        | ScalarValue::LargeUtf8(Some(x)) => Some(x.as_str()),
+        _ => None,
+    }
+}
+
+impl Function for TokenPhraseFunction {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn return_type(&self, _: &[DataType]) -> datafusion_common::Result<DataType> {
+        Ok(DataType::Boolean)
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn invoke_with_args(
+        &self,
+        args: ScalarFunctionArgs,
+    ) -> datafusion_common::Result<ColumnarValue> {
+        let tokenizer = self.tokenizer.as_ref();
+        let [text, phrase] = datafusion_common::utils::take_function_args(self.name(), &args.args)?;
+        match (text, phrase) {
+            (ColumnarValue::Scalar(text), ColumnarValue::Scalar(phrase)) => {
+                let result = match (as_str(text), as_str(phrase)) {
+                    (Some(text), Some(phrase)) => {
+                        Some(PhraseMatcher::new(tokenizer, phrase).matches(text))
+                    }
+                    _ => None,
+                };
+                Ok(ColumnarValue::Scalar(ScalarValue::Boolean(result)))
+            }
+            (ColumnarValue::Array(texts), ColumnarValue::Scalar(phrase)) => {
+                let Some(phrase) = as_str(phrase) else {
+                    return Ok(ColumnarValue::Array(Arc::new(BooleanArray::new_null(
+                        texts.len(),
+                    ))));
+                };
+                let matcher = PhraseMatcher::new(tokenizer, phrase);
+                let texts = compute::cast(texts, &DataType::Utf8View)?;
+                let texts = texts.as_string_view();
+                let mut builder = BooleanBuilder::with_capacity(texts.len());
+                for text in texts.iter() {
+                    builder.append_option(text.map(|text| matcher.matches(text)));
+                }
+                Ok(ColumnarValue::Array(Arc::new(builder.finish())))
+            }
+            _ => {
+                let len = args.number_rows;
+                let texts = text.to_array(len)?;
+                let phrases = phrase.to_array(len)?;
+                let texts = compute::cast(&texts, &DataType::Utf8View)?;
+                let phrases = compute::cast(&phrases, &DataType::Utf8View)?;
+                let (texts, phrases) = (texts.as_string_view(), phrases.as_string_view());
+                let mut builder = BooleanBuilder::with_capacity(len);
+                for (text, phrase) in texts.iter().zip(phrases.iter()) {
+                    builder.append_option(match (text, phrase) {
+                        (Some(text), Some(phrase)) => {
+                            Some(PhraseMatcher::new(tokenizer, phrase).matches(text))
+                        }
+                        _ => None,
+                    });
+                }
+                Ok(ColumnarValue::Array(Arc::new(builder.finish())))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use common_base::tokenizer::testing::LowercaseAlnum;
+
+    use super::*;
+
+    #[test]
+    fn test_phrase_matches_consecutive_terms() {
+        let text = "Connection RESET by peer: 10.0.0.1";
+        for (phrase, expected) in [
+            ("connection reset", true),
+            ("Connection, reset!", true),
+            ("reset connection", false),
+            ("connection by", false),
+            ("0 0 1", true),
+            ("", false),
+            ("...", false),
+        ] {
+            assert_eq!(
+                PhraseMatcher::new(&LowercaseAlnum, phrase).matches(text),
+                expected,
+                "{phrase}"
+            );
+        }
+    }
+}

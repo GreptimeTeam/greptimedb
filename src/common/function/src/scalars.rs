@@ -25,6 +25,7 @@ pub mod matches_term;
 pub mod math;
 pub mod primary_key;
 pub(crate) mod string;
+pub mod token_phrase;
 pub mod vector;
 
 pub(crate) mod avg_calc;
