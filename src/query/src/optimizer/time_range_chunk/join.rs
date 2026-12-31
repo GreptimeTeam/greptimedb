@@ -1074,18 +1074,6 @@ mod tests {
         Arc::new(context)
     }
 
-    fn count_merge_scans(plan: &Arc<dyn ExecutionPlan>) -> usize {
-        let mut count = 0usize;
-        plan.apply(|node| {
-            if node.is::<MergeScanExec>() {
-                count += 1;
-            }
-            Ok(TreeNodeRecursion::Continue)
-        })
-        .unwrap();
-        count
-    }
-
     #[test]
     fn flow_watermark_guard_selects_only_terminal_watermark_queries() {
         assert_eq!(flow_watermark_guard(&QueryContext::arc()), Some(false));
@@ -1212,14 +1200,53 @@ mod tests {
     }
 
     #[test]
-    fn flow_terminal_plan_exposes_every_window_side() {
+    fn flow_terminal_reset_requires_fresh_proof_from_every_window_side() {
+        use common_recordbatch::adapter::{RecordBatchMetrics, RegionWatermarkEntry};
+
+        use crate::metrics::terminal_recordbatch_metrics_from_plan;
+
         let provider = test_table_provider();
         let terminal_ctx = query_context_with(&[(FLOW_RETURN_REGION_SEQ, "true")]);
         let candidate = hash_partitioned_template(&provider, &terminal_ctx, "ts", "ts", 2);
         let wrapped = try_wrap_join(&candidate, &ConfigOptions::default())
             .unwrap()
             .expect("terminal watermark query should be chunked");
-        assert_eq!(count_merge_scans(&wrapped), 4);
+        let region = RegionId::new(1024, 0);
+        let prove = |plan: &Arc<dyn ExecutionPlan>, sides: usize| {
+            let mut seen = 0;
+            plan.apply(|node| {
+                if let Some(scan) = node.downcast_ref::<MergeScanExec>() {
+                    if seen < sides {
+                        scan.insert_sub_stage_metrics_for_test(
+                            region,
+                            RecordBatchMetrics {
+                                region_watermarks: vec![RegionWatermarkEntry {
+                                    region_id: region.as_u64(),
+                                    watermark: Some(7),
+                                }],
+                                ..Default::default()
+                            },
+                        );
+                    }
+                    seen += 1;
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+            .unwrap();
+            assert_eq!(seen, 4);
+        };
+        let watermark = |plan: &Arc<dyn ExecutionPlan>| {
+            let metrics = terminal_recordbatch_metrics_from_plan(Arc::clone(plan)).unwrap();
+            assert_eq!(metrics.region_watermarks.len(), 1);
+            metrics.region_watermarks[0].watermark
+        };
+        prove(&wrapped, 4);
+        assert_eq!(watermark(&wrapped), Some(7));
+        let reset = reset_plan_states(Arc::clone(&wrapped)).unwrap();
+        // The last probe never runs in this execution. Its old proof must not count.
+        prove(&reset, 3);
+        assert_eq!(watermark(&reset), None);
+        assert_eq!(watermark(&wrapped), Some(7));
     }
 
     #[test]
