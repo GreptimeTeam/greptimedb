@@ -566,7 +566,7 @@ where
                 && let Err(error) = self.check_cancelled()
             {
                 if let Some(bypass) = self.bypass.take() {
-                    bypass.abandon();
+                    bypass.cancel();
                 }
                 return Err(error);
             }

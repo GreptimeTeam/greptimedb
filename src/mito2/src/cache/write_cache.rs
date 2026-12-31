@@ -461,13 +461,16 @@ impl WriteCache {
                 break;
             }
             #[cfg(feature = "enterprise")]
-            if let Some(bypass) = bypass
-                && !context
+            if let Some(bypass) = bypass {
+                if context
                     .cancellation
                     .as_ref()
                     .is_some_and(CancellationToken::is_cancelled)
-            {
-                bypass.finish(sst.file_size, sst.time_range.1);
+                {
+                    bypass.cancel();
+                } else {
+                    bypass.finish(sst.file_size, sst.time_range.1);
+                }
             }
             metrics.upload_parquet += start.elapsed();
             upload_tracker.push_uploaded_file(parquet_path);

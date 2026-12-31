@@ -420,7 +420,7 @@ pub(crate) async fn read_slices(
             let (kind, range) = &pieces[index];
             let slice_kind = slice_kind_label(*kind);
             REMOTE_CACHE_READ_SLICES_TOTAL
-                .with_label_values(&[object_kind, slice_kind, "short_batch"])
+                .with_label_values(&[object_kind, slice_kind, "batch_size_mismatch"])
                 .inc();
             REMOTE_CACHE_READ_BYTES_TOTAL
                 .with_label_values(&[object_kind, slice_kind, "miss"])

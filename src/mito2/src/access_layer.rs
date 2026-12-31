@@ -739,13 +739,16 @@ impl AccessLayer {
             }
         }
         #[cfg(feature = "enterprise")]
-        if let Some(bypass) = bypass
-            && !context
+        if let Some(bypass) = bypass {
+            if context
                 .cancellation
                 .as_ref()
                 .is_some_and(|token| token.is_cancelled())
-        {
-            bypass.finish(sst_info.file_size, sst_info.time_range.1);
+            {
+                bypass.cancel();
+            } else {
+                bypass.finish(sst_info.file_size, sst_info.time_range.1);
+            }
         }
         Ok(())
     }

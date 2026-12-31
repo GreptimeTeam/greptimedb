@@ -666,7 +666,7 @@ lazy_static! {
 #[cfg(feature = "enterprise")]
 lazy_static! {
     /// Remote cache read slices by object kind, slice kind, and result
-    /// (`hit`, `miss`, `short_batch`, `length_mismatch`).
+    /// (`hit`, `miss`, `batch_size_mismatch`, `length_mismatch`).
     pub static ref REMOTE_CACHE_READ_SLICES_TOTAL: IntCounterVec = register_int_counter_vec!(
         "greptime_mito_remote_cache_read_slices_total",
         "Remote cache read slices by object kind, slice kind, and outcome",
@@ -693,14 +693,14 @@ lazy_static! {
     /// Remote cache write bypass outcomes by object kind and outcome.
     pub static ref REMOTE_CACHE_WRITE_BYPASS_TOTAL: IntCounterVec = register_int_counter_vec!(
         "greptime_mito_remote_cache_write_bypass_total",
-        "Remote cache write bypass streams by object kind and outcome",
+        "Remote cache write bypass streams by object kind and terminal engine-side outcome",
         &["object_kind", "outcome"],
     )
     .unwrap();
-    /// Bytes handed to or published by remote cache write bypass streams.
+    /// Bytes queued or handed off with Finish by remote cache write bypass streams.
     pub static ref REMOTE_CACHE_WRITE_BYPASS_BYTES_TOTAL: IntCounterVec = register_int_counter_vec!(
         "greptime_mito_remote_cache_write_bypass_bytes_total",
-        "Bytes queued or published by remote cache write bypass streams",
+        "Bytes queued or handed off with Finish by remote cache write bypass streams",
         &["object_kind", "outcome"],
     )
     .unwrap();

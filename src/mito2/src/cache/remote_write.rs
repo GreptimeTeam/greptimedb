@@ -27,6 +27,7 @@ use common_time::Timestamp;
 use futures::StreamExt;
 use object_store::Buffer;
 use store_api::storage::RegionId;
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Semaphore, SemaphorePermit, mpsc};
 use tokio_util::sync::CancellationToken;
 
@@ -338,8 +339,12 @@ impl RemoteSstBypass {
             };
             // A frame that is never taken releases its charge with its own ownership.
             let sender = state.sender.as_ref()?;
-            if sender.try_send(PendingFrame::Resident(resident)).is_err() {
-                stream.abandon_locked(&mut state, "queue_full");
+            if let Err(err) = sender.try_send(PendingFrame::Resident(resident)) {
+                let reason = match err {
+                    TrySendError::Full(_) => "queue_full",
+                    TrySendError::Closed(_) => "receiver_closed",
+                };
+                stream.abandon_locked(&mut state, reason);
                 return None;
             }
             state.sent_bytes = bytes.len() as u64;
@@ -385,9 +390,13 @@ impl RemoteSstBypass {
             self.abandon_locked(&mut state, "global_budget_exceeded");
             return;
         };
-        if sender.try_send(PendingFrame::Chunk(bytes)).is_err() {
+        if let Err(err) = sender.try_send(PendingFrame::Chunk(bytes)) {
             self.pending.fetch_sub(len, Ordering::Relaxed);
-            self.abandon_locked(&mut state, "queue_full");
+            let reason = match err {
+                TrySendError::Full(_) => "queue_full",
+                TrySendError::Closed(_) => "receiver_closed",
+            };
+            self.abandon_locked(&mut state, reason);
             return;
         }
         state.sent_bytes = state.sent_bytes.saturating_add(len as u64);
@@ -424,21 +433,30 @@ impl RemoteSstBypass {
         // A successful finish leaves the stream to the receiver: dropping the
         // sender after the frame ends it normally. A queue that cannot take the
         // final frame never publishes, so the consumer must stop holding it.
-        if sender.try_send(PendingFrame::Finish(file_size)).is_err() {
-            self.record_outcome_locked(&mut state, "finish_queue_full");
+        if let Err(err) = sender.try_send(PendingFrame::Finish(file_size)) {
+            let reason = match err {
+                TrySendError::Full(_) => "finish_queue_full",
+                TrySendError::Closed(_) => "receiver_closed",
+            };
+            self.record_outcome_locked(&mut state, reason);
             self.cancel.cancel();
             return;
         }
         state.finished = true;
-        self.record_outcome_locked(&mut state, "published");
+        self.record_outcome_locked(&mut state, "finish_queued");
         REMOTE_CACHE_WRITE_BYPASS_BYTES_TOTAL
-            .with_label_values(&[self.object_kind, "published"])
+            .with_label_values(&[self.object_kind, "finish_queued"])
             .inc_by(file_size);
     }
 
     /// Closes the stream without completing it and stops the forwarding task.
     pub(crate) fn abandon(&self) {
         self.abandon_with_reason("abandoned");
+    }
+
+    /// Closes the stream because the owning write was explicitly cancelled.
+    pub(crate) fn cancel(&self) {
+        self.abandon_with_reason("cancelled");
     }
 
     fn abandon_with_reason(&self, reason: &'static str) {
@@ -926,16 +944,57 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_bypass_records_publish_and_window_mismatch_metrics() {
+    async fn test_bypass_records_finish_queued_window_mismatch_cancel_and_closed_metrics() {
+        struct DropImmediateCache;
+
+        #[async_trait::async_trait]
+        impl RemoteCache for DropImmediateCache {
+            async fn get(&self, _obj: &CacheObject<'_>, _slice: &CacheSlice) -> Option<Bytes> {
+                None
+            }
+
+            async fn get_batch(
+                &self,
+                _obj: &CacheObject<'_>,
+                slices: &[CacheSlice],
+                _prefetch: &[CacheSlice],
+            ) -> Vec<Option<Bytes>> {
+                vec![None; slices.len()]
+            }
+
+            async fn get_stream(
+                &self,
+                _obj: &CacheObject<'_>,
+                _slice: &CacheSlice,
+            ) -> Option<BoxBytesStream> {
+                None
+            }
+
+            async fn put(&self, _obj: &CacheObject<'_>, _slice: &CacheSlice, _value: Bytes) {}
+
+            async fn put_object(
+                &self,
+                _obj: &CacheObject<'_>,
+                _frames: crate::cache::remote_cache::BoxWriteFrameStream,
+            ) {
+            }
+        }
+
         let cache = Arc::new(InMemoryRemoteCache::default());
-        let published_before = REMOTE_CACHE_WRITE_BYPASS_TOTAL
-            .with_label_values(&["parquet", "published"])
+        let queued_before = REMOTE_CACHE_WRITE_BYPASS_TOTAL
+            .with_label_values(&["parquet", "finish_queued"])
             .get();
-        let published_bytes_before = REMOTE_CACHE_WRITE_BYPASS_BYTES_TOTAL
-            .with_label_values(&["parquet", "published"])
+        let queued_bytes_before = REMOTE_CACHE_WRITE_BYPASS_BYTES_TOTAL
+            .with_label_values(&["parquet", "finish_queued"])
             .get();
         let mismatch_before = REMOTE_CACHE_WRITE_BYPASS_TOTAL
             .with_label_values(&["parquet", "window_mismatch"])
+            .get();
+        let cancelled_before = REMOTE_CACHE_WRITE_BYPASS_TOTAL
+            .with_label_values(&["parquet", "cancelled"])
+            .get();
+        let closed_before = REMOTE_CACHE_WRITE_BYPASS_TOTAL
+            .with_label_values(&["parquet", "receiver_closed"])
             .get();
 
         let ok_bypass =
@@ -950,23 +1009,49 @@ mod tests {
         bad_bypass.finish(4, Timestamp::new_second(180));
         cache.wait_idle().await;
 
+        let cancel_bypass =
+            RemoteSstBypass::open(&context(cache.clone()), "m3".to_string(), cache_owner());
+        cancel_bypass.write(&Bytes::from_static(b"ab"));
+        cancel_bypass.cancel();
+        cache.wait_idle().await;
+
+        let drop_cache: RemoteCacheRef = Arc::new(DropImmediateCache);
+        let closed_bypass =
+            RemoteSstBypass::open(&context(drop_cache), "m4".to_string(), cache_owner());
+        // Wait for the spawned task to drop the stream immediately.
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        closed_bypass.write(&Bytes::from_static(b"abcd"));
+
         assert!(
             REMOTE_CACHE_WRITE_BYPASS_TOTAL
-                .with_label_values(&["parquet", "published"])
+                .with_label_values(&["parquet", "finish_queued"])
                 .get()
-                > published_before
+                > queued_before
         );
         assert!(
             REMOTE_CACHE_WRITE_BYPASS_BYTES_TOTAL
-                .with_label_values(&["parquet", "published"])
+                .with_label_values(&["parquet", "finish_queued"])
                 .get()
-                >= published_bytes_before + 6
+                >= queued_bytes_before + 6
         );
         assert!(
             REMOTE_CACHE_WRITE_BYPASS_TOTAL
                 .with_label_values(&["parquet", "window_mismatch"])
                 .get()
                 > mismatch_before
+        );
+        assert!(
+            REMOTE_CACHE_WRITE_BYPASS_TOTAL
+                .with_label_values(&["parquet", "cancelled"])
+                .get()
+                > cancelled_before
+        );
+        assert!(
+            REMOTE_CACHE_WRITE_BYPASS_TOTAL
+                .with_label_values(&["parquet", "receiver_closed"])
+                .get()
+                > closed_before
         );
     }
 

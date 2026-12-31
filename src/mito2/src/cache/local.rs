@@ -28,8 +28,9 @@ use std::fmt::{self, Debug};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::ops::Range;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
@@ -41,7 +42,7 @@ use common_error::ext::{ErrorExt, RetryHint, retry_hint_from_io_error};
 use common_error::status_code::StatusCode;
 use common_macro::stack_trace_debug;
 use common_runtime::runtime::RuntimeTrait;
-use common_telemetry::{info, warn};
+use common_telemetry::{error, info, warn};
 use futures::Stream;
 use moka::notification::RemovalCause;
 use object_store::{ATOMIC_WRITE_DIR, ErrorKind, ObjectStore};
@@ -116,19 +117,6 @@ impl Debug for LocalFileCacheOptions {
     }
 }
 
-/// Disk accounting transitions of one cache instance.
-///
-/// The calls describe the files of one instance for as long as it lives: a file reports
-/// `occupied` when the instance charges it, including when recovery finds it on disk, and
-/// `released` when its bytes leave the budget, including a file that was evicted while a reader
-/// held it. `released` follows the `occupied` of the same file at most once. Calls for different
-/// files may arrive in any order: use the events to mirror byte totals, not to reconstruct a
-/// sequence across files.
-///
-/// The events end with the instance. A cache dropped with files still on disk does not report
-/// them as released, because the bytes are still there, and the next instance on the same
-/// directory reports them as occupied again. A caller that mirrors totals therefore scopes the
-/// observer to one instance and resets it when it reopens the directory.
 /// One generation leaving the index. Residence time and lookup hits start at publication or
 /// recovery and stop at eviction, even if open readers still pin the file on disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,6 +154,21 @@ impl LocalFileEvictionCause {
     }
 }
 
+/// Disk accounting transitions of one cache instance.
+///
+/// The calls describe the files of one instance for as long as it lives: a file reports
+/// `occupied` when the instance charges it, including when recovery finds it on disk, and
+/// `released` when its bytes leave the budget, including a file that was evicted while a reader
+/// held it. `released` follows the `occupied` of the same file at most once. `evicted` fires when
+/// the index drops an entry before physical unlinking; `released` may happen later once every
+/// reader closes its handle. Observer callbacks must not block or rely on unwinding, as panics are
+/// caught and logged to keep file reclamation running. Calls for different files may arrive in any
+/// order: use the events to mirror byte totals, not to reconstruct a sequence across files.
+///
+/// The events end with the instance. A cache dropped with files still on disk does not report
+/// them as released, because the bytes are still there, and the next instance on the same
+/// directory reports them as occupied again. A caller that mirrors totals therefore scopes the
+/// observer to one instance and resets it when it reopens the directory.
 pub trait LocalFileCacheObserver: Send + Sync + 'static {
     /// `size` bytes of `key` now occupy the disk.
     fn occupied(&self, key: FileCacheKey, size: u64);
@@ -928,17 +931,7 @@ impl LocalFileWriter {
             .spawn_blocking(move || {
                 // The removal owns the directory until the file is gone.
                 let _directory = directory;
-                let started = Instant::now();
-                let res = remove_staged(&path);
-                LOCAL_FILE_CACHE_IO_DURATION_SECONDS
-                    .with_label_values(&["discard"])
-                    .observe(started.elapsed().as_secs_f64());
-                if res.is_err() {
-                    LOCAL_FILE_CACHE_IO_ERRORS_TOTAL
-                        .with_label_values(&["discard"])
-                        .inc();
-                }
-                res
+                remove_staged(&path)
             })
             .await
             .context(JoinSnafu)?
@@ -1271,10 +1264,20 @@ impl Drop for StagedFile {
 }
 
 fn remove_staged(path: &Path) -> io::Result<()> {
-    match fs::remove_file(path) {
+    let started = Instant::now();
+    let result = match fs::remove_file(path) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
+    };
+    LOCAL_FILE_CACHE_IO_DURATION_SECONDS
+        .with_label_values(&["discard"])
+        .observe(started.elapsed().as_secs_f64());
+    if result.is_err() {
+        LOCAL_FILE_CACHE_IO_ERRORS_TOTAL
+            .with_label_values(&["discard"])
+            .inc();
     }
+    result
 }
 
 /// Exact disk accounting for one cache instance.
@@ -1297,10 +1300,16 @@ struct LedgerState {
     occupied_bytes: u64,
     /// Generations still charged, including unlinked files a reader holds.
     files: u64,
-    /// Bytes of currently indexed generations (excludes unlinked reader-pinned files).
+    /// Bytes of currently indexed generations (excludes evicted files awaiting unlink and
+    /// unlinked reader-pinned files).
     indexed_bytes: u64,
-    /// Files currently indexed (excludes unlinked reader-pinned files).
+    /// Files currently indexed (excludes evicted files awaiting unlink and unlinked
+    /// reader-pinned files).
     indexed_files: u64,
+    /// Bytes of unlinked generations still pinned on disk by active readers.
+    pinned_evicted_bytes: u64,
+    /// Unlinked generations still pinned on disk by active readers.
+    pinned_evicted_files: u64,
     /// One lease per name that still occupies the disk. A lease leaves the map when its file is
     /// unlinked, which frees the name; readers then keep the bytes charged on their own.
     leases: HashMap<FileCacheKey, Arc<Lease>>,
@@ -1329,6 +1338,10 @@ struct Lease {
     generation: u64,
     created_at: Instant,
     hits: AtomicU64,
+    /// Set once the index evicts this generation, before its file is unlinked.
+    evicted: AtomicBool,
+    /// Set when the file is unlinked while active readers still pin this generation.
+    pinned_after_unlink: AtomicBool,
     pins: Mutex<LeasePins>,
 }
 
@@ -1519,6 +1532,8 @@ impl LocalLedger {
                     generation,
                     created_at: Instant::now(),
                     hits: AtomicU64::new(0),
+                    evicted: AtomicBool::new(false),
+                    pinned_after_unlink: AtomicBool::new(false),
                     pins: Mutex::new(LeasePins::default()),
                 }),
             );
@@ -1546,14 +1561,20 @@ impl LocalLedger {
             return;
         };
         let event = {
-            let state = lock(&self.state);
+            let mut state = lock(&self.state);
             let Some(lease) = state
                 .leases
                 .get(&key)
                 .filter(|lease| generation.is_none_or(|gen_id| lease.generation == gen_id))
+                .cloned()
             else {
                 return;
             };
+            if lease.evicted.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            state.indexed_bytes = state.indexed_bytes.saturating_sub(lease.size);
+            state.indexed_files = state.indexed_files.saturating_sub(1);
             LocalFileEviction {
                 key,
                 size: lease.size,
@@ -1585,28 +1606,35 @@ impl LocalLedger {
     ///
     /// `generation` limits the release to one generation; `None` releases the current owner.
     fn unlinked(&self, key: FileCacheKey, generation: Option<u64>) {
-        let lease = {
+        let release_now = {
             let mut state = lock(&self.state);
             // A reservation belongs to its guard; the removal must not release it.
             state.pending_unlinks.remove(&key);
-            match state.leases.get(&key) {
+            let removed = match state.leases.get(&key) {
                 Some(lease)
                     if generation.is_none_or(|generation| lease.generation == generation) =>
                 {
-                    let removed = state.leases.remove(&key);
-                    if let Some(removed) = &removed {
-                        state.indexed_bytes = state.indexed_bytes.saturating_sub(removed.size);
-                        state.indexed_files = state.indexed_files.saturating_sub(1);
-                    }
-                    removed
+                    state.leases.remove(&key)
                 }
                 _ => None,
+            };
+            let Some(lease) = removed else {
+                return;
+            };
+            if !lease.evicted.swap(true, Ordering::AcqRel) {
+                state.indexed_bytes = state.indexed_bytes.saturating_sub(lease.size);
+                state.indexed_files = state.indexed_files.saturating_sub(1);
+            }
+            if lease.mark_unlinked() {
+                Some(lease)
+            } else {
+                lease.pinned_after_unlink.store(true, Ordering::Release);
+                state.pinned_evicted_bytes = state.pinned_evicted_bytes.saturating_add(lease.size);
+                state.pinned_evicted_files = state.pinned_evicted_files.saturating_add(1);
+                None
             }
         };
-        let Some(lease) = lease else {
-            return;
-        };
-        if lease.mark_unlinked() {
+        if let Some(lease) = release_now {
             self.release(&lease);
         }
     }
@@ -1659,10 +1687,10 @@ impl LocalLedger {
             capacity_bytes,
             occupied_bytes: state.occupied_bytes,
             indexed_bytes: state.indexed_bytes,
-            pinned_evicted_bytes: state.occupied_bytes.saturating_sub(state.indexed_bytes),
+            pinned_evicted_bytes: state.pinned_evicted_bytes,
             files: state.files,
             indexed_files: state.indexed_files,
-            pinned_evicted_files: state.files.saturating_sub(state.indexed_files),
+            pinned_evicted_files: state.pinned_evicted_files,
             pending_unlinks: state.pending_unlinks.len(),
             active_readers: self.active_readers.load(Ordering::Relaxed),
             writers: state.writers.len(),
@@ -1674,6 +1702,10 @@ impl LocalLedger {
             let mut state = lock(&self.state);
             state.occupied_bytes = state.occupied_bytes.saturating_sub(lease.size);
             state.files = state.files.saturating_sub(1);
+            if lease.pinned_after_unlink.swap(false, Ordering::AcqRel) {
+                state.pinned_evicted_bytes = state.pinned_evicted_bytes.saturating_sub(lease.size);
+                state.pinned_evicted_files = state.pinned_evicted_files.saturating_sub(1);
+            }
         }
         self.notify(LedgerEvent::Released(lease.key, lease.size));
     }
@@ -1709,10 +1741,15 @@ impl LocalLedger {
         let Some(observer) = &self.observer else {
             return;
         };
-        match event {
+        // Isolate observer panics so a misbehaving observer can never abort file deletion or
+        // cause Moka to permanently disable its eviction listener.
+        let outcome = catch_unwind(AssertUnwindSafe(|| match event {
             LedgerEvent::Occupied(key, size) => observer.occupied(key, size),
             LedgerEvent::Released(key, size) => observer.released(key, size),
             LedgerEvent::Evicted(eviction) => observer.evicted(eviction),
+        }));
+        if outcome.is_err() {
+            error!("LocalFileCacheObserver callback panicked; continuing cache reclamation");
         }
     }
 }
@@ -2351,7 +2388,12 @@ mod tests {
         // The invalidation drops the entry; its failed removal keeps the name and the bytes.
         cache.invalidate_generation(object, &pin).await;
         drop(pin);
-        assert_eq!(cache.usage().occupied_bytes, 5);
+        let failed_stats = cache.stats();
+        assert_eq!(failed_stats.occupied_bytes, 5);
+        assert_eq!(failed_stats.indexed_bytes, 0);
+        assert_eq!(failed_stats.indexed_files, 0);
+        assert_eq!(failed_stats.pinned_evicted_bytes, 0);
+        assert_eq!(failed_stats.pending_unlinks, 1);
         assert!(matches!(
             cache.writer(object, None).await,
             Err(LocalFileError::Exists { .. })
@@ -2360,6 +2402,7 @@ mod tests {
         // Once the path is removable again, the maintenance task retries and frees the name.
         std::fs::remove_dir_all(&file).unwrap();
         wait_until(|| cache.usage().occupied_bytes == 0).await;
+        assert_eq!(cache.stats().pending_unlinks, 0);
         write_file(&cache, object, b"retried").await.unwrap();
     }
 
@@ -3063,5 +3106,47 @@ mod tests {
         assert_eq!(after.occupied_bytes, 800);
         assert_eq!(after.indexed_bytes, 800);
         assert_eq!(after.active_readers, 0);
+    }
+
+    #[tokio::test]
+    async fn panicking_observer_does_not_disable_eviction_cleanup() {
+        struct PanickingEvictionObserver;
+
+        impl LocalFileCacheObserver for PanickingEvictionObserver {
+            fn occupied(&self, _key: FileCacheKey, _size: u64) {}
+            fn released(&self, _key: FileCacheKey, _size: u64) {}
+            fn evicted(&self, _event: LocalFileEviction) {
+                panic!("observer boom");
+            }
+        }
+
+        let dir = create_temp_dir("local-file-cache-panicking-observer");
+        let cache = LocalFileCache::new(
+            dir.path(),
+            LocalFileCacheOptions {
+                capacity: ReadableSize(1000),
+                ttl: None,
+                observer: Some(Arc::new(PanickingEvictionObserver)),
+            },
+        )
+        .await
+        .unwrap();
+
+        let k1 = key(1, 1);
+        let k2 = key(1, 2);
+        let k3 = key(1, 3);
+        let k4 = key(1, 4);
+        write_file(&cache, k1, &[1; 400]).await.unwrap();
+        write_file(&cache, k2, &[2; 400]).await.unwrap();
+        // First eviction panics inside the observer; k1 must still be unlinked and released.
+        write_file(&cache, k3, &[3; 400]).await.unwrap();
+        wait_until(|| cache.usage().occupied_bytes == 800).await;
+        assert!(!cache.path(k1).exists());
+
+        // Second eviction must still fire the listener and reclaim k2.
+        write_file(&cache, k4, &[4; 400]).await.unwrap();
+        wait_until(|| cache.usage().occupied_bytes == 800 && !cache.path(k2).exists()).await;
+        assert_eq!(cache.stats().indexed_files, 2);
+        assert_eq!(cache.stats().files, 2);
     }
 }
