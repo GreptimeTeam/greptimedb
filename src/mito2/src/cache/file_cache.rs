@@ -350,6 +350,16 @@ impl FileCacheInner {
             .await
             .context(error::OpenDalSnafu)?;
 
+        if pace.is_some_and(|p| p.manual) {
+            let cache = self.memory_index(file_type);
+            if cache.policy().time_to_idle().is_some() {
+                // A miss can hide an expired entry. Retire it and wait for any
+                // in-flight maintenance deleting this path before reusing it.
+                cache.invalidate(&index_key).await;
+                cache.run_pending_tasks().await;
+            }
+        }
+
         let cache_path = self.cache_file_path(index_key);
         let mut writer = self
             .local_store
@@ -1909,6 +1919,47 @@ mod tests {
         cache.run_pending_tasks().await;
         assert!(cache.can_warmup(&parts[..2], &pending));
         assert!(!cache.can_warmup(&parts[1..], &pending));
+    }
+
+    #[tokio::test]
+    async fn test_warmup_replaces_expired_file() {
+        let remote = ObjectStore::new(object_store::services::Memory::default()).unwrap();
+        remote.write("candidate", "new").await.unwrap();
+        let dir = create_temp_dir("");
+        let store = new_fs_store(dir.path().to_str().unwrap());
+        let cache = FileCache::new(
+            store.clone(),
+            ReadableSize::mb(10),
+            Some(Duration::from_millis(100)),
+            None,
+            false,
+        );
+        let key = IndexKey::new(RegionId::new(1, 1), FileId::random(), FileType::Parquet);
+        let path = cache.cache_file_path(key);
+        store.write(&path, "old").await.unwrap();
+        cache.put(key, IndexValue::new(3)).await;
+        cache.run_pending_tasks().await;
+        assert!(cache.contains_key(&key));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while cache.contains_key(&key) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(store.exists(&path).await.unwrap());
+
+        let mut permit = PreloadPermit::unthrottled_for_test();
+        permit.manual = true;
+        assert!(
+            cache
+                .download_preload(key, "candidate", &remote, 3, Some(&permit))
+                .await
+                .unwrap()
+        );
+        cache.run_pending_tasks().await;
+        assert!(cache.contains_key(&key));
+        assert_eq!(store.read(&path).await.unwrap().to_vec(), b"new");
     }
 
     #[tokio::test]
