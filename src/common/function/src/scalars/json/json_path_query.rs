@@ -1118,6 +1118,29 @@ mod tests {
     }
 
     #[test]
+    fn test_boolean_prefixes() {
+        for (word, expected) in [
+            ("TRUE", "[true]"),
+            ("YeS", "[true]"),
+            ("ON", "[true]"),
+            ("false", "[false]"),
+            ("No", "[false]"),
+            ("oFf", "[false]"),
+        ] {
+            // Only on/off share a one-letter prefix.
+            let first = if word.starts_with(['o', 'O']) { 2 } else { 1 };
+            for len in first..=word.len() {
+                let doc = format!("\"{}\"", &word[..len]);
+                assert_eq!(
+                    query(&doc, "$.boolean()", JsonPathQuery::Array).as_deref(),
+                    Some(expected),
+                    "{doc}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn test_scalar_conversions() {
         for (doc, path, expected) in [
             (
@@ -1126,14 +1149,9 @@ mod tests {
                 "[true,false,false,true,true,true,true]",
             ),
             (
-                r#"["t","Tr","TRU","true","Y","ye","YES","on","1"]"#,
+                r#"["Tr","1","0","OFF"]"#,
                 "$.boolean()",
-                "[true,true,true,true,true,true,true,true,true]",
-            ),
-            (
-                r#"["F","fa","FAL","fals","false","n","no","of","OFF","0"]"#,
-                "$.boolean()",
-                "[false,false,false,false,false,false,false,false,false,false]",
+                "[true,true,false,false]",
             ),
             (
                 r#"["no",0,true,"YES",null,{},"unknown"]"#,
@@ -1179,6 +1197,8 @@ mod tests {
     fn test_invalid_scalar_conversions() {
         for doc in [
             r#""o""#,
+            r#""O""#,
+            r#""truex""#,
             r#"" t ""#,
             r#""2""#,
             r#""""#,
