@@ -373,18 +373,10 @@ fn eligible_table(info: &TableInfoRef) -> bool {
     {
         return false;
     }
-    for key in [
-        PRIMARY_KEY_ENCODING,
-        MEMTABLE_PARTITION_TREE_PRIMARY_KEY_ENCODING,
-    ] {
-        if extra
-            .get(key)
-            .is_some_and(|encoding| !encoding.eq_ignore_ascii_case("dense"))
-        {
-            return false;
-        }
-    }
-    true
+    extra
+        .get(PRIMARY_KEY_ENCODING)
+        .or_else(|| extra.get(MEMTABLE_PARTITION_TREE_PRIMARY_KEY_ENCODING))
+        .is_none_or(|encoding| encoding.eq_ignore_ascii_case("dense"))
 }
 
 fn eligible_schema(info: &TableInfoRef) -> bool {

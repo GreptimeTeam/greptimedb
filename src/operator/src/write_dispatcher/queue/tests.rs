@@ -28,7 +28,7 @@ use api::v1::{
 use catalog::CatalogManagerRef;
 use catalog::information_schema::NoopInformationExtension;
 use catalog::kvbackend::KvBackendCatalogManagerBuilder;
-use common_catalog::consts::MITO2_ENGINE;
+use common_catalog::consts::{MITO_ENGINE, MITO2_ENGINE};
 use common_error::ext::{BoxedError, ErrorExt, RetryHint, SubmissionDisposition};
 use common_error::status_code::StatusCode;
 use common_meta::cache::{
@@ -58,8 +58,13 @@ use partition::cache::{PartitionInfoCache, PartitionInfoCacheRef};
 use partition::expr::{Operand, PartitionExpr, RestrictedOp};
 use partition::manager::{PartitionRuleManager, PartitionRuleManagerRef};
 use session::write_progress::WriteProgress;
+use store_api::metric_engine_consts::{
+    MEMTABLE_PARTITION_TREE_PRIMARY_KEY_ENCODING, PRIMARY_KEY_ENCODING,
+};
+use store_api::mito_engine_options::MEMTABLE_TYPE;
 use store_api::storage::{RegionId, TableId};
 use table::metadata::{TableInfo, TableInfoBuilder, TableInfoRef, TableMetaBuilder};
+use table::requests::TableOptions;
 
 use crate::error;
 use crate::insert::InstantAndNormalInsertRequests;
@@ -662,6 +667,50 @@ fn test_direct_insert_header_charges_w3c_context() {
 }
 
 #[tokio::test]
+async fn test_traceparent_only_input_remains_queue_eligible() {
+    let trace = HashMap::from([(
+        "traceparent".into(),
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".into(),
+    )]);
+    let header = RegionRequestHeader {
+        tracing_context: TracingContext::from_w3c(&trace).to_w3c(),
+        dbname: "public".into(),
+        ..Default::default()
+    };
+    // The pinned propagator injects tracestate even when the input omits it.
+    let fields = &header.tracing_context;
+    assert_eq!(fields.len(), 2);
+    assert_eq!(fields["traceparent"], trace["traceparent"]);
+    assert_eq!(fields["tracestate"], "");
+    assert_eq!(fields.capacity(), 3);
+    let buffers = fields
+        .iter()
+        .map(|(k, v)| k.capacity() + v.capacity())
+        .sum::<usize>();
+    assert_eq!(
+        header_bytes(Some(&header)),
+        Some(
+            header_bytes(None).unwrap()
+                + (INITIAL_MAP_BYTES + buffers + header.dbname.capacity()) as u64
+        )
+    );
+
+    let env = two_regions(1).await;
+    let dispatcher = env.dispatcher(
+        RecordingHandler::new(vec![]),
+        &Arc::new(WriteQueueRuntime::new(u64::MAX)),
+        0,
+    );
+    let mut request = env.request(&[(TABLE_1, 1, 1)]);
+    request.header = Some(header);
+    let prepared = dispatcher
+        .prepare_write_call(prepare_requests(request), Some(&env.table_infos), None)
+        .await
+        .unwrap();
+    assert!(matches!(prepared, PreparedWriteCall::Queue(_)));
+}
+
+#[tokio::test]
 async fn test_unmeasurable_cost_keeps_legacy_order_and_progress() {
     let env = two_regions(1).await;
     let handler = RecordingHandler::new(vec![]);
@@ -964,6 +1013,41 @@ async fn test_full_region_order_and_peer_slots_across_tables() {
         .collect::<Vec<_>>();
     assert_eq!(slots, [(0, TABLE_1, 0, 1), (1, TABLE_2, 1, 2)]);
     assert_eq!(handler.call_count(), 0);
+}
+
+#[tokio::test]
+async fn test_effective_primary_key_encoding_selects_owner() {
+    let mut env = two_regions(1).await;
+    let dispatcher = env.dispatcher(
+        RecordingHandler::new(vec![]),
+        &Arc::new(WriteQueueRuntime::new(u64::MAX)),
+        0,
+    );
+    for (encoding, legacy, eligible) in [
+        (Some("dense"), "sparse", true),
+        (None, "sparse", false),
+        (Some("sparse"), "dense", false),
+    ] {
+        let info = Arc::make_mut(env.table_infos.get_mut(&TABLE_1).unwrap());
+        info.meta.engine = MITO_ENGINE.into();
+        let mut options = vec![
+            (MEMTABLE_TYPE, "partition_tree"),
+            (MEMTABLE_PARTITION_TREE_PRIMARY_KEY_ENCODING, legacy),
+        ];
+        if let Some(encoding) = encoding {
+            options.push((PRIMARY_KEY_ENCODING, encoding));
+        }
+        info.meta.options = TableOptions::try_from_iter(options).unwrap();
+        let prepared = dispatcher
+            .prepare_write_call(
+                prepare_requests(env.request(&[(TABLE_1, 1, 1), (TABLE_1, 2, 1)])),
+                Some(&env.table_infos),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(matches!(prepared, PreparedWriteCall::Queue(_)), eligible);
+    }
 }
 
 #[tokio::test]
@@ -1407,6 +1491,24 @@ async fn test_preflight_rejects_missing_metadata_and_excludes_unfenced_regions()
         )
         .await;
     assert!(matches!(missing, Err(error::Error::Unexpected { .. })));
+
+    let mut stale = request.clone();
+    let Some(Body::Inserts(inserts)) = &mut stale.body else {
+        unreachable!()
+    };
+    inserts.requests[1]
+        .partition_expr_version
+        .as_mut()
+        .unwrap()
+        .value ^= 1;
+    assert!(matches!(
+        dispatcher
+            .prepare_write_call(prepare_requests(stale), Some(&env.table_infos), None)
+            .await,
+        Err(error::Error::Unexpected { .. })
+    ));
+    assert_eq!(handler.call_count(), 0);
+
     let mut unfenced = request.clone();
     let Some(Body::Inserts(inserts)) = &mut unfenced.body else {
         unreachable!()
