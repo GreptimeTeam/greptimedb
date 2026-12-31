@@ -83,8 +83,8 @@ use crate::dist_plan::dyn_filter_bridge::{
     resolve_scalar_subquery_dyn_filters,
 };
 use crate::dist_plan::{
-    BroadcastMaterializeError, FilterId, MaterializeExec, MaterializedInput,
-    RemoteDynFilterProducerId, RemoteDynFilterRegistryLease, Subscriber,
+    BroadcastMaterializeError, MaterializeExec, MaterializedInput, RemoteDynFilterProducerId,
+    RemoteDynFilterRegistryLease,
 };
 use crate::metrics::{MERGE_SCAN_ERRORS_TOTAL, MERGE_SCAN_POLL_ELAPSED, MERGE_SCAN_REGIONS};
 use crate::options::{
@@ -537,32 +537,6 @@ fn register_remote_dyn_filters_for_region(
             remote_dyn_filter_registry_lease.registry(),
             captured_dyn_filters,
         );
-    }
-}
-
-struct SubscriberRollbackGuard<'a> {
-    registry: &'a crate::dist_plan::QueryDynFilterRegistry,
-    added: Vec<(FilterId, Subscriber)>,
-}
-
-impl<'a> SubscriberRollbackGuard<'a> {
-    fn new(
-        registry: &'a crate::dist_plan::QueryDynFilterRegistry,
-        added: Vec<(FilterId, Subscriber)>,
-    ) -> Self {
-        Self { registry, added }
-    }
-
-    fn accept(mut self) -> Vec<(FilterId, Subscriber)> {
-        std::mem::take(&mut self.added)
-    }
-}
-
-impl Drop for SubscriberRollbackGuard<'_> {
-    fn drop(&mut self) {
-        for (filter_id, subscriber) in &self.added {
-            self.registry.remove_subscriber(filter_id, subscriber);
-        }
     }
 }
 
@@ -1038,18 +1012,12 @@ impl MergeScanExec {
                         DataFusionError::External(Box::new(e))
                     })?;
                 let select_target_cost = select_target_start.elapsed();
-                let mut subscriber_rollback =
-                    remote_dyn_filter_registry_lease.as_ref().map(|lease| {
-                        SubscriberRollbackGuard::new(
-                            lease.registry(),
-                            register_dyn_filter_subscribers_for_region(
-                                lease.registry(),
-                                region_id,
-                                target.clone(),
-                                &captured_remote_dyn_filters,
-                            ),
-                        )
-                    });
+                // Hold the permit until this region's body is drained or dropped: the bound
+                // counts reads in flight, whichever scan or partition started them.
+                let _region_read_permit = match region_read_limiter.as_ref() {
+                    Some(limiter) => Some(limiter.acquire().await),
+                    None => None,
+                };
                 let mut region_query_ctx = query_context_with_refreshed_initial_dyn_filter_regs(
                     &query_ctx,
                     region_id,
@@ -1084,19 +1052,12 @@ impl MergeScanExec {
                     );
                 }
 
-                // Hold the permit until this region's body is drained or dropped: the bound
-                // counts reads in flight, whichever scan or partition started them.
-                let _region_read_permit = match region_read_limiter.as_ref() {
-                    Some(limiter) => Some(limiter.acquire().await),
-                    None => None,
-                };
                 let do_get_start = Instant::now();
                 let do_get_result = region_query_handler
                     .do_get(&target, request)
                     .instrument(region_span.clone())
                     .await;
                 if let Err(error) = &do_get_result {
-                    drop(subscriber_rollback.take());
                     // Follower discovery already applies its own retry policy.
                     if can_retry && leader_read && is_stale_region_target(error) {
                         retrying = true;
@@ -1127,9 +1088,17 @@ impl MergeScanExec {
                     DataFusionError::External(Box::new(source))
                 })?;
 
-                // Only retire registrations added by this attempt. A duplicate
-                // may still be serving another stream on the same peer.
-                let mut accepted = subscriber_rollback.map(SubscriberRollbackGuard::accept);
+                // The datanode installs the placeholder before returning the stream. Only
+                // now wake an existing fanout, so it cannot spend the final generation on
+                // a missing registration. A new subscriber replays the latest snapshot.
+                let mut accepted = remote_dyn_filter_registry_lease.as_ref().map(|lease| {
+                    register_dyn_filter_subscribers_for_region(
+                        lease.registry(),
+                        region_id,
+                        target.clone(),
+                        &captured_remote_dyn_filters,
+                    )
+                });
                 let mut advertised_schema = stream.schema().arrow_schema().clone();
                 validate_remote_schema(
                     remote_schema.as_ref(),
@@ -1940,7 +1909,7 @@ mod tests {
 
     use super::*;
     use crate::dist_plan::materialize_exec::test_support::CountingBuild;
-    use crate::dist_plan::{DynFilterRegistryManager, MergeScanLogicalPlan};
+    use crate::dist_plan::{DynFilterRegistryManager, MergeScanLogicalPlan, Subscriber};
     use crate::options::{QueryOptions, with_bulk_once_scans};
     use crate::query_engine::{QueryEngineContext, QueryEngineState};
     use crate::region_query::RegionQueryHandler;
@@ -3222,7 +3191,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_do_get_preserves_status_code_and_rolls_back_subscriber() {
+    async fn failed_do_get_preserves_status_code_without_registering_subscriber() {
         let handler = Arc::new(FailingRegionQueryHandler::default());
         let query_ctx = QueryContext::arc();
         let state = Arc::new(QueryEngineState::new(
@@ -3284,7 +3253,7 @@ mod tests {
         let error = stream.next().await.unwrap().unwrap_err();
         assert_eq!(error.status_code(), StatusCode::RequestOutdated);
         assert_eq!(handler.do_get_calls.load(Ordering::SeqCst), 1);
-        assert!(handler.saw_subscriber.load(Ordering::SeqCst));
+        assert!(!handler.saw_subscriber.load(Ordering::SeqCst));
 
         let entries = lease.registry().entries();
         assert_eq!(entries.len(), 1);
@@ -3490,7 +3459,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn aborting_pending_do_get_poll_rolls_back_subscriber_without_starting_fanout() {
+    async fn pending_do_get_does_not_register_a_subscriber_or_start_fanout() {
         let handler = Arc::new(PendingDoGetHandler::default());
         let query_ctx = QueryContext::arc();
         let state = query_engine_state(handler.clone());
@@ -3510,7 +3479,7 @@ mod tests {
         handler.do_get_entered.notified().await;
         let entries = lease.registry().entries();
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].subscribers().len(), 1);
+        assert!(entries[0].subscribers().is_empty());
         assert!(!entries[0].fanout_started_for_test());
 
         poll.abort();

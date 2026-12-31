@@ -348,19 +348,18 @@ fn attach_initial_snapshot(
 fn initial_snapshot(
     alive_dyn_filter: &DynamicFilterPhysicalExpr,
 ) -> Option<InitialDynFilterSnapshot> {
-    let generation = alive_dyn_filter.snapshot_generation();
-    let current = match alive_dyn_filter.current() {
-        Ok(current) => current,
-        Err(error) => {
+    // Only retry the in-memory read. Under continuous updates, let live fanout
+    // deliver a stable snapshot rather than delaying the region request.
+    let (generation, current) = (0..3).find_map(|_| {
+        let generation = alive_dyn_filter.snapshot_generation();
+        let current = alive_dyn_filter.current();
+        (generation == alive_dyn_filter.snapshot_generation()).then_some((generation, current))
+    })?;
+    let current = current
+        .map_err(|error| {
             common_telemetry::warn!(error; "Failed to read remote dyn filter initial snapshot");
-            return None;
-        }
-    };
-
-    // Leave a racing generation to live fanout rather than mislabel its payload.
-    if generation != alive_dyn_filter.snapshot_generation() {
-        return None;
-    }
+        })
+        .ok()?;
 
     let payload = match DynFilterPayload::from_datafusion_expr(
         &current,

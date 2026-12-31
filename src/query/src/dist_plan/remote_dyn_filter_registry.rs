@@ -273,12 +273,6 @@ impl QueryDynFilterRegistry {
         }
     }
 
-    /// Removes one exact subscriber without changing producer or fanout state.
-    pub(crate) fn remove_subscriber(&self, filter_id: &FilterId, subscriber: &Subscriber) -> bool {
-        self.remote_dyn_filter(filter_id)
-            .is_some_and(|entry| entry.subscribers.write().unwrap().active.remove(subscriber))
-    }
-
     /// Stops updates to a stale stream without dropping its cleanup obligation.
     pub(crate) fn retire_subscriber(&self, filter_id: &FilterId, subscriber: &Subscriber) {
         if let Some(entry) = self.remote_dyn_filter(filter_id) {
@@ -1319,7 +1313,7 @@ mod tests {
     }
 
     #[test]
-    fn remove_subscriber_removes_only_exact_key() {
+    fn retire_subscriber_removes_only_exact_key() {
         let registry = QueryDynFilterRegistry::new(test_query_id(1));
         let filter = test_dyn_filter(&["host"]);
         let filter_id = test_filter_id(1);
@@ -1338,14 +1332,13 @@ mod tests {
             SubscriberRegistration::Added
         );
 
-        assert!(registry.remove_subscriber(&filter_id, &first));
-        assert!(!registry.remove_subscriber(&filter_id, &first));
+        registry.retire_subscriber(&filter_id, &first);
         assert_eq!(entry.subscribers(), vec![second]);
         assert!(!entry.fanout_started_for_test());
     }
 
     #[test]
-    fn retired_target_survives_same_peer_retry_and_rollback() {
+    fn retired_target_survives_same_peer_retry() {
         let registry = QueryDynFilterRegistry::new(test_query_id(1));
         let filter_id = test_filter_id(1);
         registry.register_remote_dyn_filter(filter_id.clone(), test_dyn_filter(&["host"]));
@@ -1360,7 +1353,7 @@ mod tests {
         );
         assert_eq!(entry.subscribers(), vec![target.clone()]);
         assert_eq!(entry.unregister_targets(), vec![target.clone()]);
-        assert!(registry.remove_subscriber(&filter_id, &target));
+        registry.retire_subscriber(&filter_id, &target);
         assert!(entry.subscribers().is_empty());
         assert_eq!(entry.unregister_targets(), vec![target]);
     }
