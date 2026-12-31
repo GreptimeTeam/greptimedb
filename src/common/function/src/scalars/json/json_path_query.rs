@@ -17,6 +17,7 @@ mod item;
 mod parser;
 mod predicate;
 
+use std::collections::HashMap;
 use std::fmt::{self, Display};
 use std::sync::{Arc, LazyLock};
 
@@ -356,6 +357,7 @@ pub fn projected_json_path_member(function: &str, path: &str) -> Option<String> 
 }
 
 struct QueryPath {
+    needs_identity: bool,
     strict: bool,
     expression: Expression,
 }
@@ -468,6 +470,7 @@ type EvalResult<T> = Result<T, PathError>;
 #[derive(Clone, Copy)]
 struct Scope<'a> {
     current: RawJsonb<'a>,
+    current_id: u64,
     last: Option<i64>,
     descended: bool,
     /// The caller handles evaluation errors (a predicate or a silent query).
@@ -479,6 +482,45 @@ struct Evaluation<'a> {
     root: RawJsonb<'a>,
     vars: Option<RawJsonb<'a>>,
     remaining: usize,
+    identities: Option<Box<ObjectIds>>,
+}
+
+// Binary accessors return owned copies. Neither their addresses nor their
+// contents identify the source object. Intern each navigation edge per row,
+// sharing the same namespace between all operands and filter candidates.
+#[derive(Hash, Eq, PartialEq)]
+enum Edge {
+    Variable(String),
+    Member(u64, String),
+    Index(u64, usize),
+}
+
+#[derive(Default)]
+struct ObjectIds {
+    next: u64,
+    locations: HashMap<Edge, u64>,
+}
+
+impl ObjectIds {
+    fn child(&mut self, edge: Edge) -> u64 {
+        *self.locations.entry(edge).or_insert_with(|| {
+            self.next += 1;
+            self.next
+        })
+    }
+
+    fn generated(&mut self) -> u64 {
+        self.next += 1;
+        self.next
+    }
+}
+
+/// Per-step identity sidecar. Filters and lax singleton wrapping preserve the
+/// parent. Only paths containing keyvalue() allocate child IDs.
+#[derive(Default)]
+struct Lineage {
+    parent: u64,
+    children: Vec<u64>,
 }
 
 impl QueryPath {
@@ -501,9 +543,11 @@ impl QueryPath {
             root,
             vars,
             remaining: 1 << 20,
+            identities: self.needs_identity.then(Box::default),
         };
         let scope = Scope {
             current: root,
+            current_id: 0,
             last: None,
             descended: false,
             suppress_errors: silent,
@@ -551,6 +595,14 @@ impl Evaluation<'_> {
     fn charge(&mut self, units: usize) -> EvalResult<()> {
         self.remaining = self.remaining.checked_sub(units).ok_or(PathError::Limit)?;
         Ok(())
+    }
+
+    /// Bound bulk identity allocations before expanding a wildcard or range.
+    fn track_children(&mut self, count: usize) -> EvalResult<Option<&mut ObjectIds>> {
+        if self.identities.is_some() {
+            self.charge(count)?;
+        }
+        Ok(self.identities.as_deref_mut())
     }
 
     /// Follow just the leftmost branch of a simple lax path. A miss (including
@@ -631,10 +683,11 @@ impl Evaluation<'_> {
             }
             Expression::Unary { negative, operand } => self.unary(*negative, operand, scope),
             Expression::Arithmetic(first, rest) => self.arithmetic(first, rest, scope),
-            // A recursive descent can recover at the starting container even
-            // within an operand. Propagate any error from its descendants.
+            // The visitor carries object identity across branches. It also
+            // handles level-zero recovery in recursive predicate operands.
             Expression::Path(_, steps)
-                if scope.suppress_errors && steps.iter().any(Accessor::includes_self) =>
+                if self.identities.is_some()
+                    || (scope.suppress_errors && steps.iter().any(Accessor::includes_self)) =>
             {
                 let mut items = Vec::new();
                 self.visit(expr, scope, &mut |item| {
@@ -716,11 +769,11 @@ impl Evaluation<'_> {
             && let Some(values) = item.array_values()?
         {
             for value in values {
-                self.apply_one(step, value.as_raw(), scope, out)?;
+                self.apply_one(step, value.as_raw(), scope, out, &mut Lineage::default())?;
             }
             Ok(())
         } else {
-            self.apply_one(step, item, scope, out)
+            self.apply_one(step, item, scope, out, &mut Lineage::default())
         }
     }
 
@@ -730,6 +783,7 @@ impl Evaluation<'_> {
         item: RawJsonb<'_>,
         scope: Scope<'_>,
         out: &mut Vec<OwnedJsonb>,
+        lineage: &mut Lineage,
     ) -> EvalResult<()> {
         self.charge(1)?;
         match step {
@@ -738,6 +792,7 @@ impl Evaluation<'_> {
                     condition,
                     Scope {
                         current: item,
+                        current_id: lineage.parent,
                         ..scope
                     },
                 )? == Some(true)
@@ -746,20 +801,27 @@ impl Evaluation<'_> {
                 }
                 Ok(())
             }
-            Accessor::Member(name) => {
-                Self::member(name.as_deref(), item, self.strict && !scope.descended, out)
-            }
+            Accessor::Member(name) => self.member(
+                name.as_deref(),
+                item,
+                self.strict && !scope.descended,
+                out,
+                lineage,
+            ),
+            Accessor::Method(Method::KeyValue) => self.key_value(item, out, lineage),
             Accessor::Method(method) => self.method(*method, item, scope, out),
-            Accessor::Array(indices) => self.array(indices.as_deref(), item, scope, out),
-            Accessor::Descendants(levels) => self.descendants(levels, item, out),
+            Accessor::Array(indices) => self.array(indices.as_deref(), item, scope, out, lineage),
+            Accessor::Descendants(levels) => self.descendants(levels, item, out, lineage),
         }
     }
 
     fn member(
+        &mut self,
         name: Option<&str>,
         item: RawJsonb<'_>,
         strict: bool,
         out: &mut Vec<OwnedJsonb>,
+        lineage: &mut Lineage,
     ) -> EvalResult<()> {
         // Both jsonb accessors already return None for a non-object. Only
         // strict mode needs to distinguish that from a missing member.
@@ -771,6 +833,11 @@ impl Evaluation<'_> {
         }
         if let Some(name) = name {
             if let Some(value) = item.get_by_name(name, false)? {
+                if let Some(ids) = &mut self.identities {
+                    lineage
+                        .children
+                        .push(ids.child(Edge::Member(lineage.parent, name.to_owned())));
+                }
                 out.push(value);
             } else if strict {
                 return StructuralSnafu {
@@ -779,7 +846,15 @@ impl Evaluation<'_> {
                 .fail();
             }
         } else if let Some(entries) = item.object_each()? {
-            out.extend(entries.into_iter().map(|(_, value)| value));
+            let mut tracking = self.track_children(entries.len())?;
+            for (name, value) in entries {
+                if let Some(ids) = &mut tracking {
+                    lineage
+                        .children
+                        .push(ids.child(Edge::Member(lineage.parent, name)));
+                }
+                out.push(value);
+            }
         }
         Ok(())
     }
@@ -985,6 +1060,7 @@ mod tests {
                 vars: None,
                 strict: expr.strict,
                 remaining: 5,
+                identities: None,
             };
             assert!(
                 matches!(
@@ -992,6 +1068,7 @@ mod tests {
                         &expr.expression,
                         Scope {
                             current: doc.as_raw(),
+                            current_id: 0,
                             last: None,
                             descended: false,
                             suppress_errors: false,
@@ -1224,6 +1301,78 @@ mod tests {
                 "{doc} {path}"
             );
         }
+    }
+
+    #[test]
+    fn test_key_value_pairs() {
+        let array = |doc, path| query(doc, path, JsonPathQuery::Array).unwrap();
+        assert_eq!(array("{}", "$.keyvalue()"), "[]");
+        assert_eq!(
+            array(r#"{"long":[1,null],"x":true}"#, "$.keyvalue()"),
+            r#"[{"id":0,"key":"x","value":true},{"id":0,"key":"long","value":[1,null]}]"#
+        );
+        assert_eq!(
+            array(
+                r#"{"a.b":null,"c":{"x":1}}"#,
+                r#"$.keyvalue() ? (@.key == "a.b").value"#
+            ),
+            "[null]"
+        );
+        assert!(QueryPath::parse("$.keyvalue(1)").is_err());
+        assert!(!QueryPath::parse("$.keyvalue").unwrap().needs_identity);
+        let empty = "{}".parse::<OwnedJsonb>().unwrap();
+        let path = QueryPath::parse("$.keyvalue()").unwrap();
+        let (mut eval, _) = path.context(empty.as_raw(), None, true).unwrap();
+        eval.remaining = 2;
+        assert!(matches!(eval.track_children(3), Err(PathError::Limit)));
+        let path = QueryPath::parse("strict $[*].keyvalue().value").unwrap();
+        let root = r#"[{"x":true},2,{"y":false}]"#.parse::<OwnedJsonb>().unwrap();
+        assert!(matches!(
+            path.items(root.as_raw(), None, false),
+            Err(PathError::Item { .. })
+        ));
+        assert_eq!(
+            path.items(root.as_raw(), None, true).unwrap(),
+            vec!["true".parse::<OwnedJsonb>().unwrap()]
+        );
+    }
+
+    #[test]
+    fn test_key_value_locations() {
+        let root = r#"[{"x":1},{"x":1}]"#.parse::<OwnedJsonb>().unwrap();
+        for path in [
+            "$[1,0,1].keyvalue().id",
+            "$[last,0 to last].keyvalue().id",
+            "$[1,0,1] ? (@.x == 1).keyvalue().id",
+        ] {
+            let path = QueryPath::parse(path).unwrap();
+            for silent in [false, true] {
+                let ids = path.items(root.as_raw(), None, silent).unwrap();
+                assert_eq!(ids.len(), 3);
+                assert_eq!(ids[0], ids[2]);
+                assert_ne!(ids[0], ids[1]);
+            }
+        }
+        for path in [
+            "$[0].keyvalue().id != $[1].keyvalue().id",
+            "$.keyvalue().id == $[1].keyvalue().id",
+            "strict $.**{1}.keyvalue().id == $[0].keyvalue().id",
+            "$[*] ? (@.keyvalue().id == $[1].keyvalue().id).keyvalue().id == $[1].keyvalue().id",
+        ] {
+            let expr = QueryPath::parse(path).unwrap();
+            assert_eq!(
+                JsonPathCheck::Match
+                    .check(&expr, root.as_raw(), None, false)
+                    .unwrap(),
+                Some(true),
+                "{path}"
+            );
+        }
+        let generated = QueryPath::parse("$[1,1].keyvalue().keyvalue().id").unwrap();
+        let ids = generated.items(root.as_raw(), None, false).unwrap();
+        assert_eq!(ids.len(), 6);
+        assert_eq!(ids[0], ids[2]);
+        assert_ne!(ids[0], ids[3]);
     }
 
     #[test]

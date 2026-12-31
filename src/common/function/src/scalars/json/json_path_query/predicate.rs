@@ -16,7 +16,8 @@ use jsonb::core::JsonbItemType;
 use jsonb::{OwnedJsonb, RawJsonb};
 
 use crate::scalars::json::json_path_query::{
-    Accessor, Comparison, EvalResult, Evaluation, Expression, Predicate, Scope, Source, item,
+    Accessor, Comparison, Edge, EvalResult, Evaluation, Expression, Lineage, Predicate, Scope,
+    Source, item,
 };
 
 // None is SQL/JSON unknown. Only a top-level predicate materializes it as JSON null.
@@ -114,13 +115,20 @@ impl Evaluation<'_> {
         let Expression::Path(source, steps) = expr else {
             return self.visit_computed(expr, &[], scope, emit);
         };
-        let root = match source {
-            Source::Root => self.root.to_owned(),
-            Source::Current => scope.current.to_owned(),
-            Source::Variable(name) => self.variable(name)?,
+        let (root, id) = match source {
+            Source::Root => (self.root.to_owned(), 0),
+            Source::Current => (scope.current.to_owned(), scope.current_id),
+            Source::Variable(name) => {
+                let value = self.variable(name)?;
+                let id = self
+                    .identities
+                    .as_mut()
+                    .map_or(0, |ids| ids.child(Edge::Variable(name.clone())));
+                (value, id)
+            }
             Source::Computed(inner) => return self.visit_computed(inner, steps, scope, emit),
         };
-        self.visit_path(root, steps, scope, emit)?;
+        self.visit_path(root, id, steps, scope, emit)?;
         Ok(())
     }
 
@@ -148,7 +156,7 @@ impl Evaluation<'_> {
             let stop = if steps.is_empty() {
                 emit(item)
             } else {
-                self.visit_path(item, steps, scope, emit)?
+                self.visit_path(item, 0, steps, scope, emit)?
             };
             if stop {
                 break;
@@ -160,6 +168,7 @@ impl Evaluation<'_> {
     fn visit_path(
         &mut self,
         root: OwnedJsonb,
+        id: u64,
         steps: &[Accessor],
         scope: Scope<'_>,
         emit: &mut impl FnMut(OwnedJsonb) -> bool,
@@ -176,16 +185,19 @@ impl Evaluation<'_> {
         }
         #[derive(Clone, Copy)]
         struct Branch {
+            id: u64,
             descended: bool,
             /// Pending siblings to retain if the level-zero attempt of `.**` fails.
             resume_at: Option<usize>,
         }
         let branch = Branch {
+            id,
             descended: scope.descended,
             resume_at: None,
         };
         let mut pending = vec![(root, steps, State::Start, branch)];
         let mut next = Vec::new();
+        let mut lineage = Lineage::default();
         while let Some((item, steps, state, mut branch)) = pending.pop() {
             let Some((step, rest)) = steps.split_first() else {
                 if emit(item) {
@@ -207,25 +219,31 @@ impl Evaluation<'_> {
                 if index == 0 && !implicit {
                     self.charge(1)?;
                 }
-                let child = |v| {
+                // Indexed lookup rescans the prefix. After four probes,
+                // switch to one linear pass for the rest of the array.
+                const LAZY_PREFIX: usize = 4;
+                let count = if index < LAZY_PREFIX { 1 } else { len - index };
+                let mut tracking = self.track_children(count)?;
+                let mut child = |(i, v)| {
+                    let mut branch = branch;
+                    if let Some(ids) = &mut tracking {
+                        branch.id = ids.child(Edge::Index(branch.id, i));
+                    }
                     if implicit {
                         (v, steps, State::Unwrapped, branch)
                     } else {
                         (v, rest, State::Start, branch)
                     }
                 };
-                // jsonb's indexed lookup scans from the start. Probe a bounded
-                // prefix lazily, then switch to one linear pass for long misses.
-                const LAZY_PREFIX: usize = 4;
                 if index < LAZY_PREFIX {
                     if let Some(value) = item.as_raw().get_by_index(index)? {
                         if index + 1 < len {
                             pending.push((item, steps, State::Array(index + 1), branch));
                         }
-                        pending.push(child(value));
+                        pending.push(child((index, value)));
                     }
                 } else if let Some(values) = item.as_raw().array_values()? {
-                    pending.extend(values.into_iter().skip(index).rev().map(child));
+                    pending.extend(values.into_iter().enumerate().skip(index).rev().map(child));
                 }
                 continue;
             }
@@ -234,6 +252,8 @@ impl Evaluation<'_> {
             let try_self = scope.suppress_errors
                 && step.includes_self()
                 && (item.as_raw().is_array()? || item.as_raw().is_object()?);
+            lineage.parent = branch.id;
+            lineage.children.clear();
             let result = if let Accessor::Array(Some(indices)) = step
                 && indices.len() > 1
             {
@@ -244,13 +264,19 @@ impl Evaluation<'_> {
                     0
                 };
                 self.charge(1 + item.len() / 64)?;
-                let result = self.array(Some(&indices[i..=i]), item.as_raw(), scope, &mut next);
+                let result = self.array(
+                    Some(&indices[i..=i]),
+                    item.as_raw(),
+                    scope,
+                    &mut next,
+                    &mut lineage,
+                );
                 if i + 1 < indices.len() {
                     pending.push((item, steps, State::Subscript(i + 1), branch));
                 }
                 result
             } else {
-                self.apply_one(step, item.as_raw(), scope, &mut next)
+                self.apply_one(step, item.as_raw(), scope, &mut next, &mut lineage)
             };
             if let Err(error) = result {
                 if let Some(mark) = branch.resume_at
@@ -263,7 +289,9 @@ impl Evaluation<'_> {
                 return Err(error);
             }
             branch.descended |= matches!(step, Accessor::Descendants(_));
+            debug_assert!(lineage.children.is_empty() || lineage.children.len() == next.len());
             for (i, value) in next.drain(..).enumerate().rev() {
+                branch.id = lineage.children.get(i).copied().unwrap_or(lineage.parent);
                 if try_self && i == 0 {
                     branch.resume_at = Some(pending.len());
                 }

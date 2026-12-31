@@ -17,7 +17,7 @@ use jsonb::{Number, OwnedJsonb, RawJsonb, Value};
 use rust_decimal::{Decimal, RoundingStrategy};
 
 use crate::scalars::json::json_path_query::{
-    EvalResult, Evaluation, Expression, PathError, Scope, StructuralSnafu,
+    EvalResult, Evaluation, Expression, Lineage, PathError, Scope, StructuralSnafu,
 };
 
 /// SQL/JSON item methods supported by the binary evaluator.
@@ -25,6 +25,7 @@ use crate::scalars::json::json_path_query::{
 pub(crate) enum Method {
     Type,
     Size,
+    KeyValue,
     Boolean,
     String,
     Abs,
@@ -175,6 +176,37 @@ impl Evaluation<'_> {
             .ok_or(INVALID_NUMBER)
     }
 
+    /// Emit one object per member, keeping the original binary value intact.
+    pub(super) fn key_value(
+        &mut self,
+        item: RawJsonb<'_>,
+        out: &mut Vec<OwnedJsonb>,
+        lineage: &mut Lineage,
+    ) -> EvalResult<()> {
+        let mut entries = item.object_each()?.ok_or(PathError::Item {
+            reason: "keyvalue() requires an object",
+        })?;
+        self.charge(entries.len() + item.len() / 64)?;
+        // PostgreSQL JSONB enumerates keys by byte length, then byte order.
+        entries.sort_unstable_by(|(a, _), (b, _)| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+        let id = jsonb::to_owned_jsonb(&lineage.parent)?;
+        let ids = self
+            .identities
+            .as_mut()
+            .ok_or(jsonb::Error::InvalidJsonPath)?;
+        for (key, value) in entries {
+            let key = jsonb::to_owned_jsonb(&key)?;
+            out.push(OwnedJsonb::build_object([
+                ("id", id.as_raw()),
+                ("key", key.as_raw()),
+                ("value", value.as_raw()),
+            ])?);
+            // The pair itself is a new object, even for repeated selections.
+            lineage.children.push(ids.generated());
+        }
+        Ok(())
+    }
+
     /// Unlike conversion methods, type and size inspect the input itself in both modes.
     pub(crate) fn method(
         &mut self,
@@ -321,7 +353,9 @@ impl Method {
             Self::Abs => number.and_then(decimal).ok_or(INVALID_NUMBER)?.abs(),
             Self::Ceiling => number.and_then(decimal).ok_or(INVALID_NUMBER)?.ceil(),
             Self::Floor => number.and_then(decimal).ok_or(INVALID_NUMBER)?.floor(),
-            Self::Type | Self::Size => return Err(jsonb::Error::InvalidJsonPath.into()),
+            Self::Type | Self::Size | Self::KeyValue => {
+                return Err(jsonb::Error::InvalidJsonPath.into());
+            }
         };
         Ok(encode(converted))
     }

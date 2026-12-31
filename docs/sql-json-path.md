@@ -232,15 +232,33 @@ The [silent evaluation rules](#ninth-milestone-suppress-evaluation-errors) apply
 
 `JsonExprPlanner` emits the four-argument calls before type coercion, so views and distributed queries use the same functions as local queries. The two-argument functions keep their legacy JSONB semantics. A **text** left operand still selects GreptimeDB's term matcher: `'cat!' @@ 'cat'` is a text search, not a JSON path. Use `parse_json` for JSON text. Put spaces around the operators to distinguish them from identifiers and `@@` session variables in GreptimeDB's dialect.
 
-## Follow-up milestones
+## Eleventh milestone: object and temporal methods (in progress)
 
-11. Add `.keyvalue()` after defining object identity across duplicate selections and generated objects. On `[{"x":1},{"x":1}]`, `$[1,0,1].keyvalue().id` must repeat the first ID in the third position and use a different second ID. PostgreSQL uses storage-specific offsets; content equality alone cannot distinguish identical siblings. Treat timezone-dependent date/time conversions separately from immutable functions.
+`.keyvalue()` returns one object per member with `key`, `value` and `id` fields. The value retains its JSON type, including JSON null. Pairs follow PostgreSQL JSONB key order: shorter UTF-8 byte strings first, then byte order. An empty object contributes no items. Lax mode unwraps one array level. Applying the method to a non-object raises an item error, subject to the same predicate and `silent` rules as other methods.
+
+```sql
+SELECT json_to_string(json_path_query_array(
+    parse_json('{"price":3,"id":null}'), '$.keyvalue()'
+));
+-- [{"id":0,"key":"id","value":null},{"id":0,"key":"price","value":3}]
+
+SELECT json_to_string(json_path_query(j, '$.meta.keyvalue() ? (@.value != null).key')) AS name
+FROM events;
+```
+
+IDs identify source objects **within one path evaluation**, not across SQL calls or rows. The document root has ID zero. On `[{"x":1},{"x":1}]`, `$[1,0,1].keyvalue().id` repeats the first ID in the third position and uses a different second ID. PostgreSQL uses physical JSONB offsets. GreptimeDB assigns opaque integers by source location, so compare identity relationships, not the exact non-root numbers. The evaluator tracks variables, member names and resolved array indexes only for expressions containing `.keyvalue()`. A filter retains its candidate's location. Each emitted pair is itself a new object for subsequent methods.
+
+### Temporal methods (planned)
+
+Keep temporal values typed until the result reaches the JSON boundary. PostgreSQL 18.7 returns `["date"]` for `$.datetime().type()` on `"2024-01-01"`. On that input, `$.date() == "2024-01-01"` produces `[null]`, whereas `$.date() == "2024-01-01".date()` produces `[true]`. Emitting a string immediately would change both comparisons. Precision rounding can roll into the next day: `$.timestamp(2)` on `"2024-02-29T23:59:59.995"` produces `["2024-03-01T00:00:00"]`.
+
+Separate timezone-dependent conversions from immutable functions. PostgreSQL rejects a comparison of a date with a timestamp with time zone in `jsonb_path_query_array`, even with `silent` enabled. It directs callers to the timezone-aware `_tz` functions.
 
 Address SQL-standard `JSON_EXISTS`, `JSON_VALUE`, `JSON_QUERY` and `JSON_TABLE` separately: they need SQL grammar, `PASSING`, result coercion, wrappers and `ON EMPTY`/`ON ERROR` policies.
 
 ## Verification
 
-Run `RUST_MIN_STACK=8388608 cargo nextest run -p common-function -p query -p datatypes -p mito2` and `cargo sqlness bare -t ':(atat|json_path_(query|filter|check|methods|rows|projection|silent|operators|operator_scan|operator_compat))$'`. Verify typed and remainder fields before and after flush, SQL nulls, explicit JSON nulls, missing fields, array and object traversal, and strict errors. Keep legacy JSON cases passing. No storage format, protocol or configuration changes are required.
+Run `RUST_MIN_STACK=8388608 cargo nextest run -p common-function -p query -p datatypes -p mito2` and `cargo sqlness bare -t ':(atat|json_path_(query|filter|check|methods|rows|projection|silent|operators|operator_scan|operator_compat|keyvalue|keyvalue_scan))$'`. Verify typed and remainder fields before and after flush, SQL nulls, explicit JSON nulls, missing fields, array and object traversal, and strict errors. Keep legacy JSON cases passing. No storage format, protocol or configuration changes are required.
 
 Compare the operators directly with PostgreSQL's `doc::jsonb @? p::jsonpath` and `doc::jsonb @@ p::jsonpath`. For a PostgreSQL function reference use `jsonb_path_query`, `jsonb_path_query_array`, `jsonb_path_query_first`, `jsonb_path_exists` and `jsonb_path_match` with equivalent `jsonb` documents and variables. Compare JSON values rather than serialized whitespace. Keep SQL `NULL` distinct from JSON `null`, and compare errors separately. For example, this PostgreSQL 18.7 query demonstrates why testing for a match is different from testing for an item:
 

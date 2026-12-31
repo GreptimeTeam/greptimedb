@@ -29,6 +29,7 @@ const MAX_NESTING: usize = 16;
 struct Parser<'a> {
     rest: &'a str,
     in_subscript: bool,
+    needs_identity: bool,
 }
 
 impl QueryPath {
@@ -36,6 +37,7 @@ impl QueryPath {
         let mut parser = Parser {
             rest: path.trim(),
             in_subscript: false,
+            needs_identity: false,
         };
         let strict = parser.take("strict");
         if !strict {
@@ -47,7 +49,11 @@ impl QueryPath {
         if !parser.rest.is_empty() {
             return exec_err!("Unsupported JSONPath expression {path:?}");
         }
-        Ok(Self { strict, expression })
+        Ok(Self {
+            strict,
+            expression,
+            needs_identity: parser.needs_identity,
+        })
     }
 }
 
@@ -341,6 +347,10 @@ impl Parser<'_> {
         Ok(match name.to_ascii_lowercase().as_str() {
             "type" => Method::Type,
             "size" => Method::Size,
+            "keyvalue" => {
+                self.needs_identity = true;
+                Method::KeyValue
+            }
             "boolean" => Method::Boolean,
             "string" => Method::String,
             "floor" => Method::Floor,
