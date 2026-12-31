@@ -1615,6 +1615,67 @@ fn a_selected_histogram_keeps_its_start_timestamp() {
     );
 }
 
+#[test]
+fn repeated_histogram_windows_share_only_the_selected_sample() {
+    use datatypes::series::samples::DenseSamplesRef;
+
+    let schema = raw_schema(1);
+    let chunks = [
+        histogram_chunk_from(&schema, 1, 10_000, Some(1_000), false),
+        histogram_chunk_from(&schema, 2, 15_000, Some(11_000), true),
+    ];
+    for (function, anchor_ms, change_at) in [
+        (RangeFunction::LastOverTime, None, 4),
+        (RangeFunction::FirstOverTime, None, 8),
+        (RangeFunction::LastOverTime, Some(15_000), 0),
+    ] {
+        let mut evaluator = RangeEvaluator::try_new(
+            &schema,
+            grid(11_000, 1_000, 10),
+            RangeWindow {
+                range_ms: 9_000,
+                offset_ms: 0,
+                anchor_ms,
+                modifier: None,
+            },
+            function,
+        )
+        .unwrap();
+        let out = collect_chunks(&mut evaluator, &chunks);
+        let mut payloads = 0;
+        let mut positions = Vec::new();
+        for chunk in &out {
+            let field = &chunk.series.fields.as_slice()[0];
+            if chunk.series.time.is_empty() {
+                continue;
+            }
+            payloads += match field.dense().expect("dense output") {
+                DenseSamplesRef::Histogram(values) => values.batch().len(),
+                DenseSamplesRef::Mixed(values) => values.histograms().batch().len(),
+                DenseSamplesRef::Float(_) => panic!("expected histograms"),
+            };
+            for (position, row) in chunk.series.time.positions() {
+                let SampleRef::Histogram(h) = field.sample(row) else {
+                    panic!("missing point");
+                };
+                let expected = if position < change_at {
+                    (1.0, Some(1_000))
+                } else {
+                    (2.0, Some(11_000))
+                };
+                assert_eq!(
+                    (h.count, h.start_timestamp),
+                    expected,
+                    "{function:?} at {position}"
+                );
+                positions.push(position);
+            }
+        }
+        assert_eq!(positions, (0..10).collect::<Vec<_>>());
+        assert_eq!(payloads, if anchor_ms.is_some() { 1 } else { 2 });
+    }
+}
+
 /// A computed histogram carries no start timestamp, even from a single-sample window, where the
 /// fold performs no add that would clear it.
 #[test]
