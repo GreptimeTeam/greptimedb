@@ -161,8 +161,12 @@ pub struct MitoConfig {
     pub prefilter_result_cache_size: ReadableSize,
     /// Whether to enable the local write cache.
     ///
-    /// When `None`, the datanode enables it by default for object storage unless a remote cache
-    /// plugin is configured, and keeps it disabled for local file storage.
+    /// When `None`, datanode and standalone enable it only if the default store is object
+    /// storage and no remote cache plugin is installed.
+    ///
+    /// On upgrade, `enable_write_cache = false` from older example configs disables the cache
+    /// even on object storage. Remove the key for automatic selection or set it to `true` to
+    /// keep the local cache even with a remote cache plugin.
     pub enable_write_cache: Option<bool>,
     /// File system path for write cache dir's root, defaults to `{data_home}`.
     pub write_cache_path: String,
