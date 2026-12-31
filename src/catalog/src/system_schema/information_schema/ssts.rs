@@ -24,7 +24,7 @@ use common_recordbatch::adapter::AsyncRecordBatchStreamAdapter;
 use datafusion::physical_plan::ExecutionPlan;
 use datatypes::schema::SchemaRef;
 use snafu::ResultExt;
-use store_api::sst_entry::{ManifestSstEntry, PuffinIndexMetaEntry, StorageSstEntry};
+use store_api::sst_entry::{IndexMetaEntry, ManifestSstEntry, StorageSstEntry};
 use store_api::storage::{ScanRequest, TableId};
 
 use crate::CatalogManager;
@@ -170,7 +170,7 @@ pub struct InformationSchemaSstsIndexMeta {
 impl InformationSchemaSstsIndexMeta {
     pub(super) fn new(catalog_manager: Weak<dyn CatalogManager>) -> Self {
         Self {
-            schema: PuffinIndexMetaEntry::schema(),
+            schema: IndexMetaEntry::schema(),
             catalog_manager,
         }
     }
@@ -302,10 +302,7 @@ mod tests {
             ),
             (DatanodeInspectKind::SstManifest, ManifestSstEntry::schema()),
             (DatanodeInspectKind::SstStorage, StorageSstEntry::schema()),
-            (
-                DatanodeInspectKind::SstIndexMeta,
-                PuffinIndexMetaEntry::schema(),
-            ),
+            (DatanodeInspectKind::SstIndexMeta, IndexMetaEntry::schema()),
         ] {
             let safe = ident(&schema.column_schemas()[0].name).is_not_null();
             let scan = ScanRequest {

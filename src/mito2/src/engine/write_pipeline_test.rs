@@ -555,10 +555,12 @@ async fn test_failed_append_of_a_split_round() {
     assert_eq!(2, last_entry_id(&region));
 }
 
-/// An ALTER that arrives between two writes of a round waits for all appends of the round, so
-/// they all apply to the schema they were prepared for.
+/// ALTER waits for every preceding append in the round. A later write waits for ALTER.
+#[rstest::rstest]
+#[case::between_writes(1)]
+#[case::after_both_writes(2)]
 #[tokio::test]
-async fn test_alter_waits_for_all_appends_of_its_round() {
+async fn test_alter_waits_for_preceding_appends(#[case] writes_before_alter: usize) {
     let mut env = TestEnv::with_prefix("pipeline-split-alter").await;
     let (engine, log_store) = new_splitting_engine(&mut env, MitoConfig::default(), 1, None).await;
     let region_id = RegionId::new(1, 1);
@@ -567,20 +569,27 @@ async fn test_alter_waits_for_all_appends_of_its_round() {
 
     log_store.hold_creates();
     let put = |i| put_request(rows_of(&schema, build_rows(i, i + 1)), false);
-    let requests = vec![put(0), add_tag_request(), put(1)];
+    let mut requests = vec![put(0), put(1)];
+    requests.insert(writes_before_alter, add_tag_request());
     let (mut results, start) = queue_round(&engine, region_id, requests).await;
     let drain = test_hooks::drain_started(&region);
     start.send(()).unwrap();
     wait_drain(drain).await;
-    // Both appends are submitted, and the schema is still the old one.
-    wait_parked(&log_store, 2).await;
+    // Only writes before ALTER are in flight under the old schema.
+    wait_parked(&log_store, writes_before_alter).await;
+    let bytes = (0..writes_before_alter)
+        .map(|i| estimated_size(build_rows(i, i + 1)) as usize)
+        .sum::<usize>();
+    assert_eq!(bytes, region.region_stats.inflight_write_bytes());
     assert_eq!(3, region.metadata().column_metadatas.len());
     for result in &mut results {
         assert_eq!(TryRecvError::Empty, result.try_recv().unwrap_err());
     }
 
     log_store.release_creates();
-    for (result, rows) in results.into_iter().zip([1, 0, 1]) {
+    let mut expected_rows = [1, 1, 1];
+    expected_rows[writes_before_alter] = 0;
+    for (result, rows) in results.into_iter().zip(expected_rows) {
         assert_eq!(rows, wait_answered(result).await);
     }
     let expected = "\
@@ -1666,6 +1675,61 @@ async fn test_stop_waits_for_inflight_write() {
     stop.await.unwrap().unwrap();
 }
 
+/// Only a flush of the written region separates the two writes into distinct WAL entries.
+#[rstest::rstest]
+#[case::same_region(true)]
+#[case::other_region(false)]
+#[tokio::test]
+async fn test_write_batch_across_flush(#[case] same_region: bool) {
+    let mut env = TestEnv::with_prefix("pipeline-flush-order").await;
+    let engine = env
+        .create_engine(MitoConfig {
+            num_workers: 1,
+            ..Default::default()
+        })
+        .await;
+    let id = RegionId::new(1, 1);
+    let other = RegionId::new(1, 2);
+    let create = CreateRequestBuilder::new().build();
+    let schema = rows_schema(&create);
+    for region_id in [id, other] {
+        engine
+            .handle_request(region_id, RegionRequest::Create(create.clone()))
+            .await
+            .unwrap();
+    }
+    let region = engine.get_region(id).unwrap();
+    let target = engine
+        .get_region(if same_region { id } else { other })
+        .unwrap();
+    // Hold the worker so all three requests arrive in the same batch.
+    let (paused, resume) = test_hooks::pause_after_round(&region);
+    let warmup = put_range(&engine, id, &schema, 0, 1);
+    assert_eq!(0, wait_paused(paused).await);
+    let before = last_entry_id(&region);
+    let write = |i| put_request(rows_of(&schema, build_rows(i, i + 1)), false);
+    let first = send_to_worker(&engine, &region, write(1)).await;
+    let flush = send_to_worker(
+        &engine,
+        &target,
+        RegionRequest::Flush(RegionFlushRequest::default()),
+    )
+    .await;
+    let second = send_to_worker(&engine, &region, write(2)).await;
+    resume.send(()).unwrap();
+
+    assert_eq!(1, wait_written(warmup).await);
+    assert_eq!(1, wait_answered(first).await);
+    assert_eq!(0, wait_answered(flush).await);
+    assert_eq!(1, wait_answered(second).await);
+    assert_eq!(before + 1 + u64::from(same_region), last_entry_id(&region));
+    assert_eq!(
+        if same_region { before + 1 } else { 0 },
+        region.version().flushed_entry_id
+    );
+    assert_eq!(3, count_rows(&engine, id).await);
+}
+
 /// The writes of a batch with a DDL request are answered before the DDL runs.
 #[tokio::test]
 async fn test_writes_of_a_batch_precede_its_ddl() {
@@ -1782,7 +1846,7 @@ async fn test_periodic_check_while_a_write_is_in_flight() {
     // The next check runs with an append held and a region that is still a leader while it is
     // being fenced, and the worker goes on submitting.
     time_provider.set_elapsed(0);
-    fenced.manifest_ctx.set_reload_pending();
+    fenced.state_control().set_reload_pending_for_test();
     log_store.hold_creates();
     let (paused, resume) = test_hooks::pause_after_round(&region);
     let held = put_range(&engine, region_id, &schema, 3, 4);
@@ -2120,7 +2184,7 @@ async fn test_staging_ends_with_write_in_flight() {
     let region = engine.get_region(region_id).unwrap();
     let before = region.metadata();
     enter_staging(&engine, region_id).await;
-    let staging = region.manifest_ctx.staging_partition_info().unwrap();
+    let staging = region.state_control().staging_partition_info().unwrap();
     let partition_expr = staging.partition_expr().unwrap().to_string();
     let file = first_file(&region).await;
     submit_staging_edit(&engine, region_id, file, partition_expr)
@@ -2128,7 +2192,7 @@ async fn test_staging_ends_with_write_in_flight() {
         .unwrap();
 
     // The end of staging waits for the manifest lock until the write is in flight.
-    let manifest = &region.manifest_ctx.manifest_manager;
+    let manifest = region.region_ctx.manifest_lock_for_test();
     let locked = manifest.read().await;
     let role_engine = engine.clone();
     let role = SettableRegionRoleState::Leader;
@@ -2209,8 +2273,8 @@ async fn test_deferred_lease_work_waits_for_inflight_write() {
     // The end of the wait and a write arrive in one batch.
     assert!(
         region
-            .manifest_ctx
-            .record_leader_lease(Instant::now())
+            .state_control()
+            .end_leader_lease_wait_for_test()
             .is_some()
     );
     let notify = WorkerRequest::Background {

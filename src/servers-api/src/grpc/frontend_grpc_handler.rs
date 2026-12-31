@@ -17,8 +17,9 @@ use api::v1::frontend::{
     KillProcessRequest, KillProcessResponse, ListProcessRequest, ListProcessResponse,
 };
 use catalog::process_manager::ProcessManagerRef;
-use common_telemetry::error;
-use tonic::{Code, Request, Response, Status};
+use tonic::{Request, Response, Status};
+
+use crate::error::Error;
 
 #[derive(Clone)]
 pub struct FrontendGrpcHandler {
@@ -43,10 +44,10 @@ impl Frontend for FrontendGrpcHandler {
         } else {
             Some(list_process_request.catalog.as_str())
         };
-        let processes = self.process_manager.local_processes(catalog).map_err(|e| {
-            error!(e; "Failed to handle list process request");
-            Status::new(Code::Internal, e.to_string())
-        })?;
+        let processes = self
+            .process_manager
+            .local_processes(catalog)
+            .map_err(Error::from)?;
         Ok(Response::new(ListProcessResponse { processes }))
     }
 
@@ -59,11 +60,36 @@ impl Frontend for FrontendGrpcHandler {
             .process_manager
             .kill_process(req.server_addr, req.catalog, req.process_id)
             .await
-            .map_err(|e| {
-                error!(e; "Failed to handle kill process request");
-                Status::new(Code::Internal, e.to_string())
-            })?;
+            .map_err(Error::from)?;
 
         Ok(Response::new(KillProcessResponse { success }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use catalog::process_manager::ProcessManager;
+    use common_error::GREPTIME_DB_HEADER_ERROR_CODE;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn test_remote_kill_without_meta_client_preserves_catalog_error() {
+        let handler = FrontendGrpcHandler::new(Arc::new(ProcessManager::new("local".into(), None)));
+        let err = handler
+            .kill_process(Request::new(KillProcessRequest {
+                server_addr: "remote".to_string(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+        assert_eq!(
+            err.metadata().get(GREPTIME_DB_HEADER_ERROR_CODE).unwrap(),
+            "1002"
+        );
+        assert_eq!(err.message(), "Meta client is not provided");
     }
 }

@@ -445,15 +445,7 @@ pub fn create_to_expr(
             .context(ExternalSnafu)?;
 
     let time_index = find_time_index(&create.constraints)?;
-    let mut table_options = HashMap::from(
-        &TableOptions::try_from_iter(create.options.to_str_map())
-            .context(UnrecognizedTableOptionSnafu)?,
-    );
-
-    if table_options.contains_key(COMPACTION_TYPE) {
-        table_options.insert(COMPACTION_OVERRIDE.to_string(), "true".to_string());
-    }
-
+    let table_options = create_table_options(&create.options)?;
     let primary_keys = find_primary_keys(&create.columns, &create.constraints)?;
 
     let expr = CreateTableExpr {
@@ -477,6 +469,18 @@ pub fn create_to_expr(
 
     validate_create_expr(&expr)?;
     Ok(expr)
+}
+
+pub(crate) fn create_table_options(options: &OptionMap) -> Result<HashMap<String, String>> {
+    let mut table_options = HashMap::from(
+        &TableOptions::try_from_iter(options.to_str_map()).context(UnrecognizedTableOptionSnafu)?,
+    );
+
+    if table_options.contains_key(COMPACTION_TYPE) {
+        table_options.insert(COMPACTION_OVERRIDE.to_string(), "true".to_string());
+    }
+
+    Ok(table_options)
 }
 
 /// Convert gRPC's [`CreateTableExpr`] back to `CreateTable` statement.

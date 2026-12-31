@@ -20,18 +20,13 @@ use auth::tests::{DatabaseAuthInfo, MockUserProvider};
 use axum::{Router, http};
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use common_query::Output;
-use datafusion_expr::LogicalPlan;
-use query::parser::PromQuery;
-use query::query_engine::DescribeResult;
 use servers::error::Result;
 use servers::http::header::constants::GREPTIME_DB_HEADER_NAME;
 use servers::http::test_helpers::TestClient;
 use servers::http::{HttpOptions, HttpServerBuilder};
 use servers::influxdb::InfluxdbRequest;
 use servers::query_handler::InfluxdbLineProtocolHandler;
-use servers::query_handler::sql::SqlQueryHandler;
 use session::context::QueryContextRef;
-use sql::statements::statement::Statement;
 use tokio::sync::mpsc;
 
 fn basic_auth(username: &str, password: &str) -> String {
@@ -57,42 +52,6 @@ impl InfluxdbLineProtocolHandler for DummyInstance {
     }
 }
 
-#[async_trait]
-impl SqlQueryHandler for DummyInstance {
-    async fn do_query(&self, _: &str, _: QueryContextRef) -> Vec<Result<Output>> {
-        unimplemented!()
-    }
-
-    async fn do_analyze_stream_query(&self, _: &str, _: QueryContextRef) -> Result<Output> {
-        unimplemented!()
-    }
-
-    async fn do_exec_plan(
-        &self,
-        _plan: LogicalPlan,
-        _stmt: Option<Statement>,
-        _query_ctx: QueryContextRef,
-    ) -> Result<Output> {
-        unimplemented!()
-    }
-
-    async fn do_promql_query(&self, _: &PromQuery, _: QueryContextRef) -> Vec<Result<Output>> {
-        unimplemented!()
-    }
-
-    async fn do_describe(
-        &self,
-        _stmt: sql::statements::statement::Statement,
-        _query_ctx: QueryContextRef,
-    ) -> Result<Option<DescribeResult>> {
-        unimplemented!()
-    }
-
-    async fn is_valid_schema(&self, _catalog: &str, _schema: &str) -> Result<bool> {
-        Ok(true)
-    }
-}
-
 fn make_test_app(tx: Arc<mpsc::Sender<(String, String)>>, db_name: Option<&str>) -> Router {
     let http_opts = HttpOptions::default();
 
@@ -106,7 +65,6 @@ fn make_test_app(tx: Arc<mpsc::Sender<(String, String)>>, db_name: Option<&str>)
         })
     }
     let server = HttpServerBuilder::new(http_opts)
-        .with_sql_handler(instance.clone())
         .with_user_provider(Arc::new(user_provider))
         .with_influxdb_handler(instance)
         .build();

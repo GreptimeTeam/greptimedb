@@ -41,6 +41,7 @@ use crate::system_schema::SystemTable;
 use crate::system_schema::information_schema::{
     InformationSchemaTableScope, InformationTable, Predicates, SCHEMATA,
 };
+use crate::system_schema::utils;
 use crate::system_schema::visibility::{MetadataObject, RowVisibility};
 
 const DEFAULT_CHARACTER_SET_NAME: &str = "default_character_set_name";
@@ -129,7 +130,7 @@ impl SystemTable for InformationSchemaSchemata {
                     .make_schemata(Some(request))
                     .await
                     .map(|x| x.into_df_record_batch())
-                    .map_err(Into::into)
+                    .map_err(utils::map_stream_error)
             }),
         ));
         Ok(Box::pin(
@@ -276,7 +277,7 @@ impl DfPartitionStream for InformationSchemaSchemata {
                     .make_schemata(None)
                     .await
                     .map(|x| x.into_df_record_batch())
-                    .map_err(Into::into)
+                    .map_err(utils::map_stream_error)
             }),
         ))
     }

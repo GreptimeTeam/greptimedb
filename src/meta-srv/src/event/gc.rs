@@ -258,8 +258,12 @@ mod tests {
         let first_file = FileId::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
         let second_file = FileId::parse_str("00000000-0000-0000-0000-000000000002").unwrap();
         let index_file = FileId::parse_str("00000000-0000-0000-0000-000000000003").unwrap();
+        let third_file = FileId::parse_str("00000000-0000-0000-0000-000000000004").unwrap();
         let report = GcReport {
-            deleted_files: HashMap::from([(first, vec![second_file, first_file])]),
+            deleted_files: HashMap::from([
+                (first, vec![second_file, first_file]),
+                (third, vec![third_file]),
+            ]),
             deleted_indexes: HashMap::from([(second, vec![(index_file, 42)])]),
             processed_regions: HashSet::from([first, second]),
             need_retry_regions: HashSet::from([third]),
@@ -295,6 +299,9 @@ mod tests {
                 region_row(
                     third,
                     Some(serde_json::json!({
+                        "deleted_files": [
+                            "00000000-0000-0000-0000-000000000004",
+                        ],
                         "need_retry": true,
                     })),
                 ),

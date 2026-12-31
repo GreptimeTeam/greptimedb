@@ -27,6 +27,7 @@ use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until};
 
+use crate::batcher::acquire_flush_permit;
 use crate::batcher::table::batch::{Batch, flush_batch};
 use crate::batcher::table::flow_notifier::FlowNotifier;
 use crate::batcher::table::metrics::{PENDING_BATCHES, PENDING_ROWS, PENDING_WORKERS};
@@ -35,11 +36,6 @@ use crate::batcher::table::{BatchKey, PendingWorkers};
 
 pub(in crate::batcher::table) enum WorkerCommand {
     Submit(PendingBatch),
-}
-
-/// The sender handle does not own the worker's processing state.
-pub(in crate::batcher::table) struct PendingWorker {
-    pub tx: mpsc::Sender<WorkerCommand>,
 }
 
 /// Identifies submissions that can share a batch and overlapping writes.
@@ -119,9 +115,13 @@ pub(in crate::batcher::table) fn start_worker(
                 }
                 _ = pending.wait_flush() => drain_batch(&mut pending, Some(FlushTrigger::Deadline)),
                 _ = &mut idle_timer, if !closing => {
-                    if pending.is_empty() && rx.is_empty() && flushes.iter().all(JoinHandle::is_finished) {
-                        // Keep table identity while writes are in flight. Closing
-                        // still allows previously reserved sends to be received.
+                    // Keep table identity while writes are in flight. Holding the whole
+                    // channel excludes queued batches and reserved sends, so no batch of
+                    // the old definition can arrive after a replacement worker starts.
+                    if pending.is_empty()
+                        && flushes.iter().all(JoinHandle::is_finished)
+                        && let Ok(_reservation) = worker_tx.try_reserve_many(worker_tx.max_capacity())
+                    {
                         rx.close();
                         closing = true;
                     }
@@ -177,8 +177,6 @@ fn drain_batch(
     })
 }
 
-/// Flushes inline during shutdown instead of waiting behind in-flight flushes for a permit,
-/// including when shutdown arrives while waiting.
 async fn dispatch_flush(
     batch: Batch,
     shutting_down: &mut bool,
@@ -188,27 +186,12 @@ async fn dispatch_flush(
     inserter: Arc<Inserter>,
     notifier: FlowNotifier,
 ) -> Option<JoinHandle<()>> {
-    if *shutting_down {
-        flush_batch(batch, inserter, notifier).await;
-        return None;
-    }
-    let permit = tokio::select! {
-        biased;
-        _ = shutdown_rx.recv() => {
-            rx.close();
-            *shutting_down = true;
-            flush_batch(batch, inserter, notifier).await;
-            return None;
-        }
-        permit = limiter.acquire() => permit,
-    };
-    match permit {
-        Ok(permit) => Some(spawn_global(async move {
+    match acquire_flush_permit(limiter, shutting_down, shutdown_rx, rx).await {
+        Some(permit) => Some(spawn_global(async move {
             let _permit = permit;
             flush_batch(batch, inserter, notifier).await;
         })),
-        Err(error) => {
-            warn!(error; "Flush limiter closed, flushing inline");
+        None => {
             flush_batch(batch, inserter, notifier).await;
             None
         }

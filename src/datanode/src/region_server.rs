@@ -81,6 +81,7 @@ use snafu::{IntoError, OptionExt, ResultExt, ensure};
 use store_api::logstore::EntryId;
 use store_api::metric_engine_consts::{
     FILE_ENGINE_NAME, LOGICAL_TABLE_METADATA_KEY, METRIC_ENGINE_NAME, RELATIONAL_ENGINE_NAME,
+    SYNC_COLUMNS_PRIMARY_KEY_EXTENSION_KEY,
 };
 use store_api::region_engine::{
     RegionEngineRef, RegionManifestInfo, RegionRole, RegionStatistic, RemapManifestsRequest,
@@ -121,6 +122,23 @@ pub struct RegionServer {
     flight_compression: FlightCompression,
     suspend: Arc<AtomicBool>,
 }
+
+const _: fn(&RegionServer) = |this| {
+    fn assert_send_sync<T: Send + Sync>(_: &T) {}
+    let RegionServer {
+        inner,
+        flight_compression,
+        suspend,
+    } = this;
+    assert_send_sync(inner);
+    assert_send_sync(flight_compression);
+    assert_send_sync(suspend);
+};
+
+// SAFETY: Every field of `RegionServer` is verified `Send + Sync` by the exhaustive
+// destructuring above.
+unsafe impl Send for RegionServer {}
+unsafe impl Sync for RegionServer {}
 
 pub struct RegionStat {
     pub region_id: RegionId,
@@ -286,6 +304,16 @@ impl RegionServer {
 
     #[tracing::instrument(skip_all, fields(request_type = request.request_type()))]
     pub async fn handle_request(
+        &self,
+        region_id: RegionId,
+        request: RegionRequest,
+    ) -> Result<RegionResponse> {
+        let fut: futures::future::BoxFuture<'_, Result<RegionResponse>> =
+            Box::pin(self.handle_request_dispatch(region_id, request));
+        fut.await
+    }
+
+    async fn handle_request_dispatch(
         &self,
         region_id: RegionId,
         request: RegionRequest,
@@ -1082,7 +1110,14 @@ impl RegionServer {
         // Serialize metadata to JSON
         let json_result = serde_json::to_vec(&region_metadatas).context(SerializeJsonSnafu)?;
 
-        let response = RegionResponse::from_metadata(json_result);
+        let mut response = RegionResponse::from_metadata(json_result);
+        response
+            .extensions
+            .insert(SYNC_COLUMNS_PRIMARY_KEY_EXTENSION_KEY.to_string(), vec![]);
+        response.extensions.insert(
+            store_api::metric_engine_consts::METRIC_ASSIGNED_COLUMN_IDS_KEY.to_string(),
+            vec![],
+        );
 
         Ok(response)
     }
@@ -4062,6 +4097,11 @@ mod tests {
             .unwrap();
         let decoded_metadata: Vec<Option<RegionMetadata>> =
             serde_json::from_slice(&response.metadata).unwrap();
+        assert!(
+            response
+                .extensions
+                .contains_key(SYNC_COLUMNS_PRIMARY_KEY_EXTENSION_KEY)
+        );
         assert_eq!(metadatas, decoded_metadata);
     }
 

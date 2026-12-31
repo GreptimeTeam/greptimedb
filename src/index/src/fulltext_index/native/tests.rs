@@ -159,7 +159,8 @@ async fn row_budget_counts_positions() {
     let mut writer = NativeIndexWriter::with_positions(false, MIN_TERM_BUDGET);
     writer.push(&"b c ".repeat(30_000)).unwrap();
     let blob = writer.finish().unwrap();
-    let reader = NativeIndexReader::open(&blob, 1).await.unwrap();
+    let mut reader = NativeIndexReader::open(&blob, 1).await.unwrap();
+    reader.max_walk_per_candidate = u64::MAX;
     assert_eq!(reader.phrase("c b").await.unwrap().unwrap().len(), 1);
     assert!(reader.phrase("b b").await.unwrap().unwrap().is_empty());
     // Repeats of an unindexed token add no positions.
@@ -381,7 +382,7 @@ async fn phrase_matches_like_matches_term_with(
     }
     let blob = writer.finish().unwrap();
     let mut reader = NativeIndexReader::open(&blob, texts.len()).await.unwrap();
-    reader.max_walk_rows_per_candidate = u64::MAX;
+    reader.max_walk_per_candidate = u64::MAX;
     assert!(reader.positions.is_some());
     assert_eq!(reader.directories.len(), 3);
     let mut pair_terms = 0;
@@ -462,6 +463,105 @@ async fn phrase_matches_like_matches_term_with(
     }
 }
 
+/// A phrase with CJK characters matches as a plain substring, so one that
+/// starts and ends with two CJK characters is the run of tokens between its
+/// edge bigrams.
+#[tokio::test]
+async fn cjk_phrase_matches_like_matches_term() {
+    let pieces = [
+        "中", "文", "字", "典", "テ", "ー", "한", " ", "，", "a", "b7", "é", "-", "Ab",
+    ];
+    let mut state = 0x2545f4914f6cdd1du64;
+    let mut next = |n: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % n as u64) as usize
+    };
+    let texts: Vec<String> = (0..2000)
+        .map(|_| (0..next(10)).map(|_| pieces[next(pieces.len())]).collect())
+        .collect();
+    let mut writer = NativeIndexWriter::with_positions(false, MAX_TERM_BUDGET);
+    // Every word with two rows passes the pair bounds, CJK bigrams included,
+    // but the writer only builds pairs of ASCII words.
+    writer.common_terms = usize::MAX;
+    writer.pair_min_rows = 2;
+    for text in &texts {
+        writer.push(text).unwrap();
+    }
+    let blob = writer.finish().unwrap();
+    let mut reader = NativeIndexReader::open(&blob, texts.len()).await.unwrap();
+    reader.max_walk_per_candidate = u64::MAX;
+
+    let cjk = |c: char| "中文字典テー한".contains(c);
+    let has_cjk_edges = |phrase: &str| {
+        let chars: Vec<char> = phrase.chars().collect();
+        chars.len() >= 2
+            && cjk(chars[0])
+            && cjk(chars[1])
+            && cjk(chars[chars.len() - 1])
+            && cjk(chars[chars.len() - 2])
+    };
+    let mut phrases = vec![
+        "中文".to_string(),
+        "中文字".to_string(),
+        "文字典中".to_string(),
+        "テー中文".to_string(),
+    ];
+    for text in &texts {
+        let chars: Vec<char> = text.to_lowercase().chars().collect();
+        for _ in 0..8 {
+            let start = next(chars.len() + 1);
+            let end = start + next(chars.len() - start + 1);
+            let phrase: String = chars[start..end].iter().collect();
+            if has_cjk_edges(&phrase) {
+                phrases.push(phrase);
+            }
+        }
+    }
+    assert!(phrases.len() > 300, "{}", phrases.len());
+    for phrase in &phrases {
+        let truth: RoaringBitmap = texts
+            .iter()
+            .enumerate()
+            .filter(|(_, text)| text.to_lowercase().contains(phrase.as_str()))
+            .map(|(row, _)| row as u32)
+            .collect();
+        assert_eq!(
+            reader.phrase(phrase).await.unwrap(),
+            Some(truth),
+            "{phrase}"
+        );
+    }
+    // A single CJK character at an edge may be part of a longer run, and an
+    // ASCII edge may be part of a longer word.
+    for undecided in ["中", "中a", "a中文", "中文字b7", "é中文"] {
+        assert_eq!(reader.phrase(undecided).await.unwrap(), None, "{undecided}");
+    }
+}
+
+/// The bigrams of a CJK phrase are DIRECT in a segment where every row has
+/// them and packed in the next one.
+#[tokio::test]
+async fn cjk_phrase_spans_direct_and_packed_segments() {
+    let mut writer = NativeIndexWriter::with_positions(false, MAX_TERM_BUDGET);
+    for _ in 0..DIRECT_MIN_ROWS {
+        writer.push("手机号").unwrap();
+    }
+    writer.encode_segment().unwrap();
+    writer.push("手机号").unwrap();
+    writer.push("手机 机号").unwrap();
+    let rows = DIRECT_MIN_ROWS as u32 + 2;
+    let blob = writer.finish().unwrap();
+    let mut reader = NativeIndexReader::open(&blob, rows as usize).await.unwrap();
+    reader.max_walk_per_candidate = u64::MAX;
+    assert_eq!(reader.directories.len(), 2);
+    assert_eq!(
+        reader.phrase("手机号").await.unwrap(),
+        Some((0..rows - 1).collect())
+    );
+}
+
 #[tokio::test]
 async fn phrase_is_undecided_without_positions() {
     let mut writer = NativeIndexWriter::new(false, MAX_TERM_BUDGET);
@@ -479,7 +579,7 @@ async fn phrase_of_repeated_words_bounds_its_searches() {
     writer.push(&text).unwrap();
     let blob = writer.finish().unwrap();
     let mut reader = NativeIndexReader::open(&blob, 1).await.unwrap();
-    reader.max_walk_rows_per_candidate = u64::MAX;
+    reader.max_walk_per_candidate = u64::MAX;
     assert_eq!(
         reader.phrase(&text).await.unwrap(),
         Some(RoaringBitmap::from_iter([0]))
@@ -488,6 +588,28 @@ async fn phrase_of_repeated_words_bounds_its_searches() {
     // would take about half a million searches.
     let longer = format!("{text} a");
     assert_eq!(reader.phrase(&longer).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn phrase_walk_counts_occurrences() {
+    // One word row per candidate, but each row repeats the word.
+    let text = "a ".repeat(100);
+    let mut writer = NativeIndexWriter::with_positions(false, MAX_TERM_BUDGET);
+    for row in 0..6 {
+        if row == 3 {
+            writer.encode_segment().unwrap();
+        }
+        writer.push(&text).unwrap();
+    }
+    let blob = writer.finish().unwrap();
+    let mut reader = NativeIndexReader::open(&blob, 6).await.unwrap();
+    assert_eq!(reader.directories.len(), 2);
+    assert_eq!(reader.phrase("a a a").await.unwrap(), None);
+    reader.max_walk_per_candidate = 100;
+    assert_eq!(
+        reader.phrase("a a a").await.unwrap(),
+        Some(RoaringBitmap::from_iter(0..6))
+    );
 }
 
 #[tokio::test]
@@ -548,10 +670,11 @@ async fn separators_tell_han_overlap_from_text() {
     ];
     for (term, rows) in expected {
         let postings = reader.lookup(term.as_bytes(), true).await.unwrap();
-        let all: RoaringBitmap = rows.iter().map(|(row, _)| *row).collect();
-        let found = reader::occurrences(&postings, &all, u32::MAX).unwrap();
-        for (k, (row, occurrences)) in rows.into_iter().enumerate() {
-            assert_eq!(found.row(k), occurrences, "{term} {row}");
+        let mut cursor = reader::OccurrenceCursor::new(&postings[0], u32::MAX).unwrap();
+        let mut walk_left = u64::MAX;
+        for (row, occurrences) in rows {
+            assert!(cursor.advance_to(row, &mut walk_left).unwrap());
+            assert_eq!(cursor.occurrences, occurrences, "{term} {row}");
         }
     }
 }
@@ -628,7 +751,7 @@ async fn pairs_decide_two_word_phrases() {
             .is_empty()
     );
     // Without checking any positions.
-    reader.max_walk_rows_per_candidate = 0;
+    reader.max_walk_per_candidate = 0;
     for (phrase, rows) in [
         ("error code", vec![0]),
         ("error: code", vec![1]),
@@ -645,7 +768,7 @@ async fn pairs_decide_two_word_phrases() {
     // Longer phrases and segments without the pair need positions.
     assert_eq!(reader.phrase("disk full").await.unwrap(), None);
     assert_eq!(reader.phrase("error code error").await.unwrap(), None);
-    reader.max_walk_rows_per_candidate = u64::MAX;
+    reader.max_walk_per_candidate = u64::MAX;
     assert_eq!(
         reader.phrase("disk full").await.unwrap(),
         Some(RoaringBitmap::from_iter([3, 4, 5]))
@@ -678,7 +801,7 @@ async fn pairs_decide_two_word_phrases() {
         reader.phrase("error code").await.unwrap(),
         Some(RoaringBitmap::from_iter([0, 9]))
     );
-    reader.max_walk_rows_per_candidate = 0;
+    reader.max_walk_per_candidate = 0;
     assert_eq!(reader.phrase("error code").await.unwrap(), None);
 
     // A segment whose pairs exceed their budget has none.
@@ -700,7 +823,7 @@ async fn pairs_decide_two_word_phrases() {
         reader.phrase("error code").await.unwrap(),
         Some(RoaringBitmap::from_iter([0]))
     );
-    reader.max_walk_rows_per_candidate = 0;
+    reader.max_walk_per_candidate = 0;
     assert_eq!(reader.phrase("error code").await.unwrap(), None);
 }
 

@@ -76,7 +76,7 @@ use crate::optimizer::global_limit::EnsureGlobalLimitForFetch;
 use crate::optimizer::global_topk::GlobalTopKOverFilteredScan;
 use crate::optimizer::infer_aggregate_input_bounds::InferAggregateInputBoundsRule;
 use crate::optimizer::json_schema_concretize::JsonSchemaConcretizeRule;
-use crate::optimizer::json_type_concretize::JsonTypeConcretizeRule;
+use crate::optimizer::json_type_concretize::{JsonTypeConcretizeRule, project_json_keys};
 use crate::optimizer::merge_scan_projection::MergeScanProjection;
 use crate::optimizer::parallelize_scan::{
     ParallelizeScan, ParallelizeScanOptions, adaptive_scan_row_budget_target,
@@ -84,6 +84,7 @@ use crate::optimizer::parallelize_scan::{
 };
 use crate::optimizer::promql_tsid_narrow_join::PromqlTsidNarrowJoin;
 use crate::optimizer::remove_duplicate::RemoveDuplicate;
+use crate::optimizer::reorder_partitioned_join::ReorderPartitionedJoin;
 use crate::optimizer::scan_hint::ScanHintRule;
 use crate::optimizer::series_frame_output::SeriesFrameOutput;
 use crate::optimizer::slice_agg_cache::SliceAggCache;
@@ -121,6 +122,7 @@ pub struct QueryEngineState {
     runtime_env: Arc<RuntimeEnv>,
     catalog_manager: CatalogManagerRef,
     partition_rule_manager: Option<PartitionRuleManagerRef>,
+    pub(crate) dist_planner: Option<Arc<DistExtensionPlanner>>,
     dyn_filter_registry_manager: Arc<DynFilterRegistryManager>,
     function_state: Arc<FunctionState>,
     scalar_functions: Arc<RwLock<HashMap<String, ScalarFunctionFactory>>>,
@@ -306,6 +308,13 @@ impl QueryEngineState {
         physical_optimizer
             .rules
             .insert(6, Arc::new(PromqlTsidNarrowJoin));
+        // Decide the join mode first. Reorder before enforcing distribution
+        // and before post-optimization pushdown wires filters to the probe.
+        if with_dist_planner {
+            physical_optimizer
+                .rules
+                .insert(7, Arc::new(ReorderPartitionedJoin));
+        }
         // Re-enforce sorting after custom rules update scan partitioning and distribution.
         // Keep it immediately before DataFusion's default EnsureRequirements.
         let ensure_requirements_index = physical_optimizer
@@ -387,6 +396,17 @@ impl QueryEngineState {
             }),
         );
 
+        let dist_planner = partition_rule_manager
+            .clone()
+            .zip(region_query_handler)
+            .map(|(partitions, handler)| {
+                Arc::new(DistExtensionPlanner::new(
+                    catalog_list.clone(),
+                    partitions,
+                    handler,
+                    options.enable_per_region_metrics,
+                ))
+            });
         let session_state = SessionStateBuilder::new()
             .with_config(session_config)
             .with_runtime_env(runtime_env.clone())
@@ -395,9 +415,7 @@ impl QueryEngineState {
             .with_serializer_registry(Arc::new(DefaultSerializer))
             .with_query_planner(Arc::new(DfQueryPlanner::new(
                 catalog_list.clone(),
-                partition_rule_manager.clone(),
-                region_query_handler.clone(),
-                options.enable_per_region_metrics,
+                dist_planner.clone(),
             )))
             .with_optimizer_rules(optimizer.rules)
             .with_physical_optimizer_rules(physical_optimizer.rules)
@@ -411,6 +429,7 @@ impl QueryEngineState {
             runtime_env,
             catalog_manager: catalog_list,
             partition_rule_manager,
+            dist_planner,
             dyn_filter_registry_manager: Arc::new(DynFilterRegistryManager::default()),
             function_state: Arc::new(FunctionState {
                 plugins: plugins.clone(),
@@ -530,6 +549,17 @@ impl QueryEngineState {
                 .insert(FactorizedJoinAggOptions {
                     enabled: enabled == "true",
                 });
+        }
+        if let Some(enabled) =
+            options.get(crate::options::QUERY_EXPERIMENTAL_ENABLE_JOIN_SCAN_BOUNDS)
+        {
+            let extensions = &mut state.config_mut().options_mut().extensions;
+            let mut bounds = extensions
+                .get::<crate::dist_plan::JoinScanBoundsOptions>()
+                .cloned()
+                .unwrap_or_default();
+            bounds.enabled = enabled == "true";
+            extensions.insert(bounds);
         }
         Ok(query_ctx)
     }
@@ -853,6 +883,10 @@ impl QueryPlanner for DfQueryPlanner {
         logical_plan: &DfLogicalPlan,
         session: &dyn Session,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
+        let projected = project_json_keys(logical_plan)?;
+        let logical_plan = projected.as_ref().unwrap_or(logical_plan);
+        let rewritten = crate::optimizer::share_percentiles::share_percentiles(logical_plan)?;
+        let logical_plan = rewritten.as_ref().unwrap_or(logical_plan);
         if let Some(session_state) = session.as_any().downcast_ref::<SessionState>()
             && let Some(scope) = build_join_scan_bounds_query_scope(logical_plan, session_state)
         {
@@ -929,9 +963,7 @@ fn inspect_query_extension(catalog_manager: &CatalogManagerRef) -> Option<Inform
 impl DfQueryPlanner {
     fn new(
         catalog_manager: CatalogManagerRef,
-        partition_rule_manager: Option<PartitionRuleManagerRef>,
-        region_query_handler: Option<RegionQueryHandlerRef>,
-        enable_per_region_metrics: bool,
+        dist_planner: Option<Arc<DistExtensionPlanner>>,
     ) -> Self {
         let mut planners: Vec<Arc<dyn ExtensionPlanner + Send + Sync>> = vec![
             Arc::new(PromExtensionPlanner),
@@ -941,15 +973,8 @@ impl DfQueryPlanner {
         if let Some(extension) = inspect_query_extension(&catalog_manager) {
             planners.push(Arc::new(SstManifestAggregatePlanner::new(extension)));
         }
-        if let (Some(region_query_handler), Some(partition_rule_manager)) =
-            (region_query_handler, partition_rule_manager)
-        {
-            planners.push(Arc::new(DistExtensionPlanner::new(
-                catalog_manager,
-                partition_rule_manager,
-                region_query_handler,
-                enable_per_region_metrics,
-            )));
+        if let Some(dist_planner) = dist_planner {
+            planners.push(dist_planner);
             planners.push(Arc::new(MergeSortExtensionPlanner {}));
         }
         Self {

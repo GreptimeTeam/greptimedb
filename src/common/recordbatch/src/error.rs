@@ -224,8 +224,7 @@ impl ErrorExt for Error {
 
             Error::SchemaTypeMismatch { .. } => StatusCode::SchemaTypeMismatch,
 
-            Error::DataTypes { .. }
-            | Error::CreateRecordBatches { .. }
+            Error::CreateRecordBatches { .. }
             | Error::Format { .. }
             | Error::ToArrowScalar { .. }
             | Error::ProjectArrowRecordBatch { .. }
@@ -244,9 +243,9 @@ impl ErrorExt for Error {
 
             Error::UnsupportedOperation { .. } => StatusCode::Unsupported,
 
-            Error::SchemaConversion { source, .. } | Error::CastVector { source, .. } => {
-                source.status_code()
-            }
+            Error::DataTypes { source, .. }
+            | Error::SchemaConversion { source, .. }
+            | Error::CastVector { source, .. } => source.status_code(),
 
             Error::StreamTimeout { .. } => StatusCode::Cancelled,
 
@@ -267,9 +266,9 @@ impl ErrorExt for Error {
             }
             Error::ExceedMemoryLimit { .. } => RetryHint::Retryable,
             Error::External { source, .. } => source.retry_hint(),
-            Error::SchemaConversion { source, .. } | Error::CastVector { source, .. } => {
-                source.retry_hint()
-            }
+            Error::DataTypes { source, .. }
+            | Error::SchemaConversion { source, .. }
+            | Error::CastVector { source, .. } => source.retry_hint(),
             _ => RetryHint::NonRetryable,
         }
     }
@@ -299,6 +298,20 @@ mod tests {
         };
         assert_eq!(error.status_code(), StatusCode::RegionNotReady);
         assert_eq!(error.retry_hint(), RetryHint::RetryAfterRouteRefresh);
+    }
+
+    #[test]
+    fn test_record_batch_preserves_unsupported_arrow_type() {
+        use datatypes::arrow::datatypes::DataType;
+        use snafu::IntoError;
+
+        let source = datatypes::error::UnsupportedArrowTypeSnafu {
+            arrow_type: DataType::Decimal64(10, 3),
+        }
+        .build();
+        let error = DataTypesSnafu.into_error(source);
+        assert_eq!(error.status_code(), StatusCode::Unsupported);
+        assert_eq!(error.retry_hint(), RetryHint::NonRetryable);
     }
 
     #[test]

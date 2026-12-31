@@ -18,27 +18,80 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common_error::ext::BoxedError;
+use common_meta::instruction::{SPLIT_BASE_PREFIX, SPLIT_DELTA_PREFIX};
 use common_telemetry::{debug, info, warn};
-use futures::future::{join_all, try_join_all};
+use futures::future::{BoxFuture, join_all, try_join_all};
 use partition::expr::PartitionExpr;
 use serde::Serialize;
 use snafu::{OptionExt, ResultExt, ensure};
+use store_api::region_engine::SplitPhase;
 use store_api::storage::RegionId;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
+use uuid::Uuid;
 
 use crate::error::{self, FetchManifestsSnafu, InvalidRequestSnafu, MissingManifestSnafu, Result};
 use crate::manifest::action::{RegionManifest, RemapStagingBlob};
 use crate::manifest::codec;
-use crate::manifest::storage::staging::StagingBlobStorage;
+use crate::manifest::storage::manifest_dir;
+use crate::manifest::storage::staging::{StagingBlobStorage, staging_blob_path};
 use crate::manifest::storage::utils::CHUNK_SIZE;
-use crate::region::{MitoRegionRef, RegionMetadataLoader};
-use crate::remap_manifest::{RemapManifest, StagingManifests};
+use crate::region::{MitoRegionRef, RegionAction, RegionMetadataLoader, SplitBase, SplitExport};
+use crate::remap_manifest::{
+    RemapManifest, StagingManifests, ensure_split_source, is_split_target_set, split_delta,
+    split_targets,
+};
 use crate::request::RemapManifestsRequest;
+use crate::sst::FormatType;
 use crate::sst::location::region_dir_from_table_dir;
 use crate::worker::RegionWorkerLoop;
 
+/// A split export that the worker admitted, to run off the worker.
+type SplitExportFuture = BoxFuture<'static, Result<HashMap<RegionId, String>>>;
+
+/// Checks that a request splits its region into new regions only, which are the keys of the
+/// partition expressions.
+fn ensure_split_request(request: &RemapManifestsRequest) -> Result<()> {
+    let source = request.region_id;
+    let targets = request.region_mapping.get(&source);
+    let targets = targets.map(Vec::as_slice).unwrap_or_default();
+    // The directory of a region does not contain its group.
+    let is_target = |id: &RegionId| {
+        *id != source
+            && id.table_id() == source.table_id()
+            && id.region_group() == source.region_group()
+    };
+    let reason = if request.validate_only {
+        "A split export has no validate-only mode".to_string()
+    } else if request.input_regions != [source] {
+        let inputs = &request.input_regions;
+        format!("A split export reads only its source, got inputs: {inputs:?}")
+    } else if !request.region_mapping.keys().eq([&source]) {
+        let mapping = &request.region_mapping;
+        format!("A split export maps only its source, got mapping: {mapping:?}")
+    } else if !is_split_target_set(targets, &request.new_partition_exprs) {
+        let exprs = request.new_partition_exprs.keys();
+        format!(
+            "A split export requires at least two distinct new regions with one partition \
+             expression each, got regions: {targets:?}, expressions for: {exprs:?}"
+        )
+    } else if let Some(id) = targets.iter().find(|id| !is_target(id)) {
+        format!("Region {id} is not a new region in the table and group of the split source")
+    } else {
+        return Ok(());
+    };
+    InvalidRequestSnafu {
+        region_id: source,
+        reason,
+    }
+    .fail()
+}
+
 impl<S> RegionWorkerLoop<S> {
     pub(crate) fn handle_remap_manifests_request(&mut self, request: RemapManifestsRequest) {
+        if let Some(phase) = request.split_phase {
+            self.handle_split_export(request, phase);
+            return;
+        }
         let region_id = request.region_id;
         let sender = request.sender;
         if request.validate_only {
@@ -50,7 +103,7 @@ impl<S> RegionWorkerLoop<S> {
                 return;
             };
             common_runtime::spawn_global(async move {
-                let manifest = region.manifest_ctx.manifest().await;
+                let manifest = region.region_ctx.manifest().await;
                 let result =
                     crate::remap_manifest::ensure_region_owns_its_files(region_id, &manifest)
                         .map(|()| HashMap::new());
@@ -59,7 +112,7 @@ impl<S> RegionWorkerLoop<S> {
             return;
         }
 
-        let region = match self.regions.staging_region(region_id) {
+        let region = match self.get_region_for_action(region_id, RegionAction::Remap) {
             Ok(region) => region,
             Err(e) => {
                 let _ = sender.send(Err(e));
@@ -84,21 +137,16 @@ impl<S> RegionWorkerLoop<S> {
             return;
         }
 
-        let Some(staging_session) = region.staging_session() else {
+        let Some(staging_session_id) = region.state_control().staging_session_id_for_remap() else {
             let _ = sender.send(error::RegionBusySnafu { region_id }.fail());
             return;
         };
-        let region_metadata_loader = RegionMetadataLoader::new(
-            self.config.clone(),
-            self.object_store_manager.clone(),
-            self.node_lease.is_enabled(),
-            self.file_ref_manager.file_metadata_interner.clone(),
-        );
+        let region_metadata_loader = self.region_metadata_loader();
         common_runtime::spawn_global(async move {
             let result = Self::fetch_and_remap_manifests(
                 region,
                 region_metadata_loader,
-                staging_session,
+                staging_session_id,
                 request.input_regions,
                 request.new_partition_exprs,
                 request.region_mapping,
@@ -110,6 +158,97 @@ impl<S> RegionWorkerLoop<S> {
         });
     }
 
+    fn handle_split_export(&mut self, request: RemapManifestsRequest, phase: SplitPhase) {
+        // A base would cancel a compaction or replace another export for a caller that is gone.
+        if request.sender.is_closed() {
+            return;
+        }
+        let checked = ensure_split_request(&request);
+        let RemapManifestsRequest {
+            sender,
+            region_id,
+            new_partition_exprs: targets,
+            ..
+        } = request;
+        let export = checked.and_then(|()| match phase {
+            SplitPhase::Base => self.start_split_base(region_id, targets),
+            SplitPhase::Delta => self.start_split_delta(region_id, &targets),
+        });
+        match export {
+            Ok(export) => {
+                common_runtime::spawn_global(async move {
+                    let _ = sender.send(export.await);
+                });
+            }
+            Err(e) => {
+                let _ = sender.send(Err(e));
+            }
+        }
+    }
+
+    fn start_split_base(
+        &mut self,
+        region_id: RegionId,
+        targets: HashMap<RegionId, PartitionExpr>,
+    ) -> Result<SplitExportFuture> {
+        let region = self.get_region_for_action(region_id, RegionAction::SplitBase)?;
+        ensure!(
+            region.version().options.sst_format != Some(FormatType::Narthex),
+            InvalidRequestSnafu {
+                region_id,
+                reason: "A split export does not support Narthex regions",
+            }
+        );
+        let pause = self.compaction_scheduler.pause_region(region_id)?;
+        let export = match region
+            .state_control()
+            .begin_split_export(targets, pause.guard)?
+        {
+            SplitBase::Started(export) => export,
+            SplitBase::Exported(paths) => return Ok(Box::pin(async move { Ok(paths) })),
+        };
+        // A refused request leaves the running compaction alone.
+        self.compaction_scheduler.cancel_for_pause(region_id);
+        let loader = self.region_metadata_loader();
+        Ok(Box::pin(async move {
+            let result = export_split_base(&region, &export, pause.idle, &loader).await;
+            if result.is_err() {
+                region.state_control().abandon_split_export(&export);
+            }
+            result
+        }))
+    }
+
+    fn start_split_delta(
+        &mut self,
+        region_id: RegionId,
+        targets: &HashMap<RegionId, PartitionExpr>,
+    ) -> Result<SplitExportFuture> {
+        let region = self.get_region_for_action(region_id, RegionAction::SplitDelta)?;
+        let (export, base) = region.state_control().split_export_for_delta(targets)?;
+        // Like a base, a delta that still runs answers no other request.
+        let delta = export.delta_paths.clone().try_lock_owned();
+        let mut delta = delta.ok().context(error::RegionBusySnafu { region_id })?;
+        if let Some(paths) = delta.clone() {
+            return Ok(Box::pin(async move { Ok(paths) }));
+        }
+        let loader = self.region_metadata_loader();
+        Ok(Box::pin(async move {
+            let paths = export_split_delta(&region, &export, base, &loader).await?;
+            *delta = Some(paths.clone());
+            Ok(paths)
+        }))
+    }
+
+    fn region_metadata_loader(&self) -> RegionMetadataLoader {
+        RegionMetadataLoader::new(
+            self.config.clone(),
+            self.object_store_manager.clone(),
+            self.node_lease.is_enabled(),
+            self.file_ref_manager.file_metadata_interner.clone(),
+        )
+    }
+
     // Fetches manifests for input regions, remaps them according to the provided
     // mapping and partition expressions.
     //
@@ -117,7 +256,7 @@ impl<S> RegionWorkerLoop<S> {
     async fn fetch_and_remap_manifests(
         region: MitoRegionRef,
         region_metadata_loader: RegionMetadataLoader,
-        staging_session: u64,
+        staging_session_id: u64,
         input_regions: Vec<RegionId>,
         new_partition_exprs: HashMap<RegionId, PartitionExpr>,
         region_mapping: HashMap<RegionId, Vec<RegionId>>,
@@ -125,9 +264,9 @@ impl<S> RegionWorkerLoop<S> {
     ) -> Result<HashMap<RegionId, String>> {
         let now = Instant::now();
         let local = if input_regions == [region.region_id]
-            && region.manifest_ctx.has_valid_leader_lease()
+            && region.state_control().has_valid_leader_lease()
         {
-            local_remap_manifest(&region, staging_session, &new_partition_exprs).await
+            local_remap_manifest(&region, staging_session_id, &new_partition_exprs).await
         } else {
             None
         };
@@ -161,35 +300,12 @@ impl<S> RegionWorkerLoop<S> {
                 .await
                 .context(error::JoinSnafu)??;
 
-        // Cleanup and retries take the same lock. No upload may outlive the guard.
-        let waiting = Instant::now();
-        let manifest_manager = region.manifest_ctx.manifest_manager.write().await;
-        let lock_wait = waiting.elapsed();
-        // Staging may have ended while the mapper was building the targets.
-        ensure!(
-            region.staging_session() == Some(staging_session),
-            error::RegionBusySnafu {
-                region_id: region.region_id
-            }
-        );
-        if let Some(version) = local_version {
-            ensure!(
-                region.manifest_ctx.has_valid_leader_lease()
-                    && manifest_manager
-                        .committed_manifest_if_certain()
-                        .is_some_and(|m| m.manifest_version == version),
-                error::RegionBusySnafu {
-                    region_id: region.region_id
-                }
-            );
-        }
-        let storage = manifest_manager.store();
-        let paths = stage_manifests(
-            storage.staging_storage().blob_storage(),
-            remap_result,
-            use_remap_staging_blob,
-        )
-        .await?;
+        let (paths, lock_wait) = region
+            .region_ctx
+            .stage_remap(staging_session_id, local_version, async |storage| {
+                stage_manifests(storage, remap_result, use_remap_staging_blob).await
+            })
+            .await?;
         info!(
             "Remapped manifests, region: {}, targets: {}, load: {load:?}, lock_wait: {lock_wait:?}, total: {:?}",
             region.region_id,
@@ -200,14 +316,143 @@ impl<S> RegionWorkerLoop<S> {
     }
 }
 
-/// Reuses only the committed view. A lost commit response can leave storage
-/// ahead of the installed manifest even though the region is now staging.
+/// Stages every file of the source while it keeps serving writes and flushes.
+async fn export_split_base(
+    region: &MitoRegionRef,
+    export: &Arc<SplitExport>,
+    idle: Option<oneshot::Receiver<Result<()>>>,
+    loader: &RegionMetadataLoader,
+) -> Result<HashMap<RegionId, String>> {
+    if let Some(idle) = idle {
+        info!(
+            "Split base of region {} waits for a running compaction",
+            region.region_id
+        );
+        idle.await.context(error::RecvSnafu)??;
+    }
+    region.region_ctx.wait_for_split_checkpoint(export).await?;
+
+    let base = split_source_manifest(region, loader).await?;
+    let paths = stage_split(region, export, base.clone(), None).await?;
+    if let Err(e) = region
+        .state_control()
+        .finish_split_base(export, base, paths.clone())
+    {
+        remove_split_blobs(region, &paths).await;
+        return Err(e);
+    }
+    Ok(paths)
+}
+
+/// Stages the files that the source added after `base`. The source already rejects writes.
+async fn export_split_delta(
+    region: &MitoRegionRef,
+    export: &Arc<SplitExport>,
+    base: Arc<RegionManifest>,
+    loader: &RegionMetadataLoader,
+) -> Result<HashMap<RegionId, String>> {
+    let installed_version = region.region_ctx.manifest().await.manifest_version;
+    let source = split_source_manifest(region, loader).await?;
+    let paths = stage_split(region, export, source, Some(base)).await?;
+    let manifest = region.region_ctx.manifest().await;
+    if !region.state_control().can_finish_split_delta(export)
+        || manifest.manifest_version != installed_version
+    {
+        remove_split_blobs(region, &paths).await;
+        return error::RegionBusySnafu {
+            region_id: region.region_id,
+        }
+        .fail();
+    }
+    Ok(paths)
+}
+
+async fn split_source_manifest(
+    region: &MitoRegionRef,
+    loader: &RegionMetadataLoader,
+) -> Result<Arc<RegionManifest>> {
+    region
+        .region_ctx
+        .split_source_manifest(async || {
+            let region_id = region.region_id;
+            let dir = region.access_layer().build_region_dir(region_id);
+            let options = region.version().options.clone();
+            loader
+                .load_manifest(&dir, &options)
+                .await?
+                .context(MissingManifestSnafu { region_id })
+        })
+        .await
+}
+
+/// Stages one manifest per target of `export` with the files of `source`, or only those added after
+/// `base`.
+///
+/// Each manifest goes to the staging directory of its target, which a rollback drops with the
+/// target. Its name is unique, so an upload that an earlier attempt left in flight, for example
+/// before the source was reopened, cannot replace a manifest that this one returns.
+async fn stage_split(
+    region: &MitoRegionRef,
+    export: &Arc<SplitExport>,
+    source: Arc<RegionManifest>,
+    base: Option<Arc<RegionManifest>>,
+) -> Result<HashMap<RegionId, String>> {
+    let start = Instant::now();
+    let region_id = region.region_id;
+    ensure_split_source(&source)?;
+    let version = source.manifest_version;
+    let prefix = match base {
+        Some(_) => SPLIT_DELTA_PREFIX,
+        None => SPLIT_BASE_PREFIX,
+    };
+    let encoded = export.clone();
+    let (blobs, num_files) = common_runtime::spawn_blocking_compact(move || {
+        let delta = base.map(|base| split_delta(&base, &source)).transpose()?;
+        let source = delta.as_ref().unwrap_or(&source);
+        let targets = split_targets(source, &encoded.targets)?;
+        Ok::<_, error::Error>((source.encode_shared_files(targets)?, source.files.len()))
+    })
+    .await
+    .context(error::JoinSnafu)??;
+    let remap = start.elapsed();
+
+    let key = format!("{prefix}{}", Uuid::new_v4());
+    let uploaded =
+        upload_shared_manifests(blobs, |id| (staging_blob_storage(region, id), key.clone())).await;
+    let paths = match uploaded {
+        Ok(paths) => paths,
+        Err(e) => {
+            // A failed upload can still have reached storage.
+            let paths = export.targets.keys().map(|id| (*id, key.clone())).collect();
+            remove_split_blobs(region, &paths).await;
+            return Err(e);
+        }
+    };
+    info!(
+        "Staged split manifests, region: {region_id}, key: {key}, version: {version}, targets: {}, files: {num_files}, remap: {remap:?}, total: {:?}",
+        paths.len(),
+        start.elapsed()
+    );
+    Ok(paths)
+}
+
+async fn remove_split_blobs(region: &MitoRegionRef, paths: &HashMap<RegionId, String>) {
+    join_all(paths.iter().map(|(&target, key)| async move {
+        let storage = staging_blob_storage(region, target);
+        let path = format!("{}{key}", storage.path());
+        if let Err(e) = storage.object_store().delete(&path).await {
+            warn!(e; "Failed to remove split manifest {path}");
+        }
+    }))
+    .await;
+}
+
 async fn local_remap_manifest(
     region: &MitoRegionRef,
-    session: u64,
+    staging_session_id: u64,
     targets: &HashMap<RegionId, PartitionExpr>,
 ) -> Option<Arc<RegionManifest>> {
-    let info = region.manifest_ctx.staging_partition_info()?;
+    let info = region.state_control().staging_partition_info()?;
     let target = targets
         .get(&region.region_id)
         .map(|expr| expr.as_json_str())
@@ -217,19 +462,10 @@ async fn local_remap_manifest(
         return None;
     }
 
-    let (snapshot, store) = {
-        let manager = region.manifest_ctx.manifest_manager.read().await;
-        (manager.committed_manifest_if_certain()?, manager.store())
-    };
-    if store
-        .has_version_after(snapshot.manifest_version)
+    region
+        .region_ctx
+        .remap_source_manifest(staging_session_id)
         .await
-        .ok()?
-        || !region.manifest_ctx.has_valid_leader_lease()
-    {
-        return None;
-    }
-    (region.staging_session() == Some(session)).then_some(snapshot)
 }
 
 /// Wait for every upload even on error so a retry cannot overlap an unfinished write.
@@ -284,25 +520,35 @@ async fn stage_manifests(
             })
             .await
             .context(error::JoinSnafu)??;
-            let uploads = blobs.into_iter().map(|(region_id, blob)| async move {
-                let key = legacy_manifest_key(&region_id);
-                let mut writer = storage.writer(&key).await?;
-                let result = async {
-                    writer.write(blob).await.context(error::OpenDalSnafu)?;
-                    writer.close().await.context(error::OpenDalSnafu)?;
-                    Ok((region_id, key))
-                }
-                .await;
-                if result.is_err()
-                    && let Err(e) = writer.abort().await
-                {
-                    warn!(e; "Failed to abort staging upload, target: {region_id}");
-                }
-                result
-            });
-            run_remap_targets(uploads).await
+            upload_shared_manifests(blobs, |id| (storage.clone(), legacy_manifest_key(&id))).await
         }
     }
+}
+
+/// Writes the manifest of each target to the storage and key that `destination` returns for it.
+async fn upload_shared_manifests(
+    blobs: Vec<(RegionId, object_store::Buffer)>,
+    destination: impl Fn(RegionId) -> (StagingBlobStorage, String),
+) -> Result<HashMap<RegionId, String>> {
+    let uploads = blobs.into_iter().map(|(region_id, blob)| {
+        let (storage, key) = destination(region_id);
+        async move {
+            let mut writer = storage.writer(&key).await?;
+            let result = async {
+                writer.write(blob).await.context(error::OpenDalSnafu)?;
+                writer.close().await.context(error::OpenDalSnafu)?;
+                Ok((region_id, key))
+            }
+            .await;
+            if result.is_err()
+                && let Err(e) = writer.abort().await
+            {
+                warn!(e; "Failed to abort staging upload, target: {region_id}");
+            }
+            result
+        }
+    });
+    run_remap_targets(uploads).await
 }
 
 // Materialize file lists on the encoder thread, not the async worker.
@@ -421,6 +667,15 @@ impl<const SIZE: usize> Write for ManifestChunkWriter<SIZE> {
         }
         Ok(())
     }
+}
+
+/// Returns the staging blob storage of `region_id`, a region in the same table as `region`.
+fn staging_blob_storage(region: &MitoRegionRef, region_id: RegionId) -> StagingBlobStorage {
+    let dir = region.access_layer().build_region_dir(region_id);
+    StagingBlobStorage::new(
+        staging_blob_path(&manifest_dir(&dir)),
+        region.access_layer().object_store().clone(),
+    )
 }
 
 fn legacy_manifest_key(region_id: &RegionId) -> String {

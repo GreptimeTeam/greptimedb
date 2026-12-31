@@ -16,7 +16,9 @@
 
 use std::sync::Arc;
 
-use common_memory_manager::{MemoryGuard, MemoryManager, OnExhaustedPolicy, PermitGranularity};
+use common_memory_manager::{
+    MemoryGuard, MemoryManager, MemoryMetrics, OnExhaustedPolicy, PermitGranularity,
+};
 use snafu::{IntoError, ResultExt};
 
 use crate::error::{MemoryLimitExceededSnafu, Result};
@@ -34,8 +36,13 @@ pub struct ServerMemoryLimiter {
 
 impl Default for ServerMemoryLimiter {
     /// Creates a limiter with unlimited memory (0 bytes) and default policy.
+    ///
+    /// Server builders use it as a placeholder, so it does not publish its limit.
     fn default() -> Self {
-        Self::new(0, OnExhaustedPolicy::default())
+        Self {
+            manager: Arc::default(),
+            policy: OnExhaustedPolicy::default(),
+        }
     }
 }
 
@@ -93,12 +100,15 @@ impl ServerMemoryLimiter {
         let limit_bytes = self.limit_bytes();
         match requested_bytes {
             Some(bytes) if limit_bytes == 0 || bytes <= limit_bytes => Ok(()),
-            _ => Err(MemoryLimitExceededSnafu.into_error(
-                common_memory_manager::Error::MemoryLimitExceeded {
-                    requested_bytes: requested_bytes.unwrap_or(u64::MAX),
-                    limit_bytes,
-                },
-            )),
+            _ => {
+                RequestMemoryMetrics.inc_exhausted("limit_exceeded");
+                Err(MemoryLimitExceededSnafu.into_error(
+                    common_memory_manager::Error::MemoryLimitExceeded {
+                        requested_bytes: requested_bytes.unwrap_or(u64::MAX),
+                        limit_bytes,
+                    },
+                ))
+            }
         }
     }
 
@@ -160,5 +170,36 @@ impl operator::batcher::ConversionMemoryLimiter for ServerMemoryLimiter {
             .map_err(common_error::ext::BoxedError::new)
             .context(operator::error::ExternalSnafu)?;
         Ok(Arc::new(guard))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metrics::{REQUEST_MEMORY_LIMIT, REQUEST_MEMORY_REJECTED};
+    use crate::prom_store::snappy_decompress_limited;
+
+    #[tokio::test]
+    async fn test_wait_policy_metrics_with_placeholder_limiter() {
+        let limiter = ServerMemoryLimiter::new(64 * 1024, OnExhaustedPolicy::default());
+        let _placeholder = ServerMemoryLimiter::default();
+        assert_eq!(REQUEST_MEMORY_LIMIT.get(), 64 * 1024);
+
+        let rejected = REQUEST_MEMORY_REJECTED.with_label_values(&["limit_exceeded"]);
+        let before = rejected.get();
+        assert!(limiter.admit_stream(280 * 1024).await.is_err());
+        assert_eq!(rejected.get() - before, 1);
+
+        // The compressed body fits; the decoded size is rejected before `acquire`.
+        let body = snap::raw::Encoder::new()
+            .compress_vec(&[0; 128 * 1024])
+            .unwrap();
+        assert!(limiter.check_request_fits(body.len() as u64, 0).is_ok());
+        assert!(
+            snappy_decompress_limited(&body, usize::MAX, &limiter, 0)
+                .await
+                .is_err()
+        );
+        assert_eq!(rejected.get() - before, 2);
     }
 }
