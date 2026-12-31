@@ -701,9 +701,6 @@ async fn missing_head_during_readback_requires_recovery_and_keeps_unknown() {
 #[tokio::test(start_paused = true)]
 async fn a_coherent_resign_readback_can_confirm_after_a_successor_is_observed() {
     let fixture = Fixture::new().await;
-    let v1 = fixture.store.read_head().await.unwrap();
-    fixture.store.upgrade_head_to_v2(&v1).await.unwrap();
-    fixture.clear_calls();
     let node = fixture.node("a");
     let candidate = fixture.node("b");
     let token = acquire(&node).await;
@@ -1372,49 +1369,32 @@ async fn shutdown_cancels_resign_preparation_and_keeps_the_stored_owner() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn v1_election_stays_v1_and_v2_preserves_commit_tail() {
+async fn election_preserves_commit_tail_across_terms() {
     let fixture = Fixture::new().await;
     fixture.store.probe_conditional_writes().await.unwrap();
     let first = fixture.node("first");
     let second = fixture.node("second");
 
-    let v1_token = acquire(&first).await;
-    renew(&first, v1_token, AuthorityPrecondition::Any)
-        .await
-        .unwrap();
-    first.resign(&v1_token).await.unwrap();
-    let observed_v1 = fixture.store.read_head().await.unwrap();
-    assert_eq!(observed_v1.head().format_version, 1);
-    assert!(observed_v1.head().commit_tail().is_none());
-
-    fixture
-        .store
-        .upgrade_head_to_v2(&observed_v1)
-        .await
-        .unwrap();
-    let epoch_2 = acquire(&first).await;
-    assert_eq!(epoch_2.epoch(), 2);
-    let expected_tail = sample_tail(1, 2, 296, SAMPLE_SHA256);
+    let token = acquire(&first).await;
+    let expected_tail = sample_tail(1, token.epoch(), 296, SAMPLE_SHA256);
     fixture.write_tail_for_test(1, expected_tail.clone()).await;
 
-    renew(&first, epoch_2, AuthorityPrecondition::Any)
+    renew(&first, token, AuthorityPrecondition::Any)
         .await
         .unwrap();
-    first.resign(&epoch_2).await.unwrap();
+    first.resign(&token).await.unwrap();
     let resigned = fixture.store.read_head().await.unwrap();
     assert!(resigned.head().owner.is_none());
-    assert_eq!(resigned.head().commit_tail(), Some(&expected_tail));
+    assert_eq!(resigned.head().commit_tail(), &expected_tail);
 
-    let epoch_3 = acquire(&second).await;
-    assert_eq!(epoch_3.epoch(), 3);
-    renew(&second, epoch_3, AuthorityPrecondition::Any)
+    let successor = acquire(&second).await;
+    assert_eq!(successor.epoch(), token.epoch() + 1);
+    renew(&second, successor, AuthorityPrecondition::Any)
         .await
         .unwrap();
     let state = second.head().await.unwrap();
-    let tail = state.head().commit_tail().unwrap();
-    assert_eq!(state.head().epoch(), 3);
-    assert_eq!(tail, &expected_tail);
-    assert_eq!(tail.last_batch().unwrap().epoch(), 2);
+    assert_eq!(state.head().epoch(), successor.epoch());
+    assert_eq!(state.head().commit_tail(), &expected_tail);
     first.shutdown().await;
     second.shutdown().await;
 }
@@ -1441,8 +1421,6 @@ async fn confirmed_renewal_halts_on_conflicting_observed_history() {
     // The observed commits fit the original floor only if the renewal never applied.
     for (extra_writes, commits) in [(0, 1), (1, 2)] {
         let fixture = Fixture::new().await;
-        let v1 = fixture.store.read_head().await.unwrap();
-        fixture.store.upgrade_head_to_v2(&v1).await.unwrap();
         let node = fixture.node("a");
         let token = acquire(&node).await;
         let mut put = fixture.backend.defer_next_write();
@@ -1455,7 +1433,7 @@ async fn confirmed_renewal_halts_on_conflicting_observed_history() {
             .write_tail_for_test(extra_writes, tail.clone())
             .await;
         let observed = node.head().await.unwrap();
-        assert_eq!(observed.head().commit_tail(), Some(&tail));
+        assert_eq!(observed.head().commit_tail(), &tail);
         assert_eq!(node.if_active_epoch(token.epoch(), || ()), Some(()));
         let status = node.subscribe_status();
 
@@ -1472,12 +1450,10 @@ async fn confirmed_renewal_halts_on_conflicting_observed_history() {
 async fn delayed_reads_distinguish_valid_history_from_floor_regression() {
     let fixture = Fixture::new().await;
     let node = fixture.node("a");
-    let slow_v1 = fixture.backend.pause_next_read_response();
+    let slow_initial = fixture.backend.pause_next_read_response();
     let valid_delayed = head_task(&node);
-    slow_v1.arrived.notified().await;
+    slow_initial.arrived.notified().await;
 
-    let v1_state = fixture.store.read_head().await.unwrap();
-    fixture.store.upgrade_head_to_v2(&v1_state).await.unwrap();
     let token = acquire(&node).await;
     fixture
         .write_tail_for_test(3, sample_tail(3, 1, 296, ALT_SHA256))
@@ -1488,16 +1464,13 @@ async fn delayed_reads_distinguish_valid_history_from_floor_regression() {
 
     let tail_2 = sample_tail(2, 1, 296, SAMPLE_SHA256);
     fixture.write_tail_for_test(1, tail_2.clone()).await;
-    assert_eq!(
-        node.head().await.unwrap().head().commit_tail(),
-        Some(&tail_2)
-    );
+    assert_eq!(node.head().await.unwrap().head().commit_tail(), &tail_2);
 
-    // Compatible earlier v1 read leaves leadership and the v2 floor intact.
-    slow_v1.release.notify_one();
+    // The delayed initial read leaves leadership and the observed commit tail intact.
+    slow_initial.release.notify_one();
     assert_eq!(
-        valid_delayed.await.unwrap().unwrap().head().format_version,
-        1
+        valid_delayed.await.unwrap().unwrap().head(),
+        &AuthorityHead::initial()
     );
     assert_eq!(node.if_active_epoch(token.epoch(), || 42), Some(42));
     renew(&node, token, AuthorityPrecondition::Any)
@@ -1511,7 +1484,7 @@ async fn delayed_reads_distinguish_valid_history_from_floor_regression() {
             .unwrap()
             .head()
             .commit_tail(),
-        Some(&tail_2)
+        &tail_2
     );
 
     // Earlier write_seq carrying higher committed_sequence proves floor regression and halts service.
@@ -1537,8 +1510,6 @@ async fn history_conflict_halts_service_on_read_and_writer_paths() {
         let node = fixture.node("a");
         let first = acquire(&node).await;
         node.resign(&first).await.unwrap();
-        let v1 = fixture.store.read_head().await.unwrap();
-        fixture.store.upgrade_head_to_v2(&v1).await.unwrap();
         let token = acquire(&node).await;
         assert_eq!(token.epoch(), 2);
         fixture.write_tail_for_test(2, tail_2.clone()).await;

@@ -7,13 +7,13 @@ Status: Draft for discussion
 ---
 
 # Summary
-Add an object-store-backed authority and leader election mechanism to GreptimeDB's Metasrv. Strongly consistent single-object reads and atomic conditional replacements maintain one fixed **Authority Head**, stored as versioned JSON in `head.json`. Its contents record the elected owner, logical epoch, diagnostic lease deadline, and write sequence. OpenDAL `Metadata` from the same object version supplies the condition for `if_not_changed(&metadata)`. Every metadata write that changes authoritative state must pass through this Head. The Head has three responsibilities:
+Add an object-store-backed authority and leader election mechanism to GreptimeDB's Metasrv. Strongly consistent single-object reads and atomic conditional replacements maintain one fixed **Authority Head**, stored as versioned JSON in `head.json`. Its contents record the elected owner, logical epoch, diagnostic lease deadline, write sequence, and commit tail. OpenDAL `Metadata` from the same object version supplies the condition for `if_not_changed(&metadata)`. Every metadata write that changes authoritative state must pass through this Head. The Head has three responsibilities:
 
 - It identifies the elected owner and supplies a routing hint; the owner may already have stepped down locally.
 - It carries the fencing epoch that invalidates an old Leader.
 - It provides the single serialization point for later metadata commits.
 
-This RFC defines the Authority and Leader Election contract for the first phase. A separate batching RFC will define metadata commit semantics; it will be added later. Storage layout and read semantics will be specified separately and will reuse the Head defined here.
+This RFC defines the Authority and Leader Election contract for the first phase. The [batching RFC](2026-12-23-object-store-metadata-batching.md) defines metadata commit semantics. Storage layout and read semantics will be specified separately and will reuse the Head defined here.
 
 # Motivation
 Metasrv currently uses etcd, MySQL, or PostgreSQL as the metadata authority and leader-election backend. The data path already relies on object storage, so a bucket-backed deployment still needs an independently operated metadata service. Replacing the metadata service with object storage is not a simple key-value translation. The current metadata workflow depends on several properties:
@@ -61,17 +61,11 @@ The first phase is divided into three related RFCs:
 | Batching and immutable batch | Batch construction and commit | Publishes committed batches through the Head |
 | B-link Tree layout | Nodes, manifests, and reads | Publishes checkpoint roots through the Head |
 
-This RFC defines the shared authority contract. It does not implement the `KvBackend` write methods because their visibility semantics belong to the future batching RFC. Later RFCs may extend the Head payload with planned fields such as:
-
-- `committed_sequence`
-- `last_batch`
-- `checkpoint_root`
-
-The election fields and their meanings are fixed by this RFC.
+This RFC defines the election fields and their meanings. The [batching RFC](2026-12-23-object-store-metadata-batching.md#authority-head) defines `committed_sequence`, `last_batch`, and the visibility of `KvBackend` writes. Takeover, renewal, and resignation preserve both commit fields, even when the last batch belongs to an earlier epoch. A later RFC can extend the Head with a checkpoint root.
 
 # Renewal costs and failover estimates
 
-Renewal shares the serialized Head writer with later metadata commits. Each renewal requires a conditional replacement and enough time to obtain coherent response metadata or resolve an uncertain result. Renewal priority and request latency must leave sufficient time within the local lease; commit throughput and batching requirements belong to the future batching RFC.
+Renewal shares the serialized Head writer with later metadata commits. Each renewal requires a conditional replacement and enough time to obtain coherent response metadata or resolve an uncertain result. Renewal priority and request latency must leave sufficient time within the local lease; commit throughput and batching requirements belong to the batching RFC.
 
 Failover time includes the remaining store-side lease, the clock guard, the campaign interval with jitter, and the storage requests needed to read and replace the Head. A ten-second lease alone is not a ten-second failover bound. Storage outages or a delayed write that advances `last_modified` can delay takeover further.
 
@@ -119,6 +113,8 @@ struct AuthorityHead {
     epoch: u64,
     lease_deadline_ms: u64,
     write_seq: u64,
+    committed_sequence: u64,
+    last_batch: Option<BatchRef>,
 }
 
 struct NodeIdentity {
@@ -127,7 +123,7 @@ struct NodeIdentity {
 }
 ```
 
-The initial Head has `owner = null`, `epoch = 0`, and `write_seq = 0`:
+The initial Head has no owner, a zero epoch and write sequence, and an empty commit tail.
 
 ```json
 {
@@ -135,11 +131,13 @@ The initial Head has `owner = null`, `epoch = 0`, and `write_seq = 0`:
   "owner": null,
   "epoch": 0,
   "lease_deadline_ms": 0,
-  "write_seq": 0
+  "write_seq": 0,
+  "committed_sequence": 0,
+  "last_batch": null
 }
 ```
 
-A version-1 Head after takeover contains a non-empty owner:
+The first takeover sets the owner and preserves the empty commit tail.
 
 ```json
 {
@@ -150,14 +148,18 @@ A version-1 Head after takeover contains a non-empty owner:
   },
   "epoch": 1,
   "lease_deadline_ms": 1794528010000,
-  "write_seq": 1
+  "write_seq": 1,
+  "committed_sequence": 0,
+  "last_batch": null
 }
 ```
 
 `addr` is the Metasrv gRPC address. `incarnation_id` is a new UUID generated once at each process start, stable for that process's lifetime, and serialized as a canonical hyphenated UUID string. Ownership checks compare both fields, so restarting at the same address does not inherit a term. `lease_deadline_ms` is diagnostic only. Every successful Head mutation increments `write_seq`; both `epoch` and `write_seq` use checked increments and reject overflow without writing.
 
 ## Encoding
-Serialize the Head to `head.json` with `serde_json` and top-level `format_version: 1`; v1 readers ignore unknown fields in both Head and nested `NodeIdentity`, while validating required fields and types (`owner` must be present even when `null`). Only optional fields that old readers can ignore and old writers can discard on rewrite without affecting correctness may be added to v1. Adding required fields or changing ownership, lease, fencing, commit visibility, or other protocol semantics requires a higher `format_version`; malformed JSON and unsupported versions are rejected.
+The Head uses `serde_json` with top-level `format_version: 1`. All fields shown above are required. Both `owner` and `last_batch` must be present even when null. Readers ignore unknown fields in the Head and nested `NodeIdentity` and reject malformed payloads and unsupported versions.
+
+The initial experimental format includes the commit tail before its first release. Earlier experimental writers can discard the tail on renewal. They must never share a namespace with current writers. There is no migration from the earlier layout. Once released, adding required fields or changing ownership, lease, fencing, or commit visibility requires a higher `format_version`. Only optional fields that old writers can safely discard can be added to a released version.
 
 # Object-store semantics
 
@@ -291,7 +293,7 @@ While the request is pending, retain the existing local deadline. Install the pr
 
 On the first renewal failure or unknown result, immediately clear the local Leader flag, stop admitting new Leader writes, retire the local term, and emit one `StepDown`. Existing event handlers close heartbeat streams and stop or switch background tasks. Read-back may continue within the original deadline solely to determine whether the PUT applied. Late confirmation and service recovery follow *Outcomes*.
 
-Reaching the local deadline also retires an active term; repeated failures or deadline expiry after an earlier `StepDown` do not emit it again. The future batching RFC will define whether later batch commits also count as local lease renewal.
+Reaching the local deadline also retires an active term; repeated failures or deadline expiry after an earlier `StepDown` do not emit it again. Batch commits leave the local lease deadline unchanged.
 
 ## Resignation
 A Leader stops admitting new writes when it begins resignation, clears `owner`, retains the epoch, and increments `write_seq` through a fenced Head update. Confirmed resignation ends the local term. An uncertain result follows the same read-back and deadline rules as other mutations. The next takeover increments the epoch and starts a new term.
@@ -347,7 +349,7 @@ Compare the read-back identifier selected by the backend for conditional writes 
 
 A late success response or successful read-back can establish only that the PUT applied. It cannot extend or reactivate a retired term, even before the original deadline, and queued writes for that term remain rejected. Restoring Leader services and background tasks requires winning a higher epoch through normal takeover and emitting `Elected`. If a late PUT refreshes `last_modified`, candidates use that new timestamp in the unchanged expiration rule.
 
-Once a legal takeover replaces the observed version, a delayed request with the old metadata condition cannot modify the Head. This fences future execution without proving whether it applied earlier. Historical commit outcomes need independent evidence, such as operation IDs and durable records in the published batch chain, to be defined by the future batching RFC.
+Once a legal takeover replaces the observed version, a delayed request with the old metadata condition cannot modify the Head. This fences future execution without proving whether it applied earlier. The batching RFC defines the evidence required to confirm historical commits.
 
 # Candidate registration
 Candidate registration is separate from the Authority Head. Each node owns one object:
@@ -461,7 +463,7 @@ Existing backend-labelled Metasrv metrics cover ordinary request and transaction
 # Compatibility and backup
 The Authority Head is a persisted JSON format covered by the repository compatibility framework. Freeze both version-1 examples, including the non-empty `NodeIdentity`, and verify deterministic `serde_json` encoding and decoding under the rules in [Encoding](#encoding).
 
-A consistent backup contains the Head and, once later RFCs add them, the published batch chain reachable from `last_batch` and the required tree objects. Candidate records and probes are excluded. The Head and referenced metadata must come from one consistent recovery point. Restoring a backup is an operator recovery action with existing writers fenced, not initialization of an empty Head.
+A consistent backup contains the Head, the published batch chain reachable from `last_batch`, and any required tree objects. Candidate records and probes are excluded. The Head and referenced metadata must come from one consistent recovery point. Restoring a backup is an operator recovery action with existing writers fenced, not initialization of an empty Head.
 
 # Failure scenarios
 
@@ -494,7 +496,7 @@ This table defines the expected outcomes. The validation plan references scenari
 
 ## Format and deterministic protocol tests
 
-Freeze both version-1 JSON examples and cover deterministic serialization, required fields (including `owner`, `addr`, and `incarnation_id`), UUID encoding and validation, malformed JSON, invalid types, and unsupported versions. Add checked-overflow cases for both counters. Use injected wall and monotonic clocks and coherent mock `Metadata`; in-memory timestamps do not qualify a backend's real semantics.
+Freeze both version-1 JSON examples and cover deterministic serialization, required fields (including `owner`, `addr`, `incarnation_id`, `committed_sequence`, and `last_batch`), UUID encoding and validation, malformed JSON, invalid types, and unsupported versions. Add checked-overflow cases for both counters. Use injected wall and monotonic clocks and coherent mock `Metadata`; in-memory timestamps do not qualify a backend's real semantics.
 
 Add three explicit compatibility cases:
 
@@ -541,7 +543,7 @@ The work is split into reviewable changes:
 - Add retrying candidate refresh, safe stale cleanup, and the existing `Election` integration.
 - Add backend selection and storage options, metrics, and real-backend qualification with failure injection.
 
-The future batching RFC adds commit-tail mutations without changing the election contract. The B-link Tree RFC adds checkpoint publication through the same writer.
+The batching RFC adds commit-tail mutations without changing the election contract. The B-link Tree RFC adds checkpoint publication through the same writer.
 
 # Future work
-The future batching RFC will define immutable batches, operation identifiers, commit-tail preconditions, and client-visible commit confirmation. The B-link Tree RFC will define nodes, manifests, checkpoint roots, and read semantics. A later phase may add checkpoint garbage collection, quorum replication, and follower-local consistent reads.
+The batching RFC defines immutable batches, commit-tail preconditions, and client-visible commit confirmation. The B-link Tree RFC will define nodes, manifests, checkpoint roots, and read semantics. A later phase may add checkpoint garbage collection, quorum replication, and follower-local consistent reads.

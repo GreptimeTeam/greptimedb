@@ -733,10 +733,10 @@ mod tests {
     async fn test_published_term_preserves_full_unsigned_epoch() {
         let fixture = Fixture::new().await;
         let initial = fixture.store.read_head().await.unwrap();
-        let high_epoch = AuthorityHead::decode(
-            br#"{"format_version":1,"owner":null,"epoch":9223372036854775807,"lease_deadline_ms":0,"write_seq":9223372036854775807}"#,
-        )
-        .unwrap();
+        let mut payload = serde_json::to_value(initial.head()).unwrap();
+        payload["epoch"] = i64::MAX.into();
+        payload["write_seq"] = i64::MAX.into();
+        let high_epoch: AuthorityHead = serde_json::from_value(payload).unwrap();
         fixture
             .store
             .replace_head(&initial, &high_epoch)

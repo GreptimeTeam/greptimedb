@@ -134,12 +134,13 @@ cargo nextest run -p common-meta -E 'test(test_region_route_ownership_compatibil
 
 ## Authority Head fixtures
 
-The frozen [empty v2 Authority Head](meta/authority_head/v2_empty.json) and
-[published v2 Authority Head](meta/authority_head/v2_published.json) pin the object-store
-Authority Head v2 JSON encoding alongside the v1 election payload fixtures:
+The [empty Head](meta/authority_head/v1_empty.json) and
+[published Head](meta/authority_head/v1_published.json) freeze the experimental
+Authority Head v1 encoding. The current reader rejects earlier experimental Heads
+that omit the commit tail. Mixing writers or downgrading can erase the tail.
 
 ```shell
-cargo nextest run -p common-meta -E 'test(test_head_v1_fixtures) | test(test_head_v2_fixtures)'
+cargo nextest run -p common-meta -E 'test(test_head_v1_fixtures) | test(test_head_rejects_legacy_payload)'
 ```
 
 ## Object store WAL fixtures

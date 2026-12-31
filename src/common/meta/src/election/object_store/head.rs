@@ -22,9 +22,6 @@ use crate::error::{self, Result};
 /// Initial persisted Authority Head format version (v1).
 pub const HEAD_FORMAT_VERSION: u32 = 1;
 
-/// Persisted Authority Head format version supporting WAL batch commit tails (v2).
-pub(crate) const HEAD_FORMAT_VERSION_V2: u32 = 2;
-
 /// A process identity, generated once at startup and retained by the caller.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeIdentity {
@@ -42,7 +39,7 @@ impl NodeIdentity {
     }
 }
 
-/// Validated reference to an immutable WAL batch object reachable from a v2 [`AuthorityHead`].
+/// Validated reference to an immutable WAL batch object reachable from an [`AuthorityHead`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct BatchRef {
     sequence: u64,
@@ -87,7 +84,7 @@ impl BatchRef {
     }
 }
 
-/// Commit history tail `(committed_sequence, last_batch)` persisted in a v2 [`AuthorityHead`].
+/// Commit history tail `(committed_sequence, last_batch)` persisted in an [`AuthorityHead`].
 ///
 /// Stores only `last_batch` so `committed_sequence` and `last_batch.sequence` cannot diverge in memory.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -144,7 +141,7 @@ impl CommitTail {
     }
 }
 
-/// Versioned persisted Authority Head payload (v1 and v2). Lease deadline is diagnostic only.
+/// Persisted Authority Head payload. Lease deadline is diagnostic only.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthorityHead {
     pub format_version: u32,
@@ -152,7 +149,7 @@ pub struct AuthorityHead {
     epoch: u64,
     pub lease_deadline_ms: u64,
     write_seq: u64,
-    commit_tail: Option<CommitTail>,
+    commit_tail: CommitTail,
 }
 
 impl AuthorityHead {
@@ -164,7 +161,7 @@ impl AuthorityHead {
             epoch: 0,
             lease_deadline_ms: 0,
             write_seq: 0,
-            commit_tail: None,
+            commit_tail: CommitTail::empty(),
         }
     }
 
@@ -186,21 +183,13 @@ impl AuthorityHead {
     }
 
     fn validate(&self) -> Result<()> {
-        match self.format_version {
-            HEAD_FORMAT_VERSION if self.commit_tail.is_none() => Ok(()),
-            HEAD_FORMAT_VERSION => error::AuthorityInvalidHeadSnafu {
-                reason: "v1 Head must not contain a commit tail",
+        if self.format_version != HEAD_FORMAT_VERSION {
+            return error::AuthorityVersionSnafu {
+                version: self.format_version,
             }
-            .fail(),
-            HEAD_FORMAT_VERSION_V2 => self
-                .commit_tail
-                .as_ref()
-                .context(error::AuthorityInvalidHeadSnafu {
-                    reason: "v2 Head requires committed_sequence and last_batch",
-                })?
-                .validate_epoch(self.epoch),
-            version => error::AuthorityVersionSnafu { version }.fail(),
+            .fail();
         }
+        self.commit_tail.validate_epoch(self.epoch)
     }
 
     /// Returns the logical epoch in this payload.
@@ -213,9 +202,8 @@ impl AuthorityHead {
         self.write_seq
     }
 
-    /// Returns the v2 commit tail, or `None` for a v1 Head.
-    pub(crate) fn commit_tail(&self) -> Option<&CommitTail> {
-        self.commit_tail.as_ref()
+    pub(crate) fn commit_tail(&self) -> &CommitTail {
+        &self.commit_tail
     }
 
     /// Returns a payload with its epoch advanced, rejecting overflow before mutation.
@@ -240,37 +228,9 @@ impl AuthorityHead {
 
     #[cfg(test)]
     pub(crate) fn with_commit_tail_for_test(mut self, tail: CommitTail) -> Result<Self> {
-        if self.format_version != HEAD_FORMAT_VERSION_V2 {
-            return error::AuthorityRejectedSnafu {
-                reason: "commit tail requires Authority Head format_version 2",
-            }
-            .fail();
-        }
-        self.commit_tail = Some(tail);
+        self.commit_tail = tail;
         self.validate()?;
         Ok(self)
-    }
-
-    /// Explicitly transitions an unowned v1 Head to v2 with an empty commit tail `(0, null)`,
-    /// preserving `epoch` and remaining election fields while incrementing `write_seq`.
-    pub(crate) fn upgrade_to_v2(&self) -> Result<Self> {
-        if self.format_version != HEAD_FORMAT_VERSION {
-            return error::AuthorityRejectedSnafu {
-                reason: "Authority Head is not format_version 1",
-            }
-            .fail();
-        }
-        self.validate()?;
-        if self.owner.is_some() {
-            return error::AuthorityRejectedSnafu {
-                reason: "Authority Head owner must be null before format upgrade",
-            }
-            .fail();
-        }
-        let mut next = self.clone().with_next_write_seq()?;
-        next.format_version = HEAD_FORMAT_VERSION_V2;
-        next.commit_tail = Some(CommitTail::empty());
-        Ok(next)
     }
 
     /// Checks commit history across snapshots ordered by `write_seq`, allowing skipped writes.
@@ -279,57 +239,40 @@ impl AuthorityHead {
         later: &Self,
     ) -> std::result::Result<(), &'static str> {
         if self.write_seq == later.write_seq {
-            if self.format_version != later.format_version || self.commit_tail != later.commit_tail
-            {
-                return Err("Head format or commit tail changed at the same write_seq");
+            if self.commit_tail != later.commit_tail {
+                return Err("Head commit tail changed at the same write_seq");
             }
             return Ok(());
         }
-        if later.format_version < self.format_version {
-            return Err("Head downgraded format version");
-        }
-        let prev_seq = self
+        let commits = later
             .commit_tail
-            .as_ref()
-            .map_or(0, CommitTail::committed_sequence);
-        let curr_seq = later
-            .commit_tail
-            .as_ref()
-            .map_or(0, CommitTail::committed_sequence);
-        let commits = curr_seq
-            .checked_sub(prev_seq)
+            .committed_sequence()
+            .checked_sub(self.commit_tail.committed_sequence())
             .ok_or("Head committed_sequence moved backward")?;
 
-        // Each takeover, upgrade and commit needs a separate Head write. SnapshotFloor
-        // handles a regressing epoch as a snapshot error, outside this write budget.
+        // Takeovers and commits each require a separate write. SnapshotFloor
+        // handles a regressing epoch as a snapshot error.
         if let Some(takeovers) = later.epoch.checked_sub(self.epoch) {
-            let upgrade = u64::from(later.format_version > self.format_version);
             later
                 .write_seq
                 .checked_sub(self.write_seq)
                 .and_then(|writes| writes.checked_sub(takeovers))
-                .and_then(|writes| writes.checked_sub(upgrade))
                 .and_then(|writes| writes.checked_sub(commits))
-                .ok_or("Head write_seq cannot cover takeovers, format upgrade and commits")?;
+                .ok_or("Head write_seq cannot cover takeovers and commits")?;
         }
-        let prev_batch = self.commit_tail.as_ref().and_then(CommitTail::last_batch);
-        let curr_batch = later.commit_tail.as_ref().and_then(CommitTail::last_batch);
         if commits == 0 {
-            if prev_batch != curr_batch {
+            if self.commit_tail != later.commit_tail {
                 return Err("Head last_batch conflicts at the same committed_sequence");
             }
             return Ok(());
         }
-        // Only an owned v2 Head can publish another batch without a takeover.
-        let Some(batch) = curr_batch else {
-            return Err("Head missing last_batch for non-zero committed_sequence");
-        };
-        let requires_takeover = self.format_version == HEAD_FORMAT_VERSION || self.owner.is_none();
-        if batch.epoch() < self.epoch
-            || (requires_takeover && batch.epoch() == self.epoch)
-            || batch.epoch() > later.epoch
-        {
-            return Err("Head published batch from an ended or future epoch");
+        let batch = later
+            .commit_tail
+            .last_batch()
+            .ok_or("Head missing last_batch")?;
+        // A resigned term can no longer publish a batch.
+        if batch.epoch() < self.epoch || (self.owner.is_none() && batch.epoch() == self.epoch) {
+            return Err("Head published batch from an ended epoch");
         }
         Ok(())
     }
@@ -354,17 +297,14 @@ struct UncheckedHeadRef<'a>(&'a AuthorityHead);
 impl Serialize for UncheckedHeadRef<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
         let head = self.0;
-        let field_count = if head.commit_tail.is_some() { 7 } else { 5 };
-        let mut state = serializer.serialize_struct("AuthorityHead", field_count)?;
+        let mut state = serializer.serialize_struct("AuthorityHead", 7)?;
         state.serialize_field("format_version", &head.format_version)?;
         state.serialize_field("owner", &head.owner)?;
         state.serialize_field("epoch", &head.epoch)?;
         state.serialize_field("lease_deadline_ms", &head.lease_deadline_ms)?;
         state.serialize_field("write_seq", &head.write_seq)?;
-        if let Some(tail) = &head.commit_tail {
-            state.serialize_field("committed_sequence", &tail.committed_sequence())?;
-            state.serialize_field("last_batch", &tail.last_batch)?;
-        }
+        state.serialize_field("committed_sequence", &head.commit_tail.committed_sequence())?;
+        state.serialize_field("last_batch", &head.commit_tail.last_batch())?;
         state.end()
     }
 }
@@ -380,85 +320,41 @@ struct RawBatchRef {
 #[derive(Deserialize)]
 struct AuthorityHeadWire {
     format_version: u32,
-    // Serde normally treats a missing Option as None. The protocol requires owner to
-    // be present while still allowing its value to be null.
-    #[serde(deserialize_with = "required_owner")]
+    #[serde(deserialize_with = "required_nullable")]
     owner: Option<NodeIdentity>,
     epoch: u64,
     lease_deadline_ms: u64,
     write_seq: u64,
-    #[serde(default)]
-    committed_sequence: WireField<u64>,
-    #[serde(default)]
-    last_batch: WireField<Option<RawBatchRef>>,
+    committed_sequence: u64,
+    #[serde(deserialize_with = "required_nullable")]
+    last_batch: Option<RawBatchRef>,
 }
 
 impl TryFrom<AuthorityHeadWire> for AuthorityHead {
     type Error = crate::error::Error;
 
     fn try_from(wire: AuthorityHeadWire) -> Result<Self> {
-        let commit_tail = match wire.format_version {
-            HEAD_FORMAT_VERSION => {
-                if !wire.committed_sequence.is_missing() || !wire.last_batch.is_missing() {
-                    return error::AuthorityInvalidHeadSnafu {
-                        reason: "v1 Head must not contain commit tail fields",
-                    }
-                    .fail();
-                }
-                None
-            }
-            HEAD_FORMAT_VERSION_V2 => {
-                let (WireField::Present(committed_sequence), WireField::Present(raw_batch)) =
-                    (wire.committed_sequence, wire.last_batch)
-                else {
-                    return error::AuthorityInvalidHeadSnafu {
-                        reason: "v2 Head requires committed_sequence and last_batch",
-                    }
-                    .fail();
-                };
-                let last_batch = raw_batch
-                    .map(|raw| BatchRef::new(raw.sequence, raw.epoch, raw.length, raw.sha256))
-                    .transpose()?;
-                Some(CommitTail::new(committed_sequence, last_batch)?)
-            }
-            version => return error::AuthorityVersionSnafu { version }.fail(),
-        };
+        let last_batch = wire
+            .last_batch
+            .map(|raw| BatchRef::new(raw.sequence, raw.epoch, raw.length, raw.sha256))
+            .transpose()?;
         let head = Self {
             format_version: wire.format_version,
             owner: wire.owner,
             epoch: wire.epoch,
             lease_deadline_ms: wire.lease_deadline_ms,
             write_seq: wire.write_seq,
-            commit_tail,
+            commit_tail: CommitTail::new(wire.committed_sequence, last_batch)?,
         };
         head.validate()?;
         Ok(head)
     }
 }
 
-/// Distinguishes an omitted JSON key from an explicit `null` or typed value.
-#[derive(Default)]
-enum WireField<T> {
-    #[default]
-    Missing,
-    Present(T),
-}
-
-impl<T> WireField<T> {
-    fn is_missing(&self) -> bool {
-        matches!(self, Self::Missing)
-    }
-}
-
-impl<'de, T: Deserialize<'de>> Deserialize<'de> for WireField<T> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-        T::deserialize(deserializer).map(Self::Present)
-    }
-}
-
-fn required_owner<'de, D: Deserializer<'de>>(
+// Serde otherwise treats a missing Option field as an explicit null.
+fn required_nullable<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     deserializer: D,
-) -> std::result::Result<Option<NodeIdentity>, D::Error> {
+) -> std::result::Result<Option<T>, D::Error> {
     Option::deserialize(deserializer)
 }
 

@@ -1,0 +1,1 @@
+{"format_version":1,"owner":{"addr":"meta-1.example.org:3002","incarnation_id":"97dafb63-0446-4dc0-8dc1-4a951824bb17"},"epoch":7,"lease_deadline_ms":1797984010000,"write_seq":19,"committed_sequence":1,"last_batch":{"sequence":1,"epoch":7,"length":296,"sha256":"104c65f82a371ebde236dca0ebfc66bee250648f54539315bb55ae8d388be34f"}}
