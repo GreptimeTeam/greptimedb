@@ -832,7 +832,7 @@ staging_ttl = "7d"
 
 ## When to build indexes for new SST files.
 ## - `auto` (default): build indexes asynchronously for normal flushes. Build them synchronously
-##   during compaction and when flushing to close or downgrade a region.
+##   during compaction and when flushing to close, downgrade, or enter staging for repartition.
 ## - `sync`: build indexes while writing SST files during flush and compaction.
 ## - `async`: build indexes asynchronously for both flush and compaction.
 ## Queries can read an SST before its asynchronous indexes are available.

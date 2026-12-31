@@ -292,12 +292,12 @@ impl FlushReason {
         self.into()
     }
 
-    /// Picks the lifecycle reason when two flush tasks merge. A closing flush
-    /// takes precedence over a downgrading flush, and both over ordinary reasons.
+    /// Preserve lifecycle flushes when merging with ordinary requests.
     fn merge(self, other: Self) -> Self {
         match (self, other) {
             (Self::Closing, _) | (_, Self::Closing) => Self::Closing,
             (Self::Downgrading, _) | (_, Self::Downgrading) => Self::Downgrading,
+            (Self::EnterStaging, _) | (_, Self::EnterStaging) => Self::EnterStaging,
             _ => self,
         }
     }
@@ -308,9 +308,12 @@ pub(crate) fn builds_flush_indexes_async(mode: &IndexBuildMode, reason: FlushRea
     match mode {
         IndexBuildMode::Sync => false,
         IndexBuildMode::Async => true,
-        // A closing or downgrading flush must publish its indexes before the
-        // region stops its manifest or refuses background requests.
-        IndexBuildMode::Auto => !matches!(reason, FlushReason::Closing | FlushReason::Downgrading),
+        // Publish before the region stops accepting background updates or
+        // repartition takes a staging snapshot of the flushed files.
+        IndexBuildMode::Auto => !matches!(
+            reason,
+            FlushReason::Closing | FlushReason::Downgrading | FlushReason::EnterStaging
+        ),
     }
 }
 
@@ -2593,11 +2596,16 @@ mod tests {
             assert!(builds_flush_indexes_async(&IndexBuildMode::Async, reason));
             assert!(builds_flush_indexes_async(&IndexBuildMode::Auto, reason));
         }
-        for reason in [FlushReason::Closing, FlushReason::Downgrading] {
+        for reason in [
+            FlushReason::Closing,
+            FlushReason::Downgrading,
+            FlushReason::EnterStaging,
+        ] {
+            assert_eq!(FlushReason::Manual.merge(reason), reason);
+            assert_eq!(reason.merge(FlushReason::Manual), reason);
             assert!(!builds_flush_indexes_async(&IndexBuildMode::Sync, reason));
             // Explicit async keeps its behavior.
             assert!(builds_flush_indexes_async(&IndexBuildMode::Async, reason));
-            // The default must finish before the region stops or downgrades.
             assert!(!builds_flush_indexes_async(&IndexBuildMode::Auto, reason));
         }
     }
