@@ -496,10 +496,13 @@ impl BindingBuilder<'_> {
             .source_type();
         let intermediate_type = match target {
             JsonNativeType::Variant => None,
-            JsonNativeType::Object(_) => {
-                let declared = resolve_read_target_leaf(target, &call.path)?;
-                Some(normalize_json_string_type(&declared.as_arrow_type()))
-            }
+            JsonNativeType::Object(_) => match resolve_read_target_leaf(target, &call.path)? {
+                JsonNativeType::Variant => None,
+                leaf if leaf.is_primitive() => {
+                    Some(normalize_json_string_type(&leaf.as_arrow_type()))
+                }
+                _ => return None,
+            },
             _ => return None,
         };
 
@@ -679,7 +682,7 @@ fn resolve_read_target_leaf<'a>(
         };
         current = fields.get(segment)?;
     }
-    current.is_primitive().then_some(current)
+    Some(current)
 }
 
 fn leaf_matches_read_target(
@@ -690,6 +693,7 @@ fn leaf_matches_read_target(
     match target {
         None | Some(JsonNativeType::Variant) => true,
         Some(target) => resolve_read_target_leaf(target, path)
+            .filter(|leaf| leaf.is_primitive())
             .is_some_and(|leaf| normalize_json_string_type(&leaf.as_arrow_type()) == *leaf_type),
     }
 }

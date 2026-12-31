@@ -1,0 +1,74 @@
+-- The first string rounds above 1.0 as FLOAT, but to 1.0 via DOUBLE.
+CREATE TABLE json2_float32_projection (
+    ts TIMESTAMP TIME INDEX,
+    j JSON2
+) WITH ('append_mode' = 'true', 'sst_format' = 'flat');
+
+Affected Rows: 0
+
+INSERT INTO json2_float32_projection VALUES
+    (1, '{"num":"1.0000000596046448"}'),
+    (2, '{"num":"1.0"}');
+
+Affected Rows: 2
+
+SELECT ts FROM json2_float32_projection WHERE CAST(json_get(j, '$.num') AS FLOAT) = 1.0;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.002 |
++-------------------------+
+
+SELECT ts, j FROM json2_float32_projection WHERE CAST(json_get(j, '$.num') AS FLOAT) = 1.0;
+
++-------------------------+---------------+
+| ts                      | j             |
++-------------------------+---------------+
+| 1970-01-01T00:00:00.002 | {"num":"1.0"} |
++-------------------------+---------------+
+
+SELECT ts FROM json2_float32_projection WHERE CAST(json_get(j, '$.num') AS FLOAT) > 1.0;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
++-------------------------+
+
+ADMIN FLUSH_TABLE('json2_float32_projection');
+
++-----------------------------------------------+
+| ADMIN FLUSH_TABLE('json2_float32_projection') |
++-----------------------------------------------+
+| 0                                             |
++-----------------------------------------------+
+
+SELECT ts FROM json2_float32_projection WHERE CAST(json_get(j, '$.num') AS FLOAT) = 1.0;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.002 |
++-------------------------+
+
+SELECT ts, j FROM json2_float32_projection WHERE CAST(json_get(j, '$.num') AS FLOAT) = 1.0;
+
++-------------------------+---------------+
+| ts                      | j             |
++-------------------------+---------------+
+| 1970-01-01T00:00:00.002 | {"num":"1.0"} |
++-------------------------+---------------+
+
+SELECT ts FROM json2_float32_projection WHERE CAST(json_get(j, '$.num') AS FLOAT) > 1.0;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
++-------------------------+
+
+DROP TABLE json2_float32_projection;
+
+Affected Rows: 0
+
