@@ -456,11 +456,13 @@ async fn test_group_key_bucket_time_range_join_distributed() {
         assert_eq!(joins.len(), branches, "{case}: {stage0}");
         for join in joins {
             assert_eq!(plan_nodes(join, "MergeScanExec").len(), 2, "{case}");
-            assert_eq!(
-                join["output_rows"].as_u64(),
-                Some(GKB_JOIN_ROWS as u64 / branches as u64),
-                "{case}: {join}"
-            );
+            if !bucket || chunk {
+                assert_eq!(
+                    join["output_rows"].as_u64(),
+                    Some(GKB_JOIN_ROWS as u64 / branches as u64),
+                    "{case}: {join}"
+                );
+            }
         }
         if bucket && !chunk {
             assert_bucket_groups(stage0);
@@ -997,16 +999,34 @@ fn assert_bucket_groups(stage: &Value) {
     assert_eq!(unions.len(), 1, "{stage}");
     let buckets = unions[0]["children"].as_array().unwrap();
     assert_eq!(buckets.len(), 2, "{stage}");
+    // Iceberg hash splits the hash domain at zero, not the number of keys in half.
+    let mut expected = [0_u64; 2];
+    for k in 0..GKB_KEYS {
+        let datatypes::value::Value::Int32(hash) =
+            partition::function::IcebergHash::evaluate_value(&datatypes::value::Value::Int64(k))
+                .unwrap()
+        else {
+            unreachable!()
+        };
+        expected[usize::from(hash >= 0)] += 1;
+    }
+    let mut actual = Vec::new();
     for bucket in buckets {
         // CoalescePartitionsExec passes a single partition through without recording rows.
         assert_eq!(bucket["name"], "CoalescePartitionsExec", "{bucket}");
         let aggregate = &bucket["children"][0];
         assert_eq!(aggregate["name"], "AggregateExec", "{bucket}");
+        let groups = aggregate["output_rows"].as_u64().unwrap();
+        actual.push(groups);
+        let joins = plan_nodes(bucket, "HashJoinExec");
+        assert_eq!(joins.len(), 1, "{bucket}");
         assert_eq!(
-            aggregate["output_rows"].as_u64(),
-            Some(GKB_KEYS as u64 / 2),
+            joins[0]["output_rows"].as_u64(),
+            Some(groups * (GKB_MATCHED_ROWS * GKB_SEGMENTS) as u64),
             "{bucket}"
         );
-        assert_eq!(plan_nodes(bucket, "HashJoinExec").len(), 1, "{bucket}");
     }
+    actual.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(actual, expected, "{stage}");
 }

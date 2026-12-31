@@ -47,6 +47,7 @@ use datatypes::arrow::compute::filter_record_batch;
 use datatypes::arrow::datatypes::SchemaRef as ArrowSchemaRef;
 use datatypes::schema::{Schema, SchemaRef};
 use futures::{Stream, StreamExt};
+use partition::function::iceberg_hash_udf;
 use session::ReadPreference;
 
 use super::*;
@@ -60,11 +61,14 @@ use crate::region_query::{RegionQueryHandler, RegionQueryHandlerRef, RegionQuery
 /// The region each remote stage reads, and the sequence each proves.
 const REGION_ID: u32 = 1024;
 const REGION_SEQ: u64 = 7;
-/// The only key cut: `host < 2` and `host >= 2`.
-const HOST_CUT: i64 = 2;
+/// The only hash cut: `iceberg_hash(host) < 0` and `iceberg_hash(host) >= 0`.
+const HASH_CUT: i32 = 0;
 const HOUR_MS: i64 = 3_600_000;
 
 /// One row per host in each of the two six-hour windows of the staged range.
+///
+/// Host 1 hashes positive and host 2 hashes negative under `iceberg_hash`, so
+/// the hash cut separates them into one host per bucket.
 const FIXTURE: [(i64, i64, i64); 4] = [
     (HOUR_MS, 1, 1),
     (7 * HOUR_MS, 1, 3),
@@ -296,18 +300,12 @@ fn remote_stage(
         false,
     )
     .unwrap();
+    let bounds = store_api::region_engine::RegionScanBounds {
+        max_rows: 4,
+        scan_cost_bytes: 192,
+    };
     let stage = if handler.include_bucket_inputs {
-        stage.with_test_bucket_plan_input(
-            store_api::region_engine::RegionScanBounds {
-                max_rows: 4,
-                scan_cost_bytes: 192,
-            },
-            1,
-            store_api::region_engine::FirstKeyRange::new(
-                ScalarValue::Int64(Some(1)),
-                ScalarValue::Int64(Some(2)),
-            ),
-        )
+        stage.with_bucket_plan_input(Some(bounds))
     } else {
         stage
     };
@@ -492,7 +490,7 @@ fn wrap_keys(plan: &Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
             "host",
             "the bucket key is the join key"
         );
-        vec![ScalarValue::Int64(Some(HOST_CUT))]
+        vec![HASH_CUT]
     })
     .expect("a group key over two remote stages wraps")
     .expect("the cut points bucket the aggregation")
@@ -641,10 +639,7 @@ fn single_collect_left_requires_matching_group_key_and_one_partition() {
     let handler = Arc::new(FixtureRegionQueryHandler::default());
     let config = ConfigOptions::default();
     let wrap = |plan: &Arc<dyn ExecutionPlan>| {
-        key_bucket::try_wrap(plan, &config, |_, _| {
-            vec![ScalarValue::Int64(Some(HOST_CUT))]
-        })
-        .unwrap()
+        key_bucket::try_wrap(plan, &config, |_, _| vec![HASH_CUT]).unwrap()
     };
     let valid = single_join_plan(
         &provider,
@@ -664,7 +659,7 @@ fn single_collect_left_requires_matching_group_key_and_one_partition() {
     let mut actual_segments = None;
     let wrapped = key_bucket::try_wrap(&valid, &chunk_config, |_, shape| {
         actual_segments = Some(shape.segments);
-        vec![ScalarValue::Int64(Some(HOST_CUT))]
+        vec![HASH_CUT]
     })
     .unwrap()
     .expect("the single-partition CollectLeft plan buckets");
@@ -989,7 +984,7 @@ async fn budgeted_key_buckets_preserve_partial_snapshot_sequences_on_every_regio
     config.extensions.insert(TimeRangeChunkOptions {
         join: false,
         group_key_bucket: true,
-        bucket_budget_bytes: Some(128),
+        bucket_budget_bytes: Some(256),
     });
 
     // A partial explicit map, a terminal watermark plus that map, and an ordinary read.
@@ -1049,13 +1044,14 @@ async fn budgeted_key_buckets_preserve_partial_snapshot_sequences_on_every_regio
                 Some(qualifier) => Column::new(Some(qualifier.clone()), field.name().as_str()),
                 None => Column::new_unqualified(field.name().as_str()),
             });
-            let cut = Expr::Literal(ScalarValue::Int64(Some(2)), None);
+            let hashed = iceberg_hash_udf().call(vec![key]);
+            let cut = Expr::Literal(ScalarValue::Int32(Some(HASH_CUT)), None);
             let first = binary_expr(
-                key.clone().is_null(),
+                hashed.clone().is_null(),
                 Operator::Or,
-                binary_expr(key.clone(), Operator::Lt, cut.clone()),
+                binary_expr(hashed.clone(), Operator::Lt, cut.clone()),
             );
-            let second = binary_expr(key, Operator::GtEq, cut);
+            let second = binary_expr(hashed, Operator::GtEq, cut);
             let side = scan.table_name.to_string();
             let predicate = bucket_filters.pop().unwrap();
             let bucket = if predicate == first {

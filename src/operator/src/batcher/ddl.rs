@@ -74,13 +74,10 @@ impl<H: DdlBatchHandler> DdlBatcher<H> {
     /// admission leaves the worker responsible for completing the DDL.
     pub async fn submit(&self, physical_table: &str, ctx: QueryContextRef, item: H::Request) {
         let key = TableName::new(ctx.current_catalog(), ctx.current_schema(), physical_table);
-        let mut request = (ctx, item);
-        loop {
-            let (tx, rx) = self.workers.get_or_create(key.clone(), self.capacity).await;
-            if let Some(rx) = rx {
+        self.workers
+            .submit(&key, self.capacity, (ctx, item), |worker_tx, rx| {
                 let key = key.clone();
                 let workers = self.workers.clone();
-                let worker_tx = tx.clone();
                 let idle_timeout = self.idle_timeout;
                 let handler = self.handler.clone();
                 // Subscribe before spawning so shutdown cannot race the first poll.
@@ -101,19 +98,16 @@ impl<H: DdlBatchHandler> DdlBatcher<H> {
                         )
                         .await;
                 });
-            }
-            match tx.send(request).await {
-                Ok(()) => return,
-                Err(err) => request = err.0,
-            }
-        }
+            })
+            .await;
     }
 }
 
-// Catalog and schema are already part of the worker key. Normalize maps so
-// matching contexts hash identically regardless of extension insertion order.
+/// Identity and execution settings that must agree before DDL can be merged.
 #[derive(PartialEq, Eq, Hash)]
-struct DdlContextKey {
+pub struct DdlContextKey {
+    current_catalog: String,
+    current_schema: String,
     username: String,
     is_admin: bool,
     channel: u8,
@@ -124,10 +118,11 @@ struct DdlContextKey {
 }
 
 impl DdlContextKey {
-    fn new(ctx: &QueryContextRef) -> Self {
+    /// Excludes request-specific tracing IDs and normalizes map ordering.
+    pub fn new(ctx: &QueryContextRef) -> Self {
         let MetaQueryContext {
-            current_catalog: _,
-            current_schema: _,
+            current_catalog,
+            current_schema,
             channel,
             timezone,
             mut extensions,
@@ -138,6 +133,8 @@ impl DdlContextKey {
         extensions.remove(REMOTE_QUERY_ID_EXTENSION_KEY);
         let user = ctx.current_user();
         Self {
+            current_catalog,
+            current_schema,
             username: user.username().to_string(),
             is_admin: user.is_admin(),
             channel,

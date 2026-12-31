@@ -17,12 +17,12 @@
 //! [`bucket_count`] turns a physical row-count upper bound, the build side
 //! schema, the final aggregation, the number of time segments that will actually
 //! run, and the frontend memory budget into a bucket count. `1` means the
-//! estimate already fits and the plan stays whole.
+//! plan stays whole.
 //!
 //! This is a static heuristic, not an upper bound: it models neither the
 //! DataFusion memory accounting nor any datanode budget, it assumes a bucket
 //! still scans the whole range of the time segments it runs in, and it ignores
-//! key skew and the many-to-many rows an unmatched key multiplies per bucket.
+//! key skew and many-to-many fanout.
 
 use arrow::datatypes::{DataType, Schema};
 use datafusion::physical_plan::aggregates::AggregateExec;
@@ -43,9 +43,10 @@ const SAMPLE_BYTES_PER_ROW: u64 = 8;
 ///
 /// The build side is charged its arrow column widths plus [`PER_ROW_BYTES`] a
 /// row and split over `segments`; the aggregate states that keep their input rows
-/// are charged [`SAMPLE_BYTES_PER_ROW`] a row of the smaller side and are not
-/// split. The buckets bring that sum under half of `budget_bytes`, and they never
-/// take more than [`MAX_SEGMENTS`] / `segments` slots.
+/// use the larger input as a proxy for one-to-many output, without splitting
+/// samples across time segments. Selective joins may retain fewer rows.
+/// If the required buckets exceed the plan expansion limit, return `1`
+/// instead of proposing fewer buckets than the estimate requires.
 ///
 /// Returns `1` when either side has no row estimate, when the budget cannot be
 /// halved, or when an aggregate expression cannot describe its state fields.
@@ -65,7 +66,7 @@ pub(super) fn bucket_count(
     };
     buckets(
         build_bytes(build_schema, build_rows),
-        sample_bytes(samples, build_rows.min(probe_rows)),
+        sample_bytes(samples, build_rows, probe_rows),
         segments,
         budget_bytes,
     )
@@ -113,9 +114,11 @@ fn build_bytes(schema: &Schema, rows: u64) -> u64 {
     row.saturating_mul(rows)
 }
 
-/// Estimated bytes `samples` retained states hold over `rows` retained rows.
-fn sample_bytes(samples: usize, rows: u64) -> u64 {
-    rows.saturating_mul(SAMPLE_BYTES_PER_ROW)
+/// A key unique on either side can match every row on the other side.
+fn sample_bytes(samples: usize, build_rows: u64, probe_rows: u64) -> u64 {
+    build_rows
+        .max(probe_rows)
+        .saturating_mul(SAMPLE_BYTES_PER_ROW)
         .saturating_mul(samples as u64)
 }
 
@@ -130,8 +133,11 @@ fn buckets(build: u64, samples: u64, segments: usize, budget_bytes: usize) -> us
     if target == 0 || per_bucket == 0 {
         return 1;
     }
-    let most = (MAX_SEGMENTS / segments).max(1);
-    per_bucket.div_ceil(target).clamp(1, most as u64) as usize
+    let required = per_bucket.div_ceil(target);
+    if required > (MAX_SEGMENTS / segments) as u64 {
+        return 1;
+    }
+    required as usize
 }
 
 #[cfg(test)]
@@ -183,27 +189,39 @@ mod tests {
     }
 
     #[test]
+    fn one_to_many_samples_can_trigger_bucketing() {
+        let build = build_bytes(&twenty_byte_schema(), 1_000_000);
+        let samples = sample_bytes(1, 1_000_000, 20_000_000);
+        assert_eq!(samples, 160_000_000);
+        assert_eq!(sample_bytes(1, 20_000_000, 1_000_000), samples);
+        assert_eq!(buckets(build, samples, 1, 256 << 20), 2);
+        assert_eq!(buckets(build, 0, 1, 256 << 20), 1);
+    }
+
+    #[test]
     fn test_retained_samples_are_not_split_over_the_segments() {
         let build = build_bytes(&twenty_byte_schema(), 100_000_000);
         // 800 MB of one state's samples is already over the 512 MiB target.
-        let samples = sample_bytes(1, 100_000_000);
+        let samples = sample_bytes(1, 100_000_000, 100_000_000);
         assert_eq!(samples, 800_000_000);
         let counts = [1, 4, 64, 128].map(|segments| buckets(build, samples, segments, 1 << 30));
         assert_eq!(counts, [10, 4, 2, 2]);
     }
 
     #[test]
-    fn test_extreme_inputs_are_clamped_without_overflow() {
+    fn test_oversized_plans_are_rejected_without_underbucketing() {
         assert_eq!(build_bytes(&twenty_byte_schema(), u64::MAX), u64::MAX);
-        assert_eq!(sample_bytes(usize::MAX, u64::MAX), u64::MAX);
+        assert_eq!(sample_bytes(usize::MAX, u64::MAX, u64::MAX), u64::MAX);
         // Nothing to aim at, nothing to estimate, or every segment slot taken.
         assert_eq!(buckets(u64::MAX, u64::MAX, 1, 1), 1);
         assert_eq!(buckets(0, 0, 4, 1 << 30), 1);
         assert_eq!(buckets(0, 0, 0, 1 << 30), 1);
         assert_eq!(buckets(u64::MAX, 0, MAX_SEGMENTS, 1 << 30), 1);
-        // A saturated estimate stops at what the segment count leaves.
-        assert_eq!(buckets(u64::MAX, u64::MAX, 1, 1 << 30), MAX_SEGMENTS);
-        assert_eq!(buckets(u64::MAX, 0, 7, 1 << 30), MAX_SEGMENTS / 7);
+        assert_eq!(buckets(u64::MAX, u64::MAX, 1, 1 << 30), 1);
+        assert_eq!(buckets(u64::MAX, 0, 7, 1 << 30), 1);
+        // With room for two buckets, never round a three-bucket estimate down.
+        assert_eq!(buckets(0, 200, MAX_SEGMENTS / 2, 200), 2);
+        assert_eq!(buckets(0, 201, MAX_SEGMENTS / 2, 200), 1);
     }
 
     #[test]

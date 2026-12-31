@@ -13,9 +13,10 @@
 // limitations under the License.
 
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, HashMap};
 use std::fmt::Display;
+use std::ops::Range;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -51,8 +52,8 @@ use datafusion_physical_expr::{
     create_physical_expr, create_physical_sort_expr,
 };
 use datatypes::arrow::array::{
-    Array, ArrayBuilder, ArrayRef, AsArray, TimestampMillisecondArray, TimestampMillisecondBuilder,
-    UInt32Builder, UInt64Builder,
+    Array, ArrayRef, AsArray, TimestampMillisecondArray, TimestampMillisecondBuilder, UInt32Array,
+    UInt64Builder,
 };
 use datatypes::arrow::datatypes::{
     ArrowPrimitiveType, TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
@@ -690,7 +691,7 @@ impl RangeSelect {
                 }?;
                 Ok(RangeFnExec {
                     expr: Arc::new(expr),
-                    range: range_fn.range.as_millis() as Millisecond,
+                    range: duration_to_millis(range_fn.range)?,
                     fill: range_fn.fill.clone(),
                     need_cast: if range_fn.need_cast {
                         Some(range_fn.data_type.clone())
@@ -717,7 +718,7 @@ impl RangeSelect {
         Ok(Arc::new(RangeSelectExec {
             input: exec_input,
             range_exec,
-            align: self.align.as_millis() as Millisecond,
+            align: duration_to_millis(self.align)?,
             align_to: self.align_to,
             by,
             time_index: self.time_index.clone(),
@@ -887,7 +888,6 @@ impl ExecutionPlan for RangeSelectExec {
             series: Vec::new(),
             exec_state: ExecutionState::ReadingInput,
             num_windows: 0,
-            modify_map: HashMap::new(),
             metric: baseline_metric,
             schema_project: self.schema_project.clone(),
             schema_before_project: self.schema_before_project.clone(),
@@ -901,7 +901,7 @@ impl ExecutionPlan for RangeSelectExec {
     }
 
     fn name(&self) -> &str {
-        "RanegSelectExec"
+        "RangeSelectExec"
     }
 }
 
@@ -922,8 +922,6 @@ struct RangeSelectStream {
     group_values: Box<dyn GroupValues>,
     /// Accumulators indexed by the dense group IDs from `group_values`.
     series: Vec<SeriesState>,
-    /// Input row indices for each (group ID, aligned timestamp) in the current batch.
-    modify_map: HashMap<(usize, Millisecond), Vec<u32>>,
     /// Number of populated windows before gap filling.
     num_windows: usize,
     metric: BaselineMetrics,
@@ -936,30 +934,156 @@ struct RangeSelectStream {
 /// Accumulators for a series, ordered by window start and then by range expression.
 type SeriesState = BTreeMap<Millisecond, Vec<Box<dyn Accumulator>>>;
 
-/// Assign each input row to the aligned windows of its group.
-fn produce_align_time(
+fn duration_to_millis(duration: Duration) -> DfResult<Millisecond> {
+    match Millisecond::try_from(duration.as_millis()) {
+        Ok(millis) if millis > 0 => Ok(millis),
+        _ => Err(DataFusionError::Plan(format!(
+            "RANGE and ALIGN must be between 1 and {} ms, got {} ms",
+            Millisecond::MAX,
+            duration.as_millis()
+        ))),
+    }
+}
+
+/// A window that has rows.
+struct WindowRows {
+    group_id: usize,
+    align_ts: Millisecond,
+    /// The part of the row list from [`assign_windows`] that belongs to this window.
+    rows: Range<usize>,
+}
+
+/// Assigns the rows of a batch to the aligned windows of their groups.
+///
+/// Returns a list of row indices, and the windows that have rows, ordered by group and time. Each
+/// window sees its rows in input order, since an aggregate can depend on it. A window that starts
+/// or ends outside the range of [`Millisecond`] is left out. Row indices and group IDs must fit in
+/// 32 bits, see [`MAX_GROUPS`] and [`MAX_BATCH_ROWS`].
+///
+/// Sorted by group and time, the rows of a window are contiguous, so windows share the sorted rows.
+/// Only a window whose sorted rows are not in input order gets its own copy of them. The list is
+/// never longer than the sum of the window sizes, and it has no row twice if time is in order
+/// inside every group.
+fn assign_windows(
     align_to: i64,
     range: Millisecond,
     align: Millisecond,
-    ts_column: &TimestampMillisecondArray,
+    ts_column: &[Millisecond],
     group_ids: &[usize],
-    modify_map: &mut HashMap<(usize, Millisecond), Vec<u32>>,
-) {
-    modify_map.clear();
-    for (row, &group_id) in group_ids.iter().enumerate() {
-        let ts = ts_column.value(row);
-        let diff = ts - align_to;
-        // `div_euclid` equals `div_floor` for positive divisors (`align`).
-        let ith_slot = diff.div_euclid(align);
-        let mut align_ts = ith_slot * align + align_to;
-        while align_ts <= ts && ts < align_ts + range {
-            modify_map
-                .entry((group_id, align_ts))
-                .or_default()
-                .push(row as u32);
-            align_ts -= align;
+) -> (Vec<u32>, Vec<WindowRows>) {
+    // Times below are counted from `origin`, the smallest aligned timestamp, and fit in a `u64`.
+    // Windows start at multiples of `align`. The last one that ends at a valid timestamp starts at
+    // `last_window`.
+    let origin = Millisecond::MIN
+        + (align_to.rem_euclid(align) - Millisecond::MIN.rem_euclid(align)).rem_euclid(align);
+    let (range, align) = (range as u64, align as u64);
+    let last_window = (Millisecond::MAX.abs_diff(origin) - range) / align * align;
+
+    // Orders by group, time and row: 32 bits of the group ID, 64 of the time, 32 of the row index.
+    let sort_key = |group_id: usize, time: u64, row: usize| {
+        (group_id as u128) << 96 | (time as u128) << 32 | row as u128
+    };
+    let group_of = |key: u128| (key >> 96) as usize;
+    let time_of = |key: u128| (key >> 32) as u64;
+    let row_of = |key: u128| key as u32;
+
+    // Every window starts at a multiple of `align` and ends `end_offset` after one. A key holds the
+    // time of its row rounded down to the last such point. No window starts or ends after that
+    // point and at or before the row, so comparing either time with the start or the end of a
+    // window gives the same answer. Rows between two points are in the same windows, and with equal
+    // times they stay in input order.
+    let end_offset = range % align;
+    let mut keys = Vec::with_capacity(ts_column.len());
+    for (row, (&ts, &group_id)) in ts_column.iter().zip(group_ids).enumerate() {
+        if ts < origin {
+            continue;
+        }
+        let time = ts.abs_diff(origin);
+        let offset = time % align;
+        // A row can also fall between two windows when `range` is smaller than `align`.
+        if offset < range && time < last_window + range {
+            let after_point = if offset < end_offset {
+                offset
+            } else {
+                offset - end_offset
+            };
+            keys.push(sort_key(group_id, time - after_point, row));
         }
     }
+    keys.sort_unstable();
+
+    let mut rows = Vec::with_capacity(keys.len());
+    let mut windows = Vec::new();
+    // `start..end` are the keys of the current window. Neither bound ever moves back.
+    let (mut start, mut end) = (0, 0);
+    let mut window = 0;
+    // The last key whose row comes before the row of its predecessor in the input. Keys are compared
+    // only within a window and `start` only grows, so the rows of the current window are out of
+    // order exactly if this is after `start`.
+    let mut unordered = 0;
+    // Where the last window that shares its rows ends in `keys`.
+    let mut shared_end = 0;
+    while start < keys.len() {
+        let group_id = group_of(keys[start]);
+        window = if start < end {
+            // The previous window left this row for the next one.
+            window + align
+        } else {
+            // No window had this row yet. Skips to the first one that has it. That is `last_window`
+            // at most, because only rows before the end of that window have a key.
+            time_of(keys[start])
+                .checked_sub(range)
+                .map_or(0, |time| (time / align + 1) * align)
+        };
+
+        let end_key = sort_key(group_id, window + range, 0);
+        while end < keys.len() && keys[end] < end_key {
+            if end > start && row_of(keys[end]) < row_of(keys[end - 1]) {
+                unordered = end;
+            }
+            end += 1;
+        }
+        // Both branches leave the rows of the window at the end of `rows`.
+        if unordered > start {
+            let copy = rows.len();
+            rows.extend(keys[start..end].iter().map(|&key| row_of(key)));
+            rows[copy..].sort_unstable();
+        } else {
+            // If the previous window shares its rows, they are at the end of `rows`, so only the
+            // rows after them are added. After a window with its own copy all rows are added:
+            // `start` is then not before `unordered`, which is not before `shared_end`.
+            let unshared = &keys[start.max(shared_end)..end];
+            rows.extend(unshared.iter().map(|&key| row_of(key)));
+            shared_end = end;
+        }
+        windows.push(WindowRows {
+            group_id,
+            // Fits, since `window` is `last_window` at most.
+            align_ts: origin.saturating_add_unsigned(window),
+            rows: rows.len() - (end - start)..rows.len(),
+        });
+
+        // Skips the rows that are not in the next window. After `last_window` there is none.
+        while start < end && (window == last_window || time_of(keys[start]) - window < align) {
+            start += 1;
+        }
+    }
+    (rows, windows)
+}
+
+/// The most groups of a `RANGE` query. [`assign_windows`] keeps 32 bits of a group ID.
+const MAX_GROUPS: u64 = u32::MAX as u64;
+/// The most rows of an input batch. Their indices go up to `u32::MAX`, and [`assign_windows`] keeps
+/// 32 bits of a row index.
+const MAX_BATCH_ROWS: u64 = 1 << 32;
+
+fn check_sort_key_limit(count: usize, limit: u64, counted: &str) -> DfResult<()> {
+    if count as u64 > limit {
+        return Err(DataFusionError::Execution(format!(
+            "RANGE query has more than {limit} {counted}"
+        )));
+    }
+    Ok(())
 }
 
 fn cast_scalar_values(values: &mut [ScalarValue], data_type: &DataType) -> DfResult<()> {
@@ -988,6 +1112,7 @@ impl RangeSelectStream {
 
     fn update_range_context(&mut self, batch: RecordBatch) -> DfResult<()> {
         let _timer = self.metric.elapsed_compute().timer();
+        check_sort_key_limit(batch.num_rows(), MAX_BATCH_ROWS, "rows in a batch")?;
         let ts_column = batch.column(self.time_index);
         // `compute::cast` divides toward zero, so a pre-1970 value with a sub-millisecond part
         // moves up by 1ms, and one in the last millisecond before a slot start lands in the next
@@ -1020,32 +1145,26 @@ impl RangeSelectStream {
         let by_arrays = self.evaluate_many(&batch, &self.by)?;
         let mut group_ids = Vec::new();
         self.group_values.intern(&by_arrays, &mut group_ids)?;
+        check_sort_key_limit(self.group_values.len(), MAX_GROUPS, "groups")?;
         self.series
             .resize_with(self.group_values.len(), SeriesState::default);
 
         for (i, range) in self.range_exec.iter().enumerate() {
             let args = self.evaluate_many(&batch, &range.expressions())?;
-            produce_align_time(
+            let (rows, windows) = assign_windows(
                 self.align_to,
                 range.range,
                 self.align,
-                ts_column_ref,
+                ts_column_ref.values(),
                 &group_ids,
-                &mut self.modify_map,
             );
-            let mut modify_rows = UInt32Builder::new();
-            let mut windows = Vec::with_capacity(self.modify_map.len());
-            for (&(group_id, ts), rows) in &self.modify_map {
-                windows.push((group_id, ts, modify_rows.len(), rows.len()));
-                modify_rows.append_slice(rows);
-            }
-            let args = take_arrays(&args, &modify_rows.finish(), None)?;
-            for (group_id, ts, offset, length) in windows {
+            let args = take_arrays(&args, &UInt32Array::from(rows), None)?;
+            for window in windows {
                 let sliced_arrays: Vec<_> = args
                     .iter()
-                    .map(|array| array.slice(offset, length))
+                    .map(|array| array.slice(window.rows.start, window.rows.len()))
                     .collect();
-                let accumulators = match self.series[group_id].entry(ts) {
+                let accumulators = match self.series[window.group_id].entry(window.align_ts) {
                     Entry::Occupied(e) => e.into_mut(),
                     Entry::Vacant(e) => {
                         let accumulators = self
@@ -1273,11 +1392,12 @@ mod test {
         };
     }
 
-    use std::sync::Arc;
+    use std::collections::BTreeSet;
+    use std::sync::{Arc, Mutex};
 
     use arrow_schema::SortOptions;
     use datafusion::arrow::datatypes::{
-        ArrowPrimitiveType, DataType, Field, Schema, TimestampMillisecondType,
+        ArrowPrimitiveType, DataType, Field, Int64Type, Schema, TimestampMillisecondType,
     };
     use datafusion::datasource::memory::MemorySourceConfig;
     use datafusion::datasource::source::DataSourceExec;
@@ -1514,6 +1634,33 @@ mod test {
         by: Vec<Expr>,
         projection: &[Expr],
     ) -> DfResult<Vec<RecordBatch>> {
+        let range_fn = RangeFn {
+            name: "total".to_string(),
+            data_type: DataType::Int64,
+            expr: aggregate,
+            range: Duration::from_secs(10),
+            fill: None,
+            need_cast: false,
+        };
+        collect_range(batches, vec![range_fn], by, projection).await
+    }
+
+    async fn collect_range(
+        batches: Vec<RecordBatch>,
+        range_expr: Vec<RangeFn>,
+        by: Vec<Expr>,
+        projection: &[Expr],
+    ) -> DfResult<Vec<RecordBatch>> {
+        let (plan, ctx) = plan_range(batches, range_expr, by, projection).await;
+        datafusion::physical_plan::collect(plan, ctx.task_ctx()).await
+    }
+
+    async fn plan_range(
+        batches: Vec<RecordBatch>,
+        range_expr: Vec<RangeFn>,
+        by: Vec<Expr>,
+        projection: &[Expr],
+    ) -> (Arc<dyn ExecutionPlan>, SessionContext) {
         use datafusion::execution::config::SessionConfig;
         use datafusion_expr::col;
 
@@ -1522,14 +1669,7 @@ mod test {
         let logical = Arc::new(input.logical_plan().clone());
         let range = RangeSelect::try_new(
             logical.clone(),
-            vec![RangeFn {
-                name: "total".to_string(),
-                data_type: DataType::Int64,
-                expr: aggregate,
-                range: Duration::from_secs(10),
-                fill: None,
-                need_cast: false,
-            }],
+            range_expr,
             Duration::from_secs(60),
             0,
             col("ts"),
@@ -1545,7 +1685,7 @@ mod test {
                 &PhysicalPlanningContext::default(),
             )
             .unwrap();
-        datafusion::physical_plan::collect(plan, ctx.task_ctx()).await
+        (plan, ctx)
     }
 
     #[tokio::test]
@@ -1625,6 +1765,439 @@ mod test {
             assert!(
                 err.to_string().contains("Cannot cast string 'bad'"),
                 "{err}"
+            );
+        }
+    }
+
+    /// The rows of each window, ordered by group and time.
+    type RowsOfWindows = Vec<((usize, Millisecond), Vec<u32>)>;
+
+    /// The windows of each row, computed in `i128` so that nothing overflows.
+    fn windows_by_definition(
+        align_to: i64,
+        range: Millisecond,
+        align: Millisecond,
+        ts_column: &[Millisecond],
+        group_ids: &[usize],
+    ) -> RowsOfWindows {
+        let mut windows = BTreeMap::<_, Vec<u32>>::new();
+        for (row, (&ts, &group_id)) in ts_column.iter().zip(group_ids).enumerate() {
+            let last = ts as i128 - (ts as i128 - align_to as i128).rem_euclid(align as i128);
+            for align_ts in (0..).map(|slot| last - slot * align as i128) {
+                let end = align_ts + range as i128;
+                if end <= ts as i128 {
+                    break;
+                }
+                if let (Ok(align_ts), Ok(_)) = (i64::try_from(align_ts), i64::try_from(end)) {
+                    windows
+                        .entry((group_id, align_ts))
+                        .or_default()
+                        .push(row as u32);
+                }
+            }
+        }
+        windows.into_iter().collect()
+    }
+
+    /// The row list from [`assign_windows`], and the rows of each window.
+    fn assigned_windows(
+        align_to: i64,
+        range: Millisecond,
+        align: Millisecond,
+        ts_column: &[Millisecond],
+        group_ids: &[usize],
+    ) -> (Vec<u32>, RowsOfWindows) {
+        let (rows, windows) = assign_windows(align_to, range, align, ts_column, group_ids);
+        let windows = windows
+            .into_iter()
+            .map(|window| {
+                let key = (window.group_id, window.align_ts);
+                (key, rows[window.rows].to_vec())
+            })
+            .collect();
+        (rows, windows)
+    }
+
+    #[test]
+    fn assign_windows_matches_definition() {
+        let mut rng = fastrand::Rng::with_seed(0);
+        for (range, align) in [(5, 5), (50, 5), (12, 5), (6, 5), (3, 5), (1, 5), (7, 1)] {
+            for case in 0..300 {
+                let around = [0, Millisecond::MIN, Millisecond::MAX][case % 3];
+                let align_to = [0, -28_800_000, 1_700_000_000_000][case % 9 / 3] + rng.i64(-7..7);
+                let num_rows = rng.usize(0..40);
+                let mut batch: Vec<_> = (0..num_rows)
+                    .map(|_| (rng.usize(0..3), rng.i64(-60..60).saturating_add(around)))
+                    .collect();
+                match case % 4 {
+                    // In time order, groups interleaved.
+                    0 => batch.sort_unstable_by_key(|&(_, ts)| ts),
+                    // Group after group, each in time order.
+                    1 => batch.sort_unstable(),
+                    // In time order, then two rows picked at random are swapped.
+                    2 if num_rows > 0 => {
+                        batch.sort_unstable_by_key(|&(_, ts)| ts);
+                        batch.swap(rng.usize(0..num_rows), rng.usize(0..num_rows));
+                    }
+                    _ => {}
+                }
+                let (group_ids, ts_column): (Vec<_>, Vec<_>) = batch.into_iter().unzip();
+                let in_order = (0..3).all(|group_id| {
+                    let rows = ts_column.iter().zip(&group_ids);
+                    rows.filter(|row| *row.1 == group_id)
+                        .map(|row| row.0)
+                        .is_sorted()
+                });
+                let context = format!("{align_to} {range} {align} {ts_column:?} {group_ids:?}");
+
+                let expected =
+                    windows_by_definition(align_to, range, align, &ts_column, &group_ids);
+                let (rows, windows) =
+                    assigned_windows(align_to, range, align, &ts_column, &group_ids);
+                if in_order {
+                    // Windows share all their rows.
+                    let used: BTreeSet<_> = expected.iter().flat_map(|window| &window.1).collect();
+                    assert_eq!(used.len(), rows.len(), "{context}");
+                } else {
+                    let window_sizes = expected.iter().map(|window| window.1.len());
+                    assert!(rows.len() <= window_sizes.sum(), "{context}");
+                }
+                assert_eq!(expected, windows, "{context}");
+            }
+        }
+    }
+
+    #[test]
+    fn assign_windows_at_timestamp_limits() {
+        const MIN: Millisecond = Millisecond::MIN;
+        const MAX: Millisecond = Millisecond::MAX;
+
+        let check = |(align_to, range, align), ts_column: &[_], expected: &[(_, Vec<u32>)]| {
+            let group_ids = vec![0; ts_column.len()];
+            let (_, windows) = assigned_windows(align_to, range, align, ts_column, &group_ids);
+            let windows: Vec<_> = windows
+                .into_iter()
+                .map(|((_, align_ts), rows)| (align_ts, rows))
+                .collect();
+            assert_eq!(expected, windows, "{align_to} {range} {align}");
+        };
+
+        // `RANGE` smaller than `ALIGN`: the second row falls between two windows.
+        check((-5, 5, 10), &[MAX - 8, MAX - 4], &[(MAX - 12, vec![0])]);
+        check((0, 5, 10), &[MAX - 7, MAX], &[(MAX - 7, vec![0])]);
+        // `ALIGN '1d'` in UTC+8.
+        check(
+            (-28_800_000, 600_000, 86_400_000),
+            &[9223372036800000000, 9223372036851951616],
+            &[(9223372036800000000, vec![0])],
+        );
+        // Rows whose windows would all start before `MIN`.
+        check((1, 20, 7), &[MIN, MIN + 5], &[(MIN + 2, vec![1])]);
+        check((0, 3, 3), &[MIN, MIN + 1, MIN + 2], &[(MIN + 2, vec![2])]);
+        // `MAX` is in no window, since the end of a window is exclusive.
+        check((1, 6, 2), &[MAX, MAX - 1], &[(MAX - 6, vec![1])]);
+        // One window in all: the one before it would start before `MIN`, the next would end after
+        // `MAX`.
+        check(
+            (-2, MAX, MAX),
+            &[-3, -2, MAX - 3, MAX - 2],
+            &[(-2, vec![1, 2])],
+        );
+        // The longest `RANGE`: the last window starts at 0 and ends at `MAX`.
+        check(
+            (0, MAX, 1),
+            &[MIN, MIN + 1, MAX - 1, MAX],
+            &[(MIN, vec![0, 1]), (MIN + 1, vec![1]), (0, vec![2])],
+        );
+        // `ALIGN TO` at either end.
+        check(
+            (MIN, 4, 3),
+            &[MIN, MIN + 3],
+            &[(MIN, vec![0, 1]), (MIN + 3, vec![1])],
+        );
+        check((MAX, 4, 3), &[MAX - 3, MAX], &[(MAX - 6, vec![0])]);
+        check(
+            (0, 6, 2),
+            &[MIN, MIN + 5, MAX - 10],
+            &[
+                (MIN, vec![0, 1]),
+                (MIN + 2, vec![1]),
+                (MIN + 4, vec![1]),
+                (MAX - 15, vec![2]),
+                (MAX - 13, vec![2]),
+                (MAX - 11, vec![2]),
+            ],
+        );
+    }
+
+    #[test]
+    fn assign_windows_keeps_largest_group_id() {
+        let (ts_column, group_ids) = ([10, 10], [0, u32::MAX as usize - 1]);
+        let expected = windows_by_definition(0, 10, 5, &ts_column, &group_ids);
+        let (_, windows) = assigned_windows(0, 10, 5, &ts_column, &group_ids);
+        assert_eq!(expected, windows);
+    }
+
+    #[test]
+    fn duration_to_millis_checks_i64_range() {
+        let largest = Duration::from_millis(Millisecond::MAX as u64);
+        assert_eq!(Millisecond::MAX, duration_to_millis(largest).unwrap());
+        assert_eq!(1, duration_to_millis(Duration::from_millis(1)).unwrap());
+        // The last one is 1 ms after wrapping around the 64 bits.
+        let wrapping = Duration::from_millis(u64::MAX) + Duration::from_millis(2);
+        for duration in [Duration::ZERO, largest + Duration::from_millis(1), wrapping] {
+            assert!(matches!(
+                duration_to_millis(duration),
+                Err(DataFusionError::Plan(_))
+            ));
+        }
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn sort_key_limits() {
+        for (limit, count, counted) in [
+            (MAX_GROUPS, u32::MAX as usize, "groups"),
+            (MAX_BATCH_ROWS, u32::MAX as usize + 1, "rows in a batch"),
+        ] {
+            check_sort_key_limit(count, limit, counted).unwrap();
+            let error = check_sort_key_limit(count + 1, limit, counted).unwrap_err();
+            assert_eq!(
+                format!("Execution error: RANGE query has more than {count} {counted}"),
+                error.strip_backtrace()
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(target_pointer_width = "64")]
+    async fn range_refuses_oversized_batch_before_reading_it() {
+        use datafusion::arrow::record_batch::RecordBatchOptions;
+        use datafusion::functions_aggregate::expr_fn::sum;
+        use datafusion::physical_plan::test::exec::MockExec;
+        use datafusion::physical_plan::{ChildrenPropertiesMode, ReplaceChildrenOptions};
+        use datafusion_expr::col;
+
+        let batch = RecordBatch::try_from_iter([
+            (
+                "ts",
+                Arc::new(TimestampMillisecondArray::from(vec![0])) as ArrayRef,
+            ),
+            ("host", Arc::new(StringArray::from(vec!["a"])) as _),
+            ("v", Arc::new(Int64Array::from(vec![1])) as _),
+        ])
+        .unwrap();
+        let range_fn = RangeFn {
+            name: "total".to_string(),
+            data_type: DataType::Int64,
+            expr: sum(col("v")),
+            range: Duration::from_secs(10),
+            fill: None,
+            need_cast: false,
+        };
+        let (plan, ctx) = plan_range(
+            vec![batch.clone()],
+            vec![range_fn],
+            vec![col("host")],
+            &[col("host"), col("ts"), col("total")],
+        )
+        .await;
+        // The batch has a row count and no column, so reading a column of it panics.
+        let options = RecordBatchOptions::new().with_row_count(Some(MAX_BATCH_ROWS as usize + 1));
+        let oversized =
+            RecordBatch::try_new_with_options(Arc::new(Schema::empty()), vec![], &options).unwrap();
+        let input = MockExec::new(vec![Ok(oversized)], batch.schema());
+        let plan = plan
+            .replace_children(
+                vec![Arc::new(input)],
+                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+            )
+            .unwrap();
+
+        let error = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            "Execution error: RANGE query has more than 4294967296 rows in a batch",
+            error.strip_backtrace()
+        );
+    }
+
+    /// Records the argument of every `update_batch` call.
+    #[derive(Debug)]
+    struct RecordingAccumulator(Arc<Mutex<Vec<Vec<i64>>>>);
+
+    impl Accumulator for RecordingAccumulator {
+        fn update_batch(&mut self, values: &[ArrayRef]) -> DfResult<()> {
+            let values = values[0].as_primitive::<Int64Type>().values().to_vec();
+            self.0.lock().unwrap().push(values);
+            Ok(())
+        }
+
+        fn evaluate(&mut self) -> DfResult<ScalarValue> {
+            Ok(ScalarValue::Int64(None))
+        }
+
+        fn size(&self) -> usize {
+            0
+        }
+
+        fn state(&mut self) -> DfResult<Vec<ScalarValue>> {
+            Ok(vec![])
+        }
+
+        fn merge_batch(&mut self, _states: &[ArrayRef]) -> DfResult<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn range_updates_each_window_once_per_batch() {
+        use datafusion::prelude::create_udaf;
+        use datafusion_expr::{Volatility, col};
+
+        let updates = Arc::new(Mutex::new(Vec::new()));
+        let recorded = updates.clone();
+        let record = create_udaf(
+            "record",
+            vec![DataType::Int64],
+            Arc::new(DataType::Int64),
+            Volatility::Immutable,
+            Arc::new(move |_| Ok(Box::new(RecordingAccumulator(recorded.clone())))),
+            Arc::new(vec![DataType::Int64]),
+        );
+        let batch = |seconds: &[i64], values: &[i64]| {
+            let ts = seconds.iter().map(|second| second * 1000);
+            RecordBatch::try_from_iter([
+                (
+                    "ts",
+                    Arc::new(TimestampMillisecondArray::from_iter_values(ts)) as ArrayRef,
+                ),
+                (
+                    "host",
+                    Arc::new(StringArray::from(vec!["a"; values.len()])) as _,
+                ),
+                ("v", Arc::new(Int64Array::from(values.to_vec())) as _),
+            ])
+            .unwrap()
+        };
+        let range_fn = RangeFn {
+            name: "recorded".to_string(),
+            data_type: DataType::Int64,
+            expr: record.call(vec![col("v")]),
+            range: Duration::from_secs(120),
+            fill: None,
+            need_cast: false,
+        };
+        // Windows start every 60 seconds. The one at 0 has both rows of the first batch, in input
+        // order, and the row of the second.
+        collect_range(
+            vec![batch(&[70, 10], &[1, 2]), batch(&[80], &[3])],
+            vec![range_fn],
+            vec![col("host")],
+            &[col("host"), col("ts"), col("recorded")],
+        )
+        .await
+        .unwrap();
+
+        let mut updates = updates.lock().unwrap().clone();
+        updates.sort_unstable();
+        assert_eq!(
+            vec![vec![1], vec![1, 2], vec![2], vec![3], vec![3]],
+            updates
+        );
+    }
+
+    /// Several ranges in one query over rows that are not in time order, some before 1970, some with
+    /// a NULL argument, some in no window of the shortest range.
+    #[tokio::test]
+    async fn range_result_keeps_input_order_and_ignores_batch_boundaries() {
+        use datafusion::functions_aggregate::expr_fn::{array_agg, count_distinct, sum};
+        use datafusion_expr::col;
+
+        let rows = [
+            ("a", 70, Some(1)),
+            ("a", -10, Some(2)),
+            ("b", 20, Some(3)),
+            ("a", 50, None),
+            ("a", 65, Some(1)),
+            ("b", 170, Some(4)),
+            ("a", 10, Some(5)),
+            ("b", 5, Some(6)),
+        ];
+        let batch = RecordBatch::try_from_iter_with_nullable([
+            (
+                "ts",
+                Arc::new(TimestampMillisecondArray::from_iter_values(
+                    rows.iter().map(|row| row.1 * 1000),
+                )) as ArrayRef,
+                false,
+            ),
+            (
+                "host",
+                Arc::new(StringArray::from_iter_values(rows.iter().map(|row| row.0))) as _,
+                false,
+            ),
+            (
+                "v",
+                Arc::new(Int64Array::from_iter(rows.iter().map(|row| row.2))) as _,
+                true,
+            ),
+        ])
+        .unwrap();
+        let range_fn = |name: &str, data_type, expr, seconds| RangeFn {
+            name: name.to_string(),
+            data_type,
+            expr,
+            range: Duration::from_secs(seconds),
+            fill: Some(Fill::Null),
+            need_cast: false,
+        };
+
+        for batch_rows in [1, 3, rows.len()] {
+            let batches = (0..rows.len())
+                .step_by(batch_rows)
+                .map(|offset| batch.slice(offset, batch_rows.min(rows.len() - offset)))
+                .collect();
+            let result = collect_range(
+                batches,
+                vec![
+                    range_fn(
+                        "listed",
+                        DataType::new_list(DataType::Int64, true),
+                        array_agg(col("v")),
+                        90,
+                    ),
+                    range_fn("different", DataType::Int64, count_distinct(col("v")), 120),
+                    range_fn("early", DataType::Int64, sum(col("v")), 15),
+                ],
+                vec![col("host")],
+                &[
+                    col("host"),
+                    col("ts"),
+                    col("listed"),
+                    col("different"),
+                    col("early"),
+                ],
+            )
+            .await
+            .unwrap();
+            datafusion::assert_batches_eq!(
+                [
+                    "+------+---------------------+-------------+-----------+-------+",
+                    "| host | ts                  | listed      | different | early |",
+                    "+------+---------------------+-------------+-----------+-------+",
+                    "| a    | 1969-12-31T23:58:00 |             | 1         |       |",
+                    "| a    | 1969-12-31T23:59:00 | [2, 5]      | 2         |       |",
+                    "| a    | 1970-01-01T00:00:00 | [1, , 1, 5] | 2         | 5     |",
+                    "| a    | 1970-01-01T00:01:00 | [1, 1]      | 1         | 2     |",
+                    "| b    | 1969-12-31T23:59:00 | [3, 6]      | 2         |       |",
+                    "| b    | 1970-01-01T00:00:00 | [3, 6]      | 2         | 6     |",
+                    "| b    | 1970-01-01T00:01:00 |             | 1         |       |",
+                    "| b    | 1970-01-01T00:02:00 | [4]         | 1         |       |",
+                    "+------+---------------------+-------------+-----------+-------+",
+                ],
+                &result
             );
         }
     }

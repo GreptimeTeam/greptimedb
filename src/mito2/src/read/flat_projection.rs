@@ -25,7 +25,8 @@ use datatypes::arrow::datatypes::{DataType as ArrowDataType, Field};
 use datatypes::extension::json::is_json2_extension_type;
 use datatypes::prelude::{ConcreteDataType, DataType};
 use datatypes::schema::{
-    STRING_DICTIONARY_TYPE, Schema, SchemaRef, replace_single_json_leaf, set_arrow_field_type,
+    ColumnSchema, STRING_DICTIONARY_TYPE, Schema, SchemaRef, replace_single_json_leaf,
+    set_arrow_field_type,
 };
 use datatypes::types::json_type::JsonNativeType;
 use datatypes::value::Value;
@@ -37,7 +38,7 @@ use store_api::storage::ColumnId;
 use crate::cache::CacheStrategy;
 use crate::error::{InvalidRequestSnafu, Result};
 use crate::read::projection::{read_column_ids_from_projection, repeated_vector_with_cache};
-use crate::read::read_columns::{JsonTargetTypes, ReadColumns};
+use crate::read::read_columns::{JsonReadTarget, JsonTargetTypes, ReadColumns};
 use crate::sst::parquet::Json2RewriteTargets;
 use crate::sst::parquet::flat_format::sst_column_id_indices;
 use crate::sst::parquet::format::FormatProjection;
@@ -132,8 +133,14 @@ impl FlatProjectionMapper {
             output_col_ids.push(col.column_id);
 
             let mut schema = col.column_schema.clone();
-            if let Some(data_type) = read_cols.json_target_type(col.column_id) {
-                schema.data_type = ConcreteDataType::json2(data_type.clone());
+            if let Some(target) = read_cols.json_target_types().get(&col.column_id) {
+                if matches!(target, JsonReadTarget::ObjectKeys(_)) {
+                    // The result is a query struct, not the original JSON2 extension.
+                    schema =
+                        ColumnSchema::new(&schema.name, target.output_type(), schema.is_nullable());
+                } else {
+                    schema.data_type = target.output_type();
+                }
             }
             col_schemas.push(schema);
         }
@@ -152,8 +159,12 @@ impl FlatProjectionMapper {
         let batch_schema =
             flat_projected_columns(metadata, &format_projection, read_cols.json_target_types());
 
-        let input_arrow_schema =
-            compute_input_arrow_schema(metadata, &batch_schema, json2_rewrite_targets);
+        let input_arrow_schema = compute_input_arrow_schema(
+            metadata,
+            &batch_schema,
+            json2_rewrite_targets,
+            read_cols.json_target_types(),
+        );
 
         // If projection is empty, we don't output any column.
         let output_schema = if is_empty_projection {
@@ -453,7 +464,7 @@ pub(crate) fn flat_projected_columns(
     let mut schema = vec![None; num_columns];
     for (column_id, index) in &format_projection.column_id_to_projected_index {
         let data_type = if let Some(json_type) = json_target_types.get(column_id) {
-            ConcreteDataType::json2(json_type.clone())
+            json_type.output_type()
         } else {
             // Safety: FormatProjection ensures the id is valid.
             metadata
@@ -484,6 +495,7 @@ pub(crate) fn compute_input_arrow_schema(
     metadata: &RegionMetadata,
     batch_schema: &[(ColumnId, ConcreteDataType)],
     json2_rewrite_targets: &Json2RewriteTargets,
+    targets: &JsonTargetTypes,
 ) -> datatypes::arrow::datatypes::SchemaRef {
     let mut new_fields = Vec::with_capacity(batch_schema.len() + 3);
     for (column_id, data_type) in batch_schema {
@@ -499,7 +511,10 @@ pub(crate) fn compute_input_arrow_schema(
             column_metadata.column_schema.is_nullable(),
         )
         .with_metadata(column_metadata.column_schema.metadata().clone());
-        let field = with_field_id(field, *column_id);
+        let mut field = with_field_id(field, *column_id);
+        if let Some(target) = targets.get(column_id) {
+            target.mark_projection(&mut field);
+        }
         if column_metadata.semantic_type == SemanticType::Tag {
             new_fields.push(tag_maybe_to_dictionary_field(
                 &column_metadata.column_schema.data_type,

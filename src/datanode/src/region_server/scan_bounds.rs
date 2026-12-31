@@ -24,11 +24,11 @@ use common_query::request::{
     RegionScanBoundsEntry,
 };
 use common_telemetry::debug;
-use query::dist_plan::{bucket_scan_bounds_allowed, query_context_has_read_fences};
+use query::dist_plan::bucket_scan_bounds_allowed;
 use servers_api::error::SuspendedSnafu;
 use session::context::QueryContext;
 use snafu::ensure;
-use store_api::region_engine::{FirstKeyRange, RegionScanBoundsRequest};
+use store_api::region_engine::RegionScanBoundsRequest;
 use tonic::{Response, Result as TonicResult, Status as TonicStatus};
 
 use crate::region_server::{RegionEngineWithStatus, RegionServer};
@@ -66,18 +66,9 @@ impl RegionServer {
             }
         };
 
-        // A hint is only asked for a column the caller declared and can carry one.
-        let first_key_column_id = request
-            .first_key_column()
-            .map(|column| column.binding.column_id);
-        // Flow's terminal region-watermark read never changes which rows a scan reads, so a
-        // hint request may pass it; every other request keeps the stricter fence gate.
-        let fenced = if first_key_column_id.is_some() {
-            !bucket_scan_bounds_allowed(&query_ctx)
-        } else {
-            query_context_has_read_fences(&query_ctx)
-        };
-        if fenced {
+        // Requesting terminal watermarks does not restrict the rows a scan reads.
+        // The current scan bounds cannot describe a historical snapshot.
+        if !query_ctx.snapshots().is_empty() || !bucket_scan_bounds_allowed(&query_ctx) {
             return fallback();
         }
 
@@ -97,7 +88,6 @@ impl RegionServer {
                         .map(|id| RegionScanBoundsEntry {
                             region_id: id,
                             bounds: None,
-                            first_key_range: None,
                         })
                         .collect(),
                     consumed_work_units: total_consumed,
@@ -107,7 +97,6 @@ impl RegionServer {
                 regions.push(RegionScanBoundsEntry {
                     region_id,
                     bounds: None,
-                    first_key_range: None,
                 });
                 continue;
             }
@@ -120,7 +109,6 @@ impl RegionServer {
                         regions.push(RegionScanBoundsEntry {
                             region_id,
                             bounds: None,
-                            first_key_range: None,
                         });
                         continue;
                     }
@@ -129,7 +117,6 @@ impl RegionServer {
                     regions.push(RegionScanBoundsEntry {
                         region_id,
                         bounds: None,
-                        first_key_range: None,
                     });
                     continue;
                 }
@@ -140,7 +127,6 @@ impl RegionServer {
                 filters: filters.clone(),
                 deadline: Some(deadline),
                 max_work_units: remaining_work_units,
-                first_key_column_id,
             };
             match engine.scan_bounds(region_id, &engine_req).await {
                 Ok(outcome) => {
@@ -151,7 +137,6 @@ impl RegionServer {
                     regions.push(RegionScanBoundsEntry {
                         region_id,
                         bounds: outcome.bounds,
-                        first_key_range: outcome.first_key_range.filter(FirstKeyRange::is_valid),
                     });
                 }
                 Err(err) => {
@@ -166,19 +151,15 @@ impl RegionServer {
                     regions.push(RegionScanBoundsEntry {
                         region_id,
                         bounds: None,
-                        first_key_range: None,
                     });
                 }
             }
         }
 
-        let mut response = BatchScanBoundsResponse {
+        BatchScanBoundsResponse {
             regions,
             consumed_work_units: total_consumed,
-        };
-        // Validity is per entry above; whether the caller can read a hint is per batch.
-        response.retain_requested_hints(request.first_key_hint_data_type().as_ref());
-        response
+        }
     }
 
     pub(crate) async fn handle_flight_scan_bounds(
@@ -197,7 +178,7 @@ impl RegionServer {
         let wire_request = BatchScanBoundsWireRequest::from_cmd(descriptor.cmd)
             .map_err(TonicStatus::invalid_argument)?;
         let fallback_regions: Vec<_> = wire_request
-            .region_ids
+            .region_ids()
             .iter()
             .copied()
             .map(store_api::storage::RegionId::from_u64)
@@ -219,23 +200,16 @@ mod tests {
     use std::time::Duration;
 
     use api::v1::Rows;
-    use api::v1::SemanticType;
     use api::v1::helper::row;
     use api::v1::region::RegionRequestHeader;
     use api::v1::value::ValueData;
     use common_runtime::Runtime;
     use common_runtime::runtime::{BuilderBuild, RuntimeTrait};
-    use datafusion_common::ScalarValue;
-    use datatypes::arrow::datatypes::DataType;
     use mito2::config::MitoConfig;
     use mito2::test_util::{CreateRequestBuilder, TestEnv, flush_region, rows_schema};
-    use query::options::{
-        FLOW_INCREMENTAL_AFTER_SEQS, FLOW_INCREMENTAL_MODE, FLOW_RETURN_REGION_SEQ,
-        FLOW_SINK_TABLE_ID,
-    };
     use servers_api::grpc::FlightCompression;
     use servers_api::grpc::flight::FlightCraft;
-    use store_api::region_engine::{ExpectedScanColumn, RegionScanBounds, ScanColumnBinding};
+    use store_api::region_engine::RegionScanBounds;
     use store_api::region_request::{RegionPutRequest, RegionRequest};
     use store_api::storage::RegionId;
     use tonic::Request;
@@ -325,11 +299,21 @@ mod tests {
         assert_eq!(decoded.regions[0].bounds.map(|b| b.max_rows), Some(2));
         assert!(decoded.regions[0].bounds.unwrap().scan_cost_bytes > 0);
 
-        // A hinted column that the request never declared yields no hint and keeps the bound.
-        req.first_key_column_id = Some(1);
-        let hinted = fetch(&req).await;
-        assert_eq!(hinted.regions[0].bounds, decoded.regions[0].bounds);
-        assert_eq!(hinted.regions[0].first_key_range, None);
+        for (value, expected) in [("true", Some(2)), ("not_a_bool", None)] {
+            let ctx = session::context::QueryContextBuilder::default()
+                .set_extension(
+                    query::options::FLOW_RETURN_REGION_SEQ.to_string(),
+                    value.to_string(),
+                )
+                .build();
+            req.header = Some(RegionRequestHeader {
+                tracing_context: Default::default(),
+                dbname: "public".to_string(),
+                query_context: Some((&ctx).into()),
+            });
+            let response = fetch(&req).await;
+            assert_eq!(response.regions[0].bounds.map(|b| b.max_rows), expected);
+        }
 
         // The snapshot fence must survive the Flight command round trip.
         let fenced_ctx = QueryContext::arc();
@@ -358,182 +342,6 @@ mod tests {
             "{}",
             unknown_version_err.message()
         );
-
-        server.stop().await.unwrap();
-    }
-
-    const TAG_COLUMN_ID: u32 = 0;
-
-    fn tag_column() -> ExpectedScanColumn {
-        ExpectedScanColumn {
-            name: "tag_0".to_string(),
-            binding: ScanColumnBinding {
-                column_id: TAG_COLUMN_ID,
-                semantic_type: SemanticType::Tag,
-            },
-            data_type: DataType::Utf8,
-            is_nullable: true,
-        }
-    }
-
-    fn utf8(text: &str) -> ScalarValue {
-        ScalarValue::Utf8(Some(text.to_string()))
-    }
-
-    fn scan_bounds_header(ctx: &QueryContext) -> RegionRequestHeader {
-        RegionRequestHeader {
-            tracing_context: Default::default(),
-            dbname: "public".to_string(),
-            query_context: Some(ctx.into()),
-        }
-    }
-
-    /// Terminal watermarks and explicit snapshots only admit requests binding a first key column.
-    #[tokio::test]
-    async fn test_flight_scan_bounds_admits_terminal_and_snapshot_with_bound_first_key() {
-        let mut env = TestEnv::new().await;
-        let mito = env.create_engine(MitoConfig::default()).await;
-
-        let mut server = RegionServer::with_table_provider(
-            Arc::new(MockQueryEngine),
-            Runtime::builder().build().unwrap(),
-            Box::new(NoopRegionServerEventListener),
-            Arc::new(DummyTableProviderFactory),
-            1,
-            Duration::from_millis(1),
-            FlightCompression::default(),
-        );
-        server.register_engine(Arc::new(mito.clone()));
-
-        let table_id = 501;
-        let region_id = RegionId::new(table_id, 0);
-        let create = CreateRequestBuilder::new()
-            .table_dir("flow_terminal_hint")
-            .insert_option("append_mode", "true")
-            .build();
-        let schema = rows_schema(&create);
-        server
-            .handle_request(region_id, RegionRequest::Create(create))
-            .await
-            .unwrap();
-        server
-            .handle_request(
-                region_id,
-                RegionRequest::Put(RegionPutRequest {
-                    skip_wal: false,
-                    rows: Rows {
-                        schema,
-                        rows: vec![
-                            row(vec![
-                                ValueData::StringValue("a".to_string()),
-                                ValueData::F64Value(1.0),
-                                ValueData::TimestampMillisecondValue(10),
-                            ]),
-                            row(vec![
-                                ValueData::StringValue("b".to_string()),
-                                ValueData::F64Value(2.0),
-                                ValueData::TimestampMillisecondValue(20),
-                            ]),
-                        ],
-                    },
-                    hint: None,
-                    partition_expr_version: None,
-                }),
-            )
-            .await
-            .unwrap();
-        flush_region(&mito, region_id, Some(10)).await;
-
-        let fetch = async |request: &BatchScanBoundsRequest| {
-            let cmd = request.encode_flight_cmd().unwrap();
-            let info = server
-                .get_flight_info(Request::new(FlightDescriptor::new_cmd(cmd)))
-                .await
-                .unwrap()
-                .into_inner();
-            BatchScanBoundsResponse::decode_flight_metadata(info.app_metadata).unwrap()
-        };
-        let header = |extensions: &[(&str, &str)]| {
-            let mut ctx = QueryContext::arc().as_ref().clone();
-            for (key, value) in extensions {
-                ctx.set_extension(*key, *value);
-            }
-            scan_bounds_header(&ctx)
-        };
-        let hint_request = |header: RegionRequestHeader, first_key_column_id: Option<u32>| {
-            let mut request = BatchScanBoundsRequest::empty_for_test(
-                table_id,
-                vec![region_id],
-                Duration::from_secs(2),
-            );
-            request.header = Some(header);
-            request.expected_columns = Arc::from(vec![tag_column()].into_boxed_slice());
-            request.first_key_column_id = first_key_column_id;
-            request
-        };
-
-        // Baseline: a request binding the tag as first key gets row bounds and its hint.
-        let plain = fetch(&hint_request(header(&[]), Some(TAG_COLUMN_ID))).await;
-        assert_eq!(
-            plain.regions[0].bounds.map(|bounds| bounds.max_rows),
-            Some(2)
-        );
-        assert_eq!(
-            plain.regions[0].first_key_range,
-            FirstKeyRange::new(utf8("a"), utf8("b"))
-        );
-
-        let snap_ctx = QueryContext::arc().as_ref().clone();
-        snap_ctx.set_snapshot(region_id.as_u64(), 1);
-        for (name, fenced_header) in [
-            ("terminal", header(&[(FLOW_RETURN_REGION_SEQ, "true")])),
-            ("snapshot", scan_bounds_header(&snap_ctx)),
-        ] {
-            let hinted = fetch(&hint_request(fenced_header.clone(), Some(TAG_COLUMN_ID))).await;
-            assert_eq!(hinted.regions[0].bounds, plain.regions[0].bounds, "{name}");
-            assert_eq!(
-                hinted.regions[0].first_key_range, plain.regions[0].first_key_range,
-                "{name}"
-            );
-
-            for first_key_column_id in [None, Some(TAG_COLUMN_ID + 1)] {
-                let rejected =
-                    fetch(&hint_request(fenced_header.clone(), first_key_column_id)).await;
-                assert_eq!(
-                    rejected.regions[0].bounds, None::<RegionScanBounds>,
-                    "{name}, {first_key_column_id:?}"
-                );
-                assert_eq!(
-                    rejected.regions[0].first_key_range, None,
-                    "{name}, {first_key_column_id:?}"
-                );
-            }
-        }
-
-        // Every other Flow context blocks even with a valid first key.
-        for extensions in [
-            vec![
-                (FLOW_RETURN_REGION_SEQ, "true"),
-                (FLOW_INCREMENTAL_MODE, "memtable_only"),
-                (FLOW_INCREMENTAL_AFTER_SEQS, r#"{"501":7}"#),
-            ],
-            vec![
-                (FLOW_RETURN_REGION_SEQ, "true"),
-                (FLOW_SINK_TABLE_ID, "501"),
-            ],
-            vec![
-                (FLOW_RETURN_REGION_SEQ, "true"),
-                (FLOW_INCREMENTAL_MODE, "not_a_flow_mode"),
-            ],
-            vec![(FLOW_RETURN_REGION_SEQ, "false")],
-        ] {
-            let rejected = fetch(&hint_request(header(&extensions), Some(TAG_COLUMN_ID))).await;
-            assert_eq!(
-                rejected.regions[0].bounds, None::<RegionScanBounds>,
-                "{extensions:?}"
-            );
-            assert_eq!(rejected.regions[0].first_key_range, None, "{extensions:?}");
-        }
 
         server.stop().await.unwrap();
     }

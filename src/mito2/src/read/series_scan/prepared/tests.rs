@@ -37,6 +37,7 @@ use super::*;
 use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
 use crate::read::flat_projection::FlatProjectionMapper;
+use crate::read::range::MemRangeBuilder;
 use crate::read::scan_region::{PredicateGroup, ScanInput};
 use crate::read::series_scan::SeriesScan;
 use crate::region::MitoRegionRef;
@@ -172,7 +173,14 @@ async fn cold_opens_overlap_and_preserve_file_order(
     // Serial opens deadlock on the first tail. Unordered opens return the second TSID first.
     let (sources, series) = tokio::time::timeout(
         Duration::from_secs(10),
-        narthex::open_sources(&context, &context.partition_ranges(), None, &pool),
+        narthex::open_sources(
+            &context,
+            &context.partition_ranges(),
+            &Default::default(),
+            &[],
+            None,
+            &pool,
+        ),
     )
     .await
     .expect("the second tail must finish while the first is blocked")
@@ -196,6 +204,49 @@ async fn cold_opens_overlap_and_preserve_file_order(
     let ranges = series.iter().map(|(_, range)| *range).collect::<Vec<_>>();
     assert_eq!(ranges.len(), 2);
     assert!(ranges.is_sorted());
+}
+
+/// A schema per memtable part costs `parts * tags` heap for the whole preparation.
+#[tokio::test]
+async fn memtable_series_readers_share_a_schema_of_needed_tags() {
+    let (_env, engine, region) = authoritative_fixture("last_row").await;
+    // Writes ten days apart land in different memtables.
+    for day in [0, 10] {
+        write(&engine, &region, 1, day * 86_400_000, Some(1.0)).await;
+    }
+
+    let mut input = scan_input(&region, vec![]);
+    input.memtables = mem_ranges(&region);
+    let context = StreamContext::seq_scan_ctx(input);
+    let pool: Arc<dyn MemoryPool> =
+        Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default());
+    let (_, series) = narthex::open_sources(
+        &context,
+        &context.partition_ranges(),
+        &["tag_0".to_string()].into(),
+        &[],
+        None,
+        &pool,
+    )
+    .await
+    .unwrap();
+    let schemas = series
+        .iter()
+        .map(|(reader, _)| reader.schema())
+        .collect::<Vec<_>>();
+    assert!(schemas.len() > 1);
+    assert!(
+        schemas
+            .iter()
+            .all(|schema| Arc::ptr_eq(schema, &schemas[0]))
+    );
+    let tags = schemas[0]
+        .fields()
+        .iter()
+        .skip(3)
+        .map(|field| field.name().as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(["tag_0"], tags.as_slice());
 }
 
 async fn parquet_fixture() -> (TestEnv, MitoEngine, MitoRegionRef) {
@@ -3004,6 +3055,25 @@ async fn preflight_runs_once_for_every_partition_of_one_execution() {
         }
     }
     assert_eq!(1, preparations);
+    for role in ["series", "samples"] {
+        assert!(narthex_count(&reported, &format!("{role}_store_ranges")) > 0);
+        assert!(narthex_bytes(&reported, &format!("{role}_store")) > 0);
+        assert_eq!(
+            0,
+            narthex_count(&reported, &format!("{role}_write_cache_miss"))
+        );
+    }
+    assert!(narthex_bytes(&reported, "series_payload_fetched") > 0);
+    assert_eq!(
+        1,
+        reported
+            .iter()
+            .filter(|p| {
+                p["metrics"]["narthex_metrics"]["elapsed"]["columnar_prepare_index_discovery_wall"]
+                    .is_string()
+            })
+            .count()
+    );
     engine.stop().await.unwrap();
 }
 
@@ -3356,6 +3426,34 @@ async fn authoritative_narthex_preparation_without_sidecars(
         };
         assert_eq!(rows as u64, sum("num_rows"));
         assert_eq!(stage != 1, sum("num_mem_ranges") > 0);
+        assert_eq!(1, narthex_count(&reported, "prepare_executions"));
+        let owner = reported
+            .iter()
+            .find(|p| p["metrics"]["narthex_metrics"]["counts"]["prepare_executions"] == 1)
+            .unwrap();
+        let elapsed = &owner["metrics"]["narthex_metrics"]["elapsed"];
+        let wait = |key: &str| {
+            elapsed[key].as_str().map(|s| {
+                // Duration's Debug format includes fractional values and a Unicode µs suffix.
+                let (value, unit) = s.split_at(s.find(char::is_alphabetic).unwrap());
+                let scale = match unit {
+                    "ns" => Duration::from_nanos(1),
+                    "µs" => Duration::from_micros(1),
+                    "ms" => Duration::from_millis(1),
+                    "s" => Duration::from_secs(1),
+                    _ => panic!("unexpected duration {s}"),
+                };
+                scale.mul_f64(value.parse().unwrap())
+            })
+        };
+        let index = wait("columnar_prepare_index_discovery_wall");
+        let mem = wait("columnar_prepare_mem_discovery_wall");
+        assert_eq!(stage != 0, index.is_some());
+        assert_eq!(stage != 1, mem.is_some());
+        assert_eq!(
+            wait("columnar_prepare_discovery_wall").unwrap(),
+            index.unwrap_or_default() + mem.unwrap_or_default()
+        );
         if stage == 0 {
             assert_eq!(sum("mem_rows"), 2);
             assert!(sum("mem_batches") > 0);
@@ -4942,7 +5040,7 @@ fn narrowed_labels(
     }
 }
 
-async fn projection_fixture() -> (TestEnv, MitoEngine, MitoRegionRef) {
+async fn projection_fixture(flush: bool) -> (TestEnv, MitoEngine, MitoRegionRef) {
     let mut env = TestEnv::with_prefix("prepared-projection").await;
     let engine = env
         .create_engine(MitoConfig {
@@ -4990,9 +5088,28 @@ async fn projection_fixture() -> (TestEnv, MitoEngine, MitoRegionRef) {
             .await
             .unwrap();
     }
-    flush_region(&engine, region.region_id, None).await;
-    build(&engine, &region).await;
+    if flush {
+        flush_region(&engine, region.region_id, None).await;
+        build(&engine, &region).await;
+    }
     (env, engine, region)
+}
+
+fn mem_ranges(region: &MitoRegionRef) -> Vec<MemRangeBuilder> {
+    region
+        .version()
+        .memtables
+        .list_memtables()
+        .iter()
+        .flat_map(|memtable| {
+            let ranges = memtable.ranges(None, Default::default()).unwrap();
+            ranges.ranges.into_values()
+        })
+        .map(|range| {
+            let stats = range.stats().clone();
+            MemRangeBuilder::new(range, stats)
+        })
+        .collect()
 }
 
 fn projection_scan_input(
@@ -5015,6 +5132,7 @@ fn projection_scan_input(
                 .cloned()
                 .collect(),
         )
+        .with_memtables(mem_ranges(region))
         .with_merge_mode(version.options.merge_mode())
         .with_narthex_format(version.options.sst_format == Some(crate::sst::FormatType::Narthex))
         .with_narthex_series_indexes(version.ssts.series_indexes().values().cloned().collect())
@@ -5029,12 +5147,18 @@ fn metric_id(chunk: &RawSeriesChunk) -> (u32, u64) {
     }
 }
 
+#[rstest::rstest]
 #[tokio::test]
-async fn narrow_primary_key_binding_keeps_filter_and_partition_dependencies() {
-    use datafusion_expr::Expr;
-
-    let (_env, engine, region) = projection_fixture().await;
-    let matcher = Expr::Not(Box::new(col("tag_1").eq(lit("absent"))));
+async fn narrow_primary_key_binding_keeps_filter_and_partition_dependencies(
+    #[values(true, false)] flush: bool,
+    // The reader evaluates the first matcher; the second stays residual.
+    #[values(
+        col("tag_1").not_eq(lit("absent")),
+        datafusion_expr::Expr::Not(Box::new(col("tag_1").eq(lit("absent"))))
+    )]
+    matcher: datafusion_expr::Expr,
+) {
+    let (_env, engine, region) = projection_fixture(flush).await;
     let mut scan = SeriesScan::new(projection_scan_input(&region, vec![matcher]));
     scan.set_logical_region(true);
     let binding = narrowed_labels(scan.metadata(), &["tag_0"]);

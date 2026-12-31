@@ -185,12 +185,7 @@ impl RegionRequester {
             Ok(Ok(response)) => {
                 let info = response.into_inner();
                 match BatchScanBoundsResponse::decode_flight_metadata(info.app_metadata) {
-                    Ok(mut decoded) => {
-                        // A hint for a column this request never asked for, or of another
-                        // type, cannot be used for bucket selection.
-                        decoded.retain_requested_hints(request.first_key_hint_data_type().as_ref());
-                        decoded
-                    }
+                    Ok(decoded) => decoded,
                     Err(err) => {
                         debug!(
                             "Degrading Flight get_flight_info scan_bounds decode error from {}: {}",
@@ -2288,15 +2283,13 @@ mod tests {
     async fn test_flight_scan_bounds_roundtrip_and_unimplemented_degradation() {
         use std::pin::Pin;
 
-        use api::v1::SemanticType;
         use arrow_flight::flight_service_server::{FlightService, FlightServiceServer};
         use arrow_flight::{
             Action, ActionType, Criteria, Empty, FlightData, FlightInfo, HandshakeRequest,
             HandshakeResponse, PollInfo, PutResult, SchemaResult,
         };
         use common_query::request::{BatchScanBoundsWireRequest, RegionScanBoundsEntry};
-        use datatypes::arrow::datatypes::DataType;
-        use store_api::region_engine::{ExpectedScanColumn, RegionScanBounds, ScanColumnBinding};
+        use store_api::region_engine::RegionScanBounds;
         use store_api::storage::RegionId;
 
         type FlightStream<T> =
@@ -2357,7 +2350,6 @@ mod tests {
                                 max_rows: 1024,
                                 scan_cost_bytes: 8192,
                             }),
-                            first_key_range: None,
                         })
                         .collect(),
                     consumed_work_units: 7,
@@ -2462,52 +2454,7 @@ mod tests {
                 scan_cost_bytes: 8192,
             })
         );
-        assert_eq!(resp.regions[0].first_key_range, None);
         upgraded_task.abort();
-
-        // A hinted reply is accepted only for a declared column that the request asked for.
-        let hinted = include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../tests/compatibility/wire/flight_scan_bounds/response_v1_first_key.pb"
-        ));
-        let host = ExpectedScanColumn {
-            name: "host".to_string(),
-            binding: ScanColumnBinding {
-                column_id: 1,
-                semantic_type: SemanticType::Tag,
-            },
-            // A tag column is physically dictionary-encoded, so its hint holds logical strings.
-            data_type: DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Utf8)),
-            is_nullable: true,
-        };
-        let bounds = Some(RegionScanBounds {
-            max_rows: 8_192,
-            scan_cost_bytes: 65_536,
-        });
-        let (client, task) = start_flight(TestFlightBoundsService::Metadata(hinted)).await;
-        let mut request = BatchScanBoundsRequest::empty_for_test(
-            1024,
-            vec![RegionId::new(1024, 0)],
-            Duration::from_secs(2),
-        );
-        request.expected_columns = Arc::from(vec![host]);
-        request.first_key_column_id = Some(1);
-        let response = client.handle_scan_bounds(request).await.unwrap();
-        assert_eq!(response.regions[0].bounds, bounds);
-        assert!(response.regions[0].first_key_range.is_some());
-
-        // The same reply carries no acceptable hint when the request asked for nothing.
-        let response = client
-            .handle_scan_bounds(BatchScanBoundsRequest::empty_for_test(
-                1024,
-                vec![RegionId::new(1024, 0)],
-                Duration::from_secs(2),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(response.regions[0].bounds, bounds);
-        assert_eq!(response.regions[0].first_key_range, None);
-        task.abort();
 
         // A valid estimate without work accounting must degrade just like an unsupported peer.
         let missing_work = include_bytes!(

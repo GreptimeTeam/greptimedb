@@ -17,15 +17,16 @@
 //! [`try_wrap`] starts from a `FinalPartitioned` aggregation with its partial
 //! aggregation or a single-partition `Single` aggregation over a join of two
 //! remote stages. It proves the grouping key is the first primary key both sides
-//! match on and asks its caller for the interior cut points of that key; without
-//! a cut point the plan is unchanged.
-//! [`try_wrap_with_budget`] is the production caller: it places the cut points
-//! from the bucket inputs the two stages resolved and the query's memory budget.
-//! Every bucket is rebuilt as a real final aggregation plan with fresh remote
-//! stages, with a real filter above each remote scan. Each bucket is coalesced
-//! into one partition and the buckets are combined by a native `UnionExec`; a
-//! shared throttle drains them one at a time. Every remote leaf stays visible,
-//! so plan metrics and terminal region watermarks see every bucket directly.
+//! match on and asks its caller for the interior cut points of an `iceberg_hash`
+//! bucket set; without a cut point the plan is unchanged.
+//! [`try_wrap_with_budget`] is the production caller: it places equal-width cut
+//! points over the full 32-bit hash domain from the bucket inputs the two stages
+//! resolved and the query's memory budget. Every bucket is rebuilt as a real
+//! final aggregation plan with fresh remote stages, with a real hash filter above
+//! each remote scan. Each bucket is coalesced into one partition and the buckets
+//! are combined by a native `UnionExec`; a shared throttle drains them one at a
+//! time. Every remote leaf stays visible, so plan metrics and terminal region
+//! watermarks see every bucket directly.
 //!
 //! A partitioned join may also be chunked by time via [`try_wrap_join`]; a
 //! `CollectLeft` join rebuilt for a `Single` aggregation becomes partitioned
@@ -37,7 +38,6 @@ mod cost;
 
 use std::sync::Arc;
 
-use arrow::datatypes::DataType;
 use datafusion::config::ConfigOptions;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_optimizer::sanity_checker::SanityCheckPlan;
@@ -50,9 +50,8 @@ use datafusion::physical_plan::{
     ChildrenPropertiesMode, ExecutionPlan, ExecutionPlanProperties, ReplaceChildrenOptions,
 };
 use datafusion_common::tree_node::{Transformed, TreeNode};
-use datafusion_common::{Column, Result as DfResult, ScalarValue, internal_err};
+use datafusion_common::{Column, Result as DfResult, internal_err};
 use datafusion_expr::{Expr, Filter, LogicalPlan, TableScan};
-use store_api::region_engine::FirstKeyRange;
 use store_api::storage::ScanReadPolicy;
 
 use super::{
@@ -71,6 +70,9 @@ const KEY_BUCKET_EXEC_NAME: &str = "TimeRangeJoinKeyBucketExec";
 
 /// Rejection log site of the join-key bucket rule.
 const REJECT_SITE: &str = "fe_key";
+
+/// Most buckets production may place; a larger request keeps the original plan.
+const MAX_PRODUCTION_BUCKETS: usize = 4;
 
 macro_rules! reject_key {
     ($step:expr) => {
@@ -96,7 +98,7 @@ pub(super) struct BucketShape<'a> {
 ///
 /// `choose_cuts` receives the proven join group key and the [shape](BucketShape)
 /// of the rest of the proven plan, and returns the interior cut points of the
-/// key's buckets. It is called once, and no cut point keeps the original plan.
+/// hash buckets. It is called once, and no cut point keeps the original plan.
 ///
 /// The plan stays unwrapped unless one `FinalPartitioned` or `Single` aggregation
 /// over a join of two remote stages carries that key, the two stages pass the checks
@@ -110,7 +112,7 @@ pub(super) struct BucketShape<'a> {
 pub(super) fn try_wrap(
     physical_plan: &Arc<dyn ExecutionPlan>,
     config: &ConfigOptions,
-    choose_cuts: impl FnOnce(&JoinGroupKey, &BucketShape<'_>) -> Vec<ScalarValue>,
+    choose_cuts: impl FnOnce(&JoinGroupKey, &BucketShape<'_>) -> Vec<i32>,
 ) -> DfResult<Option<Arc<dyn ExecutionPlan>>> {
     let Some(candidate) = find_final_aggregate(physical_plan)? else {
         reject_key!("final_aggregate");
@@ -140,7 +142,7 @@ pub(super) fn try_wrap(
         segments: bucket_time_segments(&sources, config),
     };
     let cuts = choose_cuts(&key, &shape);
-    if !bucket_cuts_are_usable(&cuts, &key.left.data_type) {
+    if !bucket_cuts_are_usable(&cuts) {
         reject_key!("bucket_cuts");
     }
     let convert_collect_left = *join.partition_mode() == PartitionMode::CollectLeft;
@@ -227,30 +229,24 @@ pub(super) fn try_wrap(
 
 /// Wraps the join-key buckets the query's finite memory budget justifies.
 ///
-/// The bucket count comes from the plan's own figures: the row bound of the build stage's scan,
-/// the row bound and key hints of both stages, the build schema, the final aggregation, and the
-/// time segments a bucket runs in. A plan outside the shape, one whose stages resolved no bucket
-/// input, and one whose estimate already fits the budget all stay unchanged.
+/// The bucket count comes from the plan's own figures: the row bounds of both stages' scans, the
+/// build schema, the final aggregation, and the time segments a bucket runs in. A plan outside the
+/// shape, one whose stages resolved no bucket input, one that needs more than
+/// [`MAX_PRODUCTION_BUCKETS`] buckets, and one whose estimate already fits the budget all stay
+/// unchanged.
 pub(crate) fn try_wrap_with_budget(
     physical_plan: &Arc<dyn ExecutionPlan>,
     config: &ConfigOptions,
 ) -> DfResult<Option<Arc<dyn ExecutionPlan>>> {
-    try_wrap(physical_plan, config, |key, shape| {
-        bucket_cuts(key, shape, config)
-    })
+    try_wrap(physical_plan, config, |_, shape| bucket_cuts(shape, config))
 }
 
-/// The interior cut points of the buckets `config`'s budget justifies over the key.
+/// The interior cut points of the equal-width hash buckets `config`'s budget justifies.
 ///
-/// The build side is the join's left input and the probe side its right one. A hint is
-/// non-exhaustive, so the range a bucket set is cut from covers both stages' hints instead of
-/// either one, and nothing clamps it to an estimate. No bucket input, no hint on both stages, or
-/// an estimate that already fits leaves no cut point.
-fn bucket_cuts(
-    key: &JoinGroupKey,
-    shape: &BucketShape<'_>,
-    config: &ConfigOptions,
-) -> Vec<ScalarValue> {
+/// The build side is the join's left input and the probe side its right one. No bucket input, no
+/// budget, an estimate that already fits, or a bucket count above [`MAX_PRODUCTION_BUCKETS`]
+/// leaves no cut point.
+fn bucket_cuts(shape: &BucketShape<'_>, config: &ConfigOptions) -> Vec<i32> {
     let Some(budget) = config
         .extensions
         .get::<TimeRangeChunkOptions>()
@@ -264,57 +260,25 @@ fn bucket_cuts(
     ) else {
         return Vec::new();
     };
-    let Some((min, max)) = hinted_key_range(
-        &key.left.data_type,
-        &key.right.data_type,
-        build.first_key_range.as_ref(),
-        probe.first_key_range.as_ref(),
-    ) else {
-        return Vec::new();
-    };
     let build_schema = shape.left.schema();
     let buckets = cost::bucket_count(
-        build.scan_bounds.max_rows,
-        probe.scan_bounds.max_rows,
+        build.max_rows,
+        probe.max_rows,
         build_schema.as_ref(),
         shape.aggregate,
         shape.segments,
         budget,
     );
-    key_range::key_cuts(&min, &max, buckets)
+    production_hash_cuts(buckets)
 }
 
-/// The key range both stages hint at, widened to cover both, or `None` unless each of them carries
-/// a valid hint of its own key type.
-fn hinted_key_range(
-    left_type: &DataType,
-    right_type: &DataType,
-    left: Option<&FirstKeyRange>,
-    right: Option<&FirstKeyRange>,
-) -> Option<(ScalarValue, ScalarValue)> {
-    let (left, right) = (left?, right?);
-    if !hint_matches_key(left, left_type) || !hint_matches_key(right, right_type) {
-        return None;
+/// The cut points of an estimated bucket count, refusing a production bucket
+/// fan-out above [`MAX_PRODUCTION_BUCKETS`].
+fn production_hash_cuts(buckets: usize) -> Vec<i32> {
+    if buckets > MAX_PRODUCTION_BUCKETS {
+        return Vec::new();
     }
-    let min = if right.min < left.min {
-        right.min.clone()
-    } else {
-        left.min.clone()
-    };
-    let max = if right.max > left.max {
-        right.max.clone()
-    } else {
-        left.max.clone()
-    };
-    Some((min, max))
-}
-
-/// Whether `hint` is a valid hint of key values of `data_type`.
-///
-/// A scan exposes a string primary key dictionary encoded, and a hint of it carries the decoded
-/// logical values, so a `Utf8` key matches a `Utf8` hint.
-fn hint_matches_key(hint: &FirstKeyRange, data_type: &DataType) -> bool {
-    hint.is_valid() && hint.min.data_type() == *data_type && hint.max.data_type() == *data_type
+    key_range::hash_cuts(buckets)
 }
 
 /// The number of time segments one bucket of this join actually runs in.
@@ -494,14 +458,9 @@ fn shares_stage(left: &Arc<dyn ExecutionPlan>, right: &Arc<dyn ExecutionPlan>) -
     Arc::ptr_eq(left, right)
 }
 
-/// Whether `cuts` are the interior cut points of `buckets` over a key of `data_type`.
-fn bucket_cuts_are_usable(cuts: &[ScalarValue], data_type: &DataType) -> bool {
-    !cuts.is_empty()
-        && cuts.len() < MAX_SEGMENTS
-        && cuts
-            .iter()
-            .all(|cut| !cut.is_null() && cut.data_type() == *data_type)
-        && cuts.windows(2).all(|pair| pair[0] < pair[1])
+/// Whether `cuts` are the interior cut points of a hash bucket set.
+fn bucket_cuts_are_usable(cuts: &[i32]) -> bool {
+    !cuts.is_empty() && cuts.len() < MAX_SEGMENTS && cuts.windows(2).all(|pair| pair[0] < pair[1])
 }
 
 /// Rebuilds the whole final aggregation for one key bucket.
@@ -510,7 +469,7 @@ fn plan_bucket(
     candidate: &Arc<dyn ExecutionPlan>,
     sources: &JoinSources,
     key: &JoinGroupKey,
-    cuts: &[ScalarValue],
+    cuts: &[i32],
     bucket: usize,
     convert_collect_left: bool,
     time_chunk: bool,
@@ -660,7 +619,7 @@ fn rebuild_bucket_tree(
 fn bucket_remote_plan(
     side: &RemoteSide,
     key: &RemoteKeyColumn,
-    cuts: &[ScalarValue],
+    cuts: &[i32],
     bucket: usize,
 ) -> DfResult<LogicalPlan> {
     let plan = bucket_filtered_plan(&side.remote_plan, &side.scan, key.scan_index, cuts, bucket)?;
@@ -685,7 +644,7 @@ fn bucket_filtered_plan(
     remote: &LogicalPlan,
     scan: &TableScan,
     key_index: usize,
-    cuts: &[ScalarValue],
+    cuts: &[i32],
     bucket: usize,
 ) -> DfResult<LogicalPlan> {
     let (qualifier, field) = scan.projected_schema.qualified_field(key_index);
@@ -719,7 +678,7 @@ fn bucket_filtered_plan(
 
 #[cfg(test)]
 mod tests {
-    use arrow::datatypes::{Field, Schema, SchemaRef, TimeUnit as ArrowTimeUnit};
+    use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit as ArrowTimeUnit};
     use datafusion::physical_expr::PhysicalExpr;
     use datafusion::physical_expr::expressions::Column as PhysicalColumn;
     use datafusion::physical_plan::Partitioning;
@@ -728,16 +687,13 @@ mod tests {
     use datafusion::physical_plan::empty::EmptyExec;
     use datafusion::physical_plan::joins::{HashJoinExecBuilder, PartitionMode};
     use datafusion::physical_plan::repartition::RepartitionExec;
+    use datafusion_common::ScalarValue;
     use datafusion_common::tree_node::TreeNodeRecursion;
     use datafusion_expr::{
         JoinType, LogicalPlanBuilder, LogicalTableSource, Operator, binary_expr,
     };
 
     use super::*;
-
-    fn utf8_cut(value: &str) -> ScalarValue {
-        ScalarValue::Utf8(Some(value.to_string()))
-    }
 
     /// A remote scan of `t` that reads the key `k` and the time index `ts`.
     fn remote_scan() -> TableScan {
@@ -825,7 +781,7 @@ mod tests {
             .build()
             .unwrap();
 
-        let cuts = vec![utf8_cut("m")];
+        let cuts = key_range::hash_cuts(2);
         let filtered = bucket_filtered_plan(&remote, &scan, 0, &cuts, 1).unwrap();
 
         let rendered = filtered.display_indent().to_string();
@@ -833,7 +789,7 @@ mod tests {
         let filter = rendered.find("Filter").expect("a filter");
         let scan_at = rendered.find("TableScan").expect("a table scan");
         assert!(projection < filter && filter < scan_at, "{rendered}");
-        assert!(rendered.contains("\"m\""), "{rendered}");
+        assert!(rendered.contains("iceberg_hash"), "{rendered}");
 
         let mut filtered_scan = None;
         filtered
@@ -847,28 +803,27 @@ mod tests {
         let filtered_scan = filtered_scan.expect("a table scan");
         assert_eq!(filtered_scan.filters, scan.filters);
         assert_eq!(filtered.schema(), remote.schema());
+        assert!(MergeScanExec::encode_plan(&filtered).is_ok());
     }
 
     #[test]
-    fn test_bucket_cuts_must_be_typed_and_ordered() {
-        assert!(bucket_cuts_are_usable(
-            &[utf8_cut("m"), utf8_cut("z")],
-            &DataType::Utf8
-        ));
-        assert!(!bucket_cuts_are_usable(&[], &DataType::Utf8));
+    fn test_production_hash_buckets_are_capped_at_four() {
+        assert!(production_hash_cuts(1).is_empty());
+        assert!(production_hash_cuts(MAX_PRODUCTION_BUCKETS + 1).is_empty());
+        assert_eq!(production_hash_cuts(2), vec![0]);
+        assert_eq!(production_hash_cuts(4).len(), 3);
+    }
+
+    #[test]
+    fn test_bucket_cuts_must_be_strictly_ordered() {
+        assert!(bucket_cuts_are_usable(&[0]));
+        assert!(bucket_cuts_are_usable(&[-1, 0, 1]));
+        assert!(!bucket_cuts_are_usable(&[]));
+        assert!(!bucket_cuts_are_usable(&[1, 1]));
+        assert!(!bucket_cuts_are_usable(&[2, 1]));
         assert!(!bucket_cuts_are_usable(
-            &[utf8_cut("z"), utf8_cut("m")],
-            &DataType::Utf8
+            &(0..MAX_SEGMENTS as i32).collect::<Vec<_>>()
         ));
-        assert!(!bucket_cuts_are_usable(
-            &[ScalarValue::Utf8(None)],
-            &DataType::Utf8
-        ));
-        assert!(!bucket_cuts_are_usable(
-            &[ScalarValue::Int64(Some(1))],
-            &DataType::Utf8
-        ));
-        assert!(!bucket_cuts_are_usable(&[utf8_cut("m")], &DataType::Int64));
     }
 
     #[test]
@@ -902,67 +857,6 @@ mod tests {
         let kept: Arc<dyn ExecutionPlan> =
             Arc::new(GlobalLimitExec::new(Arc::clone(&input), 0, None));
         assert!(!limits_rows(&kept));
-    }
-
-    fn int_hint(min: i64, max: i64) -> FirstKeyRange {
-        FirstKeyRange::new(ScalarValue::Int64(Some(min)), ScalarValue::Int64(Some(max)))
-            .expect("an ordered hint")
-    }
-
-    #[test]
-    fn test_hinted_key_range_covers_both_stages() {
-        let (left, right) = (int_hint(3, 9), int_hint(1, 7));
-        let (int64, utf8) = (DataType::Int64, DataType::Utf8);
-        assert_eq!(
-            hinted_key_range(&int64, &int64, Some(&left), Some(&right)),
-            Some((ScalarValue::Int64(Some(1)), ScalarValue::Int64(Some(9))))
-        );
-        // A hint only one stage carries places no bucket.
-        assert_eq!(hinted_key_range(&int64, &int64, Some(&left), None), None);
-        // Neither does a hint of another type than the key the buckets filter on.
-        assert_eq!(
-            hinted_key_range(&utf8, &int64, Some(&left), Some(&right)),
-            None
-        );
-        assert_eq!(
-            hinted_key_range(&int64, &utf8, Some(&left), Some(&right)),
-            None
-        );
-    }
-
-    #[test]
-    fn test_hinted_key_range_takes_a_valid_string_hint_of_the_key() {
-        // A dictionary-encoded string key is bucketed by its logical values, which a hint carries.
-        let hint = |min: &str, max: &str| {
-            FirstKeyRange::new(
-                ScalarValue::Utf8(Some(min.to_string())),
-                ScalarValue::Utf8(Some(max.to_string())),
-            )
-            .expect("an ordered hint")
-        };
-        assert_eq!(
-            hinted_key_range(
-                &DataType::Utf8,
-                &DataType::Utf8,
-                Some(&hint("m", "z")),
-                Some(&hint("a", "q"))
-            ),
-            Some((utf8_cut("a"), utf8_cut("z")))
-        );
-        // An inverted hint of the supported type is not valid, so it places no bucket.
-        let inverted = FirstKeyRange {
-            min: ScalarValue::Utf8(Some("z".to_string())),
-            max: ScalarValue::Utf8(Some("a".to_string())),
-        };
-        assert_eq!(
-            hinted_key_range(
-                &DataType::Utf8,
-                &DataType::Utf8,
-                Some(&inverted),
-                Some(&inverted)
-            ),
-            None
-        );
     }
 
     fn join_with_mode(

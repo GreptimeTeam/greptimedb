@@ -51,7 +51,7 @@ impl ColumnarWriter {
             let head = inputs[first].head;
             // Only the input that writes the row needs its key size.
             let (key_len, labels) = inputs[first].key_size();
-            if let Some((block, chunks)) =
+            if let Some((block, payload)) =
                 self.block
                     .prepare_row(&self.tags, &self.options, head.id.table_id, key_len)?
             {
@@ -59,7 +59,7 @@ impl ColumnarWriter {
                 for input in &mut inputs {
                     input.reset_codes();
                 }
-                self.write_block(block, chunks).await?;
+                self.write_encoded_block(block, payload).await?;
             }
             let row = self.block.tsids.len();
             inputs[first].append_labels(self, labels)?;

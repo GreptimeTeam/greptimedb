@@ -709,6 +709,7 @@ async fn test_on_submit_alter_region_request() {
         leader_state: None,
         leader_down_since: None,
         write_route_policy: None,
+        ..Default::default()
     }];
     create_physical_table_task.set_table_id(phy_id);
     create_physical_table_metadata(

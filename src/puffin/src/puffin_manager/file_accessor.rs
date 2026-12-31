@@ -12,17 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::Arc;
-
 use async_trait::async_trait;
-use common_base::range_read::{FileReader, SizeAwareRangeReader};
-use common_test_util::temp_dir::{TempDir, create_temp_dir};
+use common_base::range_read::SizeAwareRangeReader;
 use futures::AsyncWrite;
-use tokio::fs::File;
-use tokio_util::compat::{Compat, TokioAsyncReadCompatExt};
 
 use crate::error::Result;
-use crate::puffin_manager::file_key::{PuffinFileKey, PuffinStorageScope};
+use crate::puffin_manager::file_key::PuffinFileKey;
 
 /// `PuffinFileAccessor` is for opening readers and writers for puffin files.
 #[async_trait]
@@ -43,47 +38,65 @@ pub trait PuffinFileAccessor: Send + Sync + 'static {
     async fn writer(&self, handle: &Self::FileHandle) -> Result<Self::Writer>;
 }
 
-pub struct MockFileAccessor {
-    tempdir: TempDir,
-    scope: Arc<PuffinStorageScope>,
-}
+#[cfg(test)]
+pub use test_util::MockFileAccessor;
 
-impl MockFileAccessor {
-    pub fn new(prefix: &str) -> Self {
-        let tempdir = create_temp_dir(prefix);
-        let scope = Arc::new(PuffinStorageScope::new(
-            "file".to_string(),
-            String::new(),
-            tempdir.path().to_string_lossy().into_owned(),
-        ));
-        Self { tempdir, scope }
-    }
-}
+#[cfg(test)]
+mod test_util {
+    use std::sync::Arc;
 
-#[async_trait]
-impl PuffinFileAccessor for MockFileAccessor {
-    type Reader = FileReader;
-    type Writer = Compat<File>;
-    type FileHandle = String;
+    use async_trait::async_trait;
+    use common_base::range_read::FileReader;
+    use common_test_util::temp_dir::{TempDir, create_temp_dir};
+    use tokio::fs::File;
+    use tokio_util::compat::{Compat, TokioAsyncReadCompatExt};
 
-    fn file_key(&self, handle: &Self::FileHandle) -> PuffinFileKey<Self::FileHandle> {
-        PuffinFileKey::new(self.scope.clone(), handle.clone(), handle.clone())
+    use super::PuffinFileAccessor;
+    use crate::error::Result;
+    use crate::puffin_manager::file_key::{PuffinFileKey, PuffinStorageScope};
+
+    pub struct MockFileAccessor {
+        tempdir: TempDir,
+        scope: Arc<PuffinStorageScope>,
     }
 
-    async fn reader(&self, handle: &String) -> Result<Self::Reader> {
-        Ok(FileReader::new(self.tempdir.path().join(handle))
-            .await
-            .unwrap())
-    }
-
-    async fn writer(&self, handle: &String) -> Result<Self::Writer> {
-        let p = self.tempdir.path().join(handle);
-        if let Some(p) = p.parent()
-            && !tokio::fs::try_exists(p).await.unwrap()
-        {
-            tokio::fs::create_dir_all(p).await.unwrap();
+    impl MockFileAccessor {
+        pub fn new(prefix: &str) -> Self {
+            let tempdir = create_temp_dir(prefix);
+            let scope = Arc::new(PuffinStorageScope::new(
+                "file".to_string(),
+                String::new(),
+                tempdir.path().to_string_lossy().into_owned(),
+            ));
+            Self { tempdir, scope }
         }
-        let f = tokio::fs::File::create(p).await.unwrap();
-        Ok(f.compat())
+    }
+
+    #[async_trait]
+    impl PuffinFileAccessor for MockFileAccessor {
+        type Reader = FileReader;
+        type Writer = Compat<File>;
+        type FileHandle = String;
+
+        fn file_key(&self, handle: &Self::FileHandle) -> PuffinFileKey<Self::FileHandle> {
+            PuffinFileKey::new(self.scope.clone(), handle.clone(), handle.clone())
+        }
+
+        async fn reader(&self, handle: &String) -> Result<Self::Reader> {
+            Ok(FileReader::new(self.tempdir.path().join(handle))
+                .await
+                .unwrap())
+        }
+
+        async fn writer(&self, handle: &String) -> Result<Self::Writer> {
+            let p = self.tempdir.path().join(handle);
+            if let Some(p) = p.parent()
+                && !tokio::fs::try_exists(p).await.unwrap()
+            {
+                tokio::fs::create_dir_all(p).await.unwrap();
+            }
+            let f = tokio::fs::File::create(p).await.unwrap();
+            Ok(f.compat())
+        }
     }
 }

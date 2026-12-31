@@ -184,7 +184,7 @@ use crate::error::{
 #[cfg(feature = "enterprise")]
 use crate::extension::BoxedExtensionRangeProviderFactory;
 use crate::gc::GcLimiterRef;
-use crate::manifest::action::{RegionEdit, WalRecoveryEdit, cap_wal_release};
+use crate::manifest::action::{RegionEdit, WalRecoveryEdit};
 use crate::memtable::MemtableStats;
 use crate::metrics::{
     HANDLE_REQUEST_ELAPSED, SCAN_MEMORY_EXHAUSTED_TOTAL, SCAN_MEMORY_USAGE_BYTES,
@@ -192,7 +192,7 @@ use crate::metrics::{
 };
 use crate::read::scan_region::{ScanRegion, Scanner, exact_sequence_range};
 use crate::read::stream::ScanBatchStream;
-use crate::region::catchup::{TakeoverPrepared, takeover_source};
+use crate::region::catchup::{CatchupPreparation, TakeoverPrepared, takeover_source};
 use crate::region::opener::{PartitionExprFetcherRef, sanitize_open_request_options};
 use crate::region::options::{RegionOptions, parse_wal_options};
 use crate::region::version::VersionControlData;
@@ -211,7 +211,7 @@ use crate::wal::entry_distributor::{
     DEFAULT_ENTRY_RECEIVER_BUFFER_SIZE, WalSource, build_wal_entry_distributor_and_receivers,
 };
 use crate::wal::raw_entry_reader::{LogStoreRawEntryReader, RawEntryReader};
-use crate::wal::{DurabilityBarrierFactory, Wal};
+use crate::wal::{DurabilityBarrierFactory, Wal, WalRelease};
 use crate::worker::WorkerGroup;
 
 pub const MITO_ENGINE_NAME: &str = "mito";
@@ -334,6 +334,18 @@ impl<'a, S: LogStore> MitoEngineBuilder<'a, S> {
 pub struct MitoEngine {
     inner: Arc<EngineInner>,
 }
+
+const _: fn(&MitoEngine) = |this| {
+    fn assert_send_sync<T: Send + Sync>(_: &T) {}
+    let MitoEngine { inner } = this;
+    assert_send_sync(inner);
+};
+
+// SAFETY: The exhaustive destructuring above verifies at compile time that all fields of
+// `MitoEngine` are `Send + Sync`. Explicit impls avoid repeatedly traversing `EngineInner`
+// and `WorkerRequest` structurally during downstream `async fn` obligation checks.
+unsafe impl Send for MitoEngine {}
+unsafe impl Sync for MitoEngine {}
 
 impl MitoEngine {
     fn build_index_snapshot(&self, region_id: RegionId) -> Result<MitoIndexSnapshot, BoxedError> {
@@ -460,7 +472,7 @@ impl MitoEngine {
     /// the lease as a whole. Does nothing if the region is not open.
     pub fn extend_leader_deadline(&self, region_id: RegionId, deadline: Instant) {
         if let Ok(region) = self.inner.find_region(region_id) {
-            region.manifest_ctx.leader_deadline.extend(deadline);
+            region.state_control().extend_leader_deadline(deadline);
         }
     }
 
@@ -540,8 +552,9 @@ impl MitoEngine {
         )
         .load_manifest(&region_dir, &options)
         .await?;
-        Ok(manifest
-            .map(|manifest| cap_wal_release(&manifest.pending_tails, Some(node_id), entry_id)))
+        Ok(manifest.map(|manifest| {
+            WalRelease::keeping_tails(&manifest.pending_tails, Some(node_id), entry_id).upto()
+        }))
     }
 
     pub fn puffin_manager_factory(&self) -> &PuffinManagerFactory {
@@ -690,9 +703,7 @@ impl MitoEngine {
     pub fn read_snapshot(&self, region_id: RegionId) -> Result<RegionReadSnapshot<'_>> {
         let query_start = Instant::now();
         let region = self.inner.find_region(region_id)?;
-        let (version_data, state) = region
-            .version_control
-            .current_with_state(&region.manifest_ctx);
+        let (version_data, state) = region.current_with_state();
         Ok(RegionReadSnapshot {
             engine: &self.inner,
             region,
@@ -1356,6 +1367,7 @@ fn is_valid_region_edit(edit: &RegionEdit) -> bool {
                 compaction_time_window: None,
                 flushed_entry_id: None,
                 flushed_sequence: None,
+                owner: None,
                 ..
             }
         )
@@ -1820,9 +1832,9 @@ impl EngineInner {
         &self,
         parallelism: usize,
         requests: &[(RegionId, RegionCatchupRequest)],
-    ) -> Vec<Option<Result<TakeoverPrepared>>> {
+    ) -> Vec<CatchupPreparation> {
         let mut prepared = Vec::new();
-        prepared.resize_with(requests.len(), || None);
+        prepared.resize_with(requests.len(), || CatchupPreparation::Nothing);
         let mut takeovers = Vec::new();
         for (position, (region_id, request)) in requests.iter().enumerate() {
             let region_id = *region_id;
@@ -1837,7 +1849,7 @@ impl EngineInner {
                     region_id,
                     reason: "a takeover must name its candidate lease",
                 };
-                prepared[position] = Some(error.fail());
+                prepared[position] = CatchupPreparation::Takeover(error.fail());
                 continue;
             };
             takeovers.push((position, region, source_node_id, candidate_lease_id));
@@ -1850,7 +1862,7 @@ impl EngineInner {
         let versions = join_all(takeovers.iter().map(|(_, region, _, _)| async {
             // Safety: the semaphore is never closed.
             let _permit = semaphore.acquire().await.unwrap();
-            let version = region.manifest_ctx.latest_stored_version().await;
+            let version = region.region_ctx.latest_stored_version().await;
             (version, Instant::now())
         }))
         .await;
@@ -1889,7 +1901,7 @@ impl EngineInner {
                 })
             }
             .await;
-            prepared[position] = Some(result);
+            prepared[position] = CatchupPreparation::Takeover(result);
         }
         prepared
     }
@@ -1918,8 +1930,7 @@ impl EngineInner {
             let (request, receiver) = WorkerRequest::new_catchup_region_request(
                 region_id,
                 request,
-                Some(entry_receiver),
-                None,
+                CatchupPreparation::SharedRead(entry_receiver),
             );
             let submitted = self.workers.submit_to_worker(region_id, request).await;
             responses.push(async move {
@@ -1998,13 +2009,13 @@ impl EngineInner {
         }
 
         if !remaining_region_requests.is_empty() {
-            let takeovers = self
+            let preparations = self
                 .prepare_takeovers(parallelism, &remaining_region_requests)
                 .await;
             let mut tasks = Vec::with_capacity(remaining_region_requests.len());
             let mut region_ids = Vec::with_capacity(remaining_region_requests.len());
-            for ((region_id, request), takeover) in
-                remaining_region_requests.into_iter().zip(takeovers)
+            for ((region_id, request), preparation) in
+                remaining_region_requests.into_iter().zip(preparations)
             {
                 // A failed preparation is answered by the worker, which first skips the catchup
                 // of a region that is writable and awaits no Leader lease.
@@ -2013,9 +2024,8 @@ impl EngineInner {
                 tasks.push(async move {
                     // Safety: semaphore must exist
                     let _permit = semaphore_moved.acquire().await.unwrap();
-                    let (request, receiver) = WorkerRequest::new_catchup_region_request(
-                        region_id, request, None, takeover,
-                    );
+                    let (request, receiver) =
+                        WorkerRequest::new_catchup_region_request(region_id, request, preparation);
 
                     self.workers.submit_to_worker(region_id, request).await?;
 
@@ -2077,63 +2087,57 @@ impl EngineInner {
         .await
     }
 
-    /// Converts the [`RegionRole`]. Unlike lease and catchup promotions, a conversion to Leader
-    /// does not check whether the region waits for a reload, and unlike a lease it is not held
-    /// back while a catchup runs on the region.
+    /// Applies a direct role change and notifies the worker of its effects.
     fn set_region_role(&self, region_id: RegionId, role: RegionRole) -> Result<()> {
         let region = self.find_region(region_id)?;
-        let was_leader = region.region_role() == RegionRole::Leader;
-        let previous = region.set_role(role);
-        let mut ended_wait = None;
-        if role == RegionRole::Leader && !was_leader {
-            // No lease comes for a direct promotion, so it counts as one. A leader is not promoted.
-            ended_wait = region.manifest_ctx.record_leader_lease(Instant::now());
-        }
-        self.notify_if_can_no_longer_replay(&region, previous);
-        self.notify_if_became_writable(&region, previous);
-        self.notify_if_leader_lease_wait_ended(&region, ended_wait);
+        let (replaced_state, wait_duration) = region.state_control().apply_direct_role_change(role);
+        self.notify_if_can_no_longer_replay(&region, replaced_state);
+        self.notify_if_became_writable(&region, replaced_state);
+        self.notify_if_leader_lease_wait_ended(&region, wait_duration);
         Ok(())
     }
 
-    /// Asks the worker to cancel the tail replay of `region` if a role change left it unable to
-    /// replay. `previous` is the state the change replaced; a later state could come from a
-    /// concurrent promotion. A change to Leader only replaces states that cannot replay. A replay
-    /// may wait on I/O that never notices the role change.
+    /// Cancels tail replay when the old state allowed it and this role change ended it.
+    /// Use the state replaced by the atomic update. A later read could see a new promotion.
     fn notify_if_can_no_longer_replay(
         &self,
         region: &MitoRegionRef,
-        previous: Option<RegionState>,
+        replaced_state: Option<RegionState>,
     ) {
-        if previous.is_some_and(RegionState::can_replay_tails) {
+        if replaced_state.is_some_and(RegionState::can_replay_tails) {
             self.workers.notify_cannot_replay(region);
         }
     }
 
-    /// Logs the end of the wait of `region` for its Leader lease, which lasted `waited`, and
-    /// tells its worker to start what the wait deferred. Does nothing if the lease ended no wait
-    /// or the region waits again, so a wait ends with one notification.
-    fn notify_if_leader_lease_wait_ended(&self, region: &MitoRegionRef, waited: Option<Duration>) {
-        let Some(waited) = waited else {
+    /// Resumes deferred work if this grant ended a wait and no new wait has started.
+    fn notify_if_leader_lease_wait_ended(
+        &self,
+        region: &MitoRegionRef,
+        wait_duration: Option<Duration>,
+    ) {
+        let Some(wait_duration) = wait_duration else {
             return;
         };
-        if region.manifest_ctx.awaits_leader_lease() {
+        if region.state_control().awaits_leader_lease() {
             return;
         }
         info!(
             "Region {} received its Leader lease {:?} after a catchup made it writable",
-            region.region_id, waited
+            region.region_id, wait_duration
         );
         self.workers.notify_leader_lease_wait_ended(region);
     }
 
-    /// Tells the worker that a role change outside it made `region` a writable leader from the
-    /// state `replaced`, so it replays the pending tails and runs the work due once the region is
-    /// a writable leader with its Leader lease. The worker may already have started an ALTER or
-    /// an edit of the region. Only a change that replaced a state that cannot replay tails (a
-    /// staging, downgrading or follower region) sends it, so the Leader lease a writable leader
-    /// receives with every heartbeat, which changes no state, sends none.
-    fn notify_if_became_writable(&self, region: &MitoRegionRef, replaced: Option<RegionState>) {
-        if replaced.is_some_and(|state| !state.can_replay_tails()) && region.can_replay_tails() {
+    /// Notifies the worker when a role change enables tail replay. Repeated Leader
+    /// grants replace no state and need no notification.
+    fn notify_if_became_writable(
+        &self,
+        region: &MitoRegionRef,
+        replaced_state: Option<RegionState>,
+    ) {
+        if replaced_state.is_some_and(|state| !state.can_replay_tails())
+            && region.can_replay_tails()
+        {
             self.workers.notify_writable(region);
         }
     }
@@ -2498,38 +2502,21 @@ impl RegionEngine for MitoEngine {
         // Before the role, so a lease the region ignores still counts.
         self.record_granted_lease(region_id, sent_at, candidate_lease_id);
         let region = self.inner.find_region(region_id).map_err(BoxedError::new)?;
-        // Before the role, and even if the role leaves the region's state unchanged.
-        if role.writable() {
-            region.manifest_ctx.leader_deadline.extend(deadline);
-        }
+        let outcome =
+            region
+                .state_control()
+                .apply_lease(role, sent_at, deadline, candidate_lease_id);
         if role == RegionRole::Leader {
-            let promotion = region
-                .manifest_ctx
-                .promote_unless_downgrade_started_after(sent_at, region_id);
             self.inner
-                .notify_if_became_writable(&region, promotion.replaced);
-            self.inner
-                .notify_if_leader_lease_wait_ended(&region, promotion.ended_wait);
-            return Ok(promotion.promoted);
+                .notify_if_became_writable(&region, outcome.replaced_state);
         }
-        // The metasrv grants it to the leader of a region whose route is in staging, and unless a
-        // catchup runs on the region it ends the wait for a Leader lease too.
-        if role == RegionRole::StagingLeader && region.manifest_ctx.awaits_leader_lease() {
-            let ended_wait = region.manifest_ctx.record_staging_leader_lease(sent_at);
+        self.inner
+            .notify_if_leader_lease_wait_ended(&region, outcome.wait_duration);
+        if role != RegionRole::Leader {
             self.inner
-                .notify_if_leader_lease_wait_ended(&region, ended_wait);
+                .notify_if_can_no_longer_replay(&region, outcome.replaced_state);
         }
-        // A Follower lease carrying a candidate lease id goes to a migration's target. It leaves
-        // the state of a region that awaits its Leader lease unchanged instead of demoting it, and
-        // still counts as applied. Keep this out of `MitoRegion::set_role`, whose other callers
-        // must demote such a region.
-        let previous = if role == RegionRole::Follower && candidate_lease_id.is_some() {
-            region.manifest_ctx.demote_candidate(region_id)
-        } else {
-            region.set_role(role)
-        };
-        self.inner.notify_if_can_no_longer_replay(&region, previous);
-        Ok(true)
+        Ok(outcome.applied)
     }
 
     async fn persist_backfilled_metadata(&self, region_id: RegionId) -> Result<(), BoxedError> {
@@ -2805,6 +2792,10 @@ mod tests {
             assert!(is_valid_region_edit(&edit));
             assert!(!is_valid_region_edit(&RegionEdit {
                 flushed_entry_id: Some(1),
+                ..edit.clone()
+            }));
+            assert!(!is_valid_region_edit(&RegionEdit {
+                owner: crate::test_util::owner_edit().owner,
                 ..edit
             }));
         }
