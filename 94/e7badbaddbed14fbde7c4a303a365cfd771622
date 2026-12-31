@@ -1,0 +1,23 @@
+.github/scripts/o11ybench-storage.py
+  s_2eb14a32105e6c::t_c506231f53529f 228-234
+.github/workflows/vmbench-long-range.yml
+  s_2eb14a32105e6c::t_550bdb6306b85e 130
+tests/perf/test_o11ybench_storage.py
+  s_2eb14a32105e6c::t_276dac0e87cbfe 252-257
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "94e7badbaddbed14fbde7c4a303a365cfd771622",
+  "prompts": {},
+  "sessions": {
+    "s_2eb14a32105e6c": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2994e-ec98-7e91-8fed-37805abbc76b",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
