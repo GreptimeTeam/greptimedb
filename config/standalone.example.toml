@@ -37,6 +37,7 @@ default_column_prefix = "greptime"
 ## Shared quota for concurrent write request bodies and messages (HTTP, gRPC, Flight)
 ## plus retained decoder memory and estimated PB-to-Arrow conversion memory for ordinary-table batching.
 ## A batch must fit together with its request's existing reservations; only additional memory is acquired.
+## Each compressed gRPC write request stream (including Flight DoPut) holds `grpc.max_recv_message_size` of this quota until the stream ends.
 ## Set to 0 to disable the limit. Default: "0" (unlimited)
 ## @toml2docs:none-default="0"
 #+ max_in_flight_write_bytes = "1GB"
