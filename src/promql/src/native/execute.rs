@@ -901,7 +901,7 @@ impl InstantRuntime {
                 let reported_ms =
                     i128::from(spec.start_ms) + position as i128 * i128::from(spec.step_ms);
                 delta.shift(&mut row, reported_ms - sample_ms)?;
-                self.push_row(position, &row)?;
+                self.push_row(position, &row, position != 0 && delta.0.is_empty())?;
             }
             return match self.output.finish(metric.clone())? {
                 Some(series) => EvaluatedChunk::try_new(series, true),
@@ -968,7 +968,8 @@ impl InstantRuntime {
             let index = *index as usize;
             let position = grid_position(&grid, *timestamp)?;
             // Consecutive grid points can select the same source row.
-            if read != Some(index) {
+            let repeated = read == Some(index);
+            if !repeated {
                 for (slot, cursor) in row.iter_mut().zip(&mut cursors) {
                     let sample = cursor.try_at(index).ok_or_else(|| missing_row(index))?;
                     *slot = owned(sample)?;
@@ -979,7 +980,7 @@ impl InstantRuntime {
                 }
             }
             delta.shift(&mut row, i128::from(*timestamp) - i128::from(time[index]))?;
-            self.push_row(position, &row)?;
+            self.push_row(position, &row, repeated && delta.0.is_empty())?;
         }
         match self.output.finish(metric.clone())? {
             Some(series) => EvaluatedChunk::try_new(series, true),
@@ -989,15 +990,18 @@ impl InstantRuntime {
 
     /// Pushes the selected `row` at grid `position`. A selection of samples drops a row whose
     /// fields are all empty; stored rows and matrix rows keep it as a row of nulls.
-    fn push_row(&mut self, position: usize, row: &[Option<GridSample>]) -> Result<()> {
-        if matches!(
+    fn push_row(
+        &mut self,
+        position: usize,
+        row: &[Option<GridSample>],
+        repeated: bool,
+    ) -> Result<()> {
+        let keep_empty = matches!(
             self.selection.value,
             InstantValue::Row | InstantValue::MatrixRows
-        ) {
-            self.output.push_stored_row(position, row)
-        } else {
-            self.output.push_samples(position, row)
-        }
+        );
+        self.output
+            .push_selection(position, row, keep_empty, repeated)
     }
 
     /// Whether the selection moves the starts of `metric`'s histograms with their reported time; see

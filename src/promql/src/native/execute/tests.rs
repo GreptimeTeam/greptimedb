@@ -810,6 +810,16 @@ fn raw_histogram_chunk_with_start(
     start_timestamp: Option<i64>,
     is_last: bool,
 ) -> RawSeriesChunk {
+    raw_histogram_chunk_with_start_of(schema, metric(), timestamps, start_timestamp, is_last)
+}
+
+fn raw_histogram_chunk_with_start_of(
+    schema: &SeriesSchema,
+    metric: SeriesLabels,
+    timestamps: &[i64],
+    start_timestamp: Option<i64>,
+    is_last: bool,
+) -> RawSeriesChunk {
     let mut builder = HistogramBatchBuilder::new();
     let offsets = [0];
     let lengths = [4];
@@ -847,7 +857,7 @@ fn raw_histogram_chunk_with_start(
     RawSeriesChunk::try_new(
         schema,
         Buffer::from_slice_ref(b"series-a"),
-        Some(metric()),
+        Some(metric),
         RawTimestamps::try_new(ScalarBuffer::from(timestamps.to_vec())).unwrap(),
         SeriesFields::one(samples),
         is_last,
@@ -1993,6 +2003,18 @@ fn field_values(chunk: &EvaluatedChunk, index: usize) -> Vec<Option<f64>> {
             _ => None,
         })
         .collect()
+}
+
+/// The distinct histogram rows the one field of a chunk references.
+fn histogram_table_len(chunk: &EvaluatedChunk) -> usize {
+    match chunk.series.fields.as_slice()[0]
+        .dense()
+        .expect("the chunk's field is dense")
+    {
+        DenseSamplesRef::Histogram(values) => values.batch().len(),
+        DenseSamplesRef::Mixed(values) => values.histograms().batch().len(),
+        DenseSamplesRef::Float(_) => panic!("the field does not carry histograms"),
+    }
 }
 
 /// The start timestamp of the histogram at every position of a chunk, in grid order.
@@ -6216,6 +6238,90 @@ fn a_selected_histogram_keeps_its_start_timestamp() {
         histogram_starts(&out[0]),
         vec![Some(1500), Some(1500), Some(1500)],
         "the selected sample lost the start timestamp it was read with"
+    );
+    assert_eq!(
+        histogram_table_len(&out[0]),
+        1,
+        "three points selecting one sample copied its histogram once per point"
+    );
+}
+
+/// Two 15-second samples read on a 1-second grid repeat each selected sample over fifteen points;
+/// the evaluated frame carries one histogram row per source sample, not one per point.
+#[test]
+fn a_finer_grid_reuses_each_selected_histogram_sample() {
+    let out_grid = grid(0, 1_000, 30);
+    let tree = NativeTree::try_new(instant(input(), 60_000, 0, Arc::clone(&out_grid))).unwrap();
+    let schema = raw_schema();
+    let mut execution = executor(&tree, pool());
+    execution
+        .push_raw(
+            InputId::new(0),
+            raw_histogram_chunk_with_start(&schema, &[0], Some(1_000), false),
+        )
+        .unwrap();
+    execution
+        .push_raw(
+            InputId::new(0),
+            raw_histogram_chunk_with_start(&schema, &[15_000], Some(16_000), true),
+        )
+        .unwrap();
+    let out = run(&mut execution);
+
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].series.time.len(), 30);
+    let starts = histogram_starts(&out[0]);
+    assert!(
+        starts[..15].iter().all(|&start| start == Some(1_000))
+            && starts[15..].iter().all(|&start| start == Some(16_000)),
+        "the selected samples were reassigned a start: {starts:?}"
+    );
+    assert_eq!(
+        histogram_table_len(&out[0]),
+        2,
+        "thirty grid points copied two selected samples into thirty histogram rows"
+    );
+}
+
+/// A delta series moves a reported histogram's start with its reported time, so points that
+/// select the same source sample still carry distinct payloads and rows.
+#[test]
+fn a_delta_statement_row_shifts_its_histogram_start_per_point() {
+    let out_grid = grid(2000, 1_000, 3);
+    let mut root = instant(input(), 60_000, 0, Arc::clone(&out_grid));
+    let NativeExpr::Instant { op, .. } = &mut root.expr else {
+        panic!("an instant helper built something else");
+    };
+    op.value = InstantValue::Row;
+    let tree = NativeTree::try_new(root).unwrap();
+    let schema = raw_schema();
+    let delta_metric = SeriesLabels::try_new(
+        Some("requests".into()),
+        vec![Label {
+            name: Arc::from(common_query::prelude::OTLP_AGGREGATION_TEMPORALITY_LABEL),
+            value: Arc::from(common_query::prelude::GREPTIME_TEMPORALITY_DELTA),
+        }],
+    )
+    .unwrap();
+    let mut execution = executor(&tree, pool());
+    execution
+        .push_raw(
+            InputId::new(0),
+            raw_histogram_chunk_with_start_of(&schema, delta_metric, &[2000], Some(1500), true),
+        )
+        .unwrap();
+    let out = run(&mut execution);
+
+    assert_eq!(out.len(), 1);
+    assert_eq!(
+        histogram_starts(&out[0]),
+        vec![Some(1500), Some(2500), Some(3500)],
+        "a delta histogram's start did not move with its reported time"
+    );
+    assert_eq!(
+        histogram_table_len(&out[0]),
+        3,
+        "distinct delta starts shared one histogram row"
     );
 }
 
