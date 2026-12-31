@@ -1490,6 +1490,26 @@ mod tests {
         }
     }
 
+    /// Signals each call made while reporting is enabled, like the real task's gate.
+    struct ReportProbe {
+        should_report: Arc<AtomicBool>,
+        reported: tokio::sync::mpsc::Sender<()>,
+    }
+
+    #[async_trait::async_trait]
+    impl common_runtime::TaskFunction<common_runtime::error::Error> for ReportProbe {
+        fn name(&self) -> &str {
+            "ReportProbe"
+        }
+
+        async fn call(&mut self) -> common_runtime::error::Result<()> {
+            if self.should_report.load(Ordering::SeqCst) {
+                let _ = self.reported.try_send(());
+            }
+            Ok(())
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn test_re_election_interrupts_cache_load() {
         use common_meta::kv_backend::test_util::MockKvBackendBuilder;
@@ -1585,6 +1605,22 @@ mod tests {
         let region_supervisor_ticker = metasrv.region_supervisor_ticker.clone().unwrap();
         let gc_ticker = metasrv.gc_ticker.clone().unwrap();
 
+        let should_report = Arc::new(AtomicBool::new(false));
+        let (reported_tx, mut reported_rx) = tokio::sync::mpsc::channel(1);
+        let telemetry_task = Arc::new(GreptimeDBTelemetryTask::enable(
+            Duration::from_secs(3600),
+            Box::new(ReportProbe {
+                should_report: should_report.clone(),
+                reported: reported_tx,
+            }),
+            should_report.clone(),
+        ));
+        metasrv.greptimedb_telemetry_task = telemetry_task.clone();
+        let GreptimeDBTelemetryTask::Enable((telemetry_repeated_task, _)) = telemetry_task.as_ref()
+        else {
+            unreachable!()
+        };
+
         let listener = Arc::new(RecordingListener::default());
         let customizer: LeadershipChangeNotifierCustomizerRef =
             Arc::new(DefaultLeadershipChangeNotifierCustomizer::new());
@@ -1597,6 +1633,7 @@ mod tests {
         assert!(gc_ticker.tick_handle.lock().unwrap().is_none());
         assert_eq!(listener.starts.load(Ordering::SeqCst), 0);
         assert_eq!(listener.stops.load(Ordering::SeqCst), 0);
+        assert!(!should_report.load(Ordering::SeqCst));
 
         metasrv.try_start().await.unwrap();
 
@@ -1606,6 +1643,10 @@ mod tests {
         assert!(gc_ticker.tick_handle.lock().unwrap().is_some());
         assert_eq!(listener.starts.load(Ordering::SeqCst), 1);
         assert_eq!(listener.stops.load(Ordering::SeqCst), 0);
+        tokio::time::timeout(Duration::from_secs(5), reported_rx.recv())
+            .await
+            .expect("the first report runs right after start")
+            .unwrap();
 
         metasrv.shutdown().await.unwrap();
 
@@ -1615,5 +1656,6 @@ mod tests {
         assert!(gc_ticker.tick_handle.lock().unwrap().is_none());
         assert_eq!(listener.starts.load(Ordering::SeqCst), 1);
         assert_eq!(listener.stops.load(Ordering::SeqCst), 1);
+        assert!(!telemetry_repeated_task.started());
     }
 }
