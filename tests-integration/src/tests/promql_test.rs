@@ -27370,9 +27370,72 @@ async fn native_promql_same_aggregate_scalar_filters() {
     let (_, rows) = run(&empty).await;
     assert_eq!(1, observed_series_scans(&observer).len(), "{empty}");
     assert!(rows.is_empty(), "{empty}: {rows:?}");
-    let signed = "sum(filter_metric / 0) > 0 and sum(filter_metric / -0) > 0";
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_guarded_divisor_rewrite() {
+    common_telemetry::init_default_ut_logging();
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_guarded_divisor_rewrite",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    execute_all(
+        &instance,
+        "CREATE TABLE guard_metric (host STRING, job STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY(host, job)); \
+         INSERT INTO guard_metric (host, job, ts, val) VALUES \
+         ('num', 'api', 0, 20), ('num', 'api', 30000, 40), ('num', 'api', 60000, 60), \
+         ('num', 'api', 90000, 80), ('num', 'api', 120000, 100), \
+         ('h-a', 'api', 0, 10), ('h-a', 'api', 30000, 20), ('h-a', 'api', 60000, 30), \
+         ('h-a', 'api', 90000, 40), ('h-a', 'api', 120000, 50), \
+         ('h-b', 'zero', 0, 0), ('h-b', 'zero', 30000, 0), ('h-b', 'zero', 60000, 0), \
+         ('h-b', 'zero', 90000, 0), ('h-b', 'zero', 120000, 0), \
+         ('h-c', 'neg', 0, -3), ('h-c', 'neg', 30000, -3), ('h-c', 'neg', 60000, -3), \
+         ('h-c', 'neg', 90000, -3), ('h-c', 'neg', 120000, -3), \
+         ('h-d', 'missing', 0, 4), ('h-d', 'missing', 30000, 5), ('h-d', 'missing', 60000, 6), \
+         ('h-d', 'missing', 90000, 7);",
+        QueryContext::arc(),
+    )
+    .await;
+    let run = |query: &str| {
+        let sql = format!("TQL EVAL (0, 120, '60s', '1s') {query}");
+        let instance = instance.clone();
+        async move { native_labelled_rows(native_tql_output(&instance, &sql, true).await).await }
+    };
+    let aggregate = r#"sum by (job) (guard_metric{host=~".+",job=~".+"})"#;
+    let bare = format!("{aggregate} / {aggregate} > 0.5 and {aggregate} > 0");
     observer.clear();
-    let (_, rows) = run(signed).await;
-    assert_eq!(2, observed_series_scans(&observer).len(), "{signed}");
-    assert!(rows.is_empty(), "{signed}: {rows:?}");
+    let (_, rows) = run(&bare).await;
+    assert_eq!(2, observed_series_scans(&observer).len(), "{bare}");
+    assert_eq!(
+        rows,
+        vec![
+            (0, labelled(&[("job", "api")]), 1.0),
+            (60_000, labelled(&[("job", "api")]), 1.0),
+            (120_000, labelled(&[("job", "api")]), 1.0),
+            (0, labelled(&[("job", "missing")]), 1.0),
+            (60_000, labelled(&[("job", "missing")]), 1.0),
+        ],
+        "{bare}"
+    );
+    let empty = r#"sum by (job) (guard_metric{host=~".+",job="absent"})"#;
+    let empty_query = format!("{empty} / {empty} > 0.5 and {empty} > 0");
+    observer.clear();
+    let (_, rows) = run(&empty_query).await;
+    assert_eq!(2, observed_series_scans(&observer).len(), "{empty_query}");
+    assert!(rows.is_empty(), "{empty_query}: {rows:?}");
+    let errors = r#"sum by (job) (rate(guard_metric{host="num"}[1m]))"#;
+    let rate = r#"sum by (job) (rate(guard_metric{host=~"h-.+"}[1m]))"#;
+    let rate_query = format!("{errors} / {rate} > 0.5 and {rate} > 0");
+    observer.clear();
+    let (_, rows) = run(&rate_query).await;
+    assert_eq!(2, observed_series_scans(&observer).len(), "{rate_query}");
+    assert_eq!(
+        rows,
+        vec![
+            (60_000, labelled(&[("job", "api")]), 2.0),
+            (120_000, labelled(&[("job", "api")]), 2.0),
+        ],
+        "{rate_query}"
+    );
 }

@@ -52,7 +52,7 @@ use promql::vector_match::{
     BinaryKind, BinaryMatching, BinaryOp, Cardinality, FillValues, MatchingLabels, SetOp,
     binary_output_schema,
 };
-use promql_parser::label::{METRIC_NAME, MatchOp as ParserMatchOp, Matcher, Matchers};
+use promql_parser::label::{MatchOp as ParserMatchOp, Matcher, Matchers};
 use promql_parser::parser::token::TokenType;
 use promql_parser::parser::value::ValueType;
 use promql_parser::parser::{
@@ -640,14 +640,12 @@ fn set_operation(context: &Context, binary: &BinaryExpr, op: SetOp) -> Result<Na
     })
 }
 
-/// Chains two bool-free scalar filters on the same `sum` of a bare selector under a default `and`.
+/// Under default `and`, chain two filters on the same aggregate or fold
+/// `A / B > c and B > 0` into `A / (B > 0) > c`. Both remove the last selector.
 ///
-/// Default matching pairs the two identical `sum` outputs by label set; an allowed grouping omits
-/// `__name__`, so each group has one series per match key and both filters only drop samples. The
-/// filters are pointwise conjunctions on one evaluation, regardless of constants, NaN or missing
-/// samples. Only a parameterless `sum` directly over a `VectorSelector` qualifies (a computed
-/// subtree such as `sum(m / 0)` can equal `sum(m / -0)` as ASTs), and a constant scalar side lets
-/// the split aggregate carry both filters above its `Partial` stage.
+/// Each operand must produce one series per match key: otherwise filtering before division
+/// can hide a duplicate-match error. Arithmetic drops metadata labels, so grouping by them
+/// could also change the subsequent `and` match. The order matters: `and` keeps the left value.
 pub(crate) fn chain_same_aggregate_scalar_filters(expr: &PromExpr) -> Option<PromExpr> {
     let PromExpr::Binary(and) = unparen(expr) else {
         return None;
@@ -662,25 +660,51 @@ pub(crate) fn chain_same_aggregate_scalar_filters(expr: &PromExpr) -> Option<Pro
     {
         return None;
     }
-    let (PromExpr::Binary(left), PromExpr::Binary(right)) = (unparen(&and.lhs), unparen(&and.rhs))
-    else {
+    let PromExpr::Binary(left) = unparen(&and.lhs) else {
         return None;
     };
-    let (left_vector, right_vector) = (filter_vector(left)?, filter_vector(right)?);
-    if !same_sum_target(left_vector) || left_vector != right_vector {
+    let PromExpr::Binary(right) = unparen(&and.rhs) else {
+        return None;
+    };
+    let (left_vector, _) = filter_parts(left)?;
+    let (right_vector, threshold) = filter_parts(right)?;
+    if !same_aggregate_target(right_vector) {
         return None;
     }
-    let mut chained = right.clone();
-    if chained.lhs.value_type() == ValueType::Vector {
-        chained.lhs = Box::new(unparen(&and.lhs).to_owned());
-    } else {
-        chained.rhs = Box::new(unparen(&and.lhs).to_owned());
+    if left_vector == right_vector {
+        return Some(replace_filter_vector(right, unparen(&and.lhs).clone()));
     }
-    Some(PromExpr::Binary(chained))
+    let PromExpr::Binary(division) = left_vector else {
+        return None;
+    };
+    if division.op.id() != token::T_DIV
+        || refuses_modifier(division.modifier.as_ref())
+        || right.op.id() != token::T_GTR
+        || right.lhs.value_type() != ValueType::Vector
+        || threshold != 0.0
+        || unparen(&division.rhs) != right_vector
+        || !same_aggregate_target(&division.lhs)
+    {
+        return None;
+    }
+    let mut guarded = division.clone();
+    guarded.rhs = Box::new(PromExpr::Binary(right.clone()));
+    Some(replace_filter_vector(left, PromExpr::Binary(guarded)))
 }
 
-/// The vector side of a constant scalar filtering comparison.
-fn filter_vector(comparison: &BinaryExpr) -> Option<&PromExpr> {
+/// Clones a filtering comparison and replaces its vector side with `vector`.
+fn replace_filter_vector(comparison: &BinaryExpr, vector: PromExpr) -> PromExpr {
+    let mut replaced = comparison.clone();
+    if replaced.lhs.value_type() == ValueType::Vector {
+        replaced.lhs = Box::new(vector);
+    } else {
+        replaced.rhs = Box::new(vector);
+    }
+    PromExpr::Binary(replaced)
+}
+
+/// The vector side and scalar side of a constant scalar filtering comparison.
+fn filter_parts(comparison: &BinaryExpr) -> Option<(&PromExpr, f64)> {
     if !comparison.op.is_comparison_operator()
         || comparison.return_bool()
         || refuses_modifier(comparison.modifier.as_ref())
@@ -696,23 +720,35 @@ fn filter_vector(comparison: &BinaryExpr) -> Option<&PromExpr> {
         }
         _ => return None,
     };
-    constant_value(scalar)?;
-    Some(unparen(vector))
+    Some((unparen(vector), constant_value(scalar)?))
 }
 
-fn same_sum_target(vector: &PromExpr) -> bool {
+/// Keep numeric expressions out of the repeated subtree: AST equality does not distinguish
+/// `sum(m / 0)` from `sum(m / -0)`, which can return opposite infinities.
+fn same_aggregate_target(vector: &PromExpr) -> bool {
     let PromExpr::Aggregate(aggregate) = unparen(vector) else {
         return false;
     };
+    let input_matches = match unparen(&aggregate.expr) {
+        PromExpr::VectorSelector(selector) => selector.name.is_some(),
+        PromExpr::Call(call) if call.func.name == "rate" => matches!(
+            call.args.args.as_slice(),
+            [argument] if matches!(unparen(argument.as_ref()), PromExpr::MatrixSelector(matrix) if matrix.vs.name.is_some())
+        ),
+        _ => false,
+    };
     aggregate.param.is_none()
-        && aggregate.op.id() == token::T_SUM
-        && matches!(unparen(&aggregate.expr), PromExpr::VectorSelector(_))
+        && matches!(
+            aggregate.op.id(),
+            token::T_SUM | token::T_AVG | token::T_MIN | token::T_MAX | token::T_COUNT
+        )
+        && input_matches
         && match &aggregate.modifier {
             None => true,
             Some(LabelModifier::Include(labels)) => labels
                 .labels
                 .iter()
-                .all(|label| label.as_str() != METRIC_NAME),
+                .all(|label| !matches!(label.as_str(), "__name__" | "__type__" | "__unit__")),
             Some(LabelModifier::Exclude(_)) => false,
         }
 }
