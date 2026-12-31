@@ -22,7 +22,7 @@
 //! It only narrows the partitions that the caller resolved from a complete, current read route of
 //! the probe table, and it keeps that whole route instead of guessing: an outer or null-equal
 //! join, a key that is not one bare column per side of the same type, a probe key that is not the
-//! partition column of the table's own scan, an unbounded key set, a build column that does not
+//! partition column of the table's own scan, an unsupported key set, a build column that does not
 //! match the data slot, and a build value that no partition rule matches (the write path routes
 //! such a row to region 0) all leave the region set untouched.
 //!
@@ -40,6 +40,7 @@ use datatypes::data_type::DataType as _;
 use datatypes::prelude::ConcreteDataType;
 use datatypes::value::Value;
 use datatypes::vectors::Helper;
+use partition::expr::{Operand, PartitionExpr, RestrictedOp};
 use partition::manager::PartitionInfo;
 use store_api::storage::RegionId;
 use table::metadata::TableInfo;
@@ -48,7 +49,7 @@ use table::table::adapter::DfTableProviderAdapter;
 use crate::dist_plan::MaterializedInput;
 use crate::dist_plan::region_pruner::ConstraintPruner;
 
-/// The most distinct build key values that the pruner lists.
+/// The most distinct build keys listed for rules without a range index.
 ///
 /// The constraint pruner tests every listed value against every region of the route, so the list
 /// bounds the frontend work; a wider key set keeps the whole route.
@@ -133,6 +134,34 @@ impl BroadcastPruner {
     /// Returns the probe regions that can hold a probe row matching the build side in `batches`,
     /// or `None` when the build side does not bound them.
     pub(crate) fn prune(&self, batches: &[RecordBatch]) -> Option<HashSet<RegionId>> {
+        if let Some(ranges) = ProbeRange::index(&self.partitions, &self.key) {
+            let mut regions = HashSet::new();
+            for batch in batches {
+                let vector = self.key.vector(batch)?;
+                for row in 0..vector.len() {
+                    if vector.is_null(row) {
+                        continue;
+                    }
+                    let value = vector.get_ref(row);
+                    let index = ranges.partition_point(|range| {
+                        range.upper.is_some_and(|end| end.as_value_ref() <= value)
+                    });
+                    // A key past the last interval or in a gap may route to region zero.
+                    let range = ranges.get(index)?;
+                    if range
+                        .lower
+                        .is_some_and(|start| start.as_value_ref() > value)
+                    {
+                        return None;
+                    }
+                    regions.insert(range.id);
+                    if regions.len() == ranges.len() {
+                        return Some(regions);
+                    }
+                }
+            }
+            return Some(regions);
+        }
         let values = self.key.values(batches)?;
         // Without a non-NULL key the join has no row at all, whatever the probe side holds.
         if values.is_empty() {
@@ -177,6 +206,67 @@ impl BroadcastPruner {
     }
 }
 
+/// A direct `[lower, upper)` rule, with either end optionally unbounded. Borrow the
+/// route literals so lookup needs no allocation per key, including for string columns.
+struct ProbeRange<'a> {
+    lower: Option<&'a Value>,
+    upper: Option<&'a Value>,
+    id: RegionId,
+}
+
+impl<'a> ProbeRange<'a> {
+    /// Only disjoint intervals admit a single match per key. Other shapes use the
+    /// constraint pruner, including hash expressions and bounds needing coercion.
+    fn index(partitions: &'a [PartitionInfo], key: &PruneKey) -> Option<Vec<Self>> {
+        let mut ranges = Vec::with_capacity(partitions.len());
+        for partition in partitions {
+            let mut range = Self {
+                lower: None,
+                upper: None,
+                id: partition.id,
+            };
+            let rule = partition.partition_expr.as_deref()?;
+            match (rule.lhs.as_ref(), &rule.op, rule.rhs.as_ref()) {
+                (Operand::Expr(left), RestrictedOp::And, Operand::Expr(right)) => {
+                    range.add_bound(left, key)?;
+                    range.add_bound(right, key)?;
+                }
+                _ => range.add_bound(rule, key)?,
+            }
+            if let (Some(start), Some(end)) = (range.lower, range.upper)
+                && start >= end
+            {
+                return None;
+            }
+            ranges.push(range);
+        }
+        ranges.sort_unstable_by_key(|range| range.lower);
+        for pair in ranges.windows(2) {
+            if pair[0].upper? > pair[1].lower? {
+                return None;
+            }
+        }
+        Some(ranges)
+    }
+
+    fn add_bound(&mut self, rule: &'a PartitionExpr, key: &PruneKey) -> Option<()> {
+        let (Operand::Column(column), Operand::Value(value)) =
+            (rule.lhs.as_ref(), rule.rhs.as_ref())
+        else {
+            return None;
+        };
+        if column != &key.column || value.data_type() != key.datatype {
+            return None;
+        }
+        match rule.op {
+            RestrictedOp::GtEq if self.lower.is_none() => self.lower = Some(value),
+            RestrictedOp::Lt if self.upper.is_none() => self.upper = Some(value),
+            _ => return None,
+        }
+        Some(())
+    }
+}
+
 /// One equality of the remote join whose two sides are direct columns of the same type and whose
 /// probe column is the partition column of the probe table.
 #[derive(Debug)]
@@ -192,21 +282,25 @@ struct PruneKey {
 }
 
 impl PruneKey {
+    fn vector(&self, batch: &RecordBatch) -> Option<datatypes::vectors::VectorRef> {
+        let schema = batch.schema();
+        let index = schema.index_of(&self.field).ok()?;
+        // A key field at another position, or of another type, means that the plan and the data
+        // do not belong together: the key then bounds nothing instead of reading another column.
+        if index != self.slot_index
+            || schema.field(index).data_type() != &self.datatype.as_arrow_type()
+        {
+            return None;
+        }
+        Helper::try_into_vector(batch.column(index)).ok()
+    }
+
     /// The distinct build key values, or `None` when the build side does not bound them. An empty
     /// set means that no build row holds a non-NULL key.
     fn values(&self, batches: &[RecordBatch]) -> Option<Vec<Value>> {
         let mut listed = Vec::new();
         for batch in batches {
-            let schema = batch.schema();
-            let index = schema.index_of(&self.field).ok()?;
-            // A key field at another position, or of another type, means that the plan and the data
-            // do not belong together: the key then bounds nothing instead of reading another column.
-            if index != self.slot_index
-                || schema.field(index).data_type() != &self.datatype.as_arrow_type()
-            {
-                return None;
-            }
-            let vector = Helper::try_into_vector(batch.column(index)).ok()?;
+            let vector = self.vector(batch)?;
             for row in 0..vector.len() {
                 if vector.is_null(row) {
                     continue;
@@ -342,7 +436,6 @@ mod tests {
     use datafusion_common::{DFSchema, TableReference};
     use datafusion_expr::{LogicalPlanBuilder, col, lit};
     use datatypes::schema::{ColumnSchema, SchemaBuilder};
-    use partition::expr::{Operand, PartitionExpr};
     use partition::function::IcebergHash;
     use pretty_assertions::assert_eq;
     use table::TableRef;
@@ -574,26 +667,59 @@ mod tests {
         assert_eq!(pruner.prune(&[host_batch(vec![Some(long.as_str())])]), None);
     }
 
-    /// A key set wider than the pruner lists keeps the whole route.
     #[test]
-    fn keeps_the_whole_route_for_an_unbounded_key_set() {
+    fn looks_up_borrowed_strings_at_open_ended_boundaries() {
+        let table = probe_table_info(PROBE_TABLE_ID, vec![1]);
+        let remote = join(
+            build_slot(&[("host", DataType::Utf8)]),
+            probe_scan(&table),
+            vec![(col("build.host"), col("p.host"))],
+        );
+        let host = || partition::expr::col("host");
+        let partitions = [
+            partition(1, host().lt(Value::from("m"))),
+            partition(2, host().gt_eq(Value::from("m"))),
+        ];
+        let pruner = pruner_of(remote, &table, &partitions);
+        let long = "z".repeat(MAX_KEY_BYTES + 1);
+        assert_eq!(
+            pruner.prune(&[host_batch(vec![Some("m"), Some(&long), None])]),
+            Some(regions(&[2]))
+        );
+        assert_eq!(
+            pruner.prune(&[host_batch(vec![Some("")])]),
+            Some(regions(&[1]))
+        );
+    }
+
+    #[test]
+    fn indexes_unordered_ranges_across_batches_without_listing_keys() {
         let table = probe_table_info(PROBE_TABLE_ID, vec![0]);
         let build = build_slot(&[("number", DataType::UInt32)]);
-        let pruner = pruner_of(
-            number_join(build, probe_scan(&table)),
-            &table,
-            &range_partitions(10, 40),
-        );
-
-        let too_wide = (0..=MAX_EXACT_VALUES as u32).map(Some).collect::<Vec<_>>();
-        assert_eq!(pruner.prune(&[number_batch(too_wide)]), None);
-        // The same values below the limit prune the regions they cover.
-        let fits = (0..MAX_EXACT_VALUES as u32 - 2)
-            .map(Some)
-            .collect::<Vec<_>>();
+        let mut partitions = range_partitions(10000, 4);
+        partitions.reverse();
+        let pruner = pruner_of(number_join(build, probe_scan(&table)), &table, &partitions);
+        let many = number_batch((10000..20000).rev().map(Some).collect());
         assert_eq!(
-            pruner.prune(&[number_batch(fits)]),
-            Some(regions(&[1, 2, 3]))
+            pruner.prune(&[many.clone(), number_batch(vec![None, Some(30000)])]),
+            Some(regions(&[2, 4]))
+        );
+        assert_eq!(pruner.prune(&[many, number_batch(vec![Some(40000)])]), None);
+
+        partitions.remove(1);
+        let mut pruner = pruner;
+        pruner.partitions = partitions;
+        assert_eq!(pruner.prune(&[number_batch(vec![Some(20000)])]), None);
+        pruner.partitions.push(partition(
+            5,
+            partition::expr::col("number").lt(Value::UInt32(15000)),
+        ));
+        assert!(ProbeRange::index(&pruner.partitions, &pruner.key).is_none());
+        assert_eq!(
+            pruner.prune(&[number_batch(
+                (0..=MAX_EXACT_VALUES as u32).map(Some).collect()
+            )]),
+            None
         );
     }
 
