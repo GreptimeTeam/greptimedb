@@ -204,6 +204,7 @@ mod tests {
     use tokio::sync::RwLock;
 
     use super::*;
+    use crate::DatanodeId;
     use crate::cache_invalidator::{CacheInvalidator, Context};
     use crate::ddl::clean_up_dropped_table::CleanUpDroppedTableProcedure;
     use crate::ddl::drop_table::DropTableProcedure;
@@ -212,10 +213,11 @@ mod tests {
     use crate::ddl_manager::tests::DummyRepartitionProcedureFactory;
     use crate::error;
     use crate::instruction::CacheIdent;
+    use crate::key::datanode_table::DatanodeTableKey;
     use crate::key::runtime_switch::RuntimeSwitchManager;
     use crate::key::table_route::TableRouteValue;
     use crate::key::tombstone::TombstoneManager;
-    use crate::key::{MetadataValue, TableMetadataManager};
+    use crate::key::{MetadataKey, MetadataValue, TableMetadataManager};
     use crate::kv_backend::KvBackend;
     use crate::kv_backend::memory::MemoryKvBackend;
     use crate::lock_key::{CatalogLock, SchemaLock, TableLock};
@@ -402,20 +404,28 @@ mod tests {
             self.ddl_manager.table_metadata_manager()
         }
 
-        /// Creates table `foo` with [`REGIONS`]. The second one writes its WAL to Kafka.
+        /// Creates table `foo` with [`REGIONS`] on datanode 1. The second one writes its WAL to Kafka.
         async fn create_table(&self, engine: &str) {
+            self.create_table_on(engine, [1, 1]).await;
+        }
+
+        async fn create_table_on(&self, engine: &str, datanode_ids: [DatanodeId; 2]) {
             let mut table_info = test_create_table_task("foo", TABLE_ID).table_info;
             table_info.meta.engine = engine.to_string();
             let wal_options = WalOptions::Kafka(KafkaWalOptions::new("topic".to_string()));
-            let region_routes = REGIONS.map(|region_id| RegionRoute {
-                region: Region::new_test(region_id),
-                leader_peer: Some(Peer::empty(region_id.region_number().into())),
-                ..Default::default()
-            });
+            let region_routes = REGIONS
+                .into_iter()
+                .zip(datanode_ids)
+                .map(|(region_id, datanode_id)| RegionRoute {
+                    region: Region::new_test(region_id),
+                    leader_peer: Some(Peer::empty(datanode_id)),
+                    ..Default::default()
+                })
+                .collect();
             self.table_metadata_manager()
                 .create_table_metadata(
                     table_info,
-                    TableRouteValue::physical(region_routes.to_vec()),
+                    TableRouteValue::physical(region_routes),
                     HashMap::from([(REGIONS[1].region_number(), wal_options)]),
                 )
                 .await
@@ -586,16 +596,19 @@ mod tests {
     /// The rollback of an earlier drop restored only some of the datanode entries, or none.
     #[tokio::test]
     async fn test_clean_up_table_without_datanode_entries() {
-        let datanode_keys = ["__dn_table/1/1024", "__dn_table/0/1024"];
-        for num_missing in [1, 2] {
+        // The entry of datanode 2, which has the region with the WAL in Kafka, is always missing.
+        for missing in [vec![2], vec![2, 1]] {
             let env = TestEnv::new().await;
-            env.create_table(METRIC_ENGINE_NAME).await;
-            let missing = datanode_keys[..num_missing].iter().copied().map(Vec::from);
+            env.create_table_on(METRIC_ENGINE_NAME, [1, 2]).await;
+            let keys = missing
+                .iter()
+                .map(|datanode_id| DatanodeTableKey::new(*datanode_id, TABLE_ID).to_bytes())
+                .collect();
             let num_moved = TombstoneManager::new(env.kv_backend.clone())
-                .create(missing.collect())
+                .create(keys)
                 .await
                 .unwrap();
-            assert_eq!(num_moved, num_missing);
+            assert_eq!(num_moved, missing.len());
 
             env.drop_table("foo", TABLE_ID).await.unwrap();
             env.clean_up().await;
