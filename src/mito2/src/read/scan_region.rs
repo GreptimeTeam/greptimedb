@@ -106,7 +106,9 @@ use crate::sst::index::inverted_index::applier::InvertedIndexApplierRef;
 use crate::sst::index::inverted_index::applier::builder::InvertedIndexApplierBuilder;
 use crate::sst::parquet::Json2RewriteTargets;
 use crate::sst::parquet::file_range::PreFilterMode;
-use crate::sst::parquet::reader::{ReaderMetrics, TermFileMetrics};
+use crate::sst::parquet::reader::{
+    ReaderMetrics, TermFileMetrics, expr_has_timestamp_timezone_literal,
+};
 use crate::sst::primary_key::PrimaryKeyRangeMapper;
 
 const QUERY_IGNORE_FILE_NOT_FOUND_ENV: &str = "GREPTIME_QUERY_IGNORE_FILE_NOT_FOUND";
@@ -1755,7 +1757,7 @@ impl ScanInputBuilder {
         let input = &self.input;
         let eligible = !input.compaction
             && !input.files.is_empty()
-            && matches!(input.cache_strategy, CacheStrategy::EnableAll(_));
+            && input.cache_strategy.has_range_result_cache();
 
         let metadata = input.region_metadata();
         let tag_names: HashSet<&str> = metadata
@@ -1809,21 +1811,18 @@ impl ScanInputBuilder {
             {
                 time_only_exprs.push(expr);
             } else if eligible {
-                filters.push(expr.to_string());
+                filters.push(expr);
             }
         }
 
         let implied_time_range =
             implied_time_range_from_exprs(&time_index_name, ts_col_unit, &time_only_exprs);
 
-        // We only cache requests that have tag filters to avoid caching all series.
-        let fingerprint = if eligible && has_tag_filter {
-            let mut time_filters: Vec<String> =
-                time_only_exprs.iter().map(|e| e.to_string()).collect();
-
-            // Ensure the filters are sorted for consistent fingerprinting.
-            filters.sort_unstable();
-            time_filters.sort_unstable();
+        // Require a tag filter to avoid caching all series. DataFusion compares
+        // timestamps without their timezone, even inside a timezone-sensitive cast.
+        let cacheable =
+            eligible && has_tag_filter && !exprs.iter().any(expr_has_timestamp_timezone_literal);
+        let fingerprint = if cacheable {
             let read_columns = input.read_cols.clone();
             let fingerprint = crate::read::range_cache::ScanRequestFingerprintBuilder {
                 read_column_types: read_columns
@@ -1841,8 +1840,8 @@ impl ScanInputBuilder {
                     })
                     .collect(),
                 read_columns,
-                filters,
-                time_filters,
+                filters: filters.into_iter().cloned().collect(),
+                time_filters: time_only_exprs.into_iter().cloned().collect(),
                 series_row_selector: input.series_row_selector,
                 append_mode: input.append_mode,
                 filter_deleted: input.filter_deleted,
@@ -4022,11 +4021,8 @@ mod tests {
                     .column_by_id(3)
                     .map(|col| col.column_schema.data_type.clone()),
             ],
-            filters: vec![
-                col("k0").eq(lit("foo")).to_string(),
-                col("v0").gt(lit(1)).to_string(),
-            ],
-            time_filters: vec![col("ts").gt_eq(ts_lit(1000)).to_string()],
+            filters: vec![col("k0").eq(lit("foo")), col("v0").gt(lit(1))],
+            time_filters: vec![col("ts").gt_eq(ts_lit(1000))],
             series_row_selector: Some(TimeSeriesRowSelector::LastRow { after_merge: true }),
             append_mode: false,
             filter_deleted: false,
@@ -4050,7 +4046,7 @@ mod tests {
         let input = new_scan_input(
             metadata,
             vec![
-                date_trunc.gt_eq(ts_lit(1000)),
+                date_trunc.clone().gt_eq(ts_lit(1000)),
                 col("ts").gt_eq(ts_lit(2000)),
                 col("k0").eq(lit("foo")),
             ],
@@ -4064,11 +4060,10 @@ mod tests {
         assert!(
             fingerprint
                 .filters()
-                .iter()
-                .any(|filter| filter.contains("date_trunc"))
+                .contains(&date_trunc.gt_eq(ts_lit(1000)))
         );
         assert_eq!(
-            vec![col("ts").gt_eq(ts_lit(2000)).to_string()],
+            vec![col("ts").gt_eq(ts_lit(2000))],
             fingerprint.time_filters().to_vec()
         );
     }
@@ -4098,6 +4093,19 @@ mod tests {
         .with_predicate(PredicateGroup::new(metadata.as_ref(), &filters).unwrap())
         .build();
         assert!(disabled.scan_fingerprint().is_none());
+
+        // Other caches can still be enabled when the range cache has zero capacity.
+        let no_range_cache = new_scan_input(
+            metadata.clone(),
+            vec![col("k0").eq(lit("foo")), col("ts").gt_eq(ts_lit(1000))],
+        )
+        .await
+        .with_cache(CacheStrategy::EnableAll(Arc::new(
+            CacheManager::builder().range_result_cache_size(0).build(),
+        )))
+        .build();
+        assert!(no_range_cache.scan_fingerprint().is_none());
+        assert!(no_range_cache.implied_time_range().is_some());
 
         let bulk_once = new_scan_input(metadata.clone(), filters.clone())
             .await
@@ -4148,7 +4156,7 @@ mod tests {
                     .column_by_id(3)
                     .map(|col| col.column_schema.data_type.clone()),
             ],
-            filters: vec![col("k0").eq(lit("foo")).to_string()],
+            filters: vec![col("k0").eq(lit("foo"))],
             time_filters: vec![],
             series_row_selector: None,
             append_mode: false,
