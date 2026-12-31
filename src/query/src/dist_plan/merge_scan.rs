@@ -25,7 +25,7 @@ use arrow_schema::{
 use async_stream::stream;
 use bytes::Bytes;
 use common_catalog::parse_catalog_and_schema_from_db_string;
-use common_error::ext::{BoxedError, ErrorExt};
+use common_error::ext::{BoxedError, ErrorExt, RetryHint};
 use common_error::status_code::StatusCode;
 use common_meta::rpc::router::RegionRoute;
 use common_plugins::GREPTIME_EXEC_READ_COST;
@@ -84,11 +84,13 @@ use crate::dist_plan::dyn_filter_bridge::{
 use crate::dist_plan::{
     BroadcastMaterializeError, FilterId, MaterializeExec, MaterializedInput,
     RemoteDynFilterProducerId, RemoteDynFilterRegistryLease, Subscriber,
+    remote_plan_preserves_scan_upper_bound,
 };
 use crate::metrics::{MERGE_SCAN_ERRORS_TOTAL, MERGE_SCAN_POLL_ELAPSED, MERGE_SCAN_REGIONS};
 use crate::options::{
     FlowQueryExtensions, remote_dyn_filter_pushdown_enabled_from_extensions, scan_read_policy,
 };
+use crate::promql::planner::native::requires_whole_series_route;
 use crate::query_engine::{DefaultSerializer, QueryEngineState};
 use crate::region_query::{RegionQueryHandlerRef, RegionReadLimiter};
 use crate::table_progress::RegionTableProgress;
@@ -108,14 +110,7 @@ pub(crate) fn requires_whole_series_routes(plan: &LogicalPlan) -> Result<bool> {
             .node
             .as_any()
             .downcast_ref::<FusedSeries>()
-            .is_some_and(|fused| {
-                !fused.is_canonical_producer()
-                    && !fused.children().is_empty()
-                    && fused
-                        .children()
-                        .iter()
-                        .all(|child| matches!(child, LogicalPlan::TableScan(_)))
-            })))
+            .is_some_and(requires_whole_series_route)))
     })
 }
 
@@ -125,14 +120,14 @@ pub(crate) fn requires_whole_series_routes(plan: &LogicalPlan) -> Result<bool> {
 /// leader placement and the route version: a leader failover leaves it
 /// unchanged, while a repartition that reuses a region number for another
 /// partition changes it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RouteLayout {
     table_id: TableId,
     physical_table_id: TableId,
     regions: Vec<RegionPartitionLayout>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct RegionPartitionLayout {
     region_number: RegionNumber,
     partition_expr: String,
@@ -204,6 +199,26 @@ pub(crate) fn routes_changed_error(table: &TableName) -> DataFusionError {
     }
     .build()
     .into()
+}
+
+fn is_stale_region_target(error: &impl ErrorExt) -> bool {
+    error.retry_hint() == RetryHint::RetryAfterRouteRefresh
+        && matches!(
+            error.status_code(),
+            StatusCode::RegionNotReady | StatusCode::RegionNotFound
+        )
+}
+
+async fn refresh_region_route(
+    manager: &PartitionRuleManagerRef,
+    layout: &RouteLayout,
+    table: &TableName,
+) -> Result<()> {
+    manager
+        .invalidate_physical_route(layout.physical_table_id)
+        .await
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    verify_route_layout(manager, layout, table).await
 }
 
 async fn verify_route_layout(
@@ -538,8 +553,8 @@ impl<'a> SubscriberRollbackGuard<'a> {
         Self { registry, added }
     }
 
-    fn disarm(&mut self) {
-        self.added.clear();
+    fn accept(mut self) -> Vec<(FilterId, Subscriber)> {
+        std::mem::take(&mut self.added)
     }
 }
 
@@ -808,6 +823,10 @@ impl MergeScanExec {
         self
     }
 
+    pub(crate) fn route_layout(&self) -> Option<&RouteLayout> {
+        self.route_layout.as_ref()
+    }
+
     /// Redeclares only a direct raw source when its selected regions may split a key.
     ///
     /// Refuses a region plan that needs whole-series routes when they may split a series: the
@@ -866,6 +885,21 @@ impl MergeScanExec {
             .map_or(Precision::Absent, Precision::Inexact)
     }
 
+    /// Bounds the size of this join input for ordering only. A newer read view
+    /// can see more rows, so this must never affect DataFusion's CollectLeft
+    /// decision or the selectivity applied by a parent filter.
+    pub(crate) fn join_row_bound(&self) -> Option<usize> {
+        let rows = usize::try_from(self.resolved_scan_bounds?.max_rows).ok()?;
+        if self.broadcast.is_some() || !remote_plan_preserves_scan_upper_bound(&self.plan) {
+            return None;
+        }
+        Some(
+            self.estimated_num_rows()
+                .get_value()
+                .map_or(rows, |cap| rows.min(*cap)),
+        )
+    }
+
     /// Number of partitions populated by the region striping in [`Self::to_stream`].
     fn output_partition_count(num_regions: usize, target_partition: usize) -> usize {
         num_regions.max(1).min(target_partition.max(1))
@@ -912,6 +946,7 @@ impl MergeScanExec {
         let current_channel = self.query_ctx.channel();
         let read_preference = self.query_ctx.read_preference();
         let explain_verbose = self.query_ctx.explain_verbose();
+        let is_explain_analyze = self.query_ctx.is_explain_analyze();
         let live_analyze_metrics = explain_verbose && self.query_ctx.live_analyze_metrics_enabled();
         let remote_dyn_filter_registry_lease = acquire_remote_dyn_filter_registry_lease(
             context.as_ref(),
@@ -930,10 +965,12 @@ impl MergeScanExec {
                 MERGE_SCAN_REGIONS.observe(regions.len() as f64);
             }
 
-            if let (Some(layout), Some(state)) = (route_layout.as_ref(), engine_state.as_ref())
-                && let Some(partition_rule_manager) = state.partition_rule_manager()
-            {
-                verify_route_layout(partition_rule_manager, layout, &table).await?;
+            let route = engine_state
+                .as_ref()
+                .and_then(|state| state.partition_rule_manager())
+                .zip(route_layout.as_ref());
+            if let Some((manager, layout)) = route {
+                verify_route_layout(manager, layout, &table).await?;
             }
 
             let mut timer = PartitionTimer::new(metric.clone());
@@ -981,13 +1018,25 @@ impl MergeScanExec {
                 None => (plan, None),
             };
 
-            for (region_index, region_id) in regions
+            let mut pending_regions = regions
                 .iter()
                 .copied()
                 .enumerate()
                 .skip(partition)
                 .step_by(target_partition)
-            {
+                .peekable();
+            let leader_read = read_preference == session::ReadPreference::Leader;
+            let mut retrying = false;
+            // Keep the current region pending until EOF. A new attempt must rebind
+            // all remote filters to the newly selected peer and reacquire its permit.
+            'regions: while let Some(&(region_index, region_id)) = pending_regions.peek() {
+                if retrying
+                    && leader_read
+                    && let Some((manager, layout)) = route
+                {
+                    refresh_region_route(manager, layout, &table).await?;
+                }
+                let mut can_retry = !retrying && route.is_some();
                 let region_span = tracing_context.attach(tracing::info_span!(
                     parent: &Span::current(),
                     "merge_scan_region",
@@ -1026,7 +1075,7 @@ impl MergeScanExec {
                     region_id,
                     &captured_remote_dyn_filters,
                 );
-                if live_analyze_metrics {
+                if live_analyze_metrics || is_explain_analyze {
                     let remote_query_id = region_query_ctx.remote_query_id().map(str::to_string);
                     if let Some(remote_query_id) = remote_query_id {
                         region_query_ctx.set_extension(
@@ -1066,8 +1115,13 @@ impl MergeScanExec {
                     .do_get(&target, request)
                     .instrument(region_span.clone())
                     .await;
-                if do_get_result.is_err() {
+                if let Err(error) = &do_get_result {
                     drop(subscriber_rollback.take());
+                    // Follower discovery already applies its own retry policy.
+                    if can_retry && leader_read && is_stale_region_target(error) {
+                        retrying = true;
+                        continue 'regions;
+                    }
                 }
                 let broadcast_stage = broadcast.is_some();
                 let mut stream = do_get_result.map_err(|e| {
@@ -1093,9 +1147,9 @@ impl MergeScanExec {
                     DataFusionError::External(Box::new(source))
                 })?;
 
-                if let Some(subscriber_rollback) = subscriber_rollback.as_mut() {
-                    subscriber_rollback.disarm();
-                }
+                // Only retire registrations added by this attempt. A duplicate
+                // may still be serving another stream on the same peer.
+                let mut accepted = subscriber_rollback.map(SubscriberRollbackGuard::accept);
                 let mut advertised_schema = stream.schema().arrow_schema().clone();
                 validate_remote_schema(
                     remote_schema.as_ref(),
@@ -1190,6 +1244,26 @@ impl MergeScanExec {
                     let poll_elapsed = poll_timer.elapsed();
                     poll_duration += poll_elapsed;
 
+                    if let Err(error) = &batch
+                        && can_retry
+                        && ((leader_read && is_stale_region_target(error))
+                            || (!leader_read
+                                && region_query_handler
+                                    .should_retry_stream(read_preference, error)))
+                    {
+                        if let (Some(lease), Some(added)) =
+                            (&remote_dyn_filter_registry_lease, accepted)
+                        {
+                            for (filter_id, subscriber) in added {
+                                lease.registry().retire_subscriber(&filter_id, &subscriber);
+                            }
+                        }
+                        retrying = true;
+                        continue 'regions;
+                    }
+                    // The first delivered batch commits this attempt, even if empty.
+                    can_retry = false;
+                    accepted = None;
                     let batch = batch
                         .map_err(|e| DataFusionError::External(Box::new(BoxedError::new(e))))?;
                     let df_batch = batch.into_df_record_batch();
@@ -1269,6 +1343,8 @@ impl MergeScanExec {
                 }
 
                 MERGE_SCAN_POLL_ELAPSED.observe(poll_duration.as_secs_f64());
+                pending_regions.next();
+                retrying = false;
             }
 
             // Finish partition metrics and log results
@@ -1313,6 +1389,10 @@ impl MergeScanExec {
             .into_iter()
             .map(|(_, metrics)| metrics.clone())
             .collect()
+    }
+
+    pub fn table(&self) -> &TableName {
+        &self.table
     }
 
     pub fn regions(&self) -> &[RegionId] {
@@ -2035,6 +2115,7 @@ mod tests {
     use async_trait::async_trait;
     use common_base::Plugins;
     use common_error::ext::{ErrorExt, PlainError};
+    use common_error::mock::MockError;
     use common_error::status_code::StatusCode;
     use common_meta::cache::{TableRouteCacheRef, new_table_route_cache};
     use common_meta::instruction::CacheIdent;
@@ -2273,18 +2354,7 @@ mod tests {
     ) -> (Arc<QueryEngineState>, TableRouteCacheRef, KvBackendRef) {
         let backend: KvBackendRef =
             Arc::new(MemoryKvBackend::<common_meta::error::Error>::default());
-        backend
-            .put(
-                PutRequest::new()
-                    .with_key(TableRouteKey::new(table_id).to_bytes())
-                    .with_value(
-                        TableRouteValue::physical(routes)
-                            .try_as_raw_value()
-                            .unwrap(),
-                    ),
-            )
-            .await
-            .unwrap();
+        put_route(&backend, table_id, routes).await;
         let table_route_cache: TableRouteCacheRef = Arc::new(new_table_route_cache(
             "merge-scan-route-test-routes".to_string(),
             CacheBuilder::new(16).build(),
@@ -2329,12 +2399,7 @@ mod tests {
         }
     }
 
-    async fn replace_route(
-        backend: &KvBackendRef,
-        route_cache: &TableRouteCacheRef,
-        table_id: u32,
-        routes: Vec<RegionRoute>,
-    ) {
+    async fn put_route(backend: &KvBackendRef, table_id: u32, routes: Vec<RegionRoute>) {
         backend
             .put(
                 PutRequest::new()
@@ -2347,6 +2412,15 @@ mod tests {
             )
             .await
             .unwrap();
+    }
+
+    async fn replace_route(
+        backend: &KvBackendRef,
+        route_cache: &TableRouteCacheRef,
+        table_id: u32,
+        routes: Vec<RegionRoute>,
+    ) {
+        put_route(backend, table_id, routes).await;
         route_cache
             .invalidate(&[CacheIdent::TableId(table_id)])
             .await
@@ -3202,6 +3276,7 @@ mod tests {
                 level: 0,
                 metrics: Vec::new(),
                 native: None,
+                estimated_rows: None,
             }],
             ..Default::default()
         };
@@ -3212,6 +3287,7 @@ mod tests {
                 level: 0,
                 metrics: Vec::new(),
                 native: None,
+                estimated_rows: None,
             }],
             ..Default::default()
         };
@@ -3451,6 +3527,225 @@ mod tests {
         assert!(!entries[0].fanout_started_for_test());
     }
 
+    async fn stale_route_fixture() -> (RegionId, RouteLayout, Arc<QueryEngineState>, RecordBatch) {
+        let table_id = 1024;
+        let region_id = RegionId::new(table_id, 1);
+        let mut routes = vec![route_partition(table_id, 1, None)];
+        let layout = RouteLayout::new(table_id, table_id, &routes);
+        let (state, _, backend) = route_query_engine_state(table_id, routes.clone()).await;
+        let manager = state.partition_rule_manager().unwrap().clone();
+
+        // Prime the cache, then move the leader without notifying the frontend.
+        let old_peer = manager.find_region_leader(region_id).await.unwrap();
+        assert_eq!(old_peer.id, 1);
+        routes[0].leader_peer = Some(test_target(2).peer().clone());
+        put_route(&backend, table_id, routes).await;
+
+        let batch = record_batch(
+            int64_schema(&["a", "b"]),
+            vec![
+                Arc::new(Int64Vector::from_slice([11])) as _,
+                Arc::new(Int64Vector::from_slice([12])) as _,
+            ],
+        );
+        (region_id, layout, state, batch)
+    }
+
+    #[tokio::test]
+    async fn stale_do_get_refreshes_cached_leader() {
+        let (region_id, layout, state, batch) = stale_route_fixture().await;
+        let handler = Arc::new(TestRegionQueryHandler {
+            routing: Some(TestRouting {
+                manager: state.partition_rule_manager().unwrap().clone(),
+                missing_peer: 1,
+                targets: Mutex::default(),
+            }),
+            ..TestRegionQueryHandler::new([(region_id, batch)])
+        });
+        let exec = merge_scan_exec_with_handler(
+            vec![region_id],
+            expected_int64_schema(),
+            handler.clone(),
+            1,
+        )
+        .with_route_layout(layout);
+        let ctx = task_context_with_engine_state(state, QueryContext::arc());
+        let batches = exec
+            .execute(0, ctx)
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let routing = handler.routing.as_ref().unwrap();
+        assert_eq!(*routing.targets.lock().unwrap(), [1, 2]);
+        assert_eq!(batches.len(), 1);
+        assert_int64_batch(&batches[0], (11, 12));
+    }
+
+    #[tokio::test]
+    async fn stream_retry_keeps_the_route_and_stops_after_an_empty_batch() {
+        // The OSS common-session crate only defines Leader. The enterprise
+        // workspace supplies the follower preference for the same query tests.
+        let mut cases = vec![(ReadPreference::Leader, false)];
+        if let Ok(follower) = "follower".parse::<ReadPreference>() {
+            cases.extend([(follower, false), (follower, true)]);
+        }
+        for (preference, emit_empty) in cases {
+            let (region_id, layout, state, batch) = stale_route_fixture().await;
+            let mut batches = Vec::new();
+            if emit_empty {
+                batches.push(Ok(RecordBatch::new_empty(batch.schema.clone())));
+            }
+            let cause =
+                MockError::new(StatusCode::RegionNotReady).with_retry_hint(RetryHint::Retryable);
+            batches.push(Err(
+                common_recordbatch::error::ExternalSnafu.into_error(BoxedError::new(cause))
+            ));
+            let handler = Arc::new(TestRegionQueryHandler {
+                routing: Some(TestRouting {
+                    manager: state.partition_rule_manager().unwrap().clone(),
+                    missing_peer: 2,
+                    targets: Mutex::default(),
+                }),
+                first_stream: Mutex::new(Some(TestRecordBatchStream {
+                    schema: batch.schema.clone(),
+                    batches,
+                    progress: Default::default(),
+                })),
+                ..TestRegionQueryHandler::new([(region_id, batch)])
+            });
+            let exec = merge_scan_exec_with_handler(
+                vec![region_id],
+                expected_int64_schema(),
+                handler.clone(),
+                1,
+            )
+            .with_route_layout(layout);
+            exec.query_ctx.set_read_preference(preference);
+            let ctx = task_context_with_engine_state(state, exec.query_ctx.clone());
+            let mut stream = exec.execute(0, ctx).unwrap();
+            let routing = handler.routing.as_ref().unwrap();
+            if emit_empty {
+                assert_eq!(stream.next().await.unwrap().unwrap().num_rows(), 0);
+            }
+            if preference == ReadPreference::Leader || emit_empty {
+                assert!(stream.next().await.unwrap().is_err());
+                assert_eq!(*routing.targets.lock().unwrap(), [1]);
+            } else {
+                assert_int64_batch(&stream.next().await.unwrap().unwrap(), (11, 12));
+                assert!(stream.next().await.is_none());
+                assert_eq!(*routing.targets.lock().unwrap(), [1, 1]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn verbose_merge_scan_counts_an_empty_batch_once_after_route_refresh() {
+        let (region_id, layout, state, batch) = stale_route_fixture().await;
+        let cause = MockError::new(StatusCode::RegionNotReady)
+            .with_retry_hint(RetryHint::RetryAfterRouteRefresh);
+        let mut handler = TestRegionQueryHandler {
+            routing: Some(TestRouting {
+                manager: state.partition_rule_manager().unwrap().clone(),
+                missing_peer: 0,
+                targets: Mutex::default(),
+            }),
+            first_stream: Mutex::new(Some(TestRecordBatchStream {
+                schema: batch.schema.clone(),
+                batches: vec![Err(
+                    common_recordbatch::error::ExternalSnafu.into_error(BoxedError::new(cause))
+                )],
+                progress: Default::default(),
+            })),
+            ..TestRegionQueryHandler::new([(region_id, RecordBatch::new_empty(batch.schema))])
+        };
+        // A second poll of the successful stream would reveal a plan and block.
+        let progress = &mut handler.responses.get_mut(&region_id).unwrap().progress;
+        progress.tail = Some(remote_metrics("UnreadExec", 0));
+        progress.pending = true;
+        let handler = Arc::new(handler);
+        let scan = merge_scan_exec_with_handler(
+            vec![region_id],
+            expected_int64_schema(),
+            handler.clone(),
+            1,
+        )
+        .with_route_layout(layout);
+        scan.query_ctx.set_explain_verbose(true);
+        let ctx = task_context_with_engine_state(state, scan.query_ctx.clone());
+        let mut stream = scan.execute(0, ctx).unwrap();
+        let batch = time::timeout(Duration::from_secs(3), stream.next())
+            .await
+            .expect("a zero-row batch must be yielded without waiting for metrics")
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch.num_rows(), 0);
+        drop(stream);
+
+        let routing = handler.routing.as_ref().unwrap();
+        assert_eq!(*routing.targets.lock().unwrap(), [1, 2]);
+        // The new leader must receive the same pre-batch metrics capability.
+        for request in handler.requests.lock().unwrap().iter() {
+            let header = request.header.as_ref().unwrap();
+            let ctx = header.query_context.as_ref().unwrap();
+            assert_eq!(
+                ctx.extensions[SUPPORT_FLIGHT_METRICS_BEFORE_BATCH_EXTENSION_KEY],
+                scan.query_ctx.remote_query_id().unwrap()
+            );
+        }
+        assert!(matches!(
+            scan.analyze_regions(true).as_slice(),
+            [RemotePlan::Unavailable(id)] if *id == region_id
+        ));
+        assert!(scan.sub_stage_metrics().is_empty());
+    }
+
+    #[tokio::test]
+    async fn stale_target_retries_once_only_before_the_first_batch() {
+        let region_id = RegionId::new(1024, 1);
+        let routes = vec![route_partition(1024, 1, None)];
+        let layout = RouteLayout::new(1024, 1024, &routes);
+        let (state, _, _) = route_query_engine_state(1024, routes).await;
+        for (emit_first, hint, attempts) in [
+            (false, RetryHint::RetryAfterRouteRefresh, 2),
+            (true, RetryHint::RetryAfterRouteRefresh, 1),
+            (false, RetryHint::NonRetryable, 1),
+        ] {
+            let schema = int64_schema(&["a", "b"]);
+            let mut batches = Vec::new();
+            if emit_first {
+                batches.push(Ok(record_batch(
+                    schema.clone(),
+                    vec![
+                        Arc::new(Int64Vector::from_slice([11])) as _,
+                        Arc::new(Int64Vector::from_slice([12])) as _,
+                    ],
+                )));
+            }
+            let cause = MockError::new(StatusCode::RegionNotReady).with_retry_hint(hint);
+            batches.push(Err(
+                common_recordbatch::error::ExternalSnafu.into_error(BoxedError::new(cause))
+            ));
+            let handler = Arc::new(TestRegionQueryHandler::with_responses([(
+                region_id, schema, batches,
+            )]));
+            let exec = merge_scan_exec_with_handler(
+                vec![region_id],
+                expected_int64_schema(),
+                handler.clone(),
+                1,
+            )
+            .with_route_layout(layout.clone());
+            let ctx = task_context_with_engine_state(state.clone(), QueryContext::arc());
+            let mut stream = exec.execute(0, ctx).unwrap();
+            if emit_first {
+                assert_int64_batch(&stream.next().await.unwrap().unwrap(), (11, 12));
+            }
+            assert!(stream.next().await.unwrap().is_err());
+            assert_eq!(handler.requests.lock().unwrap().len(), attempts);
+        }
+    }
+
     #[tokio::test]
     async fn repartitioned_merge_scan_later_stream_error_preserves_status_code() {
         let region_id = RegionId::new(1024, 1);
@@ -3578,24 +3873,40 @@ mod tests {
 
     #[tokio::test]
     async fn frozen_target_is_reused_for_do_get_update_and_unregister() {
+        check_filter_targets(false).await;
+    }
+
+    #[tokio::test]
+    async fn stale_stream_retires_only_the_old_filter_target() {
+        tokio::time::timeout(Duration::from_secs(10), check_filter_targets(true))
+            .await
+            .unwrap();
+    }
+
+    async fn check_filter_targets(retry: bool) {
         let (first_update_entered_tx, first_update_entered_rx) = oneshot::channel();
         let (release_first_update_tx, release_first_update_rx) = oneshot::channel();
         let (second_update_entered_tx, second_update_entered_rx) = oneshot::channel();
         let (release_second_update_tx, release_second_update_rx) = oneshot::channel();
         let (unregister_tx, unregister_rx) = oneshot::channel();
-        let handler = Arc::new(RoutingRegionQueryHandler::new(
+        let mut handler = RoutingRegionQueryHandler::new(
             first_update_entered_tx,
             release_first_update_rx,
             second_update_entered_tx,
             release_second_update_rx,
             unregister_tx,
-        ));
+        );
+        handler.fail_first_stream = retry;
+        let handler = Arc::new(handler);
         let query_ctx = QueryContext::arc();
-        let state = query_engine_state(handler.clone());
+        let routes = vec![route_partition(1024, 1, None)];
+        let layout = RouteLayout::new(1024, 1024, &routes);
+        let (state, _, _) = route_query_engine_state(1024, routes).await;
         let lease = state
             .acquire_remote_dyn_filter_registry_lease(&query_ctx)
             .unwrap();
-        let exec = remote_dyn_filter_test_exec(handler.clone(), query_ctx.clone());
+        let exec = remote_dyn_filter_test_exec(handler.clone(), query_ctx.clone())
+            .with_route_layout(layout);
         let dyn_filter = install_remote_dyn_filter(&exec);
 
         let stream = exec
@@ -3606,13 +3917,25 @@ mod tests {
             stream.next().await
         });
         handler.do_get_entered.notified().await;
-        assert_eq!(handler.do_get_targets(), vec![1]);
+        let targets = if retry { vec![1, 2] } else { vec![1] };
+        assert_eq!(handler.do_get_targets(), targets);
 
+        let active = if retry { 2 } else { 1 };
+        let entries = lease.registry().entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].subscribers(),
+            vec![Subscriber::new(RegionId::new(1024, 1), test_target(active))]
+        );
         first_update_entered_rx.await.unwrap();
         dyn_filter.update(physical_lit(false) as _).unwrap();
         release_first_update_tx.send(()).unwrap();
         second_update_entered_rx.await.unwrap();
-        assert_eq!(handler.update_targets(), vec![1, 1]);
+        // An update already in flight when the first stream failed may finish.
+        let updates = handler.update_targets();
+        assert_eq!(updates.len(), 2);
+        assert_eq!(updates[1], active);
+        assert!(targets.contains(&updates[0]));
 
         poll.abort();
         assert!(poll.await.unwrap_err().is_cancelled());
@@ -3620,7 +3943,9 @@ mod tests {
         drop(dyn_filter);
         release_second_update_tx.send(()).unwrap();
         unregister_rx.await.unwrap();
-        assert_eq!(handler.unregister_targets(), vec![1]);
+        let mut unregistered = handler.unregister_targets();
+        unregistered.sort_unstable();
+        assert_eq!(unregistered, targets);
         drop(lease);
     }
 
@@ -3682,8 +4007,16 @@ mod tests {
         progress: TestProgress,
     }
 
+    struct TestRouting {
+        manager: PartitionRuleManagerRef,
+        missing_peer: u64,
+        targets: Mutex<Vec<u64>>,
+    }
+
     #[derive(Default)]
     struct TestRegionQueryHandler {
+        first_stream: Mutex<Option<TestRecordBatchStream>>,
+        routing: Option<TestRouting>,
         responses: HashMap<RegionId, TestRegionResponse>,
         do_get_delay: Duration,
         requests: Mutex<Vec<common_query::request::QueryRequest>>,
@@ -3971,6 +4304,7 @@ mod tests {
     }
 
     struct RoutingRegionQueryHandler {
+        fail_first_stream: bool,
         route: Mutex<crate::region_query::RegionQueryTarget>,
         do_get_entered: Notify,
         do_get_targets: Mutex<Vec<u64>>,
@@ -3993,6 +4327,7 @@ mod tests {
             unregister_tx: oneshot::Sender<()>,
         ) -> Self {
             Self {
+                fail_first_stream: false,
                 route: Mutex::new(test_target(1)),
                 do_get_entered: Notify::new(),
                 do_get_targets: Mutex::new(Vec::new()),
@@ -4039,6 +4374,17 @@ mod tests {
             request: common_query::request::QueryRequest,
         ) -> crate::error::Result<common_recordbatch::SendableRecordBatchStream> {
             self.do_get_targets.lock().unwrap().push(target.peer().id);
+            if self.fail_first_stream && target.peer().id == 1 {
+                let cause = MockError::new(StatusCode::RegionNotReady)
+                    .with_retry_hint(RetryHint::RetryAfterRouteRefresh);
+                return Ok(Box::pin(TestRecordBatchStream {
+                    schema: empty_record_batch_stream(&request).schema(),
+                    batches: vec![Err(
+                        common_recordbatch::error::ExternalSnafu.into_error(BoxedError::new(cause))
+                    )],
+                    progress: Default::default(),
+                }));
+            }
             self.do_get_entered.notify_one();
             Ok(pending_record_batch_stream(&request))
         }
@@ -4084,7 +4430,9 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(target.peer().id);
-            if let Some(tx) = self.unregister_tx.lock().unwrap().take() {
+            if self.unregister_targets().len() == self.do_get_targets().len()
+                && let Some(tx) = self.unregister_tx.lock().unwrap().take()
+            {
                 let _ = tx.send(());
             }
             Ok(())
@@ -4154,23 +4502,43 @@ mod tests {
 
     #[async_trait]
     impl RegionQueryHandler for TestRegionQueryHandler {
+        fn should_retry_stream(&self, preference: ReadPreference, error: &dyn ErrorExt) -> bool {
+            assert_ne!(preference, ReadPreference::Leader);
+            error.retry_hint() == RetryHint::Retryable
+        }
+
         async fn select_target(
             &self,
             _read_preference: ReadPreference,
-            _region_id: RegionId,
+            region_id: RegionId,
         ) -> crate::error::Result<crate::region_query::RegionQueryTarget> {
+            if let Some(routing) = &self.routing {
+                let peer = routing.manager.find_region_leader(region_id).await.unwrap();
+                return Ok(crate::region_query::RegionQueryTarget::new(peer));
+            }
             Ok(test_target(1))
         }
 
         async fn do_get(
             &self,
-            _target: &crate::region_query::RegionQueryTarget,
+            target: &crate::region_query::RegionQueryTarget,
             request: common_query::request::QueryRequest,
         ) -> crate::error::Result<common_recordbatch::SendableRecordBatchStream> {
+            if let Some(routing) = &self.routing {
+                routing.targets.lock().unwrap().push(target.peer().id);
+                if target.peer().id == routing.missing_peer {
+                    let cause = MockError::new(StatusCode::RegionNotFound)
+                        .with_retry_hint(RetryHint::RetryAfterRouteRefresh);
+                    return Err(crate::error::RegionQuerySnafu.into_error(BoxedError::new(cause)));
+                }
+            }
             if !self.do_get_delay.is_zero() {
                 tokio::time::sleep(self.do_get_delay).await;
             }
             self.requests.lock().unwrap().push(request.clone());
+            if let Some(stream) = self.first_stream.lock().unwrap().take() {
+                return Ok(Box::pin(stream));
+            }
             let response = self
                 .responses
                 .get(&request.region_id)
@@ -4184,10 +4552,10 @@ mod tests {
                     .map(|batch| match batch {
                         Ok(batch) => Ok(batch.clone()),
                         Err(error) => Err(common_recordbatch::error::ExternalSnafu.into_error(
-                            BoxedError::new(PlainError::new(
-                                error.to_string(),
-                                error.status_code(),
-                            )),
+                            BoxedError::new(
+                                MockError::new(error.status_code())
+                                    .with_retry_hint(error.retry_hint()),
+                            ),
                         )),
                     })
                     .collect(),
@@ -4425,6 +4793,7 @@ mod tests {
                 );
                 if status == "unavailable" {
                     assert!(!right.contains("output_rows"));
+                    assert!(!right.contains("estimated_rows"));
                     assert!(
                         scan.sub_stage_metrics()
                             .iter()
@@ -4432,9 +4801,11 @@ mod tests {
                     );
                 } else {
                     assert!(right.contains("SnapshotExec") && right.contains("output_rows: 2"));
+                    assert!(right.contains("estimated_rows: Absent"), "{right}");
                 }
             } else {
                 assert!(right.contains("FinalExec") && right.contains("output_rows: 2"));
+                assert!(right.contains("estimated_rows: Absent"), "{right}");
                 assert!(!local.contains("metrics_status"));
                 assert!(!right.contains("SnapshotExec"));
             }
@@ -4514,15 +4885,16 @@ mod tests {
     #[tokio::test]
     async fn verbose_merge_scan_json_only_emits_real_plans() {
         use arrow::array::{StringArray, UInt32Array};
+        use common_recordbatch::adapter::EstimatedRows;
         use datafusion::physical_plan::collect;
+        use serde_json::json;
         use sqlparser::ast::AnalyzeFormat;
 
         use crate::analyze::DistAnalyzeExec;
 
-        for (metrics, status) in [
-            (None, "unavailable"),
-            (Some(remote_metrics("RightExec", 2)), "partial"),
-        ] {
+        let mut partial = remote_metrics("RightExec", 2);
+        partial.plan_metrics[0].estimated_rows = Some(EstimatedRows::Inexact(6));
+        for (metrics, status) in [(None, "unavailable"), (Some(partial), "partial")] {
             let (scan, _) = analyze_scan(
                 TestProgress {
                     metrics,
@@ -4558,12 +4930,24 @@ mod tests {
             let stages = terminal.as_array().unwrap();
             assert_eq!(stages.len(), if status == "partial" { 3 } else { 2 });
             assert_eq!(stages.len() + 1, output.num_rows());
+            let periodic = crate::analyze_plan_metrics_to_json_value(&plan, false).unwrap();
+            assert_eq!(periodic.as_array().unwrap().len(), stages.len());
+            for stage in periodic.as_array().unwrap() {
+                assert!(stage["plan"].get("estimated_rows").is_none());
+                assert!(stage["plan"].get("metrics_status").is_none());
+            }
             for (i, stage) in stages.iter().enumerate() {
+                assert!(plans.value(i).starts_with(r#"{"name":"#));
                 let tree: serde_json::Value = serde_json::from_str(plans.value(i)).unwrap();
                 assert_eq!(stage["node"], nodes.value(i));
                 assert!(tree["name"].is_string() && tree["children"].is_array());
                 assert!(tree["output_rows"].is_u64() && tree["elapsed_compute"].is_u64());
                 if i == 0 {
+                    assert_eq!(
+                        tree["estimated_rows"],
+                        json!({"rows": 4, "precision": "inexact"})
+                    );
+                    assert_eq!(stage["plan"]["estimated_rows"], tree["estimated_rows"]);
                     let merge = &tree["children"][0]["children"][0];
                     let param = merge["param"].as_str().unwrap();
                     assert_eq!(stage["plan"]["children"][0]["children"][0]["param"], param);
@@ -4575,6 +4959,19 @@ mod tests {
                     assert!(region.get("total_cost").is_none());
                 } else {
                     assert_eq!(stage["plan"], tree);
+                    if i == 1 {
+                        assert_eq!(
+                            tree["estimated_rows"],
+                            json!({"rows": null, "precision": "absent"})
+                        );
+                    } else {
+                        assert_eq!(tree["metrics_status"], "partial");
+                        assert_eq!(tree["region_id"], scan.regions()[1].to_string());
+                        assert_eq!(
+                            tree["estimated_rows"],
+                            json!({"rows": 6, "precision": "inexact"})
+                        );
+                    }
                 }
             }
         }
@@ -6310,6 +6707,7 @@ mod tests {
                 level: 0,
                 metrics: vec![("output_bytes".to_string(), 42)],
                 native: None,
+                estimated_rows: None,
             }],
             ..Default::default()
         };
@@ -6326,6 +6724,7 @@ mod tests {
                 level: 0,
                 metrics: vec![("output_bytes".to_string(), 42)],
                 native: None,
+                estimated_rows: None,
             }],
             ..Default::default()
         };
@@ -6343,6 +6742,7 @@ mod tests {
                     level: 0,
                     metrics: vec![("output_bytes".to_string(), 42)],
                     native: None,
+                    estimated_rows: None,
                 },
                 PlanMetrics {
                     plan: "RegionScanExec: region=2".to_string(),
@@ -6350,6 +6750,7 @@ mod tests {
                     level: 0,
                     metrics: vec![("output_bytes".to_string(), 18)],
                     native: None,
+                    estimated_rows: None,
                 },
             ],
             ..Default::default()
@@ -6398,6 +6799,7 @@ mod tests {
                 level: 0,
                 metrics: vec![("output_bytes".to_string(), 24)],
                 native: None,
+                estimated_rows: None,
             }],
             ..Default::default()
         };
@@ -6468,6 +6870,7 @@ mod tests {
                 level: 0,
                 metrics: vec![("output_bytes".to_string(), 24)],
                 native: None,
+                estimated_rows: None,
             }],
             ..Default::default()
         };
@@ -6507,5 +6910,174 @@ mod tests {
         let _ = REGION_QUERY_SCANNED_BYTES.remove_label_values(&logical_labels);
         let _ = REGION_QUERY_CPU_TIME.remove_label_values(&physical_labels);
         let _ = REGION_QUERY_SCANNED_BYTES.remove_label_values(&physical_labels);
+    }
+
+    fn join_test_scan() -> LogicalPlan {
+        use datafusion::datasource::DefaultTableSource;
+        use datafusion::datasource::empty::EmptyTable;
+
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("host", ArrowDataType::Utf8, false),
+            Field::new("val", ArrowDataType::Int64, false),
+        ]));
+        let source = Arc::new(DefaultTableSource::new(Arc::new(EmptyTable::new(schema))));
+        LogicalPlanBuilder::scan("t", source, None)
+            .unwrap()
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn test_merge_scan_join_bounds_are_separate_from_statistics() {
+        use datafusion::functions_aggregate::expr_fn::count;
+        use store_api::region_engine::RegionScanBounds;
+
+        let base_scan = join_test_scan();
+        let regions = vec![
+            RegionId::new(1024, 1),
+            RegionId::new(1024, 2),
+            RegionId::new(1024, 3),
+        ];
+
+        // Only the ordering rule can see scan bounds.
+        let exec_bounded = merge_scan_exec_with_plan(regions.clone(), base_scan.clone(), 4)
+            .with_resolved_scan_bounds(Some(RegionScanBounds {
+                max_rows: 120,
+                scan_cost_bytes: 9_600,
+            }));
+        let stats = merge_scan_statistics(&exec_bounded);
+        assert_eq!(exec_bounded.join_row_bound(), Some(120));
+        assert_eq!(stats.num_rows, Precision::Absent);
+        assert_eq!(stats.total_byte_size, Precision::Absent);
+
+        // 2. With `LIMIT 20` across 3 regions (structural bound = 60), `join_row_bound()`
+        // tightens `120` to `min(120, 60) == 60`. When bounds are missing (`None`), the
+        // statistics keep `Inexact(60)` while `join_row_bound()` returns `None`.
+        let limited_scan = LogicalPlanBuilder::from(base_scan.clone())
+            .limit(0, Some(20))
+            .unwrap()
+            .build()
+            .unwrap();
+        let exec_limited_with_bounds =
+            merge_scan_exec_with_plan(regions.clone(), limited_scan.clone(), 4)
+                .with_resolved_scan_bounds(Some(RegionScanBounds {
+                    max_rows: 120,
+                    scan_cost_bytes: 9_600,
+                }));
+        assert_eq!(
+            merge_scan_statistics(&exec_limited_with_bounds).num_rows,
+            Precision::Inexact(60)
+        );
+        assert_eq!(exec_limited_with_bounds.join_row_bound(), Some(60));
+        let exec_limited_missing = merge_scan_exec_with_plan(regions.clone(), limited_scan, 4);
+        assert_eq!(
+            merge_scan_statistics(&exec_limited_missing).num_rows,
+            Precision::Inexact(60)
+        );
+
+        assert_eq!(exec_limited_missing.join_row_bound(), None);
+
+        // 3. Empty-input scalar `COUNT(*)` fails `remote_plan_preserves_scan_upper_bound` and
+        // preserves `Inexact(regions.len())` (3), never `Inexact(0)`.
+        let scalar_count = LogicalPlanBuilder::from(base_scan.clone())
+            .aggregate(Vec::<Expr>::new(), vec![count(lit(1))])
+            .unwrap()
+            .build()
+            .unwrap();
+        let exec_scalar_count = merge_scan_exec_with_plan(regions.clone(), scalar_count, 4)
+            .with_resolved_scan_bounds(Some(RegionScanBounds {
+                max_rows: 0,
+                scan_cost_bytes: 0,
+            }));
+        assert_eq!(
+            merge_scan_statistics(&exec_scalar_count).num_rows,
+            Precision::Inexact(3)
+        );
+
+        assert_eq!(exec_scalar_count.join_row_bound(), None);
+    }
+
+    #[test]
+    fn test_join_selection_skips_local_residual_filter() {
+        use datafusion::physical_optimizer::PhysicalOptimizerRule;
+        use datafusion::physical_optimizer::join_selection::JoinSelection;
+        use datafusion::physical_plan::filter::FilterExec;
+        use datafusion::physical_plan::joins::{HashJoinExec, JoinOn, PartitionMode};
+        use datafusion_common::JoinType;
+        use datafusion_physical_expr::expressions::{Column, LikeExpr, Literal};
+        use store_api::region_engine::RegionScanBounds;
+
+        use crate::optimizer::reorder_partitioned_join::ReorderPartitionedJoin;
+
+        let base_scan = join_test_scan();
+        let regions = vec![RegionId::new(1024, 1), RegionId::new(1024, 2)];
+        let left_merge = Arc::new(
+            merge_scan_exec_with_plan(regions.clone(), base_scan.clone(), 4)
+                .with_resolved_scan_bounds(Some(RegionScanBounds {
+                    max_rows: 500_000,
+                    scan_cost_bytes: 4_000_000,
+                })),
+        );
+        assert_eq!(
+            merge_scan_statistics(&left_merge).num_rows,
+            Precision::Absent
+        );
+
+        // Leaking the bound would let FilterExec scale it to 100,000 and
+        // select CollectLeft. Looking through this filter would also swap
+        // the raw 500,000-row side with the 200,000-row side.
+        let pred: Arc<dyn datafusion_physical_expr::PhysicalExpr> = Arc::new(LikeExpr::new(
+            false,
+            false,
+            Arc::new(Column::new("host", 0)),
+            Arc::new(Literal::new(datafusion_common::ScalarValue::Utf8(Some(
+                "a%".to_string(),
+            )))),
+        ));
+        let filtered_left: Arc<dyn ExecutionPlan> =
+            Arc::new(FilterExec::try_new(pred, left_merge).unwrap());
+        let filter_stats = StatisticsContext::new()
+            .compute(filtered_left.as_ref(), &StatisticsArgs::new())
+            .unwrap();
+        assert_eq!(filter_stats.num_rows, Precision::Absent);
+
+        let right_merge: Arc<dyn ExecutionPlan> = Arc::new(
+            merge_scan_exec_with_plan(regions, base_scan, 4).with_resolved_scan_bounds(Some(
+                RegionScanBounds {
+                    max_rows: 200_000,
+                    scan_cost_bytes: 16_000_000,
+                },
+            )),
+        );
+        let on: JoinOn = vec![(
+            Arc::new(Column::new("host", 0)),
+            Arc::new(Column::new("host", 0)),
+        )];
+        let initial_join: Arc<dyn ExecutionPlan> = Arc::new(
+            HashJoinExec::try_new(
+                filtered_left,
+                right_merge,
+                on,
+                None,
+                &JoinType::Inner,
+                None,
+                PartitionMode::Auto,
+                datafusion_common::NullEquality::NullEqualsNothing,
+                false,
+            )
+            .unwrap(),
+        );
+        let mut cfg = datafusion::config::ConfigOptions::default();
+        cfg.execution.target_partitions = 4;
+        cfg.extensions
+            .insert(crate::dist_plan::JoinScanBoundsOptions {
+                enabled: true,
+                ..Default::default()
+            });
+        let optimized = JoinSelection::new().optimize(initial_join, &cfg).unwrap();
+        let optimized = ReorderPartitionedJoin.optimize(optimized, &cfg).unwrap();
+        let join = optimized.downcast_ref::<HashJoinExec>().unwrap();
+        assert_eq!(*join.partition_mode(), PartitionMode::Partitioned);
+        assert!(join.left().is::<FilterExec>());
     }
 }

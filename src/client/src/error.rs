@@ -15,7 +15,7 @@
 use std::any::Any;
 
 use common_error::define_from_tonic_status;
-use common_error::ext::{BoxedError, ErrorExt, RetryHint};
+use common_error::ext::{BoxedError, ErrorExt, RetryHint, SubmissionDisposition};
 use common_error::status_code::StatusCode;
 use common_macro::stack_trace_debug;
 use snafu::{Location, OptionExt, Snafu, location};
@@ -85,6 +85,12 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("Missing region request body"))]
+    MissingRegionRequestBody {
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Failed to create gRPC channel, peer address: {}", addr))]
     CreateChannel {
         addr: String,
@@ -104,6 +110,8 @@ pub enum Error {
     RegionServer {
         addr: String,
         code: Code,
+        /// Submission disposition for this RPC attempt, determined before status normalization.
+        submission_disposition: SubmissionDisposition,
         source: BoxedError,
         #[snafu(implicit)]
         location: Location,
@@ -189,7 +197,9 @@ impl ErrorExt for Error {
             | Error::ConvertFlightData { source, .. }
             | Error::CreateTlsChannel { source, .. } => source.status_code(),
             Error::IllegalGrpcClientState { .. } => StatusCode::Unexpected,
-            Error::InvalidTonicMetadataValue { .. } => StatusCode::InvalidArguments,
+            Error::InvalidTonicMetadataValue { .. } | Error::MissingRegionRequestBody { .. } => {
+                StatusCode::InvalidArguments
+            }
             Error::ConvertSchema { source, .. } => source.status_code(),
             Error::External { source, .. } => source.status_code(),
         }
@@ -226,6 +236,17 @@ impl ErrorExt for Error {
             | Error::CreateTlsChannel { source, .. } => source.retry_hint(),
             Error::ConvertSchema { source, .. } => source.retry_hint(),
             _ => RetryHint::NonRetryable,
+        }
+    }
+
+    fn submission_disposition(&self) -> SubmissionDisposition {
+        match self {
+            Error::RegionServer {
+                submission_disposition,
+                ..
+            } => *submission_disposition,
+            Error::External { source, .. } => source.submission_disposition(),
+            _ => SubmissionDisposition::PotentiallySubmitted,
         }
     }
 }

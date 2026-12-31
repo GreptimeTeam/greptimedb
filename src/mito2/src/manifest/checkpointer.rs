@@ -15,7 +15,7 @@
 use std::fmt::Debug;
 use std::io::{self, Write};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use common_runtime::JoinHandle;
 use common_telemetry::{error, info, warn};
@@ -59,6 +59,9 @@ struct Inner {
     region_id: RegionId,
     manifest_store: ManifestObjectStore,
     last_checkpoint_version: AtomicU64,
+    /// While it is set, no checkpoint begins its publication. One that was being scheduled when it
+    /// was set may still be prepared.
+    paused: Arc<AtomicBool>,
     #[cfg(test)]
     before_publish: Arc<Gate>,
 }
@@ -120,7 +123,8 @@ impl Inner {
         self.before_publish.pass().await;
         // Recovery can find the checkpoint object by LIST even before `_last_checkpoint`
         // is written. From the first write through delta cleanup, staging must wait.
-        if !state.mark_commit_started() {
+        // Reads the pause last, so that it also stops a checkpoint registered while it was set.
+        if !state.mark_commit_started() || self.paused.load(Ordering::Acquire) {
             return;
         }
         if let Err(e) = storage.publish_checkpoint(checkpoint).await {
@@ -184,6 +188,7 @@ impl Checkpointer {
                 region_id,
                 manifest_store,
                 last_checkpoint_version: AtomicU64::new(last_checkpoint_version),
+                paused: Arc::default(),
                 #[cfg(test)]
                 before_publish: Arc::default(),
             }),
@@ -191,6 +196,11 @@ impl Checkpointer {
             #[cfg(test)]
             pending_checkpoint_wait_started: Arc::new(Notify::new()),
         }
+    }
+
+    /// Returns the flag that pauses checkpoints, for its owner to set.
+    pub(crate) fn paused(&self) -> Arc<AtomicBool> {
+        self.inner.paused.clone()
     }
 
     pub(crate) fn last_checkpoint_version(&self) -> ManifestVersion {
@@ -228,7 +238,9 @@ impl Checkpointer {
         // This keeps the handle as the single source of truth for task state.
         self.wait_for_pending_checkpoint().await;
 
-        if self.manifest_options.checkpoint_distance == 0 {
+        if self.manifest_options.checkpoint_distance == 0
+            || self.inner.paused.load(Ordering::Acquire)
+        {
             return;
         }
 

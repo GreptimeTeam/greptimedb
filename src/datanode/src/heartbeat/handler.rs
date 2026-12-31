@@ -17,11 +17,12 @@ use common_meta::error::{InvalidHeartbeatResponseSnafu, Result as MetaResult};
 use common_meta::heartbeat::handler::{
     HandleControl, HeartbeatResponseHandler, HeartbeatResponseHandlerContext,
 };
-use common_meta::instruction::{Instruction, InstructionReply};
+use common_meta::instruction::{Instruction, InstructionError, InstructionReply};
 use common_meta::kv_backend::KvBackendRef;
-use common_telemetry::error;
 use common_telemetry::tracing_context::FutureExt;
+use common_telemetry::{error, warn};
 use snafu::OptionExt;
+use store_api::storage::RegionId;
 use strum::AsRefStr;
 
 mod apply_staging_manifest;
@@ -86,6 +87,30 @@ pub struct HandlerContext {
 }
 
 impl HandlerContext {
+    /// Builds a negative reply only when the target is missing or cannot accept
+    /// a leader instruction. Each instruction retains its own error text.
+    fn check_region_leader<R>(
+        &self,
+        region_id: RegionId,
+        not_leader: &'static str,
+        reply: impl FnOnce(bool, Option<InstructionError>) -> R,
+    ) -> Result<(), R> {
+        match self.region_server.is_region_leader(region_id) {
+            Some(true) => Ok(()),
+            Some(false) => {
+                warn!("Region {region_id}: {not_leader}");
+                Err(reply(
+                    true,
+                    Some(InstructionError::legacy_internal_retryable(not_leader)),
+                ))
+            }
+            None => {
+                warn!("Region: {} is not found", region_id);
+                Err(reply(false, None))
+            }
+        }
+    }
+
     #[cfg(test)]
     pub fn new_for_test(region_server: RegionServer, kv_backend: KvBackendRef) -> Self {
         Self {
@@ -233,7 +258,11 @@ macro_rules! dispatch_instr {
                         (
                             InstructionHandlers::$handler_variant(handler),
                             Instruction::$instr_variant(instr),
-                        ) => Box::pin(handler.handle(ctx, instr)).await,
+                        ) => {
+                            let fut: futures::future::BoxFuture<'_, Option<InstructionReply>> =
+                                Box::pin(handler.handle(ctx, instr));
+                            fut.await
+                        }
                     )*
                     // Safety: must be used in pairs with `build_handler`.
                     _ => unreachable!(),

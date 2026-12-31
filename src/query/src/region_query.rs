@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use api::v1::region::{RemoteDynFilterUnregister, RemoteDynFilterUpdate};
 use async_trait::async_trait;
+use common_error::ext::ErrorExt;
 use common_meta::node_manager::NodeManagerRef;
 use common_meta::peer::Peer;
 use common_query::request::{BatchScanBoundsRequest, BatchScanBoundsResponse, QueryRequest};
@@ -83,6 +84,12 @@ pub type RegionQueryHandlerFactoryRef = Arc<dyn RegionQueryHandlerFactory>;
 
 #[async_trait]
 pub trait RegionQueryHandler: Send + Sync {
+    /// Whether to reopen the region stream without refreshing the route.
+    /// Called only on failure before the first batch, at most once per region.
+    fn should_retry_stream(&self, _read_preference: ReadPreference, _error: &dyn ErrorExt) -> bool {
+        false
+    }
+
     async fn select_target(
         &self,
         read_preference: ReadPreference,

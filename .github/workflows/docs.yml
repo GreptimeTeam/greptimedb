@@ -61,8 +61,38 @@ jobs:
           persist-credentials: false
       - uses: korandoru/hawkeye@v5
 
+  # A PR that also changes code gets these checks from the real jobs. Reporting
+  # them here too could satisfy a required check before its real job starts.
+  docs-only:
+    if: ${{ github.event_name == 'pull_request' && (github.event.pull_request.draft == false || github.run_attempt > 1) }}
+    name: Detect docs-only changes
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    outputs:
+      result: ${{ steps.detect.outputs.result }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          # The merge base can be far back; file names do not need blobs.
+          fetch-depth: 0
+          filter: blob:none
+      # Diff from the merge base, as `paths` filters do. HEAD is the merge commit
+      # of this event; the API would list the files of the latest push instead.
+      - id: detect
+        # Keep the pattern in sync with `paths` above and `paths-ignore` in
+        # rust.yml and integration.yml.
+        run: |
+          files="$(git -c core.quotePath=false diff --name-only --no-renames HEAD^1...HEAD^2)"
+          if grep -qvE '^(docs|config|docker|grafana)/|\.md$|^(\.dockerignore|\.gitignore|Makefile)$' <<<"${files}"; then
+            echo "result=false" >>"${GITHUB_OUTPUT}"
+          else
+            echo "result=true" >>"${GITHUB_OUTPUT}"
+          fi
+
   required-checks:
-    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false || github.run_attempt > 1 }}
+    needs: [docs-only]
+    if: ${{ !cancelled() && github.event_name != 'merge_group' && (github.event_name != 'pull_request' || needs['docs-only'].outputs.result == 'true') }}
     name: ${{ matrix.check }}
     runs-on: ubuntu-slim
     strategy:
@@ -86,3 +116,22 @@ jobs:
           - Build GreptimeDB binaries (ubuntu-latest)
     steps:
       - run: 'echo "No action required"'
+
+  # Integration CI does not run in the merge queue, so report its required
+  # checks here; otherwise the queue waits for them until it times out. Do not
+  # list checks from Rust CI: a placeholder could pass before the real job does.
+  merge-queue-placeholders:
+    if: ${{ github.event_name == 'merge_group' }}
+    name: ${{ matrix.check }}
+    runs-on: ubuntu-slim
+    strategy:
+      matrix:
+        check:
+          - Sqlness Test (Basic)
+          - Sqlness Test (Remote WAL)
+          - Sqlness Test (Flat format)
+          - Compatibility Test (recent releases)
+          - GitHub Script Tests (Integration CI)
+          - Build GreptimeDB binaries (ubuntu-latest)
+    steps:
+      - run: 'echo "Ran on the pull request"'

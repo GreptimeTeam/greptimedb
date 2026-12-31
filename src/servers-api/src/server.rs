@@ -17,10 +17,11 @@ use std::collections::HashMap;
 use std::fmt::{Debug, Formatter};
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use common_runtime::Runtime;
-use common_telemetry::{error, info};
+use common_telemetry::{error, info, warn};
 use futures::future::{AbortHandle, AbortRegistration, Abortable, try_join_all};
 use snafu::{ResultExt, ensure};
 use strum::Display;
@@ -31,6 +32,25 @@ use tokio_stream::wrappers::TcpListenerStream;
 use crate::error::{self, Result};
 
 pub type AbortableStream = Abortable<TcpListenerStream>;
+
+/// How long a server's shutdown waits for its in-flight requests. A draining
+/// datanode refuses new requests while its regions stay open, and the frontend's
+/// default write retries back off for about 10.5s in total, so a long query must not
+/// hold the restart for most of that. Client-held streams, such as gRPC streaming
+/// inserts or Flight `DoPut`, do not end on their own either.
+const SERVER_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Waits for a serving task that has been signalled to shut down gracefully, so
+/// the requests it is still handling finish before the regions behind them close.
+pub async fn drain_serve_task(name: &str, task: JoinHandle<()>) {
+    match tokio::time::timeout(SERVER_DRAIN_TIMEOUT, task).await {
+        Ok(Ok(())) => info!("{name} server finished its in-flight requests"),
+        Ok(Err(e)) => error!("{name} server task failed during shutdown: {e:?}"),
+        Err(_) => warn!(
+            "{name} server did not finish its in-flight requests within {SERVER_DRAIN_TIMEOUT:?}"
+        ),
+    }
+}
 
 pub type ServerHandler = (Box<dyn Server>, SocketAddr);
 

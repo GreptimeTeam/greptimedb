@@ -153,16 +153,20 @@ impl ErrorExt for Error {
     fn status_code(&self) -> StatusCode {
         match self {
             Error::IllegalGrpcClientState { .. }
-            | Error::NoLeader { .. }
-            | Error::AskLeaderTimeout { .. }
             | Error::NotStarted { .. }
             | Error::MissingQueryContext { .. }
-            | Error::SendHeartbeat { .. }
+            | Error::SendHeartbeat { .. } => StatusCode::IllegalState,
+
+            Error::AskLeaderTimeout { .. } | Error::HeartbeatHandshakeTimeout { .. } => {
+                StatusCode::DeadlineExceeded
+            }
+            Error::CreateChannel { source, .. } => source.status_code(),
+            Error::ConvertMetaConfig { .. } => StatusCode::Internal,
+
+            // No reachable leader, or the leader closed the stream before the handshake.
+            Error::NoLeader { .. }
             | Error::CreateHeartbeatStream { .. }
-            | Error::HeartbeatHandshakeTimeout { .. }
-            | Error::CreateChannel { .. }
-            | Error::RetryTimesExceeded { .. }
-            | Error::ConvertMetaConfig { .. } => StatusCode::Internal,
+            | Error::RetryTimesExceeded { .. } => StatusCode::StorageUnavailable,
 
             Error::ReadOnlyKvBackend { .. } => StatusCode::Unsupported,
 
@@ -178,7 +182,9 @@ impl ErrorExt for Error {
     fn retry_hint(&self) -> RetryHint {
         match self {
             Error::MetaServer { retry_hint, .. } => *retry_hint,
-            Error::HeartbeatHandshakeTimeout { .. } => RetryHint::Retryable,
+            Error::HeartbeatHandshakeTimeout { .. } | Error::RetryTimesExceeded { .. } => {
+                RetryHint::Retryable
+            }
             Error::InvalidResponseHeader { source, .. }
             | Error::ConvertMetaRequest { source, .. }
             | Error::ConvertMetaResponse { source, .. }
@@ -211,6 +217,41 @@ mod tests {
     use tonic::metadata::MetadataMap;
 
     use super::*;
+
+    #[tokio::test]
+    async fn test_client_failures_preserve_retry_policy() {
+        use std::time::Duration;
+
+        use snafu::ResultExt;
+
+        let timeout = tokio::time::timeout(Duration::ZERO, std::future::pending::<()>())
+            .await
+            .context(AskLeaderTimeoutSnafu)
+            .unwrap_err();
+        assert_eq!(timeout.status_code(), StatusCode::DeadlineExceeded);
+        assert_eq!(timeout.retry_hint(), RetryHint::NonRetryable);
+
+        for error in [
+            IllegalGrpcClientStateSnafu {
+                err_msg: "not started",
+            }
+            .build(),
+            NotStartedSnafu { name: "store" }.build(),
+            MissingQueryContextSnafu.build(),
+            SendHeartbeatSnafu {
+                err_msg: "channel closed",
+            }
+            .build(),
+        ] {
+            assert_eq!(error.status_code(), StatusCode::IllegalState);
+            assert_eq!(error.retry_hint(), RetryHint::NonRetryable);
+        }
+
+        for error in [NoLeaderSnafu.build(), CreateHeartbeatStreamSnafu.build()] {
+            assert_eq!(error.status_code(), StatusCode::StorageUnavailable);
+            assert_eq!(error.retry_hint(), RetryHint::NonRetryable);
+        }
+    }
 
     #[test]
     fn test_from_tonic_status_fallbacks_to_status_code() {

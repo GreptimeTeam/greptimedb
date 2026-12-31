@@ -39,6 +39,8 @@ use store_api::storage::{ColumnId, RegionId, SequenceNumber, SequenceRange};
 use crate::config::MitoConfig;
 use crate::error::{InvalidRegionOptionsSnafu, Result, UnsupportedOperationSnafu};
 use crate::flush::WriteBufferManagerRef;
+use crate::memtable::bulk::tracked::BatchMemory;
+pub use crate::memtable::bulk::tracked::{Derivation as BulkWriteContext, MemoryUsage};
 use crate::memtable::bulk::{BulkMemtableBuilder, BulkMemtableConfig, CompactDispatcher};
 use crate::memtable::time_series::TimeSeriesMemtableBuilder;
 use crate::metrics::WRITE_BUFFER_BYTES;
@@ -279,6 +281,8 @@ pub type MemtableId = u32;
 /// Options for querying ranges from a memtable.
 #[derive(Clone)]
 pub struct RangesOptions {
+    /// Scan snapshot for sparse tags added after this memtable was created.
+    pub metadata: Option<RegionMetadataRef>,
     /// Whether the ranges are being queried for flush.
     pub for_flush: bool,
     /// Mode to pre-filter columns in ranges.
@@ -296,6 +300,7 @@ pub struct RangesOptions {
 impl Default for RangesOptions {
     fn default() -> Self {
         Self {
+            metadata: None,
             for_flush: false,
             pre_filter_mode: PreFilterMode::All,
             predicate: PredicateGroup::default(),
@@ -310,6 +315,7 @@ impl RangesOptions {
     /// Creates a new [RangesOptions] for flushing.
     pub fn for_flush() -> Self {
         Self {
+            metadata: None,
             for_flush: true,
             pre_filter_mode: PreFilterMode::All,
             predicate: PredicateGroup::default(),
@@ -317,6 +323,12 @@ impl RangesOptions {
             batch_size: crate::sst::parquet::DEFAULT_READ_BATCH_SIZE,
             keys_only: false,
         }
+    }
+
+    /// Use the region snapshot rather than the original memtable tag list.
+    pub(crate) fn with_metadata(mut self, metadata: &RegionMetadataRef) -> Self {
+        self.metadata = Some(metadata.clone());
+        self
     }
 
     /// Sets the pre-filter mode.
@@ -379,6 +391,8 @@ pub struct MemtableStats {
     pub min_sequence: SequenceNumber,
     /// Number of estimated timeseries in memtable.
     pub series_count: usize,
+    /// Whether the rows are known to contain no deletes. False when unknown.
+    pub put_only: bool,
 }
 
 impl MemtableStats {
@@ -512,6 +526,10 @@ pub trait Memtable: Send + Sync + fmt::Debug {
     /// Turns a mutable memtable into an immutable memtable.
     fn freeze(&self) -> Result<()>;
 
+    /// Records that rows with deletes are about to be written. Writers call it before the
+    /// write, so a range that reads the deletes also sees the mark.
+    fn mark_delete(&self) {}
+
     /// Marks that a flush may have published this memtable's encoded SSTs.
     ///
     /// The mark is shared by references to this memtable and lasts for its lifetime.
@@ -520,6 +538,25 @@ pub trait Memtable: Send + Sync + fmt::Debug {
     /// Returns whether a previous flush may have published this memtable.
     /// New and forked memtables start unmarked.
     fn is_possibly_flushed(&self) -> bool;
+
+    /// Writes one partition of a batch whose buffers may be shared across partitions.
+    fn write_bulk_partition(
+        &self,
+        part: BulkPart,
+        _source: &mut BulkWriteContext<'_>,
+    ) -> Result<()> {
+        self.write_bulk(part)
+    }
+
+    /// Adds installed bytes to the usage of a set of memtables.
+    fn accumulate_memory(&self, usage: &mut MemoryUsage) {
+        usage.bytes += self.stats().estimated_bytes;
+    }
+
+    /// Decoded bytes written, sampled before and after each write to update region metrics.
+    fn decoded_bytes(&self) -> usize {
+        self.stats().decoded_bytes()
+    }
 
     /// Returns the [MemtableStats] info of Memtable.
     fn stats(&self) -> MemtableStats;
@@ -533,6 +570,9 @@ pub trait Memtable: Send + Sync + fmt::Debug {
     ///
     /// A region must freeze the memtable before invoking this method.
     fn fork(&self, id: MemtableId, metadata: &RegionMetadataRef) -> MemtableRef;
+
+    /// Publish an extended tag dictionary to Narthex background encoders.
+    fn update_narthex_tags(&self, _metadata: &RegionMetadataRef) {}
 
     /// Compacts the memtable.
     ///
@@ -694,6 +734,15 @@ pub(crate) struct MemoryCharge {
 }
 
 impl MemoryCharge {
+    /// Transfer part of an existing reservation without changing the write buffer totals.
+    fn split(&mut self, bytes: usize) -> Self {
+        self.bytes -= bytes;
+        Self {
+            tracker: self.tracker.clone(),
+            bytes,
+        }
+    }
+
     pub(crate) fn bytes(&self) -> usize {
         self.bytes
     }
@@ -913,7 +962,7 @@ pub struct EncodedRange {
     /// Metadata of the encoded range.
     pub sst_info: SstInfo,
     /// Keeps the write buffer charged for `data`.
-    pub(crate) _charges: Vec<Arc<MemoryCharge>>,
+    pub(crate) _charges: Vec<Arc<BatchMemory>>,
 }
 
 impl EncodedRange {
@@ -932,8 +981,25 @@ pub type BoxedPrimaryKeyIterator = Box<dyn Iterator<Item = Bytes> + Send>;
 /// Builder to build an iterator to read the range.
 /// The builder should know the projection and the predicate to build the iterator.
 pub trait IterBuilder: Send + Sync {
+    /// Whether this iterator enforces a sequence fence on all original row
+    /// versions. A compacted part may already have discarded older versions.
+    #[cfg(feature = "enterprise")]
+    fn filters_unmerged_versions(&self) -> bool {
+        false
+    }
+
     /// Returns the iterator to read the range.
     fn build(&self, metrics: Option<MemScanMetrics>) -> Result<BoxedBatchIterator>;
+
+    /// Optionally prune encoded blocks before decoding. Callers still filter
+    /// the output because other ranges may not support this optimization.
+    #[cfg(feature = "enterprise")]
+    fn build_selected(
+        &self,
+        _ids: Arc<[crate::series_index::MetricSeriesId]>,
+    ) -> Option<BoxedRecordBatchIterator> {
+        None
+    }
 
     /// Returns exact keys directly when the range has a separate key representation.
     /// Keys may repeat and may include rows excluded by query visibility.
@@ -1081,6 +1147,11 @@ pub struct MemtableRange {
 }
 
 impl MemtableRange {
+    #[cfg(feature = "enterprise")]
+    pub(crate) fn filters_unmerged_versions(&self) -> bool {
+        self.context.builder.filters_unmerged_versions()
+    }
+
     /// Creates a new range from context and stats.
     pub fn new(context: MemtableRangeContextRef, stats: MemtableStats) -> Self {
         Self {
@@ -1195,6 +1266,18 @@ impl MemtableRange {
             err_msg: "Record batch iterator is not supported by this memtable",
         }
         .fail()
+    }
+
+    /// Reads a selected tail through the normal iterator when pushdown is unavailable.
+    #[cfg(feature = "enterprise")]
+    pub(crate) fn build_selected_iter(
+        &self,
+        ids: Arc<[crate::series_index::MetricSeriesId]>,
+    ) -> Result<BoxedRecordBatchIterator> {
+        match self.context.builder.build_selected(ids) {
+            Some(iter) => Ok(iter),
+            None => self.build_record_batch_iter(None, None),
+        }
     }
 
     /// Returns a cheap schema hint for record batches yielded by this range.
