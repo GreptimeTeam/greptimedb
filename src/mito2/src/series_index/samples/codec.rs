@@ -366,12 +366,13 @@ pub(crate) fn append_shuffled_float(values: &[f64], out: &mut Vec<u8>) {
     }
 }
 
-/// Reconstructs a contiguous range of Float64 values from the byte planes.
-pub(crate) fn decode_shuffled_float(
+/// Reconstructs a contiguous range of Float64 values from the byte planes and returns
+/// the number of rows whose values were reconstructed.
+pub(crate) fn decode_shuffled_float_counted(
     bytes: &[u8],
     rows: usize,
     selected: Range<usize>,
-) -> Result<Vec<f64>> {
+) -> Result<(Vec<f64>, usize)> {
     require(
         (1..=MAX_ROWS).contains(&rows) && bytes.len() == rows * 8,
         "invalid shuffled samples float body",
@@ -380,13 +381,14 @@ pub(crate) fn decode_shuffled_float(
         selected.start <= selected.end && selected.end <= rows,
         "invalid shuffled samples float range",
     )?;
+    let decoded_rows = selected.len();
     let planes = std::array::from_fn(|byte| {
         let start = byte * rows;
         &bytes[start + selected.start..start + selected.end]
     });
     // Amortize the transpose setup over several groups of eight rows.
     if selected.len() < 32 {
-        return Ok(floats_from_planes(planes).collect());
+        return Ok((floats_from_planes(planes).collect(), decoded_rows));
     }
     let parts = planes.map(|plane| plane.as_chunks::<8>());
     let [a, b, c, d, e, f, g, h] = parts.map(|(words, _)| words);
@@ -409,7 +411,16 @@ pub(crate) fn decode_shuffled_float(
         values
     };
     values.extend(floats_from_planes(parts.map(|(_, tail)| tail)));
-    Ok(values)
+    Ok((values, decoded_rows))
+}
+
+#[cfg(test)]
+pub(crate) fn decode_shuffled_float(
+    bytes: &[u8],
+    rows: usize,
+    selected: Range<usize>,
+) -> Result<Vec<f64>> {
+    decode_shuffled_float_counted(bytes, rows, selected).map(|(values, _)| values)
 }
 
 fn floats_from_planes([a, b, c, d, e, f, g, h]: [&[u8]; 8]) -> impl Iterator<Item = f64> + '_ {
@@ -660,12 +671,13 @@ fn append_decimals(
     Ok(())
 }
 
-/// Decodes a contiguous range of a decimal block, reading only the runs it touches.
-pub(crate) fn decode_decimal_float(
+/// Decodes a contiguous range of a decimal block, reading only the runs it touches, and
+/// returns the number of rows whose values were reconstructed.
+pub(crate) fn decode_decimal_float_counted(
     bytes: &[u8],
     rows: usize,
     selected: Range<usize>,
-) -> Result<Vec<f64>> {
+) -> Result<(Vec<f64>, usize)> {
     require(
         (1..=MAX_ROWS).contains(&rows),
         "invalid decimal samples float count",
@@ -686,14 +698,16 @@ pub(crate) fn decode_decimal_float(
             "invalid linear samples float",
         )?;
         cursor.end()?;
+        let decoded_rows = selected.len();
         values.extend(selected.map(|row| (first + step * row as i64) as f64 / scale));
-        return Ok(values);
+        return Ok((values, decoded_rows));
     }
     let shift = decimal_shift(&mut cursor)?;
     let mut headers = Cursor::new(cursor.take(rows.div_ceil(DECIMAL_RUN) * DECIMAL_RUN_HEADER)?);
     // Zero bytes behind the longest run keep the eight-byte reads of its last deltas in bounds.
     let mut packed = [0u8; DECIMAL_RUN * MAX_DELTA_BITS / 8 + 8];
     let mut run = [0i64; DECIMAL_RUN];
+    let mut decoded_rows = 0usize;
     for start in (0..rows).step_by(DECIMAL_RUN) {
         let end = rows.min(start + DECIMAL_RUN);
         let (mut value, min, bits) = decimal_header(&mut headers)?;
@@ -709,6 +723,7 @@ pub(crate) fn decode_decimal_float(
             value = value.wrapping_add(delta << shift);
             *slot = value;
         }
+        decoded_rows += end - start;
         append_decimals(
             &run[..end - start],
             selected.start.max(start) - start..selected.end.min(end) - start,
@@ -717,15 +732,25 @@ pub(crate) fn decode_decimal_float(
         )?;
     }
     cursor.end()?;
-    Ok(values)
+    Ok((values, decoded_rows))
 }
 
-/// Decodes a contiguous range of a block of decimal delta planes.
-pub(crate) fn decode_decimal_planes(
+#[cfg(test)]
+pub(crate) fn decode_decimal_float(
     bytes: &[u8],
     rows: usize,
     selected: Range<usize>,
 ) -> Result<Vec<f64>> {
+    decode_decimal_float_counted(bytes, rows, selected).map(|(values, _)| values)
+}
+
+/// Decodes a contiguous range of a block of decimal delta planes and returns the number of
+/// rows whose values were reconstructed.
+pub(crate) fn decode_decimal_planes_counted(
+    bytes: &[u8],
+    rows: usize,
+    selected: Range<usize>,
+) -> Result<(Vec<f64>, usize)> {
     require(
         (1..=MAX_ROWS).contains(&rows),
         "invalid decimal samples float count",
@@ -747,6 +772,7 @@ pub(crate) fn decode_decimal_planes(
     cursor.end()?;
     let mut values = Vec::with_capacity(selected.len());
     let mut run = [0i64; DECIMAL_RUN];
+    let mut decoded_rows = 0usize;
     for start in (0..selected.end).step_by(DECIMAL_RUN) {
         let end = rows.min(start + DECIMAL_RUN);
         let run = &mut run[..end - start];
@@ -766,6 +792,7 @@ pub(crate) fn decode_decimal_planes(
             value = value.wrapping_add((unzig(*slot as u64) << shift) as i64);
             *slot = value;
         }
+        decoded_rows += end - start;
         let first = selected.start.clamp(start, end);
         append_decimals(
             run,
@@ -774,7 +801,16 @@ pub(crate) fn decode_decimal_planes(
             &mut values,
         )?;
     }
-    Ok(values)
+    Ok((values, decoded_rows))
+}
+
+#[cfg(test)]
+pub(crate) fn decode_decimal_planes(
+    bytes: &[u8],
+    rows: usize,
+    selected: Range<usize>,
+) -> Result<Vec<f64>> {
+    decode_decimal_planes_counted(bytes, rows, selected).map(|(values, _)| values)
 }
 
 pub(super) fn encode_float(values: &[Option<u64>]) -> Vec<u8> {

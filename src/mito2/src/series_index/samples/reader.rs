@@ -87,12 +87,10 @@ fn decode_float_column(
     rows: usize,
     nulls: u32,
     selected: Range<usize>,
-) -> Result<ArrayRef> {
+) -> Result<(ArrayRef, usize)> {
     if nulls == 0 {
-        return Ok(Arc::new(Float64Array::new(
-            decode_nonnull_float_column(bytes, encoding, rows, selected)?,
-            None,
-        )));
+        let (values, decoded_rows) = decode_nonnull_float_column(bytes, encoding, rows, selected)?;
+        return Ok((Arc::new(Float64Array::new(values, None)), decoded_rows));
     }
     require(
         !is_dense_float(encoding),
@@ -102,9 +100,12 @@ fn decode_float_column(
         return Err(unsupported("samples Float64 encoding"));
     }
     let values = codec::decode_float(bytes, rows, nulls)?;
-    Ok(Arc::new(Float64Array::from_iter(
-        selected.map(|i| values[i].map(f64::from_bits)),
-    )))
+    Ok((
+        Arc::new(Float64Array::from_iter(
+            selected.map(|i| values[i].map(f64::from_bits)),
+        )),
+        rows,
+    ))
 }
 
 fn decode_nonnull_float_column(
@@ -112,17 +113,28 @@ fn decode_nonnull_float_column(
     encoding: u16,
     rows: usize,
     selected: Range<usize>,
-) -> Result<ScalarBuffer<f64>> {
+) -> Result<(ScalarBuffer<f64>, usize)> {
     match encoding {
         SHUFFLED_FLOAT64_ENCODING => {
-            Ok(codec::decode_shuffled_float(bytes, rows, selected)?.into())
+            let (values, decoded_rows) =
+                codec::decode_shuffled_float_counted(bytes, rows, selected)?;
+            Ok((values.into(), decoded_rows))
         }
-        DECIMAL_FLOAT64_ENCODING => Ok(codec::decode_decimal_float(bytes, rows, selected)?.into()),
-        DECIMAL_PLANES_ENCODING => Ok(codec::decode_decimal_planes(bytes, rows, selected)?.into()),
-        FLOAT64_ENCODING => Ok(
+        DECIMAL_FLOAT64_ENCODING => {
+            let (values, decoded_rows) =
+                codec::decode_decimal_float_counted(bytes, rows, selected)?;
+            Ok((values.into(), decoded_rows))
+        }
+        DECIMAL_PLANES_ENCODING => {
+            let (values, decoded_rows) =
+                codec::decode_decimal_planes_counted(bytes, rows, selected)?;
+            Ok((values.into(), decoded_rows))
+        }
+        FLOAT64_ENCODING => Ok((
             ScalarBuffer::from(codec::decode_nonnull_float(bytes, rows)?)
                 .slice(selected.start, selected.len()),
-        ),
+            rows,
+        )),
         _ => Err(unsupported("samples Float64 encoding")),
     }
 }
@@ -291,6 +303,7 @@ fn decode_block(
                 )?)),
                 _ if *ty == DataType::Float64 => {
                     decode_float_column(&bytes, payload.encoding, rows, col.nulls, 0..rows)
+                        .map(|(array, _)| array)
                 }
                 _ => Ok(Arc::new(histogram::decode(&bytes, ty, rows, col.nulls)?)),
             }
@@ -2072,6 +2085,8 @@ async fn read_block(
     let strict_put_tail = last_row_tail_request && put_block;
     if strict_put_tail {
         selected = (selected.end - 2)..selected.end;
+        // `decoded_rows` keeps its block-level meaning; this counts blocks actually clipped.
+        metrics.last_row_tail_blocks += 1;
     }
     if float_put_request
         && put_block
@@ -2097,8 +2112,11 @@ async fn read_block(
             PutSequence::PerRow(values)
         };
         let payload = load_column_chunk(&scratch.buffers, value, decoder)?;
-        let values =
+        let (values, decoded_rows) =
             decode_nonnull_float_column(payload, value.payload.encoding, rows, selected.clone())?;
+        if strict_put_tail {
+            metrics.last_row_tail_value_decoded_rows += decoded_rows as u64;
+        }
         let time = match (
             strict_put_tail,
             times.ok_or_else(|| invalid("missing decoded sample time"))?,
@@ -2255,13 +2273,17 @@ async fn read_block(
                             }
                         }
                     } else if let Some(column) = column {
-                        decode_float_column(
+                        let (array, decoded_rows) = decode_float_column(
                             load_column_chunk(&scratch.buffers, column, decoder)?,
                             column.payload.encoding,
                             block.rows as usize,
                             column.nulls,
                             selected.clone(),
-                        )?
+                        )?;
+                        if strict_put_tail {
+                            metrics.last_row_tail_value_decoded_rows += decoded_rows as u64;
+                        }
+                        array
                     } else {
                         Arc::new(Float64Array::from(vec![None::<f64>; selected.len()]))
                     }
