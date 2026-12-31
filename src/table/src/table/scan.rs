@@ -65,7 +65,6 @@ use datafusion_physical_plan::{
     RecordBatchStream as DfRecordBatchStream, StatisticsArgs, apply_expression_roots,
 };
 use datatypes::arrow::datatypes::SchemaRef as ArrowSchemaRef;
-use datatypes::compute::SortOptions;
 use datatypes::series::SeriesOrdering;
 use datatypes::series::frame::{FrameLabelMode, LabelDecodeSpec, SeriesIdentityEncoding};
 use datatypes::series::raw::RawSeriesChunk;
@@ -309,28 +308,16 @@ impl RegionScanExec {
         let schema = scanner.schema();
         let arrow_schema = schema.arrow_schema().clone();
         let scanner_props = scanner.properties();
-        let mut num_output_partition = scanner_props.num_partitions();
-        // The meaning of word "partition" is different in different context. For datafusion
-        // it's about "parallelism" and for storage it's about "data range". Thus here we add
-        // a special case to handle the situation where the number of storage partition is 0.
-        if num_output_partition == 0 {
-            num_output_partition = 1;
-        }
-
+        // DataFusion needs an output partition even when storage has no ranges.
+        let num_output_partition = scanner_props.num_partitions().max(1);
         let unknown = Partitioning::UnknownPartitioning(num_output_partition);
         let (eq_props, partitioning) = if let Some(distribution) = request.distribution {
             let metadata = scanner.metadata();
             // Projection misses are expected. Arrow's index_of formats the entire schema on a miss.
             let sort_column = |name: &str| {
-                schema.column_index_by_name(name).map(|index| {
-                    PhysicalSortExpr::new(
-                        Arc::new(Column::new(name, index)),
-                        SortOptions {
-                            descending: false,
-                            nulls_first: true,
-                        },
-                    )
-                })
+                let index = schema.column_index_by_name(name)?;
+                let column = Arc::new(Column::new(name, index));
+                Some(PhysicalSortExpr::new_default(column))
             };
 
             // Only a contiguous prefix in physical key order can describe the output ordering.
@@ -1802,6 +1789,7 @@ mod test {
     use datafusion::physical_plan::{StatisticsArgs, StatisticsContext};
     use datafusion::prelude::SessionContext;
     use datatypes::arrow::array::Array;
+    use datatypes::compute::SortOptions;
     use datatypes::data_type::ConcreteDataType;
     use datatypes::schema::{ColumnSchema, Schema, SchemaRef};
     use datatypes::vectors::{Int32Vector, TimestampMillisecondVector, VectorRef};
@@ -2321,9 +2309,9 @@ mod test {
     /// The scan must describe its output ordering with the primary key order reported by
     /// the metadata. Sorting the names (the removed logical-table workaround) would let a
     /// projected column look like a row key prefix and claim an ordering the scanner does
-    /// not produce; the time index only extends a fully projected row key.
+    /// not produce. For per-series scans, time only extends a fully projected key.
     #[test]
-    fn test_per_series_ordering_follows_metadata_pk_order() {
+    fn test_scan_ordering_follows_metadata_pk_order() {
         // Deliberately not alphabetical: sorting these names would give `[a, b, z]`.
         let mut builder = RegionMetadataBuilder::new(RegionId::new(1234, 5690));
         for (index, name) in ["z", "a", "b", "ts"].into_iter().enumerate() {
@@ -2342,31 +2330,50 @@ mod test {
 
         // The claims must not depend on the scanner reporting a logical region.
         for logical_region in [false, true] {
-            for (projection, claimed, unclaimed) in [
+            let per_series = Some(TimeSeriesDistribution::PerSeries);
+            for (distribution, projection, claimed, unclaimed) in [
                 // Missing the first key: neither the remaining keys nor the time index are
                 // ordered.
                 (
+                    per_series,
                     vec!["a", "b", "ts"],
                     vec![],
                     vec![vec!["a"], vec!["b"], vec!["ts"], vec!["a", "b"]],
                 ),
                 // Missing a key in the middle: only the prefix before it is ordered.
                 (
+                    per_series,
                     vec!["z", "b", "ts"],
                     vec![vec!["z"]],
                     vec![vec!["b"], vec!["z", "b"], vec!["z", "ts"]],
                 ),
                 // A valid but incomplete prefix: the time index is not ordered after it.
                 (
+                    per_series,
                     vec!["z", "a", "ts"],
                     vec![vec!["z"], vec!["z", "a"]],
                     vec![vec!["a", "z"], vec!["z", "a", "ts"]],
                 ),
                 // The whole row key followed by the time index.
                 (
+                    per_series,
                     vec!["z", "a", "b", "ts"],
                     vec![vec!["z", "a", "b"], vec!["z", "a", "b", "ts"]],
                     vec![vec!["a"], vec!["a", "b", "z"]],
+                ),
+                // Time windows order by time first, followed by the visible key prefix.
+                (
+                    Some(TimeSeriesDistribution::TimeWindowed),
+                    vec!["z", "b", "ts"],
+                    vec![vec!["ts", "z"]],
+                    vec![vec!["z"], vec!["ts", "z", "b"]],
+                ),
+                // Without a distribution hint even a full projection has no ordering.
+                (
+                    None,
+                    vec!["z", "a", "b", "ts"],
+                    vec![],
+                    vec![vec!["z"], vec!["ts"]],
                 ),
             ] {
                 let schema = Arc::new(Schema::new(
@@ -2387,7 +2394,7 @@ mod test {
                 let plan = RegionScanExec::new(
                     scanner,
                     ScanRequest {
-                        distribution: Some(TimeSeriesDistribution::PerSeries),
+                        distribution,
                         ..Default::default()
                     },
                     None,
