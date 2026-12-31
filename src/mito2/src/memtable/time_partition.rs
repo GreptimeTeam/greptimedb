@@ -349,13 +349,6 @@ impl TimePartitions {
         converter.convert()
     }
 
-    /// Returns whether several mutations can share a bulk part.
-    pub(crate) fn can_share_parts(&self) -> bool {
-        // JSON2 columns take their type from the rows, so each mutation needs its own part.
-        let mut columns = self.metadata.column_metadatas.iter();
-        self.uses_bulk_parts() && !columns.any(|column| column.column_schema.data_type.is_json2())
-    }
-
     /// Returns the start of the time partition that all rows of the mutation belong to, or `None`
     /// if there is no such partition.
     pub(crate) fn partition_of(&self, kvs: &KeyValues) -> Option<Timestamp> {
@@ -367,7 +360,7 @@ impl TimePartitions {
         starts.all(|other| other == Some(start)).then_some(start)
     }
 
-    /// Writes several mutations as one bulk part, see [Self::can_share_parts]. Returns `None` if
+    /// Writes several mutations as one bulk part, see [Self::uses_bulk_parts]. Returns `None` if
     /// they can't be converted together, and writes nothing then.
     pub(crate) fn write_shared(&self, mutations: &[KeyValues]) -> Option<Result<()>> {
         match self.convert_mutations(mutations) {
