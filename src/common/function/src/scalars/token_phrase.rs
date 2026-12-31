@@ -23,6 +23,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use common_base::tokenizer::{self, Tokenizer, TokenizerRef};
+use datafusion::execution::SessionStateBuilder;
 use datafusion_common::ScalarValue;
 use datafusion_common::arrow::array::{Array, AsArray, BooleanArray, BooleanBuilder};
 use datafusion_common::arrow::compute;
@@ -30,17 +31,24 @@ use datafusion_common::arrow::datatypes::DataType;
 use datafusion_expr::{ColumnarValue, ScalarFunctionArgs, Signature, Volatility};
 
 use crate::function::{Function, FunctionRef};
-use crate::function_registry::{FUNCTION_REGISTRY, FunctionRegistrationResult};
+use crate::function_registry::{
+    AGGREGATE_FUNCTION_ALIASES, FUNCTION_REGISTRY, FunctionRegistrationResult,
+    SCALAR_FUNCTION_ALIASES,
+};
 
 /// Registers `function` as the phrase function of the registered tokenizer
 /// `tokenizer`. Returns false, registering nothing, if the tokenizer is not
-/// registered or the function name is taken.
+/// registered or the function name is taken, by a builtin function or alias
+/// included.
 ///
 /// Call it at startup, before the query engine is built, on every node.
 pub fn register_phrase_function(function: &str, tokenizer: &str) -> bool {
     let Some(tokens_of) = tokenizer::tokenizer(tokenizer) else {
         return false;
     };
+    if is_builtin_function(function) {
+        return false;
+    }
     let udf = Arc::new(TokenPhraseFunction {
         name: function.to_string(),
         tokenizer: tokens_of,
@@ -52,6 +60,26 @@ pub fn register_phrase_function(function: &str, tokenizer: &str) -> bool {
     // A phrase function name is only recorded after its function, so the name
     // is free here.
     tokenizer::register_phrase_function(function, tokenizer)
+}
+
+/// Whether `name` is a function or alias the planner finds outside the
+/// Greptime scalar registry. The planner looks that registry up first, so a
+/// phrase function of such a name would change the meaning of existing SQL.
+fn is_builtin_function(name: &str) -> bool {
+    let state = SessionStateBuilder::new().with_default_features().build();
+    state.scalar_functions().contains_key(name)
+        || state.aggregate_functions().contains_key(name)
+        || state.window_functions().contains_key(name)
+        || state.higher_order_functions().contains_key(name)
+        || SCALAR_FUNCTION_ALIASES
+            .iter()
+            .chain(AGGREGATE_FUNCTION_ALIASES)
+            .any(|(_, alias)| *alias == name)
+        || FUNCTION_REGISTRY.is_aggr_func_exist(name)
+        || FUNCTION_REGISTRY
+            .window_functions()
+            .iter()
+            .any(|f| f.name() == name || f.aliases().iter().any(|alias| alias == name))
 }
 
 struct TokenPhraseFunction {
@@ -172,6 +200,24 @@ mod tests {
     use common_base::tokenizer::testing::LowercaseAlnum;
 
     use super::*;
+
+    #[test]
+    fn test_phrase_function_rejects_builtin_names() {
+        tokenizer::register_tokenizer("phrase_test_alnum", Arc::new(LowercaseAlnum));
+        // A DataFusion function, its alias, a window function, and a MySQL
+        // alias the query engine adds.
+        for name in ["contains", "instr", "row_number", "ucase", "std"] {
+            assert!(
+                !register_phrase_function(name, "phrase_test_alnum"),
+                "{name}"
+            );
+            assert!(tokenizer::phrase_function_tokenizer(name).is_none());
+        }
+        assert!(register_phrase_function(
+            "phrase_test_match",
+            "phrase_test_alnum"
+        ));
+    }
 
     #[test]
     fn test_phrase_matches_consecutive_terms() {

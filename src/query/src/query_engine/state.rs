@@ -22,7 +22,9 @@ use catalog_api::information_schema::InformationExtensionRef;
 use common_base::Plugins;
 use common_function::aggrs::aggr_wrapper::fix_order::FixStateUdafOrderingAnalyzer;
 use common_function::function_factory::ScalarFunctionFactory;
-use common_function::function_registry::FUNCTION_REGISTRY;
+use common_function::function_registry::{
+    AGGREGATE_FUNCTION_ALIASES, FUNCTION_REGISTRY, SCALAR_FUNCTION_ALIASES,
+};
 use common_function::handlers::{
     FlowServiceHandlerRef, ProcedureServiceHandlerRef, TableMutationHandlerRef,
 };
@@ -900,19 +902,6 @@ impl QueryPlanner for DfQueryPlanner {
             .await
     }
 }
-
-/// MySQL-compatible scalar function aliases: (target_name, alias)
-const SCALAR_FUNCTION_ALIASES: &[(&str, &str)] = &[
-    ("upper", "ucase"),
-    ("lower", "lcase"),
-    ("ceil", "ceiling"),
-    ("substr", "mid"),
-    ("random", "rand"),
-];
-
-/// MySQL-compatible aggregate function aliases: (target_name, alias)
-const AGGREGATE_FUNCTION_ALIASES: &[(&str, &str)] =
-    &[("stddev_pop", "std"), ("var_pop", "variance")];
 
 /// Register function aliases.
 ///

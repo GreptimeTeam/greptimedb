@@ -54,6 +54,19 @@ use crate::scalars::vector::VectorFunction as VectorScalarFunction;
 use crate::scalars::welford_stddev::WelfordStddevFunction;
 use crate::system::SystemFunction;
 
+/// MySQL-compatible scalar function aliases: (target_name, alias)
+pub const SCALAR_FUNCTION_ALIASES: &[(&str, &str)] = &[
+    ("upper", "ucase"),
+    ("lower", "lcase"),
+    ("ceil", "ceiling"),
+    ("substr", "mid"),
+    ("random", "rand"),
+];
+
+/// MySQL-compatible aggregate function aliases: (target_name, alias)
+pub const AGGREGATE_FUNCTION_ALIASES: &[(&str, &str)] =
+    &[("stddev_pop", "std"), ("var_pop", "variance")];
+
 #[derive(Default)]
 pub struct FunctionRegistry {
     functions: RwLock<HashMap<String, ScalarFunctionFactory>>,

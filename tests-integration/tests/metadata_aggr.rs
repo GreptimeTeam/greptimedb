@@ -1608,16 +1608,31 @@ async fn check_fulltext_tokenizer(frontend: &Instance) {
         );
     }
 
-    let query =
-        "SELECT host, ts FROM {t} WHERE test_phrase(msg, 'connection reset') ORDER BY host, ts";
-    let truth = execute_sql(frontend, &query.replace("{t}", "ft_tok_truth"))
-        .await
-        .data
-        .pretty_print()
-        .await;
-    let sql = query.replace("{t}", "ft_tok");
-    let output = execute_sql(frontend, &sql).await.data.pretty_print().await;
-    assert_eq!(output, truth, "{sql}");
-    let plan = explain_count(frontend, &sql).await;
-    assert!(plan.contains("UnionExec"), "{sql}: {plan}");
+    // The selected rows, not only their count, match the table without an
+    // index. A positive phrase splits the scan into proven and residual parts.
+    for (filter, split) in [
+        ("test_phrase(msg, 'connection reset')", true),
+        (
+            "test_phrase(msg, 'reset') AND NOT test_phrase(msg, 'connection reset')",
+            false,
+        ),
+        (
+            "test_phrase(msg, 'connection reset') OR test_phrase(msg, 'reset connection')",
+            false,
+        ),
+    ] {
+        let query = format!("SELECT host, ts FROM {{t}} WHERE {filter} ORDER BY host, ts");
+        let truth = execute_sql(frontend, &query.replace("{t}", "ft_tok_truth"))
+            .await
+            .data
+            .pretty_print()
+            .await;
+        let sql = query.replace("{t}", "ft_tok");
+        let output = execute_sql(frontend, &sql).await.data.pretty_print().await;
+        assert_eq!(output, truth, "{sql}");
+        if split {
+            let plan = explain_count(frontend, &sql).await;
+            assert!(plan.contains("UnionExec"), "{sql}: {plan}");
+        }
+    }
 }

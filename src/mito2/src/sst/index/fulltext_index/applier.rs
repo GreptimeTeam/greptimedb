@@ -477,7 +477,13 @@ impl FulltextIndexApplier {
         // Files written before the native index, or whose data did not fit it,
         // have no such blob; they are scanned without pruning.
         let Some(source) = self
-            .native_source(file_id, file_size_hint, target, metrics)
+            .native_source_of(
+                INDEX_BLOB_TYPE_NATIVE,
+                file_id,
+                file_size_hint,
+                target,
+                metrics,
+            )
             .await?
         else {
             return Ok(false);
@@ -498,10 +504,12 @@ impl FulltextIndexApplier {
         Ok(true)
     }
 
-    /// Narrows `output` to the rows that hold every phrase, decided from the
-    /// target's postings of `tokenizer`. Returns `false` without pruning when
-    /// the tokenizer is not registered, the SST has no blob of it for the
-    /// target, or the postings can't decide a phrase.
+    /// Narrows `output` by the target's postings of `tokenizer`, to rows that
+    /// may hold a phrase of every disjunction. A phrase the postings can't
+    /// check by position prunes to the rows with all its tokens, and a
+    /// disjunction with a phrase they can't look up is left out. Returns
+    /// `false` without pruning when the tokenizer is not registered, the SST
+    /// has no blob of it for the target, or no disjunction is left.
     #[allow(clippy::too_many_arguments)]
     async fn apply_tokenizer_one_column(
         &self,
@@ -716,24 +724,6 @@ impl FulltextIndexApplier {
             Some(PhraseRows::Exact(rows)) => Some(rows),
             Some(PhraseRows::Superset(_)) | None => None,
         })
-    }
-
-    /// Opens the target's native blob, through the page cache when one is set.
-    async fn native_source(
-        &self,
-        file_id: RegionIndexId,
-        file_size_hint: Option<u64>,
-        target: &IndexTarget,
-        metrics: Option<&mut FulltextIndexApplyMetrics>,
-    ) -> Result<Option<NativeSource<impl RangeReader + use<>>>> {
-        self.native_source_of(
-            INDEX_BLOB_TYPE_NATIVE,
-            file_id,
-            file_size_hint,
-            target,
-            metrics,
-        )
-        .await
     }
 
     /// Opens the target's blob of `blob_type`, through the page cache when one

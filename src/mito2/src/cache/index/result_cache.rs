@@ -415,7 +415,18 @@ impl FulltextIndexKey {
                             .sum::<usize>()
                     })
                     .sum::<usize>();
-                target_size + term_size + like_size + regex_size + or_size
+                let phrase_size = request
+                    .phrases
+                    .iter()
+                    .map(|disjunction| {
+                        size_of::<Vec<String>>()
+                            + disjunction
+                                .iter()
+                                .map(|phrase| size_of::<String>() + phrase.len())
+                                .sum::<usize>()
+                    })
+                    .sum::<usize>();
+                target_size + term_size + like_size + regex_size + or_size + phrase_size
             })
             .sum();
         Self {
