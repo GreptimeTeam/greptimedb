@@ -884,7 +884,7 @@ mod tests {
         use common_grpc::flight::do_put::DoPutResponse;
         use common_memory_manager::OnExhaustedPolicy;
         use futures::stream::BoxStream;
-        use tokio::sync::{Notify, mpsc};
+        use tokio::sync::mpsc;
         use tokio::time::timeout;
         use tokio_stream::wrappers::ReceiverStream;
         use tonic::codec::CompressionEncoding;
@@ -893,7 +893,7 @@ mod tests {
         use crate::grpc::memory_limit::MemoryLimiterExtensionLayer;
         use crate::query_handler::grpc::GrpcQueryHandler;
 
-        struct DrainingPutHandler(Arc<Notify>);
+        struct DrainingPutHandler(mpsc::UnboundedSender<std::result::Result<i64, String>>);
 
         #[async_trait]
         impl GrpcQueryHandler for DrainingPutHandler {
@@ -908,14 +908,12 @@ mod tests {
             ) -> BoxStream<'static, Result<DoPutResponse>> {
                 let handled = self.0.clone();
                 Box::pin(requests.filter_map(move |request| {
-                    // Notifies only for an admitted batch, after dropping it.
-                    let response = request
-                        .ok()
-                        .map(|request| Ok(DoPutResponse::new(request.request_id, 1, 0.0)));
-                    if response.is_some() {
-                        handled.notify_one();
-                    }
-                    future::ready(response)
+                    // Reports each batch after dropping it, so a rejection shows its status.
+                    let result = request
+                        .map(|request| request.request_id)
+                        .map_err(|e| e.to_string());
+                    let _ = handled.send(result.clone());
+                    future::ready(result.ok().map(|id| Ok(DoPutResponse::new(id, 1, 0.0))))
                 }))
             }
         }
@@ -923,9 +921,9 @@ mod tests {
         const RESERVATION: usize = 2048;
         // The reservation takes the whole quota; a second charge for the batch would fail.
         let limiter = ServerMemoryLimiter::new(RESERVATION as u64, OnExhaustedPolicy::Fail);
-        let handled = Arc::new(Notify::new());
+        let (handled, mut handled_rx) = mpsc::unbounded_channel();
         let handler = GreptimeRequestHandler::new(
-            Arc::new(DrainingPutHandler(handled.clone())),
+            Arc::new(DrainingPutHandler(handled)),
             None,
             None,
             FlightCompression::default(),
@@ -956,7 +954,8 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(response.status(), http::StatusCode::OK);
-        timeout(wait, handled.notified()).await.unwrap();
+        let handled = timeout(wait, handled_rx.recv()).await.unwrap().unwrap();
+        assert!(handled.is_ok(), "batch rejected: {handled:?}");
         // `do_put` has returned, but the client can still send compressed messages.
         assert_eq!(limiter.used_bytes(), RESERVATION as u64);
 
