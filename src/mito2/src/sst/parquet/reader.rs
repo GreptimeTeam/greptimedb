@@ -2218,6 +2218,8 @@ impl RowGroupReaderBuilder {
         };
         let group = self.parquet_meta.row_group(row_group);
         let column = group.column(index);
+        // TODO(fengys1996): Skip read-ahead for groups that statistics can count
+        // without reading the column chunk.
         if path.len() == 1
             && let Some(counts) = super::dictionary_count::constant_counts(column, group.num_rows())
         {
