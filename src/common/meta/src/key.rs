@@ -1733,7 +1733,7 @@ impl TableMetadataManager {
         for (table_id, region_ids) in regions_by_table {
             let route_key = TableRouteKey::new(table_id).to_bytes();
             let mut compares = Vec::new();
-            // The orphans and the compare each one's delete is additionally guarded by.
+            // Orphans to delete, each with an extra per-key guard.
             let mut orphans = Vec::<(RegionId, Option<Compare>)>::new();
             if let Some(route) = self.kv_backend.get(&route_key).await? {
                 let TableRouteValue::Physical(route_value) =
@@ -2108,7 +2108,7 @@ impl_optional_metadata_value! {
 mod tests {
     use std::collections::{BTreeMap, HashMap, HashSet};
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use bytes::Bytes;
     use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME};
@@ -2129,16 +2129,17 @@ mod tests {
     use crate::key::node_address::{NodeAddressKey, NodeAddressValue};
     use crate::key::table_info::TableInfoValue;
     use crate::key::table_name::TableNameKey;
-    use crate::key::table_route::TableRouteValue;
+    use crate::key::table_route::{TableRouteKey, TableRouteValue};
     use crate::key::topic_region::TopicRegionKey;
     use crate::key::{
-        DeserializedValueWithBytes, DroppedTableMetadata, MetadataValue, RegionDistribution,
-        RegionRoleSet, TOPIC_REGION_PREFIX, TableMetadataManager, ViewInfoValue,
+        DeserializedValueWithBytes, DroppedTableMetadata, MetadataKey, MetadataValue,
+        RegionDistribution, RegionRoleSet, TOPIC_REGION_PREFIX, TableMetadataManager,
+        ViewInfoValue,
     };
     use crate::kv_backend::KvBackend;
     use crate::kv_backend::memory::MemoryKvBackend;
     use crate::kv_backend::read_only::ReadOnlyKvBackend;
-    use crate::kv_backend::test_util::MockKvBackend;
+    use crate::kv_backend::test_util::{MockKvBackend, TxnObservingKvBackend};
     use crate::peer::Peer;
     use crate::rpc::router::{
         LeaderState, Region, RegionOwnership, RegionRoute, region_distribution,
@@ -3523,6 +3524,82 @@ mod tests {
             .unwrap();
         let kvs = mem_kv.dump();
         assert_eq!(kvs, expected_result);
+    }
+
+    #[tokio::test]
+    async fn test_delete_orphan_topic_regions_keeps_keys_of_restored_table() {
+        let mem_kv = Arc::new(MemoryKvBackend::default());
+        let restore_before_txn = Arc::new(AtomicBool::new(false));
+        let kv_backend = {
+            let mem_kv = mem_kv.clone();
+            let restore_before_txn = restore_before_txn.clone();
+            Arc::new(TxnObservingKvBackend {
+                inner: mem_kv.clone(),
+                // Brings the route back as UNDROP's first transaction does, after the orphan
+                // check has read the dropped state.
+                before_txn: Box::new(move || {
+                    if !restore_before_txn.swap(false, Ordering::SeqCst) {
+                        return;
+                    }
+                    let route_key = TableRouteKey::new(1025).to_bytes();
+                    let tombstone_route_key = [b"__tombstone/".as_slice(), &route_key].concat();
+                    let route = futures::executor::block_on(mem_kv.get(&tombstone_route_key))
+                        .unwrap()
+                        .unwrap();
+                    futures::executor::block_on(mem_kv.put(PutRequest {
+                        key: route_key,
+                        value: route.value,
+                        prev_kv: false,
+                    }))
+                    .unwrap();
+                }),
+            })
+        };
+        let table_metadata_manager = TableMetadataManager::new(kv_backend);
+        let topic = "topic";
+        let wal_options = HashMap::from([(
+            1,
+            WalOptions::Kafka(KafkaWalOptions::new(topic.to_string())),
+        )]);
+        let route = TableRouteValue::physical(vec![RegionRoute {
+            region: Region::new_test(RegionId::new(1025, 1)),
+            leader_peer: Some(Peer::empty(1)),
+            ..Default::default()
+        }]);
+        let table_name = TableName::new(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, "dropped");
+        table_metadata_manager
+            .create_table_metadata(
+                test_create_table_task("dropped", 1025).table_info,
+                route.clone(),
+                wal_options.clone(),
+            )
+            .await
+            .unwrap();
+        table_metadata_manager
+            .delete_table_metadata(1025, &table_name, &route, &wal_options, None)
+            .await
+            .unwrap();
+        let region_id = RegionId::new(1025, 1);
+        table_metadata_manager
+            .topic_region_manager()
+            .put(TopicRegionKey::new(region_id, topic))
+            .await
+            .unwrap();
+
+        restore_before_txn.store(true, Ordering::SeqCst);
+        let deleted = table_metadata_manager
+            .delete_orphan_topic_regions(topic, &[region_id])
+            .await
+            .unwrap();
+        assert!(deleted.is_empty());
+        assert!(
+            table_metadata_manager
+                .topic_region_manager()
+                .get(TopicRegionKey::new(region_id, topic))
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[tokio::test]
