@@ -560,6 +560,26 @@ fn bind_scalar_binary(
     Ok(broadcast(left, right, op, binary.return_bool()))
 }
 
+/// A pointwise math call with constant parameters can run directly above a vector match.
+/// Keep scalar broadcasts and set operators on their existing paths.
+pub(crate) fn math_over_match(expr: &PromExpr) -> Option<(&BinaryExpr, MathOp)> {
+    let PromExpr::Call(call) = unparen(expr) else {
+        return None;
+    };
+    let (op, vector) = math_op(call.func.name, &call.args.args).ok()??;
+    let PromExpr::Binary(binary) = unparen(vector) else {
+        return None;
+    };
+    (!binary.op.is_set_operator()
+        && binary.lhs.value_type() == ValueType::Vector
+        && binary.rhs.value_type() == ValueType::Vector)
+        .then_some((binary, op))
+}
+
+pub(crate) fn map_evaluated_match(tree: &NativeTree, op: MathOp) -> Result<NativeTree> {
+    NativeTree::try_new(bind_map(tree.root().clone(), MapOp::Math(op)))
+}
+
 /// Uses the ordinary binary binder for two evaluated frame inputs.
 pub(crate) fn bind_evaluated_binary(
     binary: &BinaryExpr,
@@ -1558,9 +1578,12 @@ fn map_call(context: &Context, name: &str, op: MapOp, vector: &PromExpr) -> Resu
             vector.value_type()
         )));
     }
-    let input = compile_expr(context, vector)?;
+    Ok(bind_map(compile_expr(context, vector)?, op))
+}
+
+fn bind_map(input: NativeNode, op: MapOp) -> NativeNode {
     let output = input.output.clone();
-    Ok(NativeNode {
+    NativeNode {
         expr: NativeExpr::Map {
             input: Box::new(input),
             op: BoundMap {
@@ -1568,7 +1591,7 @@ fn map_call(context: &Context, name: &str, op: MapOp, vector: &PromExpr) -> Resu
             },
         },
         output,
-    })
+    }
 }
 
 /// Wraps the vector operation `op` over `vector`; the output layout is the input's.

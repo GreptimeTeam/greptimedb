@@ -94,7 +94,7 @@ use crate::promql::error::{
 use crate::promql::native_compile::{
     CompiledInput, CompiledInputOrigin, CompiledTree, InfoInput, bind_evaluated_binary,
     bind_evaluated_broadcast, compile_selectors_with_grid, compile_statement_with_grid, info_input,
-    statement_grid, subquery_child_grid,
+    map_evaluated_match, math_over_match, statement_grid, subquery_child_grid,
 };
 use crate::promql::planner::{
     DB_COLUMN_MATCHER, DEFAULT_FIELD_COLUMN, DEFAULT_TIME_INDEX_COLUMN, FIELD_COLUMN_MATCHER,
@@ -1459,8 +1459,12 @@ impl PromPlanner {
         while let PromExpr::Paren(paren) = inner {
             inner = &paren.expr;
         }
-        let PromExpr::Binary(binary) = inner else {
-            return Ok(None);
+        let (binary, math) = match inner {
+            PromExpr::Binary(binary) => (binary, None),
+            _ => match math_over_match(inner) {
+                Some((binary, op)) => (binary, Some(op)),
+                None => return Ok(None),
+            },
         };
         let saved = self.ctx.clone();
         // Only vector sides are offered as frames below: a scalar is bound afterwards, against the
@@ -1584,6 +1588,35 @@ impl PromPlanner {
                 (tree, vec![plan], vec![tags], time, grid, kinds)
             }
         };
+        let NativeExpr::Binary { matching, .. } = &tree.root().expr else {
+            return Ok(declined("bound_root_is_not_the_binary"));
+        };
+        let Some(root_kind) = binary_output_field_kind(
+            kinds.0,
+            kinds.1,
+            matching.op,
+            matching.return_bool,
+            matching.fill,
+        ) else {
+            return Ok(declined("no_output_kind_for_the_pair"));
+        };
+        let tree = if let Some(op) = math {
+            if root_kind != FieldKind::Float {
+                return Ok(declined("math_requires_float_match"));
+            }
+            let mapped = map_evaluated_match(&tree, op).context(DataFusionPlanningSnafu)?;
+            // Single-selector frames can carry a metric name outside their declared tags.
+            // Include it when checking whether the map collapses matching results.
+            let runtime_tags = source_tags
+                .iter()
+                .cloned()
+                .map(|tags| with_row_name_column(tree.root(), tags))
+                .collect::<Vec<_>>();
+            promql::native::canonicalize::merge_label_rewrites(&mapped, &runtime_tags, &[])
+                .context(DataFusionPlanningSnafu)?
+        } else {
+            tree
+        };
         Self::publish_native_composition(
             expr,
             format,
@@ -1592,7 +1625,7 @@ impl PromPlanner {
             children,
             time,
             grid,
-            kinds,
+            root_kind,
         )
     }
 
@@ -1635,8 +1668,7 @@ impl PromPlanner {
 
     /// Publishes a bound composition as one node over `children`.
     ///
-    /// `kinds` are the pair's kinds in the order the operands were written, a scalar side being a
-    /// float; `source_tags` names each child's labels.
+    /// `source_tags` names each child's labels.
     #[allow(clippy::too_many_arguments)]
     fn publish_native_composition(
         expr: &PromExpr,
@@ -1646,20 +1678,8 @@ impl PromPlanner {
         children: Vec<LogicalPlan>,
         time: String,
         grid: Arc<EvalGrid>,
-        kinds: (FieldKind, FieldKind),
+        root_kind: FieldKind,
     ) -> Result<Option<NativePlanned>> {
-        let NativeExpr::Binary { matching, .. } = &tree.root().expr else {
-            return Ok(declined("bound_root_is_not_the_binary"));
-        };
-        let Some(root_kind) = binary_output_field_kind(
-            kinds.0,
-            kinds.1,
-            matching.op,
-            matching.return_bool,
-            matching.fill,
-        ) else {
-            return Ok(declined("no_output_kind_for_the_pair"));
-        };
         if let Some(reason) = native_tree_failure(&tree) {
             return Ok(declined(reason));
         }

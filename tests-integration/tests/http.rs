@@ -7300,27 +7300,55 @@ pub async fn test_remote_write_v2_histogram_native_composition(store_type: Stora
             );
         }
 
-        // The two operands of this binary read different kinds - a histogram count and a float
-        // column - so no one tree composes them. The route was asked for and refuses the statement
-        // by name; it is not planned another way.
-        let query = "ceil(clamp(histogram_count(native_comp_h @ end() offset 1m), 1, 2) + on(job) native_comp_f{job=~\"api|anchor\"} @ start())";
-        let response = client
-            .get(&format!(
-                "/v1/prometheus/api/v1/query_range?start=61&end=121&step=60s&query={}",
-                encode(query)
-            ))
-            .header("x-greptime-hints", "query.experimental_native_promql=true")
-            .send()
+        // The 121s end minus 1m reads the 61s histogram; @ start() reads the 61s float.
+        // Both are 2 after clamp, at both points. A 121s float of 9 exposes a lost @ start().
+        // The `anchor` job also exposes a lost @ end() at the first point; both jobs expose a
+        // lost offset at the second point. Neither expected series carries its metric name.
+        let matched = r#"clamp(histogram_count(native_comp_h @ end() offset 1m), 1, 2) + on(job) native_comp_f{job=~"api|anchor"} @ start()"#;
+        // sqrt changes the matched value, so skipping the outer call cannot pass.
+        for (wrapper, value) in [("ceil", "4.0"), ("sqrt", "2.0")] {
+            let query = format!("{wrapper}({matched})");
+            let (status, body) = native_histogram_composition_query(
+                &client,
+                &observer,
+                &route,
+                &query,
+                "query_range?start=61&end=121&step=60s",
+            )
             .await;
-        let status = response.status();
-        let body: Value = response.json().await;
-        assert!(!status.is_success(), "{phase}: {query}: {body}");
-        assert_eq!(body["status"], "error", "{phase}: {query}: {body}");
-        let error = body["error"].as_str().expect("a named refusal");
+            assert_eq!(status, StatusCode::OK, "{phase}: {query}: {body}");
+            assert_eq!(body["status"], "success", "{phase}: {query}: {body}");
+            assert_eq!(
+                body["data"]["resultType"], "matrix",
+                "{phase}: {query}: {body}"
+            );
+            let results = body["data"]["result"].as_array().expect("range result");
+            assert_eq!(results.len(), 2, "{phase}: {query}: {body}");
+            for job in ["api", "anchor"] {
+                let expected = json!({
+                    "metric": {"job": job}, "values": [[61.0, value], [121.0, value]]
+                });
+                assert_eq!(
+                    results.iter().filter(|result| **result == expected).count(),
+                    1,
+                    "{phase}: {query}: {body}"
+                );
+            }
+            assert!(body.get("infos").is_none(), "{phase}: {query}: {body}");
+            assert!(body.get("warnings").is_none(), "{phase}: {query}: {body}");
+        }
+
+        // The name distinguishes the two filled comparison results. Dropping it in ceil
+        // must report a collision rather than return two samples for the same job.
+        let query = r#"ceil(histogram_count(native_comp_h{job="api"}) != on(__name__, job) fill(0) native_comp_f{job="api"})"#;
+        let (status, body) =
+            native_histogram_composition_query(&client, &observer, &route, query, "query?time=1")
+                .await;
         assert!(
-            error.contains(
-                "Native PromQL route declined this expression: selectors_disagree_on_field_kind"
-            ),
+            !status.is_success()
+                && body
+                    .to_string()
+                    .contains("vector cannot contain metrics with the same labelset"),
             "{phase}: {query}: {body}"
         );
 
