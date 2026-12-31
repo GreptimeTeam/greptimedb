@@ -12,7 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Bounded scheduling and bandwidth limiting for edit-triggered cache preloads.
+//! Bounded scheduling and bandwidth limiting for cache preloads.
+//!
+//! Manual warmups use a single FIFO worker so each table can consume the remaining
+//! budgets newest first across all local regions, independently of edit concurrency.
+//! Admission is ordered, but downloads share a bounded window and finish in any order.
 //!
 //! An edit that publishes files this datanode did not write itself, such as an external SST
 //! import, also preloads them into the write cache. The edited files are queued in a bounded
@@ -38,14 +42,18 @@ use common_base::readable_size::ReadableSize;
 use common_runtime::JoinHandle;
 use common_telemetry::{debug, error, warn};
 use common_time::Timestamp;
+use common_time::range::TimestampRange;
+use futures::future::BoxFuture;
+use futures::stream::{FuturesUnordered, StreamExt};
 use parquet::file::metadata::PageIndexPolicy;
 use store_api::storage::RegionId;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, mpsc};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::access_layer::AccessLayer;
+use crate::access_layer::{AccessLayer, AccessLayerRef};
 use crate::cache::file_cache::{FileCache, FileCacheRef, FileType, IndexKey};
+use crate::cache::write_cache::WriteCache;
 use crate::metrics::{
     EDIT_PRELOAD_DROPPED_FILES, EDIT_PRELOAD_EVICTED_FILES, EDIT_PRELOAD_QUEUED_FILES,
     EDIT_PRELOAD_RATE_LIMIT_WAIT_SECONDS, EDIT_PRELOAD_SKIPPED_FILES,
@@ -53,6 +61,7 @@ use crate::metrics::{
 };
 use crate::region::version::Version;
 use crate::region::{LeaderState, MitoRegion, MitoRegionRef};
+use crate::schedule::scheduler::Job;
 use crate::sst::file::{FileFormat, FileHandle, FileMeta, RegionFileId};
 use crate::sst::location;
 use crate::worker::WorkerListener;
@@ -66,7 +75,7 @@ pub(crate) const DEFAULT_EDIT_PRELOAD_CONCURRENCY: usize = 16;
 /// download concurrency would only create idle tasks.
 pub(crate) const MAX_EDIT_PRELOAD_CONCURRENCY: usize = 1024;
 
-/// Number of queued files admitted per concurrent preload slot.
+/// Number of waiting jobs per worker (files for edits, table requests for manual warmup).
 const PRELOAD_QUEUE_FACTOR: usize = 8;
 
 /// Read size of a paced preload, which is also the smallest bandwidth bucket.
@@ -289,14 +298,90 @@ impl Drop for RunningPreloadGuard {
     }
 }
 
+/// Workers that must release their file handles before the purge scheduler stops.
+struct PreloadWorkers {
+    cancel: CancellationToken,
+    handles: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl PreloadWorkers {
+    fn new(cancel: CancellationToken, handles: Vec<JoinHandle<()>>) -> Self {
+        Self {
+            cancel,
+            handles: Mutex::new(handles),
+        }
+    }
+
+    async fn wait(&self) {
+        let handles = {
+            let mut handles = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *handles)
+        };
+        for handle in handles {
+            let _ = handle.await;
+        }
+    }
+}
+
+/// Serializes manual requests and applies backpressure before acknowledging them.
+pub(crate) struct WarmupScheduler {
+    sender: mpsc::Sender<Job>,
+    workers: PreloadWorkers,
+}
+
+impl WarmupScheduler {
+    /// Starts one worker per write cache, even when edit preloads are disabled.
+    pub(crate) fn new() -> Self {
+        let (sender, mut receiver) = mpsc::channel::<Job>(PRELOAD_QUEUE_FACTOR);
+        let cancel = CancellationToken::new();
+        let token = cancel.clone();
+        let worker = common_runtime::spawn_global(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = token.cancelled() => break,
+                    job = receiver.recv() => match job {
+                        Some(job) => job.await,
+                        None => break,
+                    },
+                }
+            }
+        });
+        Self {
+            sender,
+            workers: PreloadWorkers::new(cancel, vec![worker]),
+        }
+    }
+
+    async fn enqueue(&self, job: Job) -> bool {
+        tokio::select! {
+            biased;
+            _ = self.workers.cancel.cancelled() => false,
+            result = self.sender.send(job) => result.is_ok(),
+        }
+    }
+
+    /// Cancels the active transfer and drops queued requests before returning.
+    pub(crate) async fn stop_and_wait(&self) {
+        self.workers.cancel.cancel();
+        self.workers.wait().await;
+    }
+}
+
+impl Drop for WarmupScheduler {
+    fn drop(&mut self) {
+        self.workers.cancel.cancel();
+    }
+}
+
 /// Bounded scheduler shared by all region workers of one write cache.
 pub(crate) struct EditPreloadScheduler {
     state: Arc<Mutex<SchedulerState>>,
     notify: Arc<Notify>,
-    cancel: CancellationToken,
     max_queued: usize,
     file_cache: FileCacheRef,
-    workers: Mutex<Vec<JoinHandle<()>>>,
+    bandwidth: Option<Arc<ByteBucket>>,
+    workers: PreloadWorkers,
 }
 
 impl EditPreloadScheduler {
@@ -336,10 +421,10 @@ impl EditPreloadScheduler {
         Self {
             state,
             notify,
-            cancel,
             max_queued,
             file_cache,
-            workers: Mutex::new(workers),
+            bandwidth,
+            workers: PreloadWorkers::new(cancel, workers),
         }
     }
 
@@ -401,7 +486,7 @@ impl EditPreloadScheduler {
             }
             cleared
         };
-        self.cancel.cancel();
+        self.workers.cancel.cancel();
         if cleared > 0 {
             EDIT_PRELOAD_DROPPED_FILES.inc_by(cleared as u64);
         }
@@ -411,16 +496,7 @@ impl EditPreloadScheduler {
     /// Stops the workers and waits for in-flight preloads to observe cancellation.
     pub(crate) async fn stop_and_wait(&self) {
         self.stop();
-        let workers = {
-            let mut workers = self
-                .workers
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            std::mem::take(&mut *workers)
-        };
-        for worker in workers {
-            let _ = worker.await;
-        }
+        self.workers.wait().await;
     }
 }
 
@@ -538,21 +614,14 @@ fn build_preload_target(layer: &AccessLayer, meta: &FileMeta) -> PreloadTarget {
                 ),
                 file_size: meta.file_size,
             };
-            let index = meta.has_downloadable_index().then(|| {
-                let index_id = meta.index_id();
-                PreloadObject {
-                    index_key: IndexKey::new(
-                        index_id.region_id(),
-                        index_id.file_id(),
-                        FileType::Puffin(meta.index_version),
-                    ),
-                    remote_path: location::index_file_path(
-                        layer.table_dir(),
-                        index_id,
-                        layer.path_type(),
-                    ),
-                    file_size: meta.index_file_size(),
-                }
+            let index = downloadable_index(meta).map(|(index_key, file_size)| PreloadObject {
+                index_key,
+                remote_path: location::index_file_path(
+                    layer.table_dir(),
+                    meta.index_id(),
+                    layer.path_type(),
+                ),
+                file_size,
             });
             PreloadTarget::Parquet { data, index }
         }
@@ -567,6 +636,265 @@ fn build_preload_target(layer: &AccessLayer, meta: &FileMeta) -> PreloadTarget {
                 })
                 .collect();
             PreloadTarget::Narthex { parts }
+        }
+    }
+}
+
+/// One queue per request, sorted across all local leaders. Only a weak reference
+/// and the file identity survive planning, so queued work cannot delay SST purge.
+struct WarmupFile {
+    region: Weak<MitoRegion>,
+    candidate: AddedPreloadFile,
+    max_timestamp: Timestamp,
+}
+
+impl WriteCache {
+    /// Waits for a queue slot, returning zero if the worker has stopped.
+    pub(crate) async fn schedule_warmup(
+        &self,
+        regions: Vec<Weak<MitoRegion>>,
+        range: Option<TimestampRange>,
+    ) -> usize {
+        let count = regions.len();
+        if count > 0
+            && self
+                .warmup_scheduler
+                .enqueue(self.build_warmup_job(regions, range))
+                .await
+        {
+            count
+        } else {
+            0
+        }
+    }
+
+    /// Captures only the cache and pacing state, so a queued job cannot keep its worker alive.
+    pub(crate) fn build_warmup_job(
+        &self,
+        regions: Vec<Weak<MitoRegion>>,
+        range: Option<TimestampRange>,
+    ) -> Job {
+        let cache = self.file_cache();
+        let bandwidth = self
+            .edit_preload_scheduler()
+            .and_then(|s| s.bandwidth.clone());
+        let cancel = self.warmup_scheduler.workers.cancel.clone();
+        Box::pin(warmup_files(cache, regions, range, bandwidth, cancel))
+    }
+}
+
+async fn warmup_files(
+    cache: FileCacheRef,
+    regions: Vec<Weak<MitoRegion>>,
+    range: Option<TimestampRange>,
+    bandwidth: Option<Arc<ByteBucket>>,
+    cancel: CancellationToken,
+) {
+    cache.run_pending_tasks().await;
+    let mut queue = Vec::new();
+    for weak in regions {
+        if cancel.is_cancelled() {
+            return;
+        }
+        let Some(region) = weak.upgrade().filter(|r| region_accepts_preload(r)) else {
+            continue;
+        };
+        let ssts = region.version().ssts.clone();
+        for (i, handle) in ssts.files_with_series_indexes().enumerate() {
+            if i > 0 && i % 1024 == 0 {
+                tokio::task::yield_now().await;
+                if cancel.is_cancelled() {
+                    return;
+                }
+            }
+            let meta = handle.meta_ref();
+            if range.as_ref().is_some_and(|range| {
+                range.start().is_some_and(|start| meta.time_range.1 < start)
+                    || range.end().is_some_and(|end| meta.time_range.0 >= end)
+            }) {
+                continue;
+            }
+            queue.push(WarmupFile {
+                region: weak.clone(),
+                candidate: AddedPreloadFile::from_meta(meta, false),
+                max_timestamp: meta.time_range.1,
+            });
+        }
+    }
+    if queue.is_empty() || cancel.is_cancelled() {
+        return;
+    }
+    // One table can have many SSTs across its local leaders.
+    let queue = match common_runtime::spawn_blocking_global(move || {
+        queue.sort_unstable_by_key(|file| {
+            (
+                Reverse(file.max_timestamp),
+                file.candidate.physical_file_id.file_id(),
+            )
+        });
+        queue
+    })
+    .await
+    {
+        Ok(queue) => queue,
+        Err(err) => {
+            error!(err; "Failed to sort table warmup files");
+            return;
+        }
+    };
+    let mut downloads = WarmupDownloads::default();
+    for (i, job) in queue.into_iter().enumerate() {
+        if i > 0 && i % 1024 == 0 {
+            tokio::task::yield_now().await;
+        }
+        if cancel.is_cancelled() || (downloads.data.full && downloads.index.full) {
+            break;
+        }
+        let Some(region) = job.region.upgrade().filter(|r| region_accepts_preload(r)) else {
+            continue;
+        };
+        let Some(handle) = visible_handle(
+            &region.version(),
+            job.candidate.physical_file_id,
+            job.candidate.is_series_index,
+        ) else {
+            continue;
+        };
+        let meta = handle.meta_ref();
+        if job.candidate.is_series_index {
+            if downloads.index.full {
+                continue;
+            }
+        } else if downloads.data.full && !meta.has_downloadable_index() {
+            continue;
+        }
+        let layer = region.access_layer.clone();
+        let permit = PreloadPermit {
+            bandwidth: bandwidth.clone(),
+            scheduler_cancel: cancel.clone(),
+            region_cancel: region.manifest_ctx.stopped.clone(),
+            manual: true,
+        };
+        drop(region);
+        match build_preload_target(&layer, meta) {
+            PreloadTarget::Parquet { data, index } => {
+                downloads
+                    .schedule(&cache, &handle, &layer, &permit, false, [data])
+                    .await;
+                if let Some(index) = index {
+                    downloads
+                        .schedule(&cache, &handle, &layer, &permit, true, [index])
+                        .await;
+                }
+            }
+            PreloadTarget::Narthex { parts } => {
+                downloads
+                    .schedule(
+                        &cache,
+                        &handle,
+                        &layer,
+                        &permit,
+                        job.candidate.is_series_index,
+                        parts,
+                    )
+                    .await;
+            }
+        }
+    }
+    // Drive cancellation and temporary file cleanup before the next FIFO request.
+    while !downloads.active.is_empty() {
+        downloads.finish_one().await;
+    }
+}
+
+/// Shared by data, indexes and individual Narthex parts on one node.
+pub(crate) const WARMUP_CONCURRENCY: usize = 8;
+
+#[derive(Default)]
+struct WarmupBudget {
+    pending: HashMap<IndexKey, u64>,
+    full: bool,
+}
+
+#[derive(Default)]
+struct WarmupDownloads<'a> {
+    active: FuturesUnordered<BoxFuture<'a, (bool, IndexKey, bool)>>,
+    data: WarmupBudget,
+    index: WarmupBudget,
+}
+
+impl<'a> WarmupDownloads<'a> {
+    async fn schedule(
+        &mut self,
+        cache: &'a FileCache,
+        handle: &FileHandle,
+        layer: &AccessLayerRef,
+        permit: &PreloadPermit,
+        is_index: bool,
+        objects: impl AsRef<[PreloadObject]> + IntoIterator<Item = PreloadObject>,
+    ) {
+        let budget = self.budget(is_index);
+        if budget.full || permit.is_cancelled() {
+            return;
+        }
+        // Admit all missing parts of a logical file together, including reservations
+        // for newer files that have not reached the cache yet.
+        if !cache.can_warmup(objects.as_ref(), &budget.pending) {
+            budget.full = true;
+            return;
+        }
+        for object in objects {
+            let key = object.index_key;
+            let budget = self.budget(is_index);
+            if budget.full || permit.is_cancelled() {
+                return;
+            }
+            if cache.contains_key(&key) || budget.pending.contains_key(&key) {
+                continue;
+            }
+            if !cache.can_preload(key, object.file_size) {
+                budget.full = true;
+                return;
+            }
+            budget.pending.insert(key, object.file_size);
+            let pin = handle.clone();
+            let permit = permit.clone();
+            let layer = layer.clone();
+            self.active.push(Box::pin(async move {
+                let _pin = pin;
+                let _inflight = InflightDownloadGuard::new();
+                let result = cache
+                    .download_preload(
+                        key,
+                        &object.remote_path,
+                        layer.object_store(),
+                        object.file_size,
+                        Some(&permit),
+                    )
+                    .await;
+                // A foreground fill may have consumed the space before publication.
+                let full = matches!(result, Ok(true)) && !cache.contains_key(&key);
+                (is_index, key, full)
+            }));
+            if self.active.len() == WARMUP_CONCURRENCY {
+                self.finish_one().await;
+            }
+        }
+    }
+
+    fn budget(&mut self, is_index: bool) -> &mut WarmupBudget {
+        if is_index {
+            &mut self.index
+        } else {
+            &mut self.data
+        }
+    }
+
+    async fn finish_one(&mut self) {
+        if let Some((is_index, key, full)) = self.active.next().await {
+            let budget = self.budget(is_index);
+            budget.pending.remove(&key);
+            budget.full |= full;
         }
     }
 }
@@ -713,7 +1041,8 @@ async fn execute_preload_job(
     let region_cancel = region.region_ctx.child_token();
     drop(region);
 
-    let permit = EditPreloadPermit {
+    let permit = PreloadPermit {
+        manual: false,
         bandwidth,
         scheduler_cancel: cancel,
         region_cancel,
@@ -888,19 +1217,17 @@ impl Drop for InflightDownloadGuard {
     }
 }
 
-/// A permit to read from the preload bandwidth bucket.
-///
-/// Concurrency is bounded by the scheduler's worker pool; this permit paces reads, refunds
-/// bandwidth a read reserved but did not use, and carries the scheduler and Region cancellation
-/// signals for in-flight transfers.
+/// Shares bandwidth pacing and cancellation between edit preloads and manual warmup.
+/// Edit workers and the manual download window enforce their own concurrency limits.
 #[derive(Debug, Clone)]
-pub(crate) struct EditPreloadPermit {
+pub(crate) struct PreloadPermit {
+    pub(crate) manual: bool,
     bandwidth: Option<Arc<ByteBucket>>,
     scheduler_cancel: CancellationToken,
     region_cancel: CancellationToken,
 }
 
-impl EditPreloadPermit {
+impl PreloadPermit {
     /// Whether reads under this permit are charged to a byte rate.
     pub(crate) fn is_paced(&self) -> bool {
         self.bandwidth.is_some()
@@ -944,6 +1271,7 @@ impl EditPreloadPermit {
     #[cfg(test)]
     pub(crate) fn unthrottled_for_test() -> Self {
         Self {
+            manual: false,
             bandwidth: None,
             scheduler_cancel: CancellationToken::new(),
             region_cancel: CancellationToken::default(),
@@ -954,6 +1282,7 @@ impl EditPreloadPermit {
     #[cfg(test)]
     pub(crate) fn paced_for_test(bandwidth: ReadableSize) -> Self {
         Self {
+            manual: false,
             bandwidth: ByteBucket::new(bandwidth).map(Arc::new),
             scheduler_cancel: CancellationToken::new(),
             region_cancel: CancellationToken::default(),
@@ -1179,6 +1508,35 @@ mod tests {
         ids
     }
 
+    #[tokio::test]
+    async fn test_warmup_waits_for_queue_capacity() {
+        use crate::test_util::Gate;
+
+        let scheduler = WarmupScheduler::new();
+        let gate = Arc::new(Gate::default());
+        gate.arm();
+        let worker_gate = gate.clone();
+        assert!(
+            scheduler
+                .enqueue(Box::pin(async move { worker_gate.pass().await }))
+                .await
+        );
+        gate.wait_entered().await;
+        for _ in 0..PRELOAD_QUEUE_FACTOR {
+            assert!(scheduler.enqueue(Box::pin(async {})).await);
+        }
+        let mut next = std::pin::pin!(scheduler.enqueue(Box::pin(async {})));
+        assert!(futures::poll!(&mut next).is_pending());
+        gate.release();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), next)
+                .await
+                .unwrap()
+        );
+        scheduler.stop_and_wait().await;
+        assert!(!scheduler.enqueue(Box::pin(async {})).await);
+    }
+
     #[test]
     fn test_zero_concurrency_disables_preloads() {
         let cache = std::sync::Arc::new(crate::cache::file_cache::FileCache::new(
@@ -1339,7 +1697,7 @@ mod tests {
         // One MiB per second with a one MiB bucket: the first MiB is free and each later MiB
         // costs a second.
         let start = Instant::now();
-        let permit = EditPreloadPermit::paced_for_test(ReadableSize::mb(1));
+        let permit = PreloadPermit::paced_for_test(ReadableSize::mb(1));
         for _ in 0..4 {
             permit.pace(PACED_PRELOAD_CHUNK as u64).await;
         }
@@ -1350,7 +1708,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_unlimited_bandwidth_does_not_wait() {
         let start = Instant::now();
-        let permit = EditPreloadPermit::unthrottled_for_test();
+        let permit = PreloadPermit::unthrottled_for_test();
         for _ in 0..64 {
             permit.pace(PACED_PRELOAD_CHUNK as u64).await;
         }
@@ -1361,7 +1719,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_refunded_bandwidth_is_spent_again() {
         let start = Instant::now();
-        let permit = EditPreloadPermit::paced_for_test(ReadableSize::mb(1));
+        let permit = PreloadPermit::paced_for_test(ReadableSize::mb(1));
         // Spends the whole bucket, then a short read hands the reservation back.
         permit.pace(PACED_PRELOAD_CHUNK as u64).await;
         permit.refund(PACED_PRELOAD_CHUNK as u64);
