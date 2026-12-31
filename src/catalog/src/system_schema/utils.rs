@@ -44,7 +44,9 @@ use crate::system_schema::semantic_graph::EntityGraphProviderRef;
 /// Preserves Metasrv read errors across the DataFusion stream boundary.
 pub(crate) fn map_stream_error(error: Error) -> DataFusionError {
     match error {
-        Error::ListNodes { .. }
+        Error::ListSchemas { .. }
+        | Error::ListTables { .. }
+        | Error::ListNodes { .. }
         | Error::ListProcedures { .. }
         | Error::ListRegionStats { .. }
         | Error::ListFlowStats { .. }
@@ -204,18 +206,51 @@ mod tests {
     use snafu::IntoError;
 
     use super::*;
-    use crate::error::ListFlowsSnafu;
+    use crate::error::{
+        ListFlowsSnafu, ListSchemasSnafu, ListTablesSnafu, PartitionManagerNotFoundSnafu,
+    };
 
     #[tokio::test]
     async fn test_catalog_stream_error() {
-        let schema = std::sync::Arc::new(Schema::new(vec![]));
-        let source =
-            MockError::new(StatusCode::StorageUnavailable).with_retry_hint(RetryHint::Retryable);
-        let error = ListFlowsSnafu { catalog: "c" }.into_error(BoxedError::new(source));
+        let source = || {
+            BoxedError::new(
+                MockError::new(StatusCode::StorageUnavailable)
+                    .with_retry_hint(RetryHint::Retryable),
+            )
+        };
+        for error in [
+            ListFlowsSnafu { catalog: "c" }.into_error(source()),
+            ListSchemasSnafu { catalog: "c" }.into_error(source()),
+            ListTablesSnafu {
+                catalog: "c",
+                schema: "s",
+            }
+            .into_error(source()),
+        ] {
+            let error = poll_stream_error(error).await;
+            assert_eq!(error.status_code(), StatusCode::StorageUnavailable);
+            assert_eq!(error.retry_hint(), RetryHint::Retryable);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_catalog_stream_error_fallback() {
+        for error in [
+            UpgradeWeakCatalogManagerRefSnafu.build(),
+            PartitionManagerNotFoundSnafu.build(),
+        ] {
+            let message = error.to_string();
+            let error = poll_stream_error(error).await;
+            assert_eq!(error.status_code(), StatusCode::EngineExecuteQuery);
+            assert_eq!(error.retry_hint(), RetryHint::NonRetryable);
+            assert_eq!(error.output_msg(), message);
+        }
+    }
+
+    async fn poll_stream_error(error: Error) -> common_recordbatch::error::Error {
+        let schema = Arc::new(Schema::new(vec![]));
         let stream = record_batch_stream(&schema, futures::stream::iter([Err(error)]));
         let mut stream = RecordBatchStreamAdapter::try_new(stream).unwrap();
-        let error = stream.next().await.unwrap().unwrap_err();
-        assert_eq!(error.status_code(), StatusCode::StorageUnavailable);
-        assert_eq!(error.retry_hint(), RetryHint::Retryable);
+        stream.next().await.unwrap().unwrap_err()
     }
 }
