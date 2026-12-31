@@ -34,14 +34,12 @@ use crate::error::{
     Error, FlushCancelledSnafu, ReplayNodeWalSnafu, Result, TailEntryMissingSnafu, UnexpectedSnafu,
 };
 use crate::flush::{FlushedSsts, MemtableSstWriter};
-use crate::manifest::action::{
-    PendingTail, RegionEdit, RegionMetaAction, RegionMetaActionList, UptoKind, WalRecoveryEdit,
-};
+use crate::manifest::action::{PendingTail, RegionEdit, UptoKind, WalRecoveryEdit};
 use crate::memtable::time_partition::TimePartitions;
 use crate::metrics::TAIL_REPLAY_FAILURE_TOTAL;
 use crate::region::opener::replay_entry;
 use crate::region::version::{VersionBuilder, VersionControl, VersionControlRef};
-use crate::region::{MitoRegion, MitoRegionRef, TailPublication, TailsEditor};
+use crate::region::{MitoRegion, MitoRegionRef, TailPublication};
 use crate::request::{BackgroundNotify, WorkerRequest, WorkerRequestWithTime};
 use crate::schedule::CancellableTaskState;
 use crate::sst::file::{FileMeta, UncommittedSsts};
@@ -81,7 +79,7 @@ pub(crate) async fn release_wal_to_replay_start<S: LogStore>(
     node_id: Option<u64>,
 ) {
     let release = {
-        let manifest = region.manifest_ctx.manifest().await;
+        let manifest = region.region_ctx.manifest().await;
         WalRelease::keeping_tails(
             &manifest.pending_tails,
             node_id,
@@ -170,9 +168,9 @@ impl<S: LogStore> TailReplayTask<S> {
     /// still a Writable leader at its installed version. Returns whether it fenced the region.
     /// Cancellation ends it until it holds the manifest write lock.
     async fn fence_if_manifest_updated(&self) -> Result<bool> {
-        let manifest_ctx = &self.region.manifest_ctx;
+        let region_ctx = &self.region.region_ctx;
         let Some(installed) = self
-            .unless_cancelled(manifest_ctx.installed_version_if_updated())
+            .unless_cancelled(region_ctx.installed_version_if_updated())
             .await?
         else {
             return Ok(false);
@@ -182,12 +180,9 @@ impl<S: LogStore> TailReplayTask<S> {
             "Region {region_id} found a manifest newer than its version {installed} after a failed replay round"
         );
         self.listener.on_tail_fence_begin(region_id);
-        let mut manager = self
-            .unless_cancelled(async { Ok(manifest_ctx.manifest_manager.write().await) })
-            .await?;
-        Ok(manifest_ctx
-            .fence_for_reload_if_unchanged(&mut manager, region_id, installed)
-            .await)
+        region_ctx
+            .fence_for_reload_if_unchanged(installed, self.state.cancel_token())
+            .await
     }
 
     /// Replays the current tails and publishes the result. An error asks for another round.
@@ -206,7 +201,8 @@ impl<S: LogStore> TailReplayTask<S> {
             region_id,
             self.region.access_layer.clone(),
             Some(self.sst_writer.cache_manager().clone()),
-        );
+        )
+        .with_write_guard(self.region.region_ctx.write_guard_registry.clone());
         let replayed = self.replay_tails(&tails, &uncommitted).await;
         drop(permit);
         let (files, last_entry_ids) = match replayed {
@@ -216,12 +212,15 @@ impl<S: LogStore> TailReplayTask<S> {
                 return Err(e);
             }
         };
-        let lease_received = self.region.manifest_ctx.leader_lease_received();
+        let unconfirmed_promotion = self
+            .region
+            .state_control()
+            .has_unconfirmed_catchup_promotion();
         let remaining = tails
             .iter()
             .zip(&last_entry_ids)
             .filter_map(|(tail, last_entry_id)| {
-                self.remaining_tail(tail, *last_entry_id, lease_received)
+                self.remaining_tail(tail, *last_entry_id, unconfirmed_promotion)
             })
             .collect::<Vec<_>>();
         if !files.samples.is_empty() || remaining != tails {
@@ -269,9 +268,9 @@ impl<S: LogStore> TailReplayTask<S> {
         &self,
         tail: &PendingTail,
         last_entry_id: Option<EntryId>,
-        lease_received: bool,
+        unconfirmed_promotion: bool,
     ) -> Option<PendingTail> {
-        if lease_received
+        if !unconfirmed_promotion
             || tail.upto_kind == UptoKind::Reported
             || Some(tail.node_id) == self.node_id
         {
@@ -295,7 +294,8 @@ impl<S: LogStore> TailReplayTask<S> {
             region_id,
             self.region.access_layer.clone(),
             Some(self.sst_writer.cache_manager().clone()),
-        );
+        )
+        .with_write_guard(self.region.region_ctx.write_guard_registry.clone());
         let replayed = {
             let _permit = self
                 .acquire_permit(&self.limits.catchup_semaphore, "catchup replay")
@@ -419,7 +419,11 @@ impl<S: LogStore> TailReplayTask<S> {
         );
         while self.region.can_replay_tails() {
             self.listener.on_tail_lease_check(region_id);
-            if self.region.manifest_ctx.leader_lease_received() {
+            if !self
+                .region
+                .state_control()
+                .has_unconfirmed_catchup_promotion()
+            {
                 return true;
             }
             if !self.sleep(LEASE_CHECK_INTERVAL).await {
@@ -474,9 +478,8 @@ impl<S: LogStore> TailReplayTask<S> {
     ) -> Result<bool> {
         let region_id = self.region.region_id;
         self.region
-            .manifest_ctx
+            .region_ctx
             .intern_edit_partition_exprs(&mut edit);
-        let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
         let mut backoff = MIN_BACKOFF;
         // Whether an attempt may have persisted the edit, which only the same content confirms.
         let mut uncertain = false;
@@ -489,8 +492,9 @@ impl<S: LogStore> TailReplayTask<S> {
             }
             match self
                 .region
-                .manifest_ctx
-                .update_manifest_for_tails(tails, action_list.clone(), TailsEditor::Replay)
+                .region_ctx
+                .manifest_writer()
+                .replay_tails(tails, edit.clone())
                 .await
             {
                 Ok(TailPublication::Committed(manifest_version)) => {
@@ -511,7 +515,7 @@ impl<S: LogStore> TailReplayTask<S> {
                     return Ok(true);
                 }
                 Ok(TailPublication::Busy) => {}
-                Ok(TailPublication::Stale) => {
+                Ok(TailPublication::Stale(_)) => {
                     info!("Region {region_id} changed its role or tails, dropping the replay");
                     uncommitted.cleanup().await;
                     return Ok(false);

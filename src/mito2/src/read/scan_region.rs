@@ -440,15 +440,18 @@ impl ScanRegion {
     /// Returns a [Scanner] to scan the region.
     #[tracing::instrument(skip_all, fields(region_id = %self.region_id()))]
     pub(crate) async fn scanner(self) -> Result<Scanner> {
-        if self.use_series_scan() {
-            self.series_scan().await.map(Scanner::Series)
-        } else if self.use_unordered_scan() {
-            // If table is append only and there is no series row selector, we use unordered scan in query.
-            // We still use seq scan in compaction.
-            self.unordered_scan().await.map(Scanner::Unordered)
-        } else {
-            self.seq_scan().await.map(Scanner::Seq)
-        }
+        let fut: futures::future::BoxFuture<'_, Result<Scanner>> = Box::pin(async move {
+            if self.use_series_scan() {
+                self.series_scan().await.map(Scanner::Series)
+            } else if self.use_unordered_scan() {
+                // If table is append only and there is no series row selector, we use unordered scan in query.
+                // We still use seq scan in compaction.
+                self.unordered_scan().await.map(Scanner::Unordered)
+            } else {
+                self.seq_scan().await.map(Scanner::Seq)
+            }
+        });
+        fut.await
     }
 
     /// Returns a [RegionScanner] to scan the region.
@@ -458,17 +461,20 @@ impl ScanRegion {
         fields(region_id = %self.region_id())
     )]
     pub(crate) async fn region_scanner(self) -> Result<RegionScannerRef> {
-        if self.use_series_scan() {
-            self.series_scan()
-                .await
-                .map(|scanner| Box::new(scanner) as _)
-        } else if self.use_unordered_scan() {
-            self.unordered_scan()
-                .await
-                .map(|scanner| Box::new(scanner) as _)
-        } else {
-            self.seq_scan().await.map(|scanner| Box::new(scanner) as _)
-        }
+        let fut: futures::future::BoxFuture<'_, Result<RegionScannerRef>> = Box::pin(async move {
+            if self.use_series_scan() {
+                self.series_scan()
+                    .await
+                    .map(|scanner| Box::new(scanner) as _)
+            } else if self.use_unordered_scan() {
+                self.unordered_scan()
+                    .await
+                    .map(|scanner| Box::new(scanner) as _)
+            } else {
+                self.seq_scan().await.map(|scanner| Box::new(scanner) as _)
+            }
+        });
+        fut.await
     }
 
     /// Scan sequentially.

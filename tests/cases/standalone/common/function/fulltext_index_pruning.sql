@@ -303,3 +303,41 @@ SELECT ts, msg FROM ft_zh_tantivy WHERE lower(msg) LIKE '%disk quota exceeded%' 
 SELECT ts, msg FROM ft_zh_tantivy WHERE lower(msg) LIKE 'disk quota%' ORDER BY ts;
 
 DROP TABLE ft_zh_tantivy;
+
+-- Other rows: kana and Hangul runs are split into bigrams like Han runs, so
+-- substrings of them prune with the index.
+CREATE TABLE ft_cjk_bloom (
+    ts TIMESTAMP TIME INDEX,
+    msg STRING FULLTEXT INDEX WITH(analyzer = 'English', backend = 'bloom', case_sensitive = 'false', granularity = '1')
+);
+
+INSERT INTO ft_cjk_bloom VALUES
+    (1, 'サーバーエラー発生'),
+    (2, 'エラーが発生しました'),
+    (3, '오류가 발생했습니다'),
+    (4, 'ユーザーJoséがログイン'),
+    (5, 'error');
+
+ADMIN flush_table('ft_cjk_bloom');
+
+SELECT ts, msg @@ 'エラー' AS "エラー", msg @@ '発生し' AS "発生し", msg @@ '오류' AS "오류", msg @@ 'José' AS "José", msg LIKE '%ーエラ%' AS "%ーエラ%" FROM ft_cjk_bloom ORDER BY ts;
+
+SELECT ts, msg FROM ft_cjk_bloom WHERE msg @@ 'エラー' ORDER BY ts;
+
+SELECT ts, msg FROM ft_cjk_bloom WHERE msg @@ '発生し' ORDER BY ts;
+
+SELECT ts, msg FROM ft_cjk_bloom WHERE msg @@ '오류' ORDER BY ts;
+
+SELECT ts, msg FROM ft_cjk_bloom WHERE msg @@ 'José' ORDER BY ts;
+
+SELECT ts, msg FROM ft_cjk_bloom WHERE msg LIKE '%ーエラ%' ORDER BY ts;
+
+-- SQLNESS REPLACE (-+) -
+-- SQLNESS REPLACE (\s\s+) _
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE (RoundRobinBatch.*) REDACTED
+-- SQLNESS REPLACE SeqScan:.*("filters":\s\[[^\]]*\]).*("rows_fulltext_filtered":\d+).* SeqScan:_${1}_${2}
+-- SQLNESS REPLACE (metrics=.*) REDACTED
+EXPLAIN ANALYZE VERBOSE SELECT ts, msg FROM ft_cjk_bloom WHERE msg @@ '오류';
+
+DROP TABLE ft_cjk_bloom;

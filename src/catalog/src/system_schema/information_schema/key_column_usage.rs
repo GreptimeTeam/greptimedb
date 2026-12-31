@@ -43,6 +43,7 @@ use crate::system_schema::information_schema::{
     InformationSchemaTableScope, InformationTable, KEY_COLUMN_USAGE, Predicates,
     primary_key_encoding_index_type,
 };
+use crate::system_schema::utils;
 use crate::system_schema::visibility::{MetadataObject, RowVisibility};
 
 pub const CONSTRAINT_SCHEMA: &str = "constraint_schema";
@@ -201,7 +202,7 @@ impl SystemTable for InformationSchemaKeyColumnUsage {
                     .make_key_column_usage(Some(request))
                     .await
                     .map(|x| x.into_df_record_batch())
-                    .map_err(Into::into)
+                    .map_err(utils::map_stream_error)
             }),
         ));
         Ok(Box::pin(
@@ -409,7 +410,7 @@ impl DfPartitionStream for InformationSchemaKeyColumnUsage {
                     .make_key_column_usage(None)
                     .await
                     .map(|x| x.into_df_record_batch())
-                    .map_err(Into::into)
+                    .map_err(utils::map_stream_error)
             }),
         ))
     }

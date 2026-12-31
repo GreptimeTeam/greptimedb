@@ -1274,7 +1274,7 @@ async fn drain_ended_staging(sender: &Sender<WorkerRequestWithTime>, region: &Mi
     let (drained, wait) = oneshot::channel();
     let notify = WorkerRequest::Background {
         region_id,
-        notify: BackgroundNotify::StagingEnded(region.manifest_ctx.clone(), drained),
+        notify: BackgroundNotify::StagingEnded(region.region_ctx.clone(), drained),
     };
     let _ = sender.send(WorkerRequestWithTime::new(notify)).await;
     let _ = wait.await;
@@ -1867,11 +1867,11 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     async fn handle_background_notify(&mut self, region_id: RegionId, notify: BackgroundNotify) {
         // A close or replacement may have retired the task while its notification
         // was in the channel. Never release a successor's dependency by region id.
-        let stale = |origin: &crate::region::ManifestContextRef| {
+        let stale = |origin: &crate::region::RegionContextRef| {
             !self
                 .regions
                 .get_region(region_id)
-                .is_some_and(|r| Arc::ptr_eq(&r.manifest_ctx, origin))
+                .is_some_and(|r| Arc::ptr_eq(&r.region_ctx, origin))
         };
         let not_found = || error::RegionNotFoundSnafu { region_id }.fail();
         let notify = match notify {
@@ -1956,7 +1956,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             }
             BackgroundNotify::EnterStaging(req) => self.handle_enter_staging_result(req).await,
             BackgroundNotify::StagingEditReady(origin, request) => {
-                if stale(&origin.manifest_ctx) {
+                if stale(&origin.region_ctx) {
                     request
                         .waiters
                         .reply_with(|| match self.regions.get_region(region_id) {
@@ -1976,7 +1976,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 self.resume_edit(request);
             }
             BackgroundNotify::ApplyStagingFinished(origin) => {
-                if stale(&origin.manifest_ctx) {
+                if stale(&origin.region_ctx) {
                     return;
                 }
                 self.request_queue.finish_applying_staging(region_id);
@@ -2100,7 +2100,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 // drained its writes in flight before this request. This only
                 // changes a writable or staging leader, but always fences
                 // promotions issued before.
-                region.manifest_ctx.begin_downgrade(region_id);
+                region.state_control().begin_downgrade();
                 self.cancel_tail_replay(region_id);
             }
             #[cfg(feature = "hdfs-object-store")]
@@ -2229,7 +2229,7 @@ impl<S> RegionWorkerLoop<S> {
         join_all(
             regions
                 .iter()
-                .map(|region| region.manifest_ctx.wait_for_checkpoint_after_stop()),
+                .map(|region| region.region_ctx.wait_for_checkpoint_after_stop()),
         )
         .await;
 

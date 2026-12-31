@@ -44,8 +44,8 @@ use store_api::region_request::{
     RegionCompactRequest, RegionFlushRequest, RegionOpenRequest, RegionPutRequest, RegionRequest,
     ReplayCheckpoint, SetRegionOption, UnsetRegionOption,
 };
-use store_api::storage::{RegionId, ScanRequest, consts};
-use tokio::sync::Notify;
+use store_api::storage::{FileId, RegionId, ScanRequest, consts};
+use tokio::sync::{Notify, Semaphore, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::access_layer::AccessLayerRef;
@@ -57,6 +57,7 @@ use crate::engine::region_hook::{RegionGcInfo, RegionHook, RegionHookRef, SstFil
 use crate::error::Error;
 use crate::manifest::action::RegionMetaActionList;
 use crate::memtable::RangesOptions;
+use crate::region::WriteGuardRegistry;
 use crate::series_index::format::{SamplesFormatReader, SamplesReadRequest};
 use crate::series_index::samples::reader::SamplesReader;
 use crate::test_util::sst_util::new_sparse_primary_key;
@@ -218,7 +219,7 @@ async fn direct_narthex_flush_manifest_failure(
         &region.access_layer.build_region_dir(id),
         file_id,
     );
-    let before = region.manifest_ctx.manifest().await;
+    let before = region.region_ctx.manifest().await;
     armed.store(true, Ordering::SeqCst);
     let result = engine
         .handle_request(id, RegionRequest::Flush(RegionFlushRequest::default()))
@@ -226,7 +227,7 @@ async fn direct_narthex_flush_manifest_failure(
     assert!(!armed.load(Ordering::SeqCst));
     let landed = matches!(failure, ManifestWriteFailure::AfterWrite);
     assert!(result.is_err());
-    let after = region.manifest_ctx.manifest().await;
+    let after = region.region_ctx.manifest().await;
     assert_eq!(after.manifest_version, before.manifest_version);
     assert!(after.series_indexes.is_empty());
     assert_eq!(before.flushed_entry_id, after.flushed_entry_id);
@@ -910,7 +911,7 @@ async fn test_ingested_parquet_bytes() {
             let manifest = engine
                 .get_region(region_id)
                 .unwrap()
-                .manifest_ctx
+                .region_ctx
                 .manifest()
                 .await;
             let parquet_bytes: u64 = manifest.files.values().map(|file| file.file_size).sum();
@@ -925,7 +926,7 @@ async fn test_ingested_parquet_bytes() {
         let file = engine
             .get_region(region_id)
             .unwrap()
-            .manifest_ctx
+            .region_ctx
             .manifest()
             .await
             .files
@@ -2373,7 +2374,7 @@ async fn test_topic_latest_entry_id_of_promoted_follower(factory: Option<LogStor
     flush_region(&engine, region_id, None).await;
     let leader = engine.get_region(region_id).unwrap();
     let flushed_entry_id = leader.version().flushed_entry_id;
-    let manifest_version = leader.manifest_ctx.manifest_version().await;
+    let manifest_version = leader.region_ctx.manifest_version().await;
     follower_engine
         .sync_region(
             region_id,
@@ -2434,6 +2435,12 @@ async fn wait_flush_begin(listener: &AlterFlushListener, flush: &mut JoinHandle<
     }
 }
 
+type SstWriteGate = (
+    oneshot::Sender<Vec<FileId>>,
+    WriteGuardRegistry,
+    Arc<Semaphore>,
+);
+
 #[derive(Debug)]
 pub(super) struct MockRegionHook {
     pub(super) sst_written_count: AtomicUsize,
@@ -2448,6 +2455,7 @@ pub(super) struct MockRegionHook {
     /// When set, `on_region_gc` returns `Err` (after recording the call), to
     /// exercise the callers' retry/propagation behavior.
     pub(super) gc_should_fail: AtomicBool,
+    sst_write_gate: std::sync::Mutex<Option<SstWriteGate>>,
     notify: Notify,
     dropped_notify: Notify,
     files_removed_notify: Notify,
@@ -2466,10 +2474,21 @@ impl MockRegionHook {
             last_gc_is_region_dropped: AtomicBool::new(false),
             last_gc_full_file_listing: AtomicBool::new(false),
             gc_should_fail: AtomicBool::new(false),
+            sst_write_gate: std::sync::Mutex::new(None),
             notify: Notify::new(),
             dropped_notify: Notify::new(),
             files_removed_notify: Notify::new(),
         }
+    }
+
+    pub(super) fn gate_next_sst_write(
+        &self,
+        registry: WriteGuardRegistry,
+        release: Arc<Semaphore>,
+    ) -> oneshot::Receiver<Vec<FileId>> {
+        let (sender, receiver) = oneshot::channel();
+        *self.sst_write_gate.lock().unwrap() = Some((sender, registry, release));
+        receiver
     }
 
     async fn wait_for_manifest_update(&self) {
@@ -2497,6 +2516,16 @@ impl RegionHook for MockRegionHook {
     ) {
         self.sst_written_count
             .fetch_add(files.len(), Ordering::Relaxed);
+        let gate = self.sst_write_gate.lock().unwrap().take();
+        if let Some((sender, registry, release)) = gate {
+            let file_ids: Vec<FileId> = files.iter().map(|file| file.file_meta.file_id).collect();
+            assert!(
+                file_ids.iter().all(|id| registry.is_registered(*id)),
+                "every actual output must remain protected before its manifest commit"
+            );
+            sender.send(file_ids).unwrap();
+            release.acquire().await.unwrap().forget();
+        }
         common_telemetry::info!(
             "MockRegionHook::on_sst_files_written: region={}, files={}",
             region_id,
@@ -2896,7 +2925,7 @@ async fn test_bulk_encoded_flush_proves_row_sequences() {
     let manifest = engine
         .get_region(region_id)
         .unwrap()
-        .manifest_ctx
+        .region_ctx
         .manifest()
         .await;
     assert_eq!(
@@ -3270,7 +3299,7 @@ async fn test_flush_manifest_time_range_covers_delete_tombstones(
         assert_eq!(new_ids.len(), 1, "expected one newly flushed SST");
         let file_id = new_ids[0];
 
-        let manifest = region.manifest_ctx.manifest().await;
+        let manifest = region.region_ctx.manifest().await;
         let entries: HashMap<String, (Timestamp, Timestamp)> = engine
             .all_ssts_from_manifest()
             .await
@@ -3489,7 +3518,7 @@ async fn test_flush_manifest_time_range_covers_delete_tombstones(
     let after_reopen: HashMap<FileId, (Timestamp, Timestamp)> = engine
         .get_region(region_id)
         .unwrap()
-        .manifest_ctx
+        .region_ctx
         .manifest()
         .await
         .files

@@ -18,7 +18,8 @@ snapshot isolation). It implements the `RegionEngine` trait from `store-api`.
 | --- | --- | --- |
 | `engine` | `src/mito2/src/engine.rs` | `MitoEngine` (the `RegionEngine` impl) and request dispatch |
 | `worker` | `src/mito2/src/worker.rs`, `src/mito2/src/worker/` | Per-region worker loop; write/alter/flush handlers |
-| `region` | `src/mito2/src/region.rs`, `src/mito2/src/region/version.rs` | `MitoRegion` state and copy-on-write `VersionControl` snapshots |
+| `region/context` | `src/mito2/src/region/context.rs`, `src/mito2/src/region/context/manifest.rs` | `RegionContext` coordinates state and publication. Its `ManifestWriter` accepts operation-specific inputs. The private fields and raw manager guards stay in the region module. Catchup and GC use `PinnedManifest` to exclude commits across steps. |
+| `region` | `src/mito2/src/region.rs`, `src/mito2/src/region/{state,state_control,version}.rs` | `RegionState` predicates, `RegionStateControl` transitions and copy-on-write `VersionControl` snapshots |
 | `request` | `src/mito2/src/request.rs` | `WriteRequest`/`RegionRequest` types and result channels |
 | `wal` | `src/mito2/src/wal.rs` | Write-ahead log wrapper over `log-store` |
 | `memtable` | `src/mito2/src/memtable/` | In-memory write buffers (time-series / bulk / partition) |
@@ -205,7 +206,7 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   publication. Readers and compaction select storage from region options, not
   by inspecting individual files. Parquet flat/primary-key layouts may coexist.
 
-- Narthex L0 flush publishes samples and their series indexes in one edit. Sample compaction and series merging rewrite separate files. Keep the samples and series format specs focused on persisted layout, field semantics, and compatibility. Narthex index selection and scheduling policy lives in `series_index/task.rs`.
+- Narthex L0 flush publishes samples and their series indexes in one edit. Each writer must register its parts with the flush guard before waiting for its peer. Direct writes guard both directories until the caller receives the pair. Sample compaction and series merging rewrite separate files. Keep the samples and series format specs focused on persisted layout, field semantics, and compatibility. Narthex index selection and scheduling policy lives in `series_index/task.rs`.
 
 - A Narthex flush may omit an index row when a published index already covers it
   (`series_index/cache.rs`). Readers discover persisted series only through the
@@ -265,11 +266,11 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   before fetching deltas, allowing recovery of legacy histories with gaps when no checkpoint
   covers the replay start. Cleanup may only delete deltas below a checkpoint.
 - In those regions a commit after the region's Leader deadline sends nothing, and a version
-  conflict fences the region (`ManifestContext::fence_for_reload`): no lease or catchup promotes
+  conflict fences the region (`RegionContext::fence_for_reload`): no lease or catchup promotes
   it until the worker swaps in an instance reloaded from the new manifest
   (`worker/handle_reload.rs`). A tail replay round that fails while the storage holds a newer
   manifest fences a writable leader the same way. Never await a worker sender while holding a
-  manifest guard. The catchup commit (`ManifestContext::commit_catchup_locked`, which
+  manifest guard. The catchup commit (`RegionContext::commit_catchup_locked`, which
   `commit_catchup` wraps) is the exception: it commits as a Follower without the deadline
   check, and a conflict fails the catchup retryably without fencing the region; a retry reopens
   it from the newer manifest.
@@ -323,7 +324,7 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   role change makes the region writable, or when it registers a region created or opened
   as a writable leader. Each tail goes into its own SSTs, since an
   SST can give all its rows its largest sequence. The task commits outside the edit queue
-  (`ManifestContext::update_manifest_for_tails`) and always reports its end, which
+  (`ManifestWriter::replay_tails`) and always reports its end, which
   lets the worker start the next replay or reload a fenced region. The edit that records
   tails must raise the committed sequence to theirs, or writes accepted during the replay
   lose to replayed rows. This node's later entry ids must be above every tail's `upto`, and
@@ -332,7 +333,7 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   from flushes, and their chunk memory within the global write buffer (`TailReplayLimits`).
   Replayed SSTs build indexes as flushed ones (`IndexBuildType::Flush`), under
   `create_on_flush`. `RegionRequest::DiscardPendingTails` discards one node's tails
-  without replaying them; it commits through `update_manifest_for_tails` too
+  without replaying them; it commits through `ManifestWriter::discard_tails`
   (`worker/handle_tail_replay.rs`) and raises the flushed entry id to the largest
   discarded `upto`, so the same entry id rule applies.
 - Lock ordering: take the manifest lock before updating `version_control`; the
@@ -412,10 +413,10 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   EnterStaging seals admission to unbound edits while accepted edits drain.
 - On a node whose writes need a lease, a region that a catchup made writable waits for a
   Leader or StagingLeader lease sent after the catchup (`awaits_leader_lease`). Until then
-  `ManifestContext::update_locked` refuses its commits unless they are staged or the region is
+  `RegionContext::update_locked` refuses its commits unless they are staged or the region is
   downgrading (a close that must flush downgrades first); only a replay of tails
   (`TailsEditor::Replay`) skips the check, a discard does not, and ending staging checks it
-  before `commit_staged_locked`. `ManifestContext::commit_catchup` commits an empty edit (a
+  before `commit_staged_locked`. `RegionContext::commit_catchup` commits an empty edit (a
   handover's edit through `commit_catchup_locked`) as a Follower; fire its hook only after
   every manifest guard is dropped, including the old instance's read guard held by
   `handle_caught_up_again`. Both observe the catchup's reply receiver once, under the
@@ -442,7 +443,7 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   returns `RegionBusy` if the region is still a leader (e.g. Editing or Downgrading).
   On a Follower it asks the tail replay to end and proceeds as for a region with no pending
   promotion. A Follower lease carrying a `candidate_lease_id` leaves a waiting region alone
-  (`ManifestContext::demote_candidate`); other Follower leases demote it.
+  (`RegionStateControl::demote_candidate`); other Follower leases demote it.
 - The latest lease each region received (`GrantedLeases` in `lease.rs`) lives outside the
   region instance, so a reopen during catchup keeps it. Every path that removes a region from
   a worker's region map must also remove its record and its deferred lease work:

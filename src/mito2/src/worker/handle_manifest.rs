@@ -34,15 +34,13 @@ use crate::error::{
     EditRegionSnafu, RegionBusySnafu, RegionNotFoundSnafu, RegionStateSnafu,
     RejectWriteInStagingSnafu, Result,
 };
-use crate::manifest::action::{
-    RegionChange, RegionEdit, RegionMetaAction, RegionMetaActionList, RegionTruncate, TruncateKind,
-};
+use crate::manifest::action::{RegionChange, RegionEdit, RegionTruncate, TruncateKind};
 use crate::memtable::MemtableBuilderProvider;
 use crate::metrics::{EDIT_STAGE_ELAPSED, NARTHEX_INGEST_PAIRS};
 use crate::region::opener::{sanitize_region_options, version_builder_from_manifest_fields};
 use crate::region::options::RegionOptions;
 use crate::region::version::VersionControlRef;
-use crate::region::{LeaderMode, LeaderState, MitoRegionRef, RegionState, parse_partition_expr};
+use crate::region::{LeaderState, MitoRegionRef, RegionState, parse_partition_expr};
 use crate::request::{
     BackgroundNotify, BuildIndexRequest, DiscardUnflushedResult, OptionOutputTx,
     RegionChangeResult, RegionEditKind, RegionEditOutcome, RegionEditRequest, RegionEditResult,
@@ -92,7 +90,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         }
 
         // Sets the region as writable.
-        region.finish_operation(LeaderState::ALTERING);
+        region
+            .state_control()
+            .finish_operation(LeaderState::ALTERING);
         // Sends the result.
         change_result.sender.send(change_result.result.map(|_| 0));
 
@@ -146,7 +146,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         };
         // A region that awaits its Leader lease keeps its memtable for that lease or for a
         // catchup again.
-        if region.manifest_ctx.awaits_leader_lease() || self.is_catching_up_or_reloading(&region) {
+        if region.state_control().awaits_leader_lease() || self.is_catching_up_or_reloading(&region)
+        {
             warn!(
                 "Region {region_id} awaits its Leader lease or is in a catchup or reload, refusing to sync its manifest"
             );
@@ -154,9 +155,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             return;
         }
 
-        let original_manifest_version = region.manifest_ctx.manifest_version().await;
+        let original_manifest_version = region.region_ctx.manifest_version().await;
         let manifest = match region
-            .manifest_ctx
+            .region_ctx
             .install_manifest_to(request.manifest_version)
             .await
         {
@@ -249,7 +250,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // A close may have abandoned the staging this edit belongs to, even if its flush failed.
         let mut import_sequence = None;
         if let Some(expected) = &request.staging_partition_expr {
-            let info = region.manifest_ctx.staging_partition_info();
+            let info = region.state_control().staging_partition_info();
             if info.as_ref().and_then(|info| info.partition_expr()) != Some(expected.as_str()) {
                 let state = region.state();
                 request.waiters.reply_with(|| {
@@ -305,7 +306,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             return RegionEditDispatch::Completed;
         }
 
-        let editing = match region.begin_edit(staging_binding.is_some()) {
+        let editing = match region.state_control().begin_edit(staging_binding.is_some()) {
             Ok(editing) => editing,
             Err(e) => {
                 let e = Arc::new(e);
@@ -408,12 +409,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             });
             return;
         }
-        // A region waiting for a reload recovers its files when the reload replaces it. A fence
-        // stops the manager and sets the mark under the manifest lock, so read both under it.
-        let requires_reopen = edit_result.result.is_err() && {
-            let manager = region.manifest_ctx.manifest_manager.read().await;
-            manager.is_stopped() && !region.manifest_ctx.is_reload_pending()
-        };
+        let requires_reopen = edit_result.result.is_err()
+            && region.region_ctx.requires_reopen_after_edit_failure().await;
         if let Err(error) = &edit_result.result
             && requires_reopen
         {
@@ -427,10 +424,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             });
             return;
         }
-        let need_compaction = if edit_result
-            .editing
-            .is_some_and(|editing| editing.mode() == LeaderMode::Staging)
-        {
+        let need_compaction = if edit_result.editing.is_some_and(LeaderState::is_staged_edit) {
             // Staged files stay invisible until the staging commit.
             false
         } else {
@@ -470,7 +464,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             need_compaction
         };
         if let Some(editing) = edit_result.editing {
-            region.finish_operation(editing);
+            region.state_control().finish_operation(editing);
         }
 
         drop(apply);
@@ -510,14 +504,14 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     ) {
         // Marks the region as truncating.
         // This prevents the region from being accessed by other write requests.
-        if let Err(e) = region.begin_truncate() {
+        if let Err(e) = region.state_control().begin_truncate() {
             sender.send(Err(e));
             return;
         }
         // Now the region is in truncating state.
 
         let request_sender = self.sender.clone();
-        let manifest_ctx = region.manifest_ctx.clone();
+        let region_ctx = region.region_ctx.clone();
         let retire_series_indexes = matches!(truncate.kind, TruncateKind::Partial { .. })
             && region.version().options.sst_format == Some(crate::sst::FormatType::Narthex);
         let durability_barrier = self
@@ -536,25 +530,22 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             };
             let result = match durable {
                 Ok(()) if retire_series_indexes => {
-                    manifest_ctx
-                        .update_manifest_for_partial_truncate(truncate.clone(), &ranges)
+                    region_ctx
+                        .manifest_writer()
+                        .partial_truncate(truncate.clone(), &ranges)
                         .await
                 }
-                Ok(()) => {
-                    let actions = RegionMetaActionList::with_action(RegionMetaAction::Truncate(
-                        truncate.clone(),
-                    ));
-                    manifest_ctx
-                        .update_committed(LeaderState::TRUNCATING, actions)
-                        .await
-                        .map(|_| Vec::new())
-                }
+                Ok(()) => region_ctx
+                    .manifest_writer()
+                    .truncate(truncate.clone())
+                    .await
+                    .map(|_| Vec::new()),
                 Err(e) => Err(e),
             };
 
             // Sends the result back to the request sender.
             let truncate_result = TruncateResult {
-                origin: region.manifest_ctx.clone(),
+                origin: region.region_ctx.clone(),
                 region_id: truncate.region_id,
                 sender,
                 result,
@@ -580,41 +571,32 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         discarded_bytes: u64,
         sender: OptionOutputTx,
     ) {
-        if let Err(e) = region.begin_truncate() {
+        if let Err(e) = region.state_control().begin_truncate() {
             sender.send(Err(e));
             return;
         }
 
         let region_id = region.region_id;
         let request_sender = self.sender.clone();
-        let manifest_ctx = region.manifest_ctx.clone();
+        let region_ctx = region.region_ctx.clone();
         let durability_barrier = self.wal.durability_barrier(region_id, &region.provider);
 
         common_runtime::spawn_global(async move {
             // The frontier moves to the last written entry and sequence, so replaying the
             // WAL after a restart skips everything the memtables held. The WAL must be
             // durable through that entry before the manifest names it.
-            let edit = RegionEdit {
-                files_to_add: Vec::new(),
-                files_to_remove: Vec::new(),
-                timestamp_ms: None,
-                compaction_time_window: None,
-                flushed_entry_id: Some(discarded_entry_id),
-                flushed_sequence: Some(discarded_sequence),
-                committed_sequence: None,
-                ..Default::default()
-            };
-            let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit));
             let result = match durability_barrier.wait(discarded_entry_id).await {
-                Ok(()) => manifest_ctx
-                    .update_committed(LeaderState::TRUNCATING, action_list)
-                    .await
-                    .map(|_| ()),
+                Ok(()) => {
+                    region_ctx
+                        .manifest_writer()
+                        .discard_unflushed(discarded_entry_id, discarded_sequence)
+                        .await
+                }
                 Err(e) => Err(e),
             };
 
             let result = DiscardUnflushedResult {
-                origin: region.manifest_ctx.clone(),
+                origin: region.region_ctx.clone(),
                 region_id,
                 sender,
                 result,
@@ -643,7 +625,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         sender: OptionOutputTx,
     ) {
         // Marks the region as altering.
-        if let Err(e) = region.begin_alter() {
+        if let Err(e) = region.state_control().begin_alter() {
             sender.send(Err(e));
             return;
         }
@@ -652,18 +634,11 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // Now the region is in altering state.
         common_runtime::spawn_global(async move {
             let new_meta = change.metadata.clone();
-            let action_list = RegionMetaActionList::with_action(RegionMetaAction::Change(change));
-
-            let result = region
-                .manifest_ctx
-                // Only a writable region starts altering, never a staging one.
-                .update_committed(LeaderState::ALTERING, action_list)
-                .await
-                .map(|_| ());
+            let result = region.region_ctx.manifest_writer().alter(change).await;
             let notify = WorkerRequest::Background {
                 region_id: region.region_id,
                 notify: BackgroundNotify::RegionChange(RegionChangeResult {
-                    origin: region.manifest_ctx.clone(),
+                    origin: region.region_ctx.clone(),
                     region_id: region.region_id,
                     sender,
                     result,
@@ -924,25 +899,13 @@ async fn edit_region(
         }
     }
 
-    region.manifest_ctx.intern_edit_partition_exprs(edit);
-    let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
-    let result = region
-        .manifest_ctx
-        .update_manifest_for_edit(editing, action_list)
-        .await;
-    if let Err(error) = &result
-        && error.may_have_persisted_manifest_update()
-    {
-        // Recover the file list before accepting another edit after an uncertain write.
-        region
-            .manifest_ctx
-            .manifest_manager
-            .write()
-            .await
-            .stop()
-            .await;
-    }
-    result.map(|_| ())
+    region.region_ctx.intern_edit_partition_exprs(edit);
+    region
+        .region_ctx
+        .manifest_writer()
+        .edit(editing, edit.clone())
+        .await
+        .map(|_| ())
 }
 
 #[cfg(test)]
@@ -1038,7 +1001,7 @@ mod tests {
             .await
             .unwrap();
         let region = engine.get_region(region_id).unwrap();
-        let manifest_version = region.manifest_ctx.manifest_version().await;
+        let manifest_version = region.region_ctx.manifest_version().await;
         let file = FileMeta {
             region_id,
             file_id: FileId::random(),
@@ -1056,18 +1019,15 @@ mod tests {
                 ..Default::default()
             }
         };
-        let editing = region.begin_edit(false).unwrap();
+        let editing = region.state_control().begin_edit(false).unwrap();
         // Exercise persistence-side rejection, not the earlier worker admission guard.
         let error = edit_region(&region, &mut edit, editing).await.unwrap_err();
         assert!(matches!(error, crate::error::Error::InvalidRequest { .. }));
-        assert_eq!(
-            manifest_version,
-            region.manifest_ctx.manifest_version().await
-        );
+        assert_eq!(manifest_version, region.region_ctx.manifest_version().await);
         assert!(
             !region
-                .manifest_ctx
-                .manifest_manager
+                .region_ctx
+                .manifest_lock_for_test()
                 .read()
                 .await
                 .is_stopped()
@@ -1082,16 +1042,14 @@ mod tests {
         );
         // A rejected edit must not poison the manager for a subsequent valid update.
         region
-            .manifest_ctx
-            .update_manifest_for_edit(
-                LeaderState::EDITING,
-                RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit::default())),
-            )
+            .region_ctx
+            .manifest_writer()
+            .edit(LeaderState::EDITING, RegionEdit::default())
             .await
             .unwrap();
         assert_eq!(
             manifest_version + 1,
-            region.manifest_ctx.manifest_version().await
+            region.region_ctx.manifest_version().await
         );
     }
 }

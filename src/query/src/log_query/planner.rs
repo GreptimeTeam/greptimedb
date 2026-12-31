@@ -592,6 +592,8 @@ mod tests {
     use catalog::RegisterTableRequest;
     use catalog::memory::MemoryCatalogManager;
     use common_catalog::consts::DEFAULT_CATALOG_NAME;
+    use common_error::ext::ErrorExt;
+    use common_error::status_code::StatusCode;
     use common_query::test_util::DummyDecoder;
     use datafusion::execution::SessionStateBuilder;
     use datafusion::prelude::SessionContext;
@@ -787,6 +789,11 @@ mod tests {
             )))));
 
         assert_eq!(format!("{:?}", expr), format!("{:?}", expected_expr));
+
+        let missing_index = planner
+            .build_time_filter(&time_filter, &Schema::new(vec![]))
+            .unwrap_err();
+        assert_eq!(missing_index.status_code(), StatusCode::InvalidArguments);
     }
 
     /// The time index is a stored schema name, so it is referenced as it is stored: `col` would
@@ -1163,9 +1170,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_positional_ident_out_of_range_is_rejected() {
-        use common_error::ext::ErrorExt;
-        use common_error::status_code::StatusCode;
-
         let planner = test_planner("test_table");
 
         let schema = ArrowSchema::new(vec![arrow_schema::Field::new("tag", DataType::Utf8, true)]);

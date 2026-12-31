@@ -284,13 +284,7 @@ impl MysqlInstanceShim {
         let is_update = prepared_stmts.contains_key(&stmt_key);
 
         if !is_update && prepared_stmts.len() >= max_capacity {
-            return error::InternalSnafu {
-                err_msg: format!(
-                    "Prepared statement cache is full, max capacity: {}",
-                    max_capacity
-                ),
-            }
-            .fail();
+            return error::PreparedStatementCacheFullSnafu { max_capacity }.fail();
         }
 
         let _ = prepared_stmts.insert(stmt_key, plan);
@@ -348,27 +342,20 @@ impl MysqlInstanceShim {
             (dummy_params(param_num)?, false)
         };
 
-        let columns =
-            plan.as_ref()
-                .map(|plan| {
-                    let schema: Schema = plan.schema().clone().try_into().map_err(
-                        |e: datatypes::error::Error| {
-                            error::InternalSnafu {
-                                err_msg: e.to_string(),
-                            }
-                            .build()
-                        },
-                    )?;
-                    schema
-                        .column_schemas()
-                        .iter()
-                        .map(|column_schema| {
-                            create_mysql_column(&column_schema.data_type, &column_schema.name)
-                        })
-                        .collect::<Result<Vec<_>>>()
-                })
-                .transpose()?
-                .unwrap_or_default();
+        let columns = plan
+            .as_ref()
+            .map(|plan| {
+                let schema: Schema = plan.schema().clone().try_into()?;
+                schema
+                    .column_schemas()
+                    .iter()
+                    .map(|column_schema| {
+                        create_mysql_column(&column_schema.data_type, &column_schema.name)
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })
+            .transpose()?
+            .unwrap_or_default();
 
         match plan {
             Some(plan) if can_cache_as_plan => {
@@ -412,12 +399,7 @@ impl MysqlInstanceShim {
                     .map(|(k, v)| (k, v.map(|v| ConcreteDataType::from_arrow_type(&v))))
                     .collect::<HashMap<_, _>>();
 
-                if params.len() != param_types.len() {
-                    return error::InternalSnafu {
-                        err_msg: "Prepare statement params number mismatch".to_string(),
-                    }
-                    .fail();
-                }
+                check_parameter_count(param_types.len(), params.len())?;
 
                 let timezone = query_ctx.timezone();
                 let replaced_plan = match params {
@@ -687,11 +669,7 @@ impl<W: AsyncWrite + Send + Sync + Unpin> AsyncMysqlShim<W> for MysqlInstanceShi
                             return Ok(());
                         }
                         Err(e) => {
-                            let kind = if writer::is_no_database_selected(&e) {
-                                ErrorKind::ER_NO_DB_ERROR
-                            } else {
-                                ErrorKind::ER_SP_BADSTATEMENT
-                            };
+                            let kind = writer::map_text_prepare_error_kind(&e);
                             writer.error(kind, e.output_msg().as_bytes()).await?;
                             return Ok(());
                         }
@@ -848,18 +826,19 @@ fn convert_param_value_to_string(param: &ParamValue) -> Result<String> {
     })
 }
 
-fn replace_params(params: Vec<String>, stmt: Statement, mut query: String) -> Result<String> {
-    let spans = helper::placeholder_spans(stmt);
+fn check_parameter_count(expected: usize, actual: usize) -> Result<()> {
     ensure!(
-        spans.len() == params.len(),
-        error::InternalSnafu {
-            err_msg: format!(
-                "Prepared statement expected {} parameters but got {}",
-                spans.len(),
-                params.len()
-            )
+        expected == actual,
+        InvalidPrepareStatementSnafu {
+            err_msg: format!("Expected {expected} parameters but got {actual}"),
         }
     );
+    Ok(())
+}
+
+fn replace_params(params: Vec<String>, stmt: Statement, mut query: String) -> Result<String> {
+    let spans = helper::placeholder_spans(stmt);
+    check_parameter_count(spans.len(), params.len())?;
 
     let mut replacements = Vec::with_capacity(spans.len());
     for span in spans {
@@ -1108,6 +1087,7 @@ mod tests {
 
     use async_trait::async_trait;
     use auth::UserProvider;
+    use common_error::status_code::StatusCode;
     use common_query::Output;
     use datafusion_expr::LogicalPlan;
     use query::parser::PromQuery;
@@ -1285,6 +1265,43 @@ mod tests {
     }
 
     #[test]
+    fn test_prepared_statement_cache_limit_allows_replacement() {
+        let mut shim = create_shim();
+        shim.prepared_stmt_cache_size = 1;
+        let plan = || SqlPlan::Shortcut("SELECT 1".into());
+        shim.save_plan(plan(), "stmt".into()).unwrap();
+        shim.save_plan(plan(), "stmt".into()).unwrap();
+        let err = shim.save_plan(plan(), "other".into()).unwrap_err();
+        assert_eq!(
+            writer::map_text_prepare_error_kind(&err),
+            ErrorKind::ER_OUT_OF_RESOURCES
+        );
+        assert_eq!(err.status_code(), StatusCode::RuntimeResourcesExhausted);
+        assert_eq!(
+            err.output_msg(),
+            "Prepared statement cache is full, max capacity: 1"
+        );
+    }
+
+    #[test]
+    fn test_text_prepare_error_kind() {
+        let no_db = error::Error::DescribeStatement {
+            source: common_error::ext::BoxedError::new(
+                session::SessionError::NoDatabaseSelected {},
+            ),
+        };
+        assert_eq!(
+            writer::map_text_prepare_error_kind(&no_db),
+            ErrorKind::ER_NO_DB_ERROR
+        );
+        let invalid = check_parameter_count(1, 2).unwrap_err();
+        assert_eq!(
+            writer::map_text_prepare_error_kind(&invalid),
+            ErrorKind::ER_SP_BADSTATEMENT
+        );
+    }
+
+    #[test]
     fn test_prepared_statement_cache_metrics() {
         use common_frontend::metrics::{CACHE_HIT, CACHE_MISS};
 
@@ -1332,6 +1349,16 @@ mod tests {
         let params = prepared_params(&param_types, 3).unwrap();
         assert_eq!(params.len(), 2);
         assert!(!all_params_have_types(&param_types, 3));
+    }
+
+    #[test]
+    fn test_prepared_statement_parameter_count() {
+        let query = "SELECT ?";
+        for params in [vec![], vec!["1".to_string(), "2".to_string()]] {
+            let stmt = statement_with_transformed_placeholders(query);
+            let error = replace_params(params, stmt, query.to_string()).unwrap_err();
+            assert_eq!(error.status_code(), StatusCode::InvalidArguments);
+        }
     }
 
     #[test]

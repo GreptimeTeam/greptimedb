@@ -136,6 +136,14 @@ cert_path = ""
 key_path = ""
 
 ## The gRPC server options.
+## Set the HTTP/2 receive windows at startup with the environment variables
+## `GREPTIME_GRPC_INITIAL_STREAM_WINDOW_SIZE` (default `8MiB`) and
+## `GREPTIME_GRPC_INITIAL_CONNECTION_WINDOW_SIZE` (default `32MiB`).
+## The server advertises the stream window in `SETTINGS_INITIAL_WINDOW_SIZE`.
+## Each connection starts with 65,535 bytes of credit. A smaller connection target
+## delays `WINDOW_UPDATE` frames without reducing that initial credit.
+## Use bytes (1 to 2147483647) or a size such as `16MiB`. Each invalid value falls
+## back to its own default.
 [grpc]
 ## The address to bind the gRPC server.
 bind_addr = "127.0.0.1:4001"

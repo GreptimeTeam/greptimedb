@@ -39,7 +39,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     /// holds back. A flush of the old instance would report to the replacement, so the reload
     /// waits until the flush reports here, which checks again.
     pub(crate) fn is_reload_due(&self, region: &MitoRegionRef) -> bool {
-        region.manifest_ctx.is_reload_pending()
+        region.state_control().is_reload_pending()
             && !self.catchup_regions.is_region_exists(region.region_id)
             && !self.flush_scheduler.is_flush_requested(region.region_id)
     }
@@ -84,7 +84,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             let result = async {
                 // The fenced instance is stopped, but its last checkpoint may still be writing
                 // the manifest that the reload reads.
-                region.manifest_ctx.wait_for_checkpoint_after_stop().await;
+                region.region_ctx.wait_for_checkpoint_after_stop().await;
                 // The replay reads only what the log store has made durable.
                 durability_barrier.wait(last_entry_id).await?;
                 opener.open(&config, &wal).await
@@ -130,7 +130,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             .update_last_sequence(old.version_control.current().last_sequence);
         // Leases apply through the shared region map, so only those from heartbeats sent after
         // the replacement may promote the new instance.
-        region.manifest_ctx.ignore_earlier_promotions();
+        region.state_control().ignore_earlier_promotions();
         self.register_region(region);
         info!("Region {region_id} is reloaded");
     }
@@ -139,7 +139,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 /// Asks the worker to reload the region if a commit outside the worker fenced it. The caller
 /// must not hold the region's manifest lock, which the worker may wait for.
 pub(crate) async fn notify_if_fenced(sender: &Sender<WorkerRequestWithTime>, region: &MitoRegion) {
-    if region.manifest_ctx.is_reload_pending() {
+    if region.state_control().is_reload_pending() {
         let _ = sender
             .send(WorkerRequestWithTime::new(WorkerRequest::Background {
                 region_id: region.region_id,

@@ -292,8 +292,18 @@ impl ExecutePlan {
         let table_route_value = ctx.get_table_route_value().await?;
         // Safety: it is physical table route value.
         let region_routes = table_route_value.region_routes().unwrap();
-        let new_region_routes =
-            AllocateRegion::generate_region_routes(region_routes, &new_allocated_region_routes);
+        // On the first split the default source only receives rows unmatched by the targets.
+        let has_partitioned_source = ctx
+            .persistent_ctx
+            .plans
+            .iter()
+            .flat_map(|plan| &plan.source_regions)
+            .any(|source| source.partition_expr().is_some());
+        let new_region_routes = AllocateRegion::generate_region_routes(
+            region_routes,
+            &new_allocated_region_routes,
+            has_partitioned_source,
+        );
         ctx.update_table_route(&table_route_value, new_region_routes, wal_options)
             .await?;
         ctx.invalidate_table_cache().await?;
@@ -329,16 +339,22 @@ impl AllocateRegion {
 
     fn generate_region_routes(
         region_routes: &[RegionRoute],
-        new_allocated_region_ids: &[RegionRoute],
+        allocated_routes: &[RegionRoute],
+        has_partitioned_source: bool,
     ) -> Vec<RegionRoute> {
         let region_ids = region_routes
             .iter()
             .map(|r| r.region.id)
             .collect::<HashSet<_>>();
         let mut new_region_routes = region_routes.to_vec();
-        for new_allocated_region_id in new_allocated_region_ids {
-            if !region_ids.contains(&new_allocated_region_id.region.id) {
-                new_region_routes.push(new_allocated_region_id.clone());
+        for route in allocated_routes {
+            if !region_ids.contains(&route.region.id) {
+                let mut target = route.clone();
+                if has_partitioned_source {
+                    // ApplyStaging enables the target when it replaces the source bounds.
+                    target.set_ignore_all_writes();
+                }
+                new_region_routes.push(target);
             }
         }
         new_region_routes
@@ -1026,8 +1042,11 @@ mod tests {
             owner_term: 6,
             leader_start_term: 5,
         });
+        let source = create_region_descriptor(table_id, 1, "x", 0, 100);
         let mut original_region_routes = create_current_region_routes(table_id, &[1]);
         original_region_routes[0].ownership = ownership;
+        original_region_routes[0].region.partition_expr =
+            source.partition_expr().unwrap().as_json_str().unwrap();
         env.create_physical_table_metadata_for_repartition(
             table_id,
             original_region_routes,
@@ -1040,7 +1059,7 @@ mod tests {
         let mut ctx = new_parent_context(&env, node_manager, table_id);
         ctx.persistent_ctx.plans = vec![RepartitionPlanEntry {
             group_id: Uuid::new_v4(),
-            source_regions: vec![],
+            source_regions: vec![source],
             target_regions: vec![create_target_region_descriptor(table_id, 3, "x", 0, 100)],
             allocated_region_ids: vec![RegionId::new(table_id, 3)],
             pending_deallocate_region_ids: vec![],
@@ -1075,14 +1094,20 @@ mod tests {
         let regions = current_parent_region_routes(&ctx)
             .await
             .into_iter()
-            .map(|route| (route.region.id, route.ownership))
+            .map(|route| {
+                (
+                    route.region.id,
+                    route.ownership,
+                    route.is_ignore_all_writes(),
+                )
+            })
             .collect::<Vec<_>>();
         assert_eq!(
             regions,
             vec![
-                (RegionId::new(table_id, 1), ownership),
-                (RegionId::new(table_id, 2), None),
-                (RegionId::new(table_id, 3), None),
+                (RegionId::new(table_id, 1), ownership, false),
+                (RegionId::new(table_id, 2), None, false),
+                (RegionId::new(table_id, 3), None, true),
             ]
         );
     }

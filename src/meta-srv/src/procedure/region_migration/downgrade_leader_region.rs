@@ -575,6 +575,7 @@ mod tests {
         let err = state.downgrade_region(&mut ctx).await.unwrap_err();
 
         assert_matches!(err, Error::PushMessage { .. });
+        assert_eq!(StatusCode::IllegalState, err.status_code());
         assert!(!err.is_retryable());
     }
 
@@ -1025,7 +1026,7 @@ mod tests {
     fn unreachable_errors() -> [fn() -> Error; 4] {
         [
             || error::PusherNotFoundSnafu { pusher_id: "1" }.build(),
-            || error::PushMessageSnafu { err_msg: "closed" }.build(),
+            || error::PushMessageSnafu.build(),
             || {
                 error::MailboxChannelClosedSnafu {
                     channel: Channel::Datanode(1),
@@ -1380,7 +1381,7 @@ mod tests {
                         ..new_refused_reply(region_id)
                     })
                     .to_vec()),
-                2 => error::PushMessageSnafu { err_msg: "closed" }.fail(),
+                2 => error::PushMessageSnafu.fail(),
                 _ => Ok(vec![
                     new_downgraded_reply(region_id),
                     new_refused_reply(refused_region_id),

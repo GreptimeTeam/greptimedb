@@ -772,12 +772,18 @@ async fn run_profile(profile: &CompatProfile, config: &ProfileRunConfig<'_>) -> 
         env.compat_restart(&db, config.to_bins_dir.clone()).await;
 
         println!("Running verify phase...");
+        let mut return_cases = Vec::new();
         for case_index in progress.successful_setup_indexes.clone() {
             let case = &profile.cases()[case_index];
             match run_compat_phase(&db, case, config.interceptor_registry, CompatPhase::Verify)
                 .await
             {
-                Ok(()) => println!("  Verify: {} - PASSED", case.metadata.name),
+                Ok(()) => {
+                    println!("  Verify: {} - PASSED", case.metadata.name);
+                    if case.dir.join("return.sql").is_file() {
+                        return_cases.push(case);
+                    }
+                }
                 Err(error) => {
                     println!("  Verify: {} - FAILED: {error}", case.metadata.name);
                     if progress.record_verify_failure(
@@ -785,6 +791,35 @@ async fn run_profile(profile: &CompatProfile, config: &ProfileRunConfig<'_>) -> 
                         config.fail_fast,
                     ) {
                         break;
+                    }
+                }
+            }
+        }
+        if !return_cases.is_empty() && !progress.fail_fast_verify_failure {
+            println!("Restarting cluster with from-version binary on preserved state...");
+            if let Some(overlay) = profile.overlay() {
+                env.activate_compat_old(overlay);
+            }
+            let from_bins_dir = config
+                .from_bins_dir
+                .clone()
+                .expect("from_bins_dir must be resolved in non-dry-run mode");
+            env.compat_restart(&db, from_bins_dir).await;
+
+            println!("Running return phase...");
+            for case in return_cases {
+                match run_compat_phase(&db, case, config.interceptor_registry, CompatPhase::Return)
+                    .await
+                {
+                    Ok(()) => println!("  Return: {} - PASSED", case.metadata.name),
+                    Err(error) => {
+                        println!("  Return: {} - FAILED: {error}", case.metadata.name);
+                        if progress.record_verify_failure(
+                            format!("{} (return): {error}", case.metadata.name),
+                            config.fail_fast,
+                        ) {
+                            break;
+                        }
                     }
                 }
             }
@@ -950,6 +985,8 @@ impl Drop for EtcdGuard {
 enum CompatPhase {
     Setup,
     Verify,
+    /// Runs `return.sql` on the from binary again after a passing verify phase.
+    Return,
 }
 
 /// Create an interceptor registry matching the ordinary sqlness runner.
@@ -1022,16 +1059,17 @@ fn default_compat_case_dir() -> PathBuf {
     path
 }
 
-/// Run a single compat phase (setup or verify) for one case.
+/// Run a single compat phase for one case.
 async fn run_compat_phase(
     db: &crate::env::bare::GreptimeDB,
     case: &CompatCase,
     registry: &Registry,
     phase: CompatPhase,
 ) -> Result<(), String> {
-    let sql_file = match phase {
-        CompatPhase::Setup => case.dir.join("setup.sql"),
-        CompatPhase::Verify => case.dir.join("verify.sql"),
+    let (sql_file, result_file) = match phase {
+        CompatPhase::Setup => (case.dir.join("setup.sql"), None),
+        CompatPhase::Verify => (case.dir.join("verify.sql"), Some("verify.result")),
+        CompatPhase::Return => (case.dir.join("return.sql"), Some("return.result")),
     };
 
     let sql_content = std::fs::read_to_string(&sql_file)
@@ -1040,38 +1078,34 @@ async fn run_compat_phase(
     let mut statements = parse_sql_file(&sql_content, registry)?;
 
     // Execute statements
-    let mut verify_output = String::new();
+    let mut output = String::new();
 
     for statement in &mut statements {
         let (display, results) = statement.execute(db, &case.namespace).await?;
 
-        match phase {
-            CompatPhase::Setup => {
-                // Setup: just check for success (already returned Ok)
-            }
-            CompatPhase::Verify => {
-                verify_output.push_str(&display);
-                for result in results {
-                    verify_output.push_str(&result);
-                    verify_output.push('\n');
-                    verify_output.push('\n');
-                }
+        // Setup only needs every statement to succeed.
+        if result_file.is_some() {
+            output.push_str(&display);
+            for result in results {
+                output.push_str(&result);
+                output.push('\n');
+                output.push('\n');
             }
         }
     }
 
-    if phase == CompatPhase::Verify {
-        trim_trailing_blank_lines(&mut verify_output);
+    if let Some(result_file) = result_file {
+        trim_trailing_blank_lines(&mut output);
 
-        let result_path = case.dir.join("verify.result");
+        let result_path = case.dir.join(result_file);
 
-        // If verify.result doesn't exist, generate it from actual output but
+        // If the result file doesn't exist, generate it from actual output but
         // return an error so the author must review, commit, and rerun.
         if !result_path.is_file() {
-            std::fs::write(&result_path, &verify_output)
+            std::fs::write(&result_path, &output)
                 .map_err(|e| format!("Failed to create {}: {e}", result_path.display()))?;
             return Err(format!(
-                "Created missing verify.result for case '{}'; review the generated file, commit it, and rerun",
+                "Created missing {result_file} for case '{}'; review the generated file, commit it, and rerun",
                 case.metadata.name
             ));
         }
@@ -1079,13 +1113,13 @@ async fn run_compat_phase(
         let expected = std::fs::read_to_string(&result_path)
             .map_err(|e| format!("Failed to read {}: {e}", result_path.display()))?;
 
-        if verify_output != expected {
+        if output != expected {
             // Update the result file with actual output to aid local update.
-            std::fs::write(&result_path, &verify_output)
+            std::fs::write(&result_path, &output)
                 .map_err(|e| format!("Failed to update {}: {e}", result_path.display()))?;
 
             // Generate a simple diff
-            let diff = simple_diff(&expected, &verify_output);
+            let diff = simple_diff(&expected, &output);
             return Err(format!(
                 "Result mismatch for case '{}'.\nDiff:\n{diff}",
                 case.metadata.name
