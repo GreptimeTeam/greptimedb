@@ -210,6 +210,10 @@ impl RegionRequest {
                 reason: "ListMetadata request should be handled separately by RegionServer",
             }
             .fail(),
+            region_request::Body::WarmupTable(_) => UnexpectedSnafu {
+                reason: "Warmup requests must be handled separately by RegionServer",
+            }
+            .fail(),
             region_request::Body::SketchQuery(_) => UnexpectedSnafu {
                 reason: "Sketch requests must be handled separately by RegionServer",
             }
