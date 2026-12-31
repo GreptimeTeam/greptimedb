@@ -1277,7 +1277,9 @@ fn frozen_decimal_float_bytes() {
         assert_eq!(Some(&bytes), pack_decimal(&values).as_ref());
         assert_eq!(
             values,
-            codec::decode_decimal_float(&bytes, values.len(), 0..values.len()).unwrap()
+            codec::decode_decimal_float(&bytes, values.len(), 0..values.len())
+                .unwrap()
+                .0
         );
     }
 }
@@ -1338,7 +1340,7 @@ fn decimal_float_restores_every_range() {
             assert_eq!(55, bytes[18]);
         }
         for selected in [0..rows, 0..1, 255..257, 200..rows - 1, rows - 1..rows, 5..5] {
-            let decoded = codec::decode_decimal_float(&bytes, rows, selected.clone()).unwrap();
+            let (decoded, _) = codec::decode_decimal_float(&bytes, rows, selected.clone()).unwrap();
             assert_eq!(bits(&values[selected.clone()]), bits(&decoded), "{name}");
             if let Some(planes) = &planes {
                 let decoded = codec::decode_decimal_planes(planes, rows, selected.clone()).unwrap();
@@ -7807,6 +7809,7 @@ async fn check_tail_metrics(
     encoding: u16,
     operation: u8,
     expected_tail: Option<u64>,
+    end: Option<i64>,
 ) {
     let store = store();
     let meta = metadata();
@@ -7829,6 +7832,7 @@ async fn check_tail_metrics(
         let metrics = sample_partition_metrics(&meta);
         let mut request = full_request();
         request.selection = select_ids(1, [7]);
+        request.end = end;
         request.last_row_block_tail = true;
         request.metrics = Some(metrics.clone());
         if float_put {
@@ -7905,28 +7909,39 @@ async fn last_row_tail_metrics_follow_real_value_decoders() {
         .map(|index| (index * 50 + index * index % 97) as f64)
         .collect();
     let put = api::v1::OpType::Put as u8;
-    type TailCase = (&'static str, Vec<f64>, u16, u8, Option<u64>);
-    let cases: [TailCase; 5] = [
+    type TailCase = (&'static str, Vec<f64>, u16, u8, Option<u64>, Option<i64>);
+    let cases: [TailCase; 6] = [
         (
             "linear decimal",
             linear,
             DECIMAL_FLOAT64_ENCODING,
             put,
             Some(2),
+            None,
         ),
         (
             "packed decimal runs",
             runs,
             DECIMAL_FLOAT64_ENCODING,
             put,
-            Some(256),
+            Some(codec::DECIMAL_RUN as u64),
+            None,
         ),
         (
             "decimal planes",
+            planes.clone(),
+            DECIMAL_PLANES_ENCODING,
+            put,
+            Some((8 * codec::DECIMAL_RUN) as u64),
+            None,
+        ),
+        (
+            "decimal planes clipped",
             planes,
             DECIMAL_PLANES_ENCODING,
             put,
-            Some(2048),
+            Some((6 * codec::DECIMAL_RUN) as u64),
+            Some(1500),
         ),
         (
             "shuffled byte planes",
@@ -7934,6 +7949,7 @@ async fn last_row_tail_metrics_follow_real_value_decoders() {
             SHUFFLED_FLOAT64_ENCODING,
             put,
             Some(2),
+            None,
         ),
         (
             "tail miss",
@@ -7941,9 +7957,10 @@ async fn last_row_tail_metrics_follow_real_value_decoders() {
             DECIMAL_FLOAT64_ENCODING,
             api::v1::OpType::Delete as u8,
             None,
+            None,
         ),
     ];
-    for (name, values, encoding, operation, expected_tail) in cases {
-        check_tail_metrics(name, values, encoding, operation, expected_tail).await;
+    for (name, values, encoding, operation, expected_tail, end) in cases {
+        check_tail_metrics(name, values, encoding, operation, expected_tail, end).await;
     }
 }

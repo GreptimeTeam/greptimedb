@@ -116,18 +116,18 @@ fn decode_nonnull_float_column(
 ) -> Result<(ScalarBuffer<f64>, usize)> {
     match encoding {
         SHUFFLED_FLOAT64_ENCODING => {
-            let (values, decoded_rows) =
-                codec::decode_shuffled_float_counted(bytes, rows, selected)?;
+            let values = codec::decode_shuffled_float(bytes, rows, selected)?;
+            let decoded_rows = values.len();
             Ok((values.into(), decoded_rows))
         }
         DECIMAL_FLOAT64_ENCODING => {
-            let (values, decoded_rows) =
-                codec::decode_decimal_float_counted(bytes, rows, selected)?;
+            let (values, decoded_rows) = codec::decode_decimal_float(bytes, rows, selected)?;
             Ok((values.into(), decoded_rows))
         }
         DECIMAL_PLANES_ENCODING => {
-            let (values, decoded_rows) =
-                codec::decode_decimal_planes_counted(bytes, rows, selected)?;
+            let end = selected.end;
+            let values = codec::decode_decimal_planes(bytes, rows, selected)?;
+            let decoded_rows = rows.min(end.div_ceil(codec::DECIMAL_RUN) * codec::DECIMAL_RUN);
             Ok((values.into(), decoded_rows))
         }
         FLOAT64_ENCODING => Ok((
@@ -2085,7 +2085,6 @@ async fn read_block(
     let strict_put_tail = last_row_tail_request && put_block;
     if strict_put_tail {
         selected = (selected.end - 2)..selected.end;
-        // `decoded_rows` keeps its block-level meaning; this counts blocks actually clipped.
         metrics.last_row_tail_blocks += 1;
     }
     if float_put_request
