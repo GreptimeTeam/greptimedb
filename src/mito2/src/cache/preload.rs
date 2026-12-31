@@ -760,7 +760,7 @@ async fn warmup_files(
         let permit = PreloadPermit {
             bandwidth: bandwidth.clone(),
             scheduler_cancel: cancel.clone(),
-            region_cancel: region.manifest_ctx.stopped.clone(),
+            region_cancel: region.region_ctx.child_token(),
             manual: true,
         };
         drop(region);
