@@ -42,10 +42,12 @@ cargo build -p cmd --bin greptime --features dev-tools
 
 ## Optional Arguments
 
-- `--scanner`: Scan strategy. Default: `seq`.
-  - `seq`: default scan
-  - `unordered`: time-windowed distribution
-  - `series`: per-series distribution
+- `--scanner` selects the scanner directly. Omit it to use normal Mito selection.
+  The result file records `auto` in that case. Each iteration prints the scanner used.
+  - `seq` runs a sequential scan, including on append-mode regions.
+  - `unordered` bypasses deduplication even on non-append regions. Its row count
+    can differ from a query result. It rejects series row selectors.
+  - `series` runs a per-series scan. Narthex regions require this scanner.
 - `--scan-config`: JSON file to tune scan request.
 - `--scan-configs`: JSON array of named scan requests. Each entry is executed
   exactly once in file order. This conflicts with `--scan-config`; the array
@@ -123,7 +125,7 @@ the result file.
 
 ## Examples
 
-Default sequential scan:
+Automatic scanner selection
 
 ```bash
 ./target/debug/greptime datanode scanbench \

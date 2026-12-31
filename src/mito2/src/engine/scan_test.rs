@@ -2656,6 +2656,50 @@ async fn test_max_concurrent_scan_files_with_format(flat_format: bool, estimated
 }
 
 #[tokio::test]
+async fn test_scanbench_forces_scanner_independently_of_append_mode() {
+    use crate::read::scan_region::BenchmarkScanner;
+
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    for append_mode in [false, true] {
+        let region_id = RegionId::new(1, u32::from(append_mode));
+        let create = CreateRequestBuilder::new()
+            .insert_option("append_mode", &append_mode.to_string())
+            .build();
+        let rows = Rows {
+            schema: test_util::rows_schema(&create),
+            rows: test_util::build_rows_for_key("a", 0, 2, 0),
+        };
+        engine
+            .handle_request(region_id, RegionRequest::Create(create))
+            .await
+            .unwrap();
+        test_util::put_rows(&engine, region_id, rows).await;
+        for (kind, expected) in [
+            (BenchmarkScanner::Seq, "SeqScan"),
+            (BenchmarkScanner::Unordered, "UnorderedScan"),
+            (BenchmarkScanner::Series, "SeriesScan"),
+        ] {
+            let scanner = engine
+                .scanner_for_benchmark(region_id, ScanRequest::default(), kind)
+                .await
+                .unwrap();
+            assert_eq!(scanner.name(), expected);
+        }
+        let request = ScanRequest {
+            series_row_selector: Some(TimeSeriesRowSelector::LastRow { after_merge: true }),
+            ..Default::default()
+        };
+        assert!(
+            engine
+                .scanner_for_benchmark(region_id, request, BenchmarkScanner::Unordered)
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
 async fn test_scan_tree_render() -> Result<(), Box<dyn std::error::Error>> {
     let mut env = TestEnv::new().await;
     let engine = env.create_engine(MitoConfig::default()).await;

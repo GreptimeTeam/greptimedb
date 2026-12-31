@@ -140,6 +140,15 @@ pub(crate) fn ignore_file_not_found() -> bool {
     *QUERY_IGNORE_FILE_NOT_FOUND
 }
 
+/// Scanner implementation requested explicitly by scanbench.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::EnumString, strum::Display)]
+#[strum(serialize_all = "lowercase")]
+pub enum BenchmarkScanner {
+    Seq,
+    Unordered,
+    Series,
+}
+
 /// A scanner scans a region and returns a [SendableRecordBatchStream].
 pub(crate) enum Scanner {
     /// Sequential scan.
@@ -475,6 +484,36 @@ impl ScanRegion {
             }
         });
         fut.await
+    }
+
+    /// Bypasses automatic scanner selection for storage benchmarks only.
+    pub(crate) async fn benchmark_scanner(
+        mut self,
+        scanner: BenchmarkScanner,
+    ) -> Result<RegionScannerRef> {
+        if scanner != BenchmarkScanner::Series
+            && self.version.options.sst_format == Some(crate::sst::FormatType::Narthex)
+        {
+            return InvalidRequestSnafu {
+                region_id: self.region_id(),
+                reason: "Narthex regions require the series scanner".to_string(),
+            }
+            .fail();
+        }
+        if scanner == BenchmarkScanner::Unordered && self.request.series_row_selector.is_some() {
+            return InvalidRequestSnafu {
+                region_id: self.region_id(),
+                reason: "the unordered scanner cannot apply a series row selector".to_string(),
+            }
+            .fail();
+        }
+        self.request.distribution =
+            (scanner == BenchmarkScanner::Series).then_some(TimeSeriesDistribution::PerSeries);
+        match scanner {
+            BenchmarkScanner::Seq => Ok(Box::new(self.seq_scan().await?)),
+            BenchmarkScanner::Unordered => Ok(Box::new(self.unordered_scan().await?)),
+            BenchmarkScanner::Series => Ok(Box::new(self.series_scan().await?)),
+        }
     }
 
     /// Scan sequentially.

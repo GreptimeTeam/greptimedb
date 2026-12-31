@@ -43,6 +43,7 @@ use log_store::noop::log_store::NoopLogStore;
 use log_store::raft_engine::log_store::RaftEngineLogStore;
 use mito2::config::MitoConfig;
 use mito2::engine::MitoEngine;
+use mito2::read::scan_region::BenchmarkScanner;
 use mito2::sst::file_ref::FileReferenceManager;
 use moka::future::CacheBuilder;
 use object_store::manager::ObjectStoreManager;
@@ -57,7 +58,7 @@ use store_api::metadata::RegionMetadata;
 use store_api::path_utils::WAL_DIR;
 use store_api::region_engine::{PrepareRequest, QueryScanContext, RegionEngine};
 use store_api::region_request::{RegionOpenRequest, RegionRequest};
-use store_api::storage::{RegionId, ScanRequest, TimeSeriesDistribution, TimeSeriesRowSelector};
+use store_api::storage::{RegionId, ScanRequest, TimeSeriesRowSelector};
 use tokio::fs;
 
 use crate::datanode::tool_util::{
@@ -99,9 +100,10 @@ pub struct ScanbenchCommand {
     #[clap(long)]
     table_dir: String,
 
-    /// Scanner type: seq, unordered, series
-    #[clap(long, default_value = "seq")]
-    scanner: String,
+    /// Force seq, unordered or series. Omit to use normal scanner selection.
+    /// Unordered skips deduplication even on non-append regions.
+    #[clap(long)]
+    scanner: Option<BenchmarkScanner>,
 
     /// Path to scan request JSON config file (optional)
     #[clap(long, value_name = "FILE", conflicts_with = "scan_configs")]
@@ -880,28 +882,15 @@ impl ScanbenchCommand {
             .context(error::BuildCliSnafu)?;
         let scan_configs = resolve_scan_configs(&scan_config_set, &metadata)?;
 
-        // Build scan request
-        let distribution = match self.scanner.as_str() {
-            "seq" => None,
-            "unordered" => Some(TimeSeriesDistribution::TimeWindowed),
-            "series" => Some(TimeSeriesDistribution::PerSeries),
-            other => {
-                return Err(error::IllegalConfigSnafu {
-                    msg: format!(
-                        "Unknown scanner type '{}', expected: seq, unordered, series",
-                        other
-                    ),
-                }
-                .build());
-            }
-        };
-
+        let scanner_label = self
+            .scanner
+            .map_or_else(|| "auto".to_string(), |s| s.to_string());
         let run_count = scan_config_set.run_count(self.iterations);
         if scan_config_set.is_suite {
             println!(
                 "{} Scanner: {}, Parallelism: {}, Queries: {}",
                 "ℹ".blue(),
-                self.scanner,
+                scanner_label,
                 self.parallelism,
                 run_count,
             );
@@ -909,7 +898,7 @@ impl ScanbenchCommand {
             println!(
                 "{} Scanner: {}, Parallelism: {}, Iterations: {}",
                 "ℹ".blue(),
-                self.scanner,
+                scanner_label,
                 self.parallelism,
                 run_count,
             );
@@ -962,18 +951,19 @@ impl ScanbenchCommand {
                 projection: scan_config.projection.clone(),
                 filters: scan_config.filters.clone(),
                 series_row_selector: scan_config.series_row_selector,
-                distribution,
                 ..Default::default()
             };
 
             let start = Instant::now();
 
-            // Get scanner
-            let mut scanner = engine
-                .handle_query(region_id, request)
-                .await
-                .map_err(BoxedError::new)
-                .context(error::BuildCliSnafu)?;
+            let mut scanner = match self.scanner {
+                Some(kind) => engine
+                    .scanner_for_benchmark(region_id, request, kind)
+                    .await
+                    .map_err(BoxedError::new),
+                None => engine.handle_query(region_id, request).await,
+            }
+            .context(error::BuildCliSnafu)?;
 
             // Get partition ranges and apply parallelism
             let original_partitions = scanner.properties().partitions.clone();
@@ -1105,9 +1095,10 @@ impl ScanbenchCommand {
             };
 
             println!(
-                "  [iter {}]{} {} rows in {:?} ({} partitions), array_mem_size: {}, estimated_size: {}",
+                "  [iter {}]{} {}: {} rows in {:?} ({} partitions), array_mem_size: {}, estimated_size: {}",
                 iteration + 1,
                 query_display,
+                scanner.name(),
                 total_rows.to_string().cyan(),
                 elapsed,
                 num_partitions,
@@ -1300,7 +1291,7 @@ impl ScanbenchCommand {
                 format_version: RESULT_FORMAT_VERSION,
                 started_at_unix_ms: benchmark_started_at_unix_ms,
                 benchmark: BenchmarkMetadata {
-                    scanner: self.scanner.clone(),
+                    scanner: scanner_label,
                     region_id: self.region_id.clone(),
                     region_id_u64: region_id.as_u64(),
                     table_dir: self.table_dir.clone(),
@@ -1348,6 +1339,37 @@ mod tests {
         resolve_projection, select_log_store, validate_scan_config_suite, write_result_file,
     };
     use crate::error;
+
+    #[test]
+    fn test_scanner_argument() {
+        use clap::Parser as _;
+        use mito2::read::scan_region::BenchmarkScanner;
+
+        let parse = |args: &[&str]| {
+            super::ScanbenchCommand::try_parse_from(
+                [
+                    "scanbench",
+                    "--config",
+                    "config.toml",
+                    "--region-id",
+                    "1:1",
+                    "--table-dir",
+                    "data",
+                ]
+                .into_iter()
+                .chain(args.iter().copied()),
+            )
+        };
+        assert_eq!(parse(&[]).unwrap().scanner, None);
+        for (name, kind) in [
+            ("seq", BenchmarkScanner::Seq),
+            ("unordered", BenchmarkScanner::Unordered),
+            ("series", BenchmarkScanner::Series),
+        ] {
+            assert_eq!(parse(&["--scanner", name]).unwrap().scanner, Some(kind));
+        }
+        assert!(parse(&["--scanner", "invalid"]).is_err());
+    }
 
     #[test]
     fn test_select_log_store() {
