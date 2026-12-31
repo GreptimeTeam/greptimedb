@@ -2876,9 +2876,11 @@ mod tests {
         use common_runtime::runtime::{BuilderBuild, RuntimeTrait};
         use datafusion::arrow::array::{Float64Array, Int64Array};
         use datafusion::datasource::DefaultTableSource;
+        use datafusion::physical_plan::execution_plan::reset_plan_states;
         use datafusion_expr::{LogicalPlanBuilder, col, lit};
         use mito2::test_util::{flush_region, put_rows};
         use query::QueryEngineFactory;
+        use query::metrics::terminal_recordbatch_metrics_from_plan;
         use query::options::QueryOptions;
         use query::scan_sequence_binding::{
             RegionSeqs, ScanSequenceParams, bind_sequence_scans, identify_sequence_scans,
@@ -3000,6 +3002,26 @@ mod tests {
         // Reuse the bound plan with a different header. Only the second scan
         // inherits the new snapshot; the prefix must keep its own upper bound.
         let earlier = requester.handle_query(request(&snapshot(5))).await.unwrap();
+        let rows = |batch: &datafusion::arrow::record_batch::RecordBatch| {
+            let roles = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            let values = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .unwrap();
+            (0..batch.num_rows())
+                .map(|i| (roles.value(i), values.value(i)))
+                .collect::<Vec<_>>()
+        };
+        let expected = |high: u64| {
+            (0..high)
+                .map(|i| (i64::from(i >= 3), i as f64))
+                .collect::<Vec<_>>()
+        };
         for (mut stream, high, over_flight) in
             [(local, 7, false), (remote, 7, true), (earlier, 5, true)]
         {
@@ -3013,25 +3035,10 @@ mod tests {
                             .is_none_or(|m| m.scan_region_watermarks.is_empty())
                     );
                 }
-                let roles = batch
-                    .column(0)
-                    .as_any()
-                    .downcast_ref::<Int64Array>()
-                    .unwrap();
-                let values = batch
-                    .column(1)
-                    .as_any()
-                    .downcast_ref::<Float64Array>()
-                    .unwrap();
-                for i in 0..batch.num_rows() {
-                    actual.push((roles.value(i), values.value(i)));
-                }
+                actual.extend(rows(&batch.into_df_record_batch()));
             }
             actual.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            let expected = (0..high)
-                .map(|i| (i64::from(i >= 3), i as f64))
-                .collect::<Vec<_>>();
-            assert_eq!(actual, expected);
+            assert_eq!(actual, expected(high));
             let proofs = stream.metrics().unwrap().scan_region_watermarks;
             assert_eq!(proofs.len(), 2);
             for (proof, (scan, upper)) in proofs.iter().zip(layout.iter().zip([3, high])) {
@@ -3041,6 +3048,29 @@ mod tests {
             }
         }
         flight.abort();
+
+        // A physical reset reuses the frozen read view, not its completion evidence.
+        let original = output.meta.plan.unwrap();
+        let proofs = |plan| {
+            terminal_recordbatch_metrics_from_plan(plan)
+                .unwrap()
+                .scan_region_watermarks
+        };
+        let finished = proofs(original.clone());
+        let reset = reset_plan_states(original.clone()).unwrap();
+        let before = proofs(reset.clone());
+        assert_eq!(before.len(), 2);
+        assert!(before.iter().all(|entry| entry.watermark.is_none()));
+        assert_eq!(proofs(original), finished);
+        let task = engine.engine_context(ctx).unwrap().build_task_ctx();
+        let mut replay = datafusion::physical_plan::execute_stream(reset.clone(), task).unwrap();
+        let mut replay_rows = Vec::new();
+        while let Some(batch) = replay.next().await {
+            replay_rows.extend(rows(&batch.unwrap()));
+        }
+        replay_rows.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!(replay_rows, expected(7));
+        assert_eq!(proofs(reset), finished);
     }
 
     #[tokio::test]

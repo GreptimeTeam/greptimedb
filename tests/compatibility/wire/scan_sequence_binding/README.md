@@ -10,12 +10,16 @@ not silently widen the range by discarding field 3. An empty explicit vector
 is still explicit: lowering must fail on a missing region. The shared snapshot
 is required even for an explicit range, and is the maximum permitted upper bound.
 
-Run `cargo nextest run -p query --lib -E 'test(scan_sequence_binding) | test(apply_cached_snapshot)'`.
-These tests cover the local codec, optimizer and request construction. Before
-activation, test mixed-version Flight peers, region-discovery fallback and the
-full Mito path. A completed historical scan does not prove consumption through
-the query snapshot. Participant accounting and error/reset handling in #9975
-remain prerequisites for using these metrics to commit progress.
+Run these nextest selections from the repository root:
+
+- `cargo nextest run -p query --lib -E 'test(scan_sequence_binding) | test(apply_cached_snapshot)'` checks the local codec, optimizer and request construction.
+- `cargo nextest run -p datanode --lib -E 'test(mito_scan_sequence_binding_splits_one_region)'` checks local and Flight reads plus a physical reset against Mito.
+- `cargo nextest run -p tests-integration --lib -E 'test(frontend_flight_scan_sequence_binding)'` checks both Flight hops, including terminal metrics on `InsertIntoPlan` and sink readback.
+
+These tests use current binaries. Before activation, verify mixed-version
+Flight peers. A completed historical scan does not prove consumption through
+the query snapshot. Read proofs alone do not establish atomicity between
+sink writes and checkpoint publication.
 
 Only direct Mito regions are admitted for bound scans in this prototype.
 File scans cannot enforce these bounds and logical metric scans can change

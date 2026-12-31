@@ -18,17 +18,22 @@
 //! against the engine catalog; distinct column names ensure these scopes cannot be confused.
 //! Success compares the complete duplicate-sensitive result multiset with frontend SQL and known
 //! rows. Missing inner tables and closed remote inner regions must each fail the whole query.
+//!
+//! It also executes a hand-built sequence-bound dual-scan plan through the real frontend Flight
+//! endpoint, covering frontend-to-datanode Flight `DoGet` and client EOF terminal scan proofs.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
+use api::v1::QueryRequest as ApiQueryRequest;
+use api::v1::query_request::Query;
 use api::v1::region::{QueryRequest, RegionRequestHeader};
-use client::Client;
 use client::region::RegionRequester;
+use client::{Client, Database};
 use common_error::ext::ErrorExt;
 use common_error::status_code::StatusCode;
 use common_grpc::channel_manager::ChannelManager;
-use common_query::Output;
+use common_query::{Output, OutputData};
 use common_recordbatch::{RecordBatch, RecordBatches, SendableRecordBatchStream};
 use common_telemetry::info;
 use datafusion_expr::{JoinType, LogicalPlan, LogicalPlanBuilder};
@@ -37,7 +42,11 @@ use frontend::instance::Instance;
 use query::datafusion::QUERY_PARALLELISM_HINT;
 use query::dist_plan::MergeScanLogicalPlan;
 use query::parser::QueryLanguageParser;
+use query::plan::extract_and_rewrite_full_table_names;
 use query::query_engine::DefaultSerializer;
+use query::scan_sequence_binding::{
+    RegionSeqs, ScanSequenceParams, bind_sequence_scans, identify_sequence_scans,
+};
 use servers::query_handler::sql::SqlQueryHandler;
 use session::context::{QueryContext, QueryContextRef};
 use store_api::region_request::{RegionCloseRequest, RegionRequest};
@@ -45,7 +54,7 @@ use store_api::storage::RegionId;
 use substrait::{DFLogicalSubstraitConvertor, SubstraitPlan};
 
 use crate::cluster::{GreptimeDbCluster, GreptimeDbClusterBuilder};
-use crate::test_util::execute_sql;
+use crate::test_util::{execute_sql, setup_grpc_server_for_frontend_instance};
 
 /// Partitioned probe table.
 const PROBE_TABLE: &str = "nested_cap_probe";
@@ -53,6 +62,8 @@ const PROBE_TABLE: &str = "nested_cap_probe";
 const BUILD_TABLE: &str = "nested_cap_build";
 /// Missing inner table used to verify plan-resolution failure.
 const MISSING_INNER_TABLE: &str = "nested_cap_missing_build";
+/// Append-only Mito table whose rows keep their insertion sequences across a flush.
+const SEQUENCE_BINDING_TABLE: &str = "scan_sequence_binding_src";
 
 /// `(a_id, probe_key, probe_v)` fixture rows; `a_id` is the partition key.
 const PROBE_ROWS: &[(i32, i32, i32)] = &[
@@ -347,6 +358,167 @@ async fn test_nested_merge_scan_capability_inner_failure_fails_query() {
         actual > baseline,
         "expected the failed nested plan to reach datanode {build_datanode} for region {build_region} over Flight DoGet (count {actual}, baseline {baseline})"
     );
+}
+
+/// Verify both streaming reads and affected-row responses across the two Flight hops.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_frontend_flight_scan_sequence_binding() {
+    use datatypes::arrow::array::AsArray;
+    use datatypes::arrow::datatypes::{Int64Type, TimestampMillisecondType};
+    use futures::StreamExt;
+    use servers::server::Server;
+
+    let cluster = GreptimeDbClusterBuilder::new("test_frontend_flight_scan_sequence_binding")
+        .await
+        .with_datanodes(2)
+        .with_real_datanode_grpc_addr(true)
+        .with_frontend_real_datanode_grpc(true)
+        .build(false)
+        .await;
+    let frontend = cluster.fe_instance().clone();
+    let server = setup_grpc_server_for_frontend_instance(frontend.clone(), None).await;
+    let addr = server.bind_addr().unwrap().to_string();
+    let db = Database::new_with_dbname(
+        "greptime-public",
+        Client::with_query_and_control_managers(
+            ChannelManager::new(),
+            ChannelManager::new(),
+            [addr],
+        ),
+    );
+    let source = SEQUENCE_BINDING_TABLE;
+    db.sql(&format!(
+        "CREATE TABLE {source} (ts TIMESTAMP(3) TIME INDEX, n BIGINT NOT NULL)
+        ENGINE=mito WITH (append_mode = 'true', preserve_row_sequence = 'true')"
+    ))
+    .await
+    .unwrap();
+    let leaders = region_leaders(&frontend, source).await;
+    assert_eq!(leaders.len(), 1);
+    let (region, (node, _)) = leaders.into_iter().next().unwrap();
+    db.sql(&format!(
+        "INSERT INTO {source} VALUES (1000, 0), (2000, 1), (3000, 2)"
+    ))
+    .await
+    .unwrap();
+    db.sql(&format!("ADMIN FLUSH_TABLE('{source}')"))
+        .await
+        .unwrap();
+    assert_eq!(region_sequences(&cluster, region).await, (3, 3));
+    // Leave one committed row beyond the requested snapshot.
+    db.sql(&format!(
+        "INSERT INTO {source} VALUES (4000, 3), (5000, 4), (6000, 5), (7000, 6)"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(region_sequences(&cluster, region).await, (7, 3));
+
+    let ctx = query_ctx();
+    let union = plan_sql(&frontend, &format!(
+        "SELECT ts, n, 0 AS branch FROM {source} UNION ALL SELECT ts, n, 1 AS branch FROM {source}"
+    ), &ctx).await;
+    let (_, union) = extract_and_rewrite_full_table_names(union, ctx).unwrap();
+    let (plan, layout) = identify_sequence_scans(union).unwrap();
+    assert_eq!(layout.len(), 2);
+    let bounds = |seq| RegionSeqs::from([(region, seq)]);
+    let mut prefix = ScanSequenceParams::new(layout[0].scan_id(), bounds(0));
+    prefix.upper_seqs = Some(bounds(3));
+    let delta = ScanSequenceParams::new(layout[1].scan_id(), bounds(3));
+    let plan = encode(&bind_sequence_scans(plan, vec![prefix, delta]).unwrap());
+    let expected = BTreeMap::from([
+        (layout[0].scan_id(), BTreeMap::from([(region, Some(3))])),
+        (layout[1].scan_id(), BTreeMap::from([(region, Some(6))])),
+    ]);
+    let request = || {
+        db.flight_request()
+            .with_flow_extensions(&[("flow.return_region_seq", "true")])
+            .with_snapshot_seqs(&HashMap::from([(region, 6)]))
+    };
+    let baseline = rpc_requests(&cluster, node);
+    let result = request()
+        .query_with_terminal_metrics(ApiQueryRequest {
+            query: Some(Query::LogicalPlan(plan.clone())),
+        })
+        .await
+        .unwrap();
+    let terminal = result.metrics;
+    let OutputData::Stream(mut stream) = result.output.data else {
+        panic!("expected a stream")
+    };
+    let read_rows = |batch: &RecordBatch| {
+        let df = batch.df_record_batch();
+        let ts = df.column(0).as_primitive::<TimestampMillisecondType>();
+        let values = df.column(1).as_primitive::<Int64Type>();
+        let branches = df.column(2).as_primitive::<Int64Type>();
+        (0..df.num_rows())
+            .map(|i| (ts.value(i), values.value(i), branches.value(i)))
+            .collect::<Vec<_>>()
+    };
+    let mut rows = Vec::new();
+    while let Some(batch) = stream.next().await {
+        rows.extend(read_rows(&batch.unwrap()));
+        assert!(!terminal.is_ready());
+        assert!(terminal.scan_region_watermark_map().is_none());
+    }
+    rows.sort_unstable();
+    assert_eq!(
+        rows,
+        vec![
+            (1000, 0, 0),
+            (2000, 1, 0),
+            (3000, 2, 0),
+            (4000, 3, 1),
+            (5000, 4, 1),
+            (6000, 5, 1)
+        ]
+    );
+    assert_eq!(rpc_requests(&cluster, node), baseline + 2);
+    assert_eq!(
+        terminal.scan_region_watermark_map().as_ref(),
+        Some(&expected)
+    );
+    assert!(
+        terminal
+            .get()
+            .unwrap()
+            .region_watermarks
+            .iter()
+            .all(|entry| entry.watermark.is_none())
+    );
+
+    db.sql("CREATE TABLE scan_binding_sink (ts TIMESTAMP(3) TIME INDEX, n BIGINT, branch BIGINT) WITH (append_mode='true')").await.unwrap();
+    let inserted = request()
+        .query_with_terminal_metrics(ApiQueryRequest {
+            query: Some(Query::InsertIntoPlan(api::v1::InsertIntoPlan {
+                table_name: Some(api::v1::TableName {
+                    catalog_name: "greptime".into(),
+                    schema_name: "public".into(),
+                    table_name: "scan_binding_sink".into(),
+                }),
+                logical_plan: plan,
+            })),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(inserted.output.data, OutputData::AffectedRows(6)));
+    inserted.metrics.wait_ready().await;
+    assert_eq!(inserted.metrics.scan_region_watermark_map(), Some(expected));
+    let sink = output_batches(
+        db.sql("SELECT ts, n, branch FROM scan_binding_sink ORDER BY ts")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(sink.iter().flat_map(read_rows).collect::<Vec<_>>(), rows);
+    server.shutdown().await.unwrap();
+}
+
+async fn region_sequences(cluster: &GreptimeDbCluster, region_id: u64) -> (u64, u64) {
+    let mut regions = cluster.list_all_regions().await;
+    let region = regions
+        .remove(&RegionId::from_u64(region_id))
+        .unwrap_or_else(|| panic!("expected a Mito region {region_id}"));
+    (region.find_committed_sequence(), region.flushed_sequence())
 }
 
 async fn build_cluster(test_name: &str) -> GreptimeDbCluster {
