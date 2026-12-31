@@ -213,12 +213,18 @@ fn has_files(dir: &Path) -> bool {
 
 /// Closes the only region of a table with [`BATCHES`] unflushed batches behind the back of the
 /// metadata, as if it had failed to open or the process had restarted in the middle of a drop.
-/// Then drops the table, which leaves its files and WAL objects, and returns its directory.
-async fn drop_closed_table(standalone: &GreptimeDbStandalone, table_name: &str) -> PathBuf {
+/// Then drops the table with `sql`, which leaves its files and WAL objects, and returns its
+/// directory.
+async fn drop_closed_table(
+    standalone: &GreptimeDbStandalone,
+    schema: &str,
+    table_name: &str,
+    sql: &str,
+) -> PathBuf {
     let instance = standalone.fe_instance();
     let table = instance
         .catalog_manager()
-        .table("greptime", "public", table_name, None)
+        .table("greptime", schema, table_name, None)
         .await
         .unwrap()
         .unwrap();
@@ -232,9 +238,9 @@ async fn drop_closed_table(standalone: &GreptimeDbStandalone, table_name: &str) 
         )
         .await
         .unwrap();
-    let table_dir =
-        Path::new(&standalone.opts.storage.data_home).join(table_dir("greptime/public", table_id));
-    execute_sql(instance, &format!("DROP TABLE {table_name}")).await;
+    let table_dir = Path::new(&standalone.opts.storage.data_home)
+        .join(table_dir(&format!("greptime/{schema}"), table_id));
+    execute_sql(instance, sql).await;
     table_dir
 }
 
@@ -266,12 +272,21 @@ async fn test_gc_deletes_files_and_wal_of_dropped_table_with_closed_region() {
     for batch in 0..BATCHES {
         insert_batch(&standalone, "cpu", batch).await;
     }
-    let table_dir = drop_closed_table(&standalone, "cpu").await;
+    let table_dir = drop_closed_table(&standalone, "public", "cpu", "DROP TABLE cpu").await;
     // No metadata makes the restarted instance open the region again.
     let mut standalone = restart(&builder, standalone).await;
     clean_up_dropped_table(&standalone, &table_dir).await;
 
     let instance = standalone.fe_instance().clone();
+    execute_sql(&instance, "CREATE DATABASE db").await;
+    let create_table = CREATE_TABLE.replace("cpu", "db.cpu");
+    execute_sql(&instance, &create_table).await;
+    for batch in 0..BATCHES {
+        insert_batch(&standalone, "db.cpu", batch).await;
+    }
+    let table_dir = drop_closed_table(&standalone, "db", "cpu", "DROP DATABASE db").await;
+    clean_up_dropped_table(&standalone, &table_dir).await;
+
     execute_sql(
         &instance,
         "CREATE TABLE phy (ts TIMESTAMP TIME INDEX, val DOUBLE) \
@@ -288,7 +303,7 @@ async fn test_gc_deletes_files_and_wal_of_dropped_table_with_closed_region() {
         insert_batch(&standalone, "metric (hostname, val, ts)", batch).await;
     }
     execute_sql(&instance, "DROP TABLE metric").await;
-    let table_dir = drop_closed_table(&standalone, "phy").await;
+    let table_dir = drop_closed_table(&standalone, "public", "phy", "DROP TABLE phy").await;
     clean_up_dropped_table(&standalone, &table_dir).await;
     shutdown(&mut standalone).await;
 }
