@@ -1167,6 +1167,11 @@ impl SeriesReadMetrics {
     }
 }
 
+// Tail accounting is additive so existing `decoded_rows` keeps its block-level meaning.
+// `last_row_tail_blocks` counts blocks whose selected rows `strict_put_tail` clipped to the
+// final two rows, and `last_row_tail_value_decoded_rows` counts the Float64 value rows the
+// real decoder reconstructed for those blocks after successful decoding. Selected and output
+// rows are not decode counts.
 columnar_metrics! {
     SamplesReadMetrics, SamplesReadReporter, samples {
         counts: [
@@ -1182,6 +1187,8 @@ columnar_metrics! {
             float_put_blocks,
             ipc_flat_batches,
             ipc_group_read,
+            last_row_tail_blocks,
+            last_row_tail_value_decoded_rows,
             output_rows,
             payload_cache_hits,
             payload_cache_misses,

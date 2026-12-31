@@ -1277,7 +1277,9 @@ fn frozen_decimal_float_bytes() {
         assert_eq!(Some(&bytes), pack_decimal(&values).as_ref());
         assert_eq!(
             values,
-            codec::decode_decimal_float(&bytes, values.len(), 0..values.len()).unwrap()
+            codec::decode_decimal_float(&bytes, values.len(), 0..values.len())
+                .unwrap()
+                .0
         );
     }
 }
@@ -1338,7 +1340,7 @@ fn decimal_float_restores_every_range() {
             assert_eq!(55, bytes[18]);
         }
         for selected in [0..rows, 0..1, 255..257, 200..rows - 1, rows - 1..rows, 5..5] {
-            let decoded = codec::decode_decimal_float(&bytes, rows, selected.clone()).unwrap();
+            let (decoded, _) = codec::decode_decimal_float(&bytes, rows, selected.clone()).unwrap();
             assert_eq!(bits(&values[selected.clone()]), bits(&decoded), "{name}");
             if let Some(planes) = &planes {
                 let decoded = codec::decode_decimal_planes(planes, rows, selected.clone()).unwrap();
@@ -7783,4 +7785,189 @@ async fn independent_windows_share_labels_across_sample_layouts() {
     let count: usize = rows.iter().map(|b| b.df_record_batch().num_rows()).sum();
     assert_eq!(242, count);
     engine.stop().await.unwrap();
+}
+
+fn sample_partition_metrics(meta: &RegionMetadataRef) -> crate::read::scan_util::PartitionMetrics {
+    crate::read::scan_util::PartitionMetrics::new(
+        meta.region_id,
+        0,
+        "test",
+        std::time::Instant::now(),
+        true,
+        &Default::default(),
+    )
+}
+
+fn narthex_sample_counts(metrics: &crate::read::scan_util::PartitionMetrics) -> serde_json::Value {
+    let report = format!("{metrics:?}");
+    let json: serde_json::Value = serde_json::from_str(&report).unwrap();
+    json["metrics"]["narthex_metrics"]["counts"].clone()
+}
+
+fn assert_sample_count(counts: &serde_json::Value, name: &str, expected: u64) {
+    assert_eq!(counts[name].as_u64(), Some(expected), "{name} in {counts}");
+}
+
+/// `expected_tail` is the expected value-decoding row count when the block hits the tail, or
+/// `None` when the request must not hit it.
+async fn check_tail_metrics(
+    name: &str,
+    values: Vec<f64>,
+    encoding: u16,
+    operation: u8,
+    expected_tail: Option<u64>,
+    end: Option<i64>,
+) {
+    let store = store();
+    let meta = metadata();
+    let rows: Vec<Sample> = values
+        .into_iter()
+        .enumerate()
+        .map(|(index, value)| (1, 7, index as i64, 1, operation, Some(value.to_bits())))
+        .collect();
+    let format = ColumnarSamplesFormat::default();
+    let handle = build(&format, &store, meta.clone(), &[batch(&meta, &rows, true)]).await;
+    let (_, _, page, _) = root_page(&store, &handle).await;
+    let Page::Leaf(blocks) = page else {
+        panic!("expected a leaf");
+    };
+    assert_eq!(1, blocks.len(), "{name}");
+    assert_eq!(blocks[0].columns[3].payload.encoding, encoding, "{name}");
+    let reader = format.reader(store, handle).await.unwrap();
+    let expected_output = expected_tail.map_or(rows.len(), |_| 2);
+    for float_put in [false, true] {
+        let metrics = sample_partition_metrics(&meta);
+        let mut request = full_request();
+        request.selection = select_ids(1, [7]);
+        request.end = end;
+        request.last_row_block_tail = true;
+        request.metrics = Some(metrics.clone());
+        if float_put {
+            let mut stream = reader.read_for_merge(request, true).unwrap();
+            let mut output = 0;
+            while let Some(sample) = stream.try_next().await.unwrap() {
+                output += match sample {
+                    MergeSamples::Batch(batch) => batch.num_rows(),
+                    MergeSamples::FloatPut { block, .. } => block.time.len(),
+                };
+            }
+            assert_eq!(expected_output, output, "{name} float_put");
+        } else {
+            let batches = reader
+                .read(request)
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(
+                expected_output,
+                collect_rows(&batches).len(),
+                "{name} arrow"
+            );
+        }
+        let counts = narthex_sample_counts(&metrics);
+        assert_sample_count(&counts, "blocks", 1);
+        assert_sample_count(&counts, "batches", 1);
+        assert_sample_count(&counts, "decoded_rows", rows.len() as u64);
+        assert_sample_count(&counts, "output_rows", expected_output as u64);
+        assert_sample_count(&counts, "shared_times_decoded", 1);
+        assert_eq!(
+            counts["last_row_tail_blocks"].as_u64(),
+            expected_tail.map(|_| 1),
+            "{name} {counts}"
+        );
+        assert_eq!(
+            counts["last_row_tail_value_decoded_rows"].as_u64(),
+            expected_tail,
+            "{name} {counts}"
+        );
+        assert_eq!(
+            counts["float_put_blocks"].as_u64(),
+            (float_put && expected_tail.is_some()).then_some(1),
+            "{name} {counts}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn last_row_tail_metrics_follow_real_value_decoders() {
+    let noisy = |index: i64| {
+        let x = (index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        ((x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9) >> 44) as i64
+    };
+    let runs: Vec<f64> = (0..2048i64)
+        .scan(1_000_000_000, |value, index| {
+            *value += noisy(index) / 256;
+            Some(*value as f64)
+        })
+        .collect();
+    let bits = [
+        0,
+        1 << 63,
+        0x7ff8_0000_0000_0042,
+        f64::INFINITY.to_bits(),
+        1,
+    ];
+    let shuffled: Vec<f64> = (0..2048)
+        .map(|index| f64::from_bits(bits[index % bits.len()]))
+        .collect();
+    let linear: Vec<f64> = (0..2048).map(|index| index as f64 * 0.25).collect();
+    let planes: Vec<f64> = (0..2048i64)
+        .map(|index| (index * 50 + index * index % 97) as f64)
+        .collect();
+    let put = api::v1::OpType::Put as u8;
+    type TailCase = (&'static str, Vec<f64>, u16, u8, Option<u64>, Option<i64>);
+    let cases: [TailCase; 6] = [
+        (
+            "linear decimal",
+            linear,
+            DECIMAL_FLOAT64_ENCODING,
+            put,
+            Some(2),
+            None,
+        ),
+        (
+            "packed decimal runs",
+            runs,
+            DECIMAL_FLOAT64_ENCODING,
+            put,
+            Some(codec::DECIMAL_RUN as u64),
+            None,
+        ),
+        (
+            "decimal planes",
+            planes.clone(),
+            DECIMAL_PLANES_ENCODING,
+            put,
+            Some((8 * codec::DECIMAL_RUN) as u64),
+            None,
+        ),
+        (
+            "decimal planes clipped",
+            planes,
+            DECIMAL_PLANES_ENCODING,
+            put,
+            Some((6 * codec::DECIMAL_RUN) as u64),
+            Some(1500),
+        ),
+        (
+            "shuffled byte planes",
+            shuffled,
+            SHUFFLED_FLOAT64_ENCODING,
+            put,
+            Some(2),
+            None,
+        ),
+        (
+            "tail miss",
+            vec![0.25; 2048],
+            DECIMAL_FLOAT64_ENCODING,
+            api::v1::OpType::Delete as u8,
+            None,
+            None,
+        ),
+    ];
+    for (name, values, encoding, operation, expected_tail, end) in cases {
+        check_tail_metrics(name, values, encoding, operation, expected_tail, end).await;
+    }
 }
