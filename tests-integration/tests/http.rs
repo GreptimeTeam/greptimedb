@@ -5718,7 +5718,6 @@ experimental_compaction_on_exhausted = "wait"
 experimental_compaction_output_parallelism = 1
 auto_flush_interval = "10m"
 default_region_write_buffer_size = "0KiB"
-enable_write_cache = false
 write_cache_path = ""
 write_cache_size = "5GiB"
 preload_index_cache = true

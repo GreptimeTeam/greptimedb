@@ -703,26 +703,23 @@ impl AccessLayer {
                 .await?;
         } else {
             let start = Instant::now();
-            let cleaner =
-                TempFileCleaner::new(region_file_id.region_id(), self.object_store.clone());
             let sst_file_path = path_provider.build_sst_file_path(region_file_id);
-            let mut writer = self
-                .object_store
-                .writer_with(&sst_file_path)
-                .chunk(write_buffer_size.as_bytes() as usize)
-                .concurrent(DEFAULT_WRITE_CONCURRENCY)
-                .await
-                .context(OpenDalSnafu)?;
             #[cfg(feature = "enterprise")]
             if let Some(bypass) = &bypass {
                 bypass.write(data);
             }
-            if let Err(err) = writer.write(data.clone()).await.context(OpenDalSnafu) {
-                cleaner.clean_by_file_id(region_file_id.file_id()).await;
-                return Err(err);
-            }
-            if let Err(err) = writer.close().await.context(OpenDalSnafu) {
-                cleaner.clean_by_file_id(region_file_id.file_id()).await;
+            // OpenDAL's write_with aborts the upload if writing or closing the SST fails.
+            if let Err(err) = self
+                .object_store
+                .write_with(&sst_file_path, data.clone())
+                .chunk(write_buffer_size.as_bytes() as usize)
+                .concurrent(DEFAULT_WRITE_CONCURRENCY)
+                .await
+                .context(OpenDalSnafu)
+            {
+                TempFileCleaner::new(region_id, self.object_store.clone())
+                    .clean_by_file_id(sst_info.file_id)
+                    .await;
                 return Err(err);
             }
             metrics.write_batch = start.elapsed();
@@ -1093,11 +1090,13 @@ impl FilePathProvider for RegionFilePathFactory {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::sync::Mutex;
 
     use bytes::Bytes;
     use common_test_util::temp_dir::create_temp_dir;
     use object_store::layers::mock::{
-        Buffer, Error as MockError, Metadata, MockLayerBuilder, Result as MockResult, Write,
+        Buffer, Error as MockError, Metadata, MockLayerBuilder, ObservedWriter,
+        Result as MockResult, Write, WriterObservations,
     };
     use object_store::services::Memory;
 
@@ -1183,10 +1182,17 @@ mod tests {
         }
     }
 
-    struct FailingCloseWriter;
+    struct FailingSstWriter {
+        fail_second_write: bool,
+        wrote_chunk: bool,
+    }
 
-    impl Write for FailingCloseWriter {
+    impl Write for FailingSstWriter {
         async fn write(&mut self, _bs: Buffer) -> MockResult<()> {
+            if self.fail_second_write && self.wrote_chunk {
+                return Err(MockError::new(ErrorKind::Unexpected, "failed to write"));
+            }
+            self.wrote_chunk = true;
             Ok(())
         }
 
@@ -1199,12 +1205,28 @@ mod tests {
         }
     }
 
+    #[rstest::rstest]
+    #[case::write(true, "failed to write")]
+    #[case::close(false, "failed to close")]
     #[tokio::test]
-    async fn test_failed_put_of_published_sst_keeps_running_index_write() {
+    async fn test_failed_direct_sst_upload_aborts_and_keeps_running_index_write(
+        #[case] fail_second_write: bool,
+        #[case] expected_error: &str,
+    ) {
         let env = TestEnv::new().await;
         let store = ObjectStore::new(Memory::default()).unwrap();
+        let observations = Arc::new(Mutex::new(WriterObservations::default()));
+        let observed = observations.clone();
         let failing_layer = MockLayerBuilder::default()
-            .writer_factory(Arc::new(|_, _, _| Box::new(FailingCloseWriter)))
+            .writer_factory(Arc::new(move |_, _, _| {
+                Box::new(ObservedWriter::new(
+                    Box::new(FailingSstWriter {
+                        fail_second_write,
+                        wrote_chunk: false,
+                    }),
+                    observed.clone(),
+                ))
+            }))
             .build()
             .unwrap();
         let access_layer = AccessLayer::new(
@@ -1230,7 +1252,8 @@ mod tests {
                     ..Default::default()
                 },
                 &Arc::new(CacheManager::default()),
-                ReadableSize::mb(1),
+                // Leave a third chunk buffered so the second write happens before close.
+                ReadableSize(1),
                 None,
                 true,
                 &mut Metrics::new(WriteType::Flush),
@@ -1239,7 +1262,11 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert!(format!("{err:?}").contains("failed to close"), "{err:?}");
+        let crate::error::Error::OpenDal { error, .. } = err else {
+            panic!("expected OpenDAL error, got {err:?}");
+        };
+        assert_eq!(expected_error, error.message());
+        assert_eq!(1, observations.lock().unwrap().abort_calls);
         assert!(store.exists(&index_temp_file).await.unwrap());
     }
 

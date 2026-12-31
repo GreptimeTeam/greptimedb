@@ -977,8 +977,10 @@ auto_flush_interval = "10m"
 ## @toml2docs:none-default="Auto"
 #+ prefilter_result_cache_size = "128MB"
 
-## Whether to enable the write cache, it's enabled by default when using object storage. It is recommended to enable it when using object storage for better performance.
-enable_write_cache = false
+## Whether to enable the local write cache. When unset, it is enabled by default for object storage
+## unless a remote cache plugin is configured, and disabled for local file storage.
+## @toml2docs:none-default="Auto"
+#+ enable_write_cache = false
 
 ## File system path for write cache, defaults to `{data_home}`.
 write_cache_path = ""
