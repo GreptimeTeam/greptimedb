@@ -1639,8 +1639,14 @@ impl ExecutionPlan for MergeScanExec {
         drop(captured_remote_dyn_filters);
         let new_self = Arc::new(self.clone());
 
+        // Pre pushdown can remove a semantic FilterExec. Remote snapshots may be
+        // weakened or omitted, so keep its predicate even when capture succeeded.
+        let mut filters = remote_dyn_filter_pushdown.pushed_down;
+        if phase == FilterPushdownPhase::Pre {
+            filters.fill(PushedDown::No);
+        }
         Ok(FilterPushdownPropagation {
-            filters: remote_dyn_filter_pushdown.pushed_down,
+            filters,
             updated_node: Some(new_self),
         })
     }
@@ -5983,6 +5989,142 @@ mod tests {
         .unwrap();
 
         assert_eq!(expression_ids, vec![expected_expression_id]);
+    }
+
+    #[tokio::test]
+    async fn remote_dyn_filter_pre_keeps_filter_exec_and_captures_encodable_snapshot() {
+        use datafusion::physical_optimizer::PhysicalOptimizerRule;
+        use datafusion::physical_optimizer::filter_pushdown::FilterPushdown;
+        use datafusion::physical_plan::filter::FilterExec;
+        use datafusion_expr::Operator;
+        use datafusion_physical_expr::expressions::BinaryExpr;
+
+        let region_id = RegionId::new(1024, 1);
+        let schema = Arc::new(Schema::new(vec![ColumnSchema::new(
+            "col1",
+            ConcreteDataType::int64_datatype(),
+            true,
+        )]));
+        let batch = record_batch(
+            schema.clone(),
+            vec![Arc::new(Int64Vector::from(vec![Some(1), None]))],
+        );
+        let handler = Arc::new(TestRegionQueryHandler::new([(region_id, batch)]));
+        let query_ctx = QueryContext::arc();
+        let scan = Arc::new(
+            MergeScanExec::new(
+                &SessionStateBuilder::new().build(),
+                TableName::new("catalog", "schema", "table"),
+                vec![region_id],
+                LogicalPlanBuilder::empty(true).build().unwrap(),
+                schema.arrow_schema().as_ref(),
+                handler.clone(),
+                query_ctx.clone(),
+                1,
+                Some(RemoteDynFilterProducerId::new(42)),
+                false,
+            )
+            .unwrap(),
+        );
+        let column = Arc::new(Column::new("col1", 0)) as Arc<dyn PhysicalExpr>;
+        let equals = |value| {
+            Arc::new(BinaryExpr::new(
+                column.clone(),
+                Operator::Eq,
+                physical_lit(value),
+            )) as Arc<dyn PhysicalExpr>
+        };
+        let dyn_filter = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![column.clone()],
+            equals(1i64),
+        ));
+        let plan = Arc::new(FilterExec::try_new(dyn_filter.clone(), scan.clone()).unwrap());
+        let plan = FilterPushdown::new()
+            .optimize(plan, &ConfigOptions::new())
+            .unwrap();
+
+        let captured = scan.captured_remote_dyn_filters();
+        assert_eq!(captured.len(), 1);
+        assert!(Arc::ptr_eq(&captured[0].alive_dyn_filter, &dyn_filter));
+        let region_ctx =
+            crate::dist_plan::dyn_filter_bridge::query_context_with_initial_dyn_filter_regs(
+                &query_ctx, region_id, &captured,
+            );
+        let registrations = InitialDynFilterRegs::from_extension_value(
+            region_ctx
+                .extension(INITIAL_REMOTE_DYN_FILTER_REGISTRATIONS_EXTENSION_KEY)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(registrations.regs.len(), 1);
+        let snapshot = registrations.regs[0].initial_snapshot.as_ref().unwrap();
+        assert_eq!(
+            snapshot
+                .payload
+                .decode_datafusion_expr(
+                    &TaskContext::default(),
+                    schema.arrow_schema().as_ref(),
+                    common_query::request::REMOTE_DYN_FILTER_PAYLOAD_MAX_BYTES,
+                )
+                .unwrap()
+                .to_string(),
+            dyn_filter.current().unwrap().to_string()
+        );
+        let initial_generation = snapshot.generation;
+
+        let manager = Arc::new(DynFilterRegistryManager::default());
+        let lease = manager.acquire_lease(query_ctx.remote_query_id_value().unwrap());
+        register_remote_dyn_filters_for_region(Some(&lease), &captured);
+        let entries = lease.registry().entries();
+        assert_eq!(entries.len(), 1);
+        let registered = entries[0].upgrade_producer_filter().unwrap();
+        assert!(Arc::ptr_eq(&registered, &dyn_filter));
+        dyn_filter.update(equals(2i64)).unwrap();
+        assert_eq!(
+            registered.current().unwrap().to_string(),
+            equals(2i64).to_string()
+        );
+        dyn_filter.update(equals(1i64)).unwrap();
+        assert!(dyn_filter.snapshot_generation() > initial_generation);
+
+        assert!(plan.downcast_ref::<FilterExec>().is_some());
+        let batches = datafusion::physical_plan::collect(plan, Arc::new(TaskContext::default()))
+            .await
+            .unwrap();
+        assert_eq!(
+            batches.iter().map(DfRecordBatch::num_rows).sum::<usize>(),
+            1
+        );
+        assert!(
+            batches
+                .iter()
+                .all(|batch| batch.column(0).null_count() == 0)
+        );
+        assert_eq!(int64_column_values(&batches), vec![1]);
+
+        let requests = handler.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let extensions = &requests[0]
+            .header
+            .as_ref()
+            .unwrap()
+            .query_context
+            .as_ref()
+            .unwrap()
+            .extensions;
+        let registrations = InitialDynFilterRegs::from_extension_value(
+            &extensions[INITIAL_REMOTE_DYN_FILTER_REGISTRATIONS_EXTENSION_KEY],
+        )
+        .unwrap();
+        assert_eq!(registrations.regs.len(), 1);
+        assert_eq!(
+            registrations.regs[0]
+                .initial_snapshot
+                .as_ref()
+                .unwrap()
+                .generation,
+            dyn_filter.snapshot_generation()
+        );
     }
 
     #[test]

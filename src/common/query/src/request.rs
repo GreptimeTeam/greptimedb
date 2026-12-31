@@ -32,8 +32,10 @@ use datafusion_common::arrow::datatypes::Schema;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{DataFusionError, Result as DataFusionResult, ScalarValue};
 use datafusion_execution::TaskContext;
-use datafusion_expr::LogicalPlan;
-use datafusion_physical_expr::expressions::{Column, InListExpr, Literal};
+use datafusion_expr::{LogicalPlan, Operator};
+use datafusion_physical_expr::expressions::{
+    BinaryExpr, CaseExpr, Column, InListExpr, IsNullExpr, Literal, lit,
+};
 use datafusion_physical_expr::{conjunction, split_conjunction};
 use datafusion_physical_plan::joins::HashTableLookupExpr;
 use datafusion_physical_plan::{ExecutionPlan, PhysicalExpr};
@@ -134,58 +136,29 @@ impl DynFilterPayload {
     /// presence can admit collisions, so a predicate that inspects the *negation* of a
     /// lookup is not universally equivalent.
     ///
-    /// The conversion is decided by the lookup alone (single-column `Utf8`, non-empty,
-    /// `NULL`-free build keys — see [`HashTableLookupExpr::build_key_membership`]).
-    /// Exactly one node changes: every [`HashTableLookupExpr`] is written as its key
-    /// list, wherever it sits in the tree (`NOT lookup` included, which is why it
-    /// becomes `NOT IN`). No node is ever replaced by a *weaker stand-in* — in
-    /// particular never by `true` — and no membership is dropped from inside a
-    /// predicate: when a lookup cannot be written at all, the whole top-level `AND`
-    /// conjunct that holds it is dropped (see below) or the payload is rejected.
+    /// The exact conversion is decided by the lookup alone (single-column `Utf8`,
+    /// non-empty, `NULL`-free build keys). It preserves every surrounding node, including
+    /// `NOT` and `CASE`. If it cannot be encoded, retention widens the predicate instead.
     ///
-    /// # Top-level conjunctive retention
+    /// # Conjunctive retention
     ///
-    /// If a lookup has no such key list (accessor limitation) or the serialized predicate
-    /// does not fit `max_payload_bytes`, [`split_conjunction`] splits the original
-    /// expression and the whole conjuncts that cannot be shipped are dropped. Dropping an
-    /// `AND` term can only widen a predicate, so the result never drops a row the producer
-    /// would keep. Which conjuncts go depends on why the payload was refused:
+    /// Normally, unshippable top-level `AND` terms are dropped whole. As a special case,
+    /// a positive top-level `CASE`, optionally wrapped in an OR tree of `IS NULL`
+    /// checks and the CASE, can retain its routing expression and `WHEN` clauses while
+    /// dropping unshippable `AND` terms from individual `THEN`/`ELSE` branches. A
+    /// branch with no terms becomes `true`; explicit `false`, `true`, and bounds remain
+    /// unchanged. No expression is rewritten inside a `NOT`, arbitrary `OR`, comparison,
+    /// or `IS NULL`.
     ///
-    /// - a lookup has no wire form: only conjuncts holding a [`HashTableLookupExpr`] are
-    ///   dropped. A static [`InListExpr`] is representable, so `lookup AND id IN (...)`
-    ///   keeps the list and stays `id IN (...)`;
-    /// - the payload is over budget: conjuncts holding a [`HashTableLookupExpr`] *or* an
-    ///   [`InListExpr`] are dropped, because a static `IN` list is the node that usually
-    ///   blows the budget. `bounds AND oversized IN (...)` becomes `bounds`.
+    /// After an unsupported-lookup refusal, a direct positive lookup is retained if its
+    /// build-key membership is available; nested lookups are dropped as whole terms.
+    /// Small static `IN` terms are also retained when possible. A CASE with no useful
+    /// branch is not shipped just to represent `true`. Every retained expression is
+    /// re-encoded and checked under the original frame budget.
     ///
-    /// Either way a conjunct is kept or dropped as a whole: a membership nested inside
-    /// `NOT`, `CASE` or `OR` drops that entire conjunct instead of being rewritten.
-    /// Retained conjuncts are encoded again under the same budget, and when the first two
-    /// rules still leave an over-budget payload the second one is applied as well, so a
-    /// static `IN` list that is too large for the budget is dropped last.
-    ///
-    /// # Encoder-level no-substitution rule
-    ///
-    /// This encoder never replaces a node in the producer expression with `true`: it
-    /// serializes the expression, retries after dropping whole top-level conjuncts under
-    /// the retention rules above, or returns an error. A caller decides what a refused
-    /// generation means for its receiver. Initial capture keeps the parent filter local;
-    /// the long-lived query fanout path
-    /// (`remote_dyn_filter_registry::fanout_snapshot_for_query`) publishes an explicit
-    /// `true` reset to invalidate a stale region-side predicate. That reset is not a
-    /// representation of the refused producer expression.
-    ///
-    /// The two refusals stay distinct so callers can tell a shape problem from a size
-    /// problem:
-    ///
-    /// - [`CommonQueryError::DynFilterUnsupported`]: no conjunct can be retained because
-    ///   every one of them holds a lookup with no UTF-8 key list (`NOT lookup`, `CASE` /
-    ///   `OR` over such a membership). The wire has no form for the predicate.
-    /// - [`CommonQueryError::DynFilterPayloadTooLarge`]: the predicate is representable but
-    ///   does not fit `max_payload_bytes` - either a key list itself exceeds the budget, or
-    ///   the retained conjuncts still do not fit. An over-budget key list is never reported
-    ///   as unsupported; it is a size refusal and uses
-    ///   [`ConjunctRetention::OverBudget`].
+    /// [`CommonQueryError::DynFilterUnsupported`] means no useful retention could represent
+    /// a lookup without a key list. [`CommonQueryError::DynFilterPayloadTooLarge`] means
+    /// the predicate or retained expression does not fit the supplied budget.
     ///
     /// These refusals do not fail the query in either caller: initial capture leaves the
     /// parent filter local, while fanout sends an explicit `true` reset instead of leaving
@@ -231,8 +204,8 @@ impl DynFilterPayload {
     ///
     /// The payload is not a re-statement of the producer predicate: the membership is the
     /// join's build-key list, so `IN`/`NOT IN` `NULL` propagation and hash collisions can
-    /// make it disagree with a runtime lookup, and the encoder drops whole top-level
-    /// conjuncts it cannot ship (see [`DynFilterPayload::from_datafusion_expr`]). A
+    /// make it disagree with a runtime lookup, and retention can drop conjuncts from the
+    /// predicate or a CASE branch (see [`DynFilterPayload::from_datafusion_expr`]). A
     /// consumer that *filters rows* would turn every such widening into lost data, so row
     /// filtering must not consume this payload unconditionally: it would need to prove the
     /// predicate is equivalent for the rows it drops, which this format does not carry.
@@ -506,25 +479,28 @@ enum ConjunctRetention {
 
 /// Keeps the top-level conjuncts of a predicate that cannot be shipped as it stands.
 ///
-/// Dropping an `AND` term can only widen a predicate, so the retained payload still never
-/// drops a row the producer would keep. `retention` decides which conjuncts have to go. It
-/// only widens as far as it has to: when the narrow retention leaves conjuncts that still do
-/// not fit `max_payload_bytes`, the [`InListExpr`]-bearing ones are dropped as well, because
-/// a static `IN` list is the node most likely to be the oversized one.
+/// Dropping an `AND` term can only widen a predicate. `retention` decides which top-level
+/// conjuncts have to go, while the CASE fallback retains safe branch terms. The fallback
+/// retries without [`InListExpr`]-bearing terms when the first retained frame does not fit
+/// `max_payload_bytes`, because a static `IN` list may be oversized.
 ///
 /// The refusal keeps the two reasons apart instead of folding them into "no wire form":
 /// nothing retained under [`ConjunctRetention::UnrepresentableLookup`] means the wire
 /// really has no form for the predicate
 /// ([`CommonQueryError::DynFilterUnsupported`]), while nothing retained under
 /// [`ConjunctRetention::OverBudget`] (or a retained payload that still does not fit) is a
-/// size refusal ([`CommonQueryError::DynFilterPayloadTooLarge`]). Transport never
-/// substitutes `true` for either.
+/// size refusal ([`CommonQueryError::DynFilterPayloadTooLarge`]). An empty CASE branch
+/// becomes `true`, but no all-true CASE is shipped as useful retention.
 fn retain_membership_free_conjuncts(
     expr: &Arc<dyn PhysicalExpr>,
     max_payload_bytes: usize,
     retention: ConjunctRetention,
 ) -> DataFusionResult<DynFilterPayload> {
-    match encode_retained_conjuncts_to_bytes(expr, max_payload_bytes, retention) {
+    let conjuncts = split_conjunction(expr);
+    if let Some(bytes) = try_retain_case_conjuncts(&conjuncts, max_payload_bytes, retention)? {
+        return Ok(DynFilterPayload::Datafusion(bytes));
+    }
+    match encode_retained_conjuncts_to_bytes(&conjuncts, max_payload_bytes, retention) {
         Ok(Some(bytes)) => Ok(DynFilterPayload::Datafusion(bytes)),
         // Nothing could be retained. Which refusal that is depends on *why* the conjuncts
         // had to go, and the two must not be mixed up: an over-budget predicate is
@@ -553,13 +529,212 @@ fn retain_membership_free_conjuncts(
     }
 }
 
+/// Tries branch-local retention only for a positive CASE (or its null-preserving wrapper).
+/// Other top-level conjuncts keep the existing whole-conjunct retention policy.
+fn try_retain_case_conjuncts(
+    conjuncts: &[&Arc<dyn PhysicalExpr>],
+    max_payload_bytes: usize,
+    retention: ConjunctRetention,
+) -> DataFusionResult<Option<Vec<u8>>> {
+    if !conjuncts
+        .iter()
+        .any(|conjunct| may_be_case_conjunct(conjunct))
+    {
+        return Ok(None);
+    }
+    // Try direct positive lookups first, then drop them before giving up small INs.
+    let stages: &[CaseRetention] = match retention {
+        ConjunctRetention::UnrepresentableLookup => &[
+            CaseRetention::KeepPositiveLookup,
+            CaseRetention::DropLookups,
+            CaseRetention::DropMemberships,
+        ],
+        ConjunctRetention::OverBudget => {
+            &[CaseRetention::DropLookups, CaseRetention::DropMemberships]
+        }
+    };
+    for &stage in stages {
+        let ordinary = match stage {
+            CaseRetention::DropMemberships => ConjunctRetention::OverBudget,
+            _ => retention,
+        };
+        let mut retained = Vec::new();
+        let mut retained_case = false;
+        for &conjunct in conjuncts {
+            if let Some(case) = retain_case_conjunct(conjunct, max_payload_bytes, stage)? {
+                retained.push(case);
+                retained_case = true;
+            } else if !ordinary.drops_conjunct(conjunct)? {
+                retained.push(Arc::clone(conjunct));
+            }
+        }
+        if !retained_case {
+            return Ok(None);
+        }
+        match encode_bounded_physical_expr_to_bytes(&conjunction(retained), max_payload_bytes) {
+            Ok(bytes) => return Ok(Some(bytes)),
+            Err(CommonQueryError::DynFilterPayloadTooLarge { .. }) => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(None)
+}
+
+#[derive(Clone, Copy)]
+enum CaseRetention {
+    KeepPositiveLookup,
+    DropLookups,
+    DropMemberships,
+}
+
+fn may_be_case_conjunct(expr: &Arc<dyn PhysicalExpr>) -> bool {
+    expr.is::<CaseExpr>()
+        || expr.downcast_ref::<BinaryExpr>().is_some_and(|binary| {
+            binary.op() == &Operator::Or
+                && (binary.left().is::<CaseExpr>() || binary.right().is::<CaseExpr>())
+        })
+}
+
+fn retain_case_conjunct(
+    conjunct: &Arc<dyn PhysicalExpr>,
+    max_payload_bytes: usize,
+    retention: CaseRetention,
+) -> DataFusionResult<Option<Arc<dyn PhysicalExpr>>> {
+    let (case_expr, null_wrapper) = if conjunct.is::<CaseExpr>() {
+        (conjunct, None)
+    } else if let Some(binary) = conjunct.downcast_ref::<BinaryExpr>() {
+        if binary.op() != &Operator::Or {
+            return Ok(None);
+        }
+        if binary.right().is::<CaseExpr>() && is_any_key_null(binary.left())? {
+            (binary.right(), Some((binary.left(), true)))
+        } else if binary.left().is::<CaseExpr>() && is_any_key_null(binary.right())? {
+            (binary.left(), Some((binary.right(), false)))
+        } else {
+            return Ok(None);
+        }
+    } else {
+        return Ok(None);
+    };
+    let Some(case) = case_expr.downcast_ref::<CaseExpr>() else {
+        return Ok(None);
+    };
+    // No conversion or relaxation is permitted in the router or WHEN expressions.
+    if let Some(router) = case.expr()
+        && contains_lookup(router)?
+    {
+        return Ok(None);
+    }
+    for (when, _) in case.when_then_expr() {
+        if contains_lookup(when)? {
+            return Ok(None);
+        }
+    }
+
+    let mut useful = case.else_expr().is_none(); // An absent ELSE yields NULL.
+    let mut when_then = Vec::with_capacity(case.when_then_expr().len());
+    for (when, then) in case.when_then_expr() {
+        let (then, branch_useful) = retain_case_branch(then, max_payload_bytes, retention)?;
+        useful |= branch_useful;
+        when_then.push((Arc::clone(when), then));
+    }
+    let else_expr = if let Some(otherwise) = case.else_expr() {
+        let (otherwise, branch_useful) =
+            retain_case_branch(otherwise, max_payload_bytes, retention)?;
+        useful |= branch_useful;
+        Some(otherwise)
+    } else {
+        None
+    };
+    if !useful {
+        return Ok(None);
+    }
+    let case: Arc<dyn PhysicalExpr> = Arc::new(CaseExpr::try_new(
+        case.expr().cloned(),
+        when_then,
+        else_expr,
+    )?);
+    Ok(Some(match null_wrapper {
+        Some((nulls, true)) => Arc::new(BinaryExpr::new(Arc::clone(nulls), Operator::Or, case)),
+        Some((nulls, false)) => Arc::new(BinaryExpr::new(case, Operator::Or, Arc::clone(nulls))),
+        None => case,
+    }))
+}
+
+/// Recognize the shape of the producer's null wrapper without rewriting its operands.
+fn is_any_key_null(expr: &Arc<dyn PhysicalExpr>) -> DataFusionResult<bool> {
+    if let Some(is_null) = expr.downcast_ref::<IsNullExpr>() {
+        return Ok(!contains_lookup(is_null.arg())?);
+    }
+    if let Some(binary) = expr.downcast_ref::<BinaryExpr>()
+        && binary.op() == &Operator::Or
+    {
+        return Ok(is_any_key_null(binary.left())? && is_any_key_null(binary.right())?);
+    }
+    Ok(false)
+}
+
+fn contains_lookup(expr: &Arc<dyn PhysicalExpr>) -> DataFusionResult<bool> {
+    ConjunctRetention::UnrepresentableLookup.drops_conjunct(expr)
+}
+
+fn retain_case_branch(
+    branch: &Arc<dyn PhysicalExpr>,
+    max_payload_bytes: usize,
+    retention: CaseRetention,
+) -> DataFusionResult<(Arc<dyn PhysicalExpr>, bool)> {
+    let mut retained = Vec::new();
+    let mut dropped = false;
+    for term in split_conjunction(branch) {
+        let drop = if let Some(lookup) = term.downcast_ref::<HashTableLookupExpr>() {
+            // The bounded accessor borrows the lease; only the final encoder materializes
+            // literals. Its existing exact conversion remains a pruning hint on NULLs.
+            !matches!(retention, CaseRetention::KeepPositiveLookup)
+                || RemoteMembership::from_lookup(lookup, max_payload_bytes).is_err()
+        } else if contains_lookup(term)? {
+            // Never convert a lookup under NOT, a comparison, OR, or another parent.
+            true
+        } else if ConjunctRetention::OverBudget.drops_conjunct(term)? {
+            if matches!(retention, CaseRetention::DropMemberships) {
+                true
+            } else {
+                match encode_bounded_physical_expr_to_bytes(term, max_payload_bytes) {
+                    Ok(_) => false,
+                    Err(CommonQueryError::DynFilterPayloadTooLarge { .. }) => true,
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        } else {
+            false
+        };
+        if drop {
+            dropped = true;
+        } else {
+            retained.push(Arc::clone(term));
+        }
+    }
+    let branch = if !dropped {
+        Arc::clone(branch)
+    } else if retained.is_empty() {
+        lit(true)
+    } else {
+        conjunction(retained)
+    };
+    let useful = split_conjunction(&branch).iter().any(|term| {
+        !term
+            .downcast_ref::<Literal>()
+            .is_some_and(|literal| literal.value() == &ScalarValue::Boolean(Some(true)))
+    });
+    Ok((branch, useful))
+}
+
 /// Encodes the top-level conjuncts of `expr` that `retention` allows to keep.
 ///
 /// [`split_conjunction`] hands out the top-level `AND` terms of the original
 /// expression; a term is dropped as a whole when its subtree holds a node the retention
-/// cannot ship (see [`ConjunctRetention`]). Membership nested inside `NOT`, `CASE` or `OR`
-/// therefore drops that whole conjunct instead of being rewritten in place, so the payload
-/// only ever loses top-level `AND` terms, which can only widen a predicate.
+/// cannot ship (see [`ConjunctRetention`]). This fallback drops a whole conjunct even
+/// when it contains a `NOT`, `CASE`, or `OR`; the positive-CASE attempt above has already
+/// had an opportunity to retain individual branches.
 ///
 /// The retained terms are encoded again under the same `max_payload_bytes`, so a caller
 /// supplied budget still bounds the frame. Returns `Ok(None)` when no conjunct can be
@@ -567,12 +742,12 @@ fn retain_membership_free_conjuncts(
 /// empty retention caused by an unrepresentable lookup is not the same thing as an empty
 /// retention caused by the budget.
 fn encode_retained_conjuncts_to_bytes(
-    expr: &Arc<dyn PhysicalExpr>,
+    conjuncts: &[&Arc<dyn PhysicalExpr>],
     max_payload_bytes: usize,
     retention: ConjunctRetention,
 ) -> Result<Option<Vec<u8>>, CommonQueryError> {
     let mut retained = Vec::new();
-    for conjunct in split_conjunction(expr) {
+    for &conjunct in conjuncts {
         if !retention.drops_conjunct(conjunct)? {
             retained.push(Arc::clone(conjunct));
         }
@@ -767,7 +942,7 @@ fn assert_typed_dyn_filter_error(
 
 /// Whether `error` reports a dynamic filter predicate the wire cannot represent.
 ///
-/// Transport never rewrites a producer predicate to `true`, so a producer answers this
+/// When no useful predicate survives retention, a producer answers this
 /// error by not shipping the producer predicate and keeping the query running. Callers
 /// that keep a long-lived region-side predicate treat it as an invalidation trigger: the
 /// stale predicate is replaced by an explicit `true` reset (see
@@ -787,7 +962,7 @@ pub fn is_dyn_filter_unsupported(error: &DataFusionError) -> bool {
 ///
 /// This is the other refusal [`DynFilterPayload::from_datafusion_expr`] reports, next to
 /// [`is_dyn_filter_unsupported`]: the predicate exists and is representable, but even the
-/// retained top-level conjuncts do not fit the budget. It is *not* a "no wire form" case
+/// retained conjuncts and CASE branches do not fit the budget. It is *not* a "no wire form" case
 /// and must not be reported as one. Like the unsupported case it is answered by not
 /// shipping the producer predicate (the query keeps running) and never by narrowing or
 /// rewriting it; a caller that keeps a long-lived region predicate publishes the explicit
@@ -961,8 +1136,9 @@ mod tests {
 
     use base64::Engine;
     use base64::prelude::BASE64_STANDARD;
-    use datafusion::arrow::array::{ArrayRef, Int32Array, StringArray};
+    use datafusion::arrow::array::{ArrayRef, BooleanArray, Int32Array, StringArray};
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::arrow::record_batch::RecordBatch;
     use datafusion::physical_expr::expressions::{BinaryExpr, Column, InListExpr, NotExpr, lit};
     use datafusion::physical_plan::expressions::col;
     use datafusion::physical_plan::joins::join_hash_map::JoinHashMapU32;
@@ -1313,6 +1489,257 @@ mod tests {
         );
     }
 
+    fn binary(
+        left: Arc<dyn PhysicalExpr>,
+        op: Operator,
+        right: Arc<dyn PhysicalExpr>,
+    ) -> Arc<dyn PhysicalExpr> {
+        Arc::new(BinaryExpr::new(left, op, right))
+    }
+
+    fn case(
+        route: &Arc<dyn PhysicalExpr>,
+        branches: Vec<(i32, Arc<dyn PhysicalExpr>)>,
+        otherwise: Option<Arc<dyn PhysicalExpr>>,
+    ) -> Arc<dyn PhysicalExpr> {
+        Arc::new(
+            CaseExpr::try_new(
+                Some(Arc::clone(route)),
+                branches
+                    .into_iter()
+                    .map(|(when, then)| (lit(when), then))
+                    .collect(),
+                otherwise,
+            )
+            .unwrap(),
+        )
+    }
+
+    fn int_list(
+        key: &Arc<dyn PhysicalExpr>,
+        schema: &Schema,
+        values: std::ops::Range<i32>,
+    ) -> Arc<dyn PhysicalExpr> {
+        Arc::new(
+            InListExpr::try_new(Arc::clone(key), values.map(lit).collect(), false, schema).unwrap(),
+        )
+    }
+
+    fn results(expr: &Arc<dyn PhysicalExpr>, batch: &RecordBatch) -> Vec<Option<bool>> {
+        let array = expr
+            .evaluate(batch)
+            .unwrap()
+            .into_array(batch.num_rows())
+            .unwrap();
+        array
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .unwrap()
+            .iter()
+            .collect()
+    }
+
+    #[test]
+    fn case_retains_bounds_null_wrapper_and_known_empty() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("route", DataType::Int32, true),
+            Field::new("key", DataType::Int32, true),
+        ]));
+        let route = col("route", &schema).unwrap();
+        let key = col("key", &schema).unwrap();
+        let bound = |op, value| binary(Arc::clone(&key), op, lit(value));
+        let branch = |low, high| {
+            conjunction(vec![
+                unrepresentable_lookup(&key),
+                bound(Operator::GtEq, low),
+                bound(Operator::LtEq, high),
+            ])
+        };
+        let first = binary(
+            branch(10i32, 20i32),
+            Operator::And,
+            int_list(&key, &schema, 10..13),
+        );
+        let original = case(
+            &route,
+            vec![
+                (0, first),
+                (1, branch(30i32, 40i32)),
+                (2, unrepresentable_lookup(&key)),
+                (3, lit(false)),
+            ],
+            Some(lit(false)),
+        );
+        let nulls = binary(
+            Arc::new(IsNullExpr::new(Arc::clone(&route))),
+            Operator::Or,
+            Arc::new(IsNullExpr::new(Arc::clone(&key))),
+        );
+        let s = Some;
+        let routes = vec![s(0), s(0), s(0), s(1), s(1), s(2), s(3), s(0), None];
+        let keys = vec![s(9), s(10), s(13), s(30), s(41), s(99), s(99), None, s(10)];
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(routes)),
+                Arc::new(Int32Array::from(keys)),
+            ],
+        )
+        .unwrap();
+        let (t, f) = (Some(true), Some(false));
+        for (left, right) in [(&nulls, &original), (&original, &nulls)] {
+            let decoded = decode(
+                &binary(Arc::clone(left), Operator::Or, Arc::clone(right)),
+                &schema,
+                4096,
+            );
+            assert!(has_expr::<InListExpr>(&decoded));
+            assert_eq!(results(&decoded, &batch), vec![f, t, f, t, f, t, f, t, t]);
+        }
+
+        // ELSE is relaxed independently, without changing explicit false branches.
+        let original = case(
+            &route,
+            vec![(0, lit(false)), (1, lit(true))],
+            Some(binary(
+                unrepresentable_lookup(&key),
+                Operator::And,
+                bound(Operator::GtEq, 10i32),
+            )),
+        );
+        assert_eq!(
+            results(&decode(&original, &schema, 4096), &batch),
+            vec![f, f, f, t, t, t, t, f, t]
+        );
+    }
+
+    #[test]
+    fn case_membership_budget_and_top_level_retention() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("route", DataType::Int32, false),
+            Field::new("key", DataType::Int32, true),
+        ]));
+        let route = col("route", &schema).unwrap();
+        let key = col("key", &schema).unwrap();
+        let bound = binary(Arc::clone(&key), Operator::GtEq, lit(10i32));
+        let small = int_list(&key, &schema, 20..22);
+        let make_case = |first| {
+            case(
+                &route,
+                vec![(0, first), (1, Arc::clone(&small))],
+                Some(lit(false)),
+            )
+        };
+        let large = int_list(&key, &schema, 10..1010);
+        let original = make_case(binary(
+            Arc::clone(&bound),
+            Operator::And,
+            Arc::clone(&large),
+        ));
+        let expected = make_case(Arc::clone(&bound));
+        let budget = encode_physical_expr_to_bytes(&expected).unwrap().len();
+        let s = Some;
+        let keys = vec![s(9), s(10), s(2000), None, s(20), s(21), s(22), None, s(20)];
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(vec![0, 0, 0, 0, 1, 1, 1, 1, 2])) as ArrayRef,
+                Arc::new(Int32Array::from(keys)),
+            ],
+        )
+        .unwrap();
+        let (t, f) = (Some(true), Some(false));
+        let expected_results = vec![f, t, t, None, t, t, f, None, f];
+        let decoded = decode(&original, &schema, budget);
+        assert!(has_expr::<InListExpr>(&decoded));
+        assert_eq!(results(&decoded, &batch), expected_results);
+
+        let short_list = make_case(binary(
+            Arc::clone(&bound),
+            Operator::And,
+            int_list(&key, &schema, 10..13),
+        ));
+        assert_eq!(
+            results(&decode(&short_list, &schema, 4096), &batch),
+            vec![f, t, f, None, t, t, f, None, f]
+        );
+
+        let minimum = case(
+            &route,
+            vec![(0, Arc::clone(&bound)), (1, lit(true))],
+            Some(lit(false)),
+        );
+        let minimum_size = encode_physical_expr_to_bytes(&minimum).unwrap().len();
+        assert_too_large(
+            DynFilterPayload::from_datafusion_expr(&original, minimum_size - 1).unwrap_err(),
+        );
+        let with_large_conjunct = binary(expected, Operator::And, large);
+        let decoded = decode(&with_large_conjunct, &schema, budget);
+        assert!(decoded.is::<CaseExpr>());
+        assert_eq!(results(&decoded, &batch), expected_results);
+    }
+
+    #[test]
+    fn case_unsafe_contexts_and_unhelpful_branches_are_refused() {
+        let schema = Arc::new(Schema::new(vec![Field::new("key", DataType::Int32, true)]));
+        let key = col("key", &schema).unwrap();
+        let bound = binary(Arc::clone(&key), Operator::GtEq, lit(10i32));
+        let original = case(
+            &key,
+            vec![(
+                0,
+                binary(
+                    unrepresentable_lookup(&key),
+                    Operator::And,
+                    Arc::clone(&bound),
+                ),
+            )],
+            Some(lit(true)),
+        );
+        let unsafe_exprs: Vec<Arc<dyn PhysicalExpr>> = vec![
+            Arc::new(NotExpr::new(Arc::clone(&original))),
+            binary(Arc::clone(&original), Operator::Or, Arc::clone(&bound)),
+            binary(Arc::clone(&original), Operator::Eq, lit(true)),
+            Arc::new(IsNullExpr::new(Arc::clone(&original))),
+            case(
+                &unrepresentable_lookup(&key),
+                vec![(0, lit(false))],
+                Some(lit(true)),
+            ),
+            Arc::new(
+                CaseExpr::try_new(
+                    None,
+                    vec![(unrepresentable_lookup(&key), lit(false))],
+                    Some(lit(true)),
+                )
+                .unwrap(),
+            ),
+            case(
+                &key,
+                vec![(0, unrepresentable_lookup(&key))],
+                Some(lit(true)),
+            ),
+        ];
+        for expr in unsafe_exprs {
+            assert_unsupported(DynFilterPayload::from_datafusion_expr(&expr, 4096).unwrap_err());
+        }
+        let no_else = case(&key, vec![(0, unrepresentable_lookup(&key))], None);
+        let decoded = decode(&no_else, &schema, 4096);
+        assert!(
+            decoded
+                .downcast_ref::<CaseExpr>()
+                .unwrap()
+                .else_expr()
+                .is_none()
+        );
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Int32Array::from(vec![Some(0), Some(1), None])) as ArrayRef],
+        )
+        .unwrap();
+        assert_eq!(results(&decoded, &batch), vec![Some(true), None, None]);
+    }
+
     #[test]
     fn dyn_filter_payload_negated_unconvertible_lookup_is_unsupported() {
         // `NOT lookup` is a single top-level conjunct that carries the membership, so
@@ -1574,7 +2001,8 @@ mod remote_membership_tests {
         BinaryExpr, CaseExpr, Column, InListExpr, IsNullExpr, Literal, NotExpr, lit,
     };
     use datafusion::physical_plan::PhysicalExpr;
-    use datafusion::physical_plan::joins::{HashExpr, HashTableLookupExpr};
+    use datafusion::physical_plan::joins::join_hash_map::JoinHashMapU32;
+    use datafusion::physical_plan::joins::{HashExpr, HashTableLookupExpr, Map, SeededRandomState};
     use datafusion_expr::Operator;
 
     use super::remote_membership_test_support::{
@@ -1629,15 +2057,15 @@ mod remote_membership_tests {
             .into_array(batch.num_rows())
             .unwrap();
         let booleans = array.as_any().downcast_ref::<BooleanArray>().unwrap();
-        (0..batch.num_rows())
-            .map(|index| booleans.value(index))
+        booleans
+            .iter()
+            .map(|value| value.unwrap_or(false))
             .collect()
     }
 
     /// Widening check: the decoded predicate keeps every row the producer kept.
     ///
-    /// Only used on `NULL`-free rows, where the build-key membership is exact for the
-    /// converted node.
+    /// Treats SQL NULL as not selected. Fallbacks must preserve every selected row.
     fn assert_fail_open(
         original: &Arc<dyn PhysicalExpr>,
         decoded: &Arc<dyn PhysicalExpr>,
@@ -1876,6 +2304,184 @@ mod remote_membership_tests {
         )
         .await;
         (schema, filter, values)
+    }
+
+    #[tokio::test]
+    async fn case_retains_eligible_positive_lookup_and_retries_over_budget() {
+        let (_, filter, values) = real_join_with_keys(8).await;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("trace_id", DataType::Utf8, true),
+            Field::new("route", DataType::Int32, true),
+        ]));
+        let key = key("trace_id", 0);
+        let route = Arc::new(Column::new("route", 1)) as Arc<dyn PhysicalExpr>;
+        let lookup = find_expr::<HashTableLookupExpr>(&filter.expr).unwrap();
+        let unsupported: Arc<dyn PhysicalExpr> = Arc::new(HashTableLookupExpr::new(
+            vec![Arc::clone(&key)],
+            SeededRandomState::with_seed(0),
+            Arc::new(Map::HashMap(Box::new(JoinHashMapU32::with_capacity(0)))),
+            "unsupported".to_string(),
+            None,
+        ));
+        let make_case = |first, second| {
+            Arc::new(
+                CaseExpr::try_new(
+                    Some(Arc::clone(&route)),
+                    vec![(lit(0i32), first), (lit(1i32), second)],
+                    Some(lit(false)),
+                )
+                .unwrap(),
+            ) as Arc<dyn PhysicalExpr>
+        };
+        // One long static value gives the lease room to fit by itself, but not in the whole frame.
+        let small: Arc<dyn PhysicalExpr> = Arc::new(
+            InListExpr::try_new(
+                Arc::clone(&key),
+                vec![lit(values[0].clone()), lit("x".repeat(512))],
+                false,
+                &schema,
+            )
+            .unwrap(),
+        );
+        let original = make_case(
+            Arc::clone(&lookup),
+            conjunction(vec![Arc::clone(&unsupported), Arc::clone(&small)]),
+        );
+        assert!(matches!(
+            encode_bounded_physical_expr_to_bytes(&original, REMOTE_DYN_FILTER_PAYLOAD_MAX_BYTES),
+            Err(CommonQueryError::DynFilterUnsupported { .. })
+        ));
+        let decoded = decode(&original, &schema, REMOTE_DYN_FILTER_PAYLOAD_MAX_BYTES);
+        let decoded_case = decoded.downcast_ref::<CaseExpr>().unwrap();
+        assert_eq!(in_list_values(&decoded_case.when_then_expr()[0].1), values);
+        assert_eq!(in_lists(&decoded_case.when_then_expr()[1].1).len(), 1);
+        assert!(!has_expr::<HashTableLookupExpr>(&decoded));
+        let s = Some;
+        let keys = vec![
+            s(values[1].as_str()),
+            s("not-a-member"),
+            None,
+            s(values[0].as_str()),
+            s("not-a-member"),
+            s(values[1].as_str()),
+            s(values[0].as_str()),
+        ];
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(keys)) as ArrayRef,
+                Arc::new(Int32Array::from(vec![0, 0, 0, 1, 1, 2, 0])) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            selected(&original, &batch),
+            vec![true, false, false, false, false, false, true]
+        );
+        assert_eq!(
+            selected(&decoded, &batch),
+            vec![true, false, false, true, false, false, true]
+        );
+
+        let without_lookup = make_case(lit(true), Arc::clone(&small));
+        let budget = encode_physical_expr_to_bytes(&without_lookup)
+            .unwrap()
+            .len();
+        assert!(
+            RemoteMembership::from_lookup(
+                lookup.downcast_ref::<HashTableLookupExpr>().unwrap(),
+                budget
+            )
+            .is_ok()
+        );
+        let retained_once =
+            retain_case_conjunct(&original, budget, CaseRetention::KeepPositiveLookup)
+                .unwrap()
+                .unwrap();
+        assert!(matches!(
+            encode_bounded_physical_expr_to_bytes(&retained_once, budget),
+            Err(CommonQueryError::DynFilterPayloadTooLarge { .. })
+        ));
+        let retried = decode(&original, &schema, budget);
+        assert_eq!(in_lists(&retried).len(), 1);
+        assert_eq!(
+            selected(&retried, &batch),
+            vec![true, true, true, true, false, false, true]
+        );
+
+        // Nested lookups are dropped whole instead of being converted to IN.
+        for nested in [
+            Arc::new(NotExpr::new(Arc::clone(&lookup))) as Arc<dyn PhysicalExpr>,
+            Arc::new(BinaryExpr::new(
+                Arc::clone(&lookup),
+                Operator::Eq,
+                lit(false),
+            )),
+            Arc::new(IsNullExpr::new(Arc::clone(&lookup))),
+            Arc::new(BinaryExpr::new(
+                Arc::clone(&lookup),
+                Operator::Or,
+                lit(false),
+            )),
+        ] {
+            let expr = make_case(
+                conjunction(vec![nested, Arc::clone(&small)]),
+                Arc::clone(&unsupported),
+            );
+            let decoded = decode(&expr, &schema, REMOTE_DYN_FILTER_PAYLOAD_MAX_BYTES);
+            assert_eq!(in_lists(&decoded).len(), 1);
+            assert_eq!(
+                selected(&decoded, &batch),
+                vec![false, false, false, true, true, false, true]
+            );
+        }
+        let invalid_router: Arc<dyn PhysicalExpr> = Arc::new(
+            CaseExpr::try_new(
+                Some(Arc::clone(&lookup)),
+                vec![(lit(true), Arc::clone(&unsupported))],
+                Some(lit(false)),
+            )
+            .unwrap(),
+        );
+        let invalid_when: Arc<dyn PhysicalExpr> = Arc::new(
+            CaseExpr::try_new(
+                None,
+                vec![(Arc::clone(&lookup), Arc::clone(&unsupported))],
+                Some(lit(false)),
+            )
+            .unwrap(),
+        );
+        for expr in [
+            invalid_router,
+            invalid_when,
+            Arc::new(NotExpr::new(Arc::clone(&original))) as Arc<dyn PhysicalExpr>,
+            Arc::new(BinaryExpr::new(
+                Arc::clone(&original),
+                Operator::Or,
+                lit(false),
+            )),
+        ] {
+            assert_unsupported(
+                DynFilterPayload::from_datafusion_expr(&expr, REMOTE_DYN_FILTER_PAYLOAD_MAX_BYTES)
+                    .unwrap_err(),
+            );
+        }
+
+        // An unsupported sibling must not let an unsafe CASE bypass branch retention.
+        let unsafe_case = make_case(
+            Arc::clone(&small),
+            Arc::new(NotExpr::new(Arc::clone(&lookup))),
+        );
+        let direct_case = make_case(Arc::clone(&lookup), lit(false));
+        let original = conjunction(vec![unsafe_case, unsupported, direct_case]);
+        let decoded = decode(&original, &schema, REMOTE_DYN_FILTER_PAYLOAD_MAX_BYTES);
+        assert_eq!(split_conjunction(&decoded).len(), 2);
+        assert!(!has_expr::<NotExpr>(&decoded));
+        assert_eq!(in_lists(&decoded).len(), 2);
+        assert_eq!(
+            selected(&decoded, &batch),
+            vec![false, false, false, false, false, false, true]
+        );
     }
 
     #[tokio::test]
@@ -2300,15 +2906,33 @@ mod remote_membership_tests {
         )
         .await;
         assert!(has_expr::<HashTableLookupExpr>(&float_filter.expr));
-        // The partitioned producer publishes a per-partition `CASE`, so the only
-        // top-level conjunct carries the membership and there is nothing safe to keep:
-        // the predicate is reported as unsupported instead of becoming `true`.
-        assert_unsupported(
-            DynFilterPayload::from_datafusion_expr(
-                &float_filter.expr,
-                REMOTE_DYN_FILTER_PAYLOAD_MAX_BYTES,
-            )
-            .unwrap_err(),
+        let float_decoded = decode(
+            &float_filter.expr,
+            &float_schema,
+            REMOTE_DYN_FILTER_PAYLOAD_MAX_BYTES,
+        );
+        assert!(float_decoded.is::<CaseExpr>());
+        assert!(!has_expr::<HashTableLookupExpr>(&float_decoded));
+        assert_has_bounds(&float_decoded);
+        let float_rows = RecordBatch::try_new(
+            Arc::clone(&float_schema),
+            vec![Arc::new(Float64Array::from(vec![
+                Some(0.0),
+                Some(-0.0),
+                Some(1.5),
+                Some(-1.0e9),
+                Some(1.0e9),
+                None,
+            ])) as ArrayRef],
+        )
+        .unwrap();
+        let (float_before, float_after) =
+            assert_fail_open(&float_filter.expr, &float_decoded, &float_rows);
+        assert!(float_before[..3].iter().all(|selected| *selected));
+        assert!(float_after[..3].iter().all(|selected| *selected));
+        assert!(
+            !float_after[3] && !float_after[4],
+            "bounds must reject out-of-range rows"
         );
 
         // Composite (two-column) keys: not a single-column membership. Both columns
@@ -2343,13 +2967,41 @@ mod remote_membership_tests {
         )
         .await;
         assert!(has_expr::<HashTableLookupExpr>(&composite_filter.expr));
-        // Same per-partition `CASE` shape as the float case: unsupported, not `true`.
-        assert_unsupported(
-            DynFilterPayload::from_datafusion_expr(
-                &composite_filter.expr,
-                REMOTE_DYN_FILTER_PAYLOAD_MAX_BYTES,
-            )
-            .unwrap_err(),
+        let composite_decoded = decode(
+            &composite_filter.expr,
+            &composite_schema,
+            REMOTE_DYN_FILTER_PAYLOAD_MAX_BYTES,
+        );
+        assert!(composite_decoded.is::<CaseExpr>());
+        assert!(!has_expr::<HashTableLookupExpr>(&composite_decoded));
+        assert_has_bounds(&composite_decoded);
+        let composite_rows = RecordBatch::try_new(
+            Arc::clone(&composite_schema),
+            vec![
+                Arc::new(StringArray::from(vec![
+                    Some("trace-0"),
+                    Some("trace-1"),
+                    Some("trace-2"),
+                    Some("zzzzzz"),
+                    None,
+                ])) as ArrayRef,
+                Arc::new(StringArray::from(vec![
+                    Some("host-a"),
+                    Some("host-a"),
+                    Some("host-b"),
+                    Some("zzzzzz"),
+                    Some("host-a"),
+                ])) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let (composite_before, composite_after) =
+            assert_fail_open(&composite_filter.expr, &composite_decoded, &composite_rows);
+        assert!(composite_before[..3].iter().all(|selected| *selected));
+        assert!(composite_after[..3].iter().all(|selected| *selected));
+        assert!(
+            !composite_after[3],
+            "bounds must reject an out-of-range row"
         );
 
         // Dictionary keys: not a plain `Utf8` key column.
@@ -2463,11 +3115,59 @@ mod remote_membership_tests {
         let case = decoded.downcast_ref::<CaseExpr>().expect("CASE preserved");
         assert_eq!(case.when_then_expr().len(), 3);
 
-        // The whole predicate is one top-level `CASE` conjunct that carries the
-        // membership, so a budget that only fits `true` has nothing safe to keep:
-        // membership is never rewritten inside `CASE` and the payload is an explicit
-        // error instead of an always-true filter. The predicates *are* representable, they
-        // only do not fit, so the refusal is a size one and not "no wire form".
+        // Check each actual producer branch and derive the expected retained branches
+        // from its bounds, rather than assuming every membership was oversized.
+        let producer_case = filter.expr.downcast_ref::<CaseExpr>().unwrap();
+        let expected_branches = producer_case
+            .when_then_expr()
+            .iter()
+            .map(|(when, then)| {
+                assert!(
+                    has_expr::<HashTableLookupExpr>(then),
+                    "branch {when} needs a lookup"
+                );
+                let terms = split_conjunction(then)
+                    .into_iter()
+                    .filter(|term| !has_expr::<HashTableLookupExpr>(term))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let bounds = conjunction(terms);
+                assert_has_bounds(&bounds);
+                (Arc::clone(when), bounds)
+            })
+            .collect();
+        let expected: Arc<dyn PhysicalExpr> = Arc::new(
+            CaseExpr::try_new(
+                producer_case.expr().cloned(),
+                expected_branches,
+                producer_case.else_expr().cloned(),
+            )
+            .unwrap(),
+        );
+        let budget = encode_physical_expr_to_bytes(&expected).unwrap().len();
+        assert!(matches!(
+            encode_bounded_physical_expr_to_bytes(&filter.expr, budget),
+            Err(CommonQueryError::DynFilterPayloadTooLarge { .. })
+        ));
+        let retained = decode(&filter.expr, &filter.probe_schema, budget);
+        assert_eq!(
+            encode_physical_expr_to_bytes(&retained).unwrap(),
+            encode_physical_expr_to_bytes(&expected).unwrap()
+        );
+        let mut rows = values.iter().cloned().map(Some).collect::<Vec<_>>();
+        rows.extend([
+            Some("!out-of-range".to_string()),
+            Some("zzzz-out-of-range".to_string()),
+            None,
+        ]);
+        let batch = nullable_evaluation_batch(&schema, &rows);
+        let (before, after) = assert_fail_open(&filter.expr, &retained, &batch);
+        assert!(before[..values.len()].iter().all(|selected| *selected));
+        assert!(after[..values.len()].iter().all(|selected| *selected));
+        assert!(!after[values.len()] && !after[values.len() + 1]);
+
+        // Even after branch retention a budget that only fits `true` cannot carry the
+        // routing and bounds. This remains a size refusal, not "no wire form".
         let true_size = encode_physical_expr_to_bytes(&lit(true)).unwrap().len();
         assert!(true_size < REMOTE_DYN_FILTER_PAYLOAD_MAX_BYTES);
         assert_too_large(
