@@ -119,12 +119,11 @@ DESC TABLE t2;
 +--------+----------------------+-----+------+---------+---------------+
 
 -- should be failed
--- SQLNESS REPLACE (region\s\d+\(\d+\,\s\d+\)) region
 DROP TABLE phy;
 
-Error: 1004(InvalidArguments), Physical region is busy, there are still some logical regions using it
+Error: 1004(InvalidArguments), Physical table greptime.public.phy is still used by logical tables
 
--- metadata should be restored
+-- metadata should be kept
 DESC TABLE phy;
 
 +------------+----------------------+-----+------+---------+---------------+

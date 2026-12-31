@@ -31,7 +31,7 @@ use common_meta::cache::LayeredCacheRegistryBuilder;
 use common_meta::ddl::flow_meta::FlowMetadataAllocator;
 use common_meta::ddl::table_meta::TableMetadataAllocator;
 use common_meta::ddl::{DdlContext, NoopRegionFailureDetectorControl};
-use common_meta::ddl_manager::DdlManager;
+use common_meta::ddl_manager::{DdlManager, DdlManagerRef};
 use common_meta::key::TableMetadataManager;
 use common_meta::key::flow::FlowMetadataManager;
 use common_meta::kv_backend::KvBackendRef;
@@ -75,6 +75,7 @@ pub struct GreptimeDbStandalone {
     // Used in rebuild.
     pub kv_backend: KvBackendRef,
     pub procedure_manager: ProcedureManagerRef,
+    pub ddl_manager: DdlManagerRef,
     pub event_recorder_handle: EventRecorderHandle,
     /// Its consistency-check task is not started: once started it holds the engine on the global
     /// runtime until stopped, past this instance and any rebuild. A test that needs
@@ -378,7 +379,7 @@ impl GreptimeDbStandaloneBuilder {
             ddl_manager.register_loaders().unwrap();
         }
         let procedure_executor = Arc::new(LocalProcedureExecutor::new(
-            ddl_manager,
+            ddl_manager.clone(),
             procedure_manager.clone(),
         ));
 
@@ -430,6 +431,7 @@ impl GreptimeDbStandaloneBuilder {
             guard,
             kv_backend,
             procedure_manager,
+            ddl_manager,
             event_recorder_handle,
             flow_engine: flownode.flow_engine(),
         }

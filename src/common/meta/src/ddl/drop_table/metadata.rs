@@ -17,13 +17,13 @@ use common_catalog::consts::FILE_ENGINE;
 use common_catalog::format_full_table_name;
 use snafu::OptionExt;
 use store_api::metric_engine_consts::METRIC_ENGINE_NAME;
+use table::metadata::TableInfo;
 
 use crate::ddl::drop_table::DropTableProcedure;
 use crate::ddl::utils::extract_region_wal_options;
 #[cfg(feature = "enterprise")]
 use crate::ddl::utils::is_metric_engine_logical_table;
 use crate::error::{self, Result};
-#[cfg(feature = "enterprise")]
 use crate::key::table_route::TableRouteValue;
 
 impl DropTableProcedure {
@@ -50,7 +50,7 @@ impl DropTableProcedure {
     }
 
     /// Fetches the table info and physical table route.
-    pub(crate) async fn fill_table_metadata(&mut self) -> Result<()> {
+    pub(crate) async fn fill_table_metadata(&mut self) -> Result<TableInfo> {
         let task = &self.data.task;
         let (physical_table_id, physical_table_route_value) = self
             .context
@@ -83,7 +83,7 @@ impl DropTableProcedure {
         );
 
         if physical_table_id == self.data.table_id() {
-            let engine = table_info_value.table_info.meta.engine;
+            let engine = &table_info_value.table_info.meta.engine;
             // rollback only if dropping the metric physical table fails
             self.data.allow_rollback = engine.as_str() == METRIC_ENGINE_NAME;
 
@@ -94,12 +94,24 @@ impl DropTableProcedure {
                 .datanode_table_manager()
                 .regions(physical_table_id, &physical_table_route_value)
                 .await?;
-            self.data.region_wal_options = extract_region_wal_options(&datanode_table_values)?;
+            self.data.region_wal_options = if datanode_table_values.is_empty() {
+                // The rollback of an earlier drop that failed halfway left them in the tombstones. An
+                // entry has the options of every region, so any entry that is left is enough.
+                self.context
+                    .table_metadata_manager
+                    .dropped_region_wal_options(
+                        physical_table_id,
+                        &TableRouteValue::Physical(physical_table_route_value.clone()),
+                    )
+                    .await?
+            } else {
+                extract_region_wal_options(&datanode_table_values)?
+            };
         }
 
         self.data.physical_region_routes = physical_table_route_value.region_routes;
         self.data.physical_table_id = Some(physical_table_id);
 
-        Ok(())
+        Ok(table_info_value.table_info)
     }
 }

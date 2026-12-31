@@ -12,9 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
+use common_meta::dropped_table_gc::clean_up_all_dropped_tables;
+use common_meta::key::runtime_switch::RuntimeSwitchManager;
 use common_procedure::options::ProcedureConfig;
 use common_query::Output;
 use common_wal::config::DatanodeWalConfig;
@@ -25,6 +28,9 @@ use object_store::config::ObjectStoreConfig;
 use object_store::services::{Fs, S3};
 use servers::query_handler::sql::SqlQueryHandler;
 use session::context::QueryContext;
+use store_api::path_utils::table_dir;
+use store_api::region_request::{RegionCloseRequest, RegionRequest};
+use store_api::storage::RegionId;
 use tests_integration::standalone::{GreptimeDbStandalone, GreptimeDbStandaloneBuilder};
 use tests_integration::test_util::{StorageType, disabled_event_recorder_options};
 
@@ -32,6 +38,11 @@ use tests_integration::test_util::{StorageType, disabled_event_recorder_options}
 const WAL_ROOT: &str = "cluster-a/wal";
 const BATCHES: usize = 5;
 const ROWS_PER_BATCH: usize = 4;
+const CREATE_TABLE: &str = "CREATE TABLE cpu (
+    hostname STRING PRIMARY KEY,
+    usage_user DOUBLE,
+    ts TIMESTAMP TIME INDEX
+)";
 const QUERY: &str = "SELECT hostname, usage_user, ts FROM cpu ORDER BY ts";
 
 async fn execute_sql(instance: &Instance, sql: &str) -> Output {
@@ -130,21 +141,11 @@ async fn run_restarts_on_object_store_wal(store_type: StorageType) {
         .with_event_recorder_options(disabled_event_recorder_options());
     let standalone = builder.build().await;
 
-    execute_sql(
-        standalone.fe_instance(),
-        r#"
-        CREATE TABLE cpu (
-            hostname STRING PRIMARY KEY,
-            usage_user DOUBLE,
-            ts TIMESTAMP TIME INDEX
-        )
-        "#,
-    )
-    .await;
+    execute_sql(standalone.fe_instance(), CREATE_TABLE).await;
     // Every insert returns once its entries are durable, so the batches land
     // in separate WAL objects after the object that started the epoch.
     for batch in 0..BATCHES {
-        insert_batch(&standalone, batch).await;
+        insert_batch(&standalone, "cpu", batch).await;
     }
     let expected = query_rows(&standalone).await;
     assert_eq!(BATCHES * ROWS_PER_BATCH + 4, expected.lines().count());
@@ -169,7 +170,7 @@ async fn run_restarts_on_object_store_wal(store_type: StorageType) {
     // earlier object, so collection leaves that object alone. The flushed
     // rows come back from the SST files and the last batch from the WAL.
     execute_sql(standalone.fe_instance(), "ADMIN FLUSH_TABLE('cpu')").await;
-    insert_batch(&standalone, BATCHES).await;
+    insert_batch(&standalone, "cpu", BATCHES).await;
     wait_for_wal_objects(&standalone, 1).await;
     let expected = query_rows(&standalone).await;
     let mut standalone = restart(&builder, standalone).await;
@@ -177,8 +178,9 @@ async fn run_restarts_on_object_store_wal(store_type: StorageType) {
     shutdown(&mut standalone).await;
 }
 
-/// Inserts the rows of `batch`, which land in one WAL object.
-async fn insert_batch(standalone: &GreptimeDbStandalone, batch: usize) {
+/// Inserts the rows of `batch` into `table`, which may name the columns. They land in one WAL
+/// object.
+async fn insert_batch(standalone: &GreptimeDbStandalone, table: &str, batch: usize) {
     let values = (0..ROWS_PER_BATCH)
         .map(|row| {
             let i = batch * ROWS_PER_BATCH + row;
@@ -191,7 +193,7 @@ async fn insert_batch(standalone: &GreptimeDbStandalone, batch: usize) {
         .join(", ");
     execute_sql(
         standalone.fe_instance(),
-        &format!("INSERT INTO cpu VALUES {values}"),
+        &format!("INSERT INTO {table} VALUES {values}"),
     )
     .await;
 }
@@ -199,6 +201,96 @@ async fn insert_batch(standalone: &GreptimeDbStandalone, batch: usize) {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_standalone_object_store_wal_survives_restarts_on_file() {
     run_restarts_on_object_store_wal(StorageType::File).await;
+}
+
+fn has_files(dir: &Path) -> bool {
+    dir.exists()
+        && std::fs::read_dir(dir).unwrap().any(|entry| {
+            let entry = entry.unwrap();
+            !entry.file_type().unwrap().is_dir() || has_files(&entry.path())
+        })
+}
+
+/// Closes the only region of a table with [`BATCHES`] unflushed batches behind the back of the
+/// metadata, as if it had failed to open or the process had restarted in the middle of a drop.
+/// Then drops the table, which leaves its files and WAL objects, and returns its directory.
+async fn drop_closed_table(standalone: &GreptimeDbStandalone, table_name: &str) -> PathBuf {
+    let instance = standalone.fe_instance();
+    let table = instance
+        .catalog_manager()
+        .table("greptime", "public", table_name, None)
+        .await
+        .unwrap()
+        .unwrap();
+    let table_id = table.table_info().table_id();
+    standalone
+        .datanode
+        .region_server()
+        .handle_request(
+            RegionId::new(table_id, 0),
+            RegionRequest::Close(RegionCloseRequest::default()),
+        )
+        .await
+        .unwrap();
+    let table_dir =
+        Path::new(&standalone.opts.storage.data_home).join(table_dir("greptime/public", table_id));
+    execute_sql(instance, &format!("DROP TABLE {table_name}")).await;
+    table_dir
+}
+
+/// Checks that GC deletes the files and WAL objects of the only table that was dropped.
+async fn clean_up_dropped_table(standalone: &GreptimeDbStandalone, table_dir: &Path) {
+    assert!(has_files(table_dir), "{table_dir:?}");
+    assert!(count_wal_objects(standalone).await >= BATCHES);
+    let runtime_switch_manager = Arc::new(RuntimeSwitchManager::new(standalone.kv_backend.clone()));
+    clean_up_all_dropped_tables(&standalone.ddl_manager, &runtime_switch_manager)
+        .await
+        .unwrap();
+    assert!(!has_files(table_dir), "{table_dir:?}");
+    // No region is left, so only the object that released the last one stays.
+    wait_for_wal_objects(standalone, 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_gc_deletes_files_and_wal_of_dropped_table_with_closed_region() {
+    common_telemetry::init_default_ut_logging();
+    let wal_config = ObjectStoreWalConfig {
+        prefix: WAL_ROOT.to_string(),
+        ..Default::default()
+    };
+    let builder = GreptimeDbStandaloneBuilder::new("object_store_wal_drop_closed")
+        .with_datanode_wal_config(DatanodeWalConfig::ObjectStore(wal_config))
+        .with_event_recorder_options(disabled_event_recorder_options());
+    let standalone = builder.build().await;
+    execute_sql(standalone.fe_instance(), CREATE_TABLE).await;
+    for batch in 0..BATCHES {
+        insert_batch(&standalone, "cpu", batch).await;
+    }
+    let table_dir = drop_closed_table(&standalone, "cpu").await;
+    // No metadata makes the restarted instance open the region again.
+    let mut standalone = restart(&builder, standalone).await;
+    clean_up_dropped_table(&standalone, &table_dir).await;
+
+    let instance = standalone.fe_instance().clone();
+    execute_sql(
+        &instance,
+        "CREATE TABLE phy (ts TIMESTAMP TIME INDEX, val DOUBLE) \
+         ENGINE = metric WITH ('physical_metric_table' = '', 'metric_table_partitions' = '1')",
+    )
+    .await;
+    execute_sql(
+        &instance,
+        "CREATE TABLE metric (hostname STRING PRIMARY KEY, val DOUBLE, ts TIMESTAMP TIME INDEX) \
+         ENGINE = metric WITH ('on_physical_table' = 'phy')",
+    )
+    .await;
+    for batch in 0..BATCHES {
+        insert_batch(&standalone, "metric (hostname, val, ts)", batch).await;
+    }
+    execute_sql(&instance, "DROP TABLE metric").await;
+    let table_dir = drop_closed_table(&standalone, "phy").await;
+    clean_up_dropped_table(&standalone, &table_dir).await;
+    shutdown(&mut standalone).await;
 }
 
 /// Runs against the S3 bucket of the `GT_S3_*` environment variables, so it

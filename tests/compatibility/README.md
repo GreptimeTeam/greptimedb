@@ -141,6 +141,15 @@ before the field existed ignores it, and that a route without it encodes as befo
 cargo nextest run -p common-meta -E 'test(test_region_route_ownership_compatibility)'
 ```
 
+## Dropped table fixtures
+
+The [record of a dropped table](meta/dropped_table/value.json) checks that the metasrv can still
+read the records that were written before an upgrade:
+
+```shell
+cargo nextest run -p common-meta -E 'test(test_frozen_dropped_table_record)'
+```
+
 ## Object store WAL fixtures
 
 Frozen objects of the object store WAL are checked byte for byte by the format tests of
