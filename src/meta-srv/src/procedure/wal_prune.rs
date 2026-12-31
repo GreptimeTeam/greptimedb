@@ -519,9 +519,8 @@ mod tests {
         let value = topic_name_manager.get(&topic_name).await.unwrap().unwrap();
         assert_eq!(value.pruned_entry_id, prunable_entry_id);
 
-        let prev = topic_name_manager.get(&topic_name).await.unwrap();
         topic_name_manager
-            .update(&topic_name, prunable_entry_id + 3, prev)
+            .update(&topic_name, prunable_entry_id + 3, Some(value))
             .await
             .unwrap();
         procedure.on_prune().await.unwrap();
