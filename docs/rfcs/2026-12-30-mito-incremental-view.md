@@ -126,7 +126,7 @@ first, middle and last timestamps, and a contiguous overwrite of the last
   the live output. Losing the last reference permits cleanup; it does not
   prove that storage has completed deletion.
 
-One local run produced the following counts. Absolute sizes and batch
+One local run without pruning produced the following counts. Absolute sizes and batch
 boundaries are observations, not reader contracts.
 
 | Overwrite | Changed keys | Base cursor | Base batch rows | Delta batch rows | Base batch rows/key |
@@ -151,6 +151,45 @@ compaction output was 86,802 bytes, so the retired inputs alone added
 2.17 times the output size until the last reader released them. These are
 separate experiments. Readers sharing identical sources did not double
 these charges; readers at different boundaries can pin distinct sources.
+
+## Pruning the retained read
+
+The diagnostic replays each sealed interval three ways and compares the
+ordered signed rows, not just their counts:
+
+- `full` aligns from the beginning of the retained read.
+- `source` takes the inclusive time envelope of every incremental file and
+  captured memory range, including deletes. An unknown memory bound disables
+  narrowing. A range can include rows outside the sequence interval, so its
+  bounds can be wider than the actual updates.
+- `probe` first reads the deduplicated incremental stream to find its minimum
+  and maximum timestamp, then reads it again for alignment. `delta_batches`
+  includes both passes. Only two timestamps survive the first pass.
+
+A changed key has the same timestamp as its predecessor. Both narrowed reads
+therefore discard disjoint base files and memory ranges and give the SST
+reader a time predicate. Overlapping memory ranges keep their original
+captured reader; they can still return unrelated rows. The prototype does
+not narrow the next baseline, push field predicates below deduplication or
+assume the time envelope identifies a unique series. Widely separated writes
+can still span the entire table.
+
+In the same run, the readers delivered these row counts:
+
+| Overwrite | Base: full | Base: source | Base: probe | Delta: full or source | Delta: probe |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Empty | 0 | 0 | 0 | 0 | 0 |
+| First | 8,192 | 1 | 1 | 1 | 2 |
+| Middle | 24,576 | 16,385 | 1 | 1 | 2 |
+| Last | 32,768 | 32,768 | 1 | 1 | 2 |
+| Tail | 32,768 | 32,768 | 1,026 | 1,024 | 2,048 |
+
+The source envelope helped on the first overwrite but did not exclude the
+prefix on the last. Earlier writes can still contribute to container bounds
+after sequence filtering excludes their rows. Probing avoided that prefix
+on the SST, but the overlapping base memory range still contributed two
+unrelated timestamps in the tail case. This comparison does not establish
+that a second pass is faster or reduces storage traffic.
 
 ## Questions before a production implementation
 

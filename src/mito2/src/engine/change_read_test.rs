@@ -24,6 +24,9 @@ use api::v1::{OpType, Rows};
 use common_error::ext::ErrorExt;
 use common_error::status_code::StatusCode;
 use common_recordbatch::RecordBatches;
+use common_time::Timestamp;
+use datafusion_common::ScalarValue;
+use datafusion_expr::{col, lit};
 use datatypes::arrow::array::AsArray;
 use datatypes::arrow::compute::cast;
 use datatypes::arrow::datatypes::{DataType, Float64Type, TimestampMillisecondType, UInt8Type};
@@ -35,7 +38,7 @@ use store_api::storage::{FileId, RegionId, ScanRequest};
 use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
 use crate::engine::compaction_test::compact;
-use crate::read::scan_region::{ScanInput, Scanner};
+use crate::read::scan_region::{PredicateGroup, ScanInput, Scanner};
 use crate::read::seq_scan::SeqScan;
 use crate::sst::file::FileHandle;
 use crate::test_util::{self, CreateRequestBuilder, TestEnv};
@@ -92,15 +95,66 @@ struct Round<'a> {
     end: ScanInput,
 }
 
+type Bounds = (Timestamp, Timestamp);
+
+fn extend(bounds: Option<Bounds>, (start, end): Bounds) -> Bounds {
+    bounds.map_or((start, end), |(lo, hi)| (lo.min(start), hi.max(end)))
+}
+
+// Only narrow the retained reader, never the snapshot promoted at ACK.
+// This fixture has no request predicates and uses millisecond timestamps.
+fn narrow(input: &ScanInput, (lo, hi): Bounds) -> ScanInput {
+    let overlaps = |(start, end): Bounds| start <= hi && lo <= end;
+    let files = input
+        .files
+        .iter()
+        .filter(|f| overlaps(f.time_range()))
+        .cloned()
+        .collect();
+    let memory = input
+        .memtables
+        .iter()
+        .filter(|m| m.container_time_range().is_none_or(overlaps))
+        .cloned()
+        .collect();
+    let mut narrowed = input.with_sources(files, memory).unwrap();
+    let ts = |t: Timestamp| lit(ScalarValue::TimestampMillisecond(Some(t.value()), None));
+    narrowed.predicate = PredicateGroup::new(
+        input.region_metadata(),
+        &[col("ts").gt_eq(ts(lo)), col("ts").lt_eq(ts(hi))],
+    )
+    .unwrap();
+    narrowed
+}
+
 impl Round<'_> {
-    fn changes(&self) -> impl Stream<Item = Change> {
-        self.measured_changes(Default::default(), Default::default())
+    // Include tombstones. One unknown container disables this optimization.
+    fn source_bounds(&self) -> Option<Bounds> {
+        let mut bounds = None;
+        for file in &self.delta.files {
+            bounds = Some(extend(bounds, file.time_range()));
+        }
+        for range in &self.delta.memtables {
+            bounds = Some(extend(bounds, range.container_time_range()?));
+        }
+        bounds
     }
 
-    fn measured_changes(&self, base: Rc<Reads>, delta: Rc<Reads>) -> impl Stream<Item = Change> {
+    fn changes(&self) -> impl Stream<Item = Change> {
+        self.measured_changes(Default::default(), Default::default(), self.source_bounds())
+    }
+
+    fn measured_changes(
+        &self,
+        base: Rc<Reads>,
+        delta: Rc<Reads>,
+        bounds: Option<Bounds>,
+    ) -> impl Stream<Item = Change> {
         async_stream::stream! {
             let mut updates = std::pin::pin!(rows(&self.delta, &delta));
-            let mut old = std::pin::pin!(rows(self.previous, &base).peekable());
+            let narrowed = bounds.map(|range| narrow(self.previous, range));
+            let previous = narrowed.as_ref().unwrap_or(self.previous);
+            let mut old = std::pin::pin!(rows(previous, &base).peekable());
             while let Some((key, new)) = updates.next().await {
                 while old.as_mut().peek().await.is_some_and(|(k,_)| k < &key) {
                     old.next().await;
@@ -532,21 +586,43 @@ async fn test_change_scan_cost() {
             .await;
         }
         let round = f.round(&previous, vec![]).await;
-        let base = Rc::new(Reads::default());
-        let delta = Rc::new(Reads::default());
-        let changes = round
-            .measured_changes(base.clone(), delta.clone())
-            .count()
+        // A second pass trades extra delta reads for a tighter timestamp
+        // envelope. Retain only min/max, not a set of changed keys.
+        let probe = Reads::default();
+        let exact = rows(&round.delta, &probe)
+            .fold(None, |bounds, ((_, time), _)| async move {
+                let t = Timestamp::new_millisecond(time);
+                Some(extend(bounds, (t, t)))
+            })
             .await;
-        eprintln!(
-            "{label}: keys={count} base_cursor={} base_batches={} delta_batches={} signed={changes}",
-            base.yielded.get(),
-            base.batch_rows.get(),
-            delta.batch_rows.get()
-        );
-        assert_eq!(changes, 2 * count);
-        assert_eq!(delta.batch_rows.get(), count);
-        assert_eq!(base.yielded.get(), start + count);
+        let mut expected = None;
+        for (mode, bounds, extra) in [
+            ("full", None, 0),
+            ("source", round.source_bounds(), 0),
+            ("probe", exact, probe.batch_rows.get()),
+        ] {
+            let base = Rc::new(Reads::default());
+            let delta = Rc::new(Reads::default());
+            let changes = round
+                .measured_changes(base.clone(), delta.clone(), bounds)
+                .collect::<Vec<_>>()
+                .await;
+            eprintln!(
+                "{label}/{mode}: keys={count} base_cursor={} base_batches={} delta_batches={} signed={}",
+                base.yielded.get(),
+                base.batch_rows.get(),
+                delta.batch_rows.get() + extra,
+                changes.len()
+            );
+            assert_eq!(changes.len(), 2 * count);
+            assert_eq!(delta.batch_rows.get(), count);
+            if let Some(original) = &expected {
+                assert_eq!(&changes, original);
+            } else {
+                assert_eq!(base.yielded.get(), start + count);
+                expected = Some(changes);
+            }
+        }
         previous = round.end;
     }
     drop(previous);
