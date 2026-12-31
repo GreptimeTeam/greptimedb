@@ -308,6 +308,15 @@ mod tests {
     }
 
     #[test]
+    fn test_invalid_proto_column_type_is_a_request_error() {
+        use common_error::ext::ErrorExt;
+        use common_error::status_code::StatusCode;
+
+        let err = build_column_schema("bad", -1, false).unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+    }
+
+    #[test]
     fn test_build_create_table_request() {
         let table_id = Some(10);
         let table_name = "test_metric";

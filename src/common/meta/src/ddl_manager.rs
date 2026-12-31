@@ -37,6 +37,7 @@ use crate::affinity::PeerAllocContextProviderRef;
 use crate::ddl::alter_database::AlterDatabaseProcedure;
 use crate::ddl::alter_logical_tables::AlterLogicalTablesProcedure;
 use crate::ddl::alter_table::{AlterTableProcedure, RegionRouteChanged, only_sets_skip_wal};
+use crate::ddl::clean_up_dropped_table::CleanUpDroppedTableProcedure;
 use crate::ddl::comment_on::CommentOnProcedure;
 use crate::ddl::create_database::{CreateDatabaseMetadataCommitterRef, CreateDatabaseProcedure};
 use crate::ddl::create_flow::{
@@ -63,6 +64,7 @@ use crate::error::{
     TableNotFoundSnafu, TableRouteNotFoundSnafu, UnexpectedLogicalRouteTableSnafu,
     UnsupportedSnafu, WaitProcedureSnafu,
 };
+use crate::key::dropped_table::DroppedTableValue;
 use crate::key::table_info::TableInfoValue;
 use crate::key::table_name::TableNameKey;
 use crate::key::{DeserializedValueWithBytes, TableMetadataManagerRef};
@@ -353,7 +355,8 @@ impl DdlManager {
             TruncateTableProcedure,
             DropDatabaseProcedure,
             DropViewProcedure,
-            CommentOnProcedure
+            CommentOnProcedure,
+            CleanUpDroppedTableProcedure
         );
         #[cfg(feature = "enterprise")]
         let loaders = {
@@ -750,6 +753,20 @@ impl DdlManager {
         }
     }
 
+    /// Deletes what a table that was dropped before `dropped_before` left, see
+    /// [`DroppedTableGc`](crate::dropped_table_gc::DroppedTableGc).
+    pub(crate) async fn clean_up_dropped_table(
+        &self,
+        table: DroppedTableValue,
+        dropped_before: i64,
+    ) -> Result<()> {
+        let context = self.create_context();
+        let procedure = CleanUpDroppedTableProcedure::new(table, dropped_before, context);
+        let procedure_with_id = ProcedureWithId::with_random_id(Box::new(procedure));
+        self.execute_procedure_and_wait(procedure_with_id).await?;
+        Ok(())
+    }
+
     /// Submits and executes a purge task that first rechecks the tombstone deadline.
     #[cfg_attr(not(feature = "enterprise"), allow(unused_variables))]
     #[tracing::instrument(skip_all)]
@@ -1060,7 +1077,10 @@ impl DdlManager {
                     )
                     .await
                 }
-                DropLogicalTables(_) => todo!(),
+                DropLogicalTables(_) => UnsupportedSnafu {
+                    operation: "drop logical tables",
+                }
+                .fail(),
                 CreateDatabase(create_database_task) => {
                     handle_create_database_task(self, create_database_task, procedure_context).await
                 }
@@ -1703,7 +1723,7 @@ async fn handle_comment_on_task(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
     #[cfg(feature = "enterprise")]
     use std::sync::Mutex;
@@ -1782,7 +1802,7 @@ mod tests {
         }
     }
 
-    struct DummyRepartitionProcedureFactory;
+    pub(crate) struct DummyRepartitionProcedureFactory;
 
     #[async_trait::async_trait]
     impl RepartitionProcedureFactory for DummyRepartitionProcedureFactory {
@@ -2134,6 +2154,22 @@ mod tests {
             assert_eq!(result.is_ok(), succeeds, "{result:?}");
         }
         manager.procedure_manager.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_drop_logical_tables_task_is_unsupported() {
+        let ddl_manager = build_soft_drop_test_ddl_manager();
+        let err = ddl_manager
+            .submit_ddl_task(
+                ExecutorContext {
+                    query_context: Some(QueryContext::default()),
+                    ..Default::default()
+                },
+                SubmitDdlTaskRequest::new(DdlTask::DropLogicalTables(vec![])),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::Unsupported);
     }
 
     #[cfg(feature = "enterprise")]

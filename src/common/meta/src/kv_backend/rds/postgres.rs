@@ -32,7 +32,7 @@ use tokio_postgres::{IsolationLevel, NoTls, Row};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::error::{
-    CreatePostgresPoolSnafu, GetPostgresConnectionSnafu, LoadTlsCertificateSnafu,
+    CreatePostgresPoolSnafu, GetPostgresClientSnafu, LoadTlsCertificateSnafu,
     PostgresExecutionSnafu, PostgresTlsConfigSnafu, PostgresTransactionSnafu, Result,
 };
 use crate::kv_backend::ClosableKvBackendRef;
@@ -301,13 +301,8 @@ pub struct PgExecutorFactory {
 
 impl PgExecutorFactory {
     async fn client(&self) -> Result<PgClient> {
-        match self.pool.get().await {
-            Ok(client) => Ok(PgClient(client)),
-            Err(e) => GetPostgresConnectionSnafu {
-                reason: e.to_string(),
-            }
-            .fail(),
-        }
+        let client = self.pool.get().await.context(GetPostgresClientSnafu)?;
+        Ok(PgClient(client))
     }
 }
 
@@ -782,17 +777,7 @@ impl PgStore {
         auto_create_schema: bool,
     ) -> Result<ClosableKvBackendRef> {
         // Ensure the postgres metadata backend is ready to use.
-        let client = match pool.get().await {
-            Ok(client) => client,
-            Err(e) => {
-                // We need to log the debug for the error to help diagnose the issue.
-                common_telemetry::error!(e; "Failed to get Postgres connection.");
-                return GetPostgresConnectionSnafu {
-                    reason: e.to_string(),
-                }
-                .fail();
-            }
-        };
+        let client = pool.get().await.context(GetPostgresClientSnafu)?;
 
         // Automatically create schema if enabled and schema_name is provided.
         if auto_create_schema
@@ -981,6 +966,50 @@ mod tests {
         .await
         .expect("closed backend must reject writes promptly");
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_pool_timeout_is_retryable() {
+        use common_error::ext::{ErrorExt, RetryHint};
+        use deadpool_postgres::{PoolConfig, Timeouts};
+
+        // The listener completes the TCP handshake but never answers the
+        // startup message, so creating a connection hits the pool timeout.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut config = Config::new();
+        config.host = Some("127.0.0.1".to_string());
+        config.port = Some(listener.local_addr().unwrap().port());
+        config.user = Some("test".to_string());
+        config.dbname = Some("test".to_string());
+        config.pool = Some(PoolConfig {
+            timeouts: Timeouts {
+                wait: Some(std::time::Duration::from_millis(200)),
+                create: Some(std::time::Duration::from_millis(200)),
+                recycle: None,
+            },
+            ..PoolConfig::default()
+        });
+        let pool = config.create_pool(Some(Runtime::Tokio1), NoTls).unwrap();
+        let backend = PgStore {
+            max_txn_ops: 128,
+            txn_retry_count: RDS_STORE_TXN_RETRY_COUNT,
+            executor_factory: PgExecutorFactory { pool: pool.clone() },
+            sql_template_set: PgSqlTemplateFactory::new(None, "timeout_test").build(),
+            _phantom: PhantomData,
+        };
+
+        let err = backend
+            .range(RangeRequest::new().with_key(b"key".to_vec()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.retry_hint(), RetryHint::Retryable, "{err:?}");
+
+        let err = PgStore::with_pg_pool(pool, None, "timeout_test", 128, false)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.retry_hint(), RetryHint::Retryable, "{err:?}");
+        drop(listener);
     }
 
     #[tokio::test]

@@ -264,12 +264,25 @@ pub enum Error {
     },
 }
 
-/// the outer message is the full error stack, and inner message in header is the last error message that can be show directly to user
+/// Flow clients read the last [`StackError`](common_error::ext::StackError) from
+/// the header. Mask both the header and gRPC message for Internal and Unknown.
 pub fn to_status_with_last_err(err: impl ErrorExt) -> tonic::Status {
-    let msg = err.to_string();
-    let last_err_msg = common_error::ext::StackError::last(&err).to_string();
-    let code = err.status_code() as u32;
-    let mut header = from_err_code_msg_to_header(code, &last_err_msg);
+    let code = err.status_code();
+    if code.should_log_error() {
+        common_telemetry::error!(err; "Failed to handle flow request");
+    } else {
+        common_telemetry::debug!("Failed to handle flow request, err: {:?}", err);
+    }
+    let (msg, last_err_msg) = if matches!(code, StatusCode::Internal | StatusCode::Unknown) {
+        let msg = err.output_msg();
+        (msg.clone(), msg)
+    } else {
+        (
+            err.to_string(),
+            common_error::ext::StackError::last(&err).to_string(),
+        )
+    };
+    let mut header = from_err_code_msg_to_header(code as u32, &last_err_msg);
     header.insert(
         GREPTIME_DB_HEADER_ERROR_RETRY_HINT,
         HeaderValue::from_static(err.retry_hint().as_str()),
@@ -288,9 +301,9 @@ pub type Result<T> = std::result::Result<T, Error>;
 impl ErrorExt for Error {
     fn status_code(&self) -> StatusCode {
         match self {
-            Self::JoinTask { .. }
-            | Self::NoAvailableFrontend { .. }
-            | Self::FlowNotRecovered { .. } => StatusCode::Internal,
+            Self::JoinTask { .. } => StatusCode::Internal,
+            Self::NoAvailableFrontend { .. } => StatusCode::StorageUnavailable,
+            Self::FlowNotRecovered { .. } => StatusCode::IllegalState,
             Self::Datafusion { raw, .. } => datafusion_status_code::<Self>(raw, None),
             Self::FlowAlreadyExist { .. } => StatusCode::TableAlreadyExists,
             Self::TableNotFound { .. }
@@ -363,3 +376,54 @@ impl ErrorExt for Error {
 }
 
 define_into_tonic_status!(Error);
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use common_error::ext::PlainError;
+
+    use super::*;
+
+    #[test]
+    fn test_flow_status_preserves_recovery_and_availability_errors() {
+        for (error, code) in [
+            (FlowNotRecoveredSnafu.build(), StatusCode::IllegalState),
+            (
+                NoAvailableFrontendSnafu {
+                    timeout: Duration::from_secs(1),
+                    context: "probe failed",
+                }
+                .build(),
+                StatusCode::StorageUnavailable,
+            ),
+        ] {
+            let message = error.to_string();
+            let status = to_status_with_last_err(error);
+            assert_eq!(status.code(), tonic::Code::InvalidArgument);
+            assert_eq!(status.message(), message);
+            let err = client::Error::from(status);
+            assert_eq!(err.status_code(), code);
+            assert_eq!(err.retry_hint(), RetryHint::Retryable);
+            assert!(err.output_msg().contains(&message));
+        }
+    }
+
+    #[test]
+    fn test_flow_status_masks_private_messages() {
+        for code in [StatusCode::Internal, StatusCode::Unknown] {
+            let status =
+                to_status_with_last_err(PlainError::new("private details".to_string(), code));
+            let expected = format!("Internal error: {}", code as u32);
+            assert_eq!(status.message(), expected);
+            assert_eq!(
+                status
+                    .metadata()
+                    .get(common_error::GREPTIME_DB_HEADER_ERROR_MSG)
+                    .unwrap(),
+                expected.as_str()
+            );
+            assert_eq!(client::Error::from(status).status_code(), code);
+        }
+    }
+}

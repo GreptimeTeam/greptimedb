@@ -12999,7 +12999,7 @@ fn vector_op(inner: NativeNode, op: BoundVectorOp) -> NativeNode {
 }
 
 #[test]
-fn count_values_runtime_rejects_grouping_by_another_value_field() {
+fn count_values_runtime_preserves_grouping_labels_that_match_field_names() {
     let grid = grid(0, 60_000, 1);
     let input = instant(raw_input_of(2), 60_000, 0, Arc::clone(&grid));
     let tree = NativeTree::try_new(vector_op(
@@ -13010,19 +13010,18 @@ fn count_values_runtime_rejects_grouping_by_another_value_field() {
         },
     ))
     .unwrap();
-    let error = NativeExecutionState::try_new(&tree, pool(), None)
-        .err()
-        .expect("grouping by another value field is unsupported");
-    assert!(
-        matches!(error, DataFusionError::NotImplemented(_)),
-        "{error}"
-    );
-    assert!(
-        error
-            .to_string()
-            .contains("aggregate by value field requires a per-point label/schema adapter"),
-        "{error}"
-    );
+    let mut execution = executor(&tree, pool());
+    execution
+        .push_raw(
+            InputId::new(0),
+            raw_chunk_repeated(&raw_schema_of(field_count(2)), &[0], &[3.0], true),
+        )
+        .unwrap();
+    let chunks = run(&mut execution);
+    assert_eq!(chunks.len(), 1);
+    assert!(chunks[0].series.metric.get("v1").is_none());
+    assert_eq!(chunks[0].series.metric.get("sample"), Some("3"));
+    assert_eq!(decided(&chunks), vec![(0, Some(1.0))]);
 }
 
 #[test]
@@ -13050,7 +13049,7 @@ fn count_values_runtime_accepts_grouping_by_its_target_label() {
 }
 
 #[test]
-fn topk_runtime_rejects_grouping_by_a_value_field() {
+fn topk_runtime_groups_only_by_present_labels_when_name_matches_field() {
     let grid = grid(0, 60_000, 1);
     let input = instant(input(), 60_000, 0, Arc::clone(&grid));
     let tree = NativeTree::try_new(vector_op(
@@ -13062,19 +13061,17 @@ fn topk_runtime_rejects_grouping_by_a_value_field() {
         },
     ))
     .unwrap();
-    let error = NativeExecutionState::try_new(&tree, pool(), None)
-        .err()
-        .expect("grouping by a value field is unsupported");
-    assert!(
-        matches!(error, DataFusionError::NotImplemented(_)),
-        "{error}"
-    );
-    assert!(
-        error
-            .to_string()
-            .contains("aggregate by value field requires a per-point label/schema adapter"),
-        "{error}"
-    );
+    let mut execution = executor(&tree, pool());
+    execution
+        .push_raw(
+            InputId::new(0),
+            raw_chunk(&raw_schema(), &[0], &[3.0], true),
+        )
+        .unwrap();
+    let chunks = run(&mut execution);
+    assert_eq!(chunks.len(), 1);
+    assert!(chunks[0].series.metric.get("v0").is_none());
+    assert_eq!(decided(&chunks), vec![(0, Some(3.0))]);
 }
 
 #[test]
@@ -13289,16 +13286,17 @@ fn a_topk_parameter_with_a_gap_selects_nothing_at_that_point() {
     assert!(error.to_string().contains("NaN"), "{error}");
 }
 
-/// A parameterized `topk` holds the values it reads its parameter into for its whole life, so a
-/// pool that admits the parameter series but not those values refuses the query.
+/// A parameterized `topk` or histogram function holds the values it reads its parameter into for
+/// its whole life, so a pool that admits the parameter series but not those values refuses the
+/// query.
 #[test]
-fn parameterized_topk_reserves_the_values_of_its_parameter() {
+fn parameterized_vector_ops_reserve_the_values_of_their_parameters() {
     // `eval_time` hands over one value per grid point: eight bytes a point in the series the node is
     // handed, sixteen in the values it reads them into.
     const POINTS: usize = 1 << 18;
     let grid = grid(0, 1_000, POINTS as u64);
     let input = evaluated_input(Arc::clone(&grid));
-    let root = NativeNode {
+    let topk = NativeNode {
         expr: NativeExpr::ParameterizedTopK {
             input: Box::new(input.clone()),
             op: BoundVectorOp::TopK {
@@ -13308,28 +13306,38 @@ fn parameterized_topk_reserves_the_values_of_its_parameter() {
             },
             parameter: Box::new(eval_time(None, Arc::clone(&grid))),
         },
-        output: input.output,
+        output: input.output.clone(),
     };
-    let tree = NativeTree::try_new(root).unwrap();
-    // Room for the parameter series and not for the values read off it, and then room for both.
-    for (budget, fits) in [(12 * POINTS, false), (32 * POINTS, true)] {
-        let pool = bounded_pool(budget);
-        let mut execution = executor(&tree, Arc::clone(&pool));
-        execution.end_of_input().unwrap();
-        let result = execution.next_chunk();
-        if fits {
-            assert!(
-                result.unwrap().is_none(),
-                "the parameter values were refused a pool that holds them"
-            );
-        } else {
-            let error = result.unwrap_err();
-            assert!(
-                matches!(error.find_root(), DataFusionError::ResourcesExhausted(_)),
-                "the parameter values were not reserved before they were read: {error}"
-            );
+    let histogram = NativeNode {
+        expr: NativeExpr::ParameterizedHistogram {
+            input: Box::new(input),
+            op: BoundVectorOp::Histogram(HistogramFunction::Quantile(0.0)),
+            parameters: vec![eval_time(None, Arc::clone(&grid))],
+        },
+        output: evaluated(Arc::clone(&grid)),
+    };
+    for (name, root) in [("topk", topk), ("histogram", histogram)] {
+        let tree = NativeTree::try_new(root).unwrap();
+        // Room for the parameter series and not for the values read off it, and then room for both.
+        for (budget, fits) in [(12 * POINTS, false), (32 * POINTS, true)] {
+            let pool = bounded_pool(budget);
+            let mut execution = executor(&tree, Arc::clone(&pool));
+            execution.end_of_input().unwrap();
+            let result = execution.next_chunk();
+            if fits {
+                assert!(
+                    result.unwrap().is_none(),
+                    "{name}: the parameter values were refused a pool that holds them"
+                );
+            } else {
+                let error = result.unwrap_err();
+                assert!(
+                    matches!(error.find_root(), DataFusionError::ResourcesExhausted(_)),
+                    "{name}: the parameter values were not reserved before they were read: {error}"
+                );
+            }
+            assert_eq!(pool.reserved(), 0, "{name}");
         }
-        assert_eq!(pool.reserved(), 0);
     }
 }
 
@@ -13571,43 +13579,6 @@ fn a_parameterized_topk_released_before_it_computes_drops_its_retained_input() {
         1,
         "the retained chunk outlived the release"
     );
-}
-
-/// A parameterized histogram function holds the values it reads its parameters into for its whole
-/// life, so a pool that admits the parameter series but not those values refuses the query.
-#[test]
-fn parameterized_histogram_reserves_the_values_of_its_parameters() {
-    // Eight bytes a point in the series, sixteen in the values read off it.
-    const POINTS: usize = 1 << 18;
-    let grid = grid(0, 1_000, POINTS as u64);
-    let root = NativeNode {
-        expr: NativeExpr::ParameterizedHistogram {
-            input: Box::new(evaluated_input(Arc::clone(&grid))),
-            op: BoundVectorOp::Histogram(HistogramFunction::Quantile(0.0)),
-            parameters: vec![eval_time(None, Arc::clone(&grid))],
-        },
-        output: evaluated(Arc::clone(&grid)),
-    };
-    let tree = NativeTree::try_new(root).unwrap();
-    for (budget, fits) in [(12 * POINTS, false), (32 * POINTS, true)] {
-        let pool = bounded_pool(budget);
-        let mut execution = executor(&tree, Arc::clone(&pool));
-        execution.end_of_input().unwrap();
-        let result = execution.next_chunk();
-        if fits {
-            assert!(
-                result.unwrap().is_none(),
-                "the parameter values were refused a pool that holds them"
-            );
-        } else {
-            let error = result.unwrap_err();
-            assert!(
-                matches!(error.find_root(), DataFusionError::ResourcesExhausted(_)),
-                "the parameter values were not reserved before they were read: {error}"
-            );
-        }
-        assert_eq!(pool.reserved(), 0);
-    }
 }
 
 /// A parameterized histogram queues every result on the pull that finds its input ended and hands

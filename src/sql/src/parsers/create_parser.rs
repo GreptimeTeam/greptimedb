@@ -246,7 +246,7 @@ impl<'a> ParserContext<'a> {
             })?;
         }
         if let Some(append_mode) = options.get("append_mode").and_then(|x| x.as_string())
-            && append_mode == "true"
+            && append_mode.eq_ignore_ascii_case("true")
             && options.contains_key("merge_mode")
         {
             return InvalidDatabaseOptionSnafu {
@@ -1813,6 +1813,15 @@ mod tests {
             ParserContext::create_with_dialect(sql, &GreptimeDbDialect {}, ParseOptions::default())
                 .unwrap_err();
         assert_eq!("Unrecognized database option key: unknown", err.to_string());
+
+        let sql = "CREATE DATABASE invalid WITH (append_mode='TrUe', merge_mode='last_non_null')";
+        let err =
+            ParserContext::create_with_dialect(sql, &GreptimeDbDialect {}, ParseOptions::default())
+                .unwrap_err();
+        assert_eq!(
+            "Unrecognized database option key: merge_mode",
+            err.to_string()
+        );
     }
 
     #[test]

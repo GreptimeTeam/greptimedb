@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use common_error::ext::BoxedError;
-use common_meta::key::datanode_table::RegionInfo;
 use common_meta::lock_key::TableLock;
 use common_meta::rpc::router::{RegionRoute, region_distribution};
 use common_procedure::ContextProviderRef;
@@ -63,6 +62,10 @@ impl UpdateMetadata {
 
             // Set new leader.
             region_route.leader_peer = Some(new_leader_peer.clone());
+            // The current term was issued to the new leader by the downgrade.
+            if let Some(ownership) = &mut region_route.ownership {
+                ownership.leader_start_term = ownership.owner_term;
+            }
 
             // Remove new leader from followers (avoids duplicate leader/follower).
             let removed = region_route
@@ -144,7 +147,7 @@ impl UpdateMetadata {
     ///   Typically, it's impossible, there is no other DDL procedure executed concurrently for the current table.
     ///
     /// Retry:
-    /// - Failed to update [TableRouteValue](common_meta::key::table_region::TableRegionValue).
+    /// - Failed to update [TableRouteValue](common_meta::key::table_route::TableRouteValue).
     /// - Failed to retrieve the metadata of table.
     pub async fn upgrade_candidate_region(
         &self,
@@ -170,12 +173,6 @@ impl UpdateMetadata {
                 continue;
             }
             let datanode_table_value = ctx.get_from_peer_datanode_table_value(table_id).await?;
-            let RegionInfo {
-                region_storage_path,
-                region_options,
-                region_wal_options,
-                engine,
-            } = datanode_table_value.region_info.clone();
             let new_region_routes = self.build_upgrade_candidate_region_metadata(
                 ctx,
                 &region_ids,
@@ -188,18 +185,11 @@ impl UpdateMetadata {
             );
 
             if let Err(err) = table_metadata_manager
-                .update_table_route(
+                .update_region_routes(
                     table_id,
-                    RegionInfo {
-                        engine: engine.clone(),
-                        region_storage_path: region_storage_path.clone(),
-                        region_options: region_options.clone(),
-                        region_wal_options: region_wal_options.clone(),
-                    },
+                    &datanode_table_value.region_info,
                     &table_route_value,
                     new_region_routes,
-                    &region_options,
-                    &region_wal_options,
                 )
                 .await
                 .context(error::TableMetadataManagerSnafu)
@@ -234,7 +224,7 @@ mod tests {
     use common_meta::kv_backend::test_util::MockKvBackendBuilder;
     use common_meta::peer::Peer;
     use common_meta::region_keeper::MemoryRegionKeeper;
-    use common_meta::rpc::router::{LeaderState, Region, RegionRoute};
+    use common_meta::rpc::router::{LeaderState, Region, RegionOwnership, RegionRoute};
     use common_time::util::current_time_millis;
     use store_api::region_engine::RegionRole;
     use store_api::storage::RegionId;
@@ -346,6 +336,7 @@ mod tests {
             leader_state: Some(LeaderState::Downgrading),
             leader_down_since: Some(current_time_millis()),
             write_route_policy: None,
+            ..Default::default()
         }];
 
         env.create_physical_table_metadata(table_info, region_routes)
@@ -368,6 +359,7 @@ mod tests {
         assert!(new_region_routes[0].leader_down_since.is_none());
         assert_eq!(new_region_routes[0].follower_peers, vec![Peer::empty(3)]);
         assert_eq!(new_region_routes[0].leader_peer.as_ref().unwrap().id, 2);
+        assert_eq!(new_region_routes[0].ownership, None);
     }
 
     #[tokio::test]
@@ -462,6 +454,7 @@ mod tests {
             leader_state: None,
             leader_down_since: None,
             write_route_policy: None,
+            ..Default::default()
         }];
 
         env.create_physical_table_metadata(table_info, region_routes)
@@ -490,6 +483,7 @@ mod tests {
             leader_state: None,
             leader_down_since: None,
             write_route_policy: None,
+            ..Default::default()
         }];
 
         env.create_physical_table_metadata(table_info, region_routes)
@@ -519,6 +513,7 @@ mod tests {
             leader_state: Some(LeaderState::Downgrading),
             leader_down_since: None,
             write_route_policy: None,
+            ..Default::default()
         }];
 
         env.create_physical_table_metadata(table_info, region_routes)
@@ -543,19 +538,26 @@ mod tests {
 
         let table_id = 1024;
         let table_info = new_test_table_info(table_id);
-        let region_routes = vec![RegionRoute {
-            region: Region::new_test(RegionId::new(table_id, 1)),
-            leader_peer: Some(Peer::empty(1)),
-            leader_state: Some(LeaderState::Downgrading),
-            ..Default::default()
-        }];
+        // The second region is not migrated.
+        let original_region_routes = [1, 2]
+            .map(|region_number| RegionRoute {
+                region: Region::new_test(RegionId::new(table_id, region_number)),
+                leader_peer: Some(Peer::empty(1)),
+                leader_state: Some(LeaderState::Downgrading),
+                ownership: Some(RegionOwnership {
+                    owner_term: 6,
+                    leader_start_term: 5,
+                }),
+                ..Default::default()
+            })
+            .to_vec();
 
         let guard = opening_keeper
             .register_with_role(2, RegionId::new(table_id, 1), RegionRole::Follower)
             .unwrap();
         ctx.volatile_ctx.opening_region_guards.push(guard);
 
-        env.create_physical_table_metadata(table_info, region_routes)
+        env.create_physical_table_metadata(table_info, original_region_routes.clone())
             .await;
 
         let table_metadata_manager = env.table_metadata_manager();
@@ -578,9 +580,17 @@ mod tests {
         let region_routes = table_route.region_routes().unwrap();
 
         assert!(ctx.volatile_ctx.opening_region_guards.is_empty());
-        assert_eq!(region_routes.len(), 1);
+        assert_eq!(region_routes.len(), 2);
         assert!(!region_routes[0].is_leader_downgrading());
         assert!(region_routes[0].follower_peers.is_empty());
         assert_eq!(region_routes[0].leader_peer.as_ref().unwrap().id, 2);
+        assert_eq!(
+            region_routes[0].ownership,
+            Some(RegionOwnership {
+                owner_term: 6,
+                leader_start_term: 6,
+            })
+        );
+        assert_eq!(region_routes[1], original_region_routes[1]);
     }
 }

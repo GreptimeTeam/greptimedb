@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
 
 use common_meta::cache_invalidator::{
     CacheInvalidator, CacheInvalidatorRef, Context as InvalidationContext, DummyCacheInvalidator,
@@ -32,6 +32,7 @@ use crate::handler::{HeartbeatMailbox, Pushers};
 use crate::metasrv::Context;
 use crate::service::mailbox::MailboxRef;
 use crate::service::store::cached_kv::LeaderCachedKvBackend;
+use crate::state::State;
 
 pub struct TestEnv {
     in_memory: ResettableKvBackendRef,
@@ -82,14 +83,16 @@ impl TestEnv {
 
     /// Returns a new context for testing.
     pub fn ctx(&self) -> Context {
+        let server_addr = "127.0.0.1:0000".to_string();
         Context {
             in_memory: self.in_memory.clone(),
             kv_backend: self.kv_backend.clone(),
             leader_cached_kv_backend: self.leader_cached_kv_backend.clone(),
-            server_addr: "127.0.0.1:0000".to_string(),
+            server_addr: server_addr.clone(),
             meta_peer_client: self.meta_peer_client.clone(),
             mailbox: self.mailbox.clone(),
             election: None,
+            state: Arc::new(RwLock::new(State::leader(server_addr, true))),
             is_infancy: false,
             table_metadata_manager: self.table_metadata_manager.clone(),
             cache_invalidator: self.cache_invalidator.clone(),

@@ -66,7 +66,6 @@ pub(crate) struct ListedObject {
 #[derive(Clone)]
 pub(crate) struct ObjectStoreIo {
     store: ObjectStore,
-    prefix: String,
     object_prefix: String,
     /// Holds the keys of [`Self::probe_conditional_create`], outside
     /// `object_prefix` so that no listing of the objects returns one.
@@ -94,13 +93,7 @@ impl ObjectStoreIo {
             store,
             object_prefix: format!("{prefix}/objects/"),
             probe_prefix: format!("{prefix}/probes/"),
-            prefix,
         })
-    }
-
-    /// The normalized source prefix, before the object-directory suffix.
-    pub(crate) fn prefix(&self) -> &str {
-        &self.prefix
     }
 
     /// Checks that the store refuses a conditional create of an object that
@@ -416,8 +409,6 @@ pub(crate) trait WalObjectRead: Send + Sync {
     }
 
     fn object_path(&self, object_seq: u64) -> String;
-    /// The normalized node prefix shared with providers.
-    fn prefix(&self) -> &str;
     /// Describes the object store the objects live in, for messages.
     fn storage(&self) -> String;
 }
@@ -461,10 +452,6 @@ impl WalObjectRead for ObjectStoreIo {
 
     fn storage(&self) -> String {
         ObjectStoreIo::storage(self)
-    }
-
-    fn prefix(&self) -> &str {
-        ObjectStoreIo::prefix(self)
     }
 }
 

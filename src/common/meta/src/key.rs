@@ -68,6 +68,10 @@
 //! 14. Datanode epoch key: `__datanode_epoch/{datanode_id}`
 //!     - The highest `node_epoch` the metasrv leader has accepted from the datanode
 //!
+//! 15. Dropped table key: `__dropped_table/{table_id}`
+//!     - The value is a [DroppedTableValue](crate::key::dropped_table::DroppedTableValue) struct; it
+//!       contains all that is needed to delete the regions of a table that was dropped for good.
+//!
 //! All keys have related managers. The managers take care of the serialization and deserialization
 //! of keys and values, and the interaction with the underlying KV store backend.
 //!
@@ -103,6 +107,7 @@
 pub mod catalog_name;
 pub mod datanode_epoch;
 pub mod datanode_table;
+pub mod dropped_table;
 pub mod flow;
 pub mod node_address;
 pub mod runtime_switch;
@@ -133,6 +138,7 @@ use common_catalog::consts::{
 use common_telemetry::warn;
 use common_wal::options::WalOptions;
 use datanode_table::{DatanodeTableKey, DatanodeTableManager, DatanodeTableValue};
+use dropped_table::{DroppedTableManager, DroppedTableValue};
 use flow::flow_route::FlowRouteValue;
 use flow::table_flow::TableFlowValue;
 use futures_util::TryStreamExt;
@@ -185,6 +191,7 @@ pub const RECOVERY_MODE_KEY: &str = "__switches/recovery";
 
 pub const DATANODE_TABLE_KEY_PREFIX: &str = "__dn_table";
 pub const DATANODE_EPOCH_KEY_PREFIX: &str = "__datanode_epoch";
+pub const DROPPED_TABLE_KEY_PREFIX: &str = "__dropped_table";
 pub const TABLE_INFO_KEY_PREFIX: &str = "__table_info";
 pub const VIEW_INFO_KEY_PREFIX: &str = "__view_info";
 pub const TABLE_NAME_KEY_PREFIX: &str = "__table_name";
@@ -403,6 +410,7 @@ pub struct TableMetadataManager {
     table_info_manager: TableInfoManager,
     view_info_manager: ViewInfoManager,
     datanode_table_manager: DatanodeTableManager,
+    dropped_table_manager: DroppedTableManager,
     catalog_manager: CatalogManager,
     schema_manager: SchemaManager,
     table_route_manager: TableRouteManager,
@@ -620,6 +628,7 @@ impl TableMetadataManager {
             table_info_manager: TableInfoManager::new(kv_backend.clone()),
             view_info_manager: ViewInfoManager::new(kv_backend.clone()),
             datanode_table_manager: DatanodeTableManager::new(kv_backend.clone()),
+            dropped_table_manager: DroppedTableManager::new(kv_backend.clone()),
             catalog_manager: CatalogManager::new(kv_backend.clone()),
             schema_manager: SchemaManager::new(kv_backend.clone()),
             table_route_manager: TableRouteManager::new(kv_backend.clone()),
@@ -641,6 +650,7 @@ impl TableMetadataManager {
             table_info_manager: TableInfoManager::new(kv_backend.clone()),
             view_info_manager: ViewInfoManager::new(kv_backend.clone()),
             datanode_table_manager: DatanodeTableManager::new(kv_backend.clone()),
+            dropped_table_manager: DroppedTableManager::new(kv_backend.clone()),
             catalog_manager: CatalogManager::new(kv_backend.clone()),
             schema_manager: SchemaManager::new(kv_backend.clone()),
             table_route_manager: TableRouteManager::new(kv_backend.clone()),
@@ -689,6 +699,10 @@ impl TableMetadataManager {
 
     pub fn datanode_table_manager(&self) -> &DatanodeTableManager {
         &self.datanode_table_manager
+    }
+
+    pub fn dropped_table_manager(&self) -> &DroppedTableManager {
+        &self.dropped_table_manager
     }
 
     pub fn catalog_manager(&self) -> &CatalogManager {
@@ -1460,7 +1474,7 @@ impl TableMetadataManager {
     }
 
     /// Rebuilds region WAL options from tombstoned datanode-table entries.
-    async fn dropped_region_wal_options(
+    pub(crate) async fn dropped_region_wal_options(
         &self,
         table_id: TableId,
         table_route_value: &TableRouteValue,
@@ -1594,8 +1608,23 @@ impl TableMetadataManager {
         region_distribution: Option<RegionDistribution>,
         new_table_info: TableInfo,
     ) -> Result<()> {
-        let table_id = current_table_info_value.table_info.ident.table_id;
         let new_table_info_value = current_table_info_value.update(new_table_info);
+        self.update_table_info_value(
+            current_table_info_value,
+            region_distribution,
+            new_table_info_value,
+        )
+        .await
+    }
+
+    /// Persists an already versioned [TableInfoValue] together with its region options.
+    pub(crate) async fn update_table_info_value(
+        &self,
+        current_table_info_value: &DeserializedValueWithBytes<TableInfoValue>,
+        region_distribution: Option<RegionDistribution>,
+        new_table_info_value: TableInfoValue,
+    ) -> Result<()> {
+        let table_id = current_table_info_value.table_info.ident.table_id;
 
         // Updates table info.
         let (update_table_info_txn, on_update_table_info_failure) = self
@@ -1744,6 +1773,25 @@ impl TableMetadataManager {
         Ok(())
     }
 
+    /// Updates region routes while preserving the table's region and WAL options.
+    pub async fn update_region_routes(
+        &self,
+        table_id: TableId,
+        region_info: &RegionInfo,
+        current_table_route_value: &DeserializedValueWithBytes<TableRouteValue>,
+        new_region_routes: Vec<RegionRoute>,
+    ) -> Result<()> {
+        self.update_table_route(
+            table_id,
+            region_info.clone(),
+            current_table_route_value,
+            new_region_routes,
+            &region_info.region_options,
+            &region_info.region_wal_options,
+        )
+        .await
+    }
+
     pub async fn update_table_route(
         &self,
         table_id: TableId,
@@ -1804,6 +1852,10 @@ impl TableMetadataManager {
     }
 
     /// Updates the leader status of the [RegionRoute].
+    ///
+    /// Marking a leader as downgrading issues a new ownership term, also when it already is
+    /// downgrading: the last term may belong to another migration target. Clearing the mark
+    /// issues one too.
     pub async fn update_leader_region_status<F>(
         &self,
         table_id: TableId,
@@ -1817,9 +1869,15 @@ impl TableMetadataManager {
 
         let mut updated = 0;
         for route in &mut new_region_routes {
-            if let Some(state) = next_region_route_status(route)
-                && route.set_leader_state(state)
-            {
+            let Some(state) = next_region_route_status(route) else {
+                continue;
+            };
+            let issues_term =
+                state == Some(LeaderState::Downgrading) || route.is_leader_downgrading();
+            if issues_term {
+                route.issue_owner_term();
+            }
+            if route.set_leader_state(state) || issues_term {
                 updated += 1;
             }
         }
@@ -1928,6 +1986,7 @@ impl_metadata_value! {
     TableInfoValue,
     ViewInfoValue,
     DatanodeTableValue,
+    DroppedTableValue,
     FlowInfoValue,
     FlowNameValue,
     FlowRouteValue,
@@ -1981,7 +2040,9 @@ mod tests {
     use crate::kv_backend::read_only::ReadOnlyKvBackend;
     use crate::kv_backend::test_util::MockKvBackend;
     use crate::peer::Peer;
-    use crate::rpc::router::{LeaderState, Region, RegionRoute, region_distribution};
+    use crate::rpc::router::{
+        LeaderState, Region, RegionOwnership, RegionRoute, region_distribution,
+    };
     use crate::rpc::store::{BatchGetResponse, PutRequest, RangeRequest, RangeResponse};
     use crate::wal_provider::{RegionWalOptions, WalProvider};
 
@@ -2030,6 +2091,7 @@ mod tests {
             leader_state: None,
             leader_down_since: None,
             write_route_policy: None,
+            ..Default::default()
         }
     }
 
@@ -2110,6 +2172,7 @@ mod tests {
             leader_state: None,
             leader_down_since: None,
             write_route_policy: None,
+            ..Default::default()
         }
     }
 
@@ -2729,6 +2792,7 @@ mod tests {
                 follower_peers: vec![],
                 leader_down_since: Some(current_time_millis()),
                 write_route_policy: None,
+                ..Default::default()
             },
             RegionRoute {
                 region: Region {
@@ -2742,6 +2806,7 @@ mod tests {
                 follower_peers: vec![],
                 leader_down_since: None,
                 write_route_policy: None,
+                ..Default::default()
             },
         ];
         let table_info = new_test_table_info();
@@ -2799,6 +2864,14 @@ mod tests {
                 .leader_down_since
                 .is_some()
         );
+        assert_eq!(
+            updated_route_value.region_routes().unwrap()[0].ownership,
+            None
+        );
+        let first = updated_route_value.region_routes().unwrap()[1]
+            .ownership
+            .unwrap();
+        assert_eq!(first.leader_start_term, first.owner_term);
     }
 
     async fn assert_datanode_table(
@@ -3234,6 +3307,7 @@ mod tests {
                         leader_state: None,
                         leader_down_since: None,
                         write_route_policy: None,
+                        ..Default::default()
                     },
                     RegionRoute {
                         region: Region::new_test(RegionId::new(table_id, 2)),
@@ -3242,6 +3316,7 @@ mod tests {
                         leader_state: None,
                         leader_down_since: None,
                         write_route_policy: None,
+                        ..Default::default()
                     },
                     RegionRoute {
                         region: Region::new_test(RegionId::new(table_id, 3)),
@@ -3250,6 +3325,7 @@ mod tests {
                         leader_state: None,
                         leader_down_since: None,
                         write_route_policy: None,
+                        ..Default::default()
                     },
                 ]),
                 serialized_options,
@@ -3291,6 +3367,10 @@ mod tests {
                         leader_state: None,
                         leader_down_since: None,
                         write_route_policy: None,
+                        ownership: Some(RegionOwnership {
+                            owner_term: 6,
+                            leader_start_term: 5,
+                        }),
                     },
                     RegionRoute {
                         region: Region::new_test(RegionId::new(table_id, 2)),
@@ -3299,6 +3379,7 @@ mod tests {
                         leader_state: None,
                         leader_down_since: None,
                         write_route_policy: None,
+                        ..Default::default()
                     },
                     RegionRoute {
                         region: Region::new_test(RegionId::new(table_id, 3)),
@@ -3307,6 +3388,7 @@ mod tests {
                         leader_state: None,
                         leader_down_since: None,
                         write_route_policy: None,
+                        ..Default::default()
                     },
                 ]),
                 serialized_options,

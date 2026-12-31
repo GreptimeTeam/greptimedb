@@ -14,6 +14,7 @@
 
 //! Sorted strings tables.
 
+pub(crate) mod byte_range;
 pub mod file;
 pub mod file_map;
 pub mod file_metadata;

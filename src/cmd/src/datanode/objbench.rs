@@ -26,10 +26,11 @@ use mito2::cache::{CacheManager, CacheManagerRef};
 use mito2::config::{FulltextIndexConfig, MitoConfig, Mode};
 use mito2::read::FlatSource;
 use mito2::sst::FormatType;
-use mito2::sst::file::{FileHandle, FileMeta};
+use mito2::sst::file::{FileHandle, FileMeta, RegionFileId, RegionIndexId};
 use mito2::sst::file_purger::{FilePurgerRef, NoopFilePurger};
 use mito2::sst::index::intermediate::IntermediateManager;
 use mito2::sst::index::puffin_manager::PuffinManagerFactory;
+use mito2::sst::location::{index_file_path, sst_file_path};
 use mito2::sst::parquet::WriteOptions;
 use mito2::sst::parquet::reader::ParquetReaderBuilder;
 use mito2::worker::write_cache_from_config;
@@ -37,9 +38,8 @@ use object_store::ObjectStore;
 use parquet::file::metadata::FooterTail;
 use regex::Regex;
 use snafu::OptionExt;
-use store_api::path_utils::region_name;
 use store_api::region_request::PathType;
-use store_api::storage::FileId;
+use store_api::storage::{FileId, RegionId};
 
 use crate::datanode::tool_util::{
     build_object_store, extract_region_metadata, max_row_group_uncompressed_size, parse_config,
@@ -284,16 +284,15 @@ impl ObjbenchCommand {
             }
         }
         assert_eq!(infos.len(), 1);
-        let dst_file_id = infos[0].file_id;
-        let dst_file_path = format!("{}/{}.parquet", components.region_dir(), dst_file_id);
-        let mut dst_index_path = None;
-        if infos[0].index_metadata.file_size > 0 {
-            dst_index_path = Some(format!(
-                "{}/index/{}.puffin",
-                components.region_dir(),
-                dst_file_id
-            ));
-        }
+        let table_dir = src_access_layer.table_dir();
+        let path_type = src_access_layer.path_type();
+        let dst_file_id = RegionFileId::new(src_handle.region_id(), infos[0].file_id);
+        let dst_file_path = sst_file_path(table_dir, dst_file_id, path_type);
+        let index = &infos[0].index_metadata;
+        let dst_index_path = (index.file_size > 0).then(|| {
+            let index_id = RegionIndexId::new(dst_file_id, index.version);
+            index_file_path(table_dir, index_id, path_type)
+        });
 
         // Report results with ANSI colors
         println!("\n{} {}", "Write complete!".green().bold(), "✓".green());
@@ -360,55 +359,27 @@ impl FileDirComponents {
     fn table_dir(&self) -> String {
         format!("data/{}/{}/{}", self.catalog, self.schema, self.table_id)
     }
-
-    fn region_dir(&self) -> String {
-        let region_name = region_name(self.table_id, self.region_sequence);
-        match self.path_type {
-            PathType::Bare => {
-                format!(
-                    "data/{}/{}/{}/{}",
-                    self.catalog, self.schema, self.table_id, region_name
-                )
-            }
-            PathType::Data => {
-                format!(
-                    "data/{}/{}/{}/{}/data",
-                    self.catalog, self.schema, self.table_id, region_name
-                )
-            }
-            PathType::Metadata => {
-                format!(
-                    "data/{}/{}/{}/{}/metadata",
-                    self.catalog, self.schema, self.table_id, region_name
-                )
-            }
-        }
-    }
 }
 
 fn parse_file_dir_components(path: &str) -> error::Result<FileDirComponents> {
     // Define the regex pattern to match all three path styles
     let pattern =
-        r"^data/([^/]+)/([^/]+)/([^/]+)/([^/]+)_([^/]+)(?:/data|/metadata)?/(.+).parquet$";
+        r"^data/([^/]+)/([^/]+)/([^/]+)/([^/]+)_([^/]+)(?:/(data|metadata))?/([^/.]+)\.[^/]+$";
 
     // Compile the regex
     let re = Regex::new(pattern).expect("Invalid regex pattern");
 
-    // Determine the path type
-    let path_type = if path.contains("/data/") {
-        PathType::Data
-    } else if path.contains("/metadata/") {
-        PathType::Metadata
-    } else {
-        PathType::Bare
-    };
-
     // Try to match the path
     let components = (|| {
         let captures = re.captures(path)?;
-        if captures.len() != 7 {
+        if captures.len() != 8 {
             return None;
         }
+        let path_type = match captures.get(6).map(|dir| dir.as_str()) {
+            Some("data") => PathType::Data,
+            Some("metadata") => PathType::Metadata,
+            _ => PathType::Bare,
+        };
         let mut components = FileDirComponents {
             catalog: "".to_string(),
             schema: "".to_string(),
@@ -422,9 +393,12 @@ fn parse_file_dir_components(path: &str) -> error::Result<FileDirComponents> {
         components.schema = captures.get(2)?.as_str().to_string();
         components.table_id = captures[3].parse().ok()?;
         components.region_sequence = captures[5].parse().ok()?;
-        let file_id_str = &captures[6];
+        let file_id_str = &captures[7];
         components.file_id = FileId::parse_str(file_id_str).ok()?;
-        Some(components)
+
+        let region_id = RegionId::new(components.table_id, components.region_sequence);
+        let file_id = RegionFileId::new(region_id, components.file_id);
+        (sst_file_path(&components.table_dir(), file_id, path_type) == path).then_some(components)
     })();
     components.context(error::IllegalConfigSnafu {
         msg: format!("Expect valid source file path, got: {}", path),
@@ -608,6 +582,29 @@ mod tests {
         assert_eq!(c.table_id, 1024);
         assert_eq!(c.region_sequence, 0);
         assert_eq!(c.path_type, PathType::Bare);
+
+        let c = parse_file_dir_components(
+            "data/greptime/data/1024/1024_0000000000/00020380-009c-426d-953e-b4e34c15af34.parquet",
+        )
+        .unwrap();
+        assert_eq!(c.schema, "data");
+        assert_eq!(c.path_type, PathType::Bare);
+
+        let c = parse_file_dir_components(
+            "data/greptime/data/1024/1024_0000000000/metadata/00020380-009c-426d-953e-b4e34c15af34.parquet",
+        )
+        .unwrap();
+        assert_eq!(c.path_type, PathType::Metadata);
+
+        for path in [
+            "data/greptime/public/1024/1024_0000000000/00020380-009c-426d-953e-b4e34c15af34xparquet",
+            "data/greptime/public/1024/1024_0000000000/00020380-009c-426d-953e-b4e34c15af34.puffin",
+            "data/greptime/public/1024/1024_0000000000/00020380-009C-426D-953E-B4E34C15AF34.parquet",
+            "data/greptime/public/1024/1024_bad/00020380-009c-426d-953e-b4e34c15af34.parquet",
+            "data/greptime/public/1024/1025_0000000000/00020380-009c-426d-953e-b4e34c15af34.parquet",
+        ] {
+            assert!(parse_file_dir_components(path).is_err(), "{path}");
+        }
     }
 
     #[test]

@@ -132,7 +132,7 @@ impl SystemTable for InformationSchemaFlowStatistics {
                     .make_flow_statistics(Some(request))
                     .await
                     .map(|x| x.into_df_record_batch())
-                    .map_err(|err| datafusion::error::DataFusionError::External(Box::new(err)))
+                    .map_err(utils::map_stream_error)
             }),
         ));
         Ok(Box::pin(
@@ -280,7 +280,7 @@ impl DfPartitionStream for InformationSchemaFlowStatistics {
                     .make_flow_statistics(None)
                     .await
                     .map(|x| x.into_df_record_batch())
-                    .map_err(Into::into)
+                    .map_err(utils::map_stream_error)
             }),
         ))
     }

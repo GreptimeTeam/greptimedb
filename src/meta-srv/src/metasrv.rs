@@ -35,6 +35,7 @@ use common_meta::ddl_manager::DdlManagerRef;
 use common_meta::distributed_time_constants::{
     self, BASE_HEARTBEAT_INTERVAL, default_distributed_time_constants, frontend_heartbeat_interval,
 };
+use common_meta::dropped_table_gc::DroppedTableGcRef;
 use common_meta::election::LeaderChangeMessage;
 pub use common_meta::election::{ElectionRef, MetasrvNodeInfo};
 use common_meta::key::TableMetadataManagerRef;
@@ -67,6 +68,7 @@ use servers::tls::TlsOption;
 use snafu::ensure;
 use snafu::{OptionExt, ResultExt};
 use store_api::storage::RegionId;
+use tokio::sync::broadcast::Receiver;
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::cluster::MetaPeerClientRef;
@@ -632,6 +634,7 @@ pub struct Context {
     pub meta_peer_client: MetaPeerClientRef,
     pub mailbox: MailboxRef,
     pub election: Option<ElectionRef>,
+    pub state: StateRef,
     pub is_infancy: bool,
     pub table_metadata_manager: TableMetadataManagerRef,
     pub cache_invalidator: CacheInvalidatorRef,
@@ -643,11 +646,6 @@ pub struct Context {
 }
 
 impl Context {
-    pub fn reset_in_memory(&self) {
-        self.in_memory.reset();
-        self.leader_region_registry.reset();
-    }
-
     pub fn with_handshake(mut self, is_handshake: bool) -> Self {
         self.is_handshake = is_handshake;
         self
@@ -733,24 +731,78 @@ pub struct MetaStateHandler {
 }
 
 impl MetaStateHandler {
-    pub async fn on_leader_start(&self) {
-        self.state.write().unwrap().next_state(become_leader(false));
+    async fn run(self, mut rx: Receiver<LeaderChangeMessage>, in_memory: ResettableKvBackendRef) {
+        loop {
+            match rx.recv().await {
+                Ok(msg) => {
+                    in_memory.reset();
+                    self.leader_cached_kv_backend.reset();
+                    info!("Cleared leader state on leader change: {msg}");
+                    match msg {
+                        LeaderChangeMessage::Elected(_) => {
+                            self.on_leader_start(&rx).await;
+                        }
+                        LeaderChangeMessage::StepDown(leader) => {
+                            error!("Leader {leader:?} stepped down");
+                            self.on_leader_stop().await;
+                        }
+                    }
+                }
+                Err(RecvError::Closed) => {
+                    error!("Not expected, is leader election loop still running?");
+                    break;
+                }
+                Err(RecvError::Lagged(skipped)) => {
+                    warn!("Missed {skipped} leader changes, resuming from retained events");
+                    self.on_leader_stop().await;
+                }
+            }
+        }
 
-        if let Err(e) = self.leader_cached_kv_backend.load().await {
+        self.on_leader_stop().await;
+    }
+
+    async fn on_leader_start(&self, changes: &Receiver<LeaderChangeMessage>) {
+        // A separate receiver leaves the next event queued for the election loop.
+        let mut next = changes.resubscribe();
+        let is_current = || changes.is_empty() && !changes.is_closed();
+        if !is_current() {
+            return;
+        }
+        self.state.write().unwrap().start_leader_term(changes);
+
+        let result = tokio::select! {
+            biased;
+            _ = next.recv() => return,
+            result = self.leader_cached_kv_backend.load() => result,
+        };
+        if !is_current() {
+            return;
+        }
+        if let Err(e) = result {
             error!(e; "Failed to load kv into leader cache kv store");
         } else {
             self.state.write().unwrap().next_state(become_leader(true));
         }
 
         self.leadership_change_notifier
-            .notify_on_leader_start()
+            .notify_on_leader_start_while(is_current)
             .await;
 
-        self.greptimedb_telemetry_task.should_report(true);
+        if is_current() {
+            self.greptimedb_telemetry_task.should_report(true);
+        }
     }
 
     pub async fn on_leader_stop(&self) {
-        self.state.write().unwrap().next_state(become_follower());
+        // Lag recovery and the next retained StepDown can stop the same term.
+        {
+            let mut state = self.state.write().unwrap();
+            if !state.is_leader() {
+                return;
+            }
+            state.next_state(become_follower());
+        }
 
         self.leadership_change_notifier
             .notify_on_leader_stop()
@@ -810,6 +862,7 @@ pub struct Metasrv {
     reconciliation_manager: ReconciliationManagerRef,
     resource_stat: ResourceStatRef,
     gc_ticker: Option<GcTickerRef>,
+    dropped_table_gc: DroppedTableGcRef,
     database_operator: DatabaseOperatorRef,
     node_scheduling_manager: NodeSchedulingManagerRef,
 
@@ -857,9 +910,8 @@ impl Metasrv {
         if let Some(election) = self.election() {
             let procedure_manager = self.procedure_manager.clone();
             let in_memory = self.in_memory.clone();
-            let leader_cached_kv_backend = self.leader_cached_kv_backend.clone();
             let subscribe_manager = self.subscription_manager();
-            let mut rx = election.subscribe_leader_change();
+            let rx = election.subscribe_leader_change();
             let greptimedb_telemetry_task = self.greptimedb_telemetry_task.clone();
             greptimedb_telemetry_task
                 .start()
@@ -877,39 +929,10 @@ impl Metasrv {
                 greptimedb_telemetry_task,
                 subscribe_manager,
                 state: self.state.clone(),
-                leader_cached_kv_backend: leader_cached_kv_backend.clone(),
+                leader_cached_kv_backend: self.leader_cached_kv_backend.clone(),
                 leadership_change_notifier,
             };
-            let _handle = common_runtime::spawn_global(async move {
-                loop {
-                    match rx.recv().await {
-                        Ok(msg) => {
-                            in_memory.reset();
-                            leader_cached_kv_backend.reset();
-                            info!("Leader's cache has bean cleared on leader change: {msg}");
-                            match msg {
-                                LeaderChangeMessage::Elected(_) => {
-                                    state_handler.on_leader_start().await;
-                                }
-                                LeaderChangeMessage::StepDown(leader) => {
-                                    error!("Leader :{:?} step down", leader);
-
-                                    state_handler.on_leader_stop().await;
-                                }
-                            }
-                        }
-                        Err(RecvError::Closed) => {
-                            error!("Not expected, is leader election loop still running?");
-                            break;
-                        }
-                        Err(RecvError::Lagged(_)) => {
-                            break;
-                        }
-                    }
-                }
-
-                state_handler.on_leader_stop().await;
-            });
+            let _handle = common_runtime::spawn_global(state_handler.run(rx, in_memory));
 
             // Register candidate and keep lease in background.
             {
@@ -976,6 +999,12 @@ impl Metasrv {
             self.add_leader_only_listeners(&mut leadership_change_notifier);
             leadership_change_notifier.notify_on_leader_start().await;
             *self.leadership_change_notifier.lock().unwrap() = Some(leadership_change_notifier);
+
+            // Enable reporting before starting so the first, immediate tick reports.
+            self.greptimedb_telemetry_task.should_report(true);
+            self.greptimedb_telemetry_task
+                .start()
+                .context(StartTelemetryTaskSnafu)?;
         }
 
         info!("Metasrv started");
@@ -996,6 +1025,7 @@ impl Metasrv {
         if let Some(gc_ticker) = &self.gc_ticker {
             notifier.add_listener(gc_ticker.clone() as _);
         }
+        notifier.add_listener(self.dropped_table_gc.clone() as _);
         if let Some(customizer) = self.plugins.get::<LeadershipChangeNotifierCustomizerRef>() {
             customizer.customize(notifier);
         }
@@ -1016,6 +1046,9 @@ impl Metasrv {
             leadership_change_notifier.notify_on_leader_stop().await;
         }
 
+        if let Err(e) = self.greptimedb_telemetry_task.stop().await {
+            error!(e; "Failed to stop telemetry task");
+        }
         self.node_expiry_listener.stop();
         self.procedure_manager
             .stop()
@@ -1060,7 +1093,7 @@ impl Metasrv {
             &DefaultSystemTimer,
             self.meta_peer_client.as_ref(),
             peer_id,
-            default_distributed_time_constants().datanode_lease,
+            default_distributed_time_constants().node_lease,
         )
         .await
     }
@@ -1109,6 +1142,13 @@ impl Metasrv {
 
     pub fn election(&self) -> Option<&ElectionRef> {
         self.election.as_ref()
+    }
+
+    /// Returns when the elected leader reset its local store and began accepting heartbeats.
+    /// Consumers can wait a full lease interval from this point before relying on node reports.
+    /// Returns `None` without an election or while no elected term is current.
+    pub fn leader_since(&self) -> Option<tokio::time::Instant> {
+        crate::state::leader_since(&self.state, self.election()?)
     }
 
     pub fn mailbox(&self) -> &MailboxRef {
@@ -1202,6 +1242,7 @@ impl Metasrv {
             meta_peer_client,
             mailbox,
             election,
+            state: self.state.clone(),
             is_infancy: false,
             table_metadata_manager,
             cache_invalidator,
@@ -1216,7 +1257,10 @@ impl Metasrv {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
     use common_event_recorder::EventTypeFilter;
+    use common_meta::leadership_notifier::LeadershipChangeListener;
 
     use super::*;
     use crate::metasrv::MetasrvNodeInfo;
@@ -1426,40 +1470,114 @@ mod tests {
         assert!(!selected.event_types.allows("drop_database"));
     }
 
+    #[derive(Default)]
+    struct RecordingListener {
+        starts: AtomicUsize,
+        stops: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl LeadershipChangeListener for RecordingListener {
+        fn name(&self) -> &str {
+            "RecordingListener"
+        }
+
+        async fn on_leader_start(&self) -> common_meta::error::Result<()> {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn on_leader_stop(&self) -> common_meta::error::Result<()> {
+            self.stops.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    /// Signals each call made while reporting is enabled, like the real task's gate.
+    struct ReportProbe {
+        should_report: Arc<AtomicBool>,
+        reported: tokio::sync::mpsc::Sender<()>,
+    }
+
+    #[async_trait::async_trait]
+    impl common_runtime::TaskFunction<common_runtime::error::Error> for ReportProbe {
+        fn name(&self) -> &str {
+            "ReportProbe"
+        }
+
+        async fn call(&mut self) -> common_runtime::error::Result<()> {
+            if self.should_report.load(Ordering::SeqCst) {
+                let _ = self.reported.try_send(());
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_re_election_interrupts_cache_load() {
+        use common_meta::kv_backend::test_util::MockKvBackendBuilder;
+
+        use crate::metasrv::builder::MetasrvBuilder;
+
+        let metasrv = MetasrvBuilder::new().build().await.unwrap();
+        // Lag can discard StepDown or retain it after the recovery stop.
+        for (capacity, rounds) in [(2, 1), (1, 1), (2, 2)] {
+            let (tx, rx) = tokio::sync::broadcast::channel(capacity);
+            let loads = Arc::new(AtomicUsize::new(0));
+            let backend = MockKvBackendBuilder::default()
+                .range_async_fn(Arc::new({
+                    let loads = loads.clone();
+                    move |_| {
+                        loads.fetch_add(1, Ordering::Relaxed);
+                        Box::pin(std::future::pending())
+                    }
+                }))
+                .build()
+                .unwrap();
+            let listener = Arc::new(RecordingListener::default());
+            let mut leadership_change_notifier = LeadershipChangeNotifier::default();
+            leadership_change_notifier.add_listener(listener.clone());
+            let handler = MetaStateHandler {
+                subscribe_manager: None,
+                greptimedb_telemetry_task: metasrv.greptimedb_telemetry_task.clone(),
+                state: metasrv.state.clone(),
+                leader_cached_kv_backend: Arc::new(LeaderCachedKvBackend::with_always_leader(
+                    Arc::new(backend),
+                )),
+                leadership_change_notifier,
+            };
+            let key = Arc::new(etcd_client::LeaderKey::default());
+            let mut run = std::pin::pin!(handler.run(rx, metasrv.in_memory.clone()));
+            tx.send(LeaderChangeMessage::Elected(key.clone())).unwrap();
+            assert!(futures::poll!(&mut run).is_pending());
+            assert_eq!(loads.load(Ordering::Relaxed), 1);
+            let first = metasrv.state.read().unwrap().leader_since().unwrap();
+            tokio::time::advance(Duration::from_secs(1)).await;
+
+            for _ in 0..rounds {
+                tx.send(LeaderChangeMessage::StepDown(key.clone())).unwrap();
+                tx.send(LeaderChangeMessage::Elected(key.clone())).unwrap();
+            }
+            assert!(metasrv.state.read().unwrap().leader_since().is_none());
+            assert!(futures::poll!(&mut run).is_pending());
+            assert_eq!(loads.load(Ordering::Relaxed), 2);
+            assert_eq!(listener.stops.load(Ordering::SeqCst), 1);
+            let second = metasrv.state.read().unwrap().leader_since().unwrap();
+            assert!(second > first);
+
+            drop(tx);
+            run.await;
+            assert!(!metasrv.state.read().unwrap().is_leader());
+        }
+    }
+
     #[tokio::test]
     async fn test_metasrv_starts_and_stops_leadership_listeners_without_election() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        use common_meta::leadership_notifier::{
-            DefaultLeadershipChangeNotifierCustomizer, LeadershipChangeListener,
-        };
+        use common_meta::leadership_notifier::DefaultLeadershipChangeNotifierCustomizer;
 
         use crate::metasrv::builder::MetasrvBuilder;
         use crate::procedure::wal_prune::manager::WalPruneTicker;
         use crate::region::flush_trigger::RegionFlushTicker;
-
-        #[derive(Default)]
-        struct RecordingListener {
-            starts: AtomicUsize,
-            stops: AtomicUsize,
-        }
-
-        #[async_trait::async_trait]
-        impl LeadershipChangeListener for RecordingListener {
-            fn name(&self) -> &str {
-                "RecordingListener"
-            }
-
-            async fn on_leader_start(&self) -> common_meta::error::Result<()> {
-                self.starts.fetch_add(1, Ordering::SeqCst);
-                Ok(())
-            }
-
-            async fn on_leader_stop(&self) -> common_meta::error::Result<()> {
-                self.stops.fetch_add(1, Ordering::SeqCst);
-                Ok(())
-            }
-        }
 
         let mut options = MetasrvOptions {
             enable_region_failover: true,
@@ -1490,6 +1608,22 @@ mod tests {
         let region_supervisor_ticker = metasrv.region_supervisor_ticker.clone().unwrap();
         let gc_ticker = metasrv.gc_ticker.clone().unwrap();
 
+        let should_report = Arc::new(AtomicBool::new(false));
+        let (reported_tx, mut reported_rx) = tokio::sync::mpsc::channel(1);
+        let telemetry_task = Arc::new(GreptimeDBTelemetryTask::enable(
+            Duration::from_secs(3600),
+            Box::new(ReportProbe {
+                should_report: should_report.clone(),
+                reported: reported_tx,
+            }),
+            should_report.clone(),
+        ));
+        metasrv.greptimedb_telemetry_task = telemetry_task.clone();
+        let GreptimeDBTelemetryTask::Enable((telemetry_repeated_task, _)) = telemetry_task.as_ref()
+        else {
+            unreachable!()
+        };
+
         let listener = Arc::new(RecordingListener::default());
         let customizer: LeadershipChangeNotifierCustomizerRef =
             Arc::new(DefaultLeadershipChangeNotifierCustomizer::new());
@@ -1502,6 +1636,7 @@ mod tests {
         assert!(gc_ticker.tick_handle.lock().unwrap().is_none());
         assert_eq!(listener.starts.load(Ordering::SeqCst), 0);
         assert_eq!(listener.stops.load(Ordering::SeqCst), 0);
+        assert!(!should_report.load(Ordering::SeqCst));
 
         metasrv.try_start().await.unwrap();
 
@@ -1511,6 +1646,10 @@ mod tests {
         assert!(gc_ticker.tick_handle.lock().unwrap().is_some());
         assert_eq!(listener.starts.load(Ordering::SeqCst), 1);
         assert_eq!(listener.stops.load(Ordering::SeqCst), 0);
+        tokio::time::timeout(Duration::from_secs(5), reported_rx.recv())
+            .await
+            .expect("the first report runs right after start")
+            .unwrap();
 
         metasrv.shutdown().await.unwrap();
 
@@ -1520,5 +1659,28 @@ mod tests {
         assert!(gc_ticker.tick_handle.lock().unwrap().is_none());
         assert_eq!(listener.starts.load(Ordering::SeqCst), 1);
         assert_eq!(listener.stops.load(Ordering::SeqCst), 1);
+        assert!(!telemetry_repeated_task.started());
+    }
+
+    #[tokio::test]
+    async fn test_dropped_table_gc_runs_without_region_gc() {
+        let options = MetasrvOptions {
+            enable_telemetry: false,
+            ..Default::default()
+        };
+        assert!(!options.gc.enable);
+        let metasrv = crate::metasrv::builder::MetasrvBuilder::new()
+            .options(options)
+            .build()
+            .await
+            .unwrap();
+        let dropped_table_gc = metasrv.dropped_table_gc.clone();
+        assert!(!dropped_table_gc.is_started());
+
+        metasrv.try_start().await.unwrap();
+        assert!(dropped_table_gc.is_started());
+
+        metasrv.shutdown().await.unwrap();
+        assert!(!dropped_table_gc.is_started());
     }
 }

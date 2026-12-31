@@ -479,7 +479,11 @@ impl ErrorExt for Error {
 
         match self {
             BuildBackend { source, .. } | ListObjects { source, .. } => source.retry_hint(),
-            GetRegionMetadata { .. } | RoutesChangedDuringPlanning { .. } => RetryHint::Retryable,
+            GetRegionMetadata { source, .. } => match source.retry_hint() {
+                RetryHint::RetryAfterRouteRefresh => RetryHint::RetryAfterRouteRefresh,
+                RetryHint::Retryable | RetryHint::NonRetryable => RetryHint::Retryable,
+            },
+            RoutesChangedDuringPlanning { .. } => RetryHint::Retryable,
             DataFusion { error, .. } => datafusion_retry_hint::<Self>(error),
             ParseFileFormat { source, .. } | InferSchema { source, .. } => source.retry_hint(),
             Catalog { source, .. } => source.retry_hint(),
@@ -509,8 +513,32 @@ impl From<Error> for DataFusionError {
 #[cfg(test)]
 mod tests {
     use common_error::ext::PlainError;
+    use common_error::mock::MockError;
 
     use super::*;
+
+    #[test]
+    fn test_get_region_metadata_retry_hint() {
+        for (hint, expected) in [
+            (
+                RetryHint::RetryAfterRouteRefresh,
+                RetryHint::RetryAfterRouteRefresh,
+            ),
+            (RetryHint::Retryable, RetryHint::Retryable),
+            (RetryHint::NonRetryable, RetryHint::Retryable),
+        ] {
+            let error = Error::GetRegionMetadata {
+                engine: "mito".to_string(),
+                region_id: RegionId::new(1024, 1),
+                location: Location::default(),
+                source: BoxedError::new(
+                    MockError::new(StatusCode::RegionNotFound).with_retry_hint(hint),
+                ),
+            };
+            assert_eq!(error.status_code(), StatusCode::RegionNotReady);
+            assert_eq!(error.retry_hint(), expected);
+        }
+    }
 
     #[test]
     fn test_datafusion_external_boxed_error_status_code() {

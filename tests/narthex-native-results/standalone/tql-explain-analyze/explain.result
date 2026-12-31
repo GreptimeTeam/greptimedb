@@ -211,13 +211,15 @@ TQL EXPLAIN VERBOSE (0, 10, '5s') test;
 |_|_|
 | physical_plan after aggregate_statistics_| SAME TEXT AS ABOVE_|
 | physical_plan after partial_stat_aggr_| SAME TEXT AS ABOVE_|
+| physical_plan after term_selection_| SAME TEXT AS ABOVE_|
 | physical_plan after join_selection_| SAME TEXT AS ABOVE_|
 | physical_plan after LimitedDistinctAggregation_| SAME TEXT AS ABOVE_|
 | physical_plan after FilterPushdown_| SAME TEXT AS ABOVE_|
 | physical_plan after parallelize_scan_| SAME TEXT AS ABOVE_|
 | physical_plan after PromqlTsidNarrowJoin_| SAME TEXT AS ABOVE_|
-| physical_plan after EnforceSorting_| SAME TEXT AS ABOVE_|
+| physical_plan after ReorderPartitionedJoin_| SAME TEXT AS ABOVE_|
 | physical_plan after WindowTopN_| SAME TEXT AS ABOVE_|
+| physical_plan after EnforceSorting_| SAME TEXT AS ABOVE_|
 | physical_plan after EnsureRequirements_| SAME TEXT AS ABOVE_|
 | physical_plan after CombinePartialFinalAggregate_| SAME TEXT AS ABOVE_|
 | physical_plan after OptimizeAggregateOrder_| SAME TEXT AS ABOVE_|
@@ -249,6 +251,7 @@ TQL EXPLAIN VERBOSE (0, 10, '5s') test;
 | physical_plan after TopKFilterBatchSize_| SAME TEXT AS ABOVE_|
 | physical_plan after GlobalTopKOverFilteredScan_| SAME TEXT AS ABOVE_|
 | physical_plan after SliceAggCache_| SAME TEXT AS ABOVE_|
+| physical_plan after DictionaryGroupPhysicalRule_| SAME TEXT AS ABOVE_|
 | physical_plan after RemoveDuplicateRule_| SAME TEXT AS ABOVE_|
 | physical_plan after SeriesFrameOutput_| SAME TEXT AS ABOVE_|
 | physical_plan after SanityCheckPlan_| SAME TEXT AS ABOVE_|
@@ -285,7 +288,189 @@ TQL EXPLAIN VERBOSE (0, 10, '5s') test;
 -- SQLNESS REPLACE (RepartitionExec:.*) RepartitionExec: REDACTED
 TQL EXPLAIN VERBOSE (0, 10, '5s') test AS series;
 
-Error: 1001(Unsupported), Native PromQL route declined this expression: no_kernel_for_the_statement_shape
++-+-+
+| plan_type_| plan_|
++-+-+
+| initial_logical_plan_| Projection: test AS series, k, j AS j_|
+|_|_FusedSeries_|
+|_| native_tree=[_|
+|_| Input: evaluated samples source=0, contiguous_|
+|_| ]_|
+|_|_FusedSeries: (output: series_frame)_|
+|_| native_tree=[_|
+|_| Instant: lookback 300000ms offset 0 on grid 0/5000x3 stored rows_|
+|_|_Input: raw samples source=0, contiguous_|
+|_| ]_|
+|_|_TableScan: test, partial_filters=[j > TimestampMillisecond(-300000, None) AND j <= TimestampMillisecond(10000, None)]_|
+| logical_plan after apply_function_rewrites_| SAME TEXT AS ABOVE_|
+| logical_plan after count_wildcard_to_time_index_rule_| SAME TEXT AS ABOVE_|
+| logical_plan after StringNormalizationRule_| SAME TEXT AS ABOVE_|
+| logical_plan after TranscribeAtatRule_| SAME TEXT AS ABOVE_|
+| logical_plan after resolve_grouping_function_| SAME TEXT AS ABOVE_|
+| logical_plan after type_coercion_| SAME TEXT AS ABOVE_|
+| logical_plan after ConstNormalizationRule_| SAME TEXT AS ABOVE_|
+| logical_plan after DistPlannerAnalyzer_| Projection: test AS series, k, j AS j_|
+|_|_FusedSeries_|
+|_| native_tree=[_|
+|_| Input: evaluated samples source=0, contiguous_|
+|_| ]_|
+|_|_MergeScan [is_placeholder=false, remote_input=[_|
+|_| FusedSeries: (output: series_frame)_|
+|_| native_tree=[_|
+|_| Instant: lookback 300000ms offset 0 on grid 0/5000x3 stored rows_|
+|_|_Input: raw samples source=0, contiguous_|
+|_| ]_|
+|_|_TableScan: test, partial_filters=[j > TimestampMillisecond(-300000, None) AND j <= TimestampMillisecond(10000, None)]_|
+|_| ]]_|
+| logical_plan after JsonSchemaConcretizeRule_| SAME TEXT AS ABOVE_|
+| logical_plan after FixStateUdafOrderingAnalyzer_| SAME TEXT AS ABOVE_|
+| logical_plan after expr_depth_| SAME TEXT AS ABOVE_|
+| analyzed_logical_plan_| SAME TEXT AS ABOVE_|
+| logical_plan after rewrite_set_comparison_| SAME TEXT AS ABOVE_|
+| logical_plan after optimize_unions_| SAME TEXT AS ABOVE_|
+| logical_plan after unions_to_filter_| SAME TEXT AS ABOVE_|
+| logical_plan after simplify_expressions_| SAME TEXT AS ABOVE_|
+| logical_plan after replace_distinct_aggregate_| SAME TEXT AS ABOVE_|
+| logical_plan after eliminate_join_| SAME TEXT AS ABOVE_|
+| logical_plan after decorrelate_predicate_subquery_| SAME TEXT AS ABOVE_|
+| logical_plan after scalar_subquery_to_join_| SAME TEXT AS ABOVE_|
+| logical_plan after decorrelate_lateral_join_| SAME TEXT AS ABOVE_|
+| logical_plan after extract_equijoin_predicate_| SAME TEXT AS ABOVE_|
+| logical_plan after eliminate_duplicated_expr_| SAME TEXT AS ABOVE_|
+| logical_plan after eliminate_filter_| SAME TEXT AS ABOVE_|
+| logical_plan after eliminate_cross_join_| SAME TEXT AS ABOVE_|
+| logical_plan after eliminate_limit_| SAME TEXT AS ABOVE_|
+| logical_plan after propagate_empty_relation_| SAME TEXT AS ABOVE_|
+| logical_plan after filter_null_join_keys_| SAME TEXT AS ABOVE_|
+| logical_plan after eliminate_outer_join_| SAME TEXT AS ABOVE_|
+| logical_plan after push_down_limit_| SAME TEXT AS ABOVE_|
+| logical_plan after infer_aggregate_input_bounds_| SAME TEXT AS ABOVE_|
+| logical_plan after push_down_filter_| SAME TEXT AS ABOVE_|
+| logical_plan after single_distinct_aggregation_to_group_by | SAME TEXT AS ABOVE_|
+| logical_plan after eliminate_group_by_constant_| SAME TEXT AS ABOVE_|
+| logical_plan after common_sub_expression_eliminate_| SAME TEXT AS ABOVE_|
+| logical_plan after extract_leaf_expressions_| SAME TEXT AS ABOVE_|
+| logical_plan after push_down_leaf_projections_| SAME TEXT AS ABOVE_|
+| logical_plan after optimize_projections_| SAME TEXT AS ABOVE_|
+| logical_plan after merge_scan_projection_| SAME TEXT AS ABOVE_|
+| logical_plan after ScanHintRule_| SAME TEXT AS ABOVE_|
+| logical_plan after JsonTypeConcretizeRule_| SAME TEXT AS ABOVE_|
+| logical_plan after factorized_join_agg_rewrite_| SAME TEXT AS ABOVE_|
+| logical_plan_| Projection: test AS series, k, j AS j_|
+|_|_FusedSeries_|
+|_| native_tree=[_|
+|_| Input: evaluated samples source=0, contiguous_|
+|_| ]_|
+|_|_MergeScan [is_placeholder=false, remote_input=[_|
+|_| FusedSeries: (output: series_frame)_|
+|_| native_tree=[_|
+|_| Instant: lookback 300000ms offset 0 on grid 0/5000x3 stored rows_|
+|_|_Input: raw samples source=0, contiguous_|
+|_| ]_|
+|_|_TableScan: test, partial_filters=[j > TimestampMillisecond(-300000, None) AND j <= TimestampMillisecond(10000, None)]_|
+|_| ]]_|
+| initial_physical_plan_| ProjectionExec: expr=[test@1 as series, k@2 as k, j@0 as j]_|
+|_|_FusedSeriesExec_|
+|_| native_tree=[_|
+|_| Input: evaluated samples source=0, contiguous_|
+|_| ]_|
+|_|_MergeScanExec: REDACTED
+|_|_|
+| initial_physical_plan_with_stats_| ProjectionExec: expr=[test@1 as series, k@2 as k, j@0 as j], statistics=[Rows=Absent, Bytes=Absent, [(Col[0]:),(Col[1]:),(Col[2]:)]]_|
+|_|_FusedSeriesExec_|
+|_| native_tree=[_|
+|_| Input: evaluated samples source=0, contiguous_|
+|_| ], statistics=[Rows=Absent, Bytes=Absent, [(Col[0]:),(Col[1]:),(Col[2]:),(Col[3]:)]]_|
+|_|_MergeScanExec: REDACTED
+|_|_|
+| initial_physical_plan_with_schema_| ProjectionExec: expr=[test@1 as series, k@2 as k, j@0 as j], schema=[series:Float64;N, k:Utf8;N, j:Timestamp(ms)]_|
+|_|_FusedSeriesExec_|
+|_| native_tree=[_|
+|_| Input: evaluated samples source=0, contiguous_|
+|_| ], schema=[j:Timestamp(ms), test:Float64;N, k:Utf8;N, __name__:Utf8;N]_|
+|_|_MergeScanExec: REDACTED
+|_|_|
+| physical_plan after OutputRequirements_| OutputRequirementExec: order_by=[], dist_by=Unspecified_|
+|_|_ProjectionExec: expr=[test@1 as series, k@2 as k, j@0 as j]_|
+|_|_FusedSeriesExec_|
+|_| native_tree=[_|
+|_| Input: evaluated samples source=0, contiguous_|
+|_| ]_|
+|_|_MergeScanExec: REDACTED
+|_|_|
+| physical_plan after aggregate_statistics_| SAME TEXT AS ABOVE_|
+| physical_plan after partial_stat_aggr_| SAME TEXT AS ABOVE_|
+| physical_plan after term_selection_| SAME TEXT AS ABOVE_|
+| physical_plan after join_selection_| SAME TEXT AS ABOVE_|
+| physical_plan after LimitedDistinctAggregation_| SAME TEXT AS ABOVE_|
+| physical_plan after FilterPushdown_| SAME TEXT AS ABOVE_|
+| physical_plan after parallelize_scan_| SAME TEXT AS ABOVE_|
+| physical_plan after PromqlTsidNarrowJoin_| SAME TEXT AS ABOVE_|
+| physical_plan after ReorderPartitionedJoin_| SAME TEXT AS ABOVE_|
+| physical_plan after WindowTopN_| SAME TEXT AS ABOVE_|
+| physical_plan after EnforceSorting_| SAME TEXT AS ABOVE_|
+| physical_plan after EnsureRequirements_| SAME TEXT AS ABOVE_|
+| physical_plan after CombinePartialFinalAggregate_| SAME TEXT AS ABOVE_|
+| physical_plan after OptimizeAggregateOrder_| SAME TEXT AS ABOVE_|
+| physical_plan after ProjectionPushdown_| SAME TEXT AS ABOVE_|
+| physical_plan after OutputRequirements_| ProjectionExec: expr=[test@1 as series, k@2 as k, j@0 as j]_|
+|_|_FusedSeriesExec_|
+|_| native_tree=[_|
+|_| Input: evaluated samples source=0, contiguous_|
+|_| ]_|
+|_|_MergeScanExec: REDACTED
+|_|_|
+| physical_plan after LimitAggregation_| SAME TEXT AS ABOVE_|
+| physical_plan after LimitPushPastWindows_| SAME TEXT AS ABOVE_|
+| physical_plan after HashJoinBuffering_| SAME TEXT AS ABOVE_|
+| physical_plan after LimitPushdown_| SAME TEXT AS ABOVE_|
+| physical_plan after TopKRepartition_| SAME TEXT AS ABOVE_|
+| physical_plan after ProjectionPushdown_| SAME TEXT AS ABOVE_|
+| physical_plan after PushdownSort_| SAME TEXT AS ABOVE_|
+| physical_plan after EnsureCooperative_| ProjectionExec: expr=[test@1 as series, k@2 as k, j@0 as j]_|
+|_|_FusedSeriesExec_|
+|_| native_tree=[_|
+|_| Input: evaluated samples source=0, contiguous_|
+|_| ]_|
+|_|_CooperativeExec_|
+|_|_MergeScanExec: REDACTED
+|_|_|
+| physical_plan after FilterPushdown(Post)_| SAME TEXT AS ABOVE_|
+| physical_plan after WindowedSortRule_| SAME TEXT AS ABOVE_|
+| physical_plan after MatchesConstantTerm_| SAME TEXT AS ABOVE_|
+| physical_plan after EnsureGlobalLimitForFetch_| SAME TEXT AS ABOVE_|
+| physical_plan after TopKFilterBatchSize_| SAME TEXT AS ABOVE_|
+| physical_plan after GlobalTopKOverFilteredScan_| SAME TEXT AS ABOVE_|
+| physical_plan after SliceAggCache_| SAME TEXT AS ABOVE_|
+| physical_plan after DictionaryGroupPhysicalRule_| SAME TEXT AS ABOVE_|
+| physical_plan after RemoveDuplicateRule_| SAME TEXT AS ABOVE_|
+| physical_plan after SeriesFrameOutput_| SAME TEXT AS ABOVE_|
+| physical_plan after SanityCheckPlan_| SAME TEXT AS ABOVE_|
+| physical_plan_| ProjectionExec: expr=[test@1 as series, k@2 as k, j@0 as j]_|
+|_|_FusedSeriesExec_|
+|_| native_tree=[_|
+|_| Input: evaluated samples source=0, contiguous_|
+|_| ]_|
+|_|_CooperativeExec_|
+|_|_MergeScanExec: REDACTED
+|_|_|
+| physical_plan_with_stats_| ProjectionExec: expr=[test@1 as series, k@2 as k, j@0 as j], statistics=[Rows=Absent, Bytes=Absent, [(Col[0]:),(Col[1]:),(Col[2]:)]]_|
+|_|_FusedSeriesExec_|
+|_| native_tree=[_|
+|_| Input: evaluated samples source=0, contiguous_|
+|_| ], statistics=[Rows=Absent, Bytes=Absent, [(Col[0]:),(Col[1]:),(Col[2]:),(Col[3]:)]]_|
+|_|_CooperativeExec, statistics=[Rows=Absent, Bytes=Absent, [(Col[0]:),(Col[1]:),(Col[2]:),(Col[3]:),(Col[4]:),(Col[5]:)]]_|
+|_|_MergeScanExec: REDACTED
+|_|_|
+| physical_plan_with_schema_| ProjectionExec: expr=[test@1 as series, k@2 as k, j@0 as j], schema=[series:Float64;N, k:Utf8;N, j:Timestamp(ms)]_|
+|_|_FusedSeriesExec_|
+|_| native_tree=[_|
+|_| Input: evaluated samples source=0, contiguous_|
+|_| ], schema=[j:Timestamp(ms), test:Float64;N, k:Utf8;N, __name__:Utf8;N]_|
+|_|_CooperativeExec, schema=[read_key:Binary;N, is_last:Boolean, time:Struct("spans": non-null List(non-null Struct("start": non-null UInt64, "len": non-null UInt64))), fields:Struct("i": non-null Struct("float_values": List(Float64), "histogram": Struct("indices": non-null List(UInt32), "table": non-null List(non-null Struct("schema": non-null Int32, "zero_threshold": non-null Float64, "sum": non-null Float64, "count": non-null Float64, "zero_count": non-null Float64, "reset_hint": non-null Int32, "start_timestamp": Int64, "custom_values": non-null List(non-null Float64), "positive_span_offsets": non-null List(non-null Int32), "positive_span_lengths": non-null List(non-null Int32), "positive_buckets": non-null List(non-null Float64), "negative_span_offsets": non-null List(non-null Int32), "negative_span_lengths": non-null List(non-null Int32), "negative_buckets": non-null List(non-null Float64)))))), name:Utf8;N, labels:List(non-null Struct("name": non-null Utf8, "value": non-null Utf8))]_|
+|_|_MergeScanExec: REDACTED
+|_|_|
++-+-+
 
 CREATE TABLE test_nano(i DOUBLE, j TIMESTAMP(9) TIME INDEX, k STRING PRIMARY KEY);
 
@@ -440,13 +625,15 @@ TQL EXPLAIN VERBOSE (0, 10, '5s') test_nano;
 |_|_|
 | physical_plan after aggregate_statistics_| SAME TEXT AS ABOVE_|
 | physical_plan after partial_stat_aggr_| SAME TEXT AS ABOVE_|
+| physical_plan after term_selection_| SAME TEXT AS ABOVE_|
 | physical_plan after join_selection_| SAME TEXT AS ABOVE_|
 | physical_plan after LimitedDistinctAggregation_| SAME TEXT AS ABOVE_|
 | physical_plan after FilterPushdown_| SAME TEXT AS ABOVE_|
 | physical_plan after parallelize_scan_| SAME TEXT AS ABOVE_|
 | physical_plan after PromqlTsidNarrowJoin_| SAME TEXT AS ABOVE_|
-| physical_plan after EnforceSorting_| SAME TEXT AS ABOVE_|
+| physical_plan after ReorderPartitionedJoin_| SAME TEXT AS ABOVE_|
 | physical_plan after WindowTopN_| SAME TEXT AS ABOVE_|
+| physical_plan after EnforceSorting_| SAME TEXT AS ABOVE_|
 | physical_plan after EnsureRequirements_| SAME TEXT AS ABOVE_|
 | physical_plan after CombinePartialFinalAggregate_| SAME TEXT AS ABOVE_|
 | physical_plan after OptimizeAggregateOrder_| SAME TEXT AS ABOVE_|
@@ -478,6 +665,7 @@ TQL EXPLAIN VERBOSE (0, 10, '5s') test_nano;
 | physical_plan after TopKFilterBatchSize_| SAME TEXT AS ABOVE_|
 | physical_plan after GlobalTopKOverFilteredScan_| SAME TEXT AS ABOVE_|
 | physical_plan after SliceAggCache_| SAME TEXT AS ABOVE_|
+| physical_plan after DictionaryGroupPhysicalRule_| SAME TEXT AS ABOVE_|
 | physical_plan after RemoveDuplicateRule_| SAME TEXT AS ABOVE_|
 | physical_plan after SeriesFrameOutput_| SAME TEXT AS ABOVE_|
 | physical_plan after SanityCheckPlan_| SAME TEXT AS ABOVE_|

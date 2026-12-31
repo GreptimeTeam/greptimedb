@@ -176,7 +176,7 @@ fn test_standalone_startup_loads_write_cache_and_legacy_keys() {
     .load_options(&strict_options())
     .unwrap();
     let mito = find_mito(&opts.component.region_engine);
-    assert!(mito.enable_write_cache);
+    assert_eq!(mito.enable_write_cache, Some(true));
     assert_eq!(mito.write_cache_size, ReadableSize::gb(20));
     assert_eq!(mito.write_cache_ttl, Some(Duration::from_secs(8 * 3600)));
     let DatanodeWalConfig::Kafka(kafka) = &opts.component.wal else {
@@ -598,10 +598,6 @@ fn test_load_datanode_example_config() {
                     flush_metadata_region_interval: Duration::from_secs(30),
                 }),
             ],
-            query: QueryOptions {
-                memory_pool_size: MemoryLimit::Percentage(50),
-                ..Default::default()
-            },
             logging: LoggingOptions {
                 level: Some("info".to_string()),
                 dir: format!("{}/{}", DEFAULT_DATA_HOME, DEFAULT_LOGGING_DIR),
@@ -670,10 +666,6 @@ fn test_load_frontend_example_config() {
             internal_grpc: Some(GrpcOptions::internal_default()),
             http: HttpOptions {
                 cors_allowed_origins: vec!["https://example.com".to_string()],
-                ..Default::default()
-            },
-            query: QueryOptions {
-                memory_pool_size: MemoryLimit::Percentage(50),
                 ..Default::default()
             },
             ..Default::default()
@@ -778,7 +770,6 @@ fn test_load_flownode_example_config() {
             query: QueryOptions {
                 parallelism: 1,
                 allow_query_fallback: false,
-                memory_pool_size: MemoryLimit::Percentage(50),
                 enable_per_region_metrics: false,
                 ..Default::default()
             },
@@ -857,10 +848,6 @@ fn test_load_standalone_example_config() {
                 ..Default::default()
             },
             grpc: GrpcOptions::default(),
-            query: QueryOptions {
-                memory_pool_size: MemoryLimit::Percentage(50),
-                ..Default::default()
-            },
             ..Default::default()
         },
         ..Default::default()
@@ -1637,4 +1624,56 @@ fn test_load_region_engine_env_patch_with_config_file_lacking_region_engine() {
             "the file engine entry should survive"
         );
     });
+}
+
+#[test]
+fn test_datanode_enable_write_cache_distinguishes_unset_and_explicit_values() {
+    let cases = [
+        (
+            r#"
+            node_id = 1
+            [[region_engine]]
+            [region_engine.mito]
+            write_cache_size = "10GiB"
+            "#,
+            None,
+        ),
+        (
+            r#"
+            node_id = 1
+            [[region_engine]]
+            [region_engine.mito]
+            enable_write_cache = false
+            "#,
+            Some(false),
+        ),
+        (
+            r#"
+            node_id = 1
+            [[region_engine]]
+            [region_engine.mito]
+            enable_write_cache = true
+            "#,
+            Some(true),
+        ),
+    ];
+
+    for (toml_str, expected) in cases {
+        let mut file = create_named_temp_file();
+        file.write_all(toml_str.as_bytes()).unwrap();
+
+        let opts = cmd::datanode::Command::parse_from([
+            "datanode",
+            "start",
+            "--env-prefix",
+            TEST_ENV_PREFIX,
+            "-c",
+            file.path().to_str().unwrap(),
+        ])
+        .load_options(&strict_options())
+        .unwrap();
+
+        let mito = find_mito(&opts.component.region_engine);
+        assert_eq!(mito.enable_write_cache, expected, "toml:\n{toml_str}");
+    }
 }

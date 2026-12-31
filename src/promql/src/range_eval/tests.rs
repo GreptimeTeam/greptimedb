@@ -40,7 +40,7 @@ use rand::{Rng, SeedableRng};
 use super::{
     CounterReset, FieldSamples, FloatWindow, POSITION_COMPARISONS, PendingBatch, RangeEvaluator,
     RangeFunction, RangeModifier, RangeWindow, WindowKernel, accumulate, expired_float_samples,
-    subquery_grid,
+    predict_boundary, subquery_grid,
 };
 use crate::evaluated::EvaluatedChunk;
 use crate::functions::{
@@ -60,6 +60,28 @@ use crate::select::{LabelMatcher, MatchOp, absent, absent_labels};
 
 /// One raw row: source timestamp and a value per field, `None` when missing.
 type Row = (i64, Vec<Option<f64>>);
+
+#[test]
+fn predicted_boundary_is_the_first_timestamp_after_the_bound() {
+    // The scrape at 40 is missing.
+    let timestamps = [10, 20, 30, 50, 60];
+    for from in 0..timestamps.len() {
+        for stride in 0..=timestamps.len() {
+            // Everything before `from` is at or below the bound.
+            let lowest = if from == 0 { 0 } else { timestamps[from - 1] };
+            for bound in lowest..=70 {
+                let expected =
+                    from + timestamps[from..].partition_point(|&timestamp| timestamp <= bound);
+                let hit = expected == from + stride && expected < timestamps.len();
+                assert_eq!(
+                    hit.then_some(expected),
+                    predict_boundary(&timestamps, from, stride, i128::from(bound)),
+                    "from {from}, stride {stride}, bound {bound}"
+                );
+            }
+        }
+    }
+}
 
 #[test]
 fn expiration_probe_matches_full_search() {
@@ -3086,9 +3108,10 @@ fn subquery_series_match_references() {
         let fields = rng.random_range(1..=3);
         let (outer, window) = random_window(&mut rng);
         let step = rng.random_range(1..4_000);
-        let Some(inner) = subquery_grid(outer.spec(), window, step).unwrap() else {
+        let inner = subquery_grid(outer.spec(), window, step).unwrap();
+        if inner.len == 0 {
             continue;
-        };
+        }
         let inner = Arc::new(EvalGrid::try_new(inner).unwrap());
         let schema = Arc::new(SeriesSchema {
             fields: raw_schema(fields).fields,
@@ -3141,16 +3164,16 @@ fn subquery_grid_covers_every_step_multiple_in_the_windows() {
             .step_by(step as usize)
             .filter(|point| *point > lower && point.rem_euclid(step) == 0)
             .collect();
-        let actual = subquery_grid(spec, window, step)
-            .unwrap()
-            .map(|grid| {
-                EvalGrid::try_new(grid)
-                    .unwrap()
-                    .timestamps()
-                    .unwrap()
-                    .to_vec()
-            })
-            .unwrap_or_default();
+        let derived = subquery_grid(spec, window, step).unwrap();
+        let actual = if derived.len == 0 {
+            Vec::new()
+        } else {
+            EvalGrid::try_new(derived)
+                .unwrap()
+                .timestamps()
+                .unwrap()
+                .to_vec()
+        };
         assert_eq!(actual, expected, "seed {seed}");
     }
 }
@@ -5029,5 +5052,87 @@ fn rate_over_gauge_histograms_records_the_flavor_warning() {
             .iter()
             .any(|warning| warning.contains("should be a counter histogram")),
         "rate over gauge histograms recorded no flavor warning: {warnings:?}"
+    );
+}
+
+/// A parent grid of no points names no child point, with or without an `@` anchor, even when the
+/// anchor and offset overflow a non-empty fold offset.
+#[test]
+fn a_subquery_of_an_empty_parent_grid_names_no_child_point() {
+    let extreme_anchor = 9_223_372_036_854_775;
+    let plain = RangeWindow {
+        range_ms: 120_000,
+        offset_ms: 20_000,
+        anchor_ms: None,
+        modifier: None,
+    };
+    let anchored = RangeWindow {
+        range_ms: 120_000,
+        offset_ms: 0,
+        anchor_ms: Some(600_000),
+        modifier: None,
+    };
+    let overflowing_anchor = RangeWindow {
+        range_ms: 60_000,
+        offset_ms: -1,
+        anchor_ms: Some(extreme_anchor),
+        modifier: None,
+    };
+    let overflowing_offset = RangeWindow {
+        range_ms: 60_000,
+        offset_ms: -1,
+        anchor_ms: Some(i64::MIN + 1),
+        modifier: None,
+    };
+    for (start, window) in [
+        (i64::MIN + 1, overflowing_anchor),
+        (extreme_anchor, overflowing_offset),
+    ] {
+        assert!(
+            super::fold_offset(
+                GridSpec::try_new(start, 300_000, 1).expect("a one-point parent grid"),
+                window
+            )
+            .is_err(),
+            "the fixture does not overflow a non-empty fold offset"
+        );
+    }
+    // The child grid carries the parent's start and names no point, with or without an anchor.
+    for (start, window, what) in [
+        (900_000, plain, "a window of an empty parent grid"),
+        (900_000, anchored, "an `@` anchor"),
+        (
+            i64::MIN + 1,
+            overflowing_anchor,
+            "an `@` anchor whose fold offset overflows",
+        ),
+        (
+            extreme_anchor,
+            overflowing_offset,
+            "an `@` anchor far below the parent",
+        ),
+    ] {
+        let outer = GridSpec::try_new(start, 5_000, 0).expect("a zero-length parent grid");
+        let derived = subquery_grid(outer, window, 300_000).unwrap();
+        assert_eq!(derived.len, 0, "{what} produced a child point");
+        assert_eq!(
+            (derived.start_ms, derived.step_ms),
+            (start, 300_000),
+            "{what} moved the empty child grid off the parent's start"
+        );
+    }
+
+    // The control: the same step over a parent holding one point does name a point.
+    let parent = GridSpec::try_new(900_000, 5_000, 1).expect("a one-point parent grid");
+    let plain_on_point = RangeWindow {
+        range_ms: 60_000,
+        offset_ms: 0,
+        anchor_ms: None,
+        modifier: None,
+    };
+    let child = subquery_grid(parent, plain_on_point, 300_000).unwrap();
+    assert_eq!(
+        (child.start_ms, child.step_ms, child.len),
+        (900_000, 300_000, 1)
     );
 }

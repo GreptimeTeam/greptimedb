@@ -213,7 +213,9 @@ pub async fn stream_to_csv(
         concurrency,
         format.compression_type,
         |buffer| {
-            let mut builder = WriterBuilder::new();
+            let mut builder = WriterBuilder::new()
+                .with_header(format.has_header)
+                .with_delimiter(format.delimiter);
             if let Some(timestamp_format) = &format.timestamp_format {
                 builder = builder.with_timestamp_format(timestamp_format.to_owned())
             }
@@ -747,6 +749,54 @@ mod tests {
 | 9  | Ivy     | 90.6  |
 +----+---------+-------+"#;
             assert_eq!(expected, pretty_print);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_stream_to_csv_delimiter_and_header() {
+        let schema = Arc::new(Schema::new(vec![
+            ColumnSchema::new("id", ConcreteDataType::uint32_datatype(), false),
+            ColumnSchema::new("name", ConcreteDataType::string_datatype(), false),
+        ]));
+        let batches = [(1, "a;b"), (2, "c,d")]
+            .into_iter()
+            .map(|(id, name)| {
+                let columns: Vec<VectorRef> = vec![
+                    Arc::new(UInt32Vector::from_slice(vec![id])),
+                    Arc::new(StringVector::from(vec![name])),
+                ];
+                RecordBatch::new(schema.clone(), columns).unwrap()
+            })
+            .collect();
+        let recordbatches = RecordBatches::try_new(schema, batches).unwrap();
+
+        let temp_dir = common_test_util::temp_dir::create_temp_dir("test_stream_to_csv_options");
+        let store = test_store(temp_dir.path().to_str().unwrap());
+        for (delimiter, has_header, expected) in [
+            (b',', true, "id,name\n1,a;b\n2,\"c,d\"\n"),
+            (b',', false, "1,a;b\n2,\"c,d\"\n"),
+            (b';', true, "id;name\n1;\"a;b\"\n2;c,d\n"),
+            (b';', false, "1;\"a;b\"\n2;c,d\n"),
+        ] {
+            let format = CsvFormat {
+                delimiter,
+                has_header,
+                ..CsvFormat::default()
+            };
+            let rows = stream_to_csv(
+                Box::pin(DfRecordBatchStreamAdapter::new(recordbatches.as_stream())),
+                store.clone(),
+                "output.csv",
+                4,
+                1,
+                &format,
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(rows, 2);
+            let content = std::fs::read_to_string(temp_dir.path().join("output.csv")).unwrap();
+            assert_eq!(content, expected, "{format:?}");
         }
     }
 

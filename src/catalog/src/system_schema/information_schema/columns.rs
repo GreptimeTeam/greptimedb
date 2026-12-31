@@ -53,6 +53,7 @@ use crate::system_schema::SystemTable;
 use crate::system_schema::information_schema::{
     COLUMNS, InformationSchemaTableScope, InformationTable,
 };
+use crate::system_schema::utils;
 use crate::system_schema::visibility::{MetadataObject, RowVisibility};
 
 #[derive(Debug)]
@@ -189,7 +190,7 @@ impl SystemTable for InformationSchemaColumns {
                     .make_columns(Some(request))
                     .await
                     .map(|x| x.into_df_record_batch())
-                    .map_err(Into::into)
+                    .map_err(utils::map_stream_error)
             }),
         ));
         Ok(Box::pin(
@@ -486,7 +487,7 @@ impl DfPartitionStream for InformationSchemaColumns {
                     .make_columns(None)
                     .await
                     .map(|x| x.into_df_record_batch())
-                    .map_err(Into::into)
+                    .map_err(utils::map_stream_error)
             }),
         ))
     }

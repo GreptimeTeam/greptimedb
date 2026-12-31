@@ -12,10 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashSet;
-
 use api::v1::ArrowIpc;
-use api::v1::flow::{DirtyWindowRequest, DirtyWindowRequests};
 use api::v1::region::{
     BulkInsertRequest, RegionRequest, RegionRequestHeader, bulk_insert_request, region_request,
 };
@@ -26,7 +23,6 @@ use common_base::AffectedRows;
 use common_error::ext::BoxedError;
 use common_grpc::FlightData;
 use common_grpc::flight::{FlightEncoder, FlightMessage};
-use common_telemetry::error;
 use common_telemetry::tracing_context::TracingContext;
 use futures::future;
 use meter_core::data::MeterRecord;
@@ -39,6 +35,7 @@ use table::metadata::TableInfoRef;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::Result;
+use crate::flow_notification::{self, FlowNotification};
 use crate::insert::Inserter;
 use crate::req_convert::TablePartitioner;
 use crate::req_convert::insert;
@@ -181,27 +178,26 @@ impl Inserter {
         // The filled column is sent along, so the datanode stores the value the row was
         // routed by instead of filling the default itself.
         // TODO(yingwen): Fill impure defaults of the other columns here as well.
-        let (record_batch, raw_flight_data, schema_bytes) =
-            match partitioner.fill_bulk_partition_columns(&record_batch, &table_info)? {
-                Some(batch) => {
-                    let (schema, data_header, data_body) =
-                        common_grpc::flight::record_batch_to_ipc(batch.clone())
-                            .map_err(BoxedError::new)
-                            .context(error::ExternalSnafu)?;
-                    let flight_data = FlightData {
-                        data_header,
-                        data_body,
-                        ..Default::default()
-                    };
-                    (batch, flight_data, schema)
-                }
-                None => (record_batch, raw_flight_data, schema_bytes),
-            };
-        let region_masks = partitioner.bulk_insert_masks(&record_batch)?;
+        let filled = partitioner.fill_bulk_partition_columns(&record_batch, &table_info)?;
+        let logical = filled.as_ref().unwrap_or(&record_batch);
+        let (encoded, region_masks) = partitioner.prepare_bulk(logical)?;
+        self.maybe_update_flow_dirty_window(table_info.clone(), logical.clone());
+        let (record_batch, raw_flight_data, schema_bytes) = match encoded.or(filled) {
+            Some(batch) => {
+                let (schema, data_header, data_body) =
+                    common_grpc::flight::record_batch_to_ipc(batch.clone())
+                        .map_err(BoxedError::new)
+                        .context(error::ExternalSnafu)?;
+                let flight_data = FlightData {
+                    data_header,
+                    data_body,
+                    ..Default::default()
+                };
+                (batch, flight_data, schema)
+            }
+            None => (record_batch, raw_flight_data, schema_bytes),
+        };
         partition_timer.observe_duration();
-
-        // notify flownode to update dirty timestamps if flow is configured.
-        self.maybe_update_flow_dirty_window(table_info.clone(), record_batch.clone());
 
         // fast path: only one region.
         if region_masks.len() == 1 {
@@ -395,19 +391,7 @@ impl Inserter {
         let table_flownode_set_cache = self.table_flownode_set_cache.clone();
         let node_manager = self.node_manager.clone();
         common_runtime::spawn_global(async move {
-            let result = table_flownode_set_cache
-                .get(table_id)
-                .await
-                .context(error::RequestInsertsSnafu);
-            let flownodes = match result {
-                Ok(flownodes) => flownodes.unwrap_or_default(),
-                Err(e) => {
-                    error!(e; "Failed to get flownodes for table id: {}", table_id);
-                    return;
-                }
-            };
-
-            let peers: HashSet<_> = flownodes.values().cloned().collect();
+            let peers = flow_notification::resolve_peers(&table_flownode_set_cache, table_id).await;
             if peers.is_empty() {
                 return;
             }
@@ -423,30 +407,21 @@ impl Inserter {
                     .name,
             )
             .inspect_err(|e| {
-                error!(e; "Failed to extract timestamps from record batch");
+                flow_notification::report_notification_failure(|| {
+                    format!("failed to extract timestamps for table {table_id}: {e}")
+                });
             }) else {
                 return;
             };
 
-            for peer in peers {
+            let notification = FlowNotification {
+                table_id,
+                timestamps: timestamps.into(),
+            };
+            for (peer, requests) in notification.into_peer_requests(peers) {
                 let node_manager = node_manager.clone();
-                let timestamps = timestamps.clone();
                 common_runtime::spawn_global(async move {
-                    if let Err(e) = node_manager
-                        .flownode(&peer)
-                        .await
-                        .handle_mark_window_dirty(DirtyWindowRequests {
-                            requests: vec![DirtyWindowRequest {
-                                table_id,
-                                timestamps,
-                                time_ranges: vec![],
-                            }],
-                        })
-                        .await
-                        .context(error::RequestInsertsSnafu)
-                    {
-                        error!(e; "Failed to mark timestamps as dirty, table: {}", table_id);
-                    }
+                    flow_notification::send_to_peer(&node_manager, &peer, requests).await;
                 });
             }
         });

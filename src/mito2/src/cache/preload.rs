@@ -52,7 +52,7 @@ use crate::metrics::{
     WRITE_CACHE_INFLIGHT_DOWNLOAD,
 };
 use crate::region::version::Version;
-use crate::region::{MitoRegion, MitoRegionRef, RegionLeaderState, RegionRoleState};
+use crate::region::{LeaderState, MitoRegion, MitoRegionRef};
 use crate::sst::file::{FileFormat, FileHandle, FileMeta, RegionFileId};
 use crate::sst::location;
 use crate::worker::WorkerListener;
@@ -667,18 +667,11 @@ fn visible_handle(
 }
 
 fn region_accepts_preload(region: &MitoRegion) -> bool {
-    !region.manifest_ctx.is_stopped()
-        && matches!(
-            region.state(),
-            RegionRoleState::Leader(
-                RegionLeaderState::Writable
-                    | RegionLeaderState::Editing
-                    | RegionLeaderState::Altering
-                    | RegionLeaderState::Staging
-                    | RegionLeaderState::EnteringStaging
-                    | RegionLeaderState::EndingStaging
-            )
-        )
+    !region.state_control().is_stopped()
+        && region
+            .state()
+            .into_leader_state()
+            .is_some_and(LeaderState::can_preload)
 }
 
 async fn execute_preload_job(
@@ -706,7 +699,6 @@ async fn execute_preload_job(
     // Keep only the target file handle alive while downloading. Holding the full Version
     // would pin flushed memtables and unrelated retired SSTs for the whole transfer. Rebuild
     // the target from this handle so an updated Puffin version or Narthex inventory is used.
-    let region_cancel = region.manifest_ctx.stopped.clone();
     let layer = region.access_layer.clone();
     let object_store = layer.object_store().clone();
     let handle = {
@@ -718,6 +710,7 @@ async fn execute_preload_job(
         };
         handle
     };
+    let region_cancel = region.region_ctx.child_token();
     drop(region);
 
     let permit = EditPreloadPermit {
@@ -953,7 +946,7 @@ impl EditPreloadPermit {
         Self {
             bandwidth: None,
             scheduler_cancel: CancellationToken::new(),
-            region_cancel: CancellationToken::new(),
+            region_cancel: CancellationToken::default(),
         }
     }
 
@@ -963,7 +956,7 @@ impl EditPreloadPermit {
         Self {
             bandwidth: ByteBucket::new(bandwidth).map(Arc::new),
             scheduler_cancel: CancellationToken::new(),
-            region_cancel: CancellationToken::new(),
+            region_cancel: CancellationToken::default(),
         }
     }
 }
@@ -1311,14 +1304,7 @@ mod tests {
 
         // Once that index is cached there is nothing left to fetch.
         let (index_key, _) = downloadable_index(&oversized_data_meta).unwrap();
-        cache
-            .put(
-                index_key,
-                IndexValue {
-                    file_size: small_index,
-                },
-            )
-            .await;
+        cache.put(index_key, IndexValue::new(small_index)).await;
         assert_eq!(
             PreloadStatus::Cached,
             preload_status(cache.as_ref(), &oversized_data_meta)
@@ -1339,9 +1325,7 @@ mod tests {
         cache
             .put(
                 IndexKey::new(region_id, small_meta.file_id, FileType::Parquet),
-                IndexValue {
-                    file_size: small_index,
-                },
+                IndexValue::new(small_index),
             )
             .await;
         assert_eq!(
