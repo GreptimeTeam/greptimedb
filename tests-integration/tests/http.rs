@@ -22996,6 +22996,91 @@ pub async fn test_jaeger_search_limit_returns_latest_traces(store_type: StorageT
         assert_eq!(found, expected);
     }
 
+    // Trace A matches at `now - 30s` and has an unrelated later span at `now - 10s`;
+    // Trace B matches at `now - 20s`. Stage 2 must preserve Stage 1 ranking (`B` before `A`).
+    let trace_a = "a0000000000000000000000000000001";
+    let trace_b = "b0000000000000000000000000000002";
+    let rank_req: ExportTraceServiceRequest = serde_json::from_value(json!({
+        "resourceSpans": [{
+            "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "svc_rank"}}]},
+            "scopeSpans": [{
+                "scope": {"name": "s"},
+                "spans": [
+                    {
+                        "traceId": trace_a,
+                        "spanId": "0000000000000001",
+                        "name": "target",
+                        "kind": 2,
+                        "startTimeUnixNano": (now - 30_000_000_000).to_string(),
+                        "endTimeUnixNano": (now - 30_000_000_000 + 1_000).to_string(),
+                    },
+                    {
+                        "traceId": trace_a,
+                        "spanId": "0000000000000002",
+                        "name": "unrelated_later",
+                        "kind": 2,
+                        "startTimeUnixNano": (now - 10_000_000_000).to_string(),
+                        "endTimeUnixNano": (now - 10_000_000_000 + 1_000).to_string(),
+                    },
+                    {
+                        "traceId": trace_b,
+                        "spanId": "0000000000000003",
+                        "name": "target",
+                        "kind": 2,
+                        "startTimeUnixNano": (now - 20_000_000_000).to_string(),
+                        "endTimeUnixNano": (now - 20_000_000_000 + 1_000).to_string(),
+                    },
+                ],
+            }],
+        }]
+    }))
+    .unwrap();
+    let res = send_req(
+        &client,
+        vec![
+            (
+                HeaderName::from_static("content-type"),
+                HeaderValue::from_static("application/x-protobuf"),
+            ),
+            (
+                HeaderName::from_static("x-greptime-pipeline-name"),
+                HeaderValue::from_static(GREPTIME_INTERNAL_TRACE_PIPELINE_V1_NAME),
+            ),
+        ],
+        "/v1/otlp/v1/traces",
+        rank_req.encode_to_vec(),
+        false,
+    )
+    .await;
+    assert_eq!(StatusCode::OK, res.status());
+
+    for user_agent in ["Jaeger", "Grafana"] {
+        for (limit, expected_order) in [(1, vec![trace_b]), (2, vec![trace_b, trace_a])] {
+            let rank_path = format!(
+                "/v1/jaeger/api/traces?service=svc_rank&operation=target&start={}&end={}&limit={limit}",
+                (now - 60_000_000_000) / 1_000,
+                now / 1_000
+            );
+            let res = client
+                .get(&rank_path)
+                .header("user-agent", user_agent)
+                .send()
+                .await;
+            assert_eq!(StatusCode::OK, res.status());
+            let resp: Value = serde_json::from_str(&res.text().await).unwrap();
+            let found = resp["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|trace| trace["traceID"].as_str().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                found, expected_order,
+                "user_agent={user_agent} limit={limit}"
+            );
+        }
+    }
+
     guard.remove_all().await;
 }
 

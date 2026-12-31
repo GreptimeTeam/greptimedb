@@ -38,7 +38,9 @@ use datafusion::functions::core::expr_fn::coalesce;
 use datafusion::functions_aggregate::expr_fn::max;
 use datafusion::functions_window::expr_fn::row_number;
 use datafusion_expr::select_expr::SelectExpr;
-use datafusion_expr::{Expr, ExprFunctionExt, SortExpr, col, lit, lit_timestamp_nano, wildcard};
+use datafusion_expr::{
+    Case, Expr, ExprFunctionExt, SortExpr, col, lit, lit_timestamp_nano, wildcard,
+};
 use datatypes::data_type::ConcreteDataType;
 use query::QueryEngineRef;
 use serde_json::Value as JsonValue;
@@ -269,15 +271,9 @@ impl JaegerQueryHandler for Instance {
         //   timestamp >= {start_time} AND
         //   timestamp <= {end_time}
         // ```
+        let trace_ids = trace_ids_from_output(output).await?;
         let mut filters = vec![
-            col(TRACE_ID_COLUMN).in_list(
-                trace_ids_from_output(output)
-                    .await?
-                    .iter()
-                    .map(lit)
-                    .collect::<Vec<Expr>>(),
-                false,
-            ),
+            col(TRACE_ID_COLUMN).in_list(trace_ids.iter().map(lit).collect::<Vec<Expr>>(), false),
         ];
 
         if !query_params.fetch_full_trace
@@ -292,15 +288,11 @@ impl JaegerQueryHandler for Instance {
             filters.push(col(TIMESTAMP_COLUMN).lt_eq(lit_timestamp_nano(end_time)));
         }
 
-        let sorts = vec![
-            col(TIMESTAMP_COLUMN).sort(false, false),
-            col(TRACE_ID_COLUMN).sort(true, false),
-        ];
+        let sorts = trace_rank_sorts(&trace_ids);
         match query_params.user_agent {
             TraceUserAgent::Grafana => {
-                // grafana only use trace id and timestamp
-                // clicking the trace id will invoke the query trace api
-                // keep the earliest three spans per trace
+                // Grafana search only needs trace ids and timestamps (clicking a trace id invokes
+                // the trace detail API), so it keeps the earliest three spans per trace.
                 let table_name = ctx
                     .extension(JAEGER_QUERY_TABLE_NAME_KEY)
                     .unwrap_or(TRACE_TABLE_NAME);
@@ -479,7 +471,29 @@ async fn build_trace_dataframe(
     Ok(dataframe)
 }
 
-/// Execute with the caller’s context so distributed scans inherit its session options.
+/// Builds Stage 2 sort expressions that preserve the first-stage trace ranking
+/// and order spans within each trace newest first.
+fn trace_rank_sorts(trace_ids: &[String]) -> Vec<SortExpr> {
+    let mut sorts = Vec::with_capacity(2);
+    if trace_ids.len() > 1 {
+        let when_then_expr = trace_ids
+            .iter()
+            .enumerate()
+            .map(|(rank, trace_id)| (Box::new(lit(trace_id.as_str())), Box::new(lit(rank as u64))))
+            .collect();
+        let rank_expr = Expr::Case(Case::new(
+            Some(Box::new(col(TRACE_ID_COLUMN))),
+            when_then_expr,
+            Some(Box::new(lit(trace_ids.len() as u64))),
+        ));
+        sorts.push(rank_expr.sort(true, false));
+    }
+    sorts.push(col(TIMESTAMP_COLUMN).sort(false, false));
+    sorts
+}
+
+/// Executes `dataframe` under the caller's context so distributed scans inherit
+/// its session options, decoding dictionary columns to values.
 async fn execute_trace_dataframe(
     query_engine: &QueryEngineRef,
     dataframe: DataFrame,
@@ -718,6 +732,92 @@ fn json2_tag_filters(
         .collect()
 }
 
+/// Parses an exact integer from decimal or scientific notation (such as `"200.0"`
+/// or `"2e2"`) without routing through `f64`, rejecting fractional values and
+/// values that cannot fit in 64-bit integer columns.
+fn parse_exact_integer_str(s: &str) -> Option<i128> {
+    if let Ok(value) = s.parse::<i128>() {
+        return Some(value);
+    }
+
+    let (negative, rest) = match s.as_bytes().first() {
+        Some(b'-') => (true, &s[1..]),
+        Some(b'+') => (false, &s[1..]),
+        _ => (false, s),
+    };
+
+    let (mantissa, exp_str) = match rest.find(['e', 'E']) {
+        Some(idx) => (&rest[..idx], Some(&rest[idx + 1..])),
+        None => (rest, None),
+    };
+    if let Some(exp_str) = exp_str {
+        let exp_digits = exp_str.strip_prefix(['+', '-']).unwrap_or(exp_str);
+        if exp_digits.is_empty() || !exp_digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+    }
+
+    let (int_part, frac_part) = match mantissa.split_once('.') {
+        Some((int_part, frac_part)) => (int_part, frac_part),
+        None => (mantissa, ""),
+    };
+    if (int_part.is_empty() && frac_part.is_empty())
+        || !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+
+    let digits = int_part.bytes().chain(frac_part.bytes());
+    let Some(first_nonzero) = digits.clone().position(|b| b != b'0') else {
+        return Some(0);
+    };
+    let trailing_zeros = digits.clone().rev().position(|b| b != b'0')?;
+    let total_digits = int_part.len() + frac_part.len();
+    let sig_len = total_digits - first_nonzero - trailing_zeros;
+
+    let exp = match exp_str {
+        Some(exp_str) => exp_str.parse::<i64>().ok()?,
+        None => 0,
+    };
+    let power = exp
+        .checked_sub(i64::try_from(frac_part.len()).ok()?)?
+        .checked_add(i64::try_from(trailing_zeros).ok()?)?;
+    // Any non-zero significant digit followed by a negative power of ten leaves a fraction.
+    if power < 0 {
+        return None;
+    }
+    // `u64::MAX` has 20 decimal digits; wider values cannot fit in any 64-bit column.
+    if i64::try_from(sig_len).ok()?.checked_add(power)? > 20 {
+        return None;
+    }
+
+    let mut acc = 0i128;
+    for byte in digits.skip(first_nonzero).take(sig_len) {
+        acc = acc * 10 + i128::from(byte - b'0');
+    }
+    let scaled = acc * 10i128.pow(u32::try_from(power).ok()?);
+    Some(if negative { -scaled } else { scaled })
+}
+
+fn json_value_to_i128(value: &JsonValue) -> Option<i128> {
+    const MAX_EXACT_F64_INT: f64 = (1u64 << 53) as f64;
+    match value {
+        JsonValue::Number(n) => n
+            .as_i64()
+            .map(i128::from)
+            .or_else(|| n.as_u64().map(i128::from))
+            .or_else(|| {
+                let f = n.as_f64()?;
+                // Strictly below 2^53 avoids rounded neighbor collisions and i64/u64 max overflow.
+                (f.is_finite() && f.fract() == 0.0 && f.abs() < MAX_EXACT_F64_INT)
+                    .then_some(f as i128)
+            }),
+        JsonValue::String(s) => parse_exact_integer_str(s),
+        _ => None,
+    }
+}
+
 fn build_typed_column_expr(col_name: &str, col_type: &ConcreteDataType, value: &JsonValue) -> Expr {
     // Attribute names may contain dots or quotes and must not be parsed as SQL identifiers.
     let column = Expr::Column(Column::from_name(col_name));
@@ -727,16 +827,7 @@ fn build_typed_column_expr(col_name: &str, col_type: &ConcreteDataType, value: &
         _ => {}
     }
 
-    let signed = || {
-        value
-            .as_i64()
-            .or_else(|| value.as_str()?.parse::<i64>().ok())
-    };
-    let unsigned = || {
-        value
-            .as_u64()
-            .or_else(|| value.as_str()?.parse::<u64>().ok())
-    };
+    let integer = || json_value_to_i128(value);
     let float = || {
         value
             .as_f64()
@@ -744,22 +835,25 @@ fn build_typed_column_expr(col_name: &str, col_type: &ConcreteDataType, value: &
             .filter(|f| f.is_finite())
     };
     let literal = match col_type {
-        ConcreteDataType::String(_) => Some(match value {
-            JsonValue::String(s) => lit(s.clone()),
-            _ => lit(value.to_string()),
-        }),
+        ConcreteDataType::String(_) => match value {
+            JsonValue::String(s) => Some(lit(s.clone())),
+            // Matches `servers_api::otlp::coerce::coerce_non_null_value`, which formats
+            // coerced floats with `f64::to_string()` (for example `1.0` -> `"1"`).
+            JsonValue::Number(n) if n.is_f64() => n.as_f64().map(|f| lit(f.to_string())),
+            _ => Some(lit(value.to_string())),
+        },
         ConcreteDataType::Boolean(_) => value
             .as_bool()
             .or_else(|| value.as_str()?.parse::<bool>().ok())
             .map(lit),
-        ConcreteDataType::Int8(_) => signed().and_then(|n| i8::try_from(n).ok()).map(lit),
-        ConcreteDataType::Int16(_) => signed().and_then(|n| i16::try_from(n).ok()).map(lit),
-        ConcreteDataType::Int32(_) => signed().and_then(|n| i32::try_from(n).ok()).map(lit),
-        ConcreteDataType::Int64(_) => signed().map(lit),
-        ConcreteDataType::UInt8(_) => unsigned().and_then(|n| u8::try_from(n).ok()).map(lit),
-        ConcreteDataType::UInt16(_) => unsigned().and_then(|n| u16::try_from(n).ok()).map(lit),
-        ConcreteDataType::UInt32(_) => unsigned().and_then(|n| u32::try_from(n).ok()).map(lit),
-        ConcreteDataType::UInt64(_) => unsigned().map(lit),
+        ConcreteDataType::Int8(_) => integer().and_then(|n| i8::try_from(n).ok()).map(lit),
+        ConcreteDataType::Int16(_) => integer().and_then(|n| i16::try_from(n).ok()).map(lit),
+        ConcreteDataType::Int32(_) => integer().and_then(|n| i32::try_from(n).ok()).map(lit),
+        ConcreteDataType::Int64(_) => integer().and_then(|n| i64::try_from(n).ok()).map(lit),
+        ConcreteDataType::UInt8(_) => integer().and_then(|n| u8::try_from(n).ok()).map(lit),
+        ConcreteDataType::UInt16(_) => integer().and_then(|n| u16::try_from(n).ok()).map(lit),
+        ConcreteDataType::UInt32(_) => integer().and_then(|n| u32::try_from(n).ok()).map(lit),
+        ConcreteDataType::UInt64(_) => integer().and_then(|n| u64::try_from(n).ok()).map(lit),
         ConcreteDataType::Float32(_) => {
             float().map(|f| f as f32).filter(|f| f.is_finite()).map(lit)
         }
@@ -782,12 +876,14 @@ fn flatten_tag_filters(
             continue;
         }
 
-        let span = col_types.get_key_value(&format!("{SPAN_ATTRIBUTES_COLUMN}.{key}"));
-        let mut resource = col_types.get_key_value(&format!("{RESOURCE_ATTRIBUTES_COLUMN}.{key}"));
-        if resource.is_none() && key == KEY_SERVICE_NAME {
-            resource = col_types.get_key_value(SERVICE_NAME_COLUMN);
+        let span_column = col_types.get_key_value(&format!("{SPAN_ATTRIBUTES_COLUMN}.{key}"));
+        let mut resource_column =
+            col_types.get_key_value(&format!("{RESOURCE_ATTRIBUTES_COLUMN}.{key}"));
+        if resource_column.is_none() && key == KEY_SERVICE_NAME {
+            resource_column = col_types.get_key_value(SERVICE_NAME_COLUMN);
         }
-        filters.push(match (span, resource) {
+        let filter = match (span_column, resource_column) {
+            (None, None) if value.is_null() => continue,
             (None, None) => {
                 warn!("tag key {} not found in table columns", key);
                 lit(false)
@@ -795,16 +891,16 @@ fn flatten_tag_filters(
             (Some((name, ty)), None) | (None, Some((name, ty))) => {
                 build_typed_column_expr(name, ty, &value)
             }
-            (Some((name, ty)), Some((resource_name, resource_ty))) => {
-                let span_pred = build_typed_column_expr(name, ty, &value);
-                let resource_pred = build_typed_column_expr(resource_name, resource_ty, &value);
+            (Some((span_name, span_type)), Some((resource_name, resource_type))) => {
+                let span_pred = build_typed_column_expr(span_name, span_type, &value);
+                let resource_pred = build_typed_column_expr(resource_name, resource_type, &value);
                 // A non-null span attribute shadows the resource even when its type cannot match.
                 if value.is_null() {
                     span_pred.and(resource_pred)
                 } else if resource_pred == lit(false) {
                     span_pred
                 } else {
-                    let fallback = Expr::Column(Column::from_name(name))
+                    let fallback = Expr::Column(Column::from_name(span_name))
                         .is_null()
                         .and(resource_pred);
                     if span_pred == lit(false) {
@@ -814,7 +910,8 @@ fn flatten_tag_filters(
                     }
                 }
             }
-        });
+        };
+        filters.push(filter);
     }
     Ok(filters)
 }
@@ -894,21 +991,21 @@ mod tests {
         .query_engine()
     }
 
-    // Check identity at execute entry, before the engine snapshots query options.
-    struct Observer {
+    // Checks context identity at execute entry, before the engine snapshots query options.
+    struct ContextCheckingQueryEngine {
         inner: QueryEngineRef,
-        expected: QueryContextRef,
+        expected_context: QueryContextRef,
         calls: AtomicUsize,
     }
 
     #[async_trait]
-    impl QueryEngine for Observer {
+    impl QueryEngine for ContextCheckingQueryEngine {
         async fn execute(
             &self,
             plan: LogicalPlan,
             ctx: QueryContextRef,
         ) -> query::error::Result<Output> {
-            assert!(Arc::ptr_eq(&self.expected, &ctx));
+            assert!(Arc::ptr_eq(&self.expected_context, &ctx));
             self.calls.fetch_add(1, Ordering::Relaxed);
             self.inner.execute(plan, ctx).await
         }
@@ -975,17 +1072,17 @@ mod tests {
                 )
                 .build(),
         );
-        let observer = Arc::new(Observer {
+        let context_checking_engine = Arc::new(ContextCheckingQueryEngine {
             inner: engine(),
-            expected: ctx.clone(),
+            expected_context: ctx.clone(),
             calls: AtomicUsize::new(0),
         });
-        let engine: QueryEngineRef = observer.clone();
+        let engine: QueryEngineRef = context_checking_engine.clone();
         let df = create_df_context(&engine).unwrap().read_empty().unwrap();
         execute_trace_dataframe(&engine, df, ctx.clone())
             .await
             .unwrap();
-        assert_eq!(observer.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(context_checking_engine.calls.load(Ordering::Relaxed), 1);
 
         let schema = Schema::new(vec![
             ColumnSchema::new(TRACE_ID_COLUMN, ConcreteDataType::string_datatype(), false),
@@ -1006,16 +1103,13 @@ mod tests {
         )
         .unwrap();
         let table = table::test_util::MemTable::table("custom_traces", batch);
-        let output = find_traces_rank_3(
-            table,
-            &engine,
-            ctx,
-            vec![],
-            vec![col(TIMESTAMP_COLUMN).sort(false, false)],
-        )
-        .await
-        .unwrap();
-        assert_eq!(observer.calls.load(Ordering::Relaxed), 2);
+        assert_eq!(trace_rank_sorts(&[]).len(), 1);
+        assert_eq!(trace_rank_sorts(&["a".to_string()]).len(), 1);
+        let sorts = trace_rank_sorts(&["a".to_string(), "b".to_string()]);
+        let output = find_traces_rank_3(table, &engine, ctx, vec![], sorts)
+            .await
+            .unwrap();
+        assert_eq!(context_checking_engine.calls.load(Ordering::Relaxed), 2);
         let OutputData::Stream(stream) = output.data else {
             panic!("expected stream")
         };
@@ -1024,7 +1118,7 @@ mod tests {
             .iter()
             .flat_map(|b| b.iter_column_as_string(2).flatten())
             .collect::<Vec<_>>();
-        assert_eq!(span_ids, ["b4", "a3", "a2", "a1"]);
+        assert_eq!(span_ids, ["a3", "a2", "a1", "b4"]);
     }
 
     fn tag(key: &str, value: JsonValue) -> HashMap<String, JsonValue> {
@@ -1040,20 +1134,63 @@ mod tests {
                 .unwrap()
                 .remove(0)
         };
-        for s in ["123", "00123", "true"] {
+        for s in ["123", "00123", "1.0", "true"] {
             assert_eq!(
                 filter(ConcreteDataType::string_datatype(), json!(s)),
                 column().eq(lit(s))
             );
         }
+        for (value, expected) in [
+            (json!(1.0), "1"),
+            (json!(1e5), "100000"),
+            (json!(-0.0), "-0"),
+            (json!(2.5), "2.5"),
+        ] {
+            assert_eq!(
+                filter(ConcreteDataType::string_datatype(), value),
+                column().eq(lit(expected))
+            );
+        }
+        for value in [json!("200"), json!(200.0), json!("200.0"), json!("2e2")] {
+            assert_eq!(
+                filter(ConcreteDataType::int64_datatype(), value),
+                column().eq(lit(200i64))
+            );
+        }
         assert_eq!(
-            filter(ConcreteDataType::int64_datatype(), json!("200")),
-            column().eq(lit(200i64))
+            filter(ConcreteDataType::int32_datatype(), json!("2.5e1")),
+            column().eq(lit(25i32))
         );
         assert_eq!(
-            filter(ConcreteDataType::uint64_datatype(), json!(u64::MAX)),
-            column().eq(lit(u64::MAX))
+            filter(ConcreteDataType::int64_datatype(), json!("200e-2")),
+            column().eq(lit(2i64))
         );
+        assert_eq!(
+            filter(
+                ConcreteDataType::int64_datatype(),
+                json!("9007199254740993.0")
+            ),
+            column().eq(lit(9_007_199_254_740_993i64))
+        );
+        assert_eq!(
+            filter(
+                ConcreteDataType::int64_datatype(),
+                json!("-9223372036854775808.0")
+            ),
+            column().eq(lit(i64::MIN))
+        );
+        for value in [json!(u64::MAX), json!("18446744073709551615.0")] {
+            assert_eq!(
+                filter(ConcreteDataType::uint64_datatype(), value),
+                column().eq(lit(u64::MAX))
+            );
+        }
+        for value in [json!(-0.0), json!("-0.0"), json!("-0e5")] {
+            assert_eq!(
+                filter(ConcreteDataType::uint8_datatype(), value),
+                column().eq(lit(0u8))
+            );
+        }
         assert_eq!(
             filter(ConcreteDataType::string_datatype(), json!(u64::MAX)),
             column().eq(lit(u64::MAX.to_string()))
@@ -1065,6 +1202,19 @@ mod tests {
         for (ty, value) in [
             (ConcreteDataType::int64_datatype(), json!(u64::MAX)),
             (ConcreteDataType::int64_datatype(), json!("not_a_number")),
+            (ConcreteDataType::int64_datatype(), json!(200.5)),
+            (ConcreteDataType::int64_datatype(), json!("200.5")),
+            (ConcreteDataType::int64_datatype(), json!("200e-3")),
+            (
+                ConcreteDataType::int64_datatype(),
+                json!((1u64 << 53) as f64),
+            ),
+            (ConcreteDataType::int64_datatype(), json!(i64::MAX as f64)),
+            (ConcreteDataType::int64_datatype(), json!("1e20")),
+            (ConcreteDataType::int64_datatype(), json!("NaN")),
+            (ConcreteDataType::int64_datatype(), json!("inf")),
+            (ConcreteDataType::int64_datatype(), json!(".")),
+            (ConcreteDataType::int64_datatype(), json!("1e")),
             (ConcreteDataType::int8_datatype(), json!(128)),
             (ConcreteDataType::uint8_datatype(), json!(-1)),
             (ConcreteDataType::float32_datatype(), json!("1e40")),
@@ -1076,6 +1226,20 @@ mod tests {
         assert_eq!(
             flatten_tag_filters(tag("missing", json!("x")), &HashMap::new()).unwrap(),
             vec![lit(false)]
+        );
+        assert_eq!(
+            flatten_tag_filters(tag("missing", JsonValue::Null), &HashMap::new()).unwrap(),
+            Vec::<Expr>::new()
+        );
+        let mut mixed = tag("missing", JsonValue::Null);
+        mixed.insert("k".to_string(), json!("v"));
+        assert_eq!(
+            flatten_tag_filters(
+                mixed,
+                &HashMap::from([(name.to_string(), ConcreteDataType::string_datatype())]),
+            )
+            .unwrap(),
+            vec![column().eq(lit("v"))]
         );
     }
 
