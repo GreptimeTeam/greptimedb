@@ -25,6 +25,16 @@ pub(crate) const INDEX_BLOB_TYPE_TANTIVY: &str = "greptime-fulltext-index-v1";
 /// Version 2 splits kana and Hangul runs into bigrams. A new key so that files written
 /// before by nightly builds, whose tokens would drop rows, are scanned instead.
 pub(crate) const INDEX_BLOB_TYPE_NATIVE: &str = "greptime-fulltext-index-native-v2";
+/// Native postings with positions of the tokens of a registered tokenizer
+/// (`common_base::tokenizer`), keyed `<this>-<tokenizer>-<target>`. Versions and
+/// nodes that don't know the tokenizer find no blob and scan.
+pub(crate) const INDEX_BLOB_TYPE_NATIVE_TOKENIZER: &str =
+    "greptime-fulltext-index-native-tokenizer-v1";
+
+/// The blob type of the postings of `tokenizer`, before the target.
+pub(crate) fn native_tokenizer_blob_type(tokenizer: &str) -> String {
+    format!("{INDEX_BLOB_TYPE_NATIVE_TOKENIZER}-{tokenizer}")
+}
 /// Recorded in the manifest's bloom version field for native postings, so that
 /// `ADMIN BUILD_INDEX` rebuilds SSTs whose `tantivy` columns still hold Tantivy
 /// blobs, which record 0. It shares that field with Bloom versions, so native

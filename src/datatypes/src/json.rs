@@ -242,6 +242,12 @@ fn validate_type_hints(type_hints: &[JsonTypeHint]) -> Result<()> {
                 }
                 .fail();
             }
+            if options.tokenizer.is_some() {
+                return InvalidJson2SettingsSnafu {
+                    reason: "JSON2 FULLTEXT index does not support 'tokenizer'",
+                }
+                .fail();
+            }
             FulltextOptions::new(
                 options.enable,
                 options.analyzer.clone(),

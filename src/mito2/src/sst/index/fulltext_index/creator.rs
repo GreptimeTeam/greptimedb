@@ -44,7 +44,9 @@ use crate::read::Batch;
 use crate::sst::index::TYPE_FULLTEXT_INDEX;
 use crate::sst::index::column::extract_json_type_hint_values;
 use crate::sst::index::fulltext_index::native::{NativeIndexBuilder, skips_target};
-use crate::sst::index::fulltext_index::{INDEX_BLOB_TYPE_BLOOM, INDEX_BLOB_TYPE_NATIVE};
+use crate::sst::index::fulltext_index::{
+    INDEX_BLOB_TYPE_BLOOM, INDEX_BLOB_TYPE_NATIVE, native_tokenizer_blob_type,
+};
 use crate::sst::index::intermediate::{
     IntermediateLocation, IntermediateManager, TempFileProvider,
 };
@@ -130,8 +132,28 @@ impl FulltextIndexer {
                 intermediate_manager.clone(),
             ));
 
-            let inner = match options.backend {
-                FulltextBackend::Tantivy => AltFulltextCreator::Native(
+            let inner = match (&options.backend, &options.tokenizer) {
+                (FulltextBackend::Tantivy, Some(name)) => {
+                    // Without the tokenizer the file gets no index for the target;
+                    // a node that has it builds one on compaction or BUILD_INDEX.
+                    let Some(tokenizer) = common_base::tokenizer::tokenizer(name) else {
+                        warn!(
+                            "Tokenizer '{}' is not registered, skip the fulltext index of {:?}",
+                            name, target
+                        );
+                        continue;
+                    };
+                    AltFulltextCreator::Native(
+                        Some(NativeIndexBuilder::with_tokenizer(
+                            tokenizer,
+                            native_budget,
+                            temp_file_provider,
+                        )),
+                        config,
+                        NativeKind::Tokenizer(name.clone()),
+                    )
+                }
+                (FulltextBackend::Tantivy, None) => AltFulltextCreator::Native(
                     Some(NativeIndexBuilder::new(
                         options.case_sensitive,
                         options.positions,
@@ -139,9 +161,13 @@ impl FulltextIndexer {
                         temp_file_provider,
                     )),
                     config,
-                    options.positions,
+                    if options.positions {
+                        NativeKind::Positioned
+                    } else {
+                        NativeKind::Plain
+                    },
                 ),
-                FulltextBackend::Bloom => {
+                (FulltextBackend::Bloom, _) => {
                     let creator = BloomFilterFulltextIndexCreator::new(
                         config,
                         options.granularity as _,
@@ -321,7 +347,12 @@ impl FulltextIndexer {
     pub fn positioned_targets(&self) -> impl Iterator<Item = &IndexTarget> {
         self.creators
             .values()
-            .filter(|c| matches!(c.inner, AltFulltextCreator::Native(_, _, true)))
+            .filter(|c| {
+                matches!(
+                    c.inner,
+                    AltFulltextCreator::Native(_, _, NativeKind::Positioned)
+                )
+            })
             .map(|c| &c.target)
     }
 
@@ -525,13 +556,24 @@ impl SingleCreator {
     }
 }
 
+/// The terms of a native index.
+#[derive(Clone, PartialEq, Eq)]
+enum NativeKind {
+    Plain,
+    /// Records where terms occur in rows.
+    Positioned,
+    /// The tokens of this registered tokenizer, with positions, under their
+    /// own blob key. Not reported as positioned, which describes the
+    /// `matches_term` blob.
+    Tokenizer(String),
+}
+
 /// The index a target writes, chosen by its backend.
 #[allow(clippy::large_enum_variant)]
 enum AltFulltextCreator {
     /// `None` once finished. The config is published as a blob property for
-    /// index metadata listing. The flag tells whether the index records term
-    /// positions.
-    Native(Option<NativeIndexBuilder>, Config, bool),
+    /// index metadata listing.
+    Native(Option<NativeIndexBuilder>, Config, NativeKind),
     /// The target's data did not fit the native index; the file has no index for it.
     Skipped,
     Bloom(BloomFilterFulltextIndexCreator),
@@ -579,7 +621,13 @@ impl AltFulltextCreator {
     ) -> Result<ByteCount> {
         let target_key = target.encode();
         match self {
-            Self::Native(slot, config, _) => {
+            Self::Native(slot, config, kind) => {
+                let blob_type = match kind {
+                    NativeKind::Tokenizer(name) => native_tokenizer_blob_type(name),
+                    NativeKind::Plain | NativeKind::Positioned => {
+                        INDEX_BLOB_TYPE_NATIVE.to_string()
+                    }
+                };
                 let Some(builder) = slot else {
                     return Ok(0);
                 };
@@ -592,7 +640,7 @@ impl AltFulltextCreator {
                 let written = match blob {
                     Some(blob) => puffin_writer
                         .put_blob(
-                            &format!("{INDEX_BLOB_TYPE_NATIVE}-{target_key}"),
+                            &format!("{blob_type}-{target_key}"),
                             blob,
                             // Frames are already compressed.
                             PutOptions { compression: None },

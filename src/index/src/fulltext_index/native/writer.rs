@@ -12,10 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 
 use common_base::term_token::{has_irregular_lowercase, tokenize};
+use common_base::tokenizer::TokenizerRef;
 use fst::MapBuilder;
 use roaring::RoaringBitmap;
 use snafu::{ResultExt, ensure};
@@ -58,6 +60,9 @@ const PAIR_MIN_ROWS: u32 = 1024;
 pub struct NativeIndexWriter {
     /// Index terms as written instead of lowercased.
     case_sensitive: bool,
+    /// Terms are the tokens of this registered tokenizer instead of the
+    /// `matches_term` terms.
+    tokenizer: Option<TokenizerRef>,
     /// Some row has a character whose lowercase changes token boundaries.
     irregular: bool,
     /// Rows pushed so far; the next row's id.
@@ -190,6 +195,7 @@ impl NativeIndexWriter {
     pub fn new(case_sensitive: bool, budget: usize) -> Self {
         Self {
             case_sensitive,
+            tokenizer: None,
             irregular: false,
             rows: 0,
             terms: Terms::Rows(HashMap::new()),
@@ -219,6 +225,16 @@ impl NativeIndexWriter {
         }
     }
 
+    /// A writer with positions of the tokens of `tokenizer`. It indexes no
+    /// pairs, so all of `budget` goes to the terms.
+    pub fn with_tokenizer(tokenizer: TokenizerRef, budget: usize) -> Self {
+        Self {
+            tokenizer: Some(tokenizer),
+            terms: Terms::Positioned(HashMap::new(), Separators::default(), Vec::new()),
+            ..Self::new(false, budget)
+        }
+    }
+
     pub fn memory_usage(&self) -> usize {
         self.charged
             + self.encoded.capacity()
@@ -232,19 +248,28 @@ impl NativeIndexWriter {
     /// budget; the writer must then be discarded, since the row is not indexed.
     pub fn push(&mut self, text: &str) -> Result<()> {
         let lowered;
-        let text = if self.case_sensitive {
-            text
-        } else {
-            self.irregular |= has_irregular_lowercase(text);
-            lowered = text.to_lowercase();
-            &lowered
-        };
-        let mut tokens = tokenize(text);
+        // `raw` are slices of `text` in text order, for the separators, which
+        // the phrases of a tokenizer don't read.
+        let (text, raw, mut tokens): (&str, Option<Vec<&str>>, Vec<Cow<'_, str>>) =
+            if let Some(tokenizer) = &self.tokenizer {
+                (text, None, tokenizer.tokens(text))
+            } else {
+                let text = if self.case_sensitive {
+                    text
+                } else {
+                    self.irregular |= has_irregular_lowercase(text);
+                    lowered = text.to_lowercase();
+                    &lowered
+                };
+                let raw = tokenize(text);
+                let tokens = raw.iter().map(|t| Cow::Borrowed(*t)).collect();
+                (text, Some(raw), tokens)
+            };
         let positioned = matches!(self.terms, Terms::Positioned(..));
         // Positions keep unindexed tokens so the ordinals of the others still
         // count every token of the row.
         if !positioned {
-            tokens.retain(|token| is_indexed_term(token));
+            tokens.retain(|token| is_indexed_term(token.as_ref()));
         }
         let per_token = TERM_RESERVE_BYTES
             + if positioned {
@@ -252,10 +277,10 @@ impl NativeIndexWriter {
             } else {
                 0
             };
-        let reserve = |tokens: &[&str]| {
+        let reserve = |tokens: &[Cow<'_, str>]| {
             tokens
                 .iter()
-                .filter(|t| is_indexed_term(t))
+                .filter(|t| is_indexed_term(t.as_ref()))
                 .map(|t| t.len() + per_token)
                 .sum::<usize>()
         };
@@ -271,11 +296,11 @@ impl NativeIndexWriter {
                     return Err(too_large("too many tokens in a row"));
                 }
                 let mut order: Vec<u32> = (0..tokens.len() as u32)
-                    .filter(|&i| is_indexed_term(tokens[i as usize]))
+                    .filter(|&i| is_indexed_term(tokens[i as usize].as_ref()))
                     .collect();
                 let occurrences = order.len();
-                order.sort_unstable_by_key(|&i| tokens[i as usize]);
-                order.dedup_by_key(|i| tokens[*i as usize]);
+                order.sort_unstable_by_key(|&i| &tokens[i as usize]);
+                order.dedup_by_key(|i| &tokens[*i as usize]);
                 order
                     .iter()
                     .map(|&i| tokens[i as usize].len() + per_token)
@@ -300,7 +325,8 @@ impl NativeIndexWriter {
         let row = self.rows;
         match &mut self.terms {
             Terms::Rows(terms) => {
-                for token in tokens {
+                for token in &tokens {
+                    let token = token.as_ref();
                     if let Some(rows) = terms.get_mut(token) {
                         self.charged += push_row(rows, row);
                     } else {
@@ -311,7 +337,8 @@ impl NativeIndexWriter {
                 }
             }
             Terms::Positioned(terms, separators, row_tokens) => {
-                for (i, &token) in tokens.iter().enumerate() {
+                for (i, token) in tokens.iter().enumerate() {
+                    let token = token.as_ref();
                     if !is_indexed_term(token) {
                         continue;
                     }
@@ -332,7 +359,10 @@ impl NativeIndexWriter {
                             })
                         }
                     };
-                    let separator = separators.after(text, &tokens, i);
+                    let separator = match &raw {
+                        Some(raw) => separators.after(text, raw, i),
+                        None => SEPARATOR_UNKNOWN,
+                    };
                     self.charged += posting.positions.push(row, i as u32, separator);
                 }
                 row_tokens.push(tokens.len() as u32);

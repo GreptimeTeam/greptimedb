@@ -27,6 +27,7 @@ pub mod regex_pattern;
 pub mod secrets;
 pub mod serde;
 pub mod term_token;
+pub mod tokenizer;
 
 pub type AffectedRows = usize;
 

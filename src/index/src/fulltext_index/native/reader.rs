@@ -42,6 +42,23 @@ const MAX_WALK_PER_CANDIDATE: u64 = 64;
 /// blocking thread so they don't hold an async worker.
 const MAX_INLINE_WORK: u64 = 1 << 16;
 
+/// Rows of a phrase from the postings of a registered tokenizer.
+#[derive(Debug, PartialEq)]
+pub enum PhraseRows {
+    /// Exactly the rows that hold the phrase.
+    Exact(RoaringBitmap),
+    /// Rows that hold every token of the phrase, a superset of its rows.
+    Superset(RoaringBitmap),
+}
+
+impl PhraseRows {
+    pub fn into_rows(self) -> RoaringBitmap {
+        match self {
+            PhraseRows::Exact(rows) | PhraseRows::Superset(rows) => rows,
+        }
+    }
+}
+
 /// Looks up terms in a native postings blob.
 pub struct NativeIndexReader<'a, R> {
     /// The blob.
@@ -396,7 +413,14 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
         let mut found = split.found;
         for (segment, rows) in &split.unchecked {
             let matched = self
-                .match_positions(index, &phrase, separators, *segment, rows, &mut budget)
+                .match_positions(
+                    index,
+                    &phrase,
+                    Some(separators),
+                    *segment,
+                    rows,
+                    &mut budget,
+                )
                 .await?;
             let Some(matched) = matched else {
                 return Ok(None);
@@ -404,6 +428,86 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
             found |= matched;
         }
         Ok(Some(found))
+    }
+
+    /// Returns the rows whose terms hold `tokens` at consecutive ordinals, for
+    /// a blob written with a registered tokenizer, which records positions and
+    /// no pairs. Returns `None` if a token isn't found by lookups, so its rows may
+    /// be missing. When checking the positions would take more than scanning
+    /// the candidate rows, returns the rows that hold every token instead.
+    pub async fn token_phrase(&self, tokens: &[&str]) -> Result<Option<PhraseRows>> {
+        // `find` reads no term with NUL, which pair keys hold.
+        if tokens
+            .iter()
+            .any(|token| !is_indexed_term(token) || token.contains('\0'))
+        {
+            return Ok(None);
+        }
+        match tokens {
+            [] => return Ok(Some(PhraseRows::Exact(RoaringBitmap::new()))),
+            [token] => return Ok(Some(PhraseRows::Exact(self.find(token).await?))),
+            _ => {}
+        }
+        let Some(index) = &self.positions else {
+            return Ok(None);
+        };
+        let mut distinct: Vec<&str> = Vec::new();
+        let slots = tokens
+            .iter()
+            .map(|token| match distinct.iter().position(|d| d == token) {
+                Some(slot) => slot,
+                None => {
+                    distinct.push(token);
+                    distinct.len() - 1
+                }
+            })
+            .collect();
+        let phrase = Phrase {
+            words: tokens.to_vec(),
+            gaps: Vec::new(),
+            separators: None,
+            distinct,
+            slots,
+        };
+        let (word_rows, with_all_words) = self.word_rows(&phrase).await?;
+        if with_all_words.is_empty() {
+            return Ok(Some(PhraseRows::Exact(with_all_words)));
+        }
+        let mut unchecked = Vec::new();
+        let mut walk_rows = 0;
+        for segment in 0..self.directories.len() {
+            let mut rows = word_rows[0][segment].clone();
+            for other in &word_rows[1..] {
+                rows &= &other[segment];
+            }
+            if rows.is_empty() {
+                continue;
+            }
+            walk_rows += word_rows
+                .iter()
+                .map(|rows| rows[segment].len())
+                .sum::<u64>();
+            unchecked.push((segment, rows));
+        }
+        let candidates: u64 = unchecked.iter().map(|(_, rows)| rows.len()).sum();
+        let mut budget = Budget {
+            walk_left: self.max_walk_per_candidate.saturating_mul(candidates),
+            searches_left: 0,
+        };
+        if walk_rows > budget.walk_left {
+            return Ok(Some(PhraseRows::Superset(with_all_words)));
+        }
+        let mut found = RoaringBitmap::new();
+        for (segment, rows) in &unchecked {
+            let Some(matched) = self
+                .match_positions(index, &phrase, None, *segment, rows, &mut budget)
+                .await?
+            else {
+                return Ok(Some(PhraseRows::Superset(with_all_words)));
+            };
+            found |= matched;
+        }
+        Ok(Some(PhraseRows::Exact(found)))
     }
 
     /// Returns the rows of each distinct word of `phrase` in each segment, and
@@ -497,7 +601,7 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
         &self,
         index: &PositionIndex,
         phrase: &Phrase<'_>,
-        separators: &[u32],
+        separators: Option<&[u32]>,
         segment: usize,
         rows: &RoaringBitmap,
         budget: &mut Budget,
@@ -523,14 +627,18 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
                 budget,
             );
         }
-        let (slots, separators, rows) = (phrase.slots.clone(), separators.to_vec(), rows.clone());
+        let (slots, separators, rows) = (
+            phrase.slots.clone(),
+            separators.map(<[u32]>::to_vec),
+            rows.clone(),
+        );
         let mut left = *budget;
         let (matched, left) = tokio::task::spawn_blocking(move || {
             let matched = match_rows(
                 &postings,
                 separator_end,
                 &slots,
-                &separators,
+                separators.as_deref(),
                 &rows,
                 &mut left,
             )?;
@@ -722,7 +830,7 @@ fn match_rows(
     postings: &[SegmentPosting],
     separator_end: u32,
     slots: &[usize],
-    separators: &[u32],
+    separators: Option<&[u32]>,
     rows: &RoaringBitmap,
     budget: &mut Budget,
 ) -> Result<Option<RoaringBitmap>> {
@@ -746,7 +854,7 @@ fn match_rows(
             .map(|cursor| cursor.occurrences.len())
             .sum::<usize>();
         let at = |word: usize| cursors[slots[word]].occurrences.as_slice();
-        match row_matches(at, separators, &mut budget.searches_left) {
+        match row_matches(at, separators, slots.len(), &mut budget.searches_left) {
             Some(true) => {
                 found.insert(row);
             }
@@ -853,13 +961,17 @@ impl<'a> OccurrenceCursor<'a> {
 /// Whether a row with the occurrences `at` of each word of a phrase has the
 /// words at consecutive ordinals, each but the last followed by its separator.
 /// Returns `None` once `searches_left` runs out.
+/// Without `separators`, words only have to be adjacent.
 fn row_matches<'a>(
     at: impl Fn(usize) -> &'a [(u32, u32)],
-    separators: &[u32],
+    separators: Option<&[u32]>,
+    words: usize,
     searches_left: &mut usize,
 ) -> Option<bool> {
     for &(start, separator) in at(0) {
-        if separator == separators[0] && follows(start, &at, separators, searches_left)? {
+        if separators.is_none_or(|separators| separator == separators[0])
+            && follows(start, &at, separators, words, searches_left)?
+        {
             return Some(true);
         }
     }
@@ -872,11 +984,12 @@ fn row_matches<'a>(
 fn follows<'a>(
     start: u32,
     at: impl Fn(usize) -> &'a [(u32, u32)],
-    separators: &[u32],
+    separators: Option<&[u32]>,
+    words: usize,
     searches_left: &mut usize,
 ) -> Option<bool> {
-    let after = separators[1..].iter().map(Some).chain([None]);
-    for (i, separator) in (1u32..).zip(after) {
+    for i in 1..words as u32 {
+        let separator = separators.and_then(|separators| separators.get(i as usize));
         *searches_left = searches_left.checked_sub(1)?;
         let Some(ordinal) = start.checked_add(i) else {
             return Some(false);

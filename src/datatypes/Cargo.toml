@@ -40,6 +40,7 @@ sqlparser.workspace = true
 sqlparser_derive = "0.1"
 
 [dev-dependencies]
+common-base = { workspace = true, features = ["testing"] }
 criterion.workspace = true
 
 [[bench]]

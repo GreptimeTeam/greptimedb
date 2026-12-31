@@ -12,10 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use common_base::range_read::RangeReader;
 use common_base::term_token::tokenize;
+use common_base::tokenizer::Tokenizer;
 use roaring::RoaringBitmap;
 
 use super::*;
@@ -836,4 +839,49 @@ async fn pair_rows<R: RangeReader>(
         rows |= posting.rows;
     }
     rows
+}
+
+/// Splits on whitespace.
+struct Whitespace;
+
+impl Tokenizer for Whitespace {
+    fn tokens<'a>(&self, text: &'a str) -> Vec<Cow<'a, str>> {
+        text.split_whitespace().map(Cow::Borrowed).collect()
+    }
+}
+
+#[tokio::test]
+async fn token_phrase_leaves_nul_tokens_undecided() {
+    let mut writer = NativeIndexWriter::with_tokenizer(Arc::new(Whitespace), MAX_TERM_BUDGET);
+    writer.push("a \0 b").unwrap();
+    let blob = writer.finish().unwrap();
+    let reader = NativeIndexReader::open(&blob, 1).await.unwrap();
+    assert!(reader.token_phrase(&["\0"]).await.unwrap().is_none());
+    assert!(reader.token_phrase(&["a", "\0"]).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn token_phrase_over_walk_budget_returns_rows_with_every_token() {
+    async fn phrase_rows(texts: &[String]) -> PhraseRows {
+        let mut writer = NativeIndexWriter::with_tokenizer(Arc::new(Whitespace), MAX_TERM_BUDGET);
+        for text in texts {
+            writer.push(text).unwrap();
+        }
+        let blob = writer.finish().unwrap();
+        let reader = NativeIndexReader::open(&blob, texts.len()).await.unwrap();
+        reader.token_phrase(&["a", "b"]).await.unwrap().unwrap()
+    }
+
+    let mut texts = vec!["a b".to_string(), "b a".to_string()];
+    assert_eq!(
+        phrase_rows(&texts).await,
+        PhraseRows::Exact(RoaringBitmap::from_iter([0]))
+    );
+    // Frequent tokens around few candidates make the position walk too long.
+    texts.extend((0..300).map(|i| format!("a x{i}")));
+    texts.extend((0..300).map(|i| format!("b y{i}")));
+    assert_eq!(
+        phrase_rows(&texts).await,
+        PhraseRows::Superset(RoaringBitmap::from_iter([0, 1]))
+    );
 }

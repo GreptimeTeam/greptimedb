@@ -1366,12 +1366,14 @@ impl ErrorExt for MetadataError {
 /// Options not allowed to modify:
 /// * analyzer
 /// * case_sensitive
+/// * tokenizer: files indexed before would keep the old one's terms
 fn set_column_fulltext_options(
     column_meta: &mut ColumnMetadata,
     column_name: &str,
     options: &FulltextOptions,
     current_options: Option<FulltextOptions>,
 ) -> Result<()> {
+    let mut options = options.clone();
     if let Some(current_options) = current_options {
         ensure!(
             current_options.analyzer == options.analyzer
@@ -1384,11 +1386,22 @@ fn set_column_fulltext_options(
                 ),
             }
         );
+        // ALTER can't carry a tokenizer, so a request without one keeps it.
+        if options.tokenizer.is_none() {
+            options.tokenizer = current_options.tokenizer.clone();
+        }
+        ensure!(
+            current_options.tokenizer == options.tokenizer,
+            InvalidColumnOptionSnafu {
+                column_name,
+                msg: "Cannot change tokenizer if FULLTEXT index is set before".to_string(),
+            }
+        );
     }
 
     column_meta
         .column_schema
-        .set_fulltext_options(options)
+        .set_fulltext_options(&options)
         .context(SetFulltextOptionsSnafu { column_name })?;
 
     Ok(())

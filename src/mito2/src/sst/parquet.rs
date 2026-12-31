@@ -4134,6 +4134,7 @@ mod tests {
                     backend: FulltextBackend::Bloom,
                     granularity: 1,
                     false_positive_rate_in_10000: 50,
+                    tokenizer: Default::default(),
                 })
                 .unwrap(),
                 semantic_type: SemanticType::Field,
@@ -4153,6 +4154,7 @@ mod tests {
                     backend: FulltextBackend::Tantivy,
                     granularity: 1,
                     false_positive_rate_in_10000: 50,
+                    tokenizer: Default::default(),
                 })
                 .unwrap(),
                 semantic_type: SemanticType::Field,
