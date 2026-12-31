@@ -225,6 +225,13 @@ def audit(root, report, targets, mode, baseline=False, allow_trace_query_failure
                     for qid, query in queries.items():
                         if query['status'] == 'passed':
                             continue
+                        evidence = query.get('evidence', {})
+                        if (query['status'] == 'timeout' and evidence.get('stage') == 'warmup'
+                                and re.fullmatch('[0-9a-f]{64}', evidence.get('raw_attempts_sha256', ''))):
+                            query_failures.append(dict(workload=w['id'], scenario=scenario['id'],
+                                                       participant=result['participant'], query=qid,
+                                                       status=query['status'], reason=query['reason']))
+                            continue
                         if not oracle_exclusion(query):
                             raise ValueError('missing measurement or oracle evidence: ' + qid)
                         exclusions.append(dict(scenario=scenario['id'], participant=result['participant'],

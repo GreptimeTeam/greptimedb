@@ -127,7 +127,7 @@ env:
   GREPTIMEDB_TAG: ${{ inputs.greptimedb_tag }}
   VICTORIAMETRICS_TAG: ${{ inputs.victoriametrics_tag }}
   PROMETHEUS_TAG: ${{ inputs.prometheus_tag }}
-  RUNTIME_IMAGE: ${{ inputs.runtime_image != 'auto' && inputs.runtime_image || 'greptime-registry.cn-hangzhou.cr.aliyuncs.com/tools/o11ybench-runtime:78dea166124f@sha256:72bf1ff1d1f441fceb1aa6f2afd5a276a8ce12f0799206cd8b4b5cd738d18fba' }}
+  RUNTIME_IMAGE: ${{ inputs.runtime_image != 'auto' && inputs.runtime_image || 'greptime-registry.cn-hangzhou.cr.aliyuncs.com/tools/o11ybench-runtime:5a4cd6b9c856@sha256:26c502afa07936c7528667b12ebf3a31b3309d27cbc27bb638c502fbcf301fda' }}
   PROVIDER: ${{ inputs.provider }}
   REQUESTED_INSTANCE_TYPE: ${{ inputs.instance_type }}
   SYSTEM_DISK_GIB: ${{ inputs.system_disk_gib }}

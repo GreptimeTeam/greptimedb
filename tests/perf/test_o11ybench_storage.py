@@ -249,6 +249,12 @@ class StorageTests(unittest.TestCase):
                 with self.subTest(missing=field), self.assertRaisesRegex(ValueError, 'missing measurement'):
                     run()
                 evidence[field] = saved
+            query.update(status='timeout', reason='Query timeout during warmup', evidence={'stage': 'warmup'})
+            with self.assertRaisesRegex(ValueError, 'missing measurement'):
+                run()
+            query['evidence']['raw_attempts_sha256'] = 'c' * 64
+            self.assertEqual(run()['query_failures'][0]['query'], 'Q05')
+            query.update(reason='HTTP 400', evidence=evidence)
             query['status'] = 'unavailable'
             with self.assertRaisesRegex(ValueError, 'missing measurement'):
                 run()
