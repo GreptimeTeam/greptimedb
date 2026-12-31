@@ -91,6 +91,7 @@ use crate::dist_plan::{
 use crate::metrics::{MERGE_SCAN_ERRORS_TOTAL, MERGE_SCAN_POLL_ELAPSED, MERGE_SCAN_REGIONS};
 use crate::options::{
     FlowQueryExtensions, remote_dyn_filter_pushdown_enabled_from_extensions, scan_read_policy,
+    should_collect_region_watermark_from_extensions,
 };
 use crate::promql::planner::native::requires_whole_series_route;
 use crate::query_engine::{DefaultSerializer, QueryEngineState};
@@ -1600,6 +1601,25 @@ impl ExecutionPlan for MergeScanExec {
         )
     }
 
+    fn reset_state(self: Arc<Self>) -> Result<Arc<dyn ExecutionPlan>> {
+        let children = self.children().into_iter().cloned().collect();
+        // Recursive EXPLAIN reads counters from the original plan. Only a Flow
+        // collecting watermarks needs a fresh map so an unpolled scan cannot
+        // inherit a prior execution's proof.
+        let scan = if should_collect_region_watermark_from_extensions(&self.query_ctx.extensions())
+        {
+            let mut fresh = self.as_ref().clone();
+            fresh.sub_stage_metrics = Arc::default();
+            Arc::new(fresh)
+        } else {
+            self
+        };
+        scan.replace_children(
+            children,
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Keep),
+        )
+    }
+
     fn replace_children(
         self: Arc<Self>,
         mut children: Vec<Arc<dyn ExecutionPlan>>,
@@ -2839,6 +2859,7 @@ mod tests {
             build,
         ))));
 
+        let original_metrics = merge_scan.metrics().unwrap();
         let work_table: Arc<dyn ExecutionPlan> =
             Arc::new(WorkTableExec::new("t".to_string(), cte_schema.clone(), None).unwrap());
         let join: Arc<dyn ExecutionPlan> =
@@ -2890,6 +2911,7 @@ mod tests {
 
         let requests = handler.requests.lock().unwrap();
         assert_eq!(3, requests.len(), "one probe request per iteration");
+        assert_eq!(original_metrics.output_rows(), Some(3));
         for (iteration, request) in requests.iter().enumerate().take(2) {
             let expected = vec![iteration as i64 + 1];
             assert_eq!(
