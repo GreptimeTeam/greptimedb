@@ -1,0 +1,126 @@
+-- A predicate always yields one item. Only @@ tests its truth value.
+SELECT parse_json('1') @? '$ > 2' AS has_false,
+       parse_json('1') @@ '$ > 2' AS is_false,
+       parse_json('{}') @? 'strict $.x == 1' AS has_unknown,
+       (parse_json('{}') @@ 'strict $.x == 1') IS NULL AS is_unknown,
+       parse_json('[1,2]') @? '$[*] ? (@ > 2)' AS no_match,
+       parse_json('[1,2]') @@ 'exists($[*] ? (@ > 1))' AS matched;
+
++-----------+----------+-------------+------------+----------+---------+
+| has_false | is_false | has_unknown | is_unknown | no_match | matched |
++-----------+----------+-------------+------------+----------+---------+
+| true      | false    | true        | true       | false    | true    |
++-----------+----------+-------------+------------+----------+---------+
+
+-- Empty, singleton and multi-item sequences, including explicit JSON null.
+SELECT parse_json('[]') @? '$[*]' AS empty_exists,
+       (parse_json('[]') @@ '$[*]') IS NULL AS empty_match,
+       parse_json('[false]') @@ '$[*]' AS singleton,
+       (parse_json('[true,false]') @@ '$[*]') IS NULL AS multiple,
+       (parse_json('[true]') @@ '$[0,0]') IS NULL AS duplicate_items,
+       (parse_json('42') @@ '$') IS NULL AS not_boolean;
+
++--------------+-------------+-----------+----------+-----------------+-------------+
+| empty_exists | empty_match | singleton | multiple | duplicate_items | not_boolean |
++--------------+-------------+-----------+----------+-----------------+-------------+
+| false        | true        | false     | true     | true            | true        |
++--------------+-------------+-----------+----------+-----------------+-------------+
+
+SELECT parse_json('null') @? '$' AS json_null_exists,
+       (parse_json('null') @@ '$') IS NULL AS json_null_match,
+       parse_json('null') @@ '$ == null' AS equals_null,
+       (NULL @? '$') IS NULL AS null_doc_exists,
+       (NULL @@ '$') IS NULL AS null_doc_match,
+       (parse_json('1') @? NULL) IS NULL AS null_path_exists,
+       (parse_json('1') @@ NULL) IS NULL AS null_path_match;
+
++------------------+-----------------+-------------+-----------------+----------------+------------------+-----------------+
+| json_null_exists | json_null_match | equals_null | null_doc_exists | null_doc_match | null_path_exists | null_path_match |
++------------------+-----------------+-------------+-----------------+----------------+------------------+-----------------+
+| true             | true            | true        | true            | true           | true             | true            |
++------------------+-----------------+-------------+-----------------+----------------+------------------+-----------------+
+
+-- Both operators suppress structural, conversion and arithmetic errors.
+SELECT parse_json('{}') @? '$.x' AS lax_missing,
+       (parse_json('{}') @? 'strict $.x') IS NULL AS strict_missing,
+       (parse_json('{}') @@ 'strict $.x') IS NULL AS strict_match,
+       (parse_json('"bad"') @? '$.number()') IS NULL AS conversion,
+       (parse_json('1') @@ '$ / 0') IS NULL AS division,
+       (parse_json('1') @? '$[1/0]') IS NULL AS bad_bound;
+
++-------------+----------------+--------------+------------+----------+-----------+
+| lax_missing | strict_missing | strict_match | conversion | division | bad_bound |
++-------------+----------------+--------------+------------+----------+-----------+
+| false       | true           | true         | true       | true     | true      |
++-------------+----------------+--------------+------------+----------+-----------+
+
+-- Lax probes can stop early. Strict probes report a later error, but @@ can
+-- still use one Boolean completed before the error. Ranges validate as a unit.
+SELECT parse_json('[1,"bad"]') @? '$[*].number()' AS lax_probe,
+       (parse_json('[1,"bad"]') @? 'strict $[*].number()') IS NULL AS strict_probe,
+       parse_json('[1,"bad"]') @@ 'strict $[*].number().boolean()' AS prefix_match,
+       parse_json('[false]') @@ 'strict $[0,1]' AS false_prefix,
+       (parse_json('[false]') @@ 'strict $[0 to 1]') IS NULL AS invalid_range,
+       parse_json('[1,2]') @? 'strict $.**.number()' AS recursive_probe;
+
++-----------+--------------+--------------+--------------+---------------+-----------------+
+| lax_probe | strict_probe | prefix_match | false_prefix | invalid_range | recursive_probe |
++-----------+--------------+--------------+--------------+---------------+-----------------+
+| true      | true         | true         | false        | true          | true            |
++-----------+--------------+--------------+--------------+---------------+-----------------+
+
+-- Binary JSON from another expression is still a JSON operand. Text stays text.
+SELECT json_path_query_first(parse_json('{"a":true}'), '$.a') @@ '$' AS nested_match,
+       json_path_query_array(parse_json('[1,2]'), '$[*]') @? '$[1]' AS nested_exists,
+       'cat!' @@ 'cat' AS term_match, 'category' @@ 'cat' AS no_term,
+       'price $5' @@ '$5' AS dollar_term;
+
++--------------+---------------+------------+---------+-------------+
+| nested_match | nested_exists | term_match | no_term | dollar_term |
++--------------+---------------+------------+---------+-------------+
+| true         | true          | true       | false   | true        |
++--------------+---------------+------------+---------+-------------+
+
+-- Operator results bind before SQL equality and null tests, but after arithmetic.
+SELECT parse_json('{}') @? '$.x' = false AS missing,
+       parse_json('{"x":true}') @@ '$.x' = true AS active,
+       parse_json('{}') @? 'strict $.x' IS NULL AS unknown_exists,
+       parse_json('[]') @@ '$[*]' IS NULL AS unknown_match,
+       NOT parse_json('false') @@ '$' AS negated,
+       'cat!' @@ 'cat' IS TRUE AS text_match;
+
++---------+--------+----------------+---------------+---------+------------+
+| missing | active | unknown_exists | unknown_match | negated | text_match |
++---------+--------+----------------+---------------+---------+------------+
+| true    | true   | true           | true          | true    | true       |
++---------+--------+----------------+---------------+---------+------------+
+
+-- Invalid syntax, unbound variables and invalid operand types remain errors.
+SELECT parse_json('{}') @? '$[';
+
+Error: 3001(EngineExecuteQuery), Execution error: Invalid JSONPath "$[": unterminated subscript
+
+SELECT parse_json('{}') @@ '$[';
+
+Error: 3001(EngineExecuteQuery), Execution error: Invalid JSONPath "$[": unterminated subscript
+
+SELECT parse_json('{}') @? '$missing';
+
+Error: 3001(EngineExecuteQuery), Execution error: Failed to evaluate JSONPath "$missing": undefined JSONPath variable "missing"
+
+SELECT parse_json('{}') @@ '$.x == $missing';
+
+Error: 3001(EngineExecuteQuery), Execution error: Failed to evaluate JSONPath "$.x == $missing": undefined JSONPath variable "missing"
+
+SELECT parse_json('{}') @? 1;
+
+Error: 3000(PlanQuery), Failed to plan SQL: Error during planning: json_path_exists expects a JSON value, a string path, an optional JSON variables object and an optional Boolean silent flag
+
+SELECT parse_json('{}') @@ true;
+
+Error: 3000(PlanQuery), Failed to plan SQL: Error during planning: json_path_match expects a JSON value, a string path, an optional JSON variables object and an optional Boolean silent flag
+
+SELECT '{}' @? '$.x';
+
+Error: 3000(PlanQuery), Failed to plan SQL: Error during planning: json_path_exists expects a JSON value, a string path, an optional JSON variables object and an optional Boolean silent flag
+

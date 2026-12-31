@@ -211,18 +211,38 @@ The evaluator follows each branch through its last step before visiting the next
 
 PostgreSQL tries level zero of `.**` separately from the descendants. In a silent query or predicate, a failed attempt on the starting container still allows the search to visit its children. For example, `strict $.**.number()` on `[1,"bad",2]` cannot convert the array itself, then emits `1` and stops at `"bad"`. An error on a descendant does not skip ahead to the next sibling.
 
+## Tenth milestone: PostgreSQL path operators
+
+Use `@?` to ask whether a path selects any item. Use `@@` to test a predicate or read a single Boolean. Both accept a JSON2 column or binary JSON expression on the left and a string literal or column on the right.
+
+```sql
+SELECT title FROM library
+WHERE j @? '$.books[*] ? (@.price < 10)' AND j @@ '$.available';
+
+SELECT parse_json('1') @? '$ > 2' AS has_item,  -- true: the item is false
+       parse_json('1') @@ '$ > 2' AS matched;   -- false
+```
+
+| Expression | Equivalent SQL/JSON call | Result |
+| --- | --- | --- |
+| `j @? p` | `json_path_exists(j, p, parse_json('{}'), true)` | `true` for any item, including JSON null; `false` for an empty sequence. A suppressed evaluation error gives SQL `NULL`. |
+| `j @@ p` | `json_path_match(j, p, parse_json('{}'), true)` | The single completed Boolean, or SQL `NULL` for any other sequence. |
+
+The [silent evaluation rules](#ninth-milestone-suppress-evaluation-errors) apply, including lax early exit and strict errors after a match. For example, on `[false]`, `strict $[0,1]` gives SQL `NULL` with `@?` but `false` with `@@`. SQL `NULL` operands propagate. Invalid syntax and references to unbound variables still raise errors. Use the functions to supply variables or disable suppression.
+
+`JsonExprPlanner` emits the four-argument calls before type coercion, so views and distributed queries use the same functions as local queries. The two-argument functions keep their legacy JSONB semantics. A **text** left operand still selects GreptimeDB's term matcher: `'cat!' @@ 'cat'` is a text search, not a JSON path. Use `parse_json` for JSON text. Put spaces around the operators to distinguish them from identifiers and `@@` session variables in GreptimeDB's dialect.
+
 ## Follow-up milestones
 
-10. Add `@?` and `@@` with PostgreSQL's operator-specific error suppression.
 11. Add `.keyvalue()` after defining object identity across duplicate selections and generated objects. On `[{"x":1},{"x":1}]`, `$[1,0,1].keyvalue().id` must repeat the first ID in the third position and use a different second ID. PostgreSQL uses storage-specific offsets; content equality alone cannot distinguish identical siblings. Treat timezone-dependent date/time conversions separately from immutable functions.
 
 Address SQL-standard `JSON_EXISTS`, `JSON_VALUE`, `JSON_QUERY` and `JSON_TABLE` separately: they need SQL grammar, `PASSING`, result coercion, wrappers and `ON EMPTY`/`ON ERROR` policies.
 
 ## Verification
 
-Run `RUST_MIN_STACK=8388608 cargo nextest run -p common-function -p query -p datatypes -p mito2` and `cargo sqlness bare -t 'json_path_(query|filter|check|methods|rows|projection|silent)'`. Verify typed and remainder fields before and after flush, SQL nulls, explicit JSON nulls, missing fields, array and object traversal, and strict errors. Keep legacy JSON cases passing. No storage format, protocol or configuration changes are required.
+Run `RUST_MIN_STACK=8388608 cargo nextest run -p common-function -p query -p datatypes -p mito2` and `cargo sqlness bare -t ':(atat|json_path_(query|filter|check|methods|rows|projection|silent|operators|operator_scan|operator_compat))$'`. Verify typed and remainder fields before and after flush, SQL nulls, explicit JSON nulls, missing fields, array and object traversal, and strict errors. Keep legacy JSON cases passing. No storage format, protocol or configuration changes are required.
 
-For a PostgreSQL reference use `jsonb_path_query`, `jsonb_path_query_array`, `jsonb_path_query_first`, `jsonb_path_exists` and `jsonb_path_match` with equivalent `jsonb` documents and variables. Compare JSON values rather than serialized whitespace. Keep SQL `NULL` distinct from JSON `null`, and compare errors separately. For example, this PostgreSQL 18.7 query demonstrates why testing for a match is different from testing for an item:
+Compare the operators directly with PostgreSQL's `doc::jsonb @? p::jsonpath` and `doc::jsonb @@ p::jsonpath`. For a PostgreSQL function reference use `jsonb_path_query`, `jsonb_path_query_array`, `jsonb_path_query_first`, `jsonb_path_exists` and `jsonb_path_match` with equivalent `jsonb` documents and variables. Compare JSON values rather than serialized whitespace. Keep SQL `NULL` distinct from JSON `null`, and compare errors separately. For example, this PostgreSQL 18.7 query demonstrates why testing for a match is different from testing for an item:
 
 ```sql
 SELECT p,

@@ -16,8 +16,8 @@ use std::sync::Arc;
 
 use arrow_schema::Field;
 use arrow_schema::extension::ExtensionType;
-use common_function::scalars::json::JSON_PATH_QUERY;
 use common_function::scalars::json::json_get::{JsonGetWithType, parse_json_get_path};
+use common_function::scalars::json::{JSON_PATH_QUERY, JsonPathCheck};
 use datafusion_common::arrow::datatypes::DataType;
 use datafusion_common::{
     Column, DFSchema, DataFusionError, ExprSchema, Result, ScalarValue, TableReference,
@@ -41,6 +41,7 @@ use sqlparser::ast::BinaryOperator;
 /// Rewrites JSON-aware SQL expressions into DataFusion expressions.
 ///
 /// This planner handles the following cases:
+/// - Lowers JSON `@?` and `@@` to silent SQL/JSON path checks.
 /// - Expands `json_path_query` into one SQL row per matching JSON item.
 /// - Rewrites compound identifiers on JSON extension columns into `json_get` function.
 ///   For example, `select a.b.c` => `select json_get(a, '$.b.c')`.
@@ -68,6 +69,27 @@ impl ExprPlanner for JsonExprPlanner {
             mut left,
             mut right,
         } = expr;
+
+        // Resolve JSON operators before coercion. Leave text @@ to
+        // TranscribeAtatRule, including columns not yet resolved by JOIN USING.
+        match op {
+            BinaryOperator::AtQuestion => {
+                return Ok(PlannerResult::Planned(
+                    JsonPathCheck::Exists.operator(left, right),
+                ));
+            }
+            BinaryOperator::AtAt
+                if left
+                    .get_type(schema)
+                    .as_ref()
+                    .is_ok_and(JsonPathCheck::accepts_document) =>
+            {
+                return Ok(PlannerResult::Planned(
+                    JsonPathCheck::Match.operator(left, right),
+                ));
+            }
+            _ => {}
+        }
 
         if !is_untyped_json_get(&left) && !is_untyped_json_get(&right) {
             return Ok(PlannerResult::Original(RawBinaryExpr { op, left, right }));
@@ -572,6 +594,67 @@ mod tests {
         );
         for name in ["json_path_query_array", "json_path_query_first"] {
             assert!(matches!(plan(name)?, PlannerResult::Original(_)));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_plan_json_path_operators() -> Result<()> {
+        use datafusion_expr::{col, lit};
+
+        let schema = DFSchema::from_unqualified_fields(
+            Fields::from(vec![
+                Field::new("doc", DataType::Struct(Fields::empty()), true)
+                    .with_extension_type(Json2ExtensionType::default()),
+                Field::new("binary_doc", DataType::BinaryView, true),
+                Field::new("lookup_path", DataType::Utf8, true),
+                Field::new("plain", DataType::Struct(Fields::empty()), true),
+            ]),
+            Default::default(),
+        )?;
+        let plan = |left, op| {
+            JsonExprPlanner.plan_binary_op(
+                RawBinaryExpr {
+                    op,
+                    left,
+                    right: col("lookup_path"),
+                },
+                &schema,
+            )
+        };
+        for (op, name) in [
+            (BinaryOperator::AtQuestion, "json_path_exists"),
+            (BinaryOperator::AtAt, "json_path_match"),
+        ] {
+            for left in [col("doc"), col("binary_doc"), lit(ScalarValue::Null)] {
+                let PlannerResult::Planned(expr) = plan(left.clone(), op.clone())? else {
+                    panic!("expected SQL/JSON check");
+                };
+                assert_eq!(expr.get_type(&schema)?, DataType::Boolean);
+                let Expr::ScalarFunction(check) = expr else {
+                    panic!("expected scalar function");
+                };
+                assert_eq!(check.name(), name);
+                let vars = "{}".parse::<jsonb::OwnedJsonb>().unwrap();
+                assert_eq!(
+                    check.args,
+                    vec![left, col("lookup_path"), lit(vars.to_vec()), lit(true)]
+                );
+            }
+            let PlannerResult::Planned(expr) = plan(col("plain"), op)? else {
+                panic!("expected JSON2 validation");
+            };
+            assert!(expr.to_field(&schema).is_err());
+        }
+        for text in [
+            col("lookup_path"),
+            lit("cat!"),
+            json_get_expr(col("doc"), "$.msg"),
+        ] {
+            assert!(matches!(
+                plan(text, BinaryOperator::AtAt)?,
+                PlannerResult::Original(_)
+            ));
         }
         Ok(())
     }

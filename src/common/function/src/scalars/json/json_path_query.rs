@@ -25,7 +25,8 @@ use arrow::compute;
 use arrow_schema::{DataType, Field, FieldRef};
 use datafusion_common::{Result, exec_datafusion_err, plan_err};
 use datafusion_expr::{
-    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, Signature, TypeSignature, Volatility,
+    ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, Signature, TypeSignature,
+    Volatility, lit,
 };
 use datatypes::extension::json::is_json2_extension_type;
 use jsonb::{OwnedJsonb, RawJsonb};
@@ -34,7 +35,10 @@ use snafu::Snafu;
 
 use crate::function::Function;
 use crate::scalars::json::JSON_PATH_QUERY;
+use crate::scalars::json::json_path_exists::JsonPathExistsFunction;
+use crate::scalars::json::json_path_match::JsonPathMatchFunction;
 use crate::scalars::json::json_path_query::item::{Method, Operator};
+use crate::scalars::udf::create_udf;
 
 /// Consumes an ordered SQL/JSON item sequence without converting items to SQL scalars.
 #[derive(Debug, Clone, Copy)]
@@ -135,12 +139,41 @@ impl Function for JsonPathRows {
 /// Passing variables opts in to SQL/JSON. The two-argument calls still
 /// use their original JSONB parser, coercions and error policies.
 #[derive(Clone, Copy)]
-pub(crate) enum JsonPathCheck {
+pub enum JsonPathCheck {
     Exists,
     Match,
 }
 
 impl JsonPathCheck {
+    /// Possible SQL/JSON operands before scan concretization. The return-field
+    /// check also verifies that struct arguments have JSON2 metadata.
+    pub fn accepts_document(t: &DataType) -> bool {
+        matches!(
+            t,
+            DataType::Binary
+                | DataType::LargeBinary
+                | DataType::BinaryView
+                | DataType::Struct(_)
+                | DataType::Null
+        )
+    }
+
+    /// PostgreSQL's `@?` and `@@` supply no variables and always use silent
+    /// evaluation. Emit the registered four-argument calls, not the legacy
+    /// two-argument JSONB overloads, so remote plans use the same semantics.
+    pub fn operator(self, doc: Expr, path: Expr) -> Expr {
+        static EXISTS: LazyLock<ScalarUDF> =
+            LazyLock::new(|| create_udf(Arc::new(JsonPathExistsFunction::default())));
+        static MATCH: LazyLock<ScalarUDF> =
+            LazyLock::new(|| create_udf(Arc::new(JsonPathMatchFunction::default())));
+        let check = match self {
+            Self::Exists => &*EXISTS,
+            Self::Match => &*MATCH,
+        };
+        let vars = jsonb::Value::Object(Default::default()).to_vec();
+        check.call(vec![doc, path, lit(vars), lit(true)])
+    }
+
     /// Preserves all legacy signatures, including their coercion order.
     pub(crate) fn signature(legacy: Signature) -> Signature {
         let mut types = match legacy.type_signature {
@@ -201,21 +234,11 @@ impl JsonPathCheck {
 }
 
 fn validate_types(name: &str, types: &[DataType]) -> Result<()> {
-    let json = |t: &DataType| {
-        matches!(
-            t,
-            DataType::Binary
-                | DataType::LargeBinary
-                | DataType::BinaryView
-                | DataType::Struct(_)
-                | DataType::Null
-        )
-    };
     if let [doc, path, optional @ ..] = types
-        && json(doc)
+        && JsonPathCheck::accepts_document(doc)
         && (path.is_string() || *path == DataType::Null)
         && optional.len() <= 2
-        && optional.first().is_none_or(json)
+        && optional.first().is_none_or(JsonPathCheck::accepts_document)
         && optional
             .get(1)
             .is_none_or(|t| matches!(t, DataType::Boolean | DataType::Null))

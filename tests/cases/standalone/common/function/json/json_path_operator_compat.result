@@ -1,0 +1,85 @@
+-- JSON and JSON2 use the same SQL/JSON operators, but two-argument function
+-- calls retain the old parser. Extracted text still uses full-text matching.
+CREATE TABLE path_compat (
+    ts TIMESTAMP TIME INDEX,
+    old_doc JSON,
+    j JSON2(max_auto_expanded_paths=0, msg STRING),
+    label STRING
+);
+
+Affected Rows: 0
+
+INSERT INTO path_compat VALUES
+    (1, '{"ok":false,"list":[1]}', '{"ok":true,"msg":"cat!"}', 'cat'),
+    (2, '{"ok":true}', '{"ok":false,"msg":"category"}', 'category'),
+    (3, NULL, NULL, 'lion');
+
+Affected Rows: 3
+
+SELECT ts, old_doc @@ '$.ok' AS old_match, old_doc @? '$.list[last]' AS old_exists,
+       j @@ '$.ok' AS new_match, j @? '$.msg' AS new_exists,
+       j.msg @@ 'cat' AS typed_term, json_get(j, '$.msg') @@ 'cat' AS extracted_term
+FROM path_compat ORDER BY ts;
+
++-------------------------+-----------+------------+-----------+------------+------------+----------------+
+| ts                      | old_match | old_exists | new_match | new_exists | typed_term | extracted_term |
++-------------------------+-----------+------------+-----------+------------+------------+----------------+
+| 1970-01-01T00:00:00.001 | false     | true       | true      | true       | true       | true           |
+| 1970-01-01T00:00:00.002 | true      | false      | false     | true       | false      | false          |
+| 1970-01-01T00:00:00.003 |           |            |           |            |            |                |
++-------------------------+-----------+------------+-----------+------------+------------+----------------+
+
+SELECT ts, json_path_match(old_doc, '$[') AS legacy_bad_path,
+       json_path_exists(old_doc, 'list[0]') AS legacy_relative,
+       old_doc @@ 'strict $.ok' AS sql_match FROM path_compat ORDER BY ts;
+
++-------------------------+-----------------+-----------------+-----------+
+| ts                      | legacy_bad_path | legacy_relative | sql_match |
++-------------------------+-----------------+-----------------+-----------+
+| 1970-01-01T00:00:00.001 |                 | true            | false     |
+| 1970-01-01T00:00:00.002 |                 | false           | true      |
+| 1970-01-01T00:00:00.003 |                 |                 |           |
++-------------------------+-----------------+-----------------+-----------+
+
+-- PostgreSQL wire clients can use the native operators directly.
+-- SQLNESS PROTOCOL POSTGRES
+SELECT ts, j @? '$.msg' AS has_msg, j @@ '$.ok' AS active,
+       j @@ 'strict $.missing' IS NULL AS unknown_match
+FROM path_compat ORDER BY ts;
+
++----------------------------+---------+--------+---------------+
+| ts                         | has_msg | active | unknown_match |
++----------------------------+---------+--------+---------------+
+| 1970-01-01 00:00:00.001000 | t       | t      | t             |
+| 1970-01-01 00:00:00.002000 | t       | f      | t             |
+| 1970-01-01 00:00:00.003000 |         |        | t             |
++----------------------------+---------+--------+---------------+
+
+-- SQLNESS PROTOCOL MYSQL
+SELECT ts, j @? '$.msg' AS has_msg, j @@ '$.ok' AS active, label @@ 'cat' AS has_term
+FROM path_compat ORDER BY ts;
+
++-------------------------+---------+--------+----------+
+| ts                      | has_msg | active | has_term |
++-------------------------+---------+--------+----------+
+| 1970-01-01 00:00:00.001 | 1       | 1      | 1        |
+| 1970-01-01 00:00:00.002 | 1       | 0      | 0        |
+| 1970-01-01 00:00:00.003 |         |        | 0        |
++-------------------------+---------+--------+----------+
+
+-- Unqualified USING columns are resolved after expression planning.
+SELECT label, label @@ 'cat' AS has_term FROM path_compat l JOIN path_compat r USING(label)
+ORDER BY label;
+
++----------+----------+
+| label    | has_term |
++----------+----------+
+| cat      | true     |
+| category | false    |
+| lion     | false    |
++----------+----------+
+
+DROP TABLE path_compat;
+
+Affected Rows: 0
+
