@@ -27,10 +27,7 @@ use crate::error::{
     InvalidRequestSnafu, JoinSnafu, RegionStateSnafu, Result, StagingPartitionExprMismatchSnafu,
     UnexpectedSnafu,
 };
-use crate::manifest::action::{
-    RegionEdit, RegionManifest, RegionMetaAction, RegionMetaActionList, RemapStagingBlob,
-};
-use crate::manifest::manager::{ManifestTarget, RegionManifestManager};
+use crate::manifest::action::{RegionEdit, RegionManifest, RemapStagingBlob};
 use crate::region::{LeaderState, MitoRegionRef, RegionAction, RegionState};
 use crate::remap_manifest::split_manifest_prefix;
 use crate::request::{
@@ -189,7 +186,7 @@ async fn import_split_manifest(
 ) -> Result<()> {
     let start = Instant::now();
     let region_id = region.region_id;
-    let path = request.manifest_path;
+    let path = &request.manifest_path;
     let source = request.central_region_id;
     ensure!(
         path.starts_with(&split_manifest_prefix(phase, source)),
@@ -199,68 +196,40 @@ async fn import_split_manifest(
         }
     );
     let ctx = &region.region_ctx;
-    // Returns the manifest to change, or `None` if the region already imported `path`.
-    let check = |manager: &RegionManifestManager| -> Result<_> {
-        let import = region
-            .state_control()
-            .check_split_import(phase, source, &path)?;
-        // Nothing resolves an import whose result is unknown, so a retry must not wait for it.
-        let manifest = manager
-            .committed_manifest_if_certain()
-            .context(InvalidRequestSnafu {
-                region_id,
-                reason: "An earlier import may have been saved",
-            })?;
-        ensure!(
-            manifest.metadata.partition_expr.as_ref() == Some(&request.partition_expr),
-            InvalidRequestSnafu {
-                region_id,
-                reason: format!("Partition expression is not {}", request.partition_expr),
-            }
-        );
-        Ok(import.then_some(manifest))
-    };
-    if check(&*ctx.manifest_manager.read().await)?.is_none() {
+    if !ctx.needs_split_import(phase, &request).await? {
         return Ok(());
     }
-    let bytes = staging_blob_storage(region, region_id).get(&path).await?;
+    let bytes = staging_blob_storage(region, region_id).get(path).await?;
     let staged = common_runtime::spawn_blocking_compact(move || RegionManifest::decode(&bytes))
         .await
         .context(JoinSnafu)??;
     let num_files = staged.files.len();
 
-    let mut manager = ctx.manifest_manager.write().await;
-    // A retry may have run meanwhile.
-    let Some(manifest) = check(&manager)? else {
-        return Ok(());
+    let build_edit = |manifest: &RegionManifest| {
+        ensure!(
+            staged.metadata.region_id == region_id
+                && staged.metadata.partition_expr == manifest.metadata.partition_expr
+                && (staged.sst_format == FormatType::Narthex)
+                    == (manifest.sst_format == FormatType::Narthex),
+            InvalidRequestSnafu {
+                region_id,
+                reason: format!("Split manifest {path} is not for this region"),
+            }
+        );
+        split_import_edit(region, source, manifest, staged)
     };
-    ensure!(
-        staged.metadata.region_id == region_id
-            && staged.metadata.partition_expr == manifest.metadata.partition_expr
-            && (staged.sst_format == FormatType::Narthex)
-                == (manifest.sst_format == FormatType::Narthex),
-        InvalidRequestSnafu {
-            region_id,
-            reason: format!("Split manifest {path} is not for this region"),
-        }
-    );
-    let mut edit = split_import_edit(region, source, &manifest, staged)?;
-    ctx.intern_edit_partition_exprs(&mut edit);
-    let actions = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
-    let pending = ctx
-        .update_locked(&mut manager, actions, ManifestTarget::Committed)
-        .await?;
-    region
-        .version_control
-        .apply_edit(Some(edit), &[], region.file_purger.clone());
-    info!(
-        "Imported split manifest, region: {region_id}, path: {path}, files: {num_files}, elapsed: {:?}",
-        start.elapsed()
-    );
-    region.state_control().record_split_import(phase, path);
-    drop(manager);
-    pending.fire().await;
-    Ok(())
+    let install = |edit| {
+        region
+            .version_control
+            .apply_edit(Some(edit), &[], region.file_purger.clone());
+        info!(
+            "Imported split manifest, region: {region_id}, path: {path}, files: {num_files}, elapsed: {:?}",
+            start.elapsed()
+        );
+    };
+    ctx.manifest_writer()
+        .split_import(phase, &request, build_edit, install)
+        .await
 }
 
 /// Builds the edit that adds the files of `staged`, an export of `source`, to a target that holds

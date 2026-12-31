@@ -448,7 +448,7 @@ async fn test_private_split_orders_overwrites_and_deletes(#[values(false, true)]
         .get_region(right)
         .unwrap()
         .region_ctx
-        .manifest_manager
+        .manifest_lock_for_test()
         .read()
         .await
         .store();
@@ -568,7 +568,8 @@ async fn test_private_split_into_three_targets() {
             let index_source = IndexBuildSource::new(indexed.clone(), schema_version);
             let published = region
                 .region_ctx
-                .update_manifest_for_index(&index_source, updated)
+                .manifest_writer()
+                .index(&index_source, updated)
                 .await
                 .unwrap();
             assert_matches!(published, IndexPublication::Committed { .. });
@@ -703,7 +704,12 @@ async fn test_private_split_rejects_imports() {
     );
 
     let region = engine.get_region(left).unwrap();
-    let store = region.region_ctx.manifest_manager.read().await.store();
+    let store = region
+        .region_ctx
+        .manifest_lock_for_test()
+        .read()
+        .await
+        .store();
     let blobs = store.staging_storage().blob_storage();
     let exported = blobs.get(&base.manifest_path).await.unwrap();
     let exported = RegionManifest::decode(&exported).unwrap();
@@ -825,7 +831,12 @@ async fn test_private_split_then_ordinary_split_keeps_visible_sequences(
     }
     // The staging directory is cleared by the promotion, not when a lease runs out before it.
     let region = engine.get_region(left).unwrap();
-    let store = region.region_ctx.manifest_manager.read().await.store();
+    let store = region
+        .region_ctx
+        .manifest_lock_for_test()
+        .read()
+        .await
+        .store();
     let blobs = store.staging_storage().blob_storage();
     let has_blobs = async || {
         let entries = blobs.object_store().list(blobs.path()).await.unwrap();
