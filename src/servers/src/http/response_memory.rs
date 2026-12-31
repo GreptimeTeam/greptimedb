@@ -23,7 +23,8 @@
 //! query fails while it is still producing batches, before the expensive conversion starts. The
 //! charge is returned once the response is serialized; bodies already serialized and waiting for
 //! a slow client are not covered. Neither are Prometheus remote read, whose result is collected by
-//! the frontend, and the `EXPLAIN ANALYZE` stream.
+//! the frontend, Prometheus exemplar queries, which reserve their batches in the query memory pool,
+//! and the `EXPLAIN ANALYZE` stream.
 //!
 //! The per-request account travels in a task local set by [`response_memory_middleware`]: every
 //! response format has its own collection code, called from many handlers.
