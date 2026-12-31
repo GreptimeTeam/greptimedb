@@ -270,25 +270,25 @@ impl MetricTables {
         }
     }
 
-    fn scoped_tables(&self, ctx: &QueryContextRef) -> Option<&HashMap<String, Option<TableRef>>> {
-        (self.catalog == ctx.current_catalog() && self.schema == ctx.current_schema())
-            .then_some(&self.tables)
+    fn scoped_tables(
+        &self,
+        catalog: &str,
+        schema: &str,
+    ) -> Option<&HashMap<String, Option<TableRef>>> {
+        (self.catalog == catalog && self.schema == schema).then_some(&self.tables)
     }
 }
 
 fn metric_table_names<'a>(
-    ctx: &QueryContextRef,
+    catalog: &str,
+    schema: &str,
     requests: impl IntoIterator<Item = &'a RowInsertRequest>,
 ) -> Vec<TableName> {
     let mut seen = HashSet::new();
-    let mut schema = None;
     requests
         .into_iter()
         .filter(|request| seen.insert(request.table_name.as_str()))
-        .map(|request| {
-            let schema = schema.get_or_insert_with(|| ctx.current_schema());
-            TableName::new(ctx.current_catalog(), schema.as_str(), &request.table_name)
-        })
+        .map(|request| TableName::new(catalog, schema, &request.table_name))
         .collect()
 }
 
@@ -332,7 +332,9 @@ impl Inserter {
         if self.is_metric_batching_disabled(ctx)? {
             return Ok((RowInsertRequests::default(), requests));
         }
-        let prefetched = prefetched.and_then(|snapshot| snapshot.scoped_tables(ctx));
+        let catalog = ctx.current_catalog();
+        let schema = ctx.current_schema();
+        let prefetched = prefetched.and_then(|snapshot| snapshot.scoped_tables(catalog, &schema));
         let mut counts = HashMap::with_capacity(requests.inserts.len());
         for request in &requests.inserts {
             *counts.entry(request.table_name.as_str()).or_insert(0usize) += 1;
@@ -355,7 +357,7 @@ impl Inserter {
                     .then_some(request)
             });
         let fetched = self
-            .lookup_metric_tables(metric_table_names(ctx, missing))
+            .lookup_metric_tables(metric_table_names(catalog, &schema, missing))
             .await?;
         let mut checks = Vec::new();
         for (index, request) in requests.inserts.iter().enumerate() {
@@ -2841,7 +2843,7 @@ impl Inserter {
                 .is_some_and(|rows| !rows.rows.is_empty())
         });
         let observations = self
-            .lookup_metric_tables(metric_table_names(ctx, nonempty))
+            .lookup_metric_tables(metric_table_names(catalog, &schema, nonempty))
             .await?;
         let mut missing = HashMap::new();
         let mut needs_float = false;
@@ -3817,6 +3819,9 @@ pub fn fill_table_options_for_create(
     }
 }
 
+// The logical bulk encoder only supports scalar metric schemas without datatype
+// extensions (for example JSON or vector types). Any time index unit is accepted
+// because batch alignment converts it to the destination table's unit.
 fn is_scalar_metric_request(request: &RowInsertRequest) -> bool {
     request.rows.as_ref().is_none_or(|rows| {
         rows.schema.iter().all(|column| {
@@ -3836,16 +3841,19 @@ fn is_scalar_metric_request(request: &RowInsertRequest) -> bool {
 
 fn can_batch_metric_table(info: &TableInfo, physical_table: &str) -> bool {
     let columns = info.meta.schema.column_schemas();
-    // Physical tags are nullable even when their logical schema is stricter.
-    is_bulk_logical_table(info, physical_table)
-        && columns
+    if !is_bulk_logical_table(info, physical_table)
+        || columns
             .iter()
-            .all(|column| column.default_constraint().is_none())
-        && info
-            .meta
-            .primary_key_indices
-            .iter()
-            .all(|&index| columns[index].is_nullable())
+            .any(|column| column.default_constraint().is_some())
+    {
+        return false;
+    }
+    // Physical metric tags are nullable even when their logical schema is not.
+    // Arrow alignment is stricter than ordinary metric insertion.
+    info.meta
+        .primary_key_indices
+        .iter()
+        .all(|&index| columns[index].is_nullable())
 }
 
 /// Checks the binding required to encode a logical table directly into physical regions.

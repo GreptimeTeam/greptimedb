@@ -640,19 +640,24 @@ mod tests {
         let schema = |i: usize| tables[0].batches[i].batch.schema_ref();
         assert!(Arc::ptr_eq(schema(0), schema(1)));
         assert!(!Arc::ptr_eq(schema(1), schema(2)));
-        let ids = HashMap::from([("host".into(), 1), ("zone".into(), 2), ("rack".into(), 3)]);
-        let partitions = HashSet::from(["host"]);
-        let (actual, _) =
-            transform_logical_batches_to_physical(&tables, &ids, &partitions, TsidHash::Fxhash)
-                .unwrap();
+        let name_to_ids =
+            HashMap::from([("host".into(), 1), ("zone".into(), 2), ("rack".into(), 3)]);
+        let partition_columns = HashSet::from(["host"]);
+        let (actual, _) = transform_logical_batches_to_physical(
+            &tables,
+            &name_to_ids,
+            &partition_columns,
+            TsidHash::Fxhash,
+        )
+        .unwrap();
         let mut expected = Vec::new();
         for table in tables {
             for batch in table.batches {
                 let (tags, indices) = columns_taxonomy(
                     batch.batch.schema_ref(),
                     &table.table_name,
-                    &ids,
-                    &partitions,
+                    &name_to_ids,
+                    &partition_columns,
                 )
                 .unwrap();
                 expected.push(

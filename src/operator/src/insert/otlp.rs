@@ -89,8 +89,10 @@ impl Inserter {
         physical_table: &str,
     ) -> Result<MetricInsertPreflight> {
         let disabled = self.auto_create_disabled_reason(ctx)?;
+        let catalog = ctx.current_catalog();
+        let schema = ctx.current_schema();
         let mut tables = self
-            .lookup_metric_tables(insert::metric_table_names(ctx, batches.iter()))
+            .lookup_metric_tables(insert::metric_table_names(catalog, &schema, batches.iter()))
             .await?;
         let requested = insert::narthex_requested(ctx);
         let mut float_target = None;
@@ -100,8 +102,6 @@ impl Inserter {
         let mut physical_tables = std::collections::HashMap::new();
         let mut backings = Vec::with_capacity(batches.len());
         let mut physical_columns = AHashMap::new();
-        let catalog = ctx.current_catalog();
-        let schema = ctx.current_schema();
         for request in batches.iter() {
             let mut kind = MetricPhysicalSchemaKind::ParquetBoth;
             let mut unit = self.auto_create_physical_table_timestamp_unit;
