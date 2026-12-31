@@ -31,9 +31,13 @@ use catalog::kvbackend::KvBackendCatalogManagerBuilder;
 use common_catalog::consts::MITO2_ENGINE;
 use common_error::ext::{BoxedError, ErrorExt, RetryHint, SubmissionDisposition};
 use common_error::status_code::StatusCode;
-use common_meta::cache::{LayeredCacheRegistry, LayeredCacheRegistryBuilder, TableRouteCacheRef};
-use common_meta::cache_invalidator::CacheInvalidatorRef;
+use common_meta::cache::{
+    LayeredCacheRegistry, LayeredCacheRegistryBuilder, TableRoute, TableRouteCache,
+    TableRouteCacheRef,
+};
+use common_meta::cache_invalidator::CacheInvalidator;
 use common_meta::error::{Error, Result as MetaResult, UnexpectedSnafu};
+use common_meta::instruction::CacheIdent;
 use common_meta::key::TableMetadataManager;
 use common_meta::key::table_route::TableRouteManager;
 use common_meta::kv_backend::KvBackendRef;
@@ -46,8 +50,10 @@ use common_meta::rpc::router::{Region, RegionRoute};
 use common_query::request::QueryRequest;
 use common_recordbatch::SendableRecordBatchStream;
 use datatypes::data_type::ConcreteDataType;
-use datatypes::schema::{ColumnSchema, SchemaBuilder};
-use partition::cache::PartitionInfoCacheRef;
+use datatypes::schema::{ColumnDefaultConstraint, ColumnSchema, Schema, SchemaBuilder};
+use datatypes::value::Value as DatatypesValue;
+use moka::future::Cache;
+use partition::cache::{PartitionInfoCache, PartitionInfoCacheRef};
 use partition::expr::{Operand, PartitionExpr, RestrictedOp};
 use partition::manager::{PartitionRuleManager, PartitionRuleManagerRef};
 use session::write_progress::WriteProgress;
@@ -55,10 +61,11 @@ use store_api::storage::{RegionId, TableId};
 use table::metadata::{TableInfo, TableInfoBuilder, TableInfoRef, TableMetaBuilder};
 
 use crate::error;
-use crate::req_convert::insert::RowToRegion;
+use crate::insert::InstantAndNormalInsertRequests;
+use crate::req_convert::insert::{RowToRegion, fill_reqs_with_impure_default};
 use crate::write_dispatcher::queue::{
     PreparedWriteCall, WriteQueueRuntime, eligible_snapshot, header_bytes, records_fit,
-    retained_bytes,
+    retained_bytes, string_map_bytes, table_metadata_bytes,
 };
 use crate::write_dispatcher::{EntryNotifications, WriteDispatcher, WriteRetryOptions};
 
@@ -78,7 +85,7 @@ struct TestEnv {
     backend: KvBackendRef,
     partition_manager: PartitionRuleManagerRef,
     catalog_manager: CatalogManagerRef,
-    invalidator: CacheInvalidatorRef,
+    registry: Arc<LayeredCacheRegistry>,
     table_infos: AHashMap<TableId, TableInfoRef>,
     partition_versions: HashMap<RegionId, u64>,
 }
@@ -217,7 +224,7 @@ async fn create_env(specs: Vec<TableSpec>) -> TestEnv {
         backend,
         partition_manager,
         catalog_manager,
-        invalidator: registry.clone(),
+        registry,
         table_infos,
         partition_versions,
     }
@@ -243,7 +250,7 @@ impl TestEnv {
                     ..Default::default()
                 },
                 self.catalog_manager.clone(),
-                self.invalidator.clone(),
+                self.registry.clone(),
             )
         }
     }
@@ -425,33 +432,43 @@ async fn test_per_record_limit_precedes_owner_selection() {
     let env = two_regions(1).await;
     let handler = RecordingHandler::new(vec![]);
     let pair = prepare_requests(env.request(&[(TABLE_1, 2, 1), (TABLE_1, 1, 1)]));
-    let snapshot = eligible_snapshot(&env.partition_manager, &pair, &env.table_infos)
-        .await
-        .unwrap()
-        .unwrap();
     let Some(Body::Inserts(inserts)) = &pair[0].0.body else {
         unreachable!()
     };
+    let inserts = &inserts.requests;
+    let snapshot = eligible_snapshot(&env.partition_manager, inserts, &env.table_infos)
+        .await
+        .unwrap()
+        .unwrap();
     let header = header_bytes(None).unwrap();
     // Even a missing header gains a partial-result extension during capture.
     assert!(header > api::region::ACCEPT_PARTIAL_RESULT.len() as u64);
-    let limit = retained_bytes(&inserts.requests[0], header, &snapshot, None).unwrap();
-    let single = prepare_requests(env.request(&[(TABLE_1, 2, 1)]));
+    let limit = retained_bytes(&inserts[0], header, &snapshot, false).unwrap();
     for (max, fits) in [(limit - 1, false), (limit, true), (limit + 1, true)] {
-        assert_eq!(records_fit(&single, &snapshot, None, max), fits);
+        assert_eq!(
+            records_fit(&inserts[..1], None, &snapshot, false, max),
+            fits
+        );
     }
-    assert!(records_fit(&pair, &snapshot, None, limit));
-    assert!(!records_fit(&pair, &snapshot, None, limit - 1));
-    assert!(!records_fit(
-        &pair,
-        &snapshot,
-        Some(&WriteProgress::default()),
-        limit
-    ));
+    assert!(records_fit(inserts, None, &snapshot, false, limit));
+    assert!(!records_fit(inserts, None, &snapshot, false, limit - 1));
+    assert!(!records_fit(inserts, None, &snapshot, true, limit));
+
+    // A larger allocation with unchanged contents must increase the charge.
+    let mut spare = inserts[0].clone();
+    let original_charge = retained_bytes(&spare, header, &snapshot, false).unwrap();
+    let name = &mut spare.rows.as_mut().unwrap().schema[0].column_name;
+    let before = name.capacity();
+    name.reserve(128);
+    let extra = name.capacity() - before;
+    assert_eq!(
+        retained_bytes(&spare, header, &snapshot, false),
+        Some(original_charge + extra as u64)
+    );
     let runtime = Arc::new(WriteQueueRuntime::new(limit));
     let dispatcher = env.dispatcher(handler.clone(), &runtime, 0);
     // Each fits exactly even though the sum exceeds the configured limit.
-    let first_rows = inserts.requests[0].rows.as_ref().unwrap().rows.as_ptr();
+    let first_rows = inserts[0].rows.as_ref().unwrap().rows.as_ptr();
     let PreparedWriteCall::Queue(prepared) = dispatcher
         .prepare_write_call(pair, Some(&env.table_infos), None)
         .await
@@ -495,6 +512,75 @@ async fn test_per_record_limit_precedes_owner_selection() {
         rows
     );
     assert_eq!(handler.call_count(), 0);
+}
+
+#[tokio::test]
+async fn test_unmeasurable_column_options_exclude_the_whole_call() {
+    let env = two_regions(1).await;
+    let handler = RecordingHandler::new(vec![]);
+    let dispatcher = env.dispatcher(
+        handler.clone(),
+        &Arc::new(WriteQueueRuntime::new(u64::MAX)),
+        0,
+    );
+    let mut options = HashMap::new();
+    options.insert("fulltext".to_string(), r#"{"enable":true}"#.to_string());
+    let mut reused = options.clone();
+    reused.clear();
+    reused.extend(options.clone());
+    assert_eq!(options, reused);
+    assert_eq!(options.capacity(), reused.capacity());
+
+    for map in [options, reused] {
+        let mut request = env.request(&[(TABLE_1, 2, 1), (TABLE_1, 1, 1)]);
+        let Some(Body::Inserts(inserts)) = &mut request.body else {
+            unreachable!()
+        };
+        let rows = inserts.requests[1].rows.as_mut().unwrap();
+        rows.schema[0].options.get_or_insert_default().options = map;
+        let original = request.clone();
+        let PreparedWriteCall::Legacy { writes } = dispatcher
+            .prepare_write_call(prepare_requests(request), Some(&env.table_infos), None)
+            .await
+            .unwrap()
+        else {
+            panic!("one unmeasurable sibling must exclude both Regions")
+        };
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].1, original);
+        assert_eq!(handler.call_count(), 0);
+    }
+}
+
+#[test]
+fn test_empty_map_with_retained_storage_is_unmeasurable() {
+    let mut map = HashMap::new();
+    assert_eq!(string_map_bytes(&map), Some(0));
+    map.insert("traceparent".to_string(), "value".to_string());
+    map.clear();
+    assert!(map.is_empty());
+    assert!(map.capacity() > 0);
+    assert_eq!(string_map_bytes(&map), None);
+}
+
+#[test]
+fn test_column_metadata_with_removed_entries_is_unmeasurable() {
+    let mut info = Arc::new(table_info(&TableSpec {
+        table_id: TABLE_1,
+        engine: MITO2_ENGINE,
+        table_version: 5,
+        regions: vec![(1, 1)],
+    }));
+    assert!(table_metadata_bytes(&info).is_some());
+    let mut columns = info.meta.schema.column_schemas().to_vec();
+    let metadata = columns[1].mut_metadata();
+    for i in 0..27 {
+        metadata.insert(i.to_string(), String::new());
+    }
+    metadata.retain(|key, _| key == datatypes::schema::TIME_INDEX_KEY);
+    assert_eq!(&columns, info.meta.schema.column_schemas());
+    Arc::make_mut(&mut info).meta.schema = Arc::new(Schema::new(columns));
+    assert_eq!(table_metadata_bytes(&info), None);
 }
 
 #[tokio::test]
@@ -547,12 +633,41 @@ async fn test_unmeasurable_cost_keeps_legacy_order_and_progress() {
 
 #[tokio::test]
 async fn test_close_during_preparation_releases_progress_before_dispatch() {
-    let env = two_regions(1).await;
+    let mut env = two_regions(1).await;
     let handler = RecordingHandler::new(vec![]);
-    let runtime = Arc::new(WriteQueueRuntime {
-        preparation_barrier: Some(tokio::sync::Barrier::new(2)),
-        ..WriteQueueRuntime::new(1 << 20)
-    });
+    let runtime = Arc::new(WriteQueueRuntime::new(1 << 20));
+    let (_, route) = env
+        .partition_manager
+        .find_physical_table_route_with_id(TABLE_1)
+        .await
+        .unwrap();
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let gate = barrier.clone();
+    let reads = AtomicUsize::new(0);
+    // Bypass route caching so the snapshot, peer resolution and final version
+    // check each load the route. The partition cache is already warm.
+    let routes = TableRouteCache::new(
+        "queue_close_during_route_check".into(),
+        Cache::new(0),
+        Arc::new(move |_| {
+            let last = reads.fetch_add(1, Ordering::Relaxed) == 2;
+            let gate = gate.clone();
+            let route = route.clone();
+            Box::pin(async move {
+                if last {
+                    gate.wait().await;
+                    gate.wait().await;
+                }
+                Ok(Some(Arc::new(TableRoute::Physical(route))))
+            })
+        }),
+        CacheIdent::table_id_key,
+    );
+    env.partition_manager = Arc::new(PartitionRuleManager::new(
+        env.backend.clone(),
+        Arc::new(routes),
+        env.registry.get::<PartitionInfoCacheRef>().unwrap(),
+    ));
     let dispatcher = env.dispatcher(handler.clone(), &runtime, 2);
     let progress = Arc::new(WriteProgress::default());
     let prepare = dispatcher.prepare_write_call(
@@ -560,13 +675,14 @@ async fn test_close_during_preparation_releases_progress_before_dispatch() {
         Some(&env.table_infos),
         Some(progress.clone()),
     );
-    let (result, ()) = tokio::join!(prepare, async {
-        let barrier = runtime.preparation_barrier.as_ref().unwrap();
-        barrier.wait().await;
-        assert!(Arc::strong_count(&progress) > 1);
-        runtime.close();
-        barrier.wait().await;
-    });
+    tokio::pin!(prepare);
+    tokio::select! {
+        _ = &mut prepare => panic!("preparation finished before the final route check"),
+        _ = barrier.wait() => {}
+    }
+    assert!(Arc::strong_count(&progress) > 1);
+    runtime.close();
+    let (result, _) = tokio::join!(prepare, barrier.wait());
     assert!(matches!(
         result,
         Err(error::Error::WriteQueueUnavailable { .. })
@@ -664,7 +780,7 @@ async fn test_routed_ordinals_and_first_error_are_independent_of_peer_grouping()
 }
 
 #[tokio::test]
-async fn test_full_region_order_and_peer_slots_respect_envelope_boundaries() {
+async fn test_full_region_order_and_peer_slots_across_tables() {
     let env = create_env(
         [TABLE_1, TABLE_2]
             .into_iter()
@@ -679,12 +795,7 @@ async fn test_full_region_order_and_peer_slots_respect_envelope_boundaries() {
     .await;
     let handler = RecordingHandler::new(vec![]);
     let dispatcher = WriteDispatcher::new(Arc::new(handler.clone()), env.partition_manager.clone());
-    let batch = || {
-        vec![
-            (env.request(&[(TABLE_2, 1, 2), (TABLE_1, 1, 1)]), vec![]),
-            (env.request(&[(TABLE_1, 1, 3)]), vec![]),
-        ]
-    };
+    let batch = || prepare_requests(env.request(&[(TABLE_2, 1, 2), (TABLE_1, 1, 1)]));
     let legacy = dispatcher
         .prepare_write_call(batch(), Some(&env.table_infos), None)
         .await
@@ -710,10 +821,7 @@ async fn test_full_region_order_and_peer_slots_respect_envelope_boundaries() {
             )
         })
         .collect::<Vec<_>>();
-    assert_eq!(
-        slots,
-        [(0, TABLE_1, 0, 1), (1, TABLE_2, 1, 2), (2, TABLE_1, 0, 3)]
-    );
+    assert_eq!(slots, [(0, TABLE_1, 0, 1), (1, TABLE_2, 1, 2)]);
     assert_eq!(handler.call_count(), 0);
 }
 
@@ -759,13 +867,13 @@ async fn test_mixed_eligibility_selects_legacy_owner_for_whole_call() {
     assert_eq!(handler.call_count(), 0);
 }
 
-async fn update_table_leader(backend: &KvBackendRef, table_id: TableId, new_peer: Peer) {
+async fn update_table_leader(backend: &KvBackendRef, table_id: TableId, new_peer: Option<Peer>) {
     let manager = TableRouteManager::new(backend.clone());
     let storage = manager.table_route_storage();
     let current = storage.get_with_raw_bytes(table_id).await.unwrap().unwrap();
     let mut routes = current.region_routes().unwrap().clone();
     for route in &mut routes {
-        route.leader_peer = Some(new_peer.clone());
+        route.leader_peer = new_peer.clone();
     }
     let updated = current.update(routes).unwrap();
     let (txn, _) = storage
@@ -952,8 +1060,8 @@ async fn test_preparation_rejects_leader_drift_and_releases_cancelled_call() {
     for (leader, reason) in [(1, "route changed"), (99, "prepared attempt")] {
         let (result, ()) = tokio::join!(prepare(), async {
             barrier.wait().await;
-            update_table_leader(&env.backend, TABLE_1, peer(leader)).await;
-            env.invalidator
+            update_table_leader(&env.backend, TABLE_1, Some(peer(leader))).await;
+            env.registry
                 .invalidate(
                     &Default::default(),
                     &[common_meta::instruction::CacheIdent::TableId(TABLE_1)],
@@ -975,6 +1083,162 @@ async fn test_preparation_rejects_leader_drift_and_releases_cancelled_call() {
         _ = barrier.wait() => {}
     }
     assert_eq!(Arc::strong_count(&progress), 1);
+}
+
+#[tokio::test]
+async fn test_preflight_metadata_failure_does_not_fall_back_to_legacy() {
+    let mut env = two_regions(1).await;
+    let handler = RecordingHandler::new(vec![]);
+    let runtime = Arc::new(WriteQueueRuntime::new(1 << 20));
+    let request = env.request(&[(TABLE_1, 1, 1)]);
+
+    // Legacy can still resolve the leader when only the partition lookup fails.
+    let routes = env.registry.get::<TableRouteCacheRef>().unwrap();
+    let partitions = PartitionInfoCache::new(
+        "queue_partition_failure".into(),
+        Cache::new(1),
+        Arc::new(|_| {
+            Box::pin(async {
+                UnexpectedSnafu {
+                    err_msg: "partition lookup failed",
+                }
+                .fail()
+            })
+        }),
+        CacheIdent::table_id_key,
+    );
+    env.partition_manager = Arc::new(PartitionRuleManager::new(
+        env.backend.clone(),
+        routes,
+        Arc::new(partitions),
+    ));
+    let dispatcher = env.dispatcher(handler.clone(), &runtime, 2);
+    dispatcher
+        .resolve_peers(&[RegionId::new(TABLE_1, 1)])
+        .await
+        .unwrap();
+    assert!(matches!(
+        dispatcher
+            .prepare_write_call(
+                prepare_requests(request.clone()),
+                Some(&env.table_infos),
+                None
+            )
+            .await,
+        Err(error::Error::FindTablePartitionRule { .. })
+    ));
+
+    // A missing leader must fail the first lookup, even though Legacy would
+    // also fail if allowed to perform a second lookup.
+    update_table_leader(&env.backend, TABLE_1, None).await;
+    let name = "queue_missing_leader";
+    let routes = Arc::new(common_meta::cache::new_table_route_cache(
+        name.into(),
+        Cache::new(1),
+        env.backend.clone(),
+    ));
+    let partitions = env.registry.get::<PartitionInfoCacheRef>().unwrap();
+    env.registry
+        .invalidate(&Default::default(), &[CacheIdent::TableId(TABLE_1)])
+        .await
+        .unwrap();
+    env.partition_manager = Arc::new(PartitionRuleManager::new(
+        env.backend.clone(),
+        routes,
+        partitions,
+    ));
+    let dispatcher = env.dispatcher(handler.clone(), &runtime, 2);
+    let gets = common_meta::metrics::CACHE_CONTAINER_CACHE_GET.with_label_values(&[name]);
+    let before = gets.get();
+    assert!(matches!(
+        dispatcher
+            .prepare_write_call(prepare_requests(request), Some(&env.table_infos), None)
+            .await,
+        Err(error::Error::FindRegionLeader {
+            source: partition::error::Error::FindLeader { .. },
+            ..
+        })
+    ));
+    assert_eq!(gets.get() - before, 1);
+    assert_eq!(handler.call_count(), 0);
+}
+
+#[tokio::test]
+async fn test_preflight_accounts_for_retained_defaults() {
+    let mut env = two_regions(1).await;
+    let handler = RecordingHandler::new(vec![]);
+    let dispatcher = env.dispatcher(
+        handler.clone(),
+        &Arc::new(WriteQueueRuntime::new(1 << 20)),
+        2,
+    );
+    let baseline = table_metadata_bytes(&env.table_infos[&TABLE_1]).unwrap();
+    for (ty, value, extra) in [
+        (
+            ConcreteDataType::int32_datatype(),
+            DatatypesValue::Null,
+            Some(0),
+        ),
+        (
+            ConcreteDataType::int32_datatype(),
+            DatatypesValue::Int32(0),
+            Some(0),
+        ),
+        (
+            ConcreteDataType::string_datatype(),
+            DatatypesValue::String("value".into()),
+            Some(5),
+        ),
+        (
+            ConcreteDataType::binary_datatype(),
+            DatatypesValue::Binary(vec![1].into()),
+            None,
+        ),
+    ] {
+        let info = Arc::make_mut(env.table_infos.get_mut(&TABLE_1).unwrap());
+        let mut columns = info.meta.schema.column_schemas().to_vec();
+        let mut expr = String::with_capacity(32);
+        expr.push_str("now()");
+        let expr_bytes = expr.capacity() as u64;
+        columns[1] = columns[1]
+            .clone()
+            .with_default_constraint(Some(ColumnDefaultConstraint::Function(expr)))
+            .unwrap();
+        columns[2] = ColumnSchema::new("b", ty, true)
+            .with_default_constraint(Some(ColumnDefaultConstraint::Value(value)))
+            .unwrap();
+        info.meta.schema = Arc::new(Schema::new(columns));
+        assert_eq!(
+            table_metadata_bytes(&env.table_infos[&TABLE_1]),
+            extra.map(|n| baseline + expr_bytes + n)
+        );
+
+        let mut request = env.request(&[(TABLE_1, 1, 1)]);
+        let Some(Body::Inserts(normal_requests)) = request.body.take() else {
+            unreachable!()
+        };
+        let filled = fill_reqs_with_impure_default(
+            &env.table_infos,
+            InstantAndNormalInsertRequests {
+                normal_requests,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let rows = filled.normal_requests.requests[0].rows.as_ref().unwrap();
+        assert_eq!(rows.schema[1].column_name, "ts");
+        assert!(rows.rows[0].values[1].value_data.is_some());
+        request.body = Some(Body::Inserts(filled.normal_requests));
+        let prepared = dispatcher
+            .prepare_write_call(prepare_requests(request), Some(&env.table_infos), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            matches!(prepared, PreparedWriteCall::Queue(_)),
+            extra.is_some()
+        );
+    }
+    assert_eq!(handler.call_count(), 0);
 }
 
 #[tokio::test]

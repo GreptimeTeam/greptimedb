@@ -15,6 +15,7 @@
 //! Whole-call retry ownership for distributed direct inserts.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::mem::size_of;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,7 +37,7 @@ use datatypes::schema::ColumnDefaultConstraint;
 use datatypes::value::Value as DatatypesValue;
 use partition::manager::PartitionRuleManager;
 use session::write_progress::WriteProgress;
-use snafu::ResultExt;
+use snafu::{OptionExt, ResultExt};
 use store_api::metric_engine_consts::{
     MEMTABLE_PARTITION_TREE_PRIMARY_KEY_ENCODING, PRIMARY_KEY_ENCODING,
 };
@@ -91,7 +92,7 @@ struct RegionExpectation {
 }
 
 struct TablePlanSnapshot {
-    info: TableInfoRef,
+    table_version: u64,
     route_version: u64,
     metadata_bytes: u64,
     regions: HashMap<RegionId, RegionExpectation>,
@@ -99,73 +100,63 @@ struct TablePlanSnapshot {
 
 struct QueueCallSnapshot {
     tables: HashMap<TableId, TablePlanSnapshot>,
-    attempt_count: usize,
 }
 
 impl WriteDispatcher {
     /// Selects one retry owner for this insert batch before any Region write RPC.
     pub(crate) async fn prepare_write_call(
         &self,
-        requests: Vec<(RegionRequest, EntryNotifications)>,
+        mut requests: Vec<(RegionRequest, EntryNotifications)>,
         planning: Option<&AHashMap<TableId, TableInfoRef>>,
         progress: Option<Arc<WriteProgress>>,
     ) -> error::Result<PreparedWriteCall> {
         let (Some(runtime), Some(planning)) = (self.queue.as_ref(), planning) else {
             return self.prepare_legacy_write_call(requests).await;
         };
-        if requests.is_empty()
+        // The direct-insert producer sends all normal Regions in one envelope.
+        let [(request, notifications)] = requests.as_mut_slice() else {
+            return self.prepare_legacy_write_call(requests).await;
+        };
+        let Some(Body::Inserts(inserts)) = &mut request.body else {
+            return self.prepare_legacy_write_call(requests).await;
+        };
+        if inserts.requests.is_empty()
+            || !notifications.is_empty()
             || progress
                 .as_deref()
                 .is_some_and(WriteProgress::has_opaque_attachments)
-            || requests
-                .iter()
-                .any(|(_, notifications)| !notifications.is_empty())
         {
             return self.prepare_legacy_write_call(requests).await;
         }
 
         let Some(snapshot) =
-            eligible_snapshot(&self.partition_manager, &requests, planning).await?
+            eligible_snapshot(&self.partition_manager, &inserts.requests, planning).await?
         else {
             return self.prepare_legacy_write_call(requests).await;
         };
-
-        if !records_fit(&requests, &snapshot, progress.as_deref(), runtime.max_bytes) {
+        if !records_fit(
+            &inserts.requests,
+            request.header.as_ref(),
+            &snapshot,
+            progress.is_some(),
+            runtime.max_bytes,
+        ) {
             return self.prepare_legacy_write_call(requests).await;
         }
 
-        // No fallback is possible after capture takes the materialized inserts.
-        // Routing uses hash maps. Stable sorting preserves the order of repeated
-        // requests to one Region without moving rows between requests.
-        let mut ordered = Vec::with_capacity(requests.len());
-        let mut expected = Vec::with_capacity(snapshot.attempt_count);
-        for (mut request, _) in requests {
-            let Some(Body::Inserts(inserts)) = &mut request.body else {
-                return Err(inconsistent_metadata("expected an insert envelope"));
-            };
-            inserts.requests.sort_by_key(|insert| insert.region_id);
-            let mut slots = HashMap::new();
-            for insert in &inserts.requests {
-                let id = RegionId::from_u64(insert.region_id);
-                let region = &snapshot.tables[&id.table_id()].regions[&id];
-                let slot = slots.entry(&region.leader_peer).or_insert(0usize);
-                expected.push((id, *slot, insert.rows.as_ref().map_or(0, |r| r.rows.len())));
-                *slot += 1;
-            }
-            ordered.push(request);
-        }
+        // Only reorder after ruling out Legacy. Preserve repeated requests to one Region.
+        inserts.requests.sort_by_key(|insert| insert.region_id);
 
         #[cfg(test)]
         if let Some(barrier) = &runtime.preparation_barrier {
             barrier.wait().await;
             barrier.wait().await;
         }
-        let tracked = progress.is_some();
         let prepared = self
-            .prepare_first_round(ordered, progress)
+            .prepare_first_round(vec![std::mem::take(request)], progress)
             .await
             .context(RequestRegionSnafu)?;
-        snapshot.validate(&prepared, &expected, tracked)?;
+        snapshot.validate(&prepared)?;
         // Peer resolution exposes the leader but not the route version.
         // A partition change can keep the same leader.
         for (&id, table) in &snapshot.tables {
@@ -228,39 +219,26 @@ fn into_meta_result(
 }
 
 impl QueueCallSnapshot {
-    fn validate(
-        &self,
-        prepared: &PreparedFirstRound,
-        expected: &[(RegionId, usize, usize)],
-        tracked: bool,
-    ) -> error::Result<()> {
-        if prepared.attempts().len() != expected.len() {
-            return Err(inconsistent_metadata("prepared attempt count changed"));
-        }
-        for (index, (attempt, &(id, slot, rows))) in
-            prepared.attempts().iter().zip(expected).enumerate()
-        {
+    fn validate(&self, prepared: &PreparedFirstRound) -> error::Result<()> {
+        for attempt in prepared.attempts() {
             let entry = &attempt.entry;
-            let table = &self.tables[&id.table_id()];
-            let region = &table.regions[&id];
-            if entry.ordinal as usize != index
-                || entry.region_id != id
-                || entry.peer_batch_slot as usize != slot
+            let id = entry.region_id;
+            let table = self.tables.get(&id.table_id()).ok_or_else(|| {
+                inconsistent_metadata(format!("unexpected table for region {id}"))
+            })?;
+            let region = table
+                .regions
+                .get(&id)
+                .ok_or_else(|| inconsistent_metadata(format!("unexpected prepared region {id}")))?;
+            if attempt.request.region_id != id.as_u64()
                 || entry.peer.id != region.leader_peer.id
                 || entry.peer.addr != region.leader_peer.addr
-                || entry.attribution.is_tracked() != tracked
-                || entry
-                    .attribution
-                    .try_row_count()
-                    .context(RequestRegionSnafu)?
-                    != rows
-                || attempt.request.region_id != id.as_u64()
                 || attempt.request.partition_expr_version.map(|v| v.value)
                     != Some(region.partition_expr_version)
             {
                 return Err(inconsistent_metadata(format!(
-                    "prepared attempt {index} does not match region {id} at table version {} and route version {}",
-                    table.info.ident.version, table.route_version
+                    "prepared attempt {} does not match region {id} at table version {} and route version {}",
+                    entry.ordinal, table.table_version, table.route_version
                 )));
             }
         }
@@ -270,110 +248,94 @@ impl QueueCallSnapshot {
 
 async fn eligible_snapshot(
     partition_manager: &PartitionRuleManager,
-    requests: &[(RegionRequest, EntryNotifications)],
+    inserts: &[RegionInsertRequest],
     planning: &AHashMap<TableId, TableInfoRef>,
 ) -> error::Result<Option<QueueCallSnapshot>> {
-    let mut region_requests = HashMap::<TableId, HashMap<RegionId, u64>>::new();
-    let mut attempt_count = 0usize;
-    for (request, _) in requests {
-        let Some(Body::Inserts(inserts)) = &request.body else {
+    // Check the planned inputs for the whole call before resolving any leaders.
+    let mut region_requests = HashMap::new();
+    for insert in inserts {
+        let Some(version) = insert.partition_expr_version.map(|v| v.value) else {
             return Ok(None);
         };
-        if inserts.requests.is_empty() {
-            return Ok(None);
-        }
-        for insert in &inserts.requests {
-            let region_id = RegionId::from_u64(insert.region_id);
-            let table_id = region_id.table_id();
-            let Some(info) = planning.get(&table_id) else {
-                return Err(inconsistent_metadata(format!(
-                    "missing planning metadata for table {table_id}"
-                )));
-            };
-            if info.ident.table_id != table_id {
-                return Ok(None);
+        let region_id = RegionId::from_u64(insert.region_id);
+        let table_id = region_id.table_id();
+        let (_, _, regions) = match region_requests.entry(table_id) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let info = planning.get(&table_id).ok_or_else(|| {
+                    inconsistent_metadata(format!("missing planning metadata for table {table_id}"))
+                })?;
+                if info.ident.table_id != table_id {
+                    return Err(inconsistent_metadata(format!(
+                        "planning identity changed for table {table_id}"
+                    )));
+                }
+                if !eligible_table(info) || !eligible_schema(info) {
+                    return Ok(None);
+                }
+                let Some(bytes) = table_metadata_bytes(info) else {
+                    return Ok(None);
+                };
+                entry.insert((info, bytes, HashMap::new()))
             }
-            let Some(version) = insert
-                .partition_expr_version
-                .as_ref()
-                .map(|version| version.value)
-            else {
-                return Ok(None);
-            };
-            if let Some(existing) = region_requests
-                .entry(table_id)
-                .or_default()
-                .insert(region_id, version)
-                && existing != version
-            {
-                return Ok(None);
-            }
-            attempt_count = attempt_count
-                .checked_add(1)
-                .ok_or_else(|| inconsistent_metadata("attempt count overflow"))?;
+        };
+        if let Some(existing) = regions.insert(region_id, version)
+            && existing != version
+        {
+            return Err(inconsistent_metadata(format!(
+                "conflicting partition versions for region {region_id}"
+            )));
         }
-    }
-    if attempt_count == 0 {
-        return Ok(None);
     }
 
     let mut tables = HashMap::with_capacity(region_requests.len());
-    for (table_id, regions) in region_requests {
-        let Some(info) = planning.get(&table_id).cloned() else {
-            return Err(inconsistent_metadata(format!(
-                "missing planning metadata for table {table_id}"
-            )));
-        };
-        if !eligible_table(&info) || !eligible_schema(&info) {
-            return Ok(None);
-        }
-        let Some(metadata_bytes) = table_metadata_bytes(&info) else {
-            return Ok(None);
-        };
-        let Ok((physical_id, route)) = partition_manager
+    for (table_id, (info, metadata_bytes, regions)) in region_requests {
+        let (physical_id, route) = partition_manager
             .find_physical_table_route_with_id(table_id)
             .await
-        else {
+            .context(error::FindRegionLeaderSnafu)?;
+        if physical_id != table_id {
             return Ok(None);
-        };
-        let Ok(partition_info) = partition_manager
+        }
+        let partition_info = partition_manager
             .find_physical_partition_info(table_id)
             .await
-        else {
-            return Ok(None);
-        };
-        if physical_id != table_id || partition_info.route_version != route.version() {
-            return Ok(None);
+            .with_context(|_| error::FindTablePartitionRuleSnafu {
+                table_name: info.name.clone(),
+            })?;
+        if partition_info.route_version != route.version() {
+            return Err(inconsistent_metadata(format!(
+                "route changed for table {table_id}"
+            )));
         }
         let mut expectations = HashMap::with_capacity(regions.len());
         for (region_id, version) in regions {
-            let number = region_id.region_number();
-            let Some(partition) = partition_info
+            let partition = partition_info
                 .partitions
                 .iter()
-                .find(|partition| partition.id.region_number() == number)
-            else {
-                return Ok(None);
-            };
-            if partition.id.table_id() != physical_id
-                || partition.partition_expr.is_none()
+                .find(|partition| partition.id == region_id)
+                .ok_or_else(|| {
+                    inconsistent_metadata(format!(
+                        "missing writable partition for region {region_id}"
+                    ))
+                })?;
+            if partition.partition_expr.is_none()
                 || partition.partition_expr_version != Some(version)
             {
-                return Ok(None);
+                return Err(inconsistent_metadata(format!(
+                    "partition changed for region {region_id}"
+                )));
             }
-            let Some(route_region) = route
+            let leader_peer = route
                 .region_routes
                 .iter()
-                .find(|route_region| route_region.region.id.region_number() == number)
-            else {
-                return Ok(None);
-            };
-            if route_region.region.id.table_id() != physical_id {
-                return Ok(None);
-            }
-            let Some(leader_peer) = route_region.leader_peer.clone() else {
-                return Ok(None);
-            };
+                .find(|r| r.region.id == region_id)
+                .and_then(|r| r.leader_peer.clone())
+                .context(partition::error::FindLeaderSnafu {
+                    table_id,
+                    region_id,
+                })
+                .context(error::FindRegionLeaderSnafu)?;
             expectations.insert(
                 region_id,
                 RegionExpectation {
@@ -385,24 +347,18 @@ async fn eligible_snapshot(
         tables.insert(
             table_id,
             TablePlanSnapshot {
-                info,
+                table_version: info.ident.version,
                 route_version: route.version(),
                 metadata_bytes,
                 regions: expectations,
             },
         );
     }
-    Ok(Some(QueueCallSnapshot {
-        tables,
-        attempt_count,
-    }))
+    Ok(Some(QueueCallSnapshot { tables }))
 }
 
 fn eligible_table(info: &TableInfoRef) -> bool {
-    if info.table_type != TableType::Base
-        || info.is_physical_table()
-        || info.is_ttl_instant_table()
-        || info.has_sparse_primary_key_option()
+    if info.table_type != TableType::Base || info.is_physical_table() || info.is_ttl_instant_table()
     {
         return false;
     }
@@ -439,13 +395,9 @@ fn eligible_schema(info: &TableInfoRef) -> bool {
     {
         return false;
     }
-    columns.iter().all(|column| {
-        eligible_column_type(&column.data_type)
-            && matches!(
-                column.default_constraint(),
-                None | Some(ColumnDefaultConstraint::Value(DatatypesValue::Null))
-            )
-    })
+    columns
+        .iter()
+        .all(|column| eligible_column_type(&column.data_type))
 }
 
 fn eligible_column_type(data_type: &ConcreteDataType) -> bool {
@@ -501,25 +453,56 @@ fn table_metadata_bytes(info: &TableInfoRef) -> Option<u64> {
         .checked_mul(size_of::<ColumnCompatibility>())?
         .checked_add(info.meta.engine.capacity())?;
     for column in columns {
+        // ColumnCompatibility already includes the inline ColumnSchema and default.
+        let default_bytes = match column.default_constraint() {
+            Some(ColumnDefaultConstraint::Function(expr)) => expr.capacity(),
+            // StringBytes clones its String into a new buffer of the visible length.
+            Some(ColumnDefaultConstraint::Value(DatatypesValue::String(s))) => s.len(),
+            // Bytes can share a larger backing allocation. Nested values also lack
+            // a retained-capacity estimate.
+            Some(ColumnDefaultConstraint::Value(
+                DatatypesValue::Binary(_)
+                | DatatypesValue::List(_)
+                | DatatypesValue::Struct(_)
+                | DatatypesValue::Json(_),
+            )) => return None,
+            _ => 0,
+        };
         bytes = bytes
+            .checked_add(default_bytes)?
             .checked_add(column.name.capacity())?
-            .checked_add(string_map_bytes(column.metadata())?)?;
+            .checked_add(cloned_metadata_bytes(column.metadata())?)?;
     }
     bytes.try_into().ok()
 }
 
-// A bounded accounting policy for small metadata maps, not a bucket layout
-// calculation. Charge a full page for every 16 slots (including spare slots)
-// and count owned string buffers separately. Larger maps stay on legacy.
-fn map_bytes(capacity: usize) -> Option<usize> {
-    (capacity <= 64).then(|| capacity.div_ceil(16) * 4096)
+// Opaque request maps must be allocation-free. Never copy request contents
+// just to estimate their size.
+fn string_map_bytes(map: &HashMap<String, String>) -> Option<usize> {
+    if !map.is_empty() || map.capacity() != 0 {
+        return None;
+    }
+    cloned_metadata_bytes(map)
 }
 
-fn string_map_bytes(map: &HashMap<String, String>) -> Option<usize> {
-    map.iter()
-        .try_fold(map_bytes(map.capacity())?, |total, (k, v)| {
+// Even zero capacity can hide deleted slots. In the pinned Rust 1.100.1
+// (hashbrown 0.17.1), RawTable::clone preserves the bucket count and dropping
+// RawDrain resets growth_left without freeing the table. Recheck both on upgrade.
+fn cloned_metadata_bytes(map: &HashMap<String, String>) -> Option<usize> {
+    if map.capacity() > 3 {
+        return None;
+    }
+    let mut copy = map.clone();
+    drop(copy.drain());
+    match (map.is_empty(), copy.capacity()) {
+        (true, 0) => Some(0),
+        // Only the initial four-bucket table has full capacity three. Its
+        // four String pairs and control bytes fit in the existing page charge.
+        (false, 3) => map.iter().try_fold(4096usize, |total, (k, v)| {
             total.checked_add(k.capacity())?.checked_add(v.capacity())
-        })
+        }),
+        _ => None,
+    }
 }
 
 // The original envelope is still needed unchanged if a sibling fails preflight.
@@ -541,7 +524,7 @@ fn header_bytes(header: Option<&RegionRequestHeader>) -> Option<u64> {
     api::region::set_accept_partial_result(&mut partial);
     let extensions = &partial.query_context.as_ref()?.extensions;
     total
-        .checked_add(string_map_bytes(extensions)?)?
+        .checked_add(cloned_metadata_bytes(extensions)?)?
         .try_into()
         .ok()
 }
@@ -550,7 +533,7 @@ fn retained_bytes(
     insert: &RegionInsertRequest,
     header: u64,
     snapshot: &QueueCallSnapshot,
-    progress: Option<&WriteProgress>,
+    has_progress: bool,
 ) -> Option<u64> {
     let id = RegionId::from_u64(insert.region_id);
     let table = snapshot.tables.get(&id.table_id())?;
@@ -568,10 +551,7 @@ fn retained_bytes(
         .checked_add(REQUEST_HANDLE_ALLOWANCE)?
         .checked_add(RECORD_STATE_ALLOWANCE)?
         .checked_add(COMPLETION_STATE_ALLOWANCE)?;
-    if let Some(progress) = progress {
-        if progress.has_opaque_attachments() {
-            return None;
-        }
+    if has_progress {
         // Each record must fit alone, including one shared allocation and
         // both the record and retained-request guard vector buffers.
         bytes = bytes
@@ -582,21 +562,18 @@ fn retained_bytes(
 }
 
 fn records_fit(
-    requests: &[(RegionRequest, EntryNotifications)],
+    inserts: &[RegionInsertRequest],
+    header: Option<&RegionRequestHeader>,
     snapshot: &QueueCallSnapshot,
-    progress: Option<&WriteProgress>,
+    has_progress: bool,
     max_bytes: u64,
 ) -> bool {
-    requests.iter().all(|(request, _)| {
-        let (Some(Body::Inserts(inserts)), Some(header)) =
-            (&request.body, header_bytes(request.header.as_ref()))
-        else {
-            return false;
-        };
-        inserts.requests.iter().all(|insert| {
-            retained_bytes(insert, header, snapshot, progress)
-                .is_some_and(|bytes| bytes <= max_bytes)
-        })
+    let Some(header) = header_bytes(header) else {
+        return false;
+    };
+    inserts.iter().all(|insert| {
+        retained_bytes(insert, header, snapshot, has_progress)
+            .is_some_and(|bytes| bytes <= max_bytes)
     })
 }
 
