@@ -3,3 +3,5 @@
 missing-docs-in-crate-items = true
 
 too-many-lines-threshold = 500
+# Same entry as the root `clippy.toml`, which this file replaces for the crate.
+ignore-interior-mutability = ["bytes::Bytes", "datafusion_common::DFSchema"]
