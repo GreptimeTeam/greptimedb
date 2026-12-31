@@ -138,6 +138,7 @@ struct FileReadFingerprint {
     source_region: RegionId,
     file_sequence: Option<u64>,
     preserve_row_sequence: bool,
+    inherits_source_sequence: bool,
     snapshot_sequence: Option<u64>,
     pre_filter_mode: PreFilterMode,
 }
@@ -311,6 +312,7 @@ pub(crate) fn build_range_cache_key(
                 source_region: handle.region_id(),
                 file_sequence: file.sequence.map(|sequence| sequence.get()),
                 preserve_row_sequence: file.preserve_row_sequence,
+                inherits_source_sequence: file.inherits_source_sequence,
                 snapshot_sequence: stream_ctx.input.snapshot_sequence,
                 pre_filter_mode: partition_pruner.map_or_else(
                     || stream_ctx.range_pre_filter_mode(part_range),
@@ -500,6 +502,7 @@ pub fn bench_cache_flat_range_stream(
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU64;
     use std::sync::Arc;
     use std::time::Instant;
 
@@ -510,6 +513,7 @@ mod tests {
     use datafusion_common::ScalarValue;
     use datafusion_expr::{Between, Expr, col, ident, lit};
     use smallvec::smallvec;
+    use store_api::region_engine::TimeRangeRows;
     use store_api::storage::{FileId, RegionId, ScanReadPolicy};
 
     use super::*;
@@ -1365,6 +1369,26 @@ mod tests {
                 .iter()
                 .all(|source| source.snapshot_sequence == Some(42))
         );
+
+        // The same file read at its own sequences and at the import sequence.
+        Arc::get_mut(&mut context).unwrap().input.snapshot_sequence = None;
+        let bounds = [(
+            Timestamp::new_millisecond(0),
+            Timestamp::new_millisecond(100),
+        )];
+        let keys = [false, true].map(|inherits_source_sequence| {
+            let input = &mut Arc::get_mut(&mut context).unwrap().input;
+            let file = input.files.last_mut().unwrap();
+            let mut meta = file.meta_ref().clone();
+            meta.sequence = NonZeroU64::new(5);
+            meta.inherits_source_sequence = inherits_source_sequence;
+            *file = file.with_updated_index(meta);
+            let rows = context.time_range_fingerprints(&bounds);
+            assert!(matches!(rows[0], TimeRangeRows::Fingerprint(_)));
+            (rows, build_range_cache_key(&context, &range, None).unwrap())
+        });
+        assert_ne!(keys[0].0, keys[1].0);
+        assert_ne!(keys[0].1, keys[1].1);
     }
 
     fn new_partition_pruner(

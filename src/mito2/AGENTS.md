@@ -257,10 +257,12 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   enters staging, so rows it took in a staging that a restart ended are below it. Files the
   region already has keep their sequence. A region with `preserve_row_sequence` gives imported
   files its next sequence instead: an exact sequence scan that continues from a checkpoint
-  taken before the import must still read them.
+  taken before the import must still read them. The target of a private split has no rows of
+  its own yet and continues the sequences of the source instead (`split_import_edit`).
 - Manifest version is monotonic — never reset or skip it. Staging takes no version:
   its actions stay in memory (`manifest/manager.rs`) and are committed once, as the
-  next version, when staging ends (`MitoRegion::end_staging_locked`).
+  next version, when staging ends (`MitoRegion::end_staging_locked`). The target of a private
+  split stages nothing: it commits its base and its delta as one version each.
 - In regions whose writes require a lease and whose WAL is the object store WAL,
   each manifest version has one fixed object name, created conditionally. A late
   create can succeed again once checkpoint cleanup frees the name, so a commit
@@ -461,6 +463,11 @@ path entry points, or alter a persisted format (manifest, SST, WAL).
 
 A new `FileMeta` field (`sst/file.rs`) must stay optional and fail closed when
 absent, and needs manifest fixture coverage.
+`inherits_source_sequence` changes the sequence domain, not the SST owner.
+A region that holds SSTs of another region must not delete them itself: check
+`gc_deletes_files` (`sst/file_purger.rs`), which also selects the file purger.
+Keep Parquet reads, exact sequence filtering and scan cache keys in sync.
+See `test_private_split_sequence_domain_compatibility` for the legacy default.
 
 Independent Narthex sample and index writers are exported from `access_layer`.
 `MitoEngine::ingest_narthex_group` uses the same ingest path as paired writes.

@@ -80,6 +80,19 @@ pub fn should_enable_gc(global_gc_enabled: bool, _object_store_scheme: &'static 
     global_gc_enabled
 }
 
+/// Returns whether GC deletes the SST files of a region, instead of the region itself.
+pub(crate) fn gc_deletes_files(
+    gc_enabled: bool,
+    path_type: PathType,
+    object_store_scheme: &'static str,
+) -> bool {
+    // Only enable GC for:
+    // - object store based storage
+    // - data or bare path type (metadata region doesn't need to be GCed)
+    should_enable_gc(gc_enabled, object_store_scheme)
+        && matches!(path_type, PathType::Data | PathType::Bare)
+}
+
 /// Creates a file purger based on the storage type of the access layer.
 /// Should be use in combination with Gc Worker.
 ///
@@ -98,12 +111,8 @@ pub fn create_file_purger(
     cache_manager: Option<CacheManagerRef>,
     file_ref_manager: FileReferenceManagerRef,
 ) -> FilePurgerRef {
-    // Only enable GC for:
-    // - object store based storage
-    // - data or bare path type (metadata region doesn't need to be GCed)
-    if should_enable_gc(gc_enabled, sst_layer.object_store().info().scheme())
-        && matches!(path_type, PathType::Data | PathType::Bare)
-    {
+    let scheme = sst_layer.object_store().info().scheme();
+    if gc_deletes_files(gc_enabled, path_type, scheme) {
         Arc::new(ObjectStoreFilePurger {
             cache_manager,
             file_ref_manager,

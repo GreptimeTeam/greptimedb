@@ -313,13 +313,14 @@ pub(crate) struct SamplesReader {
     prefix: Arc<str>,
 }
 impl SamplesReader {
-    /// A foreign file belongs to a different sequence domain. A local file's sequence is
-    /// normally only an upper bound; substitute it only when the producer opted in.
+    /// A foreign file belongs to a different sequence domain, unless the target took it over
+    /// from its split source. The sequence of any other file is normally only an upper bound;
+    /// substitute it only when the producer opted in.
     /// A copied file has no sequence of its own and keeps the one it was read at.
     pub(crate) fn sequence_override(&self, target: RegionId) -> Option<SequenceNumber> {
         let file = self.handle.meta_ref();
-        let admitted =
-            file.region_id != target || (!file.preserve_row_sequence && self.use_file_sequence);
+        let admitted = !file.uses_local_sequence(target)
+            || (!file.preserve_row_sequence && self.use_file_sequence);
         file.sequence
             .filter(|_| admitted)
             .or(file.copied_row_sequence)

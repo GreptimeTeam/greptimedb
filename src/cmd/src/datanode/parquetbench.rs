@@ -357,6 +357,7 @@ impl ParquetbenchCommand {
                 primary_key_min: None,
                 primary_key_max: None,
                 preserve_row_sequence: false,
+                inherits_source_sequence: false,
                 dedup_marker_trusted: false,
                 row_sequence_provenance: None,
                 copied_row_sequence: None,

@@ -731,9 +731,13 @@ fn prepare_region_edit(
             reason: "Unsupported SST level",
         }
     );
-    if is_ingest {
+    if external {
         for index in &mut edit.series_indexes_to_add {
-            index.make_mut().partition_expr = ingest_scope.clone();
+            let index = index.make_mut();
+            index.inherits_source_sequence = false;
+            if is_ingest {
+                index.partition_expr = ingest_scope.clone();
+            }
         }
     }
     // A grouped ingest has just one shared index. Only the FIFO coalescer
@@ -774,6 +778,7 @@ fn prepare_region_edit(
             file.row_sequence_provenance = None;
             file.copied_row_sequence = None;
             file.sequence = NonZeroU64::new(last);
+            file.inherits_source_sequence = false;
             file.preserve_row_sequence = false;
             file.dedup_marker_trusted = false;
             bytes = bytes.saturating_add(file.file_size);
@@ -813,6 +818,7 @@ fn prepare_region_edit(
             let is_samples = matches!(file.format, file::FileFormat::NarthexSamples(_));
             if !external || is_samples {
                 file.sequence = existing.sequence;
+                file.inherits_source_sequence = existing.inherits_source_sequence;
                 file.preserve_row_sequence = existing.preserve_row_sequence;
                 file.copied_row_sequence = existing.copied_row_sequence;
                 if is_samples {
@@ -837,6 +843,7 @@ fn prepare_region_edit(
             }
         }
         assigns_sequence = true;
+        file.inherits_source_sequence = false;
         file.sequence = next_sequence.and_then(NonZeroU64::new);
         file.preserve_row_sequence = false;
         file.dedup_marker_trusted = !external && file.dedup_marker_trusted;
@@ -941,6 +948,7 @@ mod tests {
             FileMeta {
                 region_id,
                 file_id,
+                inherits_source_sequence: true,
                 row_sequence_provenance: Some(RowSequenceProvenance::Original),
                 ..Default::default()
             }
@@ -960,6 +968,7 @@ mod tests {
         )
         .unwrap();
         assert!(!proved(&external), "an external caller proves nothing");
+        assert!(!external.files_to_add[0].inherits_source_sequence);
         assert!(original.has_original_row_sequences());
         assert!(original.sequence.is_none());
 
@@ -978,6 +987,10 @@ mod tests {
         assert!(
             proved(&inventory),
             "a staging or copy route keeps the proof its inventory states"
+        );
+        assert!(
+            !inventory.files_to_add[0].inherits_source_sequence,
+            "a newly imported SST does not inherit the sender's sequence domain"
         );
         assert_eq!(
             allocation,

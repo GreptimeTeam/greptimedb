@@ -20,7 +20,7 @@ use serde::Serialize;
 
 // Limit temporary storage to one batch per caller, not one per Rayon worker.
 pub(crate) const FILE_BATCH_SIZE: usize = 8192;
-const MIN_PARALLEL_FILES: usize = 2048;
+pub(crate) const MIN_PARALLEL_FILES: usize = 2048;
 const MIN_PARALLEL_DECODE_BYTES: usize = 1024 * 1024;
 
 tokio::task_local! {
