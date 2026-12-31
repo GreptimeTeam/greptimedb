@@ -24,6 +24,7 @@ use api::v1::region::{
 use catalog::CatalogManagerRef;
 use common_catalog::build_db_string;
 use common_catalog::consts::METRIC_ENGINE;
+use common_meta::cluster::NodeStatus;
 use common_meta::node_manager::{AffectedRows, NodeManagerRef};
 use common_meta::peer::Peer;
 use common_telemetry::tracing_context::TracingContext;
@@ -35,6 +36,7 @@ use partition::cache::PhysicalPartitionInfo;
 use partition::manager::PartitionRuleManagerRef;
 use session::context::QueryContextRef;
 use snafu::prelude::*;
+use store_api::cache_inspect::CacheTarget;
 use store_api::metric_engine_consts;
 use store_api::region_request::RegionCompactRequest;
 use store_api::storage::RegionId;
@@ -103,6 +105,50 @@ impl Requester {
             &ctx,
         )
         .await
+    }
+
+    pub(crate) async fn handle_clear_cache(
+        &self,
+        target: CacheTarget,
+        ctx: QueryContextRef,
+    ) -> Result<AffectedRows> {
+        let nodes = self
+            .catalog_manager
+            .information_extension()
+            .context(NotSupportedSnafu {
+                feat: "Listing datanodes",
+            })?
+            .nodes()
+            .await
+            .context(CatalogSnafu)?;
+        self.clear_cache_on_nodes(
+            nodes.iter().map(|node| (&node.peer, &node.status)),
+            target,
+            &ctx,
+        )
+        .await
+    }
+
+    async fn clear_cache_on_nodes<'a>(
+        &self,
+        nodes: impl Iterator<Item = (&'a Peer, &'a NodeStatus)>,
+        target: CacheTarget,
+        ctx: &QueryContextRef,
+    ) -> Result<AffectedRows> {
+        let name: &'static str = target.into();
+        let requests = nodes
+            .filter(|(_, status)| {
+                matches!(status, NodeStatus::Datanode(_) | NodeStatus::Standalone)
+            })
+            .map(|(peer, _)| {
+                (
+                    peer,
+                    RegionRequestBody::ClearCache(api::v1::region::ClearCacheRequest {
+                        cache_name: name.to_string(),
+                    }),
+                )
+            });
+        self.send_to_datanodes(requests, ctx).await
     }
 
     /// Handle the request to build index for table.
@@ -481,6 +527,33 @@ fn to_pb_compaction_time_range(range: TimestampRange) -> Result<CompactionTimeRa
 }
 
 impl Requester {
+    /// Sends already routed requests and waits for every node, even if one fails.
+    async fn send_to_datanodes<'a>(
+        &self,
+        requests: impl Iterator<Item = (&'a Peer, RegionRequestBody)>,
+        ctx: &QueryContextRef,
+    ) -> Result<AffectedRows> {
+        let factory = RegionRequestFactory::new(RegionRequestHeader {
+            tracing_context: TracingContext::from_current_span().to_w3c(),
+            dbname: ctx.get_db_string(),
+            ..Default::default()
+        });
+        let responses = future::join_all(requests.map(|(peer, body)| {
+            let request = factory.build_request(body);
+            async move {
+                self.node_manager
+                    .datanode(peer)
+                    .await
+                    .handle(request)
+                    .await
+                    .context(RequestRegionSnafu)
+                    .map(|response| response.affected_rows)
+            }
+        }))
+        .await;
+        responses.into_iter().sum()
+    }
+
     async fn do_request(
         &self,
         requests: Vec<RegionRequestBody>,
@@ -614,6 +687,58 @@ mod tests {
 
     use super::*;
     use crate::test_util;
+
+    #[tokio::test]
+    async fn test_clear_cache_targets_storage_nodes_once() {
+        use common_meta::cluster::DatanodeStatus;
+
+        let backend = test_util::prepare_mocked_backend().await;
+        let partitions = test_util::create_partition_rule_manager(backend).await;
+        let (sender, mut requests) = tokio::sync::mpsc::channel(8);
+        let watcher = DatanodeWatcher::new(sender)
+            .with_handler(|peer, _| Ok(RegionResponse::new(peer.id as usize)));
+        let requester = Requester::new(
+            catalog::memory::MemoryCatalogManager::new(),
+            partitions,
+            Arc::new(MockDatanodeManager::new(watcher)),
+        );
+        let datanode = NodeStatus::Datanode(DatanodeStatus {
+            rcus: 0,
+            wcus: 0,
+            leader_regions: 0,
+            follower_regions: 0,
+            workloads: Default::default(),
+        });
+        let nodes = [
+            (Peer::new(1, ""), datanode.clone()),
+            (Peer::new(2, ""), NodeStatus::Frontend(Default::default())),
+            (Peer::new(3, ""), datanode),
+            (Peer::new(4, ""), NodeStatus::Standalone),
+        ];
+        let count = requester
+            .clear_cache_on_nodes(
+                nodes.iter().map(|(peer, status)| (peer, status)),
+                CacheTarget::WriteCacheData,
+                &QueryContext::arc(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(count, 8);
+        let mut ids = Vec::new();
+        while let Ok((peer, request)) = requests.try_recv() {
+            assert_eq!(
+                request.body,
+                Some(RegionRequestBody::ClearCache(
+                    api::v1::region::ClearCacheRequest {
+                        cache_name: "write_cache_data".into()
+                    }
+                ))
+            );
+            ids.push(peer.id);
+        }
+        ids.sort_unstable();
+        assert_eq!(ids, [1, 3, 4]);
+    }
 
     #[tokio::test]
     async fn test_cancel_region_compaction_routes_to_region_leader() {

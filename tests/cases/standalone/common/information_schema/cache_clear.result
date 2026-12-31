@@ -1,0 +1,49 @@
+-- SQLNESS REPLACE \|\s+[1-9][0-9]*\s+\| NODES
+ADMIN CLEAR_CACHE('memory');
+
++-----------------------------+
+| ADMIN CLEAR_CACHE('memory') |
++-----------------------------+
+NODES
++-----------------------------+
+
+-- SQLNESS REPLACE \|\s+[1-9][0-9]*\s+\| NODES
+ADMIN CLEAR_CACHE('write_cache_data');
+
++---------------------------------------+
+| ADMIN CLEAR_CACHE('write_cache_data') |
++---------------------------------------+
+NODES
++---------------------------------------+
+
+-- SQLNESS REPLACE \|\s+[1-9][0-9]*\s+\| NODES
+ADMIN CLEAR_CACHE('disk');
+
++---------------------------+
+| ADMIN CLEAR_CACHE('disk') |
++---------------------------+
+NODES
++---------------------------+
+
+-- SQLNESS REPLACE \|\s+[1-9][0-9]*\s+\| NODES
+ADMIN CLEAR_CACHE('all');
+
++--------------------------+
+| ADMIN CLEAR_CACHE('all') |
++--------------------------+
+NODES
++--------------------------+
+
+-- SQLNESS REPLACE \|\s+[1-9][0-9]*\s+\| NODES
+ADMIN CLEAR_CACHE();
+
++---------------------+
+| ADMIN CLEAR_CACHE() |
++---------------------+
+NODES
++---------------------+
+
+ADMIN CLEAR_CACHE('unknown_cache');
+
+Error: 1002(Unexpected), Failed to execute admin function clear_cache: Execution error: Invalid function args: Unknown cache: unknown_cache
+

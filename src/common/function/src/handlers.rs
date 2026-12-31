@@ -48,6 +48,13 @@ pub trait TableMutationHandler: Send + Sync {
     async fn flush(&self, request: FlushTableRequest, ctx: QueryContextRef)
     -> Result<AffectedRows>;
 
+    /// Invalidates the selected cache budgets on all datanodes.
+    async fn clear_cache(
+        &self,
+        target: store_api::cache_inspect::CacheTarget,
+        ctx: QueryContextRef,
+    ) -> Result<AffectedRows>;
+
     /// Trigger a compaction task for table.
     async fn compact(
         &self,

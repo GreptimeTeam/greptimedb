@@ -173,6 +173,14 @@ impl FunctionState {
                 Ok(ROWS)
             }
 
+            async fn clear_cache(
+                &self,
+                _target: store_api::cache_inspect::CacheTarget,
+                _ctx: QueryContextRef,
+            ) -> Result<AffectedRows> {
+                Ok(ROWS)
+            }
+
             async fn compact(
                 &self,
                 _request: CompactTableRequest,
