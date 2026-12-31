@@ -105,7 +105,7 @@ Partial counts are summed like other partial aggregates, including across datano
 
 The postings also narrow scans that read rows. When a query outputs no column that the fulltext predicate reads, such as a projection or a `GROUP BY` over other columns, the scan splits into two parts. The proven part reads only the matching rows of files whose postings decide the predicate, without the text column. The residual part reads memtables and the other files with the original filter. Conditions on other columns are evaluated on the proven rows, and indexes on those columns narrow them further.
 
-For `ORDER BY ts DESC LIMIT n`, a file reads the time index of its matching rows first and fetches the other columns only for rows that can be among the first `n`.
+For `ORDER BY ts LIMIT n`, in either direction, a file reads the time index of its matching rows first and fetches the other columns only for rows that can be among the first `n`.
 
 The split and the `ORDER BY` narrowing apply only to append-only tables. `EXPLAIN ANALYZE VERBOSE` reports how many files and rows the postings decided, and how many files they left undecided.
 
@@ -117,13 +117,13 @@ Rollback to v1.2 is supported. The native index uses its own Puffin blob type, a
 
 Positions and the CJK tokenization each use a newer version of the native blob. v1.2 ignores native blobs of every version, so a rollback reads tables written with positions. If v1.2 rewrites the table metadata, it drops the unknown `positions` option, which must then be set again after the next upgrade.
 
-The CJK tokenization also gives Bloom a new blob version. The new version still reads older Bloom blobs, but probes them only with ASCII and Han terms, which both versions tokenize the same way. Other non-ASCII queries are not pruned on those files until compaction or `ADMIN BUILD_INDEX` rewrites them. Earlier releases, v1.2 and v1.3 included, don't read the new Bloom blobs and scan those files without pruning.
+The CJK tokenization also gives Bloom a new blob version. The new version still reads the Bloom blobs that v1.3 writes, but probes them only with ASCII and Han terms, which both versions tokenize the same way. Other non-ASCII queries are not pruned on those files until compaction or `ADMIN BUILD_INDEX` rewrites them. Earlier releases, v1.2 and v1.3 included, don't read the new Bloom blobs and scan those files without pruning.
 
 The version that adds the native reader also writes it. After the upgrade, existing Tantivy blobs are ignored: those files are filtered row by row until compaction or `ADMIN BUILD_INDEX` rewrites them with native postings.
 
 `information_schema.statistics` reports the index type of these columns as `fulltext_inverted` instead of `fulltext_tantivy`.
 
-Columns configured with `backend = 'bloom'` or without a backend don't change. In the Bloom backend, `analyzer = 'Chinese'` tokenizes the same way as `'English'`. The native backend does the same.
+Columns configured with `backend = 'bloom'` or without a backend keep using Bloom. In the Bloom backend, `analyzer = 'Chinese'` tokenizes the same way as `'English'`. The native backend does the same.
 
 ## Worked example
 
@@ -170,6 +170,7 @@ Drawbacks:
 - Only whole tokens, and on columns with positions ASCII phrases and phrases with two CJK characters at each end, are exact. Substrings of non-CJK tokens, single CJK characters, and other phrases are evaluated again, and users need to write `matches_term(lower(col), ...)` to get the exact path.
 - Positions grew the index by 15% to 31% and build time by 19% in a prototype, so they are off by default.
 - `matches` results change where the old rule disagreed with term semantics. Queries that rely on substring matching need `LIKE`.
+- Kana and Hangul terms in `matches_term` match as substrings, as Han terms already did, so they can match inside a longer word that they didn't match before.
 - After a rollback to v1.2, queries on native-indexed columns scan the column until the files are rewritten.
 
 # Implementation Plan
