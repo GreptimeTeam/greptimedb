@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use common_recordbatch::SendableRecordBatchStream;
 use datafusion_common::config::ConfigOptions;
@@ -21,6 +21,7 @@ use datafusion_expr::Cast;
 use datafusion_expr::expr::Expr;
 use datafusion_functions::datetime::now;
 use datafusion_physical_plan::ExecutionPlan;
+use datatypes::arrow::datatypes::SchemaRef as ArrowSchemaRef;
 use datatypes::data_type::DataType;
 use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::constraint::{CURRENT_TIMESTAMP, CURRENT_TIMESTAMP_FN, NOW_FN};
@@ -32,6 +33,7 @@ use store_api::storage::ScanRequest;
 
 use crate::error::{Result, TablesRecordBatchSnafu};
 use crate::metadata::{FilterPushDownType, TableInfoRef, TableType};
+use crate::table::adapter::{dictionary_encode_string_columns, supports_pk_dictionary_encoding};
 
 pub mod adapter;
 mod metrics;
@@ -63,6 +65,8 @@ pub struct Table {
     /// Columns default [`Expr`]
     column_defaults: HashMap<String, Expr>,
     partition_rules: Option<PartitionRules>,
+    /// See [`Table::scan_schema`]. `table_info` never changes, so this never goes stale.
+    scan_schema: OnceLock<ArrowSchemaRef>,
 }
 
 impl Table {
@@ -77,6 +81,7 @@ impl Table {
             filter_pushdown,
             data_source,
             partition_rules: None,
+            scan_schema: OnceLock::new(),
         }
     }
 
@@ -92,6 +97,7 @@ impl Table {
             filter_pushdown,
             data_source,
             partition_rules,
+            scan_schema: OnceLock::new(),
         }
     }
 
@@ -111,6 +117,20 @@ impl Table {
 
     pub fn schema_ref(&self) -> &SchemaRef {
         &self.table_info.meta.schema
+    }
+
+    /// Arrow schema that scans expose, with primary-key strings dictionary encoded when the engine
+    /// supports it. Planning asks for it many times per query, and building it visits every column.
+    pub(crate) fn scan_schema(&self) -> &ArrowSchemaRef {
+        self.scan_schema.get_or_init(|| {
+            let meta = &self.table_info.meta;
+            let schema = meta.schema.arrow_schema();
+            if !supports_pk_dictionary_encoding(&meta.engine) {
+                return schema.clone();
+            }
+            let primary_keys: HashSet<_> = meta.primary_key_indices.iter().copied().collect();
+            dictionary_encode_string_columns(schema, |index| primary_keys.contains(&index))
+        })
     }
 
     /// Get a reference to the table info.
