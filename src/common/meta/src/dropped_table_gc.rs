@@ -150,7 +150,9 @@ async fn clean_up_dropped_tables(
     Ok(())
 }
 
-/// Cleans up every dropped table, also those that queries may still read.
+/// Runs one round without the age check, so it also cleans up tables that queries may still read.
+/// Maintenance mode still skips it. An error of a single table is logged but not returned, so the caller
+/// has to check what is left.
 #[cfg(any(test, feature = "testing"))]
 pub async fn clean_up_all_dropped_tables(
     ddl_manager: &DdlManagerRef,
