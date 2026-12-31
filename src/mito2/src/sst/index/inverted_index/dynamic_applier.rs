@@ -27,6 +27,17 @@
 //! static selection and never cached in the shared result cache. Nullable tags require
 //! per-file zero-NULL statistics.
 //!
+//! A `STRING` primary-key tag is read as `Dictionary(UInt32, Utf8)`. A join against a
+//! plain `Utf8` key therefore binds through the lossless `CAST(column AS Utf8)`, and a
+//! join against another dictionary tag publishes `Dictionary(UInt32, Utf8)` literals;
+//! both reduce to the same logical `Utf8` atom, so the guarded column keeps its identity,
+//! its declared `String` type and its per-file guards. Every other cast declines.
+//!
+//! Handles whose declared column this applier cannot index are not tracked at all: the
+//! handles of one predicate are top-level conjuncts, so e.g. the TopK filter that
+//! `ORDER BY ... LIMIT` publishes on the time index next to a join's membership cannot
+//! change the translation, while it republishes on every batch.
+//!
 //! A clear invalidates the applier for the rest of its execution, including when another
 //! filter is published before the next file. The next execution owns a fresh applier.
 
@@ -39,20 +50,20 @@ use common_telemetry::warn;
 use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_plan::PhysicalExpr;
 use datafusion::physical_plan::expressions::{
-    BinaryExpr, Column as PhysicalColumn, DynamicFilterPhysicalExpr, InListExpr, Literal,
+    BinaryExpr, CastExpr, Column as PhysicalColumn, DynamicFilterPhysicalExpr, InListExpr, Literal,
 };
 use datafusion_common::{Column as LogicalColumn, ScalarValue};
 use datafusion_expr::expr::InList;
 use datafusion_expr::{Expr, Operator};
 use datatypes::arrow::array::{Array, UInt64Array};
-use datatypes::arrow::datatypes::{Schema, SchemaRef};
+use datatypes::arrow::datatypes::{DataType as ArrowDataType, Schema, SchemaRef};
 use datatypes::data_type::ConcreteDataType;
 use futures::future::{BoxFuture, FutureExt, Shared};
 use index::inverted_index::search::index_apply::ApplyOutput;
 use object_store::ObjectStore;
 use parquet::file::metadata::ParquetMetaData;
 use puffin::puffin_manager::cache::PuffinMetadataCacheRef;
-use store_api::metadata::{RegionMetadata, RegionMetadataRef};
+use store_api::metadata::{ColumnMetadata, RegionMetadata, RegionMetadataRef};
 use store_api::region_request::PathType;
 use store_api::storage::ColumnId;
 use table::predicate::Predicate;
@@ -86,7 +97,7 @@ impl ApprovedDynamicFilter {
         expr: &Arc<dyn PhysicalExpr>,
         output_schema: &Schema,
     ) -> Option<Self> {
-        let column = declared_column_name(handle)?;
+        let column = declared_column_name(handle, output_schema)?;
         // Physical columns are index-authoritative. Validate both the handle's
         // declared children and its remapped current expression against the actual
         // scan output, not the wider internal read schema.
@@ -219,9 +230,10 @@ type SharedTranslation = Shared<BoxFuture<'static, TranslationOutcome>>;
 /// State shared by the files of one scan.
 #[derive(Default)]
 struct TranslationState {
-    /// Identity and generations of the dynamic filter set `current` was built from.
+    /// Identity of the dynamic filter vector `current` was built from.
     filters: Option<Arc<Vec<Arc<DynamicFilterPhysicalExpr>>>>,
-    generations: Vec<u64>,
+    /// Tracked handles of that vector: their index and the generation of `current`.
+    tracked: Vec<(usize, u64)>,
     /// One shared in-flight or completed translation for this epoch and publication.
     current: Option<SharedTranslation>,
 }
@@ -255,10 +267,14 @@ impl DynamicInvertedIndexApplier {
         self.counters.snapshot()
     }
 
-    /// Returns the generations of the last translation, for tests.
+    /// Returns the tracked generations of the last translation, for tests.
     #[cfg(test)]
     pub(crate) fn generation_for_test(&self) -> Vec<u64> {
-        self.lock_state().generations.clone()
+        self.lock_state()
+            .tracked
+            .iter()
+            .map(|(_, generation)| *generation)
+            .collect()
     }
 
     /// Plans and applies the dynamic filter against one SST file.
@@ -356,10 +372,17 @@ impl DynamicInvertedIndexApplier {
         if filters.is_empty() {
             return None;
         }
-        let generations: Vec<_> = filters
-            .iter()
-            .map(|handle| handle.snapshot_generation())
-            .collect();
+        let tracked = eligible_dynamic_filters(
+            &filters,
+            &self.config.metadata,
+            &self.config.indexed_column_ids,
+            &self.config.output_schema,
+        );
+        // No handle can contribute an atom, e.g. only the TopK filter on the time index.
+        if tracked.is_empty() {
+            self.counters.declined_files.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
 
         // Pruner workers are async query-runtime tasks. Membership translation and
         // N-value encoding can be expensive, so the first file schedules them on the
@@ -374,24 +397,36 @@ impl DynamicInvertedIndexApplier {
             }
             // Do not replace a newer publication with a snapshot captured by an older
             // concurrent file. Recheck after the blocking build as well.
-            if !self.publication_is_current(&filters, &generations) {
+            if !self.publication_is_current(&filters, &tracked) {
                 self.counters.declined_files.fetch_add(1, Ordering::Relaxed);
                 return None;
             }
+            // Untracked handles are excluded from `tracked`, so their publications do not
+            // rebuild the translation; a new handle still changes the vector identity.
             let changed = state
                 .filters
                 .as_ref()
                 .is_none_or(|old| !Arc::ptr_eq(old, &filters))
-                || state.generations != generations;
+                || state.tracked != tracked;
             let retired = if changed {
                 let config = Arc::clone(&self.config);
                 let counters = Arc::clone(&self.counters);
                 let build_filters = Arc::clone(&filters);
-                let build_generations = generations.clone();
+                let build_tracked = tracked.clone();
                 #[cfg(test)]
                 counters.builds.fetch_add(1, Ordering::Relaxed);
                 let task = common_runtime::spawn_blocking_query(move || {
-                    build_translation(&config, &counters, &build_filters, &build_generations)
+                    // Select the tracked handles off the query worker, like the rest of
+                    // the translation.
+                    let handles: Vec<_> = build_tracked
+                        .iter()
+                        .map(|(index, _)| Arc::clone(&build_filters[*index]))
+                        .collect();
+                    let generations: Vec<_> = build_tracked
+                        .iter()
+                        .map(|(_, generation)| *generation)
+                        .collect();
+                    build_translation(&config, &counters, &handles, &generations)
                 });
                 let next = async move {
                     match task.await {
@@ -405,7 +440,7 @@ impl DynamicInvertedIndexApplier {
                 .boxed()
                 .shared();
                 state.filters = Some(Arc::clone(&filters));
-                state.generations = generations.clone();
+                state.tracked = tracked.clone();
                 state.current.replace(next)
             } else {
                 None
@@ -426,7 +461,7 @@ impl DynamicInvertedIndexApplier {
             self.decline_after_reset();
             return None;
         }
-        if !self.publication_is_current(&filters, &generations) {
+        if !self.publication_is_current(&filters, &tracked) {
             self.counters.declined_files.fetch_add(1, Ordering::Relaxed);
             return None;
         }
@@ -454,16 +489,22 @@ impl DynamicInvertedIndexApplier {
         Some((plan, Arc::clone(&translated.applier)))
     }
 
+    /// Returns true if `filters` is still the published vector and every tracked handle
+    /// still carries the generation this file captured.
+    ///
+    /// Untracked handles are deliberately ignored: they cannot change the translation,
+    /// while a TopK filter republishes whenever it tightens its threshold.
     fn publication_is_current(
         &self,
         filters: &Arc<Vec<Arc<DynamicFilterPhysicalExpr>>>,
-        generations: &[u64],
+        tracked: &[(usize, u64)],
     ) -> bool {
         Arc::ptr_eq(filters, &self.config.predicate.dyn_filters())
-            && filters
-                .iter()
-                .zip(generations)
-                .all(|(handle, generation)| handle.snapshot_generation() == *generation)
+            && tracked.iter().all(|(index, generation)| {
+                filters
+                    .get(*index)
+                    .is_some_and(|handle| handle.snapshot_generation() == *generation)
+            })
     }
 
     /// Counts a file declined because its execution observed a reset.
@@ -482,6 +523,8 @@ impl DynamicInvertedIndexApplier {
 }
 
 /// Runs on the query blocking pool, never while holding the translation-state mutex.
+///
+/// `filters` holds the tracked handles only, i.e. those that can carry an atom.
 fn build_translation(
     config: &DynamicInvertedIndexConfig,
     counters: &DynamicIndexCounters,
@@ -516,9 +559,12 @@ fn build_translation(
         declared_columns.push(approved.column);
     }
     let exprs: Vec<_> = publications.into_iter().map(|(_, expr)| expr).collect();
-    let Some(admitted) =
-        admit_dynamic_filters(&config.metadata, &config.indexed_column_ids, &exprs)
-    else {
+    let Some(admitted) = admit_dynamic_filters(
+        &config.metadata,
+        &config.indexed_column_ids,
+        &config.output_schema,
+        &exprs,
+    ) else {
         return TranslationOutcome::Declined;
     };
     // The producer's declared column and the column the admitted atoms address must agree.
@@ -570,37 +616,75 @@ fn columns_match_schema(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> bool {
 }
 
 /// Returns the single column the dynamic filter declares it depends on.
-fn declared_column_name(handle: &DynamicFilterPhysicalExpr) -> Option<String> {
-    let mut column_name: Option<String> = None;
+///
+/// The declared children are the producer's probe keys, e.g. `CAST(column AS Utf8)` over a
+/// dictionary-encoded tag. A publication that declares no column, more than one column, or
+/// a shape this applier cannot unwrap declines.
+fn declared_column_name(handle: &DynamicFilterPhysicalExpr, schema: &Schema) -> Option<String> {
     let children = handle.children();
-    if children.len() != 1 || children[0].downcast_ref::<PhysicalColumn>().is_none() {
+    if children.len() != 1 {
         return None;
     }
-    for child in children {
-        for column in collect_columns(child) {
-            match &column_name {
-                Some(name) if name != column.name() => return None,
-                Some(_) => {}
-                None => column_name = Some(column.name().to_string()),
-            }
-        }
+    let declared = physical_tag_column(&children[0], schema)?;
+    if !collect_columns(&children[0])
+        .iter()
+        .all(|column| column.name() == declared)
+    {
+        return None;
     }
-    column_name
+    Some(declared)
+}
+
+/// Returns the handles this applier tracks, i.e. those that can carry an admitted atom.
+///
+/// The handles of one predicate are top-level conjuncts, so a handle that declares a
+/// column this applier cannot index cannot change the translation either: dropping it
+/// keeps every admitted atom a necessary condition, while a TopK filter, which republishes
+/// on every batch, could otherwise rebuild or decline the translation per file.
+fn eligible_dynamic_filters(
+    filters: &[Arc<DynamicFilterPhysicalExpr>],
+    metadata: &RegionMetadata,
+    indexed_column_ids: &HashSet<ColumnId>,
+    schema: &Schema,
+) -> Vec<(usize, u64)> {
+    filters
+        .iter()
+        .enumerate()
+        .filter(|(_, handle)| {
+            declared_column_name(handle, schema).is_some_and(|name| {
+                metadata
+                    .column_by_name(&name)
+                    .is_some_and(|column| is_eligible_tag(column, indexed_column_ids))
+            })
+        })
+        .map(|(index, handle)| (index, handle.snapshot_generation()))
+        .collect()
+}
+
+/// Returns true if `column` is a tag this applier can index directly.
+fn is_eligible_tag(column: &ColumnMetadata, indexed_column_ids: &HashSet<ColumnId>) -> bool {
+    column.semantic_type == SemanticType::Tag
+        && column.column_schema.is_inverted_indexed()
+        && indexed_column_ids.contains(&column.column_id)
+        && matches!(
+            column.column_schema.data_type,
+            ConcreteDataType::String(_) | ConcreteDataType::Int64(_)
+        )
 }
 
 /// Collects the positive `IN`/`=` atoms among the top-level `AND` conjuncts.
 ///
 /// Unsupported conjuncts are skipped whole, so every admitted atom is a necessary condition
 /// of the full conjunctive filter. The traversal does not descend into them.
-fn collect_atoms(expr: &Arc<dyn PhysicalExpr>, out: &mut Vec<(String, Expr)>) {
+fn collect_atoms(expr: &Arc<dyn PhysicalExpr>, schema: &Schema, out: &mut Vec<(String, Expr)>) {
     if let Some(binary) = expr.downcast_ref::<BinaryExpr>()
         && *binary.op() == Operator::And
     {
-        collect_atoms(binary.left(), out);
-        collect_atoms(binary.right(), out);
+        collect_atoms(binary.left(), schema, out);
+        collect_atoms(binary.right(), schema, out);
         return;
     }
-    if let Some(atom) = translate_conjunct(expr) {
+    if let Some(atom) = translate_conjunct(expr, schema) {
         out.push(atom);
     }
 }
@@ -609,12 +693,12 @@ fn collect_atoms(expr: &Arc<dyn PhysicalExpr>, out: &mut Vec<(String, Expr)>) {
 ///
 /// Returns the referenced column name and the logical atom. Every other shape is
 /// unsupported.
-fn translate_conjunct(expr: &Arc<dyn PhysicalExpr>) -> Option<(String, Expr)> {
+fn translate_conjunct(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> Option<(String, Expr)> {
     if let Some(in_list) = expr.downcast_ref::<InListExpr>() {
         if in_list.negated() || in_list.list().is_empty() {
             return None;
         }
-        let name = physical_column_name(in_list.expr())?;
+        let name = physical_tag_column(in_list.expr(), schema)?;
         let mut list = Vec::with_capacity(in_list.list().len());
         for item in in_list.list() {
             list.push(Expr::Literal(nonnull_literal(item)?, None));
@@ -633,7 +717,7 @@ fn translate_conjunct(expr: &Arc<dyn PhysicalExpr>) -> Option<(String, Expr)> {
     if op == Operator::Eq {
         // `col = lit` or `lit = col`: the physical shape decides, not the operand order.
         if let (Some(name), Some(value)) = (
-            physical_column_name(binary.left()),
+            physical_tag_column(binary.left(), schema),
             nonnull_literal(binary.right()),
         ) {
             let atom = logical_column(&name).eq(Expr::Literal(value, None));
@@ -641,7 +725,7 @@ fn translate_conjunct(expr: &Arc<dyn PhysicalExpr>) -> Option<(String, Expr)> {
         }
         if let (Some(value), Some(name)) = (
             nonnull_literal(binary.left()),
-            physical_column_name(binary.right()),
+            physical_tag_column(binary.right(), schema),
         ) {
             let atom = logical_column(&name).eq(Expr::Literal(value, None));
             return Some((name, atom));
@@ -657,37 +741,76 @@ fn logical_column(name: &str) -> Expr {
     Expr::Column(LogicalColumn::new_unqualified(name))
 }
 
-/// Returns the name of a physical column reference.
-fn physical_column_name(expr: &Arc<dyn PhysicalExpr>) -> Option<String> {
-    expr.downcast_ref::<PhysicalColumn>()
-        .map(|column| column.name().to_string())
+/// Returns the name of the tag column `expr` addresses.
+///
+/// A flat-format scan reads a `STRING` primary-key tag as `Dictionary(UInt32, Utf8)`, so a
+/// join against a plain `Utf8` key binds through `CAST(column AS Utf8)`. That cast is the
+/// only accepted wrapper: decoding exactly the dictionary the output schema declares is
+/// lossless, which keeps the column's identity and its declared `String` type usable.
+/// Every other cast — another target, another source type, a nested cast, or a column the
+/// output schema does not type as that dictionary — declines.
+fn physical_tag_column(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> Option<String> {
+    if let Some(column) = expr.downcast_ref::<PhysicalColumn>() {
+        return Some(column.name().to_string());
+    }
+    let cast = expr.downcast_ref::<CastExpr>()?;
+    if *cast.cast_type() != ArrowDataType::Utf8 {
+        return None;
+    }
+    let column = cast.expr().downcast_ref::<PhysicalColumn>()?;
+    let field = schema.fields().get(column.index())?;
+    if field.name() != column.name() {
+        return None;
+    }
+    if !matches!(
+        field.data_type(),
+        ArrowDataType::Dictionary(key, value)
+            if **key == ArrowDataType::UInt32 && **value == ArrowDataType::Utf8
+    ) {
+        return None;
+    }
+    Some(column.name().to_string())
 }
 
 /// Returns the value of a non-NULL literal atom.
+///
+/// A membership published against a dictionary-encoded tag carries
+/// `Dictionary(UInt32, Utf8)` scalars whose value is the decoded string; unwrapping exactly
+/// that pair is lossless and yields the same logical atom as the plain `Utf8` publication.
 fn nonnull_literal(expr: &Arc<dyn PhysicalExpr>) -> Option<ScalarValue> {
     let literal = expr.downcast_ref::<Literal>()?;
     let value = literal.value();
     if value.is_null() {
         return None;
     }
-    Some(value.clone())
+    match value {
+        ScalarValue::Dictionary(key, value)
+            if **key == ArrowDataType::UInt32 && matches!(**value, ScalarValue::Utf8(Some(_))) =>
+        {
+            Some((**value).clone())
+        }
+        _ => Some(value.clone()),
+    }
 }
 
 /// Admits the dynamic filters of phase 1 and translates them to logical atoms.
 ///
 /// Extracts positive, top-level-conjunct, single-column `IN` lists and equalities over one
 /// direct tag column. Unsupported conjuncts are skipped whole and `OR`/`CASE`/`NOT` are
-/// never entered. A publication with no admitted conjunct, atoms on more than one column,
-/// or a literal whose concrete type is not exactly the column's declared `String`/`Int64`
-/// type declines.
+/// never entered. A dictionary-encoded `STRING` tag is reached through its lossless
+/// dictionary-to-`Utf8` cast and its dictionary literals, which normalize to the declared
+/// `String` type; every other cast declines. A publication with no admitted conjunct, atoms
+/// on more than one column, or a literal whose concrete type is not exactly the column's
+/// declared `String`/`Int64` type declines.
 pub(crate) fn admit_dynamic_filters(
     metadata: &RegionMetadata,
     indexed_column_ids: &HashSet<ColumnId>,
+    output_schema: &Schema,
     filters: &[Arc<dyn PhysicalExpr>],
 ) -> Option<AdmittedFilters> {
     let mut pairs = Vec::new();
     for filter in filters {
-        collect_atoms(filter, &mut pairs);
+        collect_atoms(filter, output_schema, &mut pairs);
     }
 
     let mut column_name: Option<String> = None;
@@ -704,26 +827,15 @@ pub(crate) fn admit_dynamic_filters(
 
     // Resolve by name in the latest metadata.
     let column = metadata.column_by_name(&name)?;
-    if column.semantic_type != SemanticType::Tag {
-        return None;
-    }
-    if !column.column_schema.is_inverted_indexed()
-        || !indexed_column_ids.contains(&column.column_id)
-    {
+    if !is_eligible_tag(column, indexed_column_ids) {
         return None;
     }
     let data_type = column.column_schema.data_type.clone();
-    if !matches!(
-        data_type,
-        ConcreteDataType::String(_) | ConcreteDataType::Int64(_)
-    ) {
-        return None;
-    }
-
     let mut atoms = Vec::with_capacity(pairs.len());
     for (_, atom) in pairs {
         // Every literal must carry exactly the declared type: no float on an integer
-        // column and no dictionary or view reinterpretation.
+        // column, and the dictionary literals were already unwrapped to the declared
+        // string type.
         if !atom_literals_match(&atom, &data_type) {
             return None;
         }

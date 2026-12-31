@@ -25,7 +25,7 @@ use std::time::Instant;
 use api::v1::SemanticType;
 use datafusion::physical_plan::PhysicalExpr;
 use datafusion::physical_plan::expressions::{
-    BinaryExpr as PhysicalBinaryExpr, CaseExpr, Column as PhysicalColumn,
+    BinaryExpr as PhysicalBinaryExpr, CaseExpr, CastExpr, Column as PhysicalColumn,
     DynamicFilterPhysicalExpr, InListExpr, IsNullExpr, NotExpr, lit, try_cast,
 };
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
@@ -172,6 +172,72 @@ fn indexed_column_ids(metadata: &RegionMetadata) -> HashSet<ColumnId> {
     metadata.inverted_indexed_column_ids(std::iter::empty())
 }
 
+/// The prototype schema with a `String` tag, which a flat-format scan reads as the
+/// dictionary-encoded primary key.
+fn string_tag_metadata(nullable: bool) -> Arc<RegionMetadata> {
+    let mut builder = RegionMetadataBuilder::new(RegionId::new(0, 0));
+    builder
+        .push_column_metadata(ColumnMetadata {
+            column_schema: ColumnSchema::new(
+                "tag".to_string(),
+                ConcreteDataType::string_datatype(),
+                nullable,
+            )
+            .with_inverted_index(true),
+            semantic_type: SemanticType::Tag,
+            column_id: TAG_COLUMN_ID,
+        })
+        .push_column_metadata(ColumnMetadata {
+            column_schema: ColumnSchema::new(
+                "payload".to_string(),
+                ConcreteDataType::string_datatype(),
+                true,
+            ),
+            semantic_type: SemanticType::Field,
+            column_id: PAYLOAD_COLUMN_ID,
+        })
+        .push_column_metadata(ColumnMetadata {
+            column_schema: ColumnSchema::new(
+                "ts".to_string(),
+                ConcreteDataType::timestamp_millisecond_datatype(),
+                false,
+            ),
+            semantic_type: SemanticType::Timestamp,
+            column_id: TS_COLUMN_ID,
+        })
+        .primary_key(vec![TAG_COLUMN_ID]);
+    Arc::new(builder.build().unwrap())
+}
+
+/// Two inverted-indexed tags, to pin the conservative multi-column degradation.
+fn two_tag_metadata() -> Arc<RegionMetadata> {
+    let mut builder = RegionMetadataBuilder::new(RegionId::new(0, 0));
+    for (name, column_id) in [("tag_a", TAG_COLUMN_ID), ("tag_b", PAYLOAD_COLUMN_ID)] {
+        builder.push_column_metadata(ColumnMetadata {
+            column_schema: ColumnSchema::new(
+                name.to_string(),
+                ConcreteDataType::int64_datatype(),
+                false,
+            )
+            .with_inverted_index(true),
+            semantic_type: SemanticType::Tag,
+            column_id,
+        });
+    }
+    builder
+        .push_column_metadata(ColumnMetadata {
+            column_schema: ColumnSchema::new(
+                "ts".to_string(),
+                ConcreteDataType::timestamp_millisecond_datatype(),
+                false,
+            ),
+            semantic_type: SemanticType::Timestamp,
+            column_id: TS_COLUMN_ID,
+        })
+        .primary_key(vec![TAG_COLUMN_ID, PAYLOAD_COLUMN_ID]);
+    Arc::new(builder.build().unwrap())
+}
+
 /// Arrow schema used to build physical expressions over the fixture columns.
 fn fixture_arrow_schema() -> Arc<ArrowSchema> {
     Arc::new(ArrowSchema::new(vec![
@@ -188,6 +254,83 @@ fn fixture_arrow_schema() -> Arc<ArrowSchema> {
 fn phys_col_on(schema: &ArrowSchema, name: &str) -> Arc<dyn PhysicalExpr> {
     let index = schema.index_of(name).unwrap();
     Arc::new(PhysicalColumn::new(name, index))
+}
+
+/// The scan output schema Mito exposes for [`string_tag_metadata`]: the `STRING`
+/// primary-key tag keeps the flat format's dictionary encoding.
+fn dictionary_arrow_schema() -> ArrowSchema {
+    ArrowSchema::new(vec![
+        Field::new(
+            "tag",
+            ArrowDataType::Dictionary(
+                Box::new(ArrowDataType::UInt32),
+                Box::new(ArrowDataType::Utf8),
+            ),
+            false,
+        ),
+        Field::new("payload", ArrowDataType::Utf8, true),
+        Field::new(
+            "ts",
+            ArrowDataType::Timestamp(TimeUnit::Millisecond, None),
+            false,
+        ),
+    ])
+}
+
+/// The same fixture without the primary-key dictionary encoding.
+fn plain_string_arrow_schema() -> ArrowSchema {
+    ArrowSchema::new(vec![
+        Field::new("tag", ArrowDataType::Utf8, false),
+        Field::new("payload", ArrowDataType::Utf8, true),
+        Field::new(
+            "ts",
+            ArrowDataType::Timestamp(TimeUnit::Millisecond, None),
+            false,
+        ),
+    ])
+}
+
+/// Arrow schema of [`two_tag_metadata`].
+fn two_tag_arrow_schema() -> ArrowSchema {
+    ArrowSchema::new(vec![
+        Field::new("tag_a", ArrowDataType::Int64, false),
+        Field::new("tag_b", ArrowDataType::Int64, false),
+    ])
+}
+
+/// A `Utf8` string list.
+fn utf8_list(values: &[&str]) -> Vec<ScalarValue> {
+    values
+        .iter()
+        .map(|value| ScalarValue::Utf8(Some((*value).to_string())))
+        .collect()
+}
+
+/// The same values as `Dictionary(UInt32, Utf8)` scalars, as a membership published
+/// against a dictionary-encoded tag carries them.
+fn dictionary_list(values: &[&str]) -> Vec<ScalarValue> {
+    utf8_list(values)
+        .into_iter()
+        .map(|value| ScalarValue::Dictionary(Box::new(ArrowDataType::UInt32), Box::new(value)))
+        .collect()
+}
+
+/// Builds the lossless `Dictionary(UInt32, Utf8) -> Utf8` cast over `expr`.
+fn dictionary_cast(expr: Arc<dyn PhysicalExpr>) -> Arc<dyn PhysicalExpr> {
+    Arc::new(CastExpr::new(expr, ArrowDataType::Utf8, None))
+}
+
+/// Builds a positive `IN` list over `expr`, coercing nothing.
+fn phys_in_list_over(
+    schema: &ArrowSchema,
+    expr: Arc<dyn PhysicalExpr>,
+    values: Vec<ScalarValue>,
+) -> Arc<dyn PhysicalExpr> {
+    let list = values
+        .into_iter()
+        .map(|value| lit(value) as Arc<dyn PhysicalExpr>)
+        .collect::<Vec<_>>();
+    Arc::new(InListExpr::try_new(expr, list, false, schema).unwrap())
 }
 
 fn phys_col(name: &str) -> Arc<dyn PhysicalExpr> {
@@ -240,9 +383,17 @@ fn int64_list(values: &[i64]) -> Vec<ScalarValue> {
         .collect()
 }
 
+/// Creates a live dynamic filter handle whose producer declares `children`.
+fn dyn_handle_on(
+    children: Vec<Arc<dyn PhysicalExpr>>,
+    expr: Arc<dyn PhysicalExpr>,
+) -> Arc<DynamicFilterPhysicalExpr> {
+    Arc::new(DynamicFilterPhysicalExpr::new(children, expr))
+}
+
 /// Creates a live dynamic filter handle over `expr`.
 fn dyn_handle(expr: Arc<dyn PhysicalExpr>) -> Arc<DynamicFilterPhysicalExpr> {
-    Arc::new(DynamicFilterPhysicalExpr::new(vec![phys_col("tag")], expr))
+    dyn_handle_on(vec![phys_col("tag")], expr)
 }
 
 fn logical_atom(name: &str, values: Vec<ScalarValue>) -> Expr {
@@ -265,8 +416,10 @@ fn test_dynamic_index_admission_matrix() {
     let metadata = test_metadata();
     let indexed = indexed_column_ids(&metadata);
 
+    let schema = fixture_arrow_schema();
     let admit = |exprs: Vec<Arc<dyn PhysicalExpr>>| {
-        admit_dynamic_filters(&metadata, &indexed, &exprs).map(|admitted| admitted.column.name)
+        admit_dynamic_filters(&metadata, &indexed, &schema, &exprs)
+            .map(|admitted| admitted.column.name)
     };
 
     // Accepted: a positive IN list and an equality on the indexed Int64 tag.
@@ -455,6 +608,7 @@ fn test_dynamic_index_admission_matrix() {
         admit_dynamic_filters(
             &plain,
             &HashSet::new(),
+            &schema,
             &[phys_in_list("tag", int64_list(&[1, 2]), false)]
         )
         .is_none()
@@ -475,6 +629,7 @@ fn test_dynamic_index_admission_matrix() {
         admit_dynamic_filters(
             &float_metadata,
             &indexed_column_ids(&float_metadata),
+            &float_schema,
             &[float_expr]
         )
         .is_none()
@@ -538,8 +693,10 @@ fn test_dynamic_index_admission_matrix() {
 fn test_dynamic_index_extracts_membership_under_bounds_and_skips_unsupported_siblings() {
     let metadata = test_metadata();
     let indexed = indexed_column_ids(&metadata);
-    let admit =
-        |exprs: Vec<Arc<dyn PhysicalExpr>>| admit_dynamic_filters(&metadata, &indexed, &exprs);
+    let schema = fixture_arrow_schema();
+    let admit = |exprs: Vec<Arc<dyn PhysicalExpr>>| {
+        admit_dynamic_filters(&metadata, &indexed, &schema, &exprs)
+    };
 
     // The producer's flat `bounds AND lookup` shape, with the lookup represented as a
     // positive `IN` list: bounds are skipped and the membership alone is admitted.
@@ -616,6 +773,317 @@ fn test_dynamic_index_extracts_membership_under_bounds_and_skips_unsupported_sib
         let filter = phys_combine(bounds.clone(), Operator::And, bad_expr);
         assert!(admit(vec![filter]).is_none());
     }
+}
+
+/// A `STRING` primary-key tag is read as `Dictionary(UInt32, Utf8)`, so a join reaches it
+/// through the lossless dictionary-to-`Utf8` cast or through dictionary literals. Both
+/// keep the column's identity, its declared type and its per-file guards; every other cast
+/// declines.
+#[test]
+fn test_dynamic_index_admits_dictionary_string_tag() {
+    let metadata = string_tag_metadata(false);
+    let indexed = indexed_column_ids(&metadata);
+    let schema = dictionary_arrow_schema();
+    let admit = |exprs: Vec<Arc<dyn PhysicalExpr>>| {
+        admit_dynamic_filters(&metadata, &indexed, &schema, &exprs)
+    };
+
+    let dictionary_column: Arc<dyn PhysicalExpr> = Arc::new(PhysicalColumn::new("tag", 0));
+    let cast = dictionary_cast(Arc::clone(&dictionary_column));
+
+    // Accepted: the join's `CAST(tag AS Utf8) IN (...)` shape.
+    let admitted = admit(vec![phys_in_list_over(
+        &schema,
+        Arc::clone(&cast),
+        utf8_list(&["a", "b"]),
+    )])
+    .expect("a dictionary cast over a string tag is admitted");
+    assert_eq!("tag", admitted.column.name);
+    assert_eq!(TAG_COLUMN_ID, admitted.column.column_id);
+    // The cast is only a representation change: the declared type stays `String`,
+    // which is what the index keys are encoded from.
+    assert_eq!(
+        ConcreteDataType::string_datatype(),
+        admitted.column.data_type
+    );
+    assert!(!admitted.column.nullable);
+    assert_eq!(
+        vec![logical_atom("tag", utf8_list(&["a", "b"]))],
+        admitted.atoms
+    );
+
+    // Accepted: the equality shape.
+    let equality: Arc<dyn PhysicalExpr> = Arc::new(PhysicalBinaryExpr::new(
+        Arc::clone(&cast),
+        Operator::Eq,
+        lit(ScalarValue::Utf8(Some("x".to_string()))),
+    ));
+    let admitted_equality = admit(vec![equality]).expect("a dictionary cast equality is admitted");
+    assert_eq!(
+        col("tag").eq(Expr::Literal(
+            ScalarValue::Utf8(Some("x".to_string())),
+            None
+        )),
+        admitted_equality.atoms[0]
+    );
+
+    // Accepted: a join against another dictionary tag keeps a bare column and publishes
+    // dictionary literals; the atom is the same one the `Utf8` publication produces.
+    let admitted_literals = admit(vec![phys_in_list_over(
+        &schema,
+        Arc::clone(&dictionary_column),
+        dictionary_list(&["a", "b"]),
+    )])
+    .expect("dictionary literals are unwrapped");
+    assert_eq!(
+        vec![logical_atom("tag", utf8_list(&["a", "b"]))],
+        admitted_literals.atoms
+    );
+
+    // The declared children of the producer's handle carry the same cast.
+    let handle = dyn_handle_on(
+        vec![Arc::clone(&cast)],
+        phys_in_list_over(&schema, Arc::clone(&cast), utf8_list(&["a"])),
+    );
+    assert_eq!(
+        Some("tag".to_string()),
+        declared_column_name(&handle, &schema)
+    );
+    // A plain column declaration keeps working.
+    assert_eq!(
+        Some("tag".to_string()),
+        declared_column_name(
+            &dyn_handle_on(
+                vec![Arc::clone(&dictionary_column)],
+                lit(ScalarValue::Boolean(Some(true)))
+            ),
+            &schema
+        )
+    );
+
+    // Rejected: any other cast target, even another string representation.
+    let utf8_view_cast: Arc<dyn PhysicalExpr> = Arc::new(CastExpr::new(
+        Arc::clone(&dictionary_column),
+        ArrowDataType::Utf8View,
+        None,
+    ));
+    assert!(
+        admit(vec![phys_in_list_over(
+            &schema,
+            utf8_view_cast,
+            vec![ScalarValue::Utf8View(Some("a".into()))],
+        )])
+        .is_none()
+    );
+    let large_utf8_cast: Arc<dyn PhysicalExpr> = Arc::new(CastExpr::new(
+        Arc::clone(&dictionary_column),
+        ArrowDataType::LargeUtf8,
+        None,
+    ));
+    assert!(
+        admit(vec![phys_in_list_over(
+            &schema,
+            large_utf8_cast,
+            vec![ScalarValue::LargeUtf8(Some("a".to_string()))],
+        )])
+        .is_none()
+    );
+
+    // Rejected: the same cast over a column the output schema types as plain `Utf8`.
+    // A no-op string cast is not the dictionary decode.
+    let plain_schema = plain_string_arrow_schema();
+    assert!(
+        admit_dynamic_filters(
+            &metadata,
+            &indexed,
+            &plain_schema,
+            &[phys_in_list_over(
+                &plain_schema,
+                dictionary_cast(Arc::new(PhysicalColumn::new("tag", 0))),
+                utf8_list(&["a"]),
+            )]
+        )
+        .is_none()
+    );
+
+    // Rejected: a nested cast.
+    let nested = dictionary_cast(dictionary_cast(Arc::clone(&dictionary_column)));
+    assert!(admit(vec![phys_in_list_over(&schema, nested, utf8_list(&["a"]))]).is_none());
+
+    // Rejected: the cast reads a projected index that names another column.
+    let mismatched: Arc<dyn PhysicalExpr> = Arc::new(CastExpr::new(
+        Arc::new(PhysicalColumn::new("tag", 1)),
+        ArrowDataType::Utf8,
+        None,
+    ));
+    assert!(
+        admit(vec![phys_in_list_over(
+            &schema,
+            mismatched,
+            utf8_list(&["a"])
+        )])
+        .is_none()
+    );
+
+    // Rejected: the schema types the tag with another dictionary key, which is not the
+    // flat-format `Dictionary(UInt32, Utf8)` encoding.
+    let int_key_schema = ArrowSchema::new(vec![Field::new(
+        "tag",
+        ArrowDataType::Dictionary(
+            Box::new(ArrowDataType::Int32),
+            Box::new(ArrowDataType::Utf8),
+        ),
+        false,
+    )]);
+    let int_key_cast: Arc<dyn PhysicalExpr> = Arc::new(CastExpr::new(
+        Arc::new(PhysicalColumn::new("tag", 0)),
+        ArrowDataType::Utf8,
+        None,
+    ));
+    assert!(
+        admit_dynamic_filters(
+            &metadata,
+            &indexed,
+            &int_key_schema,
+            &[phys_in_list_over(
+                &int_key_schema,
+                int_key_cast,
+                utf8_list(&["a"]),
+            )]
+        )
+        .is_none()
+    );
+    // A dictionary literal keyed by anything else is left untouched and then rejected by
+    // the string type guard; a NULL dictionary literal declines outright.
+    let int_keyed = ScalarValue::Dictionary(
+        Box::new(ArrowDataType::Int32),
+        Box::new(ScalarValue::Utf8(Some("a".to_string()))),
+    );
+    assert_eq!(Some(int_keyed.clone()), nonnull_literal(&lit(int_keyed)));
+    assert_eq!(
+        None,
+        nonnull_literal(&lit(ScalarValue::Dictionary(
+            Box::new(ArrowDataType::UInt32),
+            Box::new(ScalarValue::Utf8(None)),
+        )))
+    );
+
+    // The per-file guards are those of the declared `String` tag. A non-nullable tag
+    // needs no proof, and a nullable one needs zero NULLs in this file.
+    assert!(guards_pass(
+        &admitted.column,
+        &metadata,
+        &test_read_format(&metadata),
+        &synthetic_parquet_meta(None)
+    ));
+    let nullable = string_tag_metadata(true);
+    let nullable_format = test_read_format(&nullable);
+    let nullable_admitted = admit_dynamic_filters(
+        &nullable,
+        &indexed_column_ids(&nullable),
+        &schema,
+        &[phys_in_list_over(&schema, cast, utf8_list(&["a"]))],
+    )
+    .expect("a nullable dictionary tag is admitted behind the NULL proof");
+    assert!(nullable_admitted.column.nullable);
+    assert!(guards_pass(
+        &nullable_admitted.column,
+        &nullable,
+        &nullable_format,
+        &synthetic_parquet_meta(Some(0))
+    ));
+    assert!(!guards_pass(
+        &nullable_admitted.column,
+        &nullable,
+        &nullable_format,
+        &synthetic_parquet_meta(Some(2))
+    ));
+    assert!(!guards_pass(
+        &nullable_admitted.column,
+        &nullable,
+        &nullable_format,
+        &synthetic_parquet_meta(None)
+    ));
+}
+
+/// Handles that cannot carry an atom are not tracked, so their publications neither
+/// rebuild nor decline the translation; two indexed columns still degrade.
+#[test]
+fn test_dynamic_index_tracks_only_indexed_tags() {
+    let metadata = test_metadata();
+    let indexed = indexed_column_ids(&metadata);
+    let schema = fixture_arrow_schema();
+
+    // The join's membership on the indexed tag, next to the TopK filter that
+    // `ORDER BY ts DESC LIMIT n` publishes on the time index.
+    let membership = dyn_handle(phys_in_list("tag", int64_list(&[1, 2]), false));
+    let topk = dyn_handle_on(
+        vec![phys_col("ts")],
+        phys_cmp(
+            "ts",
+            Operator::Gt,
+            ScalarValue::TimestampMillisecond(Some(5), None),
+        ),
+    );
+    let filters = vec![Arc::clone(&membership), Arc::clone(&topk)];
+    let tracked = eligible_dynamic_filters(&filters, &metadata, &indexed, &schema);
+    assert_eq!(vec![(0, membership.snapshot_generation())], tracked);
+
+    // A TopK publication that tightens its threshold leaves the tracked set untouched.
+    topk.update(phys_cmp(
+        "ts",
+        Operator::Gt,
+        ScalarValue::TimestampMillisecond(Some(9), None),
+    ))
+    .unwrap();
+    assert_eq!(
+        tracked,
+        eligible_dynamic_filters(&filters, &metadata, &indexed, &schema)
+    );
+
+    // Only an unindexed handle, or one over a field: nothing to translate.
+    assert!(
+        eligible_dynamic_filters(&[Arc::clone(&topk)], &metadata, &indexed, &schema).is_empty()
+    );
+    let field_handle = dyn_handle_on(
+        vec![phys_col("payload")],
+        phys_eq("payload", ScalarValue::Utf8(Some("a".to_string()))),
+    );
+    assert!(eligible_dynamic_filters(&[field_handle], &metadata, &indexed, &schema).is_empty());
+
+    // Two indexed tags both stay tracked, so the multi-column publication still degrades
+    // instead of combining two index selections.
+    let two_tags = two_tag_metadata();
+    let two_schema = two_tag_arrow_schema();
+    let eq_on = |name: &str| -> Arc<dyn PhysicalExpr> {
+        Arc::new(PhysicalBinaryExpr::new(
+            phys_col_on(&two_schema, name),
+            Operator::Eq,
+            lit(ScalarValue::Int64(Some(1))),
+        ))
+    };
+    let handle_a = dyn_handle_on(vec![phys_col_on(&two_schema, "tag_a")], eq_on("tag_a"));
+    let handle_b = dyn_handle_on(vec![phys_col_on(&two_schema, "tag_b")], eq_on("tag_b"));
+    let two_indexed = indexed_column_ids(&two_tags);
+    assert_eq!(
+        2,
+        eligible_dynamic_filters(
+            &[Arc::clone(&handle_a), Arc::clone(&handle_b)],
+            &two_tags,
+            &two_indexed,
+            &two_schema,
+        )
+        .len()
+    );
+    assert!(
+        admit_dynamic_filters(
+            &two_tags,
+            &two_indexed,
+            &two_schema,
+            &[eq_on("tag_a"), eq_on("tag_b")],
+        )
+        .is_none()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -696,12 +1164,14 @@ fn test_read_format(metadata: &Arc<RegionMetadata>) -> FlatReadFormat {
 #[test]
 fn test_dynamic_index_null_guards() {
     let metadata = test_metadata();
+    let schema = fixture_arrow_schema();
     let format = test_read_format(&metadata);
 
     // A non-nullable tag needs no per-file proof.
     let nonnull = admit_dynamic_filters(
         &metadata,
         &indexed_column_ids(&metadata),
+        &schema,
         &[phys_in_list("tag", int64_list(&[1, 2]), false)],
     )
     .unwrap();
@@ -795,6 +1265,7 @@ fn test_dynamic_index_null_guards() {
         admit_dynamic_filters(
             &metadata,
             &indexed_column_ids(&metadata),
+            &schema,
             &[phys_combine(
                 phys_in_list("tag", int64_list(&[1]), false),
                 Operator::And,
@@ -808,6 +1279,7 @@ fn test_dynamic_index_null_guards() {
         admit_dynamic_filters(
             &metadata,
             &indexed_column_ids(&metadata),
+            &schema,
             &[phys_combine(
                 phys_in_list("tag", int64_list(&[1]), false),
                 Operator::And,
@@ -1046,6 +1518,23 @@ fn dynamic_applier(
             predicate,
         },
     ))
+}
+
+/// Applies the dynamic index to one written file.
+async fn apply_to_file(
+    applier: &DynamicInvertedIndexApplier,
+    format: &FlatReadFormat,
+    file: &WrittenFile,
+) -> Option<index::inverted_index::search::index_apply::ApplyOutput> {
+    applier
+        .apply(
+            format,
+            &file.parquet_meta,
+            file.handle.index_id(),
+            Some(file.index_file_size),
+            None,
+        )
+        .await
 }
 
 /// Number of rows an inverted-index apply output selects.
@@ -2153,6 +2642,102 @@ async fn test_dynamic_index_live_handle() {
         .expect("appended handle is translated");
     assert_eq!(0, matched_rows(&file, output));
     assert_eq!(before + 2, applier.stats().translations);
+}
+
+/// A TopK filter on the time index publishes next to a join's membership. It cannot change
+/// the translation, so its updates must not rebuild it, while the reset and the handle
+/// identity checks still apply.
+#[tokio::test]
+async fn test_dynamic_index_ignores_unindexed_time_index_handle() {
+    let (env, object_store, file) = single_file_env().await;
+    let metadata = test_metadata();
+    let cache = test_cache();
+    let format = test_read_format(&metadata);
+
+    // `... FROM dim JOIN fact ON dim.tag = fact.tag ORDER BY fact.ts LIMIT n` publishes
+    // both the join's membership on the indexed tag and TopK's filter on the time index,
+    // which is not inverted indexed.
+    let predicate = Predicate::new(vec![]);
+    let membership = dyn_handle(phys_in_list("tag", int64_list(&[1, 2]), false));
+    let topk = dyn_handle_on(
+        vec![phys_col("ts")],
+        phys_cmp(
+            "ts",
+            Operator::GtEq,
+            ScalarValue::TimestampMillisecond(Some(5), None),
+        ),
+    );
+    predicate.add_dyn_filters(vec![membership, Arc::clone(&topk)]);
+    let applier = dynamic_applier(
+        &env,
+        object_store.clone(),
+        metadata.clone(),
+        predicate.clone(),
+        &cache,
+    );
+
+    let output = apply_to_file(&applier, &format, &file)
+        .await
+        .expect("the membership prunes the file");
+    assert_eq!(20, matched_rows(&file, output));
+    assert_eq!(1, applier.stats().translations);
+    assert_eq!(1, applier.stats().builds);
+
+    // TopK republishes on every batch. The tracked publication is unchanged, so the
+    // translation is reused instead of being rebuilt or declined.
+    topk.update(phys_cmp(
+        "ts",
+        Operator::GtEq,
+        ScalarValue::TimestampMillisecond(Some(9), None),
+    ))
+    .unwrap();
+    let output = apply_to_file(&applier, &format, &file)
+        .await
+        .expect("a time-index publication is ignored");
+    assert_eq!(20, matched_rows(&file, output));
+    assert_eq!(1, applier.stats().translations);
+    assert_eq!(1, applier.stats().builds);
+    assert_eq!(0, applier.stats().declined_files);
+    assert_eq!(1, applier.generation_for_test().len());
+
+    // A new handle on the indexed tag changes the identity of the published vector, so
+    // the cached translation is not reused and the appended conjunct is translated.
+    predicate.add_dyn_filters(vec![dyn_handle(phys_in_list(
+        "tag",
+        int64_list(&[1]),
+        false,
+    ))]);
+    let output = apply_to_file(&applier, &format, &file)
+        .await
+        .expect("the appended handle is translated");
+    assert_eq!(10, matched_rows(&file, output));
+    assert_eq!(2, applier.stats().translations);
+    assert_eq!(2, applier.stats().builds);
+    assert_eq!(0, applier.stats().declined_files);
+
+    // The time index stays untracked after the append.
+    topk.update(phys_cmp(
+        "ts",
+        Operator::GtEq,
+        ScalarValue::TimestampMillisecond(Some(11), None),
+    ))
+    .unwrap();
+    let output = apply_to_file(&applier, &format, &file)
+        .await
+        .expect("a time-index publication is still ignored");
+    assert_eq!(10, matched_rows(&file, output));
+    assert_eq!(2, applier.stats().translations);
+    assert_eq!(2, applier.stats().builds);
+    assert_eq!(4, applier.stats().applied_files);
+
+    // Only an unindexed handle: the dynamic index declines without building anything.
+    let only_topk = Predicate::new(vec![]);
+    only_topk.add_dyn_filters(vec![topk]);
+    let topk_applier = dynamic_applier(&env, object_store, metadata, only_topk, &cache);
+    assert!(apply_to_file(&topk_applier, &format, &file).await.is_none());
+    assert_eq!(0, topk_applier.stats().builds);
+    assert_eq!(0, topk_applier.stats().translations);
+    assert_eq!(1, topk_applier.stats().declined_files);
 }
 
 #[tokio::test]
