@@ -770,6 +770,7 @@ impl LocalManager {
             event_recorder: event_recorder.recorder.clone(),
             execute_retry_attempt: 0,
             rollback_retry_attempt: 0,
+            pending_checkpoint: None,
         };
 
         // Inserts meta into the manager before actually spawnd the runner.
@@ -999,11 +1000,57 @@ impl TaskFunction<Error> for RemoveOutdatedMetaFunction {
 /// Create a new [ProcedureMeta] for test purpose.
 #[cfg(test)]
 pub(crate) mod test_util {
+    use std::sync::atomic::AtomicUsize;
+
+    use common_error::mock::MockError;
+    use common_error::status_code::StatusCode;
     use common_test_util::temp_dir::TempDir;
     use object_store::ObjectStore;
     use object_store::services::Fs as Builder;
 
     use super::*;
+
+    use crate::store::state_store::{KeyValueStream, ObjectStateStore, StateStore};
+
+    pub(crate) struct FailingStateStore {
+        pub(crate) inner: ObjectStateStore,
+        pub(crate) fail_scan: AtomicBool,
+        pub(crate) fail_steps: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl StateStore for FailingStateStore {
+        async fn put(&self, key: &str, value: Vec<u8>) -> Result<()> {
+            if key.ends_with(".step")
+                && self
+                    .fail_steps
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                    .is_ok()
+            {
+                return Err(Error::external(MockError::new(
+                    StatusCode::StorageUnavailable,
+                )));
+            }
+            self.inner.put(key, value).await
+        }
+
+        async fn walk_top_down(&self, path: &str) -> Result<KeyValueStream> {
+            if self.fail_scan.swap(false, Ordering::Relaxed) {
+                return Err(Error::external(MockError::new(
+                    StatusCode::StorageUnavailable,
+                )));
+            }
+            self.inner.walk_top_down(path).await
+        }
+
+        async fn batch_delete(&self, keys: &[String]) -> Result<()> {
+            self.inner.batch_delete(keys).await
+        }
+
+        async fn delete(&self, key: &str) -> Result<()> {
+            self.inner.delete(key).await
+        }
+    }
 
     pub(crate) fn procedure_meta_for_test() -> ProcedureMeta {
         ProcedureMeta::new(
@@ -1043,7 +1090,7 @@ mod tests {
 
     use super::*;
     use crate::error::{self, Error};
-    use crate::store::state_store::{KeyValueStream, ObjectStateStore, StateStore};
+    use crate::store::state_store::{ObjectStateStore, StateStore};
     use crate::test_util::InMemoryPoisonStore;
     use crate::{
         ChildSubmissionOutcome, Context, EventContext, EventTrigger, Procedure, ProcedureEvent,
@@ -1969,44 +2016,13 @@ mod tests {
         assert!(matches!(err, Error::LoaderConflict { .. }), "{err}");
     }
 
-    /// Injects a transient failure while listing stored procedures.
-    struct FailingRecoveryStore {
-        /// Stores procedures after the injected failure.
-        inner: ObjectStateStore,
-        /// Fails the next recovery scan when set.
-        fail: AtomicBool,
-    }
-
-    #[async_trait]
-    impl StateStore for FailingRecoveryStore {
-        async fn put(&self, key: &str, value: Vec<u8>) -> Result<()> {
-            self.inner.put(key, value).await
-        }
-
-        async fn walk_top_down(&self, path: &str) -> Result<KeyValueStream> {
-            if self.fail.swap(false, AtomicOrdering::Relaxed) {
-                return Err(Error::external(MockError::new(
-                    StatusCode::StorageUnavailable,
-                )));
-            }
-            self.inner.walk_top_down(path).await
-        }
-
-        async fn batch_delete(&self, keys: &[String]) -> Result<()> {
-            self.inner.batch_delete(keys).await
-        }
-
-        async fn delete(&self, key: &str) -> Result<()> {
-            self.inner.delete(key).await
-        }
-    }
-
     #[tokio::test]
     async fn test_start_retries_failed_recovery() {
         let dir = create_temp_dir("retry_failed_recovery");
-        let store = Arc::new(FailingRecoveryStore {
+        let store = Arc::new(test_util::FailingStateStore {
             inner: ObjectStateStore::new(test_util::new_object_store(&dir)),
-            fail: AtomicBool::new(true),
+            fail_scan: AtomicBool::new(true),
+            fail_steps: 0.into(),
         });
         let manager = LocalManager::new(
             ManagerConfig::default(),

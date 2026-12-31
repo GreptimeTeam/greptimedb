@@ -145,6 +145,8 @@ pub(crate) struct Runner {
     pub(crate) event_recorder: Option<EventRecorderRef>,
     pub(crate) execute_retry_attempt: u32,
     pub(crate) rollback_retry_attempt: u32,
+    /// The step has executed, but its checkpoint has not been persisted yet.
+    pub(crate) pending_checkpoint: Option<Status>,
 }
 
 impl Runner {
@@ -342,7 +344,14 @@ impl Runner {
     async fn execute_once(&mut self, ctx: &Context) {
         match self.meta.state() {
             ProcedureState::Running | ProcedureState::Retrying { .. } => {
-                match self.procedure.execute(ctx).await {
+                // A procedure may already have advanced its in-memory state. Retry only
+                // persistence, retaining any subprocedures until the checkpoint succeeds.
+                let retrying_checkpoint = self.pending_checkpoint.is_some();
+                let result = match self.pending_checkpoint.take() {
+                    Some(status) => Ok(status),
+                    None => self.procedure.execute(ctx).await,
+                };
+                match result {
                     Ok(status) => {
                         debug!(
                             "Execute procedure {}-{} once, status: {:?}, need_persist: {}",
@@ -361,7 +370,8 @@ impl Runner {
                         }
 
                         // Cleans poisons before persist.
-                        if status.need_clean_poisons()
+                        if !retrying_checkpoint
+                            && status.need_clean_poisons()
                             && let Err(e) = self.clean_poisons().await
                         {
                             error!(e; "Failed to clean poison for procedure: {}", self.meta.id);
@@ -373,6 +383,7 @@ impl Runner {
                             && let Err(e) = self.persist_procedure().await
                         {
                             error!(e; "Failed to persist procedure: {}", self.meta.id);
+                            self.pending_checkpoint = Some(status);
                             self.set_state_and_record(ProcedureState::retrying(Arc::new(e)));
                             return;
                         }
@@ -532,6 +543,7 @@ impl Runner {
             event_recorder: self.event_recorder.clone(),
             execute_retry_attempt: 0,
             rollback_retry_attempt: 0,
+            pending_checkpoint: None,
         };
 
         // Insert the procedure. We already check the procedure existence before inserting
@@ -854,6 +866,7 @@ mod tests {
     use crate::local::{DynamicKeyLockGuard, test_util};
     use crate::procedure::PoisonKeys;
     use crate::store::proc_path;
+    use crate::store::state_store::ObjectStateStore;
     use crate::test_util::InMemoryPoisonStore;
     use crate::{ContextProvider, Error, LockKey, PoisonKey, Procedure};
 
@@ -877,6 +890,7 @@ mod tests {
             event_recorder: None,
             execute_retry_attempt: 0,
             rollback_retry_attempt: 0,
+            pending_checkpoint: None,
         }
     }
 
@@ -1071,6 +1085,99 @@ mod tests {
     #[tokio::test]
     async fn test_execute_once_normal_skip_persist() {
         execute_once_normal(false, &[], &["0000000000.commit"]).await;
+    }
+
+    async fn check_checkpoint_retry(failures: usize, suspend: bool) {
+        let dir = create_temp_dir("checkpoint_retry");
+        let object_store = test_util::new_object_store(&dir);
+        let store = Arc::new(ProcedureStore::new(
+            "data/",
+            Arc::new(test_util::FailingStateStore {
+                inner: ObjectStateStore::new(object_store.clone()),
+                fail_scan: false.into(),
+                fail_steps: failures.into(),
+            }),
+        ));
+        let child_id = ProcedureId::random();
+        let mut first = true;
+        let exec_fn = {
+            let object_store = object_store.clone();
+            let store = store.clone();
+            move |ctx: Context| {
+                let first = std::mem::take(&mut first);
+                let object_store = object_store.clone();
+                let store = store.clone();
+                async move {
+                    if first {
+                        return if suspend {
+                            Ok(Status::suspended(
+                                vec![new_child_procedure(child_id, &[])],
+                                true,
+                            ))
+                        } else {
+                            Ok(Status::executing(true))
+                        };
+                    }
+                    check_files(
+                        &object_store,
+                        &store,
+                        ctx.procedure_id,
+                        &["0000000000.step"],
+                    )
+                    .await;
+                    Ok(Status::done())
+                }
+                .boxed()
+            }
+        };
+        let procedure = ProcedureAdapter {
+            data: "checkpoint".to_string(),
+            lock_key: LockKey::default(),
+            poison_keys: PoisonKeys::default(),
+            exec_fn,
+            rollback_fn: None,
+        };
+        let meta = procedure.new_meta(ROOT_ID);
+        let mut runner = new_runner(meta.clone(), Box::new(procedure), store.clone());
+        runner.manager_ctx.start();
+        assert!(runner.manager_ctx.try_insert_procedure(meta.clone()));
+        runner.exponential_builder = ExponentialBuilder::default()
+            .with_min_delay(Duration::from_millis(1))
+            .with_max_times(1);
+        runner.execute_procedure_in_loop().await;
+
+        if failures > 1 {
+            assert_matches!(meta.state(), ProcedureState::Failed { error } if matches!(*error, Error::RetryTimesExceeded { .. }));
+            check_files(&object_store, &store, meta.id, &["0000000000.rollback"]).await;
+        } else {
+            assert!(meta.state().is_done());
+            check_files(
+                &object_store,
+                &store,
+                meta.id,
+                &["0000000000.step", "0000000001.commit"],
+            )
+            .await;
+        }
+        assert_eq!(
+            suspend && failures <= 1,
+            runner.manager_ctx.state(child_id).is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_checkpoint_retry() {
+        check_checkpoint_retry(1, false).await;
+    }
+
+    #[tokio::test]
+    async fn test_checkpoint_retry_suspended() {
+        check_checkpoint_retry(1, true).await;
+    }
+
+    #[tokio::test]
+    async fn test_checkpoint_retry_exhausted() {
+        check_checkpoint_retry(2, false).await;
     }
 
     #[tokio::test]
