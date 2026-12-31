@@ -180,7 +180,7 @@ fst = "0.4.7"
 futures = "0.3"
 futures-util = "0.3"
 fxhash = "0.2"
-greptime-proto = { git = "https://github.com/GreptimeTeam/greptime-proto.git", rev = "d6ced112af48aef1338316314177555481a27984" }
+greptime-proto = { git = "https://github.com/GreptimeTeam/greptime-proto.git", rev = "0fea047d308e9105dde30370cb774b69496a17db" }
 h2 = "0.4"
 hashbrown = "0.16"
 headers = "0.4"

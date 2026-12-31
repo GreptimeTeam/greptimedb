@@ -2841,6 +2841,15 @@ mod tests {
             unimplemented!("unexpected flush")
         }
 
+        async fn clear_cache(
+            &self,
+            _node_id: Option<u64>,
+            _target: store_api::cache_inspect::CacheTarget,
+            _ctx: session::context::QueryContextRef,
+        ) -> common_query::error::Result<common_base::AffectedRows> {
+            unimplemented!("unexpected clear_cache")
+        }
+
         async fn compact(
             &self,
             _request: table::requests::CompactTableRequest,

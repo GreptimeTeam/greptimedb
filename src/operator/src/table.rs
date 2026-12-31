@@ -100,6 +100,19 @@ impl TableMutationHandler for TableMutationOperator {
             .context(query_error::TableMutationSnafu)
     }
 
+    async fn clear_cache(
+        &self,
+        node_id: Option<u64>,
+        target: store_api::cache_inspect::CacheTarget,
+        ctx: QueryContextRef,
+    ) -> QueryResult<AffectedRows> {
+        self.requester
+            .handle_clear_cache(node_id, target, ctx)
+            .await
+            .map_err(BoxedError::new)
+            .context(query_error::TableMutationSnafu)
+    }
+
     async fn compact(
         &self,
         request: CompactTableRequest,

@@ -52,10 +52,19 @@ pub struct ManifestCache {
     local_store: ObjectStore,
     /// Index to track cached manifest files.
     index: Cache<String, IndexValue>,
+    /// Held across the startup scan so a clear cannot drain a partial index.
+    recovery: Arc<tokio::sync::Mutex<()>>,
+    publication: Arc<tokio::sync::RwLock<()>>,
     bytes_per_unit: u64,
 }
 
 impl ManifestCache {
+    /// Invalidates all resident entries. Existing readers may retain their values.
+    pub(crate) async fn invalidate_all(&self) {
+        let _guard = self.recovery.lock().await;
+        crate::cache::invalidate_disk_cache(&self.index, &self.publication).await;
+    }
+
     /// Samples cache occupancy without touching the admission policy.
     pub(crate) fn stats(&self) -> common_cache::CacheStats {
         common_cache::CacheStats {
@@ -84,6 +93,8 @@ impl ManifestCache {
         let cache = ManifestCache {
             local_store,
             index,
+            recovery: Arc::default(),
+            publication: Arc::default(),
             bytes_per_unit: disk_cache_bytes_per_unit(total_capacity),
         };
 
@@ -156,6 +167,7 @@ impl ManifestCache {
             )
             .await;
         } else {
+            let _publish = self.publication.read().await;
             self.index.insert(key, value).await;
         }
     }
@@ -238,11 +250,14 @@ impl ManifestCache {
 
     /// Recovers the index from local store.
     pub(crate) async fn recover(&self, sync: bool) {
+        // Reserve the scan before spawning it, even if the task has yet to run.
+        let recovery = self.recovery.clone().lock_owned().await;
         let moved_self = self.clone();
         let handle = tokio::spawn(async move {
             if let Err(err) = moved_self.recover_inner().await {
                 error!(err; "Failed to recover manifest cache.")
             }
+            drop(recovery);
 
             moved_self.clean_empty_dirs(true).await;
         });
@@ -516,6 +531,45 @@ mod tests {
     fn new_fs_store(path: &str) -> ObjectStore {
         let builder = Fs::default().root(path);
         ObjectStore::new(builder).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_clear_cache_waits_for_manifest_recovery() {
+        let dir = create_temp_dir("");
+        let faults = crate::test_util::DeltaFaults::default();
+        let store = new_fs_store(dir.path().to_str().unwrap()).layer(faults.layer());
+        let capacity = ReadableSize::mb(10);
+        let path = join_path(MANIFEST_DIR, "region_1/manifest/00000000000000000007.json");
+        store.write(&path, "old").await.unwrap();
+        faults.list_gate.arm();
+        let cache = ManifestCache::new(store.clone(), capacity, None, false).await;
+        faults.list_gate.wait_entered().await;
+        let mut clear = std::pin::pin!(cache.invalidate_all());
+        assert!(futures::poll!(&mut clear).is_pending());
+        faults.list_gate.release();
+        tokio::time::timeout(Duration::from_secs(5), clear)
+            .await
+            .unwrap();
+        assert!(!store.exists(&path).await.unwrap());
+        let reopened = ManifestCache::new(store, capacity, None, true).await;
+        assert_eq!(reopened.stats().entries, 0);
+    }
+
+    #[tokio::test]
+    async fn test_clear_cache_removes_manifests_before_recovery() {
+        let dir = create_temp_dir("");
+        let store = new_fs_store(dir.path().to_str().unwrap());
+        let cache = ManifestCache::new(store.clone(), ReadableSize::mb(10), None, true).await;
+        let key = "region_1/manifest/00000000000000000007.json";
+        cache
+            .put_file(key.to_string(), b"manifest".as_slice())
+            .await;
+        assert!(cache.get(key).await.is_some());
+        cache.invalidate_all().await;
+        assert!(!store.exists(&cache.cache_file_path(key)).await.unwrap());
+        drop(cache);
+        let recovered = ManifestCache::new(store, ReadableSize::mb(10), None, true).await;
+        assert_eq!(recovered.stats().entries, 0);
     }
 
     #[tokio::test]

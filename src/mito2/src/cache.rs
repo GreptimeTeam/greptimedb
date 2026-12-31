@@ -2583,6 +2583,28 @@ type SelectorResultCache = Cache<SelectorResultKey, Arc<SelectorResultValue>>;
 /// Maps partition-range scan key to cached flat batches.
 type RangeResultCacheRef = Arc<range_cache::RangeResultCache>;
 
+/// Drains disk evictions, including expired entries that Moka hides from iterators.
+/// Publishers take a shared lock so new fills cannot prolong the drain.
+async fn invalidate_disk_cache<K, V>(
+    cache: &moka::future::Cache<K, V>,
+    publication: &tokio::sync::RwLock<()>,
+) where
+    K: std::hash::Hash + Eq + Send + Sync + 'static,
+    V: Clone + Send + Sync + 'static,
+{
+    let _clear = publication.write().await;
+    loop {
+        // Slow file deletions can exhaust a single maintenance pass before all
+        // eviction listeners have run. Refresh the cutoff on each pass.
+        cache.invalidate_all();
+        cache.run_pending_tasks().await;
+        if cache.entry_count() == 0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -3639,6 +3661,27 @@ mod tests {
         let value = SstMetaLoadResult::new(cached.clone(), false, SstMetaResolution::default());
 
         assert_eq!(u32::MAX, decoded_meta_cache_weight(&key, &value));
+    }
+
+    #[tokio::test]
+    async fn test_clear_cache_respects_vector_target() {
+        use store_api::cache_inspect::CacheTarget;
+
+        let cache = CacheManager::builder().vector_cache_size(4096).build();
+        let value = Value::Int64(10);
+        let vector: VectorRef = Arc::new(Int64Vector::from_slice([10, 10]));
+        let read = || cache.get_repeated_vector(&ConcreteDataType::int64_datatype(), &value);
+        for target in [CacheTarget::Vector, CacheTarget::Memory, CacheTarget::All] {
+            cache.put_repeated_vector(value.clone(), vector.clone());
+            let vectors = cache.vector_cache.as_ref().unwrap();
+            vectors.run_pending_tasks();
+            cache.clear_cache(CacheTarget::Disk).await;
+            assert_eq!(vectors.entry_count(), 1);
+            assert_eq!(read().unwrap(), vector);
+            cache.clear_cache(target).await;
+            assert_eq!(vectors.entry_count(), 0);
+            assert!(read().is_none());
+        }
     }
 
     #[test]

@@ -14,6 +14,7 @@
 
 mod build_index_table;
 mod cancel_region_compaction;
+mod clear_node_cache;
 mod discard_pending_tails;
 mod discard_unflushed_data;
 mod flush_compact_region;
@@ -70,6 +71,7 @@ impl AdminFunction {
     pub fn register_admin_only(registry: &FunctionRegistry) {
         registry.register(warmup_table_cache::WarmupTableCacheFunction::factory());
         registry.register(DiscardUnflushedDataFunction::factory());
+        registry.register(clear_node_cache::ClearNodeCacheFunction::factory());
         registry.register(DiscardPendingTailsFunction::factory());
         #[cfg(feature = "enterprise")]
         registry.register(PurgeTableFunction::factory());

@@ -262,6 +262,12 @@ where
             .map_err(std::io::Error::other)
     }
 
+    /// Invalidates all resident entries. Existing readers may retain their values.
+    pub async fn invalidate_all(&self) {
+        self.inner.invalidate_all();
+        self.run_pending_tasks().await;
+    }
+
     /// Samples cache occupancy without touching the admission policy.
     pub fn stats(&self) -> crate::CacheStats {
         crate::CacheStats {

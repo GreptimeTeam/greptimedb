@@ -202,6 +202,10 @@ impl RegionRequest {
             region_request::Body::Drops(drops) => make_region_drops(drops),
             region_request::Body::Alters(alters) => make_region_alters(alters),
             region_request::Body::BulkInsert(bulk) => make_region_bulk_inserts(bulk),
+            region_request::Body::ClearCache(_) => UnexpectedSnafu {
+                reason: "Clear cache requests must be handled separately by RegionServer",
+            }
+            .fail(),
             region_request::Body::Sync(_) => UnexpectedSnafu {
                 reason: "Sync request should be handled separately by RegionServer",
             }
@@ -2605,6 +2609,24 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn test_clear_cache_wire() {
+        use api::v1::region::{
+            ClearCacheRequest, RegionRequest as PbRegionRequest, region_request::Body,
+        };
+        use prost::Message;
+
+        let bytes = include_bytes!("../../../tests/compatibility/wire/clear_cache/clear_cache.pb")
+            .as_slice();
+        let request = PbRegionRequest::decode(bytes).unwrap();
+        let body = Body::ClearCache(ClearCacheRequest {
+            cache_name: "memory".into(),
+        });
+        assert_eq!(request.encode_to_vec(), bytes);
+        assert_eq!(request.body.as_ref(), Some(&body));
+        assert!(RegionRequest::try_from_request_body(body).is_err());
     }
 
     #[test]
