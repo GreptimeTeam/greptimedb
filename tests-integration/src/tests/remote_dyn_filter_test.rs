@@ -296,53 +296,31 @@ async fn test_time_range_join_chunk_select_e2e() {
 
         let metrics = query::analyze_plan_metrics_to_json_value(&plan, false).unwrap();
         let stage0 = &metrics[0]["plan"];
-        let chunks = plan_nodes(stage0, "TimeRangeJoinChunkExec");
-        let throttle = plan_nodes(stage0, "ThrottleExec");
-        if enabled {
-            assert!(!throttle.is_empty(), "{metrics}");
-            let chunk = chunks
-                .into_iter()
-                .next()
-                .unwrap_or_else(|| panic!("expected the chunked join: {metrics}"));
-            for metric in [
-                "chunk_segments",
-                "chunk_segments_released",
-                "chunk_output_rows",
-            ] {
-                assert_eq!(
-                    chunk["metrics"][metric].as_u64(),
-                    Some(4),
-                    "metric {metric}: {metrics}"
-                );
+        let windows = if enabled { 4 } else { 1 };
+        for name in ["ThrottleExec", "UnionExec"] {
+            assert_eq!(
+                plan_nodes(stage0, name).len(),
+                usize::from(enabled),
+                "{metrics}"
+            );
+        }
+        // Three matches precede the first 6h cut, one falls exactly on it,
+        // and the two empty windows must not duplicate either input.
+        // Analyze serializes siblings in reverse order. Check the per-window
+        // cardinalities independently of the metrics tree's traversal order.
+        let mut joins = plan_nodes(stage0, "HashJoinExec");
+        assert_eq!(joins.len(), windows, "{metrics}");
+        joins.sort_by_key(|join| std::cmp::Reverse(join["output_rows"].as_u64()));
+        for (index, join) in joins.into_iter().enumerate() {
+            let rows = if enabled { [3, 1, 0, 0][index] } else { 4 };
+            assert_eq!(join["output_rows"].as_u64(), Some(rows), "{metrics}");
+            for name in ["RepartitionExec", "MergeScanExec"] {
+                let inputs = plan_nodes(join, name);
+                assert_eq!(inputs.len(), 2, "{metrics}");
+                for input in inputs {
+                    assert_eq!(input["output_rows"].as_u64(), Some(rows), "{metrics}");
+                }
             }
-        } else {
-            assert!(chunks.is_empty(), "{metrics}");
-            assert!(throttle.is_empty(), "{metrics}");
-        }
-
-        let hash_joins = plan_nodes(stage0, "HashJoinExec");
-        assert_eq!(hash_joins.len(), 1, "{metrics}");
-        assert_eq!(hash_joins[0]["output_rows"].as_u64(), Some(4), "{metrics}");
-
-        // Both inputs of a partitioned join pass their rows through a repartition.
-        let repartitions = plan_nodes(hash_joins[0], "RepartitionExec");
-        assert_eq!(repartitions.len(), 2, "enabled={enabled}: {metrics}");
-        for repartition in repartitions {
-            assert_eq!(
-                repartition["output_rows"].as_u64(),
-                Some(4),
-                "enabled={enabled}: {metrics}"
-            );
-        }
-
-        let merge_scans = plan_nodes(stage0, "MergeScanExec");
-        assert_eq!(merge_scans.len(), 2, "{metrics}");
-        for merge_scan in merge_scans {
-            assert_eq!(
-                merge_scan["output_rows"].as_u64(),
-                Some(4),
-                "enabled={enabled}: {metrics}"
-            );
         }
 
         for prefix in ["EXPLAIN", "EXPLAIN ANALYZE"] {
@@ -350,7 +328,7 @@ async fn test_time_range_join_chunk_select_e2e() {
             let output = execute_sql_with_time_range_join_chunk(&frontend, &sql, enabled).await;
             let explain = output_to_pretty_string(output).await;
             assert_eq!(
-                explain.contains("TimeRangeJoinChunkExec: join_segments=4"),
+                explain.contains("UnionExec"),
                 enabled,
                 "{prefix} enabled={enabled}: {explain}"
             );
@@ -384,10 +362,10 @@ async fn test_time_range_join_chunk_select_e2e() {
     assert!(matches!(data, OutputData::AffectedRows(4)));
     let plan = meta.plan.expect("the insert retains the plan of its input");
     let metrics = query::analyze_plan_metrics_to_json_value(&plan, false).unwrap();
-    let chunk = plan_nodes(&metrics[0]["plan"], "TimeRangeJoinChunkExec");
-    assert_eq!(1, chunk.len(), "{metrics}");
-    let released = chunk[0]["metrics"]["chunk_segments_released"].as_u64();
-    assert_eq!(Some(4), released, "every segment is released: {metrics}");
+    let stage = &metrics[0]["plan"];
+    assert_eq!(1, plan_nodes(stage, "ThrottleExec").len(), "{metrics}");
+    assert_eq!(1, plan_nodes(stage, "UnionExec").len(), "{metrics}");
+    assert_eq!(4, plan_nodes(stage, "HashJoinExec").len(), "{metrics}");
     let read_back = execute_sql(&frontend, "SELECT count(*) n, sum(v) s FROM join_sink").await;
     assert_eq!(
         "+---+------+\n| n | s    |\n+---+------+\n| 4 | 50.0 |\n+---+------+",
@@ -403,7 +381,7 @@ async fn test_time_range_join_chunk_select_e2e() {
     let metrics = query::analyze_plan_metrics_to_json_value(&plan, false).unwrap();
     let stage = &metrics[0]["plan"];
     let no_node = |name: &str| plan_nodes(stage, name).is_empty();
-    assert!(no_node("TimeRangeJoinChunkExec"), "{metrics}");
+    assert!(no_node("UnionExec"), "{metrics}");
     assert!(no_node("ThrottleExec"), "{metrics}");
     assert_eq!(1, plan_nodes(stage, "HashJoinExec").len(), "{metrics}");
 }

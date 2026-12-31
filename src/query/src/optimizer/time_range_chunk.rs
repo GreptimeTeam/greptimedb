@@ -16,10 +16,9 @@
 //!
 //! The rule lives in [`join`]: it matches one `HashJoinExec` over two remote
 //! scans joined on a raw time index, splits the scanned range into fixed
-//! segments, and replaces only the remote input of each segment. The rewritten
-//! [`TimeRangeChunkSourceExec`] exposes one partition per segment; a shared
-//! throttle drains those partitions sequentially while each segment rebuilds and
-//! drains the join template.
+//! windows, and rebuilds each window's join over the window's remote inputs.
+//! Every window is coalesced into one partition and the windows are combined by
+//! a native `UnionExec`; a shared throttle drains the windows one at a time.
 //!
 //! The rule is enabled by the `query.experimental_time_range_join_chunk` session
 //! option and defaults off.
@@ -27,24 +26,15 @@
 mod join;
 mod throttle;
 
-use std::fmt;
 use std::sync::Arc;
 
-use arrow::datatypes::{DataType, SchemaRef};
-use common_recordbatch::adapter::CollectedNodeMetrics;
+use arrow::datatypes::DataType;
 use common_telemetry::debug;
 use common_time::timestamp::TimeUnit;
 use datafusion::config::ConfigOptions;
-use datafusion::execution::TaskContext;
-use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
-use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
-use datafusion::physical_plan::{
-    ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties,
-    Partitioning, PlanProperties, ReplaceChildrenOptions, SendableRecordBatchStream,
-};
-use datafusion_common::tree_node::TreeNodeRecursion;
-use datafusion_common::{Column, Result as DfResult, ScalarValue, internal_err};
+use datafusion::physical_plan::{ExecutionPlan, Partitioning};
+use datafusion_common::{Column, Result as DfResult, ScalarValue};
 use datafusion_expr::{Expr, Filter, LogicalPlan, Operator, TableScan, binary_expr};
 use datafusion_optimizer::optimizer::{Optimizer, OptimizerContext};
 use datafusion_optimizer::push_down_filter::PushDownFilter;
@@ -53,7 +43,7 @@ use crate::options::TimeRangeChunkOptions;
 
 /// Upper bound on pre-planned segment leaves to keep huge ranges from exhausting memory.
 const MAX_SEGMENTS: usize = 256;
-const JOIN_EXEC_NAME: &str = "TimeRangeJoinChunkExec";
+const JOIN_EXEC_NAME: &str = "TimeRangeJoinChunk";
 
 fn log_reject(site: &str, step: &str, line: u32) {
     debug!(
@@ -103,13 +93,6 @@ impl PhysicalOptimizerRule for TimeRangeJoinChunk {
     fn schema_check(&self) -> bool {
         true
     }
-}
-
-/// The figures the segments recorded for the nodes of a chunked join's template, for a reader that
-/// reached that join while walking the plan.
-pub(crate) fn chunked_node_metrics(plan: &dyn ExecutionPlan) -> Option<Vec<CollectedNodeMetrics>> {
-    plan.downcast_ref::<TimeRangeChunkSourceExec>()
-        .map(TimeRangeChunkSourceExec::node_metrics)
 }
 
 fn same_partitioning(left: &Partitioning, right: &Partitioning) -> bool {
@@ -164,149 +147,6 @@ fn timestamp_literal_expr(value: i64, unit: TimeUnit, data_type: &DataType) -> E
         TimeUnit::Nanosecond => ScalarValue::TimestampNanosecond(value, tz),
     };
     Expr::Literal(scalar, None)
-}
-
-pub(crate) struct TimeRangeChunkSourceExec {
-    chunks: join::JoinChunks,
-    schema: SchemaRef,
-    properties: Arc<PlanProperties>,
-    metrics: ExecutionPlanMetricsSet,
-}
-
-fn chunk_source_properties(
-    template: &Arc<dyn ExecutionPlan>,
-    schema: SchemaRef,
-    partitions: usize,
-) -> Arc<PlanProperties> {
-    let template_properties = template.properties();
-    Arc::new(
-        PlanProperties::new(
-            EquivalenceProperties::new(schema),
-            Partitioning::UnknownPartitioning(partitions),
-            template.pipeline_behavior(),
-            template.boundedness(),
-        )
-        .with_scheduling_type(template_properties.scheduling_type)
-        .with_evaluation_type(template_properties.evaluation_type),
-    )
-}
-
-impl TimeRangeChunkSourceExec {
-    /// The figures the segments recorded for the nodes of the join template it drives.
-    pub(crate) fn node_metrics(&self) -> Vec<CollectedNodeMetrics> {
-        self.chunks.node_metrics()
-    }
-
-    fn join(chunks: join::JoinChunks, schema: SchemaRef) -> Self {
-        let properties =
-            chunk_source_properties(chunks.template(), schema.clone(), chunks.bucket_count());
-        Self {
-            chunks,
-            schema,
-            properties,
-            metrics: ExecutionPlanMetricsSet::new(),
-        }
-    }
-}
-
-impl fmt::Debug for TimeRangeChunkSourceExec {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct(self.name())
-            .field("join_segments", &self.chunks.bucket_count())
-            .finish()
-    }
-}
-
-impl DisplayAs for TimeRangeChunkSourceExec {
-    fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(
-            f,
-            "{}: join_segments={}, spans=[{}]",
-            self.name(),
-            self.chunks.bucket_count(),
-            self.chunks
-                .spans()
-                .into_iter()
-                .map(|(lo, hi)| format!("[{lo}, {hi})"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        )
-    }
-}
-
-impl ExecutionPlan for TimeRangeChunkSourceExec {
-    fn name(&self) -> &str {
-        JOIN_EXEC_NAME
-    }
-
-    fn properties(&self) -> &Arc<PlanProperties> {
-        &self.properties
-    }
-
-    fn schema(&self) -> SchemaRef {
-        self.schema.clone()
-    }
-
-    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
-        self.chunks.children()
-    }
-
-    fn apply_expressions(
-        &self,
-        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DfResult<TreeNodeRecursion>,
-    ) -> DfResult<TreeNodeRecursion> {
-        Ok(TreeNodeRecursion::Continue)
-    }
-
-    fn with_new_children(
-        self: Arc<Self>,
-        children: Vec<Arc<dyn ExecutionPlan>>,
-    ) -> DfResult<Arc<dyn ExecutionPlan>> {
-        if children.len() != 1 {
-            return internal_err!(
-                "{} expects one join template child, got {}",
-                self.name(),
-                children.len()
-            );
-        }
-        let template = Arc::clone(&children[0]);
-        let chunks = self.chunks.with_template(template, &self.schema)?;
-        let properties = chunk_source_properties(
-            chunks.template(),
-            self.schema.clone(),
-            chunks.bucket_count(),
-        );
-        Ok(Arc::new(TimeRangeChunkSourceExec {
-            chunks,
-            schema: self.schema.clone(),
-            properties,
-            metrics: ExecutionPlanMetricsSet::new(),
-        }))
-    }
-
-    fn reset_state(self: Arc<Self>) -> DfResult<Arc<dyn ExecutionPlan>> {
-        let template = Arc::clone(self.chunks.template());
-        self.replace_children(
-            vec![template],
-            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
-        )
-    }
-
-    fn execute(
-        &self,
-        partition: usize,
-        context: Arc<TaskContext>,
-    ) -> DfResult<SendableRecordBatchStream> {
-        if partition >= self.chunks.bucket_count() {
-            return internal_err!("{} invalid partition {partition}", self.name());
-        }
-        self.chunks
-            .execute_bucket(partition, context, &self.metrics, &self.schema)
-    }
-
-    fn metrics(&self) -> Option<MetricsSet> {
-        Some(self.metrics.clone_inner())
-    }
 }
 
 #[cfg(test)]

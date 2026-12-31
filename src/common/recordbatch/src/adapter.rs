@@ -35,9 +35,7 @@ use datafusion_expr::execution_props::ExecutionProps;
 use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion_expr::utils::conjunction;
 use datafusion_physical_expr::create_physical_expr;
-use datafusion_physical_plan::metrics::{
-    BaselineMetrics, CustomMetricValue, MetricValue, MetricsSet,
-};
+use datafusion_physical_plan::metrics::{BaselineMetrics, CustomMetricValue, MetricValue};
 use datafusion_physical_plan::{
     DisplayFormatType, ExecutionPlan, ExecutionPlanVisitor, PhysicalExpr,
     RecordBatchStream as DfRecordBatchStream, accept,
@@ -234,8 +232,6 @@ pub struct RecordBatchStreamAdapter {
     metrics_2: Metrics,
     query_load_region_id: Option<u64>,
     query_stat_counters: Option<RegionQueryStatCounters>,
-    /// Where the figures an operator collected for the nodes it ran in parts come from.
-    node_metrics_source: Option<NodeMetricsSource>,
     /// Display plan and metrics in verbose mode.
     explain_verbose: bool,
     span: Span,
@@ -254,8 +250,7 @@ pub struct RegionQueryStatCounters {
 enum Metrics {
     Unavailable,
     Unresolved(Arc<dyn ExecutionPlan>),
-    /// At least one batch was produced: `metrics` reads the plan it still holds.
-    PartialResolved(Arc<dyn ExecutionPlan>),
+    PartialResolved(Arc<dyn ExecutionPlan>, RecordBatchMetrics),
     Resolved(RecordBatchMetrics),
 }
 
@@ -270,7 +265,6 @@ impl RecordBatchStreamAdapter {
             metrics_2: Metrics::Unavailable,
             query_load_region_id: None,
             query_stat_counters: None,
-            node_metrics_source: None,
             explain_verbose: false,
             span: Span::current(),
         })
@@ -287,7 +281,6 @@ impl RecordBatchStreamAdapter {
             metrics_2: Metrics::Unavailable,
             query_load_region_id: None,
             query_stat_counters: None,
-            node_metrics_source: None,
             explain_verbose: false,
             span: subspan,
         })
@@ -297,26 +290,22 @@ impl RecordBatchStreamAdapter {
         self.metrics_2 = Metrics::Unresolved(plan)
     }
 
-    /// Sets where the figures an operator collected for the nodes it ran in parts come from.
-    pub fn set_node_metrics_source(&mut self, source: NodeMetricsSource) {
-        self.node_metrics_source = Some(source);
-    }
-
     fn record_query_stats_on_drop(&self) {
         let Some(counters) = &self.query_stat_counters else {
             return;
         };
 
         match &self.metrics_2 {
-            Metrics::Unresolved(df_plan) | Metrics::PartialResolved(df_plan) => {
+            Metrics::Unresolved(df_plan) => {
                 let metrics = collect_lightweight_query_load_metrics(
                     df_plan.as_ref(),
                     self.query_load_region_id,
-                    self.node_metrics_source,
                 );
                 record_query_stats(counters, &metrics);
             }
-            Metrics::Resolved(metrics) => record_query_stats(counters, metrics),
+            Metrics::PartialResolved(_, metrics) | Metrics::Resolved(metrics) => {
+                record_query_stats(counters, metrics);
+            }
             Metrics::Unavailable => {}
         }
     }
@@ -339,7 +328,6 @@ impl RecordBatchStreamAdapter {
             df_plan.as_ref(),
             self.explain_verbose,
             self.query_load_region_id,
-            self.node_metrics_source,
         )
     }
 
@@ -347,34 +335,48 @@ impl RecordBatchStreamAdapter {
         df_plan: &dyn ExecutionPlan,
         explain_verbose: bool,
         query_load_region_id: Option<u64>,
-        node_metrics_source: Option<NodeMetricsSource>,
     ) -> RecordBatchMetrics {
         if explain_verbose {
             // Verbose in-progress snapshots have the same complete topology as
             // the final snapshot, but use compact (Default) plan formatting.
-            collect_full_metrics(df_plan, false, query_load_region_id, node_metrics_source)
+            collect_full_metrics(df_plan, false, query_load_region_id)
         } else {
-            collect_lightweight_query_load_metrics(
-                df_plan,
-                query_load_region_id,
-                node_metrics_source,
-            )
+            collect_lightweight_query_load_metrics(df_plan, query_load_region_id)
         }
     }
 
     fn update_plan_metrics(&mut self, final_metrics: bool) {
         if final_metrics {
             let df_plan = match &self.metrics_2 {
-                Metrics::Unresolved(df_plan) | Metrics::PartialResolved(df_plan) => {
-                    Arc::clone(df_plan)
+                Metrics::Unresolved(df_plan) | Metrics::PartialResolved(df_plan, _) => {
+                    df_plan.clone()
                 }
                 Metrics::Unavailable | Metrics::Resolved(_) => return,
             };
             let metrics = self.collect_plan_metrics(&df_plan);
             self.metrics_2 = Metrics::Resolved(metrics);
-        } else if let Metrics::Unresolved(df_plan) = &self.metrics_2 {
-            let df_plan = Arc::clone(df_plan);
-            self.metrics_2 = Metrics::PartialResolved(df_plan);
+        } else {
+            let explain_verbose = self.explain_verbose;
+            let query_load_region_id = self.query_load_region_id;
+            match &mut self.metrics_2 {
+                Metrics::Unresolved(df_plan) => {
+                    let df_plan = df_plan.clone();
+                    let metrics = Self::collect_partial_metrics(
+                        df_plan.as_ref(),
+                        explain_verbose,
+                        query_load_region_id,
+                    );
+                    self.metrics_2 = Metrics::PartialResolved(df_plan, metrics);
+                }
+                Metrics::PartialResolved(df_plan, metrics) => {
+                    *metrics = Self::collect_partial_metrics(
+                        df_plan.as_ref(),
+                        explain_verbose,
+                        query_load_region_id,
+                    );
+                }
+                Metrics::Unavailable | Metrics::Resolved(_) => {}
+            }
         }
     }
 }
@@ -408,10 +410,8 @@ fn collect_full_metrics(
     df_plan: &dyn ExecutionPlan,
     explain_verbose: bool,
     query_load_region_id: Option<u64>,
-    node_metrics_source: Option<NodeMetricsSource>,
 ) -> RecordBatchMetrics {
-    let mut metric_collector =
-        MetricCollector::with_node_metrics(explain_verbose, node_metrics_source);
+    let mut metric_collector = MetricCollector::new(explain_verbose);
     accept(df_plan, &mut metric_collector).unwrap();
     metric_collector.record_batch_metrics.query_load_region_id = query_load_region_id;
     metric_collector.record_batch_metrics
@@ -426,14 +426,12 @@ fn collect_full_metrics(
 fn collect_lightweight_query_load_metrics(
     df_plan: &dyn ExecutionPlan,
     query_load_region_id: Option<u64>,
-    node_metrics_source: Option<NodeMetricsSource>,
 ) -> RecordBatchMetrics {
     let mut metrics = RecordBatchMetrics {
         query_load_region_id,
         ..Default::default()
     };
-    let mut node_metrics = NodeMetrics::new(node_metrics_source);
-    collect_lightweight_query_load_metrics_inner(df_plan, 0, &mut metrics, &mut node_metrics);
+    collect_lightweight_query_load_metrics_inner(df_plan, 0, &mut metrics);
     metrics
 }
 
@@ -443,12 +441,11 @@ fn collect_lightweight_query_load_metrics_inner(
     df_plan: &dyn ExecutionPlan,
     level: usize,
     record_batch_metrics: &mut RecordBatchMetrics,
-    node_metrics: &mut NodeMetrics,
 ) {
     let is_region_scan = is_region_scan_name(df_plan.name());
     let mut region_scan_output_bytes = None;
 
-    if let Some(metrics) = node_metrics.take(df_plan).or_else(|| df_plan.metrics()) {
+    if let Some(metrics) = df_plan.metrics() {
         for metric in metrics.iter() {
             let value = metric.value();
             match value {
@@ -482,7 +479,6 @@ fn collect_lightweight_query_load_metrics_inner(
             child.as_ref(),
             level + 1,
             record_batch_metrics,
-            node_metrics,
         );
     }
 }
@@ -497,18 +493,26 @@ impl RecordBatchStream for RecordBatchStreamAdapter {
     }
 
     fn metrics(&self) -> Option<RecordBatchMetrics> {
-        let df_plan = match &self.metrics_2 {
-            Metrics::Unresolved(_) if !self.explain_verbose => return None,
-            Metrics::Unresolved(df_plan) | Metrics::PartialResolved(df_plan) => df_plan,
-            Metrics::Resolved(metrics) => return Some(metrics.clone()),
-            Metrics::Unavailable => return None,
-        };
-        Some(Self::collect_partial_metrics(
-            df_plan.as_ref(),
-            self.explain_verbose,
-            self.query_load_region_id,
-            self.node_metrics_source,
-        ))
+        match &self.metrics_2 {
+            Metrics::Unresolved(df_plan) => {
+                if self.explain_verbose {
+                    Some(Self::collect_partial_metrics(
+                        df_plan.as_ref(),
+                        true,
+                        self.query_load_region_id,
+                    ))
+                } else {
+                    None
+                }
+            }
+            Metrics::PartialResolved(df_plan, metrics) => Some(if self.explain_verbose {
+                Self::collect_partial_metrics(df_plan.as_ref(), true, self.query_load_region_id)
+            } else {
+                metrics.clone()
+            }),
+            Metrics::Resolved(metrics) => Some(metrics.clone()),
+            Metrics::Unavailable => None,
+        }
     }
 
     fn output_ordering(&self) -> Option<&[OrderOption]> {
@@ -557,70 +561,19 @@ impl Drop for RecordBatchStreamAdapter {
     }
 }
 
-/// Figures an operator collected for one plan node it ran in parts.
-#[derive(Debug)]
-pub struct CollectedNodeMetrics {
-    /// The node these figures belong to.
-    pub node: Arc<dyn ExecutionPlan>,
-    pub metrics: MetricsSet,
-}
-
-/// The figures an operator collected for the nodes below a node it reports them from, or `None` for
-/// a node it collected none from.
-///
-/// It is a function pointer so a reader reaches an operator's figures without knowing its type.
-pub type NodeMetricsSource = fn(&dyn ExecutionPlan) -> Option<Vec<CollectedNodeMetrics>>;
-
-/// The figures an operator collected for the nodes it ran in parts, as a reader walks the plan.
-///
-/// A node the operator ran only ran a part of the work, so what it recorded itself is incomplete and
-/// these figures are reported for it instead.
-struct NodeMetrics {
-    source: Option<NodeMetricsSource>,
-    collected: Vec<CollectedNodeMetrics>,
-}
-
-impl NodeMetrics {
-    fn new(source: Option<NodeMetricsSource>) -> Self {
-        Self {
-            source,
-            collected: Vec::new(),
-        }
-    }
-
-    /// The figures collected for `plan`, if the operator that ran it collected any.
-    fn take(&mut self, plan: &dyn ExecutionPlan) -> Option<MetricsSet> {
-        let source = self.source?;
-        if let Some(collected) = source(plan) {
-            self.collected.extend(collected);
-        }
-        let position = self.collected.iter().position(|entry| {
-            std::ptr::addr_eq(std::ptr::from_ref(plan), Arc::as_ptr(&entry.node))
-        })?;
-        Some(self.collected.swap_remove(position).metrics)
-    }
-}
-
 /// An [ExecutionPlanVisitor] to collect metrics from a [ExecutionPlan].
 pub struct MetricCollector {
     current_level: usize,
     pub record_batch_metrics: RecordBatchMetrics,
     verbose: bool,
-    node_metrics: NodeMetrics,
 }
 
 impl MetricCollector {
     pub fn new(verbose: bool) -> Self {
-        Self::with_node_metrics(verbose, None)
-    }
-
-    /// A collector that reports a node's figures from the operator that ran it in parts.
-    pub fn with_node_metrics(verbose: bool, source: Option<NodeMetricsSource>) -> Self {
         Self {
             current_level: 0,
             record_batch_metrics: RecordBatchMetrics::default(),
             verbose,
-            node_metrics: NodeMetrics::new(source),
         }
     }
 }
@@ -629,9 +582,8 @@ impl ExecutionPlanVisitor for MetricCollector {
     type Error = std::convert::Infallible;
 
     fn pre_visit(&mut self, plan: &dyn ExecutionPlan) -> std::result::Result<bool, Self::Error> {
-        let metric = self.node_metrics.take(plan).or_else(|| plan.metrics());
         // skip if no metric available
-        let Some(metric) = metric else {
+        let Some(metric) = plan.metrics() else {
             self.record_batch_metrics.plan_metrics.push(PlanMetrics {
                 plan: plan.name().to_string(),
                 plan_name: plan.name().to_string(),
@@ -1300,12 +1252,12 @@ mod test {
             SERIES_SCAN_EXEC_NAME,
         );
 
-        let metrics = collect_lightweight_query_load_metrics(&plan, Some(42), None);
+        let metrics = collect_lightweight_query_load_metrics(&plan, Some(42));
 
         assert_eq!(region_scan_output_bytes(&metrics), 42);
         assert_eq!(metrics.plan_metrics[0].plan_name, SERIES_SCAN_EXEC_NAME);
 
-        let full_metrics = collect_full_metrics(&plan, false, Some(42), None);
+        let full_metrics = collect_full_metrics(&plan, false, Some(42));
         assert_eq!(region_scan_output_bytes(&full_metrics), 42);
     }
 
@@ -1318,7 +1270,7 @@ mod test {
         )]));
         let plan = TestMetricsExec::with_output_bytes(schema.arrow_schema().clone(), &[24, 18]);
 
-        let metrics = collect_lightweight_query_load_metrics(&plan, Some(42), None);
+        let metrics = collect_lightweight_query_load_metrics(&plan, Some(42));
 
         assert_eq!(metrics.query_load_region_id, Some(42));
         assert_eq!(region_scan_output_bytes(&metrics), 42);
@@ -1417,7 +1369,7 @@ mod test {
     }
 
     #[test]
-    fn test_record_batch_stream_adapter_rereads_partial_query_stats_on_drop() {
+    fn test_record_batch_stream_adapter_reuses_partial_query_stats_on_drop() {
         let schema = Arc::new(Schema::new(vec![ColumnSchema::new(
             "a",
             ConcreteDataType::int32_datatype(),
@@ -1433,25 +1385,35 @@ mod test {
             query_cpu_time: Arc::new(AtomicU64::new(10)),
             query_scanned_bytes: Arc::new(AtomicU64::new(20)),
         };
+        let stale_metrics = RecordBatchMetrics {
+            elapsed_compute: 1,
+            plan_metrics: vec![PlanMetrics {
+                plan: REGION_SCAN_EXEC_NAME.to_string(),
+                plan_name: REGION_SCAN_EXEC_NAME.to_string(),
+                level: 0,
+                metrics: vec![("output_bytes".to_string(), 2)],
+                native: None,
+            }],
+            ..Default::default()
+        };
         let adapter = RecordBatchStreamAdapter {
             schema: schema.clone(),
             stream: df_stream,
             metrics: None,
-            metrics_2: Metrics::PartialResolved(Arc::new(TestMetricsExec::new(
-                schema.arrow_schema().clone(),
-            ))),
+            metrics_2: Metrics::PartialResolved(
+                Arc::new(TestMetricsExec::new(schema.arrow_schema().clone())),
+                stale_metrics,
+            ),
             query_load_region_id: None,
             query_stat_counters: Some(counters.clone()),
-            node_metrics_source: None,
             explain_verbose: false,
             span: Span::current(),
         };
 
         drop(adapter);
 
-        // The plan recorded 42ns of compute and 24 scanned bytes.
-        assert_eq!(counters.query_cpu_time.load(Ordering::Relaxed), 52);
-        assert_eq!(counters.query_scanned_bytes.load(Ordering::Relaxed), 44);
+        assert_eq!(counters.query_cpu_time.load(Ordering::Relaxed), 11);
+        assert_eq!(counters.query_scanned_bytes.load(Ordering::Relaxed), 22);
     }
 
     #[tokio::test]
@@ -1846,7 +1808,6 @@ mod test {
             metrics_2: Metrics::Resolved(metrics),
             query_load_region_id: None,
             query_stat_counters: Some(counters.clone()),
-            node_metrics_source: None,
             explain_verbose: false,
             span: Span::current(),
         };
