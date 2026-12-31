@@ -21413,6 +21413,33 @@ pub async fn test_elasticsearch_logs(store_type: StorageType) {
 
     let client = TestClient::new(app).await;
 
+    // The 7.x Java client parses the root response before its first request; the 8.x Java
+    // client parses it in `info()`.
+    let res = client.get("/v1/elasticsearch/").send().await;
+    assert_eq!(StatusCode::OK, res.status());
+    assert_eq!(
+        res.headers().get("x-elastic-product").unwrap(),
+        "Elasticsearch"
+    );
+    let root = res.json::<Value>().await;
+    assert_eq!(root["tagline"], "You Know, for Search");
+    assert_eq!(root["version"]["build_flavor"], "default");
+    for field in ["name", "cluster_name", "cluster_uuid"] {
+        assert!(root[field].is_string(), "{field}");
+    }
+    for field in [
+        "number",
+        "build_type",
+        "build_hash",
+        "build_date",
+        "lucene_version",
+        "minimum_wire_compatibility_version",
+        "minimum_index_compatibility_version",
+    ] {
+        assert!(root["version"][field].is_string(), "version.{field}");
+    }
+    assert!(root["version"]["build_snapshot"].is_boolean());
+
     let body = r#"
         {"create":{"_index":"test","_id":"1"}}
         {"foo":"foo_value1", "bar":"value1"}
