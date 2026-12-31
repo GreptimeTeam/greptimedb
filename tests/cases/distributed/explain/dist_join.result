@@ -212,6 +212,60 @@ ORDER BY p.p_val, p.p_id, b.b_val, b.b_id;
 | 6    | 10    | 700   | 2    | 10    | 2     |
 +------+-------+-------+------+-------+-------+
 
+-- No probe predicate: only the completed build reveals that every matching
+-- p_id is below 100. Expect one remote join, not three, and five matching rows.
+-- SQLNESS PROTOCOL MYSQL
+-- SQLNESS REPLACE (-+) -
+-- SQLNESS REPLACE (\s\s+) _
+-- SQLNESS REPLACE (RoundRobinBatch.*) REDACTED
+-- SQLNESS REPLACE (Hash\(.*) REDACTED
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE (SeqScan:.*) SeqScan
+-- SQLNESS REPLACE (UnorderedScan:.*) UnorderedScan
+-- SQLNESS REPLACE (metrics=.*) REDACTED
+EXPLAIN ANALYZE SELECT p.p_id, b.b_id
+FROM dist_join_probe p JOIN dist_join_build b ON p.p_id = b.b_val;
+
++-+-+-+
+| stage | node | plan_|
++-+-+-+
+| 0_| 0_|_ProjectionExec: expr=[p_id@0 as p_id, b_id@1 as b_id] REDACTED
+|_|_|_MergeScanExec: REDACTED
+|_|_|_MaterializeExec REDACTED
+|_|_|_CoalescePartitionsExec REDACTED
+|_|_|_MergeScanExec: REDACTED
+|_|_|_|
+| 1_| 0_|_HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(b_val@1, p_id@0)], projection=[p_id@2, b_id@0, b_val@1] REDACTED
+|_|_|_DataSourceExec: partitions=1, partition_sizes=[2] REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
+|_|_|_SeqScan
+|_|_|_|
+| 1_| 0_|_FilterExec: b_val@1 IS NOT NULL REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
+|_|_|_SeqScan
+|_|_|_|
+| 1_| 1_|_FilterExec: b_val@1 IS NOT NULL REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
+|_|_|_SeqScan
+|_|_|_|
+|_|_| Total rows: 5_|
++-+-+-+
+
+-- SQLNESS PROTOCOL MYSQL
+SELECT p.p_id, b.b_id
+FROM dist_join_probe p JOIN dist_join_build b ON p.p_id = b.b_val
+ORDER BY p.p_id, b.b_id;
+
++------+------+
+| p_id | b_id |
++------+------+
+| 1    | 1    |
+| 2    | 2    |
+| 3    | 101  |
+| 4    | 102  |
+| 5    | 103  |
++------+------+
+
 -- The two sides share the column name `ts`, and the sort below pushes a dynamic filter on
 -- `b.ts` down. The broadcast stage publishes no remote dynamic filter, so no bound of `b.ts`
 -- can be resolved to the `ts` of the probe side and drop the rows that join here.

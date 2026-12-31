@@ -13,6 +13,7 @@
 // limitations under the License.
 
 mod analyzer;
+mod broadcast_pruner;
 mod commutativity;
 mod dist_join_planner;
 mod dyn_filter_bridge;

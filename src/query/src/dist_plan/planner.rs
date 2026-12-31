@@ -53,6 +53,7 @@ use table::table::adapter::DfTableProviderAdapter;
 use table::table_name::TableName;
 
 use crate::dist_plan::PredicateExtractor;
+use crate::dist_plan::broadcast_pruner::BroadcastPruner;
 use crate::dist_plan::dist_join_planner::{PricedJoinRegions, partition_join_scans};
 use crate::dist_plan::materialize_broadcast_join::MaterializeBroadcastJoin;
 use crate::dist_plan::materialize_exec::MaterializeExec;
@@ -174,6 +175,39 @@ struct RegionReadPlan {
     table_info: Arc<TableInfo>,
     physical_table_id: TableId,
     physical_table_route: Arc<PhysicalTableRouteValue>,
+}
+
+impl RegionReadPlan {
+    /// Use the very same route snapshot as the static probe scan. A missing rule or a
+    /// transitional route makes the whole runtime pruning decision unavailable.
+    fn broadcast_pruner(&self, remote: &LogicalPlan) -> Option<BroadcastPruner> {
+        let routes = &self.physical_table_route.region_routes;
+        if self.regions.is_empty()
+            || routes.len() < 2
+            || self.physical_table_id != self.table_info.table_id()
+            || self.table_info.meta.engine == METRIC_ENGINE_NAME
+            || self.table_info.meta.partition_key_indices.len() != 1
+        {
+            return None;
+        }
+        let partitions = routes
+            .iter()
+            .map(|route| {
+                if route.region.id.table_id() != self.physical_table_id
+                    || route.is_leader_staging()
+                    || route.is_ignore_all_writes()
+                {
+                    return None;
+                }
+                let expr = PartitionExpr::from_json_str(&route.region.partition_expr()).ok()??;
+                Some(PartitionInfo {
+                    id: route.region.id,
+                    partition_expr: Some(Arc::new(expr)),
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        BroadcastPruner::try_new(remote, &self.table_info, &partitions)
+    }
 }
 
 /// The partition layout captured by a scan's table metadata, including physical
@@ -367,6 +401,7 @@ impl ExtensionPlanner for DistExtensionPlanner {
             let route_plan = self
                 .get_region_plan(&table_name, routing_plan, &regional_route)
                 .await?;
+            let pruner = route_plan.broadcast_pruner(remote_input);
             let regions = route_plan.regions;
             let series_disjoint = route_plan.series_disjoint;
 
@@ -409,7 +444,7 @@ impl ExtensionPlanner for DistExtensionPlanner {
             )?
             .with_raw_series_disjoint(series_disjoint)?
             .with_route_layout(route_plan.route_layout)
-            .with_broadcast(MergeScanBroadcast::new(materialize));
+            .with_broadcast(MergeScanBroadcast::new(materialize).with_pruner(pruner));
             return Ok(Some(Arc::new(merge_scan_plan) as _));
         }
 

@@ -14,6 +14,7 @@
 
 #[cfg(test)]
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -76,6 +77,7 @@ use tokio::time::Instant;
 use tracing::{Instrument, Span};
 
 use crate::dist_plan::analyzer::utils::patch_batch_timezone;
+use crate::dist_plan::broadcast_pruner::BroadcastPruner;
 use crate::dist_plan::dyn_filter_bridge::{
     CapturedDynFilter, capture_remote_dyn_filters_for_pushdown,
     query_context_with_refreshed_initial_dyn_filter_regs,
@@ -133,6 +135,7 @@ struct RegionPartitionLayout {
     region_number: RegionNumber,
     partition_expr: String,
     staging: bool,
+    ignore_all_writes: bool,
 }
 
 impl RouteLayout {
@@ -147,6 +150,7 @@ impl RouteLayout {
                 region_number: route.region.id.region_number(),
                 partition_expr: normalized_partition_expr(&route.region.partition_expr()),
                 staging: route.is_leader_staging(),
+                ignore_all_writes: route.is_ignore_all_writes(),
             })
             .collect::<Vec<_>>();
         regions.sort_unstable_by(|left, right| {
@@ -169,17 +173,7 @@ impl RouteLayout {
 
     pub(crate) fn matches(&self, physical_table_id: TableId, routes: &[RegionRoute]) -> bool {
         let current = Self::new(self.table_id, physical_table_id, routes);
-        self.physical_table_id == current.physical_table_id
-            && self.regions.len() == current.regions.len()
-            && self
-                .regions
-                .iter()
-                .zip(&current.regions)
-                .all(|(left, right)| {
-                    left.region_number == right.region_number
-                        && left.partition_expr == right.partition_expr
-                        && left.staging == right.staging
-                })
+        self.physical_table_id == current.physical_table_id && self.regions == current.regions
     }
 }
 
@@ -610,6 +604,9 @@ pub(crate) struct MergeScanBroadcast {
     materialize: Arc<MaterializeExec>,
     /// The same stage as a plan node, so it can be exposed through `children()`.
     materialize_plan: Arc<dyn ExecutionPlan>,
+    pruner: Option<Arc<BroadcastPruner>>,
+    /// All output partitions share the decision for this build evaluation.
+    selected: Arc<OnceCell<Option<HashSet<RegionId>>>>,
     /// The terminal outcome of encoding the remote join with the data slot bound, shared by
     /// every region request.
     ///
@@ -620,19 +617,19 @@ pub(crate) struct MergeScanBroadcast {
 
 impl MergeScanBroadcast {
     pub(crate) fn new(materialize: Arc<MaterializeExec>) -> Self {
-        Self::with_prepared(materialize, Arc::new(OnceCell::new()))
-    }
-
-    fn with_prepared(
-        materialize: Arc<MaterializeExec>,
-        prepared: Arc<OnceCell<std::result::Result<Bytes, Arc<DataFusionError>>>>,
-    ) -> Self {
         let materialize_plan: Arc<dyn ExecutionPlan> = materialize.clone();
         Self {
             materialize,
             materialize_plan,
-            prepared,
+            pruner: None,
+            selected: Arc::default(),
+            prepared: Arc::default(),
         }
+    }
+
+    pub(crate) fn with_pruner(mut self, pruner: Option<BroadcastPruner>) -> Self {
+        self.pruner = pruner.map(Arc::new);
+        self
     }
 }
 
@@ -961,10 +958,6 @@ impl MergeScanExec {
 
         let stream = Box::pin(stream!({
             let remote_dyn_filter_registry_lease = remote_dyn_filter_registry_lease;
-            // only report metrics once for each MergeScan
-            if partition == 0 {
-                MERGE_SCAN_REGIONS.observe(regions.len() as f64);
-            }
 
             let route = engine_state
                 .as_ref()
@@ -990,10 +983,53 @@ impl MergeScanExec {
             // never raises. The stage keeps its single empty partition (see
             // `output_partition_count`), so ending here is the empty result, not a truncated
             // one.
-            let (plan, prepared_plan) = match &broadcast {
+            let batches = match &broadcast {
                 Some(_) if regions.is_empty() => return,
-                Some(broadcast) => {
-                    let batches = broadcast.materialize.materialize(context.clone()).await?;
+                Some(stage) => Some(stage.materialize.materialize(context.clone()).await?),
+                None => None,
+            };
+            let selected = match (&broadcast, &batches) {
+                (Some(stage), Some(batches)) if stage.pruner.is_some() => stage
+                    .selected
+                    .get_or_init(|| async { stage.pruner.as_ref()?.prune(batches) })
+                    .await
+                    .as_ref(),
+                _ => None,
+            };
+            // The probe layout can change while the build is materializing.
+            if selected.is_some()
+                && let Some((manager, layout)) = route
+            {
+                verify_route_layout(manager, layout, &table).await?;
+            }
+            if partition == 0 {
+                let count = selected.map_or(regions.len(), |ids| {
+                    regions.iter().filter(|id| ids.contains(*id)).count()
+                });
+                MERGE_SCAN_REGIONS.observe(count as f64);
+            }
+            // Keep the original indices: they determine partition ownership and progress.
+            let mut pending_regions = regions
+                .iter()
+                .copied()
+                .enumerate()
+                .skip(partition)
+                .step_by(target_partition)
+                .filter(|(index, id)| {
+                    if selected.is_none_or(|ids| ids.contains(id)) {
+                        return true;
+                    }
+                    if let Some(progress) = &table_progress {
+                        progress.advance(*index, u32::MAX);
+                    }
+                    false
+                })
+                .peekable();
+            if pending_regions.peek().is_none() {
+                return;
+            }
+            let (plan, prepared_plan) = match (&broadcast, batches) {
+                (Some(broadcast), Some(batches)) => {
                     let bound_plan = MaterializedInput::bind_batches(plan, batches)?;
                     let encode_input = bound_plan.clone();
                     let prepared = broadcast
@@ -1016,16 +1052,9 @@ impl MergeScanExec {
                         .map_err(|error| DataFusionError::from(&error))?;
                     (bound_plan, Some(prepared))
                 }
-                None => (plan, None),
+                _ => (plan, None),
             };
 
-            let mut pending_regions = regions
-                .iter()
-                .copied()
-                .enumerate()
-                .skip(partition)
-                .step_by(target_partition)
-                .peekable();
             let leader_read = read_preference == session::ReadPreference::Leader;
             let mut retrying = false;
             // Keep the current region pending until EOF. A new attempt must rebind
@@ -1569,6 +1598,7 @@ impl ExecutionPlan for MergeScanExec {
         // new stage must drop the payload of the previous one.
         let mut broadcast = MergeScanBroadcast::new(materialize);
         broadcast.materialize_plan = child;
+        broadcast.pruner = self.broadcast.as_ref().and_then(|b| b.pruner.clone());
 
         let mut rebuilt = (*self).clone();
         rebuilt.broadcast = Some(broadcast);
@@ -2227,6 +2257,8 @@ mod tests {
         });
         leader_changed[0].leader_state = Some(common_meta::rpc::router::LeaderState::Downgrading);
         assert!(layout.matches(table_id, &leader_changed));
+        leader_changed[0].set_ignore_all_writes();
+        assert!(!layout.matches(table_id, &leader_changed));
 
         let lower = partition_col("ts")
             .lt(Value::Int64(150_000))
