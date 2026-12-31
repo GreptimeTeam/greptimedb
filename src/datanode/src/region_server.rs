@@ -42,7 +42,7 @@ use common_error::status_code::StatusCode;
 use common_meta::datanode::TopicStatsReporter;
 use common_meta::key::datanode_table::RegionInfo;
 use common_query::OutputData;
-use common_query::request::QueryRequest;
+use common_query::request::{ColocatedRead, QueryRequest};
 use common_recordbatch::adapter::RecordBatchMetrics;
 use common_recordbatch::{OrderOption, RecordBatch, RecordBatchStream, SendableRecordBatchStream};
 use common_runtime::{JoinHandle, Runtime};
@@ -52,6 +52,7 @@ use common_telemetry::{debug, error, info, warn};
 use dashmap::{DashMap, DashSet};
 use datafusion::datasource::TableProvider;
 use datafusion_common::tree_node::TreeNode;
+use datafusion_expr::LogicalPlan;
 use datatypes::schema::SchemaRef;
 use either::Either;
 use futures_util::stream::FuturesUnordered;
@@ -109,7 +110,9 @@ use crate::error::{
 };
 use crate::event_listener::RegionServerEventListenerRef;
 use crate::query_stream::QueryRuntimeStream;
-use crate::region_server::catalog::{NameAwareCatalogList, NameAwareDataSourceInjectorBuilder};
+use crate::region_server::catalog::{
+    ColocatedReadBinding, NameAwareCatalogList, NameAwareDataSourceInjectorBuilder,
+};
 use crate::region_server::registrations::RemoteDynFilterRegistry;
 use crate::region_server::remote_dyn_filter::wrap_remote_dyn_filter_guarded_stream;
 use crate::utils::build_region_open_request;
@@ -379,33 +382,15 @@ impl RegionServer {
         };
 
         let region_id = RegionId::from_u64(request.region_id);
-        let engine_ctx = self
-            .inner
-            .query_engine
-            .engine_context(query_ctx)
-            .map_err(|error| {
-                crate::error::InvalidQueryContextSnafu {
-                    reason: error.to_string(),
-                }
-                .build()
-            })?;
-        let query_ctx = engine_ctx.query_ctx();
-        let catalog_list = Arc::new(NameAwareCatalogList::new(
-            self.clone(),
-            region_id,
-            query_ctx.clone(),
-        ));
+        let (colocated, plan) =
+            ColocatedRead::decode(Bytes::from(request.plan)).context(DataFusionSnafu)?;
+        let (plan, query_ctx) = self
+            .decode_region_plan(region_id, query_ctx, colocated, plan)
+            .await?;
 
         if query_ctx.explain_verbose() {
             common_telemetry::info!("Handle remote read for region: {}", region_id);
         }
-
-        let decoder = engine_ctx.new_plan_decoder().context(NewPlanDecoderSnafu)?;
-
-        let plan = decoder
-            .decode(Bytes::from(request.plan), catalog_list, false)
-            .await
-            .context(DecodeLogicalPlanSnafu)?;
 
         let cleanup = self.register_initial_remote_dyn_filter_cleanup(&query_ctx, region_id);
 
@@ -431,6 +416,62 @@ impl RegionServer {
         Ok(maybe_guard_stream(stream, permit))
     }
 
+    /// Decodes a serialized logical plan for one region.
+    ///
+    /// A colocated read envelope binds the plan's two explicit scan tokens to the
+    /// request's left region and the envelope's right region, requiring a leader for both
+    /// sides. Ordinary payloads keep using the single-region catalog unchanged.
+    async fn decode_region_plan(
+        &self,
+        region_id: RegionId,
+        query_ctx: QueryContextRef,
+        colocated: Option<ColocatedRead>,
+        plan: Bytes,
+    ) -> Result<(LogicalPlan, QueryContextRef)> {
+        if colocated.is_some() && query::dist_plan::query_context_has_read_fences(&query_ctx) {
+            return crate::error::InvalidQueryContextSnafu {
+                reason: "Colocated reads do not support read fences".to_string(),
+            }
+            .fail();
+        }
+        let binding = colocated
+            .map(|read| ColocatedReadBinding::new(region_id, read))
+            .transpose()
+            .context(DataFusionSnafu)?;
+        let engine_ctx = self
+            .inner
+            .query_engine
+            .engine_context(query_ctx)
+            .map_err(|error| {
+                crate::error::InvalidQueryContextSnafu {
+                    reason: error.to_string(),
+                }
+                .build()
+            })?;
+        let query_ctx = engine_ctx.query_ctx();
+        let catalog_list = match &binding {
+            Some(binding) => Arc::new(NameAwareCatalogList::new_colocated(
+                self.clone(),
+                binding.clone(),
+                query_ctx.clone(),
+            )),
+            None => Arc::new(NameAwareCatalogList::new(
+                self.clone(),
+                region_id,
+                query_ctx.clone(),
+            )),
+        };
+        let decoder = engine_ctx.new_plan_decoder().context(NewPlanDecoderSnafu)?;
+        let plan = decoder
+            .decode(plan, catalog_list, false)
+            .await
+            .context(DecodeLogicalPlanSnafu)?;
+        if let Some(binding) = binding {
+            binding.validate_plan(&plan).context(DataFusionSnafu)?;
+        }
+        Ok((plan, query_ctx))
+    }
+
     #[tracing::instrument(skip_all)]
     pub async fn handle_read(&self, request: QueryRequest) -> Result<SendableRecordBatchStream> {
         self.handle_read_inner(request).await
@@ -454,20 +495,36 @@ impl RegionServer {
                 }
                 .build()
             })?;
-        let query_ctx = Arc::new(ctx.unwrap_or_else(|| QueryContextBuilder::default().build()));
+        let mut query_ctx = Arc::new(ctx.unwrap_or_else(|| QueryContextBuilder::default().build()));
 
         let region_id = request.region_id;
-        let injector_builder = NameAwareDataSourceInjectorBuilder::from_plan(&request.plan)
-            .context(DataFusionSnafu)?;
-        let mut injector = injector_builder
-            .build(self, request.region_id, query_ctx.clone())
-            .await?;
+        let (colocated, prepared_plan) = match request.prepared_plan.as_ref() {
+            Some(prepared_plan) => {
+                ColocatedRead::decode(prepared_plan.clone()).context(DataFusionSnafu)?
+            }
+            None => (None, Bytes::new()),
+        };
+        let plan = if let Some(colocated) = colocated {
+            // In-process colocated requests must decode through the same path as remote
+            // reads instead of injecting a single region source.
+            let (plan, effective_query_ctx) = self
+                .decode_region_plan(region_id, query_ctx.clone(), Some(colocated), prepared_plan)
+                .await?;
+            query_ctx = effective_query_ctx;
+            plan
+        } else {
+            let injector_builder = NameAwareDataSourceInjectorBuilder::from_plan(&request.plan)
+                .context(DataFusionSnafu)?;
+            let mut injector = injector_builder
+                .build(self, request.region_id, query_ctx.clone())
+                .await?;
 
-        let plan = request
-            .plan
-            .rewrite(&mut injector)
-            .context(DataFusionSnafu)?
-            .data;
+            request
+                .plan
+                .rewrite(&mut injector)
+                .context(DataFusionSnafu)?
+                .data
+        };
 
         let cleanup = self.register_initial_remote_dyn_filter_cleanup(&query_ctx, region_id);
 
@@ -5341,5 +5398,30 @@ mod tests {
         for region_id in [physical, ready, deregistering, registering] {
             assert!(region_map.get(&region_id).is_none(), "{region_id}");
         }
+    }
+
+    #[tokio::test]
+    async fn test_in_process_colocated_prepared_plan_rejects_malformed_prefix() {
+        let server = mock_region_server();
+        let plan = datafusion_expr::LogicalPlanBuilder::empty(false)
+            .build()
+            .unwrap();
+        let request = QueryRequest {
+            header: None,
+            region_id: RegionId::new(1, 1),
+            plan,
+            prepared_plan: Some(Bytes::from_static(&[0, 1, 2])),
+        };
+
+        let error = server
+            .handle_read(request)
+            .await
+            .err()
+            .expect("reject malformed envelope");
+        assert!(
+            matches!(error, error::Error::DataFusion { .. }),
+            "{error:?}"
+        );
+        assert_eq!(StatusCode::PlanQuery, error.status_code());
     }
 }

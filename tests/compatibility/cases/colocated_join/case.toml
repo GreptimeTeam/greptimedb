@@ -1,0 +1,8 @@
+name = "colocated_join"
+reason = "Verify old partitioned tables still return the expected single-key INNER JOIN rows through the colocated join read wire path after upgrade."
+introduced_by = "colocated join read wire"
+topologies = ["distributed"]
+from_range = ["*"]
+to_range = [">=v1.4.0-alpha.0"]
+features = ["table", "partition", "query", "join", "compatibility"]
+owner = "query"

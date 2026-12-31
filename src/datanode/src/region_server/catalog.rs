@@ -18,6 +18,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use common_error::ext::BoxedError;
+use common_query::request::ColocatedRead;
 use datafusion::catalog::{
     CatalogProvider, CatalogProviderList, MemTable, SchemaProvider, TableProvider,
 };
@@ -197,6 +198,103 @@ impl RegionServer {
     }
 }
 
+/// Binding of a colocated read request's two scan tokens to their regions.
+///
+/// The left region is the one carried by the request itself; the right region comes from
+/// the encoded [`ColocatedRead`] envelope. Both scans are explicit table tokens from the
+/// wrapped plan, and both regions must belong to different tables.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ColocatedReadBinding {
+    left_name: String,
+    right_name: String,
+    left_region: RegionId,
+    right_region: RegionId,
+}
+
+impl ColocatedReadBinding {
+    /// Validates and binds a decoded colocated read to the request's left region.
+    pub fn new(left_region: RegionId, read: ColocatedRead) -> DfResult<Self> {
+        let ColocatedRead {
+            left_name,
+            right_name,
+            right_region,
+        } = read;
+        if left_name.is_empty() || right_name.is_empty() {
+            return Err(DataFusionError::Plan(
+                "Colocated read scan names must be non-empty".to_string(),
+            ));
+        }
+        if left_name == right_name {
+            return Err(DataFusionError::Plan(format!(
+                "Colocated read cannot use the same scan token for both sides: '{left_name}'"
+            )));
+        }
+        if InternalTableKind::from_table_name(&left_name).is_some()
+            || InternalTableKind::from_table_name(&right_name).is_some()
+        {
+            return Err(DataFusionError::Plan(format!(
+                "Colocated read cannot bind internal table names: '{left_name}', '{right_name}'"
+            )));
+        }
+        if left_region.table_id() == right_region.table_id() {
+            return Err(DataFusionError::Plan(format!(
+                "Colocated read regions must belong to different tables (same table id {}): {left_region} and {right_region}",
+                left_region.table_id()
+            )));
+        }
+        Ok(Self {
+            left_name,
+            right_name,
+            left_region,
+            right_region,
+        })
+    }
+
+    fn region_for(&self, name: &str) -> Option<RegionId> {
+        if name == self.left_name {
+            Some(self.left_region)
+        } else if name == self.right_name {
+            Some(self.right_region)
+        } else {
+            None
+        }
+    }
+
+    /// Ensures the decoded plan only scans the two bound explicit table tokens.
+    pub fn validate_plan(&self, plan: &LogicalPlan) -> DfResult<()> {
+        let mut left_seen = false;
+        let mut right_seen = false;
+        plan.apply_with_subqueries(|node| {
+            // Extension leaves can hide a different remote scan from plan traversal.
+            if matches!(node, LogicalPlan::Extension(_) | LogicalPlan::Subquery(_)) {
+                return Err(DataFusionError::Plan(
+                    "Unexpected nested plan in colocated read".into(),
+                ));
+            }
+            if let LogicalPlan::TableScan(scan) = node {
+                let name = scan.table_name.table();
+                match self.region_for(name) {
+                    Some(region) if region == self.left_region && !left_seen => left_seen = true,
+                    Some(region) if region == self.right_region && !right_seen => right_seen = true,
+                    _ => {
+                        return Err(DataFusionError::Plan(format!(
+                            "Unknown or repeated colocated scan '{name}'"
+                        )));
+                    }
+                }
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        if !left_seen || !right_seen {
+            return Err(DataFusionError::Plan(format!(
+                "Colocated read plan must scan both '{}' and '{}'",
+                self.left_name, self.right_name
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// A catalog list that resolves `TableProvider` by table name:
 /// - For reserved internal names, return inspection providers;
 /// - Otherwise, fall back to the Region provider.
@@ -212,7 +310,28 @@ impl NameAwareCatalogList {
             server,
             region_id,
             query_ctx,
+            colocated: None,
         };
+        Self::from_schema_provider(schema_provider)
+    }
+
+    /// Creates a catalog list that binds a colocated read's two table tokens to their
+    /// regions, requiring a leader for both sides.
+    pub fn new_colocated(
+        server: RegionServer,
+        binding: ColocatedReadBinding,
+        query_ctx: QueryContextRef,
+    ) -> Self {
+        let schema_provider = NameAwareSchemaProvider {
+            server,
+            region_id: binding.left_region,
+            query_ctx,
+            colocated: Some(Arc::new(binding)),
+        };
+        Self::from_schema_provider(schema_provider)
+    }
+
+    fn from_schema_provider(schema_provider: NameAwareSchemaProvider) -> Self {
         let catalog = NameAwareCatalogProvider {
             schema: schema_provider,
         };
@@ -255,6 +374,7 @@ struct NameAwareSchemaProvider {
     server: RegionServer,
     region_id: RegionId,
     query_ctx: QueryContextRef,
+    colocated: Option<Arc<ColocatedReadBinding>>,
 }
 
 impl std::fmt::Debug for NameAwareSchemaProvider {
@@ -270,6 +390,29 @@ impl SchemaProvider for NameAwareSchemaProvider {
     }
 
     async fn table(&self, name: &str) -> DfResult<Option<Arc<dyn TableProvider>>> {
+        if let Some(binding) = &self.colocated {
+            if InternalTableKind::from_table_name(name).is_some() {
+                return Err(DataFusionError::Plan(format!(
+                    "Colocated read cannot resolve internal table '{name}'"
+                )));
+            }
+            let region_id = binding.region_for(name).ok_or_else(|| {
+                DataFusionError::Plan(format!(
+                    "Colocated read cannot resolve unknown table '{name}'"
+                ))
+            })?;
+            let provider = self
+                .server
+                .table_provider(
+                    region_id,
+                    Some(self.query_ctx.clone()),
+                    ReplicaRequirement::Leader,
+                )
+                .await
+                .map_err(|e| DataFusionError::External(Box::new(BoxedError::new(e))))?;
+            return Ok(Some(provider));
+        }
+
         // Resolve inspect providers by reserved names.
         if let Some(kind) = InternalTableKind::from_table_name(name) {
             return kind
@@ -299,8 +442,12 @@ impl SchemaProvider for NameAwareSchemaProvider {
         Ok(Some(provider))
     }
 
-    fn table_exist(&self, _name: &str) -> bool {
-        true
+    fn table_exist(&self, name: &str) -> bool {
+        if let Some(binding) = &self.colocated {
+            InternalTableKind::from_table_name(name).is_none() && binding.region_for(name).is_some()
+        } else {
+            true
+        }
     }
 }
 /// Builds a `NameAwareDataSourceInjector` from a logical plan.
@@ -591,5 +738,134 @@ mod tests {
         } else {
             panic!("expected TableScan after rewrite");
         }
+    }
+
+    fn colocated_read(left_name: &str, right_name: &str, right_region: RegionId) -> ColocatedRead {
+        ColocatedRead {
+            left_name: left_name.to_string(),
+            right_name: right_name.to_string(),
+            right_region,
+        }
+    }
+
+    #[test]
+    fn test_colocated_binding_validates_names_and_table_ids() {
+        let left_region = RegionId::new(1, 1);
+        let right_region = RegionId::new(2, 1);
+        let binding = ColocatedReadBinding::new(
+            left_region,
+            colocated_read("left_table", "right_table", right_region),
+        )
+        .unwrap();
+        assert_eq!(binding.region_for("left_table"), Some(left_region));
+        assert_eq!(binding.region_for("right_table"), Some(right_region));
+        assert_eq!(binding.region_for("other_table"), None);
+
+        assert!(
+            ColocatedReadBinding::new(left_region, colocated_read("same", "same", right_region))
+                .is_err()
+        );
+        assert!(
+            ColocatedReadBinding::new(
+                left_region,
+                colocated_read("left_table", "right_table", RegionId::new(1, 2)),
+            )
+            .is_err()
+        );
+        assert!(
+            ColocatedReadBinding::new(
+                left_region,
+                colocated_read(
+                    ManifestSstEntry::reserved_table_name_for_inspection(),
+                    "right_table",
+                    right_region,
+                ),
+            )
+            .is_err()
+        );
+        assert!(
+            ColocatedReadBinding::new(left_region, colocated_read("", "right_table", right_region))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn test_colocated_validate_plan_requires_the_two_explicit_scans() {
+        let binding = ColocatedReadBinding::new(
+            RegionId::new(1, 1),
+            colocated_read("left_table", "right_table", RegionId::new(2, 1)),
+        )
+        .unwrap();
+        let schema = test_schema();
+        let scan = |name: &str| {
+            table_scan(Some(name), &schema, None)
+                .unwrap()
+                .build()
+                .unwrap()
+        };
+        let union = |left: LogicalPlan, right: LogicalPlan| {
+            LogicalPlanBuilder::from(left)
+                .union(LogicalPlanBuilder::from(right).build().unwrap())
+                .unwrap()
+                .build()
+                .unwrap()
+        };
+
+        assert!(
+            binding
+                .validate_plan(&union(scan("left_table"), scan("right_table")))
+                .is_ok()
+        );
+        let both = union(scan("left_table"), scan("right_table"));
+        assert!(
+            binding
+                .validate_plan(&union(both, scan("left_table")))
+                .is_err()
+        );
+        assert!(binding.validate_plan(&scan("left_table")).is_err());
+        assert!(
+            binding
+                .validate_plan(&union(scan("left_table"), scan("unknown_table")))
+                .is_err()
+        );
+        assert!(
+            binding
+                .validate_plan(&union(
+                    scan(ManifestSstEntry::reserved_table_name_for_inspection()),
+                    scan("right_table"),
+                ))
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_colocated_catalog_rejects_unknown_and_internal_tables() {
+        let server = crate::tests::mock_region_server();
+        let binding = ColocatedReadBinding::new(
+            RegionId::new(1, 1),
+            colocated_read("left_table", "right_table", RegionId::new(2, 1)),
+        )
+        .unwrap();
+        let catalog = NameAwareCatalogList::new_colocated(
+            server,
+            binding,
+            session::context::QueryContext::arc(),
+        );
+        let schema = &catalog.catalog.schema;
+
+        assert!(schema.table_exist("left_table"));
+        assert!(schema.table_exist("right_table"));
+        assert!(!schema.table_exist("unknown_table"));
+        assert!(!schema.table_exist(ManifestSstEntry::reserved_table_name_for_inspection()));
+        assert!(matches!(
+            schema.table("unknown_table").await,
+            Err(DataFusionError::Plan(_))
+        ));
+        assert!(matches!(
+            schema
+                .table(ManifestSstEntry::reserved_table_name_for_inspection())
+                .await,
+            Err(DataFusionError::Plan(_))
+        ));
     }
 }

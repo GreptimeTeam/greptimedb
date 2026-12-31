@@ -899,6 +899,140 @@ impl DynFilterUpdate {
     }
 }
 
+/// Current version of the colocated read wire prefix.
+pub const COLOCATED_READ_WIRE_VERSION: u8 = 1;
+
+/// First byte of a colocated read envelope.
+///
+/// It is not a valid protobuf tag, so a receiver that decodes the bytes directly as a
+/// Substrait `Plan` rejects the request instead of interpreting the envelope's fields as
+/// protobuf.
+const COLOCATED_READ_TAG: u8 = 0;
+
+/// Fixed identifier placed after [`COLOCATED_READ_TAG`] to recognize the envelope.
+const COLOCATED_READ_MAGIC: [u8; 3] = *b"GCR";
+
+/// Number of fixed bytes before the variable-length colocated read fields.
+const COLOCATED_READ_PREFIX_LEN: usize = 1 + COLOCATED_READ_MAGIC.len() + 1;
+
+/// Envelope identifying the two tables and right region read by one colocated request.
+///
+/// The left side is always bound to the region carried by the request that contains this
+/// envelope. The right side is bound to [`Self::right_region`]. The names are the
+/// `TableScan.table_name.table()` tokens of the two explicit scans in the wrapped plan.
+///
+/// The wire format is compact and intentionally not protobuf: a leading zero byte (an
+/// invalid protobuf tag) plus a fixed version marker, followed by varint-length-prefixed
+/// UTF-8 names, a varint region id, and the existing Substrait plan bytes. A datanode that
+/// predates this envelope therefore rejects the request as an invalid Substrait message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ColocatedRead {
+    /// `TableScan.table_name.table()` token of the left (request-region) scan.
+    pub left_name: String,
+    /// `TableScan.table_name.table()` token of the right (colocated-region) scan.
+    pub right_name: String,
+    /// Region id of the right scan on the same datanode.
+    pub right_region: RegionId,
+}
+
+impl ColocatedRead {
+    /// Wraps `plan` with this colocated read envelope.
+    pub fn encode(&self, plan: &[u8]) -> bytes::Bytes {
+        let mut buf = Vec::with_capacity(
+            COLOCATED_READ_PREFIX_LEN
+                + self.left_name.len()
+                + self.right_name.len()
+                + plan.len()
+                + 3 * 10,
+        );
+        buf.push(COLOCATED_READ_TAG);
+        buf.extend_from_slice(&COLOCATED_READ_MAGIC);
+        buf.push(COLOCATED_READ_WIRE_VERSION);
+        prost::encoding::encode_varint(self.left_name.len() as u64, &mut buf);
+        buf.extend_from_slice(self.left_name.as_bytes());
+        prost::encoding::encode_varint(self.right_name.len() as u64, &mut buf);
+        buf.extend_from_slice(self.right_name.as_bytes());
+        prost::encoding::encode_varint(self.right_region.as_u64(), &mut buf);
+        buf.extend_from_slice(plan);
+        bytes::Bytes::from(buf)
+    }
+
+    /// Splits an optional colocated read envelope from the wrapped Substrait plan bytes.
+    ///
+    /// An ordinary, unprefixed payload is returned unchanged as `None` plus the original
+    /// [`bytes::Bytes`], without copying. Malformed or unsupported envelopes are rejected.
+    pub fn decode(plan: bytes::Bytes) -> DataFusionResult<(Option<Self>, bytes::Bytes)> {
+        if plan.first() != Some(&COLOCATED_READ_TAG) {
+            return Ok((None, plan));
+        }
+
+        if plan.len() < COLOCATED_READ_PREFIX_LEN {
+            return Err(DataFusionError::Plan(format!(
+                "Truncated colocated read prefix: expected at least {COLOCATED_READ_PREFIX_LEN} bytes, got {}",
+                plan.len()
+            )));
+        }
+        let magic_end = 1 + COLOCATED_READ_MAGIC.len();
+        if plan[1..magic_end] != COLOCATED_READ_MAGIC[..] {
+            return Err(DataFusionError::Plan(
+                "Invalid colocated read wire prefix".to_string(),
+            ));
+        }
+        let version = plan[magic_end];
+        if version != COLOCATED_READ_WIRE_VERSION {
+            return Err(DataFusionError::Plan(format!(
+                "Unsupported colocated read wire version: {version}"
+            )));
+        }
+
+        let mut reader = &plan[COLOCATED_READ_PREFIX_LEN..];
+        let left_name = decode_colocated_read_name(&mut reader, "left_name")?;
+        let right_name = decode_colocated_read_name(&mut reader, "right_name")?;
+        let right_region =
+            RegionId::from_u64(decode_colocated_read_varint(&mut reader, "right_region")?);
+        let plan_offset = plan.len() - reader.len();
+
+        Ok((
+            Some(Self {
+                left_name,
+                right_name,
+                right_region,
+            }),
+            plan.slice(plan_offset..),
+        ))
+    }
+}
+
+fn decode_colocated_read_varint(reader: &mut &[u8], field: &str) -> DataFusionResult<u64> {
+    prost::encoding::decode_varint(reader).map_err(|error| {
+        DataFusionError::Plan(format!(
+            "Invalid colocated read {field} varint in prefix: {error}"
+        ))
+    })
+}
+
+fn decode_colocated_read_name(reader: &mut &[u8], field: &str) -> DataFusionResult<String> {
+    let len = decode_colocated_read_varint(reader, field)?;
+    let len = usize::try_from(len).map_err(|_| {
+        DataFusionError::Plan(format!(
+            "Colocated read {field} length does not fit in memory: {len}"
+        ))
+    })?;
+    if reader.len() < len {
+        return Err(DataFusionError::Plan(format!(
+            "Truncated colocated read {field}: expected {len} bytes, got {}",
+            reader.len()
+        )));
+    }
+    let (name, rest) = (*reader).split_at(len);
+    *reader = rest;
+    std::str::from_utf8(name)
+        .map(str::to_owned)
+        .map_err(|error| {
+            DataFusionError::Plan(format!("Invalid UTF-8 in colocated read {field}: {error}"))
+        })
+}
+
 /// The query request to be handled by the RegionServer (Datanode).
 #[derive(Clone, Debug)]
 pub struct QueryRequest {
@@ -2551,5 +2685,76 @@ mod remote_membership_tests {
         rows.push("miss-not-a-member".to_string());
         let batch = evaluation_batch(&schema, &rows);
         assert_fail_open(&filter.expr, &legacy_decoded, &batch);
+    }
+}
+
+#[cfg(test)]
+mod colocated_read_tests {
+    use super::*;
+
+    #[test]
+    fn colocated_read_wire_round_trip() {
+        let read = ColocatedRead {
+            left_name: "left_table".to_string(),
+            right_name: "right_table".to_string(),
+            right_region: RegionId::new(7, 3),
+        };
+        let plan = b"encoded substrait plan";
+        let encoded = read.encode(plan);
+
+        assert_eq!(encoded[0], COLOCATED_READ_TAG);
+
+        let (decoded, decoded_plan) = ColocatedRead::decode(encoded.clone()).unwrap();
+        assert_eq!(decoded, Some(read));
+        assert_eq!(decoded_plan.as_ref(), plan);
+        assert_eq!(
+            decoded_plan.as_ptr() as usize,
+            encoded.as_ptr() as usize + (encoded.len() - plan.len())
+        );
+    }
+
+    #[test]
+    fn colocated_read_wire_passes_ordinary_payload_through_zero_copy() {
+        let ordinary = bytes::Bytes::from_static(b"\x0a\x02hi");
+        let (decoded, plan) = ColocatedRead::decode(ordinary.clone()).unwrap();
+        assert!(decoded.is_none());
+        assert_eq!(plan, ordinary);
+        assert_eq!(plan.as_ptr(), ordinary.as_ptr());
+
+        let empty = bytes::Bytes::new();
+        let (decoded, plan) = ColocatedRead::decode(empty.clone()).unwrap();
+        assert!(decoded.is_none());
+        assert!(plan.is_empty());
+    }
+
+    #[test]
+    fn colocated_read_wire_rejects_malformed_prefixes() {
+        let read = ColocatedRead {
+            left_name: "left_table".to_string(),
+            right_name: "right_table".to_string(),
+            right_region: RegionId::new(2, 1),
+        };
+        let encoded = read.encode(b"plan");
+
+        let mut wrong_version = encoded.to_vec();
+        wrong_version[1 + COLOCATED_READ_MAGIC.len()] = COLOCATED_READ_WIRE_VERSION + 1;
+        let error = ColocatedRead::decode(bytes::Bytes::from(wrong_version)).unwrap_err();
+        assert!(matches!(error, DataFusionError::Plan(_)));
+
+        let mut wrong_magic = encoded.to_vec();
+        wrong_magic[1] = b'X';
+        let error = ColocatedRead::decode(bytes::Bytes::from(wrong_magic)).unwrap_err();
+        assert!(matches!(error, DataFusionError::Plan(_)));
+
+        let error = ColocatedRead::decode(encoded.slice(..COLOCATED_READ_PREFIX_LEN)).unwrap_err();
+        assert!(matches!(error, DataFusionError::Plan(_)));
+
+        let mut invalid_utf8 = vec![COLOCATED_READ_TAG];
+        invalid_utf8.extend_from_slice(&COLOCATED_READ_MAGIC);
+        invalid_utf8.push(COLOCATED_READ_WIRE_VERSION);
+        prost::encoding::encode_varint(1, &mut invalid_utf8);
+        invalid_utf8.push(0xff);
+        let error = ColocatedRead::decode(bytes::Bytes::from(invalid_utf8)).unwrap_err();
+        assert!(matches!(error, DataFusionError::Plan(_)));
     }
 }
