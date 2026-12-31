@@ -4649,11 +4649,14 @@ async fn narthex_sequence_override_uses_producer_choice(
             .collect::<Vec<_>>();
         let file = build(&format, &store, metadata.clone(), &batches).await;
         assert_eq!(sample_parts(&file).len(), 2);
-        for preserve_row_sequence in [false, true] {
+        for (preserve_row_sequence, inherits_source_sequence) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
             let handle = FileHandle::new(
                 FileMeta {
                     sequence: std::num::NonZeroU64::new(7),
                     preserve_row_sequence,
+                    inherits_source_sequence,
                     ..file.meta_ref().clone()
                 },
                 new_noop_file_purger(),
@@ -4661,11 +4664,15 @@ async fn narthex_sequence_override_uses_producer_choice(
             let reader = reader::SamplesReader::open(store.clone(), handle, REGION_DIR)
                 .await
                 .unwrap();
-            assert_eq!(
-                reader.sequence_override(owner),
-                (!preserve_row_sequence && use_file_sequence).then_some(7)
-            );
-            assert_eq!(reader.sequence_override(foreign), Some(7));
+            let local = (!preserve_row_sequence && use_file_sequence).then_some(7);
+            assert_eq!(reader.sequence_override(owner), local);
+            // A split target reads a file that it took over like the source does.
+            let expected = if inherits_source_sequence {
+                local
+            } else {
+                Some(7)
+            };
+            assert_eq!(reader.sequence_override(foreign), expected);
         }
     }
 }
