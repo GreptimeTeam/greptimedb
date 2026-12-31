@@ -1462,7 +1462,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             while self.inflight_writes.take_retry_stalled() {
                 self.maybe_flush_worker();
                 if !self.write_buffer_manager.should_stall() {
-                    self.pipeline_stalled_requests().await;
+                    self.pipeline_stalled_requests(false).await;
                 }
             }
 
@@ -1498,8 +1498,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                         // never write to this worker. So only flushing other workers may not release enough
                         // memory.
                         self.maybe_flush_worker();
-                        // A flush job is finished, handles stalled requests.
-                        self.pipeline_stalled_requests().await;
+                        self.pipeline_stalled_requests(true).await;
                         continue;
                     }
                 }
@@ -1541,10 +1540,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             }
 
             if self.flush_receiver.has_changed().unwrap_or(false) {
-                // Always checks whether we could process stalled requests to avoid a request
-                // hangs too long.
-                // If the channel is closed, do nothing.
-                self.pipeline_stalled_requests().await;
+                // A request and a flush notification may have arrived together.
+                self.pipeline_stalled_requests(true).await;
             }
 
             // Try to recv more requests from the channel.
