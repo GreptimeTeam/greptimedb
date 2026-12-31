@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
 use strum::EnumString;
 
-use crate::error::{InternalIoSnafu, Result};
+use crate::error::{InternalIoSnafu, InvalidParameterSnafu, Result};
 
 /// TlsMode is used for Mysql and Postgres server start up.
 #[derive(Debug, Default, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, EnumString)]
@@ -114,30 +114,33 @@ impl TlsOption {
 
         // When TLS is enabled, cert_path and key_path are required
         if self.cert_path.is_empty() {
-            return Err(crate::error::Error::Internal {
-                err_msg: format!(
+            return InvalidParameterSnafu {
+                reason: format!(
                     "TLS mode is {:?} but cert_path is not configured",
                     self.mode
                 ),
-            });
+            }
+            .fail();
         }
 
         if self.key_path.is_empty() {
-            return Err(crate::error::Error::Internal {
-                err_msg: format!("TLS mode is {:?} but key_path is not configured", self.mode),
-            });
+            return InvalidParameterSnafu {
+                reason: format!("TLS mode is {:?} but key_path is not configured", self.mode),
+            }
+            .fail();
         }
 
         // For VerifyCa and VerifyFull modes, ca_cert_path is required for client verification
         if matches!(self.mode, TlsMode::VerifyCa | TlsMode::VerifyFull)
             && self.ca_cert_path.is_empty()
         {
-            return Err(crate::error::Error::Internal {
-                err_msg: format!(
+            return InvalidParameterSnafu {
+                reason: format!(
                     "TLS mode is {:?} but ca_cert_path is not configured",
                     self.mode
                 ),
-            });
+            }
+            .fail();
         }
 
         Ok(())
@@ -238,6 +241,9 @@ pub fn maybe_watch_server_tls_config(
 
 #[cfg(test)]
 mod tests {
+    use common_error::ext::ErrorExt;
+    use common_error::status_code::StatusCode;
+
     use super::*;
     use crate::tls::TlsMode::Disable;
 
@@ -263,7 +269,8 @@ mod tests {
             watch: false,
         };
         let err = tls.validate().unwrap_err();
-        assert!(err.to_string().contains("cert_path"));
+        assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+        assert!(err.output_msg().contains("cert_path"));
     }
 
     #[test]
@@ -276,7 +283,8 @@ mod tests {
             watch: false,
         };
         let err = tls.validate().unwrap_err();
-        assert!(err.to_string().contains("key_path"));
+        assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+        assert!(err.output_msg().contains("key_path"));
     }
 
     #[test]
@@ -301,7 +309,8 @@ mod tests {
             watch: false,
         };
         let err = tls.validate().unwrap_err();
-        assert!(err.to_string().contains("ca_cert_path"));
+        assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+        assert!(err.output_msg().contains("ca_cert_path"));
     }
 
     #[test]
@@ -314,7 +323,8 @@ mod tests {
             watch: false,
         };
         let err = tls.validate().unwrap_err();
-        assert!(err.to_string().contains("ca_cert_path"));
+        assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+        assert!(err.output_msg().contains("ca_cert_path"));
     }
 
     #[test]

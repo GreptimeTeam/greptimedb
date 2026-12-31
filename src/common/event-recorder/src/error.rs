@@ -55,11 +55,30 @@ impl ErrorExt for Error {
             Error::MismatchedSchema { .. } | Error::SerializeEvent { .. } => {
                 StatusCode::InvalidArguments
             }
-            Error::InsertEvents { .. } => StatusCode::Internal,
+            Error::InsertEvents { source, .. } => source.status_code(),
         }
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use common_error::ext::RetryHint;
+    use common_error::mock::MockError;
+    use snafu::IntoError;
+
+    use super::*;
+
+    #[test]
+    fn test_insert_events_preserves_status_without_marking_the_batch_retryable() {
+        let source =
+            MockError::new(StatusCode::TableUnavailable).with_retry_hint(RetryHint::Retryable);
+        let err = InsertEventsSnafu.into_error(BoxedError::new(source));
+        assert_eq!(err.status_code(), StatusCode::TableUnavailable);
+        // Earlier event groups may have already been written.
+        assert_eq!(err.retry_hint(), RetryHint::NonRetryable);
     }
 }

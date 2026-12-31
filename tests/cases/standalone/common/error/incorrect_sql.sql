@@ -9,6 +9,9 @@ SELECT x FROM (SELECT 1 as y);
 -- Unrecognized function
 SELECT FUNFUNFUN();
 
+-- Unsupported statement in EXPLAIN
+EXPLAIN USE public;
+
 -- Wrong aggregate parameters
 SELECT SUM(42, 84, 11, 'hello');
 

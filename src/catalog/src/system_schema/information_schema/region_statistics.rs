@@ -187,7 +187,7 @@ impl SystemTable for InformationSchemaRegionStatistics {
                     .make_region_statistics(Some(request))
                     .await
                     .map(|x| x.into_df_record_batch())
-                    .map_err(Into::into)
+                    .map_err(utils::map_stream_error)
             }),
         ));
 
@@ -372,7 +372,7 @@ impl DfPartitionStream for InformationSchemaRegionStatistics {
                     .make_region_statistics(None)
                     .await
                     .map(|x| x.into_df_record_batch())
-                    .map_err(Into::into)
+                    .map_err(utils::map_stream_error)
             }),
         ))
     }
