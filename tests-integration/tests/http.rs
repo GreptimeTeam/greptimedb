@@ -7338,19 +7338,51 @@ pub async fn test_remote_write_v2_histogram_native_composition(store_type: Stora
             assert!(body.get("warnings").is_none(), "{phase}: {query}: {body}");
         }
 
-        // The name distinguishes the two filled comparison results. Dropping it in ceil
-        // must report a collision rather than return two samples for the same job.
-        let query = r#"ceil(histogram_count(native_comp_h{job="api"}) != on(__name__, job) fill(0) native_comp_f{job="api"})"#;
+        // The unwrapped comparison answers both filled results as separate series, one named.
+        let bare = r#"histogram_count(native_comp_h{job="api"}) != on(__name__, job) fill(0) native_comp_f{job="api"}"#;
         let (status, body) =
-            native_histogram_composition_query(&client, &observer, &route, query, "query?time=1")
+            native_histogram_composition_query(&client, &observer, &route, bare, "query?time=1")
                 .await;
+        assert_eq!(status, StatusCode::OK, "{phase}: {bare}: {body}");
+        assert_eq!(body["status"], "success", "{phase}: {bare}: {body}");
+        let results = body["data"]["result"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{phase}: {bare}: no vector result in {body}"));
+        assert_eq!(results.len(), 2, "{phase}: {bare}: {body}");
         assert!(
-            !status.is_success()
-                && body
-                    .to_string()
-                    .contains("vector cannot contain metrics with the same labelset"),
-            "{phase}: {query}: {body}"
+            results.contains(&json!({"metric":{"job":"api"}, "value":[1.0,"10.0"]})),
+            "{body}"
         );
+        assert!(
+            results.contains(
+                &json!({"metric":{"__name__":"native_comp_f","job":"api"}, "value":[1.0,"0.0"]})
+            ),
+            "{body}"
+        );
+
+        // Dropping the only distinguishing label must report a collision, not lose a sample.
+        for query in [
+            format!("ceil({bare})"),
+            format!("({bare}) * 1"),
+            format!("1 * ({bare})"),
+            format!("({bare}) > bool 1"),
+        ] {
+            let (status, body) = native_histogram_composition_query(
+                &client,
+                &observer,
+                &route,
+                &query,
+                "query?time=1",
+            )
+            .await;
+            assert!(
+                !status.is_success()
+                    && body
+                        .to_string()
+                        .contains("vector cannot contain metrics with the same labelset"),
+                "{phase}: {query}: {body}"
+            );
+        }
 
         // The same two windows asked with the route explicitly off, so the legacy route answers
         // them and the observer proves it did. The engine option is a default here (this instance

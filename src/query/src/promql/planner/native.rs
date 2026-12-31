@@ -241,6 +241,8 @@ type RowsLayout = (Vec<String>, Vec<String>, Vec<String>, String);
 
 /// A fully placed native operand and the evaluated layout its frame carries.
 struct NativeFramePlan {
+    /// A vector match already filed the rows by label set, with no metadata left to drop.
+    metadata_free_match: bool,
     plan: LogicalPlan,
     output: NativeType,
     tags: Vec<String>,
@@ -263,6 +265,7 @@ fn native_planned(
 ) -> NativePlanned {
     match metadata {
         Some((output, tags)) => NativePlanned::Frame(NativeFramePlan {
+            metadata_free_match: false,
             plan,
             output,
             tags,
@@ -1504,6 +1507,11 @@ impl PromPlanner {
             }),
             output: output.clone(),
         };
+        let broadcast_needs_check = (left_scalar || right_scalar)
+            && frames
+                .iter()
+                .flatten()
+                .any(|frame| !frame.metadata_free_match);
         let [left_frame, right_frame] = frames;
         let (tree, children, source_tags, time, grid, kinds) = match (left_frame, right_frame) {
             (Some(left), Some(right)) => {
@@ -1517,6 +1525,7 @@ impl PromPlanner {
                     kind: left_kind,
                     time: left_time,
                     grid: left_grid,
+                    ..
                 } = left;
                 let NativeFramePlan {
                     plan: right_plan,
@@ -1566,6 +1575,7 @@ impl PromPlanner {
                     kind,
                     time,
                     grid,
+                    ..
                 } = frame;
                 let vector = evaluated(0, &output);
                 let (left, right) = if left_scalar {
@@ -1604,20 +1614,31 @@ impl PromPlanner {
             if root_kind != FieldKind::Float {
                 return Ok(declined("math_requires_float_match"));
             }
-            let mapped = map_evaluated_match(&tree, op).context(DataFusionPlanningSnafu)?;
-            // Single-selector frames can carry a metric name outside their declared tags.
-            // Include it when checking whether the map collapses matching results.
-            let runtime_tags = source_tags
+            map_evaluated_match(&tree, op).context(DataFusionPlanningSnafu)?
+        } else {
+            tree
+        };
+        // A frame may carry a name outside its declared tags. Use the runtime layout both
+        // for checking this drop and for proving a later broadcast has nothing to drop.
+        let runtime_tags = || {
+            source_tags
                 .iter()
                 .cloned()
                 .map(|tags| with_row_name_column(tree.root(), tags))
-                .collect::<Vec<_>>();
-            promql::native::canonicalize::merge_label_rewrites(&mapped, &runtime_tags, &[])
+                .collect::<Vec<_>>()
+        };
+        let vector_match = !left_scalar && !right_scalar && math.is_none();
+        let metadata_free_match = format == FusedOutputFormat::SeriesFrame
+            && vector_match
+            && fused_output_tags(tree.root(), &runtime_tags())
+                .is_some_and(|tags| keys_survive_metadata_drop(tags.iter().map(String::as_str)));
+        let tree = if math.is_some() || broadcast_needs_check {
+            promql::native::canonicalize::merge_label_rewrites(&tree, &runtime_tags(), &[])
                 .context(DataFusionPlanningSnafu)?
         } else {
             tree
         };
-        Self::publish_native_composition(
+        let mut planned = Self::publish_native_composition(
             expr,
             format,
             tree,
@@ -1626,7 +1647,11 @@ impl PromPlanner {
             time,
             grid,
             root_kind,
-        )
+        )?;
+        if let Some(NativePlanned::Frame(frame)) = &mut planned {
+            frame.metadata_free_match = metadata_free_match;
+        }
+        Ok(planned)
     }
 
     /// The scalar node a composition broadcasts over its vector side, or `None` when this route
