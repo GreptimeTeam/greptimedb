@@ -230,13 +230,17 @@ impl Block {
     }
 
     pub(crate) fn tag_column(&self, ordinal: usize) -> Option<&Column> {
+        self.tag_column_index(ordinal)
+            .and_then(|index| self.columns.get(index))
+    }
+
+    /// Index of the tag column with `ordinal` among the block's columns.
+    pub(crate) fn tag_column_index(&self, ordinal: usize) -> Option<usize> {
         // Fixed columns have no ordinal; tag ordinals are validated as strictly increasing.
         let ordinal = u32::try_from(ordinal).ok()?;
-        let index = self
-            .columns
+        self.columns
             .binary_search_by_key(&Some(ordinal), |column| column.ordinal)
-            .ok()?;
-        self.columns.get(index)
+            .ok()
     }
 
     pub(crate) fn first_id(&self) -> MetricSeriesId {
