@@ -19,6 +19,7 @@ pub(crate) mod columnar;
 
 pub(crate) mod file_cache;
 pub(crate) mod index;
+mod inspect;
 mod local;
 pub(crate) mod manifest_cache;
 pub(crate) mod preload;

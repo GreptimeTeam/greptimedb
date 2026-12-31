@@ -81,6 +81,14 @@ impl SstVersion {
         }
     }
 
+    /// Iterates visible SSTs and the independent series indexes sharing the local cache.
+    pub(crate) fn files_with_series_indexes(&self) -> impl Iterator<Item = &FileHandle> {
+        self.levels()
+            .iter()
+            .flat_map(LevelMeta::files)
+            .chain(self.series_indexes().values())
+    }
+
     pub(crate) fn series_indexes(&self) -> &FileMap<FileHandle> {
         &self.series_indexes
     }

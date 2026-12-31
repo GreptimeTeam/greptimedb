@@ -125,6 +125,11 @@ impl RangeResultCache {
         &self.concat_memory
     }
 
+    /// Samples cache occupancy without touching the admission policy.
+    pub(crate) fn stats(&self) -> common_cache::CacheStats {
+        self.cache.stats()
+    }
+
     /// Returns the number of cached range-scan entries after applying pending tasks.
     pub(crate) fn entry_count(&self) -> u64 {
         self.cache.run_pending_tasks();

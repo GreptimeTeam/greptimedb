@@ -32,6 +32,7 @@ mod bound_edit_toctou_test;
 mod bulk_insert_validation_test;
 #[cfg(test)]
 mod bump_committed_sequence_test;
+mod cache_inspect;
 #[cfg(test)]
 mod catchup_test;
 #[cfg(test)]
@@ -1246,16 +1247,7 @@ impl MitoEngine {
             let batch_size = batch_size.max(1);
             let mut batch = Vec::with_capacity(batch_size);
             let schema_metadata_manager = engine.inner.workers.schema_metadata_manager().clone();
-            for region in engine.inner.workers.region_weak_refs() {
-                let Some(region) = region.upgrade() else {
-                    continue;
-                };
-                // A replaced instance can outlive its registration, but only the
-                // registered one reports the current layout.
-                match engine.inner.workers.get_region(region.region_id) {
-                    Some(current) if Arc::ptr_eq(&current, &region) => {}
-                    _ => continue,
-                }
+            for region in engine.inner.workers.registered_regions() {
                 if !filters.matches(|column| match column {
                     compaction_progress::REGION_ID => {
                         Some(ScalarValue::UInt64(Some(region.region_id.as_u64())))

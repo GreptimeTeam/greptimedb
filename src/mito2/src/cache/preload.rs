@@ -626,7 +626,7 @@ fn preload_status(file_cache: &FileCache, meta: &FileMeta) -> PreloadStatus {
 }
 
 /// Key and size of a file's Puffin index when it can be fetched.
-fn downloadable_index(meta: &FileMeta) -> Option<(IndexKey, u64)> {
+pub(crate) fn downloadable_index(meta: &FileMeta) -> Option<(IndexKey, u64)> {
     if !meta.has_downloadable_index() {
         return None;
     }

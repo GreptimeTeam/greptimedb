@@ -262,6 +262,15 @@ where
             .map_err(std::io::Error::other)
     }
 
+    /// Samples cache occupancy without touching the admission policy.
+    pub fn stats(&self) -> crate::CacheStats {
+        crate::CacheStats {
+            capacity: self.capacity(),
+            used: self.weighted_size(),
+            entries: self.entry_count(),
+        }
+    }
+
     /// Returns the configured weight capacity.
     pub fn capacity(&self) -> u64 {
         self.capacity

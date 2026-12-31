@@ -1182,6 +1182,24 @@ async fn test_engine_with_write_cache_with_format(flat_format: bool) {
         .next()
         .expect("write-cache flushed SST")
         .clone();
+    let batches =
+        futures::StreamExt::collect::<Vec<_>>(engine.scan_ssts_cache(&[], 1, true, true)).await;
+    let [entry] = batches[0].as_slice() else {
+        panic!("expected a single flushed SST")
+    };
+    assert_eq!(entry.file_id, file.meta_ref().file_id);
+    assert!(entry.file_size > 0);
+    assert_eq!(entry.cached_size, entry.file_size);
+    assert_eq!(entry.cached_index_size, entry.index_file_size);
+    let budgets = engine.inspect_caches(&[]);
+    let data = budgets
+        .iter()
+        .find(|row| row.cache_name == "write_cache_data")
+        .unwrap();
+    assert_eq!(data.used, entry.file_size);
+    assert_eq!(data.entries, 1);
+    assert!(data.capacity >= data.used);
+
     let reader = region
         .access_layer
         .read_sst(file)

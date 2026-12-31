@@ -139,6 +139,14 @@ impl std::fmt::Debug for FileCacheIndex {
 }
 
 impl FileCacheIndex {
+    fn stats(&self) -> common_cache::CacheStats {
+        common_cache::CacheStats {
+            capacity: self.cache.policy().max_capacity().unwrap_or_default() * self.bytes_per_unit,
+            used: self.bytes.load(Ordering::Relaxed),
+            entries: self.cache.entry_count(),
+        }
+    }
+
     fn can_fit(&self, size: u64, used_weight: u64) -> bool {
         let capacity = self.cache.policy().max_capacity().unwrap_or(0);
         capacity != 0
@@ -498,6 +506,13 @@ pub(crate) struct FileCache {
 pub(crate) type FileCacheRef = Arc<FileCache>;
 
 impl FileCache {
+    pub(crate) fn stats(&self) -> (common_cache::CacheStats, common_cache::CacheStats) {
+        (
+            self.inner.parquet_index.stats(),
+            self.inner.puffin_index.stats(),
+        )
+    }
+
     /// Splits the configured total capacity between parquet and puffin caches
     /// without exceeding the requested overall budget.
     fn split_cache_capacities(total_capacity: u64, index_percent: u8) -> (u64, u64) {

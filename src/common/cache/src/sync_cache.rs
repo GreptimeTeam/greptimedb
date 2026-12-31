@@ -69,6 +69,11 @@ where
         self.inner.run_pending_tasks();
     }
 
+    /// Samples cache occupancy without touching the admission policy.
+    pub fn stats(&self) -> crate::CacheStats {
+        crate::CacheStats::from_sync_cache(&self.inner)
+    }
+
     /// Returns the approximate number of entries in this cache.
     pub fn entry_count(&self) -> u64 {
         self.inner.entry_count()

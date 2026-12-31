@@ -40,6 +40,11 @@ fn puffin_metadata_weight(k: &PuffinFileKey<String>, v: &Arc<FileMetadata>) -> u
 }
 
 impl PuffinMetadataCache {
+    /// Samples cache occupancy without touching the admission policy.
+    pub fn stats(&self) -> common_cache::CacheStats {
+        self.cache.stats()
+    }
+
     pub fn new(capacity: u64, cache_bytes: &CacheSizeMetrics) -> Self {
         common_telemetry::debug!("Building PuffinMetadataCache with capacity: {capacity}");
         Self {

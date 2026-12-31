@@ -61,6 +61,11 @@ where
     K: Hash + Eq + Clone + Send + Sync + 'static,
     M: Send + Sync + 'static,
 {
+    /// Metadata and content use independent budgets.
+    pub(crate) fn stats(&self) -> (common_cache::CacheStats, common_cache::CacheStats) {
+        (self.index_metadata.stats(), self.index.stats())
+    }
+
     pub fn new_with_weighter(
         index_metadata_cap: u64,
         index_content_cap: u64,
