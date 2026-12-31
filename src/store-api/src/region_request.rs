@@ -72,6 +72,10 @@ use crate::mito_engine_options::{
 use crate::path_utils::table_dir;
 use crate::storage::{ColumnId, RegionId};
 
+/// Option of a region create request that makes the region the target of a private split: it rejects
+/// writes until it becomes a Leader. It is not stored in the options of the region.
+pub const PRIVATE_SPLIT_OPTION: &str = "repartition.private_split";
+
 /// The type of path to generate.
 #[derive(Debug, Clone, Copy, PartialEq, TryFromPrimitive)]
 #[repr(u8)]
@@ -2365,22 +2369,25 @@ impl EnterStagingRequest {
 /// In practice, this means:
 /// - The `partition_expr` identifies the staging partition expression that the manifest
 ///   was generated for.
-/// - `central_region_id` specifies which region holds the staging blob storage
-///   where the manifest was written during the `remap_manifests` operation.
-/// - `manifest_path` is the relative path within the central region's staging
-///   blob storage to fetch the generated manifest.
+/// - `central_region_id` specifies the region that generated the manifest during the
+///   `remap_manifests` operation.
+/// - `manifest_path` is the relative path to the manifest within a staging blob storage: that
+///   of the central region, or that of the region that receives this request if it is the
+///   target of a private split.
 ///
 /// It should typically be called **after** the staging region has been
 /// initialized by [`EnterStagingRequest`] and the new file layout has been
 /// computed, to finalize the repartition operation.
+///
+/// The target of a private split imports the manifests of [`SplitPhase`](crate::region_engine::SplitPhase)
+/// with this request, first the base and then the delta, and keeps rejecting writes after both.
 #[derive(Debug, Clone)]
 pub struct ApplyStagingManifestRequest {
     /// The partition expression of the staging region.
     pub partition_expr: String,
-    /// The region that stores the staging manifests in its staging blob storage.
+    /// The region that generated the manifest.
     pub central_region_id: RegionId,
-    /// The relative path to the staging manifest within the central region's
-    /// staging blob storage.
+    /// The relative path to the manifest within the staging blob storage that holds it.
     pub manifest_path: String,
 }
 
@@ -2655,6 +2662,32 @@ mod tests {
                 assert_eq!(column.semantic_type, SemanticType::Tag);
             }
         }
+    }
+
+    #[test]
+    fn test_warmup_wire() {
+        use api::v1::region::{
+            RegionRequest as PbRegionRequest, WarmupTableRequest, region_request::Body,
+        };
+        use prost::Message;
+
+        let bytes =
+            include_bytes!("../../../tests/compatibility/wire/warmup_table/warmup_table.pb")
+                .as_slice();
+        let request = PbRegionRequest::decode(bytes).unwrap();
+        let body = Body::WarmupTable(WarmupTableRequest {
+            region_ids: vec![
+                RegionId::new(1024, 1).as_u64(),
+                RegionId::new(1024, 2).as_u64(),
+            ],
+            time_range: Some(api::v1::TimeRange {
+                start: -1,
+                end: 123456789,
+            }),
+        });
+        assert_eq!(request.encode_to_vec(), bytes);
+        assert_eq!(request.body.as_ref(), Some(&body));
+        assert!(RegionRequest::try_from_request_body(body).is_err());
     }
 
     #[test]

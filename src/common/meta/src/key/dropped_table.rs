@@ -25,10 +25,12 @@ use table::table_name::TableName;
 
 use crate::error::{self, Result};
 use crate::key::datanode_table::RegionInfo;
+use crate::key::table_info::TableInfoKey;
 use crate::key::table_name::{TableNameKey, TableNameValue};
 use crate::key::table_route::{PhysicalTableRouteValue, TableRouteValue};
 use crate::key::{
     DROPPED_TABLE_KEY_PREFIX, MetadataKey, MetadataValue, TableMetadataManager, dropped_at_key,
+    tombstone_marker_keys,
 };
 use crate::kv_backend::KvBackendRef;
 use crate::kv_backend::txn::{Compare, CompareOp, Txn, TxnOp};
@@ -159,7 +161,8 @@ impl DroppedTableManager {
     /// can't delete the files of a region that isn't open. Fails if a region has no leader, because
     /// nothing could delete its files then.
     ///
-    /// The caller MUST hold the table lock, and call this before it changes the metadata.
+    /// The caller MUST hold the write lock of the table or of its schema, and call this before it
+    /// changes the metadata.
     pub async fn record(
         &self,
         table_info: &TableInfo,
@@ -208,11 +211,13 @@ impl TableMetadataManager {
                 return Ok(true);
             }
         }
-        let restorable = self
-            .tombstone_manager
-            .get(&dropped_at_key(table_id))
-            .await?;
-        Ok(restorable.is_some())
+        // A restore that failed halfway may have left the marker without the table info.
+        let restorable_keys = [
+            dropped_at_key(table_id),
+            TableInfoKey::new(table_id).to_bytes(),
+        ];
+        let tombstones = self.tombstone_manager.batch_get(&restorable_keys).await?;
+        Ok(tombstones.len() == restorable_keys.len())
     }
 
     /// Deletes the metadata and the tombstones that a failed drop left. A later table may have the same
@@ -231,6 +236,7 @@ impl TableMetadataManager {
         keys.retain(|key| *key != table_name_key);
         let tombstones = keys
             .iter()
+            .chain(&tombstone_marker_keys(table.table_id))
             .map(|key| self.tombstone_manager.to_tombstone(key))
             .collect::<Vec<_>>();
         keys.extend(tombstones);

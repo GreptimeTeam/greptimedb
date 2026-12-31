@@ -165,6 +165,15 @@ impl FunctionState {
                 Ok(ROWS)
             }
 
+            async fn warmup_table(
+                &self,
+                _table_name: TableName,
+                _range: Option<common_time::range::TimestampRange>,
+                _ctx: QueryContextRef,
+            ) -> Result<AffectedRows> {
+                Ok(ROWS)
+            }
+
             async fn flush(
                 &self,
                 _request: FlushTableRequest,

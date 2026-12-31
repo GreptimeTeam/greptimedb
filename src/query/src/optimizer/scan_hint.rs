@@ -367,14 +367,20 @@ impl ScanHintRule {
     /// [`TermFilter`]). An aggregate or a projection of other columns needs
     /// no text values.
     fn set_select_term_rows_hint(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
-        let input = match &plan {
-            LogicalPlan::Aggregate(aggregate) => Some(aggregate.input.as_ref()),
-            plan => Self::plain_projection_input(plan),
+        let inputs = match &plan {
+            LogicalPlan::Aggregate(aggregate) => {
+                Some((aggregate.input.as_ref(), aggregate.input.as_ref()))
+            }
+            plan => Self::plain_projection_input(plan).map(|input| match input {
+                // Limit pushdown moves a limit below the projection.
+                LogicalPlan::Limit(limit) => (input, limit.input.as_ref()),
+                input => (input, input),
+            }),
         };
-        let Some(input) = input else {
+        let Some((input, filter_input)) = inputs else {
             return Ok(Transformed::no(plan));
         };
-        let Some(term) = term_filter(input).filter(|term| term.scan.fetch.is_none()) else {
+        let Some(term) = term_filter(filter_input).filter(|term| term.scan.fetch.is_none()) else {
             return Ok(Transformed::no(plan));
         };
         let Some(provider) =

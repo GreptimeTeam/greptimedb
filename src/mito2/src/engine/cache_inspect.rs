@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Lazy inspection of local cache occupancy and file residency.
+//! Table warmup and lazy inspection of local cache residency.
 
 use common_recordbatch::filter::MetadataFilter;
 use datafusion_common::ScalarValue;
@@ -29,6 +29,25 @@ use crate::region::sst_file_matches;
 use crate::sst::file::{FileFormat, FileMeta};
 
 impl MitoEngine {
+    /// Submits a node-local preload. Returns the number of accepted leader regions.
+    pub async fn warmup_table(
+        &self,
+        ids: &[RegionId],
+        range: Option<common_time::range::TimestampRange>,
+    ) -> usize {
+        let manager = self.cache_manager();
+        let Some(write) = manager.write_cache() else {
+            return 0;
+        };
+        let regions: Vec<_> = ids
+            .iter()
+            .filter_map(|id| self.find_region(*id))
+            .filter(|r| r.is_confirmed_leader())
+            .map(|region| std::sync::Arc::downgrade(&region))
+            .collect();
+        write.schedule_warmup(regions, range).await
+    }
+
     /// Samples local budgets once per scan.
     pub fn inspect_caches(&self, filters: &[Expr]) -> Vec<CacheEntry> {
         let node_id = self.inner.workers.file_ref_manager().node_id();
