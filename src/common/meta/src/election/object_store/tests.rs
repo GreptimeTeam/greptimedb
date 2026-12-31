@@ -563,17 +563,25 @@ fn test_head_counter_overflow() {
         .unwrap();
     assert_eq!((head.epoch(), head.write_seq()), (0, 0));
     assert_eq!((next.epoch(), next.write_seq()), (1, 1));
-    for field in ["epoch", "write_seq"] {
-        let mut value = serde_json::to_value(&head).unwrap();
-        value[field] = u64::MAX.into();
-        let max = AuthorityHead::decode(&serde_json::to_vec(&value).unwrap()).unwrap();
-        let error = if field == "epoch" {
+    for (counter, max) in [
+        ("epoch", owned_head(u64::MAX, u64::MAX)),
+        ("write_seq", owned_head(1, u64::MAX)),
+    ] {
+        assert_eq!(AuthorityHead::decode(&max.encode().unwrap()).unwrap(), max);
+        let error = if counter == "epoch" {
             max.clone().with_next_epoch().unwrap_err()
         } else {
             max.clone().with_next_write_seq().unwrap_err()
         };
+        assert!(matches!(
+            error,
+            crate::error::Error::AuthorityOverflow {
+                counter: actual,
+                ..
+            } if actual == counter
+        ));
         assert_eq!(error.status_code(), StatusCode::IllegalState);
-        assert_eq!(serde_json::to_value(&max).unwrap()[field], u64::MAX);
+        assert_eq!(serde_json::to_value(&max).unwrap()[counter], u64::MAX);
     }
 }
 
@@ -780,6 +788,77 @@ fn test_head_invalid_commit_tail() {
     }
 }
 
+#[test]
+fn test_head_minimum_writes() {
+    for (owned, epoch, writes, commits, valid) in [
+        (false, 0, 0, 0, true),
+        (false, 0, 1, 0, true),
+        (true, 1, 1, 0, true),
+        (false, 1, 2, 0, true),
+        (true, 1, 2, 1, true),
+        (false, 1, 3, 1, true),
+        (true, 7, 17, 10, true),
+        (false, 7, 18, 10, true),
+        (true, 7, 20, 10, true),
+        (false, 7, 20, 10, true),
+        (true, u64::MAX, u64::MAX, 0, true),
+        (false, u64::MAX - 1, u64::MAX, 0, true),
+        (true, 1, u64::MAX, u64::MAX - 1, true),
+        (false, 1, u64::MAX, u64::MAX - 2, true),
+        (false, 1, 1, 0, false),
+        (false, 1, 2, 1, false),
+        (false, 7, 17, 10, false),
+        (false, u64::MAX, u64::MAX, 0, false),
+        (false, 1, u64::MAX, u64::MAX - 1, false),
+        (true, 7, 20, 100, false),
+        (true, 1, 0, 0, false),
+        (true, 7, 6, 0, false),
+        (true, 7, 16, 10, false),
+        (true, u64::MAX, u64::MAX, 1, false),
+        (true, 1, u64::MAX, u64::MAX, false),
+    ] {
+        let mut value: serde_json::Value =
+            serde_json::from_str(if commits > 0 { PUBLISHED } else { OWNED }).unwrap();
+        if !owned {
+            value["owner"] = serde_json::Value::Null;
+            value["lease_deadline_ms"] = 0.into();
+        }
+        value["epoch"] = epoch.into();
+        value["write_seq"] = writes.into();
+        if commits > 0 {
+            value["committed_sequence"] = commits.into();
+            value["last_batch"]["sequence"] = commits.into();
+            value["last_batch"]["epoch"] = epoch.into();
+        }
+        let decoded = AuthorityHead::decode(&serde_json::to_vec(&value).unwrap());
+        if valid {
+            assert_eq!(serde_json::to_value(decoded.unwrap()).unwrap(), value);
+        } else {
+            assert!(
+                matches!(
+                    decoded,
+                    Err(crate::error::Error::AuthorityInvalidHead { .. })
+                ),
+                "{value}: {decoded:?}"
+            );
+            assert!(serde_json::from_value::<AuthorityHead>(value).is_err());
+        }
+    }
+
+    let missing_takeover_write = AuthorityHead::initial().with_next_epoch().unwrap();
+    let missing_resign_write = missing_takeover_write
+        .clone()
+        .with_next_write_seq()
+        .unwrap();
+    for invalid in [missing_takeover_write, missing_resign_write] {
+        assert!(matches!(
+            invalid.encode(),
+            Err(crate::error::Error::AuthorityInvalidHead { .. })
+        ));
+        assert!(serde_json::to_value(invalid).is_err());
+    }
+}
+
 fn owned_head(epoch: u64, write_seq: u64) -> AuthorityHead {
     let mut head: serde_json::Value = serde_json::from_str(OWNED).unwrap();
     head["epoch"] = epoch.into();
@@ -804,7 +883,10 @@ fn test_head_commit_history_progression() {
     for (earlier, later) in [
         (owned.clone(), owned.clone()),
         (AuthorityHead::initial(), committed(1, 2, 1, 1)),
+        (owned.clone(), committed(7, 21, 10, 5)),
         (owned.clone(), unowned(committed(7, 21, 10, 5))),
+        (resigned.clone(), committed(8, 21, 10, 5)),
+        (resigned.clone(), unowned(committed(8, 22, 10, 5))),
         (resigned.clone(), committed(9, 22, 10, 5)),
         (owned_head(7, 20), committed(7, 21, 1, 7)),
         (owned.clone(), committed(7, 21, 11, 7)),
@@ -822,10 +904,18 @@ fn test_head_commit_history_progression() {
             .unwrap_or_else(|reason| panic!("{earlier:?} -> {later:?}: {reason}"));
     }
 
+    let mut moved = committed(7, 21, 10, 5);
+    moved.owner.as_mut().unwrap().addr = "other".into();
     let conflicting = owned_head(8, 21)
         .with_commit_tail_for_test(sample_tail(10, 5, 296, ALT_SHA256))
         .unwrap();
     for (earlier, later) in [
+        // A commit or takeover cannot share a write with resignation.
+        (owned.clone(), unowned(committed(7, 21, 11, 7))),
+        (resigned.clone(), unowned(committed(8, 21, 10, 5))),
+        (owned.clone(), unowned(committed(8, 22, 11, 8))),
+        (owned.clone(), moved),
+        (resigned.clone(), committed(7, 21, 10, 5)),
         (owned.clone(), committed(7, 21, 11, 6)),
         (owned_head(7, 20), committed(7, 21, 1, 6)),
         (resigned, unowned(committed(7, 21, 11, 7))),
@@ -840,14 +930,6 @@ fn test_head_commit_history_progression() {
         (owned.clone(), committed(8, 21, 11, 8)),
         (owned.clone(), committed(9, 24, 13, 9)),
         (owned, committed(9, 21, 10, 5)),
-        (
-            AuthorityHead::initial(),
-            committed(1, u64::MAX, u64::MAX, 1),
-        ),
-        (
-            unowned(owned_head(u64::MAX, 20)),
-            committed(u64::MAX, 22, 1, u64::MAX),
-        ),
     ] {
         assert!(
             earlier.check_commit_history(&later).is_err(),

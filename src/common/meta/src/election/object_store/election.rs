@@ -735,7 +735,7 @@ mod tests {
         let initial = fixture.store.read_head().await.unwrap();
         let mut payload = serde_json::to_value(initial.head()).unwrap();
         payload["epoch"] = i64::MAX.into();
-        payload["write_seq"] = i64::MAX.into();
+        payload["write_seq"] = (i64::MAX as u64 + 1).into();
         let high_epoch: AuthorityHead = serde_json::from_value(payload).unwrap();
         fixture
             .store

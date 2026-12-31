@@ -417,10 +417,34 @@ struct Control {
     status: AuthorityStatus,
     resignation: Option<Resignation>,
     snapshot: Option<SnapshotFloor>,
+    pending_put: Option<PendingPut>,
     pending_recovery_reason: Option<&'static str>,
 }
 
+// The single writer authorizes only one PUT at a time. Its target becomes
+// evidence only on confirmation, even if a GET has already advanced the floor.
+struct PendingPut {
+    target: AuthorityHead,
+    conflict: Option<&'static str>,
+}
+
 impl Control {
+    fn track_put(&mut self, target: &AuthorityHead) {
+        debug_assert!(self.pending_put.is_none());
+        self.pending_put = Some(PendingPut {
+            target: target.clone(),
+            conflict: None,
+        });
+    }
+
+    fn record_observation(&mut self, head: &AuthorityHead) {
+        if let Some(put) = &mut self.pending_put
+            && put.conflict.is_none()
+        {
+            put.conflict = SnapshotFloor::check_commit_history(&put.target, head).err();
+        }
+    }
+
     fn expire(&mut self, now: Instant) {
         if self
             .status
@@ -467,7 +491,7 @@ impl Control {
         let Some(floor) = &self.snapshot else {
             return Ok(());
         };
-        if let Err(reason) = floor.check_commit_history(state.head()) {
+        if let Err(reason) = SnapshotFloor::check_commit_history(floor.head(), state.head()) {
             return Err(self.fail_history_conflict(reason));
         }
         floor.validate_snapshot(store, state)
@@ -492,12 +516,14 @@ impl SnapshotFloor {
         }
     }
 
-    fn check_commit_history(&self, head: &AuthorityHead) -> std::result::Result<(), &'static str> {
-        let floor = self.head();
-        if head.write_seq() >= floor.write_seq() {
-            floor.check_commit_history(head)
+    fn check_commit_history(
+        left: &AuthorityHead,
+        right: &AuthorityHead,
+    ) -> std::result::Result<(), &'static str> {
+        if left.write_seq() <= right.write_seq() {
+            left.check_commit_history(right)
         } else {
-            head.check_commit_history(floor)
+            right.check_commit_history(left)
         }
     }
 
@@ -545,6 +571,12 @@ impl Inner {
         let result = f(&mut control, now);
         // Publishing under the lock prevents stale updates from overwriting Closed.
         if control.status != before {
+            if matches!(
+                control.status,
+                AuthorityStatus::RecoveryRequired | AuthorityStatus::Closed
+            ) {
+                control.pending_put = None;
+            }
             self.status_tx.send_replace(control.status);
         }
         let recovery_reason = control.pending_recovery_reason.take();
@@ -622,9 +654,11 @@ impl Inner {
                 if let Err(reason) = head.check_commit_history(floor.head()) {
                     return Err(control.fail_history_conflict(reason));
                 }
+                control.record_observation(head);
                 return Ok(());
             }
             control.validate_floor(&self.store, state)?;
+            control.record_observation(head);
             if let Some((epoch, _)) = control.status.term()
                 && head.epoch() >= epoch
                 && (head.epoch() != epoch || head.owner.as_ref() != Some(&self.identity))

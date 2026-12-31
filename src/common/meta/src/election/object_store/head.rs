@@ -189,7 +189,17 @@ impl AuthorityHead {
             }
             .fail();
         }
-        self.commit_tail.validate_epoch(self.epoch)
+        self.commit_tail.validate_epoch(self.epoch)?;
+        // Even the first observation must be reachable from the empty Head.
+        let resigned = self.epoch > 0 && self.owner.is_none();
+        self.write_seq
+            .checked_sub(self.epoch)
+            .and_then(|writes| writes.checked_sub(self.commit_tail.committed_sequence()))
+            .and_then(|writes| writes.checked_sub(u64::from(resigned)))
+            .context(error::AuthorityInvalidHeadSnafu {
+                reason: "Head write_seq cannot cover takeovers, commits and resignation",
+            })?;
+        Ok(())
     }
 
     /// Returns the logical epoch in this payload.
@@ -244,21 +254,26 @@ impl AuthorityHead {
             }
             return Ok(());
         }
+        if self.epoch == later.epoch && later.owner.is_some() && self.owner != later.owner {
+            return Err("Head acquired or changed owner without a takeover");
+        }
         let commits = later
             .commit_tail
             .committed_sequence()
             .checked_sub(self.commit_tail.committed_sequence())
             .ok_or("Head committed_sequence moved backward")?;
 
-        // Takeovers and commits each require a separate write. SnapshotFloor
-        // handles a regressing epoch as a snapshot error.
+        // SnapshotFloor handles a regressing epoch as a snapshot error.
         if let Some(takeovers) = later.epoch.checked_sub(self.epoch) {
+            // A term that had an owner can end unowned only through a separate resignation.
+            let resigned = later.owner.is_none() && (self.owner.is_some() || takeovers > 0);
             later
                 .write_seq
                 .checked_sub(self.write_seq)
                 .and_then(|writes| writes.checked_sub(takeovers))
                 .and_then(|writes| writes.checked_sub(commits))
-                .ok_or("Head write_seq cannot cover takeovers and commits")?;
+                .and_then(|writes| writes.checked_sub(u64::from(resigned)))
+                .ok_or("Head write_seq cannot cover takeovers, commits and resignation")?;
         }
         if commits == 0 {
             if self.commit_tail != later.commit_tail {
