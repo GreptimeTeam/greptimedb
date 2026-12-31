@@ -92,35 +92,25 @@ pub(super) fn propagate(
     }
 }
 
-/// Finds scan-only matchers for a native tree with two selector occurrences.
-/// The outer aggregations are unaffected because the binary result is unchanged.
+/// Finds the matchers a grouped match copies into its two scans, so both discard non-joining series
+/// instead of the join.
+///
+/// `expr` is the matched layer itself: the binary expression whose operands hold the statement's
+/// two selector occurrences.
+///
+/// `left_source_tags` and `right_source_tags` are the tag columns of the two scans.
+///
+/// Only a grouped match whose one side is provably unique per matching key is copied: the native
+/// plan adds scan filters and never a rewrite the caller could re-plan, so the one side has to be
+/// an aggregate whose output labels are exactly the matching key.
 pub(super) fn native_scan_matchers(
     expr: &Expr,
     left_source_tags: &[String],
     right_source_tags: &[String],
     is_string_tag: impl Fn(&str) -> bool,
 ) -> Option<[Vec<Matcher>; 2]> {
-    let binary = match expr {
-        Expr::Paren(paren) => {
-            return native_scan_matchers(
-                &paren.expr,
-                left_source_tags,
-                right_source_tags,
-                is_string_tag,
-            );
-        }
-        Expr::Aggregate(aggregate)
-            if partitions_by_grouping_labels(aggregate) || ranks_by_grouping_labels(aggregate) =>
-        {
-            return native_scan_matchers(
-                &aggregate.expr,
-                left_source_tags,
-                right_source_tags,
-                is_string_tag,
-            );
-        }
-        Expr::Binary(binary) => binary,
-        _ => return None,
+    let Expr::Binary(binary) = expr else {
+        return None;
     };
     let modifier = binary.modifier.as_ref()?;
     let Some(LabelModifier::Include(on)) = modifier.matching.as_ref() else {
@@ -322,8 +312,8 @@ fn ranks_by_grouping_labels(aggregate: &AggregateExpr) -> bool {
 }
 
 /// Finds the aggregate that proves uniqueness per combination of output labels. Ranking narrows
-/// its input, so it inherits the proof. The caller checks that every output label participates in
-/// matching.
+/// its input, so it inherits the proof, and a scalar operand leaves both the labels and the number
+/// of output series alone. The caller checks that every output label participates in matching.
 fn unique_grouping_aggregate(expr: &Expr) -> Option<&AggregateExpr> {
     match expr {
         Expr::Paren(paren) => unique_grouping_aggregate(&paren.expr),
@@ -331,6 +321,11 @@ fn unique_grouping_aggregate(expr: &Expr) -> Option<&AggregateExpr> {
         Expr::Aggregate(aggregate) if ranks_by_grouping_labels(aggregate) => {
             unique_grouping_aggregate(&aggregate.expr)
         }
+        Expr::Binary(binary) => match vector_operand_is_lhs(binary) {
+            Some(true) => unique_grouping_aggregate(&binary.lhs),
+            Some(false) => unique_grouping_aggregate(&binary.rhs),
+            None => None,
+        },
         _ => None,
     }
 }
@@ -431,6 +426,9 @@ mod tests {
 
     use super::*;
 
+    /// The tag columns of the metrics the native tests read.
+    const NATIVE_TAGS: &[&str] = &["job", "instance"];
+
     fn rewrite_with(query: &str, left_tags: &[&str], right_tags: &[&str]) -> Option<Expr> {
         rewrite_labels_with(query, left_tags, &[], right_tags, &[])
     }
@@ -470,10 +468,39 @@ mod tests {
         assert!(rewrite(expected).is_none(), "{expected}");
     }
 
+    /// The matchers [`native_scan_matchers`] adds to the left and to the right scan, as
+    /// `name op "value"`.
+    fn native_additions_with(
+        query: &str,
+        left_tags: &[&str],
+        right_tags: &[&str],
+        is_string_tag: impl Fn(&str) -> bool,
+    ) -> Option<[Vec<String>; 2]> {
+        let expr = parse(query).unwrap();
+        let owned = |tags: &[&str]| tags.iter().map(|tag| tag.to_string()).collect::<Vec<_>>();
+        let [left, right] =
+            native_scan_matchers(&expr, &owned(left_tags), &owned(right_tags), is_string_tag)?;
+        Some([left, right].map(|matchers| {
+            matchers
+                .iter()
+                .map(|matcher| matcher.to_string())
+                .collect::<Vec<_>>()
+        }))
+    }
+
+    /// [`native_additions_with`] over tag columns that all hold strings.
+    fn native_additions(
+        query: &str,
+        left_tags: &[&str],
+        right_tags: &[&str],
+    ) -> Option<[Vec<String>; 2]> {
+        native_additions_with(query, left_tags, right_tags, |_| true)
+    }
+
     #[test]
     fn native_grouped_join_adds_only_missing_scan_matchers() {
         let expr = parse(
-            r#"sum by (pod) ((8 * rate(a{cluster="qa",namespace=~"app"}[5m])) * on (cluster, namespace, pod) group_left() topk by (cluster, namespace, pod) (1, max by (cluster, namespace, pod) (b{host_network="false"})))"#,
+            r#"(8 * rate(a{cluster="qa",namespace=~"app"}[5m])) * on (cluster, namespace, pod) group_left() topk by (cluster, namespace, pod) (1, max by (cluster, namespace, pod) (b{host_network="false"}))"#,
         )
         .unwrap();
         let names = |tags: &[&str]| tags.iter().map(|tag| tag.to_string()).collect::<Vec<_>>();
@@ -501,6 +528,198 @@ mod tests {
             .unwrap();
         let tags = ["host".to_string(), "zone".to_string()];
         assert!(native_scan_matchers(&expr, &tags, &tags, |_| true).is_none());
+    }
+
+    #[test]
+    fn native_scan_matchers_reads_only_the_matched_layer() {
+        // The planner hands out the layer whose operands hold the two occurrences, so a statement
+        // root above that layer is not this proof's input and is never re-walked.
+        for query in [
+            r#"count(a{job="x"} * on(job) group_left() max by(job)(b))"#,
+            r#"(a{job="x"} * on(job) group_left() max by(job)(b)) / 8"#,
+            r#"a{job="x"} * on(job) group_left() max by(job)(b) + 8"#,
+        ] {
+            assert_eq!(
+                None,
+                native_additions(query, NATIVE_TAGS, NATIVE_TAGS),
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_grouped_matching_copies_only_its_keys() {
+        let job = vec![r#"job=~"api.*""#.to_string()];
+        for query in [
+            // Only the matching key crosses; `instance` is not a key of `on(job)`.
+            r#"a{job=~"api.*",instance=~"a.*"} * on(job) group_left() max by(job)(b)"#,
+            // A scalar operand beside the match leaves the key set alone.
+            r#"(a{job=~"api.*",instance=~"a.*"} * 2) * on(job) group_left() max by(job)(b)"#,
+            r#"a{job=~"api.*",instance=~"a.*"} * on(job) group_left() max by(job)(b * 2)"#,
+            // A ranking one side is unique under the aggregate it ranks.
+            r#"a{job=~"api.*",instance=~"a.*"} * on(job) group_left() topk by(job)(1, max by(job)(b))"#,
+        ] {
+            assert_eq!(
+                Some([vec![], job.clone()]),
+                native_additions(query, NATIVE_TAGS, NATIVE_TAGS),
+                "{query}"
+            );
+        }
+        // A matcher on an empty value is not a match-all matcher.
+        assert_eq!(
+            Some([vec![], vec![r#"job="""#.to_string()]]),
+            native_additions(
+                r#"a{job=""} * on(job) group_left() max by(job)(b)"#,
+                NATIVE_TAGS,
+                NATIVE_TAGS,
+            )
+        );
+    }
+
+    #[test]
+    fn native_grouped_matching_copies_a_one_side_constraint() {
+        let job = vec![r#"job=~"api.*""#.to_string()];
+        // `group_right` puts the one side on the left, so the many side's matcher reaches its scan.
+        for query in [
+            r#"max by(job)(a) * on(job) group_right() b{job=~"api.*",instance=~"a.*"}"#,
+            // A scalar beside the one side leaves its labels and its one series per key alone.
+            r#"(max by(job)(a) * 2) * on(job) group_right() b{job=~"api.*",instance=~"a.*"}"#,
+        ] {
+            assert_eq!(
+                Some([job.clone(), vec![]]),
+                native_additions(query, NATIVE_TAGS, NATIVE_TAGS),
+                "{query}"
+            );
+        }
+        // The one side states the matcher, and the many side takes it.
+        assert_eq!(
+            Some([job.clone(), vec![]]),
+            native_additions(
+                r#"a * on(job) group_left() max by(job)(b{job=~"api.*",instance=~"a.*"})"#,
+                NATIVE_TAGS,
+                NATIVE_TAGS,
+            )
+        );
+    }
+
+    #[test]
+    fn native_grouped_matching_crosses_both_operand_aggregations() {
+        let job = vec![r#"job=~"api.*""#.to_string()];
+        for query in [
+            r#"sum by(job)(a{job=~"api.*",instance=~"a.*"}) * on(job) group_left() max by(job)(b)"#,
+            r#"count by(job)(a{job=~"api.*",instance=~"a.*"}) * on(job) group_left() max by(job)(b)"#,
+        ] {
+            assert_eq!(
+                Some([vec![], job.clone()]),
+                native_additions(query, NATIVE_TAGS, NATIVE_TAGS),
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_grouped_matching_proves_uniqueness_through_scalar_wrappers() {
+        let job = vec![r#"job=~"api.*""#.to_string()];
+        for query in [
+            r#"a{job=~"api.*",instance=~"a.*"} * on(job) group_left() (max by(job)(b) / 2)"#,
+            r#"a{job=~"api.*",instance=~"a.*"} * on(job) group_left() (2 * max by(job)(b))"#,
+            r#"a{job=~"api.*",instance=~"a.*"} * on(job) group_left() ((max by(job)(b) * 2) / 8)"#,
+        ] {
+            assert_eq!(
+                Some([vec![], job.clone()]),
+                native_additions(query, NATIVE_TAGS, NATIVE_TAGS),
+                "{query}"
+            );
+        }
+        for query in [
+            // A ranking is unique only under the aggregate it ranks.
+            r#"a{job="x"} * on(job) group_left() (topk by(job)(1, b) / 2)"#,
+            // The one side's labels must be exactly the matching key.
+            r#"a{job="x"} * on(job) group_left() (max by(job, zone)(b) / 2)"#,
+            // A bare selector beside a scalar proves nothing.
+            r#"a{job="x"} * on(job) group_left() (b / 2)"#,
+        ] {
+            assert_eq!(
+                None,
+                native_additions(query, NATIVE_TAGS, NATIVE_TAGS),
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_grouped_matching_keeps_same_table_occurrences_independent() {
+        // Two occurrences of one table: the matching key crosses, a label the matching does not
+        // keep stays on the scan that states it.
+        assert_eq!(
+            Some([vec![], vec![r#"job="x""#.to_string()]]),
+            native_additions(
+                r#"a{job="x"} * on(job) group_left() max by(job)(a{instance="a1"})"#,
+                NATIVE_TAGS,
+                NATIVE_TAGS,
+            )
+        );
+        assert_eq!(
+            None,
+            native_additions(
+                r#"a{instance="a1"} * on(job) group_left() max by(job)(a)"#,
+                NATIVE_TAGS,
+                NATIVE_TAGS,
+            )
+        );
+    }
+
+    #[test]
+    fn native_grouped_matching_leaves_unproven_layers_alone() {
+        for query in [
+            // Grouped matching under `ignoring` has no explicit key set to prove.
+            r#"a{job="x"} * ignoring(instance) group_left() max by(job)(b)"#,
+            // A match that fills a side expects the other side's holes.
+            r#"a{job="x"} * on(job) group_left() fill_right(0) max by(job)(b)"#,
+            // One-to-one matching stays on both scans, as it does today.
+            r#"a{job="x"} * on(job) b"#,
+            // A label rewrite needs its own proof.
+            r#"a{job="x"} * on(job) group_left() max by(job)(label_replace(b,"job","y","job",".*"))"#,
+            // A global ranking keeps every candidate it ranks.
+            r#"topk(1, a) * on(job) group_left() max by(job)(b{job="x"})"#,
+            // A matcher on the metric name is not a matching key, so it stays on its own scan.
+            r#"{__name__="a"} * on(job) group_left() max by(job)(b)"#,
+            // The one side is not provably unique per matching key.
+            r#"a{job="x"} * on(job) group_left() b"#,
+            r#"a{job="x"} * on(job) group_left() max by(job, zone)(b)"#,
+        ] {
+            assert_eq!(
+                None,
+                native_additions(query, NATIVE_TAGS, NATIVE_TAGS),
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_grouped_matching_requires_a_string_key() {
+        // `instance` is a key here, but its column is not a string on every scan.
+        let query =
+            r#"a{instance=~"a.*"} * on(job, instance) group_left() (max by(job, instance)(b) / 2)"#;
+        assert_eq!(
+            Some([vec![], vec![r#"instance=~"a.*""#.to_string()]]),
+            native_additions(query, NATIVE_TAGS, NATIVE_TAGS)
+        );
+        assert_eq!(
+            None,
+            native_additions_with(query, NATIVE_TAGS, NATIVE_TAGS, |label| label == "job")
+        );
+    }
+
+    #[test]
+    fn proves_uniqueness_through_scalar_wrapped_aggregates() {
+        let query = r#"a{host="x"} / on(host) group_left() (max by(host)(b) / 2)"#;
+        let expected = r#"a{host="x"} / on(host) group_left() (max by(host)(b{host="x"}) / 2)"#;
+        assert_eq!(
+            rewrite_with(query, &["host", "zone"], &["host"]).unwrap(),
+            parse(expected).unwrap()
+        );
+        assert!(rewrite_with(expected, &["host", "zone"], &["host"]).is_none());
     }
 
     #[test]
