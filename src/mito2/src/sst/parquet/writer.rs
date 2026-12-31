@@ -1989,7 +1989,6 @@ mod tests {
         use crate::cache::remote_cache::{
             DEFAULT_BYPASS_PENDING_BYTES, DEFAULT_BYPASS_QUEUE_CAPACITY, RemoteWriteContext,
         };
-        use crate::cache::remote_write::take_recorded_outcomes;
         use crate::cache::test_util::InMemoryRemoteCache;
 
         let mut env = TestEnv::new().await;
@@ -2042,7 +2041,7 @@ mod tests {
         assert!(matches!(error, Error::SstWriteCancelled { .. }));
         remote_cache.wait_idle().await;
         assert_eq!(
-            take_recorded_outcomes(&remote_cache),
+            remote_cache.take_bypass_outcomes(),
             vec![("parquet", "cancelled")]
         );
     }

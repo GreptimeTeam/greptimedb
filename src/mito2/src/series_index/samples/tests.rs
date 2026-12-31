@@ -284,6 +284,8 @@ async fn bulk_series_rewrites_a_mixed_part() {
         SeriesSelection::new(filter),
         #[cfg(feature = "enterprise")]
         None,
+        #[cfg(feature = "enterprise")]
+        None,
     )
     .await
     .unwrap();

@@ -1431,6 +1431,8 @@ impl MemtableSstWriter {
                                     selection,
                                     #[cfg(feature = "enterprise")]
                                     remote_write.clone(),
+                                    #[cfg(feature = "enterprise")]
+                                    Some(bypass_cancellation.clone()),
                                 )
                                 .await
                                 {
@@ -3235,10 +3237,7 @@ mod tests {
             } else {
                 vec![]
             };
-            assert_eq!(
-                crate::cache::remote_write::take_recorded_outcomes(&shared),
-                expected
-            );
+            assert_eq!(shared.take_bypass_outcomes(), expected);
         }
         uncommitted
     }

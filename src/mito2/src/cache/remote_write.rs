@@ -173,25 +173,6 @@ static RESIDENT_SAMPLES: Semaphore = Semaphore::const_new(512 * 1024 * 1024);
 /// across every concurrent flush and compaction.
 static STREAMED_WRITES: Semaphore = Semaphore::const_new(512 * 1024 * 1024);
 
-#[cfg(test)]
-type RecordedOutcomesMap = std::collections::HashMap<usize, Vec<(&'static str, &'static str)>>;
-
-#[cfg(test)]
-static RECORDED_OUTCOMES: std::sync::LazyLock<Mutex<RecordedOutcomesMap>> =
-    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
-
-#[cfg(test)]
-pub(crate) fn take_recorded_outcomes<T: crate::cache::remote_cache::RemoteCache + ?Sized>(
-    cache: &Arc<T>,
-) -> Vec<(&'static str, &'static str)> {
-    let key = (Arc::as_ptr(cache) as *const ()) as usize;
-    RECORDED_OUTCOMES
-        .lock()
-        .unwrap()
-        .remove(&key)
-        .unwrap_or_default()
-}
-
 /// One bypass stream of one physical SST.
 pub(crate) struct RemoteSstBypass {
     state: Mutex<BypassState>,
@@ -208,7 +189,7 @@ pub(crate) struct RemoteSstBypass {
     cache_window_start: i64,
     time_window_size: i64,
     #[cfg(test)]
-    cache_id: usize,
+    cache: crate::cache::remote_cache::RemoteCacheRef,
 }
 
 impl RemoteSstBypass {
@@ -350,7 +331,7 @@ impl RemoteSstBypass {
             cache_window_start: ctx.cache_window_start,
             time_window_size: ctx.time_window_size,
             #[cfg(test)]
-            cache_id: (Arc::as_ptr(&ctx.cache) as *const ()) as usize,
+            cache: ctx.cache.clone(),
         })
     }
 
@@ -548,12 +529,7 @@ impl RemoteSstBypass {
                 .with_label_values(&[self.object_kind, outcome])
                 .inc();
             #[cfg(test)]
-            if let Ok(mut outcomes) = RECORDED_OUTCOMES.lock() {
-                outcomes
-                    .entry(self.cache_id)
-                    .or_default()
-                    .push((self.object_kind, outcome));
-            }
+            self.cache.note_bypass_outcome(self.object_kind, outcome);
         }
     }
 }
@@ -1178,15 +1154,6 @@ mod tests {
     async fn remote_parts_preserves_cancelled_and_evicted_outcomes_before_and_at_commit() {
         let cache = Arc::new(InMemoryRemoteCache::default());
         let ctx = Arc::new(context(cache.clone()));
-        let cancelled_before = REMOTE_CACHE_WRITE_BYPASS_TOTAL
-            .with_label_values(&["narthex_samples", "cancelled"])
-            .get();
-        let evicted_before = REMOTE_CACHE_WRITE_BYPASS_TOTAL
-            .with_label_values(&["narthex_samples", "part_evicted"])
-            .get();
-        let abandoned_before = REMOTE_CACHE_WRITE_BYPASS_TOTAL
-            .with_label_values(&["narthex_samples", "abandoned"])
-            .get();
 
         // 1. Pre-commit cancellation after opening 5 parts (1 evicted + 4 cancelled).
         let token = CancellationToken::new();
@@ -1204,17 +1171,15 @@ mod tests {
         drop(parts);
         cache.wait_idle().await;
 
-        assert!(
-            REMOTE_CACHE_WRITE_BYPASS_TOTAL
-                .with_label_values(&["narthex_samples", "part_evicted"])
-                .get()
-                > evicted_before
-        );
-        assert!(
-            REMOTE_CACHE_WRITE_BYPASS_TOTAL
-                .with_label_values(&["narthex_samples", "cancelled"])
-                .get()
-                >= cancelled_before + 4
+        assert_eq!(
+            cache.take_bypass_outcomes(),
+            vec![
+                ("narthex_samples", "part_evicted"),
+                ("narthex_samples", "cancelled"),
+                ("narthex_samples", "cancelled"),
+                ("narthex_samples", "cancelled"),
+                ("narthex_samples", "cancelled"),
+            ]
         );
 
         // 2. Commit-time cancellation records `cancelled`.
@@ -1232,11 +1197,9 @@ mod tests {
         parts.commit([4].into_iter());
         cache.wait_idle().await;
 
-        assert!(
-            REMOTE_CACHE_WRITE_BYPASS_TOTAL
-                .with_label_values(&["narthex_samples", "cancelled"])
-                .get()
-                >= cancelled_before + 5
+        assert_eq!(
+            cache.take_bypass_outcomes(),
+            vec![("narthex_samples", "cancelled")]
         );
 
         // 3. Uncancelled abort still records `abandoned`.
@@ -1248,11 +1211,9 @@ mod tests {
         drop(parts);
         cache.wait_idle().await;
 
-        assert!(
-            REMOTE_CACHE_WRITE_BYPASS_TOTAL
-                .with_label_values(&["narthex_samples", "abandoned"])
-                .get()
-                > abandoned_before
+        assert_eq!(
+            cache.take_bypass_outcomes(),
+            vec![("narthex_samples", "abandoned")]
         );
     }
 

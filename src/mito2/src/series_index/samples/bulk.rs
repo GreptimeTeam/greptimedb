@@ -190,8 +190,15 @@ impl NarthexBulkPart {
             }
             #[cfg(feature = "enterprise")]
             if let Some((bypass, file_time_end)) = bypass {
-                // The store holds the complete part, so the copy may be published.
-                bypass.finish(bytes.len() as u64, file_time_end);
+                if remote_write
+                    .and_then(|write| write.cancellation)
+                    .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+                {
+                    bypass.cancel();
+                } else {
+                    // The store holds the complete part, so the copy may be published.
+                    bypass.finish(bytes.len() as u64, file_time_end);
+                }
             }
         }
         Ok(())

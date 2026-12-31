@@ -241,6 +241,8 @@ pub(crate) struct InMemoryRemoteCache {
     opened_streams: AtomicUsize,
     /// Opened write streams whose forwarding task has ended.
     settled_streams: AtomicUsize,
+    /// Engine-side terminal bypass outcomes recorded against this cache instance.
+    bypass_outcomes: Mutex<Vec<(&'static str, &'static str)>>,
 }
 
 /// One batch read the cache was asked to answer.
@@ -265,6 +267,7 @@ impl Default for InMemoryRemoteCache {
             inflight: Arc::new(AtomicUsize::new(0)),
             opened_streams: AtomicUsize::new(0),
             settled_streams: AtomicUsize::new(0),
+            bypass_outcomes: Mutex::new(Vec::new()),
         }
     }
 }
@@ -341,6 +344,11 @@ impl InMemoryRemoteCache {
     /// Returns how many slices the cache answered with bytes.
     pub(crate) fn hits(&self) -> usize {
         self.hits.load(Ordering::Relaxed)
+    }
+
+    /// Returns and clears all engine-side bypass outcomes recorded against this cache.
+    pub(crate) fn take_bypass_outcomes(&self) -> Vec<(&'static str, &'static str)> {
+        std::mem::take(&mut *self.bypass_outcomes.lock().unwrap())
     }
 
     /// Returns how many write streams have not returned yet.
@@ -549,6 +557,13 @@ impl RemoteCache for InMemoryRemoteCache {
 
     fn note_write_stream_closed(&self, _object: &CacheObject<'_>) {
         self.settled_streams.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn note_bypass_outcome(&self, object_kind: &'static str, outcome: &'static str) {
+        self.bypass_outcomes
+            .lock()
+            .unwrap()
+            .push((object_kind, outcome));
     }
 }
 

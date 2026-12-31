@@ -177,6 +177,10 @@ pub trait RemoteCache: Send + Sync + 'static {
     /// an observer that no stream of this object can publish anymore.
     #[cfg(test)]
     fn note_write_stream_closed(&self, _object: &CacheObject<'_>) {}
+
+    /// Notes the single terminal engine-side outcome recorded for a bypass stream.
+    #[cfg(test)]
+    fn note_bypass_outcome(&self, _object_kind: &'static str, _outcome: &'static str) {}
 }
 
 /// Shared handle of a [RemoteCache].
