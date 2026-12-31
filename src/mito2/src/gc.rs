@@ -52,7 +52,7 @@ use crate::metrics::{
     GC_DELETE_FILE_CNT, GC_DURATION_SECONDS, GC_ERRORS_TOTAL, GC_FILES_DELETED_TOTAL,
     GC_ORPHANED_INDEX_FILES, GC_RUNS_TOTAL, GC_SKIPPED_UNPARSABLE_FILES,
 };
-use crate::region::{MitoRegionRef, RegionState};
+use crate::region::MitoRegionRef;
 use crate::sst::file::{RegionFileId, RegionIndexId, delete_files, delete_indexes};
 use crate::sst::location::SstObjectType;
 use crate::sst::location::{self};
@@ -546,8 +546,8 @@ impl LocalGcWorker {
         );
 
         let manifest = if let Some(region) = &region {
-            let manager = region.region_ctx.manifest_manager.read().await;
-            let manifest = manager.manifest();
+            let pinned = region.region_ctx.pin_manifest().await;
+            let manifest = pinned.manifest();
             // If the manifest version does not match, skip GC for this region to avoid deleting files that are still in use.
             let file_ref_manifest_version = self
                 .file_ref_manifest
@@ -581,12 +581,12 @@ impl LocalGcWorker {
             // A lost manifest response leaves the installed snapshot possibly behind storage even
             // when `has_update` misses the delta, so it is not safe to list from either.
             if self.full_file_listing {
-                let skip_reason = if manager.committed_manifest_if_certain().is_none() {
+                let skip_reason = if pinned.is_uncertain() {
                     Some("uncertain_manifest")
                 } else if !manifest.pending_tails.is_empty() {
                     Some("pending_tails")
                 } else {
-                    match manager.has_update().await {
+                    match pinned.has_update().await {
                         Ok(true) => Some("newer_manifest"),
                         Ok(false) => None,
                         Err(e) => {
@@ -734,15 +734,10 @@ impl LocalGcWorker {
         // lock across remote deletion.
         let snapshot_changed = !deletable_files.is_empty()
             && if let (Some(region), Some(snapshot)) = (&region, &manifest) {
-                Self::snapshot_changed(region, snapshot.manifest_version).await
-                    || self.full_file_listing
-                        && region
-                            .region_ctx
-                            .manifest_manager
-                            .read()
-                            .await
-                            .committed_manifest_if_certain()
-                            .is_none()
+                region
+                    .region_ctx
+                    .gc_snapshot_changed(snapshot.manifest_version, self.full_file_listing)
+                    .await
             } else {
                 false
             };
@@ -849,18 +844,6 @@ impl LocalGcWorker {
         }
     }
 
-    async fn snapshot_changed(region: &MitoRegionRef, version: ManifestVersion) -> bool {
-        let manager = region.region_ctx.manifest_manager.read().await;
-        // Fast GC only uses files tracked by the installed manifest, so an
-        // uncertain response flag alone does not change that snapshot. A stopped
-        // manager, on the other hand, may hide a newer manifest on storage or a
-        // region being removed. Full listings have already required a certain
-        // manifest before they reach this recheck.
-        manager.is_stopped()
-            || manager.manifest().manifest_version != version
-            || !matches!(region.state(), RegionState::Leader(_))
-    }
-
     // Only live, manifest-tracked Narthex GC can acknowledge progress in chunks.
     // Full listings need a single extension reconciliation after the full inventory.
     async fn delete_narthex_batches(
@@ -876,7 +859,11 @@ impl LocalGcWorker {
         for batch in files.chunks(batch_size) {
             // A later candidate may have become live during deletion or the hook.
             // Clearing completed batches does not advance the manifest version.
-            if Self::snapshot_changed(region, snapshot_version).await {
+            if region
+                .region_ctx
+                .gc_snapshot_changed(snapshot_version, self.full_file_listing)
+                .await
+            {
                 return Ok(RegionGcOutcome {
                     removed_files: files.into_iter().take(done).collect(),
                     extension_cleanup_failed: false,
@@ -1143,9 +1130,8 @@ impl LocalGcWorker {
             region.region_id()
         );
 
-        let mut manager = region.region_ctx.manifest_manager.write().await;
         let cnt = deleted_files.len();
-        manager.clear_deleted_files(deleted_files);
+        region.region_ctx.clear_deleted_files(deleted_files).await;
         debug!(
             "Updated region_id={} region manifest to clear {cnt} deleted files",
             region.region_id(),

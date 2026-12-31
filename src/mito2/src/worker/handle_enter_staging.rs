@@ -19,9 +19,8 @@ use store_api::logstore::LogStore;
 use store_api::region_request::{EnterStagingRequest, StagingPartitionDirective};
 use store_api::storage::RegionId;
 
-use crate::error::{RegionNotFoundSnafu, Result, StagingPartitionExprMismatchSnafu};
+use crate::error::{RegionNotFoundSnafu, StagingPartitionExprMismatchSnafu};
 use crate::flush::FlushReason;
-use crate::manifest::action::{RegionMetaAction, RegionMetaActionList, RegionPartitionExprChange};
 use crate::region::{MitoRegionRef, RegionAction, StagingPartitionInfo, StagingReentry};
 use crate::request::{
     BackgroundNotify, DdlRequest, EnterStagingResult, OptionOutputTx, SenderDdlRequest,
@@ -122,63 +121,6 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         self.handle_enter_staging(region, partition_directive, sender);
     }
 
-    async fn enter_staging(
-        region: &MitoRegionRef,
-        partition_directive: &StagingPartitionDirective,
-    ) -> Result<()> {
-        let now = Instant::now();
-        // First step: clear all staging manifest files.
-        {
-            let mut manager = region.region_ctx.manifest_manager.write().await;
-            // EnteringStaging fences new checkpoints. An older one that started publication
-            // must finish cleanup before remap can list and fetch its deltas.
-            manager.cancel_pending_checkpoint().await;
-            manager
-                .clear_staging_manifest_and_dir()
-                .await
-                .inspect_err(|e| {
-                    error!(
-                        e;
-                        "Failed to clear staging manifest files for region {}",
-                        region.region_id
-                    );
-                })?;
-
-            info!(
-                "Cleared all staging manifest files for region {}, elapsed: {:?}",
-                region.region_id,
-                now.elapsed(),
-            );
-        }
-
-        let partition_expr = match partition_directive {
-            StagingPartitionDirective::UpdatePartitionExpr(partition_expr) => {
-                partition_expr.clone()
-            }
-            StagingPartitionDirective::RejectAllWrites => {
-                info!(
-                    "Enter staging with reject all writes, region_id: {}",
-                    region.region_id
-                );
-                // Rejects all writes just a memory flag, no need to write new staging manifest.
-                return Ok(());
-            }
-        };
-
-        // Second step: write new staging manifest.
-        let change = RegionPartitionExprChange {
-            partition_expr: Some(partition_expr.clone()),
-        };
-        let action_list =
-            RegionMetaActionList::with_action(RegionMetaAction::PartitionExprChange(change));
-        region
-            .region_ctx
-            .update_manifest_for_enter_staging(action_list)
-            .await?;
-
-        Ok(())
-    }
-
     fn handle_enter_staging(
         &self,
         region: MitoRegionRef,
@@ -194,7 +136,11 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         let request_sender = self.sender.clone();
         common_runtime::spawn_global(async move {
             let now = Instant::now();
-            let result = Self::enter_staging(&region, &partition_directive).await;
+            let result = region
+                .region_ctx
+                .manifest_writer()
+                .enter_staging(&partition_directive)
+                .await;
             match result {
                 Ok(_) => {
                     info!(
@@ -204,13 +150,6 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                     );
                 }
                 Err(ref e) => {
-                    // Unset the staging manifest
-                    region
-                        .region_ctx
-                        .manifest_manager
-                        .write()
-                        .await
-                        .unset_staging_manifest();
                     error!(
                         "Failed to create staging manifest for region {}: {:?}, elapsed: {:?}",
                         region.region_id,

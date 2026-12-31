@@ -699,7 +699,6 @@ async fn execute_preload_job(
     // Keep only the target file handle alive while downloading. Holding the full Version
     // would pin flushed memtables and unrelated retired SSTs for the whole transfer. Rebuild
     // the target from this handle so an updated Puffin version or Narthex inventory is used.
-    let region_cancel = region.region_ctx.stopped.clone();
     let layer = region.access_layer.clone();
     let object_store = layer.object_store().clone();
     let handle = {
@@ -711,6 +710,7 @@ async fn execute_preload_job(
         };
         handle
     };
+    let region_cancel = region.region_ctx.child_token();
     drop(region);
 
     let permit = EditPreloadPermit {
@@ -946,7 +946,7 @@ impl EditPreloadPermit {
         Self {
             bandwidth: None,
             scheduler_cancel: CancellationToken::new(),
-            region_cancel: CancellationToken::new(),
+            region_cancel: CancellationToken::default(),
         }
     }
 
@@ -956,7 +956,7 @@ impl EditPreloadPermit {
         Self {
             bandwidth: ByteBucket::new(bandwidth).map(Arc::new),
             scheduler_cancel: CancellationToken::new(),
-            region_cancel: CancellationToken::new(),
+            region_cancel: CancellationToken::default(),
         }
     }
 }

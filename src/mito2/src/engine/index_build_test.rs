@@ -4971,7 +4971,7 @@ async fn test_worker_serves_regions_while_downgrade_waits_for_checkpoint() {
     let region = engine.get_region(region_id).unwrap();
     let wait_started = region
         .region_ctx
-        .manifest_manager
+        .manifest_lock_for_test()
         .read()
         .await
         .checkpointer()
@@ -5357,7 +5357,7 @@ async fn test_index_publication_during_region_change(#[case] alters: usize) {
             .keys()
             .next()
             .unwrap();
-        let manager = &region.region_ctx.manifest_manager;
+        let manager = region.region_ctx.manifest_lock_for_test();
         let start_publication = || async {
             let guard = manager.read().await;
             gate.release(1);

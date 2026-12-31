@@ -2192,7 +2192,7 @@ async fn test_staging_ends_with_write_in_flight() {
         .unwrap();
 
     // The end of staging waits for the manifest lock until the write is in flight.
-    let manifest = &region.region_ctx.manifest_manager;
+    let manifest = region.region_ctx.manifest_lock_for_test();
     let locked = manifest.read().await;
     let role_engine = engine.clone();
     let role = SettableRegionRoleState::Leader;

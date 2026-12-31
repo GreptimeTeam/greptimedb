@@ -822,7 +822,7 @@ async fn test_apply_staging_manifest_success_with_format(flat_format: bool) {
         .await
         .unwrap();
     let region = engine.get_region(region_id).unwrap();
-    let manager = region.region_ctx.manifest_manager.write().await;
+    let manager = region.region_ctx.manifest_lock_for_test().write().await;
     let manifest_storage = manager.store();
     let blob_store = manifest_storage.staging_storage().blob_storage();
 
@@ -862,7 +862,7 @@ async fn test_apply_staging_manifest_success_with_format(flat_format: bool) {
     let region = engine.get_region(new_region_id_1).unwrap();
     let manifest = region.region_ctx.manifest().await;
     assert_eq!(manifest.files.len(), 0);
-    let staging_manifest = region.region_ctx.staging_manifest().await.unwrap();
+    let staging_manifest = region.region_ctx.staged_manifest().await.unwrap();
     assert_eq!(staging_manifest.files.len(), 0);
     // A delta that an older binary left in the staging directory goes when staging ends.
     let data_home = env.data_home();
@@ -898,7 +898,7 @@ async fn test_apply_staging_manifest_success_with_format(flat_format: bool) {
         &range_expr("tag_0", 0, 50).as_json_str().unwrap()
     );
     // The staging manifest should be cleared.
-    let staging_manifest = region.region_ctx.staging_manifest().await;
+    let staging_manifest = region.region_ctx.staged_manifest().await;
     assert!(staging_manifest.is_none());
     // The staging partition expr should be cleared.
     assert!(region.state_control().staging_partition_info().is_none());
@@ -914,7 +914,7 @@ async fn test_apply_staging_manifest_success_with_format(flat_format: bool) {
     assert_eq!(staging_files.len(), 0, "staging_files: {:?}", staging_files);
 
     let region = engine.get_region(region_id).unwrap();
-    let manager = region.region_ctx.manifest_manager.write().await;
+    let manager = region.region_ctx.manifest_lock_for_test().write().await;
     let manifest_storage = manager.store();
     let blob_store = manifest_storage.staging_storage().blob_storage();
 
@@ -1011,7 +1011,7 @@ async fn test_apply_staging_manifest_invalid_files_to_add_with_format(flat_forma
 
     // Apply staging manifest with invalid bytes.
     let region = engine.get_region(region_id).unwrap();
-    let manager = region.region_ctx.manifest_manager.write().await;
+    let manager = region.region_ctx.manifest_lock_for_test().write().await;
     let manifest_storage = manager.store();
     let blob_store = manifest_storage.staging_storage().blob_storage();
     blob_store
@@ -1100,7 +1100,7 @@ async fn test_apply_staging_manifest_change_edit_different_columns_fails_with_fo
         .unwrap();
 
     let region = engine.get_region(region_id).unwrap();
-    let mut manager = region.region_ctx.manifest_manager.write().await;
+    let mut manager = region.region_ctx.manifest_lock_for_test().write().await;
     let manifest_storage = manager.store();
     let blob_store = manifest_storage.staging_storage().blob_storage();
     let remap_manifest_path = remap_result.manifest_paths[&region_id].clone();
@@ -1638,7 +1638,11 @@ async fn test_merge_repartition_data_integrity() {
     assert_eq!(remap_result.manifest_paths.len(), 1);
 
     let target_region = engine.get_region(target_region_id).unwrap();
-    let manager = target_region.region_ctx.manifest_manager.write().await;
+    let manager = target_region
+        .region_ctx
+        .manifest_lock_for_test()
+        .write()
+        .await;
     let manifest_storage = manager.store();
     let blob_store = manifest_storage.staging_storage().blob_storage();
 
@@ -1826,7 +1830,14 @@ async fn test_apply_staging_manifest_retries_failed_commit(#[case] landed: bool)
     let err = receiver.await.unwrap().unwrap_err();
     assert_eq!(RetryHint::Retryable, err.retry_hint());
     assert!(region.is_staging());
-    assert!(!region.region_ctx.manifest_manager.read().await.is_stopped());
+    assert!(
+        !region
+            .region_ctx
+            .manifest_lock_for_test()
+            .read()
+            .await
+            .is_stopped()
+    );
 
     // The retry writes the same delta at the next version.
     engine.handle_request(region_id, apply()).await.unwrap();
@@ -1839,7 +1850,7 @@ async fn test_apply_staging_manifest_retries_failed_commit(#[case] landed: bool)
     );
     let deltas = region
         .region_ctx
-        .manifest_manager
+        .manifest_lock_for_test()
         .read()
         .await
         .store()

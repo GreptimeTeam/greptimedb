@@ -990,7 +990,7 @@ async fn test_metadata_aggr_falls_back_after_legacy_checkpoint_rewrite() {
 
     let (version, mut file) = {
         let region = engine.get_region(region_id).unwrap();
-        let manager = region.region_ctx.manifest_manager.read().await;
+        let manager = region.region_ctx.manifest_lock_for_test().read().await;
         let manifest = manager.manifest();
         let version = manifest.manifest_version;
         assert_eq!(manifest.files.len(), 1);
