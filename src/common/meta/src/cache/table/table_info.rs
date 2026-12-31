@@ -19,6 +19,7 @@ use snafu::OptionExt;
 use store_api::storage::TableId;
 use table::metadata::TableInfo;
 
+use crate::cache::container::BatchConcurrency;
 use crate::cache::{CacheContainer, Initializer};
 use crate::error;
 use crate::instruction::CacheIdent;
@@ -53,7 +54,7 @@ pub fn new_table_info_cache(
                         .collect())
                 })
             }),
-            crate::cache::table::DEFAULT_BATCH_CONCURRENCY,
+            BatchConcurrency::Progressive(crate::cache::table::DEFAULT_BATCH_CONCURRENCY),
         )
 }
 

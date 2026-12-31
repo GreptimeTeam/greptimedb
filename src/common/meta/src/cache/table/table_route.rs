@@ -18,6 +18,7 @@ use moka::future::Cache;
 use snafu::OptionExt;
 use store_api::storage::TableId;
 
+use crate::cache::container::BatchConcurrency;
 use crate::cache::{CacheContainer, Initializer};
 use crate::error;
 use crate::instruction::CacheIdent;
@@ -54,7 +55,7 @@ pub fn new_table_route_cache(
                         .collect())
                 })
             }),
-            crate::cache::table::DEFAULT_BATCH_CONCURRENCY,
+            BatchConcurrency::Progressive(crate::cache::table::DEFAULT_BATCH_CONCURRENCY),
         )
 }
 

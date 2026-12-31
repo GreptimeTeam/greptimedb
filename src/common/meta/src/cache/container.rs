@@ -12,12 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod concurrency;
 mod cross_request;
 
 use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::hash::Hash;
-use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -27,6 +27,7 @@ use moka::future::Cache;
 use moka::ops::compute::Op;
 use snafu::{OptionExt, ResultExt};
 
+pub(crate) use self::concurrency::BatchConcurrency;
 use crate::cache::container::cross_request::{
     CrossRequestBatchInitializer, CrossRequestBatchLoader,
 };
@@ -138,7 +139,7 @@ where
     pub(crate) fn with_cross_request_batch_initializer(
         mut self,
         initializer: CrossRequestBatchInitializer<K, V>,
-        concurrency: NonZeroU16,
+        concurrency: BatchConcurrency,
     ) -> Self {
         let loader =
             CrossRequestBatchLoader::new(self.initializer.clone(), initializer, concurrency);
@@ -386,6 +387,7 @@ enum BatchLoader<K, V> {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU16;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicI32, Ordering};
 
@@ -909,6 +911,17 @@ mod tests {
         CacheContainer<u32, u32, CacheIdent>,
         tokio::sync::mpsc::UnboundedReceiver<BatchGate>,
     ) {
+        gated_cache(BatchConcurrency::Fixed(
+            NonZeroU16::new(concurrency).unwrap(),
+        ))
+    }
+
+    fn gated_cache(
+        concurrency: BatchConcurrency,
+    ) -> (
+        CacheContainer<u32, u32, CacheIdent>,
+        tokio::sync::mpsc::UnboundedReceiver<BatchGate>,
+    ) {
         let (batch, batches) = gated_batch_initializer();
         let point = batch.clone();
         let cache = batch_test_cache(Arc::new(move |key| {
@@ -916,11 +929,69 @@ mod tests {
             let load = point(vec![key]);
             Box::pin(async move { Ok(load.await?.remove(&key)) })
         }))
-        .with_cross_request_batch_initializer(
-            ordered_batch(batch),
-            NonZeroU16::new(concurrency).unwrap(),
-        );
+        .with_cross_request_batch_initializer(ordered_batch(batch), concurrency);
         (cache, batches)
+    }
+
+    #[tokio::test]
+    async fn test_probe_reads_one_key_before_draining_a_stalled_queue() {
+        let (cache, mut batches) = gated_cache(BatchConcurrency::Progressive(NonZeroU16::MIN));
+        let mut blocked = Box::pin(cache.get(1));
+        assert!(futures::poll!(&mut blocked).is_pending());
+        let (keys, release) = batches.recv().await.unwrap();
+        assert_eq!(keys, [1]);
+
+        let mut reads = Box::pin(cache.get_many(&[2, 3, 4]));
+        assert!(futures::poll!(&mut reads).is_pending());
+        let mut observed = Vec::new();
+        for size in [1, 2] {
+            let (keys, reply) = tokio::time::timeout(Duration::from_secs(5), batches.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(keys.len(), size);
+            observed.extend(keys);
+            reply.send(Ok(())).unwrap();
+        }
+        observed.sort_unstable();
+        assert_eq!(observed, [2, 3, 4]);
+        assert_eq!(reads.await.unwrap(), [Some(2), Some(3), Some(4)]);
+        release.send(Ok(())).unwrap();
+        assert_eq!(blocked.await.unwrap(), Some(1));
+    }
+
+    #[tokio::test]
+    async fn test_failed_probe_restarts_watch_without_new_arrivals() {
+        let (cache, mut batches) = gated_cache(BatchConcurrency::Progressive(NonZeroU16::MIN));
+        let mut blocked = Box::pin(cache.get(1));
+        assert!(futures::poll!(&mut blocked).is_pending());
+        let (_, release) = batches.recv().await.unwrap();
+
+        let mut probe = Box::pin(cache.get(2));
+        let mut queued = Box::pin(cache.get(3));
+        assert!(futures::poll!(&mut probe).is_pending());
+        assert!(futures::poll!(&mut queued).is_pending());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (keys, fail) = batches.recv().await.unwrap();
+            assert_eq!(keys, [2]);
+            fail.send(
+                error::UnexpectedSnafu {
+                    err_msg: "injected probe failure",
+                }
+                .fail(),
+            )
+            .unwrap();
+            assert!(probe.await.is_err());
+
+            let (keys, reply) = batches.recv().await.unwrap();
+            assert_eq!(keys, [3]);
+            reply.send(Ok(())).unwrap();
+            assert_eq!(queued.await.unwrap(), Some(3));
+        })
+        .await
+        .unwrap();
+        release.send(Ok(())).unwrap();
+        assert_eq!(blocked.await.unwrap(), Some(1));
     }
 
     #[tokio::test]

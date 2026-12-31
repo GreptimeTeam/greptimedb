@@ -15,7 +15,6 @@
 //! Batches ready cache misses across callers without a collection timer.
 
 use std::collections::VecDeque;
-use std::num::NonZeroU16;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use common_cache::batch::BatchSender;
@@ -24,7 +23,9 @@ use futures::channel::oneshot;
 use futures::future::BoxFuture;
 use snafu::OptionExt;
 use tokio::sync::Notify;
+use tokio::time::{Instant, sleep_until};
 
+use super::concurrency::{Action, BatchConcurrency, Expansion};
 use crate::cache::Initializer;
 use crate::error::{self, Error, Result};
 
@@ -39,6 +40,7 @@ type BatchReply<V> = oneshot::Sender<Result<Option<V>>>;
 struct State<K, V> {
     queue: VecDeque<(K, BatchReply<V>)>,
     workers: usize,
+    expansion: Option<Expansion>,
 }
 
 /// Only Moka's active initializers enqueue reads. Workers never access the cache.
@@ -73,15 +75,16 @@ impl<K: Send + 'static, V: Send + 'static> CrossRequestBatchLoader<K, V> {
     pub(crate) fn new(
         point: Initializer<K, V>,
         batch: CrossRequestBatchInitializer<K, V>,
-        concurrency: NonZeroU16,
+        concurrency: BatchConcurrency,
     ) -> Arc<Self> {
-        let concurrency = usize::from(concurrency.get());
+        let (concurrency, expansion) = concurrency.split();
         Arc::new(Self {
             point,
             batch,
             state: Mutex::new(State {
                 queue: VecDeque::new(),
                 workers: 0,
+                expansion,
             }),
             space: Notify::new(),
             capacity: 2 * BATCH_SIZE * concurrency,
@@ -142,7 +145,7 @@ impl<K: Send + 'static, V: Send + 'static> CrossRequestBatchLoader<K, V> {
         if keys.len() <= BATCH_SIZE
             && let Some(_read) = self.try_start_inline_read()
         {
-            self.load_batch(keys, replies).await;
+            let _ = self.load_batch(keys, replies).await;
         } else {
             self.enqueue(keys.into_iter().zip(replies)).await;
         }
@@ -176,37 +179,109 @@ impl<K: Send + 'static, V: Send + 'static> CrossRequestBatchLoader<K, V> {
             if state.workers < self.concurrency {
                 state.workers += 1;
                 common_runtime::spawn_global(self.clone().drain());
+                continue;
+            }
+            self.watch_if_needed(&mut state);
+        }
+    }
+
+    fn watch_if_needed(self: &Arc<Self>, state: &mut State<K, V>) {
+        if let Some(policy) = &mut state.expansion
+            && policy.enqueue(state.workers, Instant::now())
+        {
+            common_runtime::spawn_global(self.clone().watch_queue());
+        }
+    }
+
+    fn next_action(&self) -> Action {
+        let mut state = self.state();
+        let workers = state.workers;
+        let Some(policy) = state.expansion.as_mut() else {
+            return Action::Stop;
+        };
+        let action = policy.poll(workers, Instant::now());
+        if matches!(action, Action::Probe) {
+            state.workers += 1;
+        }
+        action
+    }
+
+    async fn watch_queue(self: Arc<Self>) {
+        loop {
+            match self.next_action() {
+                Action::Stop => return,
+                Action::SleepUntil(deadline) => sleep_until(deadline).await,
+                Action::Probe => {
+                    common_runtime::spawn_global(self.clone().probe());
+                }
             }
         }
+    }
+
+    /// Claims a batch of live replies or releases an idle worker.
+    fn take_batch(&self, limit: usize) -> Option<(Vec<K>, Vec<BatchReply<V>>)> {
+        let mut state = self.state();
+        let notify = state.queue.len() == self.capacity;
+        let mut keys = Vec::new();
+        let mut replies = Vec::new();
+        while keys.len() < limit {
+            let Some((key, reply)) = state.queue.pop_front() else {
+                break;
+            };
+            if !reply.is_canceled() {
+                keys.push(key);
+                replies.push(reply);
+            }
+        }
+        let pending = !state.queue.is_empty();
+        if let Some(policy) = state.expansion.as_mut() {
+            policy.dispatched(pending, Instant::now());
+        }
+        if keys.is_empty() {
+            state.workers -= 1;
+        }
+        drop(state);
+        if notify {
+            self.space.notify_waiters();
+        }
+        (!keys.is_empty()).then_some((keys, replies))
+    }
+
+    /// Reads a single real miss before allowing an overflow worker to batch.
+    async fn probe(self: Arc<Self>) {
+        let Some((keys, replies)) = self.take_batch(1) else {
+            return;
+        };
+        if self.load_batch(keys, replies).await || self.retain_after_failure() {
+            self.drain().await;
+        }
+    }
+
+    /// Preserves the base worker count if other workers left during the probe.
+    fn retain_after_failure(self: &Arc<Self>) -> bool {
+        let mut state = self.state();
+        if let Some(policy) = state.expansion.as_mut() {
+            policy.failed(Instant::now());
+        }
+        if state.workers <= self.concurrency && !state.queue.is_empty() {
+            return true;
+        }
+        state.workers -= 1;
+        // At the ceiling the watcher stops. A failed probe can reopen a
+        // slot even if no new caller arrives to restart it.
+        if !state.queue.is_empty() {
+            self.watch_if_needed(&mut state);
+        }
+        false
     }
 
     async fn drain(self: Arc<Self>) {
-        loop {
-            let notify;
-            let (keys, replies): (Vec<_>, Vec<_>) = {
-                let mut state = self.state();
-                let count = state.queue.len().min(BATCH_SIZE);
-                if count == 0 {
-                    state.workers -= 1;
-                    return;
-                }
-                notify = state.queue.len() == self.capacity;
-                state
-                    .queue
-                    .drain(..count)
-                    .filter(|(_, reply)| !reply.is_canceled())
-                    .unzip()
-            };
-            if notify {
-                self.space.notify_waiters();
-            }
-            if !keys.is_empty() {
-                self.load_batch(keys, replies).await;
-            }
+        while let Some((keys, replies)) = self.take_batch(BATCH_SIZE) {
+            self.load_batch(keys, replies).await;
         }
     }
 
-    async fn load_batch(&self, keys: Vec<K>, mut replies: Vec<BatchReply<V>>) {
+    async fn load_batch(&self, keys: Vec<K>, mut replies: Vec<BatchReply<V>>) -> bool {
         let load = async {
             if let [key] = keys.as_slice() {
                 Ok(vec![(self.point)(key).await])
@@ -224,7 +299,7 @@ impl<K: Send + 'static, V: Send + 'static> CrossRequestBatchLoader<K, V> {
         let result = tokio::select! {
             biased;
             result = std::panic::AssertUnwindSafe(load).catch_unwind() => result,
-            _ = cancelled => return,
+            _ = cancelled => return false,
         }
         .unwrap_or_else(|_| {
             error::UnexpectedSnafu {
@@ -232,6 +307,7 @@ impl<K: Send + 'static, V: Send + 'static> CrossRequestBatchLoader<K, V> {
             }
             .fail()
         });
+        let ok = matches!(result.as_deref(), Ok([Ok(_)]));
         match result {
             Ok(values) => {
                 for (reply, value) in replies.into_iter().zip(values) {
@@ -247,5 +323,6 @@ impl<K: Send + 'static, V: Send + 'static> CrossRequestBatchLoader<K, V> {
                 }
             }
         }
+        ok
     }
 }

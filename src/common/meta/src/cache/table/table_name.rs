@@ -19,6 +19,7 @@ use moka::future::Cache;
 use table::metadata::TableId;
 use table::table_name::TableName;
 
+use crate::cache::container::BatchConcurrency;
 use crate::cache::{CacheContainer, Initializer};
 use crate::instruction::CacheIdent;
 use crate::key::table_name::{TableNameKey, TableNameManager, TableNameManagerRef};
@@ -62,7 +63,7 @@ pub fn new_table_name_cache_with_concurrency(
                         .collect())
                 })
             }),
-            concurrency,
+            BatchConcurrency::Fixed(concurrency),
         )
 }
 
