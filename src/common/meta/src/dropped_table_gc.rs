@@ -12,11 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Deletes what dropped tables leave. `DROP TABLE` can't tell whether the datanodes deleted every file
-//! and WAL entry of a table. So it records a mito or metric physical table that it drops for good
-//! before it changes the metadata, and the record is deleted once everything else is, or if the table
-//! still exists or can be restored. Entries in a Kafka topic are left to the pruning of the topic, which
-//! skips a topic that no region uses, and to the retention of Kafka, as after every drop.
+//! Deletes what dropped tables leave. `DROP TABLE` and `DROP DATABASE` can't tell whether the
+//! datanodes deleted every file and WAL entry of a table. So they record a mito or metric physical
+//! table that they drop for good before they change its metadata, and the record is deleted once
+//! everything else is, or if the table still exists or can be restored. Entries in a Kafka topic are
+//! left to the pruning of the topic, which skips a topic that no region uses, and to the retention of
+//! Kafka, as after every drop.
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -215,6 +216,7 @@ mod tests {
     use crate::instruction::CacheIdent;
     use crate::key::datanode_table::DatanodeTableKey;
     use crate::key::runtime_switch::RuntimeSwitchManager;
+    use crate::key::schema_name::SchemaNameKey;
     use crate::key::table_route::TableRouteValue;
     use crate::key::tombstone::TombstoneManager;
     use crate::key::{MetadataKey, MetadataValue, TableMetadataManager};
@@ -222,7 +224,7 @@ mod tests {
     use crate::kv_backend::memory::MemoryKvBackend;
     use crate::lock_key::{CatalogLock, SchemaLock, TableLock};
     use crate::peer::Peer;
-    use crate::rpc::ddl::DropTableTask;
+    use crate::rpc::ddl::{DropDatabaseTask, DropTableTask};
     use crate::rpc::router::{Region, RegionRoute};
     use crate::rpc::store::{PutRequest, RangeRequest};
     use crate::state_store::KvStateStore;
@@ -455,6 +457,23 @@ mod tests {
                 .map(|_| ())
         }
 
+        async fn drop_database(&self) {
+            self.table_metadata_manager()
+                .schema_manager()
+                .create(SchemaNameKey::new("greptime", "public"), None, false)
+                .await
+                .unwrap();
+            let task = DropDatabaseTask {
+                catalog: "greptime".to_string(),
+                schema: "public".to_string(),
+                drop_if_exists: false,
+            };
+            self.ddl_manager
+                .submit_drop_database(task, ProcedureContext::default())
+                .await
+                .unwrap();
+        }
+
         async fn clean_up(&self) {
             clean_up_all_dropped_tables(&self.ddl_manager, &self.runtime_switch_manager)
                 .await
@@ -597,7 +616,8 @@ mod tests {
     #[tokio::test]
     async fn test_clean_up_table_without_datanode_entries() {
         // The entry of datanode 2, which has the region with the WAL in Kafka, is always missing.
-        for missing in [vec![2], vec![2, 1]] {
+        for (missing, drops_database) in [(vec![2], false), (vec![2, 1], false), (vec![2, 1], true)]
+        {
             let env = TestEnv::new().await;
             env.create_table_on(METRIC_ENGINE_NAME, [1, 2]).await;
             let keys = missing
@@ -610,7 +630,11 @@ mod tests {
                 .unwrap();
             assert_eq!(num_moved, missing.len());
 
-            env.drop_table("foo", TABLE_ID).await.unwrap();
+            if drops_database {
+                env.drop_database().await;
+            } else {
+                env.drop_table("foo", TABLE_ID).await.unwrap();
+            }
             env.clean_up().await;
 
             assert!(env.datanodes.stored().is_empty());
@@ -939,6 +963,22 @@ mod tests {
 
         env.drop_table("bar", TABLE_ID + 1).await.unwrap();
         env.drop_table("foo", TABLE_ID).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_clean_up_tables_of_dropped_database() {
+        for engine in [MITO_ENGINE, METRIC_ENGINE_NAME] {
+            let env = TestEnv::new().await;
+            env.create_table(engine).await;
+            env.datanodes.close(REGIONS[1]);
+
+            env.drop_database().await;
+            assert_eq!(env.datanodes.stored(), HashSet::from(REGIONS));
+            env.clean_up().await;
+
+            assert!(env.datanodes.stored().is_empty());
+            assert_eq!(env.metadata().await, [""; 0]);
+        }
     }
 
     #[tokio::test]

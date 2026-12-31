@@ -159,7 +159,8 @@ impl DroppedTableManager {
     /// can't delete the files of a region that isn't open. Fails if a region has no leader, because
     /// nothing could delete its files then.
     ///
-    /// The caller MUST hold the table lock, and call this before it changes the metadata.
+    /// The caller MUST hold the write lock of the table or of its schema, and call this before it
+    /// changes the metadata.
     pub async fn record(
         &self,
         table_info: &TableInfo,

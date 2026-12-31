@@ -37,12 +37,13 @@ and durable DDL procedures. Metasrv process and service wiring live in
   physical-region removal follows the logical phase. Keep the legacy single-table
   executor readable for in-flight procedures from older versions.
 - The answer of a datanode to a drop doesn't prove that the region is gone: it deletes the files in
-  the background, and reports success for a region that isn't open. So `DROP TABLE` writes a record
-  with `DroppedTableManager::record` before it changes the metadata of a mito or metric physical
-  table that it drops for good, and `src/common/meta/src/dropped_table_gc.rs` deletes what is left,
-  on the metasrv leader and in standalone, whatever `gc.enable` says. The cleanup finds the regions
-  from the record alone, and skips a table that still exists or can be restored. A drop with a
-  retention deletes the record of an earlier failed drop.
+  the background, and reports success for a region that isn't open. So `DROP TABLE` and `DROP
+  DATABASE` write a record with `DroppedTableManager::record` before they change the metadata of a
+  mito or metric physical table that they drop for good, and
+  `src/common/meta/src/dropped_table_gc.rs` deletes what is left, on the metasrv leader and in
+  standalone, whatever `gc.enable` says. The cleanup finds the regions from the record alone, and
+  skips a table that still exists or can be restored. A drop with a retention deletes the record of
+  an earlier failed drop.
 - Marker-style table options that no region consumes (`greptime.semantic.*`,
   `repartition.column.hint`) go through `AnnotationFamily` in
   `src/table/src/requests.rs` — classification, validation, logical-table

@@ -25,7 +25,7 @@ use crate::ddl::DdlContext;
 use crate::ddl::drop_database::cursor::DropDatabaseCursor;
 use crate::ddl::drop_database::{DropDatabaseContext, DropTableTarget, State};
 use crate::ddl::drop_table::executor::DropTableExecutor;
-use crate::ddl::utils::get_region_wal_options;
+use crate::ddl::utils::get_region_wal_options_for_drop;
 use crate::error::{self, Result};
 use crate::instruction::CacheIdent;
 use crate::key::table_route::TableRouteValue;
@@ -118,13 +118,30 @@ impl State for DropDatabaseExecutor {
         );
 
         // Deletes topic-region mapping if dropping physical table
-        let region_wal_options = get_region_wal_options(
+        let region_wal_options = get_region_wal_options_for_drop(
             &ddl_ctx.table_metadata_manager,
             &table_route_value,
             self.physical_table_id,
         )
         .await?;
 
+        let table_metadata_manager = &ddl_ctx.table_metadata_manager;
+        // A retry may not find the table info any more. The first attempt has recorded the table then.
+        if self.target == DropTableTarget::Physical
+            && let Some(table_info) = table_metadata_manager
+                .table_info_manager()
+                .get(self.table_id)
+                .await?
+        {
+            table_metadata_manager
+                .dropped_table_manager()
+                .record(
+                    &table_info.table_info,
+                    &self.physical_region_routes,
+                    &region_wal_options,
+                )
+                .await?;
+        }
         executor
             .on_destroy_metadata(ddl_ctx, &table_route_value, &region_wal_options)
             .await?;
@@ -299,6 +316,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_next_keeps_metadata_if_table_is_not_recorded() {
+        let ddl_context = new_ddl_context(Arc::new(MockDatanodeManager::new(NaiveDatanodeHandler)));
+        let table_id = create_physical_table(&ddl_context, "phy").await;
+        let table_info_manager = ddl_context.table_metadata_manager.table_info_manager();
+        let table_info = table_info_manager.get(table_id).await.unwrap();
+        assert!(table_info.is_some());
+
+        let region_without_leader = RegionRoute {
+            region: Region::new_test(RegionId::new(table_id, 0)),
+            ..Default::default()
+        };
+        let mut state = DropDatabaseExecutor::new(
+            table_id,
+            table_id,
+            TableName::new(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, "phy"),
+            vec![region_without_leader],
+            DropTableTarget::Physical,
+        );
+        let mut ctx = DropDatabaseContext {
+            catalog: DEFAULT_CATALOG_NAME.to_string(),
+            schema: DEFAULT_SCHEMA_NAME.to_string(),
+            drop_if_exists: false,
+            tables: None,
+            retrying: false,
+        };
+        let err = state.next(&ddl_context, &mut ctx).await.err().unwrap();
+
+        assert!(matches!(err, Error::NoLeader { .. }), "{err:?}");
+        assert_eq!(table_info_manager.get(table_id).await.unwrap(), table_info);
+    }
+
+    #[tokio::test]
     async fn test_next_logical_table() {
         let node_manager = Arc::new(MockDatanodeManager::new(NaiveDatanodeHandler));
         let ddl_context = new_ddl_context(node_manager);
@@ -350,6 +399,9 @@ mod tests {
         assert!(!status.need_persist());
         let cursor = state.as_any().downcast_ref::<DropDatabaseCursor>().unwrap();
         assert_eq!(cursor.target, DropTableTarget::Logical);
+        // The regions belong to the physical table.
+        let dropped_table_manager = ddl_context.table_metadata_manager.dropped_table_manager();
+        assert!(dropped_table_manager.table_ids().await.unwrap().is_empty());
         // Checks table info
         ddl_context
             .table_metadata_manager
