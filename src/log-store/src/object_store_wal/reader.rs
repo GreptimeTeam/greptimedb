@@ -118,6 +118,7 @@ impl ObjectStoreWalReaders {
         }
         readers.retain(|_, reader| reader.strong_count() != 0);
         let reader = Arc::new(ObjectStoreWalReader {
+            prefix: prefix.clone(),
             io: Arc::new(ObjectStoreIo::new_readonly(
                 self.store.clone(),
                 prefix.as_str(),
@@ -135,6 +136,7 @@ impl ObjectStoreWalReaders {
 /// The reader never honors missing-history or corrupted-segment skip options.
 /// It does not own region roles, manifests, release positions or replay tasks.
 pub struct ObjectStoreWalReader {
+    prefix: NodeWalPrefix,
     io: Arc<dyn WalObjectRead>,
     /// Immutable indexes keyed by listed metadata, sharing loads within this prefix.
     indexes: Cache<ListedObject, Arc<CachedObject>>,
@@ -174,7 +176,7 @@ impl CachedObject {
 impl ObjectStoreWalReader {
     /// The normalized node prefix used by every entry's provider.
     pub fn prefix(&self) -> &str {
-        self.io.prefix()
+        self.prefix.as_str()
     }
 
     /// Lists keys only, returning a bound at or above every entry in the listed
@@ -245,7 +247,7 @@ impl ObjectStoreWalReader {
         );
         let catalog = self.prepare(region_id, after, upper).await?;
         let objects = catalog
-            .objects_for_entry_range(region_id, after + 1, upto)?
+            .objects_for_entry_range(region_id, after + 1, upto)
             .into_iter()
             .map(|(seq, entry)| (seq, entry.clone()))
             .collect();
@@ -423,7 +425,7 @@ impl ObjectStoreWalReader {
         }
         if matches!(upper, WalReadUpperBound::Listed(_))
             && let Some(reason) =
-                history::missing_history(&catalog, region_id, after, false, history_end)
+                history::missing_history(&catalog, region_id, after, Some(history_end))
         {
             return MissingSourceWalHistorySnafu {
                 region_id,

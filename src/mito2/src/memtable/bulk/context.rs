@@ -18,7 +18,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use common_recordbatch::filter::SimpleFilterEvaluator;
-use mito_codec::row_converter::build_primary_key_codec;
+use mito_codec::row_converter::build_primary_key_read_codec;
 use parquet::file::metadata::ParquetMetaData;
 use store_api::metadata::RegionMetadataRef;
 use store_api::storage::ColumnId;
@@ -69,7 +69,7 @@ impl BulkIterContext {
         pre_filter_mode: PreFilterMode,
         batch_size: usize,
     ) -> Result<Self> {
-        let codec = build_primary_key_codec(&region_metadata);
+        let codec = build_primary_key_read_codec(&region_metadata);
 
         let read_cols = if let Some(col_ids) = projection {
             ReadColumns::new(col_ids.iter().copied())

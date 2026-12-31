@@ -40,7 +40,7 @@ use crate::cache::columnar::{
 };
 use crate::error::{JoinSnafu, NewRecordBatchSnafu, OpenDalSnafu, RecordBatchSnafu, Result};
 use crate::metrics::columnar_timer;
-use crate::read::scan_util::SeriesReadMetrics;
+use crate::read::scan_util::{PartitionMetrics, SeriesReadMetrics, SourceIoRef};
 use crate::read::stream::AbortOnDrop;
 use crate::series_index::columnar::codec::{self, Dictionary};
 use crate::series_index::columnar::metadata::{self, Block, Column, Page, PageReference, Trailer};
@@ -103,6 +103,17 @@ impl ColumnarReader {
         region_dir: &str,
         cache: Option<NarthexCache>,
     ) -> Result<Self> {
+        Self::open_for_scan(store, handle, region_dir, cache, None).await
+    }
+
+    /// Attributes catalog reads to the scan that initializes the descriptor.
+    pub(crate) async fn open_for_scan(
+        store: ObjectStore,
+        handle: FileHandle,
+        region_dir: &str,
+        cache: Option<NarthexCache>,
+        metrics: Option<PartitionMetrics>,
+    ) -> Result<Self> {
         let identity = MetadataIdentity::SeriesCatalog(handle.meta_ref().file_id);
         let prefix = location::narthex_series_index_dir(region_dir, handle.meta_ref().file_id);
         let loader_store = store.clone();
@@ -123,11 +134,13 @@ impl ColumnarReader {
                         .sum::<usize>()
             },
             move || async move {
+                let mut reporter = SeriesReadMetrics::for_scan(metrics.as_ref());
                 let reader = Self::open_descriptor(
                     loader_store,
                     loader_handle,
                     &region_dir,
                     loader_cache.as_ref(),
+                    reporter.source_io(),
                 )
                 .await?;
                 Ok((reader.manifest, reader.schema))
@@ -190,6 +203,7 @@ impl ColumnarReader {
         handle: FileHandle,
         region_dir: &str,
         cache: Option<&NarthexCache>,
+        io: Option<SourceIoRef>,
     ) -> Result<Self> {
         let file = handle.meta_ref();
         let FileFormat::NarthexSeriesIndex(index) = &file.format else {
@@ -220,7 +234,8 @@ impl ColumnarReader {
             &path,
             size,
         )
-        .await?;
+        .await?
+        .with_io(io);
         let (header, tail) = futures::try_join!(
             object.read(SliceKind::Metadata, 0..metadata::HEADER_SIZE),
             async {
@@ -663,6 +678,7 @@ impl ColumnarReader {
                 LeafRead::Query(request) => request.metrics.as_ref(),
                 LeafRead::Merge => None,
             });
+            let io = reporter.source_io();
             let metrics = &mut reporter.data;
             for part in &reader.manifest.files {
                 if part.num_series == 0 || !read.includes(part) {
@@ -670,7 +686,7 @@ impl ColumnarReader {
                 }
                 metrics.series_parts += 1;
                 let timer = columnar_timer(&mut metrics.columnar_series_metadata_wall);
-                let opened = reader.open_part(part).await?;
+                let opened = reader.open_part(part, io.clone()).await?;
                 drop(timer);
                 let mut pages = read.cursor(&opened.root);
                 let mut validator = LeafValidator::new(opened.area.bounds().end);
@@ -689,7 +705,7 @@ impl ColumnarReader {
     }
 
     /// Resolves this handle's location even if the catalog was cached from another store.
-    async fn open_part(&self, part: &Part) -> Result<OpenedPart> {
+    async fn open_part(&self, part: &Part, io: Option<SourceIoRef>) -> Result<OpenedPart> {
         let cache = &self.cache;
         let manifest = &self.manifest;
         let time_bounds = manifest.time_bounds.is_some();
@@ -708,7 +724,8 @@ impl ColumnarReader {
             &path,
             size,
         )
-        .await?;
+        .await?
+        .with_io(io);
         let trailer = if manifest.final_trailer.part_id == part.part_id {
             Arc::new(manifest.final_trailer)
         } else {

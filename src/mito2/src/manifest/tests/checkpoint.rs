@@ -41,7 +41,7 @@ use crate::manifest::tests::utils::{
     basic_region_metadata, fail_manifest_reads_layer, manifest_dir_usage, manifest_recovery_usage,
 };
 use crate::sst::file::FileMeta;
-use crate::test_util::{CheckpointTaskBlocker, TestEnv, nop_action};
+use crate::test_util::{CheckpointTaskBlocker, TestEnv, nop_action, owner_edit};
 
 async fn build_manager(
     checkpoint_distance: u64,
@@ -238,6 +238,37 @@ async fn wal_recovery_records_survive_reopen(#[case] checkpoint_distance: u64) {
 }
 
 #[tokio::test]
+async fn owner_survives_checkpoint_on_reopen_and_follower_install() {
+    let (env, mut manager) = build_manager(2, CompressionType::Uncompressed).await;
+    let mut follower = reopen_manager(&env, 2, CompressionType::Uncompressed).await;
+    let owner_action = RegionMetaActionList::with_action(RegionMetaAction::Edit(owner_edit()));
+    manager.update(owner_action, false).await.unwrap();
+    for _ in 0..4 {
+        manager.update(nop_action(), false).await.unwrap();
+        manager.wait_for_pending_checkpoint().await;
+    }
+
+    // Only the checkpoint carries the owner, and a delta follows the checkpoint.
+    let checkpoint = manager.store().load_last_checkpoint().await.unwrap();
+    assert_eq!(checkpoint.unwrap().0, 4);
+    let paths = manager
+        .store()
+        .delta_storage()
+        .get_paths(None, |e| Some(e.name().to_string()))
+        .await
+        .unwrap();
+    assert!(!paths.contains(&delta_file(1)), "{paths:?}");
+    assert_eq!(follower.manifest().owner, None);
+    // The follower loads the checkpoint, then applies the delta after it.
+    assert_eq!(follower.install_manifest_to(5).await.unwrap(), 5);
+    assert_eq!(follower.manifest().owner, owner_edit().owner);
+    manager.stop().await;
+
+    let manager = reopen_manager(&env, 2, CompressionType::Uncompressed).await;
+    assert_eq!(manager.manifest().owner, owner_edit().owner);
+}
+
+#[tokio::test]
 async fn test_corrupted_data_causing_checksum_error() {
     // Initialize manager
     common_telemetry::init_default_ut_logging();
@@ -396,7 +427,9 @@ fn generate_action_lists(num: usize) -> (Vec<FileId>, Vec<RegionMetaActionList>)
 async fn manifest_install_manifest_to() {
     common_telemetry::init_default_ut_logging();
     let (env, mut manager) = build_manager(0, CompressionType::Uncompressed).await;
-    let (files, actions) = generate_action_lists(10);
+    let (files, mut actions) = generate_action_lists(10);
+    let last_actions = &mut actions.last_mut().unwrap().actions;
+    last_actions.push(RegionMetaAction::Edit(owner_edit()));
     for action in actions {
         manager.update(action, false).await.unwrap();
     }
@@ -419,6 +452,7 @@ async fn manifest_install_manifest_to() {
     for file_id in files[0..9].iter() {
         assert!(another_manager.manifest().files.contains_key(file_id));
     }
+    assert_eq!(another_manager.manifest().owner, None);
 
     let installed_version = another_manager
         .install_manifest_to(target_version)
@@ -428,6 +462,7 @@ async fn manifest_install_manifest_to() {
     for file_id in files.iter() {
         assert!(another_manager.manifest().files.contains_key(file_id));
     }
+    assert_eq!(another_manager.manifest().owner, owner_edit().owner);
 }
 
 #[tokio::test]

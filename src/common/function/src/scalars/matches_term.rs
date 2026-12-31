@@ -31,8 +31,8 @@ use crate::function_registry::FunctionRegistry;
 /// This function uses script-aware matching rules:
 /// - ASCII-only terms keep whole-word style boundary matching, like Whole-word matching (e.g. "cat" in "cat!" but not in "category")
 /// - Phrase matching (e.g. "hello world" in "note:hello world!")
-/// - Terms containing Han characters match as contiguous substrings
-/// - Mixed-script identifiers and numeric terms remain searchable in Chinese text
+/// - Terms containing CJK characters (Han, kana or Hangul) match as contiguous substrings
+/// - Mixed-script identifiers and numeric terms remain searchable in CJK text
 ///
 /// # Signature
 /// `matches_term(text: String, term: String) -> Boolean`
@@ -46,7 +46,8 @@ use crate::function_registry::FunctionRegistry;
 /// contains an exact match of the term, following these rules:
 /// 1. Exact substring match found (case-sensitive)
 /// 2. For ASCII-only terms, adjacent ASCII word characters block the match
-/// 3. For Han-containing terms, contiguous substring match is sufficient
+/// 3. For other terms without CJK characters, adjacent non-CJK letters or digits block the match
+/// 4. For CJK-containing terms, contiguous substring match is sufficient
 ///
 /// # Examples
 /// ```
@@ -209,7 +210,8 @@ impl Function for MatchesTermFunction {
 /// A term is considered matched when:
 /// 1. The exact sequence appears in the text
 /// 2. ASCII-only terms are not adjacent to ASCII word characters
-/// 3. Han-containing terms match as contiguous substrings
+/// 3. Other terms without CJK characters are not adjacent to non-CJK letters or digits
+/// 4. CJK-containing terms match as contiguous substrings
 ///
 /// # Examples
 /// ```
@@ -234,23 +236,23 @@ pub struct MatchesTermFinder {
 enum TermKind {
     AsciiLike,
     UnicodeWord,
-    HanContaining,
+    CjkContaining,
 }
 
 fn classify_term(term: &str) -> TermKind {
-    let mut has_han = false;
+    let mut has_cjk = false;
     let mut has_unicode_word = false;
     for c in term.chars() {
         match classify_char(c) {
             CharClass::AsciiWord => {}
-            CharClass::Han => has_han = true,
+            CharClass::Cjk => has_cjk = true,
             CharClass::UnicodeWord => has_unicode_word = true,
             CharClass::Other => {}
         }
     }
 
-    if has_han {
-        TermKind::HanContaining
+    if has_cjk {
+        TermKind::CjkContaining
     } else if has_unicode_word {
         TermKind::UnicodeWord
     } else {
@@ -267,9 +269,9 @@ fn boundary_ok(term_kind: TermKind, neighbor: Option<char>, term_has_other_bound
         TermKind::AsciiLike => !matches!(neighbor.map(classify_char), Some(CharClass::AsciiWord)),
         TermKind::UnicodeWord => !matches!(
             neighbor.map(classify_char),
-            Some(CharClass::AsciiWord | CharClass::UnicodeWord | CharClass::Han)
+            Some(CharClass::AsciiWord | CharClass::UnicodeWord)
         ),
-        TermKind::HanContaining => true,
+        TermKind::CjkContaining => true,
     }
 }
 
@@ -311,7 +313,7 @@ impl MatchesTermFinder {
             let prev_ok = self.starts_with_other || boundary_ok(self.term_kind, prev, false);
 
             if prev_ok {
-                if self.term_kind == TermKind::HanContaining {
+                if self.term_kind == TermKind::CjkContaining {
                     return true;
                 }
 
@@ -399,8 +401,6 @@ mod tests {
     #[test]
     fn different_unicode_boundaries() {
         assert!(MatchesTermFinder::new("café").find("café>"));
-        assert!(!MatchesTermFinder::new("café").find("口café>"));
-        assert!(!MatchesTermFinder::new("café").find("café口"));
         assert!(!MatchesTermFinder::new("café").find("cafémore"));
         assert!(MatchesTermFinder::new("русский").find("русский!"));
         assert!(MatchesTermFinder::new("русский").find("русский！"));
@@ -428,6 +428,10 @@ mod tests {
         assert!(MatchesTermFinder::new("机号1888").find(text));
         assert!(MatchesTermFinder::new("农业").find("中国农业银行"));
         assert!(MatchesTermFinder::new("error").find("错误error日志"));
+        assert!(MatchesTermFinder::new("José").find("用户José登录"));
+        assert!(MatchesTermFinder::new("Ошибка").find("错误Ошибка日志"));
+        assert!(!MatchesTermFinder::new("José").find("用户Josée登录"));
+        assert!(!MatchesTermFinder::new("Ошибка").find("错误Ошибкая日志"));
     }
 
     #[test]
@@ -479,5 +483,16 @@ mod tests {
     fn han_terms_match_as_contiguous_substrings() {
         assert!(MatchesTermFinder::new("行账号").find("中国农业银行账号"));
         assert!(MatchesTermFinder::new("登录").find("登录手机号18888888888的动态key"));
+    }
+
+    #[test]
+    fn kana_and_hangul_terms_match_as_contiguous_substrings() {
+        assert!(MatchesTermFinder::new("エラー").find("サーバーエラー発生"));
+        assert!(MatchesTermFinder::new("生し").find("エラーが発生しました"));
+        assert!(MatchesTermFinder::new("오류").find("오류가 발생했습니다"));
+        // Non-CJK terms are bounded by kana and Hangul as by Han.
+        assert!(MatchesTermFinder::new("José").find("ユーザーJoséがログイン"));
+        assert!(MatchesTermFinder::new("timeout").find("접속timeout발생"));
+        assert!(!MatchesTermFinder::new("José").find("ユーザーJoséeがログイン"));
     }
 }

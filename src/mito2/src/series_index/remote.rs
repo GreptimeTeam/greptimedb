@@ -121,7 +121,7 @@ pub async fn merge_series_indexes_for_compaction(
     let base = &region.base;
     let region_id = base.region_id;
     ensure_not_expired(region_id, input.expires_at_millis)?;
-    let manifest = base.manifest_ctx.manifest().await;
+    let manifest = base.region_ctx.manifest().await;
     ensure!(
         base.region_metadata.schema_version == manifest.metadata.schema_version
             && base.region_metadata.partition_expr_version

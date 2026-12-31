@@ -22,8 +22,10 @@ use tokio::process::Command;
 use tokio::sync::Mutex;
 
 use crate::client::MultiProtocolClient;
-use crate::formatter::{ErrorFormatter, MysqlFormatter, OutputFormatter, PostgresqlFormatter};
-use crate::protocol_interceptor::{MYSQL, PROTOCOL_KEY};
+use crate::formatter::{
+    ErrorFormatter, MysqlFormatter, OutputFormatter, PostgresExtendedFormatter, PostgresqlFormatter,
+};
+use crate::protocol_interceptor::{MYSQL, POSTGRES_EXTENDED, PROTOCOL_KEY};
 
 #[async_trait]
 pub trait DatabaseManager: Send + Sync {
@@ -113,6 +115,15 @@ impl GreptimeDB {
         }
     }
 
+    async fn postgres_extended_query(&self, _ctx: QueryContext, query: String) -> Box<dyn Display> {
+        let mut client = self.client.lock().await;
+
+        match client.postgres_extended_query(&query).await {
+            Ok(res) => Box::new(PostgresExtendedFormatter::from(res)),
+            Err(e) => Box::new(e),
+        }
+    }
+
     async fn mysql_query(&self, _ctx: QueryContext, query: String) -> Box<dyn Display> {
         let mut client = self.client.lock().await;
 
@@ -140,9 +151,10 @@ impl Database for GreptimeDB {
         }
 
         if let Some(protocol) = ctx.context.get(PROTOCOL_KEY) {
-            // protocol is bound to be either "mysql" or "postgres"
             if protocol == MYSQL {
                 self.mysql_query(ctx, query).await
+            } else if protocol == POSTGRES_EXTENDED {
+                self.postgres_extended_query(ctx, query).await
             } else {
                 self.postgres_query(ctx, query).await
             }

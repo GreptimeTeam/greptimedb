@@ -15,7 +15,6 @@
 use std::any::Any;
 use std::time::Duration;
 
-use api::v1::meta::MailboxMessage;
 use common_error::ext::BoxedError;
 use common_meta::distributed_time_constants::default_distributed_time_constants;
 use common_meta::instruction::{
@@ -247,18 +246,13 @@ impl DowngradeLeaderRegion {
         let downgrade_instruction = self.build_downgrade_region_instruction(ctx, operation_timeout);
 
         let leader = &ctx.persistent_ctx.from_peer;
-        let tracing_ctx = TracingContext::from_current_span();
-        let msg = MailboxMessage::json_message(
+        let msg = crate::procedure::utils::build_message(
+            ctx.server_addr(),
+            leader,
             &format!("Downgrade leader regions: {:?}", region_ids),
-            &format!("Metasrv@{}", ctx.server_addr()),
-            &format!("Datanode-{}@{}", leader.id, leader.addr),
-            common_time::util::current_time_millis(),
             &downgrade_instruction,
-            Some(tracing_ctx.to_w3c()),
-        )
-        .with_context(|_| error::SerializeToJsonSnafu {
-            input: downgrade_instruction.to_string(),
-        })?;
+            Some(TracingContext::from_current_span()),
+        )?;
 
         let ch = Channel::Datanode(leader.id);
         let now = Instant::now();

@@ -9,6 +9,9 @@ INSERT INTO dates VALUES ('1993-08-14', 1000), (NULL, 2000);
 -- Check that we can select dates
 SELECT * FROM dates ORDER BY ts;
 
+-- SQLNESS PROTOCOL POSTGRES_EXTENDED
+SELECT i FROM dates ORDER BY ts;
+
 -- extract function
 SELECT extract(year FROM i) FROM dates ORDER BY ts;
 

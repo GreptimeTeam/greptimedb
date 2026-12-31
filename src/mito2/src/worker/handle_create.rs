@@ -139,12 +139,12 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 
         // Notify the region hook that the region has been opened (created).
         // Fires before registration; allocates nothing when no hook is registered.
-        if let Some(hook) = region.manifest_ctx.hook() {
+        if let Some(hook) = region.region_ctx.hook() {
             hook.on_region_opened(region_id, &region.metadata()).await;
         }
 
         // The region takes writes under the node lease until its first Leader grant.
-        self.node_lease.seed(&region.manifest_ctx.leader_deadline);
+        region.state_control().seed_leader_deadline();
         // Insert the MitoRegion into the RegionMap.
         self.register_region(region);
 

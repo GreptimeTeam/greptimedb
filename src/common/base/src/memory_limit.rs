@@ -84,11 +84,19 @@ impl FromStr for MemoryLimit {
             }
         } else {
             let size = ReadableSize::from_str(s)?;
-            if size.as_bytes() == 0 {
-                Ok(MemoryLimit::Unlimited)
-            } else {
-                Ok(MemoryLimit::Size(size))
+            if size.as_bytes() > 0 {
+                return Ok(MemoryLimit::Size(size));
             }
+
+            // ReadableSize also maps negative and sub-byte values to zero.
+            // Only a zero mantissa means unlimited, regardless of the exponent.
+            let mantissa = s.split(['e', 'E']).next().unwrap_or(s);
+            if mantissa.contains(|c: char| matches!(c, '1'..='9')) {
+                return Err(format!(
+                    "memory limit must be 0 or at least one byte, got {s:?}"
+                ));
+            }
+            Ok(MemoryLimit::Unlimited)
         }
     }
 }
@@ -96,7 +104,15 @@ impl FromStr for MemoryLimit {
 impl Display for MemoryLimit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            MemoryLimit::Size(size) => write!(f, "{}", size),
+            MemoryLimit::Size(size) => {
+                // Serialization uses Display, so only use rounded units if they round-trip.
+                let rounded = size.to_string();
+                if ReadableSize::from_str(&rounded) == Ok(*size) {
+                    f.write_str(&rounded)
+                } else {
+                    write!(f, "{}B", size.as_bytes())
+                }
+            }
             MemoryLimit::Percentage(pct) => write!(f, "{}%", pct),
             MemoryLimit::Unlimited => write!(f, "unlimited"),
         }
@@ -136,6 +152,11 @@ mod tests {
             "512MB".parse::<MemoryLimit>().unwrap(),
             MemoryLimit::Size(ReadableSize(512 * 1024 * 1024))
         );
+        assert_eq!(
+            "0.5KiB".parse::<MemoryLimit>().unwrap(),
+            MemoryLimit::Size(ReadableSize(512))
+        );
+        assert_eq!("1.5B".parse(), Ok(MemoryLimit::Size(ReadableSize(1))));
         assert_eq!("0".parse::<MemoryLimit>().unwrap(), MemoryLimit::Unlimited);
     }
 
@@ -156,7 +177,18 @@ mod tests {
     fn test_parse_invalid() {
         assert!("150%".parse::<MemoryLimit>().is_err());
         assert!("-10%".parse::<MemoryLimit>().is_err());
+        assert!("-1GiB".parse::<MemoryLimit>().is_err());
+        assert!("0.5B".parse::<MemoryLimit>().is_err());
+        assert!("1e-999B".parse::<MemoryLimit>().is_err());
         assert!("invalid".parse::<MemoryLimit>().is_err());
+    }
+
+    #[test]
+    fn test_invalid_unit_error() {
+        assert_eq!(
+            "512kB".parse::<MemoryLimit>().unwrap_err(),
+            "512kB".parse::<ReadableSize>().unwrap_err()
+        );
     }
 
     #[test]
@@ -230,6 +262,7 @@ mod tests {
             "1%",
             "2GB",
             "512MB",
+            "1025B",
             "unlimited",
             "UNLIMITED",
             "0",  // normalized to unlimited
@@ -250,14 +283,9 @@ mod tests {
 
     #[test]
     fn test_zero_normalization() {
-        // All forms of zero should normalize to Unlimited
-        assert_eq!("0".parse::<MemoryLimit>().unwrap(), MemoryLimit::Unlimited);
-        assert_eq!("0%".parse::<MemoryLimit>().unwrap(), MemoryLimit::Unlimited);
-        assert_eq!("0B".parse::<MemoryLimit>().unwrap(), MemoryLimit::Unlimited);
-        assert_eq!(
-            "0KB".parse::<MemoryLimit>().unwrap(),
-            MemoryLimit::Unlimited
-        );
+        for input in ["0", "0%", "0B", "0KB", "-0B", "+0 GiB", "0e2B", "0E-2B"] {
+            assert_eq!(input.parse(), Ok(MemoryLimit::Unlimited), "{input}");
+        }
 
         // Unlimited always displays as "unlimited"
         assert_eq!(MemoryLimit::Unlimited.to_string(), "unlimited");

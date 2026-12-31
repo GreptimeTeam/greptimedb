@@ -30,8 +30,8 @@ use futures::{Stream, StreamExt};
 use snafu::ensure;
 use store_api::metadata::RegionMetadataRef;
 use store_api::region_engine::{
-    MetadataAggrStats, PrepareRequest, QueryScanContext, RegionScanner, RegionScannerRef,
-    ScanSplit, ScanSplitKind, ScannerProperties,
+    DictionaryCountBatch, DictionaryCountStream, MetadataAggrStats, PartitionRange, PrepareRequest,
+    QueryScanContext, RegionScanner, RegionScannerRef, ScanSplit, ScanSplitKind, ScannerProperties,
 };
 
 use crate::error::{PartitionOutOfRangeSnafu, Result};
@@ -127,6 +127,16 @@ impl UnorderedScan {
             Box::pin(stream),
         ));
         Ok(stream)
+    }
+
+    /// Register the ranges before pruning so partitions can share file builders.
+    fn partition_pruner(&self, ranges: &[PartitionRange]) -> Arc<PartitionPruner> {
+        self.pruner.add_partition_ranges(ranges);
+        let mut pruner = PartitionPruner::new(self.pruner.clone(), ranges);
+        if read_ahead_enabled(&self.stream_ctx.input) {
+            pruner = pruner.with_read_ahead(true);
+        }
+        Arc::new(pruner)
     }
 
     /// Scans a [PartitionRange] by its `identifier` and returns a flat stream of RecordBatch.
@@ -280,17 +290,7 @@ impl UnorderedScan {
 
         let stream_ctx = self.stream_ctx.clone();
         let part_ranges = self.properties.partitions[partition].clone();
-        let pruner = self.pruner.clone();
-        // Initializes ref counts for the pruner.
-        // If we call scan_batch_in_partition() multiple times but don't read all batches from the stream,
-        // then the ref count won't be decremented.
-        // This is a rare case and keeping all remaining entries still uses less memory than a per partition cache.
-        pruner.add_partition_ranges(&part_ranges);
-        let mut partition_pruner = PartitionPruner::new(pruner, &part_ranges);
-        if read_ahead_enabled(&stream_ctx.input) {
-            partition_pruner = partition_pruner.with_read_ahead(true);
-        }
-        let partition_pruner = Arc::new(partition_pruner);
+        let partition_pruner = self.partition_pruner(&part_ranges);
 
         let stream = try_stream! {
             part_metrics.on_first_poll();
@@ -390,6 +390,76 @@ impl RegionScanner for UnorderedScan {
             .map_err(BoxedError::new)
     }
 
+    fn scan_dictionary_counts(
+        &self,
+        path: Arc<[String]>,
+        explain_verbose: bool,
+        metrics: &ExecutionPlanMetricsSet,
+        partition: usize,
+    ) -> Option<DictionaryCountStream> {
+        let ctx = self.stream_ctx.clone();
+        let input = &ctx.input;
+        // An explicit dictionary projection identifies a physical field. A tag
+        // dictionary can instead be synthesized from the encoded primary key.
+        let column = input.region_metadata().column_by_name(path.first()?)?;
+        input
+            .read_cols
+            .physical_field_overrides
+            .get(&column.column_id)?;
+        // Only whole, visible SST rows can be counted before building Arrow arrays.
+        if !self.properties.total_rows_is_exact()
+            || self.properties.distinguish_partition_range
+            || !input.memtables.is_empty()
+            || input.files.is_empty()
+            || input.predicate.predicate().is_some()
+            || input.file_rows.is_some()
+            || input.metadata_tag_scan.is_some()
+        {
+            return None;
+        }
+        let parts = self.properties.partitions.get(partition)?.clone();
+        let hits = datafusion::physical_plan::metrics::MetricBuilder::new(metrics)
+            .counter("dictionary_count_groups", partition);
+        let metrics = self.partition_metrics(explain_verbose, partition, metrics);
+        let pruner = self.partition_pruner(&parts);
+        let stream = try_stream! {
+            metrics.on_first_poll();
+            let mut scan = ScannerMetrics::default();
+            let mut start = Instant::now();
+            for part in parts {
+                for &index in &ctx.ranges[part.identifier].row_group_indices {
+                    if pruner.try_skip_manifest_pruned_file_range(index, &metrics) {
+                        continue;
+                    }
+                    let ranges = scan_util::build_flat_file_ranges(
+                        &ctx, &metrics, index, "unordered_scan_files", &pruner,
+                    ).await.map_err(BoxedError::new)?;
+                    let batches = ranges.into_dictionary_stream(&ctx, &metrics, &path);
+                    for await batch in batches {
+                        let batch = batch.map_err(BoxedError::new)?;
+                        scan.num_rows += match &batch {
+                            DictionaryCountBatch::Counts(counts) => {
+                                hits.add(1);
+                                counts.iter().map(|(_, n)| *n as usize).sum::<usize>()
+                            }
+                            DictionaryCountBatch::Rows(rows) => rows.num_rows(),
+                        };
+                        scan.num_batches += 1;
+                        scan.scan_cost += start.elapsed();
+                        let yielding = Instant::now();
+                        yield batch;
+                        scan.yield_cost += yielding.elapsed();
+                        start = Instant::now();
+                    }
+                }
+            }
+            scan.scan_cost += start.elapsed();
+            metrics.merge_metrics(&scan);
+            metrics.on_finish();
+        };
+        Some(Box::pin(stream))
+    }
+
     /// If this scanner have predicate other than region partition exprs
     fn has_predicate_without_region(&self) -> bool {
         let predicate = self
@@ -421,6 +491,10 @@ impl RegionScanner for UnorderedScan {
             self.split = None;
         }
         matched
+    }
+
+    fn dyn_filters(&self) -> Vec<Arc<dyn datafusion::physical_plan::PhysicalExpr>> {
+        self.stream_ctx.dyn_filters()
     }
 
     fn reset_state(&mut self) {
