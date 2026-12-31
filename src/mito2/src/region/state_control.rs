@@ -668,6 +668,17 @@ impl RegionStateControl {
         Ok(())
     }
 
+    /// Scheduling maintenance never has the downgrade exception of a final flush.
+    pub(crate) fn ensure_leader_lease(&self) -> Result<()> {
+        ensure!(
+            !self.awaits_leader_lease(),
+            RegionLeaseNotReceivedSnafu {
+                region_id: self.region_id
+            }
+        );
+        Ok(())
+    }
+
     /// Returns whether [Self::ensure_leader_lease_or_downgrading] fails.
     pub(crate) fn is_commit_blocked_by_lease_wait(&self) -> bool {
         self.awaits_leader_lease()

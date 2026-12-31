@@ -790,12 +790,6 @@ impl MitoRegion {
         }
     }
 
-    /// Returns whether series-index maintenance may run or publish while the region is
-    /// Writable or processing an ordinary (non-staging) edit.
-    pub(crate) fn can_run_series_index_maintenance(&self) -> bool {
-        self.state().is_normal_or_editing()
-    }
-
     /// Returns whether the region is entering staging mode.
     pub(crate) fn is_enter_staging(&self) -> bool {
         self.state() == RegionState::Leader(LeaderState::ENTERING_STAGING)
@@ -2908,7 +2902,7 @@ mod tests {
         let input_id = input.file_id();
         region.state_control().begin_edit(false).unwrap();
         assert_eq!(region.state(), RegionState::Leader(LeaderState::EDITING));
-        assert!(region.can_run_series_index_maintenance());
+        region.check_action(RegionAction::SeriesIndex).unwrap();
         assert!(!region.in_staging_session());
 
         // A normal edit publishes while the region is Editing, before maintenance commits.
@@ -2980,7 +2974,7 @@ mod tests {
         // The edit kind is recorded with the state, even without staging partition info.
         assert!(region.in_staging_session());
         assert!(region.state().should_abort_index());
-        assert!(!region.can_run_series_index_maintenance());
+        assert!(region.check_action(RegionAction::SeriesIndex).is_err());
 
         let output = FileMeta {
             region_id: region.region_id,

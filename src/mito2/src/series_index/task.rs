@@ -50,15 +50,15 @@ use crate::compaction::format_panic_reason;
 use crate::compaction::progress::window_seconds;
 use crate::error::{
     CompactionCancelledSnafu, Error, InvalidRequestSnafu, RegionBusySnafu, RegionNotFoundSnafu,
-    RegionStateSnafu, Result, SeriesIndexMergeExpiredSnafu, SeriesIndexPublicationRejectedSnafu,
-    UnexpectedSnafu, WorkerStoppedSnafu,
+    Result, SeriesIndexMergeExpiredSnafu, SeriesIndexPublicationRejectedSnafu, UnexpectedSnafu,
+    WorkerStoppedSnafu,
 };
 use crate::manifest::action::{RegionEdit, RegionManifest};
 use crate::metrics::SERIES_INDEX_FAILURES_TOTAL;
 use crate::region::options::RegionOptions;
+use crate::region::version::Version;
 use crate::region::{
-    LeaderState, MitoRegion, MitoRegionRef, RegionAction, RegionMapRef, RegionState,
-    SeriesIndexPublishFailure,
+    MitoRegion, MitoRegionRef, RegionAction, RegionMapRef, SeriesIndexPublishFailure,
 };
 use crate::request::{
     BackgroundNotify, RegionEditOutcome, RegionEditResult, Waiters, WorkerRequest,
@@ -1295,12 +1295,22 @@ impl SeriesIndexTask {
             || !self.remote_merger()
     }
 
-    fn can_schedule_maintenance(region: &MitoRegion) -> bool {
-        let version = region.version();
-        version.options.sst_format == Some(FormatType::Narthex)
-            && !version.has_pending_tails()
-            && region.can_run_series_index_maintenance()
-            && !region.state_control().awaits_leader_lease()
+    fn check_maintenance_inputs(version: &Version) -> Result<()> {
+        version.ensure_no_pending_tails()?;
+        ensure!(
+            version.options.sst_format == Some(FormatType::Narthex),
+            InvalidRequestSnafu {
+                region_id: version.metadata.region_id,
+                reason: "series indexes require Narthex storage",
+            }
+        );
+        Ok(())
+    }
+
+    fn check_maintenance(region: &MitoRegion, version: &Version) -> Result<()> {
+        region.check_action(RegionAction::SeriesIndex)?;
+        Self::check_maintenance_inputs(version)?;
+        region.state_control().ensure_leader_lease()
     }
 
     fn try_schedule_ready(&mut self, permit: Option<OwnedSemaphorePermit>) {
@@ -1357,23 +1367,14 @@ impl SeriesIndexTask {
             let Some(reserved) = self.route_wake(&region, wake) else {
                 continue;
             };
-            if !Self::can_schedule_maintenance(&region) {
+            if let Err(error) = Self::check_maintenance(&region, &region.version()) {
                 self.planned.remove(&region_id);
                 // A queued manual request cannot wait for a region that may never become
-                // eligible again, so report why it cannot start.
-                let blocked = match self.validate_manual_region(&region) {
-                    Ok(()) => match region.version().ensure_no_pending_tails() {
-                        Ok(()) => RegionStateSnafu {
-                            region_id,
-                            state: region.state(),
-                            expect: RegionState::Leader(LeaderState::NORMAL),
-                        }
-                        .build(),
-                        Err(error) => error,
-                    },
-                    Err(error) => error,
-                };
-                self.fail_pending_manual(region_id, blocked);
+                // eligible again. Report the rejection from this scheduling attempt.
+                if self.pending_manual.contains_key(&region_id) {
+                    let rejection = self.manual_rejection(&region, error);
+                    self.fail_pending_manual(region_id, rejection);
+                }
                 continue;
             }
             // A flush with nothing to select is a no-op pass, so it must not reserve
@@ -1630,19 +1631,8 @@ impl SeriesIndexTask {
             let _ = sender.send(Err(error));
             return;
         }
-        if let Err(error) = region.version().ensure_no_pending_tails() {
+        if let Err(error) = Self::check_maintenance_inputs(&region.version()) {
             let _ = sender.send(Err(error));
-            return;
-        }
-        let region_id = region.region_id;
-        if region.version().options.sst_format != Some(FormatType::Narthex) {
-            let _ = sender.send(
-                InvalidRequestSnafu {
-                    region_id,
-                    reason: "series indexes require Narthex storage",
-                }
-                .fail(),
-            );
             return;
         }
         self.queue_manual(&region, sender);
@@ -1893,6 +1883,21 @@ impl SeriesIndexTask {
 
     /// A manual request must still refer to the same writable region instance.
     fn validate_manual_region(&self, region: &MitoRegionRef) -> Result<()> {
+        let current = self.current_manual_region(region.region_id)?;
+        current.check_action(RegionAction::SeriesIndex)?;
+        Self::validate_manual_source(&current, region)
+    }
+
+    /// Preserves the scheduling error unless the worker stopped or the source region
+    /// is no longer valid for this request.
+    fn manual_rejection(&self, region: &MitoRegionRef, rejection: Error) -> Error {
+        self.current_manual_region(region.region_id)
+            .and_then(|current| Self::validate_manual_source(&current, region))
+            .err()
+            .unwrap_or(rejection)
+    }
+
+    fn current_manual_region(&self, region_id: RegionId) -> Result<MitoRegionRef> {
         let resources = &self.resources;
         ensure!(
             resources.state.is_running(),
@@ -1900,12 +1905,12 @@ impl SeriesIndexTask {
                 id: resources.worker_id
             }
         );
-        let current = resources
-            .regions
-            .get_region_or_not_found(region.region_id)?;
-        current.check_action(RegionAction::SeriesIndex)?;
+        resources.regions.get_region_or_not_found(region_id)
+    }
+
+    fn validate_manual_source(current: &MitoRegionRef, region: &MitoRegionRef) -> Result<()> {
         ensure!(
-            Arc::ptr_eq(&current, region),
+            Arc::ptr_eq(current, region),
             InvalidRequestSnafu {
                 region_id: region.region_id,
                 reason: "region was replaced during series-index maintenance",
@@ -2018,7 +2023,7 @@ impl SeriesIndexTask {
             if !self.resources.state.is_running() {
                 break;
             }
-            if !Self::can_schedule_maintenance(&region) {
+            if Self::check_maintenance(&region, &region.version()).is_err() {
                 continue;
             }
             let region_id = region.region_id;
@@ -3099,6 +3104,13 @@ mod tests {
             .state_control()
             .start_leader_lease_wait_for_test(None);
         assert!(region.state_control().awaits_leader_lease());
+        let (sender, mut result) = oneshot::channel();
+        task.handle_manual(region.clone(), sender);
+        let error = result.try_recv().unwrap().unwrap_err();
+        assert!(
+            matches!(error, Error::RegionLeaseNotReceived { .. }),
+            "{error:?}"
+        );
         task.planned.entry(region_id).or_default();
         task.enqueue_ready(region_id, MaintenanceTrigger::Periodic);
         task.try_schedule_ready(None);
@@ -4136,7 +4148,7 @@ mod tests {
 
         // Change only the state between publication and delivery of its result.
         let operation = editing.then(|| region.state_control().begin_edit(false).unwrap());
-        assert!(region.can_run_series_index_maintenance());
+        region.check_action(RegionAction::SeriesIndex).unwrap();
         task.handle_completion(completion);
         reply.try_recv().unwrap().unwrap();
         if let Some(operation) = operation {
@@ -5883,6 +5895,11 @@ mod tests {
         let mut env = TestEnv::new().await;
         let (engine, mut task, old_region, region) = task_with_replaced_region(&mut env).await;
         let region_id = region.region_id;
+        let rejected = RegionBusySnafu { region_id }.build();
+        assert!(matches!(
+            task.manual_rejection(&old_region, rejected),
+            Error::InvalidRequest { .. }
+        ));
         let mut stale = [(); 2].map(|_| {
             let (sender, waiter) = oneshot::channel();
             task.queue_manual(&old_region, sender);
