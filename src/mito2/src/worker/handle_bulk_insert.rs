@@ -21,7 +21,8 @@ use store_api::region_request::RegionBulkInsertsRequest;
 
 use crate::error::InconsistentTimestampLengthSnafu;
 use crate::memtable::bulk::part::BulkPart;
-use crate::request::{OptionOutputTx, SenderBulkRequest};
+use crate::memtable::time_partition::fits_time_partition;
+use crate::request::{OptionOutputTx, SenderBulkRequest, time_index_out_of_range};
 use crate::worker::RegionWorkerLoop;
 use crate::{error, metrics};
 
@@ -79,6 +80,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // the time index has no nulls.
         let min_ts = arrow::compute::min(&ts_primitive).unwrap();
         let max_ts = arrow::compute::max(&ts_primitive).unwrap();
+        if !fits_time_partition(max_ts) {
+            sender.send(Err(time_index_out_of_range(&region_metadata, max_ts)));
+            return;
+        }
 
         let part = BulkPart {
             batch,

@@ -248,6 +248,14 @@ impl RegionWriteCtx {
         }
     }
 
+    /// Skips the sequences of a replayed write that fails its checks and is not applied. They are
+    /// still published with the entry, like those of a write that the memtable refuses.
+    pub(crate) fn skip_rejected(&mut self, sequence: SequenceNumber, num_rows: usize) {
+        debug_assert_eq!(self.source, WriteSource::WalReplay);
+        self.next_sequence = sequence;
+        self.advance_sequence(num_rows);
+    }
+
     /// Encode and add WAL entry to the writer.
     pub(crate) fn add_wal_entry<S: LogStore>(
         &mut self,

@@ -660,9 +660,8 @@ impl TimePartitions {
         min: Timestamp,
         max: Timestamp,
     ) -> Result<(Vec<&'a TimePartition>, Vec<Timestamp>)> {
-        // No partition holds the largest timestamp, so its row would be filtered out.
         ensure!(
-            max.value() < i64::MAX,
+            fits_time_partition(max.value()),
             InvalidRequestSnafu {
                 region_id: self.metadata.region_id,
                 reason: format!("Timestamp out of range: {max:?}"),
@@ -839,6 +838,13 @@ impl TimePartitions {
     pub(crate) fn series_count(&self) -> usize {
         self.inner.lock().unwrap().series_count()
     }
+}
+
+/// Returns whether a time partition can hold the time index `value`. Partitions are cut at both
+/// ends of the time index and their end is exclusive, so none holds the largest value. Writes check
+/// this before the WAL append, so the replay of an accepted write never fails on it.
+pub(crate) fn fits_time_partition(value: i64) -> bool {
+    value < i64::MAX
 }
 
 /// Computes the start timestamp of the partition for `ts`.
