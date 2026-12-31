@@ -2193,7 +2193,7 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+        assert_eq!(err.status_code(), StatusCode::RequestOutdated);
     }
 
     #[tokio::test]
@@ -2235,7 +2235,7 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+        assert_eq!(err.status_code(), StatusCode::RequestOutdated);
 
         let response = env
             .metric()

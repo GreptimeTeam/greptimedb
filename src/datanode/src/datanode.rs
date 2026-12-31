@@ -1475,6 +1475,13 @@ mod tests {
             ),
             (
                 ObjectStoreWalConfig {
+                    durable_batch_wait: Duration::from_millis(101),
+                    ..Default::default()
+                },
+                "durable_batch_wait",
+            ),
+            (
+                ObjectStoreWalConfig {
                     max_batch_bytes: ReadableSize(0),
                     ..Default::default()
                 },
@@ -1500,6 +1507,7 @@ mod tests {
             let expected_value = match expected_field {
                 "prefix" => config.prefix.clone(),
                 "flush_interval" => format!("{:?}", config.flush_interval),
+                "durable_batch_wait" => format!("{:?}", config.durable_batch_wait),
                 "max_unpersisted_bytes" => config.max_unpersisted_bytes.to_string(),
                 "max_unpersisted_age" => format!("{:?}", config.max_unpersisted_age),
                 _ => config.max_batch_bytes.to_string(),
@@ -1522,6 +1530,10 @@ mod tests {
             match expected_field {
                 "prefix" => {}
                 "flush_interval" => assert_eq!(reason, "must be at least 10ms"),
+                "durable_batch_wait" => assert_eq!(
+                    reason,
+                    "must be greater than 0 and at most flush_interval (100ms)"
+                ),
                 _ => assert_eq!(reason, "must be greater than 0"),
             }
             assert_eq!(StatusCode::InvalidArguments, err.status_code());

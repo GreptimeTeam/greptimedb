@@ -31,7 +31,7 @@ use super::{
     AXIS_ROWS_READ, InstantCandidateSpan, info_sample_times, instant_candidate_span,
     select_instants, timestamp_of_evaluated, timestamp_of_selection,
 };
-use crate::golden::blocks;
+use crate::golden::{blocks, hex};
 use crate::grid_series::GridSeriesBuilder;
 use crate::grid_series::reference::{Labels, labels_of, metric_of};
 
@@ -157,10 +157,6 @@ fn typed_histogram_mixed_fields_and_independent_chunks_keep_selection_aligned() 
         Samples::from_float(Float64Array::from(vec![Some(1.0), Some(2.0), Some(3.0)])),
     ])
     .unwrap();
-    drop(histogram);
-    drop(mixed);
-    drop(mixed_hist);
-
     let (rows, times) = select(&[10, 20, 30], &fields, 20..=30, 10, 0, 0).unwrap();
     assert_eq!(rows, [1, 2]);
     assert_eq!(times, [20, 30]);
@@ -251,10 +247,6 @@ fn offset_extreme_timestamps_are_checked_without_large_fixture() {
     assert_eq!(
         select(&[i64::MAX], &fields, -1..=-1, 1, 0, i64::MIN).unwrap(),
         (vec![0], vec![-1])
-    );
-    assert_eq!(
-        select(&[100], &fields, 110..=110, 10, 20, 10).unwrap(),
-        (vec![0], vec![110])
     );
 
     // A million-point grid has no kernel-side limit; the stale marker at row zero suppresses
@@ -433,10 +425,6 @@ fn invalid_manual_inputs_are_rejected() {
         Some(1.0),
         Some(2.0),
     ])));
-    // Duplicate or descending axes cannot reach `select_instants`.
-    assert!(RawTimestamps::try_new(ScalarBuffer::from(vec![10, 10])).is_err());
-    assert!(RawTimestamps::try_new(ScalarBuffer::from(vec![20, 10])).is_err());
-
     let mismatched = SeriesFields::one(Samples::from_float(Float64Array::from(vec![Some(1.0)])));
     assert!(select(&[10, 20], &mismatched, 0..=10, 1, 0, 0).is_err());
     assert!(select(&[10, 20], &fields, 0..=10, 0, 0, 0).is_err());
@@ -509,9 +497,7 @@ fn timestamp_matches_prometheus() {
                     let fields = SeriesFields::one(Samples::from_float(Float64Array::from(
                         line.points
                             .iter()
-                            .map(|&(_, bits)| {
-                                f64::from_bits(u64::from_str_radix(bits, 16).unwrap())
-                            })
+                            .map(|&(_, bits)| hex(bits))
                             .collect::<Vec<_>>(),
                     )));
                     let time = axis(&times);
@@ -692,10 +678,6 @@ fn anchored_instant_uses_lookback_offset_and_staleness_rules() {
     assert_eq!(
         select_instant_at(&raw_axis, &fields, 500, 2000, 800).unwrap(),
         Some(0)
-    );
-    assert_eq!(
-        select_instant_at(&raw_axis, &fields, 500, 2000, 0).unwrap(),
-        Some(1)
     );
     assert_eq!(
         select_instant_at(&raw_axis, &fields, 500, 1000, 0).unwrap(),

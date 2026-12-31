@@ -1,0 +1,241 @@
+CREATE TABLE json2_object_keys (
+    ts TIMESTAMP TIME INDEX,
+    j JSON2,
+    hinted JSON2 (max_auto_expanded_paths = 0, nested.x BIGINT)
+) WITH ('append_mode' = 'true');
+
+Affected Rows: 0
+
+-- The expanded path and remainder share 'nested' in row 1.
+-- In row 3, the hint fills in nested.x with null at write time.
+INSERT INTO json2_object_keys VALUES
+    (1, '{"tenant.id":"a","metadata.id":null,"nested":{"x":1}}', '{"nested":{"x":1,"y":2},"extra":null}'),
+    (2, '{"tenant.id":"b","metadata.private":true}', '{"nested":{"x":2}}'),
+    (3, '{}', '{}'),
+    (4, NULL, NULL);
+
+Affected Rows: 4
+
+SELECT ts, json_object_keys(j) AS keys, json_object_keys(hinted) AS hinted_keys
+FROM json2_object_keys ORDER BY ts;
+
++-------------------------+----------------------------------+-----------------+
+| ts                      | keys                             | hinted_keys     |
++-------------------------+----------------------------------+-----------------+
+| 1970-01-01T00:00:00.001 | [metadata.id, nested, tenant.id] | [extra, nested] |
+| 1970-01-01T00:00:00.002 | [metadata.private, tenant.id]    | [nested]        |
+| 1970-01-01T00:00:00.003 | []                               | [nested]        |
+| 1970-01-01T00:00:00.004 |                                  |                 |
++-------------------------+----------------------------------+-----------------+
+
+-- The selected object can span expanded fields and the remainder.
+SELECT ts, json_object_keys(j.nested) AS nested_keys,
+       json_object_keys(hinted.nested) AS hinted_keys
+FROM json2_object_keys ORDER BY ts;
+
++-------------------------+-------------+-------------+
+| ts                      | nested_keys | hinted_keys |
++-------------------------+-------------+-------------+
+| 1970-01-01T00:00:00.001 | [x]         | [x, y]      |
+| 1970-01-01T00:00:00.002 |             | [x]         |
+| 1970-01-01T00:00:00.003 |             | [x]         |
+| 1970-01-01T00:00:00.004 |             |             |
++-------------------------+-------------+-------------+
+
+ADMIN FLUSH_TABLE('json2_object_keys');
+
++----------------------------------------+
+| ADMIN FLUSH_TABLE('json2_object_keys') |
++----------------------------------------+
+| 0                                      |
++----------------------------------------+
+
+INSERT INTO json2_object_keys VALUES
+    (5, '{"tenant.id":"a","metadata.env":"prod","nested":{}}', '{"other":1}'),
+    (6, '{"tenant.id":"a","metadata.expired":true}', NULL);
+
+Affected Rows: 2
+
+-- Read nested keys from SST and memtable with a residual root predicate.
+SELECT json_object_keys(j.nested) AS nested_keys
+FROM json2_object_keys
+WHERE j."tenant.id"::STRING = 'a' AND ts < 6
+ORDER BY nested_keys;
+
++-------------+
+| nested_keys |
++-------------+
+| []          |
+| [x]         |
++-------------+
+
+-- Check that Mito receives both the nested key path and the literal dotted filter field.
+-- SQLNESS REPLACE (?m)^.*Scan:\sregion=.*?"projection":\s(\[[^\]]*\]).*?"json_target_types":\s(\S+?),\s.*$ projection=$1 json_target_types=$2
+-- SQLNESS REPLACE (?m)^[|+].*(?:\n|$)
+EXPLAIN ANALYZE VERBOSE
+SELECT json_object_keys(j.nested) AS nested_keys
+FROM json2_object_keys
+WHERE j."tenant.id"::STRING = 'a';
+
+projection=["j"] json_target_types={"j":{"object_keys":["nested"],"strings":["tenant.id"]}}
+
+
+SELECT ts, json_object_keys(j) AS keys, json_object_keys(hinted) AS hinted_keys
+FROM json2_object_keys ORDER BY ts;
+
++-------------------------+-----------------------------------+-----------------+
+| ts                      | keys                              | hinted_keys     |
++-------------------------+-----------------------------------+-----------------+
+| 1970-01-01T00:00:00.001 | [metadata.id, nested, tenant.id]  | [extra, nested] |
+| 1970-01-01T00:00:00.002 | [metadata.private, tenant.id]     | [nested]        |
+| 1970-01-01T00:00:00.003 | []                                | [nested]        |
+| 1970-01-01T00:00:00.004 |                                   |                 |
+| 1970-01-01T00:00:00.005 | [metadata.env, nested, tenant.id] | [nested, other] |
+| 1970-01-01T00:00:00.006 | [metadata.expired, tenant.id]     |                 |
++-------------------------+-----------------------------------+-----------------+
+
+ADMIN FLUSH_TABLE('json2_object_keys');
+
++----------------------------------------+
+| ADMIN FLUSH_TABLE('json2_object_keys') |
++----------------------------------------+
+| 0                                      |
++----------------------------------------+
+
+ADMIN COMPACT_TABLE('json2_object_keys', 'swcs', '86400');
+
++-----------------------------------------------------------+
+| ADMIN COMPACT_TABLE('json2_object_keys', 'swcs', '86400') |
++-----------------------------------------------------------+
+| 0                                                         |
++-----------------------------------------------------------+
+
+SELECT ts, json_object_keys(j) AS keys, json_object_keys(hinted) AS hinted_keys
+FROM json2_object_keys ORDER BY ts;
+
++-------------------------+-----------------------------------+-----------------+
+| ts                      | keys                              | hinted_keys     |
++-------------------------+-----------------------------------+-----------------+
+| 1970-01-01T00:00:00.001 | [metadata.id, nested, tenant.id]  | [extra, nested] |
+| 1970-01-01T00:00:00.002 | [metadata.private, tenant.id]     | [nested]        |
+| 1970-01-01T00:00:00.003 | []                                | [nested]        |
+| 1970-01-01T00:00:00.004 |                                   |                 |
+| 1970-01-01T00:00:00.005 | [metadata.env, nested, tenant.id] | [nested, other] |
+| 1970-01-01T00:00:00.006 | [metadata.expired, tenant.id]     |                 |
++-------------------------+-----------------------------------+-----------------+
+
+SELECT ts, json_object_keys(json_get(j, '$.nested')) AS nested_keys,
+       json_object_keys(hinted.nested) AS hinted_keys
+FROM json2_object_keys ORDER BY ts;
+
++-------------------------+-------------+-------------+
+| ts                      | nested_keys | hinted_keys |
++-------------------------+-------------+-------------+
+| 1970-01-01T00:00:00.001 | [x]         | [x, y]      |
+| 1970-01-01T00:00:00.002 |             | [x]         |
+| 1970-01-01T00:00:00.003 |             | [x]         |
+| 1970-01-01T00:00:00.004 |             |             |
+| 1970-01-01T00:00:00.005 | []          | [x]         |
+| 1970-01-01T00:00:00.006 |             |             |
++-------------------------+-------------+-------------+
+
+-- Dots are part of the key name. Only matching rows contribute keys.
+SELECT DISTINCT key
+FROM (
+    SELECT unnest(json_object_keys(j)) AS key
+    FROM json2_object_keys
+    WHERE j."tenant.id"::STRING = 'a' AND ts < 6
+)
+WHERE starts_with(key, 'metadata.')
+ORDER BY key;
+
++--------------+
+| key          |
++--------------+
+| metadata.env |
+| metadata.id  |
++--------------+
+
+DROP TABLE json2_object_keys;
+
+Affected Rows: 0
+
+CREATE TABLE nested_keys (ts TIMESTAMP TIME INDEX, j JSON2(max_auto_expanded_paths = 0), legacy JSON);
+
+Affected Rows: 0
+
+INSERT INTO nested_keys VALUES
+    (1, '{"a":{"b":{"child":{"deep":1},"n":null}},"a.b":{"literal":1},"items":[{"item":2}]}', '{"a":{"b":{"x":1}}}'),
+    (2, '{"a":{"b":{}}}', '{"a":{"b":{}}}'),
+    (3, '{"a":{"b":"{}"}}', '{"a":{"b":"{}"}}'),
+    (4, '{"a":{"b":[1]}}', NULL),
+    (5, '{"a":{"b":null}}', NULL),
+    (6, '{}', NULL),
+    (7, NULL, NULL);
+
+Affected Rows: 7
+
+-- Only direct children are listed. A string containing JSON is still a scalar.
+SELECT ts, json_object_keys(j.a.b) AS child_keys,
+       json_object_keys(j."a.b") AS literal_keys,
+       json_object_keys(legacy.a.b) AS legacy_keys
+FROM nested_keys ORDER BY ts;
+
++-------------------------+------------+--------------+-------------+
+| ts                      | child_keys | literal_keys | legacy_keys |
++-------------------------+------------+--------------+-------------+
+| 1970-01-01T00:00:00.001 | [child, n] | [literal]    | [x]         |
+| 1970-01-01T00:00:00.002 | []         |              | []          |
+| 1970-01-01T00:00:00.003 |            |              |             |
+| 1970-01-01T00:00:00.004 |            |              |             |
+| 1970-01-01T00:00:00.005 |            |              |             |
+| 1970-01-01T00:00:00.006 |            |              |             |
+| 1970-01-01T00:00:00.007 |            |              |             |
++-------------------------+------------+--------------+-------------+
+
+SELECT ts, json_object_keys(j.items[0]) AS item_keys
+FROM nested_keys WHERE ts = 1;
+
++-------------------------+-----------+
+| ts                      | item_keys |
++-------------------------+-----------+
+| 1970-01-01T00:00:00.001 | [item]    |
++-------------------------+-----------+
+
+SELECT ts, json_object_keys(json_get(j, '$')) AS root_keys
+FROM nested_keys WHERE ts = 1;
+
++-------------------------+-----------------+
+| ts                      | root_keys       |
++-------------------------+-----------------+
+| 1970-01-01T00:00:00.001 | [a, a.b, items] |
++-------------------------+-----------------+
+
+-- The projected leaf and the full JSON2 column must agree on explicit null,
+-- missing paths and SQL NULL, even when a key lookup requires the whole root.
+SELECT ts FROM nested_keys
+WHERE json_get(j, '$.a.b', NULL::bytea) IS NULL ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.005 |
+| 1970-01-01T00:00:00.006 |
+| 1970-01-01T00:00:00.007 |
++-------------------------+
+
+SELECT ts, json_object_keys(j) AS root_keys FROM nested_keys
+WHERE json_get(j, '$.a.b', NULL::bytea) IS NULL ORDER BY ts;
+
++-------------------------+-----------+
+| ts                      | root_keys |
++-------------------------+-----------+
+| 1970-01-01T00:00:00.005 | [a]       |
+| 1970-01-01T00:00:00.006 | []        |
+| 1970-01-01T00:00:00.007 |           |
++-------------------------+-----------+
+
+DROP TABLE nested_keys;
+
+Affected Rows: 0
+

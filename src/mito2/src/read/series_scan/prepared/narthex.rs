@@ -20,6 +20,7 @@ use std::time::Instant;
 
 use api::v1::SemanticType;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
+use datafusion_expr::Expr;
 use datatypes::arrow::array::{ArrayRef, StringBuilder, UInt32Array, UInt64Array};
 use datatypes::arrow::compute::filter_record_batch;
 use datatypes::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
@@ -35,6 +36,7 @@ use store_api::region_engine::PartitionRange;
 use store_api::storage::MetadataTagScan;
 use store_api::storage::consts::{ReservedColumnId, SEQUENCE_COLUMN_NAME, is_internal_column};
 
+use crate::cache::columnar::NarthexCache;
 use crate::error::{
     ComputeArrowSnafu, DecodeSnafu, NewRecordBatchSnafu, RecordBatchSnafu, Result,
     ScanMemoryExhaustedSnafu,
@@ -58,6 +60,22 @@ use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME as TABLE_ID_COLUMN,
     DATA_SCHEMA_TSID_COLUMN_NAME as TSID_COLUMN, is_metric_engine_internal_column,
 };
+
+/// Narthex read caches of this scan, including the shared-cache route it carries.
+///
+/// The scan knows the storage alias, the region's window width and the logical
+/// region; merging them here keeps one selection for discovery and for reads.
+fn narthex_cache(input: &ScanInput) -> Option<NarthexCache> {
+    #[cfg(feature = "enterprise")]
+    if let Some(context) = input.remote_read.as_deref() {
+        return NarthexCache::with_remote(
+            input.cache_strategy.narthex_cache(),
+            input.cache_strategy.remote_cache().cloned(),
+            context.clone(),
+        );
+    }
+    input.cache_strategy.narthex_cache()
+}
 
 fn is_memtable(context: &StreamContext, index: RowGroupIndex) -> bool {
     #[cfg(feature = "enterprise")]
@@ -390,9 +408,7 @@ impl MetadataTagPlan {
             }
             time_only.push(*expr);
         }
-        if !time_only.is_empty()
-            && !super::scan_range_implies_time_conjuncts(context.as_ref(), &time_only)
-        {
+        if !time_only.is_empty() && !super::scan_range_implies_time_conjuncts(input, &time_only) {
             return Err(invalid(
                 "metadata tag scan time predicate is not implied by the scan range",
             ));
@@ -530,7 +546,7 @@ impl MetadataTagPlan {
             context,
             output_schema,
             raw_schema,
-            request,
+            mut request,
             output_columns,
             index_files,
             mem_ranges,
@@ -540,6 +556,7 @@ impl MetadataTagPlan {
         } = self;
         Box::pin(async_stream::try_stream! {
             metrics.on_first_poll();
+            request.metrics = Some(metrics.clone());
             let reservation = MemoryConsumer::new("NarthexMetadataTags").register(&memory_pool);
             // Keep the output charged across yield, including when the stream is cancelled.
             let convert = |raw: &RecordBatch| {
@@ -552,7 +569,7 @@ impl MetadataTagPlan {
                 )
             };
             for index_file in index_files {
-                let (reader, _) = open_series_index(&context, index_file).await?;
+                let (reader, _) = open_series_index(&context, index_file, Some(&metrics)).await?;
                 let reader_schema = reader.schema();
                 let indices = projection_indices(&reader_schema, &request.projection)?;
                 let projected = reader_schema
@@ -694,9 +711,13 @@ fn convert_batch(
     ))
 }
 
+/// Opens the sample and series sources of a scan. Memtable series sources expose only the tags in
+/// `columns` or read by `conjuncts`; series indexes keep their stored schema.
 pub(crate) async fn open_sources(
     context: &StreamContext,
     ranges: &[PartitionRange],
+    columns: &HashSet<String>,
+    conjuncts: &[&Expr],
     metrics: Option<&crate::read::scan_util::PartitionMetrics>,
     pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
 ) -> Result<(Vec<PreparedSamplesSource>, SeriesDiscovery)> {
@@ -721,7 +742,7 @@ pub(crate) async fn open_sources(
     // Consume readers in input order to preserve source order during the merge.
     let (indexes, mut samples) = futures::try_join!(
         stream::iter(indexes)
-            .map(|i| open_series_index(context, i))
+            .map(|i| open_series_index(context, i, metrics))
             .buffered(MAX_CONCURRENT_OPENS)
             .try_collect::<Vec<_>>(),
         stream::iter(indices)
@@ -732,6 +753,7 @@ pub(crate) async fn open_sources(
                     .map(|reader| PreparedSamplesSource {
                         reader: Arc::new(reader),
                         file_id: Some(file.file_id()),
+                        time_range: Some(file.time_range()),
                     })
             })
             .buffered(MAX_CONCURRENT_OPENS)
@@ -742,16 +764,24 @@ pub(crate) async fn open_sources(
         series.push_back((Box::new(reader), Some(range)));
     }
     let mut seen = BTreeSet::new();
+    let mut series_schema = None;
     for range in ranges {
         for index in &context.ranges[range.identifier].row_group_indices {
             if context.is_file_range_index(*index) || !seen.insert(index.index) {
                 continue;
             }
-            let mut add_source = |source| {
-                let discovery = MemtableSeriesReader::new(&context.input, source, pool.clone());
+            let mut add_source = |source: MemtableSource, time_range: Option<FileTimeRange>| {
+                let schema = series_schema
+                    .get_or_insert_with(|| {
+                        memtable_series_schema(context.input.region_metadata(), columns, conjuncts)
+                    })
+                    .clone();
+                let discovery =
+                    MemtableSeriesReader::new(&context.input, source, schema, pool.clone());
                 samples.push(PreparedSamplesSource {
                     reader: discovery.samples.clone(),
                     file_id: None,
+                    time_range,
                 });
                 series.push_back((Box::new(discovery), None));
             };
@@ -759,11 +789,12 @@ pub(crate) async fn open_sources(
             if let Some(ExtensionRange::Narthex(reader)) =
                 context.input.extension_range(index.index)
             {
-                add_source(MemtableSource::Remote(reader.clone()));
+                add_source(MemtableSource::Remote(reader.clone()), None);
                 continue;
             }
+            let time_range = context.input.memtables[index.index].container_time_range();
             for range in context.input.build_mem_ranges(*index) {
-                add_source(MemtableSource::Local(range));
+                add_source(MemtableSource::Local(range), time_range);
             }
         }
     }
@@ -773,14 +804,16 @@ pub(crate) async fn open_sources(
 async fn open_series_index(
     context: &StreamContext,
     index: usize,
+    metrics: Option<&crate::read::scan_util::PartitionMetrics>,
 ) -> Result<(ColumnarReader, FileTimeRange)> {
     let input = &context.input;
     let file = &input.narthex_series_indexes[index];
-    let mut reader = ColumnarReader::open_cached(
+    let mut reader = ColumnarReader::open_for_scan(
         input.access_layer.object_store().clone(),
         file.clone(),
         &input.access_layer.build_region_dir(file.region_id()),
-        input.cache_strategy.narthex_cache(),
+        narthex_cache(input),
+        metrics.cloned(),
     )
     .await?;
     reader.adapt_tags(input.region_metadata())?;
@@ -820,9 +853,12 @@ pub(crate) fn leader_tail(
             NarthexReadRequest::Series(columns) => {
                 let pool = store_api::region_engine::QueryScanContext::default().memory_pool;
                 let conjuncts = super::predicate_conjuncts(input.predicate_group().predicate());
+                let needed = columns.iter().cloned().collect();
+                let schema = memtable_series_schema(input.region_metadata(), &needed, &conjuncts);
                 for range in ranges {
                     let source = MemtableSource::Local(range);
-                    let discovery = MemtableSeriesReader::new(&input, source, pool.clone());
+                    let discovery =
+                        MemtableSeriesReader::new(&input, source, schema.clone(), pool.clone());
                     let (mut request, _) =
                         super::series_read_request(&discovery.schema, &conjuncts);
                     request.projection.clone_from(&columns);
@@ -963,7 +999,7 @@ pub(super) async fn open_samples(
             .input
             .access_layer
             .build_region_dir(file.region_id()),
-        context.input.cache_strategy.narthex_cache(),
+        narthex_cache(&context.input),
         metrics.cloned(),
     )
     .await?;
@@ -1037,35 +1073,53 @@ impl MemtableSeriesReader {
     fn new(
         input: &ScanInput,
         source: MemtableSource,
+        schema: SchemaRef,
         pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
     ) -> Self {
-        let metadata = input.region_metadata().clone();
-        let tags = metadata
+        Self {
+            metadata: input.region_metadata().clone(),
+            schema,
+            samples: Arc::new(NarthexMemtableReader::new(source, input)),
+            pool,
+        }
+    }
+}
+
+/// Schema of the series rows discovered in memtables. A physical table can have thousands of
+/// tags and a scan opens one reader per memtable part, so readers of a scan share a schema that
+/// holds only the tags in `columns` or read by `conjuncts`.
+fn memtable_series_schema(
+    metadata: &RegionMetadataRef,
+    columns: &HashSet<String>,
+    conjuncts: &[&Expr],
+) -> SchemaRef {
+    let filter_columns = conjuncts
+        .iter()
+        .flat_map(|expr| expr.column_refs())
+        .map(|column| column.name.as_str())
+        .collect::<HashSet<_>>();
+    let mut fields = vec![
+        Field::new(TABLE_ID_COLUMN, DataType::UInt32, false),
+        Field::new(TSID_COLUMN, DataType::UInt64, false),
+        Field::new(ROW_COUNT_COLUMN, DataType::UInt64, false),
+    ];
+    fields.extend(
+        metadata
             .primary_key_columns()
             .filter(|column| {
                 ![ReservedColumnId::table_id(), ReservedColumnId::tsid()]
                     .contains(&column.column_id)
+                    && (columns.contains(&column.column_schema.name)
+                        || filter_columns.contains(column.column_schema.name.as_str()))
             })
             .map(|column| {
                 crate::sst::with_field_id(
                     Field::new(&column.column_schema.name, DataType::Utf8, true),
                     column.column_id,
                 )
-            });
-        let mut fields = vec![
-            Field::new(TABLE_ID_COLUMN, DataType::UInt32, false),
-            Field::new(TSID_COLUMN, DataType::UInt64, false),
-            Field::new(ROW_COUNT_COLUMN, DataType::UInt64, false),
-        ];
-        fields.extend(tags);
-        let schema = Arc::new(Schema::new(fields));
-        Self {
-            metadata,
-            schema,
-            samples: Arc::new(NarthexMemtableReader::new(source, input)),
-            pool,
-        }
-    }
+            }),
+    );
+    Arc::new(Schema::new(fields))
 }
 
 fn projection_indices(schema: &Schema, names: &[String]) -> Result<Vec<usize>> {
@@ -3335,6 +3389,7 @@ mod tests {
         use common_time::range::TimestampRange;
         use datafusion_expr::{col, lit};
         use datatypes::arrow::datatypes::Float64Type;
+        use store_api::region_engine::RegionRole;
         use store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
         use store_api::storage::{MetadataTagScan, ScanRequest};
 
@@ -3427,6 +3482,13 @@ mod tests {
             id.tsid
         );
         assert!(series.try_next().await?.is_none());
+
+        // The captured sequence and schema still match after a demotion.
+        engine.set_region_role(region_id, RegionRole::Follower)?;
+        assert!(matches!(
+            scan(fresh.committed_sequence).await,
+            Err(crate::error::Error::StaleLeaderView { .. })
+        ));
 
         Ok(())
     }

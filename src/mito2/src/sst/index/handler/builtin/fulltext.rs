@@ -70,7 +70,7 @@ impl FulltextPlan {
                     format_version: if options.backend == FulltextBackend::Bloom {
                         u32::from(fulltext_index::FULLTEXT_BLOOM_VERSION)
                     } else {
-                        0
+                        u32::from(fulltext_index::FULLTEXT_NATIVE_VERSION)
                     },
                 });
                 targets.push((
@@ -159,6 +159,7 @@ impl IndexCreator for FulltextIndexer {
             return Ok(Vec::new());
         }
         let bloom_targets: HashSet<_> = self.bloom_indexed_targets().collect();
+        let positioned_targets: HashSet<_> = self.positioned_targets().collect();
         Ok(Self::indexed_targets(self)
             .map(|target| CompletedEntry {
                 target: target.clone(),
@@ -166,8 +167,9 @@ impl IndexCreator for FulltextIndexer {
                 format_version: if bloom_targets.contains(target) {
                     u32::from(fulltext_index::FULLTEXT_BLOOM_VERSION)
                 } else {
-                    0
+                    u32::from(fulltext_index::FULLTEXT_NATIVE_VERSION)
                 },
+                fulltext_positions: positioned_targets.contains(target),
             })
             .collect())
     }

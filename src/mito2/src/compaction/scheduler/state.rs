@@ -39,10 +39,10 @@ use crate::config::MitoConfig;
 use crate::error::{
     CompactRegionSnafu, CompactionCancelledSnafu, Error, ManualCompactionOverrideSnafu, Result,
 };
-use crate::region::ManifestContextRef;
+use crate::region::RegionContextRef;
 use crate::region::version::VersionControlRef;
 use crate::request::{
-    OptionOutputTx, OutputTx, PauseCompactionResponse, SenderDdlRequest, WorkerRequestWithTime,
+    DdlWaiter, OptionOutputTx, OutputTx, PauseCompactionResponse, WorkerRequestWithTime,
 };
 #[cfg(test)]
 use crate::schedule::CancellableTaskState;
@@ -398,12 +398,8 @@ pub(super) struct CompactionStatus {
     pub(super) pending_request: Option<PendingCompaction>,
     /// Metadata for the pending manual request, moved to the active cycle on promotion.
     pub(crate) pending_task_state: Option<CompactionTaskState>,
-    /// Pending DDL requests that should run when compaction is done.
-    ///
-    /// Although [`SenderDdlRequest`] can wrap any DDL variant, production code only queues
-    /// [`crate::request::DdlRequest::Truncate`] and [`crate::request::DdlRequest::EnterStaging`] here. Both must serialize with
-    /// compaction so they observe the version after compaction terminates.
-    pub(super) pending_ddl_requests: Vec<SenderDdlRequest>,
+    /// Reply handles for DDLs waiting on compaction. The worker owns request order.
+    pub(crate) ddl_waiters: Vec<DdlWaiter>,
     /// DDLs already handed to the worker keep new compaction paused until their replies.
     pub(crate) executing_ddl: Option<DdlExecution>,
 }
@@ -420,33 +416,27 @@ impl CompactionStatus {
         self.pause.strong_count() != 0
     }
 
-    pub(super) fn pause(&mut self, sender: oneshot::Sender<Result<PauseCompactionResponse>>) {
+    pub(crate) fn pause(&mut self) -> PauseCompactionResponse {
         let token = self.pause.upgrade().unwrap_or_else(|| {
             let token = Arc::new(());
             self.pause = Arc::downgrade(&token);
             token
         });
         let guard = CompactionGuard { _token: token };
-        if !self.is_compacting() {
-            let _ = sender.send(Ok(PauseCompactionResponse { guard, idle: None }));
-            return;
-        }
+        let idle = self.is_compacting().then(|| {
+            let (notify, idle) = oneshot::channel();
+            self.pause_waiters.retain(|waiter| !waiter.is_closed());
+            self.pause_waiters.push(notify);
+            idle
+        });
+        PauseCompactionResponse { guard, idle }
+    }
 
-        let (notify, idle) = oneshot::channel();
-        if sender
-            .send(Ok(PauseCompactionResponse {
-                guard,
-                idle: Some(idle),
-            }))
-            .is_err()
-        {
-            return;
+    pub(crate) fn cancel_for_pause(&mut self) {
+        if self.is_compacting() {
+            self.cancel_pending();
+            self.cancel_uncommitted_units();
         }
-
-        self.pause_waiters.retain(|waiter| !waiter.is_closed());
-        self.pause_waiters.push(notify);
-        self.cancel_pending();
-        self.request_cancel();
     }
 
     fn cancel_pending(&mut self) {
@@ -527,7 +517,7 @@ impl CompactionStatus {
             active: ActiveCompaction::idle(),
             pending_request: None,
             pending_task_state: None,
-            pending_ddl_requests: Vec::new(),
+            ddl_waiters: Vec::new(),
             executing_ddl: None,
         }
     }
@@ -550,7 +540,7 @@ impl CompactionStatus {
 
     /// Both queued and handed-off DDLs prevent new compaction admission.
     pub(crate) fn has_ddl(&self) -> bool {
-        !self.pending_ddl_requests.is_empty() || self.executing_ddl.is_some()
+        !self.ddl_waiters.is_empty() || self.executing_ddl.is_some()
     }
 
     /// Compaction pauses while the region has WAL tails to recover.
@@ -617,7 +607,7 @@ impl CompactionStatus {
     /// keep computing, but RemotePublication::claim shares the task's commit
     /// boundary. A late result cannot publish, and a claimed edit still drains.
     /// Strict-window jobs have no per-unit permit and must finish normally.
-    pub(super) fn cancel_for_staging(&mut self) {
+    pub(super) fn cancel_uncommitted_units(&mut self) {
         if let CompactionPhase::Units(units) = &mut self.active.phase {
             units.request_cancel();
             self.publish_state();
@@ -695,7 +685,7 @@ impl CompactionStatus {
                 }));
         }
 
-        for pending_ddl in self.pending_ddl_requests.drain(..) {
+        for pending_ddl in self.ddl_waiters.drain(..) {
             pending_ddl
                 .sender
                 .send(Err(err.clone()).context(CompactRegionSnafu {
@@ -708,7 +698,7 @@ impl CompactionStatus {
     /// Ends task-specific cancellation only when no pending DDL takes precedence.
     /// Returns whether the caller may promote a different pending compaction.
     pub(crate) fn finish_task_cancellation(&mut self) -> bool {
-        if !self.active.task_cancel_requested || !self.pending_ddl_requests.is_empty() {
+        if !self.active.task_cancel_requested || !self.ddl_waiters.is_empty() {
             return false;
         }
         let mut active = std::mem::replace(&mut self.active, ActiveCompaction::idle());
@@ -720,8 +710,9 @@ impl CompactionStatus {
         true
     }
 
+    /// Ends the cancelled cycle and returns the DDLs it was blocking.
     #[must_use]
-    pub(super) fn on_cancel(&mut self) -> Vec<SenderDdlRequest> {
+    pub(crate) fn on_cancel(&mut self) -> Vec<DdlWaiter> {
         let mut active = std::mem::replace(&mut self.active, ActiveCompaction::idle());
         for waiter in active.waiters.drain(..) {
             waiter.send(CompactionCancelledSnafu.fail());
@@ -738,7 +729,7 @@ impl CompactionStatus {
 
         self.publish_state();
         self.notify_idle();
-        std::mem::take(&mut self.pending_ddl_requests)
+        std::mem::take(&mut self.ddl_waiters)
     }
 
     /// Creates an immutable request for background compaction planning.
@@ -748,7 +739,7 @@ impl CompactionStatus {
         request_sender: Sender<WorkerRequestWithTime>,
         engine_config: Arc<MitoConfig>,
         cache_manager: CacheManagerRef,
-        manifest_ctx: &ManifestContextRef,
+        region_ctx: &RegionContextRef,
         listener: WorkerListener,
         schema_metadata_manager: SchemaMetadataManagerRef,
         max_parallelism: usize,
@@ -765,7 +756,7 @@ impl CompactionStatus {
             request_sender: request_sender.clone(),
             start_time,
             cache_manager,
-            manifest_ctx: manifest_ctx.clone(),
+            region_ctx: region_ctx.clone(),
             listener,
             schema_metadata_manager,
             max_parallelism,

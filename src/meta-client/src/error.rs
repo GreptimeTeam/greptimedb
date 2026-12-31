@@ -161,8 +161,11 @@ impl ErrorExt for Error {
             | Error::CreateHeartbeatStream { .. }
             | Error::HeartbeatHandshakeTimeout { .. }
             | Error::CreateChannel { .. }
-            | Error::RetryTimesExceeded { .. }
             | Error::ConvertMetaConfig { .. } => StatusCode::Internal,
+
+            // Every retry loop that ends here was looking for a reachable metasrv leader,
+            // as during a metasrv restart or leader election.
+            Error::RetryTimesExceeded { .. } => StatusCode::StorageUnavailable,
 
             Error::ReadOnlyKvBackend { .. } => StatusCode::Unsupported,
 
@@ -178,7 +181,9 @@ impl ErrorExt for Error {
     fn retry_hint(&self) -> RetryHint {
         match self {
             Error::MetaServer { retry_hint, .. } => *retry_hint,
-            Error::HeartbeatHandshakeTimeout { .. } => RetryHint::Retryable,
+            Error::HeartbeatHandshakeTimeout { .. } | Error::RetryTimesExceeded { .. } => {
+                RetryHint::Retryable
+            }
             Error::InvalidResponseHeader { source, .. }
             | Error::ConvertMetaRequest { source, .. }
             | Error::ConvertMetaResponse { source, .. }

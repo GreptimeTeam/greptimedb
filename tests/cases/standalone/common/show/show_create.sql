@@ -188,7 +188,7 @@ WITH(
   storage = 'S3'
 );
 
-CREATE TABLE phy (ts timestamp time index, val double) engine=metric with ("physical_metric_table" = "");
+CREATE TABLE phy (ts timestamp time index, val double) engine=metric with ("physical_metric_table" = "", "metric_table_partitions" = "1");
 
 CREATE TABLE t1 (ts timestamp time index, val double, host string primary key) engine = metric with ("on_physical_table" = "phy");
 
@@ -232,7 +232,7 @@ ENGINE=metric
 WITH(
   'index.granularity' = '8192',
   'index.type' = 'skipping',
-  physical_metric_table = ''
+  physical_metric_table = '', metric_table_partitions = '1'
 );
 
 show create table phy;
