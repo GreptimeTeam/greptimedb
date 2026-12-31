@@ -248,6 +248,51 @@ pub(crate) async fn stored_entry_ids(
         .collect()
 }
 
+/// A demoted region may still hold unflushed rows. Sync must leave both the
+/// installed manifest and the readable version intact.
+#[rstest]
+#[tokio::test]
+async fn test_sync_preserves_follower_rows(#[values(false, true)] advance: bool) {
+    let mut env = TestEnv::with_prefix("sync-follower-rows").await;
+    let (engine, _) = new_engine(&mut env).await;
+    let region_id = RegionId::new(1, 1);
+    let (table_dir, schema, _) = create_leased_region_on(&engine, region_id).await;
+    put_range(&engine, region_id, &schema, 0, 3).await;
+    engine
+        .set_region_role(region_id, RegionRole::Follower)
+        .unwrap();
+    let region = engine.get_region(region_id).unwrap();
+    let version = region.version();
+    let installed = region.region_ctx.manifest_version().await;
+    if advance {
+        let store = env.get_object_store().unwrap();
+        let dir = region_dir_from_table_dir(&table_dir, region_id, PathType::Bare);
+        publish_delta(
+            &store,
+            &dir,
+            installed + 1,
+            encode_delta(nop_action()).await,
+        )
+        .await;
+        let err = sync_within_timeout(&engine, region_id, installed + 1)
+            .await
+            .unwrap_err();
+        assert_eq!(StatusCode::RegionBusy, err.status_code());
+        assert!(err.retry_hint().is_retryable());
+    } else {
+        let result = sync_within_timeout(&engine, region_id, installed)
+            .await
+            .unwrap();
+        assert!(matches!(
+            result,
+            SyncRegionFromResponse::Mito { synced: false }
+        ));
+    }
+    assert_eq!(installed, region.region_ctx.manifest_version().await);
+    assert!(Arc::ptr_eq(&version, &region.version()));
+    assert_eq!(3, count_rows(&engine, region_id).await);
+}
+
 #[tokio::test]
 async fn test_create_and_reopen_region_with_object_store_wal() {
     let mut env = TestEnv::with_prefix("object-store-wal-reopen").await;
