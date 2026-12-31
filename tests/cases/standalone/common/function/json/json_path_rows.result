@@ -64,7 +64,7 @@ Error: 3001(EngineExecuteQuery), Execution error: Failed to evaluate JSONPath "$
 
 SELECT json_path_query(parse_json('[1]'), 2);
 
-Error: 3000(PlanQuery), Failed to plan SQL: Error during planning: json_path_query expects a JSON value, a string path and an optional JSON variables object
+Error: 3000(PlanQuery), Failed to plan SQL: Error during planning: json_path_query expects a JSON value, a string path, an optional JSON variables object and an optional Boolean silent flag
 
 CREATE TABLE json_path_events (
     ts TIMESTAMP TIME INDEX,

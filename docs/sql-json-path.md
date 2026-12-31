@@ -25,7 +25,7 @@ Start with `$`, `.key`, `."quoted key"`, `.*`, `[*]`, a single zero-based index 
 
 - `lax` (default): member access unwraps at most one array level per step. Array access treats a non-array as a singleton. Missing members, wrong shapes and out-of-range positions contribute no items. Clip ranges to the actual array, including empty arrays.
 - `strict`: require explicit array traversal and report structural mismatches. A successful first match does not hide an error in a later input item.
-- `silent` is an independent error policy, not a synonym for `lax`. It is deferred.
+- `silent` is an independent error policy, not a synonym for `lax`. See [milestone 9](#ninth-milestone-suppress-evaluation-errors).
 
 ## How this fits GreptimeDB
 
@@ -59,7 +59,7 @@ SELECT json_to_string(json_path_query_array(
 
 ## Fourth milestone: existence and Boolean results
 
-The new **three-argument** calls use the same SQL/JSON parser, variables and ordered sequences as the query functions. Pass `parse_json('{}')` if no variables are needed. SQL null arguments propagate SQL `NULL`.
+The **three- and four-argument** calls use the same SQL/JSON parser, variables and ordered sequences as the query functions. Pass `parse_json('{}')` if no variables are needed. SQL null arguments propagate SQL `NULL`.
 
 - `json_path_exists(doc, path, vars)` tests whether the result sequence is nonempty. A predicate always yields an item, even if it is false or unknown. Use a filter to test whether any item qualifies.
 - `json_path_match(doc, path, vars)` requires a single Boolean or JSON null. JSON null (including unknown) becomes SQL `NULL`; no items, multiple items or any other type raise an error.
@@ -95,7 +95,7 @@ FROM json_path_samples;
 
 Numeric methods unwrap one array level in lax mode; `.type()` and `.size()` never do. Invalid conversions, non-singleton binary operands, division by zero and numeric overflow fail the query, but become **unknown** inside a predicate. A filter therefore skips an invalid sample rather than failing the entire row. A member named `size` remains accessible as `$.size`; only `$.size()` invokes the method.
 
-In lax mode `exists(path)` and the three-argument `json_path_exists` stop after the first complete match. On `[1,"bad"]`, `exists($.number())` is true, but `exists($.number() ? (@ > 5))` is unknown: the first number fails the filter and the second conversion fails. Strict checks and queries must still report later evaluation errors. When testing a terminal unary sign, lax existence looks for any numeric operand item.
+In lax mode `exists(path)` and the SQL/JSON overloads of `json_path_exists` stop after the first complete match. On `[1,"bad"]`, `exists($.number())` is true, but `exists($.number() ? (@ > 5))` is unknown: the first number fails the filter and the second conversion fails. Strict checks and queries must still report later evaluation errors. When testing a terminal unary sign, lax existence looks for any numeric operand item.
 
 Arithmetic uses the workspace's `rust_decimal` with checked operations, a 96-bit coefficient and up to 28 fractional digits, not PostgreSQL's arbitrary-precision `numeric`. Inexact operations such as division can round differently. Stored floats enter arithmetic through their shortest round-tripping decimal representation. Results use existing binary JSON numbers; trailing decimal zeroes are not preserved. The existing `json_to_string` serializer converts decimals to `f64`, which can lose precision: `9007199254740993 / 2` is exactly `4503599627370496.5` in binary JSON but displays as `4503599627370497.0`. Pass the binary result directly into subsequent queries. No global precision feature is enabled.
 
@@ -185,9 +185,34 @@ End-to-end median milliseconds on a Ryzen AI 9 HX 370, with both server and HTTP
 
 This fixture favors pruning for the two small fields. Selecting `spans` still requires reconstructing almost the entire document. Use `EXPLAIN ANALYZE VERBOSE` to check `json_target_types`: `{"ProjectedVariant":"meta"}` selects one subtree, while `"Variant"` reads the whole value. The list projection can run below `MergeScan` even when `UNNEST` stays above it.
 
+## Ninth milestone: suppress evaluation errors
+
+All five functions accept `(doc, path, vars, silent)`. Use `parse_json('{}')` when there are no variables. The fourth argument is a Boolean literal or column. Omitting it or passing `false` preserves normal error reporting. An SQL `NULL` flag produces SQL `NULL` for scalar calls and zero rows for `json_path_query`.
+
+```sql
+SELECT json_to_string(json_path_query_array(
+    parse_json('[1,"bad",2]'), 'strict $[*].number().boolean()',
+    parse_json('{}'), true
+));
+-- [true]
+```
+
+`true` stops at the first unhandled structural, conversion or arithmetic error. It does not skip the offending item and resume at `2`. The result depends on which items reached the end of the path before that error:
+
+| Consumer | Result for the example | Rule |
+| --- | --- | --- |
+| `json_path_query_array` | `[true]` | Array of completed items, possibly empty. |
+| `json_path_query` | One JSON `true` row | Emit completed items in order, including duplicates and JSON nulls. |
+| `json_path_query_first` | JSON `true` | First completed item, or SQL `NULL` if none. |
+| `json_path_match` | SQL `true` | A single completed Boolean determines the answer. Any other sequence gives SQL `NULL`. |
+| `json_path_exists` | SQL `NULL` | An evaluation error is unknown, not an empty sequence. Lax existence can return `true` before reaching the error. |
+
+The evaluator follows each branch through its last step before visiting the next sibling. On `[true]`, `strict $[0,1]` emits `true` before the second index fails, but `strict $[0 to 1]` validates the whole range before emitting anything. Operands must finish before their parent operation starts: `-$.number()` on `[1,"bad",2]` emits nothing. Errors inside predicates still produce unknown rather than a partial operand. Invalid path syntax, invalid variable bindings, corrupt JSON and the evaluation limit remain errors even with `silent` enabled.
+
+PostgreSQL tries level zero of `.**` separately from the descendants. In a silent query or predicate, a failed attempt on the starting container still allows the search to visit its children. For example, `strict $.**.number()` on `[1,"bad",2]` cannot convert the array itself, then emits `1` and stops at `"bad"`. An error on a descendant does not skip ahead to the next sibling.
+
 ## Follow-up milestones
 
-9. Add optional `silent` as a fourth argument. Preserve the completed prefix, not just the error: on `[1,"bad",2]`, PostgreSQL 18.7 with `strict $[*].number()` and `silent => true` returns `[1]` for the array query, `1` for first and SQL `NULL` for existence. This requires ordered evaluation through the final step before visiting the next item. Invalid variables, syntax and resource limits must still fail.
 10. Add `@?` and `@@` with PostgreSQL's operator-specific error suppression.
 11. Add `.keyvalue()` after defining object identity across duplicate selections and generated objects. On `[{"x":1},{"x":1}]`, `$[1,0,1].keyvalue().id` must repeat the first ID in the third position and use a different second ID. PostgreSQL uses storage-specific offsets; content equality alone cannot distinguish identical siblings. Treat timezone-dependent date/time conversions separately from immutable functions.
 
@@ -195,7 +220,7 @@ Address SQL-standard `JSON_EXISTS`, `JSON_VALUE`, `JSON_QUERY` and `JSON_TABLE` 
 
 ## Verification
 
-Run `RUST_MIN_STACK=8388608 cargo nextest run -p common-function -p query -p datatypes -p mito2` and `cargo sqlness bare -t 'json_path_(query|filter|check|methods|rows|projection)'`. Verify typed and remainder fields before and after flush, SQL nulls, explicit JSON nulls, missing fields, array and object traversal, and strict errors. Keep legacy JSON cases passing. No storage format, protocol or configuration changes are required.
+Run `RUST_MIN_STACK=8388608 cargo nextest run -p common-function -p query -p datatypes -p mito2` and `cargo sqlness bare -t 'json_path_(query|filter|check|methods|rows|projection|silent)'`. Verify typed and remainder fields before and after flush, SQL nulls, explicit JSON nulls, missing fields, array and object traversal, and strict errors. Keep legacy JSON cases passing. No storage format, protocol or configuration changes are required.
 
 For a PostgreSQL reference use `jsonb_path_query`, `jsonb_path_query_array`, `jsonb_path_query_first`, `jsonb_path_exists` and `jsonb_path_match` with equivalent `jsonb` documents and variables. Compare JSON values rather than serialized whitespace. Keep SQL `NULL` distinct from JSON `null`, and compare errors separately. For example, this PostgreSQL 18.7 query demonstrates why testing for a match is different from testing for an item:
 

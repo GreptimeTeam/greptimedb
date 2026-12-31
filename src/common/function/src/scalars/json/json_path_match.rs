@@ -68,7 +68,7 @@ impl Function for JsonPathMatchFunction {
         &self,
         args: ScalarFunctionArgs,
     ) -> datafusion_common::Result<ColumnarValue> {
-        if args.args.len() == 3 {
+        if matches!(args.args.len(), 3 | 4) {
             return JsonPathCheck::Match.invoke(NAME, args);
         }
         let [arg0, arg1] = extract_args(self.name(), &args)?;
