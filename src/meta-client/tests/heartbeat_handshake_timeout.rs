@@ -20,6 +20,7 @@ use api::v1::meta::{
     AskLeaderRequest, AskLeaderResponse, HeartbeatRequest, HeartbeatResponse, Peer, ResponseHeader,
 };
 use common_error::ext::{ErrorExt, RetryHint};
+use common_error::status_code::StatusCode;
 use common_meta::distributed_time_constants::HEARTBEAT_TIMEOUT;
 use futures::Stream;
 use meta_client::error::Error;
@@ -136,5 +137,6 @@ async fn test_heartbeat_handshake_times_out_when_the_stream_stays_silent() {
         &error,
         Error::HeartbeatHandshakeTimeout { timeout, .. } if *timeout == HEARTBEAT_TIMEOUT
     ));
+    assert_eq!(error.status_code(), StatusCode::DeadlineExceeded);
     assert_eq!(error.retry_hint(), RetryHint::Retryable);
 }

@@ -129,19 +129,16 @@ impl CandidateLease<'_> {
     }
 }
 
-/// Returns the source of a takeover: a catchup that makes `region`, whose manifest is published
-/// conditionally, writable and names a source but no entry the source reported.
+/// A writable catchup hands over the WAL only when manifest publication can detect conflicts.
+pub(crate) fn requires_handover(request: &RegionCatchupRequest, region: &MitoRegion) -> bool {
+    request.set_writable && region.region_ctx.is_conditional_publication()
+}
+
+/// A takeover must prepare an upper bound because the source reported no entry.
 pub(crate) fn takeover_source(request: &RegionCatchupRequest, region: &MitoRegion) -> Option<u64> {
-    match (
-        request.set_writable,
-        request.entry_id,
-        request.source_node_id,
-    ) {
-        (true, None, Some(source)) if region.manifest_ctx.is_conditional_publication() => {
-            Some(source)
-        }
-        _ => None,
-    }
+    request
+        .source_node_id
+        .filter(|_| request.entry_id.is_none() && requires_handover(request, region))
 }
 
 /// Hands a region whose manifest is published conditionally over to this node `node_id`, which
@@ -196,7 +193,7 @@ pub(crate) async fn hand_over<S: LogStore>(
         UptoKind::Reported
     };
     let (bound, tail) = {
-        let manifest = region.manifest_ctx.manifest().await;
+        let manifest = region.region_ctx.manifest().await;
         let bound = handoff_entry_id(upto, manifest.flushed_entry_id, &manifest.pending_tails);
         let tail = match replay {
             Some(_) => source_tail(&manifest, source_node_id, upto, upto_kind)?,
@@ -239,7 +236,7 @@ pub(crate) async fn hand_over<S: LogStore>(
             }
             tokio::select! {
                 floor = handoff => floor,
-                () = region.manifest_ctx.stopped.cancelled() => {
+                () = region.region_ctx.stopped.cancelled() => {
                     error::RegionStoppedSnafu { region_id }.fail()
                 }
             }
@@ -253,7 +250,7 @@ pub(crate) async fn hand_over<S: LogStore>(
             (Some(candidate), None) => try_join!(handoff, candidate.wait(region))?.0,
             _ => handoff.await?,
         };
-        let manager = region.manifest_ctx.manifest_manager.write().await;
+        let manager = region.region_ctx.manager.write().await;
         if let Some(candidate) = &candidate {
             candidate.check(region_id, &manager)?;
         }
@@ -286,9 +283,9 @@ pub(crate) async fn hand_over<S: LogStore>(
         Ok(prepared) => prepared,
         Err(e) => return Err(discard(uncommitted, e).await),
     };
-    region.manifest_ctx.intern_edit_partition_exprs(&mut edit);
+    region.region_ctx.intern_edit_partition_exprs(&mut edit);
     let committed = region
-        .manifest_ctx
+        .region_ctx
         .commit_catchup_locked(&mut manager, edit.clone(), abandoned)
         .await;
     drop(manager);
@@ -433,7 +430,7 @@ impl<S: LogStore> RegionCatchupTask<S> {
         // Entries up to where the manifest recovers this node's WAL from are flushed, left to
         // the pending tails or below this node's handoff floor.
         let (replay_from_entry_id, release) = {
-            let manifest = self.region.manifest_ctx.manifest().await;
+            let manifest = self.region.region_ctx.manifest().await;
             let replay_from_entry_id = self
                 .replay_checkpoint_entry_id
                 .unwrap_or(flushed_entry_id)

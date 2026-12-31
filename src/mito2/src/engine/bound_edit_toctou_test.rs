@@ -194,7 +194,7 @@ async fn test_bound_staging_edit_is_rejected_across_role_cycle() {
 
     // The rejected edit entered neither manifest, and the partition expr change of its staging
     // session is still the only staged action.
-    let manager = region.manifest_ctx.manifest_manager.read().await;
+    let manager = region.region_ctx.manifest_lock_for_test().read().await;
     assert!(
         !manager.manifest().files.contains_key(&file_id),
         "the rejected bound edit entered the normal manifest"
@@ -235,7 +235,7 @@ async fn test_bound_staging_edit_is_rejected_across_role_cycle() {
         matches!(stale, Err(Error::RegionState { .. })),
         "stale bound edit was not rejected: {stale:?}"
     );
-    let manager = region.manifest_ctx.manifest_manager.read().await;
+    let manager = region.region_ctx.manifest_lock_for_test().read().await;
     assert!(!manager.manifest().files.contains_key(&stale_file_id));
 }
 
@@ -265,7 +265,7 @@ async fn test_bound_staging_edit_without_role_cycle_stays_staged() {
     assert!(result.is_ok(), "bound edit failed: {:?}", result.err());
 
     assert_eq!(RegionState::Leader(LeaderState::STAGING), region.state());
-    let manager = region.manifest_ctx.manifest_manager.read().await;
+    let manager = region.region_ctx.manifest_lock_for_test().read().await;
     assert!(!manager.manifest().files.contains_key(&file_id));
     assert!(
         manager

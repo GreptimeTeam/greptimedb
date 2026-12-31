@@ -63,13 +63,12 @@ fn edit_action(add: Vec<FileMeta>, remove: Vec<FileMeta>) -> RegionMetaAction {
 async fn region_with_files(env: &SchedulerEnv, files: &[FileMeta]) -> CompactionRegion {
     let region = test_compaction_region_in(env).await;
     region
-        .manifest_ctx
-        .update_manifest_for_compaction(RegionMetaActionList::with_action(RegionMetaAction::Edit(
-            RegionEdit {
-                files_to_add: files.iter().cloned().map(Into::into).collect(),
-                ..Default::default()
-            },
-        )))
+        .region_ctx
+        .manifest_writer()
+        .compaction(RegionEdit {
+            files_to_add: files.iter().cloned().map(Into::into).collect(),
+            ..Default::default()
+        })
         .await
         .unwrap();
     region
@@ -184,7 +183,7 @@ async fn test_disjoint_children_publish_from_one_snapshot(#[values(false, true)]
     assert!(merge_state.commit_started());
     assert_eq!(selected.as_slice(), edit.files_to_remove.as_slice());
     assert_eq!(v + 1, next);
-    let manifest = base.manifest_ctx.manifest().await;
+    let manifest = base.region_ctx.manifest().await;
     assert_eq!(added.len(), manifest.files.len());
     for f in added {
         assert_eq!(manifest.files[&f.file_id].as_ref(), &f);
@@ -238,8 +237,8 @@ async fn test_publish_original_output_after_add_column() {
         sst_format: FormatType::default(),
         append_mode: Some(base.current_version.options.append_mode),
     };
-    base.manifest_ctx
-        .manifest_manager
+    base.region_ctx
+        .manifest_lock_for_test()
         .write()
         .await
         .update(
@@ -250,7 +249,7 @@ async fn test_publish_original_output_after_add_column() {
         .unwrap();
 
     publish(&region, reply).await.unwrap();
-    let manifest = base.manifest_ctx.manifest().await;
+    let manifest = base.region_ctx.manifest().await;
     assert_eq!(metadata, manifest.metadata);
     assert!(!manifest.files.contains_key(&input.file_id));
     assert_eq!(&out, manifest.files[&out.file_id].as_ref());
@@ -276,8 +275,8 @@ async fn test_unguarded_hook_and_leader_policy() {
 
     let (unit, state) = submission(&base, &input, 1);
     assert!(
-        base.manifest_ctx
-            .state_control
+        base.region_ctx
+            .state_control_for_test()
             .set_role(RegionRole::Follower)
             .is_some()
     );
@@ -296,7 +295,7 @@ async fn test_revoke_and_cancel_fence_late_clones() {
     let base = region_with_files(&env, &input).await;
     let hook = Arc::new(SstHook::default());
     base.plugins.insert::<RegionHookRef>(hook.clone());
-    let before = base.manifest_ctx.manifest_version().await;
+    let before = base.region_ctx.manifest_version().await;
     for cancel in [false, true] {
         let (region, state) = submission(&base, &input, 1);
         let permit = region.remote_publication.as_ref().unwrap();
@@ -321,7 +320,7 @@ async fn test_revoke_and_cancel_fence_late_clones() {
             );
         }
     }
-    assert_eq!(before, base.manifest_ctx.manifest_version().await);
+    assert_eq!(before, base.region_ctx.manifest_version().await);
     assert_eq!(0, hook.calls.load(Ordering::Relaxed));
 }
 
@@ -332,7 +331,7 @@ async fn test_incomplete_or_mismatched_result_has_no_side_effects() {
     let base = region_with_files(&env, &inputs).await;
     let hook = Arc::new(SstHook::default());
     base.plugins.insert::<RegionHookRef>(hook.clone());
-    let before = base.manifest_ctx.manifest_version().await;
+    let before = base.region_ctx.manifest_version().await;
     let (a, b, out) = (inputs[0].clone(), inputs[1].clone(), file(1));
     let foreign = RegionId::new(1, 2);
     for invalid in [
@@ -396,14 +395,14 @@ async fn test_incomplete_or_mismatched_result_has_no_side_effects() {
             .is_err()
     );
     assert_eq!(0, hook.calls.load(Ordering::Relaxed));
-    assert_eq!(before, base.manifest_ctx.manifest_version().await);
+    assert_eq!(before, base.region_ctx.manifest_version().await);
 
     // A complete successful merge may filter every row; it still reports all removals.
     let (merge, _) = submission(&base, &inputs, 1);
     publish(&merge, files(vec![], inputs.to_vec()))
         .await
         .unwrap();
-    assert!(base.manifest_ctx.manifest().await.files.is_empty());
+    assert!(base.region_ctx.manifest().await.files.is_empty());
 }
 
 #[derive(Debug)]
@@ -497,8 +496,8 @@ async fn test_revalidate_after_hook_without_truncate_marker(
     };
     let expected = {
         let mut manager = base
-            .manifest_ctx
-            .manifest_manager
+            .region_ctx
+            .manifest_lock_for_test()
             .try_write()
             .expect("SST hook must not hold the manifest lock");
         manager
@@ -513,7 +512,7 @@ async fn test_revalidate_after_hook_without_truncate_marker(
     if matches!(race, RacingEdit::ChangeFieldType) {
         assert!(matches!(error, Error::StaleCompactionExecution { .. }));
     }
-    assert_eq!(expected, base.manifest_ctx.manifest().await);
+    assert_eq!(expected, base.region_ctx.manifest().await);
     // A fresh permit also rejects an already-stale proposal *before* the hook.
     let (stale, state) = submission(&base, &inputs, 1);
     assert!(publish(&stale, reply()).await.is_err());
@@ -532,13 +531,14 @@ async fn test_index_only_update_keeps_remote_publication_valid() {
         ..Default::default()
     };
     let base = region_with_files(&env, std::slice::from_ref(&input)).await;
-    let schema_version = base.manifest_ctx.manifest().await.metadata.schema_version;
+    let schema_version = base.region_ctx.manifest().await.metadata.schema_version;
     let mut updated = input.clone();
     updated.index_version = 1;
     updated.index_file_size = 42;
     let publication = base
-        .manifest_ctx
-        .update_manifest_for_index(
+        .region_ctx
+        .manifest_writer()
+        .index(
             &crate::region::IndexBuildSource::new(input.clone(), schema_version),
             updated,
         )

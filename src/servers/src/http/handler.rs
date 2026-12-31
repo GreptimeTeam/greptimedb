@@ -197,31 +197,21 @@ pub async fn sql(
         .map(|s| s.to_lowercase())
         .map(|s| Epoch::parse(s.as_str()).unwrap_or(Epoch::Millisecond));
 
-    let result = if let Some(sql) = &sql {
-        if need_validate_schema
-            && let Some((status, msg)) =
-                validate_schema(sql_handler.clone(), query_ctx.clone()).await
-        {
-            Err((status, msg))
-        } else {
-            Ok(sql_handler.do_query(sql, query_ctx.clone()).await)
-        }
-    } else {
-        Err((
-            StatusCode::InvalidArguments,
-            "sql parameter is required.".to_string(),
-        ))
+    let Some(sql) = &sql else {
+        return HttpResponse::Error(
+            ErrorResponse::from_error_message(
+                StatusCode::InvalidArguments,
+                "sql parameter is required.".to_string(),
+            )
+            .with_execution_time(start.elapsed().as_millis() as u64),
+        );
     };
-
-    let outputs = match result {
-        Err((status, msg)) => {
-            return HttpResponse::Error(
-                ErrorResponse::from_error_message(status, msg)
-                    .with_execution_time(start.elapsed().as_millis() as u64),
-            );
-        }
-        Ok(outputs) => outputs,
-    };
+    if need_validate_schema
+        && let Some(error) = validate_schema(sql_handler.clone(), query_ctx.clone()).await
+    {
+        return HttpResponse::Error(error.with_execution_time(start.elapsed().as_millis() as u64));
+    }
+    let outputs = sql_handler.do_query(sql, query_ctx.clone()).await;
 
     let outputs = match query_params.limit {
         Some(limit)
@@ -305,9 +295,8 @@ pub async fn create_logical_tables(
     }
     query_ctx.set_channel(Channel::HttpSql);
     let query_ctx = Arc::new(query_ctx);
-    if let Some((status, msg)) = validate_schema(state.sql_handler.clone(), query_ctx.clone()).await
-    {
-        return HttpResponse::Error(ErrorResponse::from_error_message(status, msg));
+    if let Some(error) = validate_schema(state.sql_handler.clone(), query_ctx.clone()).await {
+        return HttpResponse::Error(error);
     }
     let outputs = match state
         .sql_handler
@@ -458,9 +447,9 @@ pub async fn sql_analyze_stream(
         .into_response();
     };
     if need_validate_schema
-        && let Some((status, msg)) = validate_schema(sql_handler.clone(), query_ctx.clone()).await
+        && let Some(error) = validate_schema(sql_handler.clone(), query_ctx.clone()).await
     {
-        return ErrorResponse::from_error_message(status, msg)
+        return error
             .with_execution_time(start.elapsed().as_millis() as u64)
             .into_response();
     }
@@ -967,11 +956,8 @@ pub async fn promql(
         .with_label_values(&[db.as_str()])
         .start_timer();
 
-    let resp = if let Some((status, msg)) =
-        validate_schema(sql_handler.clone(), query_ctx.clone()).await
-    {
-        let resp = ErrorResponse::from_error_message(status, msg);
-        HttpResponse::Error(resp)
+    let resp = if let Some(error) = validate_schema(sql_handler.clone(), query_ctx.clone()).await {
+        HttpResponse::Error(error)
     } else {
         let format = params
             .format
@@ -1138,13 +1124,9 @@ async fn resolve_sql_database(
             Ok(false)
         }
         Ok(false) => Ok(false),
-        Err(error) => Err(ErrorResponse::from_error_message(
-            StatusCode::Internal,
-            format!(
-                "Error checking database: {}, {}",
-                build_db_string(&catalog, DEFAULT_SCHEMA_NAME),
-                error.output_msg(),
-            ),
+        Err(error) => Err(schema_check_error(
+            &build_db_string(&catalog, DEFAULT_SCHEMA_NAME),
+            error,
         )),
     }
 }
@@ -1152,25 +1134,23 @@ async fn resolve_sql_database(
 async fn validate_schema(
     sql_handler: ServerSqlQueryHandlerRef,
     query_ctx: QueryContextRef,
-) -> Option<(StatusCode, String)> {
+) -> Option<ErrorResponse> {
     match sql_handler
         .is_valid_schema(query_ctx.current_catalog(), &query_ctx.current_schema())
         .await
     {
         Ok(true) => None,
-        Ok(false) => Some((
+        Ok(false) => Some(ErrorResponse::from_error_message(
             StatusCode::DatabaseNotFound,
             format!("Database not found: {}", query_ctx.get_db_string()),
         )),
-        Err(e) => Some((
-            StatusCode::Internal,
-            format!(
-                "Error checking database: {}, {}",
-                query_ctx.get_db_string(),
-                e.output_msg(),
-            ),
-        )),
+        Err(error) => Some(schema_check_error(&query_ctx.get_db_string(), error)),
     }
+}
+
+fn schema_check_error(db: &str, error: servers_api::error::Error) -> ErrorResponse {
+    // The source may contain backend addresses. Preserve its classification only.
+    ErrorResponse::from_error_with_message(error, format!("Error checking database: {db}"))
 }
 
 pub async fn index() -> axum::response::Html<String> {
@@ -1215,6 +1195,21 @@ pub(crate) mod tests {
     use super::*;
     use crate::http::authorize::tests::ScopedUserProvider;
     use crate::query_handler::sql::SqlQueryHandler;
+
+    #[test]
+    fn schema_check_preserves_retry_hint_without_backend_details() {
+        use common_error::ext::RetryHint;
+        use common_error::mock::MockError;
+        for hint in [RetryHint::Retryable, RetryHint::NonRetryable] {
+            let source = MockError::new(StatusCode::StorageUnavailable).with_retry_hint(hint);
+            let error =
+                servers_api::error::CheckDatabaseValiditySnafu.into_error(BoxedError::new(source));
+            let response = schema_check_error("public", error);
+            assert_eq!(response.code(), StatusCode::StorageUnavailable as u32);
+            assert_eq!(response.error(), "Error checking database: public");
+            assert_eq!(response.retry_hint(), hint);
+        }
+    }
 
     #[derive(Default)]
     pub(crate) struct TestSqlQueryHandler {
@@ -1418,6 +1413,10 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn test_sql_and_logical_ddl_decoupled_schema_admission() {
         use axum::http::{Request, StatusCode as HttpStatusCode};
+        use common_error::{
+            GREPTIME_DB_HEADER_ERROR_CODE, GREPTIME_DB_HEADER_ERROR_MSG,
+            GREPTIME_DB_HEADER_ERROR_RETRY_HINT,
+        };
         use tower::ServiceExt;
 
         struct AnalyticsOnlyProvider {
@@ -1465,7 +1464,7 @@ pub(crate) mod tests {
 
         struct CapturingSqlHandler {
             seen_schemas: Mutex<Vec<String>>,
-            public_exists: Result<bool>,
+            public_exists: Result<bool, &'static str>,
         }
 
         #[async_trait]
@@ -1515,13 +1514,8 @@ pub(crate) mod tests {
 
             async fn is_valid_schema(&self, _: &str, schema: &str) -> Result<bool> {
                 if schema == "public" {
-                    match &self.public_exists {
-                        Ok(exists) => Ok(*exists),
-                        Err(_) => crate::error::UnexpectedResultSnafu {
-                            reason: "catalog check failed",
-                        }
-                        .fail(),
-                    }
+                    self.public_exists
+                        .map_err(|reason| crate::error::UnexpectedResultSnafu { reason }.build())
                 } else {
                     Ok(true)
                 }
@@ -1656,23 +1650,40 @@ pub(crate) mod tests {
 
         let failing_catalog_handler = Arc::new(CapturingSqlHandler {
             seen_schemas: Mutex::new(Vec::new()),
-            public_exists: crate::error::UnexpectedResultSnafu {
-                reason: "catalog check failed",
-            }
-            .fail(),
+            public_exists: Err("catalog check failed at meta.example.invalid:3002"),
         });
-        let resp = build_app(None, failing_catalog_handler.clone())
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/v1/sql")
-                    .header("content-type", "application/x-www-form-urlencoded")
-                    .body(axum::body::Body::from("sql=SHOW+DATABASES"))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(HttpStatusCode::INTERNAL_SERVER_ERROR, resp.status());
+        for uri in ["/v1/sql", "/v1/sql?db=public"] {
+            let resp = build_app(None, failing_catalog_handler.clone())
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("content-type", "application/x-www-form-urlencoded")
+                        .body(axum::body::Body::from("sql=SHOW+DATABASES"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(HttpStatusCode::INTERNAL_SERVER_ERROR, resp.status());
+            let (parts, body) = resp.into_parts();
+            let headers = parts.headers;
+            let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["code"], StatusCode::Unexpected as u32);
+            assert_eq!(body["error"], "Error checking database: public");
+            assert_eq!(headers[GREPTIME_DB_HEADER_ERROR_CODE], "1002");
+            assert_eq!(
+                headers[GREPTIME_DB_HEADER_ERROR_RETRY_HINT],
+                "non_retryable"
+            );
+            assert_eq!(
+                headers[GREPTIME_DB_HEADER_ERROR_MSG],
+                format!(
+                    "error: Error checking database: public, execution_time_ms: {}",
+                    body["execution_time_ms"]
+                )
+            );
+        }
         assert!(
             failing_catalog_handler
                 .seen_schemas

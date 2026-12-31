@@ -1027,6 +1027,9 @@ impl HttpServer {
                     // and we have impl IntoResponse for Error. It will print out more detailed error messages
                     .layer(TraceLayer::new_for_http().on_failure(()))
                     .option_layer(cors_layer)
+                    .layer(middleware::from_fn(
+                        otlp::otlp_path_error_response_middleware,
+                    ))
                     .layer(timeout_layer)
                     .option_layer(body_limit_layer)
                     // memory limit layer - must be before body is consumed
@@ -1516,7 +1519,7 @@ impl HttpServer {
         memory_limiter: ServerMemoryLimiter,
     ) -> Router<S> {
         Router::new()
-            .route("/v1/metrics", routing::post(otlp::metrics))
+            .route("/v1/metrics", otlp::metrics_route())
             .route("/v1/traces", routing::post(otlp::traces))
             .route("/v1/logs", routing::post(otlp::logs))
             .layer(middleware::from_fn_with_state(
@@ -1532,6 +1535,7 @@ impl HttpServer {
                 set_http_write_batching,
             ))
             .route_layer(middleware::from_fn(authorize::bind_schema_scope))
+            .layer(middleware::from_fn(otlp::otlp_error_response_middleware))
             .with_state(OtlpState {
                 with_metric_engine,
                 handler: otlp_handler,

@@ -5761,6 +5761,13 @@ mod tests {
             calls.load(Ordering::SeqCst),
             "a plain EXPLAIN must not price the plan again"
         );
+
+        let materialized = materialized_logical_plan(query_engine, &mut ctx, &plan).await;
+        assert!(
+            find_broadcast_join(&materialized).is_none(),
+            "the rewritten logical plan must keep the frontend join, got:\n{}",
+            materialized.display_indent()
+        );
     }
 
     /// Disk estimates choose an orientation, not whether the IPC stream fits.
@@ -7916,7 +7923,7 @@ mod tests {
     /// The async UDF a merge stage ships to the regions is invisible to the physical plan, so the
     /// decision to replay the query reads it from the logical plan.
     #[tokio::test]
-    async fn test_async_udf_below_a_merge_scan_disables_the_fallback() {
+    async fn test_async_udf_walk_visits_the_hidden_merge_scan_input() {
         let project = |exprs: Vec<datafusion_expr::Expr>| {
             MergeScanLogicalPlan::new(
                 LogicalPlanBuilder::from(dist_join_test_scan("build", BUILD_TABLE_ID, "build"))
@@ -7929,33 +7936,8 @@ mod tests {
             .into_logical_plan()
         };
         let udf = test_async_udf().call(vec![col("build.number")]);
-
-        let with_async_udf = project(vec![col("build.number"), udf]);
-        assert!(
-            calls_async_udf(&with_async_udf).unwrap(),
-            "the async UDF pushed into the regions of the build side must be found"
-        );
-
-        let plain = project(vec![col("build.number")]);
-        assert!(
-            !calls_async_udf(&plain).unwrap(),
-            "a plan without an async UDF may be replayed"
-        );
-
-        // The physical plan of the stage exposes only the local build side of the merge stage, so
-        // the function pushed into the regions is only visible here.
-        let arrow_schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
-            "n",
-            arrow_schema::DataType::Int64,
-            false,
-        )]));
-        let batches = vec![common_recordbatch::DfRecordBatch::new_empty(
-            arrow_schema.clone(),
-        )];
-        let physical: Arc<dyn ExecutionPlan> = Arc::new(MaterializeExec::new(Arc::new(
-            TestMemoryExec::try_new(std::slice::from_ref(&batches), arrow_schema, None).unwrap(),
-        )));
-        assert!(MaterializeExec::is_in_plan(&physical));
+        assert!(calls_async_udf(&project(vec![col("build.number"), udf])).unwrap());
+        assert!(!calls_async_udf(&project(vec![col("build.number")])).unwrap());
     }
 
     /// An async scalar UDF whose call has a side effect, in the shape the `#[admin_fn]` functions

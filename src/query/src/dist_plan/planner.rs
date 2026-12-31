@@ -2827,10 +2827,21 @@ mod tests {
             .unwrap();
         assert_all_logical_regions(template_regions);
 
-        // The fragment the stage ships still prunes on its own, i.e. routing on the template
-        // rather than on the probe side would lose the pruning.
-        let (regions, _) = planner.get_regions(&table_name, &probe).await.unwrap();
-        assert_eq!(vec![RegionId::new(LOGICAL_TABLE_ID, 1)], regions);
+        let session = SessionStateBuilder::new()
+            .with_default_features()
+            .with_physical_optimizer_rules(vec![])
+            .build();
+        let physical = DefaultPhysicalPlanner::with_extension_planners(vec![Arc::new(planner)])
+            .create_physical_plan(&node.into_logical_plan(), &session)
+            .await
+            .unwrap();
+        let merge_scan = physical
+            .downcast_ref::<MergeScanExec>()
+            .expect("the broadcast stage plans to a MergeScanExec");
+        assert_eq!(
+            vec![RegionId::new(LOGICAL_TABLE_ID, 1)],
+            merge_scan.regions().to_vec()
+        );
     }
 
     /// The broadcast stage must route on the probe's original merge scan input even when

@@ -307,7 +307,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             senders: Vec::new(),
             request_sender: self.sender.clone(),
             listener: self.listener.clone(),
-            manifest_ctx: region.manifest_ctx.clone(),
+            region_ctx: region.region_ctx.clone(),
             sst_writer: MemtableSstWriter::new_flush(
                 region,
                 reason,
@@ -594,7 +594,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             self.handle_flush_failed(
                 region_id,
                 FlushFailed {
-                    origin: region.manifest_ctx.clone(),
+                    origin: region.region_ctx.clone(),
                     err,
                     senders: Vec::new(),
                 },
