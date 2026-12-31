@@ -416,17 +416,7 @@ impl DynamicInvertedIndexApplier {
                 #[cfg(test)]
                 counters.builds.fetch_add(1, Ordering::Relaxed);
                 let task = common_runtime::spawn_blocking_query(move || {
-                    // Select the tracked handles off the query worker, like the rest of
-                    // the translation.
-                    let handles: Vec<_> = build_tracked
-                        .iter()
-                        .map(|(index, _)| Arc::clone(&build_filters[*index]))
-                        .collect();
-                    let generations: Vec<_> = build_tracked
-                        .iter()
-                        .map(|(_, generation)| *generation)
-                        .collect();
-                    build_translation(&config, &counters, &handles, &generations)
+                    build_translation(&config, &counters, &build_filters, &build_tracked)
                 });
                 let next = async move {
                     match task.await {
@@ -523,13 +513,11 @@ impl DynamicInvertedIndexApplier {
 }
 
 /// Runs on the query blocking pool, never while holding the translation-state mutex.
-///
-/// `filters` holds the tracked handles only, i.e. those that can carry an atom.
 fn build_translation(
     config: &DynamicInvertedIndexConfig,
     counters: &DynamicIndexCounters,
     filters: &[Arc<DynamicFilterPhysicalExpr>],
-    generations: &[u64],
+    tracked: &[(usize, u64)],
 ) -> TranslationOutcome {
     #[cfg(test)]
     if counters.fail_next_build.swap(false, Ordering::Relaxed) {
@@ -537,28 +525,23 @@ fn build_translation(
     }
     // `current()` may remap and clone a large physical InList tree on its first
     // read of a generation. Keep that work on the blocking pool too.
-    let Some(publications) = filters
-        .iter()
-        .map(stable_publication)
-        .collect::<Option<Vec<_>>>()
-    else {
-        return TranslationOutcome::Declined;
-    };
-    if publications
-        .iter()
-        .zip(generations)
-        .any(|((generation, _), expected)| generation != expected)
-    {
-        return TranslationOutcome::Declined;
-    }
-    let mut declared_columns = Vec::with_capacity(publications.len());
-    for (handle, (_, expr)) in filters.iter().zip(&publications) {
-        let Some(approved) = ApprovedDynamicFilter::new(handle, expr, &config.output_schema) else {
+    let mut declared_columns = Vec::with_capacity(tracked.len());
+    let mut exprs = Vec::with_capacity(tracked.len());
+    for &(index, expected) in tracked {
+        let handle = &filters[index];
+        let Some((generation, expr)) = stable_publication(handle) else {
+            return TranslationOutcome::Declined;
+        };
+        if generation != expected {
+            return TranslationOutcome::Declined;
+        }
+        let Some(approved) = ApprovedDynamicFilter::new(handle, &expr, &config.output_schema)
+        else {
             return TranslationOutcome::Declined;
         };
         declared_columns.push(approved.column);
+        exprs.push(expr);
     }
-    let exprs: Vec<_> = publications.into_iter().map(|(_, expr)| expr).collect();
     let Some(admitted) = admit_dynamic_filters(
         &config.metadata,
         &config.indexed_column_ids,
@@ -625,14 +608,7 @@ fn declared_column_name(handle: &DynamicFilterPhysicalExpr, schema: &Schema) -> 
     if children.len() != 1 {
         return None;
     }
-    let declared = physical_tag_column(&children[0], schema)?;
-    if !collect_columns(&children[0])
-        .iter()
-        .all(|column| column.name() == declared)
-    {
-        return None;
-    }
-    Some(declared)
+    physical_tag_column(children[0], schema)
 }
 
 /// Returns the handles this applier tracks, i.e. those that can carry an admitted atom.

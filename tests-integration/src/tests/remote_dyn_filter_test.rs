@@ -274,6 +274,60 @@ async fn test_remote_dyn_filter_inverted_bounds_in_standalone() {
     assert_remote_dyn_filter_inverted_disabled_explain(&disabled_explain);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn test_remote_dyn_filter_dictionary_tag_in_standalone() {
+    let standalone =
+        GreptimeDbStandaloneBuilder::new("test_remote_dyn_filter_dictionary_tag_in_standalone")
+            .build()
+            .await;
+    let frontend = standalone.fe_instance().clone();
+    execute_sql(
+        &frontend,
+        "CREATE TABLE rdf_inv_probe(k STRING NOT NULL INVERTED INDEX,
+        ts TIMESTAMP TIME INDEX, PRIMARY KEY(k)) ENGINE=mito
+        WITH ('sst_format' = 'flat', 'index.inverted_index.segment_row_count' = '1')",
+    )
+    .await;
+    execute_sql(
+        &frontend,
+        "CREATE TABLE rdf_inv_build(k STRING NOT NULL,
+        plain_key STRING NOT NULL, ts TIMESTAMP TIME INDEX, PRIMARY KEY(k)) ENGINE=mito",
+    )
+    .await;
+    let rows = (0..20)
+        .map(|i| format!("('key{i:02}', {i})"))
+        .collect::<Vec<_>>()
+        .join(",");
+    execute_sql(
+        &frontend,
+        &format!("INSERT INTO rdf_inv_probe VALUES {rows}"),
+    )
+    .await;
+    execute_sql(&frontend, "ADMIN FLUSH_TABLE('rdf_inv_probe')").await;
+    execute_sql(
+        &frontend,
+        "INSERT INTO rdf_inv_build VALUES
+        ('key03', 'key03', 1), ('key12', 'key12', 2), ('key17', 'key17', 3)",
+    )
+    .await;
+    let enabled = local_query_session(&standalone, true).await;
+    let disabled = local_query_session(&standalone, false).await;
+    for key in ["k", "plain_key"] {
+        let sql = format!(
+            "SELECT p.k FROM rdf_inv_build b JOIN rdf_inv_probe p ON p.k = b.{key} ORDER BY p.k"
+        );
+        let expected =
+            "+-------+\n| k     |\n+-------+\n| key03 |\n| key12 |\n| key17 |\n+-------+";
+        assert_eq!(local_query_text(&disabled, &sql).await, expected);
+        assert_eq!(local_query_text(&enabled, &sql).await, expected);
+        let explain = local_query_text(&enabled, &format!("EXPLAIN ANALYZE VERBOSE {sql}")).await;
+        assert!(
+            seq_scan_dynamic_inverted_filtered_rows(&explain) > 0,
+            "{key}: {explain}"
+        );
+    }
+}
+
 async fn local_query_session(
     standalone: &GreptimeDbStandalone,
     enable_join_dynamic_filter_pushdown: bool,
