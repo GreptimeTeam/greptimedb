@@ -299,8 +299,8 @@ pub struct RegionSupervisor {
     /// Used to detect the failure of regions.
     failure_detector: RegionFailureDetector,
     /// The number of failover migrations submitted for each region in this leader term.
-    /// The next failover migration of the region times out after
-    /// `DEFAULT_REGION_MIGRATION_TIMEOUT * (count + 1)`.
+    /// A batch times out after `DEFAULT_REGION_MIGRATION_TIMEOUT * (count + 1)`, using the
+    /// largest count in the batch.
     failover_counts: HashMap<DetectingRegion, u32>,
     /// Receives [Event]s.
     receiver: Receiver<Event>,
