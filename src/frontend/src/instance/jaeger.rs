@@ -732,9 +732,11 @@ fn json2_tag_filters(
         .collect()
 }
 
-/// Parses an exact integer from decimal or scientific notation (such as `"200.0"`
-/// or `"2e2"`) without routing through `f64`, rejecting fractional values and
-/// values that cannot fit in 64-bit integer columns.
+/// Parses an exact integer from plain integer, decimal, or scientific notation
+/// (such as `"200.0"` or `"2e2"`) without routing through `f64`, rejecting
+/// fractional values and decimal/scientific forms wider than 20 digits.
+/// Narrowing to the target integer column width happens in
+/// `build_typed_column_expr`.
 fn parse_exact_integer_str(s: &str) -> Option<i128> {
     if let Ok(value) = s.parse::<i128>() {
         return Some(value);
@@ -1388,14 +1390,14 @@ mod tests {
     /// identifier text: a quote in it cannot be written by quoting, so it names that column.
     #[test]
     fn flatten_tag_filters_names_the_stored_attribute_column() {
-        let col_names = HashMap::from([(
+        let col_types = HashMap::from([(
             "span_attributes.a\"b".to_string(),
             ConcreteDataType::string_datatype(),
         )]);
 
         let tag = flatten_tag_filters(
             HashMap::from([("a\"b".to_string(), JsonValue::String("quote".to_string()))]),
-            &col_names,
+            &col_types,
         )
         .unwrap();
 
