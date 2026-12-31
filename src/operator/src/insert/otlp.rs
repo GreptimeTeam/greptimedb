@@ -421,7 +421,7 @@ impl Inserter {
             }
         }
         Ok(MetricInsertPreflight {
-            tables,
+            tables: insert::MetricTables::new(catalog, schema, tables),
             rejections,
             physical_tables,
         })

@@ -56,6 +56,8 @@ impl FlowNotifier {
         ))
     }
 
+    /// Attaches a table-flownode cache so [`Self::may_have_flow`] skips tables
+    /// with a warm empty entry instead of always returning `true`.
     pub fn with_cache(mut self, cache: TableFlownodeSetCacheRef) -> Self {
         self.cache = Some(cache);
         self

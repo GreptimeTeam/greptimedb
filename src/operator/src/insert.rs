@@ -250,8 +250,31 @@ impl PreparedMetricInserts {
     }
 }
 
-/// Catalog observations scoped to a single metric routing decision.
-pub type MetricTables = HashMap<String, Option<TableRef>>;
+/// Opaque catalog observations scoped to one catalog and schema for metric routing.
+pub struct MetricTables {
+    catalog: String,
+    schema: String,
+    tables: HashMap<String, Option<TableRef>>,
+}
+
+impl MetricTables {
+    pub(crate) fn new(
+        catalog: impl Into<String>,
+        schema: impl Into<String>,
+        tables: HashMap<String, Option<TableRef>>,
+    ) -> Self {
+        Self {
+            catalog: catalog.into(),
+            schema: schema.into(),
+            tables,
+        }
+    }
+
+    fn scoped_tables(&self, ctx: &QueryContextRef) -> Option<&HashMap<String, Option<TableRef>>> {
+        (self.catalog == ctx.current_catalog() && self.schema == ctx.current_schema())
+            .then_some(&self.tables)
+    }
+}
 
 fn metric_table_names<'a>(
     ctx: &QueryContextRef,
@@ -270,7 +293,10 @@ fn metric_table_names<'a>(
 }
 
 impl Inserter {
-    async fn lookup_metric_tables(&self, names: Vec<TableName>) -> Result<MetricTables> {
+    async fn lookup_metric_tables(
+        &self,
+        names: Vec<TableName>,
+    ) -> Result<HashMap<String, Option<TableRef>>> {
         if names.is_empty() {
             return Ok(HashMap::new());
         }
@@ -286,44 +312,16 @@ impl Inserter {
             .collect())
     }
 
-    fn metric_batching_disabled(&self, ctx: &QueryContextRef) -> Result<bool> {
+    fn is_metric_batching_disabled(&self, ctx: &QueryContextRef) -> Result<bool> {
         Ok(self.auto_create_disabled_reason(ctx)?.is_some()
             || ctx
                 .extension(TTL_KEY)
                 .is_some_and(|ttl| !is_retention_ttl(ttl)))
     }
 
-    /// Checks whether every destination supports logical bulk insertion.
-    pub async fn can_batch_metric_rows(
-        &self,
-        requests: &RowInsertRequests,
-        ctx: &QueryContextRef,
-        physical_table: &str,
-    ) -> Result<bool> {
-        if self.metric_batching_disabled(ctx)?
-            || !requests.inserts.iter().all(is_scalar_metric_request)
-        {
-            return Ok(false);
-        }
-        let tables = self
-            .lookup_metric_tables(metric_table_names(ctx, &requests.inserts))
-            .await?;
-        if tables.len() != requests.inserts.len() {
-            return Ok(false);
-        }
-        let mut ids = Vec::new();
-        for table in tables.values().flatten() {
-            let info = table.table_info();
-            if !can_batch_metric_table(&info, physical_table) {
-                return Ok(false);
-            }
-            ids.push(info.table_id());
-        }
-        Ok(!self.any_table_has_flow(ids).await)
-    }
-
     /// Returns bulk and direct inserts in input order. Prefetched observations
-    /// apply only to routing. The batcher resolves its own schema before DDL.
+    /// apply only to routing within the same catalog and schema. The batcher
+    /// resolves its own schema before DDL.
     pub async fn partition_batchable_metric_rows(
         &self,
         requests: RowInsertRequests,
@@ -331,9 +329,10 @@ impl Inserter {
         physical_table: &str,
         prefetched: Option<&MetricTables>,
     ) -> Result<(RowInsertRequests, RowInsertRequests)> {
-        if self.metric_batching_disabled(ctx)? {
+        if self.is_metric_batching_disabled(ctx)? {
             return Ok((RowInsertRequests::default(), requests));
         }
+        let prefetched = prefetched.and_then(|snapshot| snapshot.scoped_tables(ctx));
         let mut counts = HashMap::with_capacity(requests.inserts.len());
         for request in &requests.inserts {
             *counts.entry(request.table_name.as_str()).or_insert(0usize) += 1;
@@ -6740,9 +6739,24 @@ mod tests {
             .unwrap();
         assert_eq!(preflight.rejections[1], [None]);
         assert_eq!(preflight.rejections[3], [None]);
-        let mut partial = preflight.tables.clone();
-        partial.remove("new");
-        for snapshot in [None, Some(&preflight.tables), Some(&partial)] {
+        let mut partial_map = preflight.tables.tables.clone();
+        partial_map.remove("new");
+        let partial = MetricTables::new(
+            preflight.tables.catalog.clone(),
+            preflight.tables.schema.clone(),
+            partial_map,
+        );
+        let other_schema = MetricTables::new(
+            preflight.tables.catalog.clone(),
+            "other_schema",
+            preflight.tables.tables.clone(),
+        );
+        for (snapshot, expected_lookups) in [
+            (None, 6usize),
+            (Some(&preflight.tables), 0),
+            (Some(&partial), 1),
+            (Some(&other_schema), 6),
+        ] {
             counting.calls.lock().unwrap().clear();
             let (batched, direct) = inserter
                 .partition_batchable_metric_rows(requests.clone(), &ctx, "physical", snapshot)
@@ -6758,8 +6772,8 @@ mod tests {
             );
             let calls = counting.calls.lock().unwrap();
             assert!(!calls.contains_key("hist"));
-            if let Some(snapshot) = snapshot {
-                assert_eq!(calls.len(), usize::from(!snapshot.contains_key("new")));
+            assert_eq!(calls.len(), expected_lookups);
+            if expected_lookups == 1 {
                 assert!(calls.keys().all(|name| name == "new"));
             }
         }
@@ -6793,16 +6807,6 @@ mod tests {
                 assert!(batched.inserts.is_empty());
                 assert_eq!(direct, requests);
             }
-            let scalar = RowInsertRequests {
-                inserts: vec![requests.inserts[1].clone()],
-            };
-            assert_eq!(
-                inserter
-                    .can_batch_metric_rows(&scalar, &ctx, "physical")
-                    .await
-                    .unwrap(),
-                ttl == "7d"
-            );
         }
     }
 
@@ -6815,14 +6819,17 @@ mod tests {
         for (ttl, eligible) in [("7d", true), ("instant", false), ("not_a_ttl", false)] {
             let mut ctx = default_ctx().fork();
             ctx.set_extension(TTL_KEY, ttl);
-            assert_eq!(
-                inserter
-                    .can_batch_metric_rows(&requests, &Arc::new(ctx), "physical")
-                    .await
-                    .unwrap(),
-                eligible,
-                "{ttl}"
-            );
+            let (batched, direct) = inserter
+                .partition_batchable_metric_rows(requests.clone(), &Arc::new(ctx), "physical", None)
+                .await
+                .unwrap();
+            if eligible {
+                assert_eq!(batched, requests, "{ttl}");
+                assert!(direct.inserts.is_empty(), "{ttl}");
+            } else {
+                assert!(batched.inserts.is_empty(), "{ttl}");
+                assert_eq!(direct, requests, "{ttl}");
+            }
         }
     }
 
@@ -6884,14 +6891,17 @@ mod tests {
                 )
                 .await;
             }
-            assert_eq!(
-                inserter
-                    .can_batch_metric_rows(&requests, &Arc::new(ctx), "physical")
-                    .await
-                    .unwrap(),
-                case == "eligible",
-                "{case}"
-            );
+            let (batched, direct) = inserter
+                .partition_batchable_metric_rows(requests.clone(), &Arc::new(ctx), "physical", None)
+                .await
+                .unwrap();
+            if case == "eligible" {
+                assert_eq!(batched, requests, "{case}");
+                assert!(direct.inserts.is_empty(), "{case}");
+            } else {
+                assert!(batched.inserts.is_empty(), "{case}");
+                assert_eq!(direct, requests, "{case}");
+            }
         }
     }
 
