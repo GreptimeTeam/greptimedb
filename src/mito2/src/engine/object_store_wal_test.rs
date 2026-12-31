@@ -1086,6 +1086,35 @@ async fn test_node_lease_fences_wal_and_renews_without_region_grants() {
     engine.stop().await.unwrap();
 }
 
+/// A region that closed while its acknowledged rows were not durable yet opens again with them.
+#[tokio::test]
+async fn test_reopened_region_waits_for_acknowledged_rows() {
+    let mut env = TestEnv::with_prefix("reopen-waits-for-rows").await;
+    let (engine, log_store) = env
+        .create_engine_with_object_store_wal(MitoConfig::default(), &held_wal_config())
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let table_dir = create_region_with_rows(&engine, region_id, 0, 3).await;
+    close_region(&engine, region_id).await;
+
+    let open = RegionRequest::Open(open_request(table_dir));
+    let mut open = std::pin::pin!(engine.handle_request(region_id, open));
+    tokio::select! {
+        biased;
+        opened = &mut open => {
+            opened.unwrap();
+            let rows = count_rows(&engine, region_id).await;
+            panic!("the region opened with {rows} rows before they were durable");
+        }
+        waiting = tokio::time::timeout(Duration::from_secs(10), log_store.wait_for_durability_waits(1)) => {
+            waiting.unwrap().unwrap()
+        }
+    }
+    log_store.seal_open_batch().await.unwrap();
+    open.await.unwrap();
+    assert_eq!(3, count_rows(&engine, region_id).await);
+}
+
 #[tokio::test]
 async fn test_wait_region_durable() {
     let mut env = TestEnv::with_prefix("wait-region-durable").await;
@@ -2813,14 +2842,24 @@ async fn test_region_change_during_reload_drops_reloaded_instance(#[case] reopen
     wait_until(|| engine.is_region_catching_up(region_id)).await;
 
     close_region(&engine, region_id).await;
-    let reopened = if reopen {
+    let open = async {
+        if !reopen {
+            return None;
+        }
         let open = RegionRequest::Open(open_request(table_dir));
         engine.handle_request(region_id, open).await.unwrap();
         engine.get_region(region_id)
-    } else {
-        None
     };
-    log_store.seal_open_batch().await.unwrap();
+    // The reload and the open both wait for the rows to become durable.
+    let seal = async {
+        let waits = 1 + usize::from(reopen);
+        log_store.wait_for_durability_waits(waits).await.unwrap();
+        log_store.seal_open_batch().await.unwrap();
+    };
+    let (reopened, ()) =
+        tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(open, seal) })
+            .await
+            .unwrap();
     wait_until(|| !engine.is_region_catching_up(region_id)).await;
 
     let registered = engine.get_region(region_id);
