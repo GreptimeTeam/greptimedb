@@ -1006,7 +1006,22 @@ async fn wide_grouped_projection_serves_shuffled_partial_reads() {
         .chain(catalog.tags.iter().map(|tag| tag.name.as_ref()))
         .collect::<Vec<_>>();
     reads.clear();
-    let batches = wide_read(&reader, request(&complete)).await;
+    let metrics = crate::read::scan_util::PartitionMetrics::new(
+        metadata().region_id,
+        0,
+        "test",
+        std::time::Instant::now(),
+        true,
+        &Default::default(),
+    );
+    let mut req = request(&complete);
+    req.metrics = Some(metrics.clone());
+    let batches = wide_read(&reader, req).await;
+    let report: serde_json::Value = serde_json::from_str(&format!("{metrics:?}")).unwrap();
+    let counts = &report["metrics"]["narthex_metrics"]["counts"];
+    // Include the single-column tail, TSID and the absent catalog tag.
+    assert_eq!(counts["series_projection_columns"], complete.len());
+    assert_eq!(counts["series_block_projection"], 1);
     assert_eq!(check_wide_rows(&batches, &rows, &complete), [1, 2, 3, 4]);
     // The complete read fetches its tags group by group, not once per tag.
     let part = part_path(&handle, 0);

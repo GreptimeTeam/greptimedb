@@ -1559,6 +1559,7 @@ async fn load_block_projection(
             prefetch_projection(area, block, columns, &mut seeded, metrics).await?;
             for &column in columns {
                 if !seeded.contains_key(&column.name) {
+                    metrics.series_projection_columns += 1;
                     let value = load_column_chunk(area, column, block, metrics).await?;
                     seeded.insert(column.name.clone(), Arc::new(value));
                 }
