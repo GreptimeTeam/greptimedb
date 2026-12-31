@@ -239,15 +239,19 @@ pub(crate) async fn get_region_wal_options_for_drop(
     table_route_value: &TableRouteValue,
     physical_table_id: TableId,
 ) -> Result<RegionWalOptions> {
-    let region_wal_options =
-        get_region_wal_options(table_metadata_manager, table_route_value, physical_table_id)
-            .await?;
-    if region_wal_options.is_empty() {
+    let TableRouteValue::Physical(table_route) = table_route_value else {
+        return Ok(RegionWalOptions::new());
+    };
+    let datanode_table_values = table_metadata_manager
+        .datanode_table_manager()
+        .regions(physical_table_id, table_route)
+        .await?;
+    if datanode_table_values.is_empty() {
         table_metadata_manager
             .dropped_region_wal_options(physical_table_id, table_route_value)
             .await
     } else {
-        Ok(region_wal_options)
+        extract_region_wal_options(&datanode_table_values)
     }
 }
 

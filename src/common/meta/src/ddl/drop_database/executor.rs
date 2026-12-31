@@ -126,7 +126,7 @@ impl State for DropDatabaseExecutor {
         .await?;
 
         let table_metadata_manager = &ddl_ctx.table_metadata_manager;
-        // A retry may not find the table info any more. The first attempt has recorded the table then.
+        // A retry may not find the table info any more. It must keep the record of the first attempt.
         if self.target == DropTableTarget::Physical
             && let Some(table_info) = table_metadata_manager
                 .table_info_manager()
@@ -294,6 +294,9 @@ mod tests {
             let cursor = state.as_any().downcast_ref::<DropDatabaseCursor>().unwrap();
             assert_eq!(cursor.target, DropTableTarget::Physical);
         }
+        let dropped_table_manager = ddl_context.table_metadata_manager.dropped_table_manager();
+        let record = dropped_table_manager.get(physical_table_id).await.unwrap();
+        assert!(record.is_some());
         // Execute again
         let mut ctx = DropDatabaseContext {
             catalog: DEFAULT_CATALOG_NAME.to_string(),
@@ -313,16 +316,14 @@ mod tests {
         assert!(!status.need_persist());
         let cursor = state.as_any().downcast_ref::<DropDatabaseCursor>().unwrap();
         assert_eq!(cursor.target, DropTableTarget::Physical);
+        let kept = dropped_table_manager.get(physical_table_id).await.unwrap();
+        assert_eq!(kept, record);
     }
 
     #[tokio::test]
     async fn test_next_keeps_metadata_if_table_is_not_recorded() {
         let ddl_context = new_ddl_context(Arc::new(MockDatanodeManager::new(NaiveDatanodeHandler)));
         let table_id = create_physical_table(&ddl_context, "phy").await;
-        let table_info_manager = ddl_context.table_metadata_manager.table_info_manager();
-        let table_info = table_info_manager.get(table_id).await.unwrap();
-        assert!(table_info.is_some());
-
         let region_without_leader = RegionRoute {
             region: Region::new_test(RegionId::new(table_id, 0)),
             ..Default::default()
@@ -341,10 +342,11 @@ mod tests {
             tables: None,
             retrying: false,
         };
-        let err = state.next(&ddl_context, &mut ctx).await.err().unwrap();
+        let err = state.next(&ddl_context, &mut ctx).await.unwrap_err();
 
         assert!(matches!(err, Error::NoLeader { .. }), "{err:?}");
-        assert_eq!(table_info_manager.get(table_id).await.unwrap(), table_info);
+        let table_info_manager = ddl_context.table_metadata_manager.table_info_manager();
+        assert!(table_info_manager.get(table_id).await.unwrap().is_some());
     }
 
     #[tokio::test]

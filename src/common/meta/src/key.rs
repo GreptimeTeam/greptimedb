@@ -516,6 +516,16 @@ pub(crate) fn purging_key(table_id: TableId) -> Vec<u8> {
     format!("{PURGING_KEY_PREFIX}/{table_id}").into_bytes()
 }
 
+/// Returns the keys of everything but the metadata that a table may have in the tombstones.
+fn tombstone_marker_keys(table_id: TableId) -> Vec<Vec<u8>> {
+    vec![
+        dropped_at_key(table_id),
+        retention_expires_at_key(table_id),
+        drop_generation_key(table_id),
+        purging_key(table_id),
+    ]
+}
+
 impl<T: DeserializeOwned + Serialize> Deref for DeserializedValueWithBytes<T> {
     type Target = T;
 
@@ -1291,15 +1301,7 @@ impl TableMetadataManager {
         let table_metadata_keys =
             self.table_metadata_keys(table_id, table_name, table_route_value, region_wal_options)?;
         self.tombstone_manager
-            .delete_with_markers(
-                table_metadata_keys,
-                vec![
-                    dropped_at_key(table_id),
-                    retention_expires_at_key(table_id),
-                    drop_generation_key(table_id),
-                    purging_key(table_id),
-                ],
-            )
+            .delete_with_markers(table_metadata_keys, tombstone_marker_keys(table_id))
             .await
             .map(|_| ())
     }

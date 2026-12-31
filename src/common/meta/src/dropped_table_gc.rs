@@ -219,7 +219,7 @@ mod tests {
     use crate::key::schema_name::SchemaNameKey;
     use crate::key::table_route::TableRouteValue;
     use crate::key::tombstone::TombstoneManager;
-    use crate::key::{MetadataKey, MetadataValue, TableMetadataManager};
+    use crate::key::{MetadataKey, MetadataValue, TableMetadataManager, dropped_at_key};
     use crate::kv_backend::KvBackend;
     use crate::kv_backend::memory::MemoryKvBackend;
     use crate::lock_key::{CatalogLock, SchemaLock, TableLock};
@@ -640,6 +640,27 @@ mod tests {
             assert!(env.datanodes.stored().is_empty());
             assert_eq!(env.metadata().await, [""; 0]);
         }
+    }
+
+    /// A restore that failed halfway left the marker of the earlier drop.
+    #[tokio::test]
+    async fn test_clean_up_partly_restored_table() {
+        let env = TestEnv::new().await;
+        env.create_table(MITO_ENGINE).await;
+        TombstoneManager::new(env.kv_backend.clone())
+            .create_with_marker(
+                vec![DatanodeTableKey::new(1, TABLE_ID).to_bytes()],
+                dropped_at_key(TABLE_ID),
+                b"1".to_vec(),
+            )
+            .await
+            .unwrap();
+
+        env.drop_database().await;
+        env.clean_up().await;
+
+        assert!(env.datanodes.stored().is_empty());
+        assert_eq!(env.metadata().await, [""; 0]);
     }
 
     /// The engine doesn't support the cleanup, so it would fail in every round.
