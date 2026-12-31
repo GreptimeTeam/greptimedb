@@ -508,6 +508,8 @@ pub(crate) trait FileCacheLedger: std::fmt::Debug + Send + Sync {
 pub(crate) struct FileCache {
     /// Inner cache state shared with background worker.
     inner: Arc<FileCacheInner>,
+    /// Held across the startup scan so a clear cannot drain a partial index.
+    recovery: Arc<tokio::sync::Mutex<()>>,
     /// Channel for background download tasks. None if background worker is disabled.
     download_task_tx: Option<Sender<DownloadTask>>,
 }
@@ -516,6 +518,7 @@ pub(crate) type FileCacheRef = Arc<FileCache>;
 
 impl FileCache {
     pub(crate) async fn invalidate_all(&self, data: bool, index: bool) {
+        let _guard = self.recovery.lock().await;
         if data {
             self.inner.parquet_index.invalidate_all().await;
         }
@@ -625,6 +628,7 @@ impl FileCache {
 
         FileCache {
             inner,
+            recovery: Arc::default(),
             download_task_tx,
         }
     }
@@ -705,6 +709,7 @@ impl FileCache {
                 ledger: Some(ledger),
                 data_only: true,
             }),
+            recovery: Arc::default(),
             download_task_tx: None,
         }
     }
@@ -941,11 +946,14 @@ impl FileCache {
         // Capture the cutoff before serving writes. Leave room for filesystems
         // that round modification timestamps down (FAT has two-second resolution).
         let modified_before = (!sync).then(|| SystemTime::now() - Duration::from_secs(2));
+        // Reserve the scan before spawning it, even if the task has yet to run.
+        let recovery = self.recovery.clone().lock_owned().await;
         let moved_self = self.clone();
         let handle = tokio::spawn(async move {
             if let Err(err) = moved_self.inner.recover(modified_before).await {
                 error!(err; "Failed to recover file cache.")
             }
+            drop(recovery);
 
             // Spawns background task to process region load cache tasks after recovery.
             // So it won't block the recovery when `sync` is true.
@@ -1680,6 +1688,39 @@ mod tests {
             recovered.recover(true, None).await;
             assert_eq!(recovered.stats().0.entries, 0);
         }
+    }
+
+    #[tokio::test]
+    async fn test_clear_cache_waits_for_file_recovery() {
+        let dir = create_temp_dir("");
+        let faults = crate::test_util::DeltaFaults::default();
+        let store = new_fs_store(dir.path().to_str().unwrap()).layer(faults.layer());
+        let capacity = ReadableSize::mb(10);
+        let cache = FileCache::new(store.clone(), capacity, None, None, false);
+        let key = IndexKey::new(RegionId::new(1, 1), FileId::random(), FileType::Parquet);
+        let path = cache.cache_file_path(key);
+        store.write(&path, "old").await.unwrap();
+        // Async recovery ignores files written close to startup.
+        std::fs::File::options()
+            .write(true)
+            .open(dir.path().join(&path))
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(60))
+            .unwrap();
+
+        faults.list_gate.arm();
+        cache.recover(false, None).await;
+        faults.list_gate.wait_entered().await;
+        let mut clear = std::pin::pin!(cache.invalidate_all(true, false));
+        assert!(futures::poll!(&mut clear).is_pending());
+        faults.list_gate.release();
+        tokio::time::timeout(Duration::from_secs(5), clear)
+            .await
+            .unwrap();
+        assert!(!store.exists(&path).await.unwrap());
+        let reopened = FileCache::new(store, capacity, None, None, false);
+        reopened.recover(true, None).await;
+        assert_eq!(reopened.stats().0.entries, 0);
     }
 
     #[tokio::test]
