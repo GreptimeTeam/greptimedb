@@ -127,6 +127,13 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("Invalid cache request: {}", reason))]
+    InvalidCacheRequest {
+        reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Failed to initialize meta client"))]
     MetaClientInit {
         #[snafu(implicit)]
@@ -464,6 +471,7 @@ impl ErrorExt for Error {
             InvalidQueryContext { .. }
             | MissingNodeId { .. }
             | MissingRequiredField { .. }
+            | InvalidCacheRequest { .. }
             | RegionEngineNotFound { .. }
             | GcConfigMismatch { .. }
             | ParseAddr { .. }
