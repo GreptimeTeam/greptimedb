@@ -5995,6 +5995,45 @@ async fn a_ready_batch_is_returned_before_later_input_is_read() {
     assert!(total > 1, "the fixture has to outlast the first answer");
 }
 
+#[test]
+fn absent_tags_share_a_null_array_but_empty_strings_are_present() {
+    let chunk = EvaluatedChunk::try_new(
+        Series {
+            metric: metric(&[(ZONE, "")], None),
+            time: TimeAxis::from_grid_spans(grid(), vec![GridSpan::new(0, 2)]).unwrap(),
+            fields: SeriesFields::one(Samples::from_float(Float64Array::from(vec![1.0, 2.0]))),
+        },
+        true,
+    )
+    .unwrap();
+    let tags = [HOST.to_string(), ZONE.to_string(), NAME.to_string()];
+    let schema = Arc::new(Schema::new(
+        tags.iter()
+            .map(|t| Field::new(t, DataType::Utf8, true))
+            .collect::<Vec<_>>(),
+    ));
+    let batch = series_to_record_batch(
+        &[
+            OutputColumn::Tag(0),
+            OutputColumn::Tag(1),
+            OutputColumn::Tag(2),
+        ],
+        &tags,
+        &schema,
+        &chunk,
+    )
+    .unwrap();
+    assert!(Arc::ptr_eq(batch.column(0), batch.column(2)));
+    assert_eq!(batch.column(0).null_count(), 2);
+    let zone = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    assert_eq!(zone.null_count(), 0);
+    assert_eq!(zone.value(0), "");
+}
+
 /// A chunk whose rows form several runs is converted row by row from the rows it carries.
 ///
 /// A sparse result is one chunk holding two runs with a hole between them
