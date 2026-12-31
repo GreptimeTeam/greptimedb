@@ -87,6 +87,9 @@ or scanning must use the same snapshot for that operation.
 (`sst/parquet.rs`) → merges (`read/`) and dedups by sequence → projected,
 filtered `RecordBatch` stream.
 
+Explicit scanbench selections use `MitoEngine::scanner_for_benchmark`. Forced
+unordered scans bypass deduplication. Query callers use `handle_query`.
+
 Internal series merges use the query runtime pool forwarded through
 `QueryScanContext`; reader and output-batch accounting uses the separate scan
 memory tracker. Direct scanner callers default to an unbounded operator pool.

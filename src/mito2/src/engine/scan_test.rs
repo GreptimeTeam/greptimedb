@@ -2656,6 +2656,50 @@ async fn test_max_concurrent_scan_files_with_format(flat_format: bool, estimated
 }
 
 #[tokio::test]
+async fn test_scanbench_forces_scanner_independently_of_append_mode() {
+    use crate::read::scan_region::BenchmarkScanner;
+
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    for append_mode in [false, true] {
+        let region_id = RegionId::new(1, u32::from(append_mode));
+        let create = CreateRequestBuilder::new()
+            .insert_option("append_mode", &append_mode.to_string())
+            .build();
+        let rows = Rows {
+            schema: test_util::rows_schema(&create),
+            rows: test_util::build_rows_for_key("a", 0, 2, 0),
+        };
+        engine
+            .handle_request(region_id, RegionRequest::Create(create))
+            .await
+            .unwrap();
+        test_util::put_rows(&engine, region_id, rows).await;
+        for (kind, expected) in [
+            (BenchmarkScanner::Seq, "SeqScan"),
+            (BenchmarkScanner::Unordered, "UnorderedScan"),
+            (BenchmarkScanner::Series, "SeriesScan"),
+        ] {
+            let scanner = engine
+                .scanner_for_benchmark(region_id, ScanRequest::default(), kind)
+                .await
+                .unwrap();
+            assert_eq!(scanner.name(), expected);
+        }
+        let request = ScanRequest {
+            series_row_selector: Some(TimeSeriesRowSelector::LastRow { after_merge: true }),
+            ..Default::default()
+        };
+        assert!(
+            engine
+                .scanner_for_benchmark(region_id, request, BenchmarkScanner::Unordered)
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
 async fn test_scan_tree_render() -> Result<(), Box<dyn std::error::Error>> {
     let mut env = TestEnv::new().await;
     let engine = env.create_engine(MitoConfig::default()).await;
@@ -7853,76 +7897,73 @@ async fn test_seq_scan_reads_files_with_disjoint_keys_in_parallel() {
 }
 
 #[tokio::test]
-async fn test_time_windowed_seq_scan_keeps_files_with_disjoint_keys_together() {
-    let mut env = TestEnv::with_prefix("test_time_windowed_disjoint_keys").await;
+async fn test_seq_scan_requires_sort_for_interleaved_timestamps() {
+    use datafusion::execution::TaskContext;
+    use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
+    use datafusion::physical_optimizer::utils::{add_sort_above_with_check, is_sort};
+    use datafusion::physical_plan::tree_node::PlanContext;
+
+    let mut env = TestEnv::with_prefix("test_seq_scan_interleaved_timestamps").await;
     let engine = env.create_engine(MitoConfig::default()).await;
     let region_id = RegionId::new(1, 1);
     let request = CreateRequestBuilder::new().build();
-    let column_schemas = test_util::rows_schema(&request);
+    // Key order within one range puts the later timestamp first.
+    let rows = Rows {
+        schema: test_util::rows_schema(&request),
+        rows: [
+            test_util::build_rows_for_key("a", 2, 3, 0),
+            test_util::build_rows_for_key("b", 1, 2, 0),
+        ]
+        .concat(),
+    };
     engine
         .handle_request(region_id, RegionRequest::Create(request))
         .await
         .unwrap();
-    // All rows share one timestamp. The second file holds more rows than the first.
-    for keys in [&["a"][..], &["b", "c"][..]] {
-        let rows = Rows {
-            schema: column_schemas.clone(),
-            rows: keys
-                .iter()
-                .flat_map(|key| test_util::build_rows_for_key(key, 0, 1, 0))
-                .collect(),
-        };
-        test_util::put_rows(&engine, region_id, rows).await;
-        test_util::flush_region(&engine, region_id, None).await;
-    }
+    test_util::put_rows(&engine, region_id, rows).await;
 
-    let request = ScanRequest {
-        distribution: Some(TimeSeriesDistribution::TimeWindowed),
-        ..Default::default()
-    };
-    let Scanner::Seq(mut scanner) = engine.scanner(region_id, request).await.unwrap() else {
-        panic!("Scanner should be seq scan");
-    };
-    // Assign the ranges to one partition with the largest first, as partition assignment
-    // orders them by rows.
-    let mut ranges: Vec<_> = scanner
-        .properties()
-        .partitions
-        .iter()
-        .flatten()
-        .copied()
-        .collect();
-    ranges.sort_by_key(|range| std::cmp::Reverse(range.num_rows));
-    scanner
-        .prepare(
-            PrepareRequest::default()
-                .with_ranges(vec![ranges])
-                .with_target_partitions(1),
-        )
-        .unwrap();
-    let batches = scanner
-        .scan_partition(
-            &store_api::region_engine::QueryScanContext::default(),
-            &ExecutionPlanMetricsSet::default(),
-            0,
+    let plan_for = async |distribution, ordering: LexOrdering| {
+        let request = ScanRequest {
+            distribution,
+            ..Default::default()
+        };
+        let scanner = engine
+            .handle_query(region_id, request.clone())
+            .await
+            .unwrap();
+        let scan = RegionScanExec::new(scanner, request, None).unwrap();
+        add_sort_above_with_check(
+            PlanContext::<()>::new_default(Arc::new(scan)),
+            ordering.into(),
+            None,
         )
         .unwrap()
-        .try_collect::<Vec<_>>()
+        .plan
+    };
+
+    let key = PhysicalSortExpr::new_default(Arc::new(Column::new("tag_0", 0)));
+    let ts = PhysicalSortExpr::new_default(Arc::new(Column::new("ts", 2)));
+    let key_first = LexOrdering::new([key, ts.clone()]).unwrap();
+    let series = plan_for(Some(TimeSeriesDistribution::PerSeries), key_first).await;
+    assert!(!is_sort(&series));
+
+    let plan = plan_for(None, LexOrdering::new([ts]).unwrap()).await;
+    assert!(is_sort(&plan));
+    let batches = datafusion::physical_plan::collect(plan, Arc::new(TaskContext::default()))
         .await
         .unwrap();
-    let mut keys = Vec::new();
-    for batch in batches {
-        let tags = batch.column_by_name("tag_0").unwrap();
-        for row in 0..batch.num_rows() {
-            keys.push(
-                datatypes::arrow_array::string_array_value_at_index(tags, row)
-                    .unwrap()
-                    .to_string(),
-            );
-        }
-    }
-    // Rows come out in `(ts, primary key)` order without sorting them.
-    assert_eq!(vec!["a", "b", "c"], keys);
+    let timestamps: Vec<_> = batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(2)
+                .as_primitive::<TimestampMillisecondType>()
+                .values()
+                .iter()
+                .copied()
+        })
+        .collect();
+    assert_eq!(timestamps, [1000, 2000]);
 }
 
 #[tokio::test]

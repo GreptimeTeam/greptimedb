@@ -190,7 +190,7 @@ use crate::metrics::{
     HANDLE_REQUEST_ELAPSED, SCAN_MEMORY_EXHAUSTED_TOTAL, SCAN_MEMORY_USAGE_BYTES,
     SCAN_REQUESTS_REJECTED_TOTAL,
 };
-use crate::read::scan_region::{ScanRegion, Scanner, exact_sequence_range};
+use crate::read::scan_region::{BenchmarkScanner, ScanRegion, Scanner, exact_sequence_range};
 use crate::read::stream::ScanBatchStream;
 use crate::region::catchup::{CatchupPreparation, TakeoverPrepared, takeover_source};
 use crate::region::opener::{PartitionExprFetcherRef, sanitize_open_request_options};
@@ -711,6 +711,19 @@ impl MitoEngine {
             state,
             query_start,
         })
+    }
+
+    /// Builds a specific scanner for scanbench. Forced unordered scans bypass
+    /// deduplication, so callers must not use this path for query results.
+    pub async fn scanner_for_benchmark(
+        &self,
+        region_id: RegionId,
+        request: ScanRequest,
+        scanner: BenchmarkScanner,
+    ) -> Result<RegionScannerRef> {
+        self.scan_region(region_id, request)?
+            .benchmark_scanner(scanner)
+            .await
     }
 
     /// Returns a scanner to scan for `request`.
