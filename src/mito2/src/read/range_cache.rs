@@ -1645,6 +1645,8 @@ mod tests {
 
         let env = SchedulerEnv::new().await;
         let (context, ranges) = new_file_scan(&env, 0, ScanReadPolicy::Default).await;
+        use crate::read::seq_scan::read_ahead_across_ranges;
+        assert!(!read_ahead_across_ranges(&context));
         let predicates = context.input.predicate_group();
         // A selective predicate on the value column. It cannot prune the file at the
         // manifest and keeps the second row group, so both ranges reach their cache
@@ -1653,29 +1655,35 @@ mod tests {
         let selective = physical_binary(
             physical_col("field_0", schema.as_ref()).unwrap(),
             Operator::GtEq,
-            physical_lit(2u64),
+            physical_lit(102u64),
             schema.as_ref(),
         )
         .unwrap();
         let filter = Arc::new(DynamicFilterPhysicalExpr::new(vec![], selective));
         assert!(predicates.add_dyn_filters(vec![filter.clone()]));
+        assert!(read_ahead_across_ranges(&context));
         let generation = range_cache_generation(&context);
         let cold = scan_file_ranges(&context, &ranges).await;
         assert_eq!(0, cold.cache_hits);
         // Both ranges miss in `read_only` and read the SSTs without publishing.
         assert_eq!(2, cold.cache_misses);
+        assert_eq!(2, cold.rows);
         assert_eq!(1, cold.builder_misses);
         assert_eq!(generation, range_cache_generation(&context));
 
-        predicates.clear_dyn_filters();
+        let retired = context.clone();
+        let mut context = context;
+        StreamContext::reset_execution(&mut context);
+        // A detached task reaching admission after reset must bypass even a cold cache.
+        let late = scan_file_ranges(&retired, &ranges).await;
+        assert_eq!((0, 0), (late.cache_hits, late.cache_misses));
         assert_eq!(4, scan_file_ranges(&context, &ranges).await.rows);
         for range in &ranges {
             let key = build_range_cache_key(&context, range, None).unwrap();
             wait_cached(&context.input.cache_strategy, &key).await;
         }
-        // The static execution closed dynamic installs when it admitted its cache
-        // keys; clearing reopens them for the next execution.
-        predicates.clear_dyn_filters();
+        StreamContext::reset_execution(&mut context);
+        let predicates = context.input.predicate_group();
         filter.update(physical_lit(true)).unwrap();
         assert!(predicates.add_dyn_filters(vec![filter]));
         let warm = scan_file_ranges(&context, &ranges).await;

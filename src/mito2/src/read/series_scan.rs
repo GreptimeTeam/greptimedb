@@ -157,13 +157,7 @@ impl SeriesScan {
         } else {
             SeriesScanMode::Legacy
         };
-        if mode == SeriesScanMode::Legacy
-            && input.cache_strategy.has_range_result_cache()
-            && input.scan_fingerprint().is_some()
-            && !input.memtables.is_empty()
-        {
-            input.predicate.preserve_memtable_predicate();
-        }
+        StreamContext::prepare_cached_execution(&mut input);
         let mut properties = input.scanner_properties();
         let stream_ctx = Arc::new(StreamContext::seq_scan_ctx(input));
         properties.partitions = vec![stream_ctx.partition_ranges()];
@@ -1050,18 +1044,7 @@ impl RegionScanner for SeriesScan {
         self.properties.clear_dyn_filters_mask();
         self.prepared = Arc::new(prepared::Preparation::default());
         self.clear_preflight_cache();
-        let input = &self.stream_ctx.input;
-        if self.mode == SeriesScanMode::Legacy
-            && crate::read::range_cache::may_cache_range_results(&self.stream_ctx)
-        {
-            self.stream_ctx = Arc::new(StreamContext::with_ranges(
-                input.next_series_execution(),
-                self.stream_ctx.ranges.clone(),
-                self.stream_ctx.query_start,
-            ));
-        } else {
-            input.predicate.clear_dyn_filters();
-        }
+        StreamContext::reset_execution(&mut self.stream_ctx);
         let num_workers = common_stat::get_total_cpu_cores().max(1);
         self.pruner = Arc::new(Pruner::new(self.stream_ctx.clone(), num_workers));
         self.legacy_receivers.lock().unwrap().clear();

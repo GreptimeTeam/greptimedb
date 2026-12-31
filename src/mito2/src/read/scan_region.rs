@@ -1637,10 +1637,10 @@ impl ScanInput {
         }
     }
 
-    pub(crate) fn next_series_execution(&self) -> Self {
+    fn next_cached_execution(&self) -> Self {
         debug_assert!(self.scan_fingerprint().is_some());
         let mut next = self.copy_with_sources(self.files.clone(), self.memtables.clone());
-        next.predicate = self.predicate.retire_series_execution();
+        next.predicate = self.predicate.retire_cached_execution();
         next.metadata_aggr_stats = self.metadata_aggr_stats.clone();
         next.term_count = self.term_count;
         next
@@ -2912,6 +2912,32 @@ pub(crate) fn residual_properties(
 }
 
 impl StreamContext {
+    /// Memtable ranges retain their original predicate. Isolate the SST handles
+    /// before a cache loader can outlive this scanner through another reader.
+    pub(crate) fn prepare_cached_execution(input: &mut ScanInput) {
+        if input.cache_strategy.has_range_result_cache()
+            && input.scan_fingerprint().is_some()
+            && !input.memtables.is_empty()
+            && !input.requires_narthex_preparation()
+        {
+            input.predicate.preserve_memtable_predicate();
+        }
+    }
+
+    pub(crate) fn reset_execution(ctx: &mut Arc<Self>) {
+        if crate::read::range_cache::may_cache_range_results(ctx)
+            && !ctx.input.requires_narthex_preparation()
+        {
+            *ctx = Arc::new(Self::with_ranges(
+                ctx.input.next_cached_execution(),
+                ctx.ranges.clone(),
+                ctx.query_start,
+            ));
+        } else {
+            ctx.input.predicate.clear_dyn_filters();
+        }
+    }
+
     /// See [RegionScanner::time_range_fingerprints].
     ///
     /// A memtable read yields no rows outside the time range of the scan range that holds
@@ -3548,7 +3574,7 @@ impl PredicateGroup {
 
     /// Keeps the original all-predicate live for captured memtable ranges while
     /// giving SST pruning an independent predicate handle with the same filters.
-    pub(crate) fn preserve_memtable_predicate(&mut self) {
+    fn preserve_memtable_predicate(&mut self) {
         let memtable_predicate = self.predicate_all.clone();
         let dyn_filters = memtable_predicate.dyn_filters();
         self.predicate_all = Predicate::with_dyn_filters(
@@ -3606,9 +3632,9 @@ impl PredicateGroup {
         RangeCacheMode::Shared
     }
 
-    /// Detached series tasks must never publish a pruned result after reset, nor
-    /// observe filters installed on the next execution while filling a static key.
-    fn retire_series_execution(&self) -> Self {
+    /// Detached series tasks and other readers of a shared scan must not publish
+    /// a pruned result after reset, nor observe the next execution’s filters.
+    fn retire_cached_execution(&self) -> Self {
         let mut state = self.dynamic_install_state.lock().unwrap();
         *state = DynamicInstallState::Retired;
         self.clear_dyn_filter_handles();
@@ -3624,7 +3650,7 @@ impl PredicateGroup {
         }
     }
 
-    /// Reset a sequential or unordered execution after its streams have been dropped.
+    /// Reset an execution that cannot have a shared range loader.
     pub(crate) fn clear_dyn_filters(&self) {
         let mut state = self.dynamic_install_state.lock().unwrap();
         self.clear_dyn_filter_handles();
@@ -4493,7 +4519,7 @@ mod tests {
             old.range_cache_mode(),
             super::RangeCacheMode::ReadOnly
         ));
-        let next = old.retire_series_execution();
+        let next = old.retire_cached_execution();
         assert!(matches!(
             old.range_cache_mode(),
             super::RangeCacheMode::Bypass
@@ -4504,7 +4530,7 @@ mod tests {
             super::RangeCacheMode::Shared
         ));
         assert!(!next.add_dyn_filters(vec![filter.clone()]));
-        let third = next.retire_series_execution();
+        let third = next.retire_cached_execution();
         assert!(third.add_dyn_filters(vec![filter]));
         assert_eq!(1, memtable.dyn_filters().len());
         assert!(next.predicate_all.dyn_filters().is_empty());
