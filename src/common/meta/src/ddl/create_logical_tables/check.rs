@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use snafu::ensure;
+use store_api::metric_engine_consts::is_metric_engine_internal_column;
 
 use crate::ddl::create_logical_tables::CreateLogicalTablesProcedure;
 use crate::error::{CreateLogicalTablesInvalidArgumentsSnafu, Result, TableAlreadyExistsSnafu};
@@ -56,6 +57,17 @@ impl CreateLogicalTablesProcedure {
                     }
                 );
                 continue;
+            }
+            for column in task.table_info.meta.schema.column_schemas() {
+                ensure!(
+                    !is_metric_engine_internal_column(&column.name),
+                    CreateLogicalTablesInvalidArgumentsSnafu {
+                        err_msg: format!(
+                            "Logical table cannot declare internal column {}",
+                            column.name
+                        )
+                    }
+                );
             }
         }
 

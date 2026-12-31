@@ -32,8 +32,10 @@ use common_time::util::current_time_millis;
 use common_wal::config::object_store::{AckMode, FIXED_DIRECTORY_GENERATION, ObjectStoreWalConfig};
 use common_wal::options::{ObjectStoreWalOptions, WAL_OPTIONS_KEY, WalOptions};
 use datatypes::value::Value;
-use futures::TryStreamExt;
+use futures::future::BoxFuture;
+use futures::{FutureExt, TryStreamExt};
 use log_store::ObjectStoreLogStore;
+use log_store::noop::log_store::NoopLogStore;
 use object_store::ObjectStore;
 use object_store::layers::mock::{self, BytesRange, MockLayerBuilder, RpRead, oio};
 use object_store::services::Memory;
@@ -53,7 +55,7 @@ use store_api::region_request::{
     StagingPartitionDirective,
 };
 use store_api::storage::{FileId, RegionId, ScanRequest};
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::{Notify, Semaphore, oneshot};
 
 use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
@@ -63,6 +65,7 @@ use crate::engine::open_test::new_dummy_fetcher;
 use crate::engine::region_hook::{RegionHook, RegionHookRef};
 use crate::error::Error;
 use crate::manifest::action::{RegionEdit, RegionMetaAction, RegionMetaActionList};
+use crate::manifest::manager::ManifestTarget;
 use crate::manifest::storage::{checkpoint_file, delta_file, gen_path, manifest_dir};
 use crate::region::MitoRegionRef;
 use crate::request::{BackgroundNotify, RegionEditRequest, WorkerRequest};
@@ -75,6 +78,8 @@ use crate::test_util::{
 use crate::time_provider::StdTimeProvider;
 use crate::time_provider::mock::MockTimeProvider;
 use crate::wal::EntryId;
+use crate::wal::entry_distributor::WalSource;
+use crate::wal::raw_entry_reader::{EntryStream, RawEntryReader, RegionEntryStream};
 use crate::worker::CHECK_REGION_INTERVAL;
 
 pub(crate) fn wal_config() -> ObjectStoreWalConfig {
@@ -438,39 +443,191 @@ async fn test_open_region_replays_only_its_own_entries() {
     assert_eq!(3, count_rows(&engine, region_a).await);
 }
 
+/// Counts the reads of several regions.
+struct RegionsReader(Arc<dyn RawEntryReader>, Arc<AtomicUsize>);
+
+impl RawEntryReader for RegionsReader {
+    fn read(&self, provider: &Provider, id: EntryId) -> Result<EntryStream<'static>, Error> {
+        self.0.read(provider, id)
+    }
+
+    fn read_regions(
+        &self,
+        regions: Vec<(RegionId, Provider, EntryId)>,
+    ) -> BoxFuture<'_, Result<RegionEntryStream<'static>, Error>> {
+        self.1.fetch_add(1, Ordering::Relaxed);
+        self.0.read_regions(regions)
+    }
+}
+
+/// Opens regions in one batch, first while the last object with entries of region 2 is missing.
+/// Region 3 has entries after that object.
+#[rstest]
 #[tokio::test]
-async fn test_batch_open_regions_with_object_store_wal() {
+async fn test_batch_open_regions_with_object_store_wal(#[values(1, 4)] parallelism: usize) {
     let mut env = TestEnv::with_prefix("object-store-wal-batch-open").await;
-    let (engine, _) = new_engine(&mut env).await;
+    let wal = ObjectStore::new(Memory::default()).unwrap();
+    let log_store =
+        ObjectStoreLogStore::try_new(wal.clone(), &wal_config(), 0, FIXED_DIRECTORY_GENERATION)
+            .await
+            .unwrap();
+    let engine = env
+        .create_engine_with_log_store(MitoConfig::default(), log_store)
+        .await;
 
     let mut regions = Vec::new();
-    for i in 1..=3 {
+    for i in [1, 3, 2] {
         let region_id = RegionId::new(1, i);
         let num_rows = i as usize + 1;
         let table_dir = create_region_with_rows(&engine, region_id, 0, num_rows).await;
-        close_region(&engine, region_id).await;
         regions.push((region_id, table_dir, num_rows));
     }
+    let broken = RegionId::new(1, 2);
+    let schema = rows_schema(&CreateRequestBuilder::new().build());
+    put_range(&engine, broken, &schema, 3, 5).await;
+    regions[2].2 = 5;
+    let objects = wal
+        .list_with("cluster-a/wal/")
+        .recursive(true)
+        .await
+        .unwrap();
+    let lost = objects.iter().map(|object| object.path()).max().unwrap();
+    let content = wal.read(lost).await.unwrap();
+    wal.delete(lost).await.unwrap();
+    put_range(&engine, regions[1].0, &schema, 4, 6).await;
+    regions[1].2 = 6;
 
+    let reads = Arc::new(AtomicUsize::new(0));
+    let reader = RegionsReader(engine.inner.wal_raw_entry_reader().unwrap(), reads.clone());
+    *engine.inner.wal_raw_entry_reader.write().unwrap() = Some(Arc::new(reader));
     let requests = regions
         .iter()
         .map(|(region_id, table_dir, _)| (*region_id, open_request(table_dir.clone())))
-        .collect();
-    let responses = engine
-        .handle_batch_open_requests(4, requests)
-        .await
-        .unwrap();
-    assert_eq!(regions.len(), responses.len());
-    for (_, response) in responses {
-        response.unwrap();
+        .collect::<Vec<_>>();
+    for is_lost in [true, false] {
+        for (region_id, _, _) in &regions {
+            close_region(&engine, *region_id).await;
+        }
+        let responses = engine.handle_batch_open_requests(parallelism, requests.clone());
+        let responses = tokio::time::timeout(Duration::from_secs(60), responses)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(regions.len(), responses.len());
+        for (region_id, response) in responses {
+            let is_open = !is_lost || region_id != broken;
+            assert_eq!(is_open, response.is_ok(), "{region_id}: {response:?}");
+            assert_eq!(is_open, engine.is_region_exists(region_id));
+        }
+        for (region_id, _, num_rows) in &regions {
+            if !is_lost || *region_id != broken {
+                let provider = object_store_provider(*region_id);
+                assert_eq!(provider, engine.get_region(*region_id).unwrap().provider);
+                assert_eq!(*num_rows, count_rows(&engine, *region_id).await);
+            }
+        }
+        wal.write(lost, content.clone()).await.unwrap();
     }
 
-    for (region_id, _, num_rows) in regions {
-        assert_eq!(
-            object_store_provider(region_id),
-            engine.get_region(region_id).unwrap().provider
-        );
-        assert_eq!(num_rows, count_rows(&engine, region_id).await);
+    // Each batch took one read, and a region on its own takes none.
+    close_region(&engine, broken).await;
+    let alone = engine.handle_batch_open_requests(parallelism, requests[2..].to_vec());
+    alone.await.unwrap().remove(0).1.unwrap();
+    assert_eq!(5, count_rows(&engine, broken).await);
+    assert_eq!(2, reads.load(Ordering::Relaxed));
+}
+
+/// Holds a read of a manifest file until it gets a permit, then fails it.
+struct HeldManifestReader(Arc<Semaphore>);
+
+impl oio::StreamRead for HeldManifestReader {
+    async fn open(&self, range: BytesRange) -> mock::Result<(RpRead, Box<dyn oio::ReadStreamDyn>)> {
+        let _permit = self.0.acquire().await.unwrap();
+        FailedManifestReader.open(range).await
+    }
+}
+
+/// With one permit, the second region of a batch is not submitted before the first asks for its
+/// entries or fails.
+#[tokio::test]
+async fn test_batch_open_holds_regions_back_without_a_permit() {
+    let held = Arc::new(Mutex::new(None));
+    let release = Arc::new(Semaphore::new(0));
+    let (held_dir, gate) = (held.clone(), release.clone());
+    let layer = MockLayerBuilder::default()
+        .reader_factory(Arc::new(move |path, _args, inner| {
+            match held_dir.lock().unwrap().as_deref() {
+                Some(dir) if path.contains("/manifest/") && path.contains(dir) => {
+                    Box::new(oio::StreamReader::new(HeldManifestReader(gate.clone())))
+                }
+                _ => inner,
+            }
+        }))
+        .build()
+        .unwrap();
+    let mut env = TestEnv::with_prefix("object-store-wal-open-permits")
+        .await
+        .with_mock_layer(layer);
+    let (engine, _) = new_engine(&mut env).await;
+    let mut requests = Vec::new();
+    for region_id in [RegionId::new(1, 1), RegionId::new(1, 2)] {
+        let table_dir = create_region_with_rows(&engine, region_id, 0, 3).await;
+        close_region(&engine, region_id).await;
+        requests.push((region_id, open_request(table_dir)));
+    }
+    let (first, request) = &requests[0];
+    let dir = region_dir_from_table_dir(&request.table_dir, *first, PathType::Bare);
+    *held.lock().unwrap() = Some(dir);
+    let batch = engine.inner.open_regions_together(
+        WalSource::PerRegion,
+        requests.clone(),
+        Arc::new(Semaphore::new(1)),
+    );
+    let mut batch = Box::pin(batch);
+    assert!(batch.as_mut().now_or_never().is_none());
+
+    // Had the batch submitted the second region, this open would wait for the first one too.
+    let wait = Duration::from_secs(10);
+    let (second, request) = requests[1].clone();
+    let alone = engine.handle_request(second, RegionRequest::Open(request));
+    tokio::time::timeout(wait, alone).await.unwrap().unwrap();
+    assert_eq!(3, count_rows(&engine, second).await);
+
+    release.add_permits(1);
+    let mut responses = tokio::time::timeout(wait, batch).await.unwrap().unwrap();
+    assert_eq!(
+        (second, 0),
+        responses.pop().map(|(id, r)| (id, r.unwrap())).unwrap()
+    );
+    let (region_id, response) = responses.pop().unwrap();
+    assert_eq!(*first, region_id);
+    response.unwrap_err();
+    assert!(!engine.is_region_exists(region_id));
+}
+
+/// Regions with object store WAL options open in one batch on a log store without entries.
+#[tokio::test]
+async fn test_batch_open_regions_with_noop_wal() {
+    let mut env = TestEnv::with_prefix("noop-wal-batch-open").await;
+    let engine = env
+        .create_engine_with_log_store(MitoConfig::default(), Arc::new(NoopLogStore))
+        .await;
+    let mut requests = Vec::new();
+    for region_id in [RegionId::new(1, 1), RegionId::new(1, 2)] {
+        requests.push((
+            region_id,
+            open_request(create_region(&engine, region_id).await.0),
+        ));
+        close_region(&engine, region_id).await;
+    }
+    let responses = engine.handle_batch_open_requests(1, requests.clone());
+    let responses = tokio::time::timeout(Duration::from_secs(60), responses).await;
+    let responses = responses.unwrap().unwrap();
+    assert_eq!(requests.len(), responses.len());
+    for ((expected, _), (region_id, response)) in requests.iter().zip(responses) {
+        assert_eq!(*expected, region_id);
+        response.unwrap();
+        assert!(engine.is_region_exists(region_id));
     }
 }
 
@@ -685,7 +842,7 @@ async fn test_stale_commit_on_deleted_delta_name_conflicts(
     }
 
     let (manifest, checkpoint) = {
-        let mut manager = region.manifest_ctx.manifest_manager.write().await;
+        let mut manager = region.region_ctx.manifest_lock_for_test().write().await;
         manager.wait_for_pending_checkpoint().await;
         (
             manager.manifest(),
@@ -758,17 +915,17 @@ async fn test_stale_commit_on_deleted_delta_name_conflicts(
         // The catchup's commit starts no checkpoint, and cleanup keeps the deltas above the
         // previous checkpoint, so the checkpoint of the second no-op commit deletes the blocked
         // version's name.
-        let mut manager = held.manifest_ctx.manifest_manager.write().await;
+        let mut manager = held.region_ctx.manifest_lock_for_test().write().await;
         for _ in 0..2 {
             manager
-                .update_with_verification(nop_action(), false, true, || false)
+                .update_with_verification(nop_action(), ManifestTarget::Committed, true, || false)
                 .await
                 .unwrap();
             manager.wait_for_pending_checkpoint().await;
         }
     }
     assert!(!store.exists(&delta).await.unwrap());
-    let held_manifest = held.manifest_ctx.manifest().await;
+    let held_manifest = held.region_ctx.manifest().await;
     // The old leader's rows 0..9 and the new holder's rows 9..12.
     let expected_rows = sorted_lines(
         "\
@@ -796,7 +953,7 @@ async fn test_stale_commit_on_deleted_delta_name_conflicts(
     assert!(entry_ids.contains(&last_entry_id), "{entry_ids:?}");
 
     if awaiting_leader_lease {
-        assert!(region.manifest_ctx.awaits_leader_lease());
+        assert!(region.state_control().awaits_leader_lease());
         // A lease that ends the wait during the write does not lift the check.
         old_leader
             .set_region_role_with_lease(
@@ -807,7 +964,7 @@ async fn test_stale_commit_on_deleted_delta_name_conflicts(
                 None,
             )
             .unwrap();
-        assert!(!region.manifest_ctx.awaits_leader_lease());
+        assert!(!region.state_control().awaits_leader_lease());
     } else {
         old_leader.freeze_lease_clock(deadline);
     }
@@ -818,7 +975,7 @@ async fn test_stale_commit_on_deleted_delta_name_conflicts(
     // The conflict fenced the old leader, which reloads the region from the shared WAL.
     wait_until(|| is_replaced(&old_leader, &region)).await;
 
-    let manager = region.manifest_ctx.manifest_manager.read().await;
+    let manager = region.region_ctx.manifest_lock_for_test().read().await;
     assert_eq!(blocked_version - 1, manager.last_version());
     assert!(Arc::ptr_eq(&manifest, &manager.manifest()));
     assert_eq!(checkpoint, manager.checkpointer().last_checkpoint_version());
@@ -836,7 +993,7 @@ async fn test_stale_commit_on_deleted_delta_name_conflicts(
     // show only that the new holder is unaffected; the conflict above shows the guard.
     reopen_region(&new_holder, region_id, table_dir, false, wal_options()).await;
     let reopened = new_holder.get_region(region_id).unwrap();
-    assert_eq!(*held_manifest, *reopened.manifest_ctx.manifest().await);
+    assert_eq!(*held_manifest, *reopened.region_ctx.manifest().await);
     let rows = scan_rows(&new_holder, region_id).await;
     assert_eq!(expected_rows, sorted_lines(&rows));
 }
@@ -870,7 +1027,7 @@ async fn test_commit_crossing_deadline_applies_without_checkpoint() {
     flush.await.unwrap().unwrap();
 
     let region = engine.get_region(region_id).unwrap();
-    let manager = region.manifest_ctx.manifest_manager.read().await;
+    let manager = region.region_ctx.manifest_lock_for_test().read().await;
     assert_eq!(1, manager.last_version());
     assert_eq!(1, region.version().ssts.levels()[0].files.len());
     assert_eq!(0, manager.checkpointer().last_checkpoint_version());
@@ -929,6 +1086,62 @@ async fn test_node_lease_fences_wal_and_renews_without_region_grants() {
     engine.stop().await.unwrap();
 }
 
+#[tokio::test]
+async fn test_wait_region_durable() {
+    let mut env = TestEnv::with_prefix("wait-region-durable").await;
+    let (engine, log_store) = env
+        .create_engine_with_object_store_wal(MitoConfig::default(), &held_wal_config())
+        .await;
+    let region_id = RegionId::new(1, 1);
+    create_region_with_rows(&engine, region_id, 0, 3).await;
+
+    let mut wait = std::pin::pin!(engine.wait_region_durable(region_id));
+    tokio::select! {
+        biased;
+        _ = &mut wait => panic!("the write is not durable yet"),
+        waiting = tokio::time::timeout(Duration::from_secs(10), log_store.wait_for_durability_waits(1)) => {
+            waiting.unwrap().unwrap()
+        }
+    }
+    // The wait outlives the region.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        close_region(&engine, region_id).await;
+        log_store.seal_open_batch().await.unwrap();
+        wait.await.unwrap();
+    })
+    .await
+    .unwrap();
+
+    // A stopped engine no longer holds the log store.
+    log_store.stop().await.unwrap();
+    engine.stop().await.unwrap();
+    assert_eq!(1, Arc::strong_count(&log_store));
+}
+
+#[tokio::test]
+async fn test_wait_region_durable_returns_at_once() {
+    let mut env = TestEnv::with_prefix("no-wait-region-durable").await;
+    let (object_store_engine, _log_store) = new_engine(&mut env).await;
+    let region_id = RegionId::new(1, 1);
+    create_region_with_rows(&object_store_engine, region_id, 0, 3).await;
+
+    let mut env = TestEnv::with_prefix("no-wait-region-durable-raft-engine").await;
+    let raft_engine = env.create_engine(MitoConfig::default()).await;
+    let request = CreateRequestBuilder::new().build();
+    let schema = rows_schema(&request);
+    raft_engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    let rows = build_rows(0, 3);
+    put_rows(&raft_engine, region_id, Rows { schema, rows }).await;
+
+    for engine in [object_store_engine, raft_engine] {
+        let wait = engine.wait_region_durable(region_id);
+        wait.now_or_never().unwrap().unwrap();
+    }
+}
+
 /// A region without a WAL provider hands nothing over: the object store WAL, which has no region
 /// for it, is not called, and the given entry id is the bound.
 #[tokio::test]
@@ -943,7 +1156,7 @@ async fn test_handoff_of_a_region_without_a_wal_provider_does_nothing() {
     log_store.stop().await.unwrap();
 }
 
-async fn new_log_store() -> Arc<ObjectStoreLogStore> {
+pub(crate) async fn new_log_store() -> Arc<ObjectStoreLogStore> {
     ObjectStoreLogStore::try_new(
         ObjectStore::new(Memory::default()).unwrap(),
         &wal_config(),
@@ -1020,8 +1233,8 @@ pub(crate) fn is_replaced(engine: &MitoEngine, old: &MitoRegionRef) -> bool {
 
 pub(crate) async fn next_manifest_version(region: &MitoRegionRef) -> u64 {
     region
-        .manifest_ctx
-        .manifest_manager
+        .region_ctx
+        .manifest_lock_for_test()
         .read()
         .await
         .last_version()
@@ -1044,7 +1257,7 @@ fn enter_staging_request() -> RegionRequest {
 async fn stage_file_edit(engine: &MitoEngine, region: &MitoRegionRef) {
     let region_id = region.region_id;
     let file = region
-        .manifest_ctx
+        .region_ctx
         .manifest()
         .await
         .files
@@ -1057,7 +1270,7 @@ async fn stage_file_edit(engine: &MitoEngine, region: &MitoRegionRef) {
         .await
         .unwrap();
     let partition_expr = region
-        .manifest_ctx
+        .state_control()
         .staging_partition_info()
         .unwrap()
         .partition_expr()
@@ -1085,12 +1298,8 @@ async fn stage_file_edit(engine: &MitoEngine, region: &MitoRegionRef) {
 }
 
 /// Fences the region as a version conflict does, without notifying its worker.
-async fn fence(region: &MitoRegionRef) {
-    let mut manager = region.manifest_ctx.manifest_manager.write().await;
-    region
-        .manifest_ctx
-        .fence_for_reload(&mut manager, region.region_id)
-        .await;
+pub(crate) async fn fence(region: &MitoRegionRef) {
+    region.region_ctx.fence_for_reload().await;
 }
 
 /// Notifies the region's worker as a commit outside the worker that fenced it does.
@@ -1174,7 +1383,7 @@ async fn test_commit_after_deadline_sends_nothing(
     );
     assert!(!store.exists(&delta).await.unwrap());
     assert_eq!(ssts, count_ssts(&store, &region_dir).await);
-    assert!(!region.manifest_ctx.is_reload_pending());
+    assert!(!region.state_control().is_reload_pending());
     assert!(region.is_writable());
 }
 
@@ -1198,10 +1407,10 @@ async fn test_staging_save_after_deadline_sends_nothing() {
         "{error:?}"
     );
     assert_eq!(version, next_manifest_version(&region).await);
-    let manager = region.manifest_ctx.manifest_manager.read().await;
+    let manager = region.region_ctx.manifest_lock_for_test().read().await;
     assert!(manager.staged_actions().is_none());
     drop(manager);
-    assert!(!region.manifest_ctx.is_reload_pending());
+    assert!(!region.state_control().is_reload_pending());
     assert!(region.is_writable());
 }
 
@@ -1234,9 +1443,9 @@ async fn test_end_of_staging_after_deadline_sends_nothing() {
     );
     assert!(!store.exists(&delta).await.unwrap());
     assert!(region.is_follower());
-    assert!(!region.manifest_ctx.is_reload_pending());
+    assert!(!region.state_control().is_reload_pending());
     // The staged edit leaves with staging.
-    assert!(region.manifest_ctx.staging_manifest().await.is_none());
+    assert!(region.region_ctx.staged_manifest().await.is_none());
 }
 
 #[tokio::test]
@@ -1261,7 +1470,7 @@ async fn test_lease_on_fenced_region_only_extends_deadline() {
     let (engine, _log_store, _, _, deadline) = create_leased_region(&mut env, region_id).await;
     let region = engine.get_region(region_id).unwrap();
     fence(&region).await;
-    let fenced_deadline = region.manifest_ctx.leader_deadline.get();
+    let fenced_deadline = region.state_control().leader_deadline();
 
     let later = deadline + Duration::from_secs(10);
     let promoted = engine
@@ -1269,7 +1478,7 @@ async fn test_lease_on_fenced_region_only_extends_deadline() {
         .unwrap();
 
     assert!(!promoted);
-    assert!(region.manifest_ctx.leader_deadline.get() > fenced_deadline);
+    assert!(region.state_control().leader_deadline() > fenced_deadline);
     assert!(region.is_follower());
 }
 
@@ -1467,7 +1676,7 @@ async fn test_catchup_commits_the_next_version_before_it_promotes() {
     let version = next_manifest_version(&region).await;
     let files = region.version().ssts.levels()[0].files.len();
     let last_checkpoint_version = || async {
-        let mut manager = region.manifest_ctx.manifest_manager.write().await;
+        let mut manager = region.region_ctx.manifest_lock_for_test().write().await;
         manager.wait_for_pending_checkpoint().await;
         manager.checkpointer().last_checkpoint_version()
     };
@@ -1509,18 +1718,18 @@ async fn test_catchup_commit_conflict_keeps_the_region_a_follower() {
     publish_delta(&store, &region_dir, version, encode_delta(other).await).await;
 
     let error = region
-        .manifest_ctx
+        .region_ctx
         .commit_catchup(|| false)
         .await
         .err()
         .unwrap();
     assert!(error.retry_hint().is_retryable(), "{error:?}");
     assert!(region.is_follower());
-    assert!(!region.manifest_ctx.is_reload_pending());
+    assert!(!region.state_control().is_reload_pending());
     assert!(
         !region
-            .manifest_ctx
-            .manifest_manager
+            .region_ctx
+            .manifest_lock_for_test()
             .read()
             .await
             .is_stopped()
@@ -1560,7 +1769,7 @@ async fn test_catchup_commit_covered_by_a_checkpoint_conflicts() {
     store.write(&checkpoint, Vec::<u8>::new()).await.unwrap();
 
     let error = region
-        .manifest_ctx
+        .region_ctx
         .commit_catchup(|| false)
         .await
         .err()
@@ -1585,10 +1794,10 @@ async fn test_catchup_commit_of_a_stopping_region_commits_nothing() {
         .unwrap();
     let region = engine.get_region(region_id).unwrap();
     let version = next_manifest_version(&region).await;
-    region.manifest_ctx.mark_stopped_for_test();
+    region.region_ctx.mark_stopped_for_test();
 
     let error = region
-        .manifest_ctx
+        .region_ctx
         .commit_catchup(|| false)
         .await
         .err()
@@ -1836,13 +2045,19 @@ async fn test_conflict_reloads_region() {
 
     let old = flush_into_conflict(&engine, &env, &table_dir, region_id).await;
 
-    assert!(old.manifest_ctx.manifest_manager.read().await.is_stopped());
-    assert!(old.manifest_ctx.is_reload_pending());
+    assert!(
+        old.region_ctx
+            .manifest_lock_for_test()
+            .read()
+            .await
+            .is_stopped()
+    );
+    assert!(old.state_control().is_reload_pending());
     assert!(old.is_follower());
     wait_until(|| is_replaced(&engine, &old)).await;
     let region = engine.get_region(region_id).unwrap();
     assert!(region.is_follower());
-    assert!(!region.manifest_ctx.is_reload_pending());
+    assert!(!region.state_control().is_reload_pending());
     assert_eq!(
         old.version_control.current().last_sequence,
         region.version_control.current().last_sequence
@@ -1900,7 +2115,7 @@ async fn test_conflicting_backfill_asks_for_reload() {
 
     crate::worker::persist_backfilled_metadata_and_notify_if_fenced(&sender, &region).await;
 
-    assert!(region.manifest_ctx.is_reload_pending());
+    assert!(region.state_control().is_reload_pending());
     let request = receiver.try_recv().unwrap().request;
     assert!(matches!(
         request,
@@ -1909,6 +2124,92 @@ async fn test_conflicting_backfill_asks_for_reload() {
             notify: BackgroundNotify::RegionFenced,
         } if notified == region_id
     ));
+}
+
+/// A fenced instance replies to queued requests even when its reload waits
+/// indefinitely. Close still checks whether the caller requires a flush.
+#[rstest]
+#[case::drop(RegionRequest::Drop(RegionDropRequest {
+    fast_path: false,
+    force: false,
+    partial_drop: false,
+}), StatusCode::RegionBusy)]
+#[case::close(RegionRequest::Close(RegionCloseRequest { flush_on_close: true }), StatusCode::RegionNotReady)]
+#[case::flush(
+    RegionRequest::Flush(RegionFlushRequest::default()),
+    StatusCode::RegionNotFound
+)]
+#[tokio::test]
+async fn test_fenced_region_replies_before_reload(
+    #[case] request: RegionRequest,
+    #[case] expected: StatusCode,
+) {
+    use super::edit_region_test::{test_region_edit, wait_until_region_is_in_editing};
+
+    let mut env = TestEnv::with_prefix("fenced-region-requests").await;
+    let (engine, log_store) = env
+        .create_engine_with_object_store_wal(
+            MitoConfig {
+                num_workers: 1,
+                ..Default::default()
+            },
+            &held_wal_config(),
+        )
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let (table_dir, schema, _) = create_leased_region_on(&engine, region_id).await;
+    put_range(&engine, region_id, &schema, 0, 3).await;
+    let region = engine.get_region(region_id).unwrap();
+    let region_dir = region_dir_from_table_dir(&table_dir, region_id, PathType::Bare);
+    publish_delta(
+        &env.get_object_store().unwrap(),
+        &region_dir,
+        next_manifest_version(&region).await,
+        encode_delta(nop_action()).await,
+    )
+    .await;
+
+    let guard = region.region_ctx.manifest_lock_for_test().write().await;
+    let edit = {
+        let engine = engine.clone();
+        tokio::spawn(async move {
+            engine
+                .edit_region(region_id, test_region_edit(region_id, FileId::random()))
+                .await
+        })
+    };
+    wait_until_region_is_in_editing(&region).await;
+    let (request, mut reply) =
+        WorkerRequest::try_from_region_request(region_id, request, None).unwrap();
+    engine
+        .inner
+        .workers
+        .submit_to_worker(region_id, request)
+        .await
+        .unwrap();
+    // A close of an absent region on the same worker acknowledges receipt.
+    close_region(&engine, RegionId::new(1, 2)).await;
+    assert!(matches!(
+        reply.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    drop(guard);
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        edit.await.unwrap().unwrap_err();
+        log_store.wait_for_durability_waits(1).await.unwrap();
+        assert!(region.state_control().is_reload_pending());
+        let error = reply.await.unwrap().unwrap_err();
+        assert_eq!(expected, error.status_code(), "{error:?}");
+        assert!(engine.is_region_exists(region_id));
+        close_region(&engine, region_id).await;
+        assert!(!engine.is_region_exists(region_id));
+    })
+    .await
+    .unwrap();
+    log_store.seal_open_batch().await.unwrap();
+    wait_until(|| !engine.is_region_catching_up(region_id)).await;
+    assert!(!engine.is_region_exists(region_id));
 }
 
 /// A manifest sync and a follower's skip-WAL change are refused while the reload runs, which
@@ -1933,7 +2234,7 @@ async fn test_reload_waits_for_held_upload() {
         .unwrap()
         .unwrap();
     assert!(!is_replaced(&engine, &old));
-    let version = old.manifest_ctx.manifest_version().await;
+    let version = old.region_ctx.manifest_version().await;
     let sync_error = sync_within_timeout(&engine, region_id, version)
         .await
         .unwrap_err();
@@ -1983,8 +2284,8 @@ async fn test_reload_waits_for_running_checkpoint() {
     blocker.wait_until_blocked().await;
     let old = engine.get_region(region_id).unwrap();
     let wait_started = old
-        .manifest_ctx
-        .manifest_manager
+        .region_ctx
+        .manifest_lock_for_test()
         .read()
         .await
         .checkpointer()
@@ -1999,7 +2300,7 @@ async fn test_reload_waits_for_running_checkpoint() {
     // while the reload waits.
     let manager = tokio::time::timeout(
         Duration::from_secs(10),
-        old.manifest_ctx.manifest_manager.write(),
+        old.region_ctx.manifest_lock_for_test().write(),
     )
     .await
     .expect("the reload holds the manifest lock while it waits");
@@ -2140,7 +2441,7 @@ async fn test_catchup_commit_fires_the_hook_after_unlocking(#[case] close: bool)
     // The hook runs without the manifest lock, before the promotion.
     let manager = tokio::time::timeout(
         Duration::from_secs(10),
-        region.manifest_ctx.manifest_manager.read(),
+        region.region_ctx.manifest_lock_for_test().read(),
     )
     .await
     .unwrap();
@@ -2178,7 +2479,7 @@ async fn test_catchup_commit_fires_the_hook_after_unlocking(#[case] close: bool)
         let worker = engine.inner.workers.worker(region_id);
         assert!(worker.catchup_regions().is_region_exists(region_id));
         let reopened = engine.get_region(region_id).unwrap();
-        let current = reopened.manifest_ctx.manifest_version().await;
+        let current = reopened.region_ctx.manifest_version().await;
         sync_within_timeout(&engine, region_id, current)
             .await
             .unwrap();
@@ -2255,7 +2556,7 @@ async fn test_catchup_abandoned_after_its_commit_still_promotes(#[case] handover
     hook.release.notify_one();
 
     wait_until(|| {
-        !region.manifest_ctx.is_catching_up() && !engine.is_region_catching_up(region_id)
+        !region.state_control().is_catching_up() && !engine.is_region_catching_up(region_id)
     })
     .await;
     assert!(Arc::ptr_eq(&region, &engine.get_region(region_id).unwrap()));
@@ -2301,13 +2602,13 @@ async fn test_catchup_again_fires_the_hook_without_manifest_locks() {
     // While the hook runs, a writer of the old instance and a reader of the registered one get
     // their locks.
     drop(
-        tokio::time::timeout(wait, old.manifest_ctx.manifest_manager.write())
+        tokio::time::timeout(wait, old.region_ctx.manifest_lock_for_test().write())
             .await
             .unwrap(),
     );
     let registered = engine.get_region(region_id).unwrap();
     drop(
-        tokio::time::timeout(wait, registered.manifest_ctx.manifest_manager.read())
+        tokio::time::timeout(wait, registered.region_ctx.manifest_lock_for_test().read())
             .await
             .unwrap(),
     );
@@ -2331,7 +2632,7 @@ async fn test_catchup_again_fires_the_hook_without_manifest_locks() {
 
 fn edit_files(files_to_add: Vec<FileMeta>, files_to_remove: Vec<FileMeta>) -> RegionEdit {
     RegionEdit {
-        files_to_add,
+        files_to_add: files_to_add.into_iter().map(Into::into).collect(),
         files_to_remove,
         ..Default::default()
     }
@@ -2348,7 +2649,7 @@ async fn test_edit_conflict_reloads_region() {
     put_range(&engine, region_id, &schema, 3, 6).await;
     let old = engine.get_region(region_id).unwrap();
     let flushed = old
-        .manifest_ctx
+        .region_ctx
         .manifest()
         .await
         .files
@@ -2400,7 +2701,7 @@ async fn test_reload_ignores_edit_of_replaced_instance() {
     flush_region(&engine, region_id, None).await;
     let old = engine.get_region(region_id).unwrap();
     let flushed = old
-        .manifest_ctx
+        .region_ctx
         .manifest()
         .await
         .files
@@ -2445,7 +2746,7 @@ async fn test_reload_ignores_edit_of_replaced_instance() {
     fence(&old).await;
     notify_fenced(&engine, region_id).await;
     wait_until(|| is_replaced(&engine, &old)).await;
-    // The swap rejects it as a close does, not as an edit sent to a Follower.
+    // The fenced instance rejects the queued edit with the same error as a close.
     let error = queued.await.unwrap().unwrap_err();
     assert_eq!(StatusCode::RegionNotFound, error.status_code());
 
@@ -2578,7 +2879,7 @@ async fn test_failed_reload_waits_for_backstop() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(reads, delta_reads.load(Ordering::Relaxed));
     assert!(!is_replaced(&engine, &old));
-    assert!(old.manifest_ctx.is_reload_pending());
+    assert!(old.state_control().is_reload_pending());
 
     publish_delta(&store, &region_dir, 1, encode_delta(nop_action()).await).await;
     let interval = CHECK_REGION_INTERVAL.as_millis() as i64;

@@ -22,13 +22,13 @@ mod timestamp;
 use std::borrow::Borrow;
 use std::sync::Arc;
 
-use datafusion::error::Result as DfResult;
-use datafusion::logical_expr::{Expr, Literal, Operator, utils};
-use datafusion::physical_plan::PhysicalExpr;
+use datafusion_common::Result as DfResult;
 use datafusion_common::arrow::array::{ArrayRef, Datum, Scalar};
 use datafusion_common::arrow::buffer::BooleanBuffer;
 use datafusion_common::cast::{as_boolean_array, as_null_array};
 use datafusion_common::{DataFusionError, ScalarValue, internal_err};
+use datafusion_expr::{Expr, Literal, Operator, utils};
+use datafusion_physical_plan::PhysicalExpr;
 use datatypes::arrow::array::{Array, BooleanArray, BooleanBufferBuilder, RecordBatch};
 use datatypes::arrow::compute::filter_record_batch;
 use datatypes::arrow::datatypes::DataType;
@@ -210,17 +210,23 @@ impl SimpleFilterEvaluator {
         Value::try_from(ScalarValue::try_from_array(literal.get().0, 0).ok()?).ok()
     }
 
-    /// Returns equality-OR literals, or None for other predicates or unsupported values.
+    /// Returns the literals of an equality `OR` chain or a standalone `IN` list, and none for a
+    /// mixed disjunction or any other predicate.
     pub fn literal_list_values(&self) -> Option<Vec<Value>> {
-        let SimplePredicate::OrEqChain { literals } = &self.predicate else {
-            return None;
-        };
-        literals
-            .iter()
-            .map(|literal| {
-                Value::try_from(ScalarValue::try_from_array(literal.get().0, 0).ok()?).ok()
-            })
-            .collect()
+        match &self.predicate {
+            SimplePredicate::OrEqChain { literals } => literals
+                .iter()
+                .map(|literal| {
+                    Value::try_from(ScalarValue::try_from_array(literal.get().0, 0).ok()?).ok()
+                })
+                .collect(),
+            SimplePredicate::InList(in_list) => in_list
+                .literals()
+                .iter()
+                .map(|literal| Value::try_from(literal.clone()).ok())
+                .collect(),
+            _ => None,
+        }
     }
 
     pub fn evaluate_scalar(&self, input: &ScalarValue) -> Result<bool> {

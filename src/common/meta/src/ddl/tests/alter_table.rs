@@ -15,6 +15,7 @@
 use std::assert_matches;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use api::region::RegionResponse;
 use api::v1::alter_table_expr::Kind;
@@ -32,16 +33,18 @@ use common_procedure::{Procedure, ProcedureId, Status, StringKey};
 use common_procedure_test::{MockContextProvider, execute_procedure_until_done};
 use common_wal::options::{KafkaWalOptions, ObjectStoreWalOptions, WalOptions};
 use datatypes::prelude::ConcreteDataType;
-use datatypes::schema::ColumnSchema;
+use datatypes::schema::{ColumnDefaultConstraint, ColumnSchema};
+use datatypes::value::Value;
 use store_api::metadata::ColumnMetadata;
 use store_api::metric_engine_consts::{
-    MANIFEST_INFO_EXTENSION_KEY, TABLE_COLUMN_METADATA_EXTENSION_KEY,
+    MANIFEST_INFO_EXTENSION_KEY, PRIMARY_KEY_ENCODING, TABLE_COLUMN_METADATA_EXTENSION_KEY,
 };
 use store_api::region_engine::RegionManifestInfo;
 use store_api::storage::RegionId;
 use table::requests::{SKIP_WAL_KEY, TTL_KEY};
 use tokio::sync::mpsc::{self};
 
+use crate::ddl::DdlContext;
 use crate::ddl::alter_table::{AlterTableProcedure, RegionRouteChanged};
 use crate::ddl::test_util::alter_table::TestAlterTableExprBuilder;
 use crate::ddl::test_util::create_table::test_create_table_task;
@@ -51,6 +54,7 @@ use crate::ddl::test_util::datanode_handler::{
 };
 use crate::ddl::test_util::{
     assert_column_name, assert_column_name_and_id, create_logical_table, create_physical_table,
+    create_physical_table_metadata,
 };
 use crate::error::{Error, Result};
 use crate::key::datanode_table::DatanodeTableKey;
@@ -61,7 +65,7 @@ use crate::node_manager::NodeManagerRef;
 use crate::peer::Peer;
 use crate::poison_key::table_poison_key;
 use crate::rpc::ddl::AlterTableTask;
-use crate::rpc::router::{Region, RegionRoute};
+use crate::rpc::router::{Region, RegionRoute, region_distribution};
 use crate::test_util::{MockDatanodeManager, new_ddl_context};
 
 fn prepare_table_route(table_id: u32) -> TableRouteValue {
@@ -73,6 +77,7 @@ fn prepare_table_route(table_id: u32) -> TableRouteValue {
             leader_state: None,
             leader_down_since: None,
             write_route_policy: None,
+            ..Default::default()
         },
         RegionRoute {
             region: Region::new_test(RegionId::new(table_id, 2)),
@@ -81,6 +86,7 @@ fn prepare_table_route(table_id: u32) -> TableRouteValue {
             leader_state: None,
             leader_down_since: None,
             write_route_policy: None,
+            ..Default::default()
         },
         RegionRoute {
             region: Region::new_test(RegionId::new(table_id, 3)),
@@ -89,6 +95,7 @@ fn prepare_table_route(table_id: u32) -> TableRouteValue {
             leader_state: None,
             leader_down_since: None,
             write_route_policy: None,
+            ..Default::default()
         },
     ])
 }
@@ -102,6 +109,226 @@ fn test_rename_alter_table_task(table_name: &str, new_table_name: &str) -> Alter
 
     AlterTableTask {
         alter_table: builder.into(),
+    }
+}
+
+/// Builds `ALTER TABLE ... ADD COLUMN <column_name> STRING DEFAULT 'east'`
+/// where the new column is a tag.
+fn sparse_tag_default_alter_task(table_name: &str, column_name: &str) -> AlterTableTask {
+    AlterTableTask {
+        alter_table: AlterTableExpr {
+            catalog_name: DEFAULT_CATALOG_NAME.to_string(),
+            schema_name: DEFAULT_SCHEMA_NAME.to_string(),
+            table_name: table_name.to_string(),
+            kind: Some(Kind::AddColumns(AddColumns {
+                add_columns: vec![AddColumn {
+                    column_def: Some(PbColumnDef {
+                        name: column_name.to_string(),
+                        data_type: ColumnDataType::String as i32,
+                        semantic_type: SemanticType::Tag as i32,
+                        is_nullable: true,
+                        default_constraint: ColumnDefaultConstraint::Value(Value::String(
+                            "east".into(),
+                        ))
+                        .try_into()
+                        .unwrap(),
+                        ..Default::default()
+                    }),
+                    location: None,
+                    add_if_not_exists: false,
+                }],
+            })),
+        },
+    }
+}
+
+/// Creates a sparse Mito table from `test_create_table_task` and returns its route.
+async fn create_sparse_test_table(
+    ddl_context: &DdlContext,
+    table_name: &str,
+    table_id: u32,
+) -> TableRouteValue {
+    let mut create_task = test_create_table_task(table_name, table_id);
+    create_task
+        .table_info
+        .meta
+        .options
+        .extra_options
+        .insert(PRIMARY_KEY_ENCODING.to_string(), "sparse".to_string());
+    let table_route = prepare_table_route(table_id);
+    ddl_context
+        .table_metadata_manager
+        .create_table_metadata(
+            create_task.table_info.clone(),
+            table_route.clone(),
+            HashMap::new(),
+        )
+        .await
+        .unwrap();
+    table_route
+}
+
+#[tokio::test]
+async fn test_on_prepare_rejects_sparse_tag_default() {
+    common_telemetry::init_default_ut_logging();
+    let ddl_context = new_ddl_context(Arc::new(MockDatanodeManager::new(())));
+    let table_name = "sparse_prepare";
+    let table_id = 1024;
+    create_sparse_test_table(&ddl_context, table_name, table_id).await;
+
+    let mut procedure = AlterTableProcedure::new(
+        table_id,
+        sparse_tag_default_alter_task(table_name, "site"),
+        ddl_context,
+    )
+    .unwrap();
+
+    let error = procedure.on_prepare().await.unwrap_err();
+    match error {
+        Error::Table { source, .. } => {
+            assert!(source.to_string().contains("Non-NULL default"), "{source}");
+        }
+        _ => panic!("unexpected error: {error:?}"),
+    }
+}
+
+#[tokio::test]
+async fn test_on_prepare_rejects_metric_physical_exemplar_and_reserved_renames() {
+    use common_query::prelude::GREPTIME_PHYSICAL_TABLE;
+    use store_api::metric_engine_consts::{METRIC_ENGINE_NAME, PHYSICAL_TABLE_METADATA_KEY};
+    use table::requests::{TABLE_DATA_MODEL, TABLE_DATA_MODEL_METRICS_EXEMPLAR_V1};
+
+    common_telemetry::init_default_ut_logging();
+    let ddl_context = new_ddl_context(Arc::new(MockDatanodeManager::new(())));
+
+    let register = |ddl_context: &DdlContext,
+                    table_id: u32,
+                    name: &str,
+                    engine: &str,
+                    opts: &[(&str, &str)]| {
+        let mut create_task = test_create_table_task(name, table_id);
+        create_task.table_info.meta.engine = engine.to_string();
+        for (k, v) in opts {
+            create_task
+                .table_info
+                .meta
+                .options
+                .extra_options
+                .insert(k.to_string(), v.to_string());
+        }
+        let table_route = prepare_table_route(table_id);
+        let manager = ddl_context.table_metadata_manager.clone();
+        async move {
+            manager
+                .create_table_metadata(create_task.table_info, table_route, HashMap::new())
+                .await
+                .unwrap();
+        }
+    };
+
+    // Metric physical tables (default, custom, Narthex companion) are rejected.
+    for (table_id, name) in [
+        (1024, GREPTIME_PHYSICAL_TABLE),
+        (1025, "custom_phy"),
+        (1026, "custom_phy_metrics_native_histogram"),
+    ] {
+        register(
+            &ddl_context,
+            table_id,
+            name,
+            METRIC_ENGINE_NAME,
+            &[(PHYSICAL_TABLE_METADATA_KEY, "")],
+        )
+        .await;
+        let mut procedure = AlterTableProcedure::new(
+            table_id,
+            test_rename_alter_table_task(name, "renamed_phy"),
+            ddl_context.clone(),
+        )
+        .unwrap();
+        let err = procedure.on_prepare().await.unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::Unsupported, "{name}: {err}");
+    }
+
+    // Stamped exemplar companion table is rejected.
+    register(
+        &ddl_context,
+        1027,
+        "custom_phy_metrics_exemplar",
+        "mito",
+        &[(TABLE_DATA_MODEL, TABLE_DATA_MODEL_METRICS_EXEMPLAR_V1)],
+    )
+    .await;
+    let mut procedure = AlterTableProcedure::new(
+        1027,
+        test_rename_alter_table_task("custom_phy_metrics_exemplar", "renamed_exemplar"),
+        ddl_context.clone(),
+    )
+    .unwrap();
+    let err = procedure.on_prepare().await.unwrap_err();
+    assert_eq!(err.status_code(), StatusCode::Unsupported, "{err}");
+
+    // Renaming an ordinary table into reserved metric names is rejected.
+    register(&ddl_context, 1028, "ordinary", "mito", &[]).await;
+    for reserved in ["other_metrics_exemplar", "other_metrics_native_histogram"] {
+        let mut procedure = AlterTableProcedure::new(
+            1028,
+            test_rename_alter_table_task("ordinary", reserved),
+            ddl_context.clone(),
+        )
+        .unwrap();
+        let err = procedure.on_prepare().await.unwrap_err();
+        assert_eq!(
+            err.status_code(),
+            StatusCode::Unsupported,
+            "{reserved}: {err}"
+        );
+    }
+
+    // Renaming into `greptime_physical_table` in a clean context (where it does not yet exist)
+    // is rejected with Unsupported.
+    let fresh_ctx = new_ddl_context(Arc::new(MockDatanodeManager::new(())));
+    register(&fresh_ctx, 1028, "ordinary", "mito", &[]).await;
+    let mut procedure = AlterTableProcedure::new(
+        1028,
+        test_rename_alter_table_task("ordinary", GREPTIME_PHYSICAL_TABLE),
+        fresh_ctx,
+    )
+    .unwrap();
+    let err = procedure.on_prepare().await.unwrap_err();
+    assert_eq!(err.status_code(), StatusCode::Unsupported, "{err}");
+
+    // `CREATE TABLE ... LIKE` clone (ordinary name carrying exemplar model) and unstamped
+    // colliding ordinary tables remain renameable.
+    for (table_id, name, opts, target) in [
+        (
+            1029,
+            "exemplar_backup",
+            &[(TABLE_DATA_MODEL, TABLE_DATA_MODEL_METRICS_EXEMPLAR_V1)][..],
+            "exemplar_backup_old",
+        ),
+        (
+            1030,
+            "colliding_metrics_exemplar",
+            &[][..],
+            "colliding_exemplar_recovered",
+        ),
+        (
+            1031,
+            "colliding_metrics_native_histogram",
+            &[][..],
+            "colliding_hist_recovered",
+        ),
+    ] {
+        register(&ddl_context, table_id, name, "mito", opts).await;
+        let mut procedure = AlterTableProcedure::new(
+            table_id,
+            test_rename_alter_table_task(name, target),
+            ddl_context.clone(),
+        )
+        .unwrap();
+        let status = procedure.on_prepare().await.unwrap();
+        assert!(matches!(status, Status::Executing { persist: true, .. }));
     }
 }
 
@@ -456,6 +683,7 @@ async fn test_on_update_metadata_add_columns() {
         leader_state: None,
         leader_down_since: None,
         write_route_policy: None,
+        ..Default::default()
     }];
     // Puts a value to table name key.
     ddl_context
@@ -545,6 +773,71 @@ async fn test_on_update_metadata_add_columns() {
 }
 
 #[tokio::test]
+async fn test_on_update_metadata_resumes_sparse_tag_default_alter() {
+    common_telemetry::init_default_ut_logging();
+    let node_manager = Arc::new(MockDatanodeManager::new(()));
+    let ddl_context = new_ddl_context(node_manager);
+    let table_name = "sparse_recovery";
+    let table_id = 1024;
+
+    // A sparse Mito table that doesn't have the new tag yet.
+    let table_route = create_sparse_test_table(&ddl_context, table_name, table_id).await;
+
+    // An old metasrv accepted this non-NULL tag default on a sparse table,
+    // altered the regions, and persisted the procedure at `UpdateMetadata`
+    // before updating the catalog.
+    let alter_task = sparse_tag_default_alter_task(table_name, "site");
+
+    // Resumes the persisted state with `new_table_info` unset, forcing the
+    // procedure to rebuild it. The catalog update must complete even though the
+    // new tag carries a non-NULL default.
+    let table_info_value = ddl_context
+        .table_metadata_manager
+        .table_info_manager()
+        .get(table_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let region_distribution = region_distribution(table_route.region_routes().unwrap());
+    let persisted = serde_json::json!({
+        "state": "UpdateMetadata",
+        "task": serde_json::to_value(&alter_task).unwrap(),
+        "table_id": table_id,
+        "table_info_value": serde_json::to_value(&table_info_value).unwrap(),
+        "region_distribution": serde_json::to_value(&region_distribution).unwrap(),
+    });
+    let mut procedure = AlterTableProcedure::from_json(
+        &serde_json::to_string(&persisted).unwrap(),
+        ddl_context.clone(),
+    )
+    .unwrap();
+
+    procedure.on_update_metadata().await.unwrap();
+
+    let table_info = ddl_context
+        .table_metadata_manager
+        .table_info_manager()
+        .get(table_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .into_inner()
+        .table_info;
+    assert_column_name(&table_info, &["ts", "host", "cpu", "site"]);
+    let site = table_info
+        .meta
+        .schema
+        .column_schema_by_name("site")
+        .unwrap();
+    assert_eq!(
+        Some(&ColumnDefaultConstraint::Value(Value::String(
+            "east".into()
+        ))),
+        site.default_constraint()
+    );
+}
+
+#[tokio::test]
 async fn test_on_update_table_options() {
     let node_manager = Arc::new(MockDatanodeManager::new(()));
     let ddl_context = new_ddl_context(node_manager);
@@ -560,6 +853,7 @@ async fn test_on_update_table_options() {
         leader_state: None,
         leader_down_since: None,
         write_route_policy: None,
+        ..Default::default()
     }];
     // Puts a value to table name key.
     ddl_context
@@ -1303,6 +1597,55 @@ async fn test_on_submit_alter_request_with_partial_success_retryable() {
         .unwrap_err();
     assert!(result.is_retry_later());
     assert!(!result.need_clean_poisons());
+}
+
+#[tokio::test]
+async fn test_alter_keeps_poison_after_partial_success() {
+    let (tx, _rx) = mpsc::channel(8);
+    // Only the first region succeeds. All regions fail on the next attempt.
+    let first = AtomicBool::new(true);
+    let handler = DatanodeWatcher::new(tx).with_handler(move |_, _| {
+        if first.swap(false, Ordering::Relaxed) {
+            return Ok(RegionResponse::new(0));
+        }
+        Err(Error::retry_later(
+            crate::error::UnexpectedSnafu {
+                err_msg: "region unavailable",
+            }
+            .build(),
+        ))
+    });
+    let mut ddl = new_ddl_context(Arc::new(MockDatanodeManager::new(handler)));
+    let table = test_create_table_task("foo", 1024);
+    create_physical_table_metadata(&ddl, table.table_info, prepare_table_route(1024)).await;
+    let mut procedure =
+        AlterTableProcedure::new(1024, test_alter_table_task("foo"), ddl.clone()).unwrap();
+    procedure.on_prepare().await.unwrap();
+    let checkpoint = procedure.dump().unwrap();
+    let id = ProcedureId::random();
+    let provider = MockContextProvider::default();
+    for _ in 0..2 {
+        let err = procedure
+            .submit_alter_region_requests(id, &provider)
+            .await
+            .unwrap_err();
+        assert!(err.is_retry_later());
+        assert!(!err.need_clean_poisons());
+    }
+
+    // Recovery resumes from the checkpoint taken before the first dispatch.
+    for retryable in [true, false] {
+        ddl.node_manager = Arc::new(MockDatanodeManager::new(AllFailureDatanodeHandler {
+            retryable,
+        }));
+        let mut recovered = AlterTableProcedure::from_json(&checkpoint, ddl.clone()).unwrap();
+        let err = recovered
+            .submit_alter_region_requests(id, &provider)
+            .await
+            .unwrap_err();
+        assert_eq!(retryable, err.is_retry_later());
+        assert!(!err.need_clean_poisons());
+    }
 }
 
 #[tokio::test]

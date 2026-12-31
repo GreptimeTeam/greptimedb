@@ -15,6 +15,7 @@
 use std::sync::{Arc, Weak};
 
 use arrow_schema::SchemaRef as ArrowSchemaRef;
+pub use catalog_api::information_schema::schemata::{CATALOG_NAME, SCHEMA_NAME, SCHEMA_OPTS};
 use common_catalog::consts::{INFORMATION_SCHEMA_NAME, INFORMATION_SCHEMA_SCHEMATA_TABLE_ID};
 use common_error::ext::BoxedError;
 use common_recordbatch::adapter::RecordBatchStreamAdapter;
@@ -40,14 +41,11 @@ use crate::system_schema::SystemTable;
 use crate::system_schema::information_schema::{
     InformationSchemaTableScope, InformationTable, Predicates, SCHEMATA,
 };
+use crate::system_schema::utils;
 use crate::system_schema::visibility::{MetadataObject, RowVisibility};
 
-pub const CATALOG_NAME: &str = "catalog_name";
-pub const SCHEMA_NAME: &str = "schema_name";
 const DEFAULT_CHARACTER_SET_NAME: &str = "default_character_set_name";
 const DEFAULT_COLLATION_NAME: &str = "default_collation_name";
-/// The database options
-pub const SCHEMA_OPTS: &str = "options";
 const INIT_CAPACITY: usize = 42;
 
 /// The `information_schema.schemata` table implementation.
@@ -132,7 +130,7 @@ impl SystemTable for InformationSchemaSchemata {
                     .make_schemata(Some(request))
                     .await
                     .map(|x| x.into_df_record_batch())
-                    .map_err(Into::into)
+                    .map_err(utils::map_stream_error)
             }),
         ));
         Ok(Box::pin(
@@ -200,13 +198,13 @@ impl InformationSchemaSchemataBuilder {
             .downcast_ref::<KvBackendCatalogManager>()
         {
             manager
-                .schema_options(&catalog_name)
+                .schema_options(&catalog_name, self.query_ctx.as_deref())
                 .await?
                 .into_iter()
                 .collect::<Vec<_>>()
         } else {
             catalog_manager
-                .schema_names(&catalog_name, None)
+                .schema_names(&catalog_name, self.query_ctx.as_deref())
                 .await?
                 .into_iter()
                 .map(|name| (name, String::new()))
@@ -279,7 +277,7 @@ impl DfPartitionStream for InformationSchemaSchemata {
                     .make_schemata(None)
                     .await
                     .map(|x| x.into_df_record_batch())
-                    .map_err(Into::into)
+                    .map_err(utils::map_stream_error)
             }),
         ))
     }

@@ -401,7 +401,7 @@ impl RegionMigrationManager {
         task: &RegionMigrationProcedureTask,
     ) -> Result<()> {
         ensure!(
-            !utils::has_peer_conflict(region_route, task.to_peer.id),
+            !region_route.is_follower(task.to_peer.id),
             error::InvalidArgumentsSnafu {
                 err_msg: format!(
                     "The `to_peer`({}) is already has a region follower, region: {}",
@@ -683,12 +683,12 @@ impl RegionMigrationManager {
             })?
             .context(error::RegionRouteNotFoundSnafu { region_id })?;
 
-        if utils::is_follower_peer(&region_route, task.from_peer.id) {
+        if region_route.is_follower(task.from_peer.id) {
             let Some(factory) = &self.follower_migration_factory else {
                 return Ok(None);
             };
             ensure!(
-                !utils::datanode_hosts_region(&region_route, task.to_peer.id),
+                !region_route.contains_peer(task.to_peer.id),
                 error::InvalidArgumentsSnafu {
                     err_msg: "The destination is already a leader or follower of the region",
                 }

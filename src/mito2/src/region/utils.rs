@@ -114,7 +114,7 @@ pub enum FileDescriptor {
     },
     /// A data file.
     Data { file_id: FileId, size: u64 },
-    /// One immutable Narthex part.
+    /// A Narthex part or sidecar with explicit physical source and target paths.
     NarthexObject {
         source: String,
         target: String,
@@ -288,7 +288,9 @@ impl RegionFileCopier {
             .iter()
             .filter_map(|file| {
                 if let FileDescriptor::NarthexObject { target, .. } = file {
-                    location::parent_dir(target).map(str::to_string)
+                    location::parent_dir(target)
+                        .filter(|dir| location::is_narthex_file_dir(dir))
+                        .map(str::to_string)
                 } else {
                     None
                 }
@@ -365,6 +367,54 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.retry_hint(), expected);
+    }
+
+    #[tokio::test]
+    async fn test_failed_sample_copy_preserves_shared_index_dir() {
+        use crate::test_util::{CreateRequestBuilder, TestEnv};
+        use store_api::region_engine::RegionEngine;
+        use store_api::region_request::RegionRequest;
+
+        let mut env = TestEnv::new().await;
+        let engine = env.create_engine(Default::default()).await;
+        let target = RegionId::new(1, 2);
+        let create = CreateRequestBuilder::new().build();
+        engine
+            .handle_request(target, RegionRequest::Create(create))
+            .await
+            .unwrap();
+        let layer = engine.get_region(target).unwrap().access_layer();
+        let store = layer.object_store();
+        let file = FileId::random();
+        let index_path = |region| {
+            location::index_file_path(
+                layer.table_dir(),
+                RegionIndexId::new(RegionFileId::new(region, file), 0),
+                layer.path_type(),
+            )
+        };
+        let source = RegionId::new(1, 1);
+        let sidecar = index_path(target);
+        let index_dir = location::index_dir(&layer.build_region_dir(target));
+        store.create_dir(&index_dir).await.unwrap();
+        store.write(&index_path(source), "index").await.unwrap();
+        let files = vec![
+            FileDescriptor::NarthexObject {
+                source: index_path(source),
+                target: sidecar.clone(),
+                size: 5,
+            },
+            FileDescriptor::Data {
+                file_id: FileId::random(),
+                size: 1,
+            },
+        ];
+        RegionFileCopier::new(layer.clone())
+            .copy_files(source, target, files, 1)
+            .await
+            .unwrap_err();
+        assert!(!store.exists(&sidecar).await.unwrap());
+        assert!(store.exists(&index_dir).await.unwrap());
     }
 
     #[test]

@@ -23,11 +23,9 @@ use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use super::super::plan::{
     AggregateKind, AggregateStage, BoundAggregate, BoundInput, BoundInstant, BoundMap, BoundScalar,
     BoundSetOp, BoundVectorOp, BoundWindow, Grouping, NativeExpr, NativeNode, NativeTree,
-    NativeType, ParameterizedOp,
+    NativeType,
 };
-use super::child_segments;
 use crate::extension_plan::FieldKind;
-use crate::info::InfoSelector;
 use crate::map::MathOp;
 use crate::native::metrics::{NodeMetrics, NodeMetricsSnapshot};
 use crate::native::plan::{InstantValue, MapOp};
@@ -68,6 +66,11 @@ fn raw_input() -> NativeNode {
         }),
         output,
     }
+}
+
+/// `rate(x[5m])` on `out`.
+fn rate_window(out: Arc<EvalGrid>) -> NativeNode {
+    window_over(raw_input(), RangeFunction::Rate, 300_000, 0, None, out)
 }
 
 fn window_over(
@@ -120,16 +123,9 @@ fn a_tree_is_plan_lines_only() {
 
     assert_eq!(tree.to_string(), shown(&["Input: raw samples source=0"]));
     assert_eq!(
-        NativeTree::try_new(window_over(
-            raw_input(),
-            RangeFunction::Rate,
-            300_000,
-            0,
-            None,
-            grid(0, 60_000, 4),
-        ))
-        .unwrap()
-        .to_string(),
+        NativeTree::try_new(rate_window(grid(0, 60_000, 4)))
+            .unwrap()
+            .to_string(),
         shown(&[
             "Window: rate [300000ms] offset 0 anchor - on grid 0/60000x4",
             "  Input: raw samples source=0",
@@ -260,34 +256,37 @@ fn a_scalar_and_an_instant_line_show_what_they_hold() {
 #[test]
 fn an_aggregate_and_a_binary_name_their_binding() {
     let out = grid(0, 60_000, 4);
-    let aggregate = NativeNode {
-        expr: NativeExpr::Aggregate {
-            input: Box::new(window_over(
-                raw_input(),
-                RangeFunction::Rate,
-                300_000,
-                0,
-                None,
-                Arc::clone(&out),
-            )),
-            op: BoundAggregate {
-                kind: AggregateKind::Sum,
-                group: Grouping::By(Arc::new(["job".into()])),
-                stage: AggregateStage::Complete,
-                field_kind: FieldKind::Float,
-            },
-        },
-        output: evaluated(Arc::clone(&out)),
-    };
-    let tree = NativeTree::try_new(aggregate).unwrap();
-    assert_eq!(
-        tree.to_string(),
-        shown(&[
+    for (group, root) in [
+        (
+            Grouping::By(Arc::new(["job".into()])),
             "Aggregate: sum by [job] complete",
-            "  Window: rate [300000ms] offset 0 anchor - on grid 0/60000x4",
-            "    Input: raw samples source=0",
-        ])
-    );
+        ),
+        (
+            Grouping::Without(Arc::new(["job".into()])),
+            "Aggregate: sum without [job] complete",
+        ),
+    ] {
+        let aggregate = NativeNode {
+            expr: NativeExpr::Aggregate {
+                input: Box::new(rate_window(Arc::clone(&out))),
+                op: BoundAggregate {
+                    kind: AggregateKind::Sum,
+                    group,
+                    stage: AggregateStage::Complete,
+                    field_kind: FieldKind::Float,
+                },
+            },
+            output: evaluated(Arc::clone(&out)),
+        };
+        assert_eq!(
+            NativeTree::try_new(aggregate).unwrap().to_string(),
+            shown(&[
+                root,
+                "  Window: rate [300000ms] offset 0 anchor - on grid 0/60000x4",
+                "    Input: raw samples source=0",
+            ])
+        );
+    }
 
     // A broadcast never consults its matching, but the display still prints the binding.
     let binary = NativeNode {
@@ -296,14 +295,7 @@ fn an_aggregate_and_a_binary_name_their_binding() {
                 expr: NativeExpr::Scalar(BoundScalar { value: 2.0 }),
                 output: NativeType::Scalar(Arc::clone(&out)),
             }),
-            right: Box::new(window_over(
-                raw_input(),
-                RangeFunction::Rate,
-                300_000,
-                0,
-                None,
-                Arc::clone(&out),
-            )),
+            right: Box::new(rate_window(Arc::clone(&out))),
             matching: BinaryMatching {
                 op: BinaryOp::Add,
                 return_bool: false,
@@ -346,16 +338,7 @@ fn an_aggregate_and_a_binary_name_their_binding() {
 #[test]
 fn a_set_operation_names_its_operator_and_labels() {
     let out = grid(0, 60_000, 4);
-    let operand = || {
-        window_over(
-            raw_input(),
-            RangeFunction::Rate,
-            300_000,
-            0,
-            None,
-            Arc::clone(&out),
-        )
-    };
+    let operand = || rate_window(Arc::clone(&out));
     let root_line = |op: SetOp, labels: MatchingLabels| {
         let tree = NativeTree::try_new(NativeNode {
             expr: NativeExpr::Set {
@@ -383,39 +366,6 @@ fn a_set_operation_names_its_operator_and_labels() {
 }
 
 #[test]
-fn a_without_grouping_does_not_read_as_by() {
-    let out = grid(0, 60_000, 4);
-    let aggregate = NativeNode {
-        expr: NativeExpr::Aggregate {
-            input: Box::new(window_over(
-                raw_input(),
-                RangeFunction::Rate,
-                300_000,
-                0,
-                None,
-                Arc::clone(&out),
-            )),
-            op: BoundAggregate {
-                kind: AggregateKind::Sum,
-                group: Grouping::Without(Arc::new(["job".into()])),
-                stage: AggregateStage::Complete,
-                field_kind: FieldKind::Float,
-            },
-        },
-        output: evaluated(Arc::clone(&out)),
-    };
-    let tree = NativeTree::try_new(aggregate).unwrap();
-    assert_eq!(
-        tree.to_string(),
-        shown(&[
-            "Aggregate: sum without [job] complete",
-            "  Window: rate [300000ms] offset 0 anchor - on grid 0/60000x4",
-            "    Input: raw samples source=0",
-        ])
-    );
-}
-
-#[test]
 fn instant_at_and_timestamp_are_displayed() {
     let out = grid(0, 60_000, 4);
     let instant = NativeNode {
@@ -431,25 +381,19 @@ fn instant_at_and_timestamp_are_displayed() {
         },
         output: evaluated(out),
     };
-    assert!(
-        NativeTree::try_new(instant)
-            .unwrap()
-            .to_string()
-            .contains("@ 1234ms timestamp")
+    assert_eq!(
+        NativeTree::try_new(instant).unwrap().to_string(),
+        shown(&[
+            "Instant: lookback 300000ms offset 0 on grid 0/60000x4 @ 1234ms timestamp",
+            "  Input: raw samples source=0",
+        ])
     );
 }
 
 #[test]
 fn a_vector_operation_names_its_binding() {
     let out = grid(0, 60_000, 4);
-    let window = window_over(
-        raw_input(),
-        RangeFunction::Rate,
-        300_000,
-        0,
-        None,
-        Arc::clone(&out),
-    );
+    let window = rate_window(Arc::clone(&out));
     let lines = [
         (
             BoundVectorOp::TopK {
@@ -511,19 +455,13 @@ fn a_vector_operation_names_its_binding() {
 #[test]
 fn a_modified_window_names_its_modifier() {
     let out = grid(0, 60_000, 4);
-    let mut node = window_over(
-        raw_input(),
-        RangeFunction::Rate,
-        300_000,
-        0,
-        None,
-        Arc::clone(&out),
-    );
-    if let NativeExpr::Window { op, .. } = &mut node.expr {
-        op.window.modifier = Some(RangeModifier::Smoothed {
-            lookback_ms: 300_000,
-        });
-    }
+    let mut node = rate_window(Arc::clone(&out));
+    let NativeExpr::Window { op, .. } = &mut node.expr else {
+        unreachable!()
+    };
+    op.window.modifier = Some(RangeModifier::Smoothed {
+        lookback_ms: 300_000,
+    });
     let tree = NativeTree::try_new(node).unwrap();
     assert_eq!(
         tree.to_string().lines().next(),
@@ -537,14 +475,7 @@ fn a_modified_window_names_its_modifier() {
 fn aggregate_over_window(out: Arc<EvalGrid>) -> NativeTree {
     NativeTree::try_new(NativeNode {
         expr: NativeExpr::Aggregate {
-            input: Box::new(window_over(
-                raw_input(),
-                RangeFunction::Rate,
-                300_000,
-                0,
-                None,
-                Arc::clone(&out),
-            )),
+            input: Box::new(rate_window(Arc::clone(&out))),
             op: BoundAggregate {
                 kind: AggregateKind::Sum,
                 group: Grouping::By(Arc::new(["job".into()])),
@@ -594,53 +525,4 @@ fn a_tree_that_recorded_nothing_shows_no_figures() {
         tree.to_string()
     );
     assert!(!tree.to_string().contains("metrics="));
-}
-
-/// `info`'s `base` and `info` are registered as `left` and `right`.
-#[test]
-fn every_child_is_read_from_the_path_the_runtime_registers() {
-    let out = grid(0, 60_000, 4);
-    let scalar = NativeNode {
-        expr: NativeExpr::Scalar(BoundScalar { value: 2.0 }),
-        output: NativeType::Scalar(Arc::clone(&out)),
-    };
-    let parameterized = NativeNode {
-        expr: NativeExpr::ParameterizedMap {
-            input: Box::new(window_over(
-                raw_input(),
-                RangeFunction::Rate,
-                300_000,
-                0,
-                None,
-                Arc::clone(&out),
-            )),
-            op: ParameterizedOp::Round,
-            parameters: vec![scalar.clone(), scalar],
-        },
-        output: evaluated(Arc::clone(&out)),
-    };
-    let segments = |node: &NativeNode| {
-        child_segments(node)
-            .into_iter()
-            .map(|(_, segment)| segment.to_string())
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(
-        segments(&parameterized),
-        ["input", "parameter0", "parameter1"]
-    );
-
-    let info = NativeNode {
-        expr: NativeExpr::Info {
-            base: Box::new(raw_input()),
-            info: Box::new(raw_input()),
-            selector: InfoSelector {
-                name_matchers: Vec::new(),
-                data_labels: Vec::new(),
-                keep_unmatched: false,
-            },
-        },
-        output: evaluated(out),
-    };
-    assert_eq!(segments(&info), ["left", "right"]);
 }

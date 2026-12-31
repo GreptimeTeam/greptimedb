@@ -14,8 +14,8 @@
 
 use common_base::readable_size::ReadableSize;
 use serde::{Deserialize, Deserializer, Serialize, de};
-use servers::postgres::COPY_IN_MAX_PAYLOAD_BYTES;
-use servers::tls::TlsOption;
+use servers_api::postgres::COPY_IN_MAX_PAYLOAD_BYTES;
+use servers_api::tls::TlsOption;
 
 fn default_max_copy_in_payload() -> ReadableSize {
     ReadableSize(COPY_IN_MAX_PAYLOAD_BYTES)

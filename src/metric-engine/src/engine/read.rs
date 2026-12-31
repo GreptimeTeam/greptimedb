@@ -25,7 +25,7 @@ use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder, RegionMetadataR
 use store_api::metric_engine_consts::DATA_SCHEMA_TABLE_ID_COLUMN_NAME;
 use store_api::region_engine::{RegionEngine, RegionScannerRef};
 use store_api::sketch::{SketchReader, SketchRequest, SketchResponse};
-use store_api::storage::{RegionId, ScanRequest, SequenceNumber};
+use store_api::storage::{MetadataTagScan, RegionId, ScanRequest, SequenceNumber};
 
 use crate::engine::{MetricEngine, MetricEngineInner};
 use crate::error::{
@@ -222,6 +222,11 @@ impl MetricEngineInner {
             .filters
             .push(self.table_id_filter(logical_region_id));
 
+        if let Some(MetadataTagScan::Physical) = request.metadata_tag_scan {
+            request.metadata_tag_scan =
+                Some(MetadataTagScan::Logical(logical_region_id.table_id()));
+        }
+
         Ok(request)
     }
 
@@ -380,7 +385,7 @@ mod test {
     use mito_codec::row_converter::{SparseOffsetsCache, SparsePrimaryKeyCodec};
     use mito2::config::MitoConfig;
     use store_api::region_engine::{BoundTag, RawLabelSource};
-    use store_api::region_engine::{PrepareRequest, QueryScanContext};
+    use store_api::region_engine::{PrepareRequest, QueryScanContext, ScanSplit, ScanSplitKind};
     use store_api::region_request::{RegionFlushRequest, RegionPutRequest, RegionRequest};
     use store_api::storage::{TimeSeriesDistribution, TimeSeriesRowSelector};
 
@@ -650,10 +655,12 @@ mod test {
 
         // check explicit projection
         let projection = Some(vec![0, 1, 2, 3, 4, 5, 6]);
+        let tag_scan = Some(MetadataTagScan::Logical(logical_region_id.table_id()));
         let scan_req = ScanRequest {
             projection,
             filters: vec![],
             series_row_selector: Some(TimeSeriesRowSelector::LastRow { after_merge: true }),
+            metadata_tag_scan: tag_scan.clone(),
             ..Default::default()
         };
 
@@ -673,6 +680,7 @@ mod test {
             scan_req.series_row_selector,
             Some(TimeSeriesRowSelector::LastRow { after_merge: true })
         );
+        assert_eq!(scan_req.metadata_tag_scan, tag_scan);
         assert_eq!(
             scan_req.filters[0],
             logical_expr::col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
@@ -680,7 +688,10 @@ mod test {
         );
 
         // check default projection
-        let scan_req = ScanRequest::default();
+        let scan_req = ScanRequest {
+            metadata_tag_scan: Some(MetadataTagScan::Physical),
+            ..Default::default()
+        };
         let scan_req = env
             .metric()
             .inner
@@ -690,6 +701,10 @@ mod test {
         assert_eq!(
             scan_req.projection.as_deref().unwrap(),
             &[11, 10, 9, 8, 0, 1, 4]
+        );
+        assert_eq!(
+            scan_req.metadata_tag_scan,
+            Some(MetadataTagScan::Logical(logical_region_id.table_id()))
         );
     }
 
@@ -923,7 +938,10 @@ mod test {
             .await
             .unwrap();
         assert_eq!(scanner.properties().exact_num_rows(), None);
-        let split = scanner.take_statistics_split().unwrap();
+        let Some(ScanSplit::Statistics(split)) = scanner.take_split(ScanSplitKind::Statistics)
+        else {
+            panic!("expected a statistics split");
+        };
         assert_eq!(split.exact_rows(), Some(10));
         let data_region_id = utils::to_data_region_id(env.default_physical_region_id());
         assert!(split.residual.properties().is_logical_region());
@@ -1038,7 +1056,10 @@ mod test {
             .unwrap();
         // logical_a's SST is answered from metadata (`[10_000..=12_000]`),
         // while logical_b's disjoint SST stays residual without leaking `[1_000..=25_000]`.
-        let split = scanner.take_statistics_split().unwrap();
+        let Some(ScanSplit::Statistics(split)) = scanner.take_split(ScanSplitKind::Statistics)
+        else {
+            panic!("expected a statistics split");
+        };
         assert_eq!(split.stats.exact_rows, Some(3));
         assert_eq!(
             split.stats.columns[&ts_id].min_value,
@@ -1096,7 +1117,11 @@ mod test {
             .await
             .unwrap();
         assert!(shared_scanner.properties().metadata_aggr_stats().is_none());
-        assert!(shared_scanner.take_statistics_split().is_none());
+        assert!(
+            shared_scanner
+                .take_split(ScanSplitKind::Statistics)
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -1356,8 +1381,8 @@ mod test {
             let chunks = stream.try_collect::<Vec<_>>().await.unwrap();
             for chunk in chunks {
                 assert!(chunk.metric.is_none());
-                assert!(!chunk.primary_key.is_empty());
-                let key_bytes = chunk.primary_key.as_slice();
+                assert!(!chunk.identity.primary_key().unwrap().is_empty());
+                let key_bytes = chunk.identity.primary_key().unwrap().as_slice();
                 let key_codec = SparsePrimaryKeyCodec::new(&physical_metadata);
                 let (table_id, _) = key_codec.decode_ids(key_bytes).unwrap();
                 assert_eq!(table_id, logical_a.table_id());

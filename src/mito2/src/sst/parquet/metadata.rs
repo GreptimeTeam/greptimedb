@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::ops::Range;
 use std::result::Result as StdResult;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -23,6 +24,7 @@ use datatypes::arrow::datatypes::DataType;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use object_store::ObjectStore;
+use object_store::util::is_object_storage;
 use parquet::arrow::async_reader::MetadataFetch;
 use parquet::arrow::parquet_to_arrow_schema;
 use parquet::basic::{ConvertedType, LogicalType, TimeUnit as ParquetTimeUnit, Type};
@@ -55,6 +57,16 @@ pub fn has_deduped_sst_marker(metadata: &ParquetMetaData) -> bool {
 
 /// The estimated size of the footer and metadata need to read from the end of parquet file.
 const DEFAULT_PREFETCH_SIZE: u64 = 64 * 1024;
+/// Maximum read-ahead beyond the bytes saved by reusing the cached suffix.
+const MAX_EXTRA_PREFETCH_SIZE: u64 = 96 * 1024;
+
+/// Byte ranges including read-ahead retained between Skip and Optional for a single SST scan.
+/// The tail may also contain the offset index, which the Parquet reader can reuse.
+#[derive(Default)]
+pub(crate) struct FooterReads {
+    file_size: Option<u64>,
+    ranges: Vec<(Range<u64>, Bytes)>,
+}
 
 pub struct MetadataLoader<'a> {
     // An object store that supports async read
@@ -100,8 +112,22 @@ impl<'a> MetadataLoader<'a> {
     }
 
     pub async fn load(&self, cache_metrics: &mut MetadataCacheMetrics) -> Result<ParquetMetaData> {
+        self.load_with_footer(cache_metrics, None).await
+    }
+
+    pub(crate) async fn load_with_footer(
+        &self,
+        cache_metrics: &mut MetadataCacheMetrics,
+        mut footer: Option<&mut FooterReads>,
+    ) -> Result<ParquetMetaData> {
         let path = self.file_path;
-        let file_size = self.get_file_size().await?;
+        let file_size = match &mut footer {
+            Some(f) => match f.file_size {
+                Some(size) => size,
+                None => *f.file_size.insert(self.get_file_size().await?),
+            },
+            None => self.get_file_size().await?,
+        };
         let reader = ParquetMetaDataReader::new()
             .with_prefetch_hint(Some(DEFAULT_PREFETCH_SIZE as usize))
             // Mito uses offset indexes to translate row selections into byte ranges. It does not
@@ -111,11 +137,18 @@ impl<'a> MetadataLoader<'a> {
 
         let num_reads = AtomicUsize::new(0);
         let bytes_read = AtomicU64::new(0);
+        let replay = if self.page_index_policy == PageIndexPolicy::Optional {
+            footer.take().map(std::mem::take)
+        } else {
+            None
+        };
         let fetch = ObjectStoreFetch {
             object_store: &self.object_store,
             file_path: self.file_path,
             num_reads: &num_reads,
             bytes_read: &bytes_read,
+            replay,
+            capture: footer,
         };
 
         let metadata = reader
@@ -245,11 +278,11 @@ pub fn extract_primary_key_range(
     min.zip(max)
 }
 
-/// Returns exact time-index bounds with the unit stored in this SST.
-pub fn extract_time_range(
+/// Resolves the physical leaf index and stored [`TimeUnit`] of `time_index` in `parquet_meta`.
+pub(crate) fn time_index_leaf_and_unit(
     parquet_meta: &ParquetMetaData,
     time_index: &ColumnMetadata,
-) -> Option<FileTimeRange> {
+) -> Option<(usize, TimeUnit)> {
     let name = &time_index.column_schema.name;
     let file = parquet_meta.file_metadata();
     let index = top_level_leaf_index(file.schema_descr(), name, Type::INT64)?;
@@ -275,6 +308,15 @@ pub fn extract_time_range(
         }
         _ => return None,
     };
+    Some((index, unit))
+}
+
+/// Returns exact time-index bounds with the unit stored in this SST.
+pub fn extract_time_range(
+    parquet_meta: &ParquetMetaData,
+    time_index: &ColumnMetadata,
+) -> Option<FileTimeRange> {
+    let (index, unit) = time_index_leaf_and_unit(parquet_meta, time_index)?;
     if time_index.column_schema.data_type.as_timestamp()?.unit() != unit {
         return None;
     }
@@ -304,21 +346,72 @@ struct ObjectStoreFetch<'a> {
     file_path: &'a str,
     num_reads: &'a AtomicUsize,
     bytes_read: &'a AtomicU64,
+    replay: Option<FooterReads>,
+    capture: Option<&'a mut FooterReads>,
 }
 
 impl MetadataFetch for ObjectStoreFetch<'_> {
-    fn fetch(&mut self, range: std::ops::Range<u64>) -> BoxFuture<'_, ParquetResult<Bytes>> {
-        let bytes_to_read = range.end - range.start;
+    fn fetch(&mut self, range: Range<u64>) -> BoxFuture<'_, ParquetResult<Bytes>> {
         async move {
+            let mut request = range.clone();
+            let mut suffix = Bytes::new();
+            let retained = self.replay.as_ref().or(self.capture.as_deref());
+            if let Some(footer) = retained {
+                // A later capture can extend the initial tail further back. Check it
+                // first so replay can reuse the full metadata instead of just its suffix.
+                for (cached, bytes) in footer.ranges.iter().rev() {
+                    if range.end > cached.end || range.end <= cached.start {
+                        continue;
+                    }
+                    let end = (range.end - cached.start) as usize;
+                    if range.start >= cached.start {
+                        return Ok(bytes.slice((range.start - cached.start) as usize..end));
+                    }
+                    if !is_object_storage(self.object_store) {
+                        continue;
+                    }
+                    // The prefix must end exactly where the suffix starts so the
+                    // final slice is relative to request.start, even with read-ahead.
+                    request.end = cached.start;
+                    suffix = bytes.slice(..end);
+                    break;
+                }
+            }
+            if self.capture.is_some() && !suffix.is_empty() {
+                // Offset indexes precede the metadata. Spend the saved overlap plus
+                // at most 96 KiB, and never prefetch more than half the metadata.
+                let ahead = ((range.end - range.start) / 2)
+                    .min(suffix.len() as u64 + MAX_EXTRA_PREFETCH_SIZE);
+                request.start = request.start.saturating_sub(ahead);
+            }
             let data = self
                 .object_store
                 .read_with(self.file_path)
-                .range(range)
+                .range(request.clone())
                 .await
                 .map_err(|e| ParquetError::External(Box::new(e)))?;
             self.num_reads.fetch_add(1, Ordering::Relaxed);
-            self.bytes_read.fetch_add(bytes_to_read, Ordering::Relaxed);
-            Ok(data.to_bytes())
+            self.bytes_read
+                .fetch_add(data.len() as u64, Ordering::Relaxed);
+            if data.len() as u64 != request.end - request.start {
+                return Err(ParquetError::EOF("Short Parquet metadata read".into()));
+            }
+            let bytes = if suffix.is_empty() {
+                data.to_bytes()
+            } else {
+                let mut bytes = Vec::with_capacity(data.len() + suffix.len());
+                for chunk in data {
+                    bytes.extend_from_slice(&chunk);
+                }
+                bytes.extend_from_slice(&suffix);
+                Bytes::from(bytes)
+            };
+            if let Some(footer) = &mut self.capture {
+                footer
+                    .ranges
+                    .push((request.start..range.end, bytes.clone()));
+            }
+            Ok(bytes.slice((range.start - request.start) as usize..))
         }
         .boxed()
     }
@@ -342,6 +435,61 @@ mod tests {
     use super::*;
     use crate::sst::parquet::PARQUET_METADATA_KEY;
     use crate::test_util::sst_util::sst_region_metadata;
+
+    #[tokio::test]
+    async fn test_deferred_metadata_caps_extra_prefetch() {
+        let store = ObjectStore::new(Memory::default()).unwrap();
+        let file = Bytes::from(vec![1; 1024 * 1024]);
+        store.write("file", file.clone()).await.unwrap();
+        let reads = AtomicUsize::new(0);
+        let bytes = AtomicU64::new(0);
+        let mut footer = FooterReads::default();
+        let mut fetch = ObjectStoreFetch {
+            object_store: &store,
+            file_path: "file",
+            num_reads: &reads,
+            bytes_read: &bytes,
+            replay: None,
+            capture: Some(&mut footer),
+        };
+        let end = file.len() as u64;
+        let tail = end - DEFAULT_PREFETCH_SIZE;
+        fetch.fetch(tail..end).await.unwrap();
+        // Neither the half-metadata limit nor the start of the file clips this read.
+        let metadata = end / 2..end - 8;
+        let len = metadata.end - metadata.start;
+        assert_eq!(fetch.fetch(metadata).await.unwrap().len() as u64, len);
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            bytes.load(Ordering::Relaxed),
+            // Pin the 96 KiB budget independently of the production constant.
+            DEFAULT_PREFETCH_SIZE + len + 96 * 1024
+        );
+    }
+
+    #[tokio::test]
+    async fn test_partial_offset_index_fetch_reads_only_the_prefix() {
+        let store = ObjectStore::new(Memory::default()).unwrap();
+        store.write("file", b"abcdefgh".as_slice()).await.unwrap();
+        let reads = AtomicUsize::new(0);
+        let bytes = AtomicU64::new(0);
+        let mut fetch = ObjectStoreFetch {
+            object_store: &store,
+            file_path: "file",
+            num_reads: &reads,
+            bytes_read: &bytes,
+            replay: Some(FooterReads {
+                file_size: Some(8),
+                ranges: vec![(4..8, Bytes::from_static(b"efgh"))],
+            }),
+            capture: None,
+        };
+        assert_eq!(fetch.fetch(2..6).await.unwrap().as_ref(), b"cdef");
+        assert_eq!(bytes.load(Ordering::Relaxed), 2);
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        store.write("file", b"abc".as_slice()).await.unwrap();
+        assert!(fetch.fetch(2..6).await.is_err());
+    }
 
     fn build_test_parquet_bytes(
         include_primary_key: bool,

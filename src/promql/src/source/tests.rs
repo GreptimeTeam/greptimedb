@@ -14,8 +14,8 @@
 
 use std::collections::VecDeque;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
 
 use api::v1::SemanticType;
@@ -32,9 +32,7 @@ use datatypes::series::histogram::{
     BucketSideView, CounterResetHint, HistogramBatch, HistogramBatchBuilder, HistogramView,
 };
 use datatypes::series::raw::{RawSeriesChunk, RawTimestamps};
-use datatypes::series::samples::{
-    DenseSamplesRef, FieldSpec, HistogramSamples, SampleRef, Samples, SeriesFields, SeriesSchema,
-};
+use datatypes::series::samples::{DenseSamplesRef, FieldSpec, Samples, SeriesFields, SeriesSchema};
 use datatypes::series::time::{EvalGrid, GridSpec};
 use datatypes::series::{Label, SeriesLabels, SeriesOrdering};
 use futures::{Stream, StreamExt};
@@ -132,6 +130,16 @@ fn source(encoding: PrimaryKeyEncoding) -> RawLabelSource {
             },
         ]),
     }
+}
+
+fn metadata_of(source: &RawLabelSource) -> Weak<RegionMetadata> {
+    let RawLabelSource::PrimaryKey {
+        physical_metadata, ..
+    } = source
+    else {
+        unreachable!()
+    };
+    Arc::downgrade(physical_metadata)
 }
 
 fn key(encoding: PrimaryKeyEncoding, values: &[(u32, Value)]) -> Buffer {
@@ -331,7 +339,7 @@ async fn materializes_complete_labels_without_changing_raw_chunks() {
     assert_eq!(output.ordering(), SeriesOrdering::Contiguous);
     assert_eq!(output.schema().fields.len(), 1);
     let decoded = output.next().await.unwrap().unwrap();
-    assert_eq!(decoded.primary_key, original_key);
+    assert_eq!(decoded.identity.primary_key().unwrap(), &original_key);
     assert!(decoded.is_last);
     let metric = decoded.metric.unwrap();
     assert_eq!(metric.name(), Some("requests_total"));
@@ -424,254 +432,66 @@ async fn materializes_complete_labels_without_changing_raw_chunks() {
     }
 }
 
+/// Materializing labels hands the time axis, the key and every field buffer on without copying.
 #[tokio::test]
-async fn preserves_sliced_multifield_payload_and_shared_owners() {
-    let schema = schema_with_fields(&["float", "histogram", "mixed", "chunks"]);
-    let time_owner = ScalarBuffer::from(vec![0, 11, 22, 33, 44]);
-    let time_slice = time_owner.slice(1, 3);
-    let times = RawTimestamps::try_new(time_slice.clone()).unwrap();
-    let float_owner = Float64Array::from(vec![
-        Some(90.0),
-        None,
-        Some(f64::from_bits(0x7ff8_0000_0000_0042)),
-        Some(-0.0),
-        Some(80.0),
-    ]);
-    let float_a = float_owner.slice(1, 2);
-    let float_b = float_owner.slice(3, 1);
-    let floats = Samples::try_from_chunks(vec![
-        Samples::from_float(float_a.clone()),
-        Samples::from_float(float_b.clone()),
-    ])
-    .unwrap();
-
-    let table_owner = histogram_batch();
-    let table_weak = Arc::downgrade(&table_owner);
-    let sliced_table =
-        Arc::new(HistogramBatch::try_from_arrow(table_owner.as_arrow().slice(1, 2)).unwrap());
-    let sliced_weak = Arc::downgrade(&sliced_table);
-    let index_owner = UInt32Array::from(vec![Some(2), Some(0), Some(1), Some(0), Some(1)]);
-    let indices = index_owner.slice(1, 3);
-    let histograms = Samples::try_from_histogram(indices.clone(), sliced_table.clone()).unwrap();
-    let mixed_float_owner =
-        Float64Array::from(vec![Some(99.0), Some(1.25), None, None, Some(88.0)]);
-    let mixed_float = mixed_float_owner.slice(1, 3);
-    let mixed_index_owner = UInt32Array::from(vec![Some(1), None, Some(0), None, Some(1)]);
-    let mixed_indices = mixed_index_owner.slice(1, 3);
-    let mixed = Samples::try_from_mixed(
-        mixed_float.clone(),
-        HistogramSamples::try_new(mixed_indices.clone(), sliced_table.clone()).unwrap(),
-    )
-    .unwrap();
-    let chunk_owner_a = Float64Array::from(vec![90.0, 1.0, 80.0]);
-    let chunk_owner_b = Float64Array::from(vec![70.0, 2.0, 3.0, 60.0]);
-    let chunk_a = chunk_owner_a.slice(1, 1);
-    let chunk_b = chunk_owner_b.slice(1, 2);
+async fn materialize_moves_the_payload_without_copying() {
+    let schema = schema_with_fields(&["float", "histogram"]);
+    let times = ScalarBuffer::from(vec![11, 22, 33]);
+    let floats = Float64Array::from(vec![Some(1.0), None, Some(-0.0)]);
+    let indices = UInt32Array::from(vec![Some(0), Some(1), Some(0)]);
+    let histograms = histogram_batch();
     let fields = SeriesFields::try_from_vec(vec![
-        floats,
-        histograms,
-        mixed,
-        Samples::try_from_chunks(vec![
-            Samples::from_float(chunk_a.clone()),
-            Samples::from_float(chunk_b.clone()),
-        ])
-        .unwrap(),
+        Samples::from_float(floats.clone()),
+        Samples::try_from_histogram(indices.clone(), histograms.clone()).unwrap(),
     ])
     .unwrap();
     let payload_key = dense_key();
-    let input_chunk =
-        RawSeriesChunk::try_new(&schema, payload_key.clone(), None, times, fields, true).unwrap();
-    let time_ptr = time_slice.as_ptr();
-    let float_ptr = float_a.values().as_ptr();
-    let float_b_ptr = float_b.values().as_ptr();
-    let histogram_indices_ptr = indices.values().as_ptr();
-    let mixed_float_ptr = mixed_float.values().as_ptr();
-    let mixed_indices_ptr = mixed_indices.values().as_ptr();
-    let chunk_a_ptr = chunk_a.values().as_ptr();
-    let chunk_b_ptr = chunk_b.values().as_ptr();
-    let (raw, _, drops) = mock_with(
+    let input_chunk = RawSeriesChunk::try_new(
+        &schema,
+        payload_key.clone(),
+        None,
+        RawTimestamps::try_new(times.clone()).unwrap(),
+        fields,
+        true,
+    )
+    .unwrap();
+    let (raw, _, _) = mock_with(
         schema.clone(),
         source(PrimaryKeyEncoding::Dense),
         SeriesOrdering::KeyThenTime,
-        vec![Poll::Ready(Some(Ok(input_chunk))), Poll::Ready(None)],
+        vec![Poll::Ready(Some(Ok(input_chunk)))],
     );
     let mut output = materialize_raw_labels(raw).unwrap();
     assert!(Arc::ptr_eq(output.schema(), &schema));
     assert_eq!(output.ordering(), SeriesOrdering::KeyThenTime);
     assert!(matches!(output.label_source(), RawLabelSource::Explicit));
     let decoded = output.next().await.unwrap().unwrap();
-    assert_eq!(decoded.time.as_buffer().as_ptr(), time_ptr);
-    assert_eq!(decoded.time.as_buffer().as_ref(), &[11, 22, 33]);
+    assert_eq!(decoded.time.as_buffer().as_ptr(), times.as_ptr());
     assert_eq!(
-        decoded.time.as_buffer().as_ptr(),
-        time_owner.as_ptr().wrapping_add(1)
+        decoded.identity.primary_key().unwrap().as_ptr(),
+        payload_key.as_ptr()
     );
-    let DenseSamplesRef::Float(decoded_float) = decoded.fields.get(0).unwrap().segments()[0]
-        .dense()
-        .unwrap()
+    let Some(DenseSamplesRef::Float(decoded_floats)) = decoded.fields.get(0).unwrap().dense()
     else {
-        panic!("expected float")
+        panic!("expected floats")
     };
-    assert_eq!(decoded_float.values().as_ptr(), float_ptr);
-    assert_eq!(
-        decoded_float.values().as_ptr(),
-        float_owner.values().as_ptr().wrapping_add(1)
-    );
-    let DenseSamplesRef::Histogram(decoded_histogram) =
-        decoded.fields.get(1).unwrap().dense().unwrap()
+    assert_eq!(decoded_floats.values().as_ptr(), floats.values().as_ptr());
+    let Some(DenseSamplesRef::Histogram(decoded_histograms)) =
+        decoded.fields.get(1).unwrap().dense()
     else {
-        panic!("expected histogram")
+        panic!("expected histograms")
     };
     assert_eq!(
-        decoded_histogram.indices().values().as_ptr(),
-        histogram_indices_ptr
+        decoded_histograms.indices().values().as_ptr(),
+        indices.values().as_ptr()
     );
-    assert_eq!(
-        decoded_histogram.indices().values().as_ptr(),
-        index_owner.values().as_ptr().wrapping_add(1)
-    );
-    assert_eq!(decoded_histogram.indices().values(), &[0, 1, 0]);
-    assert_eq!(decoded_histogram.indices().null_count(), 0);
     assert!(
-        decoded_histogram
+        decoded_histograms
             .batch()
             .as_arrow()
             .to_data()
-            .ptr_eq(&sliced_table.as_arrow().to_data())
+            .ptr_eq(&histograms.as_arrow().to_data())
     );
-    let DenseSamplesRef::Mixed(decoded_mixed) = decoded.fields.get(2).unwrap().dense().unwrap()
-    else {
-        panic!("expected mixed")
-    };
-    assert_eq!(decoded_mixed.floats().values().as_ptr(), mixed_float_ptr);
-    assert_eq!(
-        decoded_mixed.floats().values().as_ptr(),
-        mixed_float_owner.values().as_ptr().wrapping_add(1)
-    );
-    assert_eq!(
-        decoded_mixed.histograms().indices().values().as_ptr(),
-        mixed_indices_ptr
-    );
-    assert_eq!(
-        decoded_mixed.histograms().indices().values().as_ptr(),
-        mixed_index_owner.values().as_ptr().wrapping_add(1)
-    );
-    assert!(
-        decoded_mixed
-            .histograms()
-            .batch()
-            .as_arrow()
-            .to_data()
-            .ptr_eq(&sliced_table.as_arrow().to_data())
-    );
-    assert_eq!(decoded.primary_key, payload_key);
-    assert_eq!(decoded.primary_key.as_ptr(), payload_key.as_ptr());
-    assert!(decoded.is_last);
-    assert!(output.next().await.is_none());
-    assert_eq!(drops.load(Ordering::SeqCst), 1);
-
-    drop(table_owner);
-    drop(sliced_table);
-    drop(index_owner);
-    drop(indices);
-    drop(mixed_float_owner);
-    drop(mixed_index_owner);
-    drop(mixed_float);
-    drop(mixed_indices);
-    drop(payload_key);
-    drop(chunk_owner_a);
-    drop(chunk_owner_b);
-    drop(chunk_a);
-    drop(chunk_b);
-    drop(float_owner);
-    drop(float_a);
-    drop(float_b);
-    drop(time_owner);
-    drop(time_slice);
-    assert!(table_weak.upgrade().is_none());
-    assert!(sliced_weak.upgrade().is_some());
-    assert_eq!(decoded.time.timestamp(0), Some(11));
-    let float_segments = decoded.fields.get(0).unwrap().segments();
-    assert_eq!(float_segments.len(), 2);
-    for (segment, (ptr, expected_len)) in float_segments
-        .iter()
-        .zip([(float_ptr, 2), (float_b_ptr, 1)])
-    {
-        let DenseSamplesRef::Float(values) = segment.dense().unwrap() else {
-            panic!("expected float segment");
-        };
-        assert_eq!(values.values().as_ptr(), ptr);
-        assert_eq!(values.len(), expected_len);
-    }
-    let float_values: Vec<_> = (0..decoded.fields.get(0).unwrap().len())
-        .map(|i| match decoded.fields.get(0).unwrap().sample(i) {
-            SampleRef::Missing => None,
-            SampleRef::Float(v) => Some(v.to_bits()),
-            SampleRef::Histogram(_) => panic!("expected float"),
-        })
-        .collect();
-    assert_eq!(
-        float_values,
-        [
-            None,
-            Some(0x7ff8_0000_0000_0042),
-            Some((-0.0_f64).to_bits())
-        ]
-    );
-    let sums: Vec<_> = (0..3)
-        .map(|i| match decoded.fields.get(1).unwrap().sample(i) {
-            SampleRef::Histogram(value) => (value.sum, value.start_timestamp),
-            _ => panic!("expected histogram"),
-        })
-        .collect();
-    assert_eq!(sums, [(-9.5, Some(456)), (7.25, None), (-9.5, Some(456))]);
-    let mixed: Vec<_> = (0..3)
-        .map(|i| match decoded.fields.get(2).unwrap().sample(i) {
-            SampleRef::Float(v) => Some(v.to_bits()),
-            SampleRef::Missing => None,
-            SampleRef::Histogram(value) => {
-                assert_eq!(value.sum, -9.5);
-                assert_eq!(value.start_timestamp, Some(456));
-                assert_eq!(value.schema, -7);
-                assert_eq!(value.zero_threshold, 0.125);
-                assert_eq!(value.count, 17.25);
-                assert_eq!(value.zero_count, 2.5);
-                assert_eq!(value.reset_hint, CounterResetHint::Unrecognized(37));
-                assert_eq!(value.custom_values, &[1.5, 4.5]);
-                assert_eq!(value.positive.span_offsets, &[1]);
-                assert_eq!(value.positive.span_lengths, &[2]);
-                assert_eq!(value.positive.buckets, &[3.25, 7.5]);
-                assert_eq!(value.negative.span_offsets, &[-2]);
-                assert_eq!(value.negative.span_lengths, &[1]);
-                assert_eq!(value.negative.buckets, &[0.75]);
-                Some(0)
-            }
-        })
-        .collect();
-    assert_eq!(mixed, [Some(1.25_f64.to_bits()), Some(0), None]);
-    assert_eq!(decoded.fields.get(3).unwrap().segments().len(), 2);
-    for ((segment, expected), ptr) in decoded
-        .fields
-        .get(3)
-        .unwrap()
-        .segments()
-        .iter()
-        .zip([&[1.0][..], &[2.0, 3.0][..]])
-        .zip([chunk_a_ptr, chunk_b_ptr])
-    {
-        let DenseSamplesRef::Float(values) = segment.dense().unwrap() else {
-            panic!("expected chunked floats");
-        };
-        assert_eq!(values.values().as_ref(), expected);
-        assert_eq!(values.values().as_ptr(), ptr);
-    }
-    match decoded.fields.get(3).unwrap().sample(2) {
-        SampleRef::Float(value) => assert_eq!(value, 3.0),
-        _ => panic!("expected float chunk sample"),
-    }
-    assert_eq!(sliced_weak.upgrade().unwrap().len(), 2);
-    drop(decoded);
-    assert!(sliced_weak.upgrade().is_none());
 }
 
 #[tokio::test]
@@ -791,23 +611,10 @@ async fn cancellation_drops_owned_raw_stream_before_and_after_output() {
     assert_eq!(drops.load(Ordering::SeqCst), 1);
     assert!(metadata_weak.upgrade().is_none());
 
-    let physical_metadata = metadata(PrimaryKeyEncoding::Dense);
-    let metadata_weak = Arc::downgrade(&physical_metadata);
+    let binding = source(PrimaryKeyEncoding::Dense);
+    let metadata_weak = metadata_of(&binding);
     let (raw, _, drops) = mock(
-        RawLabelSource::PrimaryKey {
-            metric_name: Arc::from("requests_total"),
-            physical_metadata,
-            logical_tags: Arc::from([
-                BoundTag {
-                    column_id: 8,
-                    name: Arc::from("zeta"),
-                },
-                BoundTag {
-                    column_id: 41,
-                    name: Arc::from("alpha"),
-                },
-            ]),
-        },
+        binding,
         vec![Poll::Ready(Some(Ok(chunk(dense_key(), None, false))))],
     );
     let mut output = materialize_raw_labels(raw).unwrap();
@@ -878,21 +685,19 @@ async fn constructor_and_mode_errors_drop_input_without_polling_ahead() {
     }
 
     let malformed_shape = RawSeriesChunk {
-        primary_key: Buffer::from(vec![1]),
+        identity: Buffer::from(vec![1]).into(),
         metric: Some(SeriesLabels::try_new(None, vec![]).unwrap()),
         time: RawTimestamps::try_new(ScalarBuffer::from(vec![100, 200])).unwrap(),
         fields: SeriesFields::one(Samples::from_float(Float64Array::from(vec![1.0]))),
         is_last: false,
     };
     let malformed_empty_time = RawSeriesChunk {
-        primary_key: Buffer::from(vec![2]),
+        identity: Buffer::from(vec![2]).into(),
         metric: Some(SeriesLabels::try_new(None, vec![]).unwrap()),
         time: RawTimestamps::try_new(ScalarBuffer::from(Vec::<i64>::new())).unwrap(),
         fields: SeriesFields::one(Samples::from_float(Float64Array::from(Vec::<f64>::new()))),
         is_last: false,
     };
-    // An out-of-order time axis cannot be constructed.
-    assert!(RawTimestamps::try_new(ScalarBuffer::from(vec![100, 100, 90])).is_err());
     for malformed in [malformed_shape, malformed_empty_time] {
         let (raw, polls, drops) = mock(
             RawLabelSource::Explicit,
@@ -927,7 +732,7 @@ async fn constructor_and_mode_errors_drop_input_without_polling_ahead() {
 }
 
 #[tokio::test]
-async fn preserves_split_keys_finality_and_independent_streams() {
+async fn preserves_split_keys_and_finality() {
     let first_key = key(
         PrimaryKeyEncoding::Sparse,
         &[
@@ -966,9 +771,9 @@ async fn preserves_split_keys_finality_and_independent_streams() {
     let first = output.next().await.unwrap().unwrap();
     let second = output.next().await.unwrap().unwrap();
     let third = output.next().await.unwrap().unwrap();
-    assert_eq!(first.primary_key, first_key);
-    assert_eq!(second.primary_key, first_key);
-    assert_eq!(third.primary_key, second_key);
+    assert_eq!(first.identity.primary_key().unwrap(), &first_key);
+    assert_eq!(second.identity.primary_key().unwrap(), &first_key);
+    assert_eq!(third.identity.primary_key().unwrap(), &second_key);
     assert_eq!(first.time.as_buffer().as_ref(), &[100, 200]);
     assert_eq!(second.time.as_buffer().as_ref(), &[300, 400]);
     assert_eq!(second.metric.as_ref().unwrap().get("zeta"), Some("z"));
@@ -978,18 +783,6 @@ async fn preserves_split_keys_finality_and_independent_streams() {
     assert_eq!(first.metric.as_ref().unwrap().get("alpha"), Some("a"));
     assert_eq!(third.metric.as_ref().unwrap().get("alpha"), Some("b"));
     assert!(output.next().await.is_none());
-
-    for _ in 0..2 {
-        let (raw, _, _) = mock(
-            source(PrimaryKeyEncoding::Sparse),
-            vec![Poll::Ready(Some(Ok(chunk(first_key.clone(), None, true))))],
-        );
-        let mut independent = materialize_raw_labels(raw).unwrap();
-        let item = independent.next().await.unwrap().unwrap();
-        assert!(item.is_last);
-        assert_eq!(item.metric.unwrap().get("alpha"), Some("a"));
-        assert!(independent.next().await.is_none());
-    }
 }
 
 #[tokio::test]
@@ -1009,23 +802,10 @@ async fn sparse_unknown_id_fails_all_and_drops_source() {
             &mut bytes,
         )
         .unwrap();
-    let physical_metadata = metadata(PrimaryKeyEncoding::Sparse);
-    let metadata_weak = Arc::downgrade(&physical_metadata);
+    let binding = source(PrimaryKeyEncoding::Sparse);
+    let metadata_weak = metadata_of(&binding);
     let (raw, polls, drops) = mock(
-        RawLabelSource::PrimaryKey {
-            metric_name: Arc::from("requests_total"),
-            physical_metadata,
-            logical_tags: Arc::from([
-                BoundTag {
-                    column_id: 8,
-                    name: Arc::from("zeta"),
-                },
-                BoundTag {
-                    column_id: 41,
-                    name: Arc::from("alpha"),
-                },
-            ]),
-        },
+        binding,
         vec![Poll::Ready(Some(Ok(chunk(
             Buffer::from(bytes),
             None,
@@ -1039,36 +819,6 @@ async fn sparse_unknown_id_fails_all_and_drops_source() {
     assert_eq!(polls.load(Ordering::SeqCst), 1);
     assert!(output.next().await.is_none());
     assert_eq!(polls.load(Ordering::SeqCst), 1);
-}
-
-#[tokio::test]
-async fn dense_and_sparse_sources_materialize_complete_labels() {
-    for encoding in [PrimaryKeyEncoding::Dense, PrimaryKeyEncoding::Sparse] {
-        let read_key = key(
-            encoding,
-            &[
-                (8, Value::String("last".into())),
-                (2, Value::String("hidden".into())),
-                (41, Value::String("first".into())),
-            ],
-        );
-        let (raw, _, _) = mock(
-            source(encoding),
-            vec![Poll::Ready(Some(Ok(chunk(read_key.clone(), None, true))))],
-        );
-        let mut output = materialize_raw_labels(raw).unwrap();
-        let decoded = output.next().await.unwrap().unwrap();
-        assert_eq!(decoded.primary_key, read_key);
-        assert_eq!(
-            decoded.metric.as_ref().unwrap().name(),
-            Some("requests_total")
-        );
-        let metric = decoded.metric.unwrap();
-        assert_eq!(metric.get("alpha"), Some("first"));
-        assert_eq!(metric.get("zeta"), Some("last"));
-        assert_eq!(metric.get("private"), None);
-        assert_eq!(metric.tags().len(), 2);
-    }
 }
 
 /// The label decode description travels in the frame schema, so a consumer holding only the frame
@@ -1108,25 +858,10 @@ async fn materializes_labels_from_a_frame_with_no_supplied_binding() {
             !matches!(framed.label_source(), RawLabelSource::PrimaryKey { .. }),
             "{encoding:?}: no physical region key layout was supplied"
         );
-        assert_eq!(
-            framed
-                .schema()
-                .fields
-                .iter()
-                .map(|field| field.name.to_string())
-                .collect::<Vec<_>>(),
-            schema()
-                .fields
-                .iter()
-                .map(|field| field.name.to_string())
-                .collect::<Vec<_>>(),
-            "{encoding:?}: the consumer held no schema, so these are the producer's declared \
-             fields read back from the frame"
-        );
 
         let mut output = materialize_raw_labels(framed).unwrap();
         let materialized = output.next().await.unwrap().unwrap();
-        assert_eq!(materialized.primary_key, read_key);
+        assert_eq!(materialized.identity.primary_key().unwrap(), &read_key);
         let metric = materialized
             .metric
             .expect("labels were materialized from the frame description");

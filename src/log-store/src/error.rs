@@ -15,7 +15,7 @@
 use std::any::Any;
 use std::sync::Arc;
 
-use common_error::ext::{ErrorExt, RetryHint, retry_hint_from_io_error};
+use common_error::ext::{BoxedError, ErrorExt, RetryHint, retry_hint_from_io_error};
 use common_error::status_code::StatusCode;
 use common_macro::stack_trace_debug;
 use common_runtime::error::Error as RuntimeError;
@@ -24,6 +24,44 @@ use object_store::error::retry_hint_from_opendal_error;
 use serde_json::error::Error as JsonError;
 use snafu::{Location, Snafu};
 use store_api::storage::RegionId;
+
+/// Errors opening a metadata backend from a RaftEngine URL.
+#[derive(Snafu)]
+#[snafu(visibility(pub(crate)))]
+#[stack_trace_debug]
+pub enum OpenMetadataError {
+    #[snafu(display("Failed to open metadata kvbackend"))]
+    OpenMetadataKvBackend {
+        #[snafu(implicit)]
+        location: Location,
+        source: BoxedError,
+    },
+
+    #[snafu(display("Failed to parse url: {}", url))]
+    ParseUrl {
+        url: String,
+        #[snafu(implicit)]
+        location: Location,
+        #[snafu(source)]
+        error: url::ParseError,
+    },
+
+    #[snafu(display("Invalid url scheme: {}", scheme))]
+    InvalidUrlScheme { scheme: String },
+}
+
+impl ErrorExt for OpenMetadataError {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn status_code(&self) -> StatusCode {
+        match self {
+            Self::OpenMetadataKvBackend { source, .. } => source.status_code(),
+            Self::ParseUrl { .. } | Self::InvalidUrlScheme { .. } => StatusCode::InvalidArguments,
+        }
+    }
+}
 
 #[derive(Snafu)]
 #[snafu(visibility(pub))]
@@ -322,6 +360,20 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display(
+        "Oversized WAL entry of region {}, payload: {} bytes, limit: {} bytes",
+        region_id,
+        payload_len,
+        max_payload_len
+    ))]
+    OversizedWalEntry {
+        region_id: RegionId,
+        payload_len: usize,
+        max_payload_len: usize,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("WAL object sequence is exhausted, last sequence: {}", last_object_seq))]
     WalObjectSequenceExhausted {
         last_object_seq: u64,
@@ -530,20 +582,18 @@ impl ErrorExt for Error {
             | MissingSourceWalHistory { .. }
             | MismatchedWalRegion { .. }
             | IncompleteWalEntry { .. }
+            | OversizedWalEntry { .. }
             | InvalidWalEntryRange { .. } => StatusCode::InvalidArguments,
             StartWalTask { .. }
             | StopWalTask { .. }
             | Join { .. }
-            | IllegalState { .. }
             | NoMaxValue { .. }
             | EncodeJson { .. }
             | DecodeJson { .. }
             | IllegalSequence { .. }
             | DiscontinuousLogIndex { .. }
-            | OrderedBatchProducerStopped { .. }
             | WaitProduceResultReceiver { .. }
             | MetaLengthExceededLimit { .. }
-            | ObjectStoreWalStopped { .. }
             | WalStartWithdrawn { .. }
             | WalSegmentFetch { .. } => StatusCode::Internal,
 
@@ -551,9 +601,11 @@ impl ErrorExt for Error {
             | WalObjectConflict { .. }
             | WalObjectSequenceExhausted { .. }
             | WalEntryPositionExhausted { .. } => StatusCode::Unexpected,
-            WalObjectSequenceUnsettled { .. } | WalIoPermitAlreadyInstalled { .. } => {
-                StatusCode::IllegalState
-            }
+            IllegalState { .. }
+            | ObjectStoreWalStopped { .. }
+            | OrderedBatchProducerStopped { .. }
+            | WalObjectSequenceUnsettled { .. }
+            | WalIoPermitAlreadyInstalled { .. } => StatusCode::IllegalState,
 
             InvalidWalObject { source, .. } => source.status_code(),
             ObjectStoreWal { source, .. } => source.status_code(),
@@ -599,6 +651,23 @@ impl ErrorExt for Error {
             | GetOffset { error, .. }
             | ConsumeRecord { error, .. } => rskafka_client_error_to_retry_hint(error),
             _ => RetryHint::NonRetryable,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_wal_lifecycle_errors_are_non_retryable() {
+        for error in [
+            IllegalStateSnafu.build(),
+            OrderedBatchProducerStoppedSnafu.build(),
+            ObjectStoreWalStoppedSnafu.build(),
+        ] {
+            assert_eq!(error.status_code(), StatusCode::IllegalState);
+            assert_eq!(error.retry_hint(), RetryHint::NonRetryable);
         }
     }
 }

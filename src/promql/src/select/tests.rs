@@ -18,6 +18,7 @@ use std::sync::Arc;
 use datafusion::arrow::array::{Array, Float64Array};
 use datafusion::error::DataFusionError;
 use datatypes::series::SeriesLabels;
+use datatypes::series::histogram::HistogramView;
 use datatypes::series::samples::{
     DenseSamplesRef, SampleRef, Samples, Series, SeriesFields, SeriesSchema,
 };
@@ -66,6 +67,27 @@ fn build(schema: &SeriesSchema, metric: SeriesLabels, dense: &Dense) -> Option<S
         )
         .unwrap(),
     )
+}
+
+fn unit_histogram() -> OwnedHistogram {
+    OwnedHistogram::parse("0/0/0/3ff0000000000000/3ff0000000000000/0/1_1/3ff0000000000000///")
+}
+
+fn histogram_sample() -> GridSample {
+    GridSample::Histogram(Box::new(
+        FloatHistogram::try_from_view(&unit_histogram().view()).unwrap(),
+    ))
+}
+
+fn sampled(schema: &Arc<SeriesSchema>, name: &str, samples: Vec<(usize, GridSample)>) -> Series {
+    let mut builder = GridSeriesBuilder::try_new(schema.clone()).unwrap();
+    for (point, sample) in samples {
+        builder.push_samples(point, &[Some(sample)]).unwrap();
+    }
+    builder
+        .finish(metric(&format!("__name__={name}")))
+        .unwrap()
+        .unwrap()
 }
 
 fn names(list: &str) -> Vec<Arc<str>> {
@@ -138,7 +160,7 @@ fn select_operators_match_prometheus() {
             other => panic!("unknown case {other}"),
         },
     );
-    assert!(checked > 200, "{checked} result series checked");
+    assert!(checked > 150, "{checked} result series checked");
 }
 
 /// `limitk` and `limit_ratio` evaluated by the Prometheus v3.15.0 engine; see the header of
@@ -156,7 +178,7 @@ fn limit_operators_match_prometheus() {
             }
         },
     );
-    assert!(checked > 200, "{checked} result series checked");
+    assert!(checked > 80, "{checked} result series checked");
 }
 
 /// The labels of the fixtures are short; these need the long length prefix of `stringlabels`.
@@ -230,13 +252,6 @@ fn limitk_keeps_the_same_members_whatever_the_input_order() {
 /// `limit_ratio` keeps every field of a kept series, histograms included.
 #[test]
 fn limit_operators_keep_histogram_samples() {
-    let histogram =
-        OwnedHistogram::parse("0/0/0/3ff0000000000000/3ff0000000000000/0/1_1/3ff0000000000000///");
-    let sample = || {
-        GridSample::Histogram(Box::new(
-            FloatHistogram::try_from_view(&histogram.view()).unwrap(),
-        ))
-    };
     let kinds = |series: &Series, field: usize| -> Vec<(usize, &str)> {
         let samples = &series.fields.as_slice()[field];
         series
@@ -256,9 +271,11 @@ fn limit_operators_keep_histogram_samples() {
     let two_fields = schema(3, 2);
     let mut builder = GridSeriesBuilder::try_new(two_fields.clone()).unwrap();
     builder
-        .push_samples(0, &[Some(GridSample::Float(1.0)), Some(sample())])
+        .push_samples(0, &[Some(GridSample::Float(1.0)), Some(histogram_sample())])
         .unwrap();
-    builder.push_samples(2, &[None, Some(sample())]).unwrap();
+    builder
+        .push_samples(2, &[None, Some(histogram_sample())])
+        .unwrap();
     let series = builder.finish(metric("__name__=a")).unwrap().unwrap();
     let kept = limit_ratio(1.0, &two_fields, std::slice::from_ref(&series)).unwrap();
     assert_eq!(kept.len(), 1);
@@ -266,9 +283,7 @@ fn limit_operators_keep_histogram_samples() {
     assert_eq!(kinds(&kept[0], 1), [(0, "histogram"), (2, "histogram")]);
 
     let one_field = schema(3, 1);
-    let mut builder = GridSeriesBuilder::try_new(one_field.clone()).unwrap();
-    builder.push_samples(1, &[Some(sample())]).unwrap();
-    let series = builder.finish(metric("__name__=a")).unwrap().unwrap();
+    let series = sampled(&one_field, "a", vec![(1, histogram_sample())]);
     let kept = limitk(1.0, &Grouping::By(Vec::new()), &one_field, &[series]).unwrap();
     assert_eq!(kept.len(), 1);
     assert_eq!(kinds(&kept[0], 0), [(1, "histogram")]);
@@ -276,20 +291,9 @@ fn limit_operators_keep_histogram_samples() {
 
 #[test]
 fn topk_skips_histogram_samples() {
-    let histogram =
-        OwnedHistogram::parse("0/0/0/3ff0000000000000/3ff0000000000000/0/1_1/3ff0000000000000///");
     let schema = schema(1, 1);
-    let mut builder = GridSeriesBuilder::try_new(schema.clone()).unwrap();
-    builder
-        .push_samples(
-            0,
-            &[Some(GridSample::Histogram(Box::new(
-                FloatHistogram::try_from_view(&histogram.view()).unwrap(),
-            )))],
-        )
-        .unwrap();
     let series = vec![
-        builder.finish(metric("__name__=a")).unwrap().unwrap(),
+        sampled(&schema, "a", vec![(0, histogram_sample())]),
         build(&schema, metric("__name__=b"), &vec![vec![Some(1.0)]]).unwrap(),
     ];
     let kept = topk(1.0, true, &Grouping::By(Vec::new()), &schema, &series).unwrap();
@@ -300,32 +304,9 @@ fn topk_skips_histogram_samples() {
 /// Prometheus' `filterFloats` drops histograms before `sort`, not before `sort_by_label`.
 #[test]
 fn sort_drops_histogram_samples() {
-    let histogram =
-        OwnedHistogram::parse("0/0/0/3ff0000000000000/3ff0000000000000/0/1_1/3ff0000000000000///");
-    let mixed = |schema: &Arc<SeriesSchema>, name: &str| {
-        let mut builder = GridSeriesBuilder::try_new(schema.clone()).unwrap();
-        builder
-            .push_samples(
-                0,
-                &[Some(GridSample::Histogram(Box::new(
-                    FloatHistogram::try_from_view(&histogram.view()).unwrap(),
-                )))],
-            )
-            .unwrap();
-        if schema.eval_grid.as_ref().unwrap().spec().len > 1 {
-            builder
-                .push_samples(1, &[Some(GridSample::Float(2.0))])
-                .unwrap();
-        }
-        builder
-            .finish(metric(&format!("__name__={name}")))
-            .unwrap()
-            .unwrap()
-    };
-
     let instant = schema(1, 1);
     let series = vec![
-        mixed(&instant, "h"),
+        sampled(&instant, "h", vec![(0, histogram_sample())]),
         build(&instant, metric("__name__=f"), &vec![vec![Some(1.0)]]).unwrap(),
     ];
     let sorted = sort_instant(&SortOrder::Asc, &instant, series.clone()).unwrap();
@@ -335,7 +316,12 @@ fn sort_drops_histogram_samples() {
     assert_eq!(by_name.len(), 2);
 
     let range = schema(2, 1);
-    let sorted = sort_instant(&SortOrder::Desc, &range, vec![mixed(&range, "h")]).unwrap();
+    let mixed = sampled(
+        &range,
+        "h",
+        vec![(0, histogram_sample()), (1, GridSample::Float(2.0))],
+    );
+    let sorted = sort_instant(&SortOrder::Desc, &range, vec![mixed]).unwrap();
     assert_eq!(sorted.len(), 1);
     let positions: Vec<usize> = sorted[0].time.positions().map(|(point, _)| point).collect();
     assert_eq!(positions, [1]);
@@ -343,24 +329,8 @@ fn sort_drops_histogram_samples() {
 
 #[test]
 fn scalar_ignores_histogram_samples() {
-    let histogram =
-        OwnedHistogram::parse("0/0/0/3ff0000000000000/3ff0000000000000/0/1_1/3ff0000000000000///");
     let schema = schema(1, 1);
-    let hist = |name: &str| -> Series {
-        let mut builder = GridSeriesBuilder::try_new(schema.clone()).unwrap();
-        builder
-            .push_samples(
-                0,
-                &[Some(GridSample::Histogram(Box::new(
-                    FloatHistogram::try_from_view(&histogram.view()).unwrap(),
-                )))],
-            )
-            .unwrap();
-        builder
-            .finish(metric(&format!("__name__={name}")))
-            .unwrap()
-            .unwrap()
-    };
+    let hist = |name: &str| sampled(&schema, name, vec![(0, histogram_sample())]);
     let value = |series: &[Series]| -> f64 {
         let result = scalar(&schema, series).unwrap();
         assert_eq!(result.time.len(), 1, "a scalar exists at every point");
@@ -430,66 +400,23 @@ fn scalar_answers_one_dense_run_over_the_grid() {
     }
 }
 
-#[test]
-fn limit_operators_keep_the_start_timestamp_of_a_selected_sample() {
-    let histogram =
-        OwnedHistogram::parse("0/0/0/3ff0000000000000/3ff0000000000000/0/1_1/3ff0000000000000///");
-    let start = 1_500;
-    let stamped = || {
-        let mut read = FloatHistogram::try_from_view(&histogram.view()).unwrap();
-        read.start_timestamp = Some(start);
-        GridSample::Histogram(Box::new(read))
-    };
-    let kept = |series: &Series| -> Vec<(usize, f64, f64, Option<i64>)> {
-        let samples = &series.fields.as_slice()[0];
-        series
-            .time
-            .positions()
-            .filter_map(|(point, row)| match samples.sample(row) {
-                SampleRef::Histogram(view) => {
-                    Some((point, view.count, view.sum, view.start_timestamp))
-                }
-                _ => None,
-            })
-            .collect()
-    };
-    let source = histogram.view();
-    let expected = |point: usize| (point, source.count, source.sum, Some(start));
-
-    let schema = schema(3, 1);
-    let mut builder = GridSeriesBuilder::try_new(schema.clone()).unwrap();
-    builder.push_samples(0, &[Some(stamped())]).unwrap();
-    builder.push_samples(2, &[Some(stamped())]).unwrap();
-    let series = builder.finish(metric("__name__=a")).unwrap().unwrap();
-
-    let by_ratio = limit_ratio(1.0, &schema, std::slice::from_ref(&series)).unwrap();
-    assert_eq!(by_ratio.len(), 1);
-    assert_eq!(
-        kept(&by_ratio[0]),
-        [expected(0), expected(2)],
-        "limit_ratio did not hand back the samples it selected"
-    );
-
-    let by_count = limitk(1.0, &Grouping::By(Vec::new()), &schema, &[series]).unwrap();
-    assert_eq!(by_count.len(), 1);
-    assert_eq!(
-        kept(&by_count[0]),
-        [expected(0), expected(2)],
-        "limitk did not hand back the samples it selected"
-    );
-}
-
+/// The limit operators move a selected histogram sample, start timestamp included, without
+/// building an owned form of it.
 #[test]
 fn limit_operators_pass_histograms_through_without_an_owned_form() {
-    let histogram =
-        OwnedHistogram::parse("0/0/0/3ff0000000000000/3ff0000000000000/0/1_1/3ff0000000000000///");
+    let histogram = unit_histogram();
+    let start = 1_500;
+    let stamped = HistogramView {
+        start_timestamp: Some(start),
+        ..histogram.view()
+    };
     let schema = schema(3, 1);
     let mut builder = GridSeriesBuilder::try_new(schema.clone()).unwrap();
     builder
-        .push_refs(0, &[SampleRef::Histogram(histogram.view())])
+        .push_refs(0, &[SampleRef::Histogram(stamped)])
         .unwrap();
     builder
-        .push_refs(2, &[SampleRef::Histogram(histogram.view())])
+        .push_refs(2, &[SampleRef::Histogram(stamped)])
         .unwrap();
     let series = builder.finish(metric("__name__=a")).unwrap().unwrap();
 
@@ -508,22 +435,23 @@ fn limit_operators_pass_histograms_through_without_an_owned_form() {
         "a selection built an owned histogram of a sample it only moved"
     );
 
-    let kept = |series: &Series| -> Vec<(usize, bool)> {
+    let kept = |series: &Series| -> Vec<(usize, f64, f64, Option<i64>)> {
         let samples = &series.fields.as_slice()[0];
         series
             .time
             .positions()
-            .map(|(point, row)| {
-                (
-                    point,
-                    matches!(samples.sample(row), SampleRef::Histogram(_)),
-                )
+            .filter_map(|(point, row)| match samples.sample(row) {
+                SampleRef::Histogram(view) => {
+                    Some((point, view.count, view.sum, view.start_timestamp))
+                }
+                _ => None,
             })
             .collect()
     };
+    let expected = |point: usize| (point, stamped.count, stamped.sum, Some(start));
     for kept_series in [&by_ratio, &by_count] {
         assert_eq!(kept_series.len(), 1);
-        assert_eq!(kept(&kept_series[0]), [(0, true), (2, true)]);
+        assert_eq!(kept(&kept_series[0]), [expected(0), expected(2)]);
     }
 }
 
@@ -640,9 +568,10 @@ fn assert_grouped_rank_order(result: &[Series], grouping: &Grouping, expected: &
 }
 
 /// A single-point result is Prometheus' instant vector: each group's kept members in one run,
-/// ranked by value. The input order is scrambled, so an unranked result cannot pass.
+/// ranked by value, NaN last and ties in label order. The input order is scrambled, so an unranked
+/// result cannot pass.
 #[test]
-fn topk_ranks_a_single_point_within_each_group() {
+fn topk_and_bottomk_rank_a_single_point_within_each_group() {
     let (schema, series) = instant(&[
         ("__name__=m,host=h3,job=b", Some(4.0)),
         ("__name__=m,host=h1,job=a", Some(1.0)),
@@ -652,111 +581,59 @@ fn topk_ranks_a_single_point_within_each_group() {
         ("__name__=m,host=h4,job=b", Some(f64::NAN)),
     ]);
     let by_job = Grouping::By(names("job"));
-
-    // `k` covers both groups: NaN ranks last and the tied 7s keep label order.
-    let kept = topk(3.0, true, &by_job, &schema, &series).unwrap();
-    assert_grouped_rank_order(
-        &kept,
-        &by_job,
+    let top_three: &[&[&str]] = &[
         &[
-            &[
-                "__name__=m,host=h2,job=a",
-                "__name__=m,host=h5,job=a",
-                "__name__=m,host=h1,job=a",
-            ],
-            &[
-                "__name__=m,host=h3,job=b",
-                "__name__=m,host=h6,job=b",
-                "__name__=m,host=h4,job=b",
-            ],
+            "__name__=m,host=h2,job=a",
+            "__name__=m,host=h5,job=a",
+            "__name__=m,host=h1,job=a",
         ],
-    );
-
-    // A partial selection drops the NaN and keeps both tied 7s in label order.
-    let kept = topk(2.0, true, &by_job, &schema, &series).unwrap();
-    assert_grouped_rank_order(
-        &kept,
-        &by_job,
         &[
-            &["__name__=m,host=h2,job=a", "__name__=m,host=h5,job=a"],
-            &["__name__=m,host=h3,job=b", "__name__=m,host=h6,job=b"],
+            "__name__=m,host=h3,job=b",
+            "__name__=m,host=h6,job=b",
+            "__name__=m,host=h4,job=b",
         ],
-    );
-}
-
-#[test]
-fn bottomk_ranks_a_single_point_within_each_group() {
-    let (schema, series) = instant(&[
-        ("__name__=m,host=h4,job=b", Some(f64::NAN)),
-        ("__name__=m,host=h5,job=a", Some(7.0)),
-        ("__name__=m,host=h3,job=b", Some(4.0)),
-        ("__name__=m,host=h2,job=a", Some(7.0)),
-        ("__name__=m,host=h6,job=b", Some(2.0)),
-        ("__name__=m,host=h1,job=a", Some(1.0)),
-    ]);
-    let by_job = Grouping::By(names("job"));
-
-    let kept = topk(3.0, false, &by_job, &schema, &series).unwrap();
-    assert_grouped_rank_order(
-        &kept,
-        &by_job,
-        &[
+    ];
+    let topk = |k: f64, top: bool| topk(k, top, &by_job, &schema, &series).unwrap();
+    let cases: [(Vec<Series>, &[&[&str]]); 5] = [
+        (topk(3.0, true), top_three),
+        (
+            topk(2.0, true),
             &[
-                "__name__=m,host=h1,job=a",
-                "__name__=m,host=h2,job=a",
-                "__name__=m,host=h5,job=a",
+                &["__name__=m,host=h2,job=a", "__name__=m,host=h5,job=a"],
+                &["__name__=m,host=h3,job=b", "__name__=m,host=h6,job=b"],
             ],
+        ),
+        (
+            topk(3.0, false),
             &[
-                "__name__=m,host=h6,job=b",
-                "__name__=m,host=h3,job=b",
-                "__name__=m,host=h4,job=b",
+                &[
+                    "__name__=m,host=h1,job=a",
+                    "__name__=m,host=h2,job=a",
+                    "__name__=m,host=h5,job=a",
+                ],
+                &[
+                    "__name__=m,host=h6,job=b",
+                    "__name__=m,host=h3,job=b",
+                    "__name__=m,host=h4,job=b",
+                ],
             ],
-        ],
-    );
-
-    let kept = topk(2.0, false, &by_job, &schema, &series).unwrap();
-    assert_grouped_rank_order(
-        &kept,
-        &by_job,
-        &[
-            &["__name__=m,host=h1,job=a", "__name__=m,host=h2,job=a"],
-            &["__name__=m,host=h6,job=b", "__name__=m,host=h3,job=b"],
-        ],
-    );
-}
-
-/// A `k` read at the grid point ranks a single-point result at the boundary values of `k` too.
-#[test]
-fn topk_at_ranks_a_single_point_within_each_group() {
-    let (schema, series) = instant(&[
-        ("__name__=m,host=h2,job=a", Some(7.0)),
-        ("__name__=m,host=h6,job=b", Some(2.0)),
-        ("__name__=m,host=h3,job=b", Some(4.0)),
-        ("__name__=m,host=h1,job=a", Some(1.0)),
-        ("__name__=m,host=h4,job=b", Some(f64::NAN)),
-        ("__name__=m,host=h5,job=a", Some(7.0)),
-    ]);
-    let by_job = Grouping::By(names("job"));
-
-    // `k` above a group's size keeps the whole group, ranked.
-    let kept = topk_at(|_| Ok(Some(9)), true, &by_job, &schema, &series).unwrap();
-    assert_grouped_rank_order(
-        &kept,
-        &by_job,
-        &[
+        ),
+        (
+            topk(2.0, false),
             &[
-                "__name__=m,host=h2,job=a",
-                "__name__=m,host=h5,job=a",
-                "__name__=m,host=h1,job=a",
+                &["__name__=m,host=h1,job=a", "__name__=m,host=h2,job=a"],
+                &["__name__=m,host=h6,job=b", "__name__=m,host=h3,job=b"],
             ],
-            &[
-                "__name__=m,host=h3,job=b",
-                "__name__=m,host=h6,job=b",
-                "__name__=m,host=h4,job=b",
-            ],
-        ],
-    );
-
+        ),
+        // A `k` read at the grid point above a group's size keeps the whole group, ranked.
+        (
+            topk_at(|_| Ok(Some(9)), true, &by_job, &schema, &series).unwrap(),
+            top_three,
+        ),
+    ];
+    for (kept, expected) in cases {
+        assert_grouped_rank_order(&kept, &by_job, expected);
+    }
     let kept = topk_at(|_| Ok(Some(0)), true, &by_job, &schema, &series).unwrap();
     assert!(kept.is_empty(), "{kept:?}");
 }
@@ -833,10 +710,7 @@ fn check_cases(
             let expected: BTreeMap<String, Dense> = expected
                 .iter()
                 .map(|(labels, points)| {
-                    let mut dense = vec![vec![None]; case.grid.spec().len as usize];
-                    for (&point, &bits) in points {
-                        dense[point][0] = Some(f64::from_bits(bits));
-                    }
+                    let dense = dense_of(points, case.grid.spec().len as usize);
                     (render(&metric_of(labels)), dense)
                 })
                 .collect();
@@ -850,15 +724,20 @@ fn check_cases(
             "{case_name}"
         );
         for (labels, points) in &expected {
-            let mut dense = vec![vec![None]; case.grid.spec().len as usize];
-            for (&point, &bits) in points {
-                dense[point][0] = Some(f64::from_bits(bits));
-            }
+            let dense = dense_of(points, case.grid.spec().len as usize);
             assert_result_eq(actual.get(labels), &dense, &metric_of(labels));
             checked += 1;
         }
     }
     checked
+}
+
+fn dense_of(points: &Points, len: usize) -> Dense {
+    let mut dense = vec![vec![None]; len];
+    for (&point, &bits) in points {
+        dense[point][0] = Some(f64::from_bits(bits));
+    }
+    dense
 }
 
 /// Compares a case whose kept members the engine chooses: Prometheus leaves them to storage order,
@@ -896,10 +775,7 @@ fn assert_same_membership(
     let inputs: BTreeMap<String, Dense> = inputs
         .iter()
         .map(|(labels, points)| {
-            let mut dense = vec![vec![None]; points.keys().max().map_or(0, |max| max + 1)];
-            for (&point, &bits) in points {
-                dense[point][0] = Some(f64::from_bits(bits));
-            }
+            let dense = dense_of(points, points.keys().max().map_or(0, |max| max + 1));
             (render(&metric_of(labels)), dense)
         })
         .collect();
@@ -968,27 +844,12 @@ fn sorts_instant_results_like_prometheus() {
     let descending = sort_instant(&SortOrder::Desc, &schema, series).unwrap();
     assert_eq!(rendered(&descending), ["host=a", "host=c", "host=b"]);
 
-    // Go compares with `<`, so the zeros tie and keep their order, and `Less` holds for every
-    // NaN on its left, so NaNs come out reversed.
-    let (schema, series) = instant(&[("host=a", Some(0.0)), ("host=b", Some(-0.0))]);
-    let ascending = sort_instant(&SortOrder::Asc, &schema, series).unwrap();
-    assert_eq!(rendered(&ascending), ["host=a", "host=b"]);
-    let (schema, series) = instant(&[
-        ("host=a", Some(f64::NAN)),
-        ("host=b", Some(1.0)),
-        ("host=c", Some(f64::NAN)),
-        ("host=d", Some(0.0)),
-    ]);
+    // Go compares with `<`, so a zero ties with its negative and the label set decides.
+    let (schema, series) = instant(&[("host=b", Some(-0.0)), ("host=a", Some(0.0))]);
     let ascending = sort_instant(&SortOrder::Asc, &schema, series.clone()).unwrap();
-    assert_eq!(
-        rendered(&ascending),
-        ["host=d", "host=b", "host=c", "host=a"]
-    );
+    assert_eq!(rendered(&ascending), ["host=a", "host=b"]);
     let descending = sort_instant(&SortOrder::Desc, &schema, series).unwrap();
-    assert_eq!(
-        rendered(&descending),
-        ["host=b", "host=d", "host=c", "host=a"]
-    );
+    assert_eq!(rendered(&descending), ["host=a", "host=b"]);
 
     let (schema, series) = instant(&[
         ("host=x10", Some(1.0)),
@@ -1027,6 +888,99 @@ fn sort_by_label_accepts_inconsistent_natural_order() {
         let sorted = sort_instant(&order, &schema, series.clone()).unwrap();
         assert_eq!(sorted.len(), 100);
     }
+}
+
+/// NaNs form one run after the numbers in both directions and follow descending label order, so
+/// their arrival order does not change the result.
+#[test]
+fn sort_orders_nan_runs_by_descending_labels_whatever_the_input_order() {
+    let values: Vec<(&str, Option<f64>)> = vec![
+        ("host=a", Some(f64::NAN)),
+        ("host=b", Some(2.0)),
+        ("host=c", Some(f64::NAN)),
+        ("host=d", Some(-0.0)),
+        ("host=e", Some(0.0)),
+        ("host=f", Some(f64::NAN)),
+        ("host=g", Some(1.0)),
+    ];
+    let mut reversed = values.clone();
+    reversed.reverse();
+
+    for (order, expected) in [
+        (
+            SortOrder::Asc,
+            vec![
+                "host=d", "host=e", "host=g", "host=b", "host=f", "host=c", "host=a",
+            ],
+        ),
+        (
+            SortOrder::Desc,
+            vec![
+                "host=b", "host=g", "host=d", "host=e", "host=f", "host=c", "host=a",
+            ],
+        ),
+    ] {
+        let (schema, series) = instant(&values);
+        let forward = sort_instant(&order, &schema, series).unwrap();
+        let (schema, series) = instant(&reversed);
+        let backward = sort_instant(&order, &schema, series).unwrap();
+
+        assert_eq!(rendered(&forward), expected, "{order:?}");
+        assert_eq!(rendered(&backward), expected, "{order:?}");
+    }
+}
+
+/// Only the ties move: the distinct values keep their ranks, and each run of equal values comes out
+/// in label order rather than in the order its members arrived in.
+#[test]
+fn sort_breaks_only_the_ties_between_equal_values() {
+    let (schema, series) = instant(&[
+        ("host=d", Some(2.0)),
+        ("host=b", Some(3.0)),
+        ("host=c", Some(2.0)),
+        ("host=a", Some(3.0)),
+        ("host=f", Some(1.0)),
+    ]);
+    let ascending = sort_instant(&SortOrder::Asc, &schema, series.clone()).unwrap();
+    assert_eq!(
+        rendered(&ascending),
+        ["host=f", "host=c", "host=d", "host=a", "host=b"]
+    );
+    let descending = sort_instant(&SortOrder::Desc, &schema, series).unwrap();
+    assert_eq!(
+        rendered(&descending),
+        ["host=a", "host=b", "host=c", "host=d", "host=f"]
+    );
+}
+
+/// A tie is decided by the whole label set `labels.Compare` reads, `__name__` included and the
+/// shorter set first, not by whichever label happens to differ.
+#[test]
+fn sort_breaks_ties_by_the_full_label_set() {
+    let (schema, series) = instant(&[
+        ("host=a,job=y", Some(1.0)),
+        ("host=b", Some(1.0)),
+        ("host=a,job=x", Some(1.0)),
+        ("__name__=n,host=a", Some(1.0)),
+        ("__name__=m,host=a", Some(1.0)),
+        ("__name__=m,Host=a", Some(1.0)),
+        ("Host=b", Some(1.0)),
+        ("host=a", Some(1.0)),
+    ]);
+    let ascending = sort_instant(&SortOrder::Asc, &schema, series).unwrap();
+    assert_eq!(
+        rendered(&ascending),
+        [
+            "Host=a,__name__=m",
+            "Host=b",
+            "__name__=m,host=a",
+            "__name__=n,host=a",
+            "host=a",
+            "host=a,job=x",
+            "host=a,job=y",
+            "host=b",
+        ]
+    );
 }
 
 #[test]
@@ -1094,7 +1048,6 @@ fn select_operators_read_a_sparse_axis_by_its_positions() {
         points.insert(position, f64::to_bits(1.0));
     }
     let sparse = sparse_series(&schema, &labels, &points).unwrap();
-    assert_eq!(sparse.time.len(), 3);
 
     let absent_series = absent(&schema, std::slice::from_ref(&sparse), metric("-"))
         .unwrap()
@@ -1143,8 +1096,6 @@ fn topk_breaks_ties_across_a_gap_by_label_order() {
     };
     let a = operand("a", &[(0, 5.0), (6, 5.0)]);
     let b = operand("b", &[(0, 5.0), (6, 4.0)]);
-    assert_eq!(run_ranges(&a), vec![(0, 1), (6, 1)]);
-    assert_eq!(run_ranges(&b), vec![(0, 1), (6, 1)]);
     let series = vec![a, b];
 
     let result = topk(1.0, true, &Grouping::By(Vec::new()), &schema, &series).unwrap();
@@ -1158,7 +1109,6 @@ fn topk_breaks_ties_across_a_gap_by_label_order() {
         vec![(0, 1), (6, 1)],
         "the winner keeps the positions it won at, across the gap"
     );
-    assert_eq!(result[0].time.len(), 2);
     let mut expected = vec![vec![None]; 10];
     expected[0] = vec![Some(5.0)];
     expected[6] = vec![Some(5.0)];

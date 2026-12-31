@@ -69,6 +69,20 @@ impl<T: Eq + Hash> MetadataRef<T> {
     }
 }
 
+impl MetadataRef<FileMeta> {
+    /// Admission assigns sequences and trust before publication. Never modify an interned
+    /// value or metadata still visible to another reader.
+    pub(crate) fn make_mut(&mut self) -> &mut FileMeta {
+        if matches!(self.0, MetadataRefInner::Interned(_)) {
+            *self = self.as_arc().clone().into();
+        }
+        match &mut self.0 {
+            MetadataRefInner::Owned(value) => Arc::make_mut(value),
+            MetadataRefInner::Interned(_) => unreachable!(),
+        }
+    }
+}
+
 impl<T: Eq + Hash> From<T> for MetadataRef<T> {
     fn from(value: T) -> Self {
         Self::from(Arc::new(value))
@@ -190,11 +204,12 @@ impl FileMetadataInterner {
         Arc::new(Self::default())
     }
 
-    /// Normalizes exclusively owned metadata before publishing it to readers.
-    /// Shared inputs remain immutable: expression deduplication must not deep-clone
-    /// indexes merely to replace an equivalent expression.
-    pub(crate) fn intern_in_place(&self, meta: &mut FileMetaRef) {
-        if let Some(expr) = &meta.partition_expr {
+    /// Normalizes the expression while the file is still exclusively owned. Shared inputs
+    /// stay immutable: deduplication must not copy indexes to replace an equal expression.
+    pub(crate) fn intern_partition_expr_in_place(&self, meta: &mut FileMetaRef) {
+        if let Some(meta) = meta.get_mut()
+            && let Some(expr) = &meta.partition_expr
+        {
             let table_id = meta.region_id.table_id();
             let shard = self.inner.hasher.hash_one(table_id) as usize % SHARD_COUNT;
             let shared = MetadataRef(MetadataRefInner::Interned(
@@ -203,10 +218,13 @@ impl FileMetadataInterner {
                     value: expr.as_arc().clone(),
                 }),
             ));
-            if let Some(owned) = meta.get_mut() {
-                owned.partition_expr = Some(shared);
-            }
+            meta.partition_expr = Some(shared);
         }
+    }
+
+    /// Interns the file metadata after normalizing any exclusively owned partition expression.
+    pub(crate) fn intern_in_place(&self, meta: &mut FileMetaRef) {
+        self.intern_partition_expr_in_place(meta);
         let key = RegionFileId::new(meta.region_id, meta.file_id);
         let shard = self.inner.hasher.hash_one(key) as usize % SHARD_COUNT;
         *meta = MetadataRef(MetadataRefInner::Interned(

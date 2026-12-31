@@ -19,8 +19,6 @@ use std::fmt;
 use std::str::FromStr;
 
 use common_base::readable_size::ReadableSize;
-use common_datasource::object_store::oss::is_supported_in_oss;
-use common_datasource::object_store::s3::is_supported_in_s3;
 use common_query::AddColumnLocation;
 use common_time::TimeToLive;
 use common_time::range::TimestampRange;
@@ -29,12 +27,15 @@ use datatypes::json::JsonSettings;
 use datatypes::prelude::VectorRef;
 use datatypes::schema::{ColumnDefaultConstraint, ColumnSchema, Schema};
 use greptime_proto::v1::region::{build_index_request, compact_request};
+use object_store::connection::{is_supported_in_oss, is_supported_in_s3};
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 pub use store_api::metric_engine_consts::LOGICAL_TABLE_METADATA_KEY;
 use store_api::metric_engine_consts::{
-    MEMTABLE_PARTITION_TREE_PRIMARY_KEY_ENCODING, PHYSICAL_TABLE_METADATA_KEY,
-    PRIMARY_KEY_ENCODING, is_metric_engine_option_key,
+    DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME,
+    MEMTABLE_PARTITION_TREE_PRIMARY_KEY_ENCODING, METRIC_ASSIGNED_COLUMN_IDS_KEY,
+    METRIC_INTERNAL_KLL_KEY, PHYSICAL_TABLE_METADATA_KEY, PRIMARY_KEY_ENCODING,
+    is_metric_engine_option_key,
 };
 #[cfg(feature = "enterprise")]
 pub use store_api::mito_engine_options::SketchWindow;
@@ -46,14 +47,15 @@ use store_api::mito_engine_options::{
     TWCS_ACTIVE_WINDOW_TRIGGER_FILE_NUM, TWCS_EXPERIMENTAL_MAX_GROUPS_PER_WINDOW,
     TWCS_FALLBACK_TO_LOCAL, TWCS_INACTIVE_WINDOW_L1_MERGE_TRIGGER,
     TWCS_INACTIVE_WINDOW_TRIGGER_FILE_NUM, TWCS_MAX_OUTPUT_FILE_SIZE, TWCS_TIME_WINDOW,
-    TWCS_TRIGGER_FILE_NUM, is_mito_engine_option_key, normalize_twcs_trigger_options,
+    TWCS_TRIGGER_FILE_NUM, is_mito_engine_option_key, normalize_option_value,
+    normalize_twcs_trigger_options,
 };
 pub use store_api::region_request::{SetIndexOption, UnsetIndexOption};
 use store_api::region_request::{SetRegionOption, UnsetRegionOption};
 
 use crate::error::{
-    ConflictingTableOptionsSnafu, ParseTableOptionSnafu, PhysicalTableOptionSnafu, Result,
-    UnsupportedSnafu,
+    ConflictingTableOptionsSnafu, DuplicateOptionSnafu, ParseTableOptionSnafu,
+    PhysicalTableOptionSnafu, ReservedTableOptionSnafu, Result, UnsupportedSnafu,
 };
 use crate::metadata::{TableId, TableVersion};
 
@@ -134,13 +136,15 @@ impl std::fmt::Debug for RelationalOptions {
     }
 }
 
-pub const TABLE_DATA_MODEL: &str = "table_data_model";
+pub use common_catalog::consts::TABLE_DATA_MODEL;
 pub const TABLE_DATA_MODEL_TRACE_V1: &str = "greptime_trace_v1";
 /// Table data model used by the JSON2-based OTLP trace pipeline.
 pub const TABLE_DATA_MODEL_TRACE_V2: &str = "greptime_trace_v2";
 /// Table data model of OTLP log tables auto-created with the v1 built-in schema.
 /// Log tables without this marker keep the legacy built-in schema.
 pub const TABLE_DATA_MODEL_LOG_V1: &str = "greptime_log_v1";
+/// Table data model of metric exemplar companion tables (`<phy>_metrics_exemplar`).
+pub const TABLE_DATA_MODEL_METRICS_EXEMPLAR_V1: &str = "greptime_metrics_exemplar_v1";
 
 /// Returns true for the Trace V1 and V2 data models supported
 /// by semantic graph derivation.
@@ -152,8 +156,7 @@ pub fn is_trace_table(table_info: &crate::metadata::TableInfo) -> bool {
     )
 }
 
-/// Retained table metadata; OTLP metrics always use Prometheus-compatible conversion.
-pub const OTLP_METRIC_COMPAT_KEY: &str = "otlp_metric_compat";
+pub use common_catalog::consts::OTLP_METRIC_COMPAT_KEY;
 pub const OTLP_METRIC_COMPAT_PROM: &str = "prom";
 
 pub const VALID_TABLE_OPTION_KEYS: [&str; 17] = [
@@ -222,6 +225,131 @@ pub fn validate_database_option(key: &str) -> bool {
     VALID_DB_OPT_KEYS.contains(&key)
 }
 
+/// Returns the lowercase spelling of a mixed-case storage key. Extension keys retain their case.
+pub fn canonical_storage_key(key: &str) -> Option<String> {
+    if !key.bytes().any(|b| b.is_ascii_uppercase()) {
+        return None;
+    }
+    let lower = key.to_ascii_lowercase();
+    (is_mito_engine_option_key(&lower)
+        || is_metric_engine_option_key(&lower)
+        || validate_database_option(&lower)
+        || lower == SKETCH_TIME_WINDOW
+        || lower == METRIC_TABLE_PARTITIONS_KEY)
+        .then_some(lower)
+}
+
+/// Returns the lowercase spelling of a mixed-case database option key.
+pub fn canonical_database_key(key: &str) -> Option<String> {
+    if !key.bytes().any(|b| b.is_ascii_uppercase()) {
+        return None;
+    }
+    let lower = key.to_ascii_lowercase();
+    validate_database_option(&lower).then_some(lower)
+}
+
+fn normalize_options_map_with(
+    options: &mut HashMap<String, String>,
+    canonicalize: fn(&str) -> Option<String>,
+) -> Result<()> {
+    let mut renamed = Vec::new();
+    options.retain(|key, value| {
+        if let Some(lower) = canonicalize(key) {
+            renamed.push((lower, std::mem::take(value)));
+            false
+        } else {
+            true
+        }
+    });
+    for (key, value) in renamed {
+        if options.contains_key(&key) {
+            return DuplicateOptionSnafu { key }.fail();
+        }
+        options.insert(key, value);
+    }
+    for (key, value) in options {
+        normalize_option_value(key, value);
+    }
+    Ok(())
+}
+
+/// Normalizes new table DDL options without letting map iteration order resolve duplicate keys,
+/// and folds matching TWCS trigger aliases into the legacy persisted key.
+pub fn normalize_storage_options(options: &mut HashMap<String, String>) -> Result<()> {
+    normalize_options_map_with(options, canonical_storage_key)?;
+    normalize_twcs_trigger_options(options).map_err(|conflict| {
+        ConflictingTableOptionsSnafu {
+            first_key: TWCS_TRIGGER_FILE_NUM,
+            first_value: conflict.legacy_value,
+            second_key: TWCS_ACTIVE_WINDOW_TRIGGER_FILE_NUM,
+            second_value: conflict.canonical_value,
+        }
+        .build()
+    })
+}
+
+/// Normalizes database DDL options without activating table-only keys.
+pub fn normalize_database_options(options: &mut HashMap<String, String>) -> Result<()> {
+    normalize_options_map_with(options, canonical_database_key)
+}
+
+fn normalize_option_list_with(
+    options: &mut Vec<api::v1::Option>,
+    canonicalize: fn(&str) -> Option<String>,
+) -> Result<()> {
+    let mut normalized = BTreeMap::new();
+    for mut option in std::mem::take(options) {
+        if let Some(key) = canonicalize(&option.key) {
+            option.key = key;
+        }
+        normalize_option_value(&option.key, &mut option.value);
+        if normalized.contains_key(&option.key) {
+            return DuplicateOptionSnafu { key: option.key }.fail();
+        }
+        normalized.insert(option.key, option.value);
+    }
+
+    if let Some(canonical_value) = normalized.get(TWCS_ACTIVE_WINDOW_TRIGGER_FILE_NUM).cloned()
+        && let Some(legacy_value) = normalized.get(TWCS_TRIGGER_FILE_NUM)
+    {
+        if legacy_value != &canonical_value {
+            return ConflictingTableOptionsSnafu {
+                first_key: TWCS_TRIGGER_FILE_NUM,
+                first_value: legacy_value.clone(),
+                second_key: TWCS_ACTIVE_WINDOW_TRIGGER_FILE_NUM,
+                second_value: canonical_value,
+            }
+            .fail();
+        }
+        normalized.remove(TWCS_ACTIVE_WINDOW_TRIGGER_FILE_NUM);
+    }
+
+    *options = normalized
+        .into_iter()
+        .map(|(key, value)| api::v1::Option { key, value })
+        .collect();
+    Ok(())
+}
+
+/// Normalizes a table DDL SET option list through a unique-key map, rejecting duplicate keys.
+pub fn normalize_storage_option_list(options: &mut Vec<api::v1::Option>) -> Result<()> {
+    // Leave annotation batches (and mixed annotation/storage batches) to `validate_annotation_keys`
+    // so family-specific duplicate and mixed-batch diagnostics remain unchanged.
+    if options
+        .iter()
+        .any(|option| AnnotationFamily::of_key(&option.key).is_some())
+    {
+        return Ok(());
+    }
+
+    normalize_option_list_with(options, canonical_storage_key)
+}
+
+/// Normalizes a database DDL SET option list through a unique-key map, rejecting duplicate keys.
+pub fn normalize_database_option_list(options: &mut Vec<api::v1::Option>) -> Result<()> {
+    normalize_option_list_with(options, canonical_database_key)
+}
+
 /// Validates a database option value, returning the violated constraint on error.
 pub fn validate_database_option_value(
     key: &str,
@@ -257,8 +385,20 @@ pub fn validate_database_option_value(
     }
 }
 
+/// Region request markers that must never be accepted as table options.
+fn is_reserved_table_option(key: &str) -> bool {
+    matches!(
+        key,
+        METRIC_INTERNAL_KLL_KEY | METRIC_ASSIGNED_COLUMN_IDS_KEY
+    )
+}
+
 /// Returns true if the `key` is a valid key for any engine or storage.
 pub fn validate_table_option(key: &str) -> bool {
+    if is_reserved_table_option(key) {
+        return false;
+    }
+
     if is_supported_in_s3(key) {
         return true;
     }
@@ -303,6 +443,13 @@ pub const STORAGE_KEY: &str = "storage";
 pub const COMMENT_KEY: &str = "comment";
 pub const AUTO_CREATE_TABLE_KEY: &str = "auto_create_table";
 pub const SKIP_WAL_KEY: &str = store_api::mito_engine_options::SKIP_WAL_KEY;
+/// CREATE-only shorthand for hash partitioning a physical metric table by logical table ID.
+pub const METRIC_TABLE_PARTITIONS_KEY: &str = "metric_table_partitions";
+/// Ordered partition keys reserved for system-generated physical metric partitions.
+pub const METRIC_PARTITION_COLUMNS: [&str; 2] = [
+    DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
+    DATA_SCHEMA_TSID_COLUMN_NAME,
+];
 pub const TRACE_TABLE_PARTITIONS_HINT_KEY: &str = "trace_table_partitions";
 
 /// Ordered, comma-separated candidate columns for partitioning an unpartitioned table.
@@ -317,6 +464,21 @@ impl TableOptions {
         self.extra_options.get(TABLE_DATA_MODEL).map(String::as_str)
     }
 
+    /// Returns true when the table is the metric engine's physical table.
+    pub(crate) fn is_physical_table(&self) -> bool {
+        self.extra_options.contains_key(PHYSICAL_TABLE_METADATA_KEY)
+    }
+
+    /// Whether the metric engine stores this physical table in Narthex.
+    pub fn is_narthex_physical_table(&self) -> bool {
+        // Match the metric engine's exact format selection. Other values use flat Parquet.
+        self.is_physical_table()
+            && self
+                .extra_options
+                .get(SST_FORMAT_KEY)
+                .is_some_and(|format| format == "narthex")
+    }
+
     pub fn try_from_iter<T: ToString, U: IntoIterator<Item = (T, T)>>(
         iter: U,
     ) -> Result<TableOptions> {
@@ -326,6 +488,13 @@ impl TableOptions {
             .into_iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
+        normalize_storage_options(&mut kvs)?;
+
+        // Direct gRPC CREATE bypasses the SQL allowlist. Keep accepting unknown
+        // extension options, but never forward internal markers from clients.
+        if let Some(key) = kvs.keys().find(|key| is_reserved_table_option(key)) {
+            return ReservedTableOptionSnafu { key }.fail();
+        }
 
         if kvs.contains_key(SKETCH_TIME_WINDOW) && !validate_table_option(SKETCH_TIME_WINDOW) {
             return UnsupportedSnafu {
@@ -345,16 +514,6 @@ impl TableOptions {
                 }
             }
         }
-
-        normalize_twcs_trigger_options(&mut kvs).map_err(|conflict| {
-            ConflictingTableOptionsSnafu {
-                first_key: TWCS_TRIGGER_FILE_NUM,
-                first_value: conflict.legacy_value,
-                second_key: TWCS_ACTIVE_WINDOW_TRIGGER_FILE_NUM,
-                second_value: conflict.canonical_value,
-            }
-            .build()
-        })?;
 
         if let Some(write_buffer_size) = kvs.get(WRITE_BUFFER_SIZE_KEY) {
             let size = ReadableSize::from_str(write_buffer_size).map_err(|_| {
@@ -637,7 +796,7 @@ pub fn validate_annotation_keys<'a>(
 
 /// Table shape an annotation option is validated against.
 pub struct AnnotationContext<'a> {
-    pub data_model: Option<&'a str>,
+    pub options: &'a TableOptions,
     pub schema: &'a Schema,
     pub partition_key_indices: &'a [usize],
 }
@@ -667,6 +826,7 @@ pub enum AnnotationValidationError {
         value: String,
     },
     InvalidColumnList,
+    NarthexMetricPhysicalTableConflict,
     PartitionMetadataConflict,
     TimeIndexConflict,
 }
@@ -691,6 +851,11 @@ impl fmt::Display for AnnotationValidationError {
             Self::InvalidColumnList => write!(
                 f,
                 "{REPARTITION_COLUMN_HINT_KEY} expects distinct, non-empty column names"
+            ),
+            Self::NarthexMetricPhysicalTableConflict => write!(
+                f,
+                "cannot set {REPARTITION_COLUMN_HINT_KEY} on a Narthex metric physical table: \
+                 the system manages its partition columns"
             ),
             Self::PartitionMetadataConflict => write!(
                 f,
@@ -727,8 +892,9 @@ pub(crate) fn validate_and_normalize_annotation(
                 });
             }
             if parse_entity_option_key(key).is_some() {
+                let data_model = cx.options.data_model();
                 for column in parse_entity_columns(value) {
-                    if trace_v2_attribute(cx.schema, cx.data_model, &column).is_some() {
+                    if trace_v2_attribute(cx.schema, data_model, &column).is_some() {
                         continue;
                     }
                     let schema = cx.schema.column_schema_by_name(&column).ok_or_else(|| {
@@ -757,6 +923,9 @@ pub(crate) fn validate_and_normalize_annotation(
             Ok(value.to_string())
         }
         AnnotationFamily::RepartitionHint => {
+            if cx.options.is_narthex_physical_table() {
+                return Err(AnnotationValidationError::NarthexMetricPhysicalTableConflict);
+            }
             let columns: Vec<_> = value.split(',').map(str::trim).collect();
             let mut seen = HashSet::new();
             if columns.iter().any(|&c| c.is_empty() || !seen.insert(c)) {
@@ -789,7 +958,7 @@ pub fn validate_and_normalize_annotation_options(
     partition_key_indices: &[usize],
 ) -> std::result::Result<(), AnnotationValidationError> {
     let cx = AnnotationContext {
-        data_model: options.data_model(),
+        options,
         schema,
         partition_key_indices,
     };
@@ -1152,6 +1321,20 @@ mod tests {
     }
 
     #[test]
+    fn test_reserved_table_options() {
+        for marker in [METRIC_INTERNAL_KLL_KEY, METRIC_ASSIGNED_COLUMN_IDS_KEY] {
+            assert!(!validate_table_option(marker));
+            let err = TableOptions::try_from_iter([(marker, "true")]).unwrap_err();
+            assert!(
+                matches!(err, crate::error::Error::ReservedTableOption { key, .. } if key == marker)
+            );
+        }
+
+        let options = TableOptions::try_from_iter([("extension.key", "value")]).unwrap();
+        assert_eq!(options.extra_options["extension.key"], "value");
+    }
+
+    #[test]
     fn test_sketch_window_create_feature_boundary() {
         let physical = TableOptions::try_from_iter([
             (PHYSICAL_TABLE_METADATA_KEY, ""),
@@ -1341,6 +1524,226 @@ mod tests {
         let serialized_map = HashMap::from(&options);
         let serialized = TableOptions::try_from_iter(&serialized_map).unwrap();
         assert_eq!(options, serialized);
+    }
+
+    #[test]
+    fn test_storage_option_case() {
+        use store_api::mito_engine_options::{PRESERVE_ROW_SEQUENCE, TWCS_REMOTE_COMPACTION};
+
+        for (key, value) in [
+            (SST_FORMAT_KEY, "Narthex"),
+            (MERGE_MODE_KEY, "LAST_NON_NULL"),
+            (MEMTABLE_TYPE, "Bulk"),
+            (COMPACTION_TYPE, "TWCS"),
+            (EXPERIMENTAL_SST_FLOAT_FIELD_ENCODING, "Byte_Stream_Split"),
+            (APPEND_MODE_KEY, "TrUe"),
+            (SKIP_WAL_KEY, "TRUE"),
+            (PRESERVE_ROW_SEQUENCE, "True"),
+            (TWCS_REMOTE_COMPACTION, "FALSE"),
+            (TWCS_FALLBACK_TO_LOCAL, "False"),
+        ] {
+            let options =
+                TableOptions::try_from_iter([(key.to_ascii_uppercase(), value.to_string())])
+                    .unwrap();
+            assert_eq!(
+                options.extra_options[key],
+                value.to_ascii_lowercase(),
+                "{key}"
+            );
+        }
+
+        let options = TableOptions::try_from_iter([
+            ("TTL", "1M"),
+            ("Write_Buffer_Size", "128MiB"),
+            ("ON_PHYSICAL_TABLE", "MyMetrics"),
+            ("Extension.Key", "KeepCase"),
+        ])
+        .unwrap();
+        assert_eq!(
+            options.ttl,
+            Some(TimeToLive::from_humantime_or_str("1month").unwrap())
+        );
+        assert_eq!(options.write_buffer_size, Some(ReadableSize::mb(128)));
+        assert_eq!(
+            options.extra_options[LOGICAL_TABLE_METADATA_KEY],
+            "MyMetrics"
+        );
+        assert_eq!(options.extra_options["Extension.Key"], "KeepCase");
+    }
+
+    #[test]
+    fn test_reject_case_colliding_storage_options() {
+        for key in ["sst_format", "Sst_Format"] {
+            let err = TableOptions::try_from_iter([(key, "flat"), ("SST_FORMAT", "Narthex")])
+                .unwrap_err();
+            assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+            assert!(
+                matches!(err, crate::error::Error::DuplicateOption { key, .. } if key == SST_FORMAT_KEY)
+            );
+        }
+    }
+
+    #[test]
+    fn test_normalize_storage_option_list() {
+        let mut options = vec![
+            api::v1::Option {
+                key: "TTL".to_string(),
+                value: "1M".to_string(),
+            },
+            api::v1::Option {
+                key: "APPEND_MODE".to_string(),
+                value: "TrUe".to_string(),
+            },
+        ];
+        normalize_storage_option_list(&mut options).unwrap();
+        assert_eq!(
+            options,
+            vec![
+                api::v1::Option {
+                    key: APPEND_MODE_KEY.to_string(),
+                    value: "true".to_string(),
+                },
+                api::v1::Option {
+                    key: TTL_KEY.to_string(),
+                    value: "1M".to_string(),
+                },
+            ]
+        );
+
+        for (first, second, expected_key) in [
+            (("ttl", "30d"), ("TTL", "1d"), TTL_KEY),
+            (("ttl", "30d"), ("ttl", "1d"), TTL_KEY),
+            (
+                ("APPEND_MODE", "true"),
+                ("append_mode", "false"),
+                APPEND_MODE_KEY,
+            ),
+        ] {
+            let mut colliding = vec![
+                api::v1::Option {
+                    key: first.0.to_string(),
+                    value: first.1.to_string(),
+                },
+                api::v1::Option {
+                    key: second.0.to_string(),
+                    value: second.1.to_string(),
+                },
+            ];
+            let err = normalize_storage_option_list(&mut colliding).unwrap_err();
+            assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+            assert!(
+                matches!(err, crate::error::Error::DuplicateOption { key, .. } if key == expected_key)
+            );
+        }
+
+        let mut conflicting_twcs = vec![
+            api::v1::Option {
+                key: TWCS_TRIGGER_FILE_NUM.to_string(),
+                value: "4".to_string(),
+            },
+            api::v1::Option {
+                key: TWCS_ACTIVE_WINDOW_TRIGGER_FILE_NUM.to_ascii_uppercase(),
+                value: "8".to_string(),
+            },
+        ];
+        let err = normalize_storage_option_list(&mut conflicting_twcs).unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+        assert!(matches!(
+            err,
+            crate::error::Error::ConflictingTableOptions { .. }
+        ));
+
+        let mut matching_twcs = vec![
+            api::v1::Option {
+                key: TWCS_TRIGGER_FILE_NUM.to_string(),
+                value: "4".to_string(),
+            },
+            api::v1::Option {
+                key: TWCS_ACTIVE_WINDOW_TRIGGER_FILE_NUM.to_ascii_uppercase(),
+                value: "4".to_string(),
+            },
+        ];
+        normalize_storage_option_list(&mut matching_twcs).unwrap();
+        assert_eq!(
+            matching_twcs,
+            vec![api::v1::Option {
+                key: TWCS_TRIGGER_FILE_NUM.to_string(),
+                value: "4".to_string(),
+            }]
+        );
+
+        let mut annotations = vec![
+            api::v1::Option {
+                key: REPARTITION_COLUMN_HINT_KEY.to_string(),
+                value: "host".to_string(),
+            },
+            api::v1::Option {
+                key: REPARTITION_COLUMN_HINT_KEY.to_string(),
+                value: "region".to_string(),
+            },
+        ];
+        let original = annotations.clone();
+        normalize_storage_option_list(&mut annotations).unwrap();
+        assert_eq!(annotations, original);
+
+        let mut semantic = vec![
+            api::v1::Option {
+                key: "greptime.semantic.source".to_string(),
+                value: "prometheus".to_string(),
+            },
+            api::v1::Option {
+                key: "greptime.semantic.source".to_string(),
+                value: "opentelemetry".to_string(),
+            },
+        ];
+        let original = semantic.clone();
+        normalize_storage_option_list(&mut semantic).unwrap();
+        assert_eq!(semantic, original);
+    }
+
+    #[test]
+    fn test_scoped_key_canonicalization_and_twcs_alias_normalization() {
+        assert_eq!(
+            canonical_storage_key("METRIC_TABLE_PARTITIONS"),
+            Some(METRIC_TABLE_PARTITIONS_KEY.to_string())
+        );
+        assert_eq!(canonical_database_key("WRITE_BUFFER_SIZE"), None);
+
+        let mut table_opts = HashMap::from([
+            (TWCS_TRIGGER_FILE_NUM.to_string(), "4".to_string()),
+            (
+                TWCS_ACTIVE_WINDOW_TRIGGER_FILE_NUM.to_ascii_uppercase(),
+                "4".to_string(),
+            ),
+        ]);
+        normalize_storage_options(&mut table_opts).unwrap();
+        assert_eq!(
+            table_opts,
+            HashMap::from([(TWCS_TRIGGER_FILE_NUM.to_string(), "4".to_string())])
+        );
+
+        let mut conflicting = HashMap::from([
+            (TWCS_TRIGGER_FILE_NUM.to_string(), "4".to_string()),
+            (
+                TWCS_ACTIVE_WINDOW_TRIGGER_FILE_NUM.to_ascii_uppercase(),
+                "8".to_string(),
+            ),
+        ]);
+        let err = normalize_storage_options(&mut conflicting).unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+        assert!(matches!(
+            err,
+            crate::error::Error::ConflictingTableOptions { .. }
+        ));
+
+        let mut db_opts = HashMap::from([
+            ("COMPACTION.TYPE".to_string(), "Twcs".to_string()),
+            ("WRITE_BUFFER_SIZE".to_string(), "invalid".to_string()),
+        ]);
+        normalize_database_options(&mut db_opts).unwrap();
+        assert_eq!(db_opts["compaction.type"], "twcs");
+        assert_eq!(db_opts["WRITE_BUFFER_SIZE"], "invalid");
+        assert!(!db_opts.contains_key(WRITE_BUFFER_SIZE_KEY));
     }
 
     #[test]

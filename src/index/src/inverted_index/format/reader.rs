@@ -97,7 +97,7 @@ impl InvertedIndexReadMetrics {
 }
 
 /// InvertedIndexReader defines an asynchronous reader of inverted index data
-#[mockall::automock]
+#[cfg_attr(test, mockall::automock)]
 #[async_trait]
 pub trait InvertedIndexReader: Send + Sync {
     /// Seeks to given offset and reads data with exact size as provided.
@@ -141,7 +141,7 @@ pub trait InvertedIndexReader: Send + Sync {
         self.read_vec(ranges, metrics)
             .await?
             .into_iter()
-            .map(|bytes| FstMap::new(bytes.to_vec()).context(DecodeFstSnafu))
+            .map(|bytes| FstMap::new(bytes.into()).context(DecodeFstSnafu))
             .collect::<Result<Vec<_>>>()
     }
 

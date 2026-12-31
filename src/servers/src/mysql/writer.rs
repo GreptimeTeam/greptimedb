@@ -42,15 +42,15 @@ use opensrv_mysql::{
     Column, ColumnFlags, ColumnType, ErrorKind, OkResponse, QueryResultWriter, RowWriter,
     ToMysqlValue,
 };
+use servers_api::error::{
+    self, ConvertSqlValueSnafu, DataFusionSnafu, InternalSnafu, MysqlValueConversionSnafu,
+    NotSupportedSnafu, Result, TimestampOverflowSnafu,
+};
 use session::SessionRef;
 use session::context::QueryContextRef;
 use snafu::prelude::*;
 use tokio::io::AsyncWrite;
 
-use crate::error::{
-    self, ConvertSqlValueSnafu, DataFusionSnafu, InternalSnafu, MysqlValueConversionSnafu,
-    NotSupportedSnafu, Result, TimestampOverflowSnafu,
-};
 use crate::metrics::*;
 
 const MYSQL_DATETIME_MIN_YEAR: i32 = 1000;
@@ -182,21 +182,15 @@ pub async fn write_output_with_protocol<W: AsyncWrite + Send + Sync + Unpin>(
     Ok(())
 }
 
-pub(super) fn is_no_database_selected(error: &impl ErrorExt) -> bool {
-    matches!(
-        error.as_any().downcast_ref::<session::SessionError>(),
-        Some(session::SessionError::NoDatabaseSelected {})
-    ) || std::iter::successors(error.source(), |error| error.source()).any(|error| {
-        let session_error = error.downcast_ref::<session::SessionError>().or_else(|| {
-            error
-                .downcast_ref::<common_error::ext::BoxedError>()
-                .and_then(|error| error.as_any().downcast_ref::<session::SessionError>())
-        });
-        matches!(
-            session_error,
-            Some(session::SessionError::NoDatabaseSelected {})
-        )
-    })
+/// Maps text PREPARE failures to MySQL error codes.
+pub(crate) fn map_text_prepare_error_kind(error: &error::Error) -> ErrorKind {
+    if matches!(error, error::Error::PreparedStatementCacheFull { .. }) {
+        mysql_error_kind(&error.status_code())
+    } else if is_no_database_selected(error) {
+        ErrorKind::ER_NO_DB_ERROR
+    } else {
+        ErrorKind::ER_SP_BADSTATEMENT
+    }
 }
 
 /// Handle GreptimeDB error, convert it to MySQL error
@@ -224,6 +218,23 @@ pub fn handle_err(e: impl ErrorExt, query_ctx: QueryContextRef) -> (ErrorKind, S
     let err_msg = format!("({status_code}): {msg}");
 
     (kind, err_msg)
+}
+
+fn is_no_database_selected(error: &impl ErrorExt) -> bool {
+    matches!(
+        error.as_any().downcast_ref::<session::SessionError>(),
+        Some(session::SessionError::NoDatabaseSelected {})
+    ) || std::iter::successors(error.source(), |error| error.source()).any(|error| {
+        let session_error = error.downcast_ref::<session::SessionError>().or_else(|| {
+            error
+                .downcast_ref::<common_error::ext::BoxedError>()
+                .and_then(|error| error.as_any().downcast_ref::<session::SessionError>())
+        });
+        matches!(
+            session_error,
+            Some(session::SessionError::NoDatabaseSelected {})
+        )
+    })
 }
 
 struct MysqlResultWriter;

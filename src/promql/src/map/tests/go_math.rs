@@ -14,14 +14,11 @@
 
 use std::collections::BTreeMap;
 
+use crate::golden::hex;
 use crate::grid_series::reference::close;
 use crate::map::{ArithmeticOp, MathOp};
 
 const CASES: &str = include_str!("../go_math_cases.txt");
-
-fn hex(s: &str) -> f64 {
-    f64::from_bits(u64::from_str_radix(s, 16).unwrap())
-}
 
 /// Each function as the kernels evaluate it.
 fn evaluate(name: &str, args: &[f64]) -> f64 {

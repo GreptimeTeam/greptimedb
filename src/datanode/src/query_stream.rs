@@ -14,7 +14,7 @@
 
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 
 use common_recordbatch::adapter::RecordBatchMetrics;
 use common_recordbatch::error::Result as RecordBatchResult;
@@ -24,28 +24,30 @@ use datatypes::schema::SchemaRef;
 use futures_util::Stream;
 use tokio::sync::mpsc;
 
-pub type QueryRuntimeSender = mpsc::Sender<RecordBatchResult<RecordBatch>>;
+/// A batch, and the table watermark of the source right after it.
+pub type QueryRuntimeBatch = (RecordBatchResult<RecordBatch>, Option<u32>);
+pub type QueryRuntimeSender = mpsc::Sender<QueryRuntimeBatch>;
 pub type QueryRuntimeMetrics = Arc<RwLock<Option<RecordBatchMetrics>>>;
 
 /// A record batch stream backed by batches produced on the datanode query runtime.
 pub struct QueryRuntimeStream {
     schema: SchemaRef,
-    receiver: mpsc::Receiver<RecordBatchResult<RecordBatch>>,
+    receiver: mpsc::Receiver<QueryRuntimeBatch>,
     output_ordering: Option<Vec<OrderOption>>,
     metrics: QueryRuntimeMetrics,
+    /// The source reads ahead, so its own watermark may be past the batches in the channel.
+    table_watermark: Option<u32>,
     producer_handle: Option<JoinHandle<()>>,
 }
 
 impl QueryRuntimeStream {
-    pub fn new(
-        schema: SchemaRef,
-        receiver: mpsc::Receiver<RecordBatchResult<RecordBatch>>,
-    ) -> Self {
+    pub fn new(schema: SchemaRef, receiver: mpsc::Receiver<QueryRuntimeBatch>) -> Self {
         Self {
             schema,
             receiver,
             output_ordering: None,
             metrics: Default::default(),
+            table_watermark: None,
             producer_handle: None,
         }
     }
@@ -79,7 +81,10 @@ impl Stream for QueryRuntimeStream {
     type Item = RecordBatchResult<RecordBatch>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.receiver.poll_recv(cx)
+        let item = ready!(self.receiver.poll_recv(cx));
+        let (batch, table_watermark) = item.unzip();
+        self.table_watermark = table_watermark.flatten();
+        Poll::Ready(batch)
     }
 }
 
@@ -105,7 +110,9 @@ impl RecordBatchStream for QueryRuntimeStream {
     }
 
     fn metrics(&self) -> Option<RecordBatchMetrics> {
-        self.metrics.read().unwrap().clone()
+        let mut metrics = self.metrics.read().unwrap().clone()?;
+        metrics.table_watermark = self.table_watermark;
+        Some(metrics)
     }
 }
 
@@ -136,7 +143,7 @@ mod tests {
         let batch = test_batch();
         let schema = batch.schema.clone();
         let (tx, rx) = mpsc::channel(1);
-        tx.send(Ok(batch)).await.unwrap();
+        tx.send((Ok(batch), None)).await.unwrap();
         drop(tx);
 
         let mut stream = QueryRuntimeStream::new(schema, rx);
@@ -149,12 +156,10 @@ mod tests {
     async fn test_query_runtime_stream_forwards_errors() {
         let schema = test_batch().schema.clone();
         let (tx, rx) = mpsc::channel(1);
-        tx.send(Err(CreateRecordBatchesSnafu {
+        let error = CreateRecordBatchesSnafu {
             reason: "test error",
-        }
-        .build()))
-            .await
-            .unwrap();
+        };
+        tx.send((error.fail(), None)).await.unwrap();
         drop(tx);
 
         let mut stream = QueryRuntimeStream::new(schema, rx);
@@ -176,6 +181,27 @@ mod tests {
         });
 
         assert_eq!(42, stream.metrics().unwrap().elapsed_compute);
+    }
+
+    #[tokio::test]
+    async fn test_query_runtime_stream_reports_table_watermark_of_returned_batches() {
+        let (tx, rx) = mpsc::channel(2);
+        let metrics = QueryRuntimeStream::metrics_store();
+        let mut stream = QueryRuntimeStream::new(test_batch().schema.clone(), rx)
+            .with_metrics_store(metrics.clone());
+        for table in [3, 5] {
+            tx.send((Ok(test_batch()), Some(table))).await.unwrap();
+            *metrics.write().unwrap() = Some(RecordBatchMetrics {
+                table_watermark: Some(table),
+                ..Default::default()
+            });
+        }
+        drop(tx);
+
+        for table in [None, Some(3), Some(5), None] {
+            assert_eq!(table, stream.metrics().unwrap().table_watermark);
+            stream.next().await;
+        }
     }
 
     #[tokio::test]
@@ -215,6 +241,6 @@ mod tests {
         let stream = QueryRuntimeStream::new(schema, rx);
         drop(stream);
 
-        assert!(tx.send(Ok(test_batch())).await.is_err());
+        assert!(tx.send((Ok(test_batch()), None)).await.is_err());
     }
 }

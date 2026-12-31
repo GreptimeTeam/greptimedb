@@ -20,8 +20,6 @@ use datafusion_common::{Result, ScalarValue};
 use datafusion_expr::{Expr, LogicalPlan};
 use datafusion_optimizer::analyzer::AnalyzerRule;
 
-use crate::plan::ExtractExpr;
-
 /// StringNormalizationRule normalizes(trims) string values in logical plan.
 /// Mainly used for timestamp trimming
 #[derive(Debug)]
@@ -52,11 +50,11 @@ impl AnalyzerRule for StringNormalizationRule {
                 let mut converter = StringNormalizationConverter;
                 let inputs = plan.inputs().into_iter().cloned().collect::<Vec<_>>();
                 let expr = plan
-                    .expressions_consider_join()
+                    .expressions()
                     .into_iter()
                     .map(|e| e.rewrite(&mut converter).map(|x| x.data))
                     .collect::<Result<Vec<_>>>()?;
-                if expr != plan.expressions_consider_join() {
+                if expr != plan.expressions() {
                     plan.with_new_exprs(expr, inputs).map(Transformed::yes)
                 } else {
                     Ok(Transformed::no(plan))

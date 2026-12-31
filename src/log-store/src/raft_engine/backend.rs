@@ -34,10 +34,15 @@ use common_meta::rpc::store::{
 };
 use common_meta::util::get_next_prefix_key;
 use common_runtime::RepeatedTask;
+use common_telemetry::{debug, info};
 use raft_engine::{Config, Engine, LogBatch, ReadableSize, RecoveryMode};
-use snafu::{IntoError, OptionExt, ResultExt};
+use snafu::{IntoError, OptionExt, ResultExt, ensure};
+use url::Url;
 
-use crate::error::{self, Error, IoSnafu, RaftEngineSnafu, StartWalTaskSnafu, StopWalTaskSnafu};
+use crate::error::{
+    self, Error, InvalidUrlSchemeSnafu, IoSnafu, OpenMetadataError, OpenMetadataKvBackendSnafu,
+    ParseUrlSnafu, RaftEngineSnafu, StartWalTaskSnafu, StopWalTaskSnafu,
+};
 use crate::raft_engine::close_engine;
 use crate::raft_engine::log_store::PurgeExpiredFilesFunction;
 
@@ -48,6 +53,21 @@ pub struct RaftEngineBackend {
     /// `None` once the backend is closed, see [ClosableKvBackend::close].
     engine: RwLock<Option<Arc<Engine>>>,
     gc_task: RepeatedTask<Error>,
+}
+
+fn normalize_raftengine_path(path: &str) -> String {
+    if cfg!(windows) {
+        let mut path = path.replace('\\', "/");
+        if let Some(stripped) = path.strip_prefix('/') {
+            let bytes = stripped.as_bytes();
+            if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                path = stripped.to_string();
+            }
+        }
+        path
+    } else {
+        path.to_string()
+    }
 }
 
 fn ensure_dir(dir: &str) -> error::Result<()> {
@@ -73,7 +93,29 @@ fn ensure_dir(dir: &str) -> error::Result<()> {
 }
 
 impl RaftEngineBackend {
+    /// Opens a metadata backend with default settings at a `raftengine://` URL.
+    pub fn try_open_from_url(url: &str) -> Result<Self, OpenMetadataError> {
+        debug!("Building metadata kvbackend from url: {}", url);
+        let url = Url::parse(url).context(ParseUrlSnafu { url })?;
+        ensure!(
+            url.scheme() == "raftengine",
+            InvalidUrlSchemeSnafu {
+                scheme: url.scheme(),
+            }
+        );
+
+        let path = normalize_raftengine_path(url.path());
+        Self::try_open_with_cfg(path, &KvBackendConfig::default())
+            .map_err(BoxedError::new)
+            .context(OpenMetadataKvBackendSnafu)
+    }
+
+    /// Opens a metadata backend in the given directory.
     pub fn try_open_with_cfg(dir: String, config: &KvBackendConfig) -> error::Result<Self> {
+        info!(
+            "Creating metadata kvbackend with dir: {}, config: {:?}",
+            dir, config
+        );
         let cfg = Config {
             dir: dir.clone(),
             purge_threshold: ReadableSize(config.purge_threshold.0),

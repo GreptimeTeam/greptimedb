@@ -8,6 +8,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+ahash.workspace = true
 arrow.workspace = true
 arrow-schema.workspace = true
 async-compression = { version = "0.4", features = [
@@ -47,6 +48,7 @@ strum.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 url.workspace = true
+zstd.workspace = true
 
 [dev-dependencies]
 common-test-util.workspace = true

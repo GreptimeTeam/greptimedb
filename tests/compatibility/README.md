@@ -32,7 +32,7 @@ checks the sampled encoder against independent Prometheus protobuf values,
 including exact integer counts, custom bounds, and NaN payloads:
 
 ```shell
-cargo nextest run -p servers -E 'test(native_histogram_remote_read_wire_fixture)'
+cargo nextest run -p servers-api -E 'test(native_histogram_remote_read_wire_fixture)'
 ```
 
 The [legacy region lease fixture](wire/candidate_lease_id/README.md) checks that a
@@ -41,6 +41,13 @@ as before the field existed:
 
 ```shell
 cargo nextest run -p store-api -E 'test(test_legacy_granted_region_wire)'
+```
+
+The [legacy sketch rank fixture](wire/sketch_rank/README.md) checks that a query
+without a transform decodes as the identity transform and re-encodes to the same bytes.
+
+```shell
+cargo nextest run -p store-api -E 'test(test_rank_transform_wire)'
 ```
 
 The [pending tails discard fixture](wire/discard_pending_tails/README.md) checks that
@@ -66,6 +73,38 @@ layout before them:
 cargo nextest run -p common-meta -E 'test(test_downgrade_region_reply_flags_wire)'
 ```
 
+The [remap manifest fixture](wire/remap_manifest_split_phase/README.md) checks that a request
+without a split phase keeps its encoding, and that an older datanode decodes one with a phase:
+
+```shell
+cargo nextest run -p common-meta -E 'test(test_remap_manifest_split_phase_wire)'
+```
+
+The [table watermark fixture](wire/table_watermark/README.md) checks that the metrics of a
+record batch stream without a table watermark decode and encode as before the field existed,
+and that a watermark only adds its own key:
+
+```shell
+cargo nextest run -p common-recordbatch -E 'test(test_table_watermark_wire)'
+```
+
+The [Flight `GetFlightInfo` batch scan-bounds fixtures](wire/flight_scan_bounds/README.md) check
+the versioned Protobuf envelope, the Arrow IPC schema and DataFusion predicates in
+`FlightDescriptor::cmd`, and required work accounting in `FlightInfo::app_metadata`.
+
+```shell
+cargo nextest run -p common-query -E 'test(scan_bounds)'
+```
+
+The [`RecordBatchMetrics` estimated-rows fixtures](wire/record_batch_metrics_estimated_rows/README.md)
+check that Flight Stage 1 metrics payloads without `PlanMetrics::estimated_rows` decode and
+re-encode byte-for-byte unchanged, and that payloads carrying `Exact`/`Inexact` row estimates
+remain readable by older Frontends:
+
+```shell
+cargo nextest run -p common-recordbatch -E 'test(test_record_batch_metrics_estimated_rows_wire)'
+```
+
 ### Schema mismatch status metadata
 
 The status encoder test checks that a schema mismatch sends code 1011 in
@@ -73,7 +112,7 @@ The status encoder test checks that a schema mismatch sends code 1011 in
 1011 and the column diagnostic after reading the first result batch.
 
 ```shell
-cargo nextest run -p servers -E 'test(collect_recordbatch_preserves_poll_stream_status_in_tonic_status) | test(test_flight_schema_type_mismatch_after_batch)'
+cargo nextest run -p servers-api -p servers -E 'test(collect_recordbatch_preserves_poll_stream_status_in_tonic_status) | test(test_flight_schema_type_mismatch_after_batch)'
 ```
 
 During a rolling upgrade, an older metasrv that does not recognize code 1011
@@ -92,6 +131,15 @@ not affect HTTP clients querying the upgraded metasrv directly.
 The [legacy TWCS options](meta/twcs_options/compaction.json) are checked by mito2's
 `test_legacy_twcs_options_default_to_one_group`: an absent per-window group limit
 keeps the previous one-group behavior and encoding.
+
+## Region route fixtures
+
+The [region route with an ownership](meta/region_route/ownership.json) checks that the shape
+before the field existed ignores it, and that a route without it encodes as before:
+
+```shell
+cargo nextest run -p common-meta -E 'test(test_region_route_ownership_compatibility)'
+```
 
 ## Object store WAL fixtures
 
@@ -123,12 +171,29 @@ these descriptors through an OSS writer.
 
 The [Narthex descriptor fixtures](manifest/narthex/) pin the inline samples and
 series JSON written by mito2. The samples tests also verify descriptor ownership.
+`frozen_shuffled_float_byte_planes`, `frozen_decimal_float_bytes` and
+`frozen_decimal_planes_bytes` pin the bytes of Float64 encodings 9, 10 and 12, and
+`frozen_grid_time_bytes` those of timestamp encoding 11. Binaries that predate
+encodings 10 to 12 cannot read blocks that use them or shared timestamp chunks, so
+downgrading below them is not supported.
+`frozen_timestamps_first_part_is_readable` opens a complete samples part written by
+`0a2b405d2a`, before these encodings, with the timestamps in front of each block. It
+reads all rows and a time range, with and without cached metadata pages.
+`narthex_id_layout_and_legacy_selection` checks the dense and IPC ID-only descriptors,
+verifies that neither layout writes key frames, and reads legacy samples after
+corrupting only their key frames.
 `legacy_narthex_sample_tail_keeps_physical_sequences` opens a sample SST with the
 frozen legacy descriptor. Without an explicit `use_file_sequence` opt-in, local
 reads retain the physical sequences even when they are all zero.
+`version_1_index_reads_unpruned_and_merges_into_version_2` opens a frozen series
+index of file version 1, which has no per-series time bounds, and merges it into
+the current version.
 
 Frozen region manifests that carry pending WAL tails are checked by the manifest tests of `mito2`.
 No SQL statement records a pending tail. See the [fixture notes](manifest/pending_tails/README.md).
+
+Frozen region manifests that carry the owner of the region are checked by the manifest tests of
+`mito2`. No SQL statement records an owner. See the [fixture notes](manifest/region_owner/README.md).
 
 ## Quick Start
 
@@ -175,6 +240,8 @@ my_case/
   setup.sql       # SQL to run on the from version (required)
   verify.sql      # SQL to run on the to version (required)
   verify.result   # Expected output from verify.sql
+  return.sql      # SQL to run on the from version again (optional)
+  return.result   # Expected output from return.sql
 ```
 
 ### `case.toml` — Required Metadata
@@ -271,8 +338,9 @@ to `.github/scripts/run-compat.py`; the workflow YAML should stay as a thin
 wrapper around artifact download/extraction and this script.
 
 `downgrade_to_versions` optionally lists releases that CI restarts after the
-PR-built cluster. Those runs select only the `downgrade_compatibility` case in
-both distributed and standalone topologies. The oldest supported target is
+PR-built cluster. Those runs select the cases named `downgrade_*`, exactly one
+per target version through their `to_range`, in both distributed and standalone
+topologies. The oldest supported target is
 v1.2.0: SSTs written since #10528 can have inverted index segments that cross
 row group boundaries, and older readers return fewer rows for indexed queries
 on them without an error.
@@ -305,6 +373,12 @@ Expected output in sqlness format. If this file is missing, the runner generates
 ```
 
 If output differs from expected, the run fails and `verify.result` is updated with actual output.
+
+### `return.sql` — Return Phase (From Version)
+
+When a case has `return.sql` and its verify phase passes, the runner restarts the cluster
+with the from binary and its old-stage overlay on the same state and runs `return.sql`. Output is compared against
+`return.result` the same way as `verify.result`. A downgrade case uses it to upgrade again.
 
 ## PR1 Limitations
 

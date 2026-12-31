@@ -27,20 +27,21 @@ use crate::scalars::vector::{VectorCalculator, define_args_of_two_vector_literal
 const NAME: &str = "vec_sub";
 
 define_args_of_two_vector_literals_udf!(
-/// Subtracts corresponding elements of two vectors, returns a vector.
-///
-/// # Example
-///
-/// ```sql
-/// SELECT vec_to_string(vec_sub("[1.0, 1.0]", "[1.0, 2.0]")) as result;
-///
-/// +---------------------------------------------------------------+
-/// | vec_to_string(vec_sub(Utf8("[1.0, 1.0]"),Utf8("[1.0, 2.0]"))) |
-/// +---------------------------------------------------------------+
-/// | [0,-1]                                                        |
-/// +---------------------------------------------------------------+
-///
-VectorSubFunction);
+    /// Subtracts corresponding elements of two vectors, returns a vector.
+    ///
+    /// # Example
+    ///
+    /// ```sql
+    /// SELECT vec_to_string(vec_sub("[1.0, 1.0]", "[1.0, 2.0]")) as result;
+    ///
+    /// +---------------------------------------------------------------+
+    /// | vec_to_string(vec_sub(Utf8("[1.0, 1.0]"),Utf8("[1.0, 2.0]"))) |
+    /// +---------------------------------------------------------------+
+    /// | [0,-1]                                                        |
+    /// +---------------------------------------------------------------+
+    ///
+    VectorSubFunction
+);
 
 impl Function for VectorSubFunction {
     fn name(&self) -> &str {

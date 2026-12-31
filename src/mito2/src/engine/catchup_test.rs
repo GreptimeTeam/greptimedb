@@ -266,7 +266,7 @@ async fn test_catchup_preserves_region_edit_sequence(
         .edit_region(
             region_id,
             RegionEdit {
-                files_to_add: vec![file],
+                files_to_add: vec![file.into()],
                 files_to_remove: vec![],
                 timestamp_ms: None,
                 compaction_time_window: None,
@@ -665,7 +665,7 @@ async fn test_catchup_with_manifest_update(factory: Option<LogStoreFactory>) {
     // Ensures the mutable is empty.
     assert!(region.version().memtables.mutable.is_empty());
 
-    let manifest = region.manifest_ctx.manifest().await;
+    let manifest = region.region_ctx.manifest().await;
     assert_eq!(manifest.manifest_version, 0);
 
     let resp = follower_engine
@@ -681,7 +681,7 @@ async fn test_catchup_with_manifest_update(factory: Option<LogStoreFactory>) {
 
     // The inner region was replaced. We must get it again.
     let region = follower_engine.get_region(region_id).unwrap();
-    let manifest = region.manifest_ctx.manifest().await;
+    let manifest = region.region_ctx.manifest().await;
     assert_eq!(manifest.manifest_version, 2);
     assert!(!region.is_writable());
 
@@ -1012,6 +1012,6 @@ async fn test_catchup_region_busy(#[case] awaiting_leader_lease: bool) {
     if awaiting_leader_lease {
         let region = engine.get_region(region_id).unwrap();
         assert!(region.is_writable());
-        assert!(region.manifest_ctx.awaits_leader_lease());
+        assert!(region.state_control().awaits_leader_lease());
     }
 }

@@ -218,8 +218,8 @@ impl ExecutePlan {
                 get_region_wal_options(&ctx.table_metadata_manager, &table_route_value, table_id)
                     .await
                     .context(error::AllocateWalOptionsSnafu { table_id })?;
-            // A table disabled after creation keeps its real providers. A table
-            // created with skip_wal has Noop providers and must keep them.
+            // New regions follow the providers of the existing ones, which are
+            // Noop or real depending on how the table was created.
             !table_route_value
                 .region_routes()
                 .unwrap()
@@ -292,8 +292,18 @@ impl ExecutePlan {
         let table_route_value = ctx.get_table_route_value().await?;
         // Safety: it is physical table route value.
         let region_routes = table_route_value.region_routes().unwrap();
-        let new_region_routes =
-            AllocateRegion::generate_region_routes(region_routes, &new_allocated_region_routes);
+        // On the first split the default source only receives rows unmatched by the targets.
+        let has_partitioned_source = ctx
+            .persistent_ctx
+            .plans
+            .iter()
+            .flat_map(|plan| &plan.source_regions)
+            .any(|source| source.partition_expr().is_some());
+        let new_region_routes = AllocateRegion::generate_region_routes(
+            region_routes,
+            &new_allocated_region_routes,
+            has_partitioned_source,
+        );
         ctx.update_table_route(&table_route_value, new_region_routes, wal_options)
             .await?;
         ctx.invalidate_table_cache().await?;
@@ -329,16 +339,22 @@ impl AllocateRegion {
 
     fn generate_region_routes(
         region_routes: &[RegionRoute],
-        new_allocated_region_ids: &[RegionRoute],
+        allocated_routes: &[RegionRoute],
+        has_partitioned_source: bool,
     ) -> Vec<RegionRoute> {
         let region_ids = region_routes
             .iter()
             .map(|r| r.region.id)
             .collect::<HashSet<_>>();
         let mut new_region_routes = region_routes.to_vec();
-        for new_allocated_region_id in new_allocated_region_ids {
-            if !region_ids.contains(&new_allocated_region_id.region.id) {
-                new_region_routes.push(new_allocated_region_id.clone());
+        for route in allocated_routes {
+            if !region_ids.contains(&route.region.id) {
+                let mut target = route.clone();
+                if has_partitioned_source {
+                    // ApplyStaging enables the target when it replaces the source bounds.
+                    target.set_ignore_all_writes();
+                }
+                new_region_routes.push(target);
             }
         }
         new_region_routes
@@ -628,7 +644,7 @@ mod tests {
     use common_meta::key::table_route::TableRouteValue;
     use common_meta::key::test_utils::new_test_table_info_with_name;
     use common_meta::peer::Peer;
-    use common_meta::rpc::router::{Region, RegionRoute};
+    use common_meta::rpc::router::{Region, RegionOwnership, RegionRoute};
     use common_meta::test_util::MockDatanodeManager;
     use common_procedure::{ContextProvider, ProcedureId, ProcedureState};
     use common_procedure_test::MockContextProvider;
@@ -1022,7 +1038,15 @@ mod tests {
     async fn test_execute_plan_uses_latest_table_route_after_lock() {
         let env = TestingEnv::new();
         let table_id = 1024;
-        let original_region_routes = create_current_region_routes(table_id, &[1]);
+        let ownership = Some(RegionOwnership {
+            owner_term: 6,
+            leader_start_term: 5,
+        });
+        let source = create_region_descriptor(table_id, 1, "x", 0, 100);
+        let mut original_region_routes = create_current_region_routes(table_id, &[1]);
+        original_region_routes[0].ownership = ownership;
+        original_region_routes[0].region.partition_expr =
+            source.partition_expr().unwrap().as_json_str().unwrap();
         env.create_physical_table_metadata_for_repartition(
             table_id,
             original_region_routes,
@@ -1035,7 +1059,7 @@ mod tests {
         let mut ctx = new_parent_context(&env, node_manager, table_id);
         ctx.persistent_ctx.plans = vec![RepartitionPlanEntry {
             group_id: Uuid::new_v4(),
-            source_regions: vec![],
+            source_regions: vec![source],
             target_regions: vec![create_target_region_descriptor(table_id, 3, "x", 0, 100)],
             allocated_region_ids: vec![RegionId::new(table_id, 3)],
             pending_deallocate_region_ids: vec![],
@@ -1067,17 +1091,23 @@ mod tests {
         };
         assert!(create.requirements.unwrap().object_storage);
 
-        let region_ids = current_parent_region_routes(&ctx)
+        let regions = current_parent_region_routes(&ctx)
             .await
             .into_iter()
-            .map(|route| route.region.id)
+            .map(|route| {
+                (
+                    route.region.id,
+                    route.ownership,
+                    route.is_ignore_all_writes(),
+                )
+            })
             .collect::<Vec<_>>();
         assert_eq!(
-            region_ids,
+            regions,
             vec![
-                RegionId::new(table_id, 1),
-                RegionId::new(table_id, 2),
-                RegionId::new(table_id, 3),
+                (RegionId::new(table_id, 1), ownership, false),
+                (RegionId::new(table_id, 2), None, false),
+                (RegionId::new(table_id, 3), None, true),
             ]
         );
     }

@@ -16,7 +16,7 @@ use common_meta::instruction::{
     EnterStagingRegion, EnterStagingRegionReply, EnterStagingRegionsReply, InstructionError,
     InstructionReply, StagingPartitionDirective as InstructionStagingPartitionDirective,
 };
-use common_telemetry::{error, warn};
+use common_telemetry::error;
 use futures::future::join_all;
 use store_api::region_request::{
     EnterStagingRequest, RegionRequest,
@@ -28,7 +28,6 @@ use crate::heartbeat::handler::{HandlerContext, InstructionHandler};
 #[derive(Debug, Clone, Copy, Default)]
 pub struct EnterStagingRegionsHandler;
 
-#[async_trait::async_trait]
 impl InstructionHandler for EnterStagingRegionsHandler {
     type Instruction = Vec<EnterStagingRegion>;
 
@@ -55,25 +54,17 @@ impl EnterStagingRegionsHandler {
             partition_directive,
         }: EnterStagingRegion,
     ) -> EnterStagingRegionReply {
-        let Some(writable) = ctx.region_server.is_region_leader(region_id) else {
-            warn!("Region: {} is not found", region_id);
-            return EnterStagingRegionReply {
-                region_id,
-                ready: false,
-                exists: false,
-                error: None,
-            };
-        };
-        if !writable {
-            warn!("Region: {} is not writable", region_id);
-            return EnterStagingRegionReply {
-                region_id,
-                ready: false,
-                exists: true,
-                error: Some(InstructionError::legacy_internal_retryable(
-                    "Region is not writable",
-                )),
-            };
+        if let Err(reply) =
+            ctx.check_region_leader(region_id, "Region is not writable", |exists, error| {
+                EnterStagingRegionReply {
+                    region_id,
+                    ready: false,
+                    exists,
+                    error,
+                }
+            })
+        {
+            return reply;
         }
 
         common_telemetry::info!("Datanode received enter staging region: {}", region_id);

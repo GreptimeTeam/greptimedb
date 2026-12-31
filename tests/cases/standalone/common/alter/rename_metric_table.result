@@ -1,0 +1,322 @@
+CREATE TABLE phy (ts timestamp time index, val double) engine=metric with ("physical_metric_table" = "", "metric_table_partitions" = "1");
+
+Affected Rows: 0
+
+CREATE TABLE logical_tbl (ts timestamp time index, val double, host string primary key) engine=metric with ("on_physical_table" = "phy");
+
+Affected Rows: 0
+
+INSERT INTO logical_tbl (ts, val, host) VALUES (1, 1.0, 'a');
+
+Affected Rows: 1
+
+SHOW CREATE TABLE logical_tbl;
+
++-------------+--------------------------------------------+
+| Table       | Create Table                               |
++-------------+--------------------------------------------+
+| logical_tbl | CREATE TABLE IF NOT EXISTS "logical_tbl" ( |
+|             |   "host" STRING NULL,                      |
+|             |   "ts" TIMESTAMP(3) NOT NULL,              |
+|             |   "val" DOUBLE NULL,                       |
+|             |   TIME INDEX ("ts"),                       |
+|             |   PRIMARY KEY ("host")                     |
+|             | )                                          |
+|             |                                            |
+|             | ENGINE=metric                              |
+|             | WITH(                                      |
+|             |   on_physical_table = 'phy'                |
+|             | )                                          |
++-------------+--------------------------------------------+
+
+ALTER TABLE phy RENAME phy_new;
+
+Error: 1001(Unsupported), Unsupported operation: rename metric physical table `greptime.public.phy`
+
+SHOW CREATE TABLE logical_tbl;
+
++-------------+--------------------------------------------+
+| Table       | Create Table                               |
++-------------+--------------------------------------------+
+| logical_tbl | CREATE TABLE IF NOT EXISTS "logical_tbl" ( |
+|             |   "host" STRING NULL,                      |
+|             |   "ts" TIMESTAMP(3) NOT NULL,              |
+|             |   "val" DOUBLE NULL,                       |
+|             |   TIME INDEX ("ts"),                       |
+|             |   PRIMARY KEY ("host")                     |
+|             | )                                          |
+|             |                                            |
+|             | ENGINE=metric                              |
+|             | WITH(                                      |
+|             |   on_physical_table = 'phy'                |
+|             | )                                          |
++-------------+--------------------------------------------+
+
+SHOW CREATE TABLE phy;
+
++-------+------------------------------------+
+| Table | Create Table                       |
++-------+------------------------------------+
+| phy   | CREATE TABLE IF NOT EXISTS "phy" ( |
+|       |   "ts" TIMESTAMP(3) NOT NULL,      |
+|       |   "val" DOUBLE NULL,               |
+|       |   "host" STRING NULL,              |
+|       |   TIME INDEX ("ts"),               |
+|       |   PRIMARY KEY ("host")             |
+|       | )                                  |
+|       | ENGINE=metric                      |
+|       | WITH(                              |
+|       |   metric_table_partitions = '1',   |
+|       |   physical_metric_table = ''       |
+|       | )                                  |
++-------+------------------------------------+
+
+SELECT host, val FROM logical_tbl;
+
++------+-----+
+| host | val |
++------+-----+
+| a    | 1.0 |
++------+-----+
+
+CREATE TABLE logical_copy LIKE logical_tbl;
+
+Affected Rows: 0
+
+SHOW CREATE TABLE logical_copy;
+
++--------------+---------------------------------------------+
+| Table        | Create Table                                |
++--------------+---------------------------------------------+
+| logical_copy | CREATE TABLE IF NOT EXISTS "logical_copy" ( |
+|              |   "host" STRING NULL,                       |
+|              |   "ts" TIMESTAMP(3) NOT NULL,               |
+|              |   "val" DOUBLE NULL,                        |
+|              |   TIME INDEX ("ts"),                        |
+|              |   PRIMARY KEY ("host")                      |
+|              | )                                           |
+|              |                                             |
+|              | ENGINE=metric                               |
+|              | WITH(                                       |
+|              |   on_physical_table = 'phy'                 |
+|              | )                                           |
++--------------+---------------------------------------------+
+
+INSERT INTO logical_copy (ts, val, host) VALUES (2, 2.0, 'b');
+
+Affected Rows: 1
+
+SELECT host, val FROM logical_copy;
+
++------+-----+
+| host | val |
++------+-----+
+| b    | 2.0 |
++------+-----+
+
+CREATE TABLE greptime_physical_table (ts timestamp time index, val double) engine=metric with ("physical_metric_table" = "", "metric_table_partitions" = "1");
+
+Affected Rows: 0
+
+ALTER TABLE greptime_physical_table RENAME default_phy_new;
+
+Error: 1001(Unsupported), Unsupported operation: rename metric physical table `greptime.public.greptime_physical_table`
+
+CREATE TABLE nphy (
+  ts TIMESTAMP TIME INDEX,
+  host STRING PRIMARY KEY,
+  cpu DOUBLE
+) ENGINE=metric WITH (physical_metric_table='true', metric_table_partitions = '1', sst_format='narthex');
+
+Affected Rows: 0
+
+CREATE TABLE nlogical (
+  ts TIMESTAMP TIME INDEX,
+  host STRING PRIMARY KEY,
+  cpu DOUBLE
+) ENGINE=metric WITH (on_physical_table='nphy');
+
+Affected Rows: 0
+
+INSERT INTO nlogical (ts, host, cpu) VALUES (1000, 'a', 1.5);
+
+Affected Rows: 1
+
+ALTER TABLE nphy RENAME nphy_new;
+
+Error: 1001(Unsupported), Unsupported operation: rename metric physical table `greptime.public.nphy`
+
+CREATE TABLE nphy_metrics_native_histogram (
+  ts TIMESTAMP TIME INDEX,
+  host STRING PRIMARY KEY,
+  cpu DOUBLE
+) ENGINE=metric WITH (physical_metric_table='true', metric_table_partitions = '1', sst_format='narthex');
+
+Affected Rows: 0
+
+ALTER TABLE nphy_metrics_native_histogram RENAME nphy_hist_new;
+
+Error: 1001(Unsupported), Unsupported operation: rename metric physical table `greptime.public.nphy_metrics_native_histogram`
+
+-- Stamped exemplar companion table cannot be renamed, while a `CREATE TABLE ... LIKE` copy can.
+CREATE TABLE phy_metrics_exemplar (
+  __table_id INT UNSIGNED NOT NULL,
+  __tsid BIGINT UNSIGNED NOT NULL,
+  greptime_metric STRING,
+  greptime_timestamp TIMESTAMP(9) TIME INDEX,
+  greptime_value DOUBLE,
+  greptime_exemplar_labels JSON2,
+  PRIMARY KEY (__table_id, __tsid, greptime_metric)
+) ENGINE=mito WITH ('append_mode'='true', 'primary_key_encoding'='sparse', 'table_data_model'='greptime_metrics_exemplar_v1');
+
+Affected Rows: 0
+
+ALTER TABLE phy_metrics_exemplar RENAME phy_exemplar_new;
+
+Error: 1001(Unsupported), Unsupported operation: rename metric exemplar table `greptime.public.phy_metrics_exemplar`
+
+CREATE TABLE exemplar_backup LIKE phy_metrics_exemplar;
+
+Affected Rows: 0
+
+ALTER TABLE exemplar_backup RENAME exemplar_backup_new;
+
+Affected Rows: 0
+
+-- Ordinary tables cannot be renamed into reserved metric table names.
+CREATE TABLE ordinary_tbl (ts TIMESTAMP TIME INDEX, val DOUBLE);
+
+Affected Rows: 0
+
+ALTER TABLE ordinary_tbl RENAME greptime_physical_table;
+
+Error: 1001(Unsupported), Unsupported operation: rename table `greptime.public.ordinary_tbl` to reserved metric table name `greptime_physical_table`
+
+ALTER TABLE ordinary_tbl RENAME other_metrics_exemplar;
+
+Error: 1001(Unsupported), Unsupported operation: rename table `greptime.public.ordinary_tbl` to reserved metric table name `other_metrics_exemplar`
+
+ALTER TABLE ordinary_tbl RENAME other_metrics_native_histogram;
+
+Error: 1001(Unsupported), Unsupported operation: rename table `greptime.public.ordinary_tbl` to reserved metric table name `other_metrics_native_histogram`
+
+-- Unstamped colliding ordinary tables remain renameable for recovery.
+CREATE TABLE colliding_metrics_exemplar (ts TIMESTAMP TIME INDEX, val DOUBLE);
+
+Affected Rows: 0
+
+ALTER TABLE colliding_metrics_exemplar RENAME colliding_exemplar_recovered;
+
+Affected Rows: 0
+
+CREATE TABLE colliding_metrics_native_histogram (ts TIMESTAMP TIME INDEX, val DOUBLE);
+
+Affected Rows: 0
+
+ALTER TABLE colliding_metrics_native_histogram RENAME colliding_hist_recovered;
+
+Affected Rows: 0
+
+-- SQLNESS ARG restart=true
+SHOW CREATE TABLE logical_tbl;
+
++-------------+--------------------------------------------+
+| Table       | Create Table                               |
++-------------+--------------------------------------------+
+| logical_tbl | CREATE TABLE IF NOT EXISTS "logical_tbl" ( |
+|             |   "host" STRING NULL,                      |
+|             |   "ts" TIMESTAMP(3) NOT NULL,              |
+|             |   "val" DOUBLE NULL,                       |
+|             |   TIME INDEX ("ts"),                       |
+|             |   PRIMARY KEY ("host")                     |
+|             | )                                          |
+|             |                                            |
+|             | ENGINE=metric                              |
+|             | WITH(                                      |
+|             |   on_physical_table = 'phy'                |
+|             | )                                          |
++-------------+--------------------------------------------+
+
+SHOW CREATE TABLE nlogical;
+
++----------+-----------------------------------------+
+| Table    | Create Table                            |
++----------+-----------------------------------------+
+| nlogical | CREATE TABLE IF NOT EXISTS "nlogical" ( |
+|          |   "cpu" DOUBLE NULL,                    |
+|          |   "host" STRING NULL,                   |
+|          |   "ts" TIMESTAMP(3) NOT NULL,           |
+|          |   TIME INDEX ("ts"),                    |
+|          |   PRIMARY KEY ("host")                  |
+|          | )                                       |
+|          |                                         |
+|          | ENGINE=metric                           |
+|          | WITH(                                   |
+|          |   on_physical_table = 'nphy'            |
+|          | )                                       |
++----------+-----------------------------------------+
+
+SELECT host, val FROM logical_tbl;
+
++------+-----+
+| host | val |
++------+-----+
+| a    | 1.0 |
++------+-----+
+
+SELECT host, cpu FROM nlogical;
+
++------+-----+
+| host | cpu |
++------+-----+
+| a    | 1.5 |
++------+-----+
+
+DROP TABLE logical_tbl;
+
+Affected Rows: 0
+
+DROP TABLE logical_copy;
+
+Affected Rows: 0
+
+DROP TABLE phy;
+
+Affected Rows: 0
+
+DROP TABLE greptime_physical_table;
+
+Affected Rows: 0
+
+DROP TABLE nlogical;
+
+Affected Rows: 0
+
+DROP TABLE nphy;
+
+Affected Rows: 0
+
+DROP TABLE nphy_metrics_native_histogram;
+
+Affected Rows: 0
+
+DROP TABLE phy_metrics_exemplar;
+
+Affected Rows: 0
+
+DROP TABLE exemplar_backup_new;
+
+Affected Rows: 0
+
+DROP TABLE ordinary_tbl;
+
+Affected Rows: 0
+
+DROP TABLE colliding_exemplar_recovered;
+
+Affected Rows: 0
+
+DROP TABLE colliding_hist_recovered;
+
+Affected Rows: 0
+

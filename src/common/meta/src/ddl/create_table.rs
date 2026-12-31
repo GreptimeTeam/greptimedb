@@ -15,6 +15,9 @@
 pub mod executor;
 pub mod template;
 
+#[cfg(feature = "enterprise")]
+use std::sync::LazyLock;
+
 use api::v1::CreateTableExpr;
 use async_trait::async_trait;
 use common_error::ext::BoxedError;
@@ -30,6 +33,8 @@ use common_telemetry::info;
 use serde::{Deserialize, Serialize};
 use snafu::{OptionExt, ResultExt};
 use store_api::metadata::ColumnMetadata;
+#[cfg(feature = "enterprise")]
+use store_api::metric_engine_consts::METRIC_INTERNAL_KLL_KEY;
 use strum::AsRefStr;
 use table::metadata::{TableId, TableInfo};
 use table::table_name::TableName;
@@ -53,6 +58,24 @@ use crate::wal_provider::{
     RegionWalOptions, acquire_remote_wal_read_locks, optional_region_wal_options_serde,
     refresh_initial_pruned_entry_ids,
 };
+
+#[cfg(feature = "enterprise")]
+const DISABLE_METRIC_INTERNAL_KLL_ENV: &str = "GREPTIME_DISABLE_METRIC_INTERNAL_KLL";
+
+#[cfg(feature = "enterprise")]
+static DISABLE_METRIC_INTERNAL_KLL: LazyLock<bool> = LazyLock::new(|| {
+    let value = std::env::var(DISABLE_METRIC_INTERNAL_KLL_ENV).ok();
+    match value.as_deref() {
+        None | Some("false") => false,
+        Some("true") => true,
+        Some(_) => {
+            common_telemetry::warn!(
+                "Invalid {DISABLE_METRIC_INTERNAL_KLL_ENV}: expected true or false; internal KLL remains enabled"
+            );
+            false
+        }
+    }
+});
 
 pub struct CreateTableProcedure {
     pub context: DdlContext,
@@ -93,6 +116,29 @@ impl CreateTableProcedure {
         query_context: QueryContext,
         context: DdlContext,
     ) -> Result<Self> {
+        // Record the decision once in the procedure's CREATE expression, not TableInfo.
+        // Recovery reuses the same region options even if the new leader's env differs.
+        #[cfg(feature = "enterprise")]
+        let task = {
+            let mut task = task;
+            task.table_info
+                .meta
+                .options
+                .extra_options
+                .remove(METRIC_INTERNAL_KLL_KEY);
+            if task.table_info.meta.options.is_narthex_physical_table()
+                && !*DISABLE_METRIC_INTERNAL_KLL
+            {
+                task.create_table
+                    .table_options
+                    .insert(METRIC_INTERNAL_KLL_KEY.into(), String::new());
+            } else {
+                task.create_table
+                    .table_options
+                    .remove(METRIC_INTERNAL_KLL_KEY);
+            }
+            task
+        };
         let executor = build_executor_from_create_table_data(&task.create_table)?;
 
         Ok(Self {
@@ -154,7 +200,8 @@ impl CreateTableProcedure {
     ///
     /// Abort(non-retry):
     /// - TableName exists and `create_if_not_exists` is false.
-    /// - Failed to allocate [TableMetadata].
+    /// - Failed to allocate [TableMetadata] with a non-retryable error. A retryable error, such
+    ///   as a Kafka timeout while allocating WAL options, retries this step.
     pub(crate) async fn on_prepare(&mut self) -> Result<Status> {
         let table_id = self
             .executor
@@ -308,19 +355,12 @@ impl CreateTableProcedure {
             return Ok(vec![]);
         }
 
-        let mut opening_region_guards = Vec::with_capacity(opening_regions.len());
-
-        for (region_id, datanode_id, role) in opening_regions {
-            let guard = context
-                .memory_region_keeper
-                .register_with_role(datanode_id, region_id, role)
-                .context(error::RegionOperatingRaceSnafu {
-                    region_id,
-                    peer_id: datanode_id,
-                })?;
-            opening_region_guards.push(guard);
-        }
-        Ok(opening_region_guards)
+        context
+            .memory_region_keeper
+            .register_regions(opening_regions)
+            .map_err(|(peer_id, region_id)| {
+                error::RegionOperatingRaceSnafu { peer_id, region_id }.build()
+            })
     }
 
     pub fn set_allocated_metadata(

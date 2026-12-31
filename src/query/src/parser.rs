@@ -34,8 +34,8 @@ use sql::parser::{ParseOptions, ParserContext};
 use sql::statements::statement::Statement;
 
 use crate::error::{
-    AddSystemTimeOverflowSnafu, MultipleStatementsSnafu, ParseFloatSnafu, ParseTimestampSnafu,
-    QueryParseSnafu, Result, TryIntoDurationSnafu, UnimplementedSnafu,
+    AddSystemTimeOverflowSnafu, MultipleStatementsSnafu, ParseTimestampSnafu, QueryParseSnafu,
+    Result, TryIntoDurationSnafu, UnimplementedSnafu,
 };
 use crate::metrics::{PARSE_PROMQL_ELAPSED, PARSE_SQL_ELAPSED};
 
@@ -135,13 +135,18 @@ fn parse_lookback(raw: &str) -> std::result::Result<Duration, String> {
             duration
         }
     };
-    // Prometheus keeps the lookback in int64 nanoseconds; a larger one would wrap in the planner.
-    if i64::try_from(lookback.as_nanos()).is_err() {
+    check_int64_nanos(raw, lookback)
+}
+
+/// Prometheus keeps durations in int64 nanoseconds; a larger one would wrap
+/// in the planner or exceed what Prometheus accepts.
+fn check_int64_nanos(raw: &str, duration: Duration) -> std::result::Result<Duration, String> {
+    if i64::try_from(duration.as_nanos()).is_err() {
         return Err(format!(
             "cannot parse {raw:?} to a valid duration. It overflows int64"
         ));
     }
-    Ok(lookback)
+    Ok(duration)
 }
 
 /// The Prometheus duration string grammar: whole numbers with units from
@@ -177,6 +182,17 @@ fn parse_duration_string(raw: &str) -> std::result::Result<Duration, String> {
             .ok_or_else(invalid)?;
     }
     Ok(Duration::from_millis(millis))
+}
+
+/// Parses a duration parameter of the Prometheus HTTP API, such as `timeout`:
+/// a number of seconds or a duration string such as `1m30s`.
+pub fn parse_promql_duration(raw: &str) -> std::result::Result<Duration, String> {
+    let duration = match raw.parse::<f64>() {
+        Ok(secs) => Duration::try_from_secs_f64(secs)
+            .map_err(|_| format!("cannot parse {raw:?} to a valid duration"))?,
+        Err(_) => parse_duration_string(raw)?,
+    };
+    check_int64_nanos(raw, duration)
 }
 
 /// Returns the lookback to evaluate with. Like Prometheus, an unset, zero or
@@ -305,13 +321,7 @@ impl QueryLanguageParser {
                 "query resolution step width {step} is not supported, it must be at least 1ms"
             ));
         }
-        // Prometheus keeps the step in int64 nanoseconds; a larger one would wrap in the planner.
-        if i64::try_from(duration.as_nanos()).is_err() {
-            return Err(format!(
-                "cannot parse {step:?} to a valid duration. It overflows int64"
-            ));
-        }
-        Ok(duration)
+        check_int64_nanos(step, duration)
     }
 
     pub fn parse_promql_timestamp(timestamp: &str) -> Result<SystemTime> {
@@ -325,12 +335,10 @@ impl QueryLanguageParser {
             return rfc3339_result;
         }
 
-        // try float format
-        let secs = timestamp
-            .parse::<f64>()
-            .context(ParseFloatSnafu { raw: timestamp })
-            // also report rfc3339 error if float parsing fails
-            .map_err(|_| rfc3339_result.unwrap_err())?;
+        // try float format, reporting the rfc3339 error if it is not a float either
+        let Ok(secs) = timestamp.parse::<f64>() else {
+            return rfc3339_result;
+        };
 
         // Prometheus accepts timestamps before the Unix epoch. Follow the arithmetic of its
         // `parseTime` and `timestamp.FromTime` step by step: the float fraction is rounded to
@@ -361,7 +369,7 @@ impl QueryLanguageParser {
 }
 
 macro_rules! define_node_ast_extension {
-    ($name:ident, $name_expr:ident, $expr_type:ty, $extension_name:expr) => {
+    ($name_expr:ident, $expr_type:ty, $extension_name:expr) => {
         /// The implementation of the `$name_expr` extension AST node
         #[derive(Debug, Clone)]
         pub struct $name_expr {
@@ -393,37 +401,13 @@ macro_rules! define_node_ast_extension {
                 }
             }
         }
-
-        #[allow(rustdoc::broken_intra_doc_links)]
-        #[derive(Debug, Clone)]
-        pub struct $name {
-            pub expr: Arc<$name_expr>,
-        }
-
-        impl $name {
-            pub fn new(expr: $expr_type) -> Self {
-                Self {
-                    expr: Arc::new($name_expr { expr }),
-                }
-            }
-        }
     };
 }
 
-define_node_ast_extension!(Analyze, AnalyzeExpr, Expr, ANALYZE_NODE_NAME);
-define_node_ast_extension!(
-    AnalyzeVerbose,
-    AnalyzeVerboseExpr,
-    Expr,
-    ANALYZE_VERBOSE_NODE_NAME
-);
-define_node_ast_extension!(Explain, ExplainExpr, Expr, EXPLAIN_NODE_NAME);
-define_node_ast_extension!(
-    ExplainVerbose,
-    ExplainVerboseExpr,
-    Expr,
-    EXPLAIN_VERBOSE_NODE_NAME
-);
+define_node_ast_extension!(AnalyzeExpr, Expr, ANALYZE_NODE_NAME);
+define_node_ast_extension!(AnalyzeVerboseExpr, Expr, ANALYZE_VERBOSE_NODE_NAME);
+define_node_ast_extension!(ExplainExpr, Expr, EXPLAIN_NODE_NAME);
+define_node_ast_extension!(ExplainVerboseExpr, Expr, EXPLAIN_VERBOSE_NODE_NAME);
 #[derive(Debug, Clone)]
 pub struct AliasExpr {
     pub expr: Expr,
@@ -450,17 +434,6 @@ impl ExtensionExpr for AliasExpr {
                 alias: self.alias.clone(),
             }),
             _ => Arc::new(self.clone()),
-        }
-    }
-}
-#[derive(Debug, Clone)]
-pub struct Alias {
-    pub expr: Arc<AliasExpr>,
-}
-impl Alias {
-    pub fn new(expr: Expr, alias: String) -> Self {
-        Self {
-            expr: Arc::new(AliasExpr { expr, alias }),
         }
     }
 }
@@ -523,6 +496,9 @@ mod test {
             ("0.0004999999", 0),
             ("1969-12-31T23:59:59.9999Z", -1),
             ("1970-01-01T00:00:00.0009Z", 0),
+            ("00", 0),
+            ("1435781451.781", 1_435_781_451_781),
+            ("2015-07-01T20:10:51.781Z", 1_435_781_451_781),
         ] {
             let result = QueryLanguageParser::parse_promql_timestamp(input).unwrap();
             assert_eq!(
@@ -534,41 +510,7 @@ mod test {
     }
 
     #[test]
-    fn parse_promql_timestamp() {
-        let cases = vec![
-            (
-                "1435781451.781",
-                SystemTime::UNIX_EPOCH
-                    .checked_add(Duration::from_secs_f64(1435781451.781))
-                    .unwrap(),
-            ),
-            ("0.000", SystemTime::UNIX_EPOCH),
-            ("00", SystemTime::UNIX_EPOCH),
-            (
-                "2015-07-01T20:10:51.781Z",
-                SystemTime::UNIX_EPOCH
-                    .checked_add(Duration::from_secs_f64(1435781451.781))
-                    .unwrap(),
-            ),
-            ("1970-01-01T00:00:00.000Z", SystemTime::UNIX_EPOCH),
-        ];
-
-        for (input, expected) in cases {
-            let result = QueryLanguageParser::parse_promql_timestamp(input).unwrap();
-
-            let result = result
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap()
-                .as_millis();
-            let expected = expected
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap()
-                .as_millis();
-
-            // assert difference < 0.1 second
-            assert!(result.abs_diff(expected) < 100);
-        }
-
+    fn parse_promql_timestamp_rejects_overflow() {
         // i64::MAX + 1
         let timestamp = "9223372036854775808.000";
         let result = QueryLanguageParser::parse_promql_timestamp(timestamp);

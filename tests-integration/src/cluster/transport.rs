@@ -37,6 +37,7 @@ use servers::grpc::HealthCheckHandler;
 use servers::grpc::flight::FlightCraftWrapper;
 use servers::grpc::region_server::RegionServerRequestHandler;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::Notify;
 use tonic::codec::CompressionEncoding;
 use tonic::transport::Server;
 use tonic::transport::server::Connected;
@@ -44,7 +45,7 @@ use tower::{Layer, Service, service_fn};
 
 use crate::test_util;
 
-/// Flight `DoGet` requests sent to a datanode over its network address (see
+/// Flight `DoGet` and `GetFlightInfo` requests sent to a datanode over its network address (see
 /// [`crate::cluster::GreptimeDbClusterBuilder::with_real_datanode_grpc_addr`]). In-process duplex requests are not
 /// counted. Request totals are per datanode; active and peak counts are shared by all datanode
 /// listeners in the cluster. By default, the frontend uses duplex, but it can opt into TCP with
@@ -52,13 +53,17 @@ use crate::test_util;
 #[derive(Debug, Default)]
 pub struct DatanodeRpcStats {
     do_get_requests: AtomicUsize,
+    flight_info_requests: AtomicUsize,
     active: Arc<Mutex<ActiveDoGet>>,
 }
+
+type DoGetHold = (Arc<Notify>, Arc<Notify>);
 
 #[derive(Debug, Default)]
 pub(crate) struct ActiveDoGet {
     current: usize,
     peak: usize,
+    hold_next: Option<DoGetHold>,
 }
 
 impl ActiveDoGet {
@@ -88,6 +93,11 @@ impl DatanodeRpcStats {
         self.do_get_requests.load(Ordering::Relaxed)
     }
 
+    /// The total number of Flight `GetFlightInfo` requests received over TCP.
+    pub fn flight_info_requests(&self) -> usize {
+        self.flight_info_requests.load(Ordering::Relaxed)
+    }
+
     /// The cluster-wide number of TCP `DoGet` calls with a pending response or live response body.
     pub fn active(&self) -> usize {
         self.active.lock().unwrap().current()
@@ -103,12 +113,22 @@ impl DatanodeRpcStats {
         self.active.lock().unwrap().reset_peak();
     }
 
-    fn start(self: &Arc<Self>) -> DoGetGuard {
+    /// Pauses the next cluster-wide Flight `DoGet` request after it reaches a datanode.
+    /// The returned notifies signal when the request entered and release it to proceed.
+    pub fn hold_next_do_get(&self) -> (Arc<Notify>, Arc<Notify>) {
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        self.active.lock().unwrap().hold_next = Some((entered.clone(), release.clone()));
+        (entered, release)
+    }
+
+    fn start(self: &Arc<Self>) -> (DoGetGuard, Option<DoGetHold>) {
         self.do_get_requests.fetch_add(1, Ordering::Relaxed);
         let mut active = self.active.lock().unwrap();
         active.current += 1;
         active.peak = active.peak.max(active.current);
-        DoGetGuard(self.clone())
+        let hold = active.hold_next.take();
+        (DoGetGuard(self.clone()), hold)
     }
 }
 
@@ -236,7 +256,23 @@ pub(crate) async fn create_datanode_client(
     )
 }
 
-/// Counts Flight `DoGet` requests received by the wrapped server.
+/// Creates a client of a datanode that refuses connections.
+pub(crate) fn create_offline_client(addr: &str) -> Client {
+    let channel_manager = ChannelManager::new();
+    channel_manager
+        .reset_with_connector(
+            addr,
+            service_fn(|_| async {
+                Err::<TokioIo<tokio::io::DuplexStream>, _>(std::io::Error::from(
+                    std::io::ErrorKind::ConnectionRefused,
+                ))
+            }),
+        )
+        .unwrap();
+    Client::with_query_and_control_managers(channel_manager.clone(), channel_manager, [addr])
+}
+
+/// Counts Flight planning and read requests received by the wrapped server.
 #[derive(Clone)]
 struct CountRequests<S> {
     inner: S,
@@ -258,14 +294,28 @@ where
     }
 
     fn call(&mut self, request: http::Request<ReqBody>) -> Self::Future {
-        let guard = if request.uri().path() == "/arrow.flight.protocol.FlightService/DoGet" {
-            self.rpc_stats.as_ref().map(DatanodeRpcStats::start)
-        } else {
-            None
+        let started = self
+            .rpc_stats
+            .as_ref()
+            .and_then(|stats| match request.uri().path() {
+                "/arrow.flight.protocol.FlightService/DoGet" => Some(stats.start()),
+                "/arrow.flight.protocol.FlightService/GetFlightInfo" => {
+                    stats.flight_info_requests.fetch_add(1, Ordering::Relaxed);
+                    None
+                }
+                _ => None,
+            });
+        let (guard, hold) = match started {
+            Some((guard, hold)) => (Some(guard), hold),
+            None => (None, None),
         };
         let future = self.inner.call(request);
 
         Box::pin(async move {
+            if let Some((entered, release)) = hold {
+                entered.notify_one();
+                release.notified().await;
+            }
             let response = future.await?;
             Ok(response.map(|body| match guard {
                 Some(guard) => {

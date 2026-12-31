@@ -135,6 +135,76 @@ fn test_deserialize_legacy_create_table_data_region_wal_options() {
     );
 }
 
+#[cfg(feature = "enterprise")]
+#[tokio::test]
+async fn test_metric_kll_recovery_preserves_create_options() {
+    use store_api::metric_engine_consts::{METRIC_INTERNAL_KLL_KEY, PHYSICAL_TABLE_METADATA_KEY};
+    use store_api::mito_engine_options::SST_FORMAT_KEY;
+
+    let context = new_ddl_context(Arc::new(MockDatanodeManager::new(())));
+    let enabled = std::env::var("GREPTIME_DISABLE_METRIC_INTERNAL_KLL").as_deref() != Ok("true");
+    let requests_kll = |p: &CreateTableProcedure| {
+        p.executor
+            .builder()
+            .template()
+            .options
+            .contains_key(METRIC_INTERNAL_KLL_KEY)
+    };
+    for (physical, format, default_kll) in [
+        (true, None, false),
+        (true, Some("flat"), false),
+        (true, Some("narthex"), true),
+        (true, Some("Narthex"), false),
+        (false, Some("narthex"), false),
+    ] {
+        let mut task = if physical {
+            crate::ddl::test_util::test_create_physical_table_task("metrics")
+        } else {
+            test_create_table_task("metrics")
+        };
+        for options in [
+            &mut task.table_info.meta.options.extra_options,
+            &mut task.create_table.table_options,
+        ] {
+            if physical {
+                options.insert(PHYSICAL_TABLE_METADATA_KEY.into(), String::new());
+            }
+            if let Some(format) = format {
+                options.insert(SST_FORMAT_KEY.into(), format.into());
+            }
+        }
+        let expected = enabled && default_kll;
+        task.table_info
+            .meta
+            .options
+            .extra_options
+            .insert(METRIC_INTERNAL_KLL_KEY.into(), String::new());
+        let mut procedure = CreateTableProcedure::new(task, context.clone()).unwrap();
+        assert_eq!(expected, requests_kll(&procedure));
+        assert!(
+            !procedure
+                .data
+                .task
+                .table_info
+                .meta
+                .options
+                .extra_options
+                .contains_key(METRIC_INTERNAL_KLL_KEY)
+        );
+
+        // Replay a decision made with a different setting or by an older leader.
+        let options = &mut procedure.data.task.create_table.table_options;
+        if expected {
+            options.remove(METRIC_INTERNAL_KLL_KEY);
+        } else {
+            options.insert(METRIC_INTERNAL_KLL_KEY.into(), String::new());
+        }
+        let recovered =
+            CreateTableProcedure::from_json(&procedure.dump().unwrap(), context.clone()).unwrap();
+        assert_eq!(!expected, requests_kll(&recovered));
+    }
+}
+
 pub(crate) fn test_create_table_task(name: &str) -> CreateTableTask {
     let create_table = TestCreateTableExprBuilder::default()
         .column_defs([

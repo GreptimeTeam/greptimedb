@@ -46,6 +46,8 @@ async fn apply_staging(engine: &MitoEngine, region_id: RegionId, partition_expr:
     let result = engine
         .remap_manifests(RemapManifestsRequest {
             validate_only: false,
+            use_remap_staging_blob: true,
+            split_phase: None,
             region_id,
             input_regions: vec![region_id],
             region_mapping: [(region_id, vec![region_id])].into_iter().collect(),

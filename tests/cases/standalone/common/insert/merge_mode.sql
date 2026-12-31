@@ -78,7 +78,8 @@ CREATE TABLE IF NOT EXISTS `delete_reinsert` (
   `mem` BIGINT NULL,
   PRIMARY KEY (`host`)
 ) ENGINE=mito WITH(
-  merge_mode = 'last_non_null'
+  merge_mode = 'last_non_null',
+  max_row_group_row_count = '2'
 );
 
 INSERT INTO `delete_reinsert` VALUES ('h2', 2000, 1.0, NULL);
@@ -97,6 +98,13 @@ INSERT INTO `delete_reinsert` VALUES ('h1', 1000, NULL, 10);
 
 -- Values written before the delete must not fill the NULL fields.
 SELECT * FROM `delete_reinsert` ORDER BY `host`, `ts`;
+
+-- A delete and the older value can land in different row groups of one SST.
+ADMIN FLUSH_TABLE('delete_reinsert');
+
+SELECT * FROM `delete_reinsert` WHERE `host` = 'h1' AND `ts` = 1000;
+
+SELECT COUNT(*) FROM `delete_reinsert`;
 
 DROP TABLE `delete_reinsert`;
 

@@ -26,9 +26,11 @@ use async_stream::try_stream;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
 use common_base::readable_size::ReadableSize;
+use common_error::ext::BoxedError;
 use common_recordbatch::{RecordBatch, SendableRecordBatchStream};
 use datafusion::prelude::{col, lit};
 use futures_util::TryStreamExt;
+use futures_util::future::{join_all, try_join_all};
 use futures_util::stream::BoxStream;
 use mito2::engine::MitoEngine;
 use moka::future::Cache;
@@ -254,13 +256,34 @@ impl MetadataRegion {
 
         // remove region key and column keys
         column_keys.push(region_key);
-        self.delete(region_id, &column_keys).await?;
+        self.delete(region_id, &column_keys).await
+    }
 
+    /// Removes the lock of a logical region, the reverse of [`Self::open_logical_region`].
+    pub async fn close_logical_region(&self, logical_region_id: RegionId) {
         self.logical_region_lock
             .write()
             .await
             .remove(&logical_region_id);
+    }
 
+    /// Waits until the metadata written so far to each of the physical regions is durable.
+    ///
+    /// A DDL calls it after its last metadata write and without holding a logical region lock,
+    /// because the catalog must not name a logical region or a column that a crash can still take
+    /// back.
+    pub(crate) async fn wait_durable(
+        &self,
+        physical_region_ids: impl IntoIterator<Item = RegionId>,
+    ) -> Result<()> {
+        let waits = physical_region_ids.into_iter().map(|region_id| {
+            self.mito
+                .wait_region_durable(utils::to_metadata_region_id(region_id))
+        });
+        try_join_all(waits)
+            .await
+            .map_err(BoxedError::new)
+            .context(MitoWriteOperationSnafu)?;
         Ok(())
     }
 
@@ -596,7 +619,7 @@ impl MetadataRegion {
     /// doesn't check if those keys exist or not.
     async fn delete(&self, metadata_region_id: RegionId, keys: &[String]) -> Result<()> {
         let delete_request = Self::build_delete_request(keys);
-        self.write_metadata(metadata_region_id, RegionRequest::Delete(delete_request))
+        self.write_metadata(metadata_region_id, [RegionRequest::Delete(delete_request)])
             .await
     }
 
@@ -611,23 +634,28 @@ impl MetadataRegion {
         self.cache.invalidate(&metadata_region_id).await;
     }
 
-    /// Writes metadata and invalidates the corresponding cache entry.
+    /// Writes metadata and invalidates the corresponding cache entry. The requests are in flight
+    /// together and may apply in any order, so they must not share a key.
     async fn write_metadata(
         &self,
         metadata_region_id: RegionId,
-        request: RegionRequest,
+        requests: impl IntoIterator<Item = RegionRequest>,
     ) -> Result<()> {
         let cache_access_lock = self.cache_access_lock(metadata_region_id);
         let _cache_guard = cache_access_lock.write().await;
-        let result = self
-            .mito
-            .handle_request(metadata_region_id, request)
-            .await
-            .context(MitoWriteOperationSnafu);
+        // Waits for every request even if one fails, so none is applied after the invalidation.
+        let results = join_all(
+            requests
+                .into_iter()
+                .map(|request| self.mito.handle_request(metadata_region_id, request)),
+        )
+        .await;
         // A failed write may still be applied, e.g. when the region lease expires after the
         // WAL append.
         self.cache.invalidate(&metadata_region_id).await;
-        result?;
+        for result in results {
+            result.context(MitoWriteOperationSnafu)?;
+        }
 
         Ok(())
     }
@@ -746,8 +774,22 @@ impl MetadataRegion {
     }
 
     async fn put_entries(&self, target: RegionId, entries: Vec<(String, String)>) -> Result<()> {
-        let put = Self::build_put_request_from_iter(entries.into_iter());
-        self.write_metadata(target, RegionRequest::Put(put)).await
+        self.put_batches(target, vec![entries]).await
+    }
+
+    /// Puts batches of entries with distinct keys in parallel.
+    async fn put_batches(
+        &self,
+        target: RegionId,
+        batches: Vec<Vec<(String, String)>>,
+    ) -> Result<()> {
+        let puts = batches
+            .into_iter()
+            .map(|entries| {
+                RegionRequest::Put(Self::build_put_request_from_iter(entries.into_iter()))
+            })
+            .collect::<Vec<_>>();
+        self.write_metadata(target, puts).await
     }
 }
 
@@ -1105,6 +1147,45 @@ mod test {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// When one write of a group fails, the others are applied before the cache is invalidated.
+    #[tokio::test]
+    async fn failed_metadata_write_waits_for_the_others() {
+        let env = TestEnv::new().await;
+        env.init_metric_region().await;
+        let metadata_region = env.metadata_region();
+        let metadata_region_id = to_metadata_region_id(env.default_physical_region_id());
+        // Reads through the cache.
+        let region_keys = || async {
+            let mut keys = metadata_region
+                .get_all_with_prefix(metadata_region_id, REGION_PREFIX)
+                .await
+                .unwrap()
+                .into_keys()
+                .collect::<Vec<_>>();
+            keys.sort_unstable();
+            keys
+        };
+        let mut expected = region_keys().await;
+
+        let key = |table_id| MetadataRegion::concat_region_key(RegionId::new(table_id, 1));
+        let put = |table_id| {
+            MetadataRegion::build_put_request_from_iter(
+                [(key(table_id), String::new())].into_iter(),
+            )
+        };
+        // The engine rejects a row that is shorter than its schema.
+        let mut rejected = put(1025);
+        rejected.rows.rows[0].values.pop();
+        let requests = [put(1024), rejected, put(1026)];
+        metadata_region
+            .write_metadata(metadata_region_id, requests.map(RegionRequest::Put))
+            .await
+            .unwrap_err();
+        expected.extend([key(1024), key(1026)]);
+        expected.sort_unstable();
+        assert_eq!(expected, region_keys().await);
     }
 
     #[tokio::test]
