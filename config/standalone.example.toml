@@ -644,12 +644,11 @@ max_running_procedures = 128
 ## Default to 0, which means the number of CPU cores.
 parallelism = 0
 
-## Experimental: maximum active input partitions per partition-wise
-## aggregate. The default (0) disables the optimization. This does not
-## limit the size of a partition or total concurrency across queries.
-## Partition-wise aggregation requires grouping by the original time index and
-## mutually exclusive physical ranges.
-#+ experimental_partition_wise_aggregate_max_active = 0
+## Experimental: limit the number of scan execution partitions active at once
+## per aggregate within one region. Zero (default) disables this optimization.
+## Requires grouping by the raw time index and disjoint partition time ranges.
+## This does not change table partitioning or cap memory per partition.
+#+ experimental_scan_partition_aggregate_max_active = 0
 
 ## Memory pool size for query execution operators (aggregation, sorting, join,
 ## and internal series merges during table scans).

@@ -1158,11 +1158,11 @@ fn test_load_trace_aux_cache_size() {
 }
 
 #[test]
-fn test_load_partition_wise_aggregate_max_active() {
+fn test_load_scan_partition_aggregate_max_active() {
     let config = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(
         config.path(),
-        "[query]\nexperimental_partition_wise_aggregate_max_active = 4\n",
+        "[query]\nexperimental_scan_partition_aggregate_max_active = 4\n",
     )
     .unwrap();
 
@@ -1176,7 +1176,7 @@ fn test_load_partition_wise_aggregate_max_active() {
         datanode.component.query,
         standalone.component.datanode_options().query,
     ] {
-        assert_eq!(4, options.experimental_partition_wise_aggregate_max_active);
+        assert_eq!(4, options.experimental_scan_partition_aggregate_max_active);
     }
 }
 

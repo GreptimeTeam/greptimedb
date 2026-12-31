@@ -12,38 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Partition-wise native aggregation over a single prepared region scan.
+//! Aggregate independently on the execution partitions of a single `RegionScanExec`.
 //!
-//! The rule matches a complete `FinalPartitioned -> Repartition
-//! -> Partial -> RegionScanExec` aggregate subtree whose raw time-index column
-//! is a plain grouping key without grouping sets, over an ordinary unordered
-//! `SeqScan` with no dynamic filters and no special read request.
+//! `ParallelizeScan` assigns Mito scan ranges to DataFusion execution partitions
+//! within one region. This rule neither changes table partitioning nor splits
+//! the query into time windows. It requires disjoint partition time envelopes
+//! and the raw time index as a grouping key, so no group crosses partitions.
 //!
-//! The rewrite reads the original scan's uncollapsed [`PartitionRange`]
-//! partitions without preparing or replacing the scanner. Every original
-//! partition is opaque and unsplittable, so each partition becomes one chunk
-//! that spans the envelope `[min start, max end)` of the partition's ranges. The
-//! chunks are ordered by time while carrying the number of the original
-//! partition they read. The rewrite is rejected unless there are at least two
-//! partitions, every range is a valid non-saturated half-open timestamp range,
-//! the partition count matches the scan's output partition count, and the
-//! partition envelopes are pairwise disjoint (an empty partition or interleaved
-//! envelopes reject the rewrite).
-//!
-//! Because the chunk envelopes are strictly disjoint and the raw time index is
-//! a group key, group keys emitted by different chunks cannot collide. A single
-//! `RangePartitionRemapExec` exposes the original scan partitions as a
-//! `Range(ts)` partitioning ordered by time, preserving the real scan as its
-//! visible child. That satisfies `KeyPartitioned` for the partial aggregate's
-//! grouping keys, so DataFusion's `CombinePartialFinalAggregate` folds
-//! `Partial -> FinalPartitioned` into one `SinglePartitioned` aggregate. The
-//! resulting partitions are drained through `ThrottleExec` with the configured
-//! active-stream limit, which is independent of the partition count.
-//!
-//! The rule runs at the last physical optimizer stage under
-//! [`PartitionWiseOptions`]; a zero or missing `max_active` disables it. Every
-//! failed proof, unchanged scan request check, replacement check, or
-//! `SanityCheckPlan` check falls back to the original plan.
+//! `RangePartitionRemapExec` advertises `Range(ts)` without claiming sorted
+//! rows. DataFusion can then combine the partial and final aggregates into
+//! `SinglePartitioned` without a hash exchange. `ThrottleExec` limits active
+//! partitions, independently of how many the scan has. A failed proof or
+//! plan validation leaves the original aggregate in place.
 
 mod native;
 mod options;
@@ -52,7 +32,7 @@ mod throttle;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use options::PartitionWiseOptions;
+pub(crate) use options::ScanPartitionAggregateOptions;
 
 use std::sync::Arc;
 
@@ -78,10 +58,9 @@ use store_api::region_engine::PartitionRange;
 use store_api::storage::{ScanReadPolicy, ScanRequest};
 use table::table::scan::RegionScanExec;
 
-/// Upper bound on physical chunks (one per original scan partition) to keep huge
-/// range sets from exhausting memory.
-const MAX_CHUNKS: usize = 256;
-const RULE_NAME: &str = "partition_wise_aggregate";
+/// Bound the number of range split points in the execution plan.
+const MAX_SCAN_PARTITIONS: usize = 256;
+const RULE_NAME: &str = "scan_partition_aggregate";
 
 fn log_reject(step: &str, line: u32) {
     debug!("{RULE_NAME} reject step={} line={}", step, line);
@@ -105,12 +84,11 @@ macro_rules! reject_false {
     }};
 }
 
-/// Last-stage physical optimizer rule that rewrites eligible region scans into
-/// partition-wise native aggregates.
+/// Runs independent aggregates on time-disjoint scan execution partitions.
 #[derive(Debug, Default)]
-pub(crate) struct PartitionWiseAggregate;
+pub(crate) struct ScanPartitionAggregate;
 
-impl PhysicalOptimizerRule for PartitionWiseAggregate {
+impl PhysicalOptimizerRule for ScanPartitionAggregate {
     fn optimize(
         &self,
         plan: Arc<dyn ExecutionPlan>,
@@ -118,7 +96,7 @@ impl PhysicalOptimizerRule for PartitionWiseAggregate {
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
         let Some(max_active) = config
             .extensions
-            .get::<PartitionWiseOptions>()
+            .get::<ScanPartitionAggregateOptions>()
             .map(|options| options.max_active)
             .filter(|max_active| *max_active > 0)
         else {
@@ -148,8 +126,8 @@ fn try_rewrite(
     config: &ConfigOptions,
     max_active: usize,
 ) -> DfResult<Option<Arc<dyn ExecutionPlan>>> {
-    let Ok(Some(candidate)) = find_chunk_candidate(physical_plan) else {
-        reject!("chunk_candidate");
+    let Ok(Some(candidate)) = find_aggregate_candidate(physical_plan) else {
+        reject!("aggregate_candidate");
     };
     let Some(final_agg) = candidate.downcast_ref::<AggregateExec>() else {
         reject!("candidate_not_aggregate");
@@ -167,8 +145,8 @@ fn try_rewrite(
     let Some(partial_agg) = partial_plan.downcast_ref::<AggregateExec>() else {
         reject!("partial_not_aggregate");
     };
-    let Some(original_scan_leaf) = chunk_scan_leaf(partial_agg.input()) else {
-        reject!("chunk_scan_leaf");
+    let Some(original_scan_leaf) = aggregate_scan_leaf(partial_agg.input()) else {
+        reject!("aggregate_scan_leaf");
     };
     let Some(scan_ref) = original_scan_leaf.downcast_ref::<RegionScanExec>() else {
         reject!("scan_not_region_scan");
@@ -240,8 +218,8 @@ fn try_rewrite(
     {
         reject!("partition_count");
     }
-    let Some(chunks) = physical_chunks(&partitions, ts_unit) else {
-        reject!("physical_chunks");
+    let Some(envelopes) = partition_time_envelopes(&partitions, ts_unit) else {
+        reject!("partition_time_envelopes");
     };
 
     if repartition
@@ -257,7 +235,7 @@ fn try_rewrite(
         &original_scan_leaf,
         ts_index,
         partitions,
-        &chunks,
+        &envelopes,
         config,
     )?
     else {
@@ -304,39 +282,41 @@ fn replace_candidate(
     Ok(transformed)
 }
 
-fn find_chunk_candidate(plan: &Arc<dyn ExecutionPlan>) -> DfResult<Option<Arc<dyn ExecutionPlan>>> {
+fn find_aggregate_candidate(
+    plan: &Arc<dyn ExecutionPlan>,
+) -> DfResult<Option<Arc<dyn ExecutionPlan>>> {
     let mut candidate = None;
-    let mut invalid_step = "chunk_candidate_shape";
+    let mut invalid_step = "aggregate_candidate_shape";
     let mut scan_count = 0usize;
     plan.apply(|node| {
         if node.children().len() > 1 {
-            invalid_step = "chunk_candidate_branch";
+            invalid_step = "aggregate_candidate_branch";
             return Ok(TreeNodeRecursion::Stop);
         }
         if node.is::<RegionScanExec>() {
             scan_count += 1;
             if scan_count > 1 {
-                invalid_step = "chunk_candidate_scan_count";
+                invalid_step = "aggregate_candidate_scan_count";
                 return Ok(TreeNodeRecursion::Stop);
             }
         }
         if is_candidate_shape(node) {
             if candidate.is_some() {
-                invalid_step = "chunk_candidate_multiple";
+                invalid_step = "aggregate_candidate_multiple";
                 return Ok(TreeNodeRecursion::Stop);
             }
             candidate = Some(Arc::clone(node));
         }
         Ok(TreeNodeRecursion::Continue)
     })?;
-    if invalid_step != "chunk_candidate_shape" {
+    if invalid_step != "aggregate_candidate_shape" {
         reject!(invalid_step);
     }
     if scan_count != 1 {
-        reject!("chunk_candidate_scan_count");
+        reject!("aggregate_candidate_scan_count");
     }
     let Some(candidate) = candidate else {
-        reject!("chunk_candidate_missing");
+        reject!("aggregate_candidate_missing");
     };
     Ok(Some(candidate))
 }
@@ -363,13 +343,13 @@ fn is_candidate_shape(node: &Arc<dyn ExecutionPlan>) -> bool {
     };
     *partial_agg.mode() == AggregateMode::Partial
         && !partial_agg.group_expr().has_grouping_set()
-        && chunk_scan_leaf(partial_agg.input()).is_some()
+        && aggregate_scan_leaf(partial_agg.input()).is_some()
 }
 
 /// Returns the region scan below a chain of residual filters and plain
 /// non-order-preserving round-robin repartitions that can be kept unchanged
 /// while the scan sits below the partition remap node.
-fn chunk_scan_leaf(plan: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn ExecutionPlan>> {
+fn aggregate_scan_leaf(plan: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn ExecutionPlan>> {
     if plan.is::<RegionScanExec>() {
         return Some(Arc::clone(plan));
     }
@@ -377,7 +357,7 @@ fn chunk_scan_leaf(plan: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn ExecutionPla
         && matches!(repartition.partitioning(), Partitioning::RoundRobinBatch(_))
         && !repartition.preserve_order()
     {
-        return chunk_scan_leaf(repartition.input());
+        return aggregate_scan_leaf(repartition.input());
     }
     let filter = plan.downcast_ref::<FilterExec>()?;
     if filter.fetch().is_some() || filter.projection().is_some() {
@@ -395,7 +375,7 @@ fn chunk_scan_leaf(plan: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn ExecutionPla
     if !immutable {
         return None;
     }
-    chunk_scan_leaf(filter.input())
+    aggregate_scan_leaf(filter.input())
 }
 
 fn scan_request_eligible(scan: &RegionScanExec) -> bool {
@@ -525,7 +505,7 @@ fn plan_holds_scan_ranges(plan: &Arc<dyn ExecutionPlan>) -> bool {
 /// `RepartitionExec` between the final and partial aggregate, so this accepts
 /// a direct partial input as well as an existing repartition. It only reads
 /// scanner metadata and never prepares or mutates the scanner.
-pub(crate) fn aggregate_chunk_candidate_scan(
+pub(crate) fn aggregate_candidate_scan(
     plan: &Arc<dyn ExecutionPlan>,
 ) -> Option<(*const RegionScanExec, TimeUnit)> {
     if plan_holds_scan_ranges(plan) {
@@ -546,7 +526,7 @@ pub(crate) fn aggregate_chunk_candidate_scan(
                 return Ok(TreeNodeRecursion::Stop);
             }
         }
-        if let Some(scan) = aggregate_chunk_candidate_scan_at(node) {
+        if let Some(scan) = aggregate_candidate_scan_at(node) {
             if candidate.is_some() {
                 invalid = true;
                 return Ok(TreeNodeRecursion::Stop);
@@ -561,7 +541,7 @@ pub(crate) fn aggregate_chunk_candidate_scan(
     candidate
 }
 
-fn aggregate_chunk_candidate_scan_at(
+fn aggregate_candidate_scan_at(
     node: &Arc<dyn ExecutionPlan>,
 ) -> Option<(*const RegionScanExec, TimeUnit)> {
     let final_agg = node.downcast_ref::<AggregateExec>()?;
@@ -581,7 +561,7 @@ fn aggregate_chunk_candidate_scan_at(
     {
         return None;
     }
-    let scan_leaf = chunk_scan_leaf(partial_agg.input())?;
+    let scan_leaf = aggregate_scan_leaf(partial_agg.input())?;
     let scan_ref = scan_leaf.downcast_ref::<RegionScanExec>()?;
     if !scan_request_eligible(scan_ref) || scan_ref.scanner_type() != "SeqScan" {
         return None;
@@ -637,35 +617,25 @@ fn aggregate_chunk_candidate_scan_at(
 }
 
 #[derive(Clone, Debug)]
-struct PhysicalChunk {
-    /// Number of the original scan partition this chunk reads.
+struct PartitionTimeEnvelope {
+    /// Original DataFusion scan partition ID.
     scan_partition: usize,
     /// Time envelope of the partition's ranges.
     lo: Timestamp,
     hi: Timestamp,
 }
 
-/// Returns one chunk per original scan partition, ordered by time.
-///
-/// An original partition is opaque and cannot be split, so a chunk is exactly
-/// one partition and spans the envelope `[earliest start, latest end)` of the
-/// partition's ranges. Chunks carry the original partition number and are
-/// sorted by time, so the chunk order differs from the scan partition order
-/// when the partitions are not bound in time order. Envelopes cover the gaps
-/// between the ranges of one partition, so an interleaved partition rejects the
-/// rewrite even when its exact ranges would be disjoint: the rewrite stays sound
-/// and falls back. Returns `None` when there are fewer than two or more than
-/// [`MAX_CHUNKS`] partitions, when a partition is empty, when a range is invalid
-/// or has a saturated end, or when two partition envelopes overlap (including
-/// interleaved ranges).
-fn physical_chunks(
+/// Sorts the `[earliest start, latest end)` envelopes by time while retaining
+/// original execution partition IDs. Gaps within one partition remain covered:
+/// interleaved partitions fail the proof even if individual ranges are disjoint.
+fn partition_time_envelopes(
     partitions: &[Vec<PartitionRange>],
     unit: TimeUnit,
-) -> Option<Vec<PhysicalChunk>> {
-    if partitions.len() < 2 || partitions.len() > MAX_CHUNKS {
+) -> Option<Vec<PartitionTimeEnvelope>> {
+    if partitions.len() < 2 || partitions.len() > MAX_SCAN_PARTITIONS {
         return None;
     }
-    let mut chunks = Vec::with_capacity(partitions.len());
+    let mut envelopes = Vec::with_capacity(partitions.len());
     for (scan_partition, ranges) in partitions.iter().enumerate() {
         let mut ranges = ranges.iter();
         let first = ranges.next()?;
@@ -685,32 +655,32 @@ fn physical_chunks(
                 hi = range.end;
             }
         }
-        chunks.push(PhysicalChunk {
+        envelopes.push(PartitionTimeEnvelope {
             scan_partition,
             lo,
             hi,
         });
     }
 
-    chunks.sort_by_key(|chunk| (chunk.lo.value(), chunk.hi.value()));
+    envelopes.sort_by_key(|envelope| (envelope.lo.value(), envelope.hi.value()));
     // Adjacent envelopes that only share an endpoint are disjoint half-open
-    // spans; any overlap means two chunks could emit the same group key.
-    if chunks
+    // spans; any overlap means two scan partitions could emit the same group key.
+    if envelopes
         .windows(2)
         .any(|pair| pair[0].hi.value() > pair[1].lo.value())
     {
         return None;
     }
-    Some(chunks)
+    Some(envelopes)
 }
 
-/// Validates a partition assignment with [`physical_chunks`] so first-allocation
-/// time grouping accepts exactly what the aggregate chunk rewrite accepts.
-pub(crate) fn physical_partitions_are_chunkable(
+/// Validates a partition assignment with [`partition_time_envelopes`] so first-allocation
+/// time grouping accepts exactly what the scan partition aggregate rewrite accepts.
+pub(crate) fn scan_partitions_are_time_disjoint(
     partitions: &[Vec<PartitionRange>],
     unit: TimeUnit,
 ) -> bool {
-    physical_chunks(partitions, unit).is_some()
+    partition_time_envelopes(partitions, unit).is_some()
 }
 
 fn valid_partition_range(range: &PartitionRange, unit: TimeUnit) -> bool {

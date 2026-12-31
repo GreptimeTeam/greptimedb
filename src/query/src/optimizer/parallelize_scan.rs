@@ -40,8 +40,8 @@ use table::table::scan::{
 };
 
 use crate::optimizer::global_topk::filtered_scan_below_topk;
-use crate::optimizer::partition_wise_aggregate::{
-    PartitionWiseOptions, aggregate_chunk_candidate_scan, physical_partitions_are_chunkable,
+use crate::optimizer::scan_partition_aggregate::{
+    ScanPartitionAggregateOptions, aggregate_candidate_scan, scan_partitions_are_time_disjoint,
 };
 
 /// Optional per-plan configuration override for [`ParallelizeScan`].
@@ -276,12 +276,12 @@ impl ParallelizeScan {
             .is_some_and(|options| options.enabled);
         let single_input_chain =
             adaptive_scan_parallelism && single_input_region_scan(&plan).is_some();
-        let aggregate_chunk_scan = if config
+        let aggregate_scan = if config
             .extensions
-            .get::<PartitionWiseOptions>()
+            .get::<ScanPartitionAggregateOptions>()
             .is_some_and(|o| o.max_active > 0)
         {
-            aggregate_chunk_candidate_scan(&plan)
+            aggregate_candidate_scan(&plan)
         } else {
             None
         };
@@ -350,7 +350,7 @@ impl ParallelizeScan {
                     let expected_partition_num = parallelism.output_partitions;
                     let by_key = region_scan_exec.request().read_policy == ScanReadPolicy::BulkOnce
                         && region_scan_exec.table_progress().is_some();
-                    let aggregate_chunk_unit = aggregate_chunk_scan
+                    let aggregate_time_unit = aggregate_scan
                         .filter(|(scan, _)| {
                             std::ptr::eq(*scan, region_scan_exec as *const RegionScanExec)
                         })
@@ -388,7 +388,7 @@ impl ParallelizeScan {
                             )
                         }
                         None => {
-                            let grouped = aggregate_chunk_unit.and_then(|unit| {
+                            let grouped = aggregate_time_unit.and_then(|unit| {
                                 let partitions = assign_partition_ranges_by_time_groups(
                                     &ranges,
                                     expected_partition_num,
@@ -561,7 +561,7 @@ struct TimeGroup {
 /// overlapping row groups are never split across scan partitions. Groups are
 /// dealt in time order into at most `expected_partition_num` contiguous,
 /// non-empty partitions while minimizing the largest partition's effective row
-/// weight. The result must pass [`physical_partitions_are_chunkable`]; `None`
+/// weight. The result must pass [`scan_partitions_are_time_disjoint`]; `None`
 /// falls back to the ordinary row-balanced assignment.
 fn assign_partition_ranges_by_time_groups(
     ranges: &[PartitionRange],
@@ -621,7 +621,7 @@ fn assign_partition_ranges_by_time_groups(
             partition
         })
         .collect();
-    if !physical_partitions_are_chunkable(&partitions, unit) {
+    if !scan_partitions_are_time_disjoint(&partitions, unit) {
         return None;
     }
     Some(partitions)
@@ -988,10 +988,10 @@ mod test {
         members
     }
 
-    /// Builds a config whose partition-wise options use `max_active`.
-    /// Zero disables the partition-wise assignment; a positive value bounds
+    /// Builds a config whose scan partition options use `max_active`.
+    /// Zero disables the scan partition assignment; a positive value bounds
     /// active execution streams without changing the physical partition count.
-    fn partition_wise_config(max_active: usize) -> ConfigOptions {
+    fn scan_partition_config(max_active: usize) -> ConfigOptions {
         let mut config = ConfigOptions::default();
         config.execution.target_partitions = 4;
         config.extensions.insert(ParallelizeScanOptions {
@@ -999,11 +999,11 @@ mod test {
         });
         config
             .extensions
-            .insert(PartitionWiseOptions { max_active });
+            .insert(ScanPartitionAggregateOptions { max_active });
         config
     }
 
-    fn aggregate_chunk_plan(
+    fn grouped_aggregate_plan(
         scan: Arc<dyn ExecutionPlan>,
         group_column: (&str, usize),
     ) -> Arc<dyn ExecutionPlan> {
@@ -1116,7 +1116,7 @@ mod test {
         assert_eq!(capped.len(), 3);
         assert!(capped.iter().all(|partition| !partition.is_empty()));
 
-        // A range that the existing physical chunk validation rejects makes the
+        // A range that the existing partition time validation rejects makes the
         // grouped allocation fall back instead of returning invalid partitions.
         let invalid = vec![
             ranges[0],
@@ -1144,8 +1144,8 @@ mod test {
         let scan = unassigned_seq_region_scan(ranges.clone(), ScanReadPolicy::Default);
         let plan = ParallelizeScan
             .optimize(
-                aggregate_chunk_plan(scan, ("ts", 1)),
-                &partition_wise_config(0),
+                grouped_aggregate_plan(scan, ("ts", 1)),
+                &scan_partition_config(0),
             )
             .unwrap();
         let scan = optimized_region_scan(&plan);
@@ -1154,19 +1154,19 @@ mod test {
             .unwrap()
             .get_uncollapsed_partition_ranges();
         assert_eq!(members(&disabled), expected);
-        assert!(!physical_partitions_are_chunkable(
+        assert!(!scan_partitions_are_time_disjoint(
             &disabled,
             TimeUnit::Millisecond
         ));
 
-        // Enabled partition-wise assignment on a timestamp-grouped SeqScan candidate
+        // Enabled scan partition assignment on a timestamp-grouped SeqScan candidate
         // splits the twelve disjoint SST groups into four contiguous, row-balanced
         // partitions. `max_active = 2` bounds active streams, not physical partitions.
         let scan = unassigned_seq_region_scan(ranges.clone(), ScanReadPolicy::Default);
         let plan = ParallelizeScan
             .optimize(
-                aggregate_chunk_plan(scan, ("ts", 1)),
-                &partition_wise_config(2),
+                grouped_aggregate_plan(scan, ("ts", 1)),
+                &scan_partition_config(2),
             )
             .unwrap();
         let scan = optimized_region_scan(&plan);
@@ -1188,16 +1188,16 @@ mod test {
                 "partition {partition_idx} is not time-contiguous: {partition:?}"
             );
         }
-        assert!(physical_partitions_are_chunkable(
+        assert!(scan_partitions_are_time_disjoint(
             &grouped,
             TimeUnit::Millisecond
         ));
         assert_ne!(members(&grouped), expected);
 
-        // A bare scan with the partition-wise option enabled still uses the ordinary assignment.
+        // A bare scan with the scan partition option enabled still uses the ordinary assignment.
         let scan = unassigned_seq_region_scan(ranges.clone(), ScanReadPolicy::Default);
         let plan = ParallelizeScan
-            .optimize(scan, &partition_wise_config(2))
+            .optimize(scan, &scan_partition_config(2))
             .unwrap();
         let bare = optimized_region_scan(&plan);
         let bare = bare
@@ -1210,8 +1210,8 @@ mod test {
         let scan = unassigned_seq_region_scan(ranges, ScanReadPolicy::Default);
         let plan = ParallelizeScan
             .optimize(
-                aggregate_chunk_plan(scan, ("body", 0)),
-                &partition_wise_config(2),
+                grouped_aggregate_plan(scan, ("body", 0)),
+                &scan_partition_config(2),
             )
             .unwrap();
         let scan = optimized_region_scan(&plan);
@@ -1236,8 +1236,8 @@ mod test {
         let scan = unassigned_seq_region_scan(ranges.clone(), ScanReadPolicy::Default);
         let plan = ParallelizeScan
             .optimize(
-                aggregate_chunk_plan(scan, ("ts", 1)),
-                &partition_wise_config(2),
+                grouped_aggregate_plan(scan, ("ts", 1)),
+                &scan_partition_config(2),
             )
             .unwrap();
         let scan = optimized_region_scan(&plan);
@@ -1450,11 +1450,11 @@ mod test {
         });
         let scan: Arc<dyn ExecutionPlan> =
             Arc::new(RegionScanExec::new(scanner, ScanRequest::default(), None).unwrap());
-        let mut config = partition_wise_config(2);
+        let mut config = scan_partition_config(2);
         config.execution.target_partitions = 2;
 
         let plan = ParallelizeScan
-            .optimize(aggregate_chunk_plan(scan, ("ts", 1)), &config)
+            .optimize(grouped_aggregate_plan(scan, ("ts", 1)), &config)
             .unwrap();
         let optimized = optimized_region_scan(&plan);
         let actual = optimized

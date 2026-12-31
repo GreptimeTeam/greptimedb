@@ -17,12 +17,12 @@ use datafusion_common::extensions_options;
 
 extensions_options! {
     /// Shared by initial scan assignment and the final aggregate rewrite.
-    pub(crate) struct PartitionWiseOptions {
+    pub(crate) struct ScanPartitionAggregateOptions {
         /// Maximum independent aggregate streams to open; zero disables the rewrite.
         pub max_active: usize, default = 0
     }
 }
 
-impl ConfigExtension for PartitionWiseOptions {
-    const PREFIX: &'static str = "partition_wise_aggregate";
+impl ConfigExtension for ScanPartitionAggregateOptions {
+    const PREFIX: &'static str = "scan_partition_aggregate";
 }

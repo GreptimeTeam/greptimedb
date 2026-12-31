@@ -339,7 +339,7 @@ pub(crate) fn unassigned_log_region_scan(
 }
 
 /// Same as [`unassigned_log_region_scan`] but presenting a `SeqScan`, as the
-/// aggregate time-range chunk candidate requires.
+/// scan partition aggregate candidate requires.
 pub(crate) fn unassigned_seq_region_scan(
     ranges: Vec<PartitionRange>,
     read_policy: ScanReadPolicy,

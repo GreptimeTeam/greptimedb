@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Native partition-wise rewrite for a validated aggregate candidate.
+//! Native scan partition rewrite for a validated aggregate candidate.
 //!
 //! [`try_native_wrap`] runs after the caller has accepted the candidate shape
 //! and scan. It removes the hash and round-robin repartitions, keeps the
@@ -49,7 +49,7 @@ use datafusion_common::{Result as DfResult, ScalarValue, internal_err};
 use store_api::region_engine::PartitionRange;
 use table::table::scan::RegionScanExec;
 
-use super::{PhysicalChunk, scan_request_eligible};
+use super::{PartitionTimeEnvelope, scan_request_eligible};
 
 macro_rules! reject {
     ($step:expr) => {
@@ -232,11 +232,11 @@ pub(super) fn try_native_wrap(
     scan_leaf: &Arc<dyn ExecutionPlan>,
     ts_index: usize,
     partitions: Vec<Vec<PartitionRange>>,
-    windows: &[PhysicalChunk],
+    envelopes: &[PartitionTimeEnvelope],
     config: &ConfigOptions,
 ) -> DfResult<Option<Arc<dyn ExecutionPlan>>> {
-    if windows.len() < 2 {
-        reject!("native_window_count");
+    if envelopes.len() < 2 {
+        reject!("native_partition_count");
     }
     let Some(partial_agg) = partial_plan.downcast_ref::<AggregateExec>() else {
         reject!("native_partial_not_aggregate");
@@ -251,9 +251,9 @@ pub(super) fn try_native_wrap(
     let DataType::Timestamp(unit, _) = field.data_type() else {
         reject!("native_ts_type");
     };
-    if windows
+    if envelopes
         .iter()
-        .any(|chunk| ArrowTimeUnit::from(chunk.lo.unit()) != *unit)
+        .any(|envelope| ArrowTimeUnit::from(envelope.lo.unit()) != *unit)
     {
         reject!("native_ts_unit");
     }
@@ -270,9 +270,9 @@ pub(super) fn try_native_wrap(
     };
     // Split points use each subsequent sorted partition's lower bound, with
     // the timestamp type including its timezone.
-    let mut split_points = Vec::with_capacity(windows.len() - 1);
-    for window in windows.iter().skip(1) {
-        let Some(scalar) = timestamp_split_point(window.lo.value(), field.data_type()) else {
+    let mut split_points = Vec::with_capacity(envelopes.len() - 1);
+    for envelope in envelopes.iter().skip(1) {
+        let Some(scalar) = timestamp_split_point(envelope.lo.value(), field.data_type()) else {
             reject!("native_split_point");
         };
         split_points.push(SplitPoint::new(vec![scalar]));
@@ -280,11 +280,14 @@ pub(super) fn try_native_wrap(
     let Ok(range_partitioning) = RangePartitioning::try_new(ordering, split_points) else {
         reject!("native_range_partitioning");
     };
-    if range_partitioning.partition_count() != windows.len() {
+    if range_partitioning.partition_count() != envelopes.len() {
         reject!("native_range_count");
     }
 
-    let partition_map: Vec<usize> = windows.iter().map(|window| window.scan_partition).collect();
+    let partition_map: Vec<usize> = envelopes
+        .iter()
+        .map(|envelope| envelope.scan_partition)
+        .collect();
     let remap: Arc<dyn ExecutionPlan> = Arc::new(RangePartitionRemapExec::new(
         Arc::clone(scan_leaf),
         scan_schema.clone(),
@@ -297,7 +300,7 @@ pub(super) fn try_native_wrap(
     let Some(new_input) = rebuild_partial_input(partial_agg.input(), scan_leaf, &remap) else {
         reject!("native_input_chain");
     };
-    if new_input.output_partitioning().partition_count() != windows.len() {
+    if new_input.output_partitioning().partition_count() != envelopes.len() {
         reject!("native_input_partitions");
     }
     // Range(ts) satisfies KeyPartitioned(group keys) only when the timestamp is
@@ -339,7 +342,7 @@ pub(super) fn try_native_wrap(
     {
         reject!("native_not_single_partitioned");
     }
-    if combined.output_partitioning().partition_count() != windows.len() {
+    if combined.output_partitioning().partition_count() != envelopes.len() {
         reject!("native_combined_partitions");
     }
     Ok(Some(combined))

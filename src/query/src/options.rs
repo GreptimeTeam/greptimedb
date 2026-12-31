@@ -144,13 +144,11 @@ pub struct QueryOptions {
     pub allow_query_fallback: bool,
     /// Experimental: enable shape-based factorized AVG/SUM join aggregation. Default false.
     pub experimental_enable_factorized_join_agg: bool,
-    /// Experimental: maximum active input partitions per partition-wise
-    /// aggregate. The default (0) disables the optimization. This does not
-    /// limit the size of a partition or total concurrency across queries.
-    /// Partition-wise aggregation requires grouping by the original time index
-    /// and mutually exclusive physical ranges, and only applies to physical
-    /// aggregation on datanodes and standalone.
-    pub experimental_partition_wise_aggregate_max_active: usize,
+    /// Experimental: limit the number of scan execution partitions active at once
+    /// per aggregate within one region. Zero (default) disables this optimization.
+    /// Requires grouping by the raw time index and disjoint partition time ranges.
+    /// This does not change table partitioning or cap memory per partition.
+    pub experimental_scan_partition_aggregate_max_active: usize,
     /// Memory pool size for query execution. Setting it to 0 disables the limit (unbounded).
     /// Supports absolute size (e.g., "2GB") or percentage (e.g., "50%").
     /// When this limit is reached, queries will fail with ResourceExhausted error.
@@ -215,7 +213,7 @@ impl Default for QueryOptions {
             parallelism: 0,
             allow_query_fallback: false,
             experimental_enable_factorized_join_agg: false,
-            experimental_partition_wise_aggregate_max_active: 0,
+            experimental_scan_partition_aggregate_max_active: 0,
             memory_pool_size: MemoryLimit::default(),
             enable_per_region_metrics: false,
             experimental_spill_mode: QuerySpillMode::Default,

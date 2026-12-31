@@ -58,8 +58,8 @@ use table::table::scan::RegionScanExec;
 
 use super::throttle::ThrottleExec;
 use super::{
-    MAX_CHUNKS, PartitionWiseAggregate, PartitionWiseOptions, aggregate_chunk_candidate_scan,
-    physical_chunks, physical_partitions_are_chunkable,
+    MAX_SCAN_PARTITIONS, ScanPartitionAggregate, ScanPartitionAggregateOptions,
+    aggregate_candidate_scan, partition_time_envelopes, scan_partitions_are_time_disjoint,
 };
 
 const HOUR_MS: i64 = 3_600_000;
@@ -379,12 +379,12 @@ fn rule_config(max_active: usize) -> ConfigOptions {
     let mut config = ConfigOptions::default();
     config
         .extensions
-        .insert(PartitionWiseOptions { max_active });
+        .insert(ScanPartitionAggregateOptions { max_active });
     config
 }
 
 fn rewrite(plan: &Arc<dyn ExecutionPlan>, max_active: usize) -> Arc<dyn ExecutionPlan> {
-    PartitionWiseAggregate
+    ScanPartitionAggregate
         .optimize(Arc::clone(plan), &rule_config(max_active))
         .unwrap()
 }
@@ -435,56 +435,57 @@ fn assert_unchanged(fixture: &TestFixture, name: &str) {
 }
 
 #[test]
-fn physical_chunks_takes_one_envelope_per_partition() {
-    let chunks = physical_chunks(&two_hour_partitions(3), TimeUnit::Millisecond).unwrap();
-    assert_eq!(chunks.len(), 3);
+fn one_time_envelope_per_scan_partition() {
+    let envelopes =
+        partition_time_envelopes(&two_hour_partitions(3), TimeUnit::Millisecond).unwrap();
+    assert_eq!(envelopes.len(), 3);
     assert_eq!(
-        chunks
+        envelopes
             .iter()
-            .map(|chunk| chunk.scan_partition)
+            .map(|envelope| envelope.scan_partition)
             .collect::<Vec<_>>(),
         vec![0, 1, 2]
     );
-    assert_eq!(chunks[0].lo.value(), 0);
-    assert_eq!(chunks[0].hi.value(), TWO_HOURS_MS);
-    assert_eq!(chunks[2].hi.value(), SIX_HOURS_MS);
+    assert_eq!(envelopes[0].lo.value(), 0);
+    assert_eq!(envelopes[0].hi.value(), TWO_HOURS_MS);
+    assert_eq!(envelopes[2].hi.value(), SIX_HOURS_MS);
 
-    // An original partition with several ranges stays one unsplittable chunk
+    // An original partition with several ranges stays one scan partition
     // that spans the envelope of its ranges, even when they are unordered.
     let partitions = vec![
         vec![partition_range(0, 20, 30), partition_range(1, 0, 10)],
         vec![partition_range(2, 40, 50)],
     ];
-    let chunks = physical_chunks(&partitions, TimeUnit::Millisecond).unwrap();
-    assert_eq!(chunks.len(), 2);
+    let envelopes = partition_time_envelopes(&partitions, TimeUnit::Millisecond).unwrap();
+    assert_eq!(envelopes.len(), 2);
     assert_eq!(
         (
-            chunks[0].scan_partition,
-            chunks[0].lo.value(),
-            chunks[0].hi.value()
+            envelopes[0].scan_partition,
+            envelopes[0].lo.value(),
+            envelopes[0].hi.value()
         ),
         (0, 0, 30)
     );
     assert_eq!(
         (
-            chunks[1].scan_partition,
-            chunks[1].lo.value(),
-            chunks[1].hi.value()
+            envelopes[1].scan_partition,
+            envelopes[1].lo.value(),
+            envelopes[1].hi.value()
         ),
         (1, 40, 50)
     );
 
-    // Chunks are sorted by time while keeping the original partition number.
+    // Envelopes are sorted by time while keeping the original partition number.
     let partitions = vec![
         vec![partition_range(0, 100, 110)],
         vec![partition_range(1, 0, 10)],
         vec![partition_range(2, 50, 60)],
     ];
-    let chunks = physical_chunks(&partitions, TimeUnit::Millisecond).unwrap();
+    let envelopes = partition_time_envelopes(&partitions, TimeUnit::Millisecond).unwrap();
     assert_eq!(
-        chunks
+        envelopes
             .iter()
-            .map(|chunk| chunk.scan_partition)
+            .map(|envelope| envelope.scan_partition)
             .collect::<Vec<_>>(),
         vec![1, 2, 0]
     );
@@ -495,37 +496,37 @@ fn physical_chunks_takes_one_envelope_per_partition() {
         vec![partition_range(1, 10, 20)],
     ];
     assert_eq!(
-        physical_chunks(&partitions, TimeUnit::Millisecond)
+        partition_time_envelopes(&partitions, TimeUnit::Millisecond)
             .unwrap()
             .len(),
         2
     );
 
-    // A single partition is never chunked, even when it holds several ranges.
+    // A single partition is not eligible, even when it holds several ranges.
     assert!(
-        physical_chunks(
+        partition_time_envelopes(
             &[vec![partition_range(0, 0, 10), partition_range(1, 20, 30)]],
             TimeUnit::Millisecond
         )
         .is_none()
     );
-    assert!(physical_chunks(&[], TimeUnit::Millisecond).is_none());
+    assert!(partition_time_envelopes(&[], TimeUnit::Millisecond).is_none());
 
     // Cross-partition overlap rejects even when only inner ranges meet.
     let partitions = vec![
         vec![partition_range(0, 0, 10), partition_range(1, 20, 30)],
         vec![partition_range(2, 15, 25)],
     ];
-    assert!(physical_chunks(&partitions, TimeUnit::Millisecond).is_none());
+    assert!(partition_time_envelopes(&partitions, TimeUnit::Millisecond).is_none());
     let partitions = vec![
         vec![partition_range(0, 0, 10)],
         vec![partition_range(1, 5, 15)],
     ];
-    assert!(physical_chunks(&partitions, TimeUnit::Millisecond).is_none());
+    assert!(partition_time_envelopes(&partitions, TimeUnit::Millisecond).is_none());
 
-    // An empty partition has no envelope to bound a chunk.
+    // An empty partition has no time envelope.
     assert!(
-        physical_chunks(
+        partition_time_envelopes(
             &[vec![], vec![partition_range(1, 0, 10)]],
             TimeUnit::Millisecond
         )
@@ -534,7 +535,7 @@ fn physical_chunks_takes_one_envelope_per_partition() {
 
     // Invalid and saturated ranges are rejected.
     assert!(
-        physical_chunks(
+        partition_time_envelopes(
             &[
                 vec![partition_range(0, 0, 10)],
                 vec![partition_range(1, 10, 10)]
@@ -544,7 +545,7 @@ fn physical_chunks_takes_one_envelope_per_partition() {
         .is_none()
     );
     assert!(
-        physical_chunks(
+        partition_time_envelopes(
             &[
                 vec![partition_range(0, 0, 10)],
                 vec![PartitionRange {
@@ -558,7 +559,7 @@ fn physical_chunks_takes_one_envelope_per_partition() {
         .is_none()
     );
     assert!(
-        physical_chunks(
+        partition_time_envelopes(
             &[
                 vec![partition_range(0, 0, 10)],
                 vec![partition_range(1, 10, i64::MAX)],
@@ -568,7 +569,7 @@ fn physical_chunks_takes_one_envelope_per_partition() {
         .is_none()
     );
 
-    let too_many: Vec<Vec<PartitionRange>> = (0..=MAX_CHUNKS)
+    let too_many: Vec<Vec<PartitionRange>> = (0..=MAX_SCAN_PARTITIONS)
         .map(|index| {
             vec![partition_range(
                 index,
@@ -577,29 +578,29 @@ fn physical_chunks_takes_one_envelope_per_partition() {
             )]
         })
         .collect();
-    assert!(physical_chunks(&too_many, TimeUnit::Millisecond).is_none());
+    assert!(partition_time_envelopes(&too_many, TimeUnit::Millisecond).is_none());
 }
 
 #[test]
-fn chunkable_interface_matches_physical_chunks() {
+fn disjointness_check_matches_partition_time_envelopes() {
     let partitions = two_hour_partitions(3);
-    assert!(physical_partitions_are_chunkable(
+    assert!(scan_partitions_are_time_disjoint(
         &partitions,
         TimeUnit::Millisecond
     ));
     assert_eq!(
-        physical_partitions_are_chunkable(&partitions, TimeUnit::Millisecond),
-        physical_chunks(&partitions, TimeUnit::Millisecond).is_some()
+        scan_partitions_are_time_disjoint(&partitions, TimeUnit::Millisecond),
+        partition_time_envelopes(&partitions, TimeUnit::Millisecond).is_some()
     );
     let overlap = vec![
         vec![partition_range(0, 0, 10)],
         vec![partition_range(1, 5, 15)],
     ];
-    assert!(!physical_partitions_are_chunkable(
+    assert!(!scan_partitions_are_time_disjoint(
         &overlap,
         TimeUnit::Millisecond
     ));
-    assert!(!physical_partitions_are_chunkable(
+    assert!(!scan_partitions_are_time_disjoint(
         &[],
         TimeUnit::Millisecond
     ));
@@ -645,7 +646,7 @@ async fn native_range_reuses_scan_and_preserves_group_counts() {
     expected.sort_unstable();
     assert_eq!(actual, expected);
     assert_eq!(fixture.provider.prepare_calls.load(Ordering::Relaxed), 0);
-    // Chunks execute in time order: original partitions 1, 2, then 0.
+    // Scan partitions execute in time order: original partitions 1, 2, then 0.
     assert_eq!(
         *fixture.provider.scanned_partitions.lock().unwrap(),
         vec![1, 2, 0]
@@ -653,7 +654,7 @@ async fn native_range_reuses_scan_and_preserves_group_counts() {
 }
 
 #[tokio::test]
-async fn max_active_throttles_without_changing_chunk_count() {
+async fn max_active_throttles_without_changing_scan_partition_count() {
     let rows = vec![
         0,
         1_000,
@@ -707,7 +708,7 @@ async fn rule_is_disabled_without_positive_max_active() {
     let rewritten = rewrite(&fixture.physical, 0);
     assert!(Arc::ptr_eq(&rewritten, &fixture.physical));
 
-    let disabled = PartitionWiseAggregate
+    let disabled = ScanPartitionAggregate
         .optimize(Arc::clone(&fixture.physical), &ConfigOptions::default())
         .unwrap();
     assert!(Arc::ptr_eq(&disabled, &fixture.physical));
@@ -715,7 +716,7 @@ async fn rule_is_disabled_without_positive_max_active() {
 }
 
 #[tokio::test]
-async fn aggregate_chunk_candidate_scan_reports_original_scan() {
+async fn aggregate_candidate_scan_reports_original_scan() {
     let fixture = wrap_fixture(
         TestTableProvider::new(
             rows_for_six_hours(),
@@ -725,19 +726,19 @@ async fn aggregate_chunk_candidate_scan_reports_original_scan() {
         (0, SIX_HOURS_MS),
     )
     .await;
-    let (ptr, unit) = aggregate_chunk_candidate_scan(&fixture.physical).expect("candidate scan");
+    let (ptr, unit) = aggregate_candidate_scan(&fixture.physical).expect("candidate scan");
     assert_eq!(unit, TimeUnit::Millisecond);
     let scan = find_node(&fixture.physical, "RegionScanExec").expect("scan node");
     let scan_ref = scan.downcast_ref::<RegionScanExec>().unwrap();
     assert_eq!(ptr, scan_ref as *const RegionScanExec);
-    assert!(physical_partitions_are_chunkable(
+    assert!(scan_partitions_are_time_disjoint(
         &scan_ref.get_uncollapsed_partition_ranges(),
         unit
     ));
 }
 
 #[tokio::test]
-async fn chunks_multi_range_partition_and_maps_out_of_order_partitions() {
+async fn preserves_multi_range_partition_and_maps_out_of_order_partitions() {
     let r0 = partition_range(0, 0, 10);
     let r1 = partition_range(1, 5, 15);
     let r2 = partition_range(2, 30, 40);
