@@ -1805,9 +1805,32 @@ pub(crate) enum TailPublication {
     /// The region is altering or applying an edit, or, without conditional publication, a
     /// replay's earlier update may be saved without being applied.
     Busy,
-    /// The region is no longer a writable leader, or its manifest no longer records the
-    /// expected tails.
-    Stale,
+    /// Publication was refused under the manifest lock.
+    Stale(TailPublicationStale),
+}
+
+/// Why the pending tails could not be published. The state may change again after unlock.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum TailPublicationStale {
+    /// The region state observed under the manifest lock blocked publication.
+    State(RegionState),
+    /// The pending tails changed after the caller selected them.
+    TailsChanged,
+}
+
+impl TailPublicationStale {
+    /// Reports the original refusal even if the region has changed role since publication.
+    pub(crate) fn into_discard_error(self, region_id: RegionId) -> Error {
+        match self {
+            Self::State(state) => RegionStateSnafu {
+                region_id,
+                state,
+                expect: RegionState::Leader(LeaderState::NORMAL),
+            }
+            .build(),
+            Self::TailsChanged => RegionBusySnafu { region_id }.build(),
+        }
+    }
 }
 
 /// Why an index publication became stale.
@@ -2646,6 +2669,53 @@ mod tests {
         let manager = region_ctx.manager.read().await;
         assert_eq!(0, manager.checkpointer().last_checkpoint_version());
         assert!(!manager.checkpointer().is_doing_checkpoint());
+    }
+
+    #[tokio::test]
+    async fn test_tail_discard_reports_the_locked_rejection_after_role_change() {
+        use crate::manifest::action::{PendingTail, UptoKind};
+
+        let env = SchedulerEnv::new().await;
+        let region = build_test_region(&env).await;
+        let ctx = &region.region_ctx;
+        let expected = [PendingTail {
+            node_id: 1,
+            after: 0,
+            upto: 1,
+            upto_kind: UptoKind::Reported,
+        }];
+        let TailPublication::Stale(changed) = ctx
+            .manifest_writer()
+            .discard_tails(&expected, RegionEdit::default())
+            .await
+            .unwrap()
+        else {
+            panic!("the manifest has no pending tails");
+        };
+        ctx.state_control
+            .store_state_for_test(RegionState::Follower);
+        assert!(matches!(
+            changed.into_discard_error(region.region_id),
+            Error::RegionBusy { .. }
+        ));
+
+        let TailPublication::Stale(rejected) = ctx
+            .manifest_writer()
+            .discard_tails(&[], RegionEdit::default())
+            .await
+            .unwrap()
+        else {
+            panic!("a follower cannot discard tails");
+        };
+        ctx.state_control
+            .store_state_for_test(RegionState::Leader(LeaderState::NORMAL));
+        assert!(matches!(
+            rejected.into_discard_error(region.region_id),
+            Error::RegionState {
+                state: RegionState::Follower,
+                ..
+            }
+        ));
     }
 
     #[tokio::test]

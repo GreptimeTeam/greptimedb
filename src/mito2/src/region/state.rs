@@ -22,7 +22,7 @@ use crate::error::{
     Error, FlushableRegionStateSnafu, RegionBusySnafu, RegionStateSnafu, Result,
     UpdateManifestSnafu,
 };
-use crate::region::TailPublication;
+use crate::region::{TailPublication, TailPublicationStale};
 
 /// The observed or expected region state reported in [crate::error::Error].
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -458,7 +458,7 @@ impl RegionState {
         } else if self.can_replay_tails() {
             Some(TailPublication::Busy)
         } else {
-            Some(TailPublication::Stale)
+            Some(TailPublication::Stale(TailPublicationStale::State(self)))
         }
     }
 

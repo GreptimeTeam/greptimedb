@@ -515,7 +515,7 @@ impl<S: LogStore> TailReplayTask<S> {
                     return Ok(true);
                 }
                 Ok(TailPublication::Busy) => {}
-                Ok(TailPublication::Stale) => {
+                Ok(TailPublication::Stale(_)) => {
                     info!("Region {region_id} changed its role or tails, dropping the replay");
                     uncommitted.cleanup().await;
                     return Ok(false);
