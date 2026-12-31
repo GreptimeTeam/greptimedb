@@ -4006,9 +4006,15 @@ impl ManifestSstProjection {
 /// Applies supported file predicates before allocating an inspection row. Unknown
 /// predicates and evaluation failures are left to the query's residual filter.
 fn manifest_file_matches(meta: &FileMeta, filters: &MetadataFilter) -> bool {
+    sst_file_matches(meta, meta.file_size, filters)
+}
+
+/// Matches the size reported by the inspection table. Independently managed
+/// series indexes contribute index bytes only in the residency view.
+pub(crate) fn sst_file_matches(meta: &FileMeta, data_size: u64, filters: &MetadataFilter) -> bool {
     filters.matches(|column| {
         Some(match column {
-            sst_entry::FILE_SIZE => ScalarValue::UInt64(Some(meta.file_size)),
+            sst_entry::FILE_SIZE => ScalarValue::UInt64(Some(data_size)),
             sst_entry::LEVEL => ScalarValue::UInt8(Some(meta.level)),
             sst_entry::NUM_ROWS => ScalarValue::UInt64(Some(meta.num_rows)),
             sst_entry::NUM_ROW_GROUPS => ScalarValue::UInt64(Some(meta.num_row_groups)),
