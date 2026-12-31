@@ -90,7 +90,6 @@ use crate::metrics::{
     should_collect_region_watermark_from_query_ctx,
 };
 use crate::optimizer::expr_depth;
-use crate::optimizer::time_range_chunk::chunked_node_metrics;
 use crate::options::FLOW_ID;
 use crate::options::{
     FLOW_MAX_MEMORY_BYTES, ScheduledTimeExtension, TimeRangeChunkOptions, scan_read_policy,
@@ -1933,7 +1932,6 @@ impl QueryExecutor for DatafusionQueryEngine {
                 .map_err(BoxedError::new)
                 .context(QueryExecutionSnafu)?;
             stream.set_metrics2(plan.clone());
-            stream.set_node_metrics_source(chunked_node_metrics);
             stream.set_query_load_region_id(query_load_region_id(plan));
             stream.set_query_stat_counters(query_stat_counters(plan));
             stream.set_explain_verbose(explain_verbose);
@@ -1962,7 +1960,6 @@ impl QueryExecutor for DatafusionQueryEngine {
                     .map_err(BoxedError::new)
                     .context(QueryExecutionSnafu)?;
                 stream.set_metrics2(plan.clone());
-                stream.set_node_metrics_source(chunked_node_metrics);
                 stream.set_query_load_region_id(query_load_region_id(plan));
                 stream.set_query_stat_counters(query_stat_counters(plan));
                 stream.set_explain_verbose(explain_verbose);
@@ -1998,7 +1995,6 @@ impl QueryExecutor for DatafusionQueryEngine {
                     .map_err(BoxedError::new)
                     .context(QueryExecutionSnafu)?;
                 stream.set_metrics2(plan.clone());
-                stream.set_node_metrics_source(chunked_node_metrics);
                 stream.set_query_load_region_id(query_load_region_id(plan));
                 stream.set_query_stat_counters(query_stat_counters(plan));
                 stream.set_explain_verbose(explain_verbose);

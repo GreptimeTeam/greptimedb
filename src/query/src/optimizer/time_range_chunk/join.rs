@@ -17,63 +17,54 @@
 //! The rule matches one `HashJoinExec` whose two children are `RepartitionExec`
 //! stages over `MergeScanExec` leaves. Both remote inputs must be linear plans
 //! with one time-indexed `TableScan`, join on the raw time index, and declare
-//! the same explicit half-open time range. A segment replaces only each
+//! the same explicit half-open time range. A window replaces only each
 //! `MergeScanExec` remote input: an ordinary logical filter `[lo, hi)` is
 //! added on the original `TableScan` and the existing `PushDownFilter` pass
-//! runs on that leaf. The join and repartition template is rebuilt for each
-//! segment with fresh dynamic-filter state.
+//! runs on that leaf. Every window rebuilds the join with fresh dynamic-filter
+//! state, coalesces its output into one partition, and native `UnionExec` plus
+//! `ThrottleExec` run the windows one at a time.
 //!
-//! The join subtree is a bucket source with one partition per segment, drained
-//! through a shared throttle to keep execution sequential. A segment's own
-//! figures are folded into the template node it ran once it finishes: counts and
-//! durations add up, and a peak memory keeps the highest value one segment
-//! reached. The rule is enabled by `query.experimental_time_range_join_chunk`
+//! The rule is enabled by `query.experimental_time_range_join_chunk`
 //! (default off). Flow queries with incremental bounds or a sink scan keep the
 //! original plan. Those that only request terminal region watermarks are
-//! chunked, and their segment watermarks are reported only after every segment
-//! finished and proved all its regions. Any unsupported shape keeps the original
-//! plan.
+//! chunked: every window keeps both of its `MergeScanExec` stages in the plan,
+//! so terminal watermark reporting still requires every window side to prove
+//! all its regions. Any unsupported shape keeps the original plan.
 
 pub(super) mod key_bucket;
 
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::Arc;
 
 use arrow::datatypes::{DataType, SchemaRef};
 use common_catalog::consts::{MITO_ENGINE, MITO2_ENGINE};
-use common_recordbatch::adapter::CollectedNodeMetrics;
-use common_telemetry::debug;
 use common_time::timestamp::TimeUnit;
 use datafusion::config::ConfigOptions;
 use datafusion::datasource::DefaultTableSource;
-use datafusion::execution::TaskContext;
 use datafusion::physical_expr::expressions::{Column as PhysicalColumn, UnKnownColumn};
 use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_optimizer::sanity_checker::SanityCheckPlan;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
+use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::coop::CooperativeExec;
 use datafusion::physical_plan::joins::{HashJoinExec, HashJoinExecBuilder, PartitionMode};
-use datafusion::physical_plan::metrics::{
-    ExecutionPlanMetricsSet, Metric, MetricBuilder, MetricValue, MetricsSet,
-};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
-use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{
     ChildrenPropertiesMode, ExecutionPlan, ExecutionPlanProperties, Partitioning,
-    ReplaceChildrenOptions, SendableRecordBatchStream, execute_stream,
+    ReplaceChildrenOptions,
 };
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion_common::{Column, DFSchema, DataFusionError, Result as DfResult, internal_err};
+use datafusion_common::{Column, DFSchema, Result as DfResult, internal_err};
 use datafusion_expr::{Expr, JoinType, LogicalPlan, TableScan, Volatility};
-use futures::StreamExt;
 use session::context::QueryContext;
 use store_api::storage::ScanReadPolicy;
 use table::table::adapter::DfTableProviderAdapter;
 
 use crate::dist_plan::MergeScanExec;
+use crate::optimizer::time_range_chunk::JOIN_EXEC_NAME;
 use crate::optimizer::time_range_chunk::throttle::ThrottleExec;
-use crate::optimizer::time_range_chunk::{JOIN_EXEC_NAME, TimeRangeChunkSourceExec};
 use crate::options::{FlowQueryExtensions, scan_read_policy};
 
 /// Fixed FE join window.
@@ -116,17 +107,6 @@ pub(crate) fn flow_watermark_guard(query_ctx: &QueryContext) -> Option<bool> {
     }
 }
 
-macro_rules! reject_template {
-    ($step:expr) => {{
-        let step = $step;
-        super::log_reject("fe", step, line!());
-        return internal_err!(
-            "{JOIN_EXEC_NAME} cannot replace its join template: {}",
-            step
-        );
-    }};
-}
-
 pub(crate) fn try_wrap_join(
     physical_plan: &Arc<dyn ExecutionPlan>,
     config: &ConfigOptions,
@@ -166,9 +146,12 @@ pub(crate) fn try_wrap_join(
     if scan_read_policy(query_ctx) != ScanReadPolicy::Default {
         reject!("scan_read_policy");
     }
-    let Some(guard_region_watermark) = flow_watermark_guard(query_ctx) else {
+    // Flow queries with incremental bounds or sink reads keep the original
+    // plan. Terminal watermark queries are chunked: every window keeps both
+    // merge scans visible to terminal watermark collection.
+    if flow_watermark_guard(query_ctx).is_none() {
         reject!("flow_query_extensions");
-    };
+    }
     if left_merge_ref.regions().is_empty() || right_merge_ref.regions().is_empty() {
         reject!("empty_regions");
     }
@@ -201,8 +184,9 @@ pub(crate) fn try_wrap_join(
         reject!("segments_too_few");
     }
 
-    let mut segment_inputs = Vec::with_capacity(segments.len());
-    for &(lo, hi) in &segments {
+    let schema = candidate.schema();
+    let mut windows = Vec::with_capacity(segments.len());
+    for (lo, hi) in segments {
         let Some(left_plan) = segment_remote_plan(&left_logical, &left, lo, hi)? else {
             return Ok(None);
         };
@@ -214,49 +198,35 @@ pub(crate) fn try_wrap_join(
         {
             reject!("encode_plan");
         }
-        segment_inputs.push(JoinSegment {
-            lo,
-            hi,
+        let rebuilt = rebuild_join_window(
+            &candidate,
+            join,
+            &left_merge,
+            &right_merge,
             left_plan,
             right_plan,
-        });
+        )?;
+        // Each window coalesces its join partitions so the partitioned join and
+        // repartition channels drain concurrently. The throttle below runs one
+        // window at a time and drops each window's streams, including its join
+        // build side, before the next window starts.
+        let window: Arc<dyn ExecutionPlan> = Arc::new(CoalescePartitionsExec::new(rebuilt));
+        if window.schema() != schema
+            || window.pipeline_behavior() != candidate.pipeline_behavior()
+            || window.boundedness() != candidate.boundedness()
+        {
+            reject!("window_properties");
+        }
+        windows.push(window);
     }
-
-    let template = fresh_join_template(join)?;
-    if template.schema() != candidate.schema()
-        || !same_join_output_partitioning(
-            template.output_partitioning(),
-            candidate.output_partitioning(),
-        )
-        || template.output_ordering() != candidate.output_ordering()
-        || template.pipeline_behavior() != candidate.pipeline_behavior()
-        || template.boundedness() != candidate.boundedness()
+    let union = UnionExec::try_new(windows)?;
+    if union.schema() != schema
+        || union.pipeline_behavior() != candidate.pipeline_behavior()
+        || union.boundedness() != candidate.boundedness()
     {
-        reject!("template_properties");
+        reject!("union_properties");
     }
-    let Some((template_left, template_right)) = join_merge_scans(&template) else {
-        reject!("template_merge_scans");
-    };
-    if !Arc::ptr_eq(&template_left, &left_merge) || !Arc::ptr_eq(&template_right, &right_merge) {
-        reject!("template_merge_scans");
-    }
-
-    for segment in &segment_inputs {
-        instantiate_join_template(&template, &left_merge, &right_merge, segment)?;
-    }
-    let schema = candidate.schema();
-    let chunks = JoinChunks::new(
-        template,
-        Arc::clone(&left_merge),
-        Arc::clone(&right_merge),
-        segment_inputs,
-        guard_region_watermark,
-    );
-    let source = Arc::new(TimeRangeChunkSourceExec::join(chunks, schema));
-    let wrapped: Arc<dyn ExecutionPlan> = Arc::new(ThrottleExec::new(
-        Arc::clone(&source) as Arc<dyn ExecutionPlan>,
-        1,
-    ));
+    let wrapped: Arc<dyn ExecutionPlan> = Arc::new(ThrottleExec::new(union, 1));
 
     let candidate_ptr = candidate.clone();
     let transformed = physical_plan
@@ -292,6 +262,89 @@ struct RemoteSide {
     range: (i64, i64),
     /// The first primary key the scan's table declares, named as in the table's schema.
     first_primary_key: Option<String>,
+}
+
+fn rebuild_join_window(
+    candidate: &Arc<dyn ExecutionPlan>,
+    join: &HashJoinExec,
+    left_leaf: &Arc<dyn ExecutionPlan>,
+    right_leaf: &Arc<dyn ExecutionPlan>,
+    left_plan: LogicalPlan,
+    right_plan: LogicalPlan,
+) -> DfResult<Arc<dyn ExecutionPlan>> {
+    let Some(left_merge) = left_leaf.downcast_ref::<MergeScanExec>() else {
+        return internal_err!("{JOIN_EXEC_NAME} left leaf is not a merge scan");
+    };
+    let Some(right_merge) = right_leaf.downcast_ref::<MergeScanExec>() else {
+        return internal_err!("{JOIN_EXEC_NAME} right leaf is not a merge scan");
+    };
+    let left: Arc<dyn ExecutionPlan> = Arc::new(left_merge.with_remote_input(left_plan)?);
+    let right: Arc<dyn ExecutionPlan> = Arc::new(right_merge.with_remote_input(right_plan)?);
+    let left = rebuild_join_child(join.left(), left)?;
+    let right = rebuild_join_child(join.right(), right)?;
+    let rebuilt = HashJoinExecBuilder::new(left, right, join.on().to_vec(), *join.join_type())
+        .with_projection_ref(join.projection.clone())
+        .with_partition_mode(*join.partition_mode())
+        .with_null_equality(join.null_equality())
+        .with_null_aware(join.null_aware)
+        .with_fetch(join.fetch())
+        .build_exec()?;
+    if rebuilt.schema() != candidate.schema()
+        || !same_join_output_partitioning(
+            rebuilt.output_partitioning(),
+            candidate.output_partitioning(),
+        )
+        || rebuilt.output_ordering() != candidate.output_ordering()
+        || rebuilt.pipeline_behavior() != candidate.pipeline_behavior()
+        || rebuilt.boundedness() != candidate.boundedness()
+    {
+        return internal_err!("{JOIN_EXEC_NAME} rebuilt join properties changed");
+    }
+    Ok(rebuilt)
+}
+
+fn rebuild_join_child(
+    child: &Arc<dyn ExecutionPlan>,
+    leaf: Arc<dyn ExecutionPlan>,
+) -> DfResult<Arc<dyn ExecutionPlan>> {
+    let rebuilt = child.clone().replace_children(
+        vec![leaf],
+        ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+    )?;
+    if rebuilt.schema() != child.schema()
+        || !super::same_partitioning(rebuilt.output_partitioning(), child.output_partitioning())
+        || rebuilt.output_ordering() != child.output_ordering()
+        || rebuilt.pipeline_behavior() != child.pipeline_behavior()
+        || rebuilt.boundedness() != child.boundedness()
+    {
+        return internal_err!("{JOIN_EXEC_NAME} rebuilt join child properties changed");
+    }
+    Ok(rebuilt)
+}
+
+// Structural validation of a rebuilt join output only, never distribution equivalence.
+// `UnKnownColumn::eq` is intentionally false even for itself when a projection drops a hash key.
+fn same_join_output_partitioning(left: &Partitioning, right: &Partitioning) -> bool {
+    if super::same_partitioning(left, right) {
+        return true;
+    }
+    let (Partitioning::Hash(left_exprs, left_count), Partitioning::Hash(right_exprs, right_count)) =
+        (left, right)
+    else {
+        return false;
+    };
+    left_count == right_count
+        && left_exprs.len() == right_exprs.len()
+        && left_exprs.iter().zip(right_exprs).all(|(left, right)| {
+            left.as_ref() == right.as_ref()
+                || matches!(
+                    (
+                        left.downcast_ref::<UnKnownColumn>(),
+                        right.downcast_ref::<UnKnownColumn>(),
+                    ),
+                    (Some(left), Some(right)) if left.name() == right.name()
+                )
+        })
 }
 
 fn find_join_candidate(plan: &Arc<dyn ExecutionPlan>) -> DfResult<Option<Arc<dyn ExecutionPlan>>> {
@@ -412,22 +465,6 @@ fn join_merge_scans(
         .first()
         .map(|child| Arc::clone(child))?;
     Some((left, right))
-}
-
-/// Rebuilds a join with fresh metrics, `left_fut`, dynamic-filter state, and no prepared build.
-fn fresh_join_template(join: &HashJoinExec) -> DfResult<Arc<dyn ExecutionPlan>> {
-    HashJoinExecBuilder::new(
-        Arc::clone(join.left()),
-        Arc::clone(join.right()),
-        join.on().to_vec(),
-        *join.join_type(),
-    )
-    .with_projection_ref(join.projection.clone())
-    .with_partition_mode(*join.partition_mode())
-    .with_null_equality(join.null_equality())
-    .with_null_aware(join.null_aware)
-    .with_fetch(join.fetch())
-    .build_exec()
 }
 
 fn analyze_remote_side(remote: &LogicalPlan) -> DfResult<Option<RemoteSide>> {
@@ -709,6 +746,7 @@ struct RemoteKeyColumn {
     /// Type of the key's values in the scan's projected schema.
     data_type: DataType,
     /// The one table scan the column is read from.
+    #[cfg(test)]
     scan: TableScan,
 }
 
@@ -935,6 +973,7 @@ fn first_primary_key_column(side: &RemoteSide, output_index: usize) -> Option<Re
         output_index,
         scan_index: column.index,
         data_type,
+        #[cfg(test)]
         scan: side.scan.clone(),
     })
 }
@@ -1143,818 +1182,43 @@ fn validate_leaf_plan<'a>(leaf: &'a LogicalPlan, side: &RemoteSide) -> Option<&'
     Some(scan)
 }
 
-#[derive(Clone)]
-struct JoinSegment {
-    lo: i64,
-    hi: i64,
-    left_plan: LogicalPlan,
-    right_plan: LogicalPlan,
-}
-
-pub(crate) struct JoinChunks {
-    template: Arc<dyn ExecutionPlan>,
-    left_leaf: Arc<dyn ExecutionPlan>,
-    right_leaf: Arc<dyn ExecutionPlan>,
-    segments: Vec<JoinSegment>,
-    guard_region_watermark: bool,
-    progress: Arc<Mutex<JoinProgress>>,
-    node_metrics: Arc<ChunkNodeMetrics>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BucketProgress {
-    Pending,
-    Started,
-    Finished,
-}
-
-struct JoinProgress {
-    buckets: Vec<BucketProgress>,
-    proved: bool,
-}
-
-impl JoinProgress {
-    fn new(segment_count: usize, guard_region_watermark: bool) -> Self {
-        Self {
-            buckets: vec![BucketProgress::Pending; segment_count],
-            proved: guard_region_watermark,
-        }
-    }
-
-    fn start_bucket(&mut self, partition: usize) -> bool {
-        let Some(state) = self.buckets.get_mut(partition) else {
-            return false;
-        };
-        if *state != BucketProgress::Pending {
-            return false;
-        }
-        *state = BucketProgress::Started;
-        true
-    }
-
-    fn finish_bucket(
-        &mut self,
-        partition: usize,
-        proved: bool,
-        left_leaf: &Arc<dyn ExecutionPlan>,
-        right_leaf: &Arc<dyn ExecutionPlan>,
-    ) -> bool {
-        let Some(state) = self.buckets.get_mut(partition) else {
-            return false;
-        };
-        if *state != BucketProgress::Started {
-            return false;
-        }
-        *state = BucketProgress::Finished;
-        self.proved &= proved;
-        if !self.buckets.is_empty()
-            && self
-                .buckets
-                .iter()
-                .all(|state| *state == BucketProgress::Finished)
-            && self.proved
-        {
-            for leaf in [left_leaf, right_leaf] {
-                if let Some(scan) = leaf.downcast_ref::<MergeScanExec>() {
-                    scan.mark_segments_complete();
-                }
-            }
-            return true;
-        }
-        false
-    }
-}
-
-impl JoinChunks {
-    fn new(
-        template: Arc<dyn ExecutionPlan>,
-        left_leaf: Arc<dyn ExecutionPlan>,
-        right_leaf: Arc<dyn ExecutionPlan>,
-        segments: Vec<JoinSegment>,
-        guard_region_watermark: bool,
-    ) -> Self {
-        let segment_count = segments.len();
-        let node_metrics = Arc::new(ChunkNodeMetrics::default());
-        Self {
-            template,
-            left_leaf,
-            right_leaf,
-            segments,
-            guard_region_watermark,
-            progress: Arc::new(Mutex::new(JoinProgress::new(
-                segment_count,
-                guard_region_watermark,
-            ))),
-            node_metrics,
-        }
-    }
-
-    pub(crate) fn template(&self) -> &Arc<dyn ExecutionPlan> {
-        &self.template
-    }
-
-    pub(crate) fn bucket_count(&self) -> usize {
-        self.segments.len()
-    }
-
-    pub(crate) fn spans(&self) -> Vec<(i64, i64)> {
-        self.segments
-            .iter()
-            .map(|segment| (segment.lo, segment.hi))
-            .collect()
-    }
-
-    pub(crate) fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
-        vec![&self.template]
-    }
-
-    pub(crate) fn with_template(
-        &self,
-        template: Arc<dyn ExecutionPlan>,
-        schema: &SchemaRef,
-    ) -> DfResult<Self> {
-        let (left_leaf, right_leaf) = validate_join_template(self, schema, &template)?;
-        let refreshed_left = fresh_join_leaf(&left_leaf)?;
-        let refreshed_right = fresh_join_leaf(&right_leaf)?;
-        let refreshed = refresh_join_leaves(
-            &template,
-            &left_leaf,
-            &right_leaf,
-            Arc::clone(&refreshed_left),
-            Arc::clone(&refreshed_right),
-        )?;
-        let Some(refreshed_join) = refreshed.downcast_ref::<HashJoinExec>() else {
-            reject_template!("template_not_hash_join");
-        };
-        let template = fresh_join_template(refreshed_join)?;
-        if template.schema() != *schema
-            || !same_join_output_partitioning(
-                template.output_partitioning(),
-                self.template.output_partitioning(),
-            )
-            || template.output_ordering() != self.template.output_ordering()
-            || template.pipeline_behavior() != self.template.pipeline_behavior()
-            || template.boundedness() != self.template.boundedness()
-            || template.properties().scheduling_type != self.template.properties().scheduling_type
-            || template.properties().evaluation_type != self.template.properties().evaluation_type
-        {
-            reject_template!("refreshed_template_properties");
-        }
-        let Some((template_left, template_right)) = join_merge_scans(&template) else {
-            reject_template!("refreshed_template_leaves");
-        };
-        if !Arc::ptr_eq(&template_left, &refreshed_left)
-            || !Arc::ptr_eq(&template_right, &refreshed_right)
-        {
-            reject_template!("refreshed_template_leaves");
-        }
-        let node_metrics = Arc::new(ChunkNodeMetrics::default());
-        Ok(Self {
-            template,
-            left_leaf: refreshed_left,
-            right_leaf: refreshed_right,
-            segments: self.segments.clone(),
-            guard_region_watermark: self.guard_region_watermark,
-            progress: Arc::new(Mutex::new(JoinProgress::new(
-                self.segments.len(),
-                self.guard_region_watermark,
-            ))),
-            node_metrics,
-        })
-    }
-
-    /// The figures the segments recorded for the nodes of the join template.
-    pub(crate) fn node_metrics(&self) -> Vec<CollectedNodeMetrics> {
-        self.node_metrics.report()
-    }
-
-    pub(crate) fn execute_bucket(
-        &self,
-        partition: usize,
-        context: Arc<TaskContext>,
-        metrics: &ExecutionPlanMetricsSet,
-        schema: &SchemaRef,
-    ) -> DfResult<SendableRecordBatchStream> {
-        let progress = Arc::clone(&self.progress);
-        if !progress.lock().unwrap().start_bucket(partition) {
-            return internal_err!("{JOIN_EXEC_NAME} duplicate partition {partition} execution");
-        }
-        let node_metrics = Arc::clone(&self.node_metrics);
-        let template = Arc::clone(&self.template);
-        let left_leaf = Arc::clone(&self.left_leaf);
-        let right_leaf = Arc::clone(&self.right_leaf);
-        let segment_spec = self.segments[partition].clone();
-        let segment_count = self.segments.len();
-        let guard_region_watermark = self.guard_region_watermark;
-        let segments_total = MetricBuilder::new(metrics).global_counter("chunk_segments");
-        let segments_released =
-            MetricBuilder::new(metrics).global_counter("chunk_segments_released");
-        let output_rows_total = MetricBuilder::new(metrics).global_counter("chunk_output_rows");
-        let schema = Arc::clone(schema);
-
-        let stream = async_stream::try_stream! {
-            let memory_pool_before = context.memory_pool().reserved();
-            segments_total.add(1);
-            debug!(
-                "{JOIN_EXEC_NAME} join segment {}/{} span=[{}, {}) start memory_pool_reserved={}",
-                partition + 1,
-                segment_count,
-                segment_spec.lo,
-                segment_spec.hi,
-                memory_pool_before
-            );
-
-            let mut segment_proved = guard_region_watermark;
-            let segment_output_rows = {
-                let (segment_plan, nodes) = instantiate_join_template(
-                    &template,
-                    &left_leaf,
-                    &right_leaf,
-                    &segment_spec,
-                )?;
-                let segment = node_metrics.begin_segment(partition, &nodes);
-                let mut stream = execute_stream(segment_plan.clone(), context.clone())?;
-                let mut rows_total = 0usize;
-                while let Some(batch) = stream.next().await {
-                    let batch = batch?;
-                    let rows = batch.num_rows();
-                    rows_total += rows;
-                    output_rows_total.add(rows);
-                    yield batch;
-                }
-                drop(stream);
-                for (template_node, segment_node) in &nodes {
-                    let (Some(template_scan), Some(segment_scan)) = (
-                        template_node.downcast_ref::<MergeScanExec>(),
-                        segment_node.downcast_ref::<MergeScanExec>(),
-                    ) else {
-                        continue;
-                    };
-                    let proved = template_scan.absorb_sub_stage_metrics(segment_scan);
-                    if guard_region_watermark && !proved {
-                        segment_proved = false;
-                    }
-                }
-                drop(segment);
-                drop(nodes);
-                drop(segment_plan);
-                rows_total
-            };
-            let memory_pool_after = context.memory_pool().reserved();
-            segments_released.add(1);
-            debug!(
-                "{JOIN_EXEC_NAME} join segment {}/{} span=[{}, {}) released streams_dropped=1 memory_pool_reserved={} output_rows={}",
-                partition + 1,
-                segment_count,
-                segment_spec.lo,
-                segment_spec.hi,
-                memory_pool_after,
-                segment_output_rows
-            );
-            progress.lock().unwrap().finish_bucket(
-                partition,
-                segment_proved,
-                &left_leaf,
-                &right_leaf,
-            );
-        };
-        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
-    }
-}
-
-/// Figures the segments recorded for the nodes of the join template, by metric name.
-///
-/// One entry per node that ran, so a segment only adds to figures that already exist and nothing it
-/// ran outlives it.
-#[derive(Default)]
-struct ChunkNodeMetrics {
-    state: Mutex<ChunkMetrics>,
-}
-
-#[derive(Default)]
-struct ChunkMetrics {
-    finished: Vec<NodeFigures>,
-    /// Segments that are running, by the partition that runs them.
-    running: Vec<RunningSegment>,
-}
-
-/// The figures one node of the template accumulated over the segments that ended.
-struct NodeFigures {
-    node: Arc<dyn ExecutionPlan>,
-    metrics: Vec<Metric>,
-}
-
-struct RunningSegment {
-    partition: usize,
-    nodes: Vec<RunningNode>,
-}
-
-struct RunningNode {
-    template: Arc<dyn ExecutionPlan>,
-    segment: Weak<dyn ExecutionPlan>,
-}
-
-impl ChunkNodeMetrics {
-    /// Registers the segment `partition` runs so a reader sees it while it runs. Dropping the guard
-    /// folds it in, whether it ended, failed, or was cancelled.
-    fn begin_segment(self: &Arc<Self>, partition: usize, nodes: &[NodePair]) -> SegmentGuard {
-        let nodes = nodes
-            .iter()
-            .filter(|(template_node, _)| collects_segments(template_node))
-            .map(|(template_node, segment_node)| RunningNode {
-                template: Arc::clone(template_node),
-                segment: Arc::downgrade(segment_node),
-            })
-            .collect();
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .running
-            .push(RunningSegment { partition, nodes });
-        SegmentGuard {
-            owner: Arc::clone(self),
-            partition,
-        }
-    }
-
-    /// The figures of the nodes that ran or are running, for a reader to report on their lines.
-    fn report(&self) -> Vec<CollectedNodeMetrics> {
-        let state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // A running segment is read into a copy: folding it in here would count it again when it ends.
-        let mut figures: Vec<NodeFigures> = state
-            .finished
-            .iter()
-            .map(|figures| NodeFigures {
-                node: Arc::clone(&figures.node),
-                metrics: figures.metrics.iter().map(owned_metric).collect(),
-            })
-            .collect();
-        for running in &state.running {
-            for node in &running.nodes {
-                if let Some(metrics) = node.segment.upgrade().and_then(|plan| plan.metrics()) {
-                    merge_node(&mut figures, &node.template, &metrics);
-                }
-            }
-        }
-        figures
-            .into_iter()
-            .filter(|figures| !figures.metrics.is_empty())
-            .map(|figures| CollectedNodeMetrics {
-                node: figures.node,
-                metrics: figures.metrics.into_iter().map(Arc::new).collect(),
-            })
-            .collect()
-    }
-
-    /// Folds the figures of one segment in, once.
-    fn fold_segment(&self, partition: usize) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(position) = state
-            .running
-            .iter()
-            .position(|running| running.partition == partition)
-        else {
-            return;
-        };
-        let running = state.running.swap_remove(position);
-        for node in running.nodes {
-            if let Some(metrics) = node.segment.upgrade().and_then(|plan| plan.metrics()) {
-                merge_node(&mut state.finished, &node.template, &metrics);
-            }
-        }
-    }
-
-    /// Folds figures another wrapper already summed for a node this template rebuilt into that node.
-    ///
-    /// A bucket that splits its range in time runs its join and the repartitions of its two inputs
-    /// inside the time-range wrapper, which reports them once it finished; the node this template
-    /// holds never ran, so this is where its figures come from.
-    fn fold_collected(&self, template_node: &Arc<dyn ExecutionPlan>, figures: &MetricsSet) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        merge_node(&mut state.finished, template_node, figures);
-    }
-}
-
-/// Folds the figures of a segment in when it ends, however it ends.
-struct SegmentGuard {
-    owner: Arc<ChunkNodeMetrics>,
-    partition: usize,
-}
-
-impl Drop for SegmentGuard {
-    fn drop(&mut self) {
-        self.owner.fold_segment(self.partition);
-    }
-}
-
-/// Whether the segments collect `node`'s figures: a join and its repartitions are rebuilt per
-/// segment, while a merge scan reports itself as it runs.
-fn collects_segments(node: &Arc<dyn ExecutionPlan>) -> bool {
-    node.is::<HashJoinExec>() || node.is::<RepartitionExec>()
-}
-
-/// Folds `segment_metrics` for `template_node` in, already summed over the partitions that ran the
-/// node concurrently.
-fn merge_node(
-    figures: &mut Vec<NodeFigures>,
-    template_node: &Arc<dyn ExecutionPlan>,
-    segment_metrics: &MetricsSet,
-) {
-    let position = figures
-        .iter()
-        .position(|figures| Arc::ptr_eq(&figures.node, template_node));
-    let figures = match position {
-        Some(index) => &mut figures[index],
-        None => {
-            figures.push(NodeFigures {
-                node: Arc::clone(template_node),
-                metrics: Vec::new(),
-            });
-            let Some(added) = figures.last_mut() else {
-                return;
-            };
-            added
-        }
-    };
-    for metric in segment_metrics.aggregate_by_name().iter() {
-        let position = figures
-            .metrics
-            .iter()
-            .position(|held| held.value().name() == metric.value().name());
-        match position {
-            Some(index) => merge_metric(figures.metrics[index].value_mut(), metric.value()),
-            None => figures.metrics.push(owned_metric(metric.as_ref())),
-        }
-    }
-}
-
-/// A copy of `metric` the accumulator owns, keeping the kind of figure it is.
-fn owned_metric(metric: &Metric) -> Metric {
-    let mut value = metric.value().new_empty();
-    value.aggregate(metric.value());
-    Metric::new(value, None).with_type(metric.metric_type())
-}
-
-/// Merges `next` into `existing`: a count or a duration adds up, while a peak memory stays the
-/// highest value one segment reached, because the segments run one after another.
-fn merge_metric(existing: &mut MetricValue, next: &MetricValue) {
-    // One node registers a name the same way in every segment; anything else is another figure.
-    if std::mem::discriminant(&*existing) != std::mem::discriminant(next) {
-        return;
-    }
-    match (existing, next) {
-        (
-            MetricValue::PeakMemoryUsage { gauge, .. },
-            MetricValue::PeakMemoryUsage {
-                gauge: next_gauge, ..
-            },
-        ) => gauge.set_max(next_gauge.value()),
-        (existing, next) => existing.aggregate(next),
-    }
-}
-
-// Structural validation of a rebuilt node output that only repeats the partitioning of its input —
-// a partitioned join's and a partial aggregation's — never distribution equivalence.
-// `UnKnownColumn::eq` is intentionally false even for itself when the output drops a hash key.
-fn same_join_output_partitioning(left: &Partitioning, right: &Partitioning) -> bool {
-    if super::same_partitioning(left, right) {
-        return true;
-    }
-    let (Partitioning::Hash(left_exprs, left_count), Partitioning::Hash(right_exprs, right_count)) =
-        (left, right)
-    else {
-        return false;
-    };
-    left_count == right_count
-        && left_exprs.len() == right_exprs.len()
-        && left_exprs.iter().zip(right_exprs).all(|(left, right)| {
-            left.as_ref() == right.as_ref()
-                || matches!(
-                    (
-                        left.downcast_ref::<UnKnownColumn>(),
-                        right.downcast_ref::<UnKnownColumn>(),
-                    ),
-                    (Some(left), Some(right)) if left.name() == right.name()
-                )
-        })
-}
-
-/// A template node and the node that ran it for one segment.
-type NodePair = (Arc<dyn ExecutionPlan>, Arc<dyn ExecutionPlan>);
-type NodePairs = Vec<NodePair>;
-type SegmentPlan = (Arc<dyn ExecutionPlan>, NodePairs);
-
-fn instantiate_join_template(
-    template: &Arc<dyn ExecutionPlan>,
-    left_leaf: &Arc<dyn ExecutionPlan>,
-    right_leaf: &Arc<dyn ExecutionPlan>,
-    segment: &JoinSegment,
-) -> DfResult<SegmentPlan> {
-    let mut nodes = Vec::with_capacity(5);
-    let plan = instantiate_node(template, left_leaf, right_leaf, segment, &mut nodes)?;
-    Ok((plan, nodes))
-}
-
-fn instantiate_node(
-    node: &Arc<dyn ExecutionPlan>,
-    left_leaf: &Arc<dyn ExecutionPlan>,
-    right_leaf: &Arc<dyn ExecutionPlan>,
-    segment: &JoinSegment,
-    nodes: &mut NodePairs,
-) -> DfResult<Arc<dyn ExecutionPlan>> {
-    if Arc::ptr_eq(node, left_leaf) || Arc::ptr_eq(node, right_leaf) {
-        let merge = node.downcast_ref::<MergeScanExec>().ok_or_else(|| {
-            DataFusionError::Internal("join leaf is not a merge scan".to_string())
-        })?;
-        let plan = if Arc::ptr_eq(node, left_leaf) {
-            &segment.left_plan
-        } else {
-            &segment.right_plan
-        };
-        let rebuilt =
-            Arc::new(merge.with_segment_remote_input(plan.clone())?) as Arc<dyn ExecutionPlan>;
-        nodes.push((Arc::clone(node), Arc::clone(&rebuilt)));
-        return Ok(rebuilt);
-    }
-    let children = node.children();
-    let join = node.downcast_ref::<HashJoinExec>();
-    if join.is_some() {
-        if children.len() != 2 {
-            return internal_err!("{JOIN_EXEC_NAME} join template expects two children");
-        }
-    } else if children.is_empty() {
-        return internal_err!(
-            "{JOIN_EXEC_NAME} join template node {} has no children",
-            node.name()
-        );
-    }
-    let mut rebuilt_children = Vec::with_capacity(children.len());
-    for child in children {
-        rebuilt_children.push(instantiate_node(
-            child, left_leaf, right_leaf, segment, nodes,
-        )?);
-    }
-    if let Some(join) = join {
-        // Each segment records its own figures, which are folded into the template's once the
-        // segment ends: a set shared with the template would add one segment's build memory to
-        // the next one's, and `build_mem_used` is a peak, not a total.
-        let rebuilt = join
-            .builder()
-            .with_new_children(rebuilt_children)?
-            .reset_state()
-            .build_exec()?;
-        if rebuilt.schema() != node.schema()
-            || !same_join_output_partitioning(
-                rebuilt.output_partitioning(),
-                node.output_partitioning(),
-            )
-            || rebuilt.output_ordering() != node.output_ordering()
-            || rebuilt.pipeline_behavior() != node.pipeline_behavior()
-            || rebuilt.boundedness() != node.boundedness()
-        {
-            return internal_err!("{JOIN_EXEC_NAME} rebuilt join properties changed");
-        }
-        nodes.push((Arc::clone(node), Arc::clone(&rebuilt)));
-        return Ok(rebuilt);
-    }
-    let rebuilt = node.clone().replace_children(
-        rebuilt_children,
-        ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
-    )?;
-    if rebuilt.schema() != node.schema()
-        || !super::same_partitioning(rebuilt.output_partitioning(), node.output_partitioning())
-        || rebuilt.output_ordering() != node.output_ordering()
-        || rebuilt.pipeline_behavior() != node.pipeline_behavior()
-        || rebuilt.boundedness() != node.boundedness()
-    {
-        return internal_err!("{JOIN_EXEC_NAME} rebuilt template node properties changed");
-    }
-    nodes.push((Arc::clone(node), Arc::clone(&rebuilt)));
-    Ok(rebuilt)
-}
-
-fn validate_join_template(
-    current: &JoinChunks,
-    schema: &SchemaRef,
-    template: &Arc<dyn ExecutionPlan>,
-) -> DfResult<(Arc<dyn ExecutionPlan>, Arc<dyn ExecutionPlan>)> {
-    if template.schema() != *schema {
-        reject_template!("template_schema");
-    }
-    let Some(join) = template.downcast_ref::<HashJoinExec>() else {
-        reject_template!("template_not_hash_join");
-    };
-    let Some(current_join) = current.template.downcast_ref::<HashJoinExec>() else {
-        return internal_err!("{JOIN_EXEC_NAME} template is not a hash join");
-    };
-    if template.children().len() != 2
-        || *join.join_type() != JoinType::Inner
-        || *current_join.join_type() != *join.join_type()
-        || *join.partition_mode() != PartitionMode::Partitioned
-        || *current_join.partition_mode() != *join.partition_mode()
-        || join.filter().is_some()
-        || join.fetch().is_some()
-        || join.projection != current_join.projection
-        || join.null_equality() != current_join.null_equality()
-        || join.null_aware != current_join.null_aware
-    {
-        reject_template!("template_join_shape");
-    }
-    if template
-        .output_ordering()
-        .is_some_and(|ordering| !ordering.is_empty())
-    {
-        reject_template!("template_output_ordering");
-    }
-    let template_properties = template.properties();
-    let current_properties = current.template.properties();
-    if !same_join_output_partitioning(
-        template.output_partitioning(),
-        current.template.output_partitioning(),
-    ) || template.pipeline_behavior() != current.template.pipeline_behavior()
-        || template.boundedness() != current.template.boundedness()
-        || template_properties.scheduling_type != current_properties.scheduling_type
-        || template_properties.evaluation_type != current_properties.evaluation_type
-    {
-        reject_template!("template_properties");
-    }
-    let current_children = current.template.children();
-    if template.children().len() != current_children.len() {
-        reject_template!("template_children");
-    }
-    for (child, current_child) in template.children().into_iter().zip(current_children) {
-        if !child.is::<RepartitionExec>() {
-            reject_template!("template_child_not_repartition");
-        }
-        let repartition_children = child.children();
-        if repartition_children.len() != 1 || !repartition_children[0].is::<MergeScanExec>() {
-            reject_template!("template_child_not_merge_scan");
-        }
-        if child.output_partitioning() != current_child.output_partitioning() {
-            reject_template!("template_child_partitioning");
-        }
-    }
-    let Some((left_leaf, right_leaf)) = join_merge_scans(template) else {
-        reject_template!("template_merge_scans");
-    };
-    if Arc::ptr_eq(&left_leaf, &right_leaf) {
-        reject_template!("template_shared_leaf");
-    }
-    let Some(left_merge) = left_leaf.downcast_ref::<MergeScanExec>() else {
-        reject_template!("template_left_not_merge_scan");
-    };
-    let Some(right_merge) = right_leaf.downcast_ref::<MergeScanExec>() else {
-        reject_template!("template_right_not_merge_scan");
-    };
-    let Some(current_left) = current.left_leaf.downcast_ref::<MergeScanExec>() else {
-        return internal_err!("{JOIN_EXEC_NAME} left leaf is not a merge scan");
-    };
-    let Some(current_right) = current.right_leaf.downcast_ref::<MergeScanExec>() else {
-        return internal_err!("{JOIN_EXEC_NAME} right leaf is not a merge scan");
-    };
-    if !left_merge.children().is_empty()
-        || !right_merge.children().is_empty()
-        || left_merge.table_progress().is_some()
-        || right_merge.table_progress().is_some()
-    {
-        reject_template!("template_merge_children_or_progress");
-    }
-    if left_merge.is_flow_sink_scan() || right_merge.is_flow_sink_scan() {
-        reject_template!("template_flow_sink_scan");
-    }
-    if !Arc::ptr_eq(left_merge.query_context(), current_left.query_context())
-        || !Arc::ptr_eq(right_merge.query_context(), current_right.query_context())
-        || !Arc::ptr_eq(left_merge.query_context(), right_merge.query_context())
-    {
-        reject_template!("template_query_context");
-    }
-    if scan_read_policy(left_merge.query_context()) != ScanReadPolicy::Default {
-        reject_template!("template_scan_read_policy");
-    }
-    let Some(flow_guard) = flow_watermark_guard(left_merge.query_context()) else {
-        reject_template!("template_flow_query_extensions");
-    };
-    if flow_guard != current.guard_region_watermark {
-        reject_template!("template_flow_guard");
-    }
-    if left_merge.regions().is_empty() || right_merge.regions().is_empty() {
-        reject_template!("template_empty_regions");
-    }
-    if left_merge.regions() != current_left.regions()
-        || right_merge.regions() != current_right.regions()
-    {
-        reject_template!("template_regions");
-    }
-    let Some(left_side) = analyze_remote_side(left_merge.remote_input())? else {
-        reject_template!("template_left_remote_side");
-    };
-    let Some(right_side) = analyze_remote_side(right_merge.remote_input())? else {
-        reject_template!("template_right_remote_side");
-    };
-    let Some(current_left_side) = analyze_remote_side(current_left.remote_input())? else {
-        return internal_err!("{JOIN_EXEC_NAME} left remote side is unsupported");
-    };
-    let Some(current_right_side) = analyze_remote_side(current_right.remote_input())? else {
-        return internal_err!("{JOIN_EXEC_NAME} right remote side is unsupported");
-    };
-    if left_side != current_left_side || right_side != current_right_side {
-        reject_template!("template_remote_side_changed");
-    }
-    if left_side.ts_unit != right_side.ts_unit
-        || left_side.ts_data_type != right_side.ts_data_type
-        || left_side.range != right_side.range
-    {
-        reject_template!("template_side_mismatch");
-    }
-    let (Some(first_segment), Some(last_segment)) =
-        (current.segments.first(), current.segments.last())
-    else {
-        return internal_err!("{JOIN_EXEC_NAME} has no segments");
-    };
-    let expected_range = (first_segment.lo, last_segment.hi);
-    if left_side.range != expected_range || right_side.range != expected_range {
-        reject_template!("template_remote_range");
-    }
-    if !join_on_raw_time_index(join, &left_side, &right_side)? {
-        reject_template!("template_join_on");
-    }
-    if join.on() != current_join.on() {
-        reject_template!("template_join_on_changed");
-    }
-    Ok((left_leaf, right_leaf))
-}
-
-fn fresh_join_leaf(leaf: &Arc<dyn ExecutionPlan>) -> DfResult<Arc<dyn ExecutionPlan>> {
-    let Some(merge) = leaf.downcast_ref::<MergeScanExec>() else {
-        return internal_err!("{JOIN_EXEC_NAME} leaf is not a merge scan");
-    };
-    Ok(Arc::new(
-        merge.with_remote_input(merge.remote_input().clone())?,
-    ))
-}
-
-fn refresh_join_leaves(
-    template: &Arc<dyn ExecutionPlan>,
-    left_leaf: &Arc<dyn ExecutionPlan>,
-    right_leaf: &Arc<dyn ExecutionPlan>,
-    refreshed_left: Arc<dyn ExecutionPlan>,
-    refreshed_right: Arc<dyn ExecutionPlan>,
-) -> DfResult<Arc<dyn ExecutionPlan>> {
-    Ok(template
-        .clone()
-        .transform_up(|node| {
-            if Arc::ptr_eq(&node, left_leaf) {
-                Ok(Transformed::yes(Arc::clone(&refreshed_left)))
-            } else if Arc::ptr_eq(&node, right_leaf) {
-                Ok(Transformed::yes(Arc::clone(&refreshed_right)))
-            } else {
-                Ok(Transformed::no(node))
-            }
-        })?
-        .data)
-}
-
 #[cfg(test)]
 mod tests {
     mod key_execution;
 
     use std::sync::Arc;
-    use std::time::Duration;
 
+    use arrow::array::{Array, ArrayRef, Int64Array};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::record_batch::RecordBatch;
     use common_catalog::consts::MITO2_ENGINE;
     use common_error::ext::BoxedError;
+    use common_time::timestamp::TimeUnit;
     use datafusion::catalog::TableProvider;
+    use datafusion::config::ConfigOptions;
+    use datafusion::datasource::memory::MemorySourceConfig;
     use datafusion::datasource::provider_as_source;
     use datafusion::execution::SessionStateBuilder;
+    use datafusion::execution::TaskContext;
     use datafusion::functions_aggregate::expr_fn::sum;
     use datafusion::physical_expr::PhysicalExpr;
     use datafusion::physical_expr::expressions::Column as PhysicalColumn;
     use datafusion::physical_expr::expressions::{BinaryExpr, lit};
-    use datafusion::physical_plan::common::collect as collect_batches;
+    use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+    use datafusion::physical_plan::collect;
     use datafusion::physical_plan::displayable;
-    use datafusion::physical_plan::execution_plan::{ExecutionPlanProperties, reset_plan_states};
+    use datafusion::physical_plan::execution_plan::reset_plan_states;
     use datafusion::physical_plan::joins::{HashJoinExecBuilder, PartitionMode};
-    use datafusion::physical_plan::metrics::MetricBuilder;
     use datafusion::physical_plan::repartition::RepartitionExec;
-    use datafusion::physical_plan::{
-        ChildrenPropertiesMode, ExecutionPlan, Partitioning, ReplaceChildrenOptions,
-    };
-    use datafusion_common::{Column, Result as DfResult, ScalarValue, TableReference};
+    use datafusion::physical_plan::union::UnionExec;
+    use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, Partitioning};
+    use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+    use datafusion_common::{Column, ScalarValue, TableReference};
     use datafusion_expr::{
         Expr, JoinType, LogicalPlan, LogicalPlanBuilder, Operator, ScalarUDF, binary_expr,
     };
     use datafusion_functions::datetime::date_bin::DateBinFunc;
     use datafusion_functions::math::random;
-    use datatypes::arrow::array::Int32Array;
     use datatypes::arrow::datatypes::{
         DataType as ArrowDataType, Field as ArrowField, IntervalMonthDayNano,
         Schema as ArrowSchema, TimeUnit as ArrowTimeUnit,
@@ -1972,12 +1236,12 @@ mod tests {
 
     use super::*;
     use crate::dist_plan::MergeScanExec;
+    use crate::optimizer::time_range_chunk::throttle::ThrottleExec;
     use crate::options::{
         FLOW_INCREMENTAL_AFTER_SEQS, FLOW_INCREMENTAL_MODE, FLOW_INCREMENTAL_MODE_MEMTABLE_ONLY,
         FLOW_RETURN_REGION_SEQ, FLOW_SINK_TABLE_ID,
     };
     use crate::region_query::tests::PlanningOnlyRegionQueryHandler;
-    use crate::test_util::MockInputExec;
 
     const FULL_SPAN_MS: i64 = 12 * 3_600_000;
     const SEGMENT_SPAN_MS: i64 = FULL_SPAN_MS / 2;
@@ -2030,7 +1294,7 @@ mod tests {
             .unwrap();
         let table: TableRef = Arc::new(Table::new(
             Arc::new(info),
-            FilterPushDownType::Unsupported,
+            FilterPushDownType::Inexact,
             Arc::new(PlanningOnlySource),
         ));
         Arc::new(DfTableProviderAdapter::new(table))
@@ -2171,50 +1435,6 @@ mod tests {
             .unwrap()
     }
 
-    fn source_with_template(
-        provider: &Arc<DfTableProviderAdapter>,
-        guard_region_watermark: bool,
-        template: Arc<dyn ExecutionPlan>,
-    ) -> Arc<TimeRangeChunkSourceExec> {
-        let (left_leaf, right_leaf) = join_merge_scans(&template).unwrap();
-        let segments = [(0, SEGMENT_SPAN_MS), (SEGMENT_SPAN_MS, FULL_SPAN_MS)]
-            .into_iter()
-            .map(|(lo, hi)| JoinSegment {
-                lo,
-                hi,
-                left_plan: remote_plan(provider, "l", lo, hi),
-                right_plan: remote_plan(provider, "r", lo, hi),
-            })
-            .collect();
-        let chunks = JoinChunks::new(
-            template,
-            left_leaf,
-            right_leaf,
-            segments,
-            guard_region_watermark,
-        );
-        let schema = chunks.template().schema();
-        Arc::new(TimeRangeChunkSourceExec::join(chunks, schema))
-    }
-
-    fn source_fixture(
-        provider: &Arc<DfTableProviderAdapter>,
-        query_ctx: &QueryContextRef,
-        guard_region_watermark: bool,
-    ) -> Arc<TimeRangeChunkSourceExec> {
-        let left_leaf = merge_scan(remote_plan(provider, "l", 0, FULL_SPAN_MS), query_ctx);
-        let right_leaf = merge_scan(remote_plan(provider, "r", 0, FULL_SPAN_MS), query_ctx);
-        let template = join_template(left_leaf, right_leaf, ts_join_on(), JoinType::Inner);
-        source_with_template(provider, guard_region_watermark, template)
-    }
-
-    fn throttle_wrapper(source: &Arc<TimeRangeChunkSourceExec>) -> Arc<ThrottleExec> {
-        Arc::new(ThrottleExec::new(
-            Arc::clone(source) as Arc<dyn ExecutionPlan>,
-            1,
-        ))
-    }
-
     fn query_context_with(extensions: &[(&str, &str)]) -> QueryContextRef {
         let mut context = QueryContext::arc().as_ref().clone();
         for (key, value) in extensions {
@@ -2223,24 +1443,16 @@ mod tests {
         Arc::new(context)
     }
 
-    fn replace_template(
-        source: &Arc<TimeRangeChunkSourceExec>,
-        template: Arc<dyn ExecutionPlan>,
-    ) -> DfResult<Arc<dyn ExecutionPlan>> {
-        source.clone().replace_children(
-            vec![template],
-            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
-        )
-    }
-
-    fn assert_rejected(
-        source: &Arc<TimeRangeChunkSourceExec>,
-        template: Arc<dyn ExecutionPlan>,
-        expected: &str,
-    ) {
-        let error = replace_template(source, template).unwrap_err();
-        let message = error.to_string();
-        assert!(message.contains(expected), "{message}");
+    fn count_merge_scans(plan: &Arc<dyn ExecutionPlan>) -> usize {
+        let mut count = 0usize;
+        plan.apply(|node| {
+            if node.is::<MergeScanExec>() {
+                count += 1;
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        count
     }
 
     #[test]
@@ -2270,349 +1482,351 @@ mod tests {
         }
     }
 
-    fn segment_metrics(partitions: &[(usize, usize, usize)]) -> MetricsSet {
-        let metrics = ExecutionPlanMetricsSet::new();
-        for &(partition, peak, rows) in partitions {
-            MetricBuilder::new(&metrics)
-                .peak_memory_usage("build_mem_used", partition)
-                .set(peak);
-            MetricBuilder::new(&metrics)
-                .elapsed_compute(partition)
-                .add_duration(Duration::from_nanos(rows as u64));
-        }
-        metrics.clone_inner()
-    }
-
-    /// The peak memory and elapsed compute the figures of `join` report.
-    fn peak_and_elapsed(figures: &[NodeFigures]) -> (usize, usize) {
-        let Some(metrics) = figures
-            .iter()
-            .find(|figures| figures.node.is::<HashJoinExec>())
-            .map(|figures| &figures.metrics)
-        else {
-            return (0, 0);
-        };
-        let value = |name: &str| {
-            metrics
-                .iter()
-                .find(|metric| metric.value().name() == name)
-                .map_or(0, |metric| metric.value().as_usize())
-        };
-        (value("build_mem_used"), value("elapsed_compute"))
-    }
-
-    #[tokio::test]
-    async fn segment_metrics_sum_partitions_and_fold_once_when_a_segment_ends() {
-        let provider = test_table_provider();
-        let query_ctx = QueryContext::arc();
-        let source = source_fixture(&provider, &query_ctx, false);
-        let join = source.chunks.template();
-
-        // The partitions of one segment ran together, so their peaks add up; the segments ran one
-        // after another, so the peak is the highest one reached and the counts add up.
-        let mut figures = Vec::new();
-        for segment in [
-            &[(0, 100, 10), (1, 50, 20)][..],
-            &[(0, 80, 30)][..],
-            &[(0, 200, 40)][..],
-        ] {
-            merge_node(&mut figures, join, &segment_metrics(segment));
-        }
-        assert_eq!(peak_and_elapsed(&figures), (200, 100));
-
-        // A running segment is reported while it runs, then folded in once when it ends.
-        let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
-            "a",
-            ArrowDataType::Int32,
-            false,
-        )]));
-        let batch = ArrowRecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![Arc::new(Int32Array::from(vec![1, 2, 3])) as _],
-        )
-        .unwrap();
-        let segment: Arc<dyn ExecutionPlan> =
-            Arc::new(MockInputExec::new(vec![vec![batch]], Arc::clone(&schema)));
-        let context = SessionStateBuilder::new().build().task_ctx();
-        collect_batches(segment.execute(0, context).unwrap())
-            .await
-            .unwrap();
-        let pairs = [(Arc::clone(join), segment)];
-        let rows = || {
-            source
-                .node_metrics()
-                .into_iter()
-                .find(|entry| Arc::ptr_eq(&entry.node, join))
-                .and_then(|entry| entry.metrics.output_rows())
-                .unwrap_or_default()
-        };
-
-        let running = source.chunks.node_metrics.begin_segment(0, &pairs);
-        assert_eq!(rows(), 3);
-        // Dropping the segment guard is how a segment ends, fails, or is cancelled.
-        drop(running);
-        assert_eq!(rows(), 3);
+    #[test]
+    fn join_segments_split_range_into_fixed_six_hour_windows() {
+        let hour: i64 = 3_600_000;
+        assert_eq!(
+            join_segments(0, 12 * hour, TimeUnit::Millisecond),
+            Some(vec![(0, 6 * hour), (6 * hour, 12 * hour)])
+        );
+        assert_eq!(
+            join_segments(0, 24 * hour, TimeUnit::Millisecond)
+                .unwrap()
+                .len(),
+            4
+        );
+        assert_eq!(
+            join_segments(0, 2 * hour, TimeUnit::Millisecond),
+            Some(vec![(0, 2 * hour)])
+        );
+        assert_eq!(join_segments(1, 1, TimeUnit::Millisecond), None);
+        assert_eq!(join_segments(2, 1, TimeUnit::Millisecond), None);
+        assert!(join_segments(0, 257 * 6 * hour, TimeUnit::Millisecond).is_none());
     }
 
     #[test]
-    fn reset_plan_states_accepts_compatible_template_and_refreshes_leaves() {
+    fn wraps_join_into_throttled_union_of_coalesced_windows() {
         let provider = test_table_provider();
         let query_ctx = QueryContext::arc();
-        let source = source_fixture(&provider, &query_ctx, false);
-        MetricBuilder::new(&source.metrics)
-            .global_counter("old_round")
-            .add(1);
-        let old = &source.chunks;
-        let old_progress = Arc::clone(&old.progress);
-        {
-            let mut progress = old_progress.lock().unwrap();
-            assert!(progress.start_bucket(0));
-        }
-        let old_left = Arc::clone(&old.left_leaf);
-        let old_right = Arc::clone(&old.right_leaf);
-        let old_template = Arc::clone(&old.template);
-        let old_properties = Arc::clone(&source.properties);
-        let wrapper = throttle_wrapper(&source);
+        let candidate = hash_partitioned_template(&provider, &query_ctx, "ts", "ts", 2);
+        let schema = candidate.schema();
+        let (original_left, original_right) = join_merge_scans(&candidate).unwrap();
+
+        let wrapped = try_wrap_join(&candidate, &ConfigOptions::default())
+            .unwrap()
+            .expect("join should be chunked");
+        assert_eq!(wrapped.schema(), schema);
+        let throttle = wrapped.downcast_ref::<ThrottleExec>().unwrap();
         assert!(
-            displayable(wrapper.as_ref())
+            displayable(throttle)
                 .one_line()
                 .to_string()
                 .contains("ThrottleExec: limit=1")
         );
+        let union = throttle.input().downcast_ref::<UnionExec>().unwrap();
+        assert_eq!(union.inputs().len(), 2);
+
+        let mut leaves: Vec<Arc<dyn ExecutionPlan>> = Vec::new();
+        let expected = [(0, SEGMENT_SPAN_MS), (SEGMENT_SPAN_MS, FULL_SPAN_MS)];
+        for (index, (lo, hi)) in expected.into_iter().enumerate() {
+            let window = &union.inputs()[index];
+            let coalesced = window.downcast_ref::<CoalescePartitionsExec>().unwrap();
+            let join = coalesced.input().downcast_ref::<HashJoinExec>().unwrap();
+            assert_eq!(*join.join_type(), JoinType::Inner);
+            assert_eq!(*join.partition_mode(), PartitionMode::Partitioned);
+            assert_eq!(join.properties().output_partitioning().partition_count(), 2);
+            let children = join.children();
+            assert_eq!(children.len(), 2);
+            for (side, child) in children.into_iter().enumerate() {
+                assert!(child.is::<RepartitionExec>());
+                let leaf = child.children().into_iter().next().unwrap();
+                let merge = leaf.downcast_ref::<MergeScanExec>().unwrap();
+                let remote = analyze_remote_side(merge.remote_input())
+                    .unwrap()
+                    .expect("window remote side stays supported");
+                assert_eq!(remote.range, (lo, hi), "window {index} side {side}");
+                assert!(!Arc::ptr_eq(leaf, &original_left));
+                assert!(!Arc::ptr_eq(leaf, &original_right));
+                assert!(leaves.iter().all(|seen| !Arc::ptr_eq(seen, leaf)));
+                leaves.push(Arc::clone(leaf));
+            }
+        }
+        assert_eq!(leaves.len(), 4);
+    }
+
+    #[test]
+    fn keeps_native_window_plan_across_reset_plan_states() {
+        let provider = test_table_provider();
+        let query_ctx = QueryContext::arc();
+        let candidate = hash_partitioned_template(&provider, &query_ctx, "ts", "ts", 2);
+        let wrapped = try_wrap_join(&candidate, &ConfigOptions::default())
+            .unwrap()
+            .expect("join should be chunked");
+
+        let reset = reset_plan_states(Arc::clone(&wrapped)).unwrap();
+        assert_eq!(reset.schema(), wrapped.schema());
+        let throttle = reset.downcast_ref::<ThrottleExec>().unwrap();
         assert!(
-            displayable(source.as_ref())
+            displayable(throttle)
                 .one_line()
                 .to_string()
-                .contains("TimeRangeJoinChunkExec: join_segments=2")
+                .contains("ThrottleExec: limit=1")
         );
+        let union = throttle.input().downcast_ref::<UnionExec>().unwrap();
+        assert_eq!(union.inputs().len(), 2);
+        for window in union.inputs() {
+            let coalesced = window.downcast_ref::<CoalescePartitionsExec>().unwrap();
+            assert!(coalesced.input().is::<HashJoinExec>());
+        }
+    }
 
-        let reset_plan: Arc<dyn ExecutionPlan> =
-            reset_plan_states(Arc::clone(&wrapper) as Arc<dyn ExecutionPlan>).unwrap();
-        let reset_wrapper = reset_plan.downcast_ref::<ThrottleExec>().unwrap();
-        let reset = reset_wrapper
-            .input()
-            .downcast_ref::<TimeRangeChunkSourceExec>()
-            .unwrap();
-        let reset_chunks = &reset.chunks;
-        let reset_progress = Arc::clone(&reset_chunks.progress);
-        assert!(!Arc::ptr_eq(&old_progress, &reset_progress));
-        {
-            let progress = reset_progress.lock().unwrap();
+    #[test]
+    fn flow_terminal_plan_exposes_every_window_side() {
+        let provider = test_table_provider();
+        let terminal_ctx = query_context_with(&[(FLOW_RETURN_REGION_SEQ, "true")]);
+        let candidate = hash_partitioned_template(&provider, &terminal_ctx, "ts", "ts", 2);
+        let wrapped = try_wrap_join(&candidate, &ConfigOptions::default())
+            .unwrap()
+            .expect("terminal watermark query should be chunked");
+        assert_eq!(count_merge_scans(&wrapped), 4);
+    }
+
+    #[test]
+    fn keeps_original_plan_for_flow_bounds_or_sink_reads() {
+        let provider = test_table_provider();
+        for extensions in [
+            vec![
+                (FLOW_INCREMENTAL_MODE, FLOW_INCREMENTAL_MODE_MEMTABLE_ONLY),
+                (FLOW_INCREMENTAL_AFTER_SEQS, r#"{"1024":7}"#),
+            ],
+            vec![
+                (FLOW_RETURN_REGION_SEQ, "true"),
+                (FLOW_SINK_TABLE_ID, "1024"),
+            ],
+            vec![
+                (FLOW_RETURN_REGION_SEQ, "true"),
+                (FLOW_SINK_TABLE_ID, "9999"),
+            ],
+            vec![(FLOW_RETURN_REGION_SEQ, "not_a_bool")],
+        ] {
+            let query_ctx = query_context_with(&extensions);
+            let candidate = hash_partitioned_template(&provider, &query_ctx, "ts", "ts", 2);
             assert!(
-                progress
-                    .buckets
-                    .iter()
-                    .all(|state| *state == BucketProgress::Pending)
+                try_wrap_join(&candidate, &ConfigOptions::default())
+                    .unwrap()
+                    .is_none(),
+                "{extensions:?}"
             );
-            assert!(!progress.proved);
+        }
+    }
+
+    #[test]
+    fn keeps_original_plan_for_unsupported_join_shapes() {
+        let provider = test_table_provider();
+        let query_ctx = QueryContext::arc();
+        let ts_on = ts_join_on();
+        let changed_keys = vec![(
+            Arc::new(PhysicalColumn::new("v", 1)) as Arc<dyn PhysicalExpr>,
+            Arc::new(PhysicalColumn::new("v", 1)) as Arc<dyn PhysicalExpr>,
+        )];
+        let left_leaf = merge_scan(remote_plan(&provider, "l", 0, FULL_SPAN_MS), &query_ctx);
+        let right_leaf = merge_scan(remote_plan(&provider, "r", 0, FULL_SPAN_MS), &query_ctx);
+        let bare_join = HashJoinExecBuilder::new(
+            Arc::clone(&left_leaf),
+            Arc::clone(&right_leaf),
+            ts_on.clone(),
+            JoinType::Inner,
+        )
+        .with_partition_mode(PartitionMode::Partitioned)
+        .build_exec()
+        .unwrap();
+        let wrong_partition_key = hash_partitioned_template(&provider, &query_ctx, "v", "ts", 2);
+
+        let cases: Vec<(&str, Arc<dyn ExecutionPlan>)> = vec![
+            (
+                "non_inner_join",
+                join_template_with_mode(
+                    left_leaf,
+                    right_leaf,
+                    ts_on.clone(),
+                    JoinType::Left,
+                    PartitionMode::Partitioned,
+                ),
+            ),
+            (
+                "non_partitioned_join",
+                join_template_with_mode(
+                    merge_scan(remote_plan(&provider, "l", 0, FULL_SPAN_MS), &query_ctx),
+                    merge_scan(remote_plan(&provider, "r", 0, FULL_SPAN_MS), &query_ctx),
+                    ts_on.clone(),
+                    JoinType::Inner,
+                    PartitionMode::Auto,
+                ),
+            ),
+            (
+                "join_not_on_raw_time_index",
+                template_with(
+                    &provider,
+                    &query_ctx,
+                    (0, FULL_SPAN_MS),
+                    (0, FULL_SPAN_MS),
+                    changed_keys,
+                    JoinType::Inner,
+                ),
+            ),
+            (
+                "side_range_mismatch",
+                template_with(
+                    &provider,
+                    &query_ctx,
+                    (0, FULL_SPAN_MS),
+                    (0, SEGMENT_SPAN_MS),
+                    ts_on.clone(),
+                    JoinType::Inner,
+                ),
+            ),
+            (
+                "single_window",
+                template_with(
+                    &provider,
+                    &query_ctx,
+                    (0, SEGMENT_SPAN_MS),
+                    (0, SEGMENT_SPAN_MS),
+                    ts_on.clone(),
+                    JoinType::Inner,
+                ),
+            ),
+            ("join_without_repartition", bare_join),
+            ("wrong_partition_key", wrong_partition_key),
+        ];
+        for (name, plan) in cases {
+            assert!(
+                try_wrap_join(&plan, &ConfigOptions::default())
+                    .unwrap()
+                    .is_none(),
+                "{name} must keep the original plan"
+            );
+        }
+    }
+
+    /// Regression: a window whose build side has one key puts rows in only one
+    /// hash partition. Inner-join partitions with an empty build side finish
+    /// without polling their probe `RepartitionExec` streams, so retaining the
+    /// plan must not keep those unpolled probe receive queues reserved across
+    /// multiple throttled union windows.
+    #[tokio::test]
+    async fn sparse_build_releases_unpolled_probe_queues_across_union_windows() {
+        const WINDOW_COUNT: i64 = 3;
+        const PROBE_KEY_COUNT: i64 = 128;
+
+        let build_schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("build_v", DataType::Int64, false),
+        ]));
+        let probe_schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("probe_v", DataType::Int64, false),
+        ]));
+        let probe_keys: Vec<i64> = (0..PROBE_KEY_COUNT).collect();
+        let probe_values: Vec<i64> = probe_keys.iter().map(|key| key * 10 + 1).collect();
+        let probe_batch = RecordBatch::try_new(
+            Arc::clone(&probe_schema),
+            vec![
+                Arc::new(Int64Array::from(probe_keys)) as ArrayRef,
+                Arc::new(Int64Array::from(probe_values)) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let on = vec![(
+            Arc::new(PhysicalColumn::new("k", 0)) as Arc<dyn PhysicalExpr>,
+            Arc::new(PhysicalColumn::new("k", 0)) as Arc<dyn PhysicalExpr>,
+        )];
+
+        let mut windows: Vec<Arc<dyn ExecutionPlan>> = Vec::new();
+        for window_key in 0..WINDOW_COUNT {
+            let build_batch = RecordBatch::try_new(
+                Arc::clone(&build_schema),
+                vec![
+                    Arc::new(Int64Array::from(vec![window_key])) as ArrayRef,
+                    Arc::new(Int64Array::from(vec![100 + window_key])) as ArrayRef,
+                ],
+            )
+            .unwrap();
+            let build_plan: Arc<dyn ExecutionPlan> = MemorySourceConfig::try_new_exec(
+                &[vec![build_batch]],
+                Arc::clone(&build_schema),
+                None,
+            )
+            .unwrap();
+            let probe_plan: Arc<dyn ExecutionPlan> = MemorySourceConfig::try_new_exec(
+                &[vec![probe_batch.clone()]],
+                Arc::clone(&probe_schema),
+                None,
+            )
+            .unwrap();
+            let build = hash_repartition(build_plan, "k", 4);
+            let probe = hash_repartition(probe_plan, "k", 4);
+            let join = HashJoinExecBuilder::new(build, probe, on.clone(), JoinType::Inner)
+                .with_partition_mode(PartitionMode::Partitioned)
+                .build_exec()
+                .unwrap();
+            assert_eq!(4, join.output_partitioning().partition_count());
+            let window_plan: Arc<dyn ExecutionPlan> = Arc::new(CoalescePartitionsExec::new(join));
+            assert_eq!(1, window_plan.output_partitioning().partition_count());
+            windows.push(window_plan);
         }
 
-        assert!(!Arc::ptr_eq(&old_properties, &reset.properties));
-        assert_eq!(reset.metrics().unwrap().iter().count(), 0);
-        assert!(!Arc::ptr_eq(&old_left, &reset_chunks.left_leaf));
-        assert!(!Arc::ptr_eq(&old_right, &reset_chunks.right_leaf));
-        assert!(!Arc::ptr_eq(&old_template, &reset_chunks.template));
-        let (left, right) = join_merge_scans(&reset_chunks.template).unwrap();
-        assert!(Arc::ptr_eq(&left, &reset_chunks.left_leaf));
-        assert!(Arc::ptr_eq(&right, &reset_chunks.right_leaf));
+        let union = UnionExec::try_new(windows).unwrap();
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(ThrottleExec::new(union, 1));
+        let task_ctx = Arc::new(TaskContext::default());
+        let batches = collect(Arc::clone(&plan), Arc::clone(&task_ctx))
+            .await
+            .unwrap();
 
-        let replacement = template_with(
-            &provider,
-            &query_ctx,
-            (0, FULL_SPAN_MS),
-            (0, FULL_SPAN_MS),
-            ts_join_on(),
-            JoinType::Inner,
-        );
-        let (replacement_left, replacement_right) = join_merge_scans(&replacement).unwrap();
-        let replaced = replace_template(&source, replacement).unwrap();
-        let replaced = replaced.downcast_ref::<TimeRangeChunkSourceExec>().unwrap();
-        let replaced_chunks = &replaced.chunks;
-        assert!(!Arc::ptr_eq(&replacement_left, &replaced_chunks.left_leaf));
-        assert!(!Arc::ptr_eq(
-            &replacement_right,
-            &replaced_chunks.right_leaf
-        ));
-    }
+        // Keep `plan` alive across the assertion: completing every window must
+        // release its probe partition queues even while the plan remains
+        // reachable.
+        assert_eq!(0, task_ctx.memory_pool().reserved());
 
-    #[test]
-    fn rejects_unsafe_replaced_templates() {
-        let provider = test_table_provider();
-        let query_ctx = QueryContext::arc();
-        let source = source_fixture(&provider, &query_ctx, false);
+        let mut rows = Vec::new();
+        for batch in batches {
+            assert_eq!(4, batch.num_columns());
+            let left_keys = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            let build_values = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            let right_keys = batch
+                .column(2)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            let probe_values = batch
+                .column(3)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            for row in 0..batch.num_rows() {
+                assert_eq!(left_keys.value(row), right_keys.value(row));
+                rows.push((
+                    left_keys.value(row),
+                    build_values.value(row),
+                    probe_values.value(row),
+                ));
+            }
+        }
+        rows.sort_unstable();
+        let expected = (0..WINDOW_COUNT)
+            .map(|key| (key, 100 + key, key * 10 + 1))
+            .collect::<Vec<_>>();
+        assert_eq!(expected, rows);
 
-        let error = source
-            .clone()
-            .replace_children(
-                vec![],
-                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
-            )
-            .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("expects one join template child")
-        );
-
-        let not_hash_join = Arc::new(
-            RepartitionExec::try_new(
-                Arc::clone(source.chunks.template()),
-                Partitioning::RoundRobinBatch(1),
-            )
-            .unwrap(),
-        ) as Arc<dyn ExecutionPlan>;
-        assert_rejected(&source, not_hash_join, "template_not_hash_join");
-
-        let non_partitioned = join_template_with_mode(
-            merge_scan(remote_plan(&provider, "l", 0, FULL_SPAN_MS), &query_ctx),
-            merge_scan(remote_plan(&provider, "r", 0, FULL_SPAN_MS), &query_ctx),
-            ts_join_on(),
-            JoinType::Inner,
-            PartitionMode::Auto,
-        );
-        assert_rejected(&source, non_partitioned, "template_join_shape");
-
-        let changed_keys = template_with(
-            &provider,
-            &query_ctx,
-            (0, FULL_SPAN_MS),
-            (0, FULL_SPAN_MS),
-            vec![(
-                Arc::new(PhysicalColumn::new("v", 1)) as Arc<dyn PhysicalExpr>,
-                Arc::new(PhysicalColumn::new("v", 1)) as Arc<dyn PhysicalExpr>,
-            )],
-            JoinType::Inner,
-        );
-        assert_rejected(&source, changed_keys, "template_join_on");
-
-        let changed_range = template_with(
-            &provider,
-            &query_ctx,
-            (0, SEGMENT_SPAN_MS),
-            (0, SEGMENT_SPAN_MS),
-            ts_join_on(),
-            JoinType::Inner,
-        );
-        assert_rejected(&source, changed_range, "template_remote_side_changed");
-
-        let swapped = template_with(
-            &provider,
-            &query_ctx,
-            (0, FULL_SPAN_MS),
-            (0, FULL_SPAN_MS),
-            ts_join_on(),
-            JoinType::Inner,
-        );
-        let (swapped_left, swapped_right) = join_merge_scans(&swapped).unwrap();
-        let swapped = join_template(swapped_right, swapped_left, ts_join_on(), JoinType::Inner);
-        assert_rejected(&source, swapped, "template_remote_side_changed");
-    }
-
-    #[test]
-    fn rejects_replaced_template_with_wrong_left_partition_key() {
-        let provider = test_table_provider();
-        let query_ctx = QueryContext::arc();
-        let original = hash_partitioned_template(&provider, &query_ctx, "ts", "ts", 4);
-        let source = source_with_template(&provider, false, Arc::clone(&original));
-        let replacement = hash_partitioned_template(&provider, &query_ctx, "v", "ts", 4);
-
-        assert_eq!(
-            replacement.children()[0]
-                .output_partitioning()
-                .partition_count(),
-            original.children()[0]
-                .output_partitioning()
-                .partition_count()
-        );
-        assert_ne!(
-            replacement.children()[0].output_partitioning(),
-            original.children()[0].output_partitioning()
-        );
-        assert_eq!(
-            replacement.output_partitioning(),
-            original.output_partitioning()
-        );
-        assert_rejected(&source, replacement, "template_child_partitioning");
-    }
-
-    #[test]
-    fn rejects_replaced_template_when_flow_gate_changes() {
-        let provider = test_table_provider();
-        let query_ctx = QueryContext::arc();
-        let source = source_fixture(&provider, &query_ctx, true);
-        let compatible = template_with(
-            &provider,
-            &query_ctx,
-            (0, FULL_SPAN_MS),
-            (0, FULL_SPAN_MS),
-            ts_join_on(),
-            JoinType::Inner,
-        );
-        assert_rejected(&source, compatible, "template_flow_guard");
-
-        let bounded_ctx = query_context_with(&[
-            (FLOW_INCREMENTAL_MODE, FLOW_INCREMENTAL_MODE_MEMTABLE_ONLY),
-            (FLOW_INCREMENTAL_AFTER_SEQS, r#"{"1024":7}"#),
-        ]);
-        let bounded_source = source_fixture(&provider, &bounded_ctx, false);
-        let bounded = template_with(
-            &provider,
-            &bounded_ctx,
-            (0, FULL_SPAN_MS),
-            (0, FULL_SPAN_MS),
-            ts_join_on(),
-            JoinType::Inner,
-        );
-        assert_rejected(&bounded_source, bounded, "template_flow_query_extensions");
-    }
-
-    #[test]
-    fn join_progress_marks_once_after_every_distinct_segment_proved() {
-        let provider = test_table_provider();
-        let query_ctx = QueryContext::arc();
-        let left = merge_scan(remote_plan(&provider, "l", 0, FULL_SPAN_MS), &query_ctx);
-        let right = merge_scan(remote_plan(&provider, "r", 0, FULL_SPAN_MS), &query_ctx);
-
-        let mut progress = JoinProgress::new(2, true);
-        assert!(progress.start_bucket(0));
-        assert!(!progress.start_bucket(0));
-        assert!(progress.start_bucket(1));
-        assert!(!progress.finish_bucket(0, true, &left, &right));
-        assert!(!progress.finish_bucket(0, true, &left, &right));
-        assert!(progress.finish_bucket(1, true, &left, &right));
-        assert!(!progress.finish_bucket(1, true, &left, &right));
-        assert!(
-            progress
-                .buckets
-                .iter()
-                .all(|state| *state == BucketProgress::Finished)
-        );
-    }
-
-    #[test]
-    fn join_progress_never_marks_unproved_or_guardless_segments() {
-        let provider = test_table_provider();
-        let query_ctx = QueryContext::arc();
-        let left = merge_scan(remote_plan(&provider, "l", 0, FULL_SPAN_MS), &query_ctx);
-        let right = merge_scan(remote_plan(&provider, "r", 0, FULL_SPAN_MS), &query_ctx);
-
-        let mut unproved = JoinProgress::new(2, true);
-        assert!(unproved.start_bucket(0));
-        assert!(unproved.start_bucket(1));
-        assert!(!unproved.finish_bucket(0, false, &left, &right));
-        assert!(!unproved.finish_bucket(1, true, &left, &right));
-        assert!(!unproved.proved);
-        assert!(
-            unproved
-                .buckets
-                .iter()
-                .all(|state| *state == BucketProgress::Finished)
-        );
-
-        let mut guardless = JoinProgress::new(1, false);
-        assert!(guardless.start_bucket(0));
-        assert!(!guardless.finish_bucket(0, true, &left, &right));
-        assert!(!guardless.proved);
+        drop(plan);
     }
 
     const GROUP_KEY_HOST_INDEX: usize = 1;
@@ -3214,22 +2428,5 @@ mod tests {
             vec![vec![false]],
             false,
         )));
-    }
-
-    #[test]
-    fn rejects_duplicate_bucket_execution_before_work() {
-        let provider = test_table_provider();
-        let query_ctx = QueryContext::arc();
-        let source = source_fixture(&provider, &query_ctx, false);
-        let context = SessionStateBuilder::new().build().task_ctx();
-        let _first = source.execute(0, Arc::clone(&context)).unwrap();
-        let metric_count = source.metrics().unwrap().iter().count();
-        let error = match source.execute(0, context.clone()) {
-            Ok(_) => panic!("duplicate partition execution must fail"),
-            Err(error) => error,
-        };
-        assert!(error.to_string().contains("duplicate"), "{error}");
-        assert_eq!(source.metrics().unwrap().iter().count(), metric_count);
-        let _second = source.execute(1, context).unwrap();
     }
 }

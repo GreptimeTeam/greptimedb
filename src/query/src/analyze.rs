@@ -43,7 +43,6 @@ use serde_json::{Value, json};
 use sqlparser::ast::AnalyzeFormat;
 
 use crate::dist_plan::MergeScanExec;
-use crate::optimizer::time_range_chunk::chunked_node_metrics;
 
 const STAGE: &str = "stage";
 const NODE: &str = "node";
@@ -118,10 +117,12 @@ pub fn analyze_plan_metrics_to_json_value(
         .unwrap_or_else(|| plan.clone());
 
     let mut stages = Vec::new();
+    let mut collector = MetricCollector::new(verbose);
+    accept(input.as_ref(), &mut collector).unwrap();
     stages.push(json!({
         "stage": 0,
         "node": 0,
-        "plan": JsonMetrics::from_record_batch_metrics(collect_plan_metrics(&input, verbose)),
+        "plan": JsonMetrics::from_record_batch_metrics(collector.record_batch_metrics),
     }));
 
     let _ = input.apply(|plan| {
@@ -289,18 +290,6 @@ impl AnalyzeOutputBuilder {
     }
 }
 
-/// Collects the metrics of `plan` and everything below it.
-///
-/// A time-range chunked join runs the nodes of its join template once per segment, so those nodes
-/// only record the figures of the last segment themselves: the operator that ran them collects the
-/// figures of every segment, and they are reported for the node they belong to.
-fn collect_plan_metrics(plan: &Arc<dyn ExecutionPlan>, verbose: bool) -> RecordBatchMetrics {
-    let mut collector = MetricCollector::with_node_metrics(verbose, Some(chunked_node_metrics));
-    // Safety: metric collector won't return error
-    accept(plan.as_ref(), &mut collector).unwrap();
-    collector.record_batch_metrics
-}
-
 /// Creates the output of AnalyzeExec as a RecordBatch
 fn create_output_batch(
     total_rows: usize,
@@ -312,7 +301,10 @@ fn create_output_batch(
     let mut builder = AnalyzeOutputBuilder::new(schema);
 
     // Treat the current stage as stage 0. Fetch its metrics
-    let stage_0_metrics = collect_plan_metrics(&input, verbose);
+    let mut collector = MetricCollector::new(verbose);
+    // Safety: metric collector won't return error
+    accept(input.as_ref(), &mut collector).unwrap();
+    let stage_0_metrics = collector.record_batch_metrics;
 
     // Append the metrics of the current stage
     builder.append_metric(0, 0, metrics_to_string(stage_0_metrics, format)?);

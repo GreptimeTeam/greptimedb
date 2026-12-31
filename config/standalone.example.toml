@@ -690,6 +690,11 @@ parallelism = 0
 # --- Experimental: time-range join chunk ---
 ## Enable experimental time-range chunking for joins locally on this node.
 ## A per-request query.experimental_time_range_join_chunk option overrides it.
+## Chunked joins disable remote dynamic filter propagation, which may increase the amount of
+## data scanned. Backfills concurrent with execution may be missed in already-scanned windows
+## but visible in later windows. Chunking creates no additional snapshot.
+## Explicit snapshot sequence bounds are inherited by each window per region. If a region's
+## flush advances past its bound, the scan propagates the original stale-snapshot error.
 #+ experimental_time_range_join_chunk = false
 # --- End time-range join chunk ---
 

@@ -12,12 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Runs the join-key bucket wrapper over every key bucket and time segment.
+//! Runs the native join-key bucket union over every key bucket and time window.
 //!
-//! The stage handler evaluates the filters of the plan it receives on a small
-//! `(ts, host, v)` fixture, so each key bucket by six-hour window cell serves one
-//! row: the buckets emit one group each, the joins under them match four rows,
-//! and only a run that reaches the last bucket proves its regions.
+//! Each bucket is a real final aggregation subtree with fresh remote stages,
+//! coalesced into one partition and combined by a native `UnionExec` under a
+//! shared throttle; a partitioned bucket join is itself a native union of
+//! coalesced time windows. The stage handler evaluates the filters of the plan
+//! it receives on a small `(ts, host, v)` fixture, so each key bucket by
+//! six-hour window cell serves one row. Every bucket, time window, join and
+//! remote leaf stays in the plan, so native plan metrics and terminal region
+//! watermarks are read from the real nodes.
 
 use std::collections::HashMap;
 use std::pin::Pin;
@@ -29,10 +33,14 @@ use common_meta::peer::Peer;
 use common_query::request::QueryRequest;
 use common_recordbatch::adapter::{RecordBatchMetrics, RegionWatermarkEntry};
 use common_recordbatch::{OrderOption, RecordBatch, RecordBatchStream, SendableRecordBatchStream};
+use datafusion::execution::TaskContext;
 use datafusion::functions_aggregate::sum::sum_udaf;
 use datafusion::physical_expr::aggregate::{AggregateExprBuilder, AggregateFunctionExpr};
 use datafusion::physical_expr::create_physical_expr;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+use datafusion::physical_plan::execute_stream;
+use datafusion::physical_plan::union::UnionExec;
 use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
 use datatypes::arrow::array::{Array, BooleanArray, Int64Array, TimestampMillisecondArray};
 use datatypes::arrow::compute::filter_record_batch;
@@ -42,8 +50,10 @@ use futures::{Stream, StreamExt};
 use session::ReadPreference;
 
 use super::*;
+use crate::metrics::terminal_recordbatch_metrics_from_plan;
 use crate::optimizer::slice_agg_cache::slicing_range;
 use crate::optimizer::time_range_chunk::TimeRangeJoinChunk;
+use crate::optimizer::time_range_chunk::throttle::ThrottleExec;
 use crate::options::TimeRangeChunkOptions;
 use crate::region_query::{RegionQueryHandler, RegionQueryHandlerRef, RegionQueryTarget};
 
@@ -488,59 +498,123 @@ fn wrap_keys(plan: &Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
     .expect("the cut points bucket the aggregation")
 }
 
-fn template_join(plan: &Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
-    find_join_candidate_with_mode(plan, true)
-        .expect("the fixture plan is readable")
-        .expect("the fixture keeps one inner join")
+/// The complete aggregation subtree of each key bucket, in union order.
+///
+/// The key buckets are a native union under a shared throttle, and every bucket
+/// coalesces its complete aggregation into one partition.
+fn key_bucket_buckets(plan: &Arc<dyn ExecutionPlan>) -> Vec<Arc<dyn ExecutionPlan>> {
+    let mut throttle = None;
+    plan.apply(|node| {
+        if node.is::<ThrottleExec>() {
+            throttle = Some(Arc::clone(node));
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })
+    .expect("the wrapped plan is walkable");
+    let throttle = throttle.expect("the key bucket wrapper is a throttle");
+    let union = throttle
+        .downcast_ref::<ThrottleExec>()
+        .unwrap()
+        .input()
+        .downcast_ref::<UnionExec>()
+        .expect("the key buckets are combined by a native union");
+    union
+        .inputs()
+        .iter()
+        .map(|bucket| {
+            let coalesced = bucket
+                .downcast_ref::<CoalescePartitionsExec>()
+                .expect("each key bucket coalesces into one partition");
+            Arc::clone(coalesced.input())
+        })
+        .collect()
 }
 
-fn template_stages(plan: &Arc<dyn ExecutionPlan>) -> Vec<Arc<dyn ExecutionPlan>> {
-    let (left, right) =
-        join_merge_scans(&template_join(plan)).expect("the join reads two remote stages");
-    vec![left, right]
+/// The coalesced join of every time window inside one key bucket.
+///
+/// A partitioned bucket join is chunked by time into a native union of coalesced
+/// windows; a bucket whose join keeps its whole range has no time window.
+fn time_windows(bucket: &Arc<dyn ExecutionPlan>) -> Vec<Arc<dyn ExecutionPlan>> {
+    let mut windows = Vec::new();
+    for node in plan_nodes(bucket) {
+        let Some(throttle) = node.downcast_ref::<ThrottleExec>() else {
+            continue;
+        };
+        let union = throttle
+            .input()
+            .downcast_ref::<UnionExec>()
+            .expect("the time windows are combined by a native union");
+        for window in union.inputs() {
+            let coalesced = window
+                .downcast_ref::<CoalescePartitionsExec>()
+                .expect("each time window coalesces into one partition");
+            windows.push(Arc::clone(coalesced.input()));
+        }
+    }
+    windows
+}
+
+/// Every real plan node below and including `plan`.
+fn plan_nodes(plan: &Arc<dyn ExecutionPlan>) -> Vec<Arc<dyn ExecutionPlan>> {
+    let mut nodes = Vec::new();
+    let mut stack = vec![Arc::clone(plan)];
+    while let Some(node) = stack.pop() {
+        stack.extend(node.children().into_iter().cloned());
+        nodes.push(node);
+    }
+    nodes
+}
+
+fn merge_scans(plan: &Arc<dyn ExecutionPlan>) -> Vec<Arc<dyn ExecutionPlan>> {
+    plan_nodes(plan)
+        .into_iter()
+        .filter(|node| node.is::<MergeScanExec>())
+        .collect()
+}
+
+fn hash_joins(plan: &Arc<dyn ExecutionPlan>) -> Vec<Arc<dyn ExecutionPlan>> {
+    plan_nodes(plan)
+        .into_iter()
+        .filter(|node| node.is::<HashJoinExec>())
+        .collect()
+}
+
+fn region_watermark() -> RegionWatermarkEntry {
+    RegionWatermarkEntry {
+        region_id: RegionId::new(REGION_ID, 0).as_u64(),
+        watermark: Some(REGION_SEQ),
+    }
 }
 
 fn reported_watermarks(stage: &Arc<dyn ExecutionPlan>) -> Vec<RegionWatermarkEntry> {
     stage
         .downcast_ref::<MergeScanExec>()
-        .expect("a template remote stage")
+        .expect("a real remote stage")
         .sub_stage_metrics()
         .into_iter()
         .flat_map(|metrics| metrics.region_watermarks)
         .collect()
 }
 
-/// The figures the buckets recorded for the nodes of the aggregation they replaced.
-fn key_bucket_figures(plan: &Arc<dyn ExecutionPlan>) -> Vec<CollectedNodeMetrics> {
-    plan.downcast_ref::<key_bucket::KeyBucketSourceExec>()
-        .expect("the key bucket wrapper replaced the final aggregation")
-        .node_metrics()
+/// The merged terminal proof the plan's real remote stages collected.
+fn terminal_watermarks(plan: &Arc<dyn ExecutionPlan>) -> Vec<RegionWatermarkEntry> {
+    terminal_recordbatch_metrics_from_plan(Arc::clone(plan))
+        .map(|metrics| metrics.region_watermarks)
+        .unwrap_or_default()
 }
 
-/// The rows a stage reported itself, which it shares with the segments that ran for it.
-fn stage_rows(stage: &Arc<dyn ExecutionPlan>) -> usize {
-    stage
-        .metrics()
+/// The rows a node reported itself to the native plan metrics.
+fn plan_rows(plan: &Arc<dyn ExecutionPlan>) -> usize {
+    plan.metrics()
         .and_then(|metrics| metrics.output_rows())
         .unwrap_or_default()
 }
 
-/// The rows `node` reported to the plan, as the template node a bucket rebuilt it from.
-fn node_rows(figures: &[CollectedNodeMetrics], node: &Arc<dyn ExecutionPlan>) -> usize {
-    figures
-        .iter()
-        .find(|collected| Arc::ptr_eq(&collected.node, node))
-        .map_or(0, |collected| {
-            collected
-                .metrics
-                .iter()
-                .find(|metric| metric.value().name() == "output_rows")
-                .map_or(0, |metric| metric.value().as_usize())
-        })
-}
-
-async fn collect_rows(plan: Arc<dyn ExecutionPlan>) -> Vec<(i64, i64)> {
-    let context = SessionStateBuilder::new().build().task_ctx();
+async fn collect_rows_with_context(
+    plan: Arc<dyn ExecutionPlan>,
+    context: Arc<TaskContext>,
+) -> Vec<(i64, i64)> {
     let mut stream = execute_stream(plan, context).expect("the wrapper runs");
     let mut rows = Vec::new();
     while let Some(batch) = stream.next().await {
@@ -553,6 +627,11 @@ async fn collect_rows(plan: Arc<dyn ExecutionPlan>) -> Vec<(i64, i64)> {
     }
     rows.sort();
     rows
+}
+
+async fn collect_rows(plan: Arc<dyn ExecutionPlan>) -> Vec<(i64, i64)> {
+    let context = SessionStateBuilder::new().build().task_ctx();
+    collect_rows_with_context(plan, context).await
 }
 
 #[test]
@@ -583,15 +662,45 @@ fn single_collect_left_requires_matching_group_key_and_one_partition() {
         bucket_budget_bytes: None,
     });
     let mut actual_segments = None;
-    assert!(
-        key_bucket::try_wrap(&valid, &chunk_config, |_, shape| {
-            actual_segments = Some(shape.segments);
-            vec![ScalarValue::Int64(Some(HOST_CUT))]
-        })
-        .unwrap()
-        .is_some()
-    );
+    let wrapped = key_bucket::try_wrap(&valid, &chunk_config, |_, shape| {
+        actual_segments = Some(shape.segments);
+        vec![ScalarValue::Int64(Some(HOST_CUT))]
+    })
+    .unwrap()
+    .expect("the single-partition CollectLeft plan buckets");
+    // A CollectLeft join is rebuilt as one-partition partitioned inside each
+    // bucket, but keeps its whole time range.
     assert_eq!(actual_segments, Some(1));
+    let buckets = key_bucket_buckets(&wrapped);
+    assert_eq!(buckets.len(), 2, "one bucket per key side");
+    for bucket in &buckets {
+        assert!(
+            time_windows(bucket).is_empty(),
+            "a converted CollectLeft bucket keeps its whole range"
+        );
+        let joins = hash_joins(bucket);
+        assert_eq!(joins.len(), 1, "one converted join per bucket");
+        let join = joins[0]
+            .downcast_ref::<HashJoinExec>()
+            .expect("the bucket join is a hash join");
+        assert_eq!(*join.partition_mode(), PartitionMode::Partitioned);
+        assert_eq!(join.properties().output_partitioning().partition_count(), 1);
+        assert!(
+            join.projection
+                .as_ref()
+                .unwrap()
+                .iter()
+                .copied()
+                .eq([1, 0, 2, 5])
+        );
+        for child in join.children() {
+            assert!(
+                child.is::<CooperativeExec>(),
+                "a one-partition side needs no added repartition"
+            );
+            assert_eq!(child.output_partitioning().partition_count(), 1);
+        }
+    }
     assert!(try_wrap_join(&valid, &chunk_config).unwrap().is_none());
     let unsupported_flow = single_join_plan(
         &provider,
@@ -694,6 +803,7 @@ async fn single_collect_left_buckets_preserve_results_watermarks_and_metrics() {
     let expected = collect_rows(original).await;
     assert_eq!(expected, vec![(1, 1), (1, 3), (2, 10), (2, 30)]);
 
+    // Resetting the native plan keeps every bucket, join and remote leaf runnable.
     let handler = Arc::new(FixtureRegionQueryHandler::default());
     let plan = single_join_plan(
         &provider,
@@ -705,73 +815,40 @@ async fn single_collect_left_buckets_preserve_results_watermarks_and_metrics() {
         true,
     );
     let wrapped = wrap_keys(&plan);
-    let bucket = Arc::clone(wrapped.children()[0]);
-    let incompatible = single_join_plan(
-        &provider,
-        &handler,
-        &query_ctx,
-        vec![
-            (plain_column("host", 1), plain_column("host", 1)),
-            (plain_column("ts", 0), plain_column("ts", 0)),
-        ],
-        single_group_by(),
-        1,
-        true,
-    );
-    let incompatible_aggregate = Arc::clone(incompatible.children()[0]);
-    assert!(
-        Arc::clone(&bucket)
-            .replace_children(
-                vec![incompatible_aggregate],
-                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
-            )
-            .is_err()
-    );
-    let reset = reset_plan_states(Arc::clone(&bucket)).unwrap();
-    let reset = Arc::clone(&wrapped)
-        .replace_children(
-            vec![reset],
-            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
-        )
-        .unwrap();
-    assert_eq!(collect_rows(reset).await, expected);
-    assert!(
-        template_stages(&wrapped)
-            .iter()
-            .all(|stage| stage_rows(stage) == 0 && reported_watermarks(stage).is_empty())
-    );
-    assert_eq!(collect_rows(Arc::clone(&wrapped)).await, expected);
-    let join = template_join(&wrapped);
-    let join_exec = join.downcast_ref::<HashJoinExec>().unwrap();
-    assert_eq!(*join_exec.partition_mode(), PartitionMode::CollectLeft);
-    assert!(
-        join_exec
-            .projection
-            .as_ref()
-            .unwrap()
-            .iter()
-            .copied()
-            .eq([1, 0, 2, 5])
-    );
-    assert!(
-        join.children()
-            .iter()
-            .all(|child| child.is::<CooperativeExec>())
-    );
-    let figures = key_bucket_figures(&bucket);
-    assert_eq!(node_rows(&figures, &join), 4);
-    for stage in template_stages(&wrapped) {
-        assert_eq!(stage_rows(&stage), 4);
-        let watermarks = reported_watermarks(&stage);
-        assert!(!watermarks.is_empty());
-        assert!(watermarks.iter().all(|entry| *entry
-            == RegionWatermarkEntry {
-                region_id: RegionId::new(REGION_ID, 0).as_u64(),
-                watermark: Some(REGION_SEQ),
-            }));
+    let buckets = key_bucket_buckets(&wrapped);
+    assert_eq!(buckets.len(), 2, "one bucket per key side");
+    for bucket in &buckets {
+        let joins = hash_joins(bucket);
+        assert_eq!(joins.len(), 1, "one converted join per key bucket");
+        let join = joins[0]
+            .downcast_ref::<HashJoinExec>()
+            .expect("the bucket join is a hash join");
+        assert_eq!(*join.partition_mode(), PartitionMode::Partitioned);
+        assert_eq!(join.properties().output_partitioning().partition_count(), 1);
+        assert!(
+            join.projection
+                .as_ref()
+                .unwrap()
+                .iter()
+                .copied()
+                .eq([1, 0, 2, 5])
+        );
+        assert!(
+            join.children()
+                .iter()
+                .all(|child| child.is::<CooperativeExec>())
+        );
     }
+    let reset = reset_plan_states(Arc::clone(&wrapped)).expect("the native bucket plan resets");
+    assert_eq!(reset.schema(), wrapped.schema());
+    assert_eq!(collect_rows(reset).await, expected);
+    assert_eq!(collect_rows(Arc::clone(&wrapped)).await, expected);
     let served = handler.served();
-    assert_eq!(served.len(), 16);
+    assert_eq!(
+        served.len(),
+        16,
+        "two buckets and two stages over two executions, two rows per cell"
+    );
     for stage in ["l", "r"] {
         for host in [1, 2] {
             assert_eq!(
@@ -784,6 +861,8 @@ async fn single_collect_left_buckets_preserve_results_watermarks_and_metrics() {
         }
     }
 
+    // A full drain while the plan is held leaves native metrics and watermarks
+    // on every real leaf and releases every memory reservation.
     let handler = Arc::new(FixtureRegionQueryHandler::default());
     let plan = single_join_plan(
         &provider,
@@ -795,18 +874,108 @@ async fn single_collect_left_buckets_preserve_results_watermarks_and_metrics() {
         true,
     );
     let wrapped = wrap_keys(&plan);
-    let stages = template_stages(&wrapped);
+    let stages = merge_scans(&wrapped);
+    assert_eq!(stages.len(), 4, "two buckets and two remote sides");
+    assert!(
+        stages
+            .iter()
+            .all(|stage| plan_rows(stage) == 0 && reported_watermarks(stage).is_empty())
+    );
     let context = SessionStateBuilder::new().build().task_ctx();
-    let mut stream = execute_stream(wrapped, context).unwrap();
-    while stream.next().await.unwrap().unwrap().num_rows() == 0 {}
-    drop(stream);
-    for stage in stages {
-        assert!(
-            reported_watermarks(&stage)
-                .iter()
-                .all(|entry| entry.watermark.is_none())
+    let rows = collect_rows_with_context(Arc::clone(&wrapped), Arc::clone(&context)).await;
+    assert_eq!(rows, expected);
+    assert_eq!(
+        0,
+        context.memory_pool().reserved(),
+        "a fully drained bucket plan releases its reservations while held"
+    );
+    for stage in &stages {
+        assert_eq!(
+            plan_rows(stage),
+            2,
+            "each bucket stage reads its host's rows"
+        );
+        assert_eq!(reported_watermarks(stage), vec![region_watermark()]);
+    }
+    let joins = hash_joins(&wrapped);
+    assert_eq!(joins.len(), 2, "one converted join per key bucket");
+    for join in &joins {
+        assert_eq!(
+            plan_rows(join),
+            2,
+            "each bucket join matches its host's rows"
         );
     }
+    assert_eq!(terminal_watermarks(&wrapped), vec![region_watermark()]);
+    let served = handler.served();
+    assert_eq!(
+        served.len(),
+        8,
+        "two buckets and two stages, two rows per cell"
+    );
+    for stage in ["l", "r"] {
+        for host in [1, 2] {
+            assert_eq!(
+                served
+                    .iter()
+                    .filter(|(name, window, key)| name == stage && *window == 0 && *key == host)
+                    .count(),
+                2
+            );
+        }
+    }
+
+    // Cancelling may leave the finished bucket's native metrics, but never a
+    // complete terminal proof; an unstarted leaf reports no evidence.
+    let handler = Arc::new(FixtureRegionQueryHandler::default());
+    let plan = single_join_plan(
+        &provider,
+        &handler,
+        &query_ctx,
+        group_key_join_on(),
+        single_group_by(),
+        1,
+        true,
+    );
+    let wrapped = wrap_keys(&plan);
+    let stages = merge_scans(&wrapped);
+    let context = SessionStateBuilder::new().build().task_ctx();
+    let mut stream = execute_stream(Arc::clone(&wrapped), context).expect("the wrapper runs");
+    loop {
+        let batch = stream
+            .next()
+            .await
+            .expect("the first bucket emits its rows")
+            .expect("a bucket batch");
+        if batch.num_rows() > 0 {
+            break;
+        }
+    }
+    drop(stream);
+    assert!(
+        stages.iter().any(|stage| plan_rows(stage) > 0),
+        "the cancelled run finished the first bucket"
+    );
+    let unstarted: Vec<_> = stages
+        .iter()
+        .filter(|stage| plan_rows(stage) == 0)
+        .collect();
+    assert!(
+        !unstarted.is_empty(),
+        "the cancelled run left the later bucket unstarted"
+    );
+    for stage in unstarted {
+        assert!(
+            reported_watermarks(stage).is_empty(),
+            "an unstarted leaf reports no proof"
+        );
+    }
+    let merged = terminal_watermarks(&wrapped);
+    assert!(!merged.is_empty());
+    assert!(
+        merged.iter().all(|entry| entry.watermark.is_none()),
+        "a cancelled run has no complete terminal proof: {merged:?}"
+    );
 }
 
 #[tokio::test]
@@ -843,8 +1012,14 @@ async fn budgeted_key_buckets_preserve_partial_snapshot_sequences_on_every_regio
         let plan = grouped_join_plan(&provider, &handler, &ctx);
         let wrapped = TimeRangeJoinChunk.optimize(plan, &config).unwrap();
         assert!(
-            wrapped.is::<key_bucket::KeyBucketSourceExec>(),
+            wrapped.is::<ThrottleExec>(),
             "the finite budget admits key bucketing"
+        );
+        let buckets = key_bucket_buckets(&wrapped);
+        assert_eq!(buckets.len(), 2, "the budget places one key cut");
+        assert!(
+            buckets.iter().all(|bucket| time_windows(bucket).is_empty()),
+            "join chunking is off, so every bucket runs its whole range"
         );
         assert_eq!(collect_rows(wrapped).await, vec![(1, 4), (2, 40)]);
 
@@ -912,13 +1087,24 @@ async fn key_buckets_run_every_key_and_window_and_prove_regions_only_on_eof() {
     let handler = Arc::new(FixtureRegionQueryHandler::default());
     let plan = grouped_join_plan(&provider, &handler, &query_ctx);
     let wrapped = wrap_keys(&plan);
-    let rows = collect_rows(Arc::clone(&wrapped)).await;
-    // Every figure and watermark below is read from the wrapper's own template, whose leaves
-    // are the stages it drives and not copies of them.
-    let join = template_join(&wrapped);
-    let stages = template_stages(&wrapped);
-    let figures = key_bucket_figures(&wrapped);
+    let buckets = key_bucket_buckets(&wrapped);
+    assert_eq!(buckets.len(), 2, "one bucket per key side");
+    for bucket in &buckets {
+        let windows = time_windows(bucket);
+        assert_eq!(
+            windows.len(),
+            2,
+            "each bucket splits into two six-hour windows"
+        );
+        for window in &windows {
+            let join = window
+                .downcast_ref::<HashJoinExec>()
+                .expect("a time window is a join");
+            assert_eq!(*join.partition_mode(), PartitionMode::Partitioned);
+        }
+    }
 
+    let rows = collect_rows(Arc::clone(&wrapped)).await;
     let mut expected = Vec::new();
     for stage in ["l", "r"] {
         for window in [0, SEGMENT_SPAN_MS] {
@@ -930,69 +1116,81 @@ async fn key_buckets_run_every_key_and_window_and_prove_regions_only_on_eof() {
     assert_eq!(handler.served(), expected);
     assert_eq!(rows, vec![(1, 4), (2, 40)], "one group per key bucket");
 
-    // One row per key bucket and window runs the join and reaches every node under it.
-    assert_eq!(node_rows(&figures, &join), 4, "one match per cell");
-    for input in join.children() {
-        assert_eq!(
-            node_rows(&figures, input),
-            4,
-            "each stage row is repartitioned"
-        );
+    // Every key bucket by time-window cell rebuilds a real join and two real
+    // remote leaves, and each reports its own native figures and proof.
+    let joins = hash_joins(&wrapped);
+    assert_eq!(joins.len(), 4, "two key buckets by two time windows");
+    for join in &joins {
+        let join_exec = join
+            .downcast_ref::<HashJoinExec>()
+            .expect("a cell runs a hash join");
+        assert_eq!(*join_exec.partition_mode(), PartitionMode::Partitioned);
+        assert_eq!(plan_rows(join), 1, "one match per cell");
     }
+    let stages = merge_scans(&wrapped);
+    assert_eq!(stages.len(), 8, "two key buckets, time windows and sides");
     for stage in &stages {
-        assert_eq!(stage_rows(stage), 4, "a stage reads one row per cell");
-        let reported = reported_watermarks(stage);
-        assert!(!reported.is_empty(), "the run reached the last bucket");
+        assert_eq!(plan_rows(stage), 1, "a stage reads one row per cell");
+        assert_eq!(reported_watermarks(stage), vec![region_watermark()]);
+    }
+    assert_eq!(terminal_watermarks(&wrapped), vec![region_watermark()]);
+    for bucket in &buckets {
+        let aggregate = bucket
+            .downcast_ref::<AggregateExec>()
+            .expect("each bucket runs the complete final aggregation");
+        assert_eq!(*aggregate.mode(), AggregateMode::FinalPartitioned);
+        let aggregate_input = Arc::clone(aggregate.input());
         assert!(
-            reported.iter().all(|entry| *entry
-                == RegionWatermarkEntry {
-                    region_id: RegionId::new(REGION_ID, 0).as_u64(),
-                    watermark: Some(REGION_SEQ),
-                }),
-            "{reported:?}"
+            aggregate_input.is::<RepartitionExec>(),
+            "the aggregation input is the repartition of its groups"
+        );
+        assert!(
+            plan_rows(&aggregate_input) > 0,
+            "the aggregation input is not empty"
         );
     }
-    let final_aggregate = wrapped
-        .children()
-        .into_iter()
-        .next()
-        .expect("the wrapper drives the final aggregation");
-    let aggregate_input = final_aggregate
-        .children()
-        .into_iter()
-        .next()
-        .expect("the final aggregation reads its repartition");
-    assert!(
-        aggregate_input.is::<RepartitionExec>(),
-        "the aggregation input is the repartition of its groups"
-    );
-    assert!(
-        node_rows(&figures, aggregate_input) > 0,
-        "the aggregation input is not empty"
-    );
 
+    // A cancelled run finishes at most its first bucket, leaves later leaves
+    // untouched, and cannot publish a complete terminal proof.
     let handler = Arc::new(FixtureRegionQueryHandler::default());
     let plan = grouped_join_plan(&provider, &handler, &query_ctx);
     let wrapped = wrap_keys(&plan);
-    let stages = template_stages(&wrapped);
+    let stages = merge_scans(&wrapped);
     let context = SessionStateBuilder::new().build().task_ctx();
-    let mut stream = execute_stream(wrapped, context).expect("the wrapper runs, once");
-    let mut first_bucket_rows = 0;
-    while first_bucket_rows == 0 {
-        first_bucket_rows = stream
+    let mut stream = execute_stream(Arc::clone(&wrapped), context).expect("the wrapper runs");
+    loop {
+        let batch = stream
             .next()
             .await
             .expect("the first bucket emits its group")
-            .expect("a bucket batch")
-            .num_rows();
+            .expect("a bucket batch");
+        if batch.num_rows() > 0 {
+            break;
+        }
     }
     drop(stream);
-    for stage in &stages {
+    assert!(
+        stages.iter().any(|stage| plan_rows(stage) > 0),
+        "the cancelled run finished the first bucket"
+    );
+    let unstarted: Vec<_> = stages
+        .iter()
+        .filter(|stage| plan_rows(stage) == 0)
+        .collect();
+    assert!(
+        !unstarted.is_empty(),
+        "the cancelled run left later buckets unstarted"
+    );
+    for stage in unstarted {
         assert!(
-            reported_watermarks(stage)
-                .iter()
-                .all(|entry| entry.watermark.is_none()),
-            "a bucket that never finished reports no watermark"
+            reported_watermarks(stage).is_empty(),
+            "an unstarted leaf reports no proof"
         );
     }
+    let merged = terminal_watermarks(&wrapped);
+    assert!(!merged.is_empty());
+    assert!(
+        merged.iter().all(|entry| entry.watermark.is_none()),
+        "a cancelled run has no complete terminal proof: {merged:?}"
+    );
 }
