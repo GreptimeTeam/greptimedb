@@ -29,7 +29,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, RwLock};
 
 pub trait Tokenizer: Send + Sync {
-    /// Returns the terms of `text` in text order.
+    /// Returns the terms of `text` in text order. Must return none for an
+    /// empty `text`: the index stores NULL as an empty string, and NULL
+    /// matches no phrase.
     fn tokens<'a>(&self, text: &'a str) -> Vec<Cow<'a, str>>;
 }
 
@@ -46,12 +48,14 @@ static REGISTRY: LazyLock<RwLock<Registry>> = LazyLock::new(Default::default);
 
 /// Registers `tokenizer` under `name`, which must be non-empty lowercase ASCII
 /// letters, digits and `_`, as it is part of index blob keys. Returns false,
-/// leaving the registry unchanged, if the name is invalid or taken.
+/// leaving the registry unchanged, if the name is invalid or taken, or the
+/// tokenizer has terms for an empty string.
 pub fn register_tokenizer(name: &str, tokenizer: TokenizerRef) -> bool {
     let valid = !name.is_empty()
         && name
             .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        && tokenizer.tokens("").is_empty();
     let mut registry = REGISTRY.write().unwrap();
     if !valid || registry.tokenizers.contains_key(name) {
         return false;
@@ -117,6 +121,15 @@ mod tests {
     use super::testing::LowercaseAlnum;
     use super::*;
 
+    /// Maps every text, the empty one included, to one term.
+    struct EmptyTerm;
+
+    impl Tokenizer for EmptyTerm {
+        fn tokens<'a>(&self, _: &'a str) -> Vec<Cow<'a, str>> {
+            vec![Cow::Borrowed("empty")]
+        }
+    }
+
     #[test]
     fn test_registry_rejects_names_unfit_for_blob_keys() {
         for name in ["", "Std", "std-v1", "std v1", "std.v1"] {
@@ -132,6 +145,10 @@ mod tests {
         assert!(!register_tokenizer(
             "registry_test_v1",
             Arc::new(LowercaseAlnum)
+        ));
+        assert!(!register_tokenizer(
+            "registry_test_empty",
+            Arc::new(EmptyTerm)
         ));
 
         assert!(!register_phrase_function(

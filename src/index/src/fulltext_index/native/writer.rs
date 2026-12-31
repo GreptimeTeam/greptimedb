@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 
@@ -176,12 +175,13 @@ impl Separators {
 
     /// Returns the separator id of the text after `tokens[i]`, where tokens
     /// are slices of `text` in text order.
-    fn after(&mut self, text: &str, tokens: &[&str], i: usize) -> u32 {
-        let Some(next) = tokens.get(i + 1) else {
+    fn after<T: AsRef<str>>(&mut self, text: &str, tokens: &[T], i: usize) -> u32 {
+        let Some(next) = tokens.get(i + 1).map(AsRef::as_ref) else {
             return SEPARATOR_UNKNOWN;
         };
+        let token = tokens[i].as_ref();
         let offset = |token: &str| token.as_ptr() as usize - text.as_ptr() as usize;
-        let end = offset(tokens[i]) + tokens[i].len();
+        let end = offset(token) + token.len();
         let start = offset(next);
         if start < end {
             SEPARATOR_OVERLAP
@@ -247,24 +247,28 @@ impl NativeIndexWriter {
     /// Returns an error if the distinct terms of this row alone exceed the
     /// budget; the writer must then be discarded, since the row is not indexed.
     pub fn push(&mut self, text: &str) -> Result<()> {
+        if let Some(tokens) = self.tokenizer.as_ref().map(|t| t.tokens(text)) {
+            // The phrases of a tokenizer don't read separators.
+            return self.push_tokens(text, tokens, false);
+        }
         let lowered;
-        // `raw` are slices of `text` in text order, for the separators, which
-        // the phrases of a tokenizer don't read.
-        let (text, raw, mut tokens): (&str, Option<Vec<&str>>, Vec<Cow<'_, str>>) =
-            if let Some(tokenizer) = &self.tokenizer {
-                (text, None, tokenizer.tokens(text))
-            } else {
-                let text = if self.case_sensitive {
-                    text
-                } else {
-                    self.irregular |= has_irregular_lowercase(text);
-                    lowered = text.to_lowercase();
-                    &lowered
-                };
-                let raw = tokenize(text);
-                let tokens = raw.iter().map(|t| Cow::Borrowed(*t)).collect();
-                (text, Some(raw), tokens)
-            };
+        let text = if self.case_sensitive {
+            text
+        } else {
+            self.irregular |= has_irregular_lowercase(text);
+            lowered = text.to_lowercase();
+            &lowered
+        };
+        self.push_tokens(text, tokenize(text), true)
+    }
+
+    /// With `record_separators`, `tokens` are slices of `text` in text order.
+    fn push_tokens<T: AsRef<str> + Ord>(
+        &mut self,
+        text: &str,
+        mut tokens: Vec<T>,
+        record_separators: bool,
+    ) -> Result<()> {
         let positioned = matches!(self.terms, Terms::Positioned(..));
         // Positions keep unindexed tokens so the ordinals of the others still
         // count every token of the row.
@@ -277,11 +281,11 @@ impl NativeIndexWriter {
             } else {
                 0
             };
-        let reserve = |tokens: &[Cow<'_, str>]| {
+        let reserve = |tokens: &[T]| {
             tokens
                 .iter()
                 .filter(|t| is_indexed_term(t.as_ref()))
-                .map(|t| t.len() + per_token)
+                .map(|t| t.as_ref().len() + per_token)
                 .sum::<usize>()
         };
         let reserved = reserve(&tokens);
@@ -303,7 +307,7 @@ impl NativeIndexWriter {
                 order.dedup_by_key(|i| &tokens[*i as usize]);
                 order
                     .iter()
-                    .map(|&i| tokens[i as usize].len() + per_token)
+                    .map(|&i| tokens[i as usize].as_ref().len() + per_token)
                     .sum::<usize>()
                     + (occurrences - order.len()) * POSITION_RESERVE_BYTES
             } else {
@@ -359,9 +363,10 @@ impl NativeIndexWriter {
                             })
                         }
                     };
-                    let separator = match &raw {
-                        Some(raw) => separators.after(text, raw, i),
-                        None => SEPARATOR_UNKNOWN,
+                    let separator = if record_separators {
+                        separators.after(text, &tokens, i)
+                    } else {
+                        SEPARATOR_UNKNOWN
                     };
                     self.charged += posting.positions.push(row, i as u32, separator);
                 }

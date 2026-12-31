@@ -140,6 +140,22 @@ impl PairBounds {
 }
 
 /// A phrase split into the words and separators the index records.
+/// Returns the words without repeats, and the index into them of each word.
+fn distinct_slots<'p>(words: &[&'p str]) -> (Vec<&'p str>, Vec<usize>) {
+    let mut distinct = Vec::with_capacity(words.len());
+    let mut slot_of = HashMap::with_capacity(words.len());
+    let slots = words
+        .iter()
+        .map(|&word| {
+            *slot_of.entry(word).or_insert_with(|| {
+                distinct.push(word);
+                distinct.len() - 1
+            })
+        })
+        .collect();
+    (distinct, slots)
+}
+
 struct Phrase<'p> {
     words: Vec<&'p str>,
     /// The text between each two adjacent words, empty between the
@@ -203,17 +219,7 @@ impl<'p> Phrase<'p> {
                 None => separators = None,
             }
         }
-        let mut distinct = Vec::with_capacity(words.len());
-        let mut slot_of = HashMap::with_capacity(words.len());
-        let slots = words
-            .iter()
-            .map(|&word| {
-                *slot_of.entry(word).or_insert_with(|| {
-                    distinct.push(word);
-                    distinct.len() - 1
-                })
-            })
-            .collect();
+        let (distinct, slots) = distinct_slots(&words);
         Ok(Parsed::Phrase(Phrase {
             words,
             gaps,
@@ -432,8 +438,8 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
 
     /// Returns the rows whose terms hold `tokens` at consecutive ordinals, for
     /// a blob written with a registered tokenizer, which records positions and
-    /// no pairs. Returns `None` if a token isn't found by lookups, so its rows may
-    /// be missing. When checking the positions would take more than scanning
+    /// no pairs. Returns `None` if a token is one that lookups skip, such as
+    /// a term too long to index or one with NUL, so its rows may be missing. When checking the positions would take more than scanning
     /// the candidate rows, returns the rows that hold every token instead.
     pub async fn token_phrase(&self, tokens: &[&str]) -> Result<Option<PhraseRows>> {
         // `find` reads no term with NUL, which pair keys hold.
@@ -451,17 +457,7 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
         let Some(index) = &self.positions else {
             return Ok(None);
         };
-        let mut distinct: Vec<&str> = Vec::new();
-        let slots = tokens
-            .iter()
-            .map(|token| match distinct.iter().position(|d| d == token) {
-                Some(slot) => slot,
-                None => {
-                    distinct.push(token);
-                    distinct.len() - 1
-                }
-            })
-            .collect();
+        let (distinct, slots) = distinct_slots(tokens);
         let phrase = Phrase {
             words: tokens.to_vec(),
             gaps: Vec::new(),
