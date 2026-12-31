@@ -388,30 +388,39 @@ async fn test_frontend_flight_scan_sequence_binding() {
     );
     let source = SEQUENCE_BINDING_TABLE;
     db.sql(&format!(
-        "CREATE TABLE {source} (ts TIMESTAMP(3) TIME INDEX, n BIGINT NOT NULL)
+        "CREATE TABLE {source} (ts TIMESTAMP(3) TIME INDEX, n BIGINT NOT NULL, PRIMARY KEY(n))
+        PARTITION ON COLUMNS (n) (n < 100, n >= 100)
         ENGINE=mito WITH (append_mode = 'true', preserve_row_sequence = 'true')"
     ))
     .await
     .unwrap();
     let leaders = region_leaders(&frontend, source).await;
-    assert_eq!(leaders.len(), 1);
-    let (region, (node, _)) = leaders.into_iter().next().unwrap();
+    assert_eq!(leaders.len(), 2);
     db.sql(&format!(
-        "INSERT INTO {source} VALUES (1000, 0), (2000, 1), (3000, 2)"
+        "INSERT INTO {source} VALUES (1000, 0), (2000, 1), (3000, 2), (8000, 100)"
     ))
     .await
     .unwrap();
     db.sql(&format!("ADMIN FLUSH_TABLE('{source}')"))
         .await
         .unwrap();
-    assert_eq!(region_sequences(&cluster, region).await, (3, 3));
-    // Leave one committed row beyond the requested snapshot.
+    // Identify partitions by their different persisted prefixes, not allocation order.
+    let mut regions = cluster.list_all_regions().await;
+    let mut by_prefix = BTreeMap::new();
+    for &id in leaders.keys() {
+        let region = regions.remove(&RegionId::from_u64(id)).unwrap();
+        assert_eq!(region.find_committed_sequence(), region.flushed_sequence());
+        by_prefix.insert(region.flushed_sequence(), id);
+    }
+    let (a, b) = (by_prefix[&3], by_prefix[&1]);
+    let (node_a, node_b) = (leaders[&a].0, leaders[&b].0);
+    assert_ne!(node_a, node_b);
+    // Leave a committed row beyond each requested snapshot.
     db.sql(&format!(
-        "INSERT INTO {source} VALUES (4000, 3), (5000, 4), (6000, 5), (7000, 6)"
-    ))
-    .await
-    .unwrap();
-    assert_eq!(region_sequences(&cluster, region).await, (7, 3));
+        "INSERT INTO {source} VALUES (4000, 3), (5000, 4), (6000, 5), (7000, 6), (9000, 101), (10000, 102)"
+    )).await.unwrap();
+    assert_eq!(region_sequences(&cluster, a).await, (7, 3));
+    assert_eq!(region_sequences(&cluster, b).await, (3, 1));
 
     let ctx = query_ctx();
     let union = plan_sql(&frontend, &format!(
@@ -420,21 +429,27 @@ async fn test_frontend_flight_scan_sequence_binding() {
     let (_, union) = extract_and_rewrite_full_table_names(union, ctx).unwrap();
     let (plan, layout) = identify_sequence_scans(union).unwrap();
     assert_eq!(layout.len(), 2);
-    let bounds = |seq| RegionSeqs::from([(region, seq)]);
-    let mut prefix = ScanSequenceParams::new(layout[0].scan_id(), bounds(0));
-    prefix.upper_seqs = Some(bounds(3));
-    let delta = ScanSequenceParams::new(layout[1].scan_id(), bounds(3));
+    let bounds = |left, right| RegionSeqs::from([(a, left), (b, right)]);
+    let mut prefix = ScanSequenceParams::new(layout[0].scan_id(), bounds(0, 0));
+    prefix.upper_seqs = Some(bounds(3, 1));
+    let delta = ScanSequenceParams::new(layout[1].scan_id(), bounds(3, 1));
     let plan = encode(&bind_sequence_scans(plan, vec![prefix, delta]).unwrap());
     let expected = BTreeMap::from([
-        (layout[0].scan_id(), BTreeMap::from([(region, Some(3))])),
-        (layout[1].scan_id(), BTreeMap::from([(region, Some(6))])),
+        (
+            layout[0].scan_id(),
+            BTreeMap::from([(a, Some(3)), (b, Some(1))]),
+        ),
+        (
+            layout[1].scan_id(),
+            BTreeMap::from([(a, Some(6)), (b, Some(2))]),
+        ),
     ]);
     let request = || {
         db.flight_request()
             .with_flow_extensions(&[("flow.return_region_seq", "true")])
-            .with_snapshot_seqs(&HashMap::from([(region, 6)]))
+            .with_snapshot_seqs(&HashMap::from([(a, 6), (b, 2)]))
     };
-    let baseline = rpc_requests(&cluster, node);
+    let baseline = [node_a, node_b].map(|node| (node, rpc_requests(&cluster, node)));
     let result = request()
         .query_with_terminal_metrics(ApiQueryRequest {
             query: Some(Query::LogicalPlan(plan.clone())),
@@ -469,10 +484,14 @@ async fn test_frontend_flight_scan_sequence_binding() {
             (3000, 2, 0),
             (4000, 3, 1),
             (5000, 4, 1),
-            (6000, 5, 1)
+            (6000, 5, 1),
+            (8000, 100, 0),
+            (9000, 101, 1)
         ]
     );
-    assert_eq!(rpc_requests(&cluster, node), baseline + 2);
+    for (node, before) in baseline {
+        assert_eq!(rpc_requests(&cluster, node), before + 2);
+    }
     assert_eq!(
         terminal.scan_region_watermark_map().as_ref(),
         Some(&expected)
@@ -500,7 +519,7 @@ async fn test_frontend_flight_scan_sequence_binding() {
         })
         .await
         .unwrap();
-    assert!(matches!(inserted.output.data, OutputData::AffectedRows(6)));
+    assert!(matches!(inserted.output.data, OutputData::AffectedRows(8)));
     inserted.metrics.wait_ready().await;
     assert_eq!(inserted.metrics.scan_region_watermark_map(), Some(expected));
     let sink = output_batches(
