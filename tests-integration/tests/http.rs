@@ -6511,6 +6511,16 @@ pub async fn test_remote_write_v2_histogram_native_partitions(store_type: Storag
     )
     .await;
     let client = prom_client(&instance).await;
+    // The producer runs on the scan's partitions. A single-point instant selects only the last row
+    // per series, which the flat series distributor coalesces into one batch and one partition; the
+    // Narthex series scan splits the eight series across the four partitions itself.
+    tests_integration::test_util::execute_sql(
+        instance.fe_instance(),
+        "CREATE TABLE greptime_physical_table (greptime_timestamp TIMESTAMP(3) NOT NULL, \
+         greptime_value DOUBLE NULL, TIME INDEX (greptime_timestamp)) ENGINE = metric \
+         WITH ('physical_metric_table' = 'true', 'sst_format' = 'narthex')",
+    )
+    .await;
     for index in 0..8 {
         let job = format!("job{index}");
         let host = format!("host{index}");
@@ -6585,21 +6595,18 @@ pub async fn test_remote_write_v2_histogram_native_partitions(store_type: Storag
         };
         *by_partition.entry(partition).or_insert(0usize) += count.value();
     }
-    // A partition-local tree publishes on the owners the canonical router hashed the series onto,
-    // so which partition reports a given histogram - and how many partitions report at all - is the
-    // router's hash of the series it was delivered, not a property of the statement. The total is:
-    // every series answers once at the single instant this query evaluates at, so the partitions
-    // together report exactly as many values as the result holds.
+    // The prepared series scan hands each series to one scan partition, so the producer answers a
+    // series on the owner that read it. Every series answers once at the single instant this query
+    // evaluates at, so the partitions together report exactly as many values as the result holds.
     assert_eq!(
         results.len(),
         partitions.values().sum::<usize>(),
         "the native partitions reported a different number of values than the result holds: \
          {partitions:?}"
     );
-    // Routing hashes each series' label set, so eight series over four owners can legitimately leave
-    // one of them empty. What the topology has to guarantee is that the series are spread over more
-    // than one owner - otherwise the merge this test exists for is never exercised - and that the
-    // routing loses none of them.
+    // What the topology has to guarantee is that the series are spread over more than one owner -
+    // otherwise the merge this test exists for is never exercised - and that the partitioning loses
+    // none of them.
     let non_empty = partitions.values().filter(|count| **count > 0).count();
     assert!(
         non_empty >= 2,
