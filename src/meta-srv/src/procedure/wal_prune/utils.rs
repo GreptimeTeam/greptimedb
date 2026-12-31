@@ -82,17 +82,20 @@ pub(crate) async fn find_pruneable_entry_id_for_topic(
     let mut missing_region_ids = missing_region_ids(&region_ids, &prunable_entry_ids_map);
     if !missing_region_ids.is_empty() {
         // A key no table can use again never gets heartbeats and would block pruning of the
-        // topic forever.
-        let orphans = table_metadata_manager
+        // topic forever. The cleanup is retried on the next tick if it fails.
+        match table_metadata_manager
             .delete_orphan_topic_regions(topic, &missing_region_ids)
             .await
-            .context(TableMetadataManagerSnafu)?;
-        if !orphans.is_empty() {
-            info!(
-                "Deleted orphan topic-region keys, topic: {}, regions: {:?}",
-                topic, orphans
-            );
-            missing_region_ids.retain(|region_id| !orphans.contains(region_id));
+        {
+            Ok(orphans) if !orphans.is_empty() => {
+                info!(
+                    "Deleted orphan topic-region keys, topic: {}, regions: {:?}",
+                    topic, orphans
+                );
+                missing_region_ids.retain(|region_id| !orphans.contains(region_id));
+            }
+            Ok(_) => {}
+            Err(e) => warn!(e; "Failed to delete orphan topic-region keys, topic: {}", topic),
         }
     }
     if !missing_region_ids.is_empty() {
