@@ -350,7 +350,7 @@ async fn test_edit_region_fill_cache(
         .create_engine_with(
             MitoConfig {
                 // Write cache must be enabled to download the ingested SST file.
-                enable_write_cache: true,
+                enable_write_cache: Some(true),
                 default_flat_format: flat_format,
                 ..Default::default()
             },
@@ -492,7 +492,7 @@ async fn test_edit_region_preloads_ingested_file_only_when_enabled() {
         let engine = env
             .create_engine_with(
                 MitoConfig {
-                    enable_write_cache: true,
+                    enable_write_cache: Some(true),
                     // A zero concurrency disables edit preloads.
                     ingested_file_preload_concurrency: concurrency,
                     schedule_compaction_after_edit: false,
@@ -751,7 +751,7 @@ async fn narthex_import_preloads_all_parts_from_the_physical_owner() {
     let engine = env
         .create_engine_with(
             MitoConfig {
-                enable_write_cache: true,
+                enable_write_cache: Some(true),
                 schedule_compaction_after_edit: false,
                 ..Default::default()
             },
@@ -2917,7 +2917,7 @@ async fn test_reject_narthex_artifacts_in_parquet_region() {
     let engine = env
         .create_engine(MitoConfig {
             schedule_compaction_after_edit: false,
-            enable_write_cache: true,
+            enable_write_cache: Some(true),
             ..Default::default()
         })
         .await;

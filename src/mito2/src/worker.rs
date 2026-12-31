@@ -768,7 +768,7 @@ pub async fn write_cache_from_config(
     intermediate_manager: IntermediateManager,
     upload_store_wrapper: Option<WriteCacheUploadStoreWrapperRef>,
 ) -> Result<Option<WriteCacheRef>> {
-    if !config.enable_write_cache {
+    if !config.enable_write_cache.unwrap_or(false) {
         return Ok(None);
     }
 

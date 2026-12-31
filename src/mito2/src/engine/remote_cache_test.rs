@@ -90,7 +90,7 @@ async fn test_remote_cache_parquet_flush(
     let engine = env
         .create_engine_with_plugins(
             MitoConfig {
-                enable_write_cache: staged,
+                enable_write_cache: Some(staged),
                 page_cache_size: ReadableSize(0),
                 sst_meta_cache_size: if cache_metadata {
                     ReadableSize::mb(8)
@@ -233,7 +233,7 @@ async fn test_scan_reads_and_falls_back_through_the_shared_cache() {
             MitoConfig {
                 // The local caches answer first when enabled; this test observes
                 // the shared cache behind them.
-                enable_write_cache: false,
+                enable_write_cache: Some(false),
                 page_cache_size: common_base::readable_size::ReadableSize(0),
                 ..Default::default()
             },
