@@ -191,6 +191,10 @@ fn query_stat_counters(plan: &Arc<dyn ExecutionPlan>) -> Option<RegionQueryStatC
 /// regions, which its physical plan hides. A [`MergeScanLogicalPlan`] keeps that input out of
 /// [`LogicalPlan::inputs`] so that the optimizer does not descend into it, so it is followed here
 /// explicitly.
+///
+/// The walk is applied to the plan the query is created from: the retry of the broadcast fallback
+/// replays that plan, and its admission is decided once, where the rewrite runs (see
+/// [`DatafusionQueryEngine::maybe_materialize_broadcast`], the only caller).
 fn calls_async_udf(plan: &LogicalPlan) -> datafusion_common::Result<bool> {
     #[cfg(test)]
     ASYNC_UDF_WALKS.with(|walks| walks.set(walks.get() + 1));
@@ -263,6 +267,12 @@ impl DatafusionQueryEngine {
     /// template and the materialized payload are as narrow as the plan itself. `stats` are the
     /// statistics of [`Self::dist_join_stats`]; without them no join can be priced.
     ///
+    /// `query_plan` is the plan the query is created from, which is also the plan a failed
+    /// broadcast replays. The retry is decided on it rather than on `optimized_plan`: the
+    /// optimizer prunes the column an async UDF computes when the query does not read it, so the
+    /// optimized plan alone would admit a retry of a query whose async UDF is still in the plan
+    /// the retry runs.
+    ///
     /// Takes the optimized plan by value: most queries have no join to broadcast, and such a
     /// query gets its own plan back instead of a copy of the whole tree.
     ///
@@ -280,6 +290,7 @@ impl DatafusionQueryEngine {
     async fn maybe_materialize_broadcast(
         &self,
         optimized_plan: LogicalPlan,
+        query_plan: &LogicalPlan,
         ctx: &QueryEngineContext,
         stats: Option<&DistJoinStats>,
     ) -> Result<LogicalPlan> {
@@ -288,7 +299,7 @@ impl DatafusionQueryEngine {
             side_base_table_id,
         };
         use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRewriter};
-        use datafusion_expr::{Join, JoinType, LogicalPlan as DfLogicalPlan};
+        use datafusion_expr::{Expr, Join, JoinType, LogicalPlan as DfLogicalPlan};
 
         // The query level fallback of a failed broadcast materialization replans with the switch
         // set, so its second plan is the frontend join instead of the same broadcast.
@@ -349,8 +360,7 @@ impl DatafusionQueryEngine {
             })
         }
 
-        // A narrowed output can be small even when its table owns a large SST. Ignore the
-        // IS NOT NULL guards inserted by FilterNullJoinKeys: they occur on both inputs.
+        // A narrowed output can be small even when its table owns a large SST.
         #[derive(Clone, Copy, PartialOrd, PartialEq)]
         enum BuildPreference {
             None,
@@ -359,14 +369,28 @@ impl DatafusionQueryEngine {
             FavoredByStats,
         }
 
-        fn reduction(fragment: &LogicalPlan) -> BuildPreference {
-            use datafusion_expr::Expr;
+        // Ignore only FilterNullJoinKeys guards. IS NOT NULL on a non-key can be selective.
+        fn reduction<'a>(
+            fragment: &LogicalPlan,
+            keys: impl Iterator<Item = &'a Expr>,
+        ) -> BuildPreference {
             use datafusion_expr::utils::split_conjunction;
 
+            let keys = keys
+                .filter_map(|key| match key {
+                    Expr::Column(column) => Some(column.name.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
             let filtered = |expr: &Expr| {
-                split_conjunction(expr)
-                    .into_iter()
-                    .any(|e| !matches!(e, Expr::IsNotNull(_)))
+                split_conjunction(expr).into_iter().any(|e| {
+                    if let Expr::IsNotNull(inner) = e
+                        && let Expr::Column(column) = inner.as_ref()
+                    {
+                        return !keys.contains(&column.name.as_str());
+                    }
+                    true
+                })
             };
             let mut plan = fragment;
             loop {
@@ -633,8 +657,8 @@ impl DatafusionQueryEngine {
         };
         let mut candidates = Vec::new();
         find_materializable_joins(&optimized_plan, &mut candidates);
-        // An async UDF can have side effects, so the query cannot retry a failed build.
-        if candidates.is_empty() || calls_async_udf(&optimized_plan)? {
+        // Check the replay input even if projection pruning removed an unused async UDF.
+        if candidates.is_empty() || calls_async_udf(query_plan)? {
             return Ok(optimized_plan);
         }
 
@@ -659,14 +683,20 @@ impl DatafusionQueryEngine {
             };
             // Prefer the cost model's choice. When neither disk estimate wins, try a
             // filtered build before a projection-only one. Never probe both inputs.
-            let preference = |probe, build, side: &JoinSide| {
+            let preference = |probe, build, side: &JoinSide, right: bool| {
                 if stats.favors_right_build(probe, build) {
                     BuildPreference::FavoredByStats
                 } else if probe != build
                     && stats.probe_stats(probe).is_some()
                     && stats.build_stats(build).is_some()
                 {
-                    reduction(&side.fragment)
+                    reduction(
+                        &side.fragment,
+                        original_join
+                            .on
+                            .iter()
+                            .map(|(l, r)| if right { r } else { l }),
+                    )
                 } else {
                     BuildPreference::None
                 }
@@ -675,12 +705,12 @@ impl DatafusionQueryEngine {
             let right_build = if original_join.join_type == JoinType::Right {
                 BuildPreference::None
             } else {
-                preference(left_table, right_table, &right)
+                preference(left_table, right_table, &right, true)
             };
             let left_build = if original_join.join_type == JoinType::Left {
                 BuildPreference::None
             } else {
-                preference(right_table, left_table, &left)
+                preference(right_table, left_table, &left, false)
             };
             if right_build == left_build {
                 continue;
@@ -1017,14 +1047,10 @@ impl DatafusionQueryEngine {
 
         let physical_plan = self.plan_query(&mut ctx, &plan).await?;
         let stream = self.execute_stream(&ctx, &physical_plan)?;
-        // The conditions of the fallback are read from cheap to expensive: the session opt-in, then
-        // whether the plan has a stage that can fail on the materialization, and only then the
-        // walk of the logical plan, which copies its expression trees. A plan without a broadcast
-        // stage - a log query chains thousands of filters into one predicate - is never walked.
+        // The rewrite already checked replay eligibility against this query plan.
         let stream: SendableRecordBatchStream =
             if query_ctx.configuration_parameter().experimental_dist_join()
                 && MaterializeExec::is_in_plan(&physical_plan)
-                && !calls_async_udf(&plan)?
             {
                 Box::pin(BroadcastFallbackStream::new(
                     stream,
@@ -1323,6 +1349,7 @@ impl DatafusionQueryEngine {
         let physical_plan = self
             .plan_optimized_with_broadcast(
                 optimized_plan,
+                logical_plan,
                 ctx,
                 state,
                 dist_join_stats,
@@ -1338,6 +1365,7 @@ impl DatafusionQueryEngine {
     async fn plan_optimized_with_broadcast(
         &self,
         optimized_plan: LogicalPlan,
+        query_plan: &LogicalPlan,
         ctx: &QueryEngineContext,
         state: &SessionState,
         dist_join_stats: Option<DistJoinStats>,
@@ -1348,7 +1376,7 @@ impl DatafusionQueryEngine {
             .filter(|stats| !stats.selected_probes.is_empty())
             .map(|_| optimized_plan.clone());
         let optimized_plan = self
-            .maybe_materialize_broadcast(optimized_plan, ctx, dist_join_stats.as_ref())
+            .maybe_materialize_broadcast(optimized_plan, query_plan, ctx, dist_join_stats.as_ref())
             .await?;
 
         expr_depth::validate_plan(&optimized_plan)?;
@@ -4284,6 +4312,7 @@ mod tests {
         let physical = df
             .plan_optimized_with_broadcast(
                 optimized.clone(),
+                &optimized,
                 &ctx,
                 &state,
                 Some(priced.clone()),
@@ -4329,6 +4358,7 @@ mod tests {
         let physical = df
             .plan_optimized_with_broadcast(
                 optimized.clone(),
+                &optimized,
                 &ctx,
                 &state,
                 Some(priced.clone()),
@@ -4371,7 +4401,8 @@ mod tests {
         let mut after_optimize = None;
         let physical = df
             .plan_optimized_with_broadcast(
-                optimized,
+                optimized.clone(),
+                &optimized,
                 &ctx,
                 &state,
                 Some(priced),
@@ -4500,7 +4531,8 @@ mod tests {
         let mut after_optimize = None;
         let physical = df
             .plan_optimized_with_broadcast(
-                optimized,
+                optimized.clone(),
+                &optimized,
                 &ctx,
                 &state,
                 Some(priced),
@@ -5395,7 +5427,7 @@ mod tests {
             .optimize(analyzed, state, |_, _| {})
             .unwrap();
         engine
-            .maybe_materialize_broadcast(optimized, ctx, stats.as_ref())
+            .maybe_materialize_broadcast(optimized, plan, ctx, stats.as_ref())
             .await
             .unwrap()
     }
@@ -6368,7 +6400,7 @@ mod tests {
     }
 
     /// A query without the session opt-in never reaches the fallback gate: the rewrite cannot run,
-    /// so neither the physical check nor the walk of the logical plan is worth a plan traversal.
+    /// so the physical check of the stage is not worth a plan traversal.
     #[tokio::test]
     async fn test_a_query_without_the_opt_in_is_not_checked_for_a_fallback() {
         common_telemetry::init_default_ut_logging();
@@ -6416,9 +6448,9 @@ mod tests {
         );
     }
 
-    /// A plan without a broadcast stage is never walked for async UDFs: the walk copies the
-    /// expression trees, and a log query folds thousands of filters into one predicate that no
-    /// SQL or PromQL depth check has bounded.
+    /// A plan without a broadcast stage is never walked for async UDFs: the rewrite only walks the
+    /// plan of a query that holds a candidate join, and the walk copies the expression trees of a
+    /// plan a log query folds thousands of filters into one predicate of.
     #[tokio::test]
     async fn test_query_without_a_broadcast_stage_is_not_walked_for_async_udfs() {
         common_telemetry::init_default_ut_logging();
@@ -6493,7 +6525,7 @@ mod tests {
             .optimize(analyzed, state, |_, _| {})
             .unwrap();
         engine
-            .maybe_materialize_broadcast(optimized, &ctx, stats.as_ref())
+            .maybe_materialize_broadcast(optimized, plan, &ctx, stats.as_ref())
             .await
             .unwrap()
     }
@@ -6640,7 +6672,7 @@ mod tests {
             );
 
             let materialized = query_engine
-                .maybe_materialize_broadcast(analyzed, &ctx, Some(&stats))
+                .maybe_materialize_broadcast(analyzed, &plan, &ctx, Some(&stats))
                 .await
                 .unwrap();
             let broadcast = assert_materialized_broadcast(&materialized);
@@ -6699,6 +6731,89 @@ mod tests {
                 Some("probe".to_string()),
                 side_qualifier(&remote_join.right),
                 "{name}: the region-local side is the probe fragment"
+            );
+        }
+    }
+
+    /// `FilterNullJoinKeys` adds an `IS NOT NULL` guard on the nullable equijoin columns of both
+    /// inputs, so the tie-break of the build side ignores those guards only. An `IS NOT NULL` on
+    /// any other column is left over from the query and narrows the rows the build side
+    /// materializes: with equal disk estimates it decides which side is built.
+    #[tokio::test]
+    async fn test_broadcast_tie_break_ignores_only_join_key_guards() {
+        common_telemetry::init_default_ut_logging();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let engine = dist_join_engine(dist_join_reports(), calls, true).await;
+        let query_engine = engine
+            .as_any()
+            .downcast_ref::<DatafusionQueryEngine>()
+            .unwrap();
+
+        // Both tables report the same size, so no orientation wins on disk estimates.
+        let stats = DistJoinStats {
+            tables: BTreeMap::from([
+                (
+                    PROBE_TABLE_ID,
+                    crate::dist_plan::DistJoinTableStats {
+                        total_bytes: 4_000,
+                        region_count: 1,
+                    },
+                ),
+                (
+                    BUILD_TABLE_ID,
+                    crate::dist_plan::DistJoinTableStats {
+                        total_bytes: 4_000,
+                        region_count: 1,
+                    },
+                ),
+            ]),
+            selected_probes: BTreeMap::new(),
+        };
+        assert!(!stats.favors_right_build(PROBE_TABLE_ID, BUILD_TABLE_ID));
+        assert!(!stats.favors_right_build(BUILD_TABLE_ID, PROBE_TABLE_ID));
+
+        // The probe side reads the join key only, so its projection narrows its table.
+        let projected_probe = || {
+            LogicalPlanBuilder::from(merge_scan_boundary("probe", PROBE_TABLE_ID, "probe"))
+                .project(vec![col("probe.number")])
+                .unwrap()
+                .build()
+                .unwrap()
+        };
+        let guarded_build = |column: &str| {
+            LogicalPlan::Filter(
+                datafusion_expr::Filter::try_new(
+                    col(format!("build.{column}")).is_not_null(),
+                    Arc::new(merge_scan_boundary("build", BUILD_TABLE_ID, "build")),
+                )
+                .unwrap(),
+            )
+        };
+
+        for (name, guard_column, built) in [
+            // The guard of `FilterNullJoinKeys` on the join key selects nothing, so the
+            // projection-only side is the better build.
+            ("join key guard", "number", "probe"),
+            // `build.host IS NOT NULL` is a predicate of the query: the rows it keeps are the
+            // ones the build side materializes.
+            ("predicate on another column", "host", "build"),
+        ] {
+            let plan = merge_scan_test_join(
+                projected_probe(),
+                guarded_build(guard_column),
+                vec![(col("probe.number"), col("build.number"))],
+            );
+            let (ctx, _) = broadcast_ctx(query_engine);
+            let materialized = query_engine
+                .maybe_materialize_broadcast(plan.clone(), &plan, &ctx, Some(&stats))
+                .await
+                .unwrap();
+            let broadcast = assert_materialized_broadcast(&materialized);
+            let build_side = broadcast.build_input().display_indent().to_string();
+            assert!(
+                build_side.contains(&format!("TableScan: {built}")),
+                "{name}: the build side must read `{built}`, got:\n{build_side}"
             );
         }
     }
@@ -6796,7 +6911,7 @@ mod tests {
             let (analyzed, _) = analyzed_join(&ctx, &plan).await;
 
             let materialized = query_engine
-                .maybe_materialize_broadcast(analyzed.clone(), &ctx, Some(&stats))
+                .maybe_materialize_broadcast(analyzed.clone(), &plan, &ctx, Some(&stats))
                 .await
                 .unwrap();
             assert!(
@@ -6967,7 +7082,7 @@ mod tests {
         ] {
             let (ctx, stats) = broadcast_ctx(query_engine);
             let materialized = query_engine
-                .maybe_materialize_broadcast(plan.clone(), &ctx, Some(&stats))
+                .maybe_materialize_broadcast(plan.clone(), &plan, &ctx, Some(&stats))
                 .await
                 .unwrap();
 
@@ -7063,7 +7178,7 @@ mod tests {
         ] {
             let (ctx, stats) = broadcast_ctx(query_engine);
             let materialized = query_engine
-                .maybe_materialize_broadcast(plan, &ctx, Some(&stats))
+                .maybe_materialize_broadcast(plan.clone(), &plan, &ctx, Some(&stats))
                 .await
                 .unwrap();
             assert!(
@@ -7086,7 +7201,7 @@ mod tests {
         let (ctx, stats) = broadcast_ctx(df);
         let join = merge_scan_join_plan_with_filter(None);
         let trial = df
-            .maybe_materialize_broadcast(join.clone(), &ctx, Some(&stats))
+            .maybe_materialize_broadcast(join.clone(), &join, &ctx, Some(&stats))
             .await
             .unwrap();
         assert_materialized_broadcast(&trial);
@@ -7102,11 +7217,92 @@ mod tests {
             .unwrap();
         for plan in [union, with_udf] {
             let planned = df
-                .maybe_materialize_broadcast(plan.clone(), &ctx, Some(&stats))
+                .maybe_materialize_broadcast(plan.clone(), &plan, &ctx, Some(&stats))
                 .await
                 .unwrap();
             assert_eq!(plan, planned);
         }
+    }
+
+    /// The retry of a failed broadcast is admitted on the plan it replays, not on the optimized
+    /// plan: the optimizer prunes the column an unused async expression computes, so the optimized
+    /// plan of `SELECT probe.number FROM (SELECT ..., ai_match(...) AS score ...)` calls no async
+    /// UDF while the plan the fallback would replay still does. The rewrite and the fallback take
+    /// that one decision, so such a query keeps the frontend join instead of failing its build
+    /// with no retry possible.
+    #[tokio::test]
+    async fn test_broadcast_retry_is_admitted_on_the_query_plan() {
+        common_telemetry::init_default_ut_logging();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let engine = dist_join_engine(dist_join_reports(), calls, true).await;
+        let query_engine = engine
+            .as_any()
+            .downcast_ref::<DatafusionQueryEngine>()
+            .unwrap();
+        let (mut ctx, stats) = broadcast_ctx(query_engine);
+
+        // The async expression is computed above the join and read by nothing above it.
+        let unused_async_expression = || {
+            let scored = LogicalPlanBuilder::from(dist_join_test_plan())
+                .project(vec![
+                    col("probe.number"),
+                    col("probe.host"),
+                    test_async_udf()
+                        .call(vec![col("probe.number")])
+                        .alias("score"),
+                ])
+                .unwrap()
+                .build()
+                .unwrap();
+            LogicalPlanBuilder::from(scored)
+                .project(vec![col("probe.number"), col("probe.host")])
+                .unwrap()
+                .build()
+                .unwrap()
+        };
+
+        let plan = unused_async_expression();
+        let analyzed = ctx
+            .state()
+            .analyzer()
+            .execute_and_check(plan.clone(), ctx.state().config_options(), |_, _| {})
+            .unwrap();
+        let state = ctx.state();
+        let optimized = state
+            .optimizer()
+            .optimize(analyzed, state, |_, _| {})
+            .unwrap();
+        assert!(
+            !calls_async_udf(&optimized).unwrap(),
+            "the optimizer prunes the unused async expression, got:\n{}",
+            optimized.display_indent()
+        );
+        assert!(
+            calls_async_udf(&plan).unwrap(),
+            "the plan the retry replays still calls the async UDF"
+        );
+
+        let kept = query_engine
+            .maybe_materialize_broadcast(optimized, &plan, &ctx, Some(&stats))
+            .await
+            .unwrap();
+        assert!(
+            find_broadcast_join(&kept).is_none(),
+            "a query whose plan calls an async UDF cannot be retried, so it keeps the frontend \
+             join, got:\n{}",
+            kept.display_indent()
+        );
+
+        // Without the async expression the same query is materialized, so only the pruned
+        // expression above the join keeps the frontend join.
+        let plain = LogicalPlanBuilder::from(dist_join_test_plan())
+            .project(vec![col("probe.number"), col("probe.host")])
+            .unwrap()
+            .build()
+            .unwrap();
+        let materialized = materialized_logical_plan(query_engine, &mut ctx, &plain).await;
+        assert_materialized_broadcast(&materialized);
     }
 
     /// `schema` with a JSON2 column `j` appended, as `JsonSchemaConcretizeRule` leaves a boundary
@@ -7257,7 +7453,7 @@ mod tests {
 
         let (ctx, stats) = broadcast_ctx(query_engine);
         let materialized = query_engine
-            .maybe_materialize_broadcast(plan.clone(), &ctx, Some(&stats))
+            .maybe_materialize_broadcast(plan.clone(), &plan, &ctx, Some(&stats))
             .await
             .unwrap();
 
@@ -7323,7 +7519,7 @@ mod tests {
 
             let (ctx, stats) = broadcast_ctx(query_engine);
             let materialized = query_engine
-                .maybe_materialize_broadcast(plan.clone(), &ctx, Some(&stats))
+                .maybe_materialize_broadcast(plan.clone(), &plan, &ctx, Some(&stats))
                 .await
                 .unwrap();
 
@@ -7413,7 +7609,7 @@ mod tests {
 
             let (ctx, stats) = broadcast_ctx(query_engine);
             let materialized = query_engine
-                .maybe_materialize_broadcast(plan, &ctx, Some(&stats))
+                .maybe_materialize_broadcast(plan.clone(), &plan, &ctx, Some(&stats))
                 .await
                 .unwrap();
             let broadcast = assert_materialized_broadcast(&materialized);
@@ -7561,7 +7757,7 @@ mod tests {
 
                 let (ctx, stats) = broadcast_ctx(query_engine);
                 let materialized = query_engine
-                    .maybe_materialize_broadcast(plan, &ctx, Some(&stats))
+                    .maybe_materialize_broadcast(plan.clone(), &plan, &ctx, Some(&stats))
                     .await
                     .unwrap();
                 let broadcast = assert_materialized_broadcast(&materialized);
@@ -7620,7 +7816,7 @@ mod tests {
             let plan = merge_scan_join_plan_with_filter(Some(filter));
             let (ctx, stats) = broadcast_ctx(query_engine);
             let materialized = query_engine
-                .maybe_materialize_broadcast(plan.clone(), &ctx, Some(&stats))
+                .maybe_materialize_broadcast(plan.clone(), &plan, &ctx, Some(&stats))
                 .await
                 .unwrap();
 
@@ -7660,7 +7856,7 @@ mod tests {
             let (ctx, stats) = broadcast_ctx(query_engine);
 
             let materialized = query_engine
-                .maybe_materialize_broadcast(plan.clone(), &ctx, Some(&stats))
+                .maybe_materialize_broadcast(plan.clone(), &plan, &ctx, Some(&stats))
                 .await
                 .unwrap();
 
