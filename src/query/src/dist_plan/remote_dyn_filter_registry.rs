@@ -83,9 +83,16 @@ pub enum SubscriberRegistration {
 pub struct DynFilterEntry {
     filter_id: FilterId,
     producer_filter: Weak<DynamicFilterPhysicalExpr>,
-    subscribers: RwLock<HashSet<Subscriber>>,
+    subscribers: RwLock<Subscribers>,
     state: Mutex<DynFilterEntryState>,
     subscriber_changed: Notify,
+}
+
+#[derive(Debug, Default)]
+struct Subscribers {
+    active: HashSet<Subscriber>,
+    // Accepted streams still need unregister even if their route was stale.
+    retired: HashSet<Subscriber>,
 }
 
 #[derive(Debug, Default)]
@@ -105,7 +112,7 @@ impl DynFilterEntry {
         Self {
             filter_id,
             producer_filter: Arc::downgrade(&producer_filter),
-            subscribers: RwLock::new(HashSet::new()),
+            subscribers: RwLock::default(),
             state: Mutex::new(DynFilterEntryState::default()),
             subscriber_changed: Notify::new(),
         }
@@ -120,12 +127,28 @@ impl DynFilterEntry {
     }
 
     pub fn subscribers(&self) -> Vec<Subscriber> {
-        self.subscribers.read().unwrap().iter().cloned().collect()
+        self.subscribers
+            .read()
+            .unwrap()
+            .active
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    fn unregister_targets(&self) -> Vec<Subscriber> {
+        let subscribers = self.subscribers.read().unwrap();
+        // A retry can select the same peer. Its cleanup survives a failed retry.
+        subscribers
+            .active
+            .union(&subscribers.retired)
+            .cloned()
+            .collect()
     }
 
     pub fn register_subscriber(&self, subscriber: Subscriber) -> bool {
         let mut subscribers = self.subscribers.write().unwrap();
-        subscribers.insert(subscriber)
+        subscribers.active.insert(subscriber)
     }
 
     fn mark_generation_sent(&self, generation: u64) -> bool {
@@ -252,12 +275,18 @@ impl QueryDynFilterRegistry {
 
     /// Removes one exact subscriber without changing producer or fanout state.
     pub(crate) fn remove_subscriber(&self, filter_id: &FilterId, subscriber: &Subscriber) -> bool {
-        self.inner
-            .read()
-            .unwrap()
-            .entries
-            .get(filter_id)
-            .is_some_and(|entry| entry.subscribers.write().unwrap().remove(subscriber))
+        self.remote_dyn_filter(filter_id)
+            .is_some_and(|entry| entry.subscribers.write().unwrap().active.remove(subscriber))
+    }
+
+    /// Stops updates to a stale stream without dropping its cleanup obligation.
+    pub(crate) fn retire_subscriber(&self, filter_id: &FilterId, subscriber: &Subscriber) {
+        if let Some(entry) = self.remote_dyn_filter(filter_id) {
+            let mut subscribers = entry.subscribers.write().unwrap();
+            if let Some(stale) = subscribers.active.take(subscriber) {
+                subscribers.retired.insert(stale);
+            }
+        }
     }
 
     /// Starts missing producer fanout watchers for the registry's entries.
@@ -619,7 +648,7 @@ async fn unregister_entry_once_for_query(
     let query_id = query_id.to_string();
     let filter_id = entry.filter_id().to_string();
 
-    for subscriber in entry.subscribers() {
+    for subscriber in entry.unregister_targets() {
         let unregister = RemoteDynFilterUnregister {
             filter_id: filter_id.clone(),
         };
@@ -812,27 +841,6 @@ pub struct DynFilterRegistryManager {
 }
 
 impl DynFilterRegistryManager {
-    #[cfg(test)]
-    fn get(&self, query_id: &QueryId) -> Option<Arc<QueryDynFilterRegistry>> {
-        let (registry, stale_entry) = {
-            let registries = self.registries.read().unwrap();
-            let registry = registries.get(query_id)?;
-
-            (registry.upgrade(), registry.clone())
-        };
-
-        if registry.is_none() {
-            self.remove_if_dropped_registry(query_id, &stale_entry);
-        }
-
-        registry
-    }
-
-    #[cfg(test)]
-    fn remove(&self, query_id: &QueryId) -> Option<Weak<QueryDynFilterRegistry>> {
-        self.registries.write().unwrap().remove(query_id)
-    }
-
     fn remove_if_dropped_registry(
         &self,
         query_id: &QueryId,
@@ -1122,24 +1130,6 @@ mod tests {
     }
 
     #[test]
-    fn registry_manager_removes_registry_for_query() {
-        let manager = Arc::new(DynFilterRegistryManager::default());
-        let query_id = test_query_id(1);
-
-        let lease = manager.acquire_lease(query_id);
-
-        assert!(
-            manager
-                .remove(&query_id)
-                .unwrap()
-                .ptr_eq(&Arc::downgrade(lease.registry.as_ref().unwrap()))
-        );
-        assert!(manager.get(&query_id).is_none());
-        assert_eq!(manager.registry_count(), 0);
-        assert_eq!(manager.weak_entry_count(), 0);
-    }
-
-    #[test]
     fn registry_manager_lease_waits_for_last_query_scoped_stream() {
         let manager = Arc::new(DynFilterRegistryManager::default());
         let query_id = test_query_id(1);
@@ -1352,6 +1342,27 @@ mod tests {
         assert!(!registry.remove_subscriber(&filter_id, &first));
         assert_eq!(entry.subscribers(), vec![second]);
         assert!(!entry.fanout_started_for_test());
+    }
+
+    #[test]
+    fn retired_target_survives_same_peer_retry_and_rollback() {
+        let registry = QueryDynFilterRegistry::new(test_query_id(1));
+        let filter_id = test_filter_id(1);
+        registry.register_remote_dyn_filter(filter_id.clone(), test_dyn_filter(&["host"]));
+        let entry = registry.remote_dyn_filter(&filter_id).unwrap();
+        let target = Subscriber::new(RegionId::new(1024, 1), test_target(1));
+        registry.register_subscriber(&filter_id, target.clone());
+        registry.retire_subscriber(&filter_id, &target);
+        assert!(entry.subscribers().is_empty());
+        assert_eq!(
+            registry.register_subscriber(&filter_id, target.clone()),
+            SubscriberRegistration::Added
+        );
+        assert_eq!(entry.subscribers(), vec![target.clone()]);
+        assert_eq!(entry.unregister_targets(), vec![target.clone()]);
+        assert!(registry.remove_subscriber(&filter_id, &target));
+        assert!(entry.subscribers().is_empty());
+        assert_eq!(entry.unregister_targets(), vec![target]);
     }
 
     #[test]

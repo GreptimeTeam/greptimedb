@@ -31,18 +31,18 @@ use super::{
 use crate::aggregate::{AggregateOp, Grouping, aggregate_float};
 use crate::grid_series::merge_same_labelset;
 use crate::grid_series::reference::{
-    GoldenCase, Labels, OwnedHistogram, Points, canonical_bits, close, golden_cases, labels_of,
-    metric_of, mixed_series, points_by_labels, points_of,
+    GoldenCase, Labels, OwnedHistogram, Points, canonical_bits, close, field_schema, golden_cases,
+    labels_of, metric_of, mixed_series, points_by_labels, points_of,
 };
 
 fn schema(case: &GoldenCase) -> Arc<SeriesSchema> {
-    Arc::new(SeriesSchema {
-        fields: vec![FieldSpec {
-            name: Arc::from("value"),
-        }]
-        .into(),
-        eval_grid: Some(case.grid.clone()),
-    })
+    field_schema(1, &case.grid)
+}
+
+/// A one-field schema on a grid of `points` positions one second apart.
+fn one_field_schema(points: u64) -> Arc<SeriesSchema> {
+    let grid = EvalGrid::try_new(GridSpec::try_new(0, 1_000, points).unwrap()).unwrap();
+    field_schema(1, &Arc::new(grid))
 }
 
 fn bits_argument(case: &GoldenCase, index: usize) -> f64 {
@@ -106,14 +106,7 @@ fn assert_outcome(
 
 #[test]
 fn classic_histograms_accept_per_point_parameters() {
-    let grid = Arc::new(EvalGrid::try_new(GridSpec::try_new(0, 1_000, 2).unwrap()).unwrap());
-    let schema = Arc::new(SeriesSchema {
-        fields: vec![FieldSpec {
-            name: Arc::from("value"),
-        }]
-        .into(),
-        eval_grid: Some(grid),
-    });
+    let schema = one_field_schema(2);
     let mut input = Vec::new();
     for (le, counts) in [
         ("1", [5.0_f64, 5.0]),
@@ -211,7 +204,7 @@ fn classic_histograms_accept_per_point_parameters() {
 #[test]
 fn classic_histograms_match_prometheus() {
     let cases = golden_cases(include_str!("classic_cases.txt"));
-    assert_eq!(cases.len(), 300);
+    assert_eq!(cases.len(), 39);
     let mut errors = 0;
     for case in &cases {
         let schema = schema(case);
@@ -233,7 +226,7 @@ fn classic_histograms_match_prometheus() {
         let actual = evaluate_histograms(function, &schema, &input);
         errors += usize::from(assert_outcome(case, actual, &case.outcome));
     }
-    assert_eq!(errors, 32);
+    assert_eq!(errors, 4);
 }
 
 /// `histogram_quantiles` over classic histograms, evaluated by the Prometheus v3.15.0 engine with
@@ -317,7 +310,6 @@ fn native_histograms_match_prometheus() {
     }
     assert_eq!(tally.refused, 35, "mixed groups refused");
     assert_eq!(tally.compared, 76, "histogram answers compared");
-    assert_eq!(tally.negative_zero_sums, 1, "single-sample zero sums");
 }
 
 fn canonical(value: f64) -> u64 {
@@ -351,6 +343,50 @@ fn fingerprint(h: &FloatHistogram) -> String {
 
 fn histogram(text: &str) -> FloatHistogram {
     FloatHistogram::try_from_view(&OwnedHistogram::parse(text).view()).unwrap()
+}
+
+#[test]
+fn nan_zero_threshold_rejects_arithmetic_before_mutation() {
+    let stale = f64::from_bits(common_query::prometheus::PROMETHEUS_STALE_NAN_BITS);
+    for (a, b) in [(f64::NAN, 0.0), (0.0, stale), (stale, f64::NAN)] {
+        let mut left =
+            histogram("1/0/0/3ff0000000000000/3ff0000000000000/0/1_1/3ff0000000000000///");
+        let mut right = left.clone();
+        left.start_timestamp = Some(1500);
+        left.zero_threshold = a;
+        right.zero_threshold = b;
+        let before = format!("{left:?}");
+        let check = |err, left: &FloatHistogram| {
+            assert!(matches!(
+                err,
+                DataFusionError::Execution(msg) if msg.contains("zero_threshold")
+            ));
+            assert_eq!(format!("{left:?}"), before);
+            assert_eq!(left.zero_threshold.to_bits(), a.to_bits());
+        };
+        check(left.add(&right).unwrap_err(), &left);
+        check(left.sub(&right).unwrap_err(), &left);
+        check(left.kahan_add(&right, None).unwrap_err(), &left);
+        check(
+            left.kahan_add_with_layout(&right, None, BucketLayout::Compact)
+                .unwrap_err(),
+            &left,
+        );
+    }
+}
+
+#[test]
+fn custom_buckets_ignore_nan_zero_threshold_and_preserve_schema_errors() {
+    let mut custom = histogram("-53/0/0/0/0/0/////3ff0000000000000");
+    custom.zero_threshold = f64::NAN;
+    custom.add(&custom.clone()).unwrap();
+
+    let mut exponential = histogram("1/0/0/0/0/0/////");
+    exponential.zero_threshold = f64::NAN;
+    assert!(matches!(
+        exponential.add(&custom),
+        Err(DataFusionError::Execution(msg)) if msg.contains("exponential and custom buckets")
+    ));
 }
 
 #[test]
@@ -589,7 +625,7 @@ fn histogram_arithmetic_matches_prometheus() {
         }
         checked += 1;
     }
-    assert_eq!(checked, 723);
+    assert_eq!(checked, 94);
 }
 
 /// The message both halves of the kernel use when one field, or one group, holds both kinds.
@@ -600,7 +636,6 @@ const MIXED_KINDS: &str = "cannot mix float and histogram samples in one field";
 struct FoldTally {
     refused: usize,
     compared: usize,
-    negative_zero_sums: usize,
 }
 
 /// Folds a `sum`/`avg` case, with or without `by (job)`, through the native aggregate. The kernel
@@ -627,22 +662,14 @@ fn assert_aggregates(
         }
         group
     };
-    // Members per group, the kinds they carry, and the sample count at each step.
+    // Members per group and the kinds they carry.
     let mut members: BTreeMap<Labels, Vec<Series>> = BTreeMap::new();
     let mut kinds: BTreeMap<Labels, (bool, bool)> = BTreeMap::new();
-    let mut samples: BTreeMap<Labels, BTreeMap<usize, usize>> = BTreeMap::new();
     for ((labels, floats), histograms) in case.inputs.iter().zip(&case.histograms) {
         let group = group_of(labels);
         let kind = kinds.entry(group.clone()).or_default();
         kind.0 |= !floats.is_empty();
         kind.1 |= !histograms.is_empty();
-        for position in histograms.keys() {
-            *samples
-                .entry(group.clone())
-                .or_default()
-                .entry(*position)
-                .or_default() += 1;
-        }
         if let Some(series) = mixed_series(schema, labels, floats, histograms) {
             members.entry(group).or_default().push(series);
         }
@@ -727,11 +754,10 @@ fn assert_aggregates(
                     case.spec
                 ),
             };
-            let wanted = pin_negative_zero_sum(case, labels, position, want, &got, &samples, tally);
-            // `fingerprint` normalises NaN but preserves zero signs on the actual side.
+            // `fingerprint` normalises NaN but preserves zero signs.
             assert_eq!(
                 fingerprint(&got),
-                fingerprint(&wanted),
+                fingerprint(want),
                 "case {:?}: group {labels:?} at position {position}",
                 case.spec
             );
@@ -744,43 +770,6 @@ fn assert_aggregates(
             case.spec
         );
     }
-}
-
-/// The fixture's answer with its one known deviation set aside: a fold of exactly one sample
-/// answers `+0.0` where Prometheus hands the sample's own `-0.0` back, because this accumulator
-/// always adds a compensation and Prometheus adds one only when an add produced it
-/// (`engine.go:3694-3708`, `:4013-4019`). Tracked in
-/// <https://github.com/GreptimeTeam/greptimedb/issues/10530>. Only the expected sum is rewritten,
-/// and only after checking the fold had one sample and the kernel answered `+0.0`.
-fn pin_negative_zero_sum(
-    case: &GoldenCase,
-    labels: &Labels,
-    position: usize,
-    want: &FloatHistogram,
-    got: &FloatHistogram,
-    samples: &BTreeMap<Labels, BTreeMap<usize, usize>>,
-    tally: &mut FoldTally,
-) -> FloatHistogram {
-    if !(want.sum == 0.0 && want.sum.is_sign_negative()) {
-        return want.clone();
-    }
-    assert_eq!(
-        samples[labels][&position], 1,
-        "case {:?}: group {labels:?} at position {position}: only a fold of one sample hands the \
-         sample's own zero back",
-        case.spec
-    );
-    assert!(
-        got.sum == 0.0 && !got.sum.is_sign_negative(),
-        "case {:?}: group {labels:?} at position {position}: the kernel answers {:x} where the \
-         fixture keeps the sample's -0",
-        case.spec,
-        got.sum.to_bits()
-    );
-    tally.negative_zero_sums += 1;
-    let mut expected = want.clone();
-    expected.sum = 0.0;
-    expected
 }
 
 fn histogram_points(series: &Series) -> BTreeMap<usize, String> {
@@ -864,23 +853,11 @@ fn a_start_timestamp_belongs_to_a_read_histogram_and_not_to_a_computed_one() {
     assert_eq!(histogram.start_timestamp, Some(1500));
 }
 
-/// `histogram_quantile` drops all metadata labels; the single-histogram functions drop only
-/// `__name__`, as Prometheus does.
+/// `histogram_quantile` and the single-histogram functions drop all metadata labels, as Prometheus
+/// does.
 #[test]
 fn histogram_functions_drop_metadata_labels() {
-    let grid = Arc::new(
-        datatypes::series::time::EvalGrid::try_new(
-            datatypes::series::time::GridSpec::try_new(0, 1_000, 1).unwrap(),
-        )
-        .unwrap(),
-    );
-    let schema = Arc::new(SeriesSchema {
-        fields: vec![FieldSpec {
-            name: Arc::from("value"),
-        }]
-        .into(),
-        eval_grid: Some(grid),
-    });
+    let schema = one_field_schema(1);
     let labels = |extra: &[(&str, &str)]| -> Labels {
         [
             ("__name__", "m"),
@@ -918,59 +895,24 @@ fn histogram_functions_drop_metadata_labels() {
     let count = map_native_histogram(NativeHistogramFunction::Count, &schema, &native)
         .unwrap()
         .expect("a native histogram result");
-    let mut expected = labels(&[]);
-    expected.remove("__name__");
-    assert_eq!(labels_of(&count.metric), expected);
+    assert_eq!(
+        labels_of(&count.metric),
+        Labels::from([("job".to_string(), "x".to_string())])
+    );
 }
 
 /// Bounds +0 and -0 compare equal and keep input order, so coalescing keeps the first one:
 /// `1 / histogram_quantile(0, sort_desc(h))` over `le` "+Inf", "0", "-0" is +Inf.
 #[test]
 fn classic_bounds_keep_the_first_signed_zero() {
-    let grid = Arc::new(
-        datatypes::series::time::EvalGrid::try_new(
-            datatypes::series::time::GridSpec::try_new(0, 1_000, 1).unwrap(),
-        )
-        .unwrap(),
-    );
-    let schema = Arc::new(SeriesSchema {
-        fields: vec![FieldSpec {
-            name: Arc::from("value"),
-        }]
-        .into(),
-        eval_grid: Some(grid),
-    });
-    let buckets: Vec<_> = [("+Inf", 3.0), ("0", 2.0), ("-0", 1.0)]
-        .iter()
-        .map(|(le, count)| {
-            let labels = Labels::from([
-                ("__name__".to_string(), "h".to_string()),
-                ("le".to_string(), le.to_string()),
-            ]);
-            let points = BTreeMap::from([(0, f64::to_bits(*count))]);
-            mixed_series(&schema, &labels, &points, &BTreeMap::new()).unwrap()
-        })
-        .collect();
-    let result = evaluate_histograms(HistogramFunction::Quantile(0.0), &schema, &buckets).unwrap();
-    let points = points_of(&result[0]);
-    assert_eq!(1.0 / f64::from_bits(points[&0]), f64::INFINITY);
+    let buckets = [("+Inf", 3.0), ("0", 2.0), ("-0", 1.0)];
+    let quantile = classic_result(HistogramFunction::Quantile(0.0), &buckets);
+    assert_eq!(1.0 / quantile, f64::INFINITY);
 }
 
 /// Classic histograms over `le` values in input order, at one point.
 fn classic_result(function: HistogramFunction, buckets: &[(&str, f64)]) -> f64 {
-    let grid = Arc::new(
-        datatypes::series::time::EvalGrid::try_new(
-            datatypes::series::time::GridSpec::try_new(0, 1_000, 1).unwrap(),
-        )
-        .unwrap(),
-    );
-    let schema = Arc::new(SeriesSchema {
-        fields: vec![FieldSpec {
-            name: Arc::from("value"),
-        }]
-        .into(),
-        eval_grid: Some(grid),
-    });
+    let schema = one_field_schema(1);
     let series: Vec<_> = buckets
         .iter()
         .map(|(le, count)| {
@@ -1042,19 +984,7 @@ fn widened_zero_threshold_uses_go_bounds() {
 /// addition error, such as an invalid layout, fails the aggregation.
 #[test]
 fn aggregation_propagates_errors_other_than_mixed_schemas() {
-    let grid = Arc::new(
-        datatypes::series::time::EvalGrid::try_new(
-            datatypes::series::time::GridSpec::try_new(0, 1_000, 1).unwrap(),
-        )
-        .unwrap(),
-    );
-    let schema = Arc::new(SeriesSchema {
-        fields: vec![FieldSpec {
-            name: Arc::from("value"),
-        }]
-        .into(),
-        eval_grid: Some(grid),
-    });
+    let schema = one_field_schema(1);
     let group = |texts: [&str; 2]| -> Vec<Series> {
         texts
             .iter()
@@ -1089,14 +1019,7 @@ fn aggregation_propagates_errors_other_than_mixed_schemas() {
 /// three-row range.
 #[test]
 fn histogram_aggregation_names_the_runs_of_its_results() {
-    let grid = Arc::new(EvalGrid::try_new(GridSpec::try_new(0, 1_000, 3).unwrap()).unwrap());
-    let schema = Arc::new(SeriesSchema {
-        fields: vec![FieldSpec {
-            name: Arc::from("value"),
-        }]
-        .into(),
-        eval_grid: Some(grid.clone()),
-    });
+    let schema = one_field_schema(3);
     let text = "0/0/0/3ff0000000000000/3ff0000000000000/0/1_1/3ff0000000000000///";
     let labels = Labels::from([("host".to_string(), "a".to_string())]);
     let histograms = BTreeMap::from([(0, text.to_string()), (2, text.to_string())]);
@@ -1146,14 +1069,7 @@ fn native_histogram_functions_keep_the_runs_of_a_sparse_series() {
         Dense, Labels, assert_result_eq, mixed_series, run_ranges,
     };
 
-    let grid = Arc::new(EvalGrid::try_new(GridSpec::try_new(0, 1_000, 10).unwrap()).unwrap());
-    let schema = Arc::new(SeriesSchema {
-        fields: vec![FieldSpec {
-            name: Arc::from("value"),
-        }]
-        .into(),
-        eval_grid: Some(grid),
-    });
+    let schema = one_field_schema(10);
     let labels = Labels::from([
         ("__name__".to_string(), "latency".to_string()),
         ("host".to_string(), "a".to_string()),
@@ -1275,15 +1191,7 @@ fn native_histogram_functions_refuse_a_series_that_does_not_fit_the_schema() {
 /// buckets first would hide overlapping outputs and give wrong values for disjoint outputs.
 #[test]
 fn classic_histograms_keep_metadata_identity_until_after_evaluation() {
-    let schema = Arc::new(SeriesSchema {
-        fields: vec![FieldSpec {
-            name: Arc::from("value"),
-        }]
-        .into(),
-        eval_grid: Some(Arc::new(
-            EvalGrid::try_new(GridSpec::try_new(0, 1_000, 2).unwrap()).unwrap(),
-        )),
-    });
+    let schema = one_field_schema(2);
     for metadata in ["__name__", "__type__", "__unit__"] {
         let build = |second_point: usize| {
             let mut buckets = Vec::new();

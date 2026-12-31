@@ -30,7 +30,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use async_recursion::async_recursion;
-use catalog::table_source::DfTableSourceProvider;
+use catalog_api::table_source::DfTableSourceProvider;
 use common_error::ext::ErrorExt;
 use common_error::status_code::StatusCode;
 use common_function::aggrs::extremum::Extremum;
@@ -123,6 +123,7 @@ use crate::promql::error::{
     ZeroSubqueryStepSnafu,
 };
 use crate::promql::label_values::signed_millis_since_epoch;
+use crate::promql::planner::native::{AlternativeFilters, alternative_conjuncts};
 use crate::query_engine::QueryEngineState;
 
 /// Step of a subquery without an explicit one (`x[5m:]`). Prometheus uses the global
@@ -584,13 +585,8 @@ impl PromPlanner {
         selector: &MatrixSelector,
     ) -> Result<LogicalPlan> {
         let MatrixSelector { vs, range } = selector;
-        let VectorSelector {
-            name,
-            offset,
-            matchers,
-            at,
-        } = vs;
-        let matchers = self.preprocess_label_matchers(matchers, name)?;
+        let VectorSelector { offset, at, .. } = vs;
+        let matchers = self.preprocess_selector(vs)?;
         ensure!(!range.is_zero(), ZeroRangeSelectorSnafu);
         self.ctx.range = Some(range.as_millis() as _);
         let offset_ms = match self.at_modifier_offset(at, offset)? {
@@ -996,34 +992,11 @@ impl PromPlanner {
                     let count_value_exprs = prev_field_exprs
                         .iter()
                         .map(|expr| {
-                            let value = match expr {
-                                DfExpr::Column(column) => {
-                                    let value = DfExpr::Column(column.clone());
-                                    // `prom_float_to_string` formats exactly like Prometheus,
-                                    // while arrow's `Float64 -> Utf8` cast would render `1.0`.
-                                    let value = if matches!(
-                                        builder.schema().field_with_unqualified_name(&column.name),
-                                        Ok(field) if field.data_type() == &ArrowDataType::Float64
-                                    ) {
-                                        value
-                                    } else {
-                                        DfExpr::Cast(Cast::new(
-                                            Box::new(value),
-                                            ArrowDataType::Float64,
-                                        ))
-                                    };
-                                    DfExpr::ScalarFunction(ScalarFunction {
-                                        func: Arc::new(PromqlFloatToString::scalar_udf()),
-                                        args: vec![value],
-                                    })
-                                }
-                                // The value is already formatted (e.g. a native histogram is
-                                // converted to its string form by the aggregation), and the
-                                // aggregate output names it by its schema name.
-                                _ => DfExpr::Column(Column::from_name(
-                                    expr.schema_name().to_string(),
-                                )),
-                            };
+                            // The value is already formatted by the aggregation (a float through
+                            // `prom_float_to_string`, a native histogram through its string
+                            // form), and the aggregate output names it by its schema name.
+                            let value =
+                                DfExpr::Column(Column::from_name(expr.schema_name().to_string()));
                             DfExpr::Alias(Alias::new(value, label_qualifier.clone(), label))
                         })
                         .collect::<Vec<_>>();
@@ -2159,13 +2132,8 @@ impl PromPlanner {
         vector_selector: &VectorSelector,
         timestamp_fn: bool,
     ) -> Result<LogicalPlan> {
-        let VectorSelector {
-            name,
-            offset,
-            matchers,
-            at,
-        } = vector_selector;
-        let matchers = self.preprocess_label_matchers(matchers, name)?;
+        let VectorSelector { offset, at, .. } = vector_selector;
+        let matchers = self.preprocess_selector(vector_selector)?;
         if let Some(empty_plan) = self.setup_context().await? {
             return Ok(empty_plan);
         }
@@ -2343,13 +2311,8 @@ impl PromPlanner {
         matrix_selector: &MatrixSelector,
     ) -> Result<LogicalPlan> {
         let MatrixSelector { vs, range } = matrix_selector;
-        let VectorSelector {
-            name,
-            offset,
-            matchers,
-            at,
-        } = vs;
-        let matchers = self.preprocess_label_matchers(matchers, name)?;
+        let VectorSelector { offset, at, .. } = vs;
+        let matchers = self.preprocess_selector(vs)?;
         ensure!(!range.is_zero(), ZeroRangeSelectorSnafu);
         let range_ms = range.as_millis() as _;
         self.ctx.range = Some(range_ms);
@@ -2633,8 +2596,13 @@ impl PromPlanner {
             ANALYZE_NODE_NAME
             | ANALYZE_VERBOSE_NODE_NAME
             | EXPLAIN_NODE_NAME
-            | EXPLAIN_VERBOSE_NODE_NAME => {
-                self.try_plan_native_fused(&children[0], query_engine_state)
+            | EXPLAIN_VERBOSE_NODE_NAME
+                if self.native_fused =>
+            {
+                // The child of a wrapper is planned the way a statement root is, so an alias below
+                // it publishes the native answer in the layout `apply_alias` gives it. With the
+                // route off nothing is asked and the existing plan answers as it always has.
+                self.try_plan_native_statement(&children[0], query_engine_state)
                     .await?
             }
             _ => None,
@@ -2688,6 +2656,23 @@ impl PromPlanner {
                 .build()
                 .context(DataFusionPlanningSnafu),
         }
+    }
+
+    /// Only shared matchers contribute labels to `absent()`. The alternatives
+    /// restrict the rows of the same scan, including for bare range selectors.
+    fn preprocess_selector(&mut self, selector: &VectorSelector) -> Result<AlternativeFilters> {
+        let mut filters =
+            AlternativeFilters::of_selector(selector).context(UnsupportedExprSnafu {
+                name: "selector alternatives naming different tables",
+            })?;
+        ensure!(
+            filters.merge_refusal().is_none(),
+            UnsupportedExprSnafu {
+                name: "selector alternatives specifying a table, schema, database or different fields",
+            }
+        );
+        filters.shared = self.preprocess_label_matchers(&filters.shared, &selector.name)?;
+        Ok(filters)
     }
 
     /// Extract metric name from `__name__` matcher and set it into [PromPlannerContext].
@@ -2830,7 +2815,7 @@ impl PromPlanner {
     async fn selector_to_series_normalize_plan(
         &mut self,
         offset_duration: Millisecond,
-        label_matchers: Matchers,
+        filters: AlternativeFilters,
         is_range_selector: bool,
     ) -> Result<LogicalPlan> {
         // make table scan plan
@@ -2839,7 +2824,8 @@ impl PromPlanner {
         let table_schema = table_scan.schema();
 
         // make filter exprs
-        let mut scan_filters = Self::matchers_to_expr(label_matchers.clone(), table_schema)?;
+        let mut scan_filters = Self::matchers_to_expr(filters.shared, table_schema)?;
+        scan_filters.extend(alternative_conjuncts(&filters.groups, table_schema)?);
         if let Some(time_index_filter) =
             self.build_time_index_filter(offset_duration, table_schema)?
         {
@@ -3099,10 +3085,11 @@ impl PromPlanner {
                     // This is a hack to handle `.+` and `.*`, and is not strictly correct
                     // `.` doesn't match newline (`\n`). Given this is in PromQL context,
                     // most of the time it's fine.
-                    if re.as_str() == "^(?:.*)$" {
+                    let inner = matching_filters::match_all_pattern(re.as_str());
+                    if inner == Some(".*") {
                         continue;
                     }
-                    if re.as_str() == "^(?:.+)$" {
+                    if inner == Some(".+") {
                         col.not_eq(DfExpr::Literal(
                             ScalarValue::Utf8(Some(String::new())),
                             None,
@@ -3119,9 +3106,10 @@ impl PromPlanner {
                     }
                 }
                 MatchOp::NotRe(re) => {
-                    if re.as_str() == "^(?:.*)$" {
+                    let inner = matching_filters::match_all_pattern(re.as_str());
+                    if inner == Some(".*") {
                         DfExpr::Literal(ScalarValue::Boolean(Some(false)), None)
-                    } else if re.as_str() == "^(?:.+)$" {
+                    } else if inner == Some(".+") {
                         col.eq(DfExpr::Literal(
                             ScalarValue::Utf8(Some(String::new())),
                             None,
@@ -3303,6 +3291,76 @@ impl PromPlanner {
         Ok(filters.pop())
     }
 
+    /// The physical table a metric logical table scans, with its source, when the backing table
+    /// carries the internal columns a rewritten scan reads. A logical table whose backing resolves
+    /// to the table it names keeps its own scan.
+    async fn metric_physical_scan(
+        &mut self,
+        table_ref: &TableReference,
+        logical_table: &table::TableRef,
+    ) -> Result<Option<(TableReference, Arc<dyn TableSource>)>> {
+        let logical_info = logical_table.table_info();
+        if logical_info.meta.engine != METRIC_ENGINE_NAME {
+            return Ok(None);
+        }
+        let Some(physical_table_name) = logical_info
+            .meta
+            .options
+            .extra_options
+            .get(LOGICAL_TABLE_METADATA_KEY)
+        else {
+            return Ok(None);
+        };
+        let physical_table_ref = if let Some(schema_name) = &self.ctx.schema_name {
+            TableReference::partial(schema_name.as_str(), physical_table_name.as_str())
+        } else {
+            TableReference::bare(physical_table_name.as_str())
+        };
+        let physical_provider = match self
+            .table_provider
+            .resolve_table(physical_table_ref.clone())
+            .await
+        {
+            Ok(provider) => provider,
+            Err(e) if e.status_code() == StatusCode::TableNotFound => {
+                // Fall back to scanning the logical table. It still works, but without
+                // `__tsid` optimization.
+                return Ok(None);
+            }
+            Err(e) => return Err(e).context(CatalogSnafu),
+        };
+        if self
+            .table_provider
+            .resolve_table_ref(physical_table_ref.clone())
+            .context(CatalogSnafu)?
+            == self
+                .table_provider
+                .resolve_table_ref(table_ref.clone())
+                .context(CatalogSnafu)?
+        {
+            return Ok(None);
+        }
+        let physical_table = self.table_from_source(&physical_provider)?;
+        let has_table_id = physical_table
+            .schema()
+            .column_schema_by_name(DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
+            .is_some();
+        let has_tsid = physical_table
+            .schema()
+            .column_schema_by_name(DATA_SCHEMA_TSID_COLUMN_NAME)
+            .is_some_and(|col| matches!(col.data_type, ConcreteDataType::UInt64(_)));
+        if !has_table_id || !has_tsid {
+            return Ok(None);
+        }
+        physical_table
+            .schema()
+            .timestamp_column()
+            .with_context(|| TimeIndexNotFoundSnafu {
+                table: physical_table_ref.to_quoted_string(),
+            })?;
+        Ok(Some((physical_table_ref, physical_provider)))
+    }
+
     /// Create a table scan plan and a filter plan with given filter.
     ///
     /// # Panic
@@ -3321,55 +3379,13 @@ impl PromPlanner {
         let mut scan_provider = provider;
         let mut table_id_filter: Option<u32> = None;
 
-        // If it's a metric engine logical table, scan its physical table directly and filter by
-        // `__table_id = logical_table_id` to get access to internal columns like `__tsid`.
-        if logical_table.table_info().meta.engine == METRIC_ENGINE_NAME
-            && let Some(physical_table_name) = logical_table
-                .table_info()
-                .meta
-                .options
-                .extra_options
-                .get(LOGICAL_TABLE_METADATA_KEY)
+        if let Some((physical_table_ref, physical_provider)) = self
+            .metric_physical_scan(&table_ref, &logical_table)
+            .await?
         {
-            let physical_table_ref = if let Some(schema_name) = &self.ctx.schema_name {
-                TableReference::partial(schema_name.as_str(), physical_table_name.as_str())
-            } else {
-                TableReference::bare(physical_table_name.as_str())
-            };
-
-            let physical_provider = match self
-                .table_provider
-                .resolve_table(physical_table_ref.clone())
-                .await
-            {
-                Ok(provider) => provider,
-                Err(e) if e.status_code() == StatusCode::TableNotFound => {
-                    // Fall back to scanning the logical table. It still works, but without
-                    // `__tsid` optimization.
-                    scan_provider.clone()
-                }
-                Err(e) => return Err(e).context(CatalogSnafu),
-            };
-
-            if !Arc::ptr_eq(&physical_provider, &scan_provider) {
-                // Only rewrite when internal columns exist in physical schema.
-                let physical_table = self.table_from_source(&physical_provider)?;
-
-                let has_table_id = physical_table
-                    .schema()
-                    .column_schema_by_name(DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
-                    .is_some();
-                let has_tsid = physical_table
-                    .schema()
-                    .column_schema_by_name(DATA_SCHEMA_TSID_COLUMN_NAME)
-                    .is_some_and(|col| matches!(col.data_type, ConcreteDataType::UInt64(_)));
-
-                if has_table_id && has_tsid {
-                    scan_provider = physical_provider;
-                    maybe_phy_table_ref = physical_table_ref;
-                    table_id_filter = Some(logical_table.table_info().ident.table_id);
-                }
-            }
+            maybe_phy_table_ref = physical_table_ref;
+            scan_provider = physical_provider;
+            table_id_filter = Some(logical_table.table_info().ident.table_id);
         }
 
         let scan_table = self.table_from_source(&scan_provider)?;
@@ -3728,7 +3744,6 @@ impl PromPlanner {
                     | "quantile_over_time"
                     | "predict_linear"
                     | "double_exponential_smoothing"
-                    | "holt_winters"
             )
         {
             return Ok(None);
@@ -4058,7 +4073,7 @@ impl PromPlanner {
                     ScalarFunc::Udf(Arc::new(PredictLinear::scalar_udf()))
                 }
             }
-            "double_exponential_smoothing" | "holt_winters" => {
+            "double_exponential_smoothing" => {
                 if all_field_columns_are_native_histogram_ranges {
                     ScalarFunc::Udf(native_histogram_drop_udf(func.name))
                 } else {
@@ -6009,6 +6024,30 @@ impl PromPlanner {
         Ok((left_tag_columns, right_tag_columns, force_empty_join))
     }
 
+    /// DataFusion pairs join keys by position. Keep the left-side ordering even when
+    /// the two time column names sort on opposite sides of a label.
+    fn paired_binary_join_keys(
+        left_tags: BTreeSet<String>,
+        right_tags: BTreeSet<String>,
+        time_columns: Option<(&str, &str)>,
+        aliases: Option<(&TableReference, &TableReference)>,
+    ) -> (Vec<Column>, Vec<Column>) {
+        let (left_alias, right_alias) = aliases.unzip();
+        let columns = |tags: BTreeSet<String>, alias: Option<&TableReference>| {
+            tags.into_iter()
+                .map(|tag| Column::new(alias.cloned(), tag))
+                .collect::<Vec<_>>()
+        };
+        let mut left = columns(left_tags, left_alias);
+        let mut right = columns(right_tags, right_alias);
+        if let Some((left_time, right_time)) = time_columns {
+            let index = left.partition_point(|key| key.name.as_str() < left_time);
+            left.insert(index, Column::new(left_alias.cloned(), left_time));
+            right.insert(index, Column::new(right_alias.cloned(), right_time));
+        }
+        (left, right)
+    }
+
     /// Result labels of a vector-vector binary operation, following Prometheus `resultMetric`:
     /// `on(...)` keeps only the matching labels, `ignoring(...)` drops them, and a group modifier
     /// keeps the "many" side's labels plus the `group_x(...)` labels taken from the "one" side.
@@ -6371,14 +6410,14 @@ impl PromPlanner {
             )
         };
 
-        // push time index column if it exists
-        if let (Some(left_time_index_column), Some(right_time_index_column)) = (
-            left_time_index_column.clone(),
-            right_time_index_column.clone(),
-        ) {
-            left_tag_columns.insert(left_time_index_column);
-            right_tag_columns.insert(right_time_index_column);
-        }
+        let join_keys = Self::paired_binary_join_keys(
+            left_tag_columns,
+            right_tag_columns,
+            left_time_index_column
+                .as_deref()
+                .zip(right_time_index_column.as_deref()),
+            None,
+        );
 
         let right = LogicalPlanBuilder::from(right)
             .alias(right_table_ref.clone())
@@ -6393,16 +6432,7 @@ impl PromPlanner {
             .join_detailed(
                 right,
                 JoinType::Inner,
-                (
-                    left_tag_columns
-                        .into_iter()
-                        .map(Column::from_name)
-                        .collect::<Vec<_>>(),
-                    right_tag_columns
-                        .into_iter()
-                        .map(Column::from_name)
-                        .collect::<Vec<_>>(),
-                ),
+                join_keys,
                 force_empty_join.then_some(lit(false)),
                 NullEquality::NullEqualsNull,
             )

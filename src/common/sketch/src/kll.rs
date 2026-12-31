@@ -19,7 +19,7 @@ use std::sync::Arc;
 use datasketches::codec::{SketchBytes, SketchSlice};
 use datasketches::common::SearchCriteria;
 use datasketches::error::Error as DataSketchesError;
-use datasketches::kll::{KllSketch, KllValue};
+use datasketches::kll::{KllSketch, KllValue, SortedView};
 use snafu::ResultExt;
 
 use crate::error::InvalidInputSnafu;
@@ -70,6 +70,11 @@ impl KllState {
         self.0.rank(value, SearchCriteria::Exclusive)
     }
 
+    /// Takes a sorted snapshot that includes the stream extrema.
+    pub fn sorted_view(&self) -> KllView {
+        KllView(self.0.sorted_view())
+    }
+
     /// Smallest observed key.
     pub fn min_item(&self) -> Option<&OrderedValue> {
         self.0.min_item()
@@ -78,6 +83,23 @@ impl KllState {
     /// Largest observed key.
     pub fn max_item(&self) -> Option<&OrderedValue> {
         self.0.max_item()
+    }
+}
+
+/// Owned snapshot of a KLL query distribution.
+pub struct KllView(SortedView<OrderedValue>);
+
+impl KllView {
+    /// Yields each distinct key once with its combined integer weight.
+    pub fn weighted_items(&self) -> impl Iterator<Item = (&OrderedValue, u64)> {
+        let mut items = self.0.iter().peekable();
+        std::iter::from_fn(move || {
+            let (key, mut weight) = items.next()?;
+            while let Some((_, extra)) = items.next_if(|(next, _)| *next == key) {
+                weight += extra;
+            }
+            Some((key, weight))
+        })
     }
 }
 
@@ -129,6 +151,45 @@ impl KllValue for OrderedValue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn weighted_items_follow_the_sorted_view() {
+        let mut state = KllState::new(64).unwrap();
+        assert!(state.sorted_view().weighted_items().next().is_none());
+        for i in 0..4096_u32 {
+            let key = OrderedValue((i % 211).to_be_bytes().into());
+            state.update_repeated(key, u64::from(i % 7 + 1)).unwrap();
+        }
+        let view = state.sorted_view();
+        let items = view.weighted_items().collect::<Vec<_>>();
+        assert_eq!(items.first().map(|(key, _)| *key), state.min_item());
+        assert_eq!(items.last().map(|(key, _)| *key), state.max_item());
+        assert!(items.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        let mut offset = 0;
+        for (key, weight) in items {
+            assert_eq!(
+                state.rank(key),
+                Some(offset as f64 / state.total_weight() as f64)
+            );
+            offset += weight;
+        }
+        assert_eq!(offset, state.total_weight());
+    }
+
+    #[test]
+    fn weighted_items_combine_duplicates_beyond_float_precision() {
+        let mut state = KllState::new(64).unwrap();
+        let a = OrderedValue(b"a".as_slice().into());
+        let b = OrderedValue(b"b".as_slice().into());
+        state.update_repeated(a.clone(), (1 << 53) + 1).unwrap();
+        state.update_repeated(b.clone(), 1).unwrap();
+        assert!(
+            state
+                .sorted_view()
+                .weighted_items()
+                .eq([(&a, (1 << 53) + 1), (&b, 1)])
+        );
+    }
 
     #[test]
     fn weighted_samples_share_the_input_bytes() {

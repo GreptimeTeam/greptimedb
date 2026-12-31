@@ -42,6 +42,7 @@ impl AlterLogicalTablesProcedure {
             physical_table_info,
             region_distribution,
             &self.data.physical_columns,
+            &self.data.column_ids,
         )
         .await?;
 
@@ -49,7 +50,10 @@ impl AlterLogicalTablesProcedure {
     }
 
     pub(crate) async fn update_logical_tables_metadata(&mut self) -> Result<()> {
-        let table_info_values = self.build_update_metadata()?;
+        let table_info_values = match self.pending_updates.take() {
+            Some(updates) => updates,
+            None => self.build_update_metadata()?,
+        };
         batch_update_table_info_values(&self.context.table_metadata_manager, table_info_values)
             .await
     }
@@ -88,6 +92,7 @@ impl AlterLogicalTablesProcedure {
             .meta
             .builder_with_alter_kind(table_ref.table, &request.alter_kind)
             .context(error::TableSnafu)?
+            .updated_on(self.data.updated_on)
             .build()
             .with_context(|_| error::BuildTableMetaSnafu {
                 table_name: table_ref.table,

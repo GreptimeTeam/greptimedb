@@ -25,8 +25,9 @@ use arrow_schema::{
 use async_stream::stream;
 use bytes::Bytes;
 use common_catalog::parse_catalog_and_schema_from_db_string;
-use common_error::ext::{BoxedError, ErrorExt};
+use common_error::ext::{BoxedError, ErrorExt, RetryHint};
 use common_error::status_code::StatusCode;
+use common_meta::rpc::router::RegionRoute;
 use common_plugins::GREPTIME_EXEC_READ_COST;
 use common_query::request::QueryRequest;
 use common_recordbatch::adapter::{RecordBatchMetrics, region_scan_output_bytes};
@@ -47,8 +48,8 @@ use datafusion::physical_plan::{
 };
 use datafusion_common::stats::Precision;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion_common::{DFSchemaRef, DataFusionError, Result, Statistics};
-use datafusion_expr::{Expr, Extension, FetchType, LogicalPlan, UserDefinedLogicalNodeCore};
+use datafusion_common::{DataFusionError, Result, Statistics};
+use datafusion_expr::{Expr, FetchType, LogicalPlan};
 use datafusion_physical_expr::{EquivalenceProperties, PhysicalSortExpr};
 use datatypes::extension::json::is_any_json_extension_type;
 use datatypes::series::frame::SeriesFrameDeclaration;
@@ -56,14 +57,18 @@ use futures_util::StreamExt;
 use greptime_proto::v1::region::RegionRequestHeader;
 use meter_core::data::ReadItem;
 use meter_macros::read_meter;
+use partition::expr::PartitionExpr;
+use partition::manager::PartitionRuleManagerRef;
 use promql::extension_plan::{FusedSeries, RawSeriesSource};
-use promql::native::plan::NativeType;
 use session::context::{
     FLIGHT_METRICS_HEARTBEAT_INTERVAL, QueryContextRef,
     SUPPORT_FLIGHT_METRICS_BEFORE_BATCH_EXTENSION_KEY,
 };
-use store_api::metrics::{REGION_QUERY_CPU_TIME, REGION_QUERY_SCANNED_BYTES};
-use store_api::storage::RegionId;
+use store_api::metric_engine_consts::DATA_SCHEMA_TABLE_ID_COLUMN_NAME;
+use store_api::metrics::{
+    REGION_QUERY_CPU_TIME, REGION_QUERY_SCANNED_BYTES, region_query_load_label,
+};
+use store_api::storage::{RegionId, RegionNumber, ScanReadPolicy, TableId};
 use table::table_name::TableName;
 use tokio::sync::OnceCell;
 use tokio::time;
@@ -80,28 +85,177 @@ use crate::dist_plan::dyn_filter_bridge::{
 use crate::dist_plan::{
     BroadcastMaterializeError, FilterId, MaterializeExec, MaterializedInput,
     RemoteDynFilterProducerId, RemoteDynFilterRegistryLease, Subscriber,
+    remote_plan_preserves_scan_upper_bound,
 };
 use crate::metrics::{MERGE_SCAN_ERRORS_TOTAL, MERGE_SCAN_POLL_ELAPSED, MERGE_SCAN_REGIONS};
-use crate::options::{FlowQueryExtensions, remote_dyn_filter_pushdown_enabled_from_extensions};
+use crate::options::{
+    FlowQueryExtensions, remote_dyn_filter_pushdown_enabled_from_extensions, scan_read_policy,
+};
+use crate::promql::planner::native::requires_whole_series_route;
 use crate::query_engine::{DefaultSerializer, QueryEngineState};
 use crate::region_query::{RegionQueryHandlerRef, RegionReadLimiter};
+use crate::table_progress::RegionTableProgress;
+
+/// Regions that a bulk scan may read at once to pass the tables together. Each one takes
+/// memory for the batches it has read ahead.
+const MAX_REGIONS_READ_BY_TABLE: usize = 64;
 
 fn query_engine_state_from_task_context(context: &TaskContext) -> Option<Arc<QueryEngineState>> {
     context.session_config().get_extension()
 }
 
-pub(crate) fn exports_native_state(plan: &LogicalPlan) -> Result<bool> {
+pub(crate) fn requires_whole_series_routes(plan: &LogicalPlan) -> Result<bool> {
     plan.exists(|node| {
         Ok(matches!(node, LogicalPlan::Extension(extension)
         if extension
             .node
             .as_any()
             .downcast_ref::<FusedSeries>()
-            .is_some_and(|fused| matches!(
-                fused.tree().root().output,
-                NativeType::AggregateState(_)
-            ))))
+            .is_some_and(requires_whole_series_route)))
     })
+}
+
+/// Partition layout of a table route captured by a distributed scan.
+///
+/// The layout compares region numbers and their partition rules, ignoring
+/// leader placement and the route version: a leader failover leaves it
+/// unchanged, while a repartition that reuses a region number for another
+/// partition changes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RouteLayout {
+    table_id: TableId,
+    physical_table_id: TableId,
+    regions: Vec<RegionPartitionLayout>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RegionPartitionLayout {
+    region_number: RegionNumber,
+    partition_expr: String,
+    staging: bool,
+}
+
+impl RouteLayout {
+    pub(crate) fn new(
+        table_id: TableId,
+        physical_table_id: TableId,
+        routes: &[RegionRoute],
+    ) -> Self {
+        let mut regions = routes
+            .iter()
+            .map(|route| RegionPartitionLayout {
+                region_number: route.region.id.region_number(),
+                partition_expr: normalized_partition_expr(&route.region.partition_expr()),
+                staging: route.is_leader_staging(),
+            })
+            .collect::<Vec<_>>();
+        regions.sort_unstable_by(|left, right| {
+            (left.region_number, &left.partition_expr, left.staging).cmp(&(
+                right.region_number,
+                &right.partition_expr,
+                right.staging,
+            ))
+        });
+        Self {
+            table_id,
+            physical_table_id,
+            regions,
+        }
+    }
+
+    pub(crate) fn table_id(&self) -> TableId {
+        self.table_id
+    }
+
+    pub(crate) fn matches(&self, physical_table_id: TableId, routes: &[RegionRoute]) -> bool {
+        let current = Self::new(self.table_id, physical_table_id, routes);
+        self.physical_table_id == current.physical_table_id
+            && self.regions.len() == current.regions.len()
+            && self
+                .regions
+                .iter()
+                .zip(&current.regions)
+                .all(|(left, right)| {
+                    left.region_number == right.region_number
+                        && left.partition_expr == right.partition_expr
+                        && left.staging == right.staging
+                })
+    }
+}
+
+fn normalized_partition_expr(expr: &str) -> String {
+    if expr.is_empty() {
+        return String::new();
+    }
+    PartitionExpr::from_json_str(expr)
+        .ok()
+        .flatten()
+        .and_then(|expr| expr.as_json_str().ok())
+        .unwrap_or_else(|| expr.to_string())
+}
+
+pub(crate) fn routes_changed_error(table: &TableName) -> DataFusionError {
+    crate::error::RoutesChangedDuringPlanningSnafu {
+        table: table.to_string(),
+    }
+    .build()
+    .into()
+}
+
+fn is_stale_region_target(error: &impl ErrorExt) -> bool {
+    error.retry_hint() == RetryHint::RetryAfterRouteRefresh
+        && matches!(
+            error.status_code(),
+            StatusCode::RegionNotReady | StatusCode::RegionNotFound
+        )
+}
+
+async fn refresh_region_route(
+    manager: &PartitionRuleManagerRef,
+    layout: &RouteLayout,
+    table: &TableName,
+) -> Result<()> {
+    manager
+        .invalidate_physical_route(layout.physical_table_id)
+        .await
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    verify_route_layout(manager, layout, table).await
+}
+
+async fn verify_route_layout(
+    partition_rule_manager: &PartitionRuleManagerRef,
+    layout: &RouteLayout,
+    table: &TableName,
+) -> Result<()> {
+    match partition_rule_manager
+        .find_physical_table_route_with_id(layout.table_id())
+        .await
+    {
+        Ok((physical_table_id, route))
+            if layout.matches(physical_table_id, &route.region_routes) =>
+        {
+            Ok(())
+        }
+        Ok((physical_table_id, route)) => {
+            common_telemetry::debug!(
+                table = %table,
+                expected_physical_table_id = layout.physical_table_id,
+                actual_physical_table_id = physical_table_id,
+                expected_regions = ?layout.regions,
+                actual_regions = ?route.region_routes.iter().map(|route| route.region.id).collect::<Vec<_>>(),
+                "MergeScan route layout changed after physical planning"
+            );
+            Err(routes_changed_error(table))
+        }
+        Err(error) => {
+            common_telemetry::debug!(
+                table = %table,
+                error = %error,
+                "Failed to reload the MergeScan route layout"
+            );
+            Err(routes_changed_error(table))
+        }
+    }
 }
 
 /// Returns a deterministic upper bound on rows emitted by the remote plan for
@@ -400,8 +554,8 @@ impl<'a> SubscriberRollbackGuard<'a> {
         Self { registry, added }
     }
 
-    fn disarm(&mut self) {
-        self.added.clear();
+    fn accept(mut self) -> Vec<(FilterId, Subscriber)> {
+        std::mem::take(&mut self.added)
     }
 }
 
@@ -410,131 +564,6 @@ impl Drop for SubscriberRollbackGuard<'_> {
         for (filter_id, subscriber) in &self.added {
             self.registry.remove_subscriber(filter_id, subscriber);
         }
-    }
-}
-
-#[derive(Debug, Hash, PartialEq, Eq, Clone)]
-pub struct MergeScanLogicalPlan {
-    /// In logical plan phase it only contains one input
-    input: LogicalPlan,
-    /// Schema exposed to the local stage.
-    output_schema: DFSchemaRef,
-    /// If this plan is a placeholder
-    is_placeholder: bool,
-    /// Assigned after dist-plan rewriting so rewriters only deal with plan shape.
-    remote_dyn_filter_producer_id: Option<RemoteDynFilterProducerId>,
-}
-
-impl PartialOrd for MergeScanLogicalPlan {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        let Self {
-            input,
-            output_schema,
-            is_placeholder,
-            remote_dyn_filter_producer_id,
-        } = self;
-        let Self {
-            input: other_input,
-            output_schema: other_output_schema,
-            is_placeholder: other_is_placeholder,
-            remote_dyn_filter_producer_id: other_remote_dyn_filter_producer_id,
-        } = other;
-
-        let ordering = (input, is_placeholder, remote_dyn_filter_producer_id).partial_cmp(&(
-            other_input,
-            other_is_placeholder,
-            other_remote_dyn_filter_producer_id,
-        ));
-        match ordering {
-            Some(std::cmp::Ordering::Equal) if output_schema != other_output_schema => None,
-            ordering => ordering,
-        }
-    }
-}
-
-impl UserDefinedLogicalNodeCore for MergeScanLogicalPlan {
-    fn name(&self) -> &str {
-        Self::name()
-    }
-
-    // Prevent further optimization.
-    // The input can be retrieved by `self.input()`
-    fn inputs(&self) -> Vec<&LogicalPlan> {
-        vec![]
-    }
-
-    fn schema(&self) -> &datafusion_common::DFSchemaRef {
-        &self.output_schema
-    }
-
-    // Prevent further optimization
-    fn expressions(&self) -> Vec<datafusion_expr::Expr> {
-        vec![]
-    }
-
-    fn fmt_for_explain(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(
-            f,
-            "MergeScan [is_placeholder={}, remote_input=[\n{}\n]]",
-            self.is_placeholder, self.input
-        )
-    }
-
-    fn with_exprs_and_inputs(
-        &self,
-        _exprs: Vec<datafusion::prelude::Expr>,
-        _inputs: Vec<LogicalPlan>,
-    ) -> Result<Self> {
-        Ok(self.clone())
-    }
-}
-
-impl MergeScanLogicalPlan {
-    /// Creates a merge scan with the input plan's schema.
-    pub fn new(input: LogicalPlan, is_placeholder: bool) -> Self {
-        Self {
-            output_schema: input.schema().clone(),
-            input,
-            is_placeholder,
-            remote_dyn_filter_producer_id: None,
-        }
-    }
-
-    /// Replaces the schema exposed to the local stage.
-    pub(crate) fn with_output_schema(mut self, output_schema: DFSchemaRef) -> Self {
-        self.output_schema = output_schema;
-        self
-    }
-
-    pub(crate) fn with_remote_dyn_filter_producer_id(
-        mut self,
-        remote_dyn_filter_producer_id: RemoteDynFilterProducerId,
-    ) -> Self {
-        self.remote_dyn_filter_producer_id = Some(remote_dyn_filter_producer_id);
-        self
-    }
-
-    pub fn name() -> &'static str {
-        "MergeScan"
-    }
-
-    /// Create a [LogicalPlan::Extension] node from this merge scan plan
-    pub fn into_logical_plan(self) -> LogicalPlan {
-        LogicalPlan::Extension(Extension {
-            node: Arc::new(self),
-        })
-    }
-
-    pub fn is_placeholder(&self) -> bool {
-        self.is_placeholder
-    }
-
-    pub fn input(&self) -> &LogicalPlan {
-        &self.input
-    }
-
-    pub fn remote_dyn_filter_producer_id(&self) -> Option<RemoteDynFilterProducerId> {
-        self.remote_dyn_filter_producer_id
     }
 }
 
@@ -640,8 +669,15 @@ pub struct MergeScanExec {
     captured_remote_dyn_filters: Arc<Mutex<[Vec<CapturedDynFilter>; 2]>>,
     target_partition: usize,
     enable_per_region_metrics: bool,
+    /// Row bound and scan cost for this occurrence, separate from DataFusion statistics.
+    resolved_scan_bounds: Option<store_api::region_engine::RegionScanBounds>,
     /// The local build side when this stage is a materialized broadcast join.
     broadcast: Option<MergeScanBroadcast>,
+    /// The route layout this stage selected its regions from.
+    route_layout: Option<RouteLayout>,
+    /// Which tables each region has passed, if the stage reads a physical metric table in
+    /// table order.
+    table_progress: Option<Arc<RegionTableProgress>>,
 }
 
 impl std::fmt::Debug for MergeScanExec {
@@ -671,7 +707,25 @@ impl MergeScanExec {
     ) -> Result<Self> {
         let remote_schema = Arc::new(arrow_schema.clone());
         let arrow_schema = Arc::new(arrow_schema.clone());
+        // A bulk scan of a physical metric table reads all regions at once, so that they
+        // pass each table together.
+        let reads_by_table = scan_read_policy(&query_ctx) == ScanReadPolicy::BulkOnce
+            && regions.len() <= MAX_REGIONS_READ_BY_TABLE
+            && arrow_schema
+                .column_with_name(DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
+                .is_some();
+        let target_partition = if reads_by_table {
+            target_partition.max(regions.len())
+        } else {
+            target_partition
+        };
         let output_partition_count = Self::output_partition_count(regions.len(), target_partition);
+        let table_progress = reads_by_table.then(|| {
+            Arc::new(RegionTableProgress::new(
+                regions.len(),
+                output_partition_count,
+            ))
+        });
 
         // States the output ordering of the plan.
         //
@@ -731,8 +785,25 @@ impl MergeScanExec {
             captured_remote_dyn_filters: Arc::default(),
             target_partition,
             enable_per_region_metrics,
+            resolved_scan_bounds: None,
             broadcast: None,
+            route_layout: None,
+            table_progress,
         })
+    }
+
+    /// Attaches planning-time row bound and scan cost resolved for this occurrence.
+    pub fn with_resolved_scan_bounds(
+        mut self,
+        bounds: Option<store_api::region_engine::RegionScanBounds>,
+    ) -> Self {
+        self.resolved_scan_bounds = bounds;
+        self
+    }
+
+    /// Returns the planning-time row bound and scan cost resolved for this occurrence.
+    pub fn resolved_scan_bounds(&self) -> Option<store_api::region_engine::RegionScanBounds> {
+        self.resolved_scan_bounds
     }
 
     /// Declares that this stage ships a materialized build side to its regions.
@@ -744,18 +815,27 @@ impl MergeScanExec {
         self
     }
 
+    /// Locks the stage to the route layout its regions were selected from.
+    ///
+    /// Execution reloads the route and fails with `RequestOutdated` if the
+    /// layout changed, even when the old region ids are still present.
+    pub(crate) fn with_route_layout(mut self, layout: RouteLayout) -> Self {
+        self.route_layout = Some(layout);
+        self
+    }
+
+    pub(crate) fn route_layout(&self) -> Option<&RouteLayout> {
+        self.route_layout.as_ref()
+    }
+
     /// Redeclares only a direct raw source when its selected regions may split a key.
     ///
-    /// Refuses a region plan that exports native aggregate state over such regions: the native
-    /// planner places that `Partial` on a route proof taken at logical planning, and if the routes
-    /// changed since, nothing above the regions can regroup a series split across them.
+    /// Refuses a region plan that needs whole-series routes when they may split a series: the
+    /// native planner takes its route proof at logical planning, and nothing above the regions
+    /// can regroup a series split since.
     pub(crate) fn with_raw_series_disjoint(mut self, disjoint: bool) -> Result<Self> {
-        if !disjoint && exports_native_state(&self.plan)? {
-            return Err(crate::error::RoutesChangedDuringPlanningSnafu {
-                table: self.table.to_string(),
-            }
-            .build()
-            .into());
+        if !disjoint && requires_whole_series_routes(&self.plan)? {
+            return Err(routes_changed_error(&self.table));
         }
         if !disjoint
             && matches!(&self.plan, LogicalPlan::Extension(extension)
@@ -784,6 +864,11 @@ impl MergeScanExec {
         Ok(self)
     }
 
+    /// Returns which tables each region has passed, if the stage reads in table order.
+    pub(crate) fn table_progress(&self) -> Option<Arc<RegionTableProgress>> {
+        self.table_progress.clone()
+    }
+
     /// Conservative row-count upper bound for all selected regions.
     ///
     /// This is not an expected cardinality: DataFusion receives it as an
@@ -799,6 +884,21 @@ impl MergeScanExec {
         rows_per_region
             .checked_mul(self.regions.len())
             .map_or(Precision::Absent, Precision::Inexact)
+    }
+
+    /// Bounds the size of this join input for ordering only. A newer read view
+    /// can see more rows, so this must never affect DataFusion's CollectLeft
+    /// decision or the selectivity applied by a parent filter.
+    pub(crate) fn join_row_bound(&self) -> Option<usize> {
+        let rows = usize::try_from(self.resolved_scan_bounds?.max_rows).ok()?;
+        if self.broadcast.is_some() || !remote_plan_preserves_scan_upper_bound(&self.plan) {
+            return None;
+        }
+        Some(
+            self.estimated_num_rows()
+                .get_value()
+                .map_or(rows, |cap| rows.min(*cap)),
+        )
     }
 
     /// Number of partitions populated by the region striping in [`Self::to_stream`].
@@ -829,6 +929,10 @@ impl MergeScanExec {
         let partition_metrics_moved = self.partition_metrics.clone();
         let plan = self.plan.clone();
         let broadcast = self.broadcast.clone();
+        let table = self.table.clone();
+        let route_layout = self.route_layout.clone();
+        let table_progress = self.table_progress.clone();
+        let engine_state = query_engine_state_from_task_context(context.as_ref());
         let target_partition =
             Self::output_partition_count(self.regions.len(), self.target_partition);
         let remote_dyn_filter_enabled = remote_dyn_filter_enabled(&self.query_ctx)?;
@@ -843,6 +947,7 @@ impl MergeScanExec {
         let current_channel = self.query_ctx.channel();
         let read_preference = self.query_ctx.read_preference();
         let explain_verbose = self.query_ctx.explain_verbose();
+        let is_explain_analyze = self.query_ctx.is_explain_analyze();
         let live_analyze_metrics = explain_verbose && self.query_ctx.live_analyze_metrics_enabled();
         let remote_dyn_filter_registry_lease = acquire_remote_dyn_filter_registry_lease(
             context.as_ref(),
@@ -859,6 +964,14 @@ impl MergeScanExec {
             // only report metrics once for each MergeScan
             if partition == 0 {
                 MERGE_SCAN_REGIONS.observe(regions.len() as f64);
+            }
+
+            let route = engine_state
+                .as_ref()
+                .and_then(|state| state.partition_rule_manager())
+                .zip(route_layout.as_ref());
+            if let Some((manager, layout)) = route {
+                verify_route_layout(manager, layout, &table).await?;
             }
 
             let mut timer = PartitionTimer::new(metric.clone());
@@ -906,12 +1019,25 @@ impl MergeScanExec {
                 None => (plan, None),
             };
 
-            for region_id in regions
+            let mut pending_regions = regions
                 .iter()
+                .copied()
+                .enumerate()
                 .skip(partition)
                 .step_by(target_partition)
-                .copied()
-            {
+                .peekable();
+            let leader_read = read_preference == session::ReadPreference::Leader;
+            let mut retrying = false;
+            // Keep the current region pending until EOF. A new attempt must rebind
+            // all remote filters to the newly selected peer and reacquire its permit.
+            'regions: while let Some(&(region_index, region_id)) = pending_regions.peek() {
+                if retrying
+                    && leader_read
+                    && let Some((manager, layout)) = route
+                {
+                    refresh_region_route(manager, layout, &table).await?;
+                }
+                let mut can_retry = !retrying && route.is_some();
                 let region_span = tracing_context.attach(tracing::info_span!(
                     parent: &Span::current(),
                     "merge_scan_region",
@@ -950,7 +1076,7 @@ impl MergeScanExec {
                     region_id,
                     &captured_remote_dyn_filters,
                 );
-                if live_analyze_metrics {
+                if live_analyze_metrics || is_explain_analyze {
                     let remote_query_id = region_query_ctx.remote_query_id().map(str::to_string);
                     if let Some(remote_query_id) = remote_query_id {
                         region_query_ctx.set_extension(
@@ -990,8 +1116,13 @@ impl MergeScanExec {
                     .do_get(&target, request)
                     .instrument(region_span.clone())
                     .await;
-                if do_get_result.is_err() {
+                if let Err(error) = &do_get_result {
                     drop(subscriber_rollback.take());
+                    // Follower discovery already applies its own retry policy.
+                    if can_retry && leader_read && is_stale_region_target(error) {
+                        retrying = true;
+                        continue 'regions;
+                    }
                 }
                 let broadcast_stage = broadcast.is_some();
                 let mut stream = do_get_result.map_err(|e| {
@@ -1017,9 +1148,9 @@ impl MergeScanExec {
                     DataFusionError::External(Box::new(source))
                 })?;
 
-                if let Some(subscriber_rollback) = subscriber_rollback.as_mut() {
-                    subscriber_rollback.disarm();
-                }
+                // Only retire registrations added by this attempt. A duplicate
+                // may still be serving another stream on the same peer.
+                let mut accepted = subscriber_rollback.map(SubscriberRollbackGuard::accept);
                 let mut advertised_schema = stream.schema().arrow_schema().clone();
                 validate_remote_schema(
                     remote_schema.as_ref(),
@@ -1062,6 +1193,9 @@ impl MergeScanExec {
                         stream.next().instrument(region_span.clone()).await
                     };
                     let Some(batch) = batch else {
+                        if let Some(progress) = &table_progress {
+                            progress.advance(region_index, u32::MAX);
+                        }
                         // The remote Flight stream publishes its terminal metrics
                         // immediately after EOF. Capture them before leaving the
                         // loop so the final verbose snapshot is not lost.
@@ -1080,6 +1214,26 @@ impl MergeScanExec {
                     let poll_elapsed = poll_timer.elapsed();
                     poll_duration += poll_elapsed;
 
+                    if let Err(error) = &batch
+                        && can_retry
+                        && ((leader_read && is_stale_region_target(error))
+                            || (!leader_read
+                                && region_query_handler
+                                    .should_retry_stream(read_preference, error)))
+                    {
+                        if let (Some(lease), Some(added)) =
+                            (&remote_dyn_filter_registry_lease, accepted)
+                        {
+                            for (filter_id, subscriber) in added {
+                                lease.registry().retire_subscriber(&filter_id, &subscriber);
+                            }
+                        }
+                        retrying = true;
+                        continue 'regions;
+                    }
+                    // The first delivered batch commits this attempt, even if empty.
+                    can_retry = false;
+                    accepted = None;
                     let batch = batch
                         .map_err(|e| DataFusionError::External(Box::new(BoxedError::new(e))))?;
                     let df_batch = batch.into_df_record_batch();
@@ -1102,6 +1256,11 @@ impl MergeScanExec {
                     timer.mark_first_consume();
 
                     if let Some(metrics) = stream.metrics() {
+                        if let Some(progress) = &table_progress
+                            && let Some(watermark) = metrics.table_watermark
+                        {
+                            progress.advance(region_index, watermark);
+                        }
                         let mut sub_stage_metrics = sub_stage_metrics_moved.lock().unwrap();
                         sub_stage_metrics.insert(region_id, metrics);
                     }
@@ -1143,6 +1302,8 @@ impl MergeScanExec {
                 }
 
                 MERGE_SCAN_POLL_ELAPSED.observe(poll_duration.as_secs_f64());
+                pending_regions.next();
+                retrying = false;
             }
 
             // Finish partition metrics and log results
@@ -1178,6 +1339,10 @@ impl MergeScanExec {
             .into_iter()
             .map(|(_, metrics)| metrics.clone())
             .collect()
+    }
+
+    pub fn table(&self) -> &TableName {
+        &self.table
     }
 
     pub fn regions(&self) -> &[RegionId] {
@@ -1566,7 +1731,7 @@ fn region_scan_load(metrics: &RecordBatchMetrics) -> ReadItem {
 }
 
 fn report_region_query_load(region_id: RegionId, load: &ReadItem) {
-    let region_id = region_id.to_string();
+    let region_id = region_query_load_label(region_id);
     REGION_QUERY_CPU_TIME
         .with_label_values(&[&region_id])
         .inc_by(load.cpu_time);
@@ -1737,8 +1902,18 @@ mod tests {
     use async_trait::async_trait;
     use common_base::Plugins;
     use common_error::ext::{ErrorExt, PlainError};
+    use common_error::mock::MockError;
     use common_error::status_code::StatusCode;
+    use common_meta::cache::{TableRouteCacheRef, new_table_route_cache};
+    use common_meta::instruction::CacheIdent;
+    use common_meta::key::table_route::TableRouteKey;
+    use common_meta::key::table_route::TableRouteValue;
+    use common_meta::key::{MetadataKey, MetadataValue};
+    use common_meta::kv_backend::KvBackendRef;
+    use common_meta::kv_backend::memory::MemoryKvBackend;
     use common_meta::peer::Peer;
+    use common_meta::rpc::router::{Region, RegionRoute};
+    use common_meta::rpc::store::PutRequest;
     use common_query::request::{
         INITIAL_REMOTE_DYN_FILTER_REGISTRATIONS_EXTENSION_KEY, InitialDynFilterRegs,
     };
@@ -1753,7 +1928,7 @@ mod tests {
     use datafusion::physical_plan::repartition::RepartitionExec;
     use datafusion::physical_plan::{StatisticsArgs, StatisticsContext};
     use datafusion_common::DFSchema;
-    use datafusion_expr::{JoinType, LogicalPlanBuilder, col, lit};
+    use datafusion_expr::{JoinType, LogicalPlanBuilder, UserDefinedLogicalNodeCore, col, lit};
     use datafusion_physical_expr::PhysicalExpr;
     use datafusion_physical_expr::expressions::{
         Column, DynamicFilterPhysicalExpr, lit as physical_lit,
@@ -1766,8 +1941,13 @@ mod tests {
     use datatypes::series::samples::{
         DenseSamplesRef, FieldSpec, SampleRef, Samples, SeriesFields, SeriesSchema,
     };
+    use datatypes::value::Value;
     use datatypes::vectors::{Int64Vector, StringVector, TimestampMillisecondVector};
     use futures_util::{Stream, TryStreamExt};
+    use moka::future::CacheBuilder;
+    use partition::cache::new_partition_info_cache;
+    use partition::expr::col as partition_col;
+    use partition::manager::PartitionRuleManager;
     use session::ReadPreference;
     use session::context::QueryContext;
     use session::query_id::QueryId;
@@ -1778,10 +1958,9 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
-    use crate::dist_plan::DynFilterRegistryManager;
     use crate::dist_plan::materialize_exec::test_support::CountingBuild;
-    use crate::dist_plan::materialized_input::find_slot;
-    use crate::options::QueryOptions;
+    use crate::dist_plan::{DynFilterRegistryManager, MergeScanLogicalPlan};
+    use crate::options::{QueryOptions, with_bulk_once_scans};
     use crate::query_engine::{QueryEngineContext, QueryEngineState};
     use crate::region_query::RegionQueryHandler;
 
@@ -1837,6 +2016,45 @@ mod tests {
             false,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn bulk_scans_of_metric_tables_read_all_regions_at_once() {
+        let query_ctx = QueryContext::arc();
+        let bulk_once = with_bulk_once_scans(&query_ctx);
+        let table_id = DATA_SCHEMA_TABLE_ID_COLUMN_NAME;
+        for (query_ctx, column, regions, partitions, by_table) in [
+            (&bulk_once, table_id, 64, 64, true),
+            // More regions are read a few at a time, and report no progress.
+            (&bulk_once, table_id, 65, 4, false),
+            (&bulk_once, "host", 16, 4, false),
+            (&query_ctx, table_id, 16, 4, false),
+        ] {
+            let plan = LogicalPlanBuilder::empty(true)
+                .project(vec![lit(1u32).alias(column)])
+                .unwrap()
+                .build()
+                .unwrap();
+            let schema = plan.schema().as_arrow().clone();
+            let exec = MergeScanExec::new(
+                &SessionStateBuilder::new().build(),
+                TableName::new("catalog", "schema", "table"),
+                (0..regions).map(|i| RegionId::new(1024, i)).collect(),
+                plan,
+                &schema,
+                Arc::new(TestRegionQueryHandler::default()),
+                query_ctx.clone(),
+                4,
+                None,
+                false,
+            )
+            .unwrap();
+            let count = exec.properties().output_partitioning().partition_count();
+            assert_eq!(
+                (count, exec.table_progress().is_some()),
+                (partitions, by_table)
+            );
+        }
     }
 
     fn merge_scan_statistics(exec: &MergeScanExec) -> Arc<Statistics> {
@@ -1915,6 +2133,178 @@ mod tests {
             Plugins::default(),
             QueryOptions::default(),
         ))
+    }
+
+    async fn route_query_engine_state(
+        table_id: u32,
+        routes: Vec<RegionRoute>,
+    ) -> (Arc<QueryEngineState>, TableRouteCacheRef, KvBackendRef) {
+        let backend: KvBackendRef =
+            Arc::new(MemoryKvBackend::<common_meta::error::Error>::default());
+        put_route(&backend, table_id, routes).await;
+        let table_route_cache: TableRouteCacheRef = Arc::new(new_table_route_cache(
+            "merge-scan-route-test-routes".to_string(),
+            CacheBuilder::new(16).build(),
+            backend.clone(),
+        ));
+        let partition_info_cache = Arc::new(new_partition_info_cache(
+            "merge-scan-route-test-partitions".to_string(),
+            CacheBuilder::new(16).build(),
+            table_route_cache.clone(),
+        ));
+        let partition_rule_manager = Arc::new(PartitionRuleManager::new(
+            backend.clone(),
+            table_route_cache.clone(),
+            partition_info_cache,
+        ));
+        let state = Arc::new(QueryEngineState::new(
+            catalog::memory::new_memory_catalog_manager().unwrap(),
+            Some(partition_rule_manager),
+            Some(Arc::new(TestRegionQueryHandler::default())),
+            None,
+            None,
+            None,
+            false,
+            Plugins::default(),
+            QueryOptions::default(),
+        ));
+        (state, table_route_cache, backend)
+    }
+
+    fn route_partition(table_id: u32, region_number: u32, expr: Option<&str>) -> RegionRoute {
+        RegionRoute {
+            region: Region {
+                id: RegionId::new(table_id, region_number),
+                partition_expr: expr.unwrap_or_default().to_string(),
+                ..Default::default()
+            },
+            leader_peer: Some(Peer {
+                id: 1,
+                addr: "127.0.0.1:1".to_string(),
+            }),
+            ..Default::default()
+        }
+    }
+
+    async fn put_route(backend: &KvBackendRef, table_id: u32, routes: Vec<RegionRoute>) {
+        backend
+            .put(
+                PutRequest::new()
+                    .with_key(TableRouteKey::new(table_id).to_bytes())
+                    .with_value(
+                        TableRouteValue::physical(routes)
+                            .try_as_raw_value()
+                            .unwrap(),
+                    ),
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn replace_route(
+        backend: &KvBackendRef,
+        route_cache: &TableRouteCacheRef,
+        table_id: u32,
+        routes: Vec<RegionRoute>,
+    ) {
+        put_route(backend, table_id, routes).await;
+        route_cache
+            .invalidate(&[CacheIdent::TableId(table_id)])
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn route_layout_ignores_leader_changes_and_detects_reused_region_ids() {
+        let table_id = 1024;
+        let old_routes = vec![route_partition(table_id, 1, None)];
+        let layout = RouteLayout::new(table_id, table_id, &old_routes);
+
+        let mut leader_changed = old_routes.clone();
+        leader_changed[0].leader_peer = Some(Peer {
+            id: 2,
+            addr: "127.0.0.1:2".to_string(),
+        });
+        leader_changed[0].leader_state = Some(common_meta::rpc::router::LeaderState::Downgrading);
+        assert!(layout.matches(table_id, &leader_changed));
+
+        let lower = partition_col("ts")
+            .lt(Value::Int64(150_000))
+            .as_json_str()
+            .unwrap();
+        let upper = partition_col("ts")
+            .gt_eq(Value::Int64(150_000))
+            .as_json_str()
+            .unwrap();
+        let split_routes = vec![
+            route_partition(table_id, 1, Some(&lower)),
+            route_partition(table_id, 2, Some(&upper)),
+        ];
+        assert!(!layout.matches(table_id, &split_routes));
+
+        let mut staging = old_routes.clone();
+        staging[0].set_leader_staging();
+        assert!(!layout.matches(table_id, &staging));
+    }
+
+    #[tokio::test]
+    async fn merge_scan_rejects_the_route_layout_after_a_leader_change_allows_it() {
+        let table_id = 1024;
+        let region_id = RegionId::new(table_id, 1);
+        let old_routes = vec![route_partition(table_id, 1, None)];
+        let (state, route_cache, backend) =
+            route_query_engine_state(table_id, old_routes.clone()).await;
+        let batch = record_batch(
+            int64_schema(&["a", "b"]),
+            vec![
+                Arc::new(Int64Vector::from_slice([11])) as _,
+                Arc::new(Int64Vector::from_slice([12])) as _,
+            ],
+        );
+        let handler = Arc::new(TestRegionQueryHandler::new([(region_id, batch.clone())]));
+        let exec =
+            merge_scan_exec_with_handler(vec![region_id], expected_int64_schema(), handler, 1)
+                .with_route_layout(RouteLayout::new(table_id, table_id, &old_routes));
+
+        let mut leader_changed = old_routes.clone();
+        leader_changed[0].leader_peer = Some(Peer {
+            id: 2,
+            addr: "127.0.0.1:2".to_string(),
+        });
+        replace_route(&backend, &route_cache, table_id, leader_changed).await;
+        let task_ctx = task_context_with_engine_state(state.clone(), QueryContext::arc());
+        let batches = exec
+            .execute(0, task_ctx)
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(batches.len(), 1);
+
+        let mut reused_id = old_routes.clone();
+        reused_id[0].region.partition_expr = partition_col("ts")
+            .lt(Value::Int64(150_000))
+            .as_json_str()
+            .unwrap();
+        replace_route(&backend, &route_cache, table_id, reused_id).await;
+        let exec = merge_scan_exec_with_handler(
+            vec![region_id],
+            expected_int64_schema(),
+            Arc::new(TestRegionQueryHandler::new([(region_id, batch)])),
+            1,
+        )
+        .with_route_layout(RouteLayout::new(table_id, table_id, &old_routes));
+        let task_ctx = task_context_with_engine_state(state, QueryContext::arc());
+        let error = exec
+            .execute(0, task_ctx)
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap_err();
+        assert_eq!(
+            crate::error::Error::from(error).status_code(),
+            StatusCode::RequestOutdated
+        );
     }
 
     fn empty_record_batch_stream(
@@ -2028,19 +2418,13 @@ mod tests {
                 ),
             ),
         ]));
-        let exec = MergeScanExec::new(
-            &SessionStateBuilder::new().build(),
-            TableName::new("catalog", "schema", "table"),
+        let exec = test_merge_scan(
             regions,
             remote_plan,
             slot_schema.arrow_schema().as_ref(),
             handler.clone(),
-            QueryContext::arc(),
             2,
-            None,
-            false,
         )
-        .unwrap()
         .with_broadcast(MergeScanBroadcast::new(materialize));
 
         // The merge stage owns the local build side, so plan traversal sees it.
@@ -2073,7 +2457,7 @@ mod tests {
         let payloads = requests
             .iter()
             .map(|request| {
-                let slot = find_slot(&request.plan)
+                let slot = MaterializedInput::find_slot(&request.plan)
                     .expect("the shipped logical plan carries the bound data slot");
                 assert_eq!(
                     2,
@@ -2119,20 +2503,14 @@ mod tests {
         );
         let materialize = Arc::new(MaterializeExec::new(build));
         let handler = Arc::new(TestRegionQueryHandler::new(vec![]));
-        let exec = MergeScanExec::new(
-            &SessionStateBuilder::new().build(),
-            TableName::new("catalog", "schema", "table"),
+        let exec = test_merge_scan(
             // No probe region survived pruning.
             Vec::new(),
             remote_plan,
             slot_schema.arrow_schema().as_ref(),
             handler.clone(),
-            QueryContext::arc(),
             2,
-            None,
-            false,
         )
-        .unwrap()
         .with_broadcast(MergeScanBroadcast::new(materialize));
 
         assert_eq!(
@@ -2204,19 +2582,13 @@ mod tests {
         );
         let materialize = Arc::new(MaterializeExec::new(build));
         let handler = Arc::new(TestRegionQueryHandler::new(vec![]));
-        let exec = MergeScanExec::new(
-            &SessionStateBuilder::new().build(),
-            TableName::new("catalog", "schema", "table"),
+        let exec = test_merge_scan(
             vec![RegionId::new(1024, 1), RegionId::new(1024, 2)],
             remote_plan,
             host_schema.arrow_schema().as_ref(),
             handler.clone(),
-            QueryContext::arc(),
             2,
-            None,
-            false,
         )
-        .unwrap()
         .with_broadcast(MergeScanBroadcast::new(materialize));
         let prepared = exec.broadcast.as_ref().unwrap().prepared.clone();
 
@@ -2280,20 +2652,13 @@ mod tests {
             .unwrap();
         let schema = Arc::new(remote_plan.schema().as_arrow().clone());
         let (build, _executions) = CountingBuild::new(Vec::new(), schema.clone());
-        let exec = MergeScanExec::new(
-            &SessionStateBuilder::new().build(),
-            TableName::new("catalog", "schema", "table"),
+        let exec = test_merge_scan(
             vec![RegionId::new(1024, 1)],
             remote_plan,
             schema.as_ref(),
             Arc::new(TestRegionQueryHandler::new(Vec::new())),
-            QueryContext::arc(),
             1,
-            // A broadcast stage never has an RDF producer id.
-            None,
-            false,
         )
-        .unwrap()
         .with_broadcast(MergeScanBroadcast::new(Arc::new(MaterializeExec::new(
             build,
         ))));
@@ -2365,9 +2730,7 @@ mod tests {
         // different value: the number of the execution of the build side.
         let (build, build_executions) = IncrementingBuild::new(slot_schema.arrow_schema().clone());
         let handler = Arc::new(SlotEchoRegionQueryHandler::default());
-        let merge_scan = MergeScanExec::new(
-            &SessionStateBuilder::new().build(),
-            TableName::new("catalog", "schema", "table"),
+        let merge_scan = test_merge_scan(
             vec![RegionId::new(1024, 1)],
             MaterializedInput::new(
                 Arc::new(DFSchema::try_from(slot_schema.arrow_schema().as_ref().clone()).unwrap()),
@@ -2376,12 +2739,8 @@ mod tests {
             .into_logical_plan(),
             slot_schema.arrow_schema().as_ref(),
             handler.clone(),
-            QueryContext::arc(),
             1,
-            None,
-            false,
         )
-        .unwrap()
         .with_broadcast(MergeScanBroadcast::new(Arc::new(MaterializeExec::new(
             build,
         ))));
@@ -2459,7 +2818,7 @@ mod tests {
 
     /// The values of the data slot of a plan.
     fn slot_values(plan: &LogicalPlan) -> Vec<i64> {
-        let slot = find_slot(plan).expect("the plan carries the data slot");
+        let slot = MaterializedInput::find_slot(plan).expect("the plan carries the data slot");
         int64_column_values(slot.batches())
     }
 
@@ -2672,6 +3031,7 @@ mod tests {
                 level: 0,
                 metrics: Vec::new(),
                 native: None,
+                estimated_rows: None,
             }],
             ..Default::default()
         };
@@ -2682,6 +3042,7 @@ mod tests {
                 level: 0,
                 metrics: Vec::new(),
                 native: None,
+                estimated_rows: None,
             }],
             ..Default::default()
         };
@@ -2921,6 +3282,163 @@ mod tests {
         assert!(!entries[0].fanout_started_for_test());
     }
 
+    async fn stale_route_fixture() -> (RegionId, RouteLayout, Arc<QueryEngineState>, RecordBatch) {
+        let table_id = 1024;
+        let region_id = RegionId::new(table_id, 1);
+        let mut routes = vec![route_partition(table_id, 1, None)];
+        let layout = RouteLayout::new(table_id, table_id, &routes);
+        let (state, _, backend) = route_query_engine_state(table_id, routes.clone()).await;
+        let manager = state.partition_rule_manager().unwrap().clone();
+
+        // Prime the cache, then move the leader without notifying the frontend.
+        let old_peer = manager.find_region_leader(region_id).await.unwrap();
+        assert_eq!(old_peer.id, 1);
+        routes[0].leader_peer = Some(test_target(2).peer().clone());
+        put_route(&backend, table_id, routes).await;
+
+        let batch = record_batch(
+            int64_schema(&["a", "b"]),
+            vec![
+                Arc::new(Int64Vector::from_slice([11])) as _,
+                Arc::new(Int64Vector::from_slice([12])) as _,
+            ],
+        );
+        (region_id, layout, state, batch)
+    }
+
+    #[tokio::test]
+    async fn stale_do_get_refreshes_cached_leader() {
+        let (region_id, layout, state, batch) = stale_route_fixture().await;
+        let handler = Arc::new(TestRegionQueryHandler {
+            routing: Some(TestRouting {
+                manager: state.partition_rule_manager().unwrap().clone(),
+                missing_peer: 1,
+                targets: Mutex::default(),
+            }),
+            ..TestRegionQueryHandler::new([(region_id, batch)])
+        });
+        let exec = merge_scan_exec_with_handler(
+            vec![region_id],
+            expected_int64_schema(),
+            handler.clone(),
+            1,
+        )
+        .with_route_layout(layout);
+        let ctx = task_context_with_engine_state(state, QueryContext::arc());
+        let batches = exec
+            .execute(0, ctx)
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let routing = handler.routing.as_ref().unwrap();
+        assert_eq!(*routing.targets.lock().unwrap(), [1, 2]);
+        assert_eq!(batches.len(), 1);
+        assert_int64_batch(&batches[0], (11, 12));
+    }
+
+    #[tokio::test]
+    async fn stream_retry_keeps_the_route_and_stops_after_an_empty_batch() {
+        // The OSS common-session crate only defines Leader. The enterprise
+        // workspace supplies the follower preference for the same query tests.
+        let mut cases = vec![(ReadPreference::Leader, false)];
+        if let Ok(follower) = "follower".parse::<ReadPreference>() {
+            cases.extend([(follower, false), (follower, true)]);
+        }
+        for (preference, emit_empty) in cases {
+            let (region_id, layout, state, batch) = stale_route_fixture().await;
+            let mut batches = Vec::new();
+            if emit_empty {
+                batches.push(Ok(RecordBatch::new_empty(batch.schema.clone())));
+            }
+            let cause =
+                MockError::new(StatusCode::RegionNotReady).with_retry_hint(RetryHint::Retryable);
+            batches.push(Err(
+                common_recordbatch::error::ExternalSnafu.into_error(BoxedError::new(cause))
+            ));
+            let handler = Arc::new(TestRegionQueryHandler {
+                routing: Some(TestRouting {
+                    manager: state.partition_rule_manager().unwrap().clone(),
+                    missing_peer: 2,
+                    targets: Mutex::default(),
+                }),
+                first_stream: Mutex::new(Some(TestRecordBatchStream {
+                    schema: batch.schema.clone(),
+                    batches,
+                })),
+                ..TestRegionQueryHandler::new([(region_id, batch)])
+            });
+            let exec = merge_scan_exec_with_handler(
+                vec![region_id],
+                expected_int64_schema(),
+                handler.clone(),
+                1,
+            )
+            .with_route_layout(layout);
+            exec.query_ctx.set_read_preference(preference);
+            let ctx = task_context_with_engine_state(state, exec.query_ctx.clone());
+            let mut stream = exec.execute(0, ctx).unwrap();
+            let routing = handler.routing.as_ref().unwrap();
+            if emit_empty {
+                assert_eq!(stream.next().await.unwrap().unwrap().num_rows(), 0);
+            }
+            if preference == ReadPreference::Leader || emit_empty {
+                assert!(stream.next().await.unwrap().is_err());
+                assert_eq!(*routing.targets.lock().unwrap(), [1]);
+            } else {
+                assert_int64_batch(&stream.next().await.unwrap().unwrap(), (11, 12));
+                assert!(stream.next().await.is_none());
+                assert_eq!(*routing.targets.lock().unwrap(), [1, 1]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_target_retries_once_only_before_the_first_batch() {
+        let region_id = RegionId::new(1024, 1);
+        let routes = vec![route_partition(1024, 1, None)];
+        let layout = RouteLayout::new(1024, 1024, &routes);
+        let (state, _, _) = route_query_engine_state(1024, routes).await;
+        for (emit_first, hint, attempts) in [
+            (false, RetryHint::RetryAfterRouteRefresh, 2),
+            (true, RetryHint::RetryAfterRouteRefresh, 1),
+            (false, RetryHint::NonRetryable, 1),
+        ] {
+            let schema = int64_schema(&["a", "b"]);
+            let mut batches = Vec::new();
+            if emit_first {
+                batches.push(Ok(record_batch(
+                    schema.clone(),
+                    vec![
+                        Arc::new(Int64Vector::from_slice([11])) as _,
+                        Arc::new(Int64Vector::from_slice([12])) as _,
+                    ],
+                )));
+            }
+            let cause = MockError::new(StatusCode::RegionNotReady).with_retry_hint(hint);
+            batches.push(Err(
+                common_recordbatch::error::ExternalSnafu.into_error(BoxedError::new(cause))
+            ));
+            let handler = Arc::new(TestRegionQueryHandler::with_responses([(
+                region_id, schema, batches,
+            )]));
+            let exec = merge_scan_exec_with_handler(
+                vec![region_id],
+                expected_int64_schema(),
+                handler.clone(),
+                1,
+            )
+            .with_route_layout(layout.clone());
+            let ctx = task_context_with_engine_state(state.clone(), QueryContext::arc());
+            let mut stream = exec.execute(0, ctx).unwrap();
+            if emit_first {
+                assert_int64_batch(&stream.next().await.unwrap().unwrap(), (11, 12));
+            }
+            assert!(stream.next().await.unwrap().is_err());
+            assert_eq!(handler.requests.lock().unwrap().len(), attempts);
+        }
+    }
+
     #[tokio::test]
     async fn repartitioned_merge_scan_later_stream_error_preserves_status_code() {
         let region_id = RegionId::new(1024, 1);
@@ -3048,24 +3566,40 @@ mod tests {
 
     #[tokio::test]
     async fn frozen_target_is_reused_for_do_get_update_and_unregister() {
+        check_filter_targets(false).await;
+    }
+
+    #[tokio::test]
+    async fn stale_stream_retires_only_the_old_filter_target() {
+        tokio::time::timeout(Duration::from_secs(10), check_filter_targets(true))
+            .await
+            .unwrap();
+    }
+
+    async fn check_filter_targets(retry: bool) {
         let (first_update_entered_tx, first_update_entered_rx) = oneshot::channel();
         let (release_first_update_tx, release_first_update_rx) = oneshot::channel();
         let (second_update_entered_tx, second_update_entered_rx) = oneshot::channel();
         let (release_second_update_tx, release_second_update_rx) = oneshot::channel();
         let (unregister_tx, unregister_rx) = oneshot::channel();
-        let handler = Arc::new(RoutingRegionQueryHandler::new(
+        let mut handler = RoutingRegionQueryHandler::new(
             first_update_entered_tx,
             release_first_update_rx,
             second_update_entered_tx,
             release_second_update_rx,
             unregister_tx,
-        ));
+        );
+        handler.fail_first_stream = retry;
+        let handler = Arc::new(handler);
         let query_ctx = QueryContext::arc();
-        let state = query_engine_state(handler.clone());
+        let routes = vec![route_partition(1024, 1, None)];
+        let layout = RouteLayout::new(1024, 1024, &routes);
+        let (state, _, _) = route_query_engine_state(1024, routes).await;
         let lease = state
             .acquire_remote_dyn_filter_registry_lease(&query_ctx)
             .unwrap();
-        let exec = remote_dyn_filter_test_exec(handler.clone(), query_ctx.clone());
+        let exec = remote_dyn_filter_test_exec(handler.clone(), query_ctx.clone())
+            .with_route_layout(layout);
         let dyn_filter = install_remote_dyn_filter(&exec);
 
         let stream = exec
@@ -3076,13 +3610,25 @@ mod tests {
             stream.next().await
         });
         handler.do_get_entered.notified().await;
-        assert_eq!(handler.do_get_targets(), vec![1]);
+        let targets = if retry { vec![1, 2] } else { vec![1] };
+        assert_eq!(handler.do_get_targets(), targets);
 
+        let active = if retry { 2 } else { 1 };
+        let entries = lease.registry().entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].subscribers(),
+            vec![Subscriber::new(RegionId::new(1024, 1), test_target(active))]
+        );
         first_update_entered_rx.await.unwrap();
         dyn_filter.update(physical_lit(false) as _).unwrap();
         release_first_update_tx.send(()).unwrap();
         second_update_entered_rx.await.unwrap();
-        assert_eq!(handler.update_targets(), vec![1, 1]);
+        // An update already in flight when the first stream failed may finish.
+        let updates = handler.update_targets();
+        assert_eq!(updates.len(), 2);
+        assert_eq!(updates[1], active);
+        assert!(targets.contains(&updates[0]));
 
         poll.abort();
         assert!(poll.await.unwrap_err().is_cancelled());
@@ -3090,7 +3636,9 @@ mod tests {
         drop(dyn_filter);
         release_second_update_tx.send(()).unwrap();
         unregister_rx.await.unwrap();
-        assert_eq!(handler.unregister_targets(), vec![1]);
+        let mut unregistered = handler.unregister_targets();
+        unregistered.sort_unstable();
+        assert_eq!(unregistered, targets);
         drop(lease);
     }
 
@@ -3151,12 +3699,17 @@ mod tests {
         batches: Vec<common_recordbatch::error::Result<RecordBatch>>,
     }
 
+    struct TestRouting {
+        manager: PartitionRuleManagerRef,
+        missing_peer: u64,
+        targets: Mutex<Vec<u64>>,
+    }
+
     #[derive(Default)]
     struct TestRegionQueryHandler {
+        first_stream: Mutex<Option<TestRecordBatchStream>>,
+        routing: Option<TestRouting>,
         responses: HashMap<RegionId, TestRegionResponse>,
-        select_target_calls: AtomicUsize,
-        read_preferences: Mutex<Vec<ReadPreference>>,
-        do_get_targets: Mutex<Vec<u64>>,
         do_get_delay: Duration,
         requests: Mutex<Vec<common_query::request::QueryRequest>>,
     }
@@ -3419,6 +3972,7 @@ mod tests {
     }
 
     struct RoutingRegionQueryHandler {
+        fail_first_stream: bool,
         route: Mutex<crate::region_query::RegionQueryTarget>,
         do_get_entered: Notify,
         do_get_targets: Mutex<Vec<u64>>,
@@ -3441,6 +3995,7 @@ mod tests {
             unregister_tx: oneshot::Sender<()>,
         ) -> Self {
             Self {
+                fail_first_stream: false,
                 route: Mutex::new(test_target(1)),
                 do_get_entered: Notify::new(),
                 do_get_targets: Mutex::new(Vec::new()),
@@ -3487,6 +4042,16 @@ mod tests {
             request: common_query::request::QueryRequest,
         ) -> crate::error::Result<common_recordbatch::SendableRecordBatchStream> {
             self.do_get_targets.lock().unwrap().push(target.peer().id);
+            if self.fail_first_stream && target.peer().id == 1 {
+                let cause = MockError::new(StatusCode::RegionNotReady)
+                    .with_retry_hint(RetryHint::RetryAfterRouteRefresh);
+                return Ok(Box::pin(TestRecordBatchStream {
+                    schema: empty_record_batch_stream(&request).schema(),
+                    batches: vec![Err(
+                        common_recordbatch::error::ExternalSnafu.into_error(BoxedError::new(cause))
+                    )],
+                }));
+            }
             self.do_get_entered.notify_one();
             Ok(pending_record_batch_stream(&request))
         }
@@ -3532,7 +4097,9 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(target.peer().id);
-            if let Some(tx) = self.unregister_tx.lock().unwrap().take() {
+            if self.unregister_targets().len() == self.do_get_targets().len()
+                && let Some(tx) = self.unregister_tx.lock().unwrap().take()
+            {
                 let _ = tx.send(());
             }
             Ok(())
@@ -3602,13 +4169,20 @@ mod tests {
 
     #[async_trait]
     impl RegionQueryHandler for TestRegionQueryHandler {
+        fn should_retry_stream(&self, preference: ReadPreference, error: &dyn ErrorExt) -> bool {
+            assert_ne!(preference, ReadPreference::Leader);
+            error.retry_hint() == RetryHint::Retryable
+        }
+
         async fn select_target(
             &self,
-            read_preference: ReadPreference,
-            _region_id: RegionId,
+            _read_preference: ReadPreference,
+            region_id: RegionId,
         ) -> crate::error::Result<crate::region_query::RegionQueryTarget> {
-            self.select_target_calls.fetch_add(1, Ordering::SeqCst);
-            self.read_preferences.lock().unwrap().push(read_preference);
+            if let Some(routing) = &self.routing {
+                let peer = routing.manager.find_region_leader(region_id).await.unwrap();
+                return Ok(crate::region_query::RegionQueryTarget::new(peer));
+            }
             Ok(test_target(1))
         }
 
@@ -3617,11 +4191,21 @@ mod tests {
             target: &crate::region_query::RegionQueryTarget,
             request: common_query::request::QueryRequest,
         ) -> crate::error::Result<common_recordbatch::SendableRecordBatchStream> {
-            self.do_get_targets.lock().unwrap().push(target.peer().id);
+            if let Some(routing) = &self.routing {
+                routing.targets.lock().unwrap().push(target.peer().id);
+                if target.peer().id == routing.missing_peer {
+                    let cause = MockError::new(StatusCode::RegionNotFound)
+                        .with_retry_hint(RetryHint::RetryAfterRouteRefresh);
+                    return Err(crate::error::RegionQuerySnafu.into_error(BoxedError::new(cause)));
+                }
+            }
             if !self.do_get_delay.is_zero() {
                 tokio::time::sleep(self.do_get_delay).await;
             }
             self.requests.lock().unwrap().push(request.clone());
+            if let Some(stream) = self.first_stream.lock().unwrap().take() {
+                return Ok(Box::pin(stream));
+            }
             let response = self
                 .responses
                 .get(&request.region_id)
@@ -3634,10 +4218,10 @@ mod tests {
                     .map(|batch| match batch {
                         Ok(batch) => Ok(batch.clone()),
                         Err(error) => Err(common_recordbatch::error::ExternalSnafu.into_error(
-                            BoxedError::new(PlainError::new(
-                                error.to_string(),
-                                error.status_code(),
-                            )),
+                            BoxedError::new(
+                                MockError::new(error.status_code())
+                                    .with_retry_hint(error.retry_hint()),
+                            ),
                         )),
                     })
                     .collect(),
@@ -3700,13 +4284,28 @@ mod tests {
         handler: Arc<TestRegionQueryHandler>,
         target_partition: usize,
     ) -> MergeScanExec {
-        let plan = LogicalPlanBuilder::empty(true).build().unwrap();
+        test_merge_scan(
+            regions,
+            LogicalPlanBuilder::empty(true).build().unwrap(),
+            &expected_schema,
+            handler,
+            target_partition,
+        )
+    }
+
+    fn test_merge_scan(
+        regions: Vec<RegionId>,
+        plan: LogicalPlan,
+        schema: &ArrowSchema,
+        handler: RegionQueryHandlerRef,
+        target_partition: usize,
+    ) -> MergeScanExec {
         MergeScanExec::new(
             &SessionStateBuilder::new().build(),
             TableName::new("catalog", "schema", "table"),
             regions,
             plan,
-            &expected_schema,
+            schema,
             handler,
             QueryContext::arc(),
             target_partition,
@@ -3714,6 +4313,25 @@ mod tests {
             false,
         )
         .unwrap()
+    }
+
+    /// A merge scan over `region`, whose stream advertises `advertised` and yields `batches`.
+    fn one_region_merge_scan(
+        region: RegionId,
+        expected_schema: ArrowSchema,
+        advertised: Arc<Schema>,
+        batches: Vec<RecordBatch>,
+    ) -> MergeScanExec {
+        merge_scan_exec_with_handler(
+            vec![region],
+            expected_schema,
+            Arc::new(TestRegionQueryHandler::with_responses(vec![(
+                region,
+                advertised,
+                batches.into_iter().map(Ok).collect(),
+            )])),
+            1,
+        )
     }
 
     async fn collect_merge_scan(
@@ -3787,7 +4405,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn merge_scan_times_count_partitions_dropped_before_ready() {
         let region = RegionId::new(1024, 0);
         let batch = record_batch(
@@ -3810,139 +4428,52 @@ mod tests {
 
         let mut stream = exec.execute(0, Arc::new(TaskContext::default())).unwrap();
         let waited = Duration::from_millis(30);
-        tokio::time::timeout(waited, stream.next())
-            .await
-            .unwrap_err();
+        // PartitionTimer starts on the first poll, while the region request is pending.
+        let mut next = stream.next();
+        assert!(futures::poll!(&mut next).is_pending());
+        tokio::time::advance(waited).await;
+        assert!(futures::poll!(next).is_pending());
         drop(stream);
 
         let metrics = exec.metrics().unwrap().aggregate_by_name();
         for name in ["ready_time", "first_consume_time", "finish_time"] {
             let time = Duration::from_nanos(metrics.sum_by_name(name).unwrap().as_usize() as u64);
-            assert!(time >= waited, "{name}: {time:?}");
+            assert_eq!(time, waited, "{name}");
+        }
+    }
+
+    /// A one-row batch of `schema` holding 11, 12, ... in its columns.
+    fn int64_batch_of(schema: Arc<Schema>) -> RecordBatch {
+        let values = (0..schema.num_columns())
+            .map(|i| Arc::new(Int64Vector::from_slice([11 + i as i64])) as _)
+            .collect();
+        record_batch(schema, values)
+    }
+
+    fn int64_batch(columns: &[&str]) -> RecordBatch {
+        int64_batch_of(int64_schema(columns))
+    }
+
+    #[tokio::test]
+    async fn qbs_merge_scan_remote_schema_identity_canonical_regions() {
+        for region_count in [1, 2] {
+            let responses = (1..=region_count)
+                .map(|region| (RegionId::new(1024, region), int64_batch(&["a", "b"])))
+                .collect();
+            let batches =
+                collect_merge_scan(merge_scan_exec(responses, expected_int64_schema(), 1))
+                    .await
+                    .unwrap();
+            assert_eq!(batches.len(), region_count as usize);
+            for batch in &batches {
+                assert_int64_batch(batch, (11, 12));
+            }
         }
     }
 
     #[tokio::test]
-    async fn qbs_merge_scan_remote_schema_identity_canonical_single_region() {
-        let batch = record_batch(
-            int64_schema(&["a", "b"]),
-            vec![
-                Arc::new(Int64Vector::from_slice([11])) as _,
-                Arc::new(Int64Vector::from_slice([12])) as _,
-            ],
-        );
-        let batches = collect_merge_scan(merge_scan_exec(
-            vec![(RegionId::new(1024, 1), batch)],
-            expected_int64_schema(),
-            1,
-        ))
-        .await
-        .unwrap();
-        assert_eq!(batches.len(), 1);
-        assert_int64_batch(&batches[0], (11, 12));
-    }
-
-    #[tokio::test]
-    async fn qbs_merge_scan_remote_schema_identity_canonical_two_regions() {
-        let batch = || {
-            record_batch(
-                int64_schema(&["a", "b"]),
-                vec![
-                    Arc::new(Int64Vector::from_slice([11])) as _,
-                    Arc::new(Int64Vector::from_slice([12])) as _,
-                ],
-            )
-        };
-        let batches = collect_merge_scan(merge_scan_exec(
-            vec![
-                (RegionId::new(1024, 1), batch()),
-                (RegionId::new(1024, 2), batch()),
-            ],
-            expected_int64_schema(),
-            1,
-        ))
-        .await
-        .unwrap();
-        assert_eq!(batches.len(), 2);
-        for batch in &batches {
-            assert_int64_batch(batch, (11, 12));
-        }
-    }
-
-    #[tokio::test]
-    async fn qbs_merge_scan_remote_schema_identity_swapped_columns_never_relabels_positionally() {
-        let batch = record_batch(
-            int64_schema(&["b", "a"]),
-            vec![
-                Arc::new(Int64Vector::from_slice([2002])) as _,
-                Arc::new(Int64Vector::from_slice([1002])) as _,
-            ],
-        );
-        assert!(
-            collect_merge_scan(merge_scan_exec(
-                vec![(RegionId::new(1024, 1), batch)],
-                expected_int64_schema(),
-                1,
-            ))
-            .await
-            .is_err()
-        );
-    }
-
-    #[tokio::test]
-    async fn qbs_merge_scan_remote_schema_identity_allows_timestamp_timezone_only_patch() {
-        let remote_arrow_schema = Arc::new(ArrowSchema::new(vec![Field::new(
-            "ts",
-            TestArrowDataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into())),
-            false,
-        )]));
-        let remote_schema = Arc::new(Schema::try_from(remote_arrow_schema).unwrap());
-        let timestamp_array: Arc<dyn arrow::array::Array> =
-            Arc::new(TimestampMillisecondArray::from(vec![1002]).with_timezone("UTC"));
-        let timestamp = TimestampMillisecondVector::try_from_arrow_array(timestamp_array).unwrap();
-        let batch = record_batch(remote_schema, vec![Arc::new(timestamp) as _]);
-        let expected_schema = ArrowSchema::new(vec![Field::new(
-            "ts",
-            TestArrowDataType::Timestamp(TimeUnit::Millisecond, Some("Asia/Shanghai".into())),
-            false,
-        )]);
-        let batches = collect_merge_scan(merge_scan_exec(
-            vec![(RegionId::new(1024, 1), batch)],
-            expected_schema.clone(),
-            1,
-        ))
-        .await
-        .unwrap();
-        assert_eq!(batches[0].schema().as_ref(), &expected_schema);
-    }
-
-    #[tokio::test]
-    async fn qbs_merge_scan_remote_schema_identity_emits_expected_schema_on_nullability_narrowing()
-    {
-        let batch = record_batch(
-            int64_schema(&["a", "b"]),
-            vec![
-                Arc::new(Int64Vector::from_slice([11])) as _,
-                Arc::new(Int64Vector::from_slice([12])) as _,
-            ],
-        );
-        let expected_schema = ArrowSchema::new(vec![
-            Field::new("a", TestArrowDataType::Int64, true),
-            Field::new("b", TestArrowDataType::Int64, false),
-        ]);
-        let batches = collect_merge_scan(merge_scan_exec(
-            vec![(RegionId::new(1024, 1), batch)],
-            expected_schema.clone(),
-            1,
-        ))
-        .await
-        .unwrap();
-        assert_eq!(batches[0].schema().as_ref(), &expected_schema);
-    }
-
-    #[tokio::test]
-    async fn qbs_merge_scan_remote_schema_identity_rejects_incompatible_type() {
-        let batch = record_batch(
+    async fn qbs_merge_scan_remote_schema_identity_rejects_mismatched_columns() {
+        let incompatible_type = record_batch(
             Arc::new(Schema::new(vec![
                 ColumnSchema::new("a", ConcreteDataType::string_datatype(), false),
                 ColumnSchema::new("b", ConcreteDataType::int64_datatype(), false),
@@ -3952,67 +4483,68 @@ mod tests {
                 Arc::new(Int64Vector::from_slice([12])) as _,
             ],
         );
-        assert!(
-            collect_merge_scan(merge_scan_exec(
+        let cases = [
+            // Swapped columns are never relabeled positionally.
+            ("swapped", int64_batch(&["b", "a"])),
+            ("incompatible type", incompatible_type),
+            ("too few columns", int64_batch(&["a"])),
+            ("too many columns", int64_batch(&["a", "b", "extra"])),
+        ];
+        for (case, batch) in cases {
+            let result = collect_merge_scan(merge_scan_exec(
                 vec![(RegionId::new(1024, 1), batch)],
                 expected_int64_schema(),
                 1,
             ))
-            .await
-            .is_err()
-        );
+            .await;
+            assert!(result.is_err(), "{case} must be rejected");
+        }
     }
 
+    /// A timezone-only difference and a nullability narrowing are accepted, and the batches are
+    /// emitted under the expected schema rather than the remote one.
     #[tokio::test]
-    async fn qbs_merge_scan_remote_schema_identity_rejects_too_few_columns() {
-        let batch = record_batch(
-            int64_schema(&["a"]),
-            vec![Arc::new(Int64Vector::from_slice([11])) as _],
-        );
-        assert!(
-            collect_merge_scan(merge_scan_exec(
+    async fn qbs_merge_scan_remote_schema_identity_emits_expected_schema_on_compatible_patch() {
+        let remote_arrow_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "ts",
+            TestArrowDataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into())),
+            false,
+        )]));
+        let remote_schema = Arc::new(Schema::try_from(remote_arrow_schema).unwrap());
+        let timestamp_array: Arc<dyn arrow::array::Array> =
+            Arc::new(TimestampMillisecondArray::from(vec![1002]).with_timezone("UTC"));
+        let timestamp = TimestampMillisecondVector::try_from_arrow_array(timestamp_array).unwrap();
+        let utc_batch = record_batch(remote_schema, vec![Arc::new(timestamp) as _]);
+        let cases = [
+            (
+                utc_batch,
+                ArrowSchema::new(vec![Field::new(
+                    "ts",
+                    TestArrowDataType::Timestamp(
+                        TimeUnit::Millisecond,
+                        Some("Asia/Shanghai".into()),
+                    ),
+                    false,
+                )]),
+            ),
+            (
+                int64_batch(&["a", "b"]),
+                ArrowSchema::new(vec![
+                    Field::new("a", TestArrowDataType::Int64, true),
+                    Field::new("b", TestArrowDataType::Int64, false),
+                ]),
+            ),
+        ];
+        for (batch, expected_schema) in cases {
+            let batches = collect_merge_scan(merge_scan_exec(
                 vec![(RegionId::new(1024, 1), batch)],
-                expected_int64_schema(),
+                expected_schema.clone(),
                 1,
             ))
             .await
-            .is_err()
-        );
-    }
-
-    #[tokio::test]
-    async fn qbs_merge_scan_remote_schema_identity_rejects_too_many_columns() {
-        let batch = record_batch(
-            int64_schema(&["a", "b", "extra"]),
-            vec![
-                Arc::new(Int64Vector::from_slice([11])) as _,
-                Arc::new(Int64Vector::from_slice([12])) as _,
-                Arc::new(Int64Vector::from_slice([13])) as _,
-            ],
-        );
-        assert!(
-            collect_merge_scan(merge_scan_exec(
-                vec![(RegionId::new(1024, 1), batch)],
-                expected_int64_schema(),
-                1,
-            ))
-            .await
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn merge_scan_remote_schema_identity_allows_top_level_metadata_mismatch() {
-        let fields = expected_int64_schema().fields().clone();
-        let expected = ArrowSchema::new_with_metadata(
-            fields.clone(),
-            StdHashMap::from([("greptime:version".to_string(), "1".to_string())]),
-        );
-        let actual = ArrowSchema::new_with_metadata(
-            fields,
-            StdHashMap::from([("greptime:version".to_string(), "0".to_string())]),
-        );
-        assert!(validate_remote_schema(&expected, &actual, "test").is_ok());
+            .unwrap();
+            assert_eq!(batches[0].schema().as_ref(), &expected_schema);
+        }
     }
 
     /// Builds the metadata of a JSON column field. `wire_form` mirrors the
@@ -4037,18 +4569,17 @@ mod tests {
 
     #[test]
     fn merge_scan_remote_schema_identity_accepts_json_wire_binary_vs_decoded_struct() {
-        // The merge-scan (expected) side carries a JSON2 column in its binary
-        // wire form (Binary + `ARROW:extension:name`); the remote decoded
-        // stream carries the concretized structured form (Struct + the same
-        // semantic extension metadata, without the arrow extension name). This
-        // mirrors the failing `json2_limit` case: the two representations must
-        // validate as equal.
+        // One side carries a JSON2 column in its binary wire form (Binary +
+        // `ARROW:extension:name`), the other the concretized structured form
+        // (Struct + the same semantic extension metadata, without the arrow
+        // extension name). This mirrors the failing `json2_limit` case: the two
+        // representations must validate as equal in both directions.
         let json_settings = r#"{"json_settings":{"type_hints":[]}}"#;
-        let expected = ArrowSchema::new(vec![
+        let wire = ArrowSchema::new(vec![
             Field::new("j", TestArrowDataType::Binary, true)
                 .with_metadata(json_field_metadata(true, json_settings)),
         ]);
-        let actual =
+        let decoded =
             ArrowSchema::new(vec![
                 Field::new(
                     "j",
@@ -4059,30 +4590,8 @@ mod tests {
                 )
                 .with_metadata(json_field_metadata(false, json_settings)),
             ]);
-        assert!(validate_remote_schema(&expected, &actual, "test").is_ok());
-    }
-
-    #[test]
-    fn merge_scan_remote_schema_identity_accepts_json_decoded_struct_vs_wire_binary() {
-        // The reverse direction: expected side is the decoded structured form
-        // while the actual remote stream advertises the binary wire form.
-        let json_settings = r#"{"json_settings":{"type_hints":[]}}"#;
-        let expected =
-            ArrowSchema::new(vec![
-                Field::new(
-                    "j",
-                    TestArrowDataType::Struct(arrow_schema::Fields::from(vec![Arc::new(
-                        Field::new("a", TestArrowDataType::Utf8View, true),
-                    )])),
-                    true,
-                )
-                .with_metadata(json_field_metadata(false, json_settings)),
-            ]);
-        let actual = ArrowSchema::new(vec![
-            Field::new("j", TestArrowDataType::Binary, true)
-                .with_metadata(json_field_metadata(true, json_settings)),
-        ]);
-        assert!(validate_remote_schema(&expected, &actual, "test").is_ok());
+        assert!(validate_remote_schema(&wire, &decoded, "test").is_ok());
+        assert!(validate_remote_schema(&decoded, &wire, "test").is_ok());
     }
 
     #[test]
@@ -4289,15 +4798,11 @@ mod tests {
     #[tokio::test]
     async fn merge_scan_remote_schema_identity_rejects_incompatible_empty_advertised_schema() {
         let region_id = RegionId::new(1024, 1);
-        let exec = merge_scan_exec_with_handler(
-            vec![region_id],
+        let exec = one_region_merge_scan(
+            region_id,
             expected_int64_schema(),
-            Arc::new(TestRegionQueryHandler::with_responses(vec![(
-                region_id,
-                int64_schema(&["a"]),
-                vec![],
-            )])),
-            1,
+            int64_schema(&["a"]),
+            vec![],
         );
         let errors_before = merge_scan_schema_error_count_for_test();
         assert!(collect_merge_scan(exec).await.is_err());
@@ -4347,15 +4852,11 @@ mod tests {
                 .unwrap(),
             );
             let errors_before = merge_scan_schema_error_count_for_test();
-            let result = collect_merge_scan(merge_scan_exec_with_handler(
-                vec![region_id],
+            let result = collect_merge_scan(one_region_merge_scan(
+                region_id,
                 expected,
-                Arc::new(TestRegionQueryHandler::with_responses(vec![(
-                    region_id,
-                    advertised,
-                    vec![],
-                )])),
-                1,
+                advertised,
+                vec![],
             ))
             .await;
             assert!(result.is_err(), "metadata case {case_index} must fail");
@@ -4496,10 +4997,12 @@ mod tests {
         }
     }
 
-    /// Exercise the distributed analyzer's real recovery projection with the pinned physical
-    /// planner. This documents the declaration that the query planner must repair at Fused input.
+    /// The analyzer expands a raw source into a merge scan that still declares contiguous series,
+    /// and the physical planner adds no node above it: a merge over regions whose series are not
+    /// proven disjoint declares the frames interleaved itself, which is what a fused consumer has
+    /// to reconcile.
     #[tokio::test]
-    async fn analyzer_recovery_projection_stamps_logical_raw_ordering() {
+    async fn analyzed_raw_source_plans_as_an_interleaved_merge_scan() {
         use crate::dist_plan::DistPlannerAnalyzer;
         use crate::optimizer::test_util::mock_table_provider;
         use common_query::series_frame::series_frame_ordering;
@@ -4564,9 +5067,6 @@ mod tests {
                 .unwrap(),
             ),
         });
-        // The analyzer expands a raw source into a merge scan. The recovery projection the Fused
-        // planner repairs is the one the physical planner derives from the source's own frame
-        // schema, not an extra analyzer node.
         let analyzed = DistPlannerAnalyzer::default()
             .analyze(raw, &ConfigOptions::default())
             .unwrap();
@@ -4584,9 +5084,6 @@ mod tests {
             .create_physical_plan(&analyzed, &state)
             .await
             .unwrap();
-        // The analyzer hands the raw frame boundary to the physical planner unchanged: no recovery
-        // projection is inserted, so the merge scan's own declaration is what a fused consumer
-        // sees.
         let merge = physical
             .downcast_ref::<MergeScanExec>()
             .expect("the analyzed raw source plans as the merge scan itself");
@@ -4594,10 +5091,59 @@ mod tests {
             series_frame_ordering(merge.schema().as_ref()).unwrap(),
             SeriesOrdering::Interleaved
         );
-        assert_eq!(
-            series_frame_ordering(physical.schema().as_ref()).unwrap(),
-            SeriesOrdering::Interleaved
-        );
+    }
+
+    fn raw_metric_source() -> RawSeriesSource {
+        RawSeriesSource::try_new(
+            Arc::from("metric"),
+            vec![],
+            vec!["value".into(), "other".into()],
+            LogicalPlanBuilder::empty(false).build().unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn metric_fragment(
+        schema: &Arc<ArrowSchema>,
+        identity: impl Into<datatypes::series::raw::SeriesIdentity>,
+        time: i64,
+        name: &str,
+    ) -> DfRecordBatch {
+        use datatypes::series::SeriesLabels;
+        let raw = raw_test_series_schema();
+        let chunk = RawSeriesChunk::try_new(
+            &raw,
+            identity,
+            Some(SeriesLabels::try_new(Some(Arc::from(name)), vec![]).unwrap()),
+            RawTimestamps::try_new(ScalarBuffer::from(vec![time])).unwrap(),
+            SeriesFields::try_from_vec(vec![
+                Samples::from_float(Float64Array::from(vec![1.0])),
+                Samples::from_float(Float64Array::from(vec![1.0])),
+            ])
+            .unwrap(),
+            true,
+        )
+        .unwrap();
+        let packed = frame::pack_raw_series_chunk(&raw, FrameLabelMode::Explicit, None, &chunk)
+            .unwrap()
+            .remove(0);
+        DfRecordBatch::try_new(schema.clone(), packed.columns().to_vec()).unwrap()
+    }
+
+    fn assert_single_chain(batches: &[DfRecordBatch]) {
+        let raw = raw_test_series_schema();
+        let chunks = batches
+            .iter()
+            .flat_map(|batch| {
+                frame::unpack_raw_series_frame(&raw, FrameLabelMode::Explicit, None, batch).unwrap()
+            })
+            .collect::<Vec<_>>();
+        let times = chunks
+            .iter()
+            .flat_map(|chunk| (0..chunk.time.len()).map(|i| chunk.time.timestamp(i).unwrap()))
+            .collect::<Vec<_>>();
+        assert_eq!(times, vec![10, 20]);
+        assert_eq!(chunks.iter().filter(|chunk| chunk.is_last).count(), 1);
     }
 
     #[tokio::test]
@@ -4606,44 +5152,18 @@ mod tests {
         use datafusion::datasource::memory::MemorySourceConfig;
         use datafusion::datasource::source::DataSourceExec;
         use datafusion::physical_optimizer::PhysicalOptimizerRule;
-        use datatypes::series::SeriesLabels;
         use promql::extension_plan::{IdentityCompletion, SeriesRepartitionExec};
 
-        let logical = RawSeriesSource::try_new(
-            Arc::from("metric"),
-            vec![],
-            vec!["value".into(), "other".into()],
-            LogicalPlanBuilder::empty(false).build().unwrap(),
-        )
-        .unwrap();
+        let logical = raw_metric_source();
         let remote_schema = Arc::new(
             UserDefinedLogicalNodeCore::schema(&logical)
                 .as_arrow()
                 .clone(),
         );
-        let raw = raw_test_series_schema();
-        let batch = |time, value| {
-            let chunk = RawSeriesChunk::try_new(
-                &raw,
-                Buffer::from(vec![1u8]),
-                Some(SeriesLabels::try_new(Some(Arc::from("metric")), vec![]).unwrap()),
-                RawTimestamps::try_new(ScalarBuffer::from(vec![time])).unwrap(),
-                SeriesFields::try_from_vec(vec![
-                    Samples::from_float(Float64Array::from(vec![value])),
-                    Samples::from_float(Float64Array::from(vec![value])),
-                ])
-                .unwrap(),
-                true,
-            )
-            .unwrap();
-            let packed = frame::pack_raw_series_chunk(&raw, FrameLabelMode::Explicit, None, &chunk)
-                .unwrap()
-                .remove(0);
-            DfRecordBatch::try_new(remote_schema.clone(), packed.columns().to_vec()).unwrap()
-        };
+        let batch = |time| metric_fragment(&remote_schema, Buffer::from(vec![1u8]), time, "metric");
         let input = Arc::new(DataSourceExec::new(Arc::new(
             MemorySourceConfig::try_new(
-                &[vec![batch(10, 1.0)], vec![batch(20, 2.0)]],
+                &[vec![batch(10)], vec![batch(20)]],
                 remote_schema.clone(),
                 None,
             )
@@ -4662,18 +5182,159 @@ mod tests {
         let batches = datafusion::physical_plan::collect(output, Arc::new(TaskContext::default()))
             .await
             .unwrap();
-        let chunks = batches
-            .iter()
-            .flat_map(|batch| {
-                frame::unpack_raw_series_frame(&raw, FrameLabelMode::Explicit, None, batch).unwrap()
-            })
-            .collect::<Vec<_>>();
-        let times = chunks
-            .iter()
-            .flat_map(|chunk| (0..chunk.time.len()).map(|i| chunk.time.timestamp(i).unwrap()))
-            .collect::<Vec<_>>();
-        assert_eq!(times, vec![10, 20]);
-        assert_eq!(chunks.iter().filter(|chunk| chunk.is_last).count(), 1);
+        assert_single_chain(&batches);
+    }
+
+    #[tokio::test]
+    async fn merge_scan_groups_metric_fragments_across_regions() {
+        check_metric_fragments("metric").await;
+        check_metric_fragments("collision").await;
+    }
+
+    #[tokio::test]
+    async fn raw_identity_mismatch_in_first_region_fails() {
+        use datafusion_expr::Extension;
+        let source = LogicalPlan::Extension(Extension {
+            node: Arc::new(raw_metric_source()),
+        });
+        let key = Arc::new(source.schema().as_arrow().clone());
+        let metric = frame::SeriesIdentityEncoding::MetricId.declare(key.clone());
+        let region = RegionId::new(1024, 1);
+        for (planned, actual) in [(&key, &metric), (&metric, &key)] {
+            let batch = DfRecordBatch::new_empty(actual.clone());
+            let response = RecordBatch::from_df_record_batch(
+                Arc::new(Schema::try_from(actual.clone()).unwrap()),
+                batch,
+            );
+            let exec = test_merge_scan(
+                vec![region],
+                source.clone(),
+                planned,
+                Arc::new(TestRegionQueryHandler::new([(region, response)])),
+                1,
+            );
+            let err = datafusion::physical_plan::collect(
+                Arc::new(exec),
+                Arc::new(TaskContext::default()),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("advertised remote stream series frame schema mismatch"),
+                "{err}"
+            );
+        }
+    }
+
+    async fn check_metric_fragments(remote_name: &str) {
+        use arrow::ipc::reader::StreamReader;
+        use arrow::ipc::writer::StreamWriter;
+        use datafusion_expr::Extension;
+        use datatypes::series::raw::{MetricSeriesId, SeriesIdentity};
+        use promql::extension_plan::SeriesRepartitionExec;
+
+        let source = LogicalPlan::Extension(Extension {
+            node: Arc::new(raw_metric_source()),
+        });
+        let advertised = frame::SeriesIdentityEncoding::MetricId
+            .declare(Arc::new(source.schema().as_arrow().clone()));
+        let id = MetricSeriesId {
+            table_id: 42,
+            tsid: 7,
+        };
+        let fragment =
+            |time, name: &str| metric_fragment(&advertised, SeriesIdentity::Metric(id), time, name);
+        // Keep one region in memory and cross the Arrow IPC boundary for the other.
+        let local = fragment(10, "metric");
+        let mut bytes = Vec::new();
+        {
+            let mut writer = StreamWriter::try_new(&mut bytes, &advertised).unwrap();
+            writer.write(&fragment(20, remote_name)).unwrap();
+            writer.finish().unwrap();
+        }
+        let remote = StreamReader::try_new(bytes.as_slice(), None)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        let response = |batch: DfRecordBatch| {
+            RecordBatch::from_df_record_batch(
+                Arc::new(Schema::try_from(batch.schema()).unwrap()),
+                batch,
+            )
+        };
+        let regions = [RegionId::new(1024, 1), RegionId::new(1024, 2)];
+        let exec = test_merge_scan(
+            regions.to_vec(),
+            source,
+            &advertised,
+            Arc::new(TestRegionQueryHandler::new([
+                (regions[0], response(local)),
+                (regions[1], response(remote)),
+            ])),
+            2,
+        )
+        .with_raw_series_disjoint(false)
+        .unwrap();
+        let router = SeriesRepartitionExec::try_new(Arc::new(exec), 1).unwrap();
+        let batches =
+            datafusion::physical_plan::collect(Arc::new(router), Arc::new(TaskContext::default()))
+                .await
+                .unwrap();
+        if remote_name == "metric" {
+            assert_single_chain(&batches);
+        } else {
+            let raw = raw_test_series_schema();
+            let chunks = batches
+                .iter()
+                .flat_map(|batch| {
+                    frame::unpack_raw_series_frame(&raw, FrameLabelMode::Explicit, None, batch)
+                        .unwrap()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(chunks.len(), 1);
+            let chunk = &chunks[0];
+            assert!(chunk.is_last);
+            assert_eq!(chunk.time.len(), 1);
+            let name = chunk.metric.as_ref().unwrap().name().unwrap();
+            assert!(matches!(
+                (name, chunk.time.timestamp(0)),
+                ("metric", Some(10)) | ("collision", Some(20))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_route_rejects_whole_series_fused_plan() {
+        use crate::dist_plan::commutativity::tests::{fused_series_plan, table_scan_plan};
+
+        let plan = fused_series_plan(table_scan_plan());
+        assert!(
+            requires_whole_series_routes(&plan).unwrap(),
+            "physical planning recognizes a whole-series fused plan over a bare scan"
+        );
+
+        let session_state = SessionStateBuilder::new().build();
+        let schema = plan.schema().as_arrow().clone();
+        let exec = MergeScanExec::new(
+            &session_state,
+            TableName::new("catalog", "schema", "some_metric"),
+            vec![RegionId::new(1024, 1), RegionId::new(1024, 2)],
+            plan,
+            &schema,
+            Arc::new(TestRegionQueryHandler::default()),
+            QueryContext::arc(),
+            2,
+            None,
+            false,
+        )
+        .unwrap();
+        let error = exec
+            .with_raw_series_disjoint(false)
+            .expect_err("a split route must not run the whole-series fused plan");
+        let error = crate::error::Error::from(error);
+        assert_eq!(error.status_code(), StatusCode::RequestOutdated);
     }
 
     #[tokio::test]
@@ -4683,15 +5344,7 @@ mod tests {
         use datatypes::series::SeriesLabels;
 
         let source = LogicalPlan::Extension(Extension {
-            node: Arc::new(
-                RawSeriesSource::try_new(
-                    Arc::from("metric"),
-                    vec![],
-                    vec!["value".into(), "other".into()],
-                    LogicalPlanBuilder::empty(false).build().unwrap(),
-                )
-                .unwrap(),
-            ),
+            node: Arc::new(raw_metric_source()),
         });
         let mut metadata = source.schema().as_arrow().metadata().clone();
         metadata.insert("test.frame.producer".into(), "preserve-me".into());
@@ -4721,9 +5374,7 @@ mod tests {
         let region = RegionId::new(1024, 1);
         for disjoint in [true, false] {
             let batch = RecordBatch::from_df_record_batch(advertised.clone(), packed.clone());
-            let exec = MergeScanExec::new(
-                &SessionStateBuilder::new().build(),
-                TableName::new("c", "s", "t"),
+            let exec = test_merge_scan(
                 vec![region, RegionId::new(1024, 2)],
                 source.clone(),
                 &remote,
@@ -4732,12 +5383,8 @@ mod tests {
                     advertised.clone(),
                     vec![Ok(batch)],
                 )])),
-                QueryContext::arc(),
                 2,
-                None,
-                false,
             )
-            .unwrap()
             .with_raw_series_disjoint(disjoint)
             .unwrap();
             assert_eq!(exec.region_count(), 2);
@@ -4774,9 +5421,7 @@ mod tests {
             )))
             .unwrap(),
         );
-        let exec = MergeScanExec::new(
-            &SessionStateBuilder::new().build(),
-            TableName::new("c", "s", "t"),
+        let exec = test_merge_scan(
             vec![region],
             source,
             &remote,
@@ -4785,12 +5430,8 @@ mod tests {
                 wrong,
                 vec![],
             )])),
-            QueryContext::arc(),
             1,
-            None,
-            false,
         )
-        .unwrap()
         .with_raw_series_disjoint(false)
         .unwrap();
         assert!(
@@ -4848,15 +5489,11 @@ mod tests {
         let first = RecordBatch::from_df_record_batch(advertised.clone(), first);
         let second = RecordBatch::from_df_record_batch(advertised.clone(), second);
         let errors_before = merge_scan_schema_error_count_for_test();
-        let exec = merge_scan_exec_with_handler(
-            vec![region_id],
+        let exec = one_region_merge_scan(
+            region_id,
             frame.as_ref().clone(),
-            Arc::new(TestRegionQueryHandler::with_responses(vec![(
-                region_id,
-                advertised,
-                vec![Ok(first), Ok(second)],
-            )])),
-            1,
+            advertised,
+            vec![first, second],
         );
         let mut stream = exec.execute(0, Arc::new(TaskContext::default())).unwrap();
         let emitted = stream.next().await.unwrap().unwrap();
@@ -4938,15 +5575,11 @@ mod tests {
                 .unwrap(),
             );
             let errors_before = merge_scan_schema_error_count_for_test();
-            let result = collect_merge_scan(merge_scan_exec_with_handler(
-                vec![region_id],
+            let result = collect_merge_scan(one_region_merge_scan(
+                region_id,
                 expected.as_ref().clone(),
-                Arc::new(TestRegionQueryHandler::with_responses(vec![(
-                    region_id,
-                    advertised,
-                    vec![],
-                )])),
-                1,
+                advertised,
+                vec![],
             ))
             .await;
             assert!(result.is_err(), "field schema case {case_index} must fail");
@@ -4993,15 +5626,11 @@ mod tests {
         let inner = packed.into_iter().next().unwrap();
         let original_columns = inner.columns().to_vec();
         let batch = RecordBatch::from_df_record_batch(remote_schema.clone(), inner);
-        let result = collect_merge_scan(merge_scan_exec_with_handler(
-            vec![region_id],
+        let result = collect_merge_scan(one_region_merge_scan(
+            region_id,
             expected.as_ref().clone(),
-            Arc::new(TestRegionQueryHandler::with_responses(vec![(
-                region_id,
-                remote_schema,
-                vec![Ok(batch)],
-            )])),
-            1,
+            remote_schema,
+            vec![batch],
         ))
         .await
         .unwrap();
@@ -5013,7 +5642,10 @@ mod tests {
             frame::unpack_raw_series_frame(&raw, FrameLabelMode::Key, Some(&decode), &result[0]);
         let decoded = decoded.unwrap();
         assert_eq!(decoded.len(), 1);
-        assert_eq!(decoded[0].primary_key.as_slice(), &[1, 2, 3]);
+        assert_eq!(
+            decoded[0].identity.primary_key().unwrap().as_slice(),
+            &[1, 2, 3]
+        );
         assert!(decoded[0].is_last);
         assert_eq!(decoded[0].time.timestamp(0), Some(10));
         assert_eq!(decoded[0].time.timestamp(1), Some(20));
@@ -5054,125 +5686,63 @@ mod tests {
                 Arc::new(Int64Vector::from_slice([12])) as _,
             ],
         );
-        let batches = collect_merge_scan(merge_scan_exec_with_handler(
-            vec![RegionId::new(1024, 1)],
+        let batches = collect_merge_scan(one_region_merge_scan(
+            RegionId::new(1024, 1),
             expected.clone(),
-            Arc::new(TestRegionQueryHandler::with_responses(vec![(
-                RegionId::new(1024, 1),
-                remote_schema,
-                vec![Ok(batch)],
-            )])),
-            1,
+            remote_schema,
+            vec![batch],
         ))
         .await
         .unwrap();
         assert_eq!(batches[0].schema().as_ref(), &expected);
     }
 
+    /// A batch whose own schema is not the advertised one is validated again: a swapped or extra
+    /// inner column is rejected, a structurally equal copy passes.
     #[tokio::test]
-    async fn merge_scan_remote_schema_identity_rejects_advertised_schema_inner_batch_mismatch() {
+    async fn merge_scan_remote_schema_identity_validates_distinct_inner_batch_schema() {
         let region_id = RegionId::new(1024, 1);
         let advertised_schema = int64_schema(&["a", "b"]);
-        let inner_batch = record_batch(
-            int64_schema(&["b", "a"]),
-            vec![
-                Arc::new(Int64Vector::from_slice([12])) as _,
-                Arc::new(Int64Vector::from_slice([11])) as _,
-            ],
-        )
-        .into_df_record_batch();
-        let inner_schema = inner_batch.schema_ref().clone();
-        let batch = RecordBatch::from_df_record_batch(advertised_schema.clone(), inner_batch);
-        assert!(Arc::ptr_eq(
-            advertised_schema.arrow_schema(),
-            batch.schema.arrow_schema()
-        ));
-        assert!(!Arc::ptr_eq(
-            advertised_schema.arrow_schema(),
-            &inner_schema
-        ));
-        let exec = merge_scan_exec_with_handler(
-            vec![region_id],
-            expected_int64_schema(),
-            Arc::new(TestRegionQueryHandler::with_responses(vec![(
-                region_id,
-                advertised_schema,
-                vec![Ok(batch)],
-            )])),
-            1,
-        );
-        let errors_before = merge_scan_schema_error_count_for_test();
-        assert!(collect_merge_scan(exec).await.is_err());
-        assert_eq!(merge_scan_schema_error_count_for_test(), errors_before + 1);
-    }
-
-    #[tokio::test]
-    async fn merge_scan_remote_schema_identity_rejects_unchecked_inner_extra_column() {
-        let region_id = RegionId::new(1024, 1);
-        let advertised_schema = int64_schema(&["a", "b"]);
-        let inner_batch = record_batch(
-            int64_schema(&["a", "b", "extra"]),
-            vec![
-                Arc::new(Int64Vector::from_slice([11])) as _,
-                Arc::new(Int64Vector::from_slice([12])) as _,
-                Arc::new(Int64Vector::from_slice([13])) as _,
-            ],
-        )
-        .into_df_record_batch();
-        assert!(!Arc::ptr_eq(
-            advertised_schema.arrow_schema(),
-            inner_batch.schema_ref()
-        ));
-        let batch = RecordBatch::from_df_record_batch(advertised_schema.clone(), inner_batch);
-        let exec = merge_scan_exec_with_handler(
-            vec![region_id],
-            expected_int64_schema(),
-            Arc::new(TestRegionQueryHandler::with_responses(vec![(
-                region_id,
-                advertised_schema,
-                vec![Ok(batch)],
-            )])),
-            1,
-        );
-        assert!(collect_merge_scan(exec).await.is_err());
-    }
-
-    #[tokio::test]
-    async fn merge_scan_remote_schema_identity_validates_structurally_equal_distinct_batch_schema()
-    {
-        let region_id = RegionId::new(1024, 1);
-        let advertised_schema = int64_schema(&["a", "b"]);
-        let inner_schema = Arc::new(
+        let equal_copy = Arc::new(
             Schema::try_from(Arc::new(advertised_schema.arrow_schema().as_ref().clone())).unwrap(),
         );
-        let inner_batch = record_batch(
-            inner_schema,
-            vec![
-                Arc::new(Int64Vector::from_slice([11])) as _,
-                Arc::new(Int64Vector::from_slice([12])) as _,
-            ],
-        )
-        .into_df_record_batch();
-        assert_eq!(advertised_schema.arrow_schema(), inner_batch.schema_ref());
-        assert!(!Arc::ptr_eq(
-            advertised_schema.arrow_schema(),
-            inner_batch.schema_ref()
-        ));
-        let batch = RecordBatch::from_df_record_batch(advertised_schema.clone(), inner_batch);
-        let batches = collect_merge_scan(merge_scan_exec_with_handler(
-            vec![region_id],
-            expected_int64_schema(),
-            Arc::new(TestRegionQueryHandler::with_responses(vec![(
+        let cases = [
+            (int64_schema(&["b", "a"]), false),
+            (int64_schema(&["a", "b", "extra"]), false),
+            (equal_copy, true),
+        ];
+        for (inner_schema, accepted) in cases {
+            let inner_batch = int64_batch_of(inner_schema).into_df_record_batch();
+            assert!(!Arc::ptr_eq(
+                advertised_schema.arrow_schema(),
+                inner_batch.schema_ref()
+            ));
+            assert_eq!(
+                accepted,
+                advertised_schema.arrow_schema() == inner_batch.schema_ref()
+            );
+            let batch = RecordBatch::from_df_record_batch(advertised_schema.clone(), inner_batch);
+            assert!(Arc::ptr_eq(
+                advertised_schema.arrow_schema(),
+                batch.schema.arrow_schema()
+            ));
+            let errors_before = merge_scan_schema_error_count_for_test();
+            let result = collect_merge_scan(one_region_merge_scan(
                 region_id,
-                advertised_schema,
-                vec![Ok(batch)],
-            )])),
-            1,
-        ))
-        .await
-        .unwrap();
-        assert_eq!(batches.len(), 1);
-        assert_int64_batch(&batches[0], (11, 12));
+                expected_int64_schema(),
+                advertised_schema.clone(),
+                vec![batch],
+            ))
+            .await;
+            if accepted {
+                let batches = result.unwrap();
+                assert_eq!(batches.len(), 1);
+                assert_int64_batch(&batches[0], (11, 12));
+            } else {
+                assert!(result.is_err());
+                assert_eq!(merge_scan_schema_error_count_for_test(), errors_before + 1);
+            }
+        }
     }
 
     #[test]
@@ -5253,6 +5823,7 @@ mod tests {
                 level: 0,
                 metrics: vec![("output_bytes".to_string(), 42)],
                 native: None,
+                estimated_rows: None,
             }],
             ..Default::default()
         };
@@ -5269,6 +5840,7 @@ mod tests {
                 level: 0,
                 metrics: vec![("output_bytes".to_string(), 42)],
                 native: None,
+                estimated_rows: None,
             }],
             ..Default::default()
         };
@@ -5286,6 +5858,7 @@ mod tests {
                     level: 0,
                     metrics: vec![("output_bytes".to_string(), 42)],
                     native: None,
+                    estimated_rows: None,
                 },
                 PlanMetrics {
                     plan: "RegionScanExec: region=2".to_string(),
@@ -5293,6 +5866,7 @@ mod tests {
                     level: 0,
                     metrics: vec![("output_bytes".to_string(), 18)],
                     native: None,
+                    estimated_rows: None,
                 },
             ],
             ..Default::default()
@@ -5305,7 +5879,9 @@ mod tests {
     fn merge_scan_reports_region_query_load_on_drop() {
         use store_api::metrics::{REGION_QUERY_CPU_TIME, REGION_QUERY_SCANNED_BYTES};
 
-        let region_id = RegionId::new(1024, 10002);
+        // Each query-load test uses a distinct table ID because the region
+        // counters are process-global and tests can run concurrently.
+        let region_id = RegionId::new(7001, 10002);
         let region_id_label = region_id.to_string();
         let labels = [&region_id_label];
         let _ = REGION_QUERY_CPU_TIME.remove_label_values(&labels);
@@ -5339,6 +5915,7 @@ mod tests {
                 level: 0,
                 metrics: vec![("output_bytes".to_string(), 24)],
                 native: None,
+                estimated_rows: None,
             }],
             ..Default::default()
         };
@@ -5369,8 +5946,8 @@ mod tests {
     fn merge_scan_reports_query_load_with_metrics_region_id() {
         use store_api::metrics::{REGION_QUERY_CPU_TIME, REGION_QUERY_SCANNED_BYTES};
 
-        let logical_region_id = RegionId::new(1024, 10002);
-        let physical_region_id = RegionId::new(1024, 1);
+        let logical_region_id = RegionId::new(7002, 10002);
+        let physical_region_id = RegionId::new(7002, 1);
         let logical_region_id_label = logical_region_id.to_string();
         let physical_region_id_label = physical_region_id.to_string();
         let logical_labels = [&logical_region_id_label];
@@ -5409,6 +5986,7 @@ mod tests {
                 level: 0,
                 metrics: vec![("output_bytes".to_string(), 24)],
                 native: None,
+                estimated_rows: None,
             }],
             ..Default::default()
         };
@@ -5448,5 +6026,174 @@ mod tests {
         let _ = REGION_QUERY_SCANNED_BYTES.remove_label_values(&logical_labels);
         let _ = REGION_QUERY_CPU_TIME.remove_label_values(&physical_labels);
         let _ = REGION_QUERY_SCANNED_BYTES.remove_label_values(&physical_labels);
+    }
+
+    fn join_test_scan() -> LogicalPlan {
+        use datafusion::datasource::DefaultTableSource;
+        use datafusion::datasource::empty::EmptyTable;
+
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("host", ArrowDataType::Utf8, false),
+            Field::new("val", ArrowDataType::Int64, false),
+        ]));
+        let source = Arc::new(DefaultTableSource::new(Arc::new(EmptyTable::new(schema))));
+        LogicalPlanBuilder::scan("t", source, None)
+            .unwrap()
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn test_merge_scan_join_bounds_are_separate_from_statistics() {
+        use datafusion::functions_aggregate::expr_fn::count;
+        use store_api::region_engine::RegionScanBounds;
+
+        let base_scan = join_test_scan();
+        let regions = vec![
+            RegionId::new(1024, 1),
+            RegionId::new(1024, 2),
+            RegionId::new(1024, 3),
+        ];
+
+        // Only the ordering rule can see scan bounds.
+        let exec_bounded = merge_scan_exec_with_plan(regions.clone(), base_scan.clone(), 4)
+            .with_resolved_scan_bounds(Some(RegionScanBounds {
+                max_rows: 120,
+                scan_cost_bytes: 9_600,
+            }));
+        let stats = merge_scan_statistics(&exec_bounded);
+        assert_eq!(exec_bounded.join_row_bound(), Some(120));
+        assert_eq!(stats.num_rows, Precision::Absent);
+        assert_eq!(stats.total_byte_size, Precision::Absent);
+
+        // 2. With `LIMIT 20` across 3 regions (structural bound = 60), `join_row_bound()`
+        // tightens `120` to `min(120, 60) == 60`. When bounds are missing (`None`), the
+        // statistics keep `Inexact(60)` while `join_row_bound()` returns `None`.
+        let limited_scan = LogicalPlanBuilder::from(base_scan.clone())
+            .limit(0, Some(20))
+            .unwrap()
+            .build()
+            .unwrap();
+        let exec_limited_with_bounds =
+            merge_scan_exec_with_plan(regions.clone(), limited_scan.clone(), 4)
+                .with_resolved_scan_bounds(Some(RegionScanBounds {
+                    max_rows: 120,
+                    scan_cost_bytes: 9_600,
+                }));
+        assert_eq!(
+            merge_scan_statistics(&exec_limited_with_bounds).num_rows,
+            Precision::Inexact(60)
+        );
+        assert_eq!(exec_limited_with_bounds.join_row_bound(), Some(60));
+        let exec_limited_missing = merge_scan_exec_with_plan(regions.clone(), limited_scan, 4);
+        assert_eq!(
+            merge_scan_statistics(&exec_limited_missing).num_rows,
+            Precision::Inexact(60)
+        );
+
+        assert_eq!(exec_limited_missing.join_row_bound(), None);
+
+        // 3. Empty-input scalar `COUNT(*)` fails `remote_plan_preserves_scan_upper_bound` and
+        // preserves `Inexact(regions.len())` (3), never `Inexact(0)`.
+        let scalar_count = LogicalPlanBuilder::from(base_scan.clone())
+            .aggregate(Vec::<Expr>::new(), vec![count(lit(1))])
+            .unwrap()
+            .build()
+            .unwrap();
+        let exec_scalar_count = merge_scan_exec_with_plan(regions.clone(), scalar_count, 4)
+            .with_resolved_scan_bounds(Some(RegionScanBounds {
+                max_rows: 0,
+                scan_cost_bytes: 0,
+            }));
+        assert_eq!(
+            merge_scan_statistics(&exec_scalar_count).num_rows,
+            Precision::Inexact(3)
+        );
+
+        assert_eq!(exec_scalar_count.join_row_bound(), None);
+    }
+
+    #[test]
+    fn test_join_selection_skips_local_residual_filter() {
+        use datafusion::physical_optimizer::PhysicalOptimizerRule;
+        use datafusion::physical_optimizer::join_selection::JoinSelection;
+        use datafusion::physical_plan::filter::FilterExec;
+        use datafusion::physical_plan::joins::{HashJoinExec, JoinOn, PartitionMode};
+        use datafusion_common::JoinType;
+        use datafusion_physical_expr::expressions::{Column, LikeExpr, Literal};
+        use store_api::region_engine::RegionScanBounds;
+
+        use crate::optimizer::reorder_partitioned_join::ReorderPartitionedJoin;
+
+        let base_scan = join_test_scan();
+        let regions = vec![RegionId::new(1024, 1), RegionId::new(1024, 2)];
+        let left_merge = Arc::new(
+            merge_scan_exec_with_plan(regions.clone(), base_scan.clone(), 4)
+                .with_resolved_scan_bounds(Some(RegionScanBounds {
+                    max_rows: 500_000,
+                    scan_cost_bytes: 4_000_000,
+                })),
+        );
+        assert_eq!(
+            merge_scan_statistics(&left_merge).num_rows,
+            Precision::Absent
+        );
+
+        // Leaking the bound would let FilterExec scale it to 100,000 and
+        // select CollectLeft. Looking through this filter would also swap
+        // the raw 500,000-row side with the 200,000-row side.
+        let pred: Arc<dyn datafusion_physical_expr::PhysicalExpr> = Arc::new(LikeExpr::new(
+            false,
+            false,
+            Arc::new(Column::new("host", 0)),
+            Arc::new(Literal::new(datafusion_common::ScalarValue::Utf8(Some(
+                "a%".to_string(),
+            )))),
+        ));
+        let filtered_left: Arc<dyn ExecutionPlan> =
+            Arc::new(FilterExec::try_new(pred, left_merge).unwrap());
+        let filter_stats = StatisticsContext::new()
+            .compute(filtered_left.as_ref(), &StatisticsArgs::new())
+            .unwrap();
+        assert_eq!(filter_stats.num_rows, Precision::Absent);
+
+        let right_merge: Arc<dyn ExecutionPlan> = Arc::new(
+            merge_scan_exec_with_plan(regions, base_scan, 4).with_resolved_scan_bounds(Some(
+                RegionScanBounds {
+                    max_rows: 200_000,
+                    scan_cost_bytes: 16_000_000,
+                },
+            )),
+        );
+        let on: JoinOn = vec![(
+            Arc::new(Column::new("host", 0)),
+            Arc::new(Column::new("host", 0)),
+        )];
+        let initial_join: Arc<dyn ExecutionPlan> = Arc::new(
+            HashJoinExec::try_new(
+                filtered_left,
+                right_merge,
+                on,
+                None,
+                &JoinType::Inner,
+                None,
+                PartitionMode::Auto,
+                datafusion_common::NullEquality::NullEqualsNothing,
+                false,
+            )
+            .unwrap(),
+        );
+        let mut cfg = datafusion::config::ConfigOptions::default();
+        cfg.execution.target_partitions = 4;
+        cfg.extensions
+            .insert(crate::dist_plan::JoinScanBoundsOptions {
+                enabled: true,
+                ..Default::default()
+            });
+        let optimized = JoinSelection::new().optimize(initial_join, &cfg).unwrap();
+        let optimized = ReorderPartitionedJoin.optimize(optimized, &cfg).unwrap();
+        let join = optimized.downcast_ref::<HashJoinExec>().unwrap();
+        assert_eq!(*join.partition_mode(), PartitionMode::Partitioned);
+        assert!(join.left().is::<FilterExec>());
     }
 }

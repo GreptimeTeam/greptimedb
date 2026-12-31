@@ -17,6 +17,7 @@ mod cluster;
 mod config;
 pub mod heartbeat;
 mod load_balance;
+mod metrics;
 mod procedure;
 mod store;
 mod util;
@@ -62,7 +63,7 @@ use common_meta::rpc::store::{
     BatchPutResponse, CompareAndPutRequest, CompareAndPutResponse, DeleteRangeRequest,
     DeleteRangeResponse, PutRequest, PutResponse, RangeRequest, RangeResponse,
 };
-use common_options::plugin_options::PluginOptionsDeserializer;
+use common_plugins::PluginOptionsDeserializer;
 use common_telemetry::info;
 use common_time::util::DefaultSystemTimer;
 use config::Client as ConfigClient;
@@ -644,7 +645,7 @@ impl PeerDiscovery for MetaClient {
         Ok(util::alive_datanodes(
             &DefaultSystemTimer,
             nodes,
-            default_distributed_time_constants().datanode_lease,
+            default_distributed_time_constants().node_lease,
             filter,
         ))
     }
@@ -661,7 +662,7 @@ impl PeerDiscovery for MetaClient {
         Ok(util::alive_flownodes(
             &DefaultSystemTimer,
             nodes,
-            default_distributed_time_constants().flownode_lease,
+            default_distributed_time_constants().node_lease,
             filter,
         ))
     }

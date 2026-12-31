@@ -918,7 +918,21 @@ fn validate_resume_config(manifest: &Manifest, config: &ExportConfig) -> Result<
         .fail();
     }
 
+    if let Some(warning) = packed_layout_warning(manifest, config) {
+        warn!("{warning}");
+    }
     Ok(())
+}
+
+/// Warns that a resume cannot switch a packed snapshot to the standalone layout.
+fn packed_layout_warning(manifest: &Manifest, config: &ExportConfig) -> Option<String> {
+    (manifest.is_packed() && !manifest.schema_only && !config.packed).then(|| {
+        format!(
+            "Resuming snapshot {} keeps its packed data layout although --pack-metric-data is not set. \
+             To export standalone files, use a new --to directory, or --force to recreate the snapshot.",
+            manifest.snapshot_id
+        )
+    })
 }
 
 /// Maps requested spellings onto the names the snapshot stores: an exact name
@@ -1998,6 +2012,65 @@ mod tests {
             snapshot_uri: "file:///tmp/snapshot".to_string(),
             storage_config: ObjectStoreConfig::default(),
         }
+    }
+
+    fn capture_logs(f: impl FnOnce()) -> String {
+        #[derive(Clone, Default)]
+        struct Buffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+        impl std::io::Write for Buffer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let buffer = Buffer::default();
+        let writer = buffer.clone();
+        let subscriber = common_telemetry::tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .finish();
+        common_telemetry::tracing::subscriber::with_default(subscriber, f);
+        let logs = buffer.0.lock().unwrap().clone();
+        String::from_utf8(logs).unwrap()
+    }
+
+    #[test]
+    fn test_validate_resume_config_warns_when_packed_layout_is_kept() {
+        let validate = |packed_snapshot: bool, schema_only: bool, packed_flag: bool| {
+            let mut manifest = Manifest::new_for_export(
+                "greptime".to_string(),
+                vec!["public".to_string()],
+                schema_only,
+                TimeRange::unbounded(),
+                DataFormat::Parquet,
+                None,
+            )
+            .unwrap();
+            if packed_snapshot {
+                manifest.version = 2;
+                manifest.data_layout =
+                    Some(common_datasource::packed_snapshot::PACKED_LAYOUT.into());
+            }
+            let mut config = resume_config(None);
+            config.schema_only = schema_only;
+            config.packed = packed_flag;
+            capture_logs(|| validate_resume_config(&manifest, &config).unwrap())
+        };
+
+        let logs = validate(true, false, false);
+        assert!(logs.contains("WARN"), "{logs}");
+        assert!(logs.contains("keeps its packed data layout"), "{logs}");
+        assert!(logs.contains("--to"), "{logs}");
+        assert!(logs.contains("--force"), "{logs}");
+
+        assert_eq!(validate(true, false, true), "");
+        assert_eq!(validate(true, true, false), "");
+        assert_eq!(validate(false, false, false), "");
     }
 
     /// The snapshot stores `Prod`; resuming with `--schemas prod` selects that

@@ -34,12 +34,15 @@ runs:
     - name: Run CI comment-command tests
       shell: bash
       run: python3 .github/scripts/tests/test_ci_slash.py
+    - name: Run CI admission tests
+      shell: bash
+      run: python3 .github/scripts/tests/test_ci_admission.py
     - name: Run CI scope gate tests
       shell: bash
       run: python3 .github/ci/tests/test_ci_scope.py
-    - name: Run metric snapshot benchmark tests
+    - name: Run metric benchmark tests
       shell: bash
-      run: python3 -m unittest discover -s .github/scripts/tests -p 'test_metric_snapshot*.py'
+      run: python3 -m unittest discover -s .github/scripts/tests -p 'test_metric_*.py'
     - name: Run query-regression Python tooling tests
       shell: bash
       run: |
@@ -54,3 +57,6 @@ runs:
         python3 tests/perf/test_ci_runner_scripts.py
         python3 tests/perf/test_agent_observability_summary.py
         python3 tests/perf/test_tracesbench_summary.py
+    - name: Run DataFusion pin check tests
+      shell: bash
+      run: python3 scripts/check-datafusion-pin-test.py

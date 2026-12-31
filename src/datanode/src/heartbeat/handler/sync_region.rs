@@ -15,7 +15,7 @@
 use common_meta::instruction::{
     InstructionError, InstructionReply, SyncRegion, SyncRegionReply, SyncRegionsReply,
 };
-use common_telemetry::{debug, error, info, warn};
+use common_telemetry::{debug, error, info};
 use futures::future::join_all;
 
 use crate::heartbeat::handler::{HandlerContext, InstructionHandler};
@@ -25,7 +25,6 @@ use crate::heartbeat::handler::{HandlerContext, InstructionHandler};
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SyncRegionHandler;
 
-#[async_trait::async_trait]
 impl InstructionHandler for SyncRegionHandler {
     type Instruction = Vec<SyncRegion>;
 
@@ -54,26 +53,17 @@ impl SyncRegionHandler {
         ctx: &HandlerContext,
         SyncRegion { region_id, request }: SyncRegion,
     ) -> SyncRegionReply {
-        let Some(writable) = ctx.region_server.is_region_leader(region_id) else {
-            warn!("Region: {} is not found", region_id);
-            return SyncRegionReply {
-                region_id,
-                ready: false,
-                exists: false,
-                error: None,
-            };
-        };
-
-        if !writable {
-            warn!("Region: {} is not writable", region_id);
-            return SyncRegionReply {
-                region_id,
-                ready: false,
-                exists: true,
-                error: Some(InstructionError::legacy_internal_retryable(
-                    "Region is not writable",
-                )),
-            };
+        if let Err(reply) =
+            ctx.check_region_leader(region_id, "Region is not writable", |exists, error| {
+                SyncRegionReply {
+                    region_id,
+                    ready: false,
+                    exists,
+                    error,
+                }
+            })
+        {
+            return reply;
         }
 
         match ctx.region_server.sync_region(region_id, request).await {

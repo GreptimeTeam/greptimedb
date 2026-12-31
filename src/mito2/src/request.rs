@@ -19,8 +19,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use api::helper::{
-    ColumnDataTypeWrapper, is_column_type_value_eq, is_semantic_type_eq, proto_value_type,
-    proto_value_type_match,
+    ColumnDataTypeWrapper, is_column_type_value_eq, is_semantic_type_eq, pb_value_to_value_ref,
+    proto_value_type, proto_value_type_match,
 };
 use api::v1::column_def::options_from_column_schema;
 use api::v1::value::ValueData;
@@ -29,7 +29,7 @@ use common_telemetry::info;
 use datatypes::arrow::array::{Array, ArrayRef, AsArray};
 use datatypes::arrow::datatypes::DataType as ArrowDataType;
 use datatypes::arrow::record_batch::RecordBatch;
-use datatypes::prelude::DataType;
+use datatypes::prelude::{ConcreteDataType, DataType};
 use mito_codec::row_converter::sparse::MAX_SPARSE_KEY_BYTES;
 use partition::expr::PartitionExpr;
 use prometheus::HistogramTimer;
@@ -64,10 +64,10 @@ use crate::manifest::action::{PendingTail, RegionEdit, TruncateKind};
 use crate::memtable::MemtableId;
 use crate::memtable::bulk::part::BulkPart;
 use crate::metrics::COMPACTION_ELAPSED_TOTAL;
-use crate::region::MitoRegionRef;
-use crate::region::catchup::TakeoverPrepared;
+use crate::region::catchup::{CatchupPreparation, TakeoverPrepared};
 use crate::region::options::RegionOptions;
-use crate::sst::file::FileMeta;
+use crate::region::{LeaderState, MitoRegionRef};
+use crate::sst::file::{FileMeta, FileMetaRef};
 use crate::sst::index::{IndexBuildType, ResultMpscSender};
 use crate::wal::EntryId;
 use crate::wal::entry_distributor::WalEntryReceiver;
@@ -116,6 +116,17 @@ impl WriteRequest {
                     reason: format!("duplicate column {}", column.column_name),
                 }
             );
+            // Converting the type checks its extensions (e.g. decimal precision and scale) on
+            // every path, including sparse writes that skip `check_schema`.
+            ColumnDataTypeWrapper::try_new(column.datatype, column.datatype_extension.clone())
+                .and_then(ConcreteDataType::try_from)
+                .map_err(|err| {
+                    InvalidRequestSnafu {
+                        region_id,
+                        reason: format!("invalid type for column {}: {err}", column.column_name),
+                    }
+                    .build()
+                })?;
         }
 
         let mut has_null = vec![false; rows.schema.len()];
@@ -200,6 +211,33 @@ impl WriteRequest {
                 }
             );
         }
+        Ok(())
+    }
+
+    /// Rejects a sparse write whose rows do not carry a non-null time index in the second
+    /// column, where the sparse row codec reads it. [`Self::check_schema`] validates dense writes;
+    /// sparse writes skip that check.
+    pub(crate) fn check_sparse_time_index(&self, metadata: &RegionMetadata) -> Result<()> {
+        if self.primary_key_encoding() != PrimaryKeyEncoding::Sparse || self.rows.rows.is_empty() {
+            return Ok(());
+        }
+        let name = &metadata.time_index_column().column_schema.name;
+        ensure!(
+            self.column_index_by_name(name) == Some(1),
+            InvalidRequestSnafu {
+                region_id: self.region_id,
+                reason: format!(
+                    "sparse rows require time index column {name} in the second column"
+                ),
+            }
+        );
+        ensure!(
+            !self.has_null[1],
+            InvalidRequestSnafu {
+                region_id: self.region_id,
+                reason: format!("column {name} is not null but input has null"),
+            }
+        );
         Ok(())
     }
 
@@ -721,6 +759,24 @@ pub(crate) fn validate_proto_value(
         );
     }
 
+    // List and struct values carry nested type extensions; decoding them here
+    // lets `KeyValues` decode the stored rows without failing later.
+    if matches!(
+        value.value_data,
+        Some(ValueData::ListValue(_) | ValueData::StructValue(_))
+    ) {
+        pb_value_to_value_ref(value, column_schema.datatype_extension.as_ref()).map_err(|err| {
+            InvalidRequestSnafu {
+                region_id,
+                reason: format!(
+                    "invalid value for column {}: {err}",
+                    column_schema.column_name
+                ),
+            }
+            .build()
+        })?;
+    }
+
     Ok(())
 }
 
@@ -834,6 +890,21 @@ pub(crate) struct WorkerRequestWithTime {
     pub(crate) request: WorkerRequest,
     pub(crate) created_at: Instant,
 }
+
+const _: fn(&WorkerRequestWithTime) = |this| {
+    fn assert_send<T: Send>(_: &T) {}
+    let WorkerRequestWithTime {
+        request,
+        created_at,
+    } = this;
+    assert_send(request);
+    assert_send(created_at);
+};
+
+// SAFETY: The exhaustive destructuring above verifies at compile time that every field of
+// `WorkerRequestWithTime` is `Send`. Explicit `Send` prevents rustc from re-traversing
+// every `WorkerRequest` variant on each `mpsc::Sender<WorkerRequestWithTime>` auto-trait check.
+unsafe impl Send for WorkerRequestWithTime {}
 
 impl WorkerRequestWithTime {
     pub(crate) fn new(request: WorkerRequest) -> Self {
@@ -957,14 +1028,13 @@ impl WorkerRequest {
     pub(crate) fn new_catchup_region_request(
         region_id: RegionId,
         request: RegionCatchupRequest,
-        entry_receiver: Option<WalEntryReceiver>,
-        takeover: Option<Result<TakeoverPrepared>>,
+        preparation: CatchupPreparation,
     ) -> (WorkerRequest, Receiver<Result<AffectedRows>>) {
         let (sender, receiver) = oneshot::channel();
         let worker_request = WorkerRequest::Ddl(SenderDdlRequest {
             region_id,
             sender: sender.into(),
-            request: DdlRequest::Catchup((request, entry_receiver, takeover)),
+            request: DdlRequest::Catchup((request, preparation)),
         });
         (worker_request, receiver)
     }
@@ -1071,7 +1141,7 @@ impl WorkerRequest {
             RegionRequest::Catchup(v) => WorkerRequest::Ddl(SenderDdlRequest {
                 region_id,
                 sender: sender.into(),
-                request: DdlRequest::Catchup((v, None, None)),
+                request: DdlRequest::Catchup((v, CatchupPreparation::Nothing)),
             }),
             RegionRequest::EnterStaging(v) => WorkerRequest::Ddl(SenderDdlRequest {
                 region_id,
@@ -1151,6 +1221,8 @@ impl WorkerRequest {
             region_mapping,
             new_partition_exprs,
             validate_only,
+            use_remap_staging_blob,
+            split_phase,
         }: store_api::region_engine::RemapManifestsRequest,
     ) -> Result<(WorkerRequest, Receiver<Result<HashMap<RegionId, String>>>)> {
         let (sender, receiver) = oneshot::channel();
@@ -1172,6 +1244,8 @@ impl WorkerRequest {
             region_mapping,
             new_partition_exprs,
             validate_only,
+            use_remap_staging_blob,
+            split_phase,
             sender,
         };
 
@@ -1210,13 +1284,7 @@ pub(crate) enum DdlRequest {
     Compact(RegionCompactRequest),
     BuildIndex(RegionBuildIndexRequest),
     Truncate(RegionTruncateRequest),
-    Catchup(
-        (
-            RegionCatchupRequest,
-            Option<WalEntryReceiver>,
-            Option<Result<TakeoverPrepared>>,
-        ),
-    ),
+    Catchup((RegionCatchupRequest, CatchupPreparation)),
     EnterStaging(EnterStagingRequest),
     ApplyStagingManifest(ApplyStagingManifestRequest),
 }
@@ -1230,6 +1298,90 @@ pub(crate) struct SenderDdlRequest {
     pub(crate) sender: OptionOutputTx,
     /// Ddl request.
     pub(crate) request: DdlRequest,
+}
+
+/// What a task must do with its waiter if it fails or the region closes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DdlWaitKind {
+    Alter,
+    Close,
+    Truncate,
+    EnterStaging,
+}
+
+/// A task can fail the caller or return its reply handle to the worker. The
+/// operation itself never leaves the worker queue. Compaction may wrap the
+/// handle to keep its scheduling fence until the final DDL result.
+#[derive(Debug)]
+pub(crate) struct DdlWaiter {
+    pub(crate) region_id: RegionId,
+    kind: DdlWaitKind,
+    pub(crate) sender: OptionOutputTx,
+    ready: Sender<OptionOutputTx>,
+}
+
+impl DdlWaiter {
+    /// Leaves the request in the worker and gives its reply handle to the task.
+    pub(crate) fn split(ddl: SenderDdlRequest) -> (Self, DdlRequest, Receiver<OptionOutputTx>) {
+        let SenderDdlRequest {
+            region_id,
+            request,
+            sender,
+        } = ddl;
+        let kind = match request {
+            DdlRequest::Truncate(_) => DdlWaitKind::Truncate,
+            DdlRequest::EnterStaging(_) => DdlWaitKind::EnterStaging,
+            DdlRequest::Close(_) => DdlWaitKind::Close,
+            DdlRequest::Alter(_) => DdlWaitKind::Alter,
+            _ => unreachable!("only DDLs with prerequisites can register waiters"),
+        };
+        let (ready, rx) = oneshot::channel();
+        (
+            Self {
+                region_id,
+                kind,
+                sender,
+                ready,
+            },
+            request,
+            rx,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn kind(&self) -> DdlWaitKind {
+        self.kind
+    }
+
+    pub(crate) fn cancels_flush(&self) -> bool {
+        self.kind == DdlWaitKind::Truncate
+    }
+
+    /// Truncate does not need a successful flush. A Drop cancellation must
+    /// also preserve earlier waiters until the drop marker commits.
+    pub(crate) fn resume_after_flush_failure(&self, cancelled_by_drop: bool) -> bool {
+        self.kind == DdlWaitKind::Truncate || cancelled_by_drop
+    }
+
+    pub(crate) fn succeeds_on_close(&self) -> bool {
+        self.kind == DdlWaitKind::Close
+    }
+
+    pub(crate) fn cancels_uncommitted_units(&self) -> bool {
+        self.kind == DdlWaitKind::EnterStaging
+    }
+
+    /// Returns the reply handle unless the region has already been retired.
+    pub(crate) fn resume(self) {
+        if let Err(sender) = self.ready.send(self.sender) {
+            sender.send(
+                crate::error::RegionNotFoundSnafu {
+                    region_id: self.region_id,
+                }
+                .fail(),
+            );
+        }
+    }
 }
 
 /// Notification from a background job.
@@ -1273,9 +1425,13 @@ pub(crate) enum BackgroundNotify {
     RegionEdit(RegionEditResult),
     /// Enter staging result.
     EnterStaging(EnterStagingResult),
-    /// The region left [RegionLeaderState::EndingStaging](crate::region::RegionLeaderState::EndingStaging),
+    /// A child step of the active ApplyStagingManifest, not a new import.
+    StagingEditReady(MitoRegionRef, RegionEditRequest),
+    /// Releases the parent position even when fetching or committing failed.
+    ApplyStagingFinished(MitoRegionRef),
+    /// The region left [LeaderState::ENDING_STAGING](crate::region::LeaderState::ENDING_STAGING),
     /// so writes stalled meanwhile can be handled. The sender is notified once they are.
-    StagingEnded(oneshot::Sender<()>),
+    StagingEnded(crate::region::RegionContextRef, oneshot::Sender<()>),
     /// Copy region result.
     CopyRegionFromFinished(CopyRegionFromFinished),
     /// A commit outside the worker fenced the region until it is reloaded.
@@ -1339,10 +1495,7 @@ pub(crate) enum BackgroundNotify {
 impl BackgroundNotify {
     /// Whether the worker dispatches pending requests after handling this notification.
     ///
-    /// Dispatch consumes queued requests and can determine their terminal errors. A fenced
-    /// region must let reload reject its old requests as not found, rather than dispatching
-    /// them against the fenced instance and returning busy.
-    /// Keep this exhaustive so new notifications must declare their scheduling effect.
+    /// This match is exhaustive so each notification declares its scheduling effect.
     pub(crate) fn should_dispatch_pending(&self) -> bool {
         match self {
             Self::CompactionUnit(_)
@@ -1352,18 +1505,19 @@ impl BackgroundNotify {
             | Self::FlushFailed(_)
             | Self::CompactionFinished(_)
             | Self::CompactionFailed(_)
+            | Self::Truncate(_)
+            | Self::DiscardUnflushed(_)
             | Self::RegionChange(_)
-            | Self::StagingEnded(_)
+            | Self::ApplyStagingFinished(_)
+            | Self::StagingEnded(..)
             | Self::EnterStaging(_) => true,
             // Edit completion dispatches before scheduling compaction, after stalled writes.
             // A completion from an old instance must not dispatch the new instance's queue.
-            Self::RegionEdit(_) => false,
+            Self::RegionEdit(_) | Self::StagingEditReady(..) => false,
             Self::RegionOpened { .. }
             | Self::IndexBuildFinished(_)
             | Self::IndexBuildStopped(_)
             | Self::IndexBuildRetry(_)
-            | Self::Truncate(_)
-            | Self::DiscardUnflushed(_)
             | Self::CopyRegionFromFinished(_)
             | Self::RegionFenced
             | Self::RegionReloaded { .. }
@@ -1383,6 +1537,7 @@ impl BackgroundNotify {
 /// Notifies a flush job is finished.
 #[derive(Debug)]
 pub(crate) struct FlushFinished {
+    pub(crate) origin: crate::region::RegionContextRef,
     /// Region id.
     pub(crate) region_id: RegionId,
     /// Reason to flush.
@@ -1395,6 +1550,8 @@ pub(crate) struct FlushFinished {
     pub(crate) _timer: HistogramTimer,
     /// Region edit to apply.
     pub(crate) edit: RegionEdit,
+    /// Rows the published series indexes claim, applied after the edit is visible.
+    pub(crate) deltas: Vec<Arc<crate::series_index::cache::WrittenSeriesDelta>>,
     /// Memtables to remove.
     pub(crate) memtables_to_remove: SmallVec<[MemtableId; 2]>,
 }
@@ -1426,6 +1583,7 @@ impl OnFailure for FlushFinished {
 /// Notifies a flush job is failed.
 #[derive(Debug)]
 pub(crate) struct FlushFailed {
+    pub(crate) origin: crate::region::RegionContextRef,
     /// The error source of the failure.
     pub(crate) err: Arc<Error>,
     /// Flush result senders.
@@ -1524,6 +1682,7 @@ pub(crate) struct CompactionFailed {
 /// Notifies the truncate result of a region.
 #[derive(Debug)]
 pub(crate) struct TruncateResult {
+    pub(crate) origin: crate::region::RegionContextRef,
     /// Region id.
     pub(crate) region_id: RegionId,
     /// Result sender.
@@ -1536,6 +1695,7 @@ pub(crate) struct TruncateResult {
 /// Notifies the result of discarding unflushed data from a region.
 #[derive(Debug)]
 pub(crate) struct DiscardUnflushedResult {
+    pub(crate) origin: crate::region::RegionContextRef,
     /// Region id.
     pub(crate) region_id: RegionId,
     /// Result sender.
@@ -1555,6 +1715,7 @@ pub(crate) struct DiscardUnflushedResult {
 /// Notifies the region the result of writing region change action.
 #[derive(Debug)]
 pub(crate) struct RegionChangeResult {
+    pub(crate) origin: crate::region::RegionContextRef,
     /// Region id.
     pub(crate) region_id: RegionId,
     /// The new region metadata to apply.
@@ -1572,6 +1733,7 @@ pub(crate) struct RegionChangeResult {
 /// Notifies the region the result of entering staging.
 #[derive(Debug)]
 pub(crate) struct EnterStagingResult {
+    pub(crate) origin: crate::region::RegionContextRef,
     /// Region id.
     pub(crate) region_id: RegionId,
     /// The new staging partition directive to apply.
@@ -1623,6 +1785,7 @@ pub(crate) enum RegionEditKind {
 /// Request to edit a region directly.
 #[derive(Debug)]
 pub(crate) struct RegionEditRequest {
+    pub(crate) stage_started: Instant,
     pub(crate) region_id: RegionId,
     pub(crate) kind: RegionEditKind,
     pub(crate) edit: RegionEdit,
@@ -1646,6 +1809,7 @@ impl RegionEditRequest {
             region_id,
             edit,
             preload_sst_cache,
+            stage_started: Instant::now(),
             kind: RegionEditKind::Import { external: true },
             waiters: Waiters::one(waiter),
             staging_partition_expr: None,
@@ -1669,6 +1833,8 @@ pub(crate) enum RegionEditOutcome {
 /// Notifies the region of the result of editing its manifest.
 #[derive(Debug)]
 pub(crate) struct RegionEditResult {
+    /// End of the direct edit task, before notifying the worker.
+    pub(crate) published_at: Option<Instant>,
     /// Region id.
     pub(crate) region_id: RegionId,
     /// Prevents a delayed completion from mutating a reopened region with the same id.
@@ -1679,12 +1845,11 @@ pub(crate) struct RegionEditResult {
     pub(crate) edit: RegionEdit,
     /// Result from the manifest manager.
     pub(crate) result: std::result::Result<RegionEditOutcome, Arc<Error>>,
-    /// Whether to preload Narthex SST files after applying the edit.
+    /// Whether to preload files added by the edit into the write cache after applying it.
     pub(crate) preload_sst_cache: bool,
-    /// Whether region state need to be set to Writable after handling this request.
-    pub(crate) update_region_state: bool,
-    /// The region is in staging mode before handling this request.
-    pub(crate) is_staging: bool,
+    /// State acquired by the worker. Series-index publication runs without
+    /// acquiring an edit and must not finish another operation or drain its writes.
+    pub(crate) editing: Option<LeaderState>,
 }
 
 #[derive(Debug)]
@@ -1692,7 +1857,7 @@ pub(crate) struct BuildIndexRequest {
     pub(crate) region_id: RegionId,
     pub(crate) build_type: IndexBuildType,
     /// files need to build index, empty means all.
-    pub(crate) file_metas: Vec<FileMeta>,
+    pub(crate) file_metas: Vec<FileMetaRef>,
     /// Waiters carried over from a previous build of the same files.
     pub(crate) result_senders: Vec<ResultMpscSender>,
 }
@@ -1754,6 +1919,9 @@ pub(crate) struct RemapManifestsRequest {
     pub(crate) new_partition_exprs: HashMap<RegionId, PartitionExpr>,
     /// Only verify the ownership rule of [`Self::region_id`] instead of remapping.
     pub(crate) validate_only: bool,
+    pub(crate) use_remap_staging_blob: bool,
+    /// Exports the region to new regions only, one phase at a time.
+    pub(crate) split_phase: Option<store_api::region_engine::SplitPhase>,
     /// Sender for the result of the remap operation.
     ///
     /// The result is a map from region IDs to their corresponding staging manifest paths.
@@ -1818,6 +1986,7 @@ mod tests {
                     primary_key_encoding: api::v1::PrimaryKeyEncoding::Sparse.into(),
                 });
                 request.check_primary_key_encoding(&metadata).unwrap();
+                request.check_sparse_time_index(&metadata).unwrap();
             }
         }
         let empty = RecordBatch::new_empty(Arc::new(datatypes::arrow::datatypes::Schema::empty()));
@@ -1966,6 +2135,56 @@ mod tests {
 
         let err = WriteRequest::new(RegionId::new(1, 1), OpType::Put, rows, None).unwrap_err();
         check_invalid_request(&err, "duplicate column c0");
+    }
+
+    #[test]
+    fn test_write_request_invalid_nested_decimal_value() {
+        let list_rows = |datatype_extension| Rows {
+            schema: vec![ColumnSchema {
+                column_name: "c0".to_string(),
+                datatype: ColumnDataType::List as i32,
+                semantic_type: SemanticType::Field as i32,
+                datatype_extension,
+                ..Default::default()
+            }],
+            rows: vec![Row {
+                values: vec![Value {
+                    value_data: Some(ValueData::ListValue(api::v1::ListValue {
+                        items: vec![Value {
+                            value_data: Some(ValueData::Decimal128Value(api::v1::Decimal128 {
+                                hi: 0,
+                                lo: 1,
+                            })),
+                        }],
+                    })),
+                }],
+            }],
+        };
+
+        // The column type itself is invalid.
+        let (_, invalid_extension) = ColumnDataTypeWrapper::list_datatype(
+            ColumnDataTypeWrapper::decimal128_datatype(65, 30),
+        )
+        .to_parts();
+        let err = WriteRequest::new(
+            RegionId::new(1, 1),
+            OpType::Put,
+            list_rows(invalid_extension),
+            None,
+        )
+        .unwrap_err();
+        check_invalid_request(
+            &err,
+            "invalid type for column c0: Invalid decimal precision 65 or scale 30",
+        );
+
+        // The column type converts, but the list value can't be decoded without its extension.
+        let err =
+            WriteRequest::new(RegionId::new(1, 1), OpType::Put, list_rows(None), None).unwrap_err();
+        check_invalid_request(
+            &err,
+            "invalid value for column c0: Missing type extension for list value",
+        );
     }
 
     #[test]

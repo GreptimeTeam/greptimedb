@@ -50,10 +50,10 @@ use flow::{FlownodeBuilder, FlownodeEngineRef, FrontendClient, GrpcQueryHandlerW
 use frontend::frontend::Frontend;
 use frontend::instance::Instance;
 use frontend::instance::builder::FrontendBuilder;
-use frontend::server::Services;
 use frontend::service_config::{
     BatcherOptions, PendingRowsBatcherOptions, PromqlRollupCacheOptions,
 };
+use frontend_server::FrontendServerBuilder;
 use meta_srv::metasrv::{FLOW_ID_SEQ, TABLE_ID_SEQ};
 use servers::grpc::GrpcOptions;
 use standalone::options::StandaloneOptions;
@@ -413,7 +413,7 @@ impl GreptimeDbStandaloneBuilder {
 
         test_util::prepare_another_catalog_and_schema(&instance).await;
 
-        let servers = Services::new(opts.clone(), instance.clone(), plugins)
+        let servers = FrontendServerBuilder::new(opts.clone(), instance.clone(), plugins)
             .build()
             .unwrap();
         let frontend = Frontend {

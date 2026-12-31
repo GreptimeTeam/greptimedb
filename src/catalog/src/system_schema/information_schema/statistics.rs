@@ -15,7 +15,12 @@
 use std::sync::{Arc, Weak};
 
 use arrow_schema::SchemaRef as ArrowSchemaRef;
-use common_catalog::consts::INFORMATION_SCHEMA_STATISTICS_TABLE_ID;
+pub use catalog_api::information_schema::statistics::{
+    CARDINALITY, COLLATION, COLUMN_NAME, COMMENT, EXPRESSION, GREPTIME_INDEX_TYPE, INDEX_COMMENT,
+    INDEX_NAME, INDEX_SCHEMA, INDEX_TYPE, IS_VISIBLE, NON_UNIQUE, NULLABLE, PACKED, SEQ_IN_INDEX,
+    SUB_PART, TABLE_CATALOG, TABLE_NAME, TABLE_SCHEMA,
+};
+use common_catalog::consts::{INFORMATION_SCHEMA_NAME, INFORMATION_SCHEMA_STATISTICS_TABLE_ID};
 use common_error::ext::BoxedError;
 use common_recordbatch::adapter::RecordBatchStreamAdapter;
 use common_recordbatch::{RecordBatch, SendableRecordBatchStream};
@@ -28,11 +33,14 @@ use datatypes::schema::{ColumnSchema, FulltextBackend, Schema, SchemaRef};
 use datatypes::value::Value;
 use datatypes::vectors::{Int64VectorBuilder, StringVectorBuilder};
 use futures::TryStreamExt;
+use session::context::QueryContextRef;
 use snafu::{OptionExt, ResultExt};
 use store_api::sst_entry::{
     PUFFIN_INDEX_TYPE_BLOOM_FILTER, PUFFIN_INDEX_TYPE_FULLTEXT_BLOOM,
-    PUFFIN_INDEX_TYPE_FULLTEXT_TANTIVY, PUFFIN_INDEX_TYPE_INVERTED,
+    PUFFIN_INDEX_TYPE_FULLTEXT_INVERTED, PUFFIN_INDEX_TYPE_INVERTED,
 };
+#[cfg(feature = "enterprise")]
+use store_api::sst_entry::{PUFFIN_INDEX_TYPE_HLL, PUFFIN_INDEX_TYPE_KLL, PUFFIN_INDEX_TYPE_MG};
 use store_api::storage::{ScanRequest, TableId};
 
 use crate::CatalogManager;
@@ -44,30 +52,16 @@ use crate::system_schema::information_schema::key_column_usage::{
     CONSTRAINT_NAME_FULLTEXT_INDEX, CONSTRAINT_NAME_INVERTED_INDEX, CONSTRAINT_NAME_PRI,
     CONSTRAINT_NAME_SKIPPING_INDEX, CONSTRAINT_NAME_TIME_INDEX,
 };
+#[cfg(feature = "enterprise")]
+use crate::system_schema::information_schema::key_column_usage::{
+    CONSTRAINT_NAME_HLL_INDEX, CONSTRAINT_NAME_KLL_INDEX, CONSTRAINT_NAME_MG_INDEX,
+};
 use crate::system_schema::information_schema::{
     InformationSchemaTableScope, InformationTable, Predicates, STATISTICS,
     primary_key_encoding_index_type,
 };
-
-pub const TABLE_CATALOG: &str = "table_catalog";
-pub const TABLE_SCHEMA: &str = "table_schema";
-pub const TABLE_NAME: &str = "table_name";
-pub const NON_UNIQUE: &str = "non_unique";
-pub const INDEX_SCHEMA: &str = "index_schema";
-pub const INDEX_NAME: &str = "index_name";
-pub const SEQ_IN_INDEX: &str = "seq_in_index";
-pub const COLUMN_NAME: &str = "column_name";
-pub const COLLATION: &str = "collation";
-pub const CARDINALITY: &str = "cardinality";
-pub const SUB_PART: &str = "sub_part";
-pub const PACKED: &str = "packed";
-pub const NULLABLE: &str = "nullable";
-pub const INDEX_TYPE: &str = "index_type";
-pub const COMMENT: &str = "comment";
-pub const INDEX_COMMENT: &str = "index_comment";
-pub const IS_VISIBLE: &str = "is_visible";
-pub const EXPRESSION: &str = "expression";
-pub const GREPTIME_INDEX_TYPE: &str = "greptime_index_type";
+use crate::system_schema::utils;
+use crate::system_schema::visibility::{MetadataObject, RowVisibility};
 
 const INIT_CAPACITY: usize = 42;
 const MYSQL_DEFAULT_CATALOG: &str = "def";
@@ -79,6 +73,12 @@ const TIME: &str = "TIME";
 const FULLTEXT: &str = "FULLTEXT";
 const INVERTED: &str = "INVERTED";
 const SKIPPING: &str = "SKIPPING";
+#[cfg(feature = "enterprise")]
+const HLL: &str = "HLL";
+#[cfg(feature = "enterprise")]
+const KLL: &str = "KLL";
+#[cfg(feature = "enterprise")]
+const MG: &str = "MG";
 const SECONDARY_INDEX_SEQ: i64 = 1;
 
 /// The `information_schema.statistics` table provides index metadata in a
@@ -88,14 +88,20 @@ pub(super) struct InformationSchemaStatistics {
     schema: SchemaRef,
     catalog_name: String,
     catalog_manager: Weak<dyn CatalogManager>,
+    query_ctx: Option<QueryContextRef>,
 }
 
 impl InformationSchemaStatistics {
-    pub(super) fn new(catalog_name: String, catalog_manager: Weak<dyn CatalogManager>) -> Self {
+    pub(super) fn with_query_ctx(
+        catalog_name: String,
+        catalog_manager: Weak<dyn CatalogManager>,
+        query_ctx: Option<QueryContextRef>,
+    ) -> Self {
         Self {
             schema: Self::schema(),
             catalog_name,
             catalog_manager,
+            query_ctx,
         }
     }
 
@@ -132,6 +138,7 @@ impl InformationSchemaStatistics {
             self.schema.clone(),
             self.catalog_name.clone(),
             self.catalog_manager.clone(),
+            self.query_ctx.clone(),
         )
     }
 }
@@ -165,7 +172,7 @@ impl SystemTable for InformationSchemaStatistics {
                     .make_statistics(Some(request))
                     .await
                     .map(|x| x.into_df_record_batch())
-                    .map_err(Into::into)
+                    .map_err(utils::map_stream_error)
             }),
         ));
         Ok(Box::pin(
@@ -180,6 +187,7 @@ struct InformationSchemaStatisticsBuilder {
     schema: SchemaRef,
     catalog_name: String,
     catalog_manager: Weak<dyn CatalogManager>,
+    query_ctx: Option<QueryContextRef>,
 
     table_catalogs: StringVectorBuilder,
     table_schemas: StringVectorBuilder,
@@ -207,11 +215,13 @@ impl InformationSchemaStatisticsBuilder {
         schema: SchemaRef,
         catalog_name: String,
         catalog_manager: Weak<dyn CatalogManager>,
+        query_ctx: Option<QueryContextRef>,
     ) -> Self {
         Self {
             schema,
             catalog_name,
             catalog_manager,
+            query_ctx,
             table_catalogs: StringVectorBuilder::with_capacity(INIT_CAPACITY),
             table_schemas: StringVectorBuilder::with_capacity(INIT_CAPACITY),
             table_names: StringVectorBuilder::with_capacity(INIT_CAPACITY),
@@ -240,6 +250,12 @@ impl InformationSchemaStatisticsBuilder {
             .catalog_manager
             .upgrade()
             .context(UpgradeWeakCatalogManagerRefSnafu)?;
+        let visibility = RowVisibility::for_scan(
+            catalog_manager.as_ref(),
+            self.query_ctx.as_ref(),
+            &catalog_name,
+            INFORMATION_SCHEMA_NAME,
+        )?;
         let predicates = Predicates::from_scan_request(&request);
 
         for schema_name in catalog_manager.schema_names(&catalog_name, None).await? {
@@ -247,6 +263,13 @@ impl InformationSchemaStatisticsBuilder {
 
             while let Some(table) = stream.try_next().await? {
                 let table_info = table.table_info();
+                if !visibility.is_visible(MetadataObject::table(
+                    &catalog_name,
+                    &schema_name,
+                    &table_info,
+                ))? {
+                    continue;
+                }
                 let table_name = &table_info.name;
                 let keys = &table_info.meta.primary_key_indices;
                 let schema = table.schema();
@@ -303,7 +326,7 @@ impl InformationSchemaStatisticsBuilder {
                     {
                         let greptime_index_type = match options.backend {
                             FulltextBackend::Bloom => PUFFIN_INDEX_TYPE_FULLTEXT_BLOOM,
-                            FulltextBackend::Tantivy => PUFFIN_INDEX_TYPE_FULLTEXT_TANTIVY,
+                            FulltextBackend::Tantivy => PUFFIN_INDEX_TYPE_FULLTEXT_INVERTED,
                         };
                         let index_name =
                             column_index_name(CONSTRAINT_NAME_FULLTEXT_INDEX, &column.name);
@@ -333,6 +356,42 @@ impl InformationSchemaStatisticsBuilder {
                             SKIPPING,
                             PUFFIN_INDEX_TYPE_BLOOM_FILTER,
                         );
+                    }
+                    #[cfg(feature = "enterprise")]
+                    for (enabled, name, index_type, greptime_index_type) in [
+                        (
+                            matches!(column.hll_options(), Ok(Some(_))),
+                            CONSTRAINT_NAME_HLL_INDEX,
+                            HLL,
+                            PUFFIN_INDEX_TYPE_HLL,
+                        ),
+                        (
+                            matches!(column.kll_options(), Ok(Some(_))),
+                            CONSTRAINT_NAME_KLL_INDEX,
+                            KLL,
+                            PUFFIN_INDEX_TYPE_KLL,
+                        ),
+                        (
+                            matches!(column.mg_options(), Ok(Some(_))),
+                            CONSTRAINT_NAME_MG_INDEX,
+                            MG,
+                            PUFFIN_INDEX_TYPE_MG,
+                        ),
+                    ] {
+                        if enabled {
+                            let index_name = column_index_name(name, &column.name);
+                            self.add_statistics(
+                                &predicates,
+                                &schema_name,
+                                table_name,
+                                1,
+                                &index_name,
+                                SECONDARY_INDEX_SEQ,
+                                column,
+                                index_type,
+                                greptime_index_type,
+                            );
+                        }
                     }
                 }
             }
@@ -441,8 +500,79 @@ impl DfPartitionStream for InformationSchemaStatistics {
                     .make_statistics(None)
                     .await
                     .map(|x| x.into_df_record_batch())
-                    .map_err(Into::into)
+                    .map_err(utils::map_stream_error)
             }),
         ))
+    }
+}
+
+#[cfg(all(test, feature = "enterprise"))]
+mod tests {
+    use arrow::array::AsArray;
+    use common_catalog::consts::DEFAULT_CATALOG_NAME;
+    use datafusion::prelude::{col, lit};
+    use store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME;
+    use table::test_util::MemTable;
+
+    use super::*;
+    use crate::memory::MemoryCatalogManager;
+
+    #[tokio::test]
+    async fn test_sketch_index_statistics() {
+        let value = ColumnSchema::new("val", ConcreteDataType::uint64_datatype(), false)
+            .with_hll_options(Default::default())
+            .unwrap()
+            .with_kll_options(Default::default())
+            .unwrap()
+            .with_mg_options(Default::default())
+            .unwrap();
+        let tsid = ColumnSchema::new(
+            DATA_SCHEMA_TSID_COLUMN_NAME,
+            ConcreteDataType::uint64_datatype(),
+            false,
+        )
+        .with_kll_options(Default::default())
+        .unwrap();
+        let plain = ColumnSchema::new("plain", ConcreteDataType::uint64_datatype(), false);
+        let schema = Arc::new(Schema::new(vec![value, tsid, plain]));
+        let table = MemTable::table("metrics", RecordBatch::new_empty(schema));
+        let manager: Arc<dyn CatalogManager> = MemoryCatalogManager::new_with_table(table);
+        let statistics = InformationSchemaStatistics::with_query_ctx(
+            DEFAULT_CATALOG_NAME.to_string(),
+            Arc::downgrade(&manager),
+            None,
+        );
+
+        let val_hll = ["val", "HLL_INDEX_val", "HLL", "hll"];
+        let val_kll = ["val", "KLL_INDEX_val", "KLL", "kll"];
+        let val_mg = ["val", "MG_INDEX_val", "MG", "mg"];
+        let tsid_kll = ["__tsid", "KLL_INDEX___tsid", "KLL", "kll"];
+        for (filter, expected) in [
+            (
+                col(TABLE_NAME).eq(lit("metrics")),
+                vec![val_hll, val_kll, val_mg, tsid_kll],
+            ),
+            (
+                col(GREPTIME_INDEX_TYPE).eq(lit("kll")),
+                vec![val_kll, tsid_kll],
+            ),
+        ] {
+            let batch = statistics
+                .builder()
+                .make_statistics(Some(ScanRequest {
+                    filters: vec![filter],
+                    ..Default::default()
+                }))
+                .await
+                .unwrap();
+            let strings = |name| batch.column_by_name(name).unwrap().as_string::<i32>();
+            let rows = (0..batch.num_rows())
+                .map(|i| {
+                    [COLUMN_NAME, INDEX_NAME, INDEX_TYPE, GREPTIME_INDEX_TYPE]
+                        .map(|name| strings(name).value(i))
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(rows, expected);
+        }
     }
 }

@@ -32,7 +32,12 @@ use datafusion::physical_optimizer::enforce_sorting::{
     parallelize_sorts, replace_with_partial_sort,
 };
 use datafusion::physical_optimizer::output_requirements::OutputRequirementExec;
-use datafusion::physical_plan::{ExecutionPlan, replace_children_if_necessary};
+use datafusion::physical_plan::limit::GlobalLimitExec;
+use datafusion::physical_plan::sorts::sort::SortExec;
+use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
+use datafusion::physical_plan::{
+    ExecutionPlan, ExecutionPlanProperties, replace_children_if_necessary,
+};
 use datafusion_common::Result;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
@@ -115,7 +120,8 @@ impl PhysicalOptimizerRule for EnforceSorting {
             .data()?;
 
         // Phase 4: push sorts down through order-preserving operators.
-        let mut pushdown = SortPushDown::new_default(variants.plan);
+        let plan = variants.plan.transform_up(merge_sort_partitions).data()?;
+        let mut pushdown = SortPushDown::new_default(plan);
         assign_initial_requirements(&mut pushdown);
         let pushed = pushdown_sorts(pushdown)?;
 
@@ -132,5 +138,107 @@ impl PhysicalOptimizerRule for EnforceSorting {
 
     fn schema_check(&self) -> bool {
         true
+    }
+}
+
+/// Turns a top-k over several partitions into a top-k per partition, merged
+/// and limited to the same fetch.
+///
+/// This rule runs before distribution is enforced. The sort pushdown drops
+/// the single-partition requirement of a sort it removes or replaces, so the
+/// fetch would apply per partition. The limit keeps the merge too:
+/// `EnsureRequirements` removes a [`SortPreservingMergeExec`] whose order the
+/// parent does not need, fetch included, but stops at a limit.
+/// `LimitPushdown` later folds the limit into the merge.
+fn merge_sort_partitions(
+    plan: Arc<dyn ExecutionPlan>,
+) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
+    let Some(sort) = plan.downcast_ref::<SortExec>() else {
+        return Ok(Transformed::no(plan));
+    };
+    let Some(fetch) = sort.fetch() else {
+        return Ok(Transformed::no(plan));
+    };
+    if sort.preserve_partitioning() || sort.input().output_partitioning().partition_count() <= 1 {
+        return Ok(Transformed::no(plan));
+    }
+    let merge = SortPreservingMergeExec::new(
+        sort.expr().clone(),
+        Arc::new(sort.clone().with_preserve_partitioning(true)),
+    )
+    .with_fetch(Some(fetch));
+    let mut limit = GlobalLimitExec::new(Arc::new(merge), 0, Some(fetch));
+    limit.set_required_ordering(Some(sort.expr().clone()));
+    Ok(Transformed::yes(Arc::new(limit)))
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::arrow::array::{Array, Int32Array};
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::datasource::MemTable;
+    use datafusion::execution::session_state::SessionStateBuilder;
+    use datafusion::physical_optimizer::optimizer::PhysicalOptimizer;
+    use datafusion::prelude::{SessionConfig, SessionContext};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn test_nested_topk_over_partitions() {
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int32, true)]));
+        let batch = |values: Vec<i32>| {
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(values))]).unwrap()
+        };
+        let table = |partitions: Vec<Vec<i32>>| {
+            let partitions = partitions.into_iter().map(|p| vec![batch(p)]).collect();
+            Arc::new(MemTable::try_new(schema.clone(), partitions).unwrap())
+        };
+        // Placed as in `QueryEngineState`, right before `EnsureRequirements` enforces distribution.
+        let mut rules = PhysicalOptimizer::new().rules;
+        let index = rules
+            .iter()
+            .position(|rule| rule.name() == "EnsureRequirements")
+            .unwrap();
+        rules.insert(index, Arc::new(EnforceSorting));
+        let state = SessionStateBuilder::new()
+            .with_config(SessionConfig::new().with_target_partitions(4))
+            .with_default_features()
+            .with_physical_optimizer_rules(rules)
+            .build();
+        let ctx = SessionContext::new_with_state(state);
+        ctx.register_table("two", table(vec![vec![10, 40], vec![30, 20]]))
+            .unwrap();
+
+        for (sql, expected) in [
+            (
+                "SELECT v FROM (SELECT v FROM two ORDER BY v LIMIT 2) s ORDER BY v DESC",
+                vec![20, 10],
+            ),
+            (
+                "SELECT v FROM (SELECT v FROM two ORDER BY v DESC LIMIT 3) s ORDER BY v LIMIT 1",
+                vec![20],
+            ),
+            (
+                "SELECT CAST(sum(v) AS INT) FROM (SELECT v FROM two ORDER BY v LIMIT 2) s",
+                vec![30],
+            ),
+        ] {
+            let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+            let values: Vec<i32> = batches
+                .iter()
+                .flat_map(|batch| {
+                    let column = batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int32Array>()
+                        .unwrap();
+                    (0..column.len())
+                        .map(|i| column.value(i))
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            assert_eq!(values, expected, "{sql}");
+        }
     }
 }

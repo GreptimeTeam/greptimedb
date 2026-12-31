@@ -1,0 +1,137 @@
+-- The same documents start with an expanded leaf and a remainder-only layout.
+CREATE TABLE json2_missing_keys (
+    ts TIMESTAMP TIME INDEX,
+    expanded JSON2,
+    packed JSON2(max_auto_expanded_paths = 0)
+) WITH ('append_mode' = 'true', 'sst_format' = 'flat');
+
+Affected Rows: 0
+
+INSERT INTO json2_missing_keys VALUES
+    (1, NULL, NULL),
+    (2, '{}', '{}'),
+    (3, '{"a":null}', '{"a":null}'),
+    (4, '{"a":1}', '{"a":1}');
+
+Affected Rows: 4
+
+SELECT ts, expanded, packed, json_object_keys(expanded) AS expanded_keys,
+       json_object_keys(packed) AS packed_keys
+FROM json2_missing_keys ORDER BY ts;
+
++-------------------------+------------+------------+---------------+-------------+
+| ts                      | expanded   | packed     | expanded_keys | packed_keys |
++-------------------------+------------+------------+---------------+-------------+
+| 1970-01-01T00:00:00.001 |            |            |               |             |
+| 1970-01-01T00:00:00.002 | {}         | {}         | []            | []          |
+| 1970-01-01T00:00:00.003 | {"a":null} | {"a":null} | [a]           | [a]         |
+| 1970-01-01T00:00:00.004 | {"a":1}    | {"a":1}    | [a]           | [a]         |
++-------------------------+------------+------------+---------------+-------------+
+
+ADMIN FLUSH_TABLE('json2_missing_keys');
+
++-----------------------------------------+
+| ADMIN FLUSH_TABLE('json2_missing_keys') |
++-----------------------------------------+
+| 0                                       |
++-----------------------------------------+
+
+ALTER TABLE json2_missing_keys MODIFY COLUMN expanded JSON2(a BIGINT);
+
+Affected Rows: 0
+
+ALTER TABLE json2_missing_keys MODIFY COLUMN packed JSON2(a BIGINT);
+
+Affected Rows: 0
+
+-- Only new writes fill the missing hinted key with JSON null.
+INSERT INTO json2_missing_keys VALUES (5, '{}', '{}');
+
+Affected Rows: 1
+
+SELECT ts, expanded, packed, json_object_keys(expanded) AS expanded_keys,
+       json_object_keys(packed) AS packed_keys
+FROM json2_missing_keys ORDER BY ts;
+
++-------------------------+------------+------------+---------------+-------------+
+| ts                      | expanded   | packed     | expanded_keys | packed_keys |
++-------------------------+------------+------------+---------------+-------------+
+| 1970-01-01T00:00:00.001 |            |            |               |             |
+| 1970-01-01T00:00:00.002 | {}         | {}         | []            | []          |
+| 1970-01-01T00:00:00.003 | {"a":null} | {"a":null} | [a]           | [a]         |
+| 1970-01-01T00:00:00.004 | {"a":1}    | {"a":1}    | [a]           | [a]         |
+| 1970-01-01T00:00:00.005 | {"a":null} | {"a":null} | [a]           | [a]         |
++-------------------------+------------+------------+---------------+-------------+
+
+ADMIN FLUSH_TABLE('json2_missing_keys');
+
++-----------------------------------------+
+| ADMIN FLUSH_TABLE('json2_missing_keys') |
++-----------------------------------------+
+| 0                                       |
++-----------------------------------------+
+
+SELECT ts, expanded, packed, json_object_keys(expanded) AS expanded_keys,
+       json_object_keys(packed) AS packed_keys
+FROM json2_missing_keys ORDER BY ts;
+
++-------------------------+------------+------------+---------------+-------------+
+| ts                      | expanded   | packed     | expanded_keys | packed_keys |
++-------------------------+------------+------------+---------------+-------------+
+| 1970-01-01T00:00:00.001 |            |            |               |             |
+| 1970-01-01T00:00:00.002 | {}         | {}         | []            | []          |
+| 1970-01-01T00:00:00.003 | {"a":null} | {"a":null} | [a]           | [a]         |
+| 1970-01-01T00:00:00.004 | {"a":1}    | {"a":1}    | [a]           | [a]         |
+| 1970-01-01T00:00:00.005 | {"a":null} | {"a":null} | [a]           | [a]         |
++-------------------------+------------+------------+---------------+-------------+
+
+SELECT ts, expanded.a AS x, packed.a AS y FROM json2_missing_keys ORDER BY ts;
+
++-------------------------+---+---+
+| ts                      | x | y |
++-------------------------+---+---+
+| 1970-01-01T00:00:00.001 |   |   |
+| 1970-01-01T00:00:00.002 |   |   |
+| 1970-01-01T00:00:00.003 |   |   |
+| 1970-01-01T00:00:00.004 | 1 | 1 |
+| 1970-01-01T00:00:00.005 |   |   |
++-------------------------+---+---+
+
+ADMIN COMPACT_TABLE('json2_missing_keys', 'swcs', '86400');
+
++------------------------------------------------------------+
+| ADMIN COMPACT_TABLE('json2_missing_keys', 'swcs', '86400') |
++------------------------------------------------------------+
+| 0                                                          |
++------------------------------------------------------------+
+
+SELECT ts, expanded, packed, json_object_keys(expanded) AS expanded_keys,
+       json_object_keys(packed) AS packed_keys
+FROM json2_missing_keys ORDER BY ts;
+
++-------------------------+------------+------------+---------------+-------------+
+| ts                      | expanded   | packed     | expanded_keys | packed_keys |
++-------------------------+------------+------------+---------------+-------------+
+| 1970-01-01T00:00:00.001 |            |            |               |             |
+| 1970-01-01T00:00:00.002 | {}         | {}         | []            | []          |
+| 1970-01-01T00:00:00.003 | {"a":null} | {"a":null} | [a]           | [a]         |
+| 1970-01-01T00:00:00.004 | {"a":1}    | {"a":1}    | [a]           | [a]         |
+| 1970-01-01T00:00:00.005 | {"a":null} | {"a":null} | [a]           | [a]         |
++-------------------------+------------+------------+---------------+-------------+
+
+SELECT ts, expanded.a AS x, packed.a AS y FROM json2_missing_keys ORDER BY ts;
+
++-------------------------+---+---+
+| ts                      | x | y |
++-------------------------+---+---+
+| 1970-01-01T00:00:00.001 |   |   |
+| 1970-01-01T00:00:00.002 |   |   |
+| 1970-01-01T00:00:00.003 |   |   |
+| 1970-01-01T00:00:00.004 | 1 | 1 |
+| 1970-01-01T00:00:00.005 |   |   |
++-------------------------+---+---+
+
+DROP TABLE json2_missing_keys;
+
+Affected Rows: 0
+

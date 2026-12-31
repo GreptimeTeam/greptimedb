@@ -31,7 +31,7 @@ use arc_swap::ArcSwapOption;
 use common_base::readable_size::ReadableSize;
 use common_memory_manager::{MemoryManager, MemoryMetrics, PermitGranularity};
 use common_telemetry::tracing::Span;
-pub use datafusion::physical_plan::SendableRecordBatchStream as DfSendableRecordBatchStream;
+pub use datafusion_physical_plan::SendableRecordBatchStream as DfSendableRecordBatchStream;
 use datatypes::arrow::array::{Array, ArrayRef, AsArray, StringBuilder};
 use datatypes::arrow::compute::SortOptions;
 use datatypes::arrow::datatypes::{DataType as ArrowDataType, Field};
@@ -636,7 +636,8 @@ impl QueryMemoryTracker {
         }
     }
 
-    fn new_stream_tracker(&self) -> StreamMemoryTracker {
+    /// Account for the output of a scan that can also yield non-Arrow data.
+    pub fn new_stream_tracker(&self) -> StreamMemoryTracker {
         StreamMemoryTracker {
             tracker: self.clone(),
             guard: QueryMemoryReservation {
@@ -660,10 +661,7 @@ impl QueryMemoryTracker {
     /// the shared budget cannot accommodate the reservation.
     pub fn reserve(&self, bytes: usize) -> Result<QueryMemoryReservation> {
         let mut tracker = self.new_stream_tracker();
-        if let Err(error) = tracker.try_track(bytes) {
-            tracker.inc_rejected();
-            return Err(error);
-        }
+        tracker.track(bytes)?;
         Ok(tracker.guard)
     }
 
@@ -793,13 +791,19 @@ impl QueryMemoryTrackerBuilder {
     }
 }
 
-struct StreamMemoryTracker {
+/// Accumulates scan output bytes until the stream is dropped.
+pub struct StreamMemoryTracker {
     tracker: QueryMemoryTracker,
     guard: QueryMemoryReservation,
     tracked_bytes: usize,
 }
 
 impl StreamMemoryTracker {
+    /// Charge the next item to the stream and record quota rejections.
+    pub fn track(&mut self, bytes: usize) -> Result<()> {
+        self.try_track(bytes).inspect_err(|_| self.inc_rejected())
+    }
+
     fn inc_rejected(&self) {
         self.tracker.inc_rejected();
     }
@@ -917,11 +921,7 @@ impl MemoryTrackedStream {
     }
 
     fn track_batch(&mut self, batch: RecordBatch) -> Result<RecordBatch> {
-        let additional = batch.logical_slice_memory_size();
-        if let Err(error) = self.tracker.try_track(additional) {
-            self.tracker.inc_rejected();
-            return Err(error);
-        }
+        self.tracker.track(batch.logical_slice_memory_size())?;
         Ok(batch)
     }
 }

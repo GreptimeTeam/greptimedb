@@ -567,14 +567,25 @@ impl Series {
         time: TimeAxis,
         fields: SeriesFields,
     ) -> Result<Self> {
-        if fields.len() != schema.fields.len() {
+        let series = Self {
+            metric,
+            time,
+            fields,
+        };
+        series.validate(schema)?;
+        Ok(series)
+    }
+
+    /// Checks field lengths, timestamps and the evaluation grid against `schema`.
+    pub fn validate(&self, schema: &SeriesSchema) -> Result<()> {
+        if self.fields.len() != schema.fields.len() {
             return invalid("series field count does not match schema");
         }
-        let time_len = time.try_len()?;
-        if fields.iter().any(|f| f.len() != time_len) {
+        let time_len = self.time.try_len()?;
+        if self.fields.iter().any(|f| f.len() != time_len) {
             return invalid("series field length does not match time axis");
         }
-        match (&schema.eval_grid, time.grid()) {
+        match (&schema.eval_grid, self.time.grid()) {
             (Some(expected), Some(grid)) if expected.spec() == grid.spec() => {}
             (Some(_), Some(_)) => {
                 return invalid("series grid does not match schema evaluation grid");
@@ -587,10 +598,6 @@ impl Series {
             }
             (None, None) => {}
         }
-        Ok(Self {
-            metric,
-            time,
-            fields,
-        })
+        Ok(())
     }
 }

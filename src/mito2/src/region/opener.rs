@@ -20,7 +20,9 @@ use std::sync::atomic::{AtomicI64, AtomicU64};
 use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
-use api::v1::WalEntry;
+use api::helper::{ColumnDataTypeWrapper, pb_value_to_value_ref};
+use api::v1::value::ValueData;
+use api::v1::{Rows, WalEntry};
 use arrow_schema::extension::ExtensionType;
 use common_telemetry::{debug, error, info, warn};
 use common_wal::options::WalOptions;
@@ -30,12 +32,13 @@ use futures::future::BoxFuture;
 use log_store::kafka::log_store::KafkaLogStore;
 use log_store::noop::log_store::NoopLogStore;
 use log_store::raft_engine::log_store::RaftEngineLogStore;
+use mito_codec::key_values::decoded_columns;
 use object_store::ObjectStore;
 use object_store::manager::ObjectStoreManagerRef;
 use object_store::util::{is_object_storage, normalize_dir};
 use parquet::file::metadata::PageIndexPolicy;
 use snafu::{OptionExt, ResultExt, ensure};
-use store_api::codec::PrimaryKeyEncoding;
+use store_api::codec::{PrimaryKeyEncoding, infer_primary_key_encoding_from_hint};
 use store_api::logstore::LogStore;
 use store_api::logstore::provider::Provider;
 use store_api::metadata::{
@@ -46,30 +49,29 @@ use store_api::region_request::{PathType, RegionRequirements};
 use store_api::storage::{ColumnId, RegionId};
 use tokio::sync::Semaphore;
 
-use crate::access_layer::{AccessLayer, AccessLayerRef};
+use crate::access_layer::AccessLayer;
 use crate::cache::file_cache::{FileCache, FileType, IndexKey};
 use crate::cache::{CacheManagerRef, SstMetaPreparation, prepare_sst_meta};
 use crate::config::MitoConfig;
 use crate::engine::region_hook::RegionHookRef;
 use crate::error;
 use crate::error::{
-    DataTypeMismatchSnafu, EmptyRegionDirSnafu, InvalidMetadataSnafu, InvalidRegionOptionsSnafu,
-    ObjectStoreNotFoundSnafu, RegionCorruptedSnafu, Result, StaleLogEntrySnafu,
+    ConvertColumnDataTypeSnafu, DataTypeMismatchSnafu, EmptyRegionDirSnafu, InvalidMetadataSnafu,
+    InvalidRegionOptionsSnafu, ObjectStoreNotFoundSnafu, RegionCorruptedSnafu, Result,
+    StaleLogEntrySnafu,
 };
 use crate::lease::NodeLease;
-use crate::manifest::action::{RegionManifest, cap_wal_release};
+use crate::manifest::action::RegionManifest;
 use crate::manifest::manager::{RegionManifestManager, RegionManifestOptions};
 use crate::memtable::bulk::part::BulkPart;
 use crate::memtable::time_partition::TimePartitions;
 use crate::memtable::{MemtableBuilderProvider, ensure_json2_uses_flat_format};
-use crate::metrics::{
-    CACHE_FILL_DOWNLOADED_FILES, CACHE_FILL_PENDING_FILES, WRITE_CACHE_INFLIGHT_DOWNLOAD,
-};
+use crate::metrics::{CACHE_FILL_DOWNLOADED_FILES, CACHE_FILL_PENDING_FILES};
 use crate::region::options::RegionOptions;
 use crate::region::version::{Version, VersionBuilder, VersionControl, VersionControlRef};
 use crate::region::{
-    ManifestContext, ManifestStats, MitoRegion, MitoRegionRef, RegionLeaderState, RegionRoleState,
-    RegionStats, StorageStatsSnapshot,
+    LeaderState, ManifestStats, MitoRegion, MitoRegionRef, RegionContext, RegionState, RegionStats,
+    StorageStatsSnapshot,
 };
 use crate::region_write_ctx::{RegionWriteCtx, WriteSource};
 use crate::request::OptionOutputTx;
@@ -89,9 +91,7 @@ use crate::sst::parquet::reader::MetadataCacheMetrics;
 use crate::sst::version::SstStatistics;
 use crate::time_provider::TimeProviderRef;
 use crate::wal::entry_reader::WalEntryReader;
-use crate::wal::{EntryId, Wal};
-
-use crate::worker::WorkerListener;
+use crate::wal::{EntryId, Wal, WalRelease};
 
 const PARQUET_META_PRELOAD_CONCURRENCY: usize = 8;
 
@@ -475,9 +475,9 @@ impl RegionOpener {
             version_control,
             access_layer: access_layer.clone(),
             // Region is writable after it is created.
-            manifest_ctx: Arc::new(ManifestContext::new(
+            region_ctx: Arc::new(RegionContext::new(
                 manifest_manager,
-                RegionRoleState::Leader(RegionLeaderState::Writable),
+                RegionState::Leader(LeaderState::NORMAL),
                 self.hook.clone(),
                 self.node_lease.clone(),
             )),
@@ -676,7 +676,7 @@ impl RegionOpener {
                 wal_entry_reader,
                 region_id,
                 replay_start,
-                cap_wal_release(&manifest.pending_tails, node_id, replay_start),
+                WalRelease::keeping_tails(&manifest.pending_tails, node_id, replay_start),
                 &version_control,
                 config.allow_stale_entries,
                 on_region_opened,
@@ -732,9 +732,9 @@ impl RegionOpener {
             version_control: version_control.clone(),
             access_layer: access_layer.clone(),
             // Region is always opened in read only mode.
-            manifest_ctx: Arc::new(ManifestContext::new(
+            region_ctx: Arc::new(RegionContext::new(
                 manifest_manager,
-                RegionRoleState::Follower,
+                RegionState::Follower,
                 self.hook.clone(),
                 self.node_lease.clone(),
             )),
@@ -770,7 +770,7 @@ pub(crate) fn provider_from_wal_options<S: LogStore>(
                 TypeId::of::<RaftEngineLogStore>() == TypeId::of::<S>()
                     || TypeId::of::<NoopLogStore>() == TypeId::of::<S>(),
                 error::IncompatibleWalProviderChangeSnafu {
-                    global: "`kafka`",
+                    global: store_provider_name::<S>(),
                     region: "`raft_engine`",
                 }
             );
@@ -781,7 +781,7 @@ pub(crate) fn provider_from_wal_options<S: LogStore>(
                 TypeId::of::<KafkaLogStore>() == TypeId::of::<S>()
                     || TypeId::of::<NoopLogStore>() == TypeId::of::<S>(),
                 error::IncompatibleWalProviderChangeSnafu {
-                    global: "`raft_engine`",
+                    global: store_provider_name::<S>(),
                     region: "`kafka`",
                 }
             );
@@ -789,16 +789,10 @@ pub(crate) fn provider_from_wal_options<S: LogStore>(
         }
         WalOptions::ObjectStore(options) => {
             ensure!(
-                TypeId::of::<RaftEngineLogStore>() != TypeId::of::<S>(),
+                TypeId::of::<RaftEngineLogStore>() != TypeId::of::<S>()
+                    && TypeId::of::<KafkaLogStore>() != TypeId::of::<S>(),
                 error::IncompatibleWalProviderChangeSnafu {
-                    global: "`raft_engine`",
-                    region: "`object_store`",
-                }
-            );
-            ensure!(
-                TypeId::of::<KafkaLogStore>() != TypeId::of::<S>(),
-                error::IncompatibleWalProviderChangeSnafu {
-                    global: "`kafka`",
+                    global: store_provider_name::<S>(),
                     region: "`object_store`",
                 }
             );
@@ -808,6 +802,19 @@ pub(crate) fn provider_from_wal_options<S: LogStore>(
             ))
         }
         WalOptions::Noop => Ok(Provider::noop_provider()),
+    }
+}
+
+/// Names the WAL provider of a node that refused a region because of its log
+/// store `S`. No region is refused because of [`NoopLogStore`].
+fn store_provider_name<S: LogStore>() -> &'static str {
+    let store = TypeId::of::<S>();
+    if store == TypeId::of::<RaftEngineLogStore>() {
+        "`raft_engine`"
+    } else if store == TypeId::of::<KafkaLogStore>() {
+        "`kafka`"
+    } else {
+        "`object_store`"
     }
 }
 
@@ -1007,20 +1014,20 @@ pub(crate) async fn check_wal_history<S: LogStore>(
 }
 
 /// Replays the mutations from WAL and inserts mutations to memtable of given region,
-/// then releases the WAL up to `release_entry_id`.
+/// then releases the WAL as `release` says.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn replay_memtable<F>(
     provider: &Provider,
     mut wal_entry_reader: Box<dyn WalEntryReader>,
     region_id: RegionId,
     flushed_entry_id: EntryId,
-    release_entry_id: EntryId,
+    release: WalRelease,
     version_control: &VersionControlRef,
     allow_stale_entries: bool,
     on_region_opened: F,
 ) -> Result<EntryId>
 where
-    F: FnOnce(RegionId, EntryId, &Provider) -> BoxFuture<Result<()>> + Send,
+    F: FnOnce(RegionId, WalRelease, &Provider) -> BoxFuture<Result<()>> + Send,
 {
     let now = Instant::now();
     let mut rows_replayed = 0;
@@ -1053,7 +1060,7 @@ where
 
     // TODO(weny): We need to update `flushed_entry_id` in the region manifest
     // to avoid reading potentially incomplete entries in the future.
-    (on_region_opened)(region_id, release_entry_id, provider).await?;
+    (on_region_opened)(region_id, release, provider).await?;
 
     let series_count = version_control.current().series_count();
     info!(
@@ -1088,7 +1095,12 @@ pub(crate) async fn replay_entry(
         None,
         WriteSource::WalReplay,
     );
-    for mutation in entry.mutations {
+    let region_metadata = region_write_ctx.version().metadata.clone();
+    for mut mutation in entry.mutations {
+        if let Some(rows) = &mut mutation.rows {
+            let encoding = infer_primary_key_encoding_from_hint(mutation.write_hint.as_ref());
+            normalize_replayed_rows(region_id, &region_metadata, rows, encoding)?;
+        }
         rows_replayed += mutation
             .rows
             .as_ref()
@@ -1105,7 +1117,6 @@ pub(crate) async fn replay_entry(
         );
     }
 
-    let region_metadata = region_write_ctx.version().metadata.clone();
     for bulk_entry in entry.bulk_entries {
         let mut part = BulkPart::try_from(bulk_entry)?;
         // The entry may miss columns added by a concurrent alter if it was
@@ -1140,55 +1151,72 @@ pub(crate) async fn replay_entry(
     Ok(rows_replayed)
 }
 
+/// Gives each column of a replayed mutation that `KeyValues` decodes the protobuf type of the
+/// region column it is read as; the WAL column type is never converted. Columns that `KeyValues`
+/// doesn't decode are left as they are. A list or struct value that can't be decoded with the
+/// region type fails the replay with an error.
+fn normalize_replayed_rows(
+    region_id: RegionId,
+    metadata: &RegionMetadata,
+    rows: &mut Rows,
+    primary_key_encoding: PrimaryKeyEncoding,
+) -> Result<()> {
+    let region_columns: Vec<_> = decoded_columns(metadata, rows, primary_key_encoding)
+        .into_iter()
+        .filter_map(|(index, region_column)| Some((index, region_column?)))
+        .collect();
+    for &(index, region_column) in &region_columns {
+        let region_type = &region_column.column_schema.data_type;
+        let (datatype, datatype_extension) = ColumnDataTypeWrapper::try_from(region_type.clone())
+            .with_context(|_| ConvertColumnDataTypeSnafu {
+                reason: format!(
+                    "no protobuf type for column {} ({region_type:?})",
+                    region_column.column_schema.name
+                ),
+            })?
+            .into_parts();
+        let column = &mut rows.schema[index];
+        column.datatype = datatype as i32;
+        column.datatype_extension = datatype_extension;
+    }
+
+    for row in &rows.rows {
+        for &(index, _) in &region_columns {
+            let value = &row.values[index];
+            if !matches!(
+                value.value_data,
+                Some(ValueData::ListValue(_) | ValueData::StructValue(_))
+            ) {
+                continue;
+            }
+            let column = &rows.schema[index];
+            pb_value_to_value_ref(value, column.datatype_extension.as_ref()).map_err(|err| {
+                RegionCorruptedSnafu {
+                    region_id,
+                    reason: format!("invalid value in WAL column {}: {err}", column.column_name),
+                }
+                .build()
+            })?;
+        }
+    }
+    Ok(())
+}
+
 /// A task to load and fill the region file cache.
 pub(crate) enum RegionLoadCacheTask {
     Open(MitoRegionRef),
-    NarthexEdit {
-        permit: tokio::sync::OwnedSemaphorePermit,
-        layer: AccessLayerRef,
-        files: Vec<FileHandle>,
-        listener: WorkerListener,
-    },
+    /// A test-only barrier that completes after every earlier queued task ran.
+    #[cfg(test)]
+    Barrier(tokio::sync::oneshot::Sender<()>),
 }
 
 impl RegionLoadCacheTask {
     pub(crate) async fn fill_cache(self, file_cache: &FileCache) {
         match self {
             Self::Open(region) => Self::fill_region_indexes(&region, file_cache).await,
-            Self::NarthexEdit {
-                permit: _permit,
-                layer,
-                files,
-                listener,
-            } => {
-                for handle in files {
-                    let file = handle.meta_ref();
-                    let inventory =
-                        IndexKey::narthex_objects(file, &layer.build_region_dir(file.region_id));
-                    WRITE_CACHE_INFLIGHT_DOWNLOAD.inc();
-                    let mut downloaded = false;
-                    for (key, path, size) in &inventory {
-                        match file_cache
-                            .download_if_absent(*key, path, layer.object_store(), *size)
-                            .await
-                        {
-                            Ok(new) => downloaded |= new,
-                            Err(error) => {
-                                warn!(error; "Failed to preload Narthex object {}", path);
-                                downloaded = false;
-                                break;
-                            }
-                        }
-                    }
-                    WRITE_CACHE_INFLIGHT_DOWNLOAD.dec();
-                    if downloaded
-                        && inventory
-                            .iter()
-                            .all(|(key, _, _)| file_cache.contains_key(key))
-                    {
-                        listener.on_file_cache_filled(file.file_id);
-                    }
-                }
+            #[cfg(test)]
+            Self::Barrier(done) => {
+                let _ = done.send(());
             }
         }
     }
@@ -1290,7 +1318,7 @@ impl RegionLoadCacheTask {
             }
 
             match file_cache
-                .download(index_key, &path, object_store, file_size)
+                .download_preload(index_key, &path, object_store, file_size, None)
                 .await
             {
                 Ok(true) => {
@@ -1301,7 +1329,7 @@ impl RegionLoadCacheTask {
                     files_downloaded += 1;
                     CACHE_FILL_DOWNLOADED_FILES.inc_by(1);
                 }
-                Ok(false) => files_skipped_for_capacity += 1,
+                Ok(false) => {}
                 Err(e) => {
                     warn!(
                         e; "Failed to download index file to write cache, region: {}, file_id: {}",
@@ -1363,7 +1391,7 @@ async fn preload_narthex_descriptor(
     region_dir: &str,
     local_store: Option<&object_store::ObjectStore>,
 ) -> Result<bool> {
-    let Some(context) = crate::cache::columnar::MetadataCache::preload(manager) else {
+    let Some(context) = crate::cache::columnar::NarthexCache::preload(manager) else {
         return Ok(false);
     };
     let series = matches!(&file.meta_ref().format, FileFormat::NarthexSeriesIndex(_));
@@ -1422,6 +1450,7 @@ async fn preload_narthex_descriptor(
 /// - If the region storage backend is local filesystem (`Scheme::Fs`), it may also load metadata
 ///   directly from the local store.
 /// - It will not fetch metadata from remote object stores (S3/GCS/OSS/...).
+/// - Parquet metadata is loaded from the newest file on, until the next one does not fit.
 #[allow(clippy::too_many_arguments)]
 async fn preload_sst_meta_cache_for_files(
     region_id: RegionId,
@@ -1443,6 +1472,7 @@ async fn preload_sst_meta_cache_for_files(
     files.sort_by_key(|b| std::cmp::Reverse(b.meta_ref().time_range.1));
 
     let mut loaded = 0usize;
+    let mut parquet_cache_full = false;
     for file_handle in files {
         let file_id = file_handle.file_id();
         if !matches!(
@@ -1463,7 +1493,8 @@ async fn preload_sst_meta_cache_for_files(
             }
             continue;
         }
-        if cache_manager.sst_meta_cache_is_full() {
+        // Older files must not evict the newer ones that are already loaded.
+        if parquet_cache_full {
             continue;
         }
         let mut cache_metrics = MetadataCacheMetrics::default();
@@ -1505,8 +1536,11 @@ async fn preload_sst_meta_cache_for_files(
                 }
                 match metadata {
                     SstMetaPreparation::Prepared(metadata) => {
-                        cache_manager.put_compact_sst_meta(file_id, metadata.compact);
-                        loaded += 1;
+                        if cache_manager.put_compact_sst_meta_if_fits(file_id, metadata.compact) {
+                            loaded += 1;
+                        } else {
+                            parquet_cache_full = true;
+                        }
                     }
                     SstMetaPreparation::DecodedOnly { encoding_error, .. } => warn!(
                         encoding_error;
@@ -1548,8 +1582,11 @@ async fn preload_sst_meta_cache_for_files(
                     Ok(SstMetaPreparation::Prepared(metadata)) => {
                         // Preload the compact canonical entry only. Query traffic promotes decoded
                         // entries into the separate acceleration tier according to actual demand.
-                        cache_manager.put_compact_sst_meta(file_id, metadata.compact);
-                        loaded += 1;
+                        if cache_manager.put_compact_sst_meta_if_fits(file_id, metadata.compact) {
+                            loaded += 1;
+                        } else {
+                            parquet_cache_full = true;
+                        }
                     }
                     Ok(SstMetaPreparation::DecodedOnly { encoding_error, .. }) => warn!(
                         encoding_error;
@@ -1648,25 +1685,15 @@ fn maybe_preload_sst_meta_cache(
     });
 }
 
-fn can_load_cache(state: RegionRoleState) -> bool {
-    match state {
-        RegionRoleState::Leader(RegionLeaderState::Writable)
-        | RegionRoleState::Leader(RegionLeaderState::Staging)
-        | RegionRoleState::Leader(RegionLeaderState::EndingStaging)
-        | RegionRoleState::Leader(RegionLeaderState::Altering)
-        | RegionRoleState::Leader(RegionLeaderState::EnteringStaging)
-        | RegionRoleState::Leader(RegionLeaderState::Editing)
-        | RegionRoleState::Follower => true,
-        // The region will be closed soon if it is downgrading.
-        RegionRoleState::Leader(RegionLeaderState::Downgrading)
-        | RegionRoleState::Leader(RegionLeaderState::Dropping)
-        | RegionRoleState::Leader(RegionLeaderState::Truncating) => false,
-    }
+fn can_load_cache(state: RegionState) -> bool {
+    // A follower may warm the cache while opening.
+    state
+        .into_leader_state()
+        .is_none_or(LeaderState::can_preload)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
     use std::sync::Arc;
     use store_api::codec::PrimaryKeyEncoding;
 
@@ -1683,6 +1710,7 @@ mod tests {
     use datatypes::prelude::ConcreteDataType;
     use datatypes::schema::ColumnSchema;
     use datatypes::types::json_type::{JsonNativeType, JsonObjectType};
+    use log_store::ObjectStoreLogStore;
     use log_store::kafka::log_store::KafkaLogStore;
     use log_store::noop::log_store::NoopLogStore;
     use log_store::raft_engine::log_store::RaftEngineLogStore;
@@ -1691,6 +1719,7 @@ mod tests {
     use parquet::arrow::ArrowWriter;
     use parquet::file::metadata::{KeyValue, PageIndexPolicy};
     use parquet::file::properties::WriterProperties;
+    use store_api::logstore::LogStore;
     use store_api::logstore::provider::Provider;
     use store_api::metadata::RegionMetadataBuilder;
     use store_api::region_request::PathType;
@@ -1716,7 +1745,7 @@ mod tests {
     fn build_test_manifest(sst_format: FormatType) -> RegionManifest {
         RegionManifest {
             metadata: Arc::new(sst_region_metadata()),
-            files: HashMap::new(),
+            files: Default::default(),
             removed_files: RemovedFilesRecord::default(),
             flushed_entry_id: 0,
             flushed_sequence: 0,
@@ -1729,6 +1758,7 @@ mod tests {
             pending_tails: Default::default(),
             series_indexes: Default::default(),
             handoff_floors: Default::default(),
+            owner: None,
         }
     }
 
@@ -1746,18 +1776,33 @@ mod tests {
             Provider::object_store_provider(region_id, "wal".to_string()),
             provider
         );
+    }
 
-        let err =
-            provider_from_wal_options::<RaftEngineLogStore>(region_id, &wal_options).unwrap_err();
-        assert!(matches!(
-            err,
-            error::Error::IncompatibleWalProviderChange { .. }
-        ));
-        let err = provider_from_wal_options::<KafkaLogStore>(region_id, &wal_options).unwrap_err();
-        assert!(matches!(
-            err,
-            error::Error::IncompatibleWalProviderChange { .. }
-        ));
+    #[test]
+    fn test_incompatible_wal_provider_names_both_providers() {
+        fn assert_incompatible<S: LogStore>(options: &WalOptions, global: &str, region: &str) {
+            let err = provider_from_wal_options::<S>(RegionId::new(1, 2), options).unwrap_err();
+            assert!(matches!(
+                err,
+                error::Error::IncompatibleWalProviderChange { .. }
+            ));
+            assert!(
+                err.to_string().ends_with(&format!(
+                    "Global provider: `{global}`, region provider: `{region}`"
+                )),
+                "unexpected error: {err}"
+            );
+        }
+
+        let raft_engine = WalOptions::RaftEngine;
+        assert_incompatible::<KafkaLogStore>(&raft_engine, "kafka", "raft_engine");
+        assert_incompatible::<ObjectStoreLogStore>(&raft_engine, "object_store", "raft_engine");
+        let kafka = WalOptions::Kafka(KafkaWalOptions::new("test_topic".to_string()));
+        assert_incompatible::<RaftEngineLogStore>(&kafka, "raft_engine", "kafka");
+        assert_incompatible::<ObjectStoreLogStore>(&kafka, "object_store", "kafka");
+        let object_store = WalOptions::ObjectStore(ObjectStoreWalOptions::new("wal".to_string()));
+        assert_incompatible::<RaftEngineLogStore>(&object_store, "raft_engine", "object_store");
+        assert_incompatible::<KafkaLogStore>(&object_store, "kafka", "object_store");
     }
 
     #[test]
@@ -1999,7 +2044,7 @@ mod tests {
             .unwrap();
         region.version_control.apply_edit(
             Some(RegionEdit {
-                files_to_add: vec![meta],
+                files_to_add: vec![meta.into()],
                 ..Default::default()
             }),
             &[],
@@ -2277,5 +2322,64 @@ mod tests {
                 .await
                 .is_some()
         );
+    }
+
+    #[tokio::test]
+    async fn test_preload_sst_meta_cache_keeps_newest_files() {
+        const NUM_FILES: usize = 64;
+        let cache_manager = Arc::new(
+            CacheManager::builder()
+                .sst_meta_cache_size(32 * 1024)
+                .build(),
+        );
+        let region_id = RegionId::new(1, 1);
+        let col = Arc::new(Int64Array::from_iter_values([1, 2, 3])) as ArrayRef;
+        let batch = RecordBatch::try_from_iter([("col", col)]).unwrap();
+        let parquet_bytes = sst_parquet_bytes(&batch);
+        let root = create_temp_dir("parquet-meta-preload-newest");
+        let object_store =
+            ObjectStore::new(Fs::default().root(root.path().to_str().unwrap())).unwrap();
+
+        let mut files = Vec::with_capacity(NUM_FILES);
+        for i in 0..NUM_FILES as i64 {
+            let file_meta = FileMeta {
+                region_id,
+                file_id: FileId::random(),
+                time_range: (Timestamp::new_millisecond(i), Timestamp::new_millisecond(i)),
+                num_rows: 3,
+                num_row_groups: 1,
+                ..Default::default()
+            };
+            let file = FileHandle::new(file_meta, Arc::new(NoopFilePurger));
+            object_store
+                .write(
+                    &file.file_path("test_table", PathType::Bare),
+                    parquet_bytes.clone(),
+                )
+                .await
+                .unwrap();
+            files.push(file);
+        }
+
+        let loaded = preload_sst_meta_cache_for_files(
+            region_id,
+            cache_manager.clone(),
+            32 * 1024,
+            "test_table".to_string(),
+            PathType::Bare,
+            object_store,
+            Arc::new(sst_region_metadata()),
+            files.clone(),
+        )
+        .await;
+
+        assert!(loaded > 0 && loaded < NUM_FILES, "loaded {loaded}");
+        for (i, file) in files.iter().rev().enumerate() {
+            let cached = cache_manager
+                .get_compact_sst_meta_data(file.file_id(), PageIndexPolicy::Optional)
+                .await
+                .is_some();
+            assert_eq!(i < loaded, cached, "file {i} from the newest");
+        }
     }
 }

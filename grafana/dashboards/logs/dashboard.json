@@ -182,9 +182,14 @@
             "selected": false,
             "text": "compactor",
             "value": "compactor"
+          },
+          {
+            "selected": false,
+            "text": "flownode",
+            "value": "flownode"
           }
         ],
-        "query": "datanode,frontend,meta,compactor",
+        "query": "datanode,frontend,meta,compactor,flownode",
         "type": "custom"
       },
       {

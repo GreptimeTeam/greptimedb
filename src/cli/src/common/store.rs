@@ -19,6 +19,7 @@ use common_error::ext::BoxedError;
 use common_meta::kv_backend::KvBackendRef;
 use common_meta::kv_backend::chroot::ChrootKvBackend;
 use common_meta::kv_backend::etcd::EtcdStore;
+use log_store::raft_engine::RaftEngineBackend;
 use meta_srv::metasrv::BackendClientOptions;
 use meta_srv::utils::etcd::create_etcd_client_with_tls;
 use serde::{Deserialize, Serialize};
@@ -216,9 +217,8 @@ impl StoreConfig {
                         })
                         .map_err(BoxedError::new)?;
                     let kvbackend =
-                        standalone::build_metadata_kv_from_url(url).map_err(BoxedError::new)?;
-
-                    Ok(kvbackend)
+                        RaftEngineBackend::try_open_from_url(url).map_err(BoxedError::new)?;
+                    Ok(Arc::new(kvbackend))
                 }
             };
             if self.store_key_prefix.is_empty() {

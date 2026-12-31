@@ -18,6 +18,25 @@ use common_meta::cluster::{NodeInfo, NodeStatus};
 use common_time::util::SystemTimer;
 use tonic::{Code, Status};
 
+// A deadline can warrant refreshing the leader without implying a bad connection.
+// Application errors like StorageUnavailable also map to gRPC Unavailable.
+pub(crate) fn is_connection_failure(status: &Status) -> bool {
+    if status
+        .metadata()
+        .contains_key(common_error::GREPTIME_DB_HEADER_ERROR_CODE)
+    {
+        return false;
+    }
+
+    match status.code() {
+        Code::Unavailable => true,
+        Code::Unknown | Code::Internal | Code::Cancelled => {
+            common_grpc::error::is_connection_closed(status)
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn is_unreachable(status: &Status) -> bool {
     status.code() == Code::Unavailable || status.code() == Code::DeadlineExceeded
 }

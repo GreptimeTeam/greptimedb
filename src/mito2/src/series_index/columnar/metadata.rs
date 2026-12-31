@@ -23,8 +23,12 @@ use crate::error::Result;
 use crate::series_index::columnar::codec::{
     self, Compression, Cursor, put_string, put_u32, put_u64,
 };
-use crate::series_index::columnar::{Tag, VERSION, invalid, require, unsupported};
-use crate::series_index::{MetricSeriesId, ROW_COUNT_COLUMN, TSID_COLUMN};
+use crate::series_index::columnar::{
+    Tag, VERSION, VERSION_WITHOUT_TIME_BOUNDS, invalid, require, unsupported,
+};
+use crate::series_index::{
+    MAX_TS_COLUMN, MIN_TS_COLUMN, MetricSeriesId, ROW_COUNT_COLUMN, TSID_COLUMN,
+};
 
 pub(crate) const MAGIC: &[u8; 8] = b"GTSERIES";
 pub(crate) const HEADER_SIZE: u64 = 16;
@@ -33,11 +37,19 @@ pub(crate) const TRAILER_SIZE: u64 = 128;
 const PAYLOAD_BYTES: usize = 24;
 const PAGE_REFERENCE_BYTES: usize = 24 + PAYLOAD_BYTES;
 const COLUMN_MIN_BYTES: usize = PAYLOAD_BYTES + 8;
-const BLOCK_MIN_BYTES: usize = 28 + 2 * COLUMN_MIN_BYTES;
+const fn block_min_bytes(positional: usize) -> usize {
+    28 + positional * COLUMN_MIN_BYTES
+}
 pub(crate) const PAGE_TARGET: usize = 65536;
 pub(crate) const PAGE_LIMIT: usize = 8 * 1024 * 1024;
 pub(crate) const PAGE_STORED_LIMIT: usize = PAGE_LIMIT + PAGE_TARGET;
 pub(crate) const ROOT_CAPACITY: usize = (PAGE_TARGET - 12) / PAGE_REFERENCE_BYTES;
+
+/// Encoded bytes of one optional `(min, max)` string pair, whose two `u64`
+/// byte-length prefixes precede the values.
+pub(crate) fn bounds_bytes(min: &str, max: &str) -> usize {
+    2 * std::mem::size_of::<u64>() + min.len() + max.len()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct PayloadReference {
@@ -99,6 +111,20 @@ impl PayloadReference {
     }
 }
 
+/// Tiny column payloads cost more CPU and frame bytes in Zstd than storing raw.
+/// `PayloadReference` carries per-column compression, so readers decode mixed
+/// raw/Zstd blocks seamlessly without a format change.
+pub(crate) const MIN_ZSTD_COLUMN_BYTES: usize = 192;
+
+#[inline]
+fn effective_compression(bytes_len: usize, compression: Compression, page: bool) -> Compression {
+    if !page && matches!(compression, Compression::Zstd) && bytes_len < MIN_ZSTD_COLUMN_BYTES {
+        Compression::None
+    } else {
+        compression
+    }
+}
+
 pub(crate) fn pack(
     bytes: &[u8],
     offset: u64,
@@ -107,6 +133,29 @@ pub(crate) fn pack(
     level: i32,
     page: bool,
 ) -> Result<(PayloadReference, Vec<u8>)> {
+    let mut stored = Vec::new();
+    let reference = pack_into(
+        bytes,
+        offset,
+        encoding,
+        compression,
+        level,
+        page,
+        &mut stored,
+    )?;
+    Ok((reference, stored))
+}
+
+/// Appends one raw or compressed payload to the block's storage.
+pub(crate) fn pack_into(
+    bytes: &[u8],
+    offset: u64,
+    encoding: u16,
+    compression: Compression,
+    level: i32,
+    page: bool,
+    out: &mut Vec<u8>,
+) -> Result<PayloadReference> {
     let limit = if page {
         PAGE_LIMIT
     } else {
@@ -116,17 +165,19 @@ pub(crate) fn pack(
         !bytes.is_empty() && bytes.len() <= limit,
         "series decoded payload exceeds size limit",
     )?;
-    let stored = codec::compress(bytes, compression, level)?;
+    let effective = effective_compression(bytes.len(), compression, page);
+    let start = out.len();
+    codec::compress_into(bytes, effective, level, out)?;
+    let stored_len = out.len() - start;
     let reference = PayloadReference {
         offset,
-        stored: u32::try_from(stored.len())
-            .map_err(|_| invalid("series stored length overflow"))?,
+        stored: u32::try_from(stored_len).map_err(|_| invalid("series stored length overflow"))?,
         decoded: bytes.len() as u32,
         encoding,
-        compression: compression as u16,
+        compression: effective as u16,
     };
     reference.validate(offset, reference.end()?, page)?;
-    Ok((reference, stored))
+    Ok(reference)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -178,11 +229,20 @@ pub(crate) struct Block {
     pub(crate) columns: Vec<Column>,
 }
 impl Block {
-    pub(crate) fn column_name(&self, name: &str) -> Arc<str> {
+    pub(crate) fn column(&self, name: &str) -> Option<&Column> {
         self.columns
             .iter()
             .find(|column| column.name.as_ref() == name)
-            .map_or_else(|| Arc::from(name), |column| Arc::clone(&column.name))
+    }
+
+    pub(crate) fn tag_column(&self, ordinal: usize) -> Option<&Column> {
+        // Fixed columns have no ordinal; tag ordinals are validated as strictly increasing.
+        let ordinal = u32::try_from(ordinal).ok()?;
+        let index = self
+            .columns
+            .binary_search_by_key(&Some(ordinal), |column| column.ordinal)
+            .ok()?;
+        self.columns.get(index)
     }
 
     pub(crate) fn first_id(&self) -> MetricSeriesId {
@@ -199,7 +259,19 @@ impl Block {
     }
     /// Fixed bytes in a block descriptor, excluding the optional string pairs.
     pub(crate) fn encoded_size_without_bounds(&self) -> usize {
-        BLOCK_MIN_BYTES + (self.columns.len() - 2) * (COLUMN_MIN_BYTES + 5)
+        block_min_bytes(4) + (self.columns.len() - 4) * (COLUMN_MIN_BYTES + 5)
+    }
+
+    /// Exact descriptor bytes [`Block::encode`] writes for a V2 (time-bounded)
+    /// block, adding each column's optional string bounds to the fixed size.
+    pub(crate) fn encoded_len(&self) -> usize {
+        let mut bytes = self.encoded_size_without_bounds();
+        for column in self.columns.iter().skip(4) {
+            if let Some((min, max)) = &column.bounds {
+                bytes += bounds_bytes(min, max);
+            }
+        }
+        bytes
     }
 
     pub(crate) fn encode(&self, out: &mut Vec<u8>) {
@@ -227,6 +299,7 @@ impl Block {
     fn decode(
         c: &mut Cursor<'_>,
         tags: &[Tag],
+        time_bounds: bool,
         payload_end: u64,
         previous_end: &mut u64,
     ) -> Result<Self> {
@@ -242,8 +315,11 @@ impl Block {
             rows > 0 && rows as usize <= codec::COLUMN_LIMIT / 8 && first <= last,
             "invalid series block bounds/count",
         )?;
+        let positional = if time_bounds { 4 } else { 2 };
         require(
-            count >= 2 && count - 2 <= tags.len() && count <= c.remaining() / COLUMN_MIN_BYTES,
+            count >= positional
+                && count - positional <= tags.len()
+                && count <= c.remaining() / COLUMN_MIN_BYTES,
             "invalid series column count",
         )?;
         let mut columns = Vec::with_capacity(count);
@@ -252,6 +328,8 @@ impl Block {
             let (name, ordinal) = match index {
                 0 => (TSID_COLUMN.into(), None),
                 1 => (ROW_COUNT_COLUMN.into(), None),
+                2 if time_bounds => (MIN_TS_COLUMN.into(), None),
+                3 if time_bounds => (MAX_TS_COLUMN.into(), None),
                 _ => {
                     if c.u8()? != 0 {
                         return Err(unsupported("series column reference tag"));
@@ -278,7 +356,7 @@ impl Block {
                     let min = c.string()?;
                     let max = c.string()?;
                     require(min <= max, "reversed string bounds")?;
-                    Some((min, max))
+                    Some((min.to_owned(), max.to_owned()))
                 }
                 _ => return Err(unsupported("series statistics kind")),
             };
@@ -302,7 +380,7 @@ impl Block {
             });
         }
         require(
-            columns.iter().take(2).all(|column| {
+            columns.iter().take(positional).all(|column| {
                 column.payload.encoding != codec::INTEGER || rows <= column.payload.decoded
             }),
             "series row count exceeds integer payload lengths",
@@ -383,6 +461,7 @@ impl Page {
         depth: u32,
         payload_end: u64,
         tags: &[Tag],
+        time_bounds: bool,
     ) -> Result<Self> {
         let mut c = Cursor::new(bytes);
         let kind = c.u32()?;
@@ -391,13 +470,13 @@ impl Page {
         let (page, first, last) = match (kind, depth) {
             (0, 1) => {
                 require(
-                    count <= c.remaining() / BLOCK_MIN_BYTES,
+                    count <= c.remaining() / block_min_bytes(if time_bounds { 4 } else { 2 }),
                     "series block count exceeds page",
                 )?;
                 let mut blocks: Vec<Block> = Vec::new();
                 let mut end = HEADER_SIZE;
                 for _ in 0..count {
-                    let block = Block::decode(&mut c, tags, payload_end, &mut end)?;
+                    let block = Block::decode(&mut c, tags, time_bounds, payload_end, &mut end)?;
                     if let Some(previous) = blocks.last() {
                         // Bounds are the coarse `(table_id, tsid)` prefix and stay
                         // conservative: two blocks may share one prefix when their exact
@@ -457,14 +536,17 @@ pub(crate) fn header() -> Vec<u8> {
     put_u32(&mut out, 0);
     out
 }
-pub(crate) fn validate_header(bytes: &[u8]) -> Result<()> {
+/// Returns the file version.
+pub(crate) fn validate_header(bytes: &[u8]) -> Result<u32> {
     let mut c = Cursor::new(bytes);
     require(c.take(8)? == MAGIC, "invalid series header magic")?;
-    if c.u32()? != VERSION {
+    let version = c.u32()?;
+    if !matches!(version, VERSION_WITHOUT_TIME_BOUNDS | VERSION) {
         return Err(unsupported("series file version"));
     }
     require(c.u32()? == 0, "nonzero series header reserved field")?;
-    c.end()
+    c.end()?;
+    Ok(version)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -536,7 +618,8 @@ impl Trailer {
         );
         let part_id = c.u32()?;
         let depth = c.u32()?;
-        if depth > 2 || c.u32()? != 0 || c.u32()? != VERSION {
+        if depth > 2 || c.u32()? != 0 || !matches!(c.u32()?, VERSION_WITHOUT_TIME_BOUNDS | VERSION)
+        {
             return Err(unsupported("series trailer flags, version or depth"));
         }
         let trailer = Self {

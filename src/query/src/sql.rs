@@ -18,11 +18,14 @@ use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-use catalog::CatalogManagerRef;
-use catalog::information_schema::{
-    CHARACTER_SETS, COLLATIONS, COLUMNS, FLOW_STATISTICS, FLOWS, REGION_PEERS, SCHEMATA,
-    STATISTICS, TABLES, VIEWS, columns, flow_statistics, flows, process_list, region_peers,
-    schemata, statistics, tables,
+use catalog_api::CatalogManagerRef;
+use catalog_api::information_schema::{
+    columns, flow_statistics, flows, process_list, region_peers, schemata, statistics,
+    table_names::{
+        CHARACTER_SETS, COLLATIONS, COLUMNS, FLOW_STATISTICS, FLOWS, REGION_PEERS, SCHEMATA,
+        STATISTICS, TABLES, VIEWS,
+    },
+    tables,
 };
 use common_catalog::consts::{
     INFORMATION_SCHEMA_NAME, SEMANTIC_TYPE_FIELD, SEMANTIC_TYPE_PRIMARY_KEY,
@@ -56,7 +59,9 @@ use object_store::ObjectStore;
 use once_cell::sync::Lazy;
 use regex::Regex;
 use session::context::{Channel, QueryContextRef};
-pub use show_create_table::create_table_stmt;
+pub use show_create_table::{
+    create_sql_options, create_table_stmt, primary_key_columns_for_show_create,
+};
 use snafu::{OptionExt, ResultExt, ensure};
 use sql::ast::visit_expressions_mut;
 use sql::parser::ParserContext;
@@ -423,7 +428,7 @@ pub async fn show_columns_dataframe(
     query_ctx: QueryContextRef,
 ) -> Result<DataFrame> {
     let schema_name = if let Some(database) = &stmt.database {
-        database.clone()
+        database.value.clone()
     } else {
         query_ctx.current_schema()
     };
@@ -454,7 +459,7 @@ pub async fn show_columns_dataframe(
     };
 
     let filters = vec![
-        col(columns::TABLE_NAME).eq(lit(&stmt.table)),
+        col(columns::TABLE_NAME).eq(lit(&stmt.table.value)),
         col(columns::TABLE_SCHEMA).eq(lit(schema_name.clone())),
         col(columns::TABLE_CATALOG).eq(lit(query_ctx.current_catalog())),
     ];
@@ -495,7 +500,7 @@ pub async fn show_index_dataframe(
     query_ctx: QueryContextRef,
 ) -> Result<DataFrame> {
     let schema_name = if let Some(database) = &stmt.database {
-        database.clone()
+        database.value.clone()
     } else {
         query_ctx.current_schema()
     };
@@ -537,7 +542,7 @@ pub async fn show_index_dataframe(
     ];
 
     let filters = vec![
-        col(statistics::TABLE_NAME).eq(lit(&stmt.table)),
+        col(statistics::TABLE_NAME).eq(lit(&stmt.table.value)),
         col(statistics::TABLE_SCHEMA).eq(lit(schema_name.clone())),
     ];
     let like_field = None;
@@ -580,13 +585,13 @@ pub async fn show_region_dataframe(
     query_ctx: QueryContextRef,
 ) -> Result<DataFrame> {
     let schema_name = if let Some(database) = &stmt.database {
-        database.clone()
+        database.value.clone()
     } else {
         query_ctx.current_schema()
     };
 
     let filters = vec![
-        col(region_peers::TABLE_NAME).eq(lit(&stmt.table)),
+        col(region_peers::TABLE_NAME).eq(lit(&stmt.table.value)),
         col(region_peers::TABLE_SCHEMA).eq(lit(schema_name.clone())),
         col(region_peers::TABLE_CATALOG).eq(lit(query_ctx.current_catalog())),
     ];
@@ -637,7 +642,7 @@ pub async fn show_tables_dataframe(
     query_ctx: QueryContextRef,
 ) -> Result<DataFrame> {
     let schema_name = if let Some(database) = &stmt.database {
-        database.clone()
+        database.value.clone()
     } else {
         query_ctx.current_schema()
     };
@@ -705,7 +710,7 @@ pub async fn show_table_status_dataframe(
     query_ctx: QueryContextRef,
 ) -> Result<DataFrame> {
     let schema_name = if let Some(database) = &stmt.database {
-        database.clone()
+        database.value.clone()
     } else {
         query_ctx.current_schema()
     };
@@ -848,19 +853,23 @@ pub async fn show_charsets_dataframe(
     .await
 }
 
-/// Shows one supported query optimizer option, returning `None` for legacy SHOW handling.
-pub fn show_query_option(
-    stmt: ShowVariables,
+/// Resolves the value `SHOW <name>` would report for a supported query option.
+///
+/// Returns `Ok(None)` when `name` is not a query option at all, so callers can
+/// fall through to the legacy `SHOW` handling. The value comes from the
+/// engine's effective configuration, so an option the session never set reports
+/// the engine default rather than nothing.
+pub fn effective_query_option_value(
+    name: &str,
     query_ctx: QueryContextRef,
     engine: &dyn crate::QueryEngine,
-) -> Result<Option<Output>> {
-    let name = sql::ast::object_name_to_string_unquoted(&stmt.variable);
-    let Some(canonical) = session::query_options::canonical_query_option_name(&name) else {
+) -> Result<Option<String>> {
+    let Some(canonical) = session::query_options::canonical_query_option_name(name) else {
         if name.to_ascii_lowercase().starts_with("query.")
             || name.to_ascii_lowercase().starts_with("datafusion.")
         {
             session::query_options::parse_query_option(
-                &name,
+                name,
                 "",
                 session::query_options::MAX_PUBLIC_PARALLELISM,
             )
@@ -873,8 +882,25 @@ pub fn show_query_option(
         }
         return Ok(None);
     };
-    let context = engine.engine_context(query_ctx.clone())?;
-    let value = match canonical.as_str() {
+    let context = engine.engine_context(query_ctx)?;
+    query_option_value(&context, &canonical).map(Some)
+}
+
+/// Resolves every option `information_schema.session_variables` reports, in
+/// report order, sharing one engine context.
+pub fn reported_query_option_values(
+    query_ctx: QueryContextRef,
+    engine: &dyn crate::QueryEngine,
+) -> Result<Vec<(&'static str, String)>> {
+    let context = engine.engine_context(query_ctx)?;
+    session::query_options::reported_query_options()
+        .map(|name| Ok((name, query_option_value(&context, name)?)))
+        .collect()
+}
+
+/// Reads a canonical query option's effective value from `context`.
+fn query_option_value(context: &crate::QueryEngineContext, canonical: &str) -> Result<String> {
+    let value = match canonical {
         "query.allow_query_fallback" => context
             .state()
             .config_options()
@@ -912,6 +938,13 @@ pub fn show_query_option(
             .get::<crate::options::SliceAggCacheExtension>()
             .is_some_and(|options| options.enabled)
             .to_string(),
+        "query.experimental_enable_join_scan_bounds" => context
+            .state()
+            .config_options()
+            .extensions
+            .get::<crate::dist_plan::JoinScanBoundsOptions>()
+            .is_some_and(|options| options.enabled)
+            .to_string(),
         "datafusion.optimizer.filter_null_join_keys"
             if context
                 .state()
@@ -942,8 +975,21 @@ pub fn show_query_option(
                 .build()
             })?,
     };
+    Ok(value)
+}
+
+/// Shows one supported query optimizer option, returning `None` for legacy SHOW handling.
+pub fn show_query_option(
+    stmt: ShowVariables,
+    query_ctx: QueryContextRef,
+    engine: &dyn crate::QueryEngine,
+) -> Result<Option<Output>> {
+    let name = sql::ast::object_name_to_string_unquoted(&stmt.variable);
+    let Some(value) = effective_query_option_value(&name, query_ctx, engine)? else {
+        return Ok(None);
+    };
     let schema = Arc::new(Schema::new(vec![ColumnSchema::new(
-        name.clone(),
+        name,
         ConcreteDataType::string_datatype(),
         false,
     )]));
@@ -1188,7 +1234,7 @@ pub async fn show_views_dataframe(
     query_ctx: QueryContextRef,
 ) -> Result<DataFrame> {
     let schema_name = if let Some(database) = &stmt.database {
-        database.clone()
+        database.value.clone()
     } else {
         query_ctx.current_schema()
     };
@@ -1324,7 +1370,7 @@ pub async fn show_triggers_dataframe(
         query_engine,
         catalog_manager,
         query_ctx,
-        catalog::information_schema::TRIGGERS,
+        catalog_api::information_schema::table_names::TRIGGERS,
         vec![],
         projects,
         vec![],
@@ -1336,18 +1382,10 @@ pub async fn show_triggers_dataframe(
 }
 
 pub fn show_create_flow(flow_val: FlowInfoValue, query_ctx: QueryContextRef) -> Result<Output> {
-    let mut parser_ctx =
-        ParserContext::new(query_ctx.sql_dialect(), flow_val.raw_sql()).context(error::SqlSnafu)?;
-
-    let query = parser_ctx.parse_statement().context(error::SqlSnafu)?;
-
-    // since prom ql will parse `now()` to a fixed time, we need to not use it for generating raw query
-    let raw_query = match &query {
-        Statement::Tql(_) => flow_val.raw_sql().clone(),
-        _ => query.to_string(),
-    };
-
-    let query = Box::new(SqlOrTql::try_from_statement(query, &raw_query).context(error::SqlSnafu)?);
+    let query = Box::new(
+        SqlOrTql::parse_for_display(query_ctx.sql_dialect(), flow_val.raw_sql())
+            .context(error::SqlSnafu)?,
+    );
 
     let comment = if flow_val.comment().is_empty() {
         None
@@ -1702,6 +1740,7 @@ mod test {
     use std::sync::Arc;
 
     use common_meta::key::flow::flow_info::{FlowInfoValue, FlowStatus};
+    use common_query::native_histogram::{NATIVE_HISTOGRAM_FIELD, native_histogram_value_type};
     use common_query::{Output, OutputData};
     use common_recordbatch::{RecordBatch, RecordBatches};
     use common_time::Timezone;
@@ -1718,8 +1757,14 @@ mod test {
     use sql::statements::OptionMap;
     use sql::statements::show::ShowVariables;
     use sql::statements::statement::Statement;
+    use store_api::metric_engine_consts::{
+        LOGICAL_TABLE_METADATA_KEY, METRIC_ENGINE_NAME, PHYSICAL_TABLE_METADATA_KEY,
+    };
     use table::TableRef;
+    use table::metadata::{TableInfoBuilder, TableMetaBuilder};
     use table::table_name::TableName;
+    use table::test_util::EmptyTable;
+
     use table::test_util::MemTable;
 
     use super::{describe_column_type_name, show_query_option, show_variable};
@@ -2057,6 +2102,27 @@ mod test {
         }
     }
 
+    #[test]
+    fn test_show_experimental_enable_join_scan_bounds() {
+        const JOIN_SCAN_BOUNDS: &str = "query.experimental_enable_join_scan_bounds";
+        let engine = native_promql_engine(false);
+        let query_ctx = Arc::new(QueryContextBuilder::default().build());
+        assert_eq!(
+            "false",
+            exec_show_option(engine.as_ref(), query_ctx.clone(), JOIN_SCAN_BOUNDS)
+        );
+        for value in ["true", "false"] {
+            query_ctx
+                .configuration_parameter()
+                .set_query_option(JOIN_SCAN_BOUNDS, value)
+                .unwrap();
+            assert_eq!(
+                value,
+                exec_show_option(engine.as_ref(), query_ctx.clone(), JOIN_SCAN_BOUNDS)
+            );
+        }
+    }
+
     /// A query engine that only states the native route option.
     fn native_promql_engine(experimental_native_promql: bool) -> crate::QueryEngineRef {
         QueryEngineFactory::new(
@@ -2120,6 +2186,58 @@ mod test {
             }
             Ok(_) => unreachable!(),
             Err(e) => Err(e),
+        }
+    }
+
+    #[test]
+    fn show_create_foreign_table_for_pg_native_histogram() {
+        for key in [PHYSICAL_TABLE_METADATA_KEY, LOGICAL_TABLE_METADATA_KEY] {
+            let mut columns = vec![
+                ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                )
+                .with_time_index(true),
+                ColumnSchema::new(
+                    NATIVE_HISTOGRAM_FIELD,
+                    native_histogram_value_type().clone(),
+                    true,
+                ),
+            ];
+            if key == PHYSICAL_TABLE_METADATA_KEY {
+                columns.push(ColumnSchema::new(
+                    "greptime_value",
+                    ConcreteDataType::float64_datatype(),
+                    true,
+                ));
+            }
+            let mut meta = TableMetaBuilder::empty()
+                .schema(Arc::new(Schema::new(columns)))
+                .primary_key_indices(vec![])
+                .next_column_id(3)
+                .engine(METRIC_ENGINE_NAME.to_string())
+                .build()
+                .unwrap();
+            meta.options
+                .extra_options
+                .insert(key.into(), "physical".into());
+            let info = TableInfoBuilder::default()
+                .name("metric")
+                .meta(meta)
+                .build()
+                .unwrap();
+            let output = super::show_create_foreign_table_for_pg(
+                EmptyTable::from_table_info(&info),
+                session::context::QueryContext::arc(),
+            )
+            .unwrap();
+            let common_query::OutputData::RecordBatches(rows) = output.data else {
+                panic!("expected DDL")
+            };
+            let ddl = rows.pretty_print().unwrap();
+            assert!(ddl.contains(r#""greptime_native_histogram" JSON"#), "{ddl}");
+            assert!(!ddl.contains("UNKNOWN"));
         }
     }
 }

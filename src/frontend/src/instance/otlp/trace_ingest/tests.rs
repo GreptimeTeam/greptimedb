@@ -872,16 +872,24 @@ fn test_trace_request_schema_detects_datatype_extension_conflicts() {
     };
 
     let mut request_schema = TraceRequestSchema::default();
-    request_schema.observe_trace_column(0, &binary_schema, None);
-    request_schema.observe_trace_column(1, &json_schema, None);
+    request_schema
+        .observe_trace_column(0, &binary_schema, None)
+        .unwrap();
+    request_schema
+        .observe_trace_column(1, &json_schema, None)
+        .unwrap();
     assert_eq!(
         request_schema.incompatible_schema_observations(None),
         HashMap::from([(column_name.to_string(), HashSet::from([0, 1]))])
     );
 
     let mut equivalent_json_request_schema = TraceRequestSchema::default();
-    equivalent_json_request_schema.observe_trace_column(0, &json_schema, None);
-    equivalent_json_request_schema.observe_trace_column(1, &legacy_json_schema, None);
+    equivalent_json_request_schema
+        .observe_trace_column(0, &json_schema, None)
+        .unwrap();
+    equivalent_json_request_schema
+        .observe_trace_column(1, &legacy_json_schema, None)
+        .unwrap();
     assert!(
         equivalent_json_request_schema
             .incompatible_schema_observations(None)
@@ -889,8 +897,12 @@ fn test_trace_request_schema_detects_datatype_extension_conflicts() {
     );
 
     let mut incompatible_json_request_schema = TraceRequestSchema::default();
-    incompatible_json_request_schema.observe_trace_column(0, &binary_schema, None);
-    incompatible_json_request_schema.observe_trace_column(1, &legacy_json_schema, None);
+    incompatible_json_request_schema
+        .observe_trace_column(0, &binary_schema, None)
+        .unwrap();
+    incompatible_json_request_schema
+        .observe_trace_column(1, &legacy_json_schema, None)
+        .unwrap();
     assert_eq!(
         incompatible_json_request_schema.incompatible_schema_observations(None),
         HashMap::from([(column_name.to_string(), HashSet::from([0, 1]))])
@@ -906,14 +918,18 @@ fn test_trace_request_schema_detects_datatype_extension_conflicts() {
         .build()
         .unwrap();
     let mut binary_request_schema = TraceRequestSchema::default();
-    binary_request_schema.observe_trace_column(0, &binary_schema, None);
+    binary_request_schema
+        .observe_trace_column(0, &binary_schema, None)
+        .unwrap();
     assert_eq!(
         binary_request_schema.incompatible_schema_observations(Some(&existing_json_schema)),
         HashMap::from([(column_name.to_string(), HashSet::from([0]))])
     );
 
     let mut json_request_schema = TraceRequestSchema::default();
-    json_request_schema.observe_trace_column(0, &json_schema, None);
+    json_request_schema
+        .observe_trace_column(0, &json_schema, None)
+        .unwrap();
     assert!(
         json_request_schema
             .incompatible_schema_observations(Some(&existing_json_schema))
@@ -937,8 +953,12 @@ fn test_trace_request_schema_isolates_non_candidate_batch() {
         .unwrap();
 
     let mut request_schema = TraceRequestSchema::default();
-    request_schema.observe_trace_column(0, &string_schema, Some(ColumnDataType::String));
-    request_schema.observe_trace_column(1, &binary_schema, Some(ColumnDataType::Binary));
+    request_schema
+        .observe_trace_column(0, &string_schema, Some(ColumnDataType::String))
+        .unwrap();
+    request_schema
+        .observe_trace_column(1, &binary_schema, Some(ColumnDataType::Binary))
+        .unwrap();
 
     assert_eq!(
         request_schema.incompatible_schema_observations(Some(&existing_string_schema)),
@@ -966,7 +986,9 @@ fn test_trace_request_schema_keeps_signed_request_into_existing_unsigned_column(
         .unwrap();
 
     let mut request_schema = TraceRequestSchema::default();
-    request_schema.observe_trace_column(0, &int64_schema, Some(ColumnDataType::Int64));
+    request_schema
+        .observe_trace_column(0, &int64_schema, Some(ColumnDataType::Int64))
+        .unwrap();
 
     assert_eq!(
         request_schema.incompatible_schema_observations(Some(&existing_uint64_schema)),
@@ -995,11 +1017,13 @@ fn test_trace_request_schema_isolates_non_candidate_new_column_batch() {
             .unwrap();
         let mut request_schema = TraceRequestSchema::default();
         for (batch_index, datatype) in datatypes.into_iter().enumerate() {
-            request_schema.observe_trace_column(
-                batch_index,
-                &field_schema(column_name, datatype),
-                Some(datatype),
-            );
+            request_schema
+                .observe_trace_column(
+                    batch_index,
+                    &field_schema(column_name, datatype),
+                    Some(datatype),
+                )
+                .unwrap();
         }
 
         assert_eq!(
@@ -1017,10 +1041,18 @@ fn test_trace_request_schema_isolates_unsupported_type_batches() {
     let bool_schema = field_schema(mixed_column, ColumnDataType::Boolean);
     let string_schema = field_schema(unrelated_column, ColumnDataType::String);
     let mut request_schema = TraceRequestSchema::default();
-    request_schema.observe_trace_column(0, &int_schema, Some(ColumnDataType::Int64));
-    request_schema.observe_trace_column(0, &string_schema, Some(ColumnDataType::String));
-    request_schema.observe_trace_column(1, &bool_schema, Some(ColumnDataType::Boolean));
-    request_schema.observe_trace_column(1, &string_schema, Some(ColumnDataType::String));
+    request_schema
+        .observe_trace_column(0, &int_schema, Some(ColumnDataType::Int64))
+        .unwrap();
+    request_schema
+        .observe_trace_column(0, &string_schema, Some(ColumnDataType::String))
+        .unwrap();
+    request_schema
+        .observe_trace_column(1, &bool_schema, Some(ColumnDataType::Boolean))
+        .unwrap();
+    request_schema
+        .observe_trace_column(1, &string_schema, Some(ColumnDataType::String))
+        .unwrap();
 
     let TraceRequestSchemaPlan::IncompatibleObservations(exclusions) =
         request_schema.resolve_table_schema(None)
@@ -1068,12 +1100,24 @@ fn test_trace_request_schema_drops_failed_batch_observations() {
     let original_bad_request = bad_request.clone();
 
     let mut request_schema = TraceRequestSchema::default();
-    request_schema.observe_trace_column(0, &string_schema, Some(ColumnDataType::String));
-    request_schema.observe_trace_column(0, &float_schema, Some(ColumnDataType::Float64));
-    request_schema.observe_trace_column(1, &string_schema, Some(ColumnDataType::String));
-    request_schema.observe_trace_column(1, &failed_only_schema, Some(ColumnDataType::String));
-    request_schema.observe_trace_column(1, &service_schema, Some(ColumnDataType::String));
-    request_schema.observe_trace_column(1, &safe_schema, Some(ColumnDataType::Boolean));
+    request_schema
+        .observe_trace_column(0, &string_schema, Some(ColumnDataType::String))
+        .unwrap();
+    request_schema
+        .observe_trace_column(0, &float_schema, Some(ColumnDataType::Float64))
+        .unwrap();
+    request_schema
+        .observe_trace_column(1, &string_schema, Some(ColumnDataType::String))
+        .unwrap();
+    request_schema
+        .observe_trace_column(1, &failed_only_schema, Some(ColumnDataType::String))
+        .unwrap();
+    request_schema
+        .observe_trace_column(1, &service_schema, Some(ColumnDataType::String))
+        .unwrap();
+    request_schema
+        .observe_trace_column(1, &safe_schema, Some(ColumnDataType::Boolean))
+        .unwrap();
     ready_plan(request_schema.resolve_table_schema(None));
 
     let mut chunk_states = vec![
@@ -1365,9 +1409,15 @@ fn test_trace_request_schema_uses_global_columns_and_types() {
     let attr_num_i64 = field_schema(attr_num, ColumnDataType::Int64);
     let attr_num_f64 = field_schema(attr_num, ColumnDataType::Float64);
     let attr_later_bool = field_schema(attr_later, ColumnDataType::Boolean);
-    request_schema.observe_trace_column(0, &attr_num_i64, Some(ColumnDataType::Int64));
-    request_schema.observe_trace_column(1, &attr_num_f64, Some(ColumnDataType::Float64));
-    request_schema.observe_trace_column(1, &attr_later_bool, Some(ColumnDataType::Boolean));
+    request_schema
+        .observe_trace_column(0, &attr_num_i64, Some(ColumnDataType::Int64))
+        .unwrap();
+    request_schema
+        .observe_trace_column(1, &attr_num_f64, Some(ColumnDataType::Float64))
+        .unwrap();
+    request_schema
+        .observe_trace_column(1, &attr_later_bool, Some(ColumnDataType::Boolean))
+        .unwrap();
 
     let existing_schema =
         DatatypesSchemaBuilder::try_from_columns(vec![DatatypesColumnSchema::new(
@@ -1424,7 +1474,9 @@ fn test_trace_request_schema_resolves_three_compatible_types() {
     .enumerate()
     {
         let schema = field_schema(column_name, datatype);
-        request_schema.observe_trace_column(batch_index, &schema, Some(datatype));
+        request_schema
+            .observe_trace_column(batch_index, &schema, Some(datatype))
+            .unwrap();
     }
 
     let plan = ready_plan(request_schema.resolve_table_schema(None));
@@ -1461,9 +1513,15 @@ fn test_trace_request_schema_creates_table_without_padding_batches() {
     let attr_num_i64 = field_schema(attr_num, ColumnDataType::Int64);
     let attr_num_f64 = field_schema(attr_num, ColumnDataType::Float64);
     let attr_later_bool = field_schema(attr_later, ColumnDataType::Boolean);
-    request_schema.observe_trace_column(0, &attr_num_i64, Some(ColumnDataType::Int64));
-    request_schema.observe_trace_column(1, &attr_num_f64, Some(ColumnDataType::Float64));
-    request_schema.observe_trace_column(1, &attr_later_bool, Some(ColumnDataType::Boolean));
+    request_schema
+        .observe_trace_column(0, &attr_num_i64, Some(ColumnDataType::Int64))
+        .unwrap();
+    request_schema
+        .observe_trace_column(1, &attr_num_f64, Some(ColumnDataType::Float64))
+        .unwrap();
+    request_schema
+        .observe_trace_column(1, &attr_later_bool, Some(ColumnDataType::Boolean))
+        .unwrap();
 
     let pre_alter = ready_plan(request_schema.resolve_table_schema(None));
     assert!(pre_alter.modify_float64_columns.is_empty());
@@ -1506,7 +1564,9 @@ fn test_trace_request_schema_re_resolves_after_concurrent_create() {
     );
 
     let mut request_schema = TraceRequestSchema::default();
-    request_schema.observe_trace_column(0, &string_schema, Some(ColumnDataType::String));
+    request_schema
+        .observe_trace_column(0, &string_schema, Some(ColumnDataType::String))
+        .unwrap();
     let initial_plan = ready_plan(request_schema.resolve_table_schema(None));
     assert!(!initial_plan.ensure_columns.is_empty());
     assert!(!initial_plan.alter_existing);
@@ -1551,8 +1611,12 @@ fn test_trace_request_schema_keeps_request_intact_on_coercion_failure() {
     let original = requests.clone();
 
     let mut request_schema = TraceRequestSchema::default();
-    request_schema.observe_trace_column(0, &string_schema, Some(ColumnDataType::String));
-    request_schema.observe_trace_column(0, &float_schema, Some(ColumnDataType::Float64));
+    request_schema
+        .observe_trace_column(0, &string_schema, Some(ColumnDataType::String))
+        .unwrap();
+    request_schema
+        .observe_trace_column(0, &float_schema, Some(ColumnDataType::Float64))
+        .unwrap();
     ready_plan(request_schema.resolve_table_schema(None));
 
     assert!(

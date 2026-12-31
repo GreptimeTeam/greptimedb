@@ -39,6 +39,10 @@ use futures::{FutureExt, StreamExt};
 use query::parser::{PromQuery, lookback_or_default};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use servers_api::error::{
+    CollectRecordbatchSnafu, FailedToParseQuerySnafu, InvalidQuerySnafu, Result,
+    log_error_if_necessary,
+};
 use session::context::{Channel, QueryContext, QueryContextRef};
 use snafu::ResultExt;
 use sql::dialect::GreptimeDbDialect;
@@ -46,12 +50,9 @@ use sql::parser::{ParseOptions, ParserContext};
 use sql::statements::statement::Statement;
 use tokio::sync::{Notify, watch};
 
-use crate::error::{
-    CollectRecordbatchSnafu, FailedToParseQuerySnafu, InvalidQuerySnafu, Result,
-    log_error_if_necessary,
-};
 use crate::http::authorize::{first_non_empty, parse_db_selector, select_database};
 use crate::http::header::collect_plan_metrics;
+use crate::http::prometheus::request_native_promql;
 use crate::http::result::arrow_result::ArrowResponse;
 use crate::http::result::csv_result::CsvResponse;
 use crate::http::result::error_result::ErrorResponse;
@@ -88,6 +89,8 @@ pub struct SqlQuery {
     // For arrow output
     pub compression: Option<String>,
     pub snapshot_interval_ms: Option<u64>,
+    /// Selects native PromQL for TQL statements.
+    pub experimental_narthex: Option<bool>,
 }
 
 const DEFAULT_ANALYZE_SNAPSHOT_INTERVAL_MS: u64 = 5000;
@@ -169,6 +172,12 @@ pub async fn sql(
     let db = query_ctx.get_db_string();
 
     query_ctx.set_channel(Channel::HttpSql);
+    request_native_promql(
+        &mut query_ctx,
+        query_params
+            .experimental_narthex
+            .or(form_params.experimental_narthex),
+    );
     let query_ctx = Arc::new(query_ctx);
 
     let _timer = crate::metrics::METRIC_HTTP_SQL_ELAPSED
@@ -188,31 +197,21 @@ pub async fn sql(
         .map(|s| s.to_lowercase())
         .map(|s| Epoch::parse(s.as_str()).unwrap_or(Epoch::Millisecond));
 
-    let result = if let Some(sql) = &sql {
-        if need_validate_schema
-            && let Some((status, msg)) =
-                validate_schema(sql_handler.clone(), query_ctx.clone()).await
-        {
-            Err((status, msg))
-        } else {
-            Ok(sql_handler.do_query(sql, query_ctx.clone()).await)
-        }
-    } else {
-        Err((
-            StatusCode::InvalidArguments,
-            "sql parameter is required.".to_string(),
-        ))
+    let Some(sql) = &sql else {
+        return HttpResponse::Error(
+            ErrorResponse::from_error_message(
+                StatusCode::InvalidArguments,
+                "sql parameter is required.".to_string(),
+            )
+            .with_execution_time(start.elapsed().as_millis() as u64),
+        );
     };
-
-    let outputs = match result {
-        Err((status, msg)) => {
-            return HttpResponse::Error(
-                ErrorResponse::from_error_message(status, msg)
-                    .with_execution_time(start.elapsed().as_millis() as u64),
-            );
-        }
-        Ok(outputs) => outputs,
-    };
+    if need_validate_schema
+        && let Some(error) = validate_schema(sql_handler.clone(), query_ctx.clone()).await
+    {
+        return HttpResponse::Error(error.with_execution_time(start.elapsed().as_millis() as u64));
+    }
+    let outputs = sql_handler.do_query(sql, query_ctx.clone()).await;
 
     let outputs = match query_params.limit {
         Some(limit)
@@ -296,9 +295,8 @@ pub async fn create_logical_tables(
     }
     query_ctx.set_channel(Channel::HttpSql);
     let query_ctx = Arc::new(query_ctx);
-    if let Some((status, msg)) = validate_schema(state.sql_handler.clone(), query_ctx.clone()).await
-    {
-        return HttpResponse::Error(ErrorResponse::from_error_message(status, msg));
+    if let Some(error) = validate_schema(state.sql_handler.clone(), query_ctx.clone()).await {
+        return HttpResponse::Error(error);
     }
     let outputs = match state
         .sql_handler
@@ -431,6 +429,12 @@ pub async fn sql_analyze_stream(
         }
     };
     query_ctx.set_channel(Channel::HttpSql);
+    request_native_promql(
+        &mut query_ctx,
+        query_params
+            .experimental_narthex
+            .or(form_params.experimental_narthex),
+    );
     query_ctx.enable_live_analyze_metrics();
     let query_ctx = Arc::new(query_ctx);
 
@@ -443,9 +447,9 @@ pub async fn sql_analyze_stream(
         .into_response();
     };
     if need_validate_schema
-        && let Some((status, msg)) = validate_schema(sql_handler.clone(), query_ctx.clone()).await
+        && let Some(error) = validate_schema(sql_handler.clone(), query_ctx.clone()).await
     {
-        return ErrorResponse::from_error_message(status, msg)
+        return error
             .with_execution_time(start.elapsed().as_millis() as u64)
             .into_response();
     }
@@ -952,11 +956,8 @@ pub async fn promql(
         .with_label_values(&[db.as_str()])
         .start_timer();
 
-    let resp = if let Some((status, msg)) =
-        validate_schema(sql_handler.clone(), query_ctx.clone()).await
-    {
-        let resp = ErrorResponse::from_error_message(status, msg);
-        HttpResponse::Error(resp)
+    let resp = if let Some(error) = validate_schema(sql_handler.clone(), query_ctx.clone()).await {
+        HttpResponse::Error(error)
     } else {
         let format = params
             .format
@@ -1123,13 +1124,9 @@ async fn resolve_sql_database(
             Ok(false)
         }
         Ok(false) => Ok(false),
-        Err(error) => Err(ErrorResponse::from_error_message(
-            StatusCode::Internal,
-            format!(
-                "Error checking database: {}, {}",
-                build_db_string(&catalog, DEFAULT_SCHEMA_NAME),
-                error.output_msg(),
-            ),
+        Err(error) => Err(schema_check_error(
+            &build_db_string(&catalog, DEFAULT_SCHEMA_NAME),
+            error,
         )),
     }
 }
@@ -1137,25 +1134,23 @@ async fn resolve_sql_database(
 async fn validate_schema(
     sql_handler: ServerSqlQueryHandlerRef,
     query_ctx: QueryContextRef,
-) -> Option<(StatusCode, String)> {
+) -> Option<ErrorResponse> {
     match sql_handler
         .is_valid_schema(query_ctx.current_catalog(), &query_ctx.current_schema())
         .await
     {
         Ok(true) => None,
-        Ok(false) => Some((
+        Ok(false) => Some(ErrorResponse::from_error_message(
             StatusCode::DatabaseNotFound,
             format!("Database not found: {}", query_ctx.get_db_string()),
         )),
-        Err(e) => Some((
-            StatusCode::Internal,
-            format!(
-                "Error checking database: {}, {}",
-                query_ctx.get_db_string(),
-                e.output_msg(),
-            ),
-        )),
+        Err(error) => Some(schema_check_error(&query_ctx.get_db_string(), error)),
     }
+}
+
+fn schema_check_error(db: &str, error: servers_api::error::Error) -> ErrorResponse {
+    // The source may contain backend addresses. Preserve its classification only.
+    ErrorResponse::from_error_with_message(error, format!("Error checking database: {db}"))
 }
 
 pub async fn index() -> axum::response::Html<String> {
@@ -1201,14 +1196,31 @@ pub(crate) mod tests {
     use crate::http::authorize::tests::ScopedUserProvider;
     use crate::query_handler::sql::SqlQueryHandler;
 
+    #[test]
+    fn schema_check_preserves_retry_hint_without_backend_details() {
+        use common_error::ext::RetryHint;
+        use common_error::mock::MockError;
+        for hint in [RetryHint::Retryable, RetryHint::NonRetryable] {
+            let source = MockError::new(StatusCode::StorageUnavailable).with_retry_hint(hint);
+            let error =
+                servers_api::error::CheckDatabaseValiditySnafu.into_error(BoxedError::new(source));
+            let response = schema_check_error("public", error);
+            assert_eq!(response.code(), StatusCode::StorageUnavailable as u32);
+            assert_eq!(response.error(), "Error checking database: public");
+            assert_eq!(response.retry_hint(), hint);
+        }
+    }
+
     #[derive(Default)]
     pub(crate) struct TestSqlQueryHandler {
         outputs: Mutex<Vec<Result<Output>>>,
+        last_query_ctx: Mutex<Option<QueryContextRef>>,
     }
 
     #[async_trait]
     impl SqlQueryHandler for TestSqlQueryHandler {
-        async fn do_query(&self, _: &str, _: QueryContextRef) -> Vec<Result<Output>> {
+        async fn do_query(&self, _: &str, ctx: QueryContextRef) -> Vec<Result<Output>> {
+            *self.last_query_ctx.lock().unwrap() = Some(ctx);
             std::mem::take(&mut *self.outputs.lock().unwrap())
         }
 
@@ -1218,8 +1230,9 @@ pub(crate) mod tests {
                 .collect()
         }
 
-        async fn do_analyze_stream_query(&self, _: &str, _: QueryContextRef) -> Result<Output> {
-            unimplemented!()
+        async fn do_analyze_stream_query(&self, _: &str, ctx: QueryContextRef) -> Result<Output> {
+            *self.last_query_ctx.lock().unwrap() = Some(ctx);
+            Ok(number_output(true))
         }
 
         async fn do_exec_plan(
@@ -1249,6 +1262,76 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn test_sql_experimental_narthex_precedence() {
+        use axum::http::{Request, StatusCode as HttpStatusCode};
+        use query::promql::planner::NATIVE_PROMQL_EXTENSION_KEY;
+        use tower::ServiceExt;
+
+        let handler = Arc::new(TestSqlQueryHandler::default());
+        let app = crate::http::HttpServer::route_sql::<()>(
+            ApiState {
+                sql_handler: handler.clone(),
+            },
+            1024,
+        )
+        .layer(axum::middleware::from_fn(crate::http::hints::extract_hints))
+        .layer(Extension(QueryContext::with_db_name(None)));
+
+        for path in ["/sql", "/sql/analyze/stream"] {
+            for (url, form, hint, expected) in [
+                (
+                    "?experimental_narthex=true",
+                    "&experimental_narthex=false",
+                    "false",
+                    "true",
+                ),
+                (
+                    "?experimental_narthex=false",
+                    "&experimental_narthex=true",
+                    "true",
+                    "false",
+                ),
+                ("", "&experimental_narthex=true", "false", "true"),
+                ("", "", "true", "true"),
+            ] {
+                let request = Request::post(format!("{path}{url}"))
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .header(
+                        "x-greptime-hints",
+                        format!("{NATIVE_PROMQL_EXTENSION_KEY}={hint}"),
+                    )
+                    .body(axum::body::Body::from(format!("sql=select+1{form}")))
+                    .unwrap();
+                let response = app.clone().oneshot(request).await.unwrap();
+                assert_eq!(response.status(), HttpStatusCode::OK);
+                let ctx = handler.last_query_ctx.lock().unwrap().take().unwrap();
+                assert_eq!(
+                    ctx.extension(NATIVE_PROMQL_EXTENSION_KEY),
+                    Some(expected),
+                    "{path}{url} {form}"
+                );
+            }
+        }
+
+        for (param, expected) in [("", None), ("&experimental_narthex=true", Some("true"))] {
+            let request = Request::get(format!("/sql?sql=select+1{param}"))
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), HttpStatusCode::OK);
+            let ctx = handler.last_query_ctx.lock().unwrap().take().unwrap();
+            assert_eq!(ctx.extension(NATIVE_PROMQL_EXTENSION_KEY), expected);
+        }
+
+        let request = Request::get("/sql?sql=select+1&experimental_narthex=invalid")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), HttpStatusCode::BAD_REQUEST);
+        assert!(handler.last_query_ctx.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn test_sql_endpoints_authorize_effective_database() {
         use axum::http::{Request, StatusCode as HttpStatusCode};
         use tower::ServiceExt;
@@ -1265,6 +1348,7 @@ pub(crate) mod tests {
             ] {
                 let handler = Arc::new(TestSqlQueryHandler {
                     outputs: Mutex::new(vec![Ok(Output::new_with_affected_rows(0))]),
+                    ..Default::default()
                 });
                 let app = axum::Router::new()
                     .route("/v1/sql", axum::routing::get(sql).post(sql))
@@ -1329,6 +1413,10 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn test_sql_and_logical_ddl_decoupled_schema_admission() {
         use axum::http::{Request, StatusCode as HttpStatusCode};
+        use common_error::{
+            GREPTIME_DB_HEADER_ERROR_CODE, GREPTIME_DB_HEADER_ERROR_MSG,
+            GREPTIME_DB_HEADER_ERROR_RETRY_HINT,
+        };
         use tower::ServiceExt;
 
         struct AnalyticsOnlyProvider {
@@ -1376,7 +1464,7 @@ pub(crate) mod tests {
 
         struct CapturingSqlHandler {
             seen_schemas: Mutex<Vec<String>>,
-            public_exists: Result<bool>,
+            public_exists: Result<bool, &'static str>,
         }
 
         #[async_trait]
@@ -1426,13 +1514,8 @@ pub(crate) mod tests {
 
             async fn is_valid_schema(&self, _: &str, schema: &str) -> Result<bool> {
                 if schema == "public" {
-                    match &self.public_exists {
-                        Ok(exists) => Ok(*exists),
-                        Err(_) => crate::error::UnexpectedResultSnafu {
-                            reason: "catalog check failed",
-                        }
-                        .fail(),
-                    }
+                    self.public_exists
+                        .map_err(|reason| crate::error::UnexpectedResultSnafu { reason }.build())
                 } else {
                     Ok(true)
                 }
@@ -1567,23 +1650,40 @@ pub(crate) mod tests {
 
         let failing_catalog_handler = Arc::new(CapturingSqlHandler {
             seen_schemas: Mutex::new(Vec::new()),
-            public_exists: crate::error::UnexpectedResultSnafu {
-                reason: "catalog check failed",
-            }
-            .fail(),
+            public_exists: Err("catalog check failed at meta.example.invalid:3002"),
         });
-        let resp = build_app(None, failing_catalog_handler.clone())
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/v1/sql")
-                    .header("content-type", "application/x-www-form-urlencoded")
-                    .body(axum::body::Body::from("sql=SHOW+DATABASES"))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(HttpStatusCode::INTERNAL_SERVER_ERROR, resp.status());
+        for uri in ["/v1/sql", "/v1/sql?db=public"] {
+            let resp = build_app(None, failing_catalog_handler.clone())
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("content-type", "application/x-www-form-urlencoded")
+                        .body(axum::body::Body::from("sql=SHOW+DATABASES"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(HttpStatusCode::INTERNAL_SERVER_ERROR, resp.status());
+            let (parts, body) = resp.into_parts();
+            let headers = parts.headers;
+            let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["code"], StatusCode::Unexpected as u32);
+            assert_eq!(body["error"], "Error checking database: public");
+            assert_eq!(headers[GREPTIME_DB_HEADER_ERROR_CODE], "1002");
+            assert_eq!(
+                headers[GREPTIME_DB_HEADER_ERROR_RETRY_HINT],
+                "non_retryable"
+            );
+            assert_eq!(
+                headers[GREPTIME_DB_HEADER_ERROR_MSG],
+                format!(
+                    "error: Error checking database: public, execution_time_ms: {}",
+                    body["execution_time_ms"]
+                )
+            );
+        }
         assert!(
             failing_catalog_handler
                 .seen_schemas
@@ -1602,6 +1702,7 @@ pub(crate) mod tests {
             State(ApiState {
                 sql_handler: Arc::new(TestSqlQueryHandler {
                     outputs: Mutex::new(outputs),
+                    ..Default::default()
                 }),
             }),
             Query(SqlQuery {
@@ -1638,6 +1739,7 @@ pub(crate) mod tests {
                 State(ApiState {
                     sql_handler: Arc::new(TestSqlQueryHandler {
                         outputs: Mutex::new(vec![Err(error)]),
+                        ..Default::default()
                     }),
                 }),
                 Extension(QueryContext::with_db_name(None)),

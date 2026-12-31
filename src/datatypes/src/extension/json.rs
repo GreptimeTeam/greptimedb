@@ -28,6 +28,51 @@ use crate::error::{InvalidJson2LayoutSnafu, SerializeSnafu};
 pub use crate::json::JSON2_REMAINDER_FIELD_NAME;
 use crate::json::JsonSettings;
 use crate::schema::Metadata;
+use crate::types::json_type::JsonStringEncoding;
+
+// Keep field metadata, nullability and the Variant remainder intact.
+fn json2_string_field(field: &FieldRef, strings: &DataType) -> Option<FieldRef> {
+    let target = json2_string_type(field.data_type(), strings)?;
+    Some(Arc::new(field.as_ref().clone().with_data_type(target)))
+}
+
+pub(crate) fn json2_string_type(ty: &DataType, strings: &DataType) -> Option<DataType> {
+    let target = match ty {
+        ty @ (DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View) if ty != strings => {
+            strings.clone()
+        }
+        DataType::Struct(fields) => {
+            let mut updated = None;
+            for (index, child) in fields.iter().enumerate() {
+                if let Some(child) = json2_string_field(child, strings) {
+                    updated.get_or_insert_with(|| fields.to_vec())[index] = child;
+                }
+            }
+            DataType::Struct(updated?.into())
+        }
+        DataType::List(item) => DataType::List(json2_string_field(item, strings)?),
+        _ => return None,
+    };
+    Some(target)
+}
+
+/// Change only the explicit string leaves of JSON2 columns. Preserve all field metadata.
+pub fn json2_string_schema(schema: &SchemaRef, encoding: JsonStringEncoding) -> Option<SchemaRef> {
+    let strings = encoding.arrow_type();
+    let mut fields = None;
+    for (index, field) in schema.fields().iter().enumerate() {
+        if matches!(field.data_type(), DataType::Struct(_))
+            && is_json2_extension_type(field)
+            && let Some(updated) = json2_string_field(field, &strings)
+        {
+            fields.get_or_insert_with(|| schema.fields().to_vec())[index] = updated;
+        }
+    }
+    Some(Arc::new(Schema::new_with_metadata(
+        fields?,
+        schema.metadata.clone(),
+    )))
+}
 
 /// Aligns JSON2 field types with their built arrays while preserving field and schema metadata.
 pub fn align_schema_with_json_array(schema: SchemaRef, columns: &[ArrayRef]) -> SchemaRef {

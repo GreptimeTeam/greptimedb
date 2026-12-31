@@ -80,15 +80,6 @@ impl GreptimedbManageResponse {
             execution_time_ms,
         }
     }
-
-    pub fn with_execution_time(mut self, execution_time: u64) -> Self {
-        self.execution_time_ms = execution_time;
-        self
-    }
-
-    pub fn execution_time_ms(&self) -> u64 {
-        self.execution_time_ms
-    }
 }
 
 #[derive(Serialize, Deserialize, Debug)]

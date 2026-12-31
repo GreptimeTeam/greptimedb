@@ -23,7 +23,6 @@ use arrow::buffer::BooleanBuffer;
 use arrow::compute::kernels::cmp::distinct;
 use arrow::datatypes::{Float64Type, TimestampMillisecondType};
 use arrow_schema::DataType;
-use axum::Json;
 use axum::http::HeaderValue;
 use axum::response::{IntoResponse, Response};
 use common_error::ext::ErrorExt;
@@ -162,7 +161,22 @@ impl IntoResponse for PrometheusJsonResponse {
 
         let http_code = self.status_code.map(|c| status_code_to_http_status(&c));
 
-        let mut resp = Json(self).into_response();
+        // Keep Serde's encoding but write into a Vec instead of Axum's BytesMut writer.
+        let mut resp = match serde_json::to_vec(&self) {
+            Ok(body) => (
+                [(
+                    axum::http::header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json"),
+                )],
+                body,
+            )
+                .into_response(),
+            Err(err) => (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                err.to_string(),
+            )
+                .into_response(),
+        };
 
         if let Some(http_code) = http_code {
             *resp.status_mut() = http_code;
@@ -216,8 +230,22 @@ impl PrometheusJsonResponse {
     }
 
     /// Merges data and annotations from another expanded PromQL query response.
+    ///
+    /// The first error is kept, a failed response never carries partial data, and
+    /// annotations merge and deduplicate in every case.
     pub(crate) fn append_query_response(&mut self, mut other: Self) {
-        self.data.append(other.data);
+        let self_failed = self.error.is_some();
+        let other_failed = other.error.is_some();
+        if !self_failed && !other_failed {
+            self.data.append(other.data);
+        } else if other_failed && !self_failed {
+            self.status = other.status;
+            self.error = other.error.take();
+            self.error_type = other.error_type.take();
+            self.status_code = other.status_code;
+            self.data = PrometheusResponse::None;
+            self.resp_metrics.clear();
+        }
         merge_annotations(&mut self.warnings, other.warnings.take());
         merge_annotations(&mut self.infos, other.infos.take());
     }
@@ -262,8 +290,6 @@ impl PrometheusJsonResponse {
         }
         .await;
 
-        let result_type_string = result_type.to_string();
-
         let mut response = match response {
             Ok(resp) => resp,
             Err(err) => {
@@ -271,10 +297,7 @@ impl PrometheusJsonResponse {
                 if err.status_code() == StatusCode::TableNotFound
                     || err.status_code() == StatusCode::TableColumnNotFound
                 {
-                    Self::success(PrometheusResponse::PromData(PromData {
-                        result_type: result_type_string,
-                        ..Default::default()
-                    }))
+                    Self::success(empty_data(result_type))
                 } else {
                     Self::error(err.status_code(), err.output_msg())
                 }
@@ -798,6 +821,9 @@ mod tests {
     use std::sync::Arc;
 
     use arrow::array::StringViewArray;
+    use axum::Json;
+    use axum::body::to_bytes;
+    use axum::http;
     use common_query::native_histogram::{
         CUSTOM_BUCKETS_SCHEMA, CounterResetHint, NativeHistogram, Span, build_histogram_array,
         native_histogram_value_type,
@@ -814,6 +840,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::error::TableNotFoundSnafu;
 
     #[tokio::test]
     async fn empty_stream_reads_as_empty_data() {
@@ -1124,6 +1151,63 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn append_query_response_keeps_the_first_error() {
+        let success = || {
+            PrometheusJsonResponse::success(PrometheusResponse::PromData(PromData {
+                result_type: "vector".to_string(),
+                result: PromQueryResult::Vector(Vec::new()),
+            }))
+        };
+        let error = |error_type, message| PrometheusJsonResponse::error(error_type, message);
+
+        let mut response = error(StatusCode::Unsupported, "first");
+        response.warnings = Some(vec!["first warning".to_string()]);
+        let mut other = success();
+        other.infos = Some(vec!["other info".to_string()]);
+        response.append_query_response(other);
+        assert_eq!(Some("first".to_string()), response.error);
+        assert_eq!(Some(StatusCode::Unsupported), response.status_code);
+        assert!(matches!(response.data, PrometheusResponse::None));
+        assert_eq!(response.warnings, Some(vec!["first warning".to_string()]));
+        assert_eq!(response.infos, Some(vec!["other info".to_string()]));
+
+        let mut response = success();
+        response.warnings = Some(vec!["left warning".to_string()]);
+        response
+            .resp_metrics
+            .insert("metric".to_string(), serde_json::Value::from(1));
+        let mut other = error(StatusCode::InvalidArguments, "last");
+        other.warnings = Some(vec!["right warning".to_string()]);
+        other.infos = Some(vec!["last info".to_string()]);
+        response.append_query_response(other);
+        assert_eq!(Some("last".to_string()), response.error);
+        assert_eq!(Some(StatusCode::InvalidArguments), response.status_code);
+        assert!(matches!(response.data, PrometheusResponse::None));
+        assert!(response.resp_metrics.is_empty());
+        assert_eq!(
+            response.warnings,
+            Some(vec![
+                "left warning".to_string(),
+                "right warning".to_string()
+            ])
+        );
+        assert_eq!(response.infos, Some(vec!["last info".to_string()]));
+
+        let mut response = error(StatusCode::Unsupported, "first");
+        response.infos = Some(vec!["first info".to_string()]);
+        let mut other = error(StatusCode::InvalidArguments, "last");
+        other.infos = Some(vec!["first info".to_string(), "last info".to_string()]);
+        response.append_query_response(other);
+        assert_eq!(Some("first".to_string()), response.error);
+        assert_eq!(Some(StatusCode::Unsupported), response.status_code);
+        assert!(matches!(response.data, PrometheusResponse::None));
+        assert_eq!(
+            response.infos,
+            Some(vec!["first info".to_string(), "last info".to_string()])
+        );
+    }
+
     #[tokio::test]
     async fn query_response_preserves_and_merges_promql_annotations() {
         let query_id = "query_response_preserves_and_merges_promql_annotations";
@@ -1156,6 +1240,37 @@ mod tests {
             json["infos"],
             serde_json::json!(["left info", "right info"])
         );
+    }
+
+    #[tokio::test]
+    async fn missing_table_reads_as_empty_data_while_other_errors_do_not() {
+        let missing = TableNotFoundSnafu {
+            catalog: "greptime",
+            schema: "public",
+            table: "metrics",
+        }
+        .build();
+        let response =
+            PrometheusJsonResponse::from_query_result(Err(missing), None, ValueType::Vector, None)
+                .await;
+
+        assert_eq!(response.status, "success");
+        assert!(response.error.is_none());
+        assert!(response.status_code.is_none());
+        assert_eq!(
+            serde_json::to_value(&response.data).unwrap(),
+            serde_json::json!({"resultType": "vector", "result": []})
+        );
+
+        let other = UnexpectedResultSnafu { reason: "boom" }.build();
+        let response =
+            PrometheusJsonResponse::from_query_result(Err(other), None, ValueType::Vector, None)
+                .await;
+
+        assert_eq!(response.status, "error");
+        assert_eq!(response.error.as_deref(), Some("boom"));
+        assert_eq!(response.error_type.as_deref(), Some("Unexpected"));
+        assert_eq!(response.status_code, Some(StatusCode::Unexpected));
     }
 
     fn sample_histogram() -> NativeHistogram {
@@ -1432,25 +1547,16 @@ mod tests {
         };
 
         assert_eq!(series.len(), 1);
-        let input_values = [0.0, -0.0, 1.25, 1e30, 1e-7, f64::MAX];
-        // Keep this expected-value generation independent from the production
-        // formatter while still asserting the Arrow/batch-to-Prometheus path.
-        let expected = input_values
-            .into_iter()
-            .enumerate()
-            .map(|(index, value)| {
-                let expected_value = if value.is_finite() {
-                    let mut buffer = Buffer::new();
-                    buffer.format_finite(value).to_string()
-                } else {
-                    value.to_string()
-                };
-                ((index + 1) as f64, expected_value)
-            })
-            .collect::<Vec<_>>();
         assert_eq!(
             serde_json::to_value(&series[0].values).unwrap(),
-            serde_json::to_value(expected).unwrap()
+            serde_json::json!([
+                [1.0, "0.0"],
+                [2.0, "-0.0"],
+                [3.0, "1.25"],
+                [4.0, "1e30"],
+                [5.0, "1e-7"],
+                [6.0, "1.7976931348623157e308"]
+            ])
         );
     }
 
@@ -2352,5 +2458,41 @@ mod tests {
                 [0, f64::MAX.to_string(), "+Inf", "1"]
             ])
         );
+    }
+
+    #[tokio::test]
+    async fn http_preserves_json_body_status_and_metrics() {
+        let matrix = PrometheusJsonResponse::success(PrometheusResponse::PromData(PromData {
+            result_type: "matrix".to_string(),
+            result: PromQueryResult::Matrix(vec![PromSeriesMatrix {
+                metric: BTreeMap::from([("host".to_string(), "a\"b".to_string())]),
+                values: vec![(1.25, PromSampleValue::Number(f64::INFINITY))],
+                histograms: Vec::new(),
+            }]),
+        }));
+        let error = PrometheusJsonResponse::error(StatusCode::InvalidArguments, "bad query");
+        for (mut response, status) in [
+            (matrix, http::StatusCode::OK),
+            (error, http::StatusCode::BAD_REQUEST),
+        ] {
+            response
+                .resp_metrics
+                .insert("plan".to_string(), Value::from(7));
+            let expected = Json(&response).into_response();
+            let actual = response.into_response();
+            assert_eq!(actual.status(), status);
+            assert_eq!(
+                actual.headers()[&GREPTIME_DB_HEADER_METRICS],
+                r#"{"plan":7}"#
+            );
+            assert_eq!(
+                actual.headers()[http::header::CONTENT_TYPE],
+                expected.headers()[http::header::CONTENT_TYPE]
+            );
+            assert_eq!(
+                to_bytes(actual.into_body(), usize::MAX).await.unwrap(),
+                to_bytes(expected.into_body(), usize::MAX).await.unwrap()
+            );
+        }
     }
 }

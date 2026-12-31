@@ -16,10 +16,8 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use api::v1::meta::MailboxMessage;
 use common_meta::instruction::{
-    EnterStagingRegionReply, EnterStagingRegionsReply, Instruction, InstructionReply,
-    StagingPartitionDirective,
+    EnterStagingRegionsReply, Instruction, InstructionReply, StagingPartitionDirective,
 };
 use common_meta::peer::Peer;
 use common_procedure::{Context as ProcedureContext, Status};
@@ -27,20 +25,20 @@ use common_telemetry::info;
 use common_telemetry::tracing_context::TracingContext;
 use futures::future::{join_all, try_join_all};
 use serde::{Deserialize, Serialize};
-use snafu::{OptionExt, ResultExt, ensure};
+use snafu::{OptionExt, ResultExt};
 use store_api::region_request::RegionFlushReason;
 use store_api::storage::RegionId;
 
-use crate::error::{self, Error, Result};
+use crate::error::{self, Result};
 use crate::handler::HeartbeatMailbox;
 use crate::procedure::repartition::group::remap_manifest::RemapManifest;
 use crate::procedure::repartition::group::utils::{
-    HandleMultipleResult, group_region_routes_by_peer, handle_multiple_results,
+    RegionReply, check_peer_results, group_region_routes_by_peer,
 };
 use crate::procedure::repartition::group::{Context, GroupId, GroupPrepareResult, State};
 use crate::procedure::repartition::plan::TargetRegionDescriptor;
-use crate::procedure::utils::{self, ErrorStrategy, instruction_error_result};
-use crate::service::mailbox::{Channel, MailboxRef};
+use crate::procedure::utils::{self, ErrorStrategy};
+use crate::service::mailbox::MailboxRef;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct EnterStagingRegion;
@@ -171,63 +169,19 @@ impl EnterStagingRegion {
             table_id, group_id, peer_count, target_region_count
         );
 
-        let format_err_msg = |idx: usize, error: &Error| {
-            let peer = peers[idx];
-            format!(
-                "Failed to enter staging regions on datanode {:?}, error: {:?}",
-                peer, error
-            )
-        };
         // Waits for all tasks to complete.
         let results = join_all(tasks).await;
-        let result = handle_multiple_results(&results);
-        match result {
-            HandleMultipleResult::AllSuccessful => Ok(()),
-            HandleMultipleResult::AllRetryable(retryable_errors) => error::RetryLaterSnafu {
-                reason: format!(
-                    "All retryable errors during entering staging regions for repartition table {}, group id {}: {:?}",
-                    table_id, group_id,
-                    retryable_errors
-                        .iter()
-                        .map(|(idx, error)| format_err_msg(*idx, error))
-                        .collect::<Vec<_>>()
-                        .join(",")
-                ),
-            }
-            .fail(),
-            HandleMultipleResult::AllNonRetryable(non_retryable_errors) => error::UnexpectedSnafu {
-                violated: format!(
-                    "All non retryable errors during entering staging regions for repartition table {}, group id {}: {:?}",
-                    table_id, group_id,
-                    non_retryable_errors
-                        .iter()
-                        .map(|(idx, error)| format_err_msg(*idx, error))
-                        .collect::<Vec<_>>()
-                        .join(",")
-                ),
-            }
-            .fail(),
-            HandleMultipleResult::PartialRetryable {
-                retryable_errors,
-                non_retryable_errors,
-            } => error::UnexpectedSnafu {
-                violated: format!(
-                    "Partial retryable errors during entering staging regions for repartition table {}, group id {}: {:?}, non retryable errors: {:?}",
-                    table_id, group_id,
-                    retryable_errors
-                        .iter()
-                        .map(|(idx, error)| format_err_msg(*idx, error))
-                        .collect::<Vec<_>>()
-                        .join(","),
-                    non_retryable_errors
-                        .iter()
-                        .map(|(idx, error)| format_err_msg(*idx, error))
-                        .collect::<Vec<_>>()
-                        .join(","),
-                ),
-            }
-            .fail(),
-        }
+        check_peer_results(
+            &peers,
+            &results,
+            "enter staging regions",
+            format_args!(
+                "entering staging regions for repartition table {table_id}, group id {group_id}"
+            ),
+        )?;
+        ctx.volatile_ctx.use_remap_staging_blob =
+            results.iter().all(|result| matches!(result, Ok(true)));
+        Ok(())
     }
 
     /// Enter staging region on a datanode.
@@ -246,11 +200,11 @@ impl EnterStagingRegion {
         peer: &Peer,
         enter_staging_regions: &[common_meta::instruction::EnterStagingRegion],
         timeout: Duration,
-    ) -> Result<()> {
-        let ch = Channel::Datanode(peer.id);
+    ) -> Result<bool> {
         let instruction = Instruction::EnterStagingRegions(enter_staging_regions.to_vec());
-        let tracing_ctx = TracingContext::from_current_span();
-        let message = MailboxMessage::json_message(
+        let message = crate::procedure::utils::build_message(
+            server_addr,
+            peer,
             &format!(
                 "Enter staging regions: {:?}",
                 enter_staging_regions
@@ -258,132 +212,41 @@ impl EnterStagingRegion {
                     .map(|r| r.region_id)
                     .collect::<Vec<_>>()
             ),
-            &format!("Metasrv@{}", server_addr),
-            &format!("Datanode-{}@{}", peer.id, peer.addr),
-            common_time::util::current_time_millis(),
             &instruction,
-            Some(tracing_ctx.to_w3c()),
-        )
-        .with_context(|_| error::SerializeToJsonSnafu {
-            input: instruction.to_string(),
-        })?;
+            Some(TracingContext::from_current_span()),
+        )?;
         let now = Instant::now();
-        let receiver = mailbox.send(&ch, message, timeout).await;
-
-        let receiver = match receiver {
-            Ok(receiver) => receiver,
-            Err(error::Error::PusherNotFound { .. }) => error::RetryLaterSnafu {
-                reason: format!(
-                    "Pusher not found for enter staging regions on datanode {:?}, elapsed: {:?}",
-                    peer,
-                    now.elapsed()
-                ),
+        let msg = crate::procedure::utils::send_message(
+            mailbox,
+            peer,
+            message,
+            "enter staging regions",
+            timeout,
+        )
+        .await?;
+        let reply = HeartbeatMailbox::json_reply(&msg)?;
+        let elapsed = now.elapsed();
+        let InstructionReply::EnterStagingRegions(EnterStagingRegionsReply {
+            replies,
+            supports_remap_staging_blob,
+        }) = reply
+        else {
+            return error::UnexpectedInstructionReplySnafu {
+                mailbox_message: msg.to_string(),
+                reason: "expect enter staging regions reply",
             }
-            .fail()?,
-            Err(err) => {
-                return Err(err);
-            }
+            .fail();
         };
-
-        match receiver.await {
-            Ok(msg) => {
-                let reply = HeartbeatMailbox::json_reply(&msg)?;
-                let elapsed = now.elapsed();
-                let InstructionReply::EnterStagingRegions(EnterStagingRegionsReply { replies }) =
-                    reply
-                else {
-                    return error::UnexpectedInstructionReplySnafu {
-                        mailbox_message: msg.to_string(),
-                        reason: "expect enter staging regions reply",
-                    }
-                    .fail();
-                };
-                let total = replies.len();
-                let (mut ready, mut not_ready, mut with_error) = (0, 0, 0);
-                for reply in replies {
-                    if reply.error.is_some() {
-                        with_error += 1;
-                    } else if reply.ready {
-                        ready += 1;
-                    } else {
-                        not_ready += 1;
-                    }
-                    Self::handle_enter_staging_region_reply(&reply, &now, peer)?;
-                }
-                info!(
-                    "Received enter staging regions reply, peer: {:?}, total_regions: {}, ready: {}, not_ready: {}, with_error: {}, elapsed: {:?}",
-                    peer, total, ready, not_ready, with_error, elapsed
-                );
-
-                Ok(())
-            },
-            Err(error::Error::MailboxChannelClosed {..})=> error::RetryLaterSnafu {
-                reason: format!(
-                    "Mailbox closed when sending enter staging regions to datanode {:?}, elapsed: {:?}",
-                    peer,
-                    now.elapsed()
-                ),
-            }.fail()?,
-            Err(error::Error::MailboxTimeout { .. }) => {
-                let reason = format!(
-                    "Mailbox received timeout for enter staging regions on datanode {:?}, elapsed: {:?}",
-                    peer,
-                    now.elapsed()
-                );
-                error::RetryLaterSnafu { reason }.fail()
-            }
-            Err(err) => Err(err),
+        let total = replies.len();
+        for reply in replies {
+            RegionReply::EnterStaging(&reply).check(peer, &now)?;
         }
-    }
-
-    fn handle_enter_staging_region_reply(
-        EnterStagingRegionReply {
-            region_id,
-            ready,
-            exists,
-            error,
-        }: &EnterStagingRegionReply,
-        now: &Instant,
-        peer: &Peer,
-    ) -> Result<()> {
-        ensure!(
-            exists,
-            error::UnexpectedSnafu {
-                violated: format!(
-                    "Region {} doesn't exist on datanode {:?}, elapsed: {:?}",
-                    region_id,
-                    peer,
-                    now.elapsed()
-                )
-            }
+        info!(
+            "Received enter staging regions reply, peer: {:?}, total_regions: {}, ready: {}, not_ready: 0, with_error: 0, elapsed: {:?}",
+            peer, total, total, elapsed
         );
 
-        if let Some(error) = error {
-            return instruction_error_result(
-                error,
-                format!(
-                    "Failed to enter staging region {} on datanode {:?}, error: {:?}, elapsed: {:?}",
-                    region_id,
-                    peer,
-                    error,
-                    now.elapsed()
-                ),
-            );
-        }
-
-        ensure!(
-            ready,
-            error::RetryLaterSnafu {
-                reason: format!(
-                    "Region {} is still entering staging state on datanode {:?}, elapsed: {:?}",
-                    region_id,
-                    peer,
-                    now.elapsed()
-                ),
-            }
-        );
-
-        Ok(())
+        Ok(supports_remap_staging_blob)
     }
 
     async fn flush_pending_deallocate_regions(&self, ctx: &mut Context) -> Result<()> {
@@ -737,7 +600,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_enter_staging_regions_all_successful() {
+    async fn test_negotiate_remap_staging_blob_support() {
+        assert_remap_staging_blob_support(true).await;
+        assert_remap_staging_blob_support(false).await;
+    }
+
+    async fn assert_remap_staging_blob_support(all_supported: bool) {
         let mut env = TestingEnv::new();
         let table_id = 1024;
         let targets = test_targets();
@@ -748,14 +616,17 @@ mod tests {
         env.mailbox_ctx
             .insert_heartbeat_response_receiver(Channel::Datanode(1), tx)
             .await;
-        send_mock_reply(env.mailbox_ctx.mailbox().clone(), rx, |id| {
-            Ok(new_enter_staging_region_reply(
-                id,
-                RegionId::new(1024, 1),
-                true,
-                true,
-                None,
-            ))
+        send_mock_reply(env.mailbox_ctx.mailbox().clone(), rx, move |id| {
+            let mut reply =
+                new_enter_staging_region_reply(id, RegionId::new(1024, 1), true, true, None);
+            if !all_supported {
+                let legacy = concat!(
+                    r#"{"type":"enter_staging_regions","replies":["#,
+                    r#"{"region_id":4398046511105,"ready":true,"exists":true,"error":null}]}"#,
+                );
+                reply.payload = Some(api::v1::meta::mailbox_message::Payload::Json(legacy.into()));
+            }
+            Ok(reply)
         });
         let (tx, rx) = tokio::sync::mpsc::channel(1);
         env.mailbox_ctx
@@ -775,6 +646,7 @@ mod tests {
             .enter_staging_regions(&mut ctx)
             .await
             .unwrap();
+        assert_eq!(ctx.volatile_ctx.use_remap_staging_blob, all_supported);
     }
 
     #[tokio::test]

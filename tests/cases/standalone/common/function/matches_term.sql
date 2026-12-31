@@ -186,3 +186,54 @@ SELECT * FROM zh_logs where `log_message` @@ '手机号_trace';
 SELECT * FROM zh_logs where `log_message` @@ '手机';
 
 DROP TABLE zh_logs;
+
+-- A non-CJK term next to CJK characters matches, and still fails next to
+-- other letters, with or without an index. Kana terms match as substrings.
+
+CREATE TABLE mt_cjk_plain (ts TIMESTAMP TIME INDEX, msg STRING);
+
+INSERT INTO mt_cjk_plain VALUES (1, '用户José登录'), (2, '用户Josée登录'), (3, 'ユーザーJoséがログイン'), (4, 'サーバーエラー発生');
+
+ADMIN FLUSH_TABLE('mt_cjk_plain');
+
+SELECT ts FROM mt_cjk_plain WHERE matches_term(msg, 'José') ORDER BY ts;
+
+SELECT ts FROM mt_cjk_plain WHERE matches(msg, 'José') ORDER BY ts;
+
+SELECT ts FROM mt_cjk_plain WHERE msg @@ 'José' ORDER BY ts;
+
+SELECT ts FROM mt_cjk_plain WHERE msg @@ 'エラー' ORDER BY ts;
+
+DROP TABLE mt_cjk_plain;
+
+CREATE TABLE mt_cjk_bloom (ts TIMESTAMP TIME INDEX, msg STRING FULLTEXT INDEX WITH (backend = 'bloom'));
+
+INSERT INTO mt_cjk_bloom VALUES (1, '用户José登录'), (2, '用户Josée登录'), (3, 'ユーザーJoséがログイン'), (4, 'サーバーエラー発生');
+
+ADMIN FLUSH_TABLE('mt_cjk_bloom');
+
+SELECT ts FROM mt_cjk_bloom WHERE matches_term(msg, 'José') ORDER BY ts;
+
+SELECT ts FROM mt_cjk_bloom WHERE matches(msg, 'José') ORDER BY ts;
+
+SELECT ts FROM mt_cjk_bloom WHERE msg @@ 'José' ORDER BY ts;
+
+SELECT ts FROM mt_cjk_bloom WHERE msg @@ 'エラー' ORDER BY ts;
+
+DROP TABLE mt_cjk_bloom;
+
+CREATE TABLE mt_cjk_native (ts TIMESTAMP TIME INDEX, msg STRING FULLTEXT INDEX WITH (backend = 'inverted'));
+
+INSERT INTO mt_cjk_native VALUES (1, '用户José登录'), (2, '用户Josée登录'), (3, 'ユーザーJoséがログイン'), (4, 'サーバーエラー発生');
+
+ADMIN FLUSH_TABLE('mt_cjk_native');
+
+SELECT ts FROM mt_cjk_native WHERE matches_term(msg, 'José') ORDER BY ts;
+
+SELECT ts FROM mt_cjk_native WHERE matches(msg, 'José') ORDER BY ts;
+
+SELECT ts FROM mt_cjk_native WHERE msg @@ 'José' ORDER BY ts;
+
+SELECT ts FROM mt_cjk_native WHERE msg @@ 'エラー' ORDER BY ts;
+
+DROP TABLE mt_cjk_native;

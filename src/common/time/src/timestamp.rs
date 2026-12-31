@@ -1267,6 +1267,23 @@ mod tests {
     }
 
     #[test]
+    fn test_duration_overflow_is_invalid_input() {
+        use common_error::ext::ErrorExt;
+        use common_error::status_code::StatusCode;
+
+        let timestamp = Timestamp::new(0, TimeUnit::Nanosecond);
+        for result in [
+            timestamp.add_duration(Duration::MAX),
+            timestamp.sub_duration(Duration::MAX),
+        ] {
+            assert_eq!(
+                result.unwrap_err().status_code(),
+                StatusCode::InvalidArguments
+            );
+        }
+    }
+
+    #[test]
     fn test_timestamp_sub() {
         let res = Timestamp::new(1, TimeUnit::Second)
             .sub_duration(Duration::from_secs(1))
