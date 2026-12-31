@@ -757,7 +757,7 @@ impl DdlManager {
     /// [`DroppedTableGc`](crate::dropped_table_gc::DroppedTableGc).
     pub(crate) async fn clean_up_dropped_table(
         &self,
-        table: &DroppedTableValue,
+        table: DroppedTableValue,
         dropped_before: i64,
     ) -> Result<()> {
         let context = self.create_context();

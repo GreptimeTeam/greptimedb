@@ -52,12 +52,12 @@ struct CleanUpDroppedTableData {
 impl CleanUpDroppedTableProcedure {
     pub(crate) const TYPE_NAME: &'static str = "metasrv-procedure::CleanUpDroppedTable";
 
-    pub(crate) fn new(table: &DroppedTableValue, dropped_before: i64, context: DdlContext) -> Self {
+    pub(crate) fn new(table: DroppedTableValue, dropped_before: i64, context: DdlContext) -> Self {
         Self {
             context,
             data: CleanUpDroppedTableData {
-                catalog: table.table_name.catalog_name.clone(),
-                schema: table.table_name.schema_name.clone(),
+                catalog: table.table_name.catalog_name,
+                schema: table.table_name.schema_name,
                 table_id: table.table_id,
                 dropped_before,
             },

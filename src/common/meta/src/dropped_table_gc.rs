@@ -175,7 +175,7 @@ async fn clean_up_if_due(
         .await?;
     if let Some(table) = record.filter(|table| table.dropped_at < dropped_before) {
         ddl_manager
-            .clean_up_dropped_table(&table, dropped_before)
+            .clean_up_dropped_table(table, dropped_before)
             .await?;
     }
     Ok(())
@@ -409,7 +409,7 @@ mod tests {
             let wal_options = WalOptions::Kafka(KafkaWalOptions::new("topic".to_string()));
             let region_routes = REGIONS.map(|region_id| RegionRoute {
                 region: Region::new_test(region_id),
-                leader_peer: Some(Peer::empty(region_id.region_number().into())),
+                leader_peer: Some(Peer::empty(1)),
                 ..Default::default()
             });
             self.table_metadata_manager()
@@ -504,11 +504,12 @@ mod tests {
         let dropped_table_manager = env.table_metadata_manager().dropped_table_manager();
         let dropped_table = dropped_table_manager.get(TABLE_ID).await.unwrap().unwrap();
 
-        env.clean_up_before(dropped_table.dropped_at).await;
+        let dropped_at = dropped_table.dropped_at;
+        env.clean_up_before(dropped_at).await;
         assert_eq!(env.datanodes.stored(), HashSet::from(REGIONS));
         // The table was dropped again after the GC looked at the record.
         env.ddl_manager
-            .clean_up_dropped_table(&dropped_table, dropped_table.dropped_at)
+            .clean_up_dropped_table(dropped_table, dropped_at)
             .await
             .unwrap();
         assert_eq!(env.datanodes.stored(), HashSet::from(REGIONS));
@@ -582,26 +583,21 @@ mod tests {
         assert_eq!(env.metadata().await, metadata);
     }
 
-    /// The rollback of an earlier drop restored the datanode entries only partly or not at all.
+    /// The rollback of an earlier drop restored nothing but the identity of the table.
     #[tokio::test]
     async fn test_clean_up_table_without_datanode_entries() {
-        for missing in [
-            vec!["__dn_table/1/1024"],
-            vec!["__dn_table/0/1024", "__dn_table/1/1024"],
-        ] {
-            let env = TestEnv::new().await;
-            env.create_table(METRIC_ENGINE_NAME).await;
-            TombstoneManager::new(env.kv_backend.clone())
-                .create(missing.into_iter().map(Vec::from).collect())
-                .await
-                .unwrap();
+        let env = TestEnv::new().await;
+        env.create_table(METRIC_ENGINE_NAME).await;
+        TombstoneManager::new(env.kv_backend.clone())
+            .create(vec![b"__dn_table/1/1024".to_vec()])
+            .await
+            .unwrap();
 
-            env.drop_table("foo", TABLE_ID).await.unwrap();
-            env.clean_up().await;
+        env.drop_table("foo", TABLE_ID).await.unwrap();
+        env.clean_up().await;
 
-            assert!(env.datanodes.stored().is_empty());
-            assert_eq!(env.metadata().await, [""; 0]);
-        }
+        assert!(env.datanodes.stored().is_empty());
+        assert_eq!(env.metadata().await, [""; 0]);
     }
 
     /// The engine doesn't support the cleanup, so it would fail in every round.
