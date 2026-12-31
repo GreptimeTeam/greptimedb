@@ -38,9 +38,10 @@ use datafusion_common::{Column, NullEquality};
 use datafusion_expr::{Expr, Join, JoinConstraint, JoinType, LogicalPlan};
 use datatypes::data_type::DataType as _;
 use datatypes::prelude::ConcreteDataType;
-use datatypes::value::Value;
+use datatypes::value::{Value, ValueRef};
 use datatypes::vectors::Helper;
 use partition::expr::{Operand, PartitionExpr, RestrictedOp};
+use partition::function::IcebergHash;
 use partition::manager::PartitionInfo;
 use store_api::storage::RegionId;
 use table::metadata::TableInfo;
@@ -134,7 +135,7 @@ impl BroadcastPruner {
     /// Returns the probe regions that can hold a probe row matching the build side in `batches`,
     /// or `None` when the build side does not bound them.
     pub(crate) fn prune(&self, batches: &[RecordBatch]) -> Option<HashSet<RegionId>> {
-        if let Some(ranges) = ProbeRange::index(&self.partitions, &self.key) {
+        if let Some((dimension, ranges)) = ProbeRange::index(&self.partitions, &self.key) {
             let mut regions = HashSet::new();
             for batch in batches {
                 let vector = self.key.vector(batch)?;
@@ -143,6 +144,28 @@ impl BroadcastPruner {
                         continue;
                     }
                     let value = vector.get_ref(row);
+                    let value = if matches!(dimension, Operand::IcebergHash(_)) {
+                        // An omitted column may be routed as NULL before a default is applied.
+                        // Keep that route only once we know the build has a non-null key.
+                        if regions.is_empty() {
+                            let first = ranges.first()?;
+                            if first.lower.is_some() {
+                                return None;
+                            }
+                            regions.insert(first.id);
+                        }
+                        match value {
+                            ValueRef::String(text) => {
+                                ValueRef::Int32(IcebergHash::evaluate_str(text))
+                            }
+                            _ => match IcebergHash::evaluate_value(&Value::from(value)).ok()? {
+                                Value::Int32(hash) => ValueRef::Int32(hash),
+                                _ => return None,
+                            },
+                        }
+                    } else {
+                        value
+                    };
                     let index = ranges.partition_point(|range| {
                         range.upper.is_some_and(|end| end.as_value_ref() <= value)
                     });
@@ -216,8 +239,18 @@ struct ProbeRange<'a> {
 
 impl<'a> ProbeRange<'a> {
     /// Only disjoint intervals admit a single match per key. Other shapes use the
-    /// constraint pruner, including hash expressions and bounds needing coercion.
-    fn index(partitions: &'a [PartitionInfo], key: &PruneKey) -> Option<Vec<Self>> {
+    /// constraint pruner, including mixed dimensions and bounds needing coercion.
+    fn index(partitions: &'a [PartitionInfo], key: &PruneKey) -> Option<(&'a Operand, Vec<Self>)> {
+        let first = partitions.first()?.partition_expr.as_deref()?;
+        let dimension = match first.lhs.as_ref() {
+            Operand::Expr(left) => left.lhs.as_ref(),
+            operand => operand,
+        };
+        let datatype = match dimension {
+            Operand::Column(column) if column == &key.column => key.datatype.clone(),
+            Operand::IcebergHash(hash) if hash.column() == key.column => IcebergHash::output_type(),
+            _ => return None,
+        };
         let mut ranges = Vec::with_capacity(partitions.len());
         for partition in partitions {
             let mut range = Self {
@@ -228,10 +261,10 @@ impl<'a> ProbeRange<'a> {
             let rule = partition.partition_expr.as_deref()?;
             match (rule.lhs.as_ref(), &rule.op, rule.rhs.as_ref()) {
                 (Operand::Expr(left), RestrictedOp::And, Operand::Expr(right)) => {
-                    range.add_bound(left, key)?;
-                    range.add_bound(right, key)?;
+                    range.add_bound(left, dimension, &datatype)?;
+                    range.add_bound(right, dimension, &datatype)?;
                 }
-                _ => range.add_bound(rule, key)?,
+                _ => range.add_bound(rule, dimension, &datatype)?,
             }
             if let (Some(start), Some(end)) = (range.lower, range.upper)
                 && start >= end
@@ -246,16 +279,19 @@ impl<'a> ProbeRange<'a> {
                 return None;
             }
         }
-        Some(ranges)
+        Some((dimension, ranges))
     }
 
-    fn add_bound(&mut self, rule: &'a PartitionExpr, key: &PruneKey) -> Option<()> {
-        let (Operand::Column(column), Operand::Value(value)) =
-            (rule.lhs.as_ref(), rule.rhs.as_ref())
-        else {
+    fn add_bound(
+        &mut self,
+        rule: &'a PartitionExpr,
+        dimension: &Operand,
+        datatype: &ConcreteDataType,
+    ) -> Option<()> {
+        let Operand::Value(value) = rule.rhs.as_ref() else {
             return None;
         };
-        if column != &key.column || value.data_type() != key.datatype {
+        if rule.lhs.as_ref() != dimension || &value.data_type() != datatype {
             return None;
         }
         match rule.op {
@@ -436,7 +472,6 @@ mod tests {
     use datafusion_common::{DFSchema, TableReference};
     use datafusion_expr::{LogicalPlanBuilder, col, lit};
     use datatypes::schema::{ColumnSchema, SchemaBuilder};
-    use partition::function::IcebergHash;
     use pretty_assertions::assert_eq;
     use table::TableRef;
     use table::metadata::TableId;
@@ -662,9 +697,53 @@ mod tests {
             pruner.prune(&[host_batch(vec![Some("a")])]),
             Some(regions(&[1, 2]))
         );
-        // One oversized key is not listed.
-        let long = "a".repeat(MAX_KEY_BYTES + 1);
-        assert_eq!(pruner.prune(&[host_batch(vec![Some(long.as_str())])]), None);
+        let keys = (0..1000)
+            .map(|i| format!("{i:0300}"))
+            .filter(|s| IcebergHash::evaluate_str(s) < 0)
+            .collect::<Vec<_>>();
+        assert!(keys.len() > MAX_EXACT_VALUES);
+        assert_eq!(
+            pruner.prune(&[host_batch(keys.iter().map(|s| Some(s.as_str())).collect())]),
+            Some(regions(&[2]))
+        );
+        assert_eq!(
+            pruner.prune(&[host_batch(vec![None])]),
+            Some(HashSet::new())
+        );
+    }
+
+    #[test]
+    fn hash_index_matches_constraint_pruning_for_integer_keys() {
+        let table = probe_table_info(PROBE_TABLE_ID, vec![0]);
+        let hash = || Operand::IcebergHash(IcebergHash::new("number"));
+        let partitions = [
+            partition(0, hash().gt_eq(Value::Int32(1000000000))),
+            partition(1, hash().lt(Value::Int32(0))),
+            partition(
+                2,
+                hash()
+                    .gt_eq(Value::Int32(0))
+                    .and(hash().lt(Value::Int32(1000000000))),
+            ),
+        ];
+        let remote = number_join(
+            build_slot(&[("number", DataType::UInt32)]),
+            probe_scan(&table),
+        );
+        let mut pruner = pruner_of(remote, &table, &partitions);
+        for key in 0..100 {
+            assert_eq!(
+                pruner.prune(&[number_batch(vec![Some(key)])]),
+                pruner.value_candidates(&Value::UInt32(key))
+            );
+        }
+        pruner.partitions.remove(1);
+        assert_eq!(pruner.prune(&[number_batch(vec![Some(1)])]), None);
+        pruner.partitions.push(partition(
+            1,
+            partition::expr::col("number").lt(Value::UInt32(10)),
+        ));
+        assert!(ProbeRange::index(&pruner.partitions, &pruner.key).is_none());
     }
 
     #[test]
