@@ -125,6 +125,21 @@ impl RangeResultCache {
         &self.concat_memory
     }
 
+    /// Invalidates all resident entries. Existing readers may retain their values.
+    pub(crate) fn invalidate_all(&self) {
+        let mut state = self.state.lock().unwrap();
+        // A new lookup can start immediately. Completion checks the registration generation.
+        state.flights.clear();
+        self.cache.invalidate_all();
+        state.files.clear();
+        self.drain_cleanup(&mut state);
+    }
+
+    /// Samples cache occupancy without touching the admission policy.
+    pub(crate) fn stats(&self) -> common_cache::CacheStats {
+        self.cache.stats()
+    }
+
     /// Returns the number of cached range-scan entries after applying pending tasks.
     pub(crate) fn entry_count(&self) -> u64 {
         self.cache.run_pending_tasks();
@@ -824,6 +839,19 @@ mod tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn test_clear_cache_detaches_pending_loads() {
+        let cache = RangeResultCache::new(1024 * 1024);
+        let key = range_cache_key(&[FileId::random()]);
+        let old = loading(cache.get_or_register(key.clone(), vec![]));
+        cache.invalidate_all();
+        let new = loading(cache.get_or_register(key.clone(), vec![]));
+        assert!(!cache.complete(&old, empty_result()));
+        drop(old);
+        assert!(cache.complete(&new, empty_result()));
+        assert!(cache.get(&key).is_some());
     }
 
     #[test]

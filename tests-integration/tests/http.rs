@@ -287,6 +287,7 @@ macro_rules! http_tests {
                 test_elasticsearch_logs,
                 test_elasticsearch_logs_with_index,
                 test_elasticsearch_logs_with_new_field,
+                test_elasticsearch_custom_time_index,
                 test_elasticsearch_pipeline_version,
                 test_splunk_logs,
                 test_splunk_raw,
@@ -5717,7 +5718,6 @@ experimental_compaction_on_exhausted = "wait"
 experimental_compaction_output_parallelism = 1
 auto_flush_interval = "10m"
 default_region_write_buffer_size = "0KiB"
-enable_write_cache = false
 write_cache_path = ""
 write_cache_size = "5GiB"
 preload_index_cache = true
@@ -16435,7 +16435,7 @@ pub async fn test_pipeline_ignore_errors_config(storage_type: StorageType) {
                 if effective {
                     StatusCode::OK
                 } else {
-                    StatusCode::INTERNAL_SERVER_ERROR
+                    StatusCode::BAD_REQUEST
                 }
             );
             if effective {
@@ -21399,6 +21399,33 @@ pub async fn test_elasticsearch_logs(store_type: StorageType) {
 
     let client = TestClient::new(app).await;
 
+    // The 7.x Java client parses the root response before its first request; the 8.x Java
+    // client parses it in `info()`.
+    let res = client.get("/v1/elasticsearch/").send().await;
+    assert_eq!(StatusCode::OK, res.status());
+    assert_eq!(
+        res.headers().get("x-elastic-product").unwrap(),
+        "Elasticsearch"
+    );
+    let root = res.json::<Value>().await;
+    assert_eq!(root["tagline"], "You Know, for Search");
+    assert_eq!(root["version"]["build_flavor"], "default");
+    for field in ["name", "cluster_name", "cluster_uuid"] {
+        assert!(root[field].is_string(), "{field}");
+    }
+    for field in [
+        "number",
+        "build_type",
+        "build_hash",
+        "build_date",
+        "lucene_version",
+        "minimum_wire_compatibility_version",
+        "minimum_index_compatibility_version",
+    ] {
+        assert!(root["version"][field].is_string(), "version.{field}");
+    }
+    assert!(root["version"]["build_snapshot"].is_boolean());
+
     let body = r#"
         {"create":{"_index":"test","_id":"1"}}
         {"foo":"foo_value1", "bar":"value1"}
@@ -21532,6 +21559,117 @@ pub async fn test_elasticsearch_logs_with_new_field(store_type: StorageType) {
         &client,
         "select a, b from es_new_field order by coalesce(a, b);",
         expected,
+    )
+    .await;
+
+    guard.remove_all().await;
+}
+
+pub async fn test_elasticsearch_custom_time_index(store_type: StorageType) {
+    common_telemetry::init_default_ut_logging();
+    let (app, mut guard) =
+        setup_test_http_app_with_frontend(store_type, "test_elasticsearch_custom_time_index").await;
+
+    let client = TestClient::new(app).await;
+
+    let body = r#"
+        {"create":{"_index":"es_event_time"}}
+        {"@timestamp":"2001-09-09T01:46:40.000Z","msg":"old"}
+        {"create":{"_index":"es_event_time"}}
+        {"@timestamp":"2041-01-01T00:00:00.123Z","msg":"future"}
+    "#;
+
+    let res = send_req(
+        &client,
+        vec![(
+            HeaderName::from_static("content-type"),
+            HeaderValue::from_static("application/json"),
+        )],
+        "/v1/elasticsearch/_bulk?custom_time_index=%40timestamp%3Bdatestr%3B%25%2B",
+        body.as_bytes().to_vec(),
+        false,
+    )
+    .await;
+
+    assert_eq!(StatusCode::OK, res.status());
+    let response: Value = serde_json::from_str(&res.text().await).unwrap();
+    assert_eq!(response["errors"], json!(false));
+
+    let expected = r#"[[1000000000000000000,"old"],[2240611200123000000,"future"]]"#;
+    validate_data(
+        "test_elasticsearch_custom_time_index",
+        &client,
+        "select \"@timestamp\", msg from es_event_time order by 1;",
+        expected,
+    )
+    .await;
+
+    // A table created without the parameter keeps `greptime_timestamp` as its time index
+    // and `@timestamp` as a string; writing to it with the parameter must report the failure.
+    let old = r#"
+        {"create":{"_index":"es_ingest_time"}}
+        {"@timestamp":"2001-09-09T01:46:40.000Z","msg":"old"}
+    "#;
+    let headers = || {
+        vec![(
+            HeaderName::from_static("content-type"),
+            HeaderValue::from_static("application/json"),
+        )]
+    };
+    let res = send_req(
+        &client,
+        headers(),
+        "/v1/elasticsearch/_bulk",
+        old.as_bytes().to_vec(),
+        false,
+    )
+    .await;
+    assert_eq!(StatusCode::OK, res.status());
+    let res = send_req(
+        &client,
+        headers(),
+        "/v1/elasticsearch/_bulk?custom_time_index=%40timestamp%3Bdatestr%3B%25%2B",
+        old.as_bytes().to_vec(),
+        false,
+    )
+    .await;
+    assert_eq!(StatusCode::BAD_REQUEST, res.status());
+    let response: Value = serde_json::from_str(&res.text().await).unwrap();
+    assert_eq!(response["errors"], json!(true), "{response}");
+
+    let bad_time = r#"
+        {"create":{"_index":"es_event_time"}}
+        {"@timestamp":"not a date","msg":"bad"}
+    "#;
+    let res = send_req(
+        &client,
+        headers(),
+        "/v1/elasticsearch/_bulk?custom_time_index=%40timestamp%3Bdatestr%3B%25%2B",
+        bad_time.as_bytes().to_vec(),
+        false,
+    )
+    .await;
+    assert_eq!(StatusCode::BAD_REQUEST, res.status());
+
+    // With `msg_field`, the time field is read from the JSON the message holds.
+    let wrapped = r#"
+        {"create":{"_index":"es_wrapped_time"}}
+        {"message":"{\"@timestamp\":\"2001-09-09T01:46:40.000Z\",\"msg\":\"wrapped\"}"}
+    "#;
+    let res = send_req(
+        &client,
+        headers(),
+        "/v1/elasticsearch/_bulk?msg_field=message&custom_time_index=%40timestamp%3Bdatestr%3B%25%2B",
+        wrapped.as_bytes().to_vec(),
+        false,
+    )
+    .await;
+    assert_eq!(StatusCode::OK, res.status());
+    validate_data(
+        "test_elasticsearch_custom_time_index_msg_field",
+        &client,
+        "select \"@timestamp\", msg from es_wrapped_time;",
+        r#"[[1000000000000000000,"wrapped"]]"#,
     )
     .await;
 

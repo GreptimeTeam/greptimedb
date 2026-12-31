@@ -1,0 +1,31 @@
+-- SQLNESS REPLACE \|\s+[1-9][0-9]*\s+\| NODES
+ADMIN CLEAR_NODE_CACHE('all', 'memory');
+
+-- SQLNESS REPLACE \|\s+[1-9][0-9]*\s+\| NODES
+ADMIN CLEAR_NODE_CACHE('all', 'write_cache_data');
+
+-- SQLNESS REPLACE \|\s+[1-9][0-9]*\s+\| NODES
+ADMIN CLEAR_NODE_CACHE('all', 'disk');
+
+-- SQLNESS REPLACE \|\s+[1-9][0-9]*\s+\| NODES
+ADMIN CLEAR_NODE_CACHE('all', 'all');
+
+ADMIN CLEAR_NODE_CACHE(0, 'disk');
+
+ADMIN CLEAR_NODE_CACHE(0, 'all');
+
+ADMIN CLEAR_NODE_CACHE();
+
+ADMIN CLEAR_NODE_CACHE('disk');
+
+ADMIN CLEAR_NODE_CACHE(0);
+
+ADMIN CLEAR_NODE_CACHE(NULL, 'disk');
+
+ADMIN CLEAR_NODE_CACHE('all', NULL);
+
+ADMIN CLEAR_NODE_CACHE('unknown', 'disk');
+
+ADMIN CLEAR_NODE_CACHE(999999, 'disk');
+
+ADMIN CLEAR_NODE_CACHE('all', 'unknown_cache');

@@ -2374,6 +2374,30 @@ mod tests {
         assert_eq!(numbers, [1, 4, 5]);
     }
 
+    fn expected_split_routes_after_allocation(table_id: TableId) -> Vec<RegionRoute> {
+        let mut routes = vec![
+            test_region_route(
+                RegionId::new(table_id, 1),
+                &range_expr("x", 0, 100).as_json_str().unwrap(),
+            ),
+            test_region_route(
+                RegionId::new(table_id, 2),
+                &range_expr("x", 100, 200).as_json_str().unwrap(),
+            ),
+            RegionRoute {
+                region: Region {
+                    id: RegionId::new(table_id, 3),
+                    partition_expr: range_expr("x", 50, 100).as_json_str().unwrap(),
+                    ..Default::default()
+                },
+                leader_peer: Some(Peer::empty(0)),
+                ..Default::default()
+            },
+        ];
+        routes[2].set_ignore_all_writes();
+        routes
+    }
+
     #[tokio::test]
     async fn test_repartition_procedure_flow_split_failed_and_full_rollback() {
         let env = TestingEnv::new();
@@ -2440,25 +2464,7 @@ mod tests {
         assert_eq!(plan.transition_map, expected_plan.transition_map);
         assert_eq!(
             current_parent_region_routes(&procedure.context).await,
-            vec![
-                test_region_route(
-                    RegionId::new(table_id, 1),
-                    &range_expr("x", 0, 100).as_json_str().unwrap(),
-                ),
-                test_region_route(
-                    RegionId::new(table_id, 2),
-                    &range_expr("x", 100, 200).as_json_str().unwrap(),
-                ),
-                RegionRoute {
-                    region: Region {
-                        id: RegionId::new(table_id, 3),
-                        partition_expr: range_expr("x", 50, 100).as_json_str().unwrap(),
-                        ..Default::default()
-                    },
-                    leader_peer: Some(Peer::empty(0)),
-                    ..Default::default()
-                },
-            ]
+            expected_split_routes_after_allocation(table_id)
         );
 
         let dispatch_status = procedure
@@ -2594,12 +2600,12 @@ mod tests {
                 .partition_expr(),
             ""
         );
+        let target = region_route_by_id(&region_routes, target_regions[1].region_id);
         assert_eq!(
-            region_route_by_id(&region_routes, target_regions[1].region_id)
-                .region
-                .partition_expr(),
+            target.region.partition_expr(),
             to_exprs[1].as_json_str().unwrap()
         );
+        assert!(!target.is_ignore_all_writes());
 
         let dispatch_status = procedure
             .execute(&TestingEnv::procedure_context())
@@ -2826,25 +2832,7 @@ mod tests {
         assert_eq!(plan.transition_map, expected_plan.transition_map);
         assert_eq!(
             current_parent_region_routes(&procedure.context).await,
-            vec![
-                test_region_route(
-                    RegionId::new(table_id, 1),
-                    &range_expr("x", 0, 100).as_json_str().unwrap(),
-                ),
-                test_region_route(
-                    RegionId::new(table_id, 2),
-                    &range_expr("x", 100, 200).as_json_str().unwrap(),
-                ),
-                RegionRoute {
-                    region: Region {
-                        id: RegionId::new(table_id, 3),
-                        partition_expr: range_expr("x", 50, 100).as_json_str().unwrap(),
-                        ..Default::default()
-                    },
-                    leader_peer: Some(Peer::empty(0)),
-                    ..Default::default()
-                },
-            ]
+            expected_split_routes_after_allocation(table_id)
         );
 
         let dispatch_status = procedure

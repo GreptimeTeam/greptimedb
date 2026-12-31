@@ -239,6 +239,9 @@ struct DiscoveredLayout {
 /// The output tags, row tags, value fields and time column a statement's rows layout publishes.
 type RowsLayout = (Vec<String>, Vec<String>, Vec<String>, String);
 
+/// The metric name, time index column and tag columns one source is bound to.
+type SourceBinding = (Option<Arc<str>>, String, Vec<String>);
+
 /// A fully placed native operand and the evaluated layout its frame carries.
 struct NativeFramePlan {
     plan: LogicalPlan,
@@ -1348,10 +1351,12 @@ impl PromPlanner {
 
     /// One native attempt at `prom_expr` in the requested output format.
     ///
-    /// Offers the whole expression first, then a binary composition of two frames. A statement
-    /// that folds a subtree on each side of a binary is offered the composition first, so each
-    /// fold is an execution of its own. Restores the planner context afterwards, so a refused
-    /// attempt leaves nothing behind.
+    /// Offers the whole expression first: every operand that can run where its series are read is
+    /// cut out of that one tree, so a fold stays a stage of the statement rather than an execution
+    /// of its own. The composition of the frames its operands answer is the fallback, for a
+    /// statement the whole-tree attempt cannot bind - operands of different field kinds, which one
+    /// tree cannot read together. Restores the planner context afterwards, so a refused attempt
+    /// leaves nothing behind.
     ///
     /// Boxed because it recurses through [`Self::try_plan_native_composed_binary`], and polled
     /// through [`GrownStack`], which grows the stack for that recursion.
@@ -1365,24 +1370,6 @@ impl PromPlanner {
         NATIVE_ATTEMPTS.with(|attempts| attempts.set(attempts.get() + 1));
         Box::pin(GrownStack::new(async move {
             let saved = self.ctx.clone();
-            // Either side of a binary that folds a subtree is an execution of its own; one
-            // machine keeps the whole tree.
-            //
-            // The composition is offered once either way: it plans the operands below it itself.
-            let composes_first =
-                query_engine_state.with_dist_planner() && subtree_aggregate_operands(prom_expr);
-            let mut composed_decline = None;
-            if composes_first {
-                let composed = self
-                    .try_plan_native_composed_binary(prom_expr, query_engine_state, format)
-                    .await;
-                self.ctx = saved.clone();
-                match composed {
-                    Ok(Some(planned)) => return Ok(Some(planned)),
-                    Ok(None) => composed_decline = take_native_decline(),
-                    Err(error) => return Err(error),
-                }
-            }
             let whole = Box::pin(self.try_plan_native_fused_with_context(
                 prom_expr,
                 query_engine_state,
@@ -1394,12 +1381,6 @@ impl PromPlanner {
                 Ok(Some(planned)) => return Ok(Some(planned)),
                 Ok(None) => {}
                 Err(error) => return Err(error),
-            }
-            if composes_first {
-                if let Some(reason) = composed_decline {
-                    record_native_decline(reason);
-                }
-                return Ok(None);
             }
             let composed = self
                 .try_plan_native_composed_binary(prom_expr, query_engine_state, format)
@@ -1753,11 +1734,13 @@ impl PromPlanner {
         // admissible when only `b` has delta temporality.
         let mut selectors = Vec::new();
         let mut set_operations = Vec::new();
+        let mut matching_pairs = Vec::new();
         if !collect_selectors_with_set_operations(
             &stmt,
             effective_expr,
             &mut selectors,
             &mut set_operations,
+            &mut matching_pairs,
         ) {
             return Ok(declined("selector_walk_refuses_the_statement"));
         }
@@ -1805,7 +1788,7 @@ impl PromPlanner {
             set_operations.clear();
         }
         let effective_expr = chained_expr.as_ref().unwrap_or(effective_expr);
-        Self::push_scan_matching_filters(effective_expr, &mut inputs)?;
+        Self::push_scan_matching_filters(&matching_pairs, &mut inputs)?;
         // `absent_over_time` keeps `__name__`, which a bare scan takes from the binding's metric. A
         // nameless input that is neither sourced nor empty has no name to bind.
         if reads_presence(prom_expr)
@@ -2120,13 +2103,13 @@ impl PromPlanner {
                         query_engine_state,
                     )
                     .await?;
-                let candidates = single_bare_scan && subquery_root.is_none();
-                if routes.iter().any(|route| route.whole_series) {
-                    regional_placement(&tree, &routes, &runtime_source_tags, candidates)
-                        .context(DataFusionPlanningSnafu)?
-                } else {
-                    None
-                }
+                // A merge inside the ranked prefix already fails isolated_candidate_ranking.
+                // A merge in another operand must not block this candidate.
+                let candidates = subquery_root.is_none();
+                // A route that proves nothing still leaves the subtrees that need no proof: a
+                // fold cut as a state boundary above the source that reconciles its series.
+                regional_placement(&tree, &routes, &runtime_source_tags, candidates)
+                    .context(DataFusionPlanningSnafu)?
             } else {
                 None
             };
@@ -2201,6 +2184,12 @@ impl PromPlanner {
         let per_source = inputs
             .iter()
             .map(|input| (input.metric.clone(), input.time.clone(), input.tags.clone()))
+            .collect::<Vec<_>>();
+        // A `Partial` producer reads the region's bare scan, so only a verified rewrite may narrow
+        // what that scan projects.
+        let narrowable = inputs
+            .iter()
+            .map(|input| input.verified_narthex)
             .collect::<Vec<_>>();
         let children = source_input_children(inputs, per_source_inputs, regional_scan)?;
 
@@ -2320,19 +2309,65 @@ impl PromPlanner {
 
         let mut children = children;
         let mut source_tags = source_tags;
-        let frontend = placement
-            .map(|placement| {
-                placement.into_frontend(
-                    &mut children,
-                    &mut source_tags,
+        // Only a placed state boundary rewrites the inputs and labels this restore keeps, so a
+        // placement without one keeps both as they are.
+        let unplaced = placement
+            .as_ref()
+            .is_some_and(|placement| !placement.state_cuts().is_empty())
+            .then(|| (children.clone(), source_tags.clone()));
+        // A state boundary keeps its fold in the frontend: the producer exports the state it
+        // folded - a region's partitions, or the source that reconciles a series' fragments - and
+        // the `Final` built here folds every contribution of a group before the statement's own
+        // tree reads the operand.
+        let mut state_cuts_placed = true;
+        if let Some(placement) = &placement {
+            for cut in placement.state_cuts() {
+                let Some(child) = children.get(cut.source) else {
+                    state_cuts_placed = false;
+                    break;
+                };
+                let Some((plan, tags)) = plan_state_cut(
+                    cut,
+                    child,
                     &per_source,
-                    &grid,
-                    fused_output_tags,
-                )
-            })
-            .transpose()
-            .context(DataFusionPlanningSnafu)?
-            .flatten();
+                    narrowable.get(cut.source).copied().unwrap_or(false),
+                    &source_tags,
+                    &expression,
+                    root_kind,
+                )?
+                else {
+                    state_cuts_placed = false;
+                    break;
+                };
+                children[cut.source] = plan;
+                source_tags[cut.source] = tags;
+            }
+        }
+        let frontend = if state_cuts_placed {
+            placement
+                .map(|placement| {
+                    placement.into_frontend(
+                        &mut children,
+                        &mut source_tags,
+                        &per_source,
+                        &grid,
+                        fused_output_tags,
+                    )
+                })
+                .transpose()
+                .context(DataFusionPlanningSnafu)?
+                .flatten()
+        } else {
+            None
+        };
+        if frontend.is_none()
+            && let Some((unplaced_children, unplaced_tags)) = unplaced
+        {
+            // Nothing was placed: the statement keeps the tree it compiled, over its inputs as
+            // built.
+            children = unplaced_children;
+            source_tags = unplaced_tags;
+        }
         let placed_operands = frontend.is_some();
         let tree = frontend.unwrap_or(tree);
         // A root canonical merge keeps the scan width: each partition merges its pieces and a
@@ -2895,27 +2930,40 @@ impl PromPlanner {
         .await
     }
 
-    /// Pushes matching label filters into the two bare scans they compare.
+    /// Pushes matching label filters into the two bare scans each recorded layer compares.
+    ///
+    /// A layer is read on its own: what may cross a match is decided by that layer's own matching
+    /// and by the two operands it joins, so a statement with several matches copies each layer's
+    /// matchers into that layer's two scans and no further.
     fn push_scan_matching_filters(
-        effective_expr: &PromExpr,
+        matching_pairs: &[(&PromExpr, usize)],
         prepared: &mut [PreparedInput],
     ) -> Result<()> {
         // Selectors keep their original identity and labels for native compilation.
-        if prepared.len() == 2
-            && matches!(&prepared[0].scan, LogicalPlan::TableScan(_))
-            && matches!(&prepared[1].scan, LogicalPlan::TableScan(_))
-            && let Some(matchers) = super::matching_filters::native_scan_matchers(
-                effective_expr,
-                &prepared[0].tags,
-                &prepared[1].tags,
-                |label| {
-                    prepared
-                        .iter()
-                        .all(|input| Self::scan_label_is_string(input.scan.schema(), label))
-                },
-            )
-        {
-            for (input, matchers) in prepared.iter_mut().zip(matchers) {
+        for (expr, start) in matching_pairs {
+            let Some(pair) = prepared.get_mut(*start..*start + 2) else {
+                continue;
+            };
+            let Some(matchers) = ({
+                let (left, right) = (&pair[0], &pair[1]);
+                let (LogicalPlan::TableScan(_), LogicalPlan::TableScan(_)) =
+                    (&left.scan, &right.scan)
+                else {
+                    continue;
+                };
+                super::matching_filters::native_scan_matchers(
+                    expr,
+                    &left.tags,
+                    &right.tags,
+                    |label| {
+                        Self::scan_label_is_string(left.scan.schema(), label)
+                            && Self::scan_label_is_string(right.scan.schema(), label)
+                    },
+                )
+            }) else {
+                continue;
+            };
+            for (input, matchers) in pair.iter_mut().zip(matchers) {
                 let mut filters =
                     Self::matchers_to_expr(Matchers::new(matchers), input.scan.schema())?;
                 if let LogicalPlan::TableScan(table_scan) = &mut input.scan {
@@ -3211,16 +3259,25 @@ impl PromPlanner {
         let mut routes = vec![SelectorRoute::default(); prepared.len()];
         let mut tables: HashMap<_, (bool, Option<ColocationRoute>)> = HashMap::new();
         for (index, input) in prepared.iter().enumerate() {
-            let (table_name, bare_scan) = match &input.scan {
+            if is_typed_empty_input(&input.scan) {
+                routes[index] = SelectorRoute {
+                    typed_empty: true,
+                    ..Default::default()
+                };
+                continue;
+            }
+            // A bare scan of one named metric is the one producer a ranking candidate can stand
+            // on: a source below this one answers one frame per metric it discovered.
+            let (table_name, bare_scan, named_bare_scan) = match &input.scan {
                 LogicalPlan::TableScan(table) if input.metric.is_some() => {
-                    (&table.table_name, &input.scan)
+                    (&table.table_name, &input.scan, true)
                 }
                 _ => {
                     let Some(bare_scan @ LogicalPlan::TableScan(table)) = routing_scan(index)
                     else {
                         continue;
                     };
-                    (&table.table_name, bare_scan)
+                    (&table.table_name, bare_scan, false)
                 }
             };
             let (proved, colocation) = if let Some(cached) = tables.get(table_name).cloned() {
@@ -3245,6 +3302,8 @@ impl PromPlanner {
                             .filter(|tag| *tag != METRIC_NAME),
                     ),
                     colocation: allow_colocation.then_some(colocation).flatten(),
+                    typed_empty: false,
+                    named_bare_scan,
                 };
             }
         }
@@ -3419,75 +3478,6 @@ fn source_input_children(
         })
         .collect::<std::result::Result<Vec<_>, DataFusionError>>()
         .context(DataFusionPlanningSnafu)
-}
-
-/// Whether `prom_expr` matches two vector operands that each fold a subtree of their own,
-/// reached through any scalar-sided binary wrappers and parentheses above the pair.
-///
-/// Such a statement splits at the binary without touching the aggregates' own cuts, so each
-/// subtree keeps the placement, state export and segmentation it plans with on its own. A
-/// scalar-sided wrapper above the pair is a broadcast over the composed frame.
-fn subtree_aggregate_operands(prom_expr: &PromExpr) -> bool {
-    let mut inner = prom_expr;
-    loop {
-        while let PromExpr::Paren(paren) = inner {
-            inner = &paren.expr;
-        }
-        let PromExpr::Binary(binary) = inner else {
-            return false;
-        };
-        // The composition binder has no set-operator kernel, so planning both sides would only decline.
-        if binary.op.is_set_operator() {
-            return false;
-        }
-        let lhs_scalar = binary.lhs.value_type() == ValueType::Scalar;
-        let rhs_scalar = binary.rhs.value_type() == ValueType::Scalar;
-        match (lhs_scalar, rhs_scalar) {
-            (true, true) => return false,
-            (true, false) => inner = &binary.rhs,
-            (false, true) => inner = &binary.lhs,
-            (false, false) => {
-                return [&binary.lhs, &binary.rhs]
-                    .into_iter()
-                    .all(|operand| folds_a_subtree(operand));
-            }
-        }
-    }
-}
-
-/// Whether `expr` holds an aggregate reading a vector, and none grouping by the metric name.
-///
-/// `by (__name__)` groups by the name each metric-bound input declares, which a multi-input tree
-/// declares and a one-input frame does not, so such a statement keeps the whole tree.
-fn folds_a_subtree(expr: &PromExpr) -> bool {
-    #[derive(Default)]
-    struct Folds {
-        aggregate: bool,
-        by_name: bool,
-    }
-
-    impl promql_parser::util::ExprVisitor for Folds {
-        type Error = std::convert::Infallible;
-
-        fn pre_visit(&mut self, expr: &PromExpr) -> std::result::Result<bool, Self::Error> {
-            if let PromExpr::Aggregate(aggregate) = expr {
-                self.aggregate = true;
-                self.by_name |= matches!(
-                    &aggregate.modifier,
-                    Some(promql_parser::parser::LabelModifier::Include(labels))
-                        if labels
-                            .labels
-                            .iter()
-                            .any(|label| label.as_str() == METRIC_NAME)
-                );
-            }
-            Ok(true)
-        }
-    }
-
-    let mut folds = Folds::default();
-    let _ = promql_parser::util::walk_expr(&mut folds, expr);
-    folds.aggregate && !folds.by_name
 }
 
 /// Whether `expr` asks for `absent_over_time`, whose window is read through a fold that keeps the
@@ -3902,6 +3892,122 @@ fn rows_layout(
     Some((output_tags, row_tags, root_fields, time))
 }
 
+/// Builds the two stages one placed state boundary runs in.
+///
+/// A route that proves the source's series whole puts `cut.partial` in the region: it runs over the
+/// bare scans `child` reads, narrowed to the columns that prefix and fold read where the rewrite is
+/// verified, and exports the state each partition folded. A route that does not prove that keeps
+/// both halves above the source reconciling the series' fragments, so the `Partial` reads whole
+/// series there; it reads `child` as built, neither narrowed nor over a bare scan, whose partition
+/// holds only that region's rows.
+///
+/// The returned plan runs `cut.final_tree` over that state, so its output frame is the answer the
+/// statement's own tree binds for this operand. `Ok(None)` when `child` cannot feed the `Partial`
+/// half or the operand's value layout cannot be declared; construction failures are errors.
+/// `root_kind` is the statement's uncut output kind, which types that layout's value columns.
+fn plan_state_cut(
+    cut: &segment::RegionalStateCut,
+    child: &LogicalPlan,
+    per_source: &[SourceBinding],
+    narrow: bool,
+    source_tags: &[Vec<String>],
+    expression: &str,
+    root_kind: FieldKind,
+) -> Result<Option<(LogicalPlan, Vec<String>)>> {
+    let segment::RegionalStateCut {
+        source,
+        node,
+        partial,
+        final_tree,
+        region_local,
+    } = cut;
+    let Some((metric, time_index, binding_tags)) = per_source.get(*source) else {
+        return Err(DataFusionError::Internal(format!(
+            "a state boundary names source {source}, which the planner did not prepare"
+        )))
+        .context(DataFusionPlanningSnafu);
+    };
+    let Some(tags) = fused_output_tags(node, source_tags) else {
+        return Ok(None);
+    };
+    let Some(grid) = node.output.grid() else {
+        return Ok(None);
+    };
+    let grid = Arc::clone(grid);
+    let Ok(partial) = NativeTree::try_new(segment::reindex_single_source(partial.root(), *source))
+    else {
+        return Ok(None);
+    };
+    let inputs = if *region_local {
+        let Some(discovered) = segment::discovered_raw_sources(child) else {
+            return Ok(None);
+        };
+        discovered
+            .into_iter()
+            .map(|source| {
+                let source = segment::DiscoveredRawSource::from(source);
+                let input = if narrow {
+                    narrow_partial_scan(source.input, &partial, &source.tags)?
+                } else {
+                    source.input
+                };
+                Ok(segment::DiscoveredRawSource {
+                    input,
+                    tags: source.tags,
+                    metric: source.metric,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?
+    } else if is_sourced_plan(child) {
+        vec![segment::DiscoveredRawSource {
+            input: child.clone(),
+            tags: binding_tags.clone(),
+            metric: metric.clone(),
+        }]
+    } else {
+        return Ok(None);
+    };
+    // The split's state width follows the row layout of the operand the statement wrote; a frame
+    // schema would hide its values inside one struct column.
+    let Some(root_fields) = native_root_fields(node) else {
+        return Ok(None);
+    };
+    let Some(value_schema) = fused_output_schema(
+        expression,
+        &root_fields,
+        &with_row_name_column(node, tags.clone()),
+        time_index,
+        root_kind,
+    )?
+    else {
+        return Ok(None);
+    };
+    // A frame names each series' own metric only when a tag column carries it.
+    let metric_name = if tags.iter().any(|tag| tag == METRIC_NAME) {
+        metric.clone()
+    } else {
+        None
+    };
+    let node = plan_split_aggregate(
+        Arc::from(expression),
+        partial,
+        final_tree.clone(),
+        FusedSeriesBinding {
+            grid,
+            time_index: time_index.clone(),
+            tags: tags.clone(),
+            metric_name,
+        },
+        inputs,
+        value_schema,
+        FusedOutputFormat::SeriesFrame,
+    )?;
+    let plan = LogicalPlan::Extension(Extension {
+        node: Arc::new(node),
+    });
+    Ok(Some((plan, tags)))
+}
+
 /// Builds the two nodes a split native aggregate runs in.
 ///
 /// A state-exporting [`FusedSeries`] runs the per-series prefix and the `Partial` aggregate over
@@ -4314,37 +4420,62 @@ struct SetOperation {
 }
 
 /// Collects selectors into `out` in the order the compiler binds them, each with whether `rate` or
-/// `increase` reads it, and records set operations as ranges of `out`. `false` declines the
-/// statement.
+/// `increase` reads it, records set operations as ranges of `out`, and records the binary layers
+/// whose two sides hold one selector each, with the index of the left one's occurrence in `out`.
+/// `false` declines the statement.
 fn collect_selectors_with_set_operations<'a>(
     stmt: &EvalStmt,
     expr: &'a PromExpr,
     out: &mut Vec<Cow<'a, VectorSelector>>,
     set_operations: &mut Vec<SetOperation>,
+    matching_pairs: &mut Vec<(&'a PromExpr, usize)>,
 ) -> bool {
     match expr {
         PromExpr::VectorSelector(selector) => out.push(Cow::Borrowed(selector)),
         PromExpr::MatrixSelector(MatrixSelector { vs, .. }) => out.push(Cow::Borrowed(vs)),
         PromExpr::Paren(ParenExpr { expr }) => {
-            return collect_selectors_with_set_operations(stmt, expr, out, set_operations);
+            return collect_selectors_with_set_operations(
+                stmt,
+                expr,
+                out,
+                set_operations,
+                matching_pairs,
+            );
         }
         PromExpr::Call(call) if call.func.name == "info" => {
             let Ok(InfoInput { selector, .. }) = info_input(stmt, &call.args.args) else {
                 return false;
             };
-            if !collect_selectors_with_set_operations(stmt, &call.args.args[0], out, set_operations)
-            {
+            if !collect_selectors_with_set_operations(
+                stmt,
+                &call.args.args[0],
+                out,
+                set_operations,
+                matching_pairs,
+            ) {
                 return false;
             }
             out.push(Cow::Owned(selector));
         }
         PromExpr::Binary(binary) => {
             let lhs_start = out.len();
-            if !collect_selectors_with_set_operations(stmt, &binary.lhs, out, set_operations) {
+            if !collect_selectors_with_set_operations(
+                stmt,
+                &binary.lhs,
+                out,
+                set_operations,
+                matching_pairs,
+            ) {
                 return false;
             }
             let lhs_end = out.len();
-            if !collect_selectors_with_set_operations(stmt, &binary.rhs, out, set_operations) {
+            if !collect_selectors_with_set_operations(
+                stmt,
+                &binary.rhs,
+                out,
+                set_operations,
+                matching_pairs,
+            ) {
                 return false;
             }
             if binary.op.is_set_operator() {
@@ -4358,12 +4489,22 @@ fn collect_selectors_with_set_operations<'a>(
                         end: out.len(),
                     },
                 });
+            } else if lhs_end == lhs_start + 1 && out.len() == lhs_end + 1 {
+                // The layer a matcher may cross: both sides read one series occurrence each, and
+                // they occupy the two adjacent inputs its scans are filtered on.
+                matching_pairs.push((expr, lhs_start));
             }
             return true;
         }
         PromExpr::NumberLiteral(_) => return true,
         PromExpr::Unary(unary) => {
-            return collect_selectors_with_set_operations(stmt, &unary.expr, out, set_operations);
+            return collect_selectors_with_set_operations(
+                stmt,
+                &unary.expr,
+                out,
+                set_operations,
+                matching_pairs,
+            );
         }
         // The compiler binds the vector (last argument) before the parameters.
         PromExpr::Call(call)
@@ -4372,20 +4513,42 @@ fn collect_selectors_with_set_operations<'a>(
             let Some((vector, parameters)) = call.args.args.split_last() else {
                 return false;
             };
-            return collect_selectors_with_set_operations(stmt, vector, out, set_operations)
-                && parameters.iter().all(|parameter| {
-                    collect_selectors_with_set_operations(stmt, parameter, out, set_operations)
-                });
+            return collect_selectors_with_set_operations(
+                stmt,
+                vector,
+                out,
+                set_operations,
+                matching_pairs,
+            ) && parameters.iter().all(|parameter| {
+                collect_selectors_with_set_operations(
+                    stmt,
+                    parameter,
+                    out,
+                    set_operations,
+                    matching_pairs,
+                )
+            });
         }
         // The compiler binds the matrix before a `quantile_over_time` φ, which it reads per point.
         PromExpr::Call(call) if call.func.name == "quantile_over_time" => {
             let Some((matrix, parameters)) = call.args.args.split_last() else {
                 return false;
             };
-            return collect_selectors_with_set_operations(stmt, matrix, out, set_operations)
-                && parameters.iter().all(|parameter| {
-                    collect_selectors_with_set_operations(stmt, parameter, out, set_operations)
-                });
+            return collect_selectors_with_set_operations(
+                stmt,
+                matrix,
+                out,
+                set_operations,
+                matching_pairs,
+            ) && parameters.iter().all(|parameter| {
+                collect_selectors_with_set_operations(
+                    stmt,
+                    parameter,
+                    out,
+                    set_operations,
+                    matching_pairs,
+                )
+            });
         }
         PromExpr::Call(call) => {
             if matches!(call.func.name, "label_replace" | "label_join") {
@@ -4401,10 +4564,17 @@ fn collect_selectors_with_set_operations<'a>(
                         &call.args.args[0],
                         out,
                         set_operations,
+                        matching_pairs,
                     );
             }
             for arg in &call.args.args {
-                if !collect_selectors_with_set_operations(stmt, arg, out, set_operations) {
+                if !collect_selectors_with_set_operations(
+                    stmt,
+                    arg,
+                    out,
+                    set_operations,
+                    matching_pairs,
+                ) {
                     return false;
                 }
             }
@@ -4416,10 +4586,15 @@ fn collect_selectors_with_set_operations<'a>(
                 &aggregate.expr,
                 out,
                 set_operations,
+                matching_pairs,
             ) && match &aggregate.param {
-                Some(param) => {
-                    collect_selectors_with_set_operations(stmt, param, out, set_operations)
-                }
+                Some(param) => collect_selectors_with_set_operations(
+                    stmt,
+                    param,
+                    out,
+                    set_operations,
+                    matching_pairs,
+                ),
                 None => true,
             };
         }
@@ -4429,6 +4604,7 @@ fn collect_selectors_with_set_operations<'a>(
                 &subquery.expr,
                 out,
                 set_operations,
+                matching_pairs,
             );
         }
         _ => {}
@@ -4644,28 +4820,8 @@ mod tests {
         ArrowDataType, FieldKind, METRIC_NAME, NATIVE_PROMQL_EXTENSION_KEY, NativeType,
         PromPlanner, collect_selectors_with_set_operations, fused_output_schema,
         native_promql_requested, native_promql_resolved, native_raw_plan_bounds_region_reads,
-        scan_time_filter, subtree_aggregate_operands,
+        scan_time_filter,
     };
-
-    /// Scalar-sided wrappers recurse to a pair of folding vectors and nothing else.
-    #[test]
-    fn subtree_aggregate_operands_recurses_only_through_scalar_wrappers() {
-        for (query, expected) in [
-            ("sum(a) / sum(b)", true),
-            ("sum(a) / sum(b) * 100", true),
-            ("100 * (sum(a) / sum(b))", true),
-            ("(sum(a) / sum(b)) * 100", true),
-            ("sum(a) * 100", false),
-            ("sum(a) / b * 100", false),
-            ("1 + 2", false),
-            ("sum(a) or sum(b)", false),
-            ("(sum(a) or sum(b)) * 100", false),
-            ("sum by (__name__) (a) / sum(b)", false),
-        ] {
-            let expr = promql_parser::parser::parse(query).unwrap();
-            assert_eq!(expected, subtree_aggregate_operands(&expr), "{query}");
-        }
-    }
 
     /// The switch resolves from the two sources planning reads: what the query states (a request
     /// value over the session `SET` it inherits), and the engine default when it states nothing.
@@ -4780,7 +4936,8 @@ mod tests {
             &statement,
             &expr,
             &mut selectors,
-            &mut Vec::new()
+            &mut Vec::new(),
+            &mut Vec::new(),
         ));
         selectors
             .iter()
@@ -5194,6 +5351,7 @@ mod tests {
             let routes = [SelectorRoute {
                 whole_series: true,
                 keys_survive_metadata_drop: true,
+                named_bare_scan: true,
                 ..Default::default()
             }];
             let placement = regional_placement(&tree, &routes, &[], true)

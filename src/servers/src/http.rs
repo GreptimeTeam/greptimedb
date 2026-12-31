@@ -1519,7 +1519,7 @@ impl HttpServer {
         memory_limiter: ServerMemoryLimiter,
     ) -> Router<S> {
         Router::new()
-            .route("/v1/metrics", routing::post(otlp::metrics))
+            .route("/v1/metrics", otlp::metrics_route())
             .route("/v1/traces", routing::post(otlp::traces))
             .route("/v1/logs", routing::post(otlp::logs))
             .layer(middleware::from_fn_with_state(

@@ -1581,16 +1581,18 @@ pub fn candidate_ranking(node: &NativeNode) -> bool {
 
 /// Whether `node` reads one raw source as a directly placeable per-series input: an instant
 /// selection, a window, or a pointwise operation over one of those and constants only.
+///
+/// The source keeps the index it has in the statement: the caller places the occurrence it stands
+/// for, and a cut renumbers that occurrence to its own input 0.
 fn direct_series_input(node: &NativeNode) -> bool {
     fn raw_source(node: &NativeNode) -> bool {
         matches!(
             &node.expr,
             NativeExpr::Input(input)
-                if input.source_index == 0
-                    && input
-                        .output
-                        .samples()
-                        .is_some_and(|schema| schema.eval_grid.is_none())
+                if input
+                    .output
+                    .samples()
+                    .is_some_and(|schema| schema.eval_grid.is_none())
         )
     }
     let mut node = node;
@@ -1618,8 +1620,10 @@ fn direct_series_input(node: &NativeNode) -> bool {
 /// one raw source.
 ///
 /// The shape carries no field kind or routing proof, so the planner also checks the source's
-/// complete-series route, the statement's kind and the key safety of any label drop before placing
-/// it. Commuting it needs the paired global ranking proved by [`paired_candidate_ranking`].
+/// complete-series route, that its producer is one named bare scan rather than a discovered
+/// selector's per-metric frames, the statement's kind and the key safety of any label drop before
+/// placing it. Commuting it needs the paired global ranking proved by
+/// [`paired_candidate_ranking`].
 pub fn isolated_candidate_ranking(node: &NativeNode) -> bool {
     if !candidate_ranking(node) {
         return false;

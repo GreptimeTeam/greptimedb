@@ -14,6 +14,7 @@
 
 //! Storage related APIs
 
+pub mod cache_inspect;
 pub mod codec;
 pub mod compaction_progress;
 pub mod compaction_task;

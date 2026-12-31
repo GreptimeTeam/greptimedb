@@ -19,6 +19,7 @@ use axum::extract::{Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use axum::routing::{self, MethodRouter};
 use axum_extra::TypedHeader;
 use bytes::Bytes;
 use common_catalog::consts::{TRACE_TABLE_NAME, TRACE_TABLE_NAME_SESSION_KEY};
@@ -204,9 +205,15 @@ pub struct OtlpState {
     pub handler: OpenTelemetryProtocolHandlerRef,
 }
 
+/// Returns the OTLP/HTTP metrics POST route for routers that mount signals separately.
+/// The caller supplies the path, query context and request middleware.
+pub fn metrics_route() -> MethodRouter<OtlpState> {
+    routing::post(metrics)
+}
+
 #[axum_macros::debug_handler]
 #[tracing::instrument(skip_all, fields(protocol = "otlp", request_type = "metrics"))]
-pub(crate) async fn metrics(
+async fn metrics(
     State(state): State<OtlpState>,
     Extension(mut query_ctx): Extension<QueryContext>,
     http_opts: OtlpMetricOptions,

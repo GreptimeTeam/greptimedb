@@ -1564,11 +1564,106 @@ pub(crate) async fn abort_narthex_write(
     error
 }
 
+/// Streams sparse keys from a single immutable series index in metric ID order.
+/// The caller keeps the parts alive and supplies the creating region's directory.
+/// Apply the target region's tag partition when reading shared files.
+pub async fn read_narthex_keys(
+    store: ObjectStore,
+    region_dir: &str,
+    file: FileMeta,
+    metadata: RegionMetadataRef,
+    partition: Option<crate::sst::file::PartitionExprRef>,
+) -> Result<futures::stream::BoxStream<'static, Result<Vec<u8>>>> {
+    let keys = read_narthex_keys_with_bounds(store, region_dir, file, metadata, partition).await?;
+    Ok(Box::pin(keys.map_ok(|(key, _)| key)))
+}
+
+/// Like [`read_narthex_keys`], with inclusive time bounds for each series.
+/// Bounds are rounded outwards and fall back to the file range for older indexes.
+pub async fn read_narthex_keys_with_bounds(
+    store: ObjectStore,
+    region_dir: &str,
+    file: FileMeta,
+    metadata: RegionMetadataRef,
+    partition: Option<crate::sst::file::PartitionExprRef>,
+) -> Result<futures::stream::BoxStream<'static, Result<(Vec<u8>, crate::sst::file::FileTimeRange)>>>
+{
+    let bounds = file.time_range;
+    let handle = FileHandle::new(file, Arc::new(crate::sst::file_purger::NoopFilePurger));
+    let mut reader = ColumnarReader::open_cached(store, handle, region_dir, None).await?;
+    reader.adapt_tags(&metadata)?;
+    Ok(Box::pin(
+        reader
+            .read_partition_keys(bounds, partition)
+            .map_ok(|(key, _, min, max)| (key.bytes().to_vec(), (min, max))),
+    ))
+}
+
+/// Reads raw rows for strictly increasing IDs from one immutable samples file.
+/// This applies no cross-file visibility or deduplication. The caller pins the
+/// parts and supplies the creating region's directory and half-open time range.
+pub async fn read_narthex_samples(
+    store: ObjectStore,
+    region_dir: &str,
+    file: FileMeta,
+    ids: Arc<[MetricSeriesId]>,
+    range: std::ops::Range<i64>,
+    projection: Vec<String>,
+) -> Result<futures::stream::BoxStream<'static, Result<(MetricSeriesId, RecordBatch)>>> {
+    use crate::series_index::format::SamplesFormatReader;
+    use crate::series_index::samples::reader::SamplesReader;
+    require(
+        !ids.is_empty() && ids.windows(2).all(|p| p[0] < p[1]),
+        "expected sorted distinct IDs",
+    )?;
+    require(range.start < range.end, "expected nonempty time range")?;
+    let handle = FileHandle::new(file, Arc::new(crate::sst::file_purger::NoopFilePurger));
+    let reader = SamplesReader::open_cached(store, handle, region_dir, None).await?;
+    let rows = reader.read(SamplesReadRequest {
+        selection: SampleSelection::SelectedIds(ids),
+        start: Some(range.start),
+        end: Some(range.end),
+        projection,
+        ..Default::default()
+    })?;
+    Ok(Box::pin(rows.and_then(|batch| async move {
+        match batch {
+            SamplesBatch::Metric { id, batch } => Ok((id, batch)),
+            _ => Err(invalid("expected metric sample batch")),
+        }
+    })))
+}
+
 #[cfg(test)]
 mod key_count_tests {
     use datatypes::arrow::array::UInt32Array;
 
     use super::*;
+
+    #[tokio::test]
+    async fn selected_sample_reader_rejects_invalid_requests_before_io() {
+        let store = ObjectStore::new(object_store::services::Memory::default()).unwrap();
+        let id = MetricSeriesId {
+            table_id: 7,
+            tsid: 1,
+        };
+        for (ids, range, reason) in [
+            (vec![], 0..1, "sorted distinct IDs"),
+            (vec![id, id], 0..1, "sorted distinct IDs"),
+            (vec![id], 1..1, "nonempty time range"),
+        ] {
+            let result = read_narthex_samples(
+                store.clone(),
+                "test/",
+                FileMeta::default(),
+                ids.into(),
+                range,
+                vec![],
+            )
+            .await;
+            assert!(result.err().unwrap().to_string().contains(reason));
+        }
+    }
 
     #[test]
     fn counts_runs_across_dictionary_changes() {

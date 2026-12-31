@@ -284,7 +284,6 @@ pub(in crate::batcher::logical_table) fn drain_batch(
 
 #[cfg(test)]
 mod tests {
-    use common_query::WriteProgress;
     use std::collections::HashMap;
     use std::sync::Arc;
     use std::time::Duration;
@@ -295,9 +294,12 @@ mod tests {
     use common_batcher::flush_policy::timing::TimingFlushPolicy;
     use common_batcher::pending_worker::PendingWorker as PendingCore;
     use common_batcher::worker_registry::WorkerRegistry;
+    use common_error::ext::ErrorExt;
+    use common_error::status_code::StatusCode;
     use common_meta::cache::new_table_route_cache;
     use common_meta::kv_backend::memory::MemoryKvBackend;
     use common_meta::node_manager::NodeManagerRef;
+    use common_query::WriteProgress;
     use moka::future::CacheBuilder;
     use operator::write_dispatcher::WriteDispatcher;
     use partition::cache::new_partition_info_cache;
@@ -880,9 +882,11 @@ mod tests {
         let err = result
             .error
             .expect("the empty catalog should make the flush fail");
-        assert!(
-            err.to_string().contains("not found during pending flush"),
-            "unexpected flush error: {err}"
+        assert_eq!(result.affected_rows, 0);
+        assert_eq!(err.status_code(), StatusCode::TableNotFound);
+        assert_eq!(
+            err.output_msg(),
+            "Cannot find requested table: greptime.public.greptime_physical_table"
         );
     }
 }

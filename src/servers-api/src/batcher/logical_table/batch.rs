@@ -243,11 +243,10 @@ async fn flush_batch_physical_tracked(
                 ctx.as_ref(),
             )
             .await?
-            .with_context(|| error::InternalSnafu {
-                err_msg: format!(
-                    "Physical table '{}' not found during pending flush",
-                    physical_table_name
-                ),
+            .with_context(|| error::TableNotFoundSnafu {
+                catalog: ctx.current_catalog(),
+                schema: ctx.current_schema(),
+                table: physical_table_name,
             })?
     };
 
@@ -386,7 +385,8 @@ mod tests {
     use async_trait::async_trait;
     use catalog::error::Result as CatalogResult;
     use common_batcher::request_limiter::RequestLimiter;
-    use common_error::ext::BoxedError;
+    use common_error::ext::{BoxedError, ErrorExt};
+    use common_error::status_code::StatusCode;
     use common_grpc::flight::FlightDecoder;
     use common_meta::cache::TableFlownodeSetCacheRef;
     use common_meta::node_manager::NodeManagerRef;
@@ -843,9 +843,10 @@ mod tests {
         .await
         .unwrap_err();
 
-        assert!(
-            err.to_string()
-                .contains("Physical table 'missing_phy' not found")
+        assert_eq!(err.status_code(), StatusCode::TableNotFound);
+        assert_eq!(
+            err.output_msg(),
+            "Cannot find requested table: greptime.public.missing_phy"
         );
         assert_eq!(0, partition_calls.load(Ordering::SeqCst));
         assert_eq!(0, dispatcher.writes.load(Ordering::SeqCst));

@@ -1447,7 +1447,7 @@ async fn test_reopen_region_with_compressed_manifest_cache() {
     let mut env = TestEnv::new().await;
     let engine = env
         .create_engine(MitoConfig {
-            enable_write_cache: true,
+            enable_write_cache: Some(true),
             compress_manifest: true,
             manifest_checkpoint_distance: 1,
             ..Default::default()
