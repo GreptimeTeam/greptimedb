@@ -119,13 +119,13 @@ Before the first create attempt, freeze the WAL bytes and reference for `(sequen
 
 The Worker keeps the batch frozen after upload until it commits or the term retires. Cancellation only detaches the waiting caller, even if all callers cancel. If the bytes conflict, the creation budget expires without confirmation, or the Worker must otherwise abandon the batch, retire the term before discarding it. Never prepare different bytes for the same key.
 
-# Authority Head v2
+# Authority Head
 
-A v1 writer may discard unknown fields during renewal. Head v2 preserves the election fields and requires `committed_sequence` and `last_batch`. An empty history has tail `(0, null)`. Otherwise the reference's sequence must equal the committed sequence. The following Head publishes the example above.
+The initial [Authority Head format](2026-11-10-object-store-metadata-leader-election.md#encoding) includes two required fields, `committed_sequence` and `last_batch`. Only `(0, null)` represents an empty history. A missing field is an error. For a non-empty history the reference's sequence must equal the committed sequence and its epoch cannot exceed the Head epoch. The following Head publishes the example above.
 
 ```json
 {
-  "format_version": 2,
+  "format_version": 1,
   "owner": {
     "addr": "meta-1.example.org:3002",
     "incarnation_id": "97dafb63-0446-4dc0-8dc1-4a951824bb17"
@@ -220,14 +220,17 @@ The tree root, materialized sequence, and corresponding WAL reference must be du
 
 **Object names.** The epoch lets successive Leaders prepare the same sequence independently. A paused former Leader can still create an object, so Head CAS must decide commitment. A fixed key can force early retirement if creation remains unresolved.
 
-**Format upgrade.** Upgraded nodes continue to run elections in v1 mode and reject commits. After all election participants have upgraded, old writers have been fenced, and `owner` is null, an explicit conditional replacement upgrades the Head to v2. It preserves the epoch, increments `write_seq`, and initializes an empty tail. Normal startup must never upgrade the Head automatically. A namespace with published batches cannot downgrade to v1. Backups must capture the Head and all WAL objects reachable from it at a single recovery point.
+**Experimental Head format.** The commit tail is part of version 1 before its first release. Use a fresh namespace for this format. Readers reject earlier experimental Heads without a tail. There is no automatic or explicit migration. Older writers can discard the tail when rewriting the Head, so mixed writers and downgrades are unsupported.
+
+**Backup.** Backups must capture the Head and all WAL objects reachable from it at a single recovery point.
 
 # Validation and implementation
 
 | Goal | Scenarios and acceptance criteria |
 | --- | --- |
 | Transaction equivalence | Vary batch boundaries and compare replies and replayed state with serial execution. Cover concurrent creation, failure-branch writes, empty and missing values, and range boundaries. |
-| Limits and compatibility | An oversized range delete leaves no partial changes or WAL entry for the rejected request. Use frozen examples to verify old semantics, replay across upgrades, and Head v1 to v2 compatibility. |
+| Limits and compatibility | An oversized range delete leaves no partial changes or WAL entry for the rejected request. Use frozen examples to verify WAL replay across upgrades and the encoding of empty and published Heads. Reject missing or inconsistent commit fields. |
+| Election and history | Preserve the tail across renewal, resignation, and takeover. Halt service if a read or a confirmed write proves a history conflict. A compatible delayed response cannot roll back the latest observed Head. |
 | Publication and fencing | Lose create responses, inject conflicting contents, and race renewal and takeover. Verify frozen bytes, visibility of only reachable objects, and rejection of stale tokens. |
 | Stale Worker installation | Pause the old Worker after a preliminary term check, before the guarded swap. Let a newer term install view 2 and acknowledge the write. Resume the old Worker. Reads must still see view 2 and `applied_sequence` must remain 2. Repeat while reads are gated and verify that the old Worker cannot reopen them. |
 | WAL key reuse | After uploading A, inject transient Head GET failures and cancel callers. Verify that retries retain A's exact bytes and can commit A in the same term. If A must be abandoned, verify retirement before any new batch can claim that sequence. |

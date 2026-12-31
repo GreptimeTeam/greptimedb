@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Object-store Authority election, Head v1 codec and conditional storage.
+//! Object-store Authority election, Head codec and conditional storage.
 
 mod authority;
 mod candidates;

@@ -28,7 +28,21 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::Instant;
 
 use crate::election::MetasrvNodeInfo;
+use crate::election::object_store::head::{BatchRef, CommitTail};
 use crate::election::object_store::{AuthorityHead, HeadStore};
+
+pub(crate) const SAMPLE_SHA256: &str =
+    "104c65f82a371ebde236dca0ebfc66bee250648f54539315bb55ae8d388be34f";
+pub(crate) const ALT_SHA256: &str =
+    "204c65f82a371ebde236dca0ebfc66bee250648f54539315bb55ae8d388be34f";
+
+pub(crate) fn sample_tail(sequence: u64, epoch: u64, length: u64, sha256: &str) -> CommitTail {
+    CommitTail::new(
+        sequence,
+        Some(BatchRef::new(sequence, epoch, length, sha256.into()).unwrap()),
+    )
+    .unwrap()
+}
 
 #[derive(Debug, Default, Clone)]
 pub(crate) struct TestClock {

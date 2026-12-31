@@ -141,6 +141,17 @@ before the field existed ignores it, and that a route without it encodes as befo
 cargo nextest run -p common-meta -E 'test(test_region_route_ownership_compatibility)'
 ```
 
+## Authority Head fixtures
+
+The [empty Head](meta/authority_head/v1_empty.json) and
+[published Head](meta/authority_head/v1_published.json) freeze the experimental
+Authority Head v1 encoding. The current reader rejects earlier experimental Heads
+that omit the commit tail. Mixing writers or downgrading can erase the tail.
+
+```shell
+cargo nextest run -p common-meta -E 'test(test_head_v1_fixtures) | test(test_head_rejects_legacy_payload)'
+```
+
 ## Object store WAL fixtures
 
 Frozen objects of the object store WAL are checked byte for byte by the format tests of

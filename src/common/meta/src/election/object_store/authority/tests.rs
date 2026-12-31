@@ -21,7 +21,10 @@ use object_store::{Error as StorageError, ErrorKind};
 use tokio::time::advance;
 
 use super::*;
-use crate::election::object_store::test_util::{Backend, Call, TestClock, store};
+use crate::election::object_store::head::CommitTail;
+use crate::election::object_store::test_util::{
+    ALT_SHA256, Backend, Call, SAMPLE_SHA256, TestClock, sample_tail, store,
+};
 
 const CAPACITY: usize = 2;
 
@@ -105,6 +108,26 @@ impl Fixture {
         let head = update(base.head().clone());
         self.store.replace_head(&base, &head).await.unwrap();
     }
+
+    async fn write_head_for_test(&self, update: impl FnOnce(AuthorityHead) -> AuthorityHead) {
+        let head = update(self.store.read_head().await.unwrap().head().clone());
+        self.store
+            .operator
+            .write(&self.store.head_path, head.encode().unwrap())
+            .await
+            .unwrap();
+        self.clear_calls();
+    }
+
+    async fn write_tail_for_test(&self, writes: u64, tail: CommitTail) {
+        self.write_head_for_test(|mut head| {
+            for _ in 0..writes {
+                head = head.with_next_write_seq().unwrap();
+            }
+            head.with_commit_tail_for_test(tail).unwrap()
+        })
+        .await;
+    }
 }
 
 async fn acquire(node: &Authority) -> FencingToken {
@@ -136,6 +159,11 @@ fn renew_task(node: &Arc<Authority>, token: FencingToken) -> JoinHandle<Result<(
 fn resign_task(node: &Arc<Authority>, token: FencingToken) -> JoinHandle<Result<()>> {
     let node = node.clone();
     tokio::spawn(async move { node.resign(&token).await })
+}
+
+fn head_task(node: &Arc<Authority>) -> JoinHandle<Result<AuthorityState>> {
+    let node = node.clone();
+    tokio::spawn(async move { node.head().await })
 }
 
 fn assert_rejected<T: std::fmt::Debug>(result: Result<T>) {
@@ -317,27 +345,76 @@ async fn same_address_with_another_uuid_cannot_write_an_existing_term() {
         })
         .await;
     fixture.clear_calls();
-    assert_rejected(renew(&leader, token, AuthorityPrecondition::Any).await);
+    assert!(matches!(
+        renew(&leader, token, AuthorityPrecondition::Any).await,
+        Err(Error::AuthorityHistoryConflict { .. })
+    ));
     assert_eq!(fixture.order(), ["GET"]);
-    assert_eq!(leader.status(), AuthorityStatus::Follower);
+    assert_halted(&fixture, &leader, token).await;
     leader.shutdown().await;
 }
 
 #[tokio::test(start_paused = true)]
+async fn resigned_epoch_cannot_regain_ownership() {
+    let fixture = Fixture::new().await;
+    let node = fixture.node("a");
+    let token = acquire(&node).await;
+    let delayed = fixture.backend.pause_next_read_response();
+    let read = head_task(&node);
+    delayed.arrived.notified().await;
+    node.resign(&token).await.unwrap();
+    delayed.release.notify_one();
+    let before = read.await.unwrap().unwrap();
+    assert!(!node.is_current_owner(&before).unwrap());
+
+    // Restoring the old owner would let it publish another batch in the retired term.
+    fixture
+        .write_head_for_test(|head| {
+            let mut next = head.with_next_write_seq().unwrap();
+            next.owner = before.head().owner.clone();
+            next.lease_deadline_ms = before.head().lease_deadline_ms;
+            next
+        })
+        .await;
+    assert!(matches!(
+        node.head().await,
+        Err(Error::AuthorityHistoryConflict { .. })
+    ));
+    assert_halted(&fixture, &node, token).await;
+    node.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn overflow_is_rejected_before_put() {
-    for field in ["epoch", "write_seq"] {
+    for (counter, owner, epoch) in [
+        (
+            "epoch",
+            Some(NodeIdentity::new("existing".into())),
+            u64::MAX,
+        ),
+        ("write_seq", None, 1_u64),
+    ] {
         let fixture = Fixture::new().await;
         fixture
             .replace_remotely(|head| {
                 let mut json = serde_json::to_value(head).unwrap();
-                json[field] = u64::MAX.into();
+                json["owner"] = serde_json::to_value(owner).unwrap();
+                json["epoch"] = epoch.into();
+                json["write_seq"] = u64::MAX.into();
                 AuthorityHead::decode(&serde_json::to_vec(&json).unwrap()).unwrap()
             })
             .await;
+        fixture.expire_stored_lease(1).await;
         let node = fixture.node("a");
         fixture.clear_calls();
         let error = node.takeover().await.unwrap_err();
-        assert!(matches!(error, Error::AuthorityOverflow { counter, .. } if counter == field));
+        assert!(matches!(
+            error,
+            Error::AuthorityOverflow {
+                counter: actual,
+                ..
+            } if actual == counter
+        ));
         assert_eq!(fixture.order(), ["GET"]);
         node.shutdown().await;
     }
@@ -436,6 +513,7 @@ async fn renewal_does_not_overlap_an_authorized_put() {
     advance(Duration::from_secs(1)).await;
     assert_eq!(fixture.order(), ["GET", "PUT"]);
     assert!(ordinary.commit(true).await);
+    assert_eq!(node.head().await.unwrap().head(), &fixture.puts()[0]);
     assert!(ordinary.respond());
     pending.await.unwrap().unwrap();
     assert_eq!(
@@ -448,7 +526,7 @@ async fn renewal_does_not_overlap_an_authorized_put() {
 
     advance(Duration::from_secs(4)).await;
     scheduled.arrived.notified().await;
-    assert_eq!(fixture.order(), ["GET", "PUT", "GET", "PUT"]);
+    assert_eq!(fixture.order(), ["GET", "PUT", "GET", "GET", "PUT"]);
     assert_eq!(fixture.puts()[1].write_seq(), 3);
     node.shutdown().await;
 }
@@ -684,12 +762,17 @@ async fn a_coherent_resign_readback_can_confirm_after_a_successor_is_observed() 
     drop(resign);
     readback.arrived.notified().await;
     assert_eq!(acquire(&candidate).await.epoch(), 2);
-    assert_eq!(node.head().await.unwrap().head().epoch(), 2);
+    assert_eq!(fixture.puts().len(), 3);
+    fixture
+        .write_tail_for_test(1, sample_tail(1, 2, 296, SAMPLE_SHA256))
+        .await;
+    let successor = node.head().await.unwrap();
+    assert_eq!(successor.head().epoch(), 2);
     readback.release.notify_one();
     pending.await.unwrap().unwrap();
     assert_eq!(node.status(), AuthorityStatus::Follower);
-    assert_eq!(node.head().await.unwrap().head().epoch(), 2);
-    assert_eq!(fixture.puts().len(), 3);
+    assert!(node.is_current_owner(&successor).unwrap());
+    assert_eq!(fixture.order(), ["GET"]);
     node.shutdown().await;
     candidate.shutdown().await;
 }
@@ -795,6 +878,28 @@ async fn confirmed_write_rejects_a_rolled_back_snapshot() {
     assert!(matches!(error, Error::AuthorityMetadata { .. }));
     assert_eq!(fixture.order(), ["GET"]);
     assert_eq!(node.status(), AuthorityStatus::Follower);
+    node.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn regressing_epoch_without_a_tail_change_remains_a_snapshot_error() {
+    let fixture = Fixture::new().await;
+    let node = fixture.node("a");
+    let first = acquire(&node).await;
+    node.resign(&first).await.unwrap();
+    let mut older = fixture.store.read_head().await.unwrap().head().clone();
+    let second = acquire(&node).await;
+
+    // The prior epoch is stale even at an equal or higher write_seq.
+    for _ in 0..2 {
+        older = older.with_next_write_seq().unwrap();
+        fixture.write_head_for_test(|_| older.clone()).await;
+        assert!(matches!(
+            node.head().await,
+            Err(Error::AuthorityMetadata { .. })
+        ));
+        assert_eq!(node.if_active_epoch(second.epoch(), || ()), Some(()));
+    }
     node.shutdown().await;
 }
 
@@ -1233,6 +1338,38 @@ async fn shutdown_closes_a_full_queue_and_preserves_unknown_in_flight_put() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn status_publication_holds_the_transition_lock() {
+    use std::task::{Context, Wake, Waker};
+
+    // watch wakes the registered waiter synchronously during publication. On this
+    // single-threaded runtime only the publishing transition can hold the lock.
+    struct CheckLock(Arc<Inner>);
+    impl Wake for CheckLock {
+        fn wake(self: Arc<Self>) {
+            assert!(matches!(
+                self.0.control.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
+        }
+    }
+
+    let fixture = Fixture::new().await;
+    let node = fixture.node("a");
+    let mut status = node.subscribe_status();
+    let waker = Waker::from(Arc::new(CheckLock(node.inner.clone())));
+    let mut changed = Box::pin(status.changed());
+    assert!(
+        changed
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    node.shutdown().await;
+    changed.await.unwrap();
+    assert_eq!(*status.borrow_and_update(), AuthorityStatus::Closed);
+}
+
+#[tokio::test(start_paused = true)]
 async fn shutdown_preserves_a_put_response_ready_at_cancellation() {
     let fixture = Fixture::new().await;
     let node = fixture.node("a");
@@ -1278,4 +1415,279 @@ async fn shutdown_cancels_resign_preparation_and_keeps_the_stored_owner() {
     assert_eq!(fixture.puts().len(), 1);
     let head = fixture.store.read_head().await.unwrap();
     assert_eq!(head.head().owner.as_ref(), Some(&node.inner.identity));
+}
+
+#[tokio::test(start_paused = true)]
+async fn election_preserves_commit_tail_across_terms() {
+    let fixture = Fixture::new().await;
+    fixture.store.probe_conditional_writes().await.unwrap();
+    let first = fixture.node("first");
+    let second = fixture.node("second");
+
+    let token = acquire(&first).await;
+    let expected_tail = sample_tail(1, token.epoch(), 296, SAMPLE_SHA256);
+    fixture.write_tail_for_test(1, expected_tail.clone()).await;
+
+    renew(&first, token, AuthorityPrecondition::Any)
+        .await
+        .unwrap();
+    first.resign(&token).await.unwrap();
+    let resigned = fixture.store.read_head().await.unwrap();
+    assert!(resigned.head().owner.is_none());
+    assert_eq!(resigned.head().commit_tail(), &expected_tail);
+
+    let successor = acquire(&second).await;
+    assert_eq!(successor.epoch(), token.epoch() + 1);
+    renew(&second, successor, AuthorityPrecondition::Any)
+        .await
+        .unwrap();
+    let state = second.head().await.unwrap();
+    assert_eq!(state.head().epoch(), successor.epoch());
+    assert_eq!(state.head().commit_tail(), &expected_tail);
+    first.shutdown().await;
+    second.shutdown().await;
+}
+
+async fn assert_halted(fixture: &Fixture, node: &Authority, token: FencingToken) {
+    assert_eq!(node.status(), AuthorityStatus::RecoveryRequired);
+    assert_eq!(node.if_active_epoch(token.epoch(), || ()), None);
+    fixture.clear_calls();
+    for rejected in [
+        renew(node, token, AuthorityPrecondition::Any).await,
+        node.takeover().await.map(|_| ()),
+        node.head().await.map(|_| ()),
+    ] {
+        assert!(matches!(
+            rejected,
+            Err(Error::AuthorityRecoveryRequired { .. })
+        ));
+    }
+    assert!(fixture.order().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn confirmed_renewal_halts_on_conflicting_observed_history() {
+    // The final GET can be compatible with the renewal even when the first one was not.
+    for (extra_writes, commits, advance_again) in [
+        (0, 1, false),
+        (1, 2, false),
+        (1, 1, true),
+        (0, 1, true),
+        (1, 2, true),
+    ] {
+        let fixture = Fixture::new().await;
+        let node = fixture.node("a");
+        let token = acquire(&node).await;
+        let mut put = fixture.backend.defer_next_write();
+        let renewal = renew_task(&node, token);
+        put.arrived.notified().await;
+        assert!(put.commit(true).await);
+
+        let tail = sample_tail(commits, token.epoch(), 296, SAMPLE_SHA256);
+        fixture
+            .write_tail_for_test(extra_writes, tail.clone())
+            .await;
+        let observed = node.head().await.unwrap();
+        assert_eq!(observed.head().commit_tail(), &tail);
+        assert_eq!(node.if_active_epoch(token.epoch(), || ()), Some(()));
+        let latest = if advance_again {
+            fixture
+                .write_head_for_test(|head| head.with_next_write_seq().unwrap())
+                .await;
+            let latest = node.head().await.unwrap();
+            assert_eq!(
+                latest.head(),
+                &observed.head().clone().with_next_write_seq().unwrap()
+            );
+            assert_eq!(node.if_active_epoch(token.epoch(), || ()), Some(()));
+            latest
+        } else {
+            observed
+        };
+        let status = node.subscribe_status();
+
+        assert!(put.respond());
+        renewal.await.unwrap().unwrap();
+        assert_eq!(fixture.order(), ["GET"]);
+        node.inner.update(|control, _| {
+            assert_eq!(control.snapshot.as_ref().unwrap().head(), latest.head())
+        });
+        if commits > extra_writes {
+            assert_halted(&fixture, &node, token).await;
+            assert_eq!(*status.borrow(), AuthorityStatus::RecoveryRequired);
+        } else {
+            assert_eq!(node.if_active_epoch(token.epoch(), || ()), Some(()));
+        }
+        node.shutdown().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn renewal_readback_checks_observations_while_the_response_is_delayed() {
+    for conflict in [false, true] {
+        let fixture = Fixture::new().await;
+        let node = fixture.node("a");
+        let token = acquire(&node).await;
+        let mut put = fixture.backend.defer_next_write();
+        let renewal = renew_task(&node, token);
+        put.arrived.notified().await;
+        assert!(put.commit(true).await);
+        let readback = fixture.backend.pause_next_read_response();
+        drop(put);
+        readback.arrived.notified().await;
+
+        // A commit at the renewal's write_seq conflicts. One write later it is legal.
+        let tail = sample_tail(1, token.epoch(), 296, SAMPLE_SHA256);
+        fixture
+            .write_tail_for_test(u64::from(!conflict), tail)
+            .await;
+        node.head().await.unwrap();
+        fixture
+            .write_head_for_test(|head| head.with_next_write_seq().unwrap())
+            .await;
+        let latest = node.head().await.unwrap();
+        readback.release.notify_one();
+        renewal.await.unwrap().unwrap();
+        assert_eq!(fixture.order(), ["GET"]);
+        if conflict {
+            assert_halted(&fixture, &node, token).await;
+        } else {
+            assert_eq!(node.status(), AuthorityStatus::Follower);
+            node.inner.update(|control, _| {
+                assert_eq!(control.snapshot.as_ref().unwrap().head(), latest.head())
+            });
+        }
+        node.shutdown().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn unconfirmed_renewal_cannot_poison_the_next_takeover() {
+    for (apply, expected_error) in [
+        (false, Some(ErrorKind::PermissionDenied)),
+        (true, Some(ErrorKind::ConditionNotMatch)),
+        (true, None),
+    ] {
+        let fixture = Fixture::new().await;
+        let node = fixture.node("a");
+        let token = acquire(&node).await;
+        let mut put = fixture.backend.defer_next_write();
+        let renewal = renew_task(&node, token);
+        put.arrived.notified().await;
+        let tail = sample_tail(1, token.epoch(), 296, SAMPLE_SHA256);
+        fixture.write_tail_for_test(1, tail.clone()).await;
+        assert_eq!(node.head().await.unwrap().head().commit_tail(), &tail);
+        assert!(!put.commit(apply).await);
+        if let Some(expected) = expected_error {
+            assert!(put.respond());
+            let error = renewal.await.unwrap().unwrap_err();
+            assert_eq!(error.authority_storage_error().unwrap().kind(), expected);
+        } else {
+            drop(put);
+            assert_unknown(renewal.await.unwrap());
+        }
+        assert!(fixture.puts().is_empty());
+        assert_eq!(node.status(), AuthorityStatus::Follower);
+        fixture.expire_stored_lease(1).await;
+        assert_eq!(acquire(&node).await.epoch(), token.epoch() + 1);
+        assert_eq!(node.head().await.unwrap().head().commit_tail(), &tail);
+        node.shutdown().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn delayed_reads_distinguish_valid_history_from_floor_regression() {
+    let fixture = Fixture::new().await;
+    let node = fixture.node("a");
+    let slow_initial = fixture.backend.pause_next_read_response();
+    let valid_delayed = head_task(&node);
+    slow_initial.arrived.notified().await;
+
+    let token = acquire(&node).await;
+    fixture
+        .write_tail_for_test(3, sample_tail(3, 1, 296, ALT_SHA256))
+        .await;
+    let slow_seq3 = fixture.backend.pause_next_read_response();
+    let conflicting_delayed = head_task(&node);
+    slow_seq3.arrived.notified().await;
+
+    let tail_2 = sample_tail(2, 1, 296, SAMPLE_SHA256);
+    fixture.write_tail_for_test(1, tail_2.clone()).await;
+    assert_eq!(node.head().await.unwrap().head().commit_tail(), &tail_2);
+
+    // The delayed initial read leaves leadership and the observed commit tail intact.
+    slow_initial.release.notify_one();
+    assert_eq!(
+        valid_delayed.await.unwrap().unwrap().head(),
+        &AuthorityHead::initial()
+    );
+    assert_eq!(node.if_active_epoch(token.epoch(), || 42), Some(42));
+    renew(&node, token, AuthorityPrecondition::Any)
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture
+            .store
+            .read_head()
+            .await
+            .unwrap()
+            .head()
+            .commit_tail(),
+        &tail_2
+    );
+
+    // Earlier write_seq carrying higher committed_sequence proves floor regression and halts service.
+    slow_seq3.release.notify_one();
+    assert!(matches!(
+        conflicting_delayed.await.unwrap(),
+        Err(Error::AuthorityHistoryConflict { .. })
+    ));
+    assert_halted(&fixture, &node, token).await;
+    node.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn history_conflict_halts_service_on_read_and_writer_paths() {
+    let tail_2 = sample_tail(2, 2, 296, SAMPLE_SHA256);
+    // A read establishes an Observed floor, while a renewal establishes an Applied floor.
+    for (via_read, bad_tail) in [
+        (true, sample_tail(2, 2, 296, ALT_SHA256)),
+        (false, sample_tail(3, 1, 296, ALT_SHA256)),
+        (false, sample_tail(4, 2, 296, ALT_SHA256)),
+    ] {
+        let fixture = Fixture::new().await;
+        let node = fixture.node("a");
+        let first = acquire(&node).await;
+        node.resign(&first).await.unwrap();
+        let token = acquire(&node).await;
+        assert_eq!(token.epoch(), 2);
+        fixture.write_tail_for_test(2, tail_2.clone()).await;
+        if via_read {
+            node.head().await.unwrap();
+        } else {
+            renew(&node, token, AuthorityPrecondition::Any)
+                .await
+                .unwrap();
+        }
+
+        let mut status_rx = node.subscribe_status();
+        fixture.write_tail_for_test(1, bad_tail).await;
+        let err = if via_read {
+            node.head().await.unwrap_err()
+        } else {
+            renew(&node, token, AuthorityPrecondition::Any)
+                .await
+                .unwrap_err()
+        };
+        assert!(matches!(err, Error::AuthorityHistoryConflict { .. }));
+        assert_eq!(fixture.order(), ["GET"]);
+        assert_eq!(
+            *status_rx.borrow_and_update(),
+            AuthorityStatus::RecoveryRequired
+        );
+        assert_halted(&fixture, &node, token).await;
+        node.shutdown().await;
+        status_rx.changed().await.unwrap();
+        assert_eq!(*status_rx.borrow_and_update(), AuthorityStatus::Closed);
+    }
 }

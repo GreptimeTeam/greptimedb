@@ -119,13 +119,19 @@ impl HeadStore {
             .await
     }
 
-    /// Replaces the observed version. Term and owner checks belong to the authority.
-    /// Success confirms the PUT only; a subsequent [`Self::read_head`] reports its own result.
+    /// Replaces the observed version without changing the commit tail.
+    /// Term and owner checks belong to the authority. Success confirms the PUT only.
     pub async fn replace_head(
         &self,
         expected: &AuthorityState,
         next: &AuthorityHead,
     ) -> Result<()> {
+        if expected.head().commit_tail() != next.commit_tail() {
+            return error::AuthorityRejectedSnafu {
+                reason: "commit tail changes cannot use replace_head",
+            }
+            .fail();
+        }
         self.replace_at(&self.head_path, expected, next).await
     }
 

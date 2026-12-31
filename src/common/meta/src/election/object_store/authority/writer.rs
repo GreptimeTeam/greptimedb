@@ -216,9 +216,8 @@ impl Writer {
         next.lease_deadline_ms = self.inner.diagnostic_deadline();
         let put = self.inner.update(|control, now| {
             Admission::Takeover.check(control.status)?;
-            if let Some(floor) = &control.snapshot {
-                floor.validate(&self.inner.store, &base)?;
-            }
+            control.validate_floor(&self.inner.store, &base)?;
+            control.track_put(&next);
             Ok(Put {
                 admission: Admission::Takeover,
                 base,
@@ -355,9 +354,7 @@ impl Writer {
             {
                 return Err(rejected("Head is not owned by this term"));
             }
-            if let Some(floor) = &control.snapshot {
-                floor.validate(&self.inner.store, &base)?;
-            }
+            control.validate_floor(&self.inner.store, &base)?;
             precondition.check(base.head())?;
             let next = next?;
             let admission = if matches!(admission, Admission::ConditionalResign(_)) {
@@ -367,6 +364,7 @@ impl Writer {
             } else {
                 admission
             };
+            control.track_put(&next);
             Ok(Some(Put {
                 admission,
                 base,
@@ -430,23 +428,30 @@ impl Writer {
 
     async fn write(&self, put: &Put) -> Result<bool> {
         let response = self.send(put).await;
+        if !matches!(response, PutResponse::Applied) {
+            self.inner.update(|control, _| {
+                if let Admission::Renew(epoch) | Admission::Resign(epoch) = put.admission {
+                    control.retire(epoch);
+                }
+                // Only an unknown outcome can still be confirmed by read-back.
+                if !matches!(response, PutResponse::Unknown(_)) {
+                    control.pending_put = None;
+                }
+            });
+        }
         match response {
             PutResponse::Applied => Ok(self.confirm(put, true)),
-            PutResponse::Unsent(error) | PutResponse::Failed(error) => {
-                self.retire(put);
-                Err(error)
-            }
+            PutResponse::Unsent(error) | PutResponse::Failed(error) => Err(error),
             PutResponse::Conflict(error) => {
-                self.retire(put);
                 // Re-evaluate the observed version and term without replaying the CAS.
                 let _ = self.inner.read(Admission::Read, Some(put.deadline)).await;
                 Err(error)
             }
             PutResponse::Unknown(error) => {
-                self.retire(put);
                 if self.resolve(put).await {
                     Ok(self.confirm(put, false))
                 } else {
+                    self.inner.update(|control, _| control.pending_put = None);
                     Err(error::AuthorityUnknownSnafu.into_error(Box::new(error)))
                 }
             }
@@ -533,12 +538,23 @@ impl Writer {
 
     fn confirm(&self, put: &Put, direct: bool) -> bool {
         self.inner.update(|control, now| {
+            let Some(pending) = control.pending_put.take() else {
+                // Recovery or shutdown already ended local service.
+                return false;
+            };
             let current = control.snapshot.as_ref().map(SnapshotFloor::head);
+            let conflict = pending.conflict.or_else(|| {
+                current.and_then(|head| SnapshotFloor::check_commit_history(head, &put.next).err())
+            });
+            if let Some(reason) = conflict {
+                control.halt_on_history_conflict(reason);
+                return false;
+            }
             let still_current = current
                 .is_none_or(|head| head.write_seq() < put.next.write_seq() || head == &put.next);
             if current.is_none_or(|head| head.write_seq() < put.next.write_seq()) {
                 control.snapshot = Some(SnapshotFloor::Applied {
-                    head: put.next.clone(),
+                    head: pending.target,
                     base: put.base.clone(),
                 });
             }
@@ -569,12 +585,6 @@ impl Writer {
             }
             false
         })
-    }
-
-    fn retire(&self, put: &Put) {
-        if let Admission::Renew(epoch) | Admission::Resign(epoch) = put.admission {
-            self.inner.update(|control, _| control.retire(epoch));
-        }
     }
 }
 
