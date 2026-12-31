@@ -2600,12 +2600,12 @@ mod tests {
                 .partition_expr(),
             ""
         );
+        let target = region_route_by_id(&region_routes, target_regions[1].region_id);
         assert_eq!(
-            region_route_by_id(&region_routes, target_regions[1].region_id)
-                .region
-                .partition_expr(),
+            target.region.partition_expr(),
             to_exprs[1].as_json_str().unwrap()
         );
+        assert!(!target.is_ignore_all_writes());
 
         let dispatch_status = procedure
             .execute(&TestingEnv::procedure_context())

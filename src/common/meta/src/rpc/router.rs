@@ -237,9 +237,8 @@ pub enum WriteRoutePolicy {
     Normal,
     /// Ignores all writes for this region.
     ///
-    /// This policy is typically used during region merge operations, such as repartitioning.
-    /// For example, when merging Region A and Region B into just Region B,
-    /// writes to Region A are ignored, while Region B accepts all writes originating from both regions.
+    /// Repartition uses this policy for retiring merge sources and for new split
+    /// targets while the source expression still covers their ranges.
     IgnoreAllWrites,
 }
 

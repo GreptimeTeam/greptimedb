@@ -292,8 +292,18 @@ impl ExecutePlan {
         let table_route_value = ctx.get_table_route_value().await?;
         // Safety: it is physical table route value.
         let region_routes = table_route_value.region_routes().unwrap();
-        let new_region_routes =
-            AllocateRegion::generate_region_routes(region_routes, &new_allocated_region_routes);
+        // On the first split the default source only receives rows unmatched by the targets.
+        let has_partitioned_source = ctx
+            .persistent_ctx
+            .plans
+            .iter()
+            .flat_map(|plan| &plan.source_regions)
+            .any(|source| source.partition_expr().is_some());
+        let new_region_routes = AllocateRegion::generate_region_routes(
+            region_routes,
+            &new_allocated_region_routes,
+            has_partitioned_source,
+        );
         ctx.update_table_route(&table_route_value, new_region_routes, wal_options)
             .await?;
         ctx.invalidate_table_cache().await?;
@@ -330,6 +340,7 @@ impl AllocateRegion {
     fn generate_region_routes(
         region_routes: &[RegionRoute],
         allocated_routes: &[RegionRoute],
+        has_partitioned_source: bool,
     ) -> Vec<RegionRoute> {
         let region_ids = region_routes
             .iter()
@@ -338,9 +349,11 @@ impl AllocateRegion {
         let mut new_region_routes = region_routes.to_vec();
         for route in allocated_routes {
             if !region_ids.contains(&route.region.id) {
-                // ApplyStaging enables the target when it replaces the source bounds.
                 let mut target = route.clone();
-                target.set_ignore_all_writes();
+                if has_partitioned_source {
+                    // ApplyStaging enables the target when it replaces the source bounds.
+                    target.set_ignore_all_writes();
+                }
                 new_region_routes.push(target);
             }
         }
@@ -1029,8 +1042,11 @@ mod tests {
             owner_term: 6,
             leader_start_term: 5,
         });
+        let source = create_region_descriptor(table_id, 1, "x", 0, 100);
         let mut original_region_routes = create_current_region_routes(table_id, &[1]);
         original_region_routes[0].ownership = ownership;
+        original_region_routes[0].region.partition_expr =
+            source.partition_expr().unwrap().as_json_str().unwrap();
         env.create_physical_table_metadata_for_repartition(
             table_id,
             original_region_routes,
@@ -1043,7 +1059,7 @@ mod tests {
         let mut ctx = new_parent_context(&env, node_manager, table_id);
         ctx.persistent_ctx.plans = vec![RepartitionPlanEntry {
             group_id: Uuid::new_v4(),
-            source_regions: vec![],
+            source_regions: vec![source],
             target_regions: vec![create_target_region_descriptor(table_id, 3, "x", 0, 100)],
             allocated_region_ids: vec![RegionId::new(table_id, 3)],
             pending_deallocate_region_ids: vec![],
