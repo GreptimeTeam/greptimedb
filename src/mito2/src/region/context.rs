@@ -47,7 +47,7 @@ use crate::region::{
     IndexBuildSource, IndexPublication, IndexPublicationStale, LeaderMode, LeaderState,
     RegionContext, RegionOperation, RegionState, TailPublication, TailsEditor, WriteGuardRegistry,
 };
-use crate::sst::file::{FileHandle, FileMeta, FileTimeRange, RegionFileId, overlaps};
+use crate::sst::file::{FileHandle, FileMeta, FileTimeRange, RegionFileId};
 
 /// Distinguishes a validation refusal before the manifest update from a failed
 /// manifest update attempt. Only the latter requires the worker to run recovery
@@ -296,27 +296,8 @@ impl RegionContext {
             }
             .fail();
         };
-        let removed: HashSet<_> = files_to_remove.iter().map(|file| file.file_id).collect();
-        let surviving_ranges: Vec<_> = manifest
-            .files
-            .values()
-            .filter(|sample| !removed.contains(&sample.file_id))
-            .map(|sample| sample.time_range)
-            .collect();
-        let indexes: Vec<_> = manifest
-            .series_indexes
-            .values()
-            .filter(|index| {
-                ranges
-                    .iter()
-                    .any(|range| overlaps(&index.time_range, range))
-                    && !surviving_ranges
-                        .iter()
-                        .any(|range| overlaps(&index.time_range, range))
-            })
-            .map(|index| index.file_id())
-            .collect();
-        if removed.is_empty() && indexes.is_empty() {
+        let indexes = manifest.series_indexes_to_retire(files_to_remove, ranges);
+        if files_to_remove.is_empty() && indexes.is_empty() {
             return Ok(indexes);
         }
         let timestamp_ms = truncate.timestamp_ms;
@@ -653,39 +634,13 @@ impl RegionContext {
             return Ok(IndexPublication::Stale(stale));
         }
 
-        if manifest
-            .files
-            .get(&source.file_meta.file_id)
-            .map(AsRef::as_ref)
-            != Some(&source.file_meta)
-        {
-            return Ok(IndexPublication::Stale(
-                IndexPublicationStale::SourceChanged,
-            ));
-        }
-
-        if manifest.metadata.schema_version != source.schema_version {
-            return Ok(IndexPublication::Stale(
-                IndexPublicationStale::SchemaChanged,
-            ));
-        }
-
-        // Only index metadata is allowed to change in this publication.
-        let mut committed = source.file_meta.clone();
-        committed.available_indexes = updated.available_indexes;
-        committed.indexes = updated.indexes;
-        committed.json_path_index_skips = updated.json_path_index_skips;
-        committed.index_file_size = updated.index_file_size;
-        committed.index_version = updated.index_version;
-
-        let edit = crate::manifest::action::RegionEdit {
+        let committed = match source.apply_index_update(&manifest, updated) {
+            Ok(file) => file,
+            Err(stale) => return Ok(IndexPublication::Stale(stale)),
+        };
+        let edit = RegionEdit {
             files_to_add: vec![committed.clone().into()],
-            files_to_remove: Vec::new(),
             timestamp_ms: Some(chrono::Utc::now().timestamp_millis()),
-            flushed_sequence: None,
-            flushed_entry_id: None,
-            committed_sequence: None,
-            compaction_time_window: None,
             ..Default::default()
         };
         let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit));
@@ -715,17 +670,8 @@ impl RegionContext {
         editor: TailsEditor,
     ) -> Result<TailPublication> {
         let mut manager = self.manager.write().await;
-        match self.state() {
-            RegionState::Leader(LeaderState::NORMAL) => {}
-            state
-                if matches!(
-                    state.operation(),
-                    Some(RegionOperation::Alter | RegionOperation::Edit)
-                ) =>
-            {
-                return Ok(TailPublication::Busy);
-            }
-            _ => return Ok(TailPublication::Stale),
+        if let Some(blocker) = self.state().tail_publication_blocker() {
+            return Ok(blocker);
         }
         if manager.manifest().pending_tails != expected {
             return Ok(TailPublication::Stale);

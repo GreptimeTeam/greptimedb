@@ -1852,6 +1852,32 @@ impl IndexBuildSource {
             schema_version,
         }
     }
+
+    /// Only index fields may change and both the SST and schema generation must still match.
+    fn apply_index_update(
+        &self,
+        manifest: &RegionManifest,
+        updated: FileMeta,
+    ) -> std::result::Result<FileMeta, IndexPublicationStale> {
+        if manifest
+            .files
+            .get(&self.file_meta.file_id)
+            .map(AsRef::as_ref)
+            != Some(&self.file_meta)
+        {
+            return Err(IndexPublicationStale::SourceChanged);
+        }
+        if manifest.metadata.schema_version != self.schema_version {
+            return Err(IndexPublicationStale::SchemaChanged);
+        }
+        let mut file = self.file_meta.clone();
+        file.available_indexes = updated.available_indexes;
+        file.indexes = updated.indexes;
+        file.json_path_index_skips = updated.json_path_index_skips;
+        file.index_file_size = updated.index_file_size;
+        file.index_version = updated.index_version;
+        Ok(file)
+    }
 }
 
 /// State, manifest and lifecycle shared by tasks for one region instance.

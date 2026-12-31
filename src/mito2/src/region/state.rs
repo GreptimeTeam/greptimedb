@@ -22,6 +22,7 @@ use crate::error::{
     Error, FlushableRegionStateSnafu, RegionBusySnafu, RegionStateSnafu, Result,
     UpdateManifestSnafu,
 };
+use crate::region::TailPublication;
 
 /// The observed or expected region state reported in [crate::error::Error].
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -437,6 +438,17 @@ impl RegionState {
                 self.operation(),
                 Some(RegionOperation::Alter | RegionOperation::Edit)
             )
+    }
+
+    /// Replay may run during Alter or Edit, but publication must wait for their completion.
+    pub(crate) fn tail_publication_blocker(self) -> Option<TailPublication> {
+        if self == Self::Leader(LeaderState::NORMAL) {
+            None
+        } else if self.can_replay_tails() {
+            Some(TailPublication::Busy)
+        } else {
+            Some(TailPublication::Stale)
+        }
     }
 
     /// Returns the leader state, or [None] for a follower.
