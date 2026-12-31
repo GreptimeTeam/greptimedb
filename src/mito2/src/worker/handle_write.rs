@@ -423,6 +423,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 }
             }
         }
+        // With retained data, a batch can reach the flush threshold before writes stall.
+        if self.write_buffer_manager.has_retained_bytes() {
+            self.maybe_flush_worker();
+        }
         WRITE_ROWS_TOTAL
             .with_label_values(&["put"])
             .inc_by(put_rows as u64);

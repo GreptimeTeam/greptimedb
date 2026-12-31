@@ -117,19 +117,21 @@ pub trait WriteBufferManager: Send + Sync + std::fmt::Debug {
     /// Returns whether to stall write requests.
     fn should_stall(&self) -> bool;
 
+    /// Returns whether any charges outlive their memtables.
+    fn has_retained_bytes(&self) -> bool {
+        false
+    }
+
     /// Reserves `mem` bytes.
     fn reserve_mem(&self, mem: usize);
 
     /// Removes `mem` bytes from mutable usage. Frozen data still counts toward write stalls.
     fn schedule_free_mem(&self, mem: usize);
 
-    /// Counts bytes still held after a flush as retained. They remain charged to the
-    /// hard limit until the last owner releases them.
+    /// Accounts for new charges from a merge that outlives its memtable.
     fn retain_mem(&self, _bytes: usize) {}
 
-    /// Accounts for bytes retained after an unflushed memtable is dropped.
-    /// Without a flush completion to wake workers, the default manager notifies
-    /// them if total usage has reached the global write buffer size.
+    /// Reclassifies charges that outlive a memtable so stalled workers can retry.
     fn retire_mem(&self, bytes: usize) {
         self.retain_mem(bytes);
     }
@@ -182,7 +184,9 @@ pub struct WriteBufferManagerImpl {
     memory_used: AtomicUsize,
     /// Memory that hasn't been scheduled to free (e.g. used by mutable memtables).
     memory_active: AtomicUsize,
-    /// Part of `memory_used` still held after a memtable is flushed or dropped.
+    /// Part of `memory_used` still held after a memtable drops. On release, subtract
+    /// from `memory_used` first so a reader can see `used <= retained` transiently
+    /// without mistaking released bytes for unflushed data.
     retained_bytes: AtomicUsize,
     /// Optional notifier.
     /// The manager can wake up the worker once we free the write buffer.
@@ -230,9 +234,9 @@ impl WriteBufferManagerImpl {
 
     /// Allowance for new writes when retained bytes would otherwise stall them.
     ///
-    /// A scan may need destination writes to finish before it can release flushed data.
-    /// Limit the allowance to half the buffer or half the remaining headroom,
-    /// whichever is smaller. This leaves room for writes already in flight.
+    /// An `INSERT ... SELECT` scan can hold flushed data until a destination write
+    /// completes. Allow up to half the buffer or half the remaining headroom,
+    /// whichever is smaller. The rejection check still counts all retained bytes.
     fn write_allowance(&self, retained: usize) -> usize {
         if self.global_write_buffer_size == 0 {
             return 0;
@@ -280,6 +284,10 @@ impl WriteBufferManager for WriteBufferManagerImpl {
     fn should_stall(&self) -> bool {
         let retained = self.retained_bytes.load(Ordering::Acquire);
         self.memory_usage() >= self.stall_limit(retained)
+    }
+
+    fn has_retained_bytes(&self) -> bool {
+        self.retained_bytes.load(Ordering::Acquire) > 0
     }
 
     fn flush_target(&self) -> usize {
@@ -331,8 +339,7 @@ impl WriteBufferManager for WriteBufferManagerImpl {
     }
 
     fn release_retained_mem(&self, mem: usize) {
-        // Reduce total usage first so the released bytes do not appear as unflushed
-        // data. Wake workers only after updating both counters.
+        // Wake workers only after updating both counters.
         let previous = self.memory_used.fetch_sub(mem, Ordering::AcqRel);
         self.retained_bytes.fetch_sub(mem, Ordering::Release);
         if previous >= self.global_write_buffer_size
@@ -605,10 +612,7 @@ impl RegionFlushTask {
                     .memtables
                     .immutables()
                     .iter()
-                    .map(|(mem, _)| {
-                        mem.mark_flushed();
-                        mem.id()
-                    })
+                    .map(|(mem, _)| mem.id())
                     .collect();
                 let flush_finished = FlushFinished {
                     origin: self.manifest_ctx.clone(),
@@ -649,6 +653,8 @@ impl RegionFlushTask {
                 }
             }
         };
+        // Let the worker drop the flushed memtables as soon as it applies the edit.
+        drop(version_data);
         self.send_worker_request(worker_request).await;
     }
 

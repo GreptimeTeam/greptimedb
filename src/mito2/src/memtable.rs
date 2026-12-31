@@ -526,9 +526,6 @@ pub trait Memtable: Send + Sync + fmt::Debug {
     /// Turns a mutable memtable into an immutable memtable.
     fn freeze(&self) -> Result<()>;
 
-    /// Marks the memtable's remaining charges after its flush commits to the manifest.
-    fn mark_flushed(&self) {}
-
     /// Records that rows with deletes are about to be written. Writers call it before the
     /// write, so a range that reads the deletes also sees the mark.
     fn mark_delete(&self) {}
@@ -610,7 +607,7 @@ pub struct AllocTracker {
     bytes_allocated: AtomicUsize,
     /// Whether allocating is done.
     is_done_allocating: AtomicBool,
-    /// Whether this tracker's charges are retained after a flush or drop.
+    /// Whether this tracker's charges have outlived their memtable.
     /// The lock also serializes freezing with changes to the charges.
     retained: std::sync::Mutex<bool>,
 }
@@ -659,23 +656,8 @@ impl AllocTracker {
         }
     }
 
-    /// Reclassifies the remaining charges once the manifest update succeeds.
-    fn mark_flushed(&self) {
-        let mut retained = self.retained.lock().unwrap();
-        if *retained {
-            return;
-        }
-        *retained = true;
-        let bytes = self.bytes_allocated();
-        if bytes > 0
-            && let Some(manager) = &self.write_buffer_manager
-        {
-            manager.retain_mem(bytes);
-        }
-    }
-
-    /// Retires a dropped memtable so charges still pinned by readers no longer
-    /// count as mutable or unflushed write pressure.
+    /// Called once after the bulk memtable releases its parts. Remaining charges
+    /// still count toward the hard limit but no longer represent unflushed data.
     fn retire(&self) {
         let mut retained = self.retained.lock().unwrap();
         let bytes = self.bytes_allocated();
@@ -686,9 +668,6 @@ impl AllocTracker {
             && let Some(manager) = &self.write_buffer_manager
         {
             manager.schedule_free_mem(bytes);
-        }
-        if *retained {
-            return;
         }
         *retained = true;
         if bytes > 0
@@ -1491,7 +1470,7 @@ mod tests {
         tracker.done_allocating();
         // Freezing alone cannot relieve pressure from a slow or failed flush.
         assert!(manager.should_stall());
-        tracker.mark_flushed();
+        tracker.retire();
         assert_eq!(1100, manager.memory_usage());
         assert!(!manager.should_flush_engine());
         assert!(!manager.should_stall());

@@ -465,14 +465,33 @@ impl<'a> Drop for MergingFlagsGuard<'a> {
     }
 }
 
+/// Retires charges when the memtable releases its parts, even if a background
+/// merge still holds a reference to the tracker.
+struct BulkAllocTracker(Arc<AllocTracker>);
+
+impl std::ops::Deref for BulkAllocTracker {
+    type Target = Arc<AllocTracker>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for BulkAllocTracker {
+    fn drop(&mut self) {
+        self.0.retire();
+    }
+}
+
 /// Memtable that ingests and scans parts directly.
 pub struct BulkMemtable {
     id: MemtableId,
     /// Configuration for the bulk memtable.
     config: BulkMemtableConfig,
+    // Fields drop in declaration order. Release our parts before retiring their charges.
     parts: Arc<RwLock<BulkParts>>,
     metadata: RegionMetadataRef,
-    alloc_tracker: Arc<AllocTracker>,
+    alloc_tracker: BulkAllocTracker,
     max_timestamp: AtomicI64,
     min_timestamp: AtomicI64,
     max_sequence: AtomicU64,
@@ -498,12 +517,6 @@ pub struct BulkMemtable {
     row_group_size: usize,
     float_field_encoding: FloatFieldEncoding,
     narthex_format: bool,
-}
-
-impl Drop for BulkMemtable {
-    fn drop(&mut self) {
-        self.alloc_tracker.retire();
-    }
 }
 
 impl std::fmt::Debug for BulkMemtable {
@@ -841,10 +854,6 @@ impl Memtable for BulkMemtable {
         Ok(())
     }
 
-    fn mark_flushed(&self) {
-        self.alloc_tracker.mark_flushed();
-    }
-
     fn decoded_bytes(&self) -> usize {
         self.written_bytes.load(Ordering::Relaxed)
     }
@@ -994,7 +1003,7 @@ impl BulkMemtable {
             config: config.clone(),
             parts: Arc::new(RwLock::new(BulkParts::default())),
             metadata,
-            alloc_tracker: Arc::new(AllocTracker::new(write_buffer_manager)),
+            alloc_tracker: BulkAllocTracker(Arc::new(AllocTracker::new(write_buffer_manager))),
             max_timestamp: AtomicI64::new(i64::MIN),
             min_timestamp: AtomicI64::new(i64::MAX),
             max_sequence: AtomicU64::new(0),

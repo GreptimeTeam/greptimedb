@@ -527,8 +527,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         region_id: RegionId,
         mut request: FlushFinished,
     ) {
-        // Notifies other workers. Even the remaining steps of this method fail we still
-        // wake up other workers as we have released some memory by flush.
+        // Wake other workers even if applying the edit fails. The buffer manager
+        // can wake them again when the old memtables drop.
         self.notify_group();
 
         let region = match self.regions.get_region(region_id) {
