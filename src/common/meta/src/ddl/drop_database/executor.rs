@@ -345,7 +345,14 @@ mod tests {
         let err = state.next(&ddl_context, &mut ctx).await.unwrap_err();
 
         assert!(matches!(err, Error::NoLeader { .. }), "{err:?}");
-        let table_info_manager = ddl_context.table_metadata_manager.table_info_manager();
+        let table_metadata_manager = &ddl_context.table_metadata_manager;
+        let record = table_metadata_manager
+            .dropped_table_manager()
+            .get(table_id)
+            .await
+            .unwrap();
+        assert!(record.is_none());
+        let table_info_manager = table_metadata_manager.table_info_manager();
         assert!(table_info_manager.get(table_id).await.unwrap().is_some());
     }
 

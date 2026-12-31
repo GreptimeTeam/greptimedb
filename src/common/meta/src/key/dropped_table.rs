@@ -212,12 +212,12 @@ impl TableMetadataManager {
             }
         }
         // A restore that failed halfway may have left the marker without the table info.
-        let restorable = [
+        let restorable_keys = [
             dropped_at_key(table_id),
             TableInfoKey::new(table_id).to_bytes(),
         ];
-        let tombstones = self.tombstone_manager.batch_get(&restorable).await?;
-        Ok(tombstones.len() == restorable.len())
+        let tombstones = self.tombstone_manager.batch_get(&restorable_keys).await?;
+        Ok(tombstones.len() == restorable_keys.len())
     }
 
     /// Deletes the metadata and the tombstones that a failed drop left. A later table may have the same

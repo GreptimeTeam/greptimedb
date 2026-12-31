@@ -516,8 +516,8 @@ pub(crate) fn purging_key(table_id: TableId) -> Vec<u8> {
     format!("{PURGING_KEY_PREFIX}/{table_id}").into_bytes()
 }
 
-/// Returns the keys of everything but the metadata that a table may have in the tombstones.
-fn tombstone_marker_keys(table_id: TableId) -> Vec<Vec<u8>> {
+/// Returns the raw keys of the drop markers of a table, which exist only in the tombstones.
+pub(crate) fn tombstone_marker_keys(table_id: TableId) -> Vec<Vec<u8>> {
     vec![
         dropped_at_key(table_id),
         retention_expires_at_key(table_id),
@@ -1201,14 +1201,7 @@ impl TableMetadataManager {
         for batch in dropped_tables.chunks_mut(128) {
             let marker_keys = batch
                 .iter()
-                .flat_map(|table| {
-                    vec![
-                        dropped_at_key(table.table_id),
-                        retention_expires_at_key(table.table_id),
-                        drop_generation_key(table.table_id),
-                        purging_key(table.table_id),
-                    ]
-                })
+                .flat_map(|table| tombstone_marker_keys(table.table_id))
                 .collect::<Vec<_>>();
             let marker_values = self.tombstone_manager.batch_get(&marker_keys).await?;
             for table in batch {
