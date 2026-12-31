@@ -7,7 +7,7 @@ Author: "Dennis Zhuang <killme2008@gmail.com>"
 
 # Summary
 
-Replace the Tantivy fulltext backend with a native inverted index that stores, for each term, the row ids in an SST that contain it. The index uses the tokenizer and term semantics of `matches_term`, so for supported terms it returns the matching rows instead of candidates. For files that a query covers completely, `COUNT(*)` with such a predicate is computed from the postings without reading data pages. Other queries read only the matching rows and skip the text column when they don't output it. A per-column `positions` option records term positions, so ASCII phrases are answered from the index as well. Bloom remains the default fulltext backend. The native index is selected with `backend = 'inverted'`; `'tantivy'` becomes an alias for it, and the Tantivy dependency is removed. Rolling back to v1.2 stays supported.
+Replace the Tantivy fulltext backend with a native inverted index that stores, for each term, the row ids in an SST that contain it. The index uses the tokenizer and term semantics of `matches_term`, so for supported terms it returns the matching rows instead of candidates. For files that a query covers completely, `COUNT(*)` with such a predicate is computed from the postings without reading data pages. Other queries read only the matching rows and skip the text column when they don't output it. A per-column `positions` option records term positions, so phrases are answered from the index as well. Bloom remains the default fulltext backend. The native index is selected with `backend = 'inverted'`; `'tantivy'` becomes an alias for it, and the Tantivy dependency is removed. Rolling back to v1.2 stays supported.
 
 # Motivation
 
@@ -33,7 +33,7 @@ An index that stores exact row ids per term answers a count directly and limits 
 
 - Changing the default backend. Bloom remains the default because it is much smaller.
 - Relevance scoring, ranking, or language-specific analyzers such as stemming or dictionary-based Chinese segmentation.
-- Exact single Han characters, Han phrases that start or end with a single Han character, and exact phrases in other non-ASCII text such as kana or Hangul. See [Open Questions](#open-questions).
+- Exact single CJK characters, and exact phrases that start or end with a single CJK character. See [Open Questions](#open-questions).
 - Persisted pre-aggregation or term statistics. Counts come from the postings.
 
 # Proposal
@@ -56,7 +56,7 @@ The planner decides per file. A file with a native index is answered from the po
 
 ## Query semantics
 
-The index and the planner work with one primitive, `matches_term(column, term)`. The tokenizer emits each maximal run of ASCII alphanumerics or of other alphanumerics as a token, and emits each pair of adjacent characters in a Han run. The Bloom backend uses the same tokenizer.
+The index and the planner work with one primitive, `matches_term(column, term)`. CJK characters (Han, kana, and Hangul) form one class. The tokenizer emits each maximal run of ASCII alphanumerics or of other non-CJK alphanumerics as a token, and emits each pair of adjacent characters in a CJK run. CJK text has no spaces between words, so a term with CJK characters matches as a substring: `matches_term('サーバーエラー', 'エラー')` is true. The Bloom backend uses the same tokenizer.
 
 Case-insensitive search is written `matches_term(lower(column), term)`. The index lowercases the whole row before tokenizing, as DataFusion's `lower` does. Lowercasing each token separately gives different tokens for characters such as `İ` (U+0130) and `K` (U+212A, the Kelvin sign).
 
@@ -65,12 +65,12 @@ Case-insensitive search is written `matches_term(lower(column), term)`. The inde
 A predicate is exact for a file only when all of these hold:
 
 - The index and the predicate use the same case rule. A lowercased index serves `matches_term(lower(column), ...)`, not the case-sensitive form.
-- Every term is a whole token: lowercase ASCII alphanumerics, or exactly two Han characters. On a file with positions, a term can also be an ASCII phrase whose ends are alphanumeric, or a phrase that starts and ends with two Han characters.
+- Every term is a whole token: lowercase ASCII alphanumerics, or exactly two CJK characters. On a file with positions, a term can also be an ASCII phrase whose ends are alphanumeric, or a phrase that starts and ends with two CJK characters.
 - Every row of the file is visible: the table has no deduplication or deletes.
 
 A phrase matches where its words appear as consecutive tokens separated by the same text that `matches_term` sees. If the check would decode too many positions, or the file didn't record a separator of the phrase, the index leaves the phrase to the recheck instead of reporting it absent.
 
-For other terms, the postings prune only where a posting is a necessary condition for a match, and the remaining rows are evaluated again. Otherwise the file is filtered row by row. A missing posting is not always proof of absence: a single Han character such as `中` matches a row containing `中文`, whose postings hold only the pair `中文`.
+For other terms, the postings prune only where a posting is a necessary condition for a match, and the remaining rows are evaluated again. Otherwise the file is filtered row by row. A missing posting is not always proof of absence: a single CJK character such as `中` matches a row containing `中文`, whose postings hold only the pair `中文`.
 
 For one file, the indexes give each predicate the exact set of rows where it is true, a superset of that set, or nothing. A predicate that no index serves, such as `LIKE '%timeout%'`, gets nothing, and so does a column whose blob is missing or rejected. Nothing is different from an exact empty set: it proves no absence. Results combine as follows:
 
@@ -115,7 +115,9 @@ The split and the `ORDER BY` narrowing apply only to append-only tables. `EXPLAI
 
 Rollback to v1.2 is supported. The native index uses its own Puffin blob type, and v1.2 ignores blobs it does not know. For a file that has native postings and no Tantivy blob, v1.2 skips index pruning for the column and filters the rows, so it returns the same rows as without an index. Files that still carry Tantivy blobs, and files that v1.2 writes after the rollback, keep the v1.2 behavior, including its Tantivy prefilter. A table that mixes both kinds of files therefore returns what v1.2 returns for each file. `matches` is evaluated with the v1.2 rule.
 
-Positions use a newer version of the native blob. v1.2 ignores native blobs of every version, so a rollback reads tables written with positions. If v1.2 rewrites the table metadata, it drops the unknown `positions` option, which must then be set again after the next upgrade.
+Positions and the CJK tokenization each use a newer version of the native blob. v1.2 ignores native blobs of every version, so a rollback reads tables written with positions. If v1.2 rewrites the table metadata, it drops the unknown `positions` option, which must then be set again after the next upgrade.
+
+The CJK tokenization also gives Bloom a new blob version. The new version still reads older Bloom blobs, but probes them only with ASCII and Han terms, which both versions tokenize the same way. Other non-ASCII queries are not pruned on those files until compaction or `ADMIN BUILD_INDEX` rewrites them. Earlier releases, v1.2 and v1.3 included, don't read the new Bloom blobs and scan those files without pruning.
 
 The version that adds the native reader also writes it. After the upgrade, existing Tantivy blobs are ignored: those files are filtered row by row until compaction or `ADMIN BUILD_INDEX` rewrites them with native postings.
 
@@ -165,19 +167,20 @@ Drawbacks:
 - Postings are much larger than a Bloom filter. On 64 million rows of a ten-column application log with a random request ID in each message, the native index was 46% of the Parquet size, and Bloom was 2.5%. Bloom therefore remains the default, and the native index is configured per column.
 - Build memory has no total upper bound. The term budget is soft and per column, the segment directories grow with the number of segments, and concurrent builds are not bounded together. In one undisturbed run, the streaming prototype reached 3.05 GB peak process RSS while compacting the 64-million-row table.
 - Index-only `COUNT` helps only files that lie inside the time range. How many files a query over the last few minutes covers depends on the flush and compaction layout. Files the range cuts, and counts with conditions on other columns, read the matching rows.
-- Only whole tokens, and on columns with positions ASCII phrases and phrases with two Han characters at each end, are exact. Substrings, single Han characters, and other phrases are evaluated again, and users need to write `matches_term(lower(col), ...)` to get the exact path.
+- Only whole tokens, and on columns with positions ASCII phrases and phrases with two CJK characters at each end, are exact. Substrings of non-CJK tokens, single CJK characters, and other phrases are evaluated again, and users need to write `matches_term(lower(col), ...)` to get the exact path.
 - Positions grew the index by 15% to 31% and build time by 19% in a prototype, so they are off by default.
 - `matches` results change where the old rule disagreed with term semantics. Queries that rely on substring matching need `LIKE`.
 - After a rollback to v1.2, queries on native-indexed columns scan the column until the files are rewritten.
 
 # Implementation Plan
 
-1. Fix the semantics in tests first: `matches_term`, `matches`, `NULL`, case, Unicode, and Han terms, checked against unindexed results across old files, mixed files, memtables, and compaction.
+1. Fix the semantics in tests first: `matches_term`, `matches`, `NULL`, case, Unicode, and CJK terms, checked against unindexed results across old files, mixed files, memtables, and compaction.
 2. Add the native reader, writer, and cache with per-file fallback, and the `inverted` backend name. Add compatibility tests for rollback to v1.2: files with only native postings return unindexed results, mixed tables keep the v1.2 behavior per file, and writes, compaction, and a second upgrade after the rollback behave the same.
 3. Add index-only `COUNT` behind the per-file exactness checks, with distributed partial counts and row-level tests.
 4. Remove the Tantivy writer, reader, and dependency.
 5. Read the matching rows: skip the text column, narrow `ORDER BY ts LIMIT n`, accept `OR` and conditions on other columns, and count files the time range cuts.
 6. Add the `positions` option with word pairs, then answer phrases from positions in counts, row reads, and `ORDER BY ts LIMIT n`.
+7. Treat Han, kana, and Hangul as one CJK class in the tokenizer and `matches_term`, then answer CJK terms and phrases from postings.
 
 Benchmarks compare the native index with Bloom, the default, as well as with Tantivy, and report cold and hot queries separately. Besides latency, they report bytes read from Parquet and from the index, decoded rows, and object storage requests. On the same data, SQL `INSERT` and flush keep at least the v1.2.1 throughput.
 
@@ -193,7 +196,7 @@ Store positions by default. With positions, phrase queries can skip the recheck.
 
 # Open Questions
 
-- Should single Han characters, and phrases in kana or Hangul, become exact? A single Han character needs the union of the postings of every token that contains it. A kana or Hangul phrase matches as a substring, but the index records each kana or Hangul run as one token, so a phrase edge can be part of a longer token.
+- Should single CJK characters, and phrases that start or end with one, become exact? A single CJK character needs the union of the postings of every pair that contains it.
 
 # Future Work
 
