@@ -1781,19 +1781,25 @@ impl ErrorExt for NotSubmittedError {
 #[derive(Clone)]
 struct AllUnsubmittedDatanodeHandler {
     retryable: bool,
-    first_attempt_uncertain: Option<Arc<std::sync::atomic::AtomicBool>>,
+    first_attempt_uncertain: Option<Arc<AtomicBool>>,
+    /// When set, only this peer returns `NotSubmitted`; other peers return `PotentiallySubmitted`.
+    unsubmitted_peer_id: Option<u64>,
 }
 
 #[async_trait::async_trait]
 impl crate::test_util::MockDatanodeHandler for AllUnsubmittedDatanodeHandler {
-    async fn handle(&self, _peer: &Peer, _request: RegionRequest) -> Result<RegionResponse> {
+    async fn handle(&self, peer: &Peer, _request: RegionRequest) -> Result<RegionResponse> {
+        let may_have_been_submitted = self
+            .first_attempt_uncertain
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+            || self
+                .unsubmitted_peer_id
+                .is_some_and(|only_id| peer.id != only_id);
         Err(Error::External {
             source: common_error::ext::BoxedError::new(NotSubmittedError {
                 retryable: self.retryable,
-                may_have_been_submitted: self
-                    .first_attempt_uncertain
-                    .as_ref()
-                    .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)),
+                may_have_been_submitted,
             }),
             location: snafu::Location::default(),
         })
@@ -1814,6 +1820,7 @@ async fn test_on_submit_alter_request_all_unsubmitted_cleans_poisons() {
         let node_manager = Arc::new(MockDatanodeManager::new(AllUnsubmittedDatanodeHandler {
             retryable,
             first_attempt_uncertain: None,
+            unsubmitted_peer_id: None,
         }));
         let provider = Arc::new(MockContextProvider::default());
         let (mut procedure, procedure_id) = prepare_alter_table_procedure(node_manager).await;
@@ -1827,37 +1834,57 @@ async fn test_on_submit_alter_request_all_unsubmitted_cleans_poisons() {
 }
 
 #[tokio::test]
-async fn test_unsubmitted_retry_keeps_poison_after_ambiguous_dispatch() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    let uncertain = Arc::new(AtomicBool::new(true));
-    let node_manager = Arc::new(MockDatanodeManager::new(AllUnsubmittedDatanodeHandler {
-        retryable: true,
-        first_attempt_uncertain: Some(uncertain.clone()),
-    }));
-    let ddl_context = new_ddl_context(node_manager);
-    let provider = MockContextProvider::default();
-    let (mut procedure, procedure_id) =
-        prepare_alter_table_procedure_in_context(ddl_context.clone()).await;
-
-    for _ in 0..2 {
+async fn test_mixed_unsubmitted_and_potentially_submitted_keeps_poison() {
+    for retryable in [true, false] {
+        let node_manager = Arc::new(MockDatanodeManager::new(AllUnsubmittedDatanodeHandler {
+            retryable,
+            first_attempt_uncertain: None,
+            unsubmitted_peer_id: Some(1),
+        }));
+        let provider = Arc::new(MockContextProvider::default());
+        let (mut procedure, procedure_id) = prepare_alter_table_procedure(node_manager).await;
         let err = procedure
+            .submit_alter_region_requests(procedure_id, provider.as_ref())
+            .await
+            .unwrap_err();
+        assert_eq!(err.is_retry_later(), retryable);
+        assert!(!err.need_clean_poisons());
+    }
+}
+
+#[tokio::test]
+async fn test_unsubmitted_retry_keeps_poison_after_ambiguous_dispatch() {
+    for retryable in [true, false] {
+        let uncertain = Arc::new(AtomicBool::new(true));
+        let node_manager = Arc::new(MockDatanodeManager::new(AllUnsubmittedDatanodeHandler {
+            retryable,
+            first_attempt_uncertain: Some(uncertain.clone()),
+            unsubmitted_peer_id: None,
+        }));
+        let ddl_context = new_ddl_context(node_manager);
+        let provider = MockContextProvider::default();
+        let (mut procedure, procedure_id) =
+            prepare_alter_table_procedure_in_context(ddl_context.clone()).await;
+
+        for _ in 0..2 {
+            let err = procedure
+                .submit_alter_region_requests(procedure_id, &provider)
+                .await
+                .unwrap_err();
+            assert_eq!(err.is_retry_later(), retryable);
+            assert!(!err.need_clean_poisons());
+            uncertain.store(false, Ordering::Relaxed);
+        }
+
+        let mut restored =
+            AlterTableProcedure::from_json(&procedure.dump().unwrap(), ddl_context).unwrap();
+        let err = restored
             .submit_alter_region_requests(procedure_id, &provider)
             .await
             .unwrap_err();
-        assert!(err.is_retry_later());
+        assert_eq!(err.is_retry_later(), retryable);
         assert!(!err.need_clean_poisons());
-        uncertain.store(false, Ordering::Relaxed);
     }
-
-    let mut restored =
-        AlterTableProcedure::from_json(&procedure.dump().unwrap(), ddl_context).unwrap();
-    let err = restored
-        .submit_alter_region_requests(procedure_id, &provider)
-        .await
-        .unwrap_err();
-    assert!(err.is_retry_later());
-    assert!(!err.need_clean_poisons());
 }
 
 #[tokio::test]
@@ -1913,6 +1940,7 @@ async fn test_region_first_alter_keeps_poison_when_catalog_write_fails() {
     let mut restored =
         AlterTableProcedure::from_json(&procedure.dump().unwrap(), readonly).unwrap();
     let err = restored.on_update_metadata().await.unwrap_err();
+    assert_matches!(err, Error::ReadOnlyKvBackend { .. });
     assert!(!err.need_clean_poisons());
     let key = table_poison_key(1024).to_string();
     assert_eq!(
