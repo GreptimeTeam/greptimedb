@@ -32,7 +32,7 @@ use crate::region::catchup::{
     CandidateLease, CatchupPreparation, RegionCatchupTask, TakeoverPrepared, hand_over,
     requires_handover, takeover_source,
 };
-use crate::region::opener::{RegionOpener, maybe_preload_caches};
+use crate::region::opener::{RegionOpener, WalReplayOptions, maybe_preload_caches};
 use crate::region::{AwaitedPromotion, CatchupRegionsRef, MitoRegion, MitoRegionRef};
 use crate::request::{
     BackgroundNotify, BuildIndexRequest, CaughtUpAgain, HandedOver, OptionOutputTx,
@@ -254,7 +254,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             )
         });
         let wal = self.wal.clone();
-        let allow_stale_entries = self.config.allow_stale_entries;
+        let replay_options = WalReplayOptions::new(&self.config);
         let node_lease = self.node_lease.clone();
         let granted_leases = self.granted_leases.clone();
         let node_id = self.file_ref_manager.node_id();
@@ -296,7 +296,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                     }
                 }
                 None => {
-                    let mut task = RegionCatchupTask::new(region.clone(), wal, allow_stale_entries)
+                    let mut task = RegionCatchupTask::new(region.clone(), wal, replay_options)
                         .with_entry_receiver(entry_receiver)
                         .with_expected_last_entry_id(request.entry_id)
                         .with_set_writable(request.set_writable)
@@ -395,14 +395,17 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             });
             let result = async {
                 let replacement = opener.open(&config, &wal).await?;
-                let mut task =
-                    RegionCatchupTask::new(replacement.clone(), wal, config.allow_stale_entries)
-                        .with_entry_receiver(entry_receiver)
-                        .with_node_id(node_id)
-                        .with_expected_last_entry_id(request.entry_id)
-                        .with_set_writable(request.set_writable)
-                        .with_replay_checkpoint_entry_id(request.checkpoint.map(|c| c.entry_id))
-                        .with_acknowledged_entry_id(acknowledged_entry_id);
+                let mut task = RegionCatchupTask::new(
+                    replacement.clone(),
+                    wal,
+                    WalReplayOptions::new(&config),
+                )
+                .with_entry_receiver(entry_receiver)
+                .with_node_id(node_id)
+                .with_expected_last_entry_id(request.entry_id)
+                .with_set_writable(request.set_writable)
+                .with_replay_checkpoint_entry_id(request.checkpoint.map(|c| c.entry_id))
+                .with_acknowledged_entry_id(acknowledged_entry_id);
                 match &candidate {
                     Some(candidate) => {
                         try_join!(task.run(), candidate.wait(&region))?;

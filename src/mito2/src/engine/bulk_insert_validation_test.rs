@@ -98,14 +98,13 @@ async fn scan_num_rows(engine: &MitoEngine, region_id: RegionId) -> usize {
 
 #[tokio::test]
 async fn test_encoded_sparse_keys_reject_whole_batch_and_replay() {
+    use crate::test_util::{LogStoreImpl, reopen_skipping_unapplicable};
+    use crate::wal::Wal;
     use api::v1::bulk_wal_entry::Body;
     use api::v1::value::ValueData;
     use api::v1::{BulkWalEntry, ColumnDataType, Mutation, OpType, WalEntry, WriteHint};
     use mito_codec::row_converter::SparsePrimaryKeyCodec;
     use store_api::logstore::provider::Provider;
-
-    use crate::test_util::LogStoreImpl;
-    use crate::wal::Wal;
 
     for bulk in [false, true] {
         let mut env = TestEnv::new().await;
@@ -208,7 +207,8 @@ async fn test_encoded_sparse_keys_reject_whole_batch_and_replay() {
         }
 
         // A release that checked the keys after the WAL append left such writes in the WAL. The
-        // replay doesn't apply them, but publishes their sequences.
+        // open fails on them; with `skip_unapplicable_wal_entries` the replay skips them and publishes
+        // their sequences.
         let version = engine
             .find_region(region_id)
             .unwrap()
@@ -251,7 +251,14 @@ async fn test_encoded_sparse_keys_reject_whole_batch_and_replay() {
             )
             .unwrap();
         writer.write_to_wal().await.unwrap();
-        reopen_region(&engine, region_id, table_dir.clone(), true, options.clone()).await;
+        let engine = reopen_skipping_unapplicable(
+            &mut env,
+            engine,
+            region_id,
+            table_dir.clone(),
+            options.clone(),
+        )
+        .await;
         assert_eq!(0, scan_num_rows(&engine, region_id).await);
         let replayed = engine
             .find_region(region_id)

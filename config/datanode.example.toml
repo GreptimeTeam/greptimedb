@@ -772,6 +772,14 @@ max_concurrent_scan_files = 384
 ## Whether to allow stale WAL entries read during replay.
 allow_stale_entries = false
 
+## Whether WAL replay skips writes that can't be applied to the memtable instead of failing
+## the region open. Skipped writes are logged and counted in
+## `greptime_mito_wal_replay_skipped_rows_total`; rows they applied before failing are kept.
+## WAL written by an older version can hold such writes, so a region may fail to open after
+## an upgrade until this is turned on.
+## A recovery switch: turn it on, restart, let the region flush, then turn it off.
+skip_unapplicable_wal_entries = false
+
 ## Memory limit for table scans across all queries and regions.
 ## Defaults to 30% of cgroup memory, or host memory when no cgroup limit is available.
 ## 15% of the limit is set aside for reading row groups ahead of scans.

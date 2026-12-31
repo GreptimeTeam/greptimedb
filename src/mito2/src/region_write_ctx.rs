@@ -17,7 +17,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::{iter, mem};
 
 use api::v1::{BulkWalEntry, Mutation, OpType, Rows, WalEntry, WriteHint};
-use common_telemetry::error;
 use common_time::Timestamp;
 use futures::stream::{FuturesUnordered, StreamExt};
 use itertools::{Either, Itertools};
@@ -438,6 +437,15 @@ impl RegionWriteCtx {
     /// Installs ordinary and bulk writes, publishes their sequence and entry ID, and then answers
     /// the waiters.
     pub(crate) async fn write_memtables(&mut self) {
+        self.install_writes().await;
+        self.publish_sequence_and_entry_id();
+        for notify in self.notifiers_mut() {
+            notify.notify_result();
+        }
+    }
+
+    /// Installs ordinary and bulk writes without publishing their sequence and entry ID.
+    pub(crate) async fn install_writes(&mut self) {
         if self.failed {
             return;
         }
@@ -471,20 +479,18 @@ impl RegionWriteCtx {
                 .saturating_sub(prev_decoded_bytes);
             written_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
         }
-        if self.source == WriteSource::WalReplay {
-            // A replay has no waiter to answer.
-            let notifiers = self.wal_notifiers.iter().chain(&self.bulk_notifiers);
-            for err in notifiers.filter_map(|notify| notify.err.as_ref()) {
-                error!(
-                    err; "Failed to replay a write to the memtable, region: {}, entry id: {}",
-                    self.region_id, self.next_entry_id - 1
-                );
-            }
-        }
-        self.publish_sequence_and_entry_id();
-        for notify in self.notifiers_mut() {
-            notify.notify_result();
-        }
+    }
+
+    /// Returns the installation errors of the writes that failed, each with the position of
+    /// the write: mutations first, then bulk parts, in the order they were pushed.
+    pub(crate) fn write_errors(&self) -> impl Iterator<Item = (usize, &Arc<Error>)> {
+        self.wal_notifiers
+            .iter()
+            .chain(&self.converted_notifiers)
+            .chain(self.memtable_mutations.iter().map(|(_, notify)| notify))
+            .chain(&self.bulk_notifiers)
+            .enumerate()
+            .filter_map(|(i, notify)| Some((i, notify.err.as_ref()?)))
     }
 
     fn is_skip_wal_write(&self, request_skip_wal: bool) -> bool {
@@ -729,7 +735,7 @@ impl RegionWriteCtx {
     /// Publishes the assigned sequences and entry id to the region's committed
     /// watermark. Only call after all memtable writes have completed; a failed
     /// context must not publish.
-    fn publish_sequence_and_entry_id(&self) {
+    pub(crate) fn publish_sequence_and_entry_id(&self) {
         if self.failed {
             return;
         }

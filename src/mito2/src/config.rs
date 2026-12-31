@@ -211,6 +211,11 @@ pub struct MitoConfig {
     pub max_concurrent_scan_files: usize,
     /// Whether to allow stale entries read during replay.
     pub allow_stale_entries: bool,
+    /// Whether WAL replay skips writes that can't be applied to the memtable instead of failing
+    /// the region open. WAL written by an older version can hold such writes, so a region
+    /// may fail to open after an upgrade until this is turned on. A recovery switch: turn it on,
+    /// restart, let the region flush, then turn it off.
+    pub skip_unapplicable_wal_entries: bool,
     /// Memory limit for table scans across all queries (default: 30% of system memory).
     /// 15% of it is set aside for reading row groups ahead of scans.
     /// Setting it to 0 or "unlimited" disables the limit.
@@ -307,6 +312,7 @@ impl Default for MitoConfig {
             sst_write_buffer_size: DEFAULT_WRITE_BUFFER_SIZE,
             max_concurrent_scan_files: DEFAULT_MAX_CONCURRENT_SCAN_FILES,
             allow_stale_entries: false,
+            skip_unapplicable_wal_entries: false,
             scan_memory_limit: MemoryLimit::Percentage(30),
             scan_memory_mode: ScanMemoryMode::Basic,
             scan_memory_on_exhausted: OnExhaustedPolicy::Fail,

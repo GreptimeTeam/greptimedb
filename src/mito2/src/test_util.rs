@@ -1953,6 +1953,50 @@ pub(crate) async fn reopen_region_with(
     }
 }
 
+/// Restarts `engine` and checks that opening the region fails on a write in its WAL that can't
+/// be applied. Then restarts it with `skip_unapplicable_wal_entries`, opens the region as a
+/// leader, and returns the engine.
+pub(crate) async fn reopen_skipping_unapplicable(
+    env: &mut TestEnv,
+    engine: MitoEngine,
+    region_id: RegionId,
+    table_dir: String,
+    options: HashMap<String, String>,
+) -> MitoEngine {
+    let open = || {
+        RegionRequest::Open(RegionOpenRequest {
+            engine: String::new(),
+            table_dir: table_dir.clone(),
+            options: options.clone(),
+            skip_wal_replay: false,
+            path_type: PathType::Bare,
+            checkpoint: None,
+            requirements: Default::default(),
+        })
+    };
+    let engine = env.reopen_engine(engine, MitoConfig::default()).await;
+    let error = engine.handle_request(region_id, open()).await.unwrap_err();
+    assert!(
+        format!("{error:?}").contains("skip_unapplicable_wal_entries"),
+        "{error:?}"
+    );
+
+    let engine = env
+        .reopen_engine(
+            engine,
+            MitoConfig {
+                skip_unapplicable_wal_entries: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    engine.handle_request(region_id, open()).await.unwrap();
+    engine
+        .set_region_role(region_id, RegionRole::Leader)
+        .unwrap();
+    engine
+}
+
 pub(crate) fn set_skip_wal_request(skip_wal: bool) -> RegionRequest {
     RegionRequest::Alter(RegionAlterRequest {
         kind: AlterKind::SetRegionOptions {

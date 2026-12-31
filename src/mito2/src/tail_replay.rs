@@ -122,6 +122,8 @@ pub(crate) struct TailReplayTask<S> {
     pub(crate) request_sender: Sender<WorkerRequestWithTime>,
     /// Limits of the node's tail replays.
     pub(crate) limits: TailReplayLimits,
+    /// Whether the replay skips writes that can't be applied instead of failing.
+    pub(crate) skip_unapplicable_wal_entries: bool,
     pub(crate) state: CancellableTaskState,
 }
 
@@ -365,7 +367,16 @@ impl<S: LogStore> TailReplayTask<S> {
                 if entry_id > tail.upto {
                     break;
                 }
-                replay_entry(provider, region_id, &chunk, entry, entry_id).await?;
+                replay_entry(
+                    provider,
+                    region_id,
+                    &chunk,
+                    entry_id,
+                    entry,
+                    entry_id,
+                    self.skip_unapplicable_wal_entries,
+                )
+                .await?;
                 last_entry_id = Some(entry_id);
                 let usage = chunk.current().version.memtables.mutable_usage();
                 if usage >= CHUNK_MEMTABLE_USAGE || !reservation.grow_to(usage) {

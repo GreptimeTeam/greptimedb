@@ -802,13 +802,14 @@ async fn test_largest_datetime_time_index_is_refused_before_wal() {
 }
 
 /// An older release appended writes with the largest timestamp to the WAL before the memtable
-/// refused them. The replay skips such an entry and publishes its sequence.
+/// refused them. Such an entry fails the open; with `skip_unapplicable_wal_entries` the replay
+/// skips it and publishes its sequence.
 #[tokio::test]
 async fn test_replay_skips_wal_entry_with_largest_time_index() {
     use api::v1::{Mutation, OpType, WalEntry};
     use store_api::logstore::provider::Provider;
 
-    use crate::test_util::LogStoreImpl;
+    use crate::test_util::{LogStoreImpl, reopen_skipping_unapplicable};
     use crate::wal::Wal;
 
     let mut env = TestEnv::new().await;
@@ -854,7 +855,14 @@ async fn test_replay_skips_wal_entry_with_largest_time_index() {
         .unwrap();
     writer.write_to_wal().await.unwrap();
 
-    reopen_region(&engine, region_id, table_dir.clone(), true, options.clone()).await;
+    let engine = reopen_skipping_unapplicable(
+        &mut env,
+        engine,
+        region_id,
+        table_dir.clone(),
+        options.clone(),
+    )
+    .await;
     let replayed = engine
         .find_region(region_id)
         .unwrap()

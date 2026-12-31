@@ -68,6 +68,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             listener: self.listener.clone(),
             request_sender: self.sender.clone(),
             limits: self.tail_replay_limits.clone(),
+            skip_unapplicable_wal_entries: self.config.skip_unapplicable_wal_entries,
             state,
         }
     }

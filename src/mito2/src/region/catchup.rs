@@ -31,7 +31,7 @@ use crate::manifest::action::{
 };
 use crate::manifest::manager::RegionManifestManager;
 use crate::region::MitoRegion;
-use crate::region::opener::{check_wal_history, replay_memtable};
+use crate::region::opener::{WalReplayOptions, check_wal_history, replay_memtable};
 use crate::sst::file::UncommittedSsts;
 use crate::tail_replay::{ReplayedSource, TailReplayTask, max_sequence};
 use crate::wal::entry_distributor::WalEntryReceiver;
@@ -355,12 +355,16 @@ pub struct RegionCatchupTask<S> {
     set_writable: bool,
     /// Id of this node.
     node_id: Option<u64>,
-    allow_stale_entries: bool,
+    replay_options: WalReplayOptions,
     wal: Wal<S>,
 }
 
 impl<S: LogStore> RegionCatchupTask<S> {
-    pub fn new(region: Arc<MitoRegion>, wal: Wal<S>, allow_stale_entries: bool) -> Self {
+    pub(crate) fn new(
+        region: Arc<MitoRegion>,
+        wal: Wal<S>,
+        replay_options: WalReplayOptions,
+    ) -> Self {
         Self {
             entry_receiver: None,
             region,
@@ -369,7 +373,7 @@ impl<S: LogStore> RegionCatchupTask<S> {
             acknowledged_entry_id: 0,
             set_writable: false,
             node_id: None,
-            allow_stale_entries,
+            replay_options,
             wal,
         }
     }
@@ -491,7 +495,7 @@ impl<S: LogStore> RegionCatchupTask<S> {
             replay_from_entry_id,
             release,
             &self.region.version_control,
-            self.allow_stale_entries,
+            self.replay_options,
             on_region_opened,
         )
         .await?;

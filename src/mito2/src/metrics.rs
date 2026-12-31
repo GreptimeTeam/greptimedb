@@ -98,6 +98,12 @@ lazy_static! {
         exponential_buckets(1.0, 2.0, 8).unwrap(),
     ).unwrap();
 
+    /// Rows of the writes that WAL replay skipped because they can't be applied.
+    pub static ref WAL_REPLAY_SKIPPED_ROWS_TOTAL: IntCounter = register_int_counter!(
+        "greptime_mito_wal_replay_skipped_rows_total",
+        "Rows of the writes that WAL replay skipped because they can't be applied"
+    ).unwrap();
+
     /// Close-time WAL releases that the log store failed to admit.
     pub static ref WAL_RELEASE_ADMISSION_FAILURE_TOTAL: IntCounter = register_int_counter!(
         "greptime_mito_wal_release_admission_failure_total",

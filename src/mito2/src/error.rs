@@ -1104,6 +1104,21 @@ pub enum Error {
     },
 
     #[snafu(display(
+        "Failed to apply WAL entry {} of region {} at sequence {}, enable `skip_unapplicable_wal_entries` to skip it",
+        entry_id,
+        region_id,
+        sequence
+    ))]
+    ApplyWalEntry {
+        region_id: RegionId,
+        entry_id: u64,
+        sequence: u64,
+        #[snafu(implicit)]
+        location: Location,
+        source: Arc<Error>,
+    },
+
+    #[snafu(display(
         "Failed to download file, region_id: {}, file_id: {}, file_type: {:?}",
         region_id,
         file_id,
@@ -1927,6 +1942,7 @@ impl ErrorExt for Error {
             CleanDir { .. } => StatusCode::Unexpected,
             InvalidConfig { .. } => StatusCode::InvalidArguments,
             StaleLogEntry { .. }
+            | ApplyWalEntry { .. }
             | InvalidNativeHistogramSubfield { .. }
             | InvalidNativeHistogramFieldId { .. } => StatusCode::Unexpected,
 

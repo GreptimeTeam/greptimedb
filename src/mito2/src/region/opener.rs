@@ -37,7 +37,7 @@ use object_store::ObjectStore;
 use object_store::manager::ObjectStoreManagerRef;
 use object_store::util::{is_object_storage, normalize_dir};
 use parquet::file::metadata::PageIndexPolicy;
-use snafu::{OptionExt, ResultExt, ensure};
+use snafu::{IntoError, OptionExt, ResultExt, ensure};
 use store_api::codec::{PrimaryKeyEncoding, infer_primary_key_encoding_from_hint};
 use store_api::logstore::LogStore;
 use store_api::logstore::provider::Provider;
@@ -46,7 +46,7 @@ use store_api::metadata::{
 };
 use store_api::region_engine::RegionRole;
 use store_api::region_request::{PathType, RegionRequirements};
-use store_api::storage::{ColumnId, RegionId};
+use store_api::storage::{ColumnId, RegionId, SequenceNumber};
 use tokio::sync::Semaphore;
 
 use crate::access_layer::AccessLayer;
@@ -56,9 +56,9 @@ use crate::config::MitoConfig;
 use crate::engine::region_hook::RegionHookRef;
 use crate::error;
 use crate::error::{
-    ConvertColumnDataTypeSnafu, DataTypeMismatchSnafu, EmptyRegionDirSnafu, InvalidMetadataSnafu,
-    InvalidRegionOptionsSnafu, ObjectStoreNotFoundSnafu, RegionCorruptedSnafu, Result,
-    StaleLogEntrySnafu,
+    ApplyWalEntrySnafu, ConvertColumnDataTypeSnafu, DataTypeMismatchSnafu, EmptyRegionDirSnafu,
+    InvalidMetadataSnafu, InvalidRegionOptionsSnafu, ObjectStoreNotFoundSnafu,
+    RegionCorruptedSnafu, Result, StaleLogEntrySnafu,
 };
 use crate::lease::NodeLease;
 use crate::manifest::action::RegionManifest;
@@ -66,7 +66,9 @@ use crate::manifest::manager::{RegionManifestManager, RegionManifestOptions};
 use crate::memtable::bulk::part::BulkPart;
 use crate::memtable::time_partition::TimePartitions;
 use crate::memtable::{MemtableBuilderProvider, ensure_json2_uses_flat_format};
-use crate::metrics::{CACHE_FILL_DOWNLOADED_FILES, CACHE_FILL_PENDING_FILES};
+use crate::metrics::{
+    CACHE_FILL_DOWNLOADED_FILES, CACHE_FILL_PENDING_FILES, WAL_REPLAY_SKIPPED_ROWS_TOTAL,
+};
 use crate::region::options::RegionOptions;
 use crate::region::version::{Version, VersionBuilder, VersionControl, VersionControlRef};
 use crate::region::{
@@ -678,7 +680,7 @@ impl RegionOpener {
                 replay_start,
                 WalRelease::keeping_tails(&manifest.pending_tails, node_id, replay_start),
                 &version_control,
-                config.allow_stale_entries,
+                WalReplayOptions::new(config),
                 on_region_opened,
             )
             .await?;
@@ -1013,6 +1015,24 @@ pub(crate) async fn check_wal_history<S: LogStore>(
         .await
 }
 
+/// Options of WAL replay.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct WalReplayOptions {
+    /// Whether to allow stale entries read during replay.
+    pub(crate) allow_stale_entries: bool,
+    /// Whether to skip mutations that can't be applied instead of failing the replay.
+    pub(crate) skip_unapplicable_entries: bool,
+}
+
+impl WalReplayOptions {
+    pub(crate) fn new(config: &MitoConfig) -> Self {
+        Self {
+            allow_stale_entries: config.allow_stale_entries,
+            skip_unapplicable_entries: config.skip_unapplicable_wal_entries,
+        }
+    }
+}
+
 /// Replays the mutations from WAL and inserts mutations to memtable of given region,
 /// then releases the WAL as `release` says.
 #[allow(clippy::too_many_arguments)]
@@ -1023,7 +1043,7 @@ pub(crate) async fn replay_memtable<F>(
     flushed_entry_id: EntryId,
     release: WalRelease,
     version_control: &VersionControlRef,
-    allow_stale_entries: bool,
+    options: WalReplayOptions,
     on_region_opened: F,
 ) -> Result<EntryId>
 where
@@ -1045,7 +1065,7 @@ where
                 region_id, flushed_entry_id, entry_id
             );
             ensure!(
-                allow_stale_entries,
+                options.allow_stale_entries,
                 StaleLogEntrySnafu {
                     region_id,
                     flushed_entry_id,
@@ -1054,8 +1074,16 @@ where
             );
         }
         last_entry_id = last_entry_id.max(entry_id);
-        rows_replayed +=
-            replay_entry(provider, region_id, version_control, entry, last_entry_id).await?;
+        rows_replayed += replay_entry(
+            provider,
+            region_id,
+            version_control,
+            entry_id,
+            entry,
+            last_entry_id,
+            options.skip_unapplicable_entries,
+        )
+        .await?;
     }
 
     // TODO(weny): We need to update `flushed_entry_id` in the region manifest
@@ -1076,17 +1104,26 @@ where
     Ok(last_entry_id)
 }
 
-/// Writes one WAL entry into the mutable memtable of `version_control`, keeping the
-/// sequences the WAL recorded, and returns the number of rows. `last_entry_id` is the
+/// Writes WAL entry `entry_id` into the mutable memtable of `version_control`, keeping the
+/// sequences the WAL recorded, and returns the number of rows applied. `last_entry_id` is the
 /// largest entry id replayed so far, this one included.
+///
+/// A mutation or bulk part that can't be applied fails the replay before the sequences and
+/// entry id are published, unless `skip_unapplicable_entries` is set. Then it is logged,
+/// counted as skipped and not as applied, and the replay goes on. Rows it applied before the
+/// failure stay, as they did when it was written.
 pub(crate) async fn replay_entry(
     provider: &Provider,
     region_id: RegionId,
     version_control: &VersionControlRef,
+    entry_id: EntryId,
     entry: WalEntry,
     last_entry_id: EntryId,
+    skip_unapplicable_entries: bool,
 ) -> Result<usize> {
     let mut rows_replayed = 0;
+    // The sequence and number of rows of each write, in the order of `write_errors`.
+    let mut writes = Vec::with_capacity(entry.mutations.len() + entry.bulk_entries.len());
     let mut region_write_ctx = RegionWriteCtx::new(
         region_id,
         version_control,
@@ -1097,7 +1134,7 @@ pub(crate) async fn replay_entry(
     );
     let region_metadata = region_write_ctx.version().metadata.clone();
     // Writes check their sparse keys before the WAL append, so an entry written before that check
-    // existed may hold a malformed key. Such a write is not applied.
+    // existed may hold a malformed key. Such a write can't be applied.
     for mut mutation in entry.mutations {
         let mut sparse_keys = Ok(());
         if let Some(rows) = &mut mutation.rows {
@@ -1114,10 +1151,19 @@ pub(crate) async fn replay_entry(
             .unwrap_or(0);
         rows_replayed += num_rows;
         if let Err(err) = sparse_keys {
-            log_rejected_replay(region_id, last_entry_id, &err);
+            skip_unapplicable(
+                region_id,
+                entry_id,
+                mutation.sequence,
+                num_rows,
+                Arc::new(err),
+                skip_unapplicable_entries,
+            )?;
+            rows_replayed -= num_rows;
             region_write_ctx.skip_rejected(mutation.sequence, num_rows);
             continue;
         }
+        writes.push((mutation.sequence, num_rows));
         region_write_ctx.push_mutation(
             mutation.op_type,
             mutation.rows,
@@ -1144,11 +1190,20 @@ pub(crate) async fn replay_entry(
         match check_sparse_key_column(part.batch.clone()) {
             Ok(batch) => part.batch = batch,
             Err(err) => {
-                log_rejected_replay(region_id, last_entry_id, &err);
+                skip_unapplicable(
+                    region_id,
+                    entry_id,
+                    bulk_sequence_from_wal,
+                    part.num_rows(),
+                    Arc::new(err),
+                    skip_unapplicable_entries,
+                )?;
+                rows_replayed -= part.num_rows();
                 region_write_ctx.skip_rejected(bulk_sequence_from_wal, part.num_rows());
                 continue;
             }
         }
+        writes.push((bulk_sequence_from_wal, part.num_rows()));
         ensure!(
             region_write_ctx.push_bulk(
                 OptionOutputTx::none(),
@@ -1165,17 +1220,49 @@ pub(crate) async fn replay_entry(
 
     // set next_entry_id and write to memtable.
     region_write_ctx.set_next_entry_id(last_entry_id + 1);
+    region_write_ctx.install_writes().await;
+    for (i, err) in region_write_ctx.write_errors() {
+        let (sequence, num_rows) = writes[i];
+        skip_unapplicable(
+            region_id,
+            entry_id,
+            sequence,
+            num_rows,
+            err.clone(),
+            skip_unapplicable_entries,
+        )?;
+        rows_replayed -= num_rows;
+    }
     // Publish the replayed sequences only after all rows (including bulk
     // parts) are installed, matching the write path ordering.
-    region_write_ctx.write_memtables().await;
+    region_write_ctx.publish_sequence_and_entry_id();
     Ok(rows_replayed)
 }
 
-fn log_rejected_replay(region_id: RegionId, entry_id: EntryId, err: &error::Error) {
+/// Fails the replay on a write of WAL entry `entry_id` that can't be applied, or, when
+/// `skip_unapplicable_entries` is set, logs the write and counts its rows as skipped.
+fn skip_unapplicable(
+    region_id: RegionId,
+    entry_id: EntryId,
+    sequence: SequenceNumber,
+    num_rows: usize,
+    err: Arc<error::Error>,
+    skip_unapplicable_entries: bool,
+) -> Result<()> {
+    if !skip_unapplicable_entries {
+        return Err(ApplyWalEntrySnafu {
+            region_id,
+            entry_id,
+            sequence,
+        }
+        .into_error(err));
+    }
     error!(
-        err; "Skipped a replayed write that fails its checks, region: {}, entry id: {}",
-        region_id, entry_id
+        err; "Skipped a write of WAL entry {} of region {} that can't be applied, sequence: {}, rows: {}",
+        entry_id, region_id, sequence, num_rows
     );
+    WAL_REPLAY_SKIPPED_ROWS_TOTAL.inc_by(num_rows as u64);
+    Ok(())
 }
 
 /// Gives each column of a replayed mutation that `KeyValues` decodes the protobuf type of the
@@ -1759,16 +1846,18 @@ mod tests {
     use store_api::storage::{FileId, RegionId};
 
     use super::{
-        initial_pruned_entry_id, maybe_upgrade_json2_layout, preload_sst_meta_cache_for_files,
-        provider_from_wal_options, replay_memtable, sanitize_region_options,
-        supports_open_region_object_storage_requirement,
+        WalReplayOptions, initial_pruned_entry_id, maybe_upgrade_json2_layout,
+        preload_sst_meta_cache_for_files, provider_from_wal_options, replay_memtable,
+        sanitize_region_options, supports_open_region_object_storage_requirement,
     };
     use crate::cache::CacheManager;
     use crate::cache::file_cache::{FileType, IndexKey};
     use crate::error;
     use crate::manifest::action::{RegionManifest, RemovedFilesRecord};
     use crate::memtable::time_series::TimeSeriesMemtableBuilder;
+    use crate::metrics::WAL_REPLAY_SKIPPED_ROWS_TOTAL;
     use crate::region::options::{MergeMode, RegionOptions};
+    use crate::region::version::VersionControlRef;
     use crate::sst::FormatType;
     use crate::sst::file::{FileHandle, FileMeta};
     use crate::sst::file_purger::NoopFilePurger;
@@ -2421,10 +2510,8 @@ mod tests {
         }
     }
 
-    /// A mutation whose primary key value can't be encoded: the schema declares
-    /// `tag_0` as a string but the row carries an i64. `WriteRequest::new` rejects
-    /// such rows, but replay doesn't validate WAL contents again.
-    fn poison_mutation(sequence: u64) -> Mutation {
+    /// A mutation that puts one row with `tag_0` set to `tag`.
+    fn put_mutation(sequence: u64, tag: ValueData) -> Mutation {
         Mutation {
             op_type: OpType::Put as i32,
             sequence,
@@ -2437,7 +2524,7 @@ mod tests {
                     values: vec![
                         ts_ms_value(1),
                         api::v1::Value {
-                            value_data: Some(ValueData::I64Value(42)),
+                            value_data: Some(tag),
                         },
                     ],
                 }],
@@ -2446,8 +2533,18 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn test_replay_fails_on_entry_that_cannot_be_applied() {
+    /// A mutation whose primary key value can't be encoded: the schema declares
+    /// `tag_0` as a string but the row carries an i64. `WriteRequest::new` rejects
+    /// such rows, but replay doesn't validate WAL contents again.
+    fn poison_mutation(sequence: u64) -> Mutation {
+        put_mutation(sequence, ValueData::I64Value(42))
+    }
+
+    /// Replays `entries`, the mutations of WAL entries 1, 2, ..., into an empty region.
+    async fn replay_entries(
+        entries: Vec<Vec<Mutation>>,
+        options: WalReplayOptions,
+    ) -> (error::Result<u64>, VersionControlRef) {
         let mut builder = VersionControlBuilder::new();
         builder.set_memtable_builder(Arc::new(TimeSeriesMemtableBuilder::new(
             None,
@@ -2457,18 +2554,23 @@ mod tests {
         let region_id = builder.region_id();
         let version_control = Arc::new(builder.build());
         let provider = Provider::raft_engine_provider(region_id.as_u64());
-        let entry = WalEntry {
-            mutations: vec![poison_mutation(1)],
-            bulk_entries: vec![],
-        };
-        let reader = Box::new(LogStoreEntryReader::new(MockRawEntryStream {
-            entries: vec![Entry::Naive(NaiveEntry {
-                provider: provider.clone(),
-                region_id,
-                entry_id: 1,
-                data: entry.encode_to_vec(),
-            })],
-        }));
+        let entries = entries
+            .into_iter()
+            .zip(1..)
+            .map(|(mutations, entry_id)| {
+                let entry = WalEntry {
+                    mutations,
+                    bulk_entries: vec![],
+                };
+                Entry::Naive(NaiveEntry {
+                    provider: provider.clone(),
+                    region_id,
+                    entry_id,
+                    data: entry.encode_to_vec(),
+                })
+            })
+            .collect();
+        let reader = Box::new(LogStoreEntryReader::new(MockRawEntryStream { entries }));
 
         let result = replay_memtable(
             &provider,
@@ -2477,10 +2579,17 @@ mod tests {
             0,
             WalRelease::keeping_tails(&[], None, 0),
             &version_control,
-            false,
+            options,
             |_, _, _| async { Ok(()) }.boxed(),
         )
         .await;
+        (result, version_control)
+    }
+
+    #[tokio::test]
+    async fn test_replay_fails_on_entry_that_cannot_be_applied() {
+        let (result, version_control) =
+            replay_entries(vec![vec![poison_mutation(1)]], WalReplayOptions::default()).await;
 
         let current = version_control.current();
         // The open fails, and the watermark doesn't move past the entry.
@@ -2494,5 +2603,37 @@ mod tests {
             "replay returned {result:?}, mutable memtable empty: {}",
             current.version.memtables.mutable.is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn test_replay_skips_entry_that_cannot_be_applied() {
+        let options = WalReplayOptions {
+            skip_unapplicable_entries: true,
+            ..Default::default()
+        };
+        let tag = || ValueData::StringValue("a".to_string());
+        let skipped_rows = WAL_REPLAY_SKIPPED_ROWS_TOTAL.get();
+        let (result, version_control) = replay_entries(
+            vec![
+                vec![put_mutation(1, tag()), poison_mutation(2)],
+                vec![put_mutation(3, tag())],
+            ],
+            options,
+        )
+        .await;
+
+        let current = version_control.current();
+        // The replay goes on past the skipped mutation and publishes the entries.
+        assert_eq!(
+            (2, 3, 2, 2),
+            (
+                result.unwrap(),
+                current.committed_sequence,
+                current.last_entry_id,
+                current.version.memtables.num_rows(),
+            )
+        );
+        // Other tests in this process may skip rows too, so the counter grows by at least one.
+        assert!(WAL_REPLAY_SKIPPED_ROWS_TOTAL.get() > skipped_rows);
     }
 }
