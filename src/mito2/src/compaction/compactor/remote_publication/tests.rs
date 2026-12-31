@@ -64,12 +64,11 @@ async fn region_with_files(env: &SchedulerEnv, files: &[FileMeta]) -> Compaction
     let region = test_compaction_region_in(env).await;
     region
         .region_ctx
-        .update_manifest_for_compaction(RegionMetaActionList::with_action(RegionMetaAction::Edit(
-            RegionEdit {
-                files_to_add: files.iter().cloned().map(Into::into).collect(),
-                ..Default::default()
-            },
-        )))
+        .manifest_writer()
+        .compaction(RegionEdit {
+            files_to_add: files.iter().cloned().map(Into::into).collect(),
+            ..Default::default()
+        })
         .await
         .unwrap();
     region
@@ -239,7 +238,7 @@ async fn test_publish_original_output_after_add_column() {
         append_mode: Some(base.current_version.options.append_mode),
     };
     base.region_ctx
-        .manifest_manager
+        .manifest_lock_for_test()
         .write()
         .await
         .update(
@@ -277,7 +276,7 @@ async fn test_unguarded_hook_and_leader_policy() {
     let (unit, state) = submission(&base, &input, 1);
     assert!(
         base.region_ctx
-            .state_control
+            .state_control_for_test()
             .set_role(RegionRole::Follower)
             .is_some()
     );
@@ -498,7 +497,7 @@ async fn test_revalidate_after_hook_without_truncate_marker(
     let expected = {
         let mut manager = base
             .region_ctx
-            .manifest_manager
+            .manifest_lock_for_test()
             .try_write()
             .expect("SST hook must not hold the manifest lock");
         manager
@@ -538,7 +537,8 @@ async fn test_index_only_update_keeps_remote_publication_valid() {
     updated.index_file_size = 42;
     let publication = base
         .region_ctx
-        .update_manifest_for_index(
+        .manifest_writer()
+        .index(
             &crate::region::IndexBuildSource::new(input.clone(), schema_version),
             updated,
         )

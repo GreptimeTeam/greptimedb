@@ -1,0 +1,71 @@
+CREATE TABLE range_cache_in_list (
+    host STRING,
+    label STRING,
+    ts TIMESTAMP TIME INDEX,
+    PRIMARY KEY (host)
+);
+
+Affected Rows: 0
+
+INSERT INTO range_cache_in_list VALUES ('a', 'a', 1000), ('c', 'c', 2000), ('m', 'm', 3000);
+
+Affected Rows: 3
+
+ADMIN FLUSH_TABLE('range_cache_in_list');
+
++------------------------------------------+
+| ADMIN FLUSH_TABLE('range_cache_in_list') |
++------------------------------------------+
+| 0                                        |
++------------------------------------------+
+
+-- The two lists display identically. Keep four entries so the IN survives optimization.
+SELECT * FROM range_cache_in_list
+WHERE host >= 'a' AND label IN ('a"), Utf8("b', 'c', 'm', 'k')
+ORDER BY ts;
+
++------+-------+---------------------+
+| host | label | ts                  |
++------+-------+---------------------+
+| c    | c     | 1970-01-01T00:00:02 |
+| m    | m     | 1970-01-01T00:00:03 |
++------+-------+---------------------+
+
+SELECT * FROM range_cache_in_list
+WHERE host >= 'a' AND label IN ('a', 'b"), Utf8("c', 'm', 'k')
+ORDER BY ts;
+
++------+-------+---------------------+
+| host | label | ts                  |
++------+-------+---------------------+
+| a    | a     | 1970-01-01T00:00:01 |
+| m    | m     | 1970-01-01T00:00:03 |
++------+-------+---------------------+
+
+-- A tag-only predicate can be served directly from the scan.
+SELECT * FROM range_cache_in_list
+WHERE host IN ('a")), Dictionary(UInt32, Utf8("b', 'c', 'm', 'k')
+ORDER BY ts;
+
++------+-------+---------------------+
+| host | label | ts                  |
++------+-------+---------------------+
+| c    | c     | 1970-01-01T00:00:02 |
+| m    | m     | 1970-01-01T00:00:03 |
++------+-------+---------------------+
+
+SELECT * FROM range_cache_in_list
+WHERE host IN ('a', 'b")), Dictionary(UInt32, Utf8("c', 'm', 'k')
+ORDER BY ts;
+
++------+-------+---------------------+
+| host | label | ts                  |
++------+-------+---------------------+
+| a    | a     | 1970-01-01T00:00:01 |
+| m    | m     | 1970-01-01T00:00:03 |
++------+-------+---------------------+
+
+DROP TABLE range_cache_in_list;
+
+Affected Rows: 0
+

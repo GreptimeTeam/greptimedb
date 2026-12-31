@@ -49,7 +49,7 @@ use crate::error::{
     Error, FlushCancelledSnafu, FlushRegionSnafu, JoinSnafu, RegionBusySnafu, RegionClosedSnafu,
     RegionDroppedSnafu, RegionTruncatedSnafu, Result, UnexpectedSnafu,
 };
-use crate::manifest::action::{RegionEdit, RegionMetaAction, RegionMetaActionList};
+use crate::manifest::action::RegionEdit;
 use crate::memtable::bulk::ENCODE_ROW_THRESHOLD;
 use crate::memtable::{
     BoxedRecordBatchIterator, EncodedData, EncodedRange, MemtableRange, MemtableRanges,
@@ -596,7 +596,6 @@ impl RegionFlushTask {
         info!("Applying {edit:?} to region {}", self.region_id);
 
         self.region_ctx.intern_edit_partition_exprs(&mut edit);
-        let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
 
         // Stop accepting cancellation once the flush is about to publish its manifest edit.
         if !state.mark_commit_started() {
@@ -606,7 +605,8 @@ impl RegionFlushTask {
 
         let manifest_version = match self
             .region_ctx
-            .update_manifest_for_flush(self.reason, action_list)
+            .manifest_writer()
+            .flush(self.reason, edit.clone())
             .await
         {
             Ok(manifest_version) => {
@@ -1580,6 +1580,7 @@ impl MemtableSstWriter {
             primary_key_min,
             primary_key_max,
             preserve_row_sequence,
+            inherits_source_sequence: false,
             dedup_marker_trusted,
             row_sequence_provenance,
             copied_row_sequence: None,

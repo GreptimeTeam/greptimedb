@@ -30,6 +30,7 @@ use auth::{
     PermissionChecker, PermissionCheckerRef, PermissionReq, PermissionResp, PermissionTableTarget,
     PermissionTableTargets,
 };
+use common_error::GREPTIME_DB_HEADER_ERROR_CODE;
 use common_error::ext::BoxedError;
 use common_grpc::flight::do_put::DoPutResponse;
 use common_meta::rpc::ddl::TriggerReason;
@@ -46,7 +47,7 @@ use servers_api::interceptor::{GrpcQueryInterceptor, GrpcQueryInterceptorRef};
 use servers_api::query_handler::grpc::GrpcQueryHandler;
 use session::context::QueryContextRef;
 use session::hints::PROMQL_SERIES_FRAME;
-use snafu::{OptionExt, ResultExt, ensure};
+use snafu::{IntoError, OptionExt, ResultExt, ensure};
 use table::TableRef;
 use table::table::adapter::DfTableProviderAdapter;
 use table::table_name::TableName;
@@ -476,8 +477,11 @@ impl Instance {
             // Process each request in the stream
             while let Some(request_result) = stream.next().await {
                 let request = request_result.map_err(|e| {
-                    let error_msg = format!("Stream error: {:?}", e);
-                    IncompleteGrpcRequestSnafu { err_msg: error_msg }.build()
+                    if e.metadata().contains_key(GREPTIME_DB_HEADER_ERROR_CODE) {
+                        ExternalSnafu.into_error(BoxedError::new(client::Error::from(e)))
+                    } else {
+                        IncompleteGrpcRequestSnafu { err_msg: format!("Stream error: {e:?}") }.build()
+                    }
                 })?;
 
                 // Resolve table and check permissions on first RecordBatch (after schema is received)

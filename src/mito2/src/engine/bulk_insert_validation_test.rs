@@ -29,8 +29,8 @@ use datatypes::arrow::datatypes::{Field, Int64Type, Schema};
 use datatypes::prelude::ConcreteDataType;
 use store_api::region_engine::RegionEngine;
 use store_api::region_request::{
-    AlterKind, ModifyColumnType, RegionAlterRequest, RegionBulkInsertsRequest, RegionPutRequest,
-    RegionRequest,
+    AlterKind, ModifyColumnType, RegionAlterRequest, RegionBulkInsertsRequest, RegionDeleteRequest,
+    RegionPutRequest, RegionRequest,
 };
 use store_api::storage::{RegionId, ScanRequest};
 
@@ -82,6 +82,11 @@ fn bulk_insert(region_id: RegionId, columns: Vec<(Field, ArrayRef)>) -> RegionBu
     }
 }
 
+fn last_entry_id(engine: &MitoEngine, region_id: RegionId) -> u64 {
+    let region = engine.find_region(region_id).unwrap();
+    region.version_control.current().last_entry_id
+}
+
 async fn scan_num_rows(engine: &MitoEngine, region_id: RegionId) -> usize {
     let stream = engine
         .scan_to_stream(region_id, ScanRequest::default())
@@ -93,9 +98,14 @@ async fn scan_num_rows(engine: &MitoEngine, region_id: RegionId) -> usize {
 
 #[tokio::test]
 async fn test_encoded_sparse_keys_reject_whole_batch_and_replay() {
+    use api::v1::bulk_wal_entry::Body;
     use api::v1::value::ValueData;
-    use api::v1::{ColumnDataType, WriteHint};
+    use api::v1::{BulkWalEntry, ColumnDataType, Mutation, OpType, WalEntry, WriteHint};
     use mito_codec::row_converter::SparsePrimaryKeyCodec;
+    use store_api::logstore::provider::Provider;
+
+    use crate::test_util::LogStoreImpl;
+    use crate::wal::Wal;
 
     for bulk in [false, true] {
         let mut env = TestEnv::new().await;
@@ -165,15 +175,94 @@ async fn test_encoded_sparse_keys_reject_whole_batch_and_replay() {
                 })
             }
         };
+        let entry_id_before_refused = last_entry_id(&engine, region_id);
         let error = engine
             .handle_request(region_id, request(&malformed))
             .await
             .unwrap_err();
         assert_eq!(StatusCode::InvalidArguments, error.status_code());
         assert_eq!(0, scan_num_rows(&engine, region_id).await);
-        // Byte validation follows WAL append; replay must also discard the malformed batch.
+        assert_eq!(
+            entry_id_before_refused,
+            last_entry_id(&engine, region_id),
+            "bulk: {bulk}, the malformed batch reached the WAL"
+        );
+        if let RegionRequest::Put(put) = request(&malformed) {
+            let error = engine
+                .handle_request(
+                    region_id,
+                    RegionRequest::Delete(RegionDeleteRequest {
+                        rows: put.rows,
+                        hint: put.hint,
+                        partition_expr_version: None,
+                    }),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(StatusCode::InvalidArguments, error.status_code());
+            assert_eq!(
+                entry_id_before_refused,
+                last_entry_id(&engine, region_id),
+                "the malformed delete reached the WAL"
+            );
+        }
+
+        // A release that checked the keys after the WAL append left such writes in the WAL. The
+        // replay doesn't apply them, but publishes their sequences.
+        let version = engine
+            .find_region(region_id)
+            .unwrap()
+            .version_control
+            .current();
+        let sequence = version.committed_sequence + 1;
+        let entry = match request(&malformed) {
+            RegionRequest::BulkInserts(bulk) => WalEntry {
+                mutations: vec![],
+                bulk_entries: vec![BulkWalEntry {
+                    sequence,
+                    max_ts: 1000,
+                    min_ts: 0,
+                    timestamp_index: 2,
+                    body: Some(Body::ArrowIpc(bulk.raw_data)),
+                }],
+            },
+            RegionRequest::Put(put) => WalEntry {
+                mutations: vec![Mutation {
+                    op_type: OpType::Put as i32,
+                    sequence,
+                    rows: Some(put.rows),
+                    write_hint: put.hint,
+                }],
+                bulk_entries: vec![],
+            },
+            _ => unreachable!(),
+        };
+        let LogStoreImpl::RaftEngine(log_store) = env.get_log_store().unwrap() else {
+            unreachable!()
+        };
+        let wal = Wal::new(log_store);
+        let mut writer = wal.writer();
+        writer
+            .add_entry(
+                region_id,
+                version.last_entry_id + 1,
+                &entry,
+                &Provider::raft_engine_provider(region_id.as_u64()),
+            )
+            .unwrap();
+        writer.write_to_wal().await.unwrap();
         reopen_region(&engine, region_id, table_dir.clone(), true, options.clone()).await;
         assert_eq!(0, scan_num_rows(&engine, region_id).await);
+        let replayed = engine
+            .find_region(region_id)
+            .unwrap()
+            .version_control
+            .current();
+        assert_eq!(
+            (sequence + 1, version.last_entry_id + 1),
+            (replayed.committed_sequence, replayed.last_entry_id),
+            "bulk: {bulk}"
+        );
         engine
             .handle_request(region_id, request(&key))
             .await
@@ -184,6 +273,85 @@ async fn test_encoded_sparse_keys_reject_whole_batch_and_replay() {
         assert_eq!(2, scan_num_rows(&engine, region_id).await);
         engine.stop().await.unwrap();
     }
+}
+
+/// An empty batch writes nothing, so its primary key column is not checked.
+#[tokio::test]
+async fn test_empty_bulk_insert_skips_sparse_key_check() {
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1, 1);
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Create(CreateRequestBuilder::new().build()),
+        )
+        .await
+        .unwrap();
+
+    let empty_strings: ArrayRef = Arc::new(StringArray::from(Vec::<&str>::new()));
+    let output = engine
+        .handle_request(
+            region_id,
+            bulk_request(
+                region_id,
+                vec![
+                    column("__primary_key", empty_strings.clone()),
+                    column("tag_0", empty_strings),
+                    column("field_0", Arc::new(Float64Array::from(Vec::<f64>::new()))),
+                    column(
+                        "ts",
+                        Arc::new(TimestampMillisecondArray::from(Vec::<i64>::new())),
+                    ),
+                ],
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(0, output.affected_rows);
+}
+
+/// No time partition holds the largest timestamp, so a batch with it is refused before the WAL
+/// append, and none of its rows is stored.
+#[tokio::test]
+async fn test_bulk_insert_refuses_largest_timestamp_before_wal() {
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1, 1);
+    let request = CreateRequestBuilder::new().build();
+    let table_dir = request.table_dir.clone();
+    let options = request.options.clone();
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+
+    let entry_id_before_refused = last_entry_id(&engine, region_id);
+    let largest_ts = column(
+        "ts",
+        Arc::new(TimestampMillisecondArray::from(vec![0, i64::MAX])),
+    );
+    let error = engine
+        .handle_request(
+            region_id,
+            bulk_request(region_id, vec![tag(), field(), largest_ts]),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        StatusCode::InvalidArguments,
+        error.status_code(),
+        "{error:?}"
+    );
+    assert_eq!(
+        entry_id_before_refused,
+        last_entry_id(&engine, region_id),
+        "the refused batch reached the WAL: {error:?}"
+    );
+    assert_eq!(0, scan_num_rows(&engine, region_id).await);
+
+    reopen_region(&engine, region_id, table_dir, true, options).await;
+    assert_eq!(0, scan_num_rows(&engine, region_id).await);
 }
 
 /// Batches that do not match the region schema are rejected before they are

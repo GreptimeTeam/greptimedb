@@ -117,6 +117,11 @@ pub struct IndexResultCache {
 }
 
 impl IndexResultCache {
+    /// Samples cache occupancy without touching the admission policy.
+    pub(crate) fn stats(&self) -> common_cache::CacheStats {
+        self.cache.stats()
+    }
+
     /// Creates a new cache with the given capacity.
     pub fn new(capacity: u64) -> Self {
         let cache = Cache::new(
@@ -233,10 +238,8 @@ impl IndexResultCache {
         .await
     }
 
-    #[cfg(test)]
     pub(crate) async fn invalidate_all(&self) {
-        self.cache.invalidate_if(|_, _| true).unwrap();
-        self.cache.run_pending_tasks().await;
+        self.cache.invalidate_all().await;
     }
 
     /// Removes cached results for the given file.

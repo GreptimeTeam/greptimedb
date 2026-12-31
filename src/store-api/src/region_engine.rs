@@ -1946,9 +1946,8 @@ pub struct RemapManifestsResponse {
     /// central region's staging blob storage, and should be passed to
     /// [`ApplyStagingManifestRequest`](RegionRequest::ApplyStagingManifest) to finalize the repartition.
     ///
-    /// With a split phase, each path is relative to the staging blob storage of its new region. Do
-    /// not import these manifests with `ApplyStagingManifestRequest`: it would end the staging of
-    /// the new region and drop the committed sequence.
+    /// With a split phase, each path is relative to the staging blob storage of its new region, which
+    /// has to be the target of a private split to import it.
     pub manifest_paths: HashMap<RegionId, String>,
 }
 

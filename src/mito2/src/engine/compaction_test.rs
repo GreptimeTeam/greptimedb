@@ -1662,7 +1662,7 @@ async fn test_compaction_unit_newest_window_starts_first_with_one_available_slot
         .await
         .unwrap();
     assert_eq!(1, gate.target_started.load(Ordering::SeqCst));
-    let manifest = region.region_ctx.manifest_manager.read().await.manifest();
+    let manifest = region.region_ctx.manifest().await;
     assert!(
         newest
             .iter()
@@ -2170,13 +2170,7 @@ async fn test_compaction_unit_manifest_failure_preserves_outputs(
     let original = test_region.file_ids(&engine).await;
     assert_eq!(2, original.len());
     let region = engine.get_region(region_id).unwrap();
-    let version = region
-        .region_ctx
-        .manifest_manager
-        .read()
-        .await
-        .manifest()
-        .manifest_version;
+    let version = region.region_ctx.manifest_version().await;
     ssts.lock().unwrap().clear();
     attempts.store(0, Ordering::SeqCst);
     armed.store(true, Ordering::SeqCst);
@@ -2229,16 +2223,7 @@ async fn test_compaction_unit_manifest_failure_preserves_outputs(
         "one failed publication, without automatic retry"
     );
     assert!(!armed.load(Ordering::SeqCst));
-    assert_eq!(
-        version,
-        region
-            .region_ctx
-            .manifest_manager
-            .read()
-            .await
-            .manifest()
-            .manifest_version
-    );
+    assert_eq!(version, region.region_ctx.manifest_version().await);
     let scan = test_region.scan(&engine).await;
     assert_eq!(original, scan.file_ids, "failed edits must not be applied");
     assert_eq!(vec![0, 1000, 120_000, 121_000], scan.timestamps);
@@ -2299,34 +2284,36 @@ async fn test_remote_manifest_failure_fences_only_ambiguous_writes(
         .await
         .unwrap();
     let region = engine.get_region(region_id).unwrap();
-    let manifest = &region.region_ctx;
+    let ctx = &region.region_ctx;
     let edit = || RegionEdit {
         compaction_time_window: Some(Duration::from_secs(3600)),
         ..Default::default()
     };
     let action = || RegionMetaActionList::with_action(RegionMetaAction::Edit(edit()));
-    let before = manifest.manifest_version().await;
+    let before = ctx.manifest_version().await;
     // A stale precondition is terminal for the remote unit, not for the region.
     // Its error would be classified as ambiguous if it came from the commit.
-    let stale = manifest
-        .update_manifest_for_remote_compaction(edit(), |_, _| {
+    let stale = ctx
+        .manifest_writer()
+        .remote_compaction(edit(), |_, _| {
             crate::error::StaleCompactionExecutionSnafu { region_id }.fail()
         })
         .await
         .unwrap_err();
     assert!(stale.may_have_persisted_manifest_update());
-    assert!(!manifest.state_control.is_reload_pending());
+    assert!(!ctx.state_control_for_test().is_reload_pending());
 
     armed.store(true, Ordering::SeqCst);
-    let error = manifest
-        .update_manifest_for_remote_compaction(edit(), |_, _| Ok(()))
+    let error = ctx
+        .manifest_writer()
+        .remote_compaction(edit(), |_, _| Ok(()))
         .await
         .unwrap_err();
     let ambiguous = matches!(failure, ManifestWriteFailure::AfterWrite);
     assert_eq!(ambiguous, error.may_have_persisted_manifest_update());
-    assert_eq!(ambiguous, manifest.state_control.is_reload_pending());
+    assert_eq!(ambiguous, ctx.state_control_for_test().is_reload_pending());
     let store = {
-        let manager = manifest.manifest_manager.read().await;
+        let manager = ctx.manifest_lock_for_test().read().await;
         assert!(!manager.is_conditional_publication());
         assert_eq!(before, manager.manifest().manifest_version);
         assert_eq!(before + 1, manager.last_version());
@@ -2339,8 +2326,9 @@ async fn test_remote_manifest_failure_fences_only_ambiguous_writes(
         assert_eq!(before + 1, *version);
         assert_eq!(action(), RegionMetaActionList::decode(bytes).unwrap());
     }
-    let sibling = manifest
-        .update_manifest_for_remote_compaction(edit(), |_, _| Ok(()))
+    let sibling = ctx
+        .manifest_writer()
+        .remote_compaction(edit(), |_, _| Ok(()))
         .await;
     assert_eq!(ambiguous, sibling.is_err());
     engine.stop().await.unwrap();

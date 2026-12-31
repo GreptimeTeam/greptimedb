@@ -189,7 +189,7 @@ async fn test_catchup_abandoned_at_the_manifest_lock(#[values(false, true)] cond
         .unwrap();
     let version = region.region_ctx.manifest_version().await;
     let abandoned = AtomicBool::new(false);
-    let manager = region.region_ctx.manifest_manager.write().await;
+    let manager = region.region_ctx.manifest_lock_for_test().write().await;
     let commit = region
         .region_ctx
         .commit_catchup(|| abandoned.load(Ordering::Relaxed));
@@ -209,7 +209,7 @@ async fn give_up_before_manifest_read(
     region: &MitoRegionRef,
     request: RegionCatchupRequest,
 ) {
-    let _manager = region.region_ctx.manifest_manager.write().await;
+    let _manager = region.region_ctx.manifest_lock_for_test().write().await;
     let delayed = wait_until(|| region.state_control().is_catching_up());
     give_up(engine, region.region_id, request, delayed).await;
 }

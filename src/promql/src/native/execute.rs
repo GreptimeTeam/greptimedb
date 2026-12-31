@@ -2367,11 +2367,35 @@ fn scalar_schema(grid: Arc<EvalGrid>) -> SeriesSchema {
     }
 }
 
-/// The bytes one parameter value per point of a grid of `len` points takes, reserved before it
-/// exists.
-fn per_point_values_bytes(len: usize) -> Result<usize> {
-    len.checked_mul(std::mem::size_of::<Option<f64>>())
-        .ok_or_else(|| DataFusionError::Execution("per-point parameter size overflow".into()))
+/// Reads a scalar parameter's `series` as one value per point of `grid`, a point without a float
+/// reading `None`, and returns the values with the bytes `buffer` reserved for them. The series is
+/// still charged while the values are built, so they are reserved beside it first.
+fn read_point_parameters(
+    series: &Series,
+    grid: &EvalGrid,
+    buffer: &mut NodeBuffer,
+) -> Result<(Vec<Option<f64>>, usize)> {
+    let len = usize::try_from(grid.spec().len).map_err(|_| {
+        DataFusionError::Execution("the parameter's grid does not fit memory size".to_string())
+    })?;
+    if series.time.len() != len {
+        return Err(DataFusionError::Execution(format!(
+            "the parameter covers {} point(s) of a grid of {len}",
+            series.time.len()
+        )));
+    }
+    let bytes = len
+        .checked_mul(std::mem::size_of::<Option<f64>>())
+        .ok_or_else(|| DataFusionError::Execution("per-point parameter size overflow".into()))?;
+    buffer.grow(bytes)?;
+    let mut cursor = series.fields.as_slice()[0].cursor();
+    let values = (0..len)
+        .map(|row| match cursor.try_at(row) {
+            Some(SampleRef::Float(value)) => Some(value),
+            _ => None,
+        })
+        .collect();
+    Ok((values, bytes))
 }
 
 /// The bytes one value per point of `grid` takes in a chunk of its own, reserved before it exists.
@@ -3806,55 +3830,23 @@ impl RuntimeNode {
                 if let Some(parameter_node) = parameter.as_mut() {
                     // A whole grid of scalars is answered only once every input ended, so the folds
                     // wait for it while this node drains its own input into `held`.
-                    let mut slot = None;
                     let mut scalar_bytes = 0usize;
-                    while let Some(chunk) = parameter_node.pull(inputs, inputs_finished)? {
-                        state
-                            .hold_scalar(&mut scalar_bytes, &mut slot, chunk)
-                            .map_err(|error| state.context(error))?;
-                    }
-                    if !parameter_node.settled(inputs) {
+                    let Some(series) = parameter_node.take_scalar_parameter(
+                        inputs,
+                        inputs_finished,
+                        state,
+                        &mut scalar_bytes,
+                    )?
+                    else {
                         while let Some(chunk) = input.pull(inputs, inputs_finished)? {
                             held.hold(chunk, &mut state.buffer)
                                 .map_err(|error| state.context(error))?;
                         }
                         return Ok(None);
-                    }
-                    let series = slot.ok_or_else(|| {
-                        DataFusionError::Execution(
-                            "a window parameter produced no scalar".to_string(),
-                        )
-                    })?;
-                    let len = usize::try_from(evaluator.grid().spec().len).map_err(|_| {
-                        DataFusionError::Execution(
-                            "the window parameter's grid does not fit memory size".to_string(),
-                        )
-                    })?;
-                    if series.time.len() != len {
-                        return Err(DataFusionError::Execution(format!(
-                            "the window parameter covers {} point(s) of a grid of {len}",
-                            series.time.len()
-                        )));
-                    }
-                    // The series the values are read from is still charged, so the values are
-                    // reserved beside it before they are built.
-                    let values_bytes =
-                        per_point_values_bytes(len).map_err(|error| state.context(error))?;
-                    state
-                        .buffer
-                        .grow(values_bytes)
-                        .map_err(|error| state.context(error))?;
-                    let values = {
-                        let mut cursor = series.fields.as_slice()[0].cursor();
-                        let mut values = Vec::with_capacity(len);
-                        for row in 0..len {
-                            values.push(match cursor.try_at(row) {
-                                Some(SampleRef::Float(value)) => Some(value),
-                                _ => None,
-                            });
-                        }
-                        values
                     };
+                    let (values, _) =
+                        read_point_parameters(&series, evaluator.grid(), &mut state.buffer)
+                            .map_err(|error| state.context(error))?;
                     drop(series);
                     state
                         .buffer
@@ -3942,9 +3934,11 @@ impl RuntimeNode {
                                 "a map produces values without a grid".to_string(),
                             )
                         })?;
-                        state
-                            .hold_constant(&mut operation.parameter_bytes, slot, grid, value)
-                            .map_err(|error| state.context(error))?;
+                        *slot = Some(
+                            state
+                                .hold_constant(&mut operation.parameter_bytes, grid, value)
+                                .map_err(|error| state.context(error))?,
+                        );
                         continue;
                     }
                     while let Some(chunk) = parameter.pull(inputs, inputs_finished)? {
@@ -3980,11 +3974,9 @@ impl RuntimeNode {
                             "a map produces values without a grid".to_string(),
                         )
                     })?;
-                    let mut slot = None;
-                    state
-                        .hold_constant(&mut operation.parameter_bytes, &mut slot, grid, value)
+                    let series = state
+                        .hold_constant(&mut operation.parameter_bytes, grid, value)
                         .map_err(|error| state.context(error))?;
-                    let series = slot.expect("the constant input was just built");
                     let chunk = EvaluatedChunk::try_new(series, true)
                         .map_err(|error| state.context(error))?;
                     return state
@@ -4162,31 +4154,26 @@ impl RuntimeNode {
                 let fold = aggregate;
                 // φ is read whole before the fold can answer.
                 if let Some(parameter_node) = parameter.as_mut() {
-                    let mut slot = None;
                     let mut held = 0usize;
-                    while let Some(chunk) = parameter_node.pull(inputs, inputs_finished)? {
-                        state
-                            .hold_scalar(&mut held, &mut slot, chunk)
-                            .map_err(|error| state.context(error))?;
-                    }
-                    let series = {
+                    let Some(series) = parameter_node.take_scalar_parameter(
+                        inputs,
+                        inputs_finished,
+                        state,
+                        &mut held,
+                    )?
+                    else {
                         // While φ is pending, drain the input into the fold anyway: the source
                         // queue bills each queued slice for its whole allocation, while the fold
                         // bills a shared allocation once.
-                        if !parameter_node.settled(inputs) {
-                            while let Some(chunk) = input.pull(inputs, inputs_finished)? {
-                                state
-                                    .retain_aggregate(fold, chunk)
-                                    .map_err(|error| state.context(error))?;
-                            }
-                            return Ok(None);
+                        while let Some(chunk) = input.pull(inputs, inputs_finished)? {
+                            state
+                                .retain_aggregate(fold, chunk)
+                                .map_err(|error| state.context(error))?;
                         }
-                        slot.ok_or_else(|| {
-                            DataFusionError::Execution(
-                                "the quantile parameter produced no scalar".into(),
-                            )
-                        })?
+                        return Ok(None);
                     };
+                    // The fold keeps the series and its kernel reads φ by grid position, so no
+                    // per-point values are built here.
                     fold.hold_parameter(series, &mut state.buffer)
                         .map_err(|error| state.context(error))?;
                     // Run the evaluators' truncation check now: `unclosed` cannot reach this
@@ -4215,56 +4202,32 @@ impl RuntimeNode {
             } => {
                 let operation = vector;
                 if operation.parameter.is_none() {
-                    let mut slot = None;
                     let parameter_node = parameter.as_mut().ok_or_else(|| {
                         DataFusionError::Internal("topk parameter already consumed".into())
                     })?;
-                    while let Some(chunk) = parameter_node.pull(inputs, inputs_finished)? {
-                        state
-                            .hold_scalar(&mut operation.parameter_bytes, &mut slot, chunk)
-                            .map_err(|error| state.context(error))?;
-                    }
-                    let series = {
+                    let Some(series) = parameter_node.take_scalar_parameter(
+                        inputs,
+                        inputs_finished,
+                        state,
+                        &mut operation.parameter_bytes,
+                    )?
+                    else {
                         // While the parameter is pending, retain the input anyway: queued at the
                         // source, each slice is billed its whole allocation.
-                        if !parameter_node.settled(inputs) {
-                            while let Some(chunk) = input.pull(inputs, inputs_finished)? {
-                                state
-                                    .retain_vector(operation, chunk)
-                                    .map_err(|error| state.context(error))?;
-                            }
-                            return Ok(None);
+                        while let Some(chunk) = input.pull(inputs, inputs_finished)? {
+                            state
+                                .retain_vector(operation, chunk)
+                                .map_err(|error| state.context(error))?;
                         }
-                        slot.ok_or_else(|| {
-                            DataFusionError::Execution("topk parameter produced no scalar".into())
-                        })?
+                        return Ok(None);
                     };
                     let grid = operation
                         .schema
                         .eval_grid
                         .as_ref()
                         .ok_or_else(|| DataFusionError::Internal("topk grid missing".into()))?;
-                    let len = grid.spec().len as usize;
-                    if series.time.len() != len {
-                        return Err(DataFusionError::Execution(
-                            "topk parameter does not cover its grid".into(),
-                        ));
-                    }
-                    let bytes = len.saturating_mul(std::mem::size_of::<Option<f64>>());
-                    state
-                        .buffer
-                        .grow(bytes)
+                    let (values, bytes) = read_point_parameters(&series, grid, &mut state.buffer)
                         .map_err(|error| state.context(error))?;
-                    let mut values = Vec::with_capacity(len);
-                    {
-                        let mut cursor = series.fields.as_slice()[0].cursor();
-                        for row in 0..len {
-                            values.push(match cursor.try_at(row) {
-                                Some(SampleRef::Float(value)) => Some(value),
-                                _ => None,
-                            });
-                        }
-                    }
                     select::validate_topk_parameters(&values)
                         .map_err(|error| state.context(error))?;
                     operation.parameter = Some(values);
@@ -4304,61 +4267,39 @@ impl RuntimeNode {
                 let mut pending = false;
                 for index in 0..parameters.len() {
                     if values[index].is_none() {
-                        let mut slot = None;
-                        if let Some(value) = literals[index] {
-                            let grid = operation.schema.eval_grid.clone().ok_or_else(|| {
-                                DataFusionError::Internal("histogram grid missing".into())
-                            })?;
-                            state.hold_constant(
-                                &mut parameter_bytes[index],
-                                &mut slot,
-                                grid,
-                                value,
-                            )?;
+                        let grid = operation.schema.eval_grid.clone().ok_or_else(|| {
+                            DataFusionError::Internal("histogram grid missing".into())
+                        })?;
+                        let series = if let Some(value) = literals[index] {
+                            state
+                                .hold_constant(
+                                    &mut parameter_bytes[index],
+                                    Arc::clone(&grid),
+                                    value,
+                                )
+                                .map_err(|error| state.context(error))?
                         } else {
                             let parameter = parameters[index].as_mut().ok_or_else(|| {
                                 DataFusionError::Internal(
                                     "histogram parameter already consumed".into(),
                                 )
                             })?;
-                            while let Some(chunk) = parameter.pull(inputs, inputs_finished)? {
-                                state.hold_scalar(&mut parameter_bytes[index], &mut slot, chunk)?;
+                            match parameter.take_scalar_parameter(
+                                inputs,
+                                inputs_finished,
+                                state,
+                                &mut parameter_bytes[index],
+                            )? {
+                                Some(series) => series,
+                                None => {
+                                    pending = true;
+                                    continue;
+                                }
                             }
-                            if !parameter.settled(inputs) {
-                                pending = true;
-                                continue;
-                            }
-                        }
-                        let series = slot.ok_or_else(|| {
-                            DataFusionError::Execution(
-                                "histogram parameter produced no scalar".into(),
-                            )
-                        })?;
-                        let len = operation
-                            .schema
-                            .eval_grid
-                            .as_ref()
-                            .ok_or_else(|| {
-                                DataFusionError::Internal("histogram grid missing".into())
-                            })?
-                            .spec()
-                            .len as usize;
-                        if series.time.len() != len {
-                            return Err(DataFusionError::Execution(
-                                "histogram parameter does not cover its grid".into(),
-                            ));
-                        }
-                        let bytes = len.saturating_mul(std::mem::size_of::<Option<f64>>());
-                        state.buffer.grow(bytes)?;
-                        let collected = {
-                            let mut cursor = series.fields.as_slice()[0].cursor();
-                            (0..len)
-                                .map(|row| match cursor.try_at(row) {
-                                    Some(SampleRef::Float(v)) => Some(v),
-                                    _ => None,
-                                })
-                                .collect::<Vec<Option<f64>>>()
                         };
+                        let (collected, bytes) =
+                            read_point_parameters(&series, &grid, &mut state.buffer)
+                                .map_err(|error| state.context(error))?;
                         values[index] = Some(collected);
                         parameter_bytes[index] = bytes;
                         drop(series);
@@ -4366,7 +4307,9 @@ impl RuntimeNode {
                             .iter()
                             .copied()
                             .fold(0usize, usize::saturating_add);
-                        state.settle_vector(operation)?;
+                        state
+                            .settle_vector(operation)
+                            .map_err(|error| state.context(error))?;
                         if let Some(parameter) = &mut parameters[index] {
                             parameter.finish_windows()?;
                         }
@@ -4417,6 +4360,32 @@ impl RuntimeNode {
                 state.pop_queued(evaluated_values)
             }
         }
+    }
+
+    /// Drains this scalar parameter child into the owner's `state`, adding what it holds to `held`.
+    /// Returns the child's series once it has settled, or `None` while it may still answer: a
+    /// parameter like `scalar(selector)` answers only after its input ends.
+    fn take_scalar_parameter(
+        &mut self,
+        inputs: &mut [InputSlot],
+        inputs_finished: bool,
+        state: &mut NodeState,
+        held: &mut usize,
+    ) -> Result<Option<Series>> {
+        let mut slot = None;
+        while let Some(chunk) = self.pull(inputs, inputs_finished)? {
+            state
+                .hold_scalar(held, &mut slot, chunk)
+                .map_err(|error| state.context(error))?;
+        }
+        if !self.settled(inputs) {
+            return Ok(None);
+        }
+        slot.map(Some).ok_or_else(|| {
+            state.context(DataFusionError::Execution(
+                "the parameter produced no scalar".to_string(),
+            ))
+        })
     }
 
     /// Whether this node has produced everything it ever will. An empty pull does not imply it: a
@@ -5018,19 +4987,17 @@ impl NodeState {
         Ok(())
     }
 
-    /// Builds a constant's series on `grid` into `slot`, reserving it first.
+    /// Builds a constant's series on `grid`, reserving it first and adding its bytes to `held`.
     fn hold_constant(
         &mut self,
         held: &mut usize,
-        slot: &mut Option<Series>,
         grid: Arc<EvalGrid>,
         value: f64,
-    ) -> Result<()> {
+    ) -> Result<Series> {
         let bytes = grid_chunk_bytes(&grid)?;
         self.buffer.grow(bytes)?;
         *held = held.saturating_add(bytes);
-        *slot = Some(scalar_chunk(grid, value)?.series);
-        Ok(())
+        Ok(scalar_chunk(grid, value)?.series)
     }
 
     /// Builds and queues the single closed chunk of a node with no input, reserving it first.

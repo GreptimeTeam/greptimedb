@@ -16,6 +16,11 @@ SELECT FUNFUNFUN();
 Error: 3000(PlanQuery), Failed to plan SQL: Error during planning: Invalid function 'funfunfun'.
 Did you mean 'range_fn'?
 
+-- Unsupported statement in EXPLAIN
+EXPLAIN USE public;
+
+Error: 1001(Unsupported), Expected a query, INSERT or DELETE statement
+
 -- Wrong aggregate parameters
 SELECT SUM(42, 84, 11, 'hello');
 

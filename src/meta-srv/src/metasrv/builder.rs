@@ -36,6 +36,7 @@ use common_meta::ddl_manager::{
 use common_meta::distributed_time_constants::{
     DistributedTimeConstants, default_distributed_time_constants,
 };
+use common_meta::dropped_table_gc::DroppedTableGc;
 use common_meta::key::flow::FlowMetadataManager;
 use common_meta::key::flow::flow_state::FlowStateManager;
 use common_meta::key::runtime_switch::{RuntimeSwitchManager, RuntimeSwitchManagerRef};
@@ -669,6 +670,11 @@ impl MetasrvBuilder {
             None
         };
 
+        let dropped_table_gc = Arc::new(DroppedTableGc::new(
+            ddl_manager.clone(),
+            runtime_switch_manager.clone(),
+        ));
+
         let customized_region_lease_renewer = plugins
             .as_ref()
             .and_then(|plugins| plugins.get::<CustomizedRegionLeaseRenewerRef>());
@@ -786,6 +792,7 @@ impl MetasrvBuilder {
             topic_stats_registry,
             resource_stat: Arc::new(resource_stat),
             gc_ticker,
+            dropped_table_gc,
             database_operator,
             node_scheduling_manager,
         })

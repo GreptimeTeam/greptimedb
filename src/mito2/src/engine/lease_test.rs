@@ -461,7 +461,7 @@ async fn test_local_remap_rechecks_lease_before_upload(#[case] expire: bool) {
 
     // Allow the snapshot read. Tokio's write-preferring lock blocks new readers
     // once the remap queues for the write lock after the version lookup.
-    let manager = &region.region_ctx.manifest_manager;
+    let manager = region.region_ctx.manifest_lock_for_test();
     let guard = manager.read().await;
     let remap_engine = engine.clone();
     let remap = tokio::spawn(async move { remap_engine.remap_manifests(request).await });
@@ -517,7 +517,7 @@ async fn test_split_base_needs_leader_lease() {
             .unwrap_err();
         assert_eq!(StatusCode::RegionBusy, err.status_code(), "{err:?}");
         let region = engine.get_region(REGION_ID).unwrap();
-        let manager = region.region_ctx.manifest_manager.read().await;
+        let manager = region.region_ctx.manifest_lock_for_test().read().await;
         assert!(!manager.checkpointer().paused().load(Ordering::Relaxed));
         grant(&engine, RegionRole::Leader, deadline + LEASE);
         listener.wake();
@@ -1329,7 +1329,7 @@ async fn test_lease_during_change_defers_work_to_its_end(#[case] change: HeldCha
         put(&engine, REGION_ID, &schema, 0).await.unwrap().unwrap();
     }
     // The change takes the lock after the lease, so it commits as the region's Leader.
-    let manager = region.region_ctx.manifest_manager.write().await;
+    let manager = region.region_ctx.manifest_lock_for_test().write().await;
     let request = {
         let engine = engine.clone();
         tokio::spawn(async move { change.send(&engine).await })
@@ -1502,7 +1502,7 @@ async fn test_duplicate_backfill_deferrals_run_work_once() {
     let listener = Arc::new(LeaseWaitEndedListener::default());
     let (engine, _) = catchup_region_with_backfill(&mut env, Some(listener.clone())).await;
     let region = engine.get_region(REGION_ID).unwrap();
-    let manager = region.region_ctx.manifest_manager.write().await;
+    let manager = region.region_ctx.manifest_lock_for_test().write().await;
     let alter = {
         let engine = engine.clone();
         tokio::spawn(async move { HeldChange::Alter.send(&engine).await })
@@ -2147,7 +2147,7 @@ async fn test_index_build_retry_refused_awaiting_leader_lease_runs_after_it(
             put_rows(&engine, REGION_ID, rows).await;
         }
         let region = engine.get_region(REGION_ID).unwrap();
-        let manager = region.region_ctx.manifest_manager.write().await;
+        let manager = region.region_ctx.manifest_lock_for_test().write().await;
         let request = {
             let engine = engine.clone();
             tokio::spawn(async move { change.send(&engine).await })

@@ -277,7 +277,7 @@ impl SystemTable for InformationSchemaTableSemantics {
                     .make_tables(Some(request))
                     .await
                     .map(|x| x.into_df_record_batch())
-                    .map_err(Into::into)
+                    .map_err(utils::map_stream_error)
             }),
         ));
         Ok(Box::pin(
@@ -462,7 +462,7 @@ impl DfPartitionStream for InformationSchemaTableSemantics {
                     .make_tables(None)
                     .await
                     .map(|x| x.into_df_record_batch())
-                    .map_err(Into::into)
+                    .map_err(utils::map_stream_error)
             }),
         ))
     }

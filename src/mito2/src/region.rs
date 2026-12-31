@@ -26,7 +26,7 @@ pub(crate) mod version;
 use std::cell::OnceCell;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::Instant;
 
@@ -36,12 +36,12 @@ use common_recordbatch::adapter::RegionQueryStatCounters;
 use common_recordbatch::filter::MetadataFilter;
 use common_telemetry::{error, info, warn};
 use common_time::timestamp::TimeUnit;
-pub(crate) use context::{RegionContext, RegionContextRef, SeriesIndexPublishFailure};
+pub(crate) use context::SeriesIndexPublishFailure;
 use datafusion_common::ScalarValue;
 use futures::stream::BoxStream;
 use partition::expr::PartitionExpr;
 use snafu::{OptionExt, ResultExt, ensure};
-pub(crate) use state::{Admission, LeaderMode, RegionAction, RegionOperation, WriteAdmission};
+pub(crate) use state::{Admission, RegionAction, RegionOperation, WriteAdmission};
 pub use state::{LeaderState, RegionState};
 use store_api::ManifestVersion;
 use store_api::codec::PrimaryKeyEncoding;
@@ -59,11 +59,12 @@ use store_api::region_request::{PathType, StagingPartitionDirective};
 use store_api::sst_entry::{self, IndexMetaEntry, ManifestSstEntry};
 use store_api::storage::{FileId, RegionId, SequenceNumber};
 use tokio::sync::RwLockWriteGuard;
+use tokio_util::sync::CancellationToken;
 pub use utils::*;
 
 use crate::access_layer::AccessLayerRef;
 use crate::compaction::{CompactionStateRef, progress};
-use crate::engine::region_hook::PendingManifestHook;
+use crate::engine::region_hook::{PendingManifestHook, RegionHookRef};
 use crate::error::{
     EndStagingSnafu, Error, InvalidPartitionExprSnafu, JoinSnafu,
     PartitionExprVersionMismatchSnafu, RegionBusySnafu, RegionNotFoundSnafu, RegionStateSnafu,
@@ -86,6 +87,7 @@ use crate::region::version::{
 use crate::request::{OnFailure, OptionOutputTx};
 use crate::sst::file::{FileFormat, FileMeta, FileMetaRef, FileTimeRange};
 use crate::sst::file_map::FileMap;
+use crate::sst::file_metadata::FileMetadataInternerRef;
 use crate::sst::file_purger::FilePurgerRef;
 use crate::sst::location::index_file_path;
 use crate::sst::version::{SstStatistics, SstVersion};
@@ -580,9 +582,7 @@ impl MitoRegion {
     /// Stops background managers for this region, fences off further promotions and cancels an
     /// in-flight metadata-path catchup replay (see [Self::replays_source_before_writable]).
     pub(crate) async fn stop(&self) {
-        self.state_control().mark_stopped();
-        self.region_ctx.stopped.cancel();
-        self.region_ctx.manifest_manager.write().await.stop().await;
+        self.region_ctx.stop().await;
 
         info!(
             "Stopped region manifest manager, region_id: {}",
@@ -640,7 +640,7 @@ impl MitoRegion {
             !edit.series_indexes_to_add.is_empty() || !edit.series_indexes_to_remove.is_empty();
         let manifest_guard =
             if edits_series || edit.files_to_add.iter().any(&disagrees_with_visible) {
-                Some(self.region_ctx.manifest_manager.read().await)
+                Some(self.region_ctx.manager.read().await)
             } else {
                 None
             };
@@ -723,18 +723,27 @@ impl MitoRegion {
         self.state().is_normal_or_staging()
     }
 
-    /// Returns whether the region should abort index building.
-    pub(crate) fn should_abort_index(&self) -> bool {
-        let state = self.state();
-        state.in_staging_session()
-            || matches!(
-                state,
-                RegionState::Follower | RegionState::Leader(LeaderState::DOWNGRADING)
-            )
-            || matches!(
-                state.operation(),
-                Some(RegionOperation::Drop | RegionOperation::Truncate)
-            )
+    /// Installs the rebuilt index only if the manifest still records the same file.
+    /// Holds the manifest read lock through installation to exclude newer edits.
+    pub(crate) async fn install_index_if_current(&self, file: &FileMeta) -> bool {
+        let manager = self.region_ctx.manager.read().await;
+        let manifest = manager.manifest();
+        let Some(current) = manifest
+            .files
+            .get(&file.file_id)
+            .filter(|meta| meta.as_ref() == file)
+        else {
+            return false;
+        };
+        self.version_control.apply_edit(
+            Some(RegionEdit {
+                files_to_add: vec![current.clone()],
+                ..Default::default()
+            }),
+            &[],
+            self.file_purger.clone(),
+        );
+        true
     }
 
     /// Returns whether the region is downgrading.
@@ -779,12 +788,6 @@ impl MitoRegion {
             Admission::Reject(err) => Err(err),
             Admission::Enqueue => RegionBusySnafu { region_id }.fail(),
         }
-    }
-
-    /// Returns whether series-index maintenance may run or publish while the region is
-    /// Writable or processing an ordinary (non-staging) edit.
-    pub(crate) fn can_run_series_index_maintenance(&self) -> bool {
-        self.state().is_normal_or_editing()
     }
 
     /// Returns whether the region is entering staging mode.
@@ -832,7 +835,7 @@ impl MitoRegion {
 
     /// Returns the state of the region.
     pub(crate) fn state(&self) -> RegionState {
-        self.state_control().current_state()
+        self.region_ctx.state()
     }
 
     /// Sets the region role state. Returns the state this call replaced, None if it left the
@@ -888,7 +891,7 @@ impl MitoRegion {
         abandoned: impl FnOnce() -> bool,
     ) -> Result<bool> {
         let mut manager: RwLockWriteGuard<'_, RegionManifestManager> =
-            self.region_ctx.manifest_manager.write().await;
+            self.region_ctx.manager.write().await;
         let downgrade = state.is_downgrade();
         // Another writer advanced the manifest of a region waiting for a reload, so a migration
         // from its last entry id could skip the rows still in its memtable.
@@ -913,7 +916,7 @@ impl MitoRegion {
                     RegionState::Leader(LeaderState::STAGING) => {
                         info!("Exiting staging mode for region {}", self.region_id);
                         let pending = self.end_staging(manager, drain_stalled_writes).await?;
-                        manager = self.region_ctx.manifest_manager.write().await;
+                        manager = self.region_ctx.manager.write().await;
                         pending
                     }
                     RegionState::Leader(LeaderState::NORMAL) => {
@@ -1039,7 +1042,7 @@ impl MitoRegion {
             let checkpoint_done = manager.pending_checkpoint_completion();
             drop(manager);
             checkpoint_done.await;
-            manager = self.region_ctx.manifest_manager.write().await;
+            manager = self.region_ctx.manager.write().await;
         }
 
         // Hack(zhongzc): If we have just become leader (writable), persist any backfilled metadata.
@@ -1069,7 +1072,7 @@ impl MitoRegion {
     /// writable leader with its lease. Returns false if it found the region not a writable
     /// leader with its Leader lease, so it could not tell whether the metadata needs persisting.
     pub(crate) async fn persist_backfilled_metadata(&self) -> bool {
-        let mut manager = self.region_ctx.manifest_manager.write().await;
+        let mut manager = self.region_ctx.manager.write().await;
         if !self.may_finish_deferred_lease_work() {
             return false;
         }
@@ -1086,8 +1089,7 @@ impl MitoRegion {
     /// Returns whether the region is a writable leader with its Leader lease, which may run the
     /// work due once it is one.
     pub(crate) fn may_finish_deferred_lease_work(&self) -> bool {
-        self.state() == RegionState::Leader(LeaderState::NORMAL)
-            && !self.state_control().awaits_leader_lease()
+        self.state().is_normal() && !self.state_control().awaits_leader_lease()
     }
 
     /// Persists the backfilled metadata of a writable leader that may commit, under the
@@ -1340,7 +1342,7 @@ impl MitoRegion {
     /// Takes both snapshots under the same lock. A region that left staging
     /// without a commit can still hold staged files.
     async fn inspection_manifests(&self) -> (Arc<RegionManifest>, Option<Arc<RegionManifest>>) {
-        let manager = self.region_ctx.manifest_manager.read().await;
+        let manager = self.region_ctx.manager.read().await;
         (
             manager.manifest(),
             manager
@@ -1569,7 +1571,7 @@ impl MitoRegion {
         let manifest = self.region_ctx.manifest().await;
         let staging = self
             .region_ctx
-            .staging_manifest()
+            .staged_manifest()
             .await
             .filter(|_| self.in_staging_session());
 
@@ -1593,13 +1595,22 @@ impl MitoRegion {
         (files, manifest.manifest_version)
     }
 
+    /// Applies an explicit staging commit and drains writes after releasing the lock.
+    pub(crate) async fn apply_staging_manifest(
+        &self,
+        drain_stalled_writes: impl Future<Output = ()>,
+    ) -> Result<Option<PendingManifestHook>> {
+        let manager = self.region_ctx.manager.write().await;
+        self.end_staging(manager, drain_stalled_writes).await
+    }
+
     /// Commits the staged edits as one manifest version and ends staging (see
     /// [Self::end_staging_locked]) under the manifest write lock `manager`, then drops the lock,
     /// awaits `drain_stalled_writes` and clears the staging directory. The drain waits for the
     /// worker to handle the writes it stalled, and the worker may be waiting for the lock, so the
     /// drain is never awaited under the lock.
     /// Returns the receipt of the commit, as [Self::end_staging_locked] does.
-    pub(crate) async fn end_staging(
+    async fn end_staging(
         &self,
         mut manager: RwLockWriteGuard<'_, RegionManifestManager>,
         drain_stalled_writes: impl Future<Output = ()>,
@@ -1615,10 +1626,22 @@ impl MitoRegion {
         Ok(pending)
     }
 
+    /// Clears the staging directory of a private split target that a lease promoted: unlike other
+    /// regions, it does not end staging by committing staged actions.
+    pub(crate) fn finish_private_split(self: &Arc<Self>) {
+        if !self.state_control().finish_private_split() {
+            return;
+        }
+        let region = self.clone();
+        common_runtime::spawn_global(async move {
+            region.clear_ended_staging().await;
+        });
+    }
+
     /// Clears the staging directory after staging ended, unless the region was closed (it may be
     /// open again by now) or a new staging has begun.
     async fn clear_ended_staging(&self) {
-        let mut manager = self.region_ctx.manifest_manager.write().await;
+        let mut manager = self.region_ctx.manager.write().await;
         if manager.is_stopped() || self.is_enter_staging() || self.in_staging_session() {
             return;
         }
@@ -1639,7 +1662,7 @@ impl MitoRegion {
     ///
     /// **Important:** [`fire`](PendingManifestHook::fire) the receipt only after
     /// dropping the lock — the hook may read the manifest and deadlock otherwise.
-    pub(crate) async fn end_staging_locked(
+    async fn end_staging_locked(
         &self,
         manager: &mut RwLockWriteGuard<'_, RegionManifestManager>,
     ) -> Result<Option<PendingManifestHook>> {
@@ -1725,22 +1748,19 @@ impl MitoRegion {
                 .apply_edit(Some(staged_edit), &[], self.file_purger.clone());
         }
         let result = result.map(|(pending, _)| pending);
-        let next_state = self
+        match self
             .state_control()
-            .finish_staging_commit(StagingCommitOutcome::from_result(&result));
-        if next_state != RegionState::Leader(LeaderState::STAGING) {
-            // Only a retry commits the staged actions. The listings gate on the state and do not
-            // rely on this.
-            manager.unset_staging_manifest();
-        }
-
-        match result {
-            // A retry of the request commits the kept edits.
-            Err(e) if next_state == RegionState::Leader(LeaderState::STAGING) => Err(Arc::new(e))
-                .context(EndStagingSnafu {
+            .finish_staging_commit(StagingCommitOutcome::from_result(&result))
+        {
+            state_control::StagingCommitDecision::Retry => {
+                result.map(Some).map_err(Arc::new).context(EndStagingSnafu {
                     region_id: self.region_id,
-                }),
-            result => result.map(Some),
+                })
+            }
+            state_control::StagingCommitDecision::Finish(_) => {
+                manager.unset_staging_manifest();
+                result.map(Some)
+            }
         }
     }
 
@@ -1791,18 +1811,32 @@ pub(crate) enum TailPublication {
     /// The region is altering or applying an edit, or, without conditional publication, a
     /// replay's earlier update may be saved without being applied.
     Busy,
-    /// The region is no longer a writable leader, or its manifest no longer records the
-    /// expected tails.
-    Stale,
+    /// Publication was refused under the manifest lock.
+    Stale(TailPublicationStale),
 }
 
-/// Who publishes an edit of the pending tails.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TailsEditor {
-    /// A tail replay, which commits its own uncertain update again.
-    Replay,
-    /// A discard of one node's tails.
-    Discard,
+/// Why the pending tails could not be published. The state may change again after unlock.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum TailPublicationStale {
+    /// The region state observed under the manifest lock blocked publication.
+    State(RegionState),
+    /// The pending tails changed after the caller selected them.
+    TailsChanged,
+}
+
+impl TailPublicationStale {
+    /// Reports the original refusal even if the region has changed role since publication.
+    pub(crate) fn into_discard_error(self, region_id: RegionId) -> Error {
+        match self {
+            Self::State(state) => RegionStateSnafu {
+                region_id,
+                state,
+                expect: RegionState::Leader(LeaderState::NORMAL),
+            }
+            .build(),
+            Self::TailsChanged => RegionBusySnafu { region_id }.build(),
+        }
+    }
 }
 
 /// Why an index publication became stale.
@@ -1834,7 +1868,63 @@ impl IndexBuildSource {
             schema_version,
         }
     }
+
+    /// Only index fields may change and both the SST and schema generation must still match.
+    fn apply_index_update(
+        &self,
+        manifest: &RegionManifest,
+        updated: FileMeta,
+    ) -> std::result::Result<FileMeta, IndexPublicationStale> {
+        if manifest
+            .files
+            .get(&self.file_meta.file_id)
+            .map(AsRef::as_ref)
+            != Some(&self.file_meta)
+        {
+            return Err(IndexPublicationStale::SourceChanged);
+        }
+        if manifest.metadata.schema_version != self.schema_version {
+            return Err(IndexPublicationStale::SchemaChanged);
+        }
+        let mut file = self.file_meta.clone();
+        file.available_indexes = updated.available_indexes;
+        file.indexes = updated.indexes;
+        file.json_path_index_skips = updated.json_path_index_skips;
+        file.index_file_size = updated.index_file_size;
+        file.index_version = updated.index_version;
+        Ok(file)
+    }
 }
+
+/// State, manifest and lifecycle shared by tasks for one region instance.
+#[derive(Debug)]
+pub(crate) struct RegionContext {
+    /// Serializes publication with state changes that must exclude commits.
+    manager: tokio::sync::RwLock<RegionManifestManager>,
+    /// Fixed at open so edit producers can intern metadata without taking the lock.
+    file_metadata_interner: FileMetadataInternerRef,
+    /// Whether the manager uses conditional creation to publish manifests, fixed at open.
+    conditional_publication: bool,
+    /// State control shared by the worker and background manifest writers.
+    state_control: RegionStateControl,
+    /// Whether a tail replay's manifest update has an uncertain result: it may be saved in
+    /// storage without being applied to this instance's manifest. Tracked only without
+    /// conditional publication, where a later update takes a new version instead of
+    /// conflicting with a saved one. A value left by an ended replay task keeps discards busy
+    /// until a replay of this instance publishes or the region is reopened.
+    replay_publication_uncertain: AtomicBool,
+    /// Optional region hook for observing manifest mutations.
+    hook: Option<RegionHookRef>,
+    /// File IDs a writer of this region has not published yet.
+    pub(crate) write_guard_registry: WriteGuardRegistry,
+    /// Cancelled once the region is stopped, see [crate::region::MitoRegion::stop].
+    stopped: CancellationToken,
+    /// Notifications that the region became writable sent to its worker.
+    #[cfg(test)]
+    pub(crate) writable_notifications: AtomicUsize,
+}
+
+pub(crate) type RegionContextRef = Arc<RegionContext>;
 
 /// Regions indexed by ids.
 #[derive(Debug, Default)]
@@ -2131,9 +2221,15 @@ impl ManifestSstProjection {
 /// Applies supported file predicates before allocating an inspection row. Unknown
 /// predicates and evaluation failures are left to the query's residual filter.
 fn manifest_file_matches(meta: &FileMeta, filters: &MetadataFilter) -> bool {
+    sst_file_matches(meta, meta.file_size, filters)
+}
+
+/// Matches the size reported by the inspection table. Independently managed
+/// series indexes contribute index bytes only in the residency view.
+pub(crate) fn sst_file_matches(meta: &FileMeta, data_size: u64, filters: &MetadataFilter) -> bool {
     filters.matches(|column| {
         Some(match column {
-            sst_entry::FILE_SIZE => ScalarValue::UInt64(Some(meta.file_size)),
+            sst_entry::FILE_SIZE => ScalarValue::UInt64(Some(data_size)),
             sst_entry::LEVEL => ScalarValue::UInt8(Some(meta.level)),
             sst_entry::NUM_ROWS => ScalarValue::UInt64(Some(meta.num_rows)),
             sst_entry::NUM_ROW_GROUPS => ScalarValue::UInt64(Some(meta.num_row_groups)),
@@ -2184,8 +2280,8 @@ mod tests {
     use crate::region::{
         IndexBuildSource, IndexPublication, IndexPublicationStale, LeaderState, ManifestStats,
         MitoRegion, RegionAction, RegionContext, RegionState, RegionStats, TailPublication,
-        TailsEditor,
     };
+    use crate::series_index::SeriesIndexPublication;
     use crate::sst::FormatType;
     use crate::sst::file::{FileHandle, FileMeta};
     use crate::sst::index::intermediate::IntermediateManager;
@@ -2427,7 +2523,7 @@ mod tests {
             edit.files_to_add = files.iter().cloned().map(Into::into).collect();
             region
                 .region_ctx
-                .manifest_manager
+                .manifest_lock_for_test()
                 .write()
                 .await
                 .update(
@@ -2524,7 +2620,7 @@ mod tests {
         );
         region
             .region_ctx
-            .manifest_manager
+            .manifest_lock_for_test()
             .write()
             .await
             .update(
@@ -2575,18 +2671,63 @@ mod tests {
         region_ctx
             .state_control
             .start_leader_lease_wait_for_test(None);
-        let action_list =
-            RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit::default()));
-
         let publication = region_ctx
-            .update_manifest_for_tails(&[], action_list, TailsEditor::Replay)
+            .manifest_writer()
+            .replay_tails(&[], RegionEdit::default())
             .await
             .unwrap();
 
         assert!(matches!(publication, TailPublication::Committed(_)));
-        let manager = region_ctx.manifest_manager.read().await;
+        let manager = region_ctx.manager.read().await;
         assert_eq!(0, manager.checkpointer().last_checkpoint_version());
         assert!(!manager.checkpointer().is_doing_checkpoint());
+    }
+
+    #[tokio::test]
+    async fn test_tail_discard_reports_the_locked_rejection_after_role_change() {
+        use crate::manifest::action::{PendingTail, UptoKind};
+
+        let env = SchedulerEnv::new().await;
+        let region = build_test_region(&env).await;
+        let ctx = &region.region_ctx;
+        let expected = [PendingTail {
+            node_id: 1,
+            after: 0,
+            upto: 1,
+            upto_kind: UptoKind::Reported,
+        }];
+        let TailPublication::Stale(changed) = ctx
+            .manifest_writer()
+            .discard_tails(&expected, RegionEdit::default())
+            .await
+            .unwrap()
+        else {
+            panic!("the manifest has no pending tails");
+        };
+        ctx.state_control
+            .store_state_for_test(RegionState::Follower);
+        assert!(matches!(
+            changed.into_discard_error(region.region_id),
+            Error::RegionBusy { .. }
+        ));
+
+        let TailPublication::Stale(rejected) = ctx
+            .manifest_writer()
+            .discard_tails(&[], RegionEdit::default())
+            .await
+            .unwrap()
+        else {
+            panic!("a follower cannot discard tails");
+        };
+        ctx.state_control
+            .store_state_for_test(RegionState::Leader(LeaderState::NORMAL));
+        assert!(matches!(
+            rejected.into_discard_error(region.region_id),
+            Error::RegionState {
+                state: RegionState::Follower,
+                ..
+            }
+        ));
     }
 
     #[tokio::test]
@@ -2597,36 +2738,36 @@ mod tests {
         ctx.state_control
             .store_state_for_test(RegionState::Leader(LeaderState::STAGING));
         let editing = region.state_control().begin_edit(false).unwrap();
-        let add_file = |file_id| {
-            RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
-                files_to_add: vec![
-                    FileMeta {
-                        region_id: region.region_id,
-                        file_id,
-                        level: 1,
-                        ..Default::default()
-                    }
-                    .into(),
-                ],
-                ..Default::default()
-            }))
+        let add_file = |file_id| RegionEdit {
+            files_to_add: vec![
+                FileMeta {
+                    region_id: region.region_id,
+                    file_id,
+                    level: 1,
+                    ..Default::default()
+                }
+                .into(),
+            ],
+            ..Default::default()
         };
         let staged = FileId::random();
         let visible = FileId::random();
         let version = ctx.manifest_version().await;
-        ctx.update_manifest_for_edit(editing, add_file(staged))
+        ctx.manifest_writer()
+            .edit(editing, add_file(staged))
             .await
             .unwrap();
         assert_eq!(version, ctx.manifest_version().await);
         assert!(
-            ctx.staging_manifest()
+            ctx.staged_manifest()
                 .await
                 .unwrap()
                 .files
                 .contains_key(&staged)
         );
 
-        ctx.update_manifest_for_compaction(add_file(visible))
+        ctx.manifest_writer()
+            .compaction(add_file(visible))
             .await
             .unwrap();
         let manifest = ctx.manifest().await;
@@ -2653,18 +2794,17 @@ mod tests {
         let stale = region.state_control().begin_edit(false).unwrap();
         let current = RegionState::Leader(current);
         ctx.state_control.store_state_for_test(current);
-        let actions =
-            RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit::default()));
         let version = ctx.manifest_version().await;
         let err = ctx
-            .update_manifest_for_edit(stale, actions)
+            .manifest_writer()
+            .edit(stale, RegionEdit::default())
             .await
             .unwrap_err();
         assert!(matches!(err, Error::UpdateManifest { .. }));
         region.state_control().finish_operation(stale);
         assert_eq!(current, region.state());
         assert_eq!(version, ctx.manifest_version().await);
-        assert!(ctx.staging_manifest().await.is_none());
+        assert!(ctx.staged_manifest().await.is_none());
     }
 
     #[tokio::test]
@@ -2681,7 +2821,8 @@ mod tests {
         let publish = || {
             region
                 .region_ctx
-                .update_manifest_for_partial_truncate(truncate.clone(), &[])
+                .manifest_writer()
+                .partial_truncate(truncate.clone(), &[])
         };
 
         for state in [
@@ -2731,9 +2872,8 @@ mod tests {
 
         region
             .region_ctx
-            .update_manifest_for_compaction(RegionMetaActionList::with_action(
-                RegionMetaAction::Edit(edit),
-            ))
+            .manifest_writer()
+            .compaction(edit)
             .await
             .unwrap();
 
@@ -2780,7 +2920,7 @@ mod tests {
         let input_id = input.file_id();
         region.state_control().begin_edit(false).unwrap();
         assert_eq!(region.state(), RegionState::Leader(LeaderState::EDITING));
-        assert!(region.can_run_series_index_maintenance());
+        region.check_action(RegionAction::SeriesIndex).unwrap();
         assert!(!region.in_staging_session());
 
         // A normal edit publishes while the region is Editing, before maintenance commits.
@@ -2791,12 +2931,13 @@ mod tests {
         };
         region
             .region_ctx
-            .update_manifest_for_edit(
+            .manifest_writer()
+            .edit(
                 LeaderState::EDITING,
-                RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
+                RegionEdit {
                     series_indexes_to_add: vec![ingested.clone().into()],
                     ..Default::default()
-                })),
+                },
             )
             .await
             .unwrap();
@@ -2811,19 +2952,18 @@ mod tests {
         };
         region
             .region_ctx
-            .publish_series_indexes(
-                &RegionEdit {
-                    series_indexes_to_add: vec![output.clone().into()],
-                    series_indexes_to_remove: vec![input_id],
-                    ..Default::default()
-                },
-                None,
-                &metadata,
-                &[input],
-                false,
-                None,
-                None,
-                None,
+            .manifest_writer()
+            .series_indexes(
+                &SeriesIndexPublication::local_for_test(
+                    RegionEdit {
+                        series_indexes_to_add: vec![output.clone().into()],
+                        series_indexes_to_remove: vec![input_id],
+                        ..Default::default()
+                    },
+                    &metadata,
+                    &[input],
+                ),
+                || true,
             )
             .await
             .unwrap();
@@ -2851,8 +2991,8 @@ mod tests {
         );
         // The edit kind is recorded with the state, even without staging partition info.
         assert!(region.in_staging_session());
-        assert!(region.should_abort_index());
-        assert!(!region.can_run_series_index_maintenance());
+        assert!(region.state().should_abort_index());
+        assert!(region.check_action(RegionAction::SeriesIndex).is_err());
 
         let output = FileMeta {
             region_id: region.region_id,
@@ -2861,19 +3001,18 @@ mod tests {
         };
         let error = region
             .region_ctx
-            .publish_series_indexes(
-                &RegionEdit {
-                    series_indexes_to_add: vec![output.clone().into()],
-                    series_indexes_to_remove: vec![input_id],
-                    ..Default::default()
-                },
-                None,
-                &metadata,
-                &[input],
-                false,
-                None,
-                None,
-                None,
+            .manifest_writer()
+            .series_indexes(
+                &SeriesIndexPublication::local_for_test(
+                    RegionEdit {
+                        series_indexes_to_add: vec![output.clone().into()],
+                        series_indexes_to_remove: vec![input_id],
+                        ..Default::default()
+                    },
+                    &metadata,
+                    &[input],
+                ),
+                || true,
             )
             .await
             .unwrap_err();
@@ -2888,7 +3027,7 @@ mod tests {
         let manifest = region.region_ctx.manifest().await;
         assert!(manifest.series_indexes.contains_key(&input_meta.file_id));
         assert!(!manifest.series_indexes.contains_key(&output.file_id));
-        assert!(!region.region_ctx.manifest_manager.read().await.is_stopped());
+        assert!(!region.region_ctx.manager.read().await.is_stopped());
     }
 
     #[tokio::test]
@@ -2909,19 +3048,18 @@ mod tests {
         };
         let error = region
             .region_ctx
-            .publish_series_indexes(
-                &RegionEdit {
-                    series_indexes_to_add: vec![output.clone().into()],
-                    series_indexes_to_remove: vec![input_id],
-                    ..Default::default()
-                },
-                None,
-                &metadata,
-                &[stale_input],
-                false,
-                None,
-                None,
-                None,
+            .manifest_writer()
+            .series_indexes(
+                &SeriesIndexPublication::local_for_test(
+                    RegionEdit {
+                        series_indexes_to_add: vec![output.clone().into()],
+                        series_indexes_to_remove: vec![input_id],
+                        ..Default::default()
+                    },
+                    &metadata,
+                    &[stale_input],
+                ),
+                || true,
             )
             .await
             .unwrap_err();
@@ -2974,7 +3112,11 @@ mod tests {
         let mut updated = source.clone();
         updated.index_version = 1;
         updated.index_file_size = 128;
-        let publish = || region_ctx.update_manifest_for_index(&index_source, updated.clone());
+        let publish = || {
+            region_ctx
+                .manifest_writer()
+                .index(&index_source, updated.clone())
+        };
 
         if downgrading {
             // A downgrade is asked only of the leader in the route.
@@ -3032,7 +3174,8 @@ mod tests {
         let initial_source = IndexBuildSource::new(source.clone(), schema_version);
         let first_committed = match region
             .region_ctx
-            .update_manifest_for_index(&initial_source, first_update)
+            .manifest_writer()
+            .index(&initial_source, first_update)
             .await
             .unwrap()
         {
@@ -3051,7 +3194,8 @@ mod tests {
             ready_tx.send(()).unwrap();
             release_rx.await.unwrap();
             delayed_region_ctx
-                .update_manifest_for_index(&delayed_source, delayed_update)
+                .manifest_writer()
+                .index(&delayed_source, delayed_update)
                 .await
         });
         ready_rx.await.unwrap();
@@ -3062,7 +3206,8 @@ mod tests {
         let newer_source = IndexBuildSource::new(first_committed, schema_version);
         let newer_committed = match region
             .region_ctx
-            .update_manifest_for_index(&newer_source, newer_update)
+            .manifest_writer()
+            .index(&newer_source, newer_update)
             .await
             .unwrap()
         {
@@ -3133,7 +3278,8 @@ mod tests {
         assert!(matches!(
             region
                 .region_ctx
-                .update_manifest_for_index(&source, updated)
+                .manifest_writer()
+                .index(&source, updated)
                 .await
                 .unwrap(),
             IndexPublication::Stale(IndexPublicationStale::SchemaChanged)
@@ -3152,7 +3298,7 @@ mod tests {
         let env = SchedulerEnv::new().await;
         let region = build_test_region(&env).await;
 
-        let mut manager = region.region_ctx.manifest_manager.write().await;
+        let mut manager = region.region_ctx.manifest_lock_for_test().write().await;
         region.set_staging(&mut manager).await.unwrap();
         let version = manager.last_version();
         for action in [
@@ -3187,7 +3333,7 @@ mod tests {
         let env = SchedulerEnv::new().await;
         let region = build_test_region(&env).await;
 
-        let mut manager = region.region_ctx.manifest_manager.write().await;
+        let mut manager = region.region_ctx.manifest_lock_for_test().write().await;
         region.set_staging(&mut manager).await.unwrap();
 
         let mut changed_metadata = region.version().metadata.as_ref().clone();
@@ -3223,7 +3369,7 @@ mod tests {
         let env = SchedulerEnv::new().await;
         let region = build_test_region(&env).await;
 
-        let mut manager = region.region_ctx.manifest_manager.write().await;
+        let mut manager = region.region_ctx.manifest_lock_for_test().write().await;
         region.set_staging(&mut manager).await.unwrap();
 
         let mut changed_metadata = region.version().metadata.as_ref().clone();
@@ -3253,7 +3399,7 @@ mod tests {
         let env = SchedulerEnv::new().await;
         let region = build_test_region(&env).await;
 
-        let mut manager = region.region_ctx.manifest_manager.write().await;
+        let mut manager = region.region_ctx.manifest_lock_for_test().write().await;
         region.set_staging(&mut manager).await.unwrap();
 
         let mut changed_metadata = region.version().metadata.as_ref().clone();
@@ -3286,7 +3432,7 @@ mod tests {
         let env = SchedulerEnv::new().await;
         let region = build_test_region(&env).await;
 
-        let mut manager = region.region_ctx.manifest_manager.write().await;
+        let mut manager = region.region_ctx.manifest_lock_for_test().write().await;
         region.set_staging(&mut manager).await.unwrap();
         // A late writer leaves a delta in the staging directory.
         let late_file = crate::sst::file::FileMeta {
@@ -3487,7 +3633,7 @@ mod tests {
         assert!(!region.is_staging());
 
         // Test transition to staging
-        let mut manager = region_ctx.manifest_manager.write().await;
+        let mut manager = region_ctx.manifest_lock_for_test().write().await;
         region.set_staging(&mut manager).await.unwrap();
         drop(manager);
         assert_eq!(region.state(), RegionState::Leader(LeaderState::STAGING));
@@ -3500,7 +3646,7 @@ mod tests {
 
         // Entering staging clears the staging directory and the staged actions.
         {
-            let mut manager = region_ctx.manifest_manager.write().await;
+            let mut manager = region_ctx.manifest_lock_for_test().write().await;
             let object_store = region.access_layer.object_store().clone();
             // A delta that an older version staged.
             let stale_delta = format!(
@@ -3536,10 +3682,10 @@ mod tests {
         }
 
         // Test invalid transitions
-        let mut manager = region_ctx.manifest_manager.write().await;
+        let mut manager = region_ctx.manifest_lock_for_test().write().await;
         assert!(region.set_staging(&mut manager).await.is_ok()); // Writable -> Staging should work
         drop(manager);
-        let mut manager = region_ctx.manifest_manager.write().await;
+        let mut manager = region_ctx.manifest_lock_for_test().write().await;
         assert!(region.set_staging(&mut manager).await.is_err()); // Staging -> Staging should fail
         drop(manager);
         assert!(region.exit_staging().is_ok()); // Staging -> Writable should work

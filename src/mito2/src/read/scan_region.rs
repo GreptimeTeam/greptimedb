@@ -106,7 +106,9 @@ use crate::sst::index::inverted_index::applier::InvertedIndexApplierRef;
 use crate::sst::index::inverted_index::applier::builder::InvertedIndexApplierBuilder;
 use crate::sst::parquet::Json2RewriteTargets;
 use crate::sst::parquet::file_range::PreFilterMode;
-use crate::sst::parquet::reader::{ReaderMetrics, TermFileMetrics};
+use crate::sst::parquet::reader::{
+    ReaderMetrics, TermFileMetrics, expr_has_timestamp_timezone_literal,
+};
 use crate::sst::primary_key::PrimaryKeyRangeMapper;
 
 const QUERY_IGNORE_FILE_NOT_FOUND_ENV: &str = "GREPTIME_QUERY_IGNORE_FILE_NOT_FOUND";
@@ -1755,7 +1757,7 @@ impl ScanInputBuilder {
         let input = &self.input;
         let eligible = !input.compaction
             && !input.files.is_empty()
-            && matches!(input.cache_strategy, CacheStrategy::EnableAll(_));
+            && input.cache_strategy.has_range_result_cache();
 
         let metadata = input.region_metadata();
         let tag_names: HashSet<&str> = metadata
@@ -1809,21 +1811,18 @@ impl ScanInputBuilder {
             {
                 time_only_exprs.push(expr);
             } else if eligible {
-                filters.push(expr.to_string());
+                filters.push(expr);
             }
         }
 
         let implied_time_range =
             implied_time_range_from_exprs(&time_index_name, ts_col_unit, &time_only_exprs);
 
-        // We only cache requests that have tag filters to avoid caching all series.
-        let fingerprint = if eligible && has_tag_filter {
-            let mut time_filters: Vec<String> =
-                time_only_exprs.iter().map(|e| e.to_string()).collect();
-
-            // Ensure the filters are sorted for consistent fingerprinting.
-            filters.sort_unstable();
-            time_filters.sort_unstable();
+        // Require a tag filter to avoid caching all series. DataFusion compares
+        // timestamps without their timezone, even inside a timezone-sensitive cast.
+        let cacheable =
+            eligible && has_tag_filter && !exprs.iter().any(expr_has_timestamp_timezone_literal);
+        let fingerprint = if cacheable {
             let read_columns = input.read_cols.clone();
             let fingerprint = crate::read::range_cache::ScanRequestFingerprintBuilder {
                 read_column_types: read_columns
@@ -1841,8 +1840,8 @@ impl ScanInputBuilder {
                     })
                     .collect(),
                 read_columns,
-                filters,
-                time_filters,
+                filters: filters.into_iter().cloned().collect(),
+                time_filters: time_only_exprs.into_iter().cloned().collect(),
                 series_row_selector: input.series_row_selector,
                 append_mode: input.append_mode,
                 filter_deleted: input.filter_deleted,
@@ -2738,6 +2737,9 @@ fn pre_filter_mode(append_mode: bool, merge_mode: MergeMode) -> PreFilterMode {
 /// A foreign file without that barrier is retained as a failed-closed error so
 /// it cannot be mistaken for a local sequence domain. This check is performed
 /// even when another exact-range capability condition would return `None`.
+///
+/// A file taken over from a split source counts as local: see
+/// `FileMeta.inherits_source_sequence`.
 pub(crate) fn exact_sequence_range(
     request: &ScanRequest,
     version: &crate::region::version::Version,
@@ -2781,10 +2783,9 @@ pub(crate) fn exact_sequence_range(
             continue;
         }
 
-        if let Some(min) = min
-            && check_capability
-        {
-            if meta.region_id != version.metadata.region_id && meta.sequence.is_none() {
+        if check_capability {
+            let local_sequence = meta.uses_local_sequence(version.metadata.region_id);
+            if !local_sequence && meta.sequence.is_none() {
                 return RegionSequenceDomainBrokenSnafu {
                     region_id: version.metadata.region_id,
                     file_region_id: meta.region_id,
@@ -2792,10 +2793,7 @@ pub(crate) fn exact_sequence_range(
                 }
                 .fail();
             }
-            if meta.region_id == version.metadata.region_id
-                && !file.is_effective_target_sequence_trusted(version.metadata.region_id)
-                && meta.sequence.is_none_or(|barrier| barrier.get() > min)
-            {
+            if local_sequence && !meta.preserve_row_sequence {
                 // Match the capability helper's short-circuit behavior: once
                 // an unadmitted local file is found, later files cannot change
                 // the result or expose a foreign-domain error.
@@ -2964,7 +2962,8 @@ impl StreamContext {
                 file.region_id().as_u64(),
                 meta.index_version,
                 meta.sequence.map_or(0, |s| s.get()),
-                meta.preserve_row_sequence,
+                u8::from(meta.preserve_row_sequence)
+                    | (u8::from(meta.inherits_source_sequence) << 1),
             );
             for i in overlapping(file.time_range()) {
                 if !reads_memtable[i] {
@@ -3001,14 +3000,12 @@ impl StreamContext {
                 files.sort_unstable();
                 let mut bytes = Vec::with_capacity(header.len() + files.len() * 41);
                 bytes.extend_from_slice(&header);
-                for (file_id, source_region, index_version, sequence, preserve_row_sequence) in
-                    files
-                {
+                for (file_id, source_region, index_version, sequence, sequence_flags) in files {
                     bytes.extend_from_slice(file_id.as_bytes());
                     bytes.extend_from_slice(&source_region.to_le_bytes());
                     bytes.extend_from_slice(&index_version.to_le_bytes());
                     bytes.extend_from_slice(&sequence.to_le_bytes());
-                    bytes.push(preserve_row_sequence as u8);
+                    bytes.push(sequence_flags);
                 }
                 TimeRangeRows::Fingerprint(TimeRangeFingerprint::new(bytes))
             })
@@ -4022,11 +4019,8 @@ mod tests {
                     .column_by_id(3)
                     .map(|col| col.column_schema.data_type.clone()),
             ],
-            filters: vec![
-                col("k0").eq(lit("foo")).to_string(),
-                col("v0").gt(lit(1)).to_string(),
-            ],
-            time_filters: vec![col("ts").gt_eq(ts_lit(1000)).to_string()],
+            filters: vec![col("k0").eq(lit("foo")), col("v0").gt(lit(1))],
+            time_filters: vec![col("ts").gt_eq(ts_lit(1000))],
             series_row_selector: Some(TimeSeriesRowSelector::LastRow { after_merge: true }),
             append_mode: false,
             filter_deleted: false,
@@ -4050,7 +4044,7 @@ mod tests {
         let input = new_scan_input(
             metadata,
             vec![
-                date_trunc.gt_eq(ts_lit(1000)),
+                date_trunc.clone().gt_eq(ts_lit(1000)),
                 col("ts").gt_eq(ts_lit(2000)),
                 col("k0").eq(lit("foo")),
             ],
@@ -4064,11 +4058,10 @@ mod tests {
         assert!(
             fingerprint
                 .filters()
-                .iter()
-                .any(|filter| filter.contains("date_trunc"))
+                .contains(&date_trunc.gt_eq(ts_lit(1000)))
         );
         assert_eq!(
-            vec![col("ts").gt_eq(ts_lit(2000)).to_string()],
+            vec![col("ts").gt_eq(ts_lit(2000))],
             fingerprint.time_filters().to_vec()
         );
     }
@@ -4098,6 +4091,19 @@ mod tests {
         .with_predicate(PredicateGroup::new(metadata.as_ref(), &filters).unwrap())
         .build();
         assert!(disabled.scan_fingerprint().is_none());
+
+        // Other caches can still be enabled when the range cache has zero capacity.
+        let no_range_cache = new_scan_input(
+            metadata.clone(),
+            vec![col("k0").eq(lit("foo")), col("ts").gt_eq(ts_lit(1000))],
+        )
+        .await
+        .with_cache(CacheStrategy::EnableAll(Arc::new(
+            CacheManager::builder().range_result_cache_size(0).build(),
+        )))
+        .build();
+        assert!(no_range_cache.scan_fingerprint().is_none());
+        assert!(no_range_cache.implied_time_range().is_some());
 
         let bulk_once = new_scan_input(metadata.clone(), filters.clone())
             .await
@@ -4148,7 +4154,7 @@ mod tests {
                     .column_by_id(3)
                     .map(|col| col.column_schema.data_type.clone()),
             ],
-            filters: vec![col("k0").eq(lit("foo")).to_string()],
+            filters: vec![col("k0").eq(lit("foo"))],
             time_filters: vec![],
             series_row_selector: None,
             append_mode: false,
@@ -4899,14 +4905,19 @@ mod tests {
         let target_region_id = metadata.region_id;
 
         // Files at or below the cursor are excluded. Among the remaining files,
-        // marked locals are exact-capable while unmarked locals deny exactness.
-        for (sequence, marked, expected_files, expected_range) in [
+        // marked locals are exact-capable while unmarked locals deny exactness. A file taken over
+        // from a split source is treated like a local one.
+        let cases = [
             (NonZeroU64::new(5), false, false, true),
             (NonZeroU64::new(5), true, false, true),
             (NonZeroU64::new(100), false, true, false),
             (None, false, true, false),
             (None, true, true, true),
-        ] {
+        ];
+        let owners = [(target_region_id, false), (RegionId::new(1, 2), true)];
+        for ((sequence, marked, expected_files, expected_range), (owner, inherited)) in
+            itertools::iproduct!(cases, owners)
+        {
             let version = crate::region::version::VersionBuilder::new(
                 metadata.clone(),
                 mutable.new_with_part_duration(None, None),
@@ -4918,9 +4929,10 @@ mod tests {
             .add_files(
                 new_noop_file_purger(),
                 [FileMeta {
-                    region_id: target_region_id,
+                    region_id: owner,
                     sequence,
                     preserve_row_sequence: marked,
+                    inherits_source_sequence: inherited,
                     ..Default::default()
                 }]
                 .into_iter(),

@@ -89,7 +89,7 @@ impl GreptimeDatabase for DatabaseService {
                     response: Some(RawResponse::AffectedRows(AffectedRows { value: rows as _ })),
                 },
                 OutputData::Stream(_) | OutputData::RecordBatches(_) => {
-                    return Err(Status::unimplemented("GreptimeDatabase::Handle for query"));
+                    return Err(super::unsupported("GreptimeDatabase::Handle for query"));
                 }
             };
 
@@ -154,7 +154,7 @@ impl GreptimeDatabase for DatabaseService {
                 match output.data {
                     OutputData::AffectedRows(rows) => affected_rows += rows,
                     OutputData::Stream(_) | OutputData::RecordBatches(_) => {
-                        return Err(Status::unimplemented(
+                        return Err(super::unsupported(
                             "GreptimeDatabase::HandleRequests for query",
                         ));
                     }

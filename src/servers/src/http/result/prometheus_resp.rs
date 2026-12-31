@@ -1547,25 +1547,16 @@ mod tests {
         };
 
         assert_eq!(series.len(), 1);
-        let input_values = [0.0, -0.0, 1.25, 1e30, 1e-7, f64::MAX];
-        // Keep this expected-value generation independent from the production
-        // formatter while still asserting the Arrow/batch-to-Prometheus path.
-        let expected = input_values
-            .into_iter()
-            .enumerate()
-            .map(|(index, value)| {
-                let expected_value = if value.is_finite() {
-                    let mut buffer = Buffer::new();
-                    buffer.format_finite(value).to_string()
-                } else {
-                    value.to_string()
-                };
-                ((index + 1) as f64, expected_value)
-            })
-            .collect::<Vec<_>>();
         assert_eq!(
             serde_json::to_value(&series[0].values).unwrap(),
-            serde_json::to_value(expected).unwrap()
+            serde_json::json!([
+                [1.0, "0.0"],
+                [2.0, "-0.0"],
+                [3.0, "1.25"],
+                [4.0, "1e30"],
+                [5.0, "1e-7"],
+                [6.0, "1.7976931348623157e308"]
+            ])
         );
     }
 

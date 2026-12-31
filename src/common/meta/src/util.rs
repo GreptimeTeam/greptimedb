@@ -53,8 +53,34 @@ pub fn get_next_prefix_key(key: &[u8]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    use api::v1::meta::Error;
+    use common_error::ext::ErrorExt;
+    use common_error::status_code::StatusCode;
 
     use super::*;
+
+    #[test]
+    fn test_response_header_error_codes() {
+        for (error, expected) in [
+            (Error::is_not_leader(), StatusCode::NotLeader),
+            (
+                Error {
+                    code: 1004,
+                    err_msg: "private error".to_string(),
+                },
+                StatusCode::Internal,
+            ),
+        ] {
+            let header = ResponseHeader::failed(error);
+            let err = check_response_header(Some(&header)).unwrap_err();
+            assert_eq!(err.status_code(), expected);
+            assert_eq!(
+                err.retry_hint().is_retryable(),
+                expected == StatusCode::NotLeader
+            );
+            assert!(!err.output_msg().contains("private error"));
+        }
+    }
 
     #[test]
     fn test_get_next_prefix() {
