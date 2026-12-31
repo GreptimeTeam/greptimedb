@@ -219,13 +219,19 @@ impl Evaluation<'_> {
 /// PostgreSQL accepts unambiguous prefixes, but not `o` (on/off) or
 /// surrounding whitespace in a JSON string.
 fn boolean_text(text: &str) -> Option<bool> {
-    if text.len() > 5 {
+    if text.is_empty() || text.eq_ignore_ascii_case("o") {
         return None;
     }
-    match text.to_ascii_lowercase().as_str() {
-        "true" | "tru" | "tr" | "t" | "yes" | "ye" | "y" | "on" | "1" => Some(true),
-        "false" | "fals" | "fal" | "fa" | "f" | "no" | "n" | "off" | "of" | "0" => Some(false),
-        _ => None,
+    let matches = |word: &str| {
+        word.get(..text.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(text))
+    };
+    if text == "1" || matches("true") || matches("yes") || matches("on") {
+        Some(true)
+    } else if text == "0" || matches("false") || matches("no") || matches("off") {
+        Some(false)
+    } else {
+        None
     }
 }
 
