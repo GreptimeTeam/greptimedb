@@ -34,6 +34,13 @@ use tokio_util::sync::CancellationToken;
 use crate::cache::remote_cache::RemoteCacheRef;
 use crate::cache::remote_cache::{ObjectKind, RemoteObjectInfo, RemoteWriteContext, WriteFrame};
 use crate::cache::window::align_window_start;
+use crate::metrics::{
+    REMOTE_CACHE_WRITE_BYPASS_BYTES_TOTAL, REMOTE_CACHE_WRITE_BYPASS_INFLIGHT,
+    REMOTE_CACHE_WRITE_BYPASS_PENDING_BYTES, REMOTE_CACHE_WRITE_BYPASS_TOTAL,
+};
+
+const BUDGET_STREAMED: &str = "streamed";
+const BUDGET_RESIDENT: &str = "resident";
 
 /// One queue slot per producer write, even for a segmented columnar buffer.
 /// The consumer expands the segments without copying or reserving a slot per column.
@@ -52,19 +59,35 @@ enum PendingFrame {
 struct ChargedBytes {
     bytes: Bytes,
     _permit: SemaphorePermit<'static>,
+    budget_label: &'static str,
 }
 
 impl ChargedBytes {
     /// Returns `bytes` as a shared buffer charged to `budget`, or `None` when the budget
     /// cannot take them.
-    fn reserve(budget: &'static Semaphore, bytes: &Bytes) -> Option<Bytes> {
-        let permit = budget
-            .try_acquire_many(u32::try_from(bytes.len()).ok()?)
-            .ok()?;
+    fn reserve(
+        budget: &'static Semaphore,
+        budget_label: &'static str,
+        bytes: &Bytes,
+    ) -> Option<Bytes> {
+        let len = bytes.len();
+        let permit = budget.try_acquire_many(u32::try_from(len).ok()?).ok()?;
+        REMOTE_CACHE_WRITE_BYPASS_PENDING_BYTES
+            .with_label_values(&[budget_label])
+            .add(len as i64);
         Some(Bytes::from_owner(Self {
             bytes: bytes.clone(),
             _permit: permit,
+            budget_label,
         }))
+    }
+}
+
+impl Drop for ChargedBytes {
+    fn drop(&mut self) {
+        REMOTE_CACHE_WRITE_BYPASS_PENDING_BYTES
+            .with_label_values(&[self.budget_label])
+            .sub(self.bytes.len() as i64);
     }
 }
 
@@ -76,13 +99,17 @@ impl AsRef<[u8]> for ChargedBytes {
 
 /// Charges each non-empty segment of `buffer` to `budget`, releasing earlier
 /// segments immediately if any segment cannot be admitted.
-fn charge_buffer(budget: &'static Semaphore, buffer: Buffer) -> Option<Buffer> {
+fn charge_buffer(
+    budget: &'static Semaphore,
+    budget_label: &'static str,
+    buffer: Buffer,
+) -> Option<Buffer> {
     let mut charged = Vec::new();
     for segment in buffer {
         if segment.is_empty() {
             continue;
         }
-        charged.push(ChargedBytes::reserve(budget, &segment)?);
+        charged.push(ChargedBytes::reserve(budget, budget_label, &segment)?);
     }
     Some(Buffer::from(charged))
 }
@@ -94,6 +121,30 @@ struct BypassState {
     sent_bytes: u64,
     /// Whether a Finish frame was queued, which hands the stream to the receiver.
     finished: bool,
+    /// Whether a terminal outcome metric has already been recorded for this bypass.
+    outcome_recorded: bool,
+}
+
+/// Tracks an active bypass forwarding task for metrics until the task ends.
+struct InflightBypassGuard {
+    object_kind: &'static str,
+}
+
+impl InflightBypassGuard {
+    fn new(object_kind: &'static str) -> Self {
+        REMOTE_CACHE_WRITE_BYPASS_INFLIGHT
+            .with_label_values(&[object_kind])
+            .inc();
+        Self { object_kind }
+    }
+}
+
+impl Drop for InflightBypassGuard {
+    fn drop(&mut self) {
+        REMOTE_CACHE_WRITE_BYPASS_INFLIGHT
+            .with_label_values(&[self.object_kind])
+            .dec();
+    }
 }
 
 /// Reports the end of one bypass stream to the shared cache.
@@ -129,6 +180,7 @@ pub(crate) struct RemoteSstBypass {
     /// Stops the forwarding task, which drops the stream and every queued frame.
     cancel: CancellationToken,
     stream_budget: &'static Semaphore,
+    object_kind: &'static str,
     max_pending_bytes: usize,
     cache_window_start: i64,
     time_window_size: i64,
@@ -192,9 +244,12 @@ impl RemoteSstBypass {
         };
         let consumer_pending = pending.clone();
         let consumer_cancel = cancel.clone();
+        let kind_label = object_kind.as_metric_label();
+        let inflight = InflightBypassGuard::new(kind_label);
         common_runtime::spawn_global(async move {
             // Moved in only so the close is reported when this task ends, not when its
             // future is built.
+            let _inflight = inflight;
             #[cfg(test)]
             let _settled = settled;
             let object = object.object();
@@ -233,10 +288,12 @@ impl RemoteSstBypass {
                 sender: Some(sender),
                 sent_bytes: 0,
                 finished: false,
+                outcome_recorded: false,
             }),
             pending,
             cancel,
             stream_budget,
+            object_kind: kind_label,
             max_pending_bytes: ctx.max_pending_bytes.max(1),
             cache_window_start: ctx.cache_window_start,
             time_window_size: ctx.time_window_size,
@@ -264,7 +321,15 @@ impl RemoteSstBypass {
         owner: RegionId,
         bytes: &Bytes,
     ) -> Option<Arc<Self>> {
-        let resident = ChargedBytes::reserve(budget, bytes)?;
+        let Some(resident) = ChargedBytes::reserve(budget, BUDGET_RESIDENT, bytes) else {
+            REMOTE_CACHE_WRITE_BYPASS_TOTAL
+                .with_label_values(&[
+                    ObjectKind::NarthexSamples.as_metric_label(),
+                    "global_budget_exceeded",
+                ])
+                .inc();
+            return None;
+        };
         let stream = Self::open_object(ctx, path, owner, ObjectKind::NarthexSamples);
         {
             let Ok(mut state) = stream.state.lock() else {
@@ -274,10 +339,13 @@ impl RemoteSstBypass {
             // A frame that is never taken releases its charge with its own ownership.
             let sender = state.sender.as_ref()?;
             if sender.try_send(PendingFrame::Resident(resident)).is_err() {
-                stream.abandon_locked(&mut state);
+                stream.abandon_locked(&mut state, "queue_full");
                 return None;
             }
             state.sent_bytes = bytes.len() as u64;
+            REMOTE_CACHE_WRITE_BYPASS_BYTES_TOTAL
+                .with_label_values(&[stream.object_kind, "queued"])
+                .inc_by(bytes.len() as u64);
         }
         Some(stream)
     }
@@ -304,25 +372,28 @@ impl RemoteSstBypass {
             return;
         };
         if len > self.max_pending_bytes {
-            self.abandon_locked(&mut state);
+            self.abandon_locked(&mut state, "chunk_too_large");
             return;
         }
         if self.pending.fetch_add(len, Ordering::Relaxed) + len > self.max_pending_bytes {
             self.pending.fetch_sub(len, Ordering::Relaxed);
-            self.abandon_locked(&mut state);
+            self.abandon_locked(&mut state, "pending_bytes_exceeded");
             return;
         }
-        let Some(bytes) = charge_buffer(self.stream_budget, bytes) else {
+        let Some(bytes) = charge_buffer(self.stream_budget, BUDGET_STREAMED, bytes) else {
             self.pending.fetch_sub(len, Ordering::Relaxed);
-            self.abandon_locked(&mut state);
+            self.abandon_locked(&mut state, "global_budget_exceeded");
             return;
         };
         if sender.try_send(PendingFrame::Chunk(bytes)).is_err() {
             self.pending.fetch_sub(len, Ordering::Relaxed);
-            self.abandon_locked(&mut state);
+            self.abandon_locked(&mut state, "queue_full");
             return;
         }
         state.sent_bytes = state.sent_bytes.saturating_add(len as u64);
+        REMOTE_CACHE_WRITE_BYPASS_BYTES_TOTAL
+            .with_label_values(&[self.object_kind, "queued"])
+            .inc_by(len as u64);
     }
 
     /// Completes the bypass when the output store accepted the whole file in
@@ -337,6 +408,7 @@ impl RemoteSstBypass {
             return;
         };
         if state.sent_bytes != file_size {
+            self.record_outcome_locked(&mut state, "size_mismatch");
             self.cancel.cancel();
             return;
         }
@@ -345,6 +417,7 @@ impl RemoteSstBypass {
         // alignment equal to the approved start may publish.
         if align_window_start(file_time_end, self.time_window_size) != Some(self.cache_window_start)
         {
+            self.record_outcome_locked(&mut state, "window_mismatch");
             self.cancel.cancel();
             return;
         }
@@ -352,24 +425,43 @@ impl RemoteSstBypass {
         // sender after the frame ends it normally. A queue that cannot take the
         // final frame never publishes, so the consumer must stop holding it.
         if sender.try_send(PendingFrame::Finish(file_size)).is_err() {
+            self.record_outcome_locked(&mut state, "finish_queue_full");
             self.cancel.cancel();
             return;
         }
         state.finished = true;
+        self.record_outcome_locked(&mut state, "published");
+        REMOTE_CACHE_WRITE_BYPASS_BYTES_TOTAL
+            .with_label_values(&[self.object_kind, "published"])
+            .inc_by(file_size);
     }
 
     /// Closes the stream without completing it and stops the forwarding task.
     pub(crate) fn abandon(&self) {
+        self.abandon_with_reason("abandoned");
+    }
+
+    fn abandon_with_reason(&self, reason: &'static str) {
         let Ok(mut state) = self.state.lock() else {
             self.cancel.cancel();
             return;
         };
-        self.abandon_locked(&mut state);
+        self.abandon_locked(&mut state, reason);
     }
 
-    fn abandon_locked(&self, state: &mut BypassState) {
+    fn abandon_locked(&self, state: &mut BypassState, reason: &'static str) {
         state.sender = None;
+        self.record_outcome_locked(state, reason);
         self.cancel.cancel();
+    }
+
+    fn record_outcome_locked(&self, state: &mut BypassState, outcome: &'static str) {
+        if !state.outcome_recorded {
+            state.outcome_recorded = true;
+            REMOTE_CACHE_WRITE_BYPASS_TOTAL
+                .with_label_values(&[self.object_kind, outcome])
+                .inc();
+        }
     }
 }
 
@@ -379,11 +471,15 @@ impl Drop for RemoteSstBypass {
         // including a writer that drops the bypass without finishing it, stops
         // the forwarding task and releases its queued frames. Reading the flag
         // without unwrapping keeps a poisoned lock out of unwinding.
-        let finished = self
-            .state
-            .lock()
-            .map(|state| state.finished)
-            .unwrap_or(false);
+        let finished = match self.state.lock() {
+            Ok(mut state) => {
+                if !state.finished {
+                    self.record_outcome_locked(&mut state, "abandoned");
+                }
+                state.finished
+            }
+            Err(_) => false,
+        };
         if !finished {
             self.cancel.cancel();
         }
@@ -423,8 +519,10 @@ impl RemoteParts {
         // Bound both server staging slots and outstanding local buffers. When a
         // file outgrows the limit, abandon its oldest uncommitted stream first.
         const MAX_OPEN_PARTS: usize = 4;
-        if self.streams.len() == MAX_OPEN_PARTS {
-            self.streams.pop_front();
+        if self.streams.len() == MAX_OPEN_PARTS
+            && let Some(evicted) = self.streams.pop_front()
+        {
+            evicted.abandon_with_reason("part_evicted");
         }
         self.streams.push_back(RemoteSstBypass::open_object(
             &self.context,
@@ -452,6 +550,9 @@ impl RemoteParts {
             .as_ref()
             .is_some_and(CancellationToken::is_cancelled)
         {
+            for stream in self.streams {
+                stream.abandon_with_reason("cancelled");
+            }
             return;
         }
         for (stream, size) in self.streams.into_iter().rev().zip(sizes.rev()) {
@@ -822,6 +923,51 @@ mod tests {
 
         drop(bypass);
         wait_dropped(&cache).await;
+    }
+
+    #[tokio::test]
+    async fn test_bypass_records_publish_and_window_mismatch_metrics() {
+        let cache = Arc::new(InMemoryRemoteCache::default());
+        let published_before = REMOTE_CACHE_WRITE_BYPASS_TOTAL
+            .with_label_values(&["parquet", "published"])
+            .get();
+        let published_bytes_before = REMOTE_CACHE_WRITE_BYPASS_BYTES_TOTAL
+            .with_label_values(&["parquet", "published"])
+            .get();
+        let mismatch_before = REMOTE_CACHE_WRITE_BYPASS_TOTAL
+            .with_label_values(&["parquet", "window_mismatch"])
+            .get();
+
+        let ok_bypass =
+            RemoteSstBypass::open(&context(cache.clone()), "m1".to_string(), cache_owner());
+        ok_bypass.write(&Bytes::from_static(b"abcdef"));
+        ok_bypass.finish(6, Timestamp::new_second(125));
+        cache.wait_published(1).await;
+
+        let bad_bypass =
+            RemoteSstBypass::open(&context(cache.clone()), "m2".to_string(), cache_owner());
+        bad_bypass.write(&Bytes::from_static(b"abcd"));
+        bad_bypass.finish(4, Timestamp::new_second(180));
+        cache.wait_idle().await;
+
+        assert!(
+            REMOTE_CACHE_WRITE_BYPASS_TOTAL
+                .with_label_values(&["parquet", "published"])
+                .get()
+                > published_before
+        );
+        assert!(
+            REMOTE_CACHE_WRITE_BYPASS_BYTES_TOTAL
+                .with_label_values(&["parquet", "published"])
+                .get()
+                >= published_bytes_before + 6
+        );
+        assert!(
+            REMOTE_CACHE_WRITE_BYPASS_TOTAL
+                .with_label_values(&["parquet", "window_mismatch"])
+                .get()
+                > mismatch_before
+        );
     }
 
     /// A resident part keeps its admission charge until the last byte reference drops,

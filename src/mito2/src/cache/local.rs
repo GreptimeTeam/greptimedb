@@ -29,18 +29,21 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use common_base::readable_size::ReadableSize;
+use common_cache::metrics::CacheSizeRegistration;
 use common_error::ext::{ErrorExt, RetryHint, retry_hint_from_io_error};
 use common_error::status_code::StatusCode;
 use common_macro::stack_trace_debug;
 use common_runtime::runtime::RuntimeTrait;
 use common_telemetry::{info, warn};
 use futures::Stream;
+use moka::notification::RemovalCause;
 use object_store::{ATOMIC_WRITE_DIR, ErrorKind, ObjectStore};
 use snafu::{Location, OptionExt, ResultExt, Snafu};
 use tokio::sync::oneshot;
@@ -49,9 +52,18 @@ use tokio::time::sleep;
 use uuid::Uuid;
 
 use crate::access_layer::build_fs_cache_store;
-use crate::cache::FileCacheKey;
-use crate::cache::file_cache::{FileCache, FileCacheLedger, IndexValue};
+use crate::cache::file_cache::{FileCache, FileCacheLedger, IndexValue, RecoverSummary};
+use crate::cache::{FileCacheKey, FileType};
 use crate::error::Error as EngineError;
+use crate::metrics::{
+    LOCAL_FILE_CACHE_BYTES, LOCAL_FILE_CACHE_CLEANED_STAGED_FILES_TOTAL,
+    LOCAL_FILE_CACHE_EVICTED_BYTES_TOTAL, LOCAL_FILE_CACHE_EVICTED_OBJECT_AGE_SECONDS,
+    LOCAL_FILE_CACHE_EVICTED_OBJECT_HITS, LOCAL_FILE_CACHE_EVICTIONS_TOTAL, LOCAL_FILE_CACHE_FILES,
+    LOCAL_FILE_CACHE_IO_BYTES_TOTAL, LOCAL_FILE_CACHE_IO_DURATION_SECONDS,
+    LOCAL_FILE_CACHE_IO_ERRORS_TOTAL, LOCAL_FILE_CACHE_LOOKUPS_TOTAL,
+    LOCAL_FILE_CACHE_RECOVERED_BYTES_TOTAL, LOCAL_FILE_CACHE_RECOVERED_FILES_TOTAL,
+    LOCAL_FILE_CACHE_RECOVERY_DURATION_SECONDS,
+};
 
 /// File that guards exclusive use of a cache directory.
 const LOCK_FILE: &str = "cache.lock";
@@ -117,12 +129,52 @@ impl Debug for LocalFileCacheOptions {
 /// them as released, because the bytes are still there, and the next instance on the same
 /// directory reports them as occupied again. A caller that mirrors totals therefore scopes the
 /// observer to one instance and resets it when it reopens the directory.
+/// One generation leaving the index. Residence time and lookup hits start at publication or
+/// recovery and stop at eviction, even if open readers still pin the file on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalFileEviction {
+    /// Evicted object key.
+    pub key: FileCacheKey,
+    /// File size in bytes.
+    pub size: u64,
+    /// Reason the index dropped the entry.
+    pub cause: LocalFileEvictionCause,
+    /// Elapsed time between publication/recovery and eviction.
+    pub age: Duration,
+    /// Successful opens served by this generation before eviction.
+    pub hits: u64,
+}
+
+/// Why an indexed file was removed from the local file cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalFileEvictionCause {
+    /// Evicted to stay within the configured index capacity.
+    Capacity,
+    /// Evicted because the idle TTL elapsed.
+    Expired,
+    /// Explicitly invalidated or forgotten.
+    Explicit,
+}
+
+impl LocalFileEvictionCause {
+    fn as_metric_label(self) -> &'static str {
+        match self {
+            Self::Capacity => "capacity",
+            Self::Expired => "expired",
+            Self::Explicit => "explicit",
+        }
+    }
+}
+
 pub trait LocalFileCacheObserver: Send + Sync + 'static {
     /// `size` bytes of `key` now occupy the disk.
     fn occupied(&self, key: FileCacheKey, size: u64);
 
     /// The bytes of `key` left the disk.
     fn released(&self, key: FileCacheKey, size: u64);
+
+    /// The index evicted one generation. Disk release may follow later once readers close.
+    fn evicted(&self, _event: LocalFileEviction) {}
 }
 
 /// Point-in-time usage of one [`LocalFileCache`].
@@ -144,6 +196,31 @@ pub struct LocalFileUsage {
     pub writers: usize,
 }
 
+/// Extended point-in-time accounting snapshot of one [`LocalFileCache`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalFileStats {
+    /// Capacity the cache was created with.
+    pub capacity_bytes: u64,
+    /// Total bytes on disk (indexed plus unlinked generations still pinned by readers).
+    pub occupied_bytes: u64,
+    /// Bytes of currently indexed generations.
+    pub indexed_bytes: u64,
+    /// Bytes of evicted/unlinked generations kept on disk by active readers.
+    pub pinned_evicted_bytes: u64,
+    /// Total files on disk (indexed plus pinned evicted generations).
+    pub files: u64,
+    /// Files currently indexed.
+    pub indexed_files: u64,
+    /// Evicted/unlinked files kept on disk by active readers.
+    pub pinned_evicted_files: u64,
+    /// Files whose deletion failed and awaits background retry.
+    pub pending_unlinks: usize,
+    /// Active reader pins holding file generations open.
+    pub active_readers: usize,
+    /// Writers that have not published or discarded yet.
+    pub writers: usize,
+}
+
 /// A cache of whole immutable data files over one local directory.
 ///
 /// Files are keyed by [`FileCacheKey`] alone: the physical region, the file id and the file type,
@@ -157,12 +234,23 @@ pub struct LocalFileCache {
     inner: Arc<LocalCacheInner>,
 }
 
-#[derive(Debug)]
 struct LocalCacheInner {
     cache: FileCache,
     ledger: Arc<LocalLedger>,
     directory: Arc<Directory>,
     capacity_bytes: u64,
+    _metrics: Vec<CacheSizeRegistration>,
+}
+
+impl Debug for LocalCacheInner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LocalCacheInner")
+            .field("cache", &self.cache)
+            .field("ledger", &self.ledger)
+            .field("directory", &self.directory)
+            .field("capacity_bytes", &self.capacity_bytes)
+            .finish()
+    }
 }
 
 /// Owns one cache directory.
@@ -218,16 +306,28 @@ impl LocalFileCache {
         self.inner.ledger.usage(self.inner.capacity_bytes)
     }
 
+    /// Reports detailed storage, reader-pinning, and concurrency stats without touching the filesystem.
+    pub fn stats(&self) -> LocalFileStats {
+        self.inner.ledger.stats(self.inner.capacity_bytes)
+    }
+
     /// Opens one published generation, or returns `None` if the file is not cached.
     ///
     /// The returned reader keeps its generation on disk after an eviction and stays readable
     /// until it is dropped. A lookup refreshes the idle timer of the entry.
     pub async fn open(&self, key: FileCacheKey) -> Result<Option<LocalFileReader>, LocalFileError> {
+        let kind = file_type_label(key.file_type);
         // A read restarts the idle timer, so consult the index before the accounting below.
         if self.inner.cache.get(key).await.is_none() {
+            LOCAL_FILE_CACHE_LOOKUPS_TOTAL
+                .with_label_values(&[kind, "miss"])
+                .inc();
             return Ok(None);
         }
         let Some(pin) = self.inner.ledger.pin(key) else {
+            LOCAL_FILE_CACHE_LOOKUPS_TOTAL
+                .with_label_values(&[kind, "miss"])
+                .inc();
             return Ok(None);
         };
         // The reservation keeps the name from being republished while the handle is opened, so
@@ -240,12 +340,40 @@ impl LocalFileCache {
         // caller that stops waiting leaves none of them behind.
         let opened = common_runtime::global_runtime()
             .spawn_blocking(move || {
+                let started = Instant::now();
                 let file = match File::open(&path) {
                     Ok(file) => file,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-                    Err(error) => return Err(error).context(IoSnafu),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        LOCAL_FILE_CACHE_IO_DURATION_SECONDS
+                            .with_label_values(&["open"])
+                            .observe(started.elapsed().as_secs_f64());
+                        return Ok(None);
+                    }
+                    Err(error) => {
+                        LOCAL_FILE_CACHE_IO_DURATION_SECONDS
+                            .with_label_values(&["open"])
+                            .observe(started.elapsed().as_secs_f64());
+                        LOCAL_FILE_CACHE_IO_ERRORS_TOTAL
+                            .with_label_values(&["open"])
+                            .inc();
+                        return Err(error).context(IoSnafu);
+                    }
                 };
-                let len = file.metadata().context(IoSnafu)?.len();
+                let len = match file.metadata() {
+                    Ok(meta) => meta.len(),
+                    Err(error) => {
+                        LOCAL_FILE_CACHE_IO_DURATION_SECONDS
+                            .with_label_values(&["open"])
+                            .observe(started.elapsed().as_secs_f64());
+                        LOCAL_FILE_CACHE_IO_ERRORS_TOTAL
+                            .with_label_values(&["open"])
+                            .inc();
+                        return Err(error).context(IoSnafu);
+                    }
+                };
+                LOCAL_FILE_CACHE_IO_DURATION_SECONDS
+                    .with_label_values(&["open"])
+                    .observe(started.elapsed().as_secs_f64());
                 // Bind the descriptor to its generation before the name can be reused.
                 if !inner.ledger.is_current(&key, handle_pin.lease()) || len != handle_pin.size() {
                     return Ok(None);
@@ -265,8 +393,17 @@ impl LocalFileCache {
             .await
             .context(JoinSnafu)??;
         match opened {
-            Some(state) => Ok(Some(LocalFileReader { state })),
+            Some(state) => {
+                pin.lease().hits.fetch_add(1, Ordering::Relaxed);
+                LOCAL_FILE_CACHE_LOOKUPS_TOTAL
+                    .with_label_values(&[kind, "hit"])
+                    .inc();
+                Ok(Some(LocalFileReader { state }))
+            }
             None => {
+                LOCAL_FILE_CACHE_LOOKUPS_TOTAL
+                    .with_label_values(&[kind, "invalidated"])
+                    .inc();
                 self.invalidate_generation(key, &pin).await;
                 Ok(None)
             }
@@ -413,7 +550,10 @@ async fn initialize(
         .to_owned();
     // Shares the write cache's staging directory name, but only removes the files this cache
     // wrote; the write cache's earlier cleanups stay its own business.
-    clean_staged_files(&directory.root).await?;
+    let cleaned = clean_staged_files(&directory.root).await?;
+    if cleaned > 0 {
+        LOCAL_FILE_CACHE_CLEANED_STAGED_FILES_TOTAL.inc_by(cleaned);
+    }
     let store = {
         let path = root_path.clone();
         // OpenDAL reads the root and creates `atomic_write_dir` with synchronous calls.
@@ -425,19 +565,107 @@ async fn initialize(
     };
     let ledger = Arc::new(LocalLedger::new(options.observer, directory.clone()));
     let cache = FileCache::new_data_only(store, options.capacity, options.ttl, ledger.clone());
-    cache.recover_files().await.context(StoreSnafu)?;
+    let recover_started = Instant::now();
+    let summary = cache.recover_files().await.context(StoreSnafu)?;
+    LOCAL_FILE_CACHE_RECOVERY_DURATION_SECONDS.observe(recover_started.elapsed().as_secs_f64());
+    record_recovery_summary(&summary);
 
+    let metrics = register_instance_metrics(&ledger, capacity_bytes);
     let inner = Arc::new(LocalCacheInner {
         cache,
         ledger,
         directory,
         capacity_bytes,
+        _metrics: metrics,
     });
     info!(
         "Opened local file cache at {} with capacity {}",
         root_path, options.capacity
     );
     Ok(inner)
+}
+
+fn record_recovery_summary(summary: &RecoverSummary) {
+    for (label, files, bytes) in [
+        ("parquet", summary.parquet_files, summary.parquet_bytes),
+        (
+            "narthex_samples",
+            summary.samples_files,
+            summary.samples_bytes,
+        ),
+        (
+            "narthex_series_index",
+            summary.series_files,
+            summary.series_bytes,
+        ),
+        ("puffin", summary.puffin_files, summary.puffin_bytes),
+    ] {
+        if files > 0 {
+            LOCAL_FILE_CACHE_RECOVERED_FILES_TOTAL
+                .with_label_values(&[label])
+                .inc_by(files);
+        }
+        if bytes > 0 {
+            LOCAL_FILE_CACHE_RECOVERED_BYTES_TOTAL
+                .with_label_values(&[label])
+                .inc_by(bytes);
+        }
+    }
+}
+
+fn register_instance_metrics(
+    ledger: &Arc<LocalLedger>,
+    capacity_bytes: u64,
+) -> Vec<CacheSizeRegistration> {
+    let weak = Arc::downgrade(ledger);
+    let read_stats = move |f: fn(LocalFileStats) -> u64| {
+        let weak = weak.clone();
+        move || {
+            weak.upgrade()
+                .map_or(0, |ledger| f(ledger.stats(capacity_bytes)))
+        }
+    };
+    vec![
+        LOCAL_FILE_CACHE_BYTES
+            .bind(&["capacity"])
+            .register(move || capacity_bytes),
+        LOCAL_FILE_CACHE_BYTES
+            .bind(&["occupied"])
+            .register(read_stats(|s| s.occupied_bytes)),
+        LOCAL_FILE_CACHE_BYTES
+            .bind(&["indexed"])
+            .register(read_stats(|s| s.indexed_bytes)),
+        LOCAL_FILE_CACHE_BYTES
+            .bind(&["pinned_evicted"])
+            .register(read_stats(|s| s.pinned_evicted_bytes)),
+        LOCAL_FILE_CACHE_FILES
+            .bind(&["occupied"])
+            .register(read_stats(|s| s.files)),
+        LOCAL_FILE_CACHE_FILES
+            .bind(&["indexed"])
+            .register(read_stats(|s| s.indexed_files)),
+        LOCAL_FILE_CACHE_FILES
+            .bind(&["pinned_evicted"])
+            .register(read_stats(|s| s.pinned_evicted_files)),
+        LOCAL_FILE_CACHE_FILES
+            .bind(&["pending_unlink"])
+            .register(read_stats(|s| s.pending_unlinks as u64)),
+        LOCAL_FILE_CACHE_FILES
+            .bind(&["active_readers"])
+            .register(read_stats(|s| s.active_readers as u64)),
+        LOCAL_FILE_CACHE_FILES
+            .bind(&["active_writers"])
+            .register(read_stats(|s| s.writers as u64)),
+    ]
+}
+
+fn file_type_label(file_type: FileType) -> &'static str {
+    match file_type {
+        FileType::Parquet => "parquet",
+        FileType::Puffin(_) => "puffin",
+        FileType::Samples(_) => "narthex_samples",
+        FileType::Series(_) => "narthex_series_index",
+    }
 }
 
 /// Creates and normalizes the directory, then takes the exclusive lock on it.
@@ -480,13 +708,14 @@ fn prepare_root(root: PathBuf) -> Result<Arc<Directory>, LocalFileError> {
 ///
 /// Only the names [`staged_file_name`] produces are ours. Everything else below the root stays
 /// untouched, so a root that also holds other data cannot lose it at startup.
-async fn clean_staged_files(root: &Path) -> Result<(), LocalFileError> {
+async fn clean_staged_files(root: &Path) -> Result<u64, LocalFileError> {
     let dir = root.join(ATOMIC_WRITE_DIR);
     let mut entries = match tokio::fs::read_dir(&dir).await {
         Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
         Err(error) => return Err(error).context(IoSnafu),
     };
+    let mut cleaned = 0;
     while let Some(entry) = entries.next_entry().await.context(IoSnafu)? {
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
@@ -498,8 +727,9 @@ async fn clean_staged_files(root: &Path) -> Result<(), LocalFileError> {
         tokio::fs::remove_file(entry.path())
             .await
             .context(IoSnafu)?;
+        cleaned += 1;
     }
-    Ok(())
+    Ok(cleaned)
 }
 
 /// Prefix of the staging files this cache writes.
@@ -698,7 +928,17 @@ impl LocalFileWriter {
             .spawn_blocking(move || {
                 // The removal owns the directory until the file is gone.
                 let _directory = directory;
-                remove_staged(&path)
+                let started = Instant::now();
+                let res = remove_staged(&path);
+                LOCAL_FILE_CACHE_IO_DURATION_SECONDS
+                    .with_label_values(&["discard"])
+                    .observe(started.elapsed().as_secs_f64());
+                if res.is_err() {
+                    LOCAL_FILE_CACHE_IO_ERRORS_TOTAL
+                        .with_label_values(&["discard"])
+                        .inc();
+                }
+                res
             })
             .await
             .context(JoinSnafu)?
@@ -766,19 +1006,40 @@ impl ReaderState {
             // The block drops its guard before the read parks, so a retry is not held behind it.
             gate.enter();
         }
+        let started = Instant::now();
         let mut buffer = vec![0; len];
         let mut filled = 0;
         while filled < len {
             let offset = start + filled as u64;
             match read_at(&self.file, &mut buffer[filled..], offset) {
                 Ok(0) => {
+                    LOCAL_FILE_CACHE_IO_DURATION_SECONDS
+                        .with_label_values(&["read"])
+                        .observe(started.elapsed().as_secs_f64());
+                    LOCAL_FILE_CACHE_IO_ERRORS_TOTAL
+                        .with_label_values(&["read"])
+                        .inc();
                     return Err(io_error(io::Error::from(io::ErrorKind::UnexpectedEof)));
                 }
                 Ok(read) => filled += read,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(io_error(error)),
+                Err(error) => {
+                    LOCAL_FILE_CACHE_IO_DURATION_SECONDS
+                        .with_label_values(&["read"])
+                        .observe(started.elapsed().as_secs_f64());
+                    LOCAL_FILE_CACHE_IO_ERRORS_TOTAL
+                        .with_label_values(&["read"])
+                        .inc();
+                    return Err(io_error(error));
+                }
             }
         }
+        LOCAL_FILE_CACHE_IO_DURATION_SECONDS
+            .with_label_values(&["read"])
+            .observe(started.elapsed().as_secs_f64());
+        LOCAL_FILE_CACHE_IO_BYTES_TOTAL
+            .with_label_values(&["read"])
+            .inc_by(len as u64);
         Ok(Bytes::from(buffer))
     }
 }
@@ -883,34 +1144,67 @@ struct StagedFile {
 
 impl StagedFile {
     fn new(directory: Arc<Directory>) -> Result<Self, LocalFileError> {
+        let started = Instant::now();
         let dir = directory.root.join(ATOMIC_WRITE_DIR);
-        fs::create_dir_all(&dir).context(IoSnafu)?;
-        let path = dir.join(staged_file_name());
-        let file = File::options()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .context(IoSnafu)?;
-        Ok(Self {
-            path: Some(path),
-            file: Some(file),
-            directory,
-        })
+        let result = (|| {
+            fs::create_dir_all(&dir).context(IoSnafu)?;
+            let path = dir.join(staged_file_name());
+            let file = File::options()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .context(IoSnafu)?;
+            Ok(Self {
+                path: Some(path),
+                file: Some(file),
+                directory,
+            })
+        })();
+        LOCAL_FILE_CACHE_IO_DURATION_SECONDS
+            .with_label_values(&["stage_open"])
+            .observe(started.elapsed().as_secs_f64());
+        if result.is_err() {
+            LOCAL_FILE_CACHE_IO_ERRORS_TOTAL
+                .with_label_values(&["stage_open"])
+                .inc();
+        }
+        result
     }
 
     fn append(&mut self, chunk: &[u8]) -> Result<(), LocalFileError> {
-        self.file
+        let started = Instant::now();
+        let result = self
+            .file
             .as_mut()
             .ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))
             .context(IoSnafu)?
             .write_all(chunk)
-            .context(IoSnafu)
+            .context(IoSnafu);
+        LOCAL_FILE_CACHE_IO_DURATION_SECONDS
+            .with_label_values(&["stage_write"])
+            .observe(started.elapsed().as_secs_f64());
+        match &result {
+            Ok(()) => LOCAL_FILE_CACHE_IO_BYTES_TOTAL
+                .with_label_values(&["write"])
+                .inc_by(chunk.len() as u64),
+            Err(_) => LOCAL_FILE_CACHE_IO_ERRORS_TOTAL
+                .with_label_values(&["stage_write"])
+                .inc(),
+        }
+        result
     }
 
     /// Closes the staging file, checks its length and renames it over the cache path.
     fn publish(mut self, destination: &Path, expected: u64) -> Result<u64, LocalFileError> {
+        let started = Instant::now();
         let result = self.publish_inner(destination, expected);
+        LOCAL_FILE_CACHE_IO_DURATION_SECONDS
+            .with_label_values(&["publish"])
+            .observe(started.elapsed().as_secs_f64());
         if result.is_err() {
+            LOCAL_FILE_CACHE_IO_ERRORS_TOTAL
+                .with_label_values(&["publish"])
+                .inc();
             // Already on a blocking worker, so the stage is gone before the error is reported.
             self.remove_now();
         }
@@ -991,6 +1285,7 @@ fn remove_staged(path: &Path) -> io::Result<()> {
 /// gone.
 struct LocalLedger {
     state: Mutex<LedgerState>,
+    active_readers: AtomicUsize,
     observer: Option<Arc<dyn LocalFileCacheObserver>>,
     /// Kept until the last task that opens, reads or removes a file of this directory is gone.
     directory: Arc<Directory>,
@@ -1002,6 +1297,10 @@ struct LedgerState {
     occupied_bytes: u64,
     /// Generations still charged, including unlinked files a reader holds.
     files: u64,
+    /// Bytes of currently indexed generations (excludes unlinked reader-pinned files).
+    indexed_bytes: u64,
+    /// Files currently indexed (excludes unlinked reader-pinned files).
+    indexed_files: u64,
     /// One lease per name that still occupies the disk. A lease leaves the map when its file is
     /// unlinked, which frees the name; readers then keep the bytes charged on their own.
     leases: HashMap<FileCacheKey, Arc<Lease>>,
@@ -1020,6 +1319,7 @@ struct LedgerState {
 enum LedgerEvent {
     Occupied(FileCacheKey, u64),
     Released(FileCacheKey, u64),
+    Evicted(LocalFileEviction),
 }
 
 /// One generation of a cached file.
@@ -1027,6 +1327,8 @@ struct Lease {
     key: FileCacheKey,
     size: u64,
     generation: u64,
+    created_at: Instant,
+    hits: AtomicU64,
     pins: Mutex<LeasePins>,
 }
 
@@ -1047,6 +1349,7 @@ struct LeasePin {
 impl Clone for LeasePin {
     fn clone(&self) -> Self {
         lock(&self.lease.pins).readers += 1;
+        self.ledger.active_readers.fetch_add(1, Ordering::Relaxed);
         Self {
             ledger: self.ledger.clone(),
             lease: self.lease.clone(),
@@ -1080,6 +1383,7 @@ impl LocalLedger {
                 buffered: observer.is_some().then(Vec::new),
                 ..LedgerState::default()
             }),
+            active_readers: AtomicUsize::new(0),
             observer,
             directory,
         }
@@ -1163,12 +1467,27 @@ impl LocalLedger {
         let ledger = self;
         let task = common_runtime::global_runtime().spawn(async move {
             let _directory = directory;
+            let started = Instant::now();
             match store.delete(&path).await {
-                Ok(()) => ledger.unlinked(key, generation),
+                Ok(()) => {
+                    LOCAL_FILE_CACHE_IO_DURATION_SECONDS
+                        .with_label_values(&["unlink"])
+                        .observe(started.elapsed().as_secs_f64());
+                    ledger.unlinked(key, generation);
+                }
                 Err(error) if error.kind() == ErrorKind::NotFound => {
-                    ledger.unlinked(key, generation)
+                    LOCAL_FILE_CACHE_IO_DURATION_SECONDS
+                        .with_label_values(&["unlink"])
+                        .observe(started.elapsed().as_secs_f64());
+                    ledger.unlinked(key, generation);
                 }
                 Err(error) => {
+                    LOCAL_FILE_CACHE_IO_DURATION_SECONDS
+                        .with_label_values(&["unlink"])
+                        .observe(started.elapsed().as_secs_f64());
+                    LOCAL_FILE_CACHE_IO_ERRORS_TOTAL
+                        .with_label_values(&["unlink"])
+                        .inc();
                     warn!(error; "Failed to delete the cached file {}; retrying later", path);
                     ledger.defer_unlink(key);
                 }
@@ -1198,11 +1517,15 @@ impl LocalLedger {
                     key,
                     size,
                     generation,
+                    created_at: Instant::now(),
+                    hits: AtomicU64::new(0),
                     pins: Mutex::new(LeasePins::default()),
                 }),
             );
             state.occupied_bytes += size;
             state.files += 1;
+            state.indexed_bytes += size;
+            state.indexed_files += 1;
             generation
         };
         self.notify(LedgerEvent::Occupied(key, size));
@@ -1217,6 +1540,47 @@ impl LocalLedger {
         })
     }
 
+    /// Records an index eviction before its file is removed from disk.
+    fn evicted(&self, key: FileCacheKey, generation: Option<u64>, cause: RemovalCause) {
+        let Some(cause) = map_eviction_cause(cause) else {
+            return;
+        };
+        let event = {
+            let state = lock(&self.state);
+            let Some(lease) = state
+                .leases
+                .get(&key)
+                .filter(|lease| generation.is_none_or(|gen_id| lease.generation == gen_id))
+            else {
+                return;
+            };
+            LocalFileEviction {
+                key,
+                size: lease.size,
+                cause,
+                age: lease.created_at.elapsed(),
+                hits: lease.hits.load(Ordering::Relaxed),
+            }
+        };
+        let labels = &[
+            file_type_label(event.key.file_type),
+            cause.as_metric_label(),
+        ];
+        LOCAL_FILE_CACHE_EVICTIONS_TOTAL
+            .with_label_values(labels)
+            .inc();
+        LOCAL_FILE_CACHE_EVICTED_BYTES_TOTAL
+            .with_label_values(labels)
+            .inc_by(event.size);
+        LOCAL_FILE_CACHE_EVICTED_OBJECT_AGE_SECONDS
+            .with_label_values(labels)
+            .observe(event.age.as_secs_f64());
+        LOCAL_FILE_CACHE_EVICTED_OBJECT_HITS
+            .with_label_values(labels)
+            .observe(event.hits as f64);
+        self.notify(LedgerEvent::Evicted(event));
+    }
+
     /// The file left the disk. The name is free; the bytes leave the budget with the last reader.
     ///
     /// `generation` limits the release to one generation; `None` releases the current owner.
@@ -1229,7 +1593,12 @@ impl LocalLedger {
                 Some(lease)
                     if generation.is_none_or(|generation| lease.generation == generation) =>
                 {
-                    state.leases.remove(&key)
+                    let removed = state.leases.remove(&key);
+                    if let Some(removed) = &removed {
+                        state.indexed_bytes = state.indexed_bytes.saturating_sub(removed.size);
+                        state.indexed_files = state.indexed_files.saturating_sub(1);
+                    }
+                    removed
                 }
                 _ => None,
             }
@@ -1258,6 +1627,7 @@ impl LocalLedger {
         let state = lock(&self.state);
         let lease = state.leases.get(&key)?.clone();
         lock(&lease.pins).readers += 1;
+        self.active_readers.fetch_add(1, Ordering::Relaxed);
         drop(state);
         Some(LeasePin {
             ledger: self.clone(),
@@ -1279,6 +1649,22 @@ impl LocalLedger {
             capacity_bytes,
             occupied_bytes: state.occupied_bytes,
             files: state.files,
+            writers: state.writers.len(),
+        }
+    }
+
+    fn stats(&self, capacity_bytes: u64) -> LocalFileStats {
+        let state = lock(&self.state);
+        LocalFileStats {
+            capacity_bytes,
+            occupied_bytes: state.occupied_bytes,
+            indexed_bytes: state.indexed_bytes,
+            pinned_evicted_bytes: state.occupied_bytes.saturating_sub(state.indexed_bytes),
+            files: state.files,
+            indexed_files: state.indexed_files,
+            pinned_evicted_files: state.files.saturating_sub(state.indexed_files),
+            pending_unlinks: state.pending_unlinks.len(),
+            active_readers: self.active_readers.load(Ordering::Relaxed),
             writers: state.writers.len(),
         }
     }
@@ -1326,7 +1712,17 @@ impl LocalLedger {
         match event {
             LedgerEvent::Occupied(key, size) => observer.occupied(key, size),
             LedgerEvent::Released(key, size) => observer.released(key, size),
+            LedgerEvent::Evicted(eviction) => observer.evicted(eviction),
         }
+    }
+}
+
+fn map_eviction_cause(cause: RemovalCause) -> Option<LocalFileEvictionCause> {
+    match cause {
+        RemovalCause::Size => Some(LocalFileEvictionCause::Capacity),
+        RemovalCause::Expired => Some(LocalFileEvictionCause::Expired),
+        RemovalCause::Explicit => Some(LocalFileEvictionCause::Explicit),
+        RemovalCause::Replaced => None,
     }
 }
 
@@ -1338,6 +1734,10 @@ impl FileCacheLedger for LocalLedger {
 
     fn owns(&self, key: FileCacheKey, generation: Option<u64>) -> bool {
         LocalLedger::owns(self, key, generation)
+    }
+
+    fn evicted(&self, key: FileCacheKey, generation: Option<u64>, cause: RemovalCause) {
+        LocalLedger::evicted(self, key, generation, cause);
     }
 
     async fn remove_file(
@@ -1397,6 +1797,7 @@ impl LeasePin {
 
 impl Drop for LeasePin {
     fn drop(&mut self) {
+        self.ledger.active_readers.fetch_sub(1, Ordering::Relaxed);
         if self.lease.unpin() {
             self.ledger.release(&self.lease);
         }
@@ -2569,5 +2970,98 @@ mod tests {
         wait_until(|| recorder.events.lock().unwrap().len() == 4).await;
         let events = recorder.events.lock().unwrap().clone();
         assert_eq!(events[3], format!("released {} 400", first.file_id));
+    }
+
+    #[tokio::test]
+    async fn reports_eviction_metadata_and_pinned_stats() {
+        #[derive(Default)]
+        struct EvictionRecorder {
+            evictions: Mutex<Vec<LocalFileEviction>>,
+        }
+
+        impl LocalFileCacheObserver for EvictionRecorder {
+            fn occupied(&self, _key: FileCacheKey, _size: u64) {}
+            fn released(&self, _key: FileCacheKey, _size: u64) {}
+            fn evicted(&self, event: LocalFileEviction) {
+                self.evictions.lock().unwrap().push(event);
+            }
+        }
+
+        let dir = create_temp_dir("local-file-cache-eviction-stats");
+        let recorder = Arc::new(EvictionRecorder::default());
+        let cache = LocalFileCache::new(
+            dir.path(),
+            LocalFileCacheOptions {
+                capacity: ReadableSize(1000),
+                ttl: None,
+                observer: Some(recorder.clone()),
+            },
+        )
+        .await
+        .unwrap();
+
+        let misses_before = LOCAL_FILE_CACHE_LOOKUPS_TOTAL
+            .with_label_values(&["parquet", "miss"])
+            .get();
+        let hits_before = LOCAL_FILE_CACHE_LOOKUPS_TOTAL
+            .with_label_values(&["parquet", "hit"])
+            .get();
+        let evictions_before = LOCAL_FILE_CACHE_EVICTIONS_TOTAL
+            .with_label_values(&["parquet", "capacity"])
+            .get();
+
+        let first = key(1, 1);
+        assert!(cache.open(first).await.unwrap().is_none());
+        assert!(
+            LOCAL_FILE_CACHE_LOOKUPS_TOTAL
+                .with_label_values(&["parquet", "miss"])
+                .get()
+                > misses_before
+        );
+
+        write_file(&cache, first, &[1; 400]).await.unwrap();
+        let mut reader = cache.open(first).await.unwrap().unwrap();
+        let second_reader = cache.open(first).await.unwrap().unwrap();
+        drop(second_reader);
+        assert_eq!(reader.read_range(0..4).await.unwrap().as_ref(), &[1; 4]);
+        assert!(
+            LOCAL_FILE_CACHE_LOOKUPS_TOTAL
+                .with_label_values(&["parquet", "hit"])
+                .get()
+                >= hits_before + 2
+        );
+
+        write_file(&cache, key(1, 2), &[2; 400]).await.unwrap();
+        write_file(&cache, key(1, 3), &[3; 400]).await.unwrap();
+
+        wait_until(|| !recorder.evictions.lock().unwrap().is_empty()).await;
+        let evictions = recorder.evictions.lock().unwrap().clone();
+        assert_eq!(evictions.len(), 1);
+        assert_eq!(evictions[0].key, first);
+        assert_eq!(evictions[0].size, 400);
+        assert_eq!(evictions[0].cause, LocalFileEvictionCause::Capacity);
+        assert_eq!(evictions[0].hits, 2);
+        assert!(
+            LOCAL_FILE_CACHE_EVICTIONS_TOTAL
+                .with_label_values(&["parquet", "capacity"])
+                .get()
+                > evictions_before
+        );
+
+        // Wait until the evicted file is unlinked while `reader` still pins it.
+        wait_until(|| cache.stats().pinned_evicted_bytes == 400).await;
+        let stats = cache.stats();
+        assert_eq!(stats.occupied_bytes, 1200);
+        assert_eq!(stats.indexed_bytes, 800);
+        assert_eq!(stats.pinned_evicted_bytes, 400);
+        assert_eq!(stats.pinned_evicted_files, 1);
+        assert_eq!(stats.active_readers, 1);
+
+        drop(reader);
+        wait_until(|| cache.stats().pinned_evicted_bytes == 0).await;
+        let after = cache.stats();
+        assert_eq!(after.occupied_bytes, 800);
+        assert_eq!(after.indexed_bytes, 800);
+        assert_eq!(after.active_readers, 0);
     }
 }
