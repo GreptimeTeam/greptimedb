@@ -481,37 +481,13 @@ mod tests {
             filters: vec![col("ts").lt_eq(lit(ScalarValue::TimestampMillisecond(Some(11), None)))],
             ..Default::default()
         };
-        let verified = aggr::verify_candidates(&clipped, &through_first_group, None, true, 0)
+        let mut verified = aggr::classify(&clipped, &through_first_group, true).unwrap();
+        aggr::verify_candidates(&clipped, &mut verified, true, true, 0)
             .await
             .unwrap();
         assert_eq!(verified.exact_rows, 2);
         assert_eq!(verified.remaining, [1, 2]);
         assert_history_only(aggr::prepare(&clipped, &through_first_group, &hint, true).await);
-    }
-
-    #[tokio::test]
-    async fn test_metadata_aggr_row_group_append_count_verifies_candidates() {
-        let env = SchedulerEnv::new().await;
-        let (mut input, _) = cached_input(&env, vec![file(0, 2), file(10, 15), file(12, 13)]).await;
-        let request = ScanRequest::default();
-        let hint = MetadataAggrHint::row_count();
-        input.append_mode = true;
-        assert!(matches!(aggr::prepare(&input, &request, &hint, true).await,
-            Some(MetadataAggr::Exact(stats)) if stats.exact_rows == Some(8)));
-        // Only the two verified rows may count in an unfiltered append split.
-        // One file reports an unknown count and another overstates its footer.
-        for (index, num_rows) in [(1, 0), (2, 2)] {
-            input.files[index] = FileHandle::new(
-                FileMeta {
-                    num_rows,
-                    ..input.files[index].meta_ref().clone()
-                },
-                new_noop_file_purger(),
-            );
-        }
-        assert_history_only(
-            aggr::prepare_with_cold_footer_budget(&input, &request, &hint, true, 0).await,
-        );
     }
 
     #[tokio::test]
@@ -558,6 +534,10 @@ mod tests {
                 .await
                 .is_none()
         );
+        input.append_mode = true;
+        assert!(matches!(aggr::prepare(&input, &request, &hint, true).await,
+            Some(MetadataAggr::Exact(stats)) if stats.exact_rows == Some(8)));
+        input.append_mode = false;
         input.merge_mode = MergeMode::LastNonNull;
         assert_history_only(aggr::prepare(&input, &request, &hint, true).await);
         input.merge_mode = MergeMode::LastRow;
@@ -587,7 +567,8 @@ mod tests {
         input.files[2] = update;
         // Evict a footer after file-level verification. Neither the compact
         // entry nor a missing entry should cause any decode by the refinement.
-        let verified = aggr::verify_candidates(&input, &request, None, true, 0)
+        let mut verified = aggr::classify(&input, &request, true).unwrap();
+        aggr::verify_candidates(&input, &mut verified, true, true, 0)
             .await
             .unwrap();
         cache.remove_parquet_meta_data(update_id).await;

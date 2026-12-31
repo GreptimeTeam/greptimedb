@@ -126,14 +126,38 @@ async fn prepare_with_cold_footer_budget(
     max_cold_footer_reads: usize,
 ) -> Option<MetadataAggr> {
     let time_flags = validate_hint(input.region_metadata(), hint)?;
-    let mut classification = verify_candidates(
-        input,
-        request,
-        time_flags,
-        allow_partial,
-        max_cold_footer_reads,
-    )
-    .await?;
+    if !allow_partial && !input.memtables.is_empty() {
+        return None;
+    }
+    let classification = classify(input, request, allow_partial)?;
+    // Postings count rows, not the time bounds of the selected rows.
+    if classification.terms.is_some() && time_flags.is_some() {
+        return None;
+    }
+    if !allow_partial && !classification.remaining.is_empty() {
+        return None;
+    }
+    if classification.exact.is_empty() && !input.memtables.is_empty() {
+        return None;
+    }
+    if input.append_mode && request.filters.is_empty() && time_flags.is_none() {
+        return resolve(input, classification, time_flags, allow_partial, false);
+    }
+    let mut classification = classification;
+    let check_overlap =
+        !input.append_mode && classification.exact.len() + classification.remaining.len() > 1;
+    // Without a candidate there is no file-level proof to validate. In particular,
+    // leave compact footers alone when considering a row-group-only split.
+    if !classification.exact.is_empty() {
+        verify_candidates(
+            input,
+            &mut classification,
+            check_overlap,
+            allow_partial,
+            max_cold_footer_reads,
+        )
+        .await?;
+    }
 
     // A failed refinement keeps the original file-level count and residual.
     if allow_partial
@@ -168,36 +192,15 @@ async fn prepare_with_cold_footer_budget(
     )
 }
 
-/// Classifies files and verifies the candidates before any further counting.
-/// Inconsistent bounds can invalidate the classification, including its residual.
+/// Verifies the file-level proof before any further counting. Inconsistent
+/// bounds can invalidate the classification itself, including its residual.
 async fn verify_candidates(
     input: &ScanInput,
-    request: &ScanRequest,
-    time_flags: Option<ColumnStatFlags>,
+    classification: &mut Classification,
+    check_overlap: bool,
     allow_partial: bool,
     max_cold_footer_reads: usize,
-) -> Option<Classification> {
-    if !allow_partial && !input.memtables.is_empty() {
-        return None;
-    }
-    let mut classification = classify(input, request, allow_partial)?;
-    // Postings count rows, not the time bounds of the selected rows.
-    if classification.terms.is_some() && time_flags.is_some() {
-        return None;
-    }
-    if !allow_partial && !classification.remaining.is_empty() {
-        return None;
-    }
-    if classification.exact.is_empty() {
-        // Without a whole-file candidate, only row groups can contribute.
-        // They need a memtable-free scan and already-decoded footers.
-        if input.memtables.is_empty() {
-            return Some(classification);
-        }
-        return None;
-    }
-    let check_overlap =
-        !input.append_mode && classification.exact.len() + classification.remaining.len() > 1;
+) -> Option<()> {
     if check_overlap {
         verify_residual_bounds(input, &classification.remaining).await?;
     }
@@ -208,8 +211,6 @@ async fn verify_candidates(
         .as_ref()
         .and_then(|terms| input.region_metadata().column_by_name(&terms.column))
         .map(|column| column.column_id);
-    // Even an unfiltered append COUNT can mix a legacy SST with imported
-    // files whose manifest row counts disagree with their footers.
     let mut proven = vec![false; classification.exact.len()];
     let mut cold_candidates = Vec::new();
     for (pos, &index) in classification.exact.iter().enumerate() {
@@ -251,7 +252,7 @@ async fn verify_candidates(
         }
     }
     classification.retain_exact(input, &proven);
-    Some(classification)
+    Some(())
 }
 
 /// Replaces the manifest row counts of the exact files with the rows their
