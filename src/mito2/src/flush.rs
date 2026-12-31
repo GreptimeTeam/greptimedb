@@ -315,12 +315,10 @@ impl WriteBufferManager for WriteBufferManagerImpl {
     }
 
     fn retire_mem(&self, bytes: usize) {
-        let previous = self.memory_used.load(Ordering::Acquire);
-        self.retained_bytes.fetch_add(bytes, Ordering::Release);
-        if bytes > 0
-            && previous >= self.global_write_buffer_size
-            && let Some(notifier) = &self.notifier
-        {
+        // A concurrent write can cross the old limit during retirement. Publish
+        // the retained bytes first and let each worker recheck its queued writes.
+        self.retain_mem(bytes);
+        if let Some(notifier) = &self.notifier {
             let _ = notifier.send(());
         }
     }
@@ -2810,6 +2808,18 @@ mod tests {
         manager.schedule_free_mem(500);
         assert!(!receiver.has_changed().unwrap());
         manager.free_mem(500);
+        assert!(receiver.has_changed().unwrap());
+    }
+
+    #[test]
+    fn test_retirement_notifies_even_below_the_soft_limit() {
+        let (sender, receiver) = watch::channel(());
+        let manager = WriteBufferManagerImpl::new(1000).with_notifier(sender);
+        manager.reserve_mem(800);
+        manager.schedule_free_mem(800);
+
+        // A usage sample below the soft limit cannot rule out a concurrent stall.
+        manager.retire_mem(800);
         assert!(receiver.has_changed().unwrap());
     }
 
