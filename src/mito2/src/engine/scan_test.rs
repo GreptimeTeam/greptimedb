@@ -4414,6 +4414,65 @@ async fn test_retained_scan_starts_target_flush_before_next_write() {
 }
 
 #[tokio::test]
+async fn test_retained_scan_rejects_staging_write_at_dynamic_limit() {
+    use tokio::time::timeout;
+
+    let mut env = TestEnv::new().await;
+    let config = MitoConfig {
+        num_workers: 1,
+        global_write_buffer_size: ReadableSize::kb(280),
+        global_write_buffer_reject_size: ReadableSize::kb(560),
+        ..Default::default()
+    };
+    let soft_limit = config.global_write_buffer_size.as_bytes() as usize;
+    let reject_limit = config.global_write_buffer_reject_size.as_bytes() as usize;
+    let engine = env.create_engine_with(config, None, None, None).await;
+    let src = RegionId::new(1, 1);
+    let dst = RegionId::new(2, 1);
+    for (id, dir) in [(src, "src/"), (dst, "dst/")] {
+        let request = CreateRequestBuilder::new()
+            .table_dir(dir)
+            .insert_option("memtable.type", "bulk")
+            .build();
+        engine
+            .handle_request(id, RegionRequest::Create(request))
+            .await
+            .unwrap();
+    }
+    super::staging_test::enter_staging(&engine, dst).await;
+
+    let scan = open_partial_bulk_scan(&engine, src, 8_192).await;
+    test_util::flush_region(&engine, src, None).await;
+    let workers = &engine.inner.workers;
+    let retained = workers.write_buffer_usage();
+    assert!((soft_limit..reject_limit).contains(&retained));
+
+    // The first batch exhausts the window without reaching either fixed rejection limit.
+    let write_batch = |start, end| {
+        let bulk = build_bulk_insert_request(dst, start, end);
+        engine.handle_request(dst, RegionRequest::BulkInserts(bulk))
+    };
+    write_batch(0, 512).await.unwrap();
+    let used = workers.write_buffer_usage();
+    let window = (reject_limit - retained).div_ceil(2);
+    assert!(used < reject_limit);
+    assert!((window..soft_limit / 4).contains(&(used - retained)));
+
+    let err = timeout(Duration::from_secs(5), write_batch(512, 513))
+        .await
+        .expect("staging write waited after the retained window was exhausted")
+        .unwrap_err();
+    assert!(matches!(
+        err.into_inner().as_any().downcast_ref::<Error>(),
+        Some(Error::RejectWrite { .. })
+    ));
+
+    // Releasing the scan restores the original cap while the target stays in staging.
+    drop(scan);
+    write_batch(512, 513).await.unwrap();
+}
+
+#[tokio::test]
 async fn test_truncate_with_open_bulk_scan_resumes_stalled_write() {
     use store_api::region_request::RegionTruncateRequest;
     use tokio::time::timeout;

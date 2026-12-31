@@ -160,6 +160,11 @@ pub trait WriteBufferManager: Send + Sync + std::fmt::Debug {
     /// exceeds this limit.
     fn flush_limit(&self) -> usize;
 
+    /// Combined usage at which staging regions reject further writes.
+    fn staging_limit(&self) -> usize {
+        self.flush_limit() / 2
+    }
+
     /// Target for total memory usage when choosing regions to flush.
     fn flush_target(&self) -> usize {
         self.flush_limit()
@@ -250,12 +255,17 @@ impl WriteBufferManagerImpl {
             .max(retained.saturating_add(self.write_allowance(retained)))
     }
 
+    /// Bytes that unflushed data can occupy before writes stall.
+    fn unflushed_window(&self, retained: usize) -> usize {
+        self.stall_limit(retained).saturating_sub(retained)
+    }
+
     /// Starts background flushes halfway through the available unflushed stall window.
     fn active_flush_limit(&self, retained: usize) -> usize {
         if retained == 0 {
             return self.mutable_limit;
         }
-        let window = self.stall_limit(retained).saturating_sub(retained);
+        let window = self.unflushed_window(retained);
         if window == 0 { 0 } else { (window / 2).max(1) }
     }
 }
@@ -288,6 +298,11 @@ impl WriteBufferManager for WriteBufferManagerImpl {
 
     fn has_retained_bytes(&self) -> bool {
         self.retained_bytes.load(Ordering::Acquire) > 0
+    }
+
+    fn staging_limit(&self) -> usize {
+        let retained = self.retained_bytes.load(Ordering::Acquire);
+        (self.flush_limit() / 2).min(self.unflushed_window(retained))
     }
 
     fn flush_target(&self) -> usize {

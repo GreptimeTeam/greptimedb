@@ -241,12 +241,11 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             );
 
             if region.is_staging() {
-                // Staging regions don't flush, so waiting would not release their memory. Writes
-                // are rejected at twice the region limit or at half of the engine's flush limit,
-                // which reserves memory headroom for other regions.
+                // Staging regions cannot flush. Once they fill the unflushed window,
+                // waiting for a background flush cannot free that space.
                 let staging_usage = self.staging_regions.record_and_staging_usage(&region);
                 if status.should_reject
-                    || staging_usage >= self.write_buffer_manager.flush_limit() / 2
+                    || staging_usage >= self.write_buffer_manager.staging_limit()
                 {
                     pressure.rejected_region_ids.insert(region_id);
                 }

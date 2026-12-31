@@ -1477,6 +1477,7 @@ mod tests {
 
         // Half of the remaining 400 bytes (200) is available before stalling, and
         // background flushes start halfway through that window (100).
+        assert_eq!(200, manager.staging_limit());
         manager.reserve_mem(99);
         assert!(!manager.should_flush_engine());
         assert!(!manager.should_stall());
