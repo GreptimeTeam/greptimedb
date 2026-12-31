@@ -13,13 +13,14 @@
 // limitations under the License.
 
 use std::any::Any;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use derive_builder::Builder;
 use futures::future::BoxFuture;
 
-use crate::error::Result;
-use crate::kv_backend::txn::{Txn, TxnResponse};
+use crate::error::{Error, Result};
+use crate::kv_backend::memory::MemoryKvBackend;
+use crate::kv_backend::txn::{Txn, TxnRequest, TxnResponse};
 use crate::kv_backend::{
     BatchDeleteRequest, BatchDeleteResponse, BatchGetRequest, BatchGetResponse, BatchPutRequest,
     BatchPutResponse, DeleteRangeRequest, DeleteRangeResponse, KvBackend, KvBackendCapabilities,
@@ -172,6 +173,76 @@ impl KvBackend for TxnObservingKvBackend {
 
     fn name(&self) -> &str {
         self.inner.name()
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    async fn range(&self, req: RangeRequest) -> Result<RangeResponse> {
+        self.inner.range(req).await
+    }
+
+    async fn put(&self, req: PutRequest) -> Result<PutResponse> {
+        self.inner.put(req).await
+    }
+
+    async fn batch_put(&self, req: BatchPutRequest) -> Result<BatchPutResponse> {
+        self.inner.batch_put(req).await
+    }
+
+    async fn batch_get(&self, req: BatchGetRequest) -> Result<BatchGetResponse> {
+        self.inner.batch_get(req).await
+    }
+
+    async fn delete_range(&self, req: DeleteRangeRequest) -> Result<DeleteRangeResponse> {
+        self.inner.delete_range(req).await
+    }
+
+    async fn batch_delete(&self, req: BatchDeleteRequest) -> Result<BatchDeleteResponse> {
+        self.inner.batch_delete(req).await
+    }
+}
+
+/// A [KvBackend] that panics on a transaction with more than `max_txn_ops` compares and
+/// operations in total, and records the size of each transaction.
+pub struct TxnOpLimitKvBackend {
+    pub inner: Arc<MemoryKvBackend<Error>>,
+    pub max_txn_ops: usize,
+    pub txn_op_counts: Mutex<Vec<usize>>,
+}
+
+#[async_trait::async_trait]
+impl TxnService for TxnOpLimitKvBackend {
+    type Error = Error;
+
+    async fn txn(&self, txn: Txn) -> Result<TxnResponse> {
+        let TxnRequest {
+            compare,
+            success,
+            failure,
+        } = txn.req();
+        let txn_ops = compare.len() + success.len() + failure.len();
+        assert!(
+            txn_ops <= self.max_txn_ops,
+            "txn ops {txn_ops} exceeds limit {}",
+            self.max_txn_ops
+        );
+        self.txn_op_counts.lock().unwrap().push(txn_ops);
+        self.inner.txn(txn).await
+    }
+
+    fn txn_capability(&self) -> Option<TxnCapability> {
+        Some(TxnCapability {
+            max_ops: self.max_txn_ops,
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl KvBackend for TxnOpLimitKvBackend {
+    fn name(&self) -> &str {
+        "txn_op_limit"
     }
 
     fn as_any(&self) -> &dyn Any {

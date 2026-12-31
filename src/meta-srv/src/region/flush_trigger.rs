@@ -354,12 +354,12 @@ impl RegionFlushTrigger {
             return Ok(Vec::new());
         }
 
+        // Each checkpoint takes a compare and a put of the transaction budget.
         let max_txn_ops = self
             .table_metadata_manager
             .max_txn_ops()
-            .context(error::TableMetadataManagerSnafu)?
-            .max(1);
-        let batch_size = max_txn_ops.min(regions.len());
+            .context(error::TableMetadataManagerSnafu)?;
+        let batch_size = (max_txn_ops / 2).max(1).min(regions.len());
         debug!(
             "persisting {} region checkpoints for topic '{}', regions: {:?}",
             regions.len(),
@@ -682,12 +682,14 @@ fn is_recent(timestamp: i64, now: i64, duration: Duration) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use common_base::readable_size::ReadableSize;
     use common_meta::instruction::FlushStrategy;
     use common_meta::key::TableMetadataManager;
+    use common_meta::kv_backend::KvBackendRef;
     use common_meta::kv_backend::memory::MemoryKvBackend;
+    use common_meta::kv_backend::test_util::TxnOpLimitKvBackend;
     use common_meta::region_registry::{LeaderRegionManifestInfo, LeaderRegionRegistry};
     use common_meta::sequence::SequenceBuilder;
     use common_meta::stats::topic::TopicStatsRegistry;
@@ -1006,7 +1008,12 @@ mod tests {
     }
 
     fn new_checkpoint_test_trigger() -> (RegionFlushTrigger, TableMetadataManagerRef) {
-        let kv_backend = Arc::new(MemoryKvBackend::new());
+        new_checkpoint_test_trigger_with(Arc::new(MemoryKvBackend::new()))
+    }
+
+    fn new_checkpoint_test_trigger_with(
+        kv_backend: KvBackendRef,
+    ) -> (RegionFlushTrigger, TableMetadataManagerRef) {
         let table_metadata_manager = Arc::new(TableMetadataManager::new(kv_backend.clone()));
         let mailbox_sequence =
             SequenceBuilder::new("test_persist_region_checkpoints", kv_backend).build();
@@ -1024,6 +1031,43 @@ mod tests {
             DEFAULT_PERIODIC_CHECKPOINT_PERSIST_INTERVAL,
         );
         (trigger, table_metadata_manager)
+    }
+
+    #[tokio::test]
+    async fn test_persist_region_checkpoints_fits_transaction_budget() {
+        let kv_backend = Arc::new(TxnOpLimitKvBackend {
+            inner: Arc::new(MemoryKvBackend::new()),
+            max_txn_ops: 4,
+            txn_op_counts: Mutex::new(Vec::new()),
+        });
+        let (trigger, table_metadata_manager) =
+            new_checkpoint_test_trigger_with(kv_backend.clone());
+        let topic = "test_topic";
+        let regions = (1..=3).map(|n| region_id(1, n)).collect::<Vec<_>>();
+        for region in &regions {
+            table_metadata_manager
+                .topic_region_manager()
+                .put(TopicRegionKey::new(*region, topic))
+                .await
+                .unwrap();
+        }
+        let topic_regions = regions
+            .iter()
+            .map(|region| (*region, TopicRegionValue::new(None)))
+            .collect::<HashMap<_, _>>();
+        let leader_regions = regions
+            .iter()
+            .map(|region| (*region, mito_leader_region(100)))
+            .collect::<HashMap<_, _>>();
+        kv_backend.txn_op_counts.lock().unwrap().clear();
+
+        let written_region_ids = trigger
+            .persist_region_checkpoints(topic, &regions, &topic_regions, &leader_regions)
+            .await
+            .unwrap();
+
+        assert_eq!(written_region_ids.len(), regions.len());
+        assert_eq!(*kv_backend.txn_op_counts.lock().unwrap(), vec![4, 2]);
     }
 
     #[tokio::test]

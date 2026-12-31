@@ -574,7 +574,8 @@ mod tests {
         MOVE_VALUE_TXN_OPS_PER_KEY, RESTORE_VALUE_TXN_OPS_PER_KEY, TombstoneManager,
     };
     use crate::kv_backend::memory::MemoryKvBackend;
-    use crate::kv_backend::txn::{Txn, TxnRequest, TxnResponse};
+    use crate::kv_backend::test_util::TxnOpLimitKvBackend;
+    use crate::kv_backend::txn::{Txn, TxnResponse};
     use crate::kv_backend::{KvBackend, TxnCapability, TxnService};
     use crate::rpc::KeyValue;
     use crate::rpc::store::{
@@ -582,74 +583,6 @@ mod tests {
         BatchPutRequest, BatchPutResponse, DeleteRangeRequest, DeleteRangeResponse, PutRequest,
         PutResponse, RangeRequest, RangeResponse,
     };
-
-    struct TxnOpLimitKvBackend {
-        inner: Arc<MemoryKvBackend<Error>>,
-        max_txn_ops: usize,
-        txn_op_counts: Mutex<Vec<usize>>,
-    }
-
-    #[async_trait::async_trait]
-    impl TxnService for TxnOpLimitKvBackend {
-        type Error = Error;
-
-        async fn txn(&self, txn: Txn) -> Result<TxnResponse> {
-            let TxnRequest {
-                compare,
-                success,
-                failure,
-            } = txn.req();
-            let txn_ops = compare.len() + success.len() + failure.len();
-            assert!(
-                txn_ops <= self.max_txn_ops,
-                "txn ops {txn_ops} exceeds limit {}",
-                self.max_txn_ops
-            );
-            self.txn_op_counts.lock().unwrap().push(txn_ops);
-            self.inner.txn(txn).await
-        }
-
-        fn txn_capability(&self) -> Option<TxnCapability> {
-            Some(TxnCapability {
-                max_ops: self.max_txn_ops,
-            })
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl KvBackend for TxnOpLimitKvBackend {
-        fn name(&self) -> &str {
-            "txn_op_limit"
-        }
-
-        fn as_any(&self) -> &dyn Any {
-            self
-        }
-
-        async fn range(&self, req: RangeRequest) -> Result<RangeResponse> {
-            self.inner.range(req).await
-        }
-
-        async fn put(&self, req: PutRequest) -> Result<PutResponse> {
-            self.inner.put(req).await
-        }
-
-        async fn batch_put(&self, req: BatchPutRequest) -> Result<BatchPutResponse> {
-            self.inner.batch_put(req).await
-        }
-
-        async fn batch_get(&self, req: BatchGetRequest) -> Result<BatchGetResponse> {
-            self.inner.batch_get(req).await
-        }
-
-        async fn delete_range(&self, req: DeleteRangeRequest) -> Result<DeleteRangeResponse> {
-            self.inner.delete_range(req).await
-        }
-
-        async fn batch_delete(&self, req: BatchDeleteRequest) -> Result<BatchDeleteResponse> {
-            self.inner.batch_delete(req).await
-        }
-    }
 
     struct StalePointGetKvBackend {
         inner: Arc<MemoryKvBackend<Error>>,
