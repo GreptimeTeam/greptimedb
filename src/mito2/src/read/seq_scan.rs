@@ -845,9 +845,23 @@ pub(crate) fn compaction_input_channel_size() -> usize {
 
 /// Returns whether a sequential scan reads row groups ahead across the partition
 /// ranges of a partition. Not when the range result cache may serve a range, whose
-/// row groups would be read for nothing.
+/// row groups would be read for nothing. A dynamic scan only replays published
+/// static results though: its cold misses build the ranges themselves and never
+/// fill the cache, so it keeps reading ahead. A range that a warm cache serves
+/// then drops the read prefetched for it.
 fn read_ahead_across_ranges(stream_ctx: &StreamContext) -> bool {
-    read_ahead_enabled(&stream_ctx.input) && !may_cache_range_results(stream_ctx)
+    read_ahead_enabled(&stream_ctx.input)
+        && (!may_cache_range_results(stream_ctx) || has_dyn_filters(stream_ctx))
+}
+
+/// Returns whether the scan carries dynamic filters, whose range cache lookups
+/// never publish a result.
+fn has_dyn_filters(stream_ctx: &StreamContext) -> bool {
+    stream_ctx
+        .input
+        .predicate_group()
+        .predicate()
+        .is_some_and(|predicate| !predicate.dyn_filters().is_empty())
 }
 
 /// Builds flat sources for the partition range and push them to the `sources` vector.
@@ -1091,5 +1105,51 @@ mod tests {
         // P = C -> all None, effective sum = P
         assert_eq!(quotas(4, 4), vec![None, None, None, None]);
         assert_eq!(effective_sum(4, 4), 4);
+    }
+
+    #[tokio::test]
+    async fn dynamic_cold_scans_keep_cross_range_read_ahead() {
+        use std::sync::Arc;
+
+        use datafusion::physical_plan::expressions::{
+            DynamicFilterPhysicalExpr, lit as physical_lit,
+        };
+        use datafusion_expr::{col, lit};
+        use store_api::storage::FileId;
+
+        use crate::cache::{CacheManager, CacheStrategy};
+        use crate::read::flat_projection::FlatProjectionMapper;
+        use crate::read::scan_region::{PredicateGroup, ScanInput, StreamContext};
+        use crate::test_util::memtable_util::metadata_with_primary_key;
+        use crate::test_util::scheduler_util::SchedulerEnv;
+        use crate::test_util::sst_util::sst_file_handle_with_file_id;
+
+        let env = SchedulerEnv::new().await;
+        let metadata = Arc::new(metadata_with_primary_key(vec![0, 1], false));
+        let mapper = FlatProjectionMapper::new(&metadata, [0, 2, 3]).unwrap();
+        let predicate = PredicateGroup::new(&metadata, &[col("k0").eq(lit("a"))]).unwrap();
+        let strategy = CacheStrategy::EnableAll(Arc::new(
+            CacheManager::builder()
+                .range_result_cache_size(1024 * 1024)
+                .build(),
+        ));
+        let input = ScanInput::builder(env.access_layer.clone(), mapper)
+            .with_predicate(predicate)
+            .with_files(vec![sst_file_handle_with_file_id(FileId::random(), 0, 3)])
+            .with_cache(strategy)
+            .build();
+        let context = StreamContext::seq_scan_ctx(input);
+        // A static scan may be served by the range cache, so it reads no row groups ahead.
+        assert!(!read_ahead_across_ranges(&context));
+
+        let filter = Arc::new(DynamicFilterPhysicalExpr::new(vec![], physical_lit(true)));
+        assert!(
+            context
+                .input
+                .predicate_group()
+                .add_dyn_filters(vec![filter])
+        );
+        // A dynamic miss reads the row groups itself, so it still reads them ahead.
+        assert!(read_ahead_across_ranges(&context));
     }
 }

@@ -36,7 +36,7 @@ use crate::error::Result;
 use crate::read::BoxedRecordBatchStream;
 use crate::read::pruner::PartitionPruner;
 use crate::read::read_columns::ReadColumns;
-use crate::read::scan_region::StreamContext;
+use crate::read::scan_region::{RangeCacheMode, StreamContext};
 use crate::read::scan_util::PartitionMetrics;
 use crate::region::options::MergeMode;
 #[cfg(any(test, feature = "test"))]
@@ -346,23 +346,21 @@ impl CachedRangeReader<'_> {
             .collect();
         // Scanner filters are pruning hints. For DataFusion pushdown, RegionScanExec
         // still checks the live filter on output batches after projection and deduplication.
-        if self
-            .stream_ctx
-            .input
-            .predicate_group()
-            .predicate_without_region()
-            .is_some_and(|p| !p.dyn_filters().is_empty())
-        {
-            if let Some(cache) = self.stream_ctx.input.cache_strategy.range_result_cache()
-                && let Some(hit) = cache.read_only(
-                    &key,
-                    &files,
-                    self.metrics.range_cache_metrics_reporter().as_ref(),
-                )
-            {
-                return Ok(hit);
+        match self.stream_ctx.input.predicate_group().range_cache_mode() {
+            RangeCacheMode::Bypass => return build().await,
+            RangeCacheMode::Shared => (),
+            RangeCacheMode::ReadOnly => {
+                if let Some(cache) = self.stream_ctx.input.cache_strategy.range_result_cache()
+                    && let Some(hit) = cache.read_only(
+                        &key,
+                        &files,
+                        self.metrics.range_cache_metrics_reporter().as_ref(),
+                    )
+                {
+                    return Ok(hit);
+                }
+                return build().await;
             }
-            return build().await;
         }
         load_shared_range(
             &self.stream_ctx.input.cache_strategy,
@@ -1640,17 +1638,33 @@ mod tests {
     #[tokio::test]
     async fn dynamic_scan_reuses_static_ranges_without_publishing_misses() {
         use datafusion::physical_plan::expressions::{
-            DynamicFilterPhysicalExpr, lit as physical_lit,
+            DynamicFilterPhysicalExpr, binary as physical_binary, col as physical_col,
+            lit as physical_lit,
         };
+        use datafusion_expr::Operator;
 
         let env = SchedulerEnv::new().await;
         let (context, ranges) = new_file_scan(&env, 0, ScanReadPolicy::Default).await;
         let predicates = context.input.predicate_group();
-        let filter = Arc::new(DynamicFilterPhysicalExpr::new(vec![], physical_lit(false)));
-        predicates.add_dyn_filters(vec![filter.clone()]);
+        // A selective predicate on the value column. It cannot prune the file at the
+        // manifest and keeps the second row group, so both ranges reach their cache
+        // lookup instead of being skipped before it.
+        let schema = context.input.region_metadata().schema.arrow_schema();
+        let selective = physical_binary(
+            physical_col("field_0", schema.as_ref()).unwrap(),
+            Operator::GtEq,
+            physical_lit(2u64),
+            schema.as_ref(),
+        )
+        .unwrap();
+        let filter = Arc::new(DynamicFilterPhysicalExpr::new(vec![], selective));
+        assert!(predicates.add_dyn_filters(vec![filter.clone()]));
         let generation = range_cache_generation(&context);
         let cold = scan_file_ranges(&context, &ranges).await;
         assert_eq!(0, cold.cache_hits);
+        // Both ranges miss in `read_only` and read the SSTs without publishing.
+        assert_eq!(2, cold.cache_misses);
+        assert_eq!(1, cold.builder_misses);
         assert_eq!(generation, range_cache_generation(&context));
 
         predicates.clear_dyn_filters();
@@ -1659,8 +1673,11 @@ mod tests {
             let key = build_range_cache_key(&context, range, None).unwrap();
             wait_cached(&context.input.cache_strategy, &key).await;
         }
+        // The static execution closed dynamic installs when it admitted its cache
+        // keys; clearing reopens them for the next execution.
+        predicates.clear_dyn_filters();
         filter.update(physical_lit(true)).unwrap();
-        predicates.add_dyn_filters(vec![filter]);
+        assert!(predicates.add_dyn_filters(vec![filter]));
         let warm = scan_file_ranges(&context, &ranges).await;
         assert_eq!(2, warm.cache_hits);
         assert_eq!(0, warm.builder_misses);
