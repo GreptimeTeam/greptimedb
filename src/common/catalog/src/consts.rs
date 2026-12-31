@@ -233,6 +233,9 @@ pub const SPAN_KIND_SERVER: &str = "SPAN_KIND_SERVER";
 pub const SPAN_STATUS_ERROR: &str = "STATUS_CODE_ERROR";
 pub const TRACE_TABLE_NAME: &str = "opentelemetry_traces";
 pub const TRACE_TABLE_NAME_SESSION_KEY: &str = "trace_table_name";
+pub const TABLE_DATA_MODEL: &str = "table_data_model";
+/// Retained table metadata; OTLP metrics always use Prometheus-compatible conversion.
+pub const OTLP_METRIC_COMPAT_KEY: &str = "otlp_metric_compat";
 pub const METRICS_EXEMPLAR_TABLE_SUFFIX: &str = "_metrics_exemplar";
 pub const METRICS_NATIVE_HISTOGRAM_TABLE_SUFFIX: &str = "_metrics_native_histogram";
 

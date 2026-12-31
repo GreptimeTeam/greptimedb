@@ -135,7 +135,7 @@ impl std::fmt::Debug for RelationalOptions {
     }
 }
 
-pub const TABLE_DATA_MODEL: &str = "table_data_model";
+pub use common_catalog::consts::TABLE_DATA_MODEL;
 pub const TABLE_DATA_MODEL_TRACE_V1: &str = "greptime_trace_v1";
 /// Table data model used by the JSON2-based OTLP trace pipeline.
 pub const TABLE_DATA_MODEL_TRACE_V2: &str = "greptime_trace_v2";
@@ -153,8 +153,7 @@ pub fn is_trace_table(table_info: &crate::metadata::TableInfo) -> bool {
     )
 }
 
-/// Retained table metadata; OTLP metrics always use Prometheus-compatible conversion.
-pub const OTLP_METRIC_COMPAT_KEY: &str = "otlp_metric_compat";
+pub use common_catalog::consts::OTLP_METRIC_COMPAT_KEY;
 pub const OTLP_METRIC_COMPAT_PROM: &str = "prom";
 
 pub const VALID_TABLE_OPTION_KEYS: [&str; 17] = [
