@@ -65,12 +65,13 @@ use datafusion_physical_plan::{
     RecordBatchStream as DfRecordBatchStream, StatisticsArgs, apply_expression_roots,
 };
 use datatypes::arrow::datatypes::SchemaRef as ArrowSchemaRef;
+use datatypes::schema::Schema;
 use datatypes::series::SeriesOrdering;
 use datatypes::series::frame::{FrameLabelMode, LabelDecodeSpec, SeriesIdentityEncoding};
 use datatypes::series::raw::RawSeriesChunk;
 use datatypes::series::samples::{FieldSpec, SeriesSchema};
 use futures::{Stream, StreamExt};
-use store_api::metadata::RegionMetadataRef;
+use store_api::metadata::{ColumnMetadata, RegionMetadataRef};
 use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME,
 };
@@ -299,6 +300,24 @@ pub fn assign_partition_ranges_with_min_rows(
     partition_ranges
 }
 
+// Projection misses are expected. Arrow's index_of formats the entire schema on a miss.
+fn projected_sort_column(schema: &Schema, name: &str) -> Option<PhysicalSortExpr> {
+    let index = schema.column_index_by_name(name)?;
+    let column = Arc::new(Column::new(name, index));
+    Some(PhysicalSortExpr::new_default(column))
+}
+
+/// Only a contiguous prefix in physical key order can describe the output ordering.
+/// Logical metric scans often omit __table_id, so the walk can stop before thousands of tags.
+fn projected_key_prefix<'a>(
+    schema: &Schema,
+    columns: impl Iterator<Item = &'a ColumnMetadata>,
+) -> Vec<PhysicalSortExpr> {
+    columns
+        .map_while(|col| projected_sort_column(schema, &col.column_schema.name))
+        .collect()
+}
+
 impl RegionScanExec {
     pub fn new(
         scanner: RegionScannerRef,
@@ -313,20 +332,9 @@ impl RegionScanExec {
         let unknown = Partitioning::UnknownPartitioning(num_output_partition);
         let (eq_props, partitioning) = if let Some(distribution) = request.distribution {
             let metadata = scanner.metadata();
-            // Projection misses are expected. Arrow's index_of formats the entire schema on a miss.
-            let sort_column = |name: &str| {
-                let index = schema.column_index_by_name(name)?;
-                let column = Arc::new(Column::new(name, index));
-                Some(PhysicalSortExpr::new_default(column))
-            };
-
-            // Only a contiguous prefix in physical key order can describe the output ordering.
-            // Logical metric scans often omit __table_id, so stop before visiting thousands of tags.
-            let mut ordering = metadata
-                .primary_key_columns()
-                .map_while(|col| sort_column(&col.column_schema.name))
-                .collect::<Vec<_>>();
-            let ts = sort_column(&metadata.time_index_column().column_schema.name);
+            let mut ordering = projected_key_prefix(&schema, metadata.primary_key_columns());
+            let ts =
+                projected_sort_column(&schema, &metadata.time_index_column().column_schema.name);
 
             match distribution {
                 TimeSeriesDistribution::PerSeries => {
@@ -334,7 +342,7 @@ impl RegionScanExec {
                     // Only logical scans constrain the physical key to one source table.
                     // Shared tables can have the same TSID under different table IDs.
                     let tsid = if scanner_props.is_logical_region() {
-                        sort_column(DATA_SCHEMA_TSID_COLUMN_NAME)
+                        projected_sort_column(&schema, DATA_SCHEMA_TSID_COLUMN_NAME)
                     } else {
                         None
                     };
@@ -1791,11 +1799,11 @@ mod test {
     use datatypes::arrow::array::Array;
     use datatypes::compute::SortOptions;
     use datatypes::data_type::ConcreteDataType;
-    use datatypes::schema::{ColumnSchema, Schema, SchemaRef};
+    use datatypes::schema::{ColumnSchema, SchemaRef};
     use datatypes::vectors::{Int32Vector, TimestampMillisecondVector, VectorRef};
     use futures::TryStreamExt;
     use store_api::codec::PrimaryKeyEncoding;
-    use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder};
+    use store_api::metadata::RegionMetadataBuilder;
     use store_api::metric_engine_consts::DATA_SCHEMA_TABLE_ID_COLUMN_NAME;
     use store_api::region_engine::{
         PrepareRequest, QueryScanContext, RegionScanner, ScannerProperties, SinglePartitionScanner,
@@ -2361,7 +2369,8 @@ mod test {
                     vec![vec!["z", "a", "b"], vec!["z", "a", "b", "ts"]],
                     vec![vec!["a"], vec!["a", "b", "z"]],
                 ),
-                // Time windows order by time first, followed by the visible key prefix.
+                // Characterize the current planner claim. TimeWindowed guarantees only window
+                // grouping. Timestamps from different series can interleave within a window.
                 (
                     Some(TimeSeriesDistribution::TimeWindowed),
                     vec!["z", "b", "ts"],
@@ -2429,7 +2438,7 @@ mod test {
         }
     }
 
-    fn check_metric_projection_ordering(encoding: PrimaryKeyEncoding) {
+    fn metric_metadata(encoding: PrimaryKeyEncoding) -> RegionMetadataRef {
         let mut builder = RegionMetadataBuilder::new(RegionId::new(1234, 5691));
         builder.primary_key_encoding(encoding);
         for (name, column_id) in [
@@ -2466,7 +2475,23 @@ mod test {
             }
         }
         builder.primary_key(key);
-        let metadata = Arc::new(builder.build().unwrap());
+        Arc::new(builder.build().unwrap())
+    }
+
+    #[test]
+    fn test_projected_key_prefix_stops_at_missing_table_id() {
+        let schema = Schema::new(vec![column_schema_of(DATA_SCHEMA_TSID_COLUMN_NAME)]);
+        for encoding in [PrimaryKeyEncoding::Dense, PrimaryKeyEncoding::Sparse] {
+            let metadata = metric_metadata(encoding);
+            let mut visited = 0;
+            let columns = metadata.primary_key_columns().inspect(|_| visited += 1);
+            assert!(projected_key_prefix(&schema, columns).is_empty());
+            assert_eq!(visited, 1, "encoding={encoding:?}");
+        }
+    }
+
+    fn check_metric_projection_ordering(encoding: PrimaryKeyEncoding) {
+        let metadata = metric_metadata(encoding);
 
         for (projection, logical_region, partitioned_by_tsid, claimed, unclaimed) in [
             (
