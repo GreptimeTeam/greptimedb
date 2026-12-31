@@ -1392,7 +1392,9 @@ mod tests {
         let raw_plan = DfLogicalPlan::Extension(Extension {
             node: Arc::new(raw),
         });
-        for (disjoint, needs_router) in [(true, true), (false, true)] {
+        // Width one keeps the router from widening the two merge partitions, so a router here
+        // can only come from reconciling interleaved frames.
+        for (disjoint, needs_router) in [(true, false), (false, true)] {
             let fused = FusedSeries::try_new(
                 Arc::from("metric"),
                 tree.clone(),
@@ -1415,7 +1417,10 @@ mod tests {
                     &datafusion_common::config::ConfigOptions::default(),
                 )
                 .unwrap();
-            let session = SessionStateBuilder::new().with_default_features().build();
+            let session = SessionStateBuilder::new()
+                .with_default_features()
+                .with_config(SessionConfig::new().with_target_partitions(1))
+                .build();
             let physical = DefaultPhysicalPlanner::with_extension_planners(vec![
                 Arc::new(PromExtensionPlanner),
                 Arc::new(TestRawMergePlanner { disjoint }),
@@ -1424,17 +1429,20 @@ mod tests {
             .await
             .unwrap();
             let child = physical.children()[0];
-            assert_eq!(
-                child.downcast_ref::<SeriesRepartitionExec>().is_some(),
-                needs_router,
-                "disjoint={disjoint}: {analyzed}"
-            );
-            // The routers reconcile interleaved frames into contiguous series; below them, only a
+            // One router reconciles interleaved frames into contiguous series; below it, only a
             // merge over regions not proven disjoint declares its frames interleaved.
             let mut merge = child;
+            let mut routers = 0;
             while merge.downcast_ref::<MergeScanExec>().is_none() {
+                routers += usize::from(merge.downcast_ref::<SeriesRepartitionExec>().is_some());
                 merge = merge.children()[0];
             }
+            assert_eq!(
+                routers,
+                usize::from(needs_router),
+                "disjoint={disjoint}: {}",
+                datafusion::physical_plan::displayable(physical.as_ref()).indent(true)
+            );
             let expected = if disjoint {
                 SeriesOrdering::Contiguous
             } else {

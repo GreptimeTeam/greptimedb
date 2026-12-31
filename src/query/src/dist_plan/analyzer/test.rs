@@ -3320,22 +3320,14 @@ fn scheduled_current_timestamp_filter_folds_before_remote_pushdown() {
 /// inside another scalar subquery.
 #[test]
 fn expand_nested_scalar_subquery() {
-    let table_source = || {
-        Arc::new(DefaultTableSource::new(Arc::new(
-            DfTableProviderAdapter::new(TestTable::table_with_name(0, "t".to_string())),
-        ))) as _
-    };
-
     // Innermost: SELECT max(t.number) FROM t
-    let innermost = LogicalPlanBuilder::scan_with_filters("t", table_source(), None, vec![])
-        .unwrap()
+    let innermost = test_scan(0, "t")
         .aggregate(Vec::<Expr>::new(), vec![max(col("number"))])
         .unwrap()
         .build()
         .unwrap();
     // Middle: SELECT max(t.number) FROM t WHERE t.number > (<innermost>)
-    let middle = LogicalPlanBuilder::scan_with_filters("t", table_source(), None, vec![])
-        .unwrap()
+    let middle = test_scan(0, "t")
         .filter(col("number").gt(Expr::ScalarSubquery(Subquery {
             subquery: Arc::new(innermost),
             outer_ref_columns: vec![],
@@ -3347,8 +3339,7 @@ fn expand_nested_scalar_subquery() {
         .build()
         .unwrap();
     // Outermost projection: SELECT (<middle>) AS m FROM t
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source(), None, vec![])
-        .unwrap()
+    let plan = test_scan(0, "t")
         .project(vec![
             Expr::ScalarSubquery(Subquery {
                 subquery: Arc::new(middle),

@@ -5682,7 +5682,7 @@ mod tests {
         let materialized = materialized_logical_plan(query_engine, &mut ctx, &plan).await;
         assert!(
             find_broadcast_join(&materialized).is_none(),
-            "the executed plan must keep the frontend join, got:\n{}",
+            "the rewritten logical plan must keep the frontend join, got:\n{}",
             materialized.display_indent()
         );
     }
