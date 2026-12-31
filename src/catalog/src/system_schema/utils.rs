@@ -43,6 +43,8 @@ use crate::system_schema::semantic_graph::EntityGraphProviderRef;
 
 /// Preserves Metasrv read errors across the DataFusion stream boundary.
 pub(crate) fn map_stream_error(error: Error) -> DataFusionError {
+    use common_meta::error::Error as MetaError;
+
     match error {
         Error::ListSchemas { .. }
         | Error::ListTables { .. }
@@ -50,7 +52,13 @@ pub(crate) fn map_stream_error(error: Error) -> DataFusionError {
         | Error::ListProcedures { .. }
         | Error::ListRegionStats { .. }
         | Error::ListFlowStats { .. }
-        | Error::ListFlows { .. } => DataFusionError::External(Box::new(BoxedError::new(error))),
+        | Error::ListFlows { .. }
+        | Error::GetTableCache { .. }
+        | Error::GetViewCache { .. }
+        | Error::TableMetadataManager {
+            source: MetaError::GetCache { .. } | MetaError::GetKvCache { .. },
+            ..
+        } => DataFusionError::External(Box::new(BoxedError::new(error))),
         _ => error.into(),
     }
 }
@@ -207,7 +215,8 @@ mod tests {
 
     use super::*;
     use crate::error::{
-        ListFlowsSnafu, ListSchemasSnafu, ListTablesSnafu, PartitionManagerNotFoundSnafu,
+        GetTableCacheSnafu, GetViewCacheSnafu, ListFlowsSnafu, ListSchemasSnafu, ListTablesSnafu,
+        PartitionManagerNotFoundSnafu, TableMetadataManagerSnafu,
     };
 
     #[tokio::test]
@@ -218,7 +227,13 @@ mod tests {
                     .with_retry_hint(RetryHint::Retryable),
             )
         };
+        let metadata = || common_meta::error::ExternalSnafu.into_error(source());
         for error in [
+            GetTableCacheSnafu.into_error(metadata()),
+            GetViewCacheSnafu.into_error(metadata()),
+            TableMetadataManagerSnafu.into_error(common_meta::error::Error::GetKvCache {
+                error: metadata().into(),
+            }),
             ListFlowsSnafu { catalog: "c" }.into_error(source()),
             ListSchemasSnafu { catalog: "c" }.into_error(source()),
             ListTablesSnafu {
@@ -235,6 +250,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_catalog_stream_error_fallback() {
+        let source = common_meta::error::NoLeaderSnafu { table_id: 42_u32 }.build();
+        let error = poll_stream_error(TableMetadataManagerSnafu.into_error(source)).await;
+        assert_eq!(error.status_code(), StatusCode::EngineExecuteQuery);
+        assert_eq!(error.retry_hint(), RetryHint::NonRetryable);
+
         for error in [
             UpgradeWeakCatalogManagerRefSnafu.build(),
             PartitionManagerNotFoundSnafu.build(),
