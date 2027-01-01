@@ -35,8 +35,15 @@ from pathlib import Path
 import psycopg
 
 
-def fixture(i, spans):
+def fixture(i, spans, vary_spans=False):
     service = f"svc{i % 4}"
+    if vary_spans:
+        # Vary the sorted position of duration and make every array distinct,
+        # without changing the expected first/last/missing match positions.
+        spans = [
+            {**span, ("attempt" if (i + k) % 2 else "worker"): i * len(spans) + k}
+            for k, span in enumerate(spans)
+        ]
     doc = dict(
         service=service,
         score=i * 37 % 100,
@@ -50,12 +57,13 @@ def fixture(i, spans):
     return service, json.dumps(doc, separators=(",", ":")), f'$.{key} == "svc1"'
 
 
-def load(connections, table, rows, width):
+def load(connections, table, rows, width, vary_spans):
     spans = [dict(name=f"span-{i}", duration=i, status="ok") for i in range(width)]
-    batch = max(1, min(256, 256_000 // len(fixture(0, spans)[1])))
+    batch = max(1, min(256, 256_000 // len(fixture(rows - 1, spans, vary_spans)[1])))
     for start in range(0, rows, batch):
         values = [
-            (i, *fixture(i, spans)) for i in range(start, min(start + batch, rows))
+            (i, *fixture(i, spans, vary_spans))
+            for i in range(start, min(start + batch, rows))
         ]
         params = [v for row in values for v in row]
         for db, conn in connections.items():
@@ -181,6 +189,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rows", type=int, default=8192)
     parser.add_argument("--spans", type=int, default=0)
+    parser.add_argument(
+        "--vary-spans",
+        action="store_true",
+        help="vary array payloads and alternate the position of the duration field",
+    )
     parser.add_argument("--layout", choices=["typed", "remainder"], default="typed")
     parser.add_argument("--phase", choices=["before", "after", "both"], default="after")
     parser.add_argument("--warmup", type=int, default=3)
@@ -199,6 +212,8 @@ def main():
         parser.error(
             "rows, warmup and rounds must be positive; spans must be nonnegative"
         )
+    if args.vary_spans and not args.spans:
+        parser.error("--vary-spans requires a positive --spans count")
     if not all(os.getenv(k) for k in ("GREPTIME_DSN", "POSTGRES_DSN")):
         parser.error("set GREPTIME_DSN and POSTGRES_DSN to isolated test databases")
 
@@ -231,13 +246,14 @@ def main():
                 parser.error("GREPTIME_DSN must point to GreptimeDB")
             connections[db] = conn
         print(
-            f"{args.rows} rows, {args.spans} spans, {args.layout}, PG GIN={args.pg_gin}, "
+            f"{args.rows} rows, {args.spans} spans, vary_spans={args.vary_spans}, "
+            f"{args.layout}, PG GIN={args.pg_gin}, "
             f"{args.warmup} warmups, {args.rounds} rounds, seed {args.seed}"
         )
         for db, conn in connections.items():
             conn.execute(f"CREATE TABLE {table} {schemas[db]}")
             stack.callback(conn.execute, f"DROP TABLE {table}")
-        load(connections, table, args.rows, args.spans)
+        load(connections, table, args.rows, args.spans, args.vary_spans)
         if args.pg_gin:
             connections["pg"].execute(
                 f"CREATE INDEX ON {table} USING gin (j jsonb_path_ops)"

@@ -781,7 +781,7 @@ mod tests {
             Ok(scan_hints(plan)?[0]["j"].clone())
         };
         let projected = |keys: &[&str]| {
-            JsonNativeType::ProjectedVariant(keys.iter().map(|k| k.to_string()).collect())
+            JsonNativeType::projected_variant(keys.iter().map(|k| k.to_string()).collect())
         };
         let first = query("json_path_query_first", path_expr("$.a[0].b"));
         let rows = query("json_path_query", path_expr("$.a[*]"));
@@ -822,6 +822,23 @@ mod tests {
             );
         }
         use common_function::scalars::json::JsonPathCheck;
+        let probe = |path| JsonPathCheck::Exists.operator(col("j"), path_expr(path));
+        let path = "$.a[*] ? (@.n == 7)";
+        let JsonNativeType::ProjectedVariant(projection) = hint(vec![probe(path)])? else {
+            panic!("expected projected JSON2 input");
+        };
+        let array = projection.probe.unwrap();
+        assert_eq!((array.field.as_str(), array.value), ("n", 7));
+        for other in [
+            probe("$.a[*] ? (@.n == 8)"),
+            probe("strict $.a[*] ? (@.n == 7)"),
+            query("json_path_query_array", path_expr(path)),
+            first.clone(),
+            json_get_expr(col("j"), path_expr("a"), None)?,
+        ] {
+            assert_eq!(hint(vec![probe(path), other.clone()])?, projected(&["a"]));
+            assert_eq!(hint(vec![other, probe(path)])?, projected(&["a"]));
+        }
         let check = JsonPathCheck::Match.operator(col("j"), path_expr("$.c == 1 && $.b == 2"));
         assert_eq!(
             hint(vec![first.clone(), check])?,

@@ -655,6 +655,7 @@ fn json_nested_paths(column_name: &str, json_type: &JsonNativeType) -> Vec<Neste
     if let JsonNativeType::ProjectedVariant(keys) = json_type {
         // Even an explicit scalar may have a JSON null in the remainder.
         return keys
+            .members
             .iter()
             .map(String::as_str)
             .filter(|key| *key != JSON2_REMAINDER_FIELD_NAME)
@@ -992,7 +993,7 @@ mod tests {
             .map(String::from)
             .collect();
         assert_eq!(
-            json_nested_paths("j", &JsonNativeType::ProjectedVariant(keys)),
+            json_nested_paths("j", &JsonNativeType::projected_variant(keys)),
             [
                 vec!["j", "a.b"],
                 vec!["j", "meta"],

@@ -17,6 +17,7 @@ use std::collections::BTreeSet;
 use arrow::compute::kernels::cast_utils;
 use arrow::datatypes::Decimal128Type;
 use datafusion_common::{Result, exec_datafusion_err, exec_err};
+use datatypes::types::json_type::{JsonArrayProbe, JsonProjection};
 use regex::RegexBuilder;
 
 use crate::scalars::json::json_path_query::item::{self, Method, Operator};
@@ -44,11 +45,47 @@ impl QueryPath {
         Parser::new(path).parse()
     }
 
-    pub(super) fn projected_members(path: &str) -> Option<BTreeSet<String>> {
+    pub(super) fn projected_members(path: &str, exists: bool) -> Option<JsonProjection> {
         let mut parser = Parser::new(path);
         parser.root_members = Some(BTreeSet::new());
-        parser.parse().ok()?;
-        parser.root_members.filter(|keys| !keys.is_empty())
+        let parsed = parser.parse().ok()?;
+        let members = parser.root_members.filter(|keys| !keys.is_empty())?;
+        let mut projection = JsonProjection::complete(members);
+        if exists && !parsed.strict {
+            projection.probe = parsed.array_probe().map(Box::new);
+        }
+        Some(projection)
+    }
+
+    // Only a terminal filter in a lax existence check can discard every
+    // element except one witness. The exact shape excludes other root reads.
+    fn array_probe(&self) -> Option<JsonArrayProbe> {
+        let Expression::Path(Source::Root, steps) = &self.expression else {
+            return None;
+        };
+        let [
+            Accessor::Member(Some(_)),
+            Accessor::Array(None),
+            Accessor::Filter(filter),
+        ] = steps.as_slice()
+        else {
+            return None;
+        };
+        let Predicate::Compare(
+            Expression::Path(Source::Current, fields),
+            Comparison::Eq,
+            Expression::Literal(value),
+        ) = filter
+        else {
+            return None;
+        };
+        let [Accessor::Member(Some(field))] = fields.as_slice() else {
+            return None;
+        };
+        Some(JsonArrayProbe {
+            field: field.clone(),
+            value: value.as_raw().as_i64().ok()??,
+        })
     }
 }
 

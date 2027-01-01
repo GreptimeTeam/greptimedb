@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use arrow::buffer::NullBuffer;
@@ -48,7 +47,7 @@ use crate::extension::json::{
 };
 use crate::json::value::decode_json_variant;
 use crate::json::{JsonSettings, TypeHintMismatchPolicy, coerce_json_value_to_type};
-use crate::types::json_type::JsonStringEncoding;
+use crate::types::json_type::{JsonProjection, JsonStringEncoding};
 use crate::vectors::MutableVector;
 use crate::vectors::json::builder::{JsonVectorBuilder, json2_physical_data_type_with_strings};
 use crate::vectors::json::variant::variant_to_json_values;
@@ -56,7 +55,7 @@ use crate::vectors::json::variant::variant_to_json_values;
 pub struct JsonArray<'a> {
     inner: &'a ArrayRef,
     /// Only set on a temporary view used for a binary member projection.
-    projected_members: Option<&'a BTreeSet<String>>,
+    projected_members: Option<&'a JsonProjection>,
 }
 
 /// Keys of the selected object and top-level string columns in request order.
@@ -106,7 +105,7 @@ impl JsonArray<'_> {
     pub fn project_json2_members(
         &self,
         field: &Field,
-        members: &BTreeSet<String>,
+        members: &JsonProjection,
     ) -> Result<ArrayRef> {
         if json2_remainder_field(field)?.is_none() {
             return self.project_to(&DataType::Binary);
@@ -540,7 +539,7 @@ impl JsonArray<'_> {
                 field.name() != JSON2_REMAINDER_FIELD_NAME
                     && self
                         .projected_members
-                        .is_none_or(|keys| keys.contains(field.name()))
+                        .is_none_or(|p| p.members.contains(field.name()))
             })
             .collect::<Vec<_>>();
         let remainder = structs.column_by_name(JSON2_REMAINDER_FIELD_NAME);
@@ -1213,7 +1212,7 @@ mod test {
             "missing",
             JSON2_REMAINDER_FIELD_NAME,
         ] {
-            let keys = BTreeSet::from([key.to_string()]);
+            let keys = JsonProjection::complete([key.to_string()].into());
             let partial = JsonArray::from(&array).project_json2_members(&field, &keys)?;
             for (row, doc) in full.iter().enumerate() {
                 let expected = doc
@@ -1222,7 +1221,8 @@ mod test {
                 assert_eq!(expected, JsonArray::from(&partial).try_get_value(row)?);
             }
         }
-        let keys = BTreeSet::from(["nested".into(), "count".into(), "missing".into()]);
+        let keys =
+            JsonProjection::complete(["nested".into(), "count".into(), "missing".into()].into());
         let partial = JsonArray::from(&array).project_json2_members(&field, &keys)?;
         assert_eq!(
             JsonArray::from(&partial).try_get_value(0)?,

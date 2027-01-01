@@ -7881,7 +7881,7 @@ mod tests {
                 )])),
             ),
             json_leaf_projection(&sst, JsonNativeType::Variant),
-            json_leaf_projection(&sst, JsonNativeType::ProjectedVariant(["i".into()].into())),
+            json_leaf_projection(&sst, JsonNativeType::projected_variant(["i".into()].into())),
         ] {
             let groups = json_leaf_groups(json_leaf_builder(&sst, i_eq_50(), targets)).await;
             assert_eq!(vec![2], groups);
@@ -7892,14 +7892,14 @@ mod tests {
             ])
         };
         let selected =
-            json_leaf_projection(&sst, JsonNativeType::ProjectedVariant(["i".into()].into()));
+            json_leaf_projection(&sst, JsonNativeType::projected_variant(["i".into()].into()));
         assert_eq!(
             vec![2],
             json_leaf_groups(json_leaf_builder(&sst, path_filter(), selected)).await
         );
         let omitted = json_leaf_projection(
             &sst,
-            JsonNativeType::ProjectedVariant(["code".into()].into()),
+            JsonNativeType::projected_variant(["code".into()].into()),
         );
         assert_eq!(
             all_groups,
@@ -8961,7 +8961,7 @@ mod tests {
         let read_cols = two_json_leaf_read_columns(&sst).with_json_target_types(BTreeMap::from([
             (
                 0,
-                JsonNativeType::ProjectedVariant(
+                JsonNativeType::projected_variant(
                     ["status".into(), "region".into(), "note".into()].into(),
                 ),
             ),
@@ -9013,7 +9013,7 @@ mod tests {
         let projection = |keys: &[&str]| {
             let members = keys.iter().map(|key| key.to_string()).collect();
             two_json_leaf_read_columns(&sst).with_json_target_types(BTreeMap::from([
-                (0, JsonNativeType::ProjectedVariant(members)),
+                (0, JsonNativeType::projected_variant(members)),
                 (1, JsonNativeType::Variant),
             ]))
         };

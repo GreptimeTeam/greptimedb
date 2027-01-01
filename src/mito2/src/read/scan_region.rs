@@ -2860,7 +2860,12 @@ fn explain_json_type(target: &JsonNativeType) -> JsonValue {
             .collect(),
         JsonNativeType::Array(item) => JsonValue::Array(vec![explain_json_type(item)]),
         JsonNativeType::Number(number) => json!(number),
-        JsonNativeType::ProjectedVariant(keys) => json!({"ProjectedVariant": keys}),
+        JsonNativeType::ProjectedVariant(projection) => match &projection.probe {
+            Some(probe) => {
+                json!({"ArrayProbe": {"members": projection.members, "field": probe.field, "value": probe.value}})
+            }
+            None => json!({"ProjectedVariant": projection.members}),
+        },
         JsonNativeType::Null
         | JsonNativeType::Bool
         | JsonNativeType::String
@@ -3583,7 +3588,7 @@ mod tests {
     fn test_explain_projected_members() {
         let keys = ["b".into(), "a".into()].into();
         assert_eq!(
-            explain_json_type(&JsonNativeType::ProjectedVariant(keys)),
+            explain_json_type(&JsonNativeType::projected_variant(keys)),
             json!({"ProjectedVariant": ["a", "b"]})
         );
     }
