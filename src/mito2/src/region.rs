@@ -1626,6 +1626,18 @@ impl MitoRegion {
         Ok(pending)
     }
 
+    /// Clears the staging directory of a private split target that a lease promoted: unlike other
+    /// regions, it does not end staging by committing staged actions.
+    pub(crate) fn finish_private_split(self: &Arc<Self>) {
+        if !self.state_control().finish_private_split() {
+            return;
+        }
+        let region = self.clone();
+        common_runtime::spawn_global(async move {
+            region.clear_ended_staging().await;
+        });
+    }
+
     /// Clears the staging directory after staging ended, unless the region was closed (it may be
     /// open again by now) or a new staging has begun.
     async fn clear_ended_staging(&self) {
@@ -2209,9 +2221,15 @@ impl ManifestSstProjection {
 /// Applies supported file predicates before allocating an inspection row. Unknown
 /// predicates and evaluation failures are left to the query's residual filter.
 fn manifest_file_matches(meta: &FileMeta, filters: &MetadataFilter) -> bool {
+    sst_file_matches(meta, meta.file_size, filters)
+}
+
+/// Matches the size reported by the inspection table. Independently managed
+/// series indexes contribute index bytes only in the residency view.
+pub(crate) fn sst_file_matches(meta: &FileMeta, data_size: u64, filters: &MetadataFilter) -> bool {
     filters.matches(|column| {
         Some(match column {
-            sst_entry::FILE_SIZE => ScalarValue::UInt64(Some(meta.file_size)),
+            sst_entry::FILE_SIZE => ScalarValue::UInt64(Some(data_size)),
             sst_entry::LEVEL => ScalarValue::UInt8(Some(meta.level)),
             sst_entry::NUM_ROWS => ScalarValue::UInt64(Some(meta.num_rows)),
             sst_entry::NUM_ROW_GROUPS => ScalarValue::UInt64(Some(meta.num_row_groups)),

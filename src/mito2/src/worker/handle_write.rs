@@ -381,9 +381,13 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             return;
         }
         WRITE_APPLY_BATCHES.observe(batches as f64);
-        // A memtable freeze may have happened while the appends were in flight.
-        for region_ctx in region_ctxs.values_mut() {
+        let engine_bytes = self.inflight_writes.engine_bytes.load(Ordering::Relaxed);
+        for (region_id, region_ctx) in &mut region_ctxs {
+            // A memtable freeze may have happened while the appends were in flight.
             region_ctx.refresh_version();
+            if let Some(region) = self.regions.get_region(*region_id) {
+                region_ctx.set_load(region.region_stats.inflight_write_bytes(), engine_bytes);
+            }
         }
 
         let (mut put_rows, mut delete_rows) = (0, 0);

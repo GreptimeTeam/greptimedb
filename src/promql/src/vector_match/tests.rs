@@ -575,6 +575,31 @@ fn rejects_operands_on_other_grids_and_unpaired_or_fields() {
     ));
 }
 
+#[test]
+fn first_step_duplicate_skips_candidate_pairs() {
+    let schema = field_schema(1, &budget_grid(1));
+    let matching = budget_matching(BinaryOp::Div, MatchingLabels::On(vec![Arc::from("job")]));
+    let side = |prefix: &str| {
+        (0..64)
+            .map(|i| budget_operand(&schema, &format!("{prefix}{i}"), &[0]))
+            .collect::<Vec<_>>()
+    };
+    super::reset_visited_pairs();
+    let (result, _) = budgeted(
+        &matching,
+        &schema,
+        &side("l"),
+        &schema,
+        &side("r"),
+        usize::MAX,
+    );
+    assert_eq!(
+        violation_of(&result.unwrap_err()),
+        Violation::DuplicateOneSide
+    );
+    assert_eq!(super::visited_pairs(), 0);
+}
+
 /// Prometheus fails at the first failing step: a grouping violation at the first point wins
 /// over a duplicate on the one side at the second, whichever groups fail later.
 #[test]

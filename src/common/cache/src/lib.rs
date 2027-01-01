@@ -24,3 +24,29 @@ pub mod paged;
 
 pub use cache::{Cache, LoadPool, RemovalCause};
 pub use sync_cache::SyncCache;
+
+/// Point-in-time, approximate occupancy of a weighted cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CacheStats {
+    /// Maximum weight.
+    pub capacity: u64,
+    /// Current weight.
+    pub used: u64,
+    /// Number of resident entries.
+    pub entries: u64,
+}
+
+impl CacheStats {
+    /// Samples a synchronous Moka cache without running pending eviction tasks.
+    pub fn from_sync_cache<K, V>(cache: &moka::sync::Cache<K, V>) -> Self
+    where
+        K: Eq + std::hash::Hash + Send + Sync + 'static,
+        V: Clone + Send + Sync + 'static,
+    {
+        Self {
+            capacity: cache.policy().max_capacity().unwrap_or_default(),
+            used: cache.weighted_size(),
+            entries: cache.entry_count(),
+        }
+    }
+}

@@ -57,8 +57,8 @@ use crate::engine::region_hook::RegionHookRef;
 use crate::error;
 use crate::error::{
     ConvertColumnDataTypeSnafu, DataTypeMismatchSnafu, EmptyRegionDirSnafu, InvalidMetadataSnafu,
-    InvalidRegionOptionsSnafu, ObjectStoreNotFoundSnafu, RegionCorruptedSnafu, Result,
-    StaleLogEntrySnafu,
+    InvalidRegionOptionsSnafu, InvalidRequestSnafu, ObjectStoreNotFoundSnafu, RegionCorruptedSnafu,
+    Result, StaleLogEntrySnafu,
 };
 use crate::lease::NodeLease;
 use crate::manifest::action::RegionManifest;
@@ -165,6 +165,7 @@ pub(crate) struct RegionOpener {
     options: Option<RegionOptions>,
     cache_manager: Option<CacheManagerRef>,
     skip_wal_replay: bool,
+    create_only: bool,
     defer_cache_preload: bool,
     node_lease: Arc<NodeLease>,
     puffin_manager_factory: PuffinManagerFactory,
@@ -208,6 +209,7 @@ impl RegionOpener {
             options: None,
             cache_manager: None,
             skip_wal_replay: false,
+            create_only: false,
             defer_cache_preload: false,
             node_lease,
             puffin_manager_factory,
@@ -308,6 +310,12 @@ impl RegionOpener {
     /// Sets the cache manager for the region.
     pub(crate) fn cache(mut self, cache_manager: Option<CacheManagerRef>) -> Self {
         self.cache_manager = cache_manager;
+        self
+    }
+
+    /// Makes [Self::create_or_open] fail if the region exists.
+    pub(crate) fn create_only(mut self, create_only: bool) -> Self {
+        self.create_only = create_only;
         self
     }
 
@@ -558,6 +566,13 @@ impl RegionOpener {
         else {
             return Ok(None);
         };
+        ensure!(
+            !self.create_only,
+            InvalidRequestSnafu {
+                region_id: self.region_id,
+                reason: "Region already exists",
+            }
+        );
 
         // Backfill `partition_expr` if missing. Use the backfilled metadata in-memory during this open.
         let manifest = manifest_manager.manifest();

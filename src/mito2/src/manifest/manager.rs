@@ -22,14 +22,14 @@ use common_base::readable_size::ReadableSize;
 use common_datasource::compression::CompressionType;
 use common_telemetry::{debug, info, warn};
 use object_store::ObjectStore;
-use snafu::ensure;
+use snafu::{ResultExt, ensure};
 use store_api::metadata::RegionMetadataRef;
 use store_api::{MAX_VERSION, MIN_VERSION, ManifestVersion};
 
 use crate::cache::manifest_cache::ManifestCache;
 use crate::config::MitoConfig;
 use crate::error::{
-    EndStagingPendingSnafu, InstallManifestToSnafu, ManifestCheckpointAdvancedSnafu,
+    EndStagingPendingSnafu, InstallManifestToSnafu, JoinSnafu, ManifestCheckpointAdvancedSnafu,
     NoCheckpointSnafu, NoManifestsSnafu, RegionStoppedSnafu, Result,
 };
 use crate::manifest::action::{
@@ -37,6 +37,7 @@ use crate::manifest::action::{
     RegionMetaAction, RegionMetaActionList, RemovedFile,
 };
 use crate::manifest::checkpointer::Checkpointer;
+use crate::manifest::codec::MIN_PARALLEL_FILES;
 use crate::manifest::storage::{ManifestObjectStore, manifest_compress_type, manifest_dir};
 use crate::metrics::MANIFEST_OP_ELAPSED;
 use crate::region::ManifestStats;
@@ -916,8 +917,8 @@ impl RegionManifestManager {
             return Ok(self.last_version());
         }
 
-        let bytes = Bytes::from(action_list.encode()?);
-        self.commit(action_list.actions, bytes, allow_checkpoint, must_verify)
+        let (actions, bytes) = encode_actions(action_list).await?;
+        self.commit(actions, bytes, allow_checkpoint, must_verify)
             .await
     }
 
@@ -996,12 +997,12 @@ impl RegionManifestManager {
             }
         );
 
-        let bytes = match &self.staged.attempted_bytes {
-            Some(bytes) => bytes.clone(),
-            None => Bytes::from(self.staged.actions.encode()?),
-        };
         // A copy builds the new manifest; the staged list itself goes back for the region version.
-        let actions = self.staged.actions.actions.clone();
+        let staged = self.staged.actions.clone();
+        let (actions, bytes) = match &self.staged.attempted_bytes {
+            Some(bytes) => (staged.actions, bytes.clone()),
+            None => encode_actions(staged).await?,
+        };
         let result = self.commit(actions, bytes.clone(), true, must_verify).await;
         if let Err(e) = &result
             && e.may_have_persisted_manifest_update()
@@ -1228,6 +1229,28 @@ impl RegionManifestManager {
     }
 }
 
+/// Encodes the actions of a commit. An edit that imports many files is encoded off the async
+/// runtime, like a checkpoint.
+async fn encode_actions(
+    action_list: RegionMetaActionList,
+) -> Result<(Vec<RegionMetaAction>, Bytes)> {
+    let num_files = |action: &RegionMetaAction| match action {
+        RegionMetaAction::Edit(edit) => edit.files_to_add.len() + edit.series_indexes_to_add.len(),
+        _ => 0,
+    };
+    let num_files: usize = action_list.actions.iter().map(num_files).sum();
+    let encode = move || {
+        let bytes = Bytes::from(action_list.encode()?);
+        Ok((action_list.actions, bytes))
+    };
+    if num_files < MIN_PARALLEL_FILES {
+        return encode();
+    }
+    common_runtime::spawn_blocking_global(encode)
+        .await
+        .context(JoinSnafu)?
+}
+
 #[cfg(test)]
 impl RegionManifestManager {
     fn validate_manifest(&self, expect: &RegionMetadataRef, last_version: ManifestVersion) {
@@ -1246,10 +1269,12 @@ mod test {
     use datatypes::prelude::ConcreteDataType;
     use datatypes::schema::ColumnSchema;
     use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder};
+    use store_api::storage::FileId;
 
     use super::*;
     use crate::manifest::action::{RegionChange, RegionEdit};
     use crate::manifest::tests::utils::{basic_region_metadata, manifest_recovery_usage};
+    use crate::sst::file::FileMeta;
     use crate::test_util::TestEnv;
 
     #[tokio::test]
@@ -1448,6 +1473,37 @@ mod test {
             .unwrap();
 
         manager.validate_manifest(&metadata, 0);
+    }
+
+    #[tokio::test]
+    async fn edit_with_many_files_roundtrip() {
+        let env = TestEnv::new().await;
+        let metadata = Arc::new(basic_region_metadata());
+        let mut manager = env
+            .create_manifest_manager(CompressionType::Uncompressed, 10, Some(metadata))
+            .await
+            .unwrap()
+            .unwrap();
+        let new_file = || FileMeta {
+            file_id: FileId::random(),
+            ..Default::default()
+        };
+        let edit = RegionEdit {
+            files_to_add: (0..MIN_PARALLEL_FILES).map(|_| new_file().into()).collect(),
+            ..Default::default()
+        };
+        let actions = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit));
+        manager.update(actions, false).await.unwrap();
+        let expected = manager.manifest();
+        assert_eq!(MIN_PARALLEL_FILES, expected.files.len());
+        manager.stop().await;
+
+        let manager = env
+            .create_manifest_manager(CompressionType::Uncompressed, 10, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(expected, manager.manifest());
     }
 
     #[tokio::test]

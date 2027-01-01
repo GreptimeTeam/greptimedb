@@ -120,8 +120,22 @@ pub enum Error {
         source: Box<log_store::error::Error>,
     },
 
+    #[snafu(display("Invalid warmup request: {}", reason))]
+    InvalidWarmupRequest {
+        reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Invalid query context: {}", reason))]
     InvalidQueryContext {
+        reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Invalid cache request: {}", reason))]
+    InvalidCacheRequest {
         reason: String,
         #[snafu(implicit)]
         location: Location,
@@ -461,9 +475,11 @@ impl ErrorExt for Error {
 
             DecodeLogicalPlan { source, .. } => source.status_code(),
 
-            InvalidQueryContext { .. }
+            InvalidWarmupRequest { .. }
+            | InvalidQueryContext { .. }
             | MissingNodeId { .. }
             | MissingRequiredField { .. }
+            | InvalidCacheRequest { .. }
             | RegionEngineNotFound { .. }
             | GcConfigMismatch { .. }
             | ParseAddr { .. }

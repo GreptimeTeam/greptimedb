@@ -473,6 +473,265 @@ fn valid_parquet_bytes() -> Vec<u8> {
     bytes
 }
 
+async fn create_warmup_engine(
+    env: &mut TestEnv,
+    cache_dir: &std::path::Path,
+    files: &[(u32, u64)],
+    capacity: u64,
+    bandwidth: ReadableSize,
+) -> MitoEngine {
+    let engine = env
+        .create_engine(MitoConfig {
+            ingested_file_preload_concurrency: 0,
+            ingested_file_preload_max_bandwidth: bandwidth,
+            schedule_compaction_after_edit: false,
+            ..MitoConfig::default().enable_write_cache(
+                cache_dir.to_string_lossy().into_owned(),
+                ReadableSize(capacity),
+                None,
+            )
+        })
+        .await;
+    for &(n, size) in files {
+        let region_id = RegionId::new(11, n);
+        engine
+            .handle_request(
+                region_id,
+                RegionRequest::Create(CreateRequestBuilder::new().build()),
+            )
+            .await
+            .unwrap();
+        let region = engine.get_region(region_id).unwrap();
+        let time = Timestamp::new_millisecond(i64::from(n));
+        let meta = FileMeta {
+            region_id,
+            file_id: FileId::from_bytes([n as u8; 16]),
+            time_range: (time, time),
+            file_size: size,
+            index_version: 3,
+            index_file_size: 3,
+            indexes: vec![ColumnIndexMetadata {
+                column_id: 0,
+                created_indexes: smallvec::smallvec![IndexType::HllIndex],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let layer = &region.access_layer;
+        let data_path =
+            location::sst_file_path(region.table_dir(), meta.file_id(), layer.path_type());
+        let index_path =
+            location::index_file_path(region.table_dir(), meta.index_id(), layer.path_type());
+        layer
+            .object_store()
+            .write(&data_path, vec![0; size as usize])
+            .await
+            .unwrap();
+        layer
+            .object_store()
+            .write(&index_path, vec![0; 3])
+            .await
+            .unwrap();
+        engine
+            .edit_region(
+                region_id,
+                RegionEdit {
+                    files_to_add: vec![meta.into()],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+    engine
+}
+
+#[tokio::test]
+async fn test_warmup_respects_bandwidth_without_edit_workers() {
+    let mut env = TestEnv::new().await;
+    let cache_dir = create_temp_dir("");
+    // The first MiB can use the initial burst. The remainder must wait for a refill.
+    let size = ReadableSize::mb(1).as_bytes() * 5 / 4;
+    let engine = create_warmup_engine(
+        &mut env,
+        cache_dir.path(),
+        &[(1, size)],
+        size * 2,
+        ReadableSize::mb(1),
+    )
+    .await;
+    let region = engine.get_region(RegionId::new(11, 1)).unwrap();
+    let manager = engine.cache_manager();
+    let write = manager.write_cache().unwrap();
+    assert!(write.edit_preload_scheduler().is_none());
+    let start = tokio::time::Instant::now();
+    write
+        .build_warmup_job(vec![Arc::downgrade(&region)], None)
+        .await;
+    assert_eq!(write.file_cache().stats().0.used, size);
+    assert!(start.elapsed() >= Duration::from_millis(250));
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_stop_cancels_manual_warmup_without_edit_preload() {
+    use object_store::layers::mock;
+
+    use crate::cache::preload::WARMUP_CONCURRENCY;
+
+    struct GatedReader {
+        inner: mock::Reader,
+        started: mpsc::UnboundedSender<oneshot::Sender<()>>,
+    }
+
+    impl GatedReader {
+        async fn wait(&self) {
+            let (tx, rx) = oneshot::channel();
+            self.started.send(tx).unwrap();
+            rx.await.unwrap();
+        }
+    }
+
+    impl mock::Read for GatedReader {
+        async fn open(
+            &self,
+            range: mock::BytesRange,
+        ) -> mock::Result<(mock::RpRead, Box<dyn mock::ReadStreamDyn>)> {
+            self.wait().await;
+            self.inner.open_dyn(range).await
+        }
+
+        async fn read(
+            &self,
+            range: mock::BytesRange,
+        ) -> mock::Result<(mock::RpRead, mock::Buffer)> {
+            self.wait().await;
+            self.inner.read_dyn(range).await
+        }
+    }
+
+    let (started, mut reads) = mpsc::unbounded_channel();
+    let layer = MockLayerBuilder::default()
+        .reader_factory(Arc::new(move |path, _, inner| {
+            if path.ends_with(".parquet") || path.ends_with(".puffin") {
+                Box::new(GatedReader {
+                    inner,
+                    started: started.clone(),
+                }) as mock::Reader
+            } else {
+                inner
+            }
+        }))
+        .build()
+        .unwrap();
+    let mut env = TestEnv::new().await.with_mock_layer(layer);
+    let cache_dir = create_temp_dir("");
+    // Each region contributes one data file and one index to the same window.
+    let files: Vec<_> = (1..=5).map(|n| (n, 4)).collect();
+    let engine =
+        create_warmup_engine(&mut env, cache_dir.path(), &files, 40, ReadableSize(0)).await;
+    let ids: Vec<_> = files.iter().map(|&(n, _)| RegionId::new(11, n)).collect();
+    let manager = engine.cache_manager();
+    let write = manager.write_cache().unwrap();
+    assert!(write.edit_preload_scheduler().is_none());
+    assert_eq!(engine.warmup_table(&ids, None).await, ids.len());
+    let mut blocked = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for _ in 0..WARMUP_CONCURRENCY {
+            blocked.push(reads.recv().await.unwrap());
+        }
+        assert!(reads.is_empty());
+        // A single completion must start the next read without waiting for the batch.
+        blocked.pop().unwrap().send(()).unwrap();
+        blocked.push(reads.recv().await.unwrap());
+        assert!(reads.is_empty());
+    })
+    .await
+    .unwrap();
+    assert_eq!(engine.warmup_table(&ids, None).await, ids.len());
+    // Shutdown must cancel all blocked reads and drop the queued request.
+    tokio::time::timeout(Duration::from_secs(5), write.stop_preloads())
+        .await
+        .unwrap();
+    assert_eq!(engine.warmup_table(&ids, None).await, 0);
+    let (data, index) = write.file_cache().stats();
+    assert_eq!(data.entries + index.entries, 1);
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_cache_inspect_warmup_newest_first() {
+    use common_time::range::TimestampRange;
+    use futures::StreamExt;
+
+    let mut env = TestEnv::new().await;
+    let cache_dir = create_temp_dir("");
+    // Two 10-byte budgets. Once the 5-byte file fails to fit after the newest
+    // 6 bytes, the older 4-byte file must not be read. Its index still fits.
+    let files = [(1, 4), (2, 5), (3, 6), (4, 10)];
+    let engine =
+        create_warmup_engine(&mut env, cache_dir.path(), &files, 20, ReadableSize(0)).await;
+    let regions: Vec<_> = files
+        .iter()
+        .map(|&(n, _)| Arc::downgrade(&engine.get_region(RegionId::new(11, n)).unwrap()))
+        .collect();
+    let manager = engine.cache_manager();
+    let write = manager.write_cache().unwrap();
+    let observe = || async {
+        let mut rows = engine
+            .scan_ssts_cache(&[], 2, true, true)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .flatten()
+            .map(|e| {
+                (
+                    e.region_id.region_number(),
+                    e.cached_size,
+                    e.cached_index_size,
+                )
+            })
+            .collect::<Vec<_>>();
+        rows.sort();
+        rows
+    };
+    let range = TimestampRange::new(Timestamp::new_millisecond(1), Timestamp::new_millisecond(4));
+    write.build_warmup_job(regions.clone(), range).await;
+    assert_eq!(
+        observe().await,
+        vec![(1, 0, 3), (2, 0, 3), (3, 6, 3), (4, 0, 0)]
+    );
+    let data = engine
+        .inspect_caches(&[])
+        .into_iter()
+        .find(|e| e.cache_name == "write_cache_data")
+        .unwrap();
+    assert_eq!((data.capacity, data.used, data.entries), (10, 6, 1));
+    // A repeated request keeps the resident files and uses only the free capacity.
+    write.build_warmup_job(regions.clone(), None).await;
+    assert_eq!(
+        observe().await,
+        vec![(1, 0, 3), (2, 0, 3), (3, 6, 3), (4, 0, 0)]
+    );
+    let disk = write.file_cache();
+    let key =
+        |n: u8, ty| IndexKey::new(RegionId::new(11, n.into()), FileId::from_bytes([n; 16]), ty);
+    disk.remove(key(3, FileType::Parquet)).await;
+    assert_eq!(
+        observe().await,
+        vec![(1, 0, 3), (2, 0, 3), (3, 0, 3), (4, 0, 0)]
+    );
+    for n in 1..=3 {
+        disk.remove(key(n, FileType::Puffin(3))).await;
+    }
+    write.build_warmup_job(regions, None).await;
+    assert_eq!(
+        observe().await,
+        vec![(1, 0, 0), (2, 0, 3), (3, 0, 3), (4, 10, 3)]
+    );
+    engine.stop().await.unwrap();
+}
+
 #[tokio::test]
 async fn test_edit_region_preloads_ingested_file_only_when_enabled() {
     for concurrency in [1, 0] {
@@ -816,6 +1075,24 @@ async fn narthex_import_preloads_all_parts_from_the_physical_owner() {
         id
     );
     let disk = engine.cache_manager().write_cache().unwrap().file_cache();
+    // Residency follows the original owner and counts only present parts.
+    use futures::StreamExt;
+    disk.remove(inventory[0].0).await;
+    let rows = engine
+        .scan_ssts_cache(&[], 1, true, true)
+        .next()
+        .await
+        .unwrap();
+    assert_eq!(
+        (rows[0].region_id, rows[0].file_size, rows[0].cached_size),
+        (target, 10, 6)
+    );
+    engine
+        .cache_manager()
+        .write_cache()
+        .unwrap()
+        .build_warmup_job(vec![Arc::downgrade(&region)], None)
+        .await;
     for (key, _, size) in inventory {
         let range = 0..size;
         let bytes = disk
@@ -1328,6 +1605,7 @@ async fn test_region_edit_clears_preserve_row_sequence() {
     let mut edit = test_region_edit(region.region_id, file_id);
     // The caller claims the file preserves per-row sequences...
     edit.files_to_add[0].make_mut().preserve_row_sequence = true;
+    edit.files_to_add[0].make_mut().inherits_source_sequence = true;
 
     engine.edit_region(region.region_id, edit).await.unwrap();
 
@@ -1342,6 +1620,7 @@ async fn test_region_edit_clears_preserve_row_sequence() {
         .unwrap()
         .1;
     assert!(!file.meta_ref().preserve_row_sequence);
+    assert!(!file.meta_ref().inherits_source_sequence);
     assert_eq!(Some(1), file.meta_ref().sequence.map(|s| s.get()));
 }
 
@@ -3573,6 +3852,7 @@ async fn test_narthex_queued_pairs_one_commit_distinct_sequences(#[case] invalid
         let mut f: FileMeta = serde_json::from_value(edit[key][0].clone()).unwrap();
         f.region_id = id;
         f.sequence = None;
+        f.inherits_source_sequence = true;
         f.file_id = FileId::random();
         f
     };
@@ -3642,6 +3922,13 @@ async fn test_narthex_queued_pairs_one_commit_distinct_sequences(#[case] invalid
     let reopened = engine.get_region(id).unwrap();
     let replayed = reopened.region_ctx.manifest().await;
     assert_eq!(replayed.series_indexes.len(), 4);
+    assert!(
+        replayed
+            .files
+            .values()
+            .chain(replayed.series_indexes.values())
+            .all(|file| !file.inherits_source_sequence)
+    );
     for (i, (sample, index)) in [a, b, c, d].iter().enumerate() {
         assert!(replayed.series_indexes.contains_key(&index.file_id));
         assert_eq!(

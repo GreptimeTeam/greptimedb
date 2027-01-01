@@ -20,7 +20,7 @@ use std::time::Duration;
 use client::client_manager::NodeClients;
 use client::inserter::InsertOptions;
 use common_base::Plugins;
-use common_catalog::consts::{MIN_USER_FLOW_ID, MIN_USER_TABLE_ID};
+use common_catalog::consts::MIN_USER_FLOW_ID;
 use common_event_recorder::{DEFAULT_COMPACTION_TIME_WINDOW, EventRecorderImpl, EventRecorderRef};
 use common_meta::affinity::{AffinityFallback, AffinityRef, NoopAffinity};
 use common_meta::cache_invalidator::CacheInvalidatorRef;
@@ -77,7 +77,7 @@ use crate::handler::{HeartbeatHandlerGroupBuilder, HeartbeatMailbox, Pushers};
 use crate::metasrv::{
     ElectionRef, FLOW_ID_SEQ, METASRV_DATA_DIR, Metasrv, MetasrvInfo, MetasrvOptions,
     RegionStatAwareSelectorRef, SelectTarget, SelectorContext, SelectorFactoryRef, SelectorRef,
-    TABLE_ID_SEQ,
+    table_id_sequence,
 };
 use crate::node_scheduling::NodeSchedulingManager;
 use crate::peer::MetasrvPeerAllocator;
@@ -356,12 +356,7 @@ impl MetasrvBuilder {
         let wal_provider = Arc::new(wal_provider);
         let is_remote_wal = wal_provider.is_remote_wal();
         let table_metadata_allocator = table_metadata_allocator.unwrap_or_else(|| {
-            let sequence = Arc::new(
-                SequenceBuilder::new(TABLE_ID_SEQ, kv_backend.clone())
-                    .initial(MIN_USER_TABLE_ID as u64)
-                    .step(10)
-                    .build(),
-            );
+            let sequence = Arc::new(table_id_sequence(kv_backend.clone()));
             let peer_allocator = Arc::new(
                 MetasrvPeerAllocator::new(selector_ctx.clone(), selector.clone())
                     .with_max_items(MAX_REGION_SEQ),

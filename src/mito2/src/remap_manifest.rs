@@ -15,9 +15,11 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use common_meta::instruction::{SPLIT_BASE_PREFIX, SPLIT_DELTA_PREFIX};
 use partition::expr::PartitionExpr;
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::metadata::RegionMetadataRef;
+use store_api::region_engine::SplitPhase;
 use store_api::storage::{FileId, RegionId};
 
 use crate::error;
@@ -63,6 +65,15 @@ pub(crate) fn ensure_split_source(source: &RegionManifest) -> Result<()> {
         }
     );
     Ok(())
+}
+
+/// Returns the start of the names of the manifests that `source` exports in `phase`.
+pub(crate) fn split_manifest_prefix(phase: SplitPhase, source: RegionId) -> String {
+    let prefix = match phase {
+        SplitPhase::Base => SPLIT_BASE_PREFIX,
+        SplitPhase::Delta => SPLIT_DELTA_PREFIX,
+    };
+    format!("{prefix}{}-", source.as_u64())
 }
 
 /// Returns the files that the source of a split added after `base`, with its sequences.

@@ -1041,6 +1041,34 @@ impl RegionServer {
         Ok(result)
     }
 
+    async fn handle_warmup_table(
+        &self,
+        request: api::v1::region::WarmupTableRequest,
+    ) -> Result<RegionResponse> {
+        let engine = self.mito_engine().context(UnexpectedSnafu {
+            violated: "mito engine not available",
+        })?;
+        let range = request
+            .time_range
+            .map(|range| {
+                common_time::range::TimestampRange::with_unit(
+                    range.start,
+                    range.end,
+                    common_time::timestamp::TimeUnit::Nanosecond,
+                )
+                .context(error::InvalidWarmupRequestSnafu {
+                    reason: "Invalid warmup time range",
+                })
+            })
+            .transpose()?;
+        let ids: Vec<_> = request
+            .region_ids
+            .into_iter()
+            .map(RegionId::from_u64)
+            .collect();
+        Ok(RegionResponse::new(engine.warmup_table(&ids, range).await))
+    }
+
     async fn handle_sync_region_request(&self, request: &SyncRequest) -> Result<RegionResponse> {
         let region_id = RegionId::from_u64(request.region_id);
         let manifest_info = request
@@ -1071,6 +1099,23 @@ impl RegionServer {
         .trace(span)
         .await
         .map(|_| RegionResponse::new(AffectedRows::default()))
+    }
+
+    async fn handle_clear_cache(
+        &self,
+        request: api::v1::region::ClearCacheRequest,
+    ) -> Result<RegionResponse> {
+        let engine = self.mito_engine().context(UnexpectedSnafu {
+            violated: "mito engine not available",
+        })?;
+        let target = request.cache_name.parse().map_err(|_| {
+            error::InvalidCacheRequestSnafu {
+                reason: format!("Unknown cache: {}", request.cache_name),
+            }
+            .build()
+        })?;
+        engine.cache_manager().clear_cache(target).await;
+        Ok(RegionResponse::new(1))
     }
 
     /// Handles the ListMetadata request and retrieves metadata for specified regions.
@@ -1308,10 +1353,12 @@ impl RegionServer {
         let failed_requests_cnt = crate::metrics::REGION_SERVER_REQUEST_FAILURE_COUNT
             .with_label_values(&[request.as_ref()]);
         let response = match request {
+            region_request::Body::WarmupTable(request) => self.handle_warmup_table(request).await,
             region_request::Body::SketchQuery(request) => self.handle_sketch_request(request).await,
             region_request::Body::Creates(_)
             | region_request::Body::Drops(_)
             | region_request::Body::Alters(_) => self.handle_batch_ddl_requests(request).await,
+            region_request::Body::ClearCache(request) => self.handle_clear_cache(request).await,
             region_request::Body::Sync(sync_request) => {
                 self.handle_sync_region_request(&sync_request).await
             }

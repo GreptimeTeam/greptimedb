@@ -23,7 +23,7 @@ use crate::ddl::TableMetadata;
 use crate::ddl::allocator::region_routes::RegionRoutesAllocatorRef;
 use crate::ddl::allocator::resource_id::ResourceIdAllocatorRef;
 use crate::ddl::allocator::wal_options::WalOptionsAllocatorRef;
-use crate::error::{Result, UnsupportedSnafu};
+use crate::error::{Result, UnexpectedSnafu, UnsupportedSnafu};
 use crate::key::table_route::PhysicalTableRouteValue;
 use crate::peer::{NoopPeerAllocator, PeerAllocContext, PeerAllocatorRef};
 use crate::rpc::ddl::CreateTableTask;
@@ -90,9 +90,38 @@ impl TableMetadataAllocator {
 
             table_id
         } else {
-            self.table_id_allocator.next().await? as TableId
+            let table_id = self.table_id_allocator.next().await?;
+            Self::to_table_id(table_id)?
         };
         Ok(table_id)
+    }
+
+    /// Allocates exactly `count` table IDs in ascending order.
+    ///
+    /// Returns an `Unexpected` error if the allocator returns a different count or an ID
+    /// that exceeds the `u32` range of [`TableId`].
+    pub(crate) async fn allocate_table_ids(&self, count: usize) -> Result<Vec<TableId>> {
+        let ids = self.table_id_allocator.next_batch(count).await?;
+        ensure!(
+            ids.len() == count,
+            UnexpectedSnafu {
+                err_msg: format!(
+                    "Expected {count} table IDs from allocator, got {}",
+                    ids.len()
+                )
+            }
+        );
+        ids.into_iter().map(Self::to_table_id).collect()
+    }
+
+    /// Converts an allocated ID to a table ID, rejecting values outside the `u32` domain.
+    fn to_table_id(id: u64) -> Result<TableId> {
+        u32::try_from(id).map_err(|_| {
+            UnexpectedSnafu {
+                err_msg: format!("Allocated table ID {id} exceeds u32::MAX"),
+            }
+            .build()
+        })
     }
 
     async fn create_wal_options(
@@ -195,12 +224,17 @@ impl TableMetadataAllocator {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+    use std::ops::Range;
+
     use common_wal::options::WalOptions;
     use store_api::metric_engine_consts::PHYSICAL_TABLE_METADATA_KEY;
 
     use super::*;
+    use crate::ddl::allocator::resource_id::ResourceIdAllocator;
     use crate::ddl::test_util::create_table::test_create_table_task;
     use crate::ddl::test_util::test_create_physical_table_task;
+    use crate::error::Error;
     use crate::kv_backend::memory::MemoryKvBackend;
     use crate::sequence::SequenceBuilder;
     use crate::wal_provider::WalProvider;
@@ -216,6 +250,69 @@ mod tests {
             options.extra_options.remove(PHYSICAL_TABLE_METADATA_KEY);
         }
         task
+    }
+
+    #[tokio::test]
+    async fn test_allocate_table_ids_checks_u32_max_boundary() {
+        let allocator = TableMetadataAllocator::new(
+            Arc::new(
+                SequenceBuilder::new("table_ids", Arc::new(MemoryKvBackend::new()))
+                    .initial(u64::from(u32::MAX))
+                    .step(10)
+                    .build(),
+            ),
+            Arc::new(WalProvider::RaftEngine),
+        );
+        assert_eq!(
+            vec![u32::MAX],
+            allocator.allocate_table_ids(1).await.unwrap()
+        );
+        assert_matches!(
+            allocator.allocate_table_ids(1).await.unwrap_err(),
+            Error::Unexpected { .. }
+        );
+        assert_matches!(
+            allocator.allocate_table_id(&None).await.unwrap_err(),
+            Error::Unexpected { .. }
+        );
+    }
+
+    struct ShortBatchAllocator;
+
+    #[async_trait::async_trait]
+    impl ResourceIdAllocator for ShortBatchAllocator {
+        async fn next(&self) -> Result<u64> {
+            unreachable!("next_batch is overridden")
+        }
+
+        async fn next_batch(&self, count: usize) -> Result<Vec<u64>> {
+            Ok((0..count.saturating_sub(1) as u64).collect())
+        }
+
+        async fn peek(&self) -> Result<u64> {
+            unreachable!("peek is not used")
+        }
+
+        async fn jump_to(&self, _next: u64) -> Result<()> {
+            unreachable!("jump_to is not used")
+        }
+
+        async fn min_max(&self) -> Range<u64> {
+            0..u64::MAX
+        }
+    }
+
+    #[tokio::test]
+    async fn test_allocate_table_ids_rejects_short_batch() {
+        let allocator = TableMetadataAllocator::new(
+            Arc::new(ShortBatchAllocator),
+            Arc::new(WalProvider::RaftEngine),
+        );
+        assert!(allocator.allocate_table_ids(0).await.unwrap().is_empty());
+        assert_matches!(
+            allocator.allocate_table_ids(2).await.unwrap_err(),
+            Error::Unexpected { .. }
+        );
     }
 
     /// The metadata region of a metric physical table needs a WAL even if the rows skip it.

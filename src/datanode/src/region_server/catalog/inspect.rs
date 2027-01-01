@@ -27,6 +27,10 @@ use datafusion_common::DataFusionError;
 use datafusion_expr::{Expr, TableProviderFilterPushDown, TableType};
 use futures::StreamExt;
 use mito2::engine::MitoEngine;
+use store_api::cache_inspect::{
+    CACHED_INDEX_SIZE, CACHED_SIZE, CacheBatchBuilder, CacheEntry, SstCacheBatchBuilder,
+    SstCacheEntry,
+};
 use store_api::compaction_progress::{CompactionProgressBatchBuilder, CompactionProgressEntry};
 use store_api::compaction_task::{CompactionTaskBatchBuilder, CompactionTaskEntry};
 use store_api::sst_entry::{ManifestSstBatchBuilder, ManifestSstEntry};
@@ -115,6 +119,86 @@ impl TableProvider for InspectTable {
             false,
             limit,
         )?))
+    }
+}
+
+/// Local cache budget snapshots.
+pub(crate) struct CacheSource {
+    engine: MitoEngine,
+}
+
+impl CacheSource {
+    /// Creates a source backed by the engine's local cache.
+    pub(crate) fn new(engine: MitoEngine) -> Self {
+        Self { engine }
+    }
+}
+
+impl std::fmt::Debug for CacheSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CacheSource").finish_non_exhaustive()
+    }
+}
+
+impl InspectSource for CacheSource {
+    fn schema(&self) -> SchemaRef {
+        CacheEntry::schema().arrow_schema().clone()
+    }
+
+    fn scan(&self, request: &InspectScan, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
+        let builder = CacheBatchBuilder::new(request.schema.clone());
+        let entries = self.engine.inspect_caches(&request.filters);
+        let size = request.batch_size;
+        let stream = async_stream::try_stream! {
+            for chunk in entries.chunks(size) {
+                yield builder.build(chunk)?;
+            }
+        };
+        Box::pin(RecordBatchStreamAdapter::new(
+            request.schema.clone(),
+            stream,
+        ))
+    }
+}
+
+/// Visible SST residency, including partially cached multi-part files.
+pub(crate) struct SstCacheSource {
+    engine: MitoEngine,
+}
+
+impl SstCacheSource {
+    /// Creates a source backed by the engine's local cache.
+    pub(crate) fn new(engine: MitoEngine) -> Self {
+        Self { engine }
+    }
+}
+
+impl std::fmt::Debug for SstCacheSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SstCacheSource").finish_non_exhaustive()
+    }
+}
+
+impl InspectSource for SstCacheSource {
+    fn schema(&self) -> SchemaRef {
+        SstCacheEntry::schema().arrow_schema().clone()
+    }
+
+    fn scan(&self, request: &InspectScan, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
+        let builder = SstCacheBatchBuilder::new(request.schema.clone());
+        let stream = self
+            .engine
+            .scan_ssts_cache(
+                &request.filters,
+                request.batch_size,
+                request.schema.index_of(CACHED_SIZE).is_ok(),
+                request.schema.index_of(CACHED_INDEX_SIZE).is_ok(),
+            )
+            .map(move |entries| builder.build(&entries).map_err(DataFusionError::from));
+        Box::pin(RecordBatchStreamAdapter::new(
+            request.schema.clone(),
+            stream,
+        ))
     }
 }
 
