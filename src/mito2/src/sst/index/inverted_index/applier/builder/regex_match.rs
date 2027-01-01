@@ -31,9 +31,9 @@ impl InvertedIndexApplierBuilder<'_> {
         self.add_regex(column, pattern.to_owned())
     }
 
-    /// Collects `column LIKE pattern` as a regex over the whole value. Negated,
-    /// case-insensitive and escaped patterns are left out: the index only
-    /// prunes, and these don't translate exactly.
+    /// Collects `column LIKE pattern` by its literal prefix (see
+    /// [`like_regex`]). Negated, case-insensitive and escaped patterns are left
+    /// out: the index only prunes, and these don't translate exactly.
     pub(crate) fn collect_like(&mut self, like: &Like) -> Result<()> {
         if like.negated || like.case_insensitive || like.escape_char.is_some() {
             return Ok(());
@@ -79,24 +79,22 @@ impl InvertedIndexApplierBuilder<'_> {
     }
 }
 
-/// Returns a regex that matches the values the LIKE `pattern` matches, or
-/// `None` if the pattern has a backslash, which LIKE treats as an escape even
-/// without an escape character.
+/// Returns a regex for the values that start with the literal prefix of the
+/// LIKE `pattern`, and equal it if the pattern has no wildcard. Returns `None`
+/// if there is no such prefix, or the pattern has a backslash, which LIKE
+/// treats as an escape even without an escape character.
+///
+/// Only the prefix is kept: the index compiles a regex into a DFA without a
+/// size limit, and wildcards in the middle can make that exponential.
 fn like_regex(pattern: &str) -> Option<String> {
     if pattern.contains('\\') {
         return None;
     }
-    let mut regex = String::from("(?s)^");
-    let mut buf = [0u8; 4];
-    for c in pattern.chars() {
-        match c {
-            '%' => regex.push_str(".*"),
-            '_' => regex.push('.'),
-            c => regex.push_str(&regex::escape(c.encode_utf8(&mut buf))),
-        }
+    match pattern.find(['%', '_']) {
+        None => Some(format!("^{}$", regex::escape(pattern))),
+        Some(0) => None,
+        Some(end) => Some(format!("^{}", regex::escape(&pattern[..end]))),
     }
-    regex.push('$');
-    Some(regex)
 }
 
 #[cfg(test)]
@@ -228,30 +226,36 @@ mod tests {
     fn test_like_and_starts_with_collect_anchored_regexes() {
         let (_d, factory) = PuffinManagerFactory::new_for_test_block("test_like_regex_");
         let metadata = test_region_metadata();
+        // Column `c` (id 3) is a string without the index.
         let mut builder = InvertedIndexApplierBuilder::new(
             "test".to_string(),
             PathType::Bare,
             test_object_store(),
             &metadata,
-            HashSet::from_iter([1, 2, 3]),
+            HashSet::from_iter([1, 2]),
             factory,
         );
-        builder
-            .collect_like(&like(tag_column(), "a.b_%", false, false))
-            .unwrap();
+        for pattern in ["a.b_%", "host-1", "a%b_c"] {
+            builder
+                .collect_like(&like(tag_column(), pattern, false, false))
+                .unwrap();
+        }
         builder
             .collect_starts_with(&[tag_column(), string_lit("host-1*")])
             .unwrap();
-        // Left out: negated, case-insensitive, with a backslash, and on a
-        // column without the index.
+        // Left out: negated, case-insensitive, with a backslash, without a
+        // literal prefix, and on a column without the index.
         for like in [
             like(tag_column(), "a%", true, false),
             like(tag_column(), "a%", false, true),
             like(tag_column(), "a\\%%", false, false),
-            like(nonexistent_column(), "a%", false, false),
+            like(tag_column(), "%a", false, false),
+            like(tag_column(), "_a", false, false),
+            like(field_column(), "a%", false, false),
         ] {
-            let _ = builder.collect_like(&like);
+            builder.collect_like(&like).unwrap();
         }
+        assert_eq!(builder.output.len(), 1);
         let patterns: Vec<_> = builder.output[&index::target::IndexTarget::ColumnId(1)]
             .iter()
             .map(|predicate| match predicate {
@@ -259,33 +263,34 @@ mod tests {
                 other => panic!("{other:?}"),
             })
             .collect();
-        assert_eq!(patterns, [r"(?s)^a\.b..*$", r"^host\-1\*"]);
+        assert_eq!(patterns, [r"^a\.b", r"^host\-1$", r"^a", r"^host\-1\*"]);
     }
 
     /// The index searches its keys for the regex unanchored, like
-    /// `Regex::is_match`; the translation must select exactly the values
-    /// LIKE matches.
+    /// `Regex::is_match`. The regex must keep every value LIKE matches, and
+    /// select exactly those of a pattern without wildcards.
     #[test]
-    fn test_like_regex_selects_the_values_like_matches() {
+    fn test_like_regex_keeps_the_values_like_matches() {
         use datatypes::arrow::array::{Scalar, StringArray};
         use datatypes::arrow::compute::kernels::comparison::like;
 
         let values = StringArray::from(vec![
             "", "a", "ab", "abc", "a.c", "axc", "a\nc", "Abc", "ba", "a%c", "a_c", "中文b", "中",
-            "aé",
+            "aé", "(a)x", "[a]", "a+b",
         ]);
         for pattern in [
-            "%", "", "a", "a%", "%a", "%b%", "a_c", "a.c", "a%c", "_", "__", "中%", "%é", "a_",
-            "(a)%", "[a]%", "a+%", "^a%", "%$",
+            "a", "a%", "a_c", "a.c", "a%c", "中%", "a_", "(a)%", "[a]", "a+%", "ab", "",
         ] {
             let regex = regex::Regex::new(&like_regex(pattern).unwrap()).unwrap();
             let expected = like(&values, &Scalar::new(StringArray::from(vec![pattern]))).unwrap();
+            let exact = !pattern.contains(['%', '_']);
             for (i, value) in values.iter().enumerate() {
-                assert_eq!(
-                    regex.is_match(value.unwrap()),
-                    expected.value(i),
-                    "{pattern:?} on {value:?}"
-                );
+                let kept = regex.is_match(value.unwrap());
+                if exact {
+                    assert_eq!(kept, expected.value(i), "{pattern:?} on {value:?}");
+                } else {
+                    assert!(kept || !expected.value(i), "{pattern:?} drops {value:?}");
+                }
             }
         }
     }

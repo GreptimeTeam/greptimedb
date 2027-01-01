@@ -597,7 +597,9 @@ mod tests {
     };
     use index::target::IndexTarget;
     use object_store::ObjectStore;
-    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use parquet::arrow::arrow_reader::{
+        ParquetRecordBatchReaderBuilder, RowSelection, RowSelector,
+    };
     use parquet::arrow::{ArrowWriter, AsyncArrowWriter};
     use parquet::basic::{Compression, Encoding, ZstdLevel};
     use parquet::file::metadata::{FileMetaData, KeyValue, PageIndexPolicy, ParquetMetaDataReader};
@@ -3633,7 +3635,7 @@ mod tests {
 
         for pred in [
             col("tag_0").like(lit("b%")),
-            col("tag_0").like(lit("_x")),
+            col("tag_0").like(lit("bx")),
             datafusion::functions::string::expr_fn::starts_with(col("tag_0"), lit("b")),
         ] {
             let preds = vec![pred];
@@ -3666,9 +3668,12 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(selection.row_group_count(), 1, "{preds:?}");
-            assert_eq!(50, selection.get(0).unwrap().row_count(), "{preds:?}");
-            assert!(
-                metrics.filter_metrics.rows_inverted_filtered > 0,
+            assert_eq!(
+                selection.get(0),
+                Some(&RowSelection::from(vec![
+                    RowSelector::skip(50),
+                    RowSelector::select(50)
+                ])),
                 "{preds:?}"
             );
         }
