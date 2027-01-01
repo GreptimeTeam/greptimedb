@@ -2560,6 +2560,7 @@ dependencies = [
  "auth",
  "axum 0.8.4",
  "bincode 1.3.3",
+ "chrono",
  "common-base",
  "common-catalog",
  "common-error",

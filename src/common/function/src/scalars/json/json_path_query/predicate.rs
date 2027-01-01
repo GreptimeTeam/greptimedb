@@ -17,7 +17,7 @@ use jsonb::{OwnedJsonb, RawJsonb};
 
 use crate::scalars::json::json_path_query::{
     Accessor, Comparison, Edge, EvalResult, Evaluation, Expression, Lineage, Predicate, Scope,
-    Source, item,
+    Source, Temporal, item,
 };
 
 // None is SQL/JSON unknown. Only a top-level predicate materializes it as JSON null.
@@ -55,6 +55,15 @@ impl Evaluation<'_> {
             Predicate::Not(inner) => Ok(self.test(inner, scope)?.map(|value| !value)),
             Predicate::IsUnknown(inner) => Ok(Some(self.test(inner, scope)?.is_none())),
             Predicate::Exists(expr) => self.exists(expr, scope).map(Some),
+            Predicate::Regex(expr, pattern) if self.needs_temporal => {
+                let values = self.typed_operands(expr, scope, true)?;
+                self.any_match(values.iter().map(|item| match item {
+                    Operand::Json(value) => {
+                        Ok(value.as_raw().as_str()?.map(|s| pattern.is_match(&s)))
+                    }
+                    Operand::Temporal(_) => Ok(None),
+                }))
+            }
             Predicate::Regex(expr, pattern) => {
                 let values = self.operands(expr, scope)?;
                 self.any_match(
@@ -62,6 +71,27 @@ impl Evaluation<'_> {
                         .iter()
                         .map(|item| Ok(item.as_raw().as_str()?.map(|s| pattern.is_match(&s)))),
                 )
+            }
+            Predicate::Compare(left, op, right) if self.needs_temporal => {
+                let left = self.typed_operands(left, scope, true)?;
+                let right =
+                    self.typed_operands(right, scope, !matches!(op, Comparison::StartsWith))?;
+                let session = self.session;
+                self.any_match(left.iter().flat_map(|a| {
+                    right.iter().map(move |b| match (a, b) {
+                        (Operand::Json(a), Operand::Json(b)) => {
+                            compare(a.as_raw(), *op, b.as_raw())
+                        }
+                        _ if matches!(op, Comparison::StartsWith) => Ok(None),
+                        (Operand::Temporal(a), Operand::Temporal(b)) => Ok(a
+                            .compare(*b, session)?
+                            .map(|order| compare_order(*op, order))),
+                        (Operand::Json(v), _) | (_, Operand::Json(v)) => Ok(v
+                            .as_raw()
+                            .is_null()?
+                            .then_some(matches!(op, Comparison::Ne))),
+                    })
+                }))
             }
             Predicate::Compare(left, op, right) => {
                 let left = self.operands(left, scope)?;
@@ -97,11 +127,43 @@ impl Evaluation<'_> {
         }
         let mut found = false;
         let stop = !self.strict;
-        self.visit(expr, scope, &mut |_| {
+        self.visit(expr, scope, &mut |_, _| {
             found = true;
             stop
         })?;
         Ok(found)
+    }
+
+    // A temporal scalar has an ISO spelling for JSON output, but is not a
+    // string inside a predicate. Only paths using temporal methods need this.
+    fn typed_operands(
+        &mut self,
+        expr: &Expression,
+        scope: Scope<'_>,
+        unwrap: bool,
+    ) -> EvalResult<Vec<Operand>> {
+        let mut items = Vec::new();
+        self.visit(expr, scope, &mut |value, temporal| {
+            items.push(match temporal {
+                Some(time) => Operand::Temporal(time),
+                None => Operand::Json(value),
+            });
+            false
+        })?;
+        if self.strict || !unwrap {
+            return Ok(items);
+        }
+        let mut result = Vec::with_capacity(items.len());
+        for item in items {
+            if let Operand::Json(value) = &item
+                && let Some(values) = value.as_raw().array_values()?
+            {
+                result.extend(values.into_iter().map(Operand::Json));
+            } else {
+                result.push(item);
+            }
+        }
+        Ok(result)
     }
 
     /// Visit complete results in path order. Returning true from `emit` stops
@@ -110,7 +172,7 @@ impl Evaluation<'_> {
         &mut self,
         expr: &Expression,
         scope: Scope<'_>,
-        emit: &mut impl FnMut(OwnedJsonb) -> bool,
+        emit: &mut impl FnMut(OwnedJsonb, Option<Temporal>) -> bool,
     ) -> EvalResult<()> {
         let Expression::Path(source, steps) = expr else {
             return self.visit_computed(expr, &[], scope, emit);
@@ -128,7 +190,12 @@ impl Evaluation<'_> {
             }
             Source::Computed(inner) => return self.visit_computed(inner, steps, scope, emit),
         };
-        self.visit_path(root, id, steps, scope, emit)?;
+        let temporal = if matches!(source, Source::Current) {
+            scope.current_time
+        } else {
+            None
+        };
+        self.visit_path(root, (id, temporal), steps, scope, emit)?;
         Ok(())
     }
 
@@ -137,7 +204,7 @@ impl Evaluation<'_> {
         base: &Expression,
         steps: &[Accessor],
         scope: Scope<'_>,
-        emit: &mut impl FnMut(OwnedJsonb) -> bool,
+        emit: &mut impl FnMut(OwnedJsonb, Option<Temporal>) -> bool,
     ) -> EvalResult<()> {
         // Finish the operand before applying a unary sign, but emit each
         // signed value through its remaining accessors before signing the next.
@@ -154,9 +221,9 @@ impl Evaluation<'_> {
                 item::sign(&mut item, negative)?;
             }
             let stop = if steps.is_empty() {
-                emit(item)
+                emit(item, None)
             } else {
-                self.visit_path(item, 0, steps, scope, emit)?
+                self.visit_path(item, (0, None), steps, scope, emit)?
             };
             if stop {
                 break;
@@ -168,10 +235,10 @@ impl Evaluation<'_> {
     fn visit_path(
         &mut self,
         root: OwnedJsonb,
-        id: u64,
+        (id, temporal): (u64, Option<Temporal>),
         steps: &[Accessor],
         scope: Scope<'_>,
-        emit: &mut impl FnMut(OwnedJsonb) -> bool,
+        emit: &mut impl FnMut(OwnedJsonb, Option<Temporal>) -> bool,
     ) -> EvalResult<bool> {
         self.charge(1 + root.len() / 64)?;
         root.as_raw().jsonb_item_type()?;
@@ -186,12 +253,14 @@ impl Evaluation<'_> {
         #[derive(Clone, Copy)]
         struct Branch {
             id: u64,
+            temporal: Option<Temporal>,
             descended: bool,
             /// Pending siblings to retain if the level-zero attempt of `.**` fails.
             resume_at: Option<usize>,
         }
         let branch = Branch {
             id,
+            temporal,
             descended: scope.descended,
             resume_at: None,
         };
@@ -200,7 +269,7 @@ impl Evaluation<'_> {
         let mut lineage = Lineage::default();
         while let Some((item, steps, state, mut branch)) = pending.pop() {
             let Some((step, rest)) = steps.split_first() else {
-                if emit(item) {
+                if emit(item, branch.temporal) {
                     return Ok(true);
                 }
                 continue;
@@ -253,6 +322,7 @@ impl Evaluation<'_> {
                 && step.includes_self()
                 && (item.as_raw().is_array()? || item.as_raw().is_object()?);
             lineage.parent = branch.id;
+            lineage.temporal = branch.temporal;
             lineage.children.clear();
             let result = if let Accessor::Array(Some(indices)) = step
                 && indices.len() > 1
@@ -289,6 +359,7 @@ impl Evaluation<'_> {
                 return Err(error);
             }
             branch.descended |= matches!(step, Accessor::Descendants(_));
+            branch.temporal = lineage.temporal;
             debug_assert!(lineage.children.is_empty() || lineage.children.len() == next.len());
             for (i, value) in next.drain(..).enumerate().rev() {
                 branch.id = lineage.children.get(i).copied().unwrap_or(lineage.parent);
@@ -339,6 +410,11 @@ impl Evaluation<'_> {
     }
 }
 
+enum Operand {
+    Json(OwnedJsonb),
+    Temporal(Temporal),
+}
+
 fn compare(left: RawJsonb<'_>, op: Comparison, right: RawJsonb<'_>) -> EvalResult<Truth> {
     if matches!(op, Comparison::StartsWith) {
         return Ok(match (left.as_str()?, right.as_str()?) {
@@ -359,13 +435,17 @@ fn compare(left: RawJsonb<'_>, op: Comparison, right: RawJsonb<'_>) -> EvalResul
         }
         _ => return Ok(None),
     };
-    Ok(Some(match op {
+    Ok(Some(compare_order(op, order)))
+}
+
+fn compare_order(op: Comparison, order: std::cmp::Ordering) -> bool {
+    match op {
         Comparison::Eq => order.is_eq(),
         Comparison::Ne => !order.is_eq(),
         Comparison::Lt => order.is_lt(),
         Comparison::Le => order.is_le(),
         Comparison::Gt => order.is_gt(),
         Comparison::Ge => order.is_ge(),
-        Comparison::StartsWith => return Err(jsonb::Error::InvalidJsonPath.into()),
-    }))
+        Comparison::StartsWith => unreachable!("prefix matching does not use ordering"),
+    }
 }
