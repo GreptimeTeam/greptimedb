@@ -22220,8 +22220,9 @@ pub async fn test_elasticsearch_bulk_failures(store_type: StorageType) {
     let response: Value = serde_json::from_str(&res.text().await).unwrap();
     let statuses = items(&response);
     assert_ne!(statuses[0].1, 201, "{response}");
-    // A valid document shares the failed write of its table and option group.
-    assert_eq!(statuses[1], statuses[0], "{response}");
+    // A document that leaves out a `NOT NULL` column is written apart from one that has
+    // it, so the valid document is written.
+    assert_eq!(statuses[1], item("create", 201, ""), "{response}");
     assert_eq!(
         &statuses[2..],
         &[item("create", 201, ""), item("create", 201, "")]
@@ -22237,7 +22238,42 @@ pub async fn test_elasticsearch_bulk_failures(store_type: StorageType) {
         "test_elasticsearch_bulk_failures_not_null",
         &client,
         "select count(*) from es_bulk_not_null;",
-        "[[0]]",
+        "[[1]]",
+    )
+    .await;
+
+    // Leaving out a column with a default writes the default, in either order of documents
+    // and alone, also for `NOT NULL` columns.
+    let res = sql("create table es_bulk_default (greptime_timestamp timestamp(9) time index, msg string, origin string default 'sdk', sev string not null default 'info')").await;
+    assert_eq!(res.status(), StatusCode::OK, "{}", res.text().await);
+    for body in [
+        r#"
+        {"create":{"_index":"es_bulk_default"}}
+        {"msg":"a"}
+        {"create":{"_index":"es_bulk_default"}}
+        {"msg":"b","origin":"agent","sev":"warn"}
+    "#,
+        r#"
+        {"create":{"_index":"es_bulk_default"}}
+        {"msg":"c","origin":"agent","sev":"warn"}
+        {"create":{"_index":"es_bulk_default"}}
+        {"msg":"d"}
+    "#,
+        r#"
+        {"create":{"_index":"es_bulk_default"}}
+        {"msg":"e"}
+    "#,
+    ] {
+        let res = bulk("", None, body).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let response: Value = serde_json::from_str(&res.text().await).unwrap();
+        assert_eq!(response["errors"], json!(false), "{response}");
+    }
+    validate_data(
+        "test_elasticsearch_bulk_failures_default",
+        &client,
+        "select msg, origin, sev from es_bulk_default order by msg;",
+        r#"[["a","sdk","info"],["b","agent","warn"],["c","agent","warn"],["d","sdk","info"],["e","sdk","info"]]"#,
     )
     .await;
 
@@ -22799,6 +22835,74 @@ pub async fn test_elasticsearch_index_templates(store_type: StorageType) {
         json_body(get("/es_gen").await).await["es_gen"]["mappings"],
         json!({})
     );
+
+    // A data stream created by `PUT /_data_stream` is bound to the table its first write
+    // creates, even after its template is gone; dropping the table drops the stream.
+    let bulk_one = |index: &'static str| {
+        client
+            .post("/v1/elasticsearch/_bulk")
+            .header("content-type", "application/json")
+            .body(format!(
+                "{{\"create\":{{\"_index\":\"{index}\"}}}}\n{{\"msg\":\"m\"}}\n"
+            ))
+            .send()
+    };
+    let ds_template =
+        |pattern: &str| json!({"index_patterns": [pattern], "priority": 50, "data_stream": {}});
+    assert_eq!(
+        put("/_index_template/es_ds2", ds_template("es_ds2*"))
+            .await
+            .status(),
+        200
+    );
+    assert_eq!(put("/_data_stream/es_ds2-a", json!({})).await.status(), 200);
+    assert_eq!(delete("/_index_template/es_ds2").await.status(), 200);
+    assert_eq!(
+        json_body(bulk_one("es_ds2-a").await).await["errors"],
+        json!(false)
+    );
+    assert_eq!(get("/_data_stream/es_ds2-a").await.status(), 200);
+    let res = client
+        .get("/v1/sql?sql=drop table \"es_ds2-a\"")
+        .send()
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(get("/_data_stream/es_ds2-a").await.status(), 404);
+    assert_eq!(head("/es_ds2-a").await.status(), 404);
+    assert_eq!(put("/es_ds2-a", json!({})).await.status(), 200);
+
+    // An index created by `PUT /<index>` stays a plain index when a data stream template
+    // matching it is added before the first write.
+    let plain = json!({"mappings": {"properties": {"msg": {"type": "text"}}}});
+    assert_eq!(put("/es_ds3-a", plain.clone()).await.status(), 200);
+    assert_eq!(
+        put("/_index_template/es_ds3", ds_template("es_ds3*"))
+            .await
+            .status(),
+        200
+    );
+    assert_eq!(
+        json_body(bulk_one("es_ds3-a").await).await["errors"],
+        json!(false)
+    );
+    assert_eq!(get("/_data_stream/es_ds3-a").await.status(), 404);
+    assert_eq!(
+        json_body(get("/es_ds3-a").await).await["es_ds3-a"]["mappings"],
+        plain["mappings"]
+    );
+    assert_eq!(
+        column_index(&client, "\"es_ds3-a\"", "msg").await,
+        "fulltext"
+    );
+
+    // The key that binds a stored index to its table is reserved.
+    assert_eq!(
+        put("/es_reserved", json!({"greptime_table_id": 1}))
+            .await
+            .status(),
+        400
+    );
+    assert_eq!(head("/es_reserved").await.status(), 404);
 
     // Plain indices and data streams share names.
     let res = client

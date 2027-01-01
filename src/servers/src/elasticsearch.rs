@@ -30,7 +30,7 @@ use headers::ContentType;
 use once_cell::sync::Lazy;
 use pipeline::util::to_pipeline_version;
 use pipeline::{
-    ContextOpt, ContextReq, GREPTIME_INTERNAL_IDENTITY_PIPELINE_NAME, GreptimePipelineParams,
+    BatchKey, ContextReq, GREPTIME_INTERNAL_IDENTITY_PIPELINE_NAME, GreptimePipelineParams,
     IdentityTimeIndex, PipelineContext, PipelineDefinition, identity_pipeline,
 };
 use serde_json::{Deserializer, Value, json};
@@ -417,6 +417,15 @@ async fn ingest_bulk(
         }
     }
 
+    // Leaving out an existing column with a default or `NOT NULL` is not the same as
+    // writing null to it, so rows that differ in those columns are not merged.
+    let keeps_omission = |table: &str, column: &str| {
+        tables
+            .get(table)
+            .and_then(Option::as_ref)
+            .and_then(|t| t.schema().column_schema_by_name(column).cloned())
+            .is_some_and(|c| c.default_constraint().is_some() || !c.is_nullable())
+    };
     let mut seen_types = HashMap::new();
     let mut merged = ContextReq::default();
     let mut doc_batches = Vec::with_capacity(docs.len());
@@ -425,10 +434,7 @@ async fn ingest_bulk(
             items[item].result = ItemResult::Failed(StatusCode::BAD_REQUEST, error);
             continue;
         }
-        let keys: Vec<(ContextOpt, String)> = req
-            .batch_keys()
-            .map(|(opt, table)| (opt.clone(), table.to_string()))
-            .collect();
+        let keys = req.batch_keys(&keeps_omission);
         doc_batches.push((item, keys));
         merged.merge(req);
     }
@@ -440,7 +446,7 @@ async fn ingest_bulk(
     templates::apply_string_mappings(handler, &mut merged, &tables, &mut metadata, &query_ctx)
         .await?;
     let (keys, batches): (Vec<_>, Vec<_>) = merged
-        .into_table_batches(query_ctx.clone())
+        .into_table_batches(query_ctx.clone(), &keeps_omission)
         .into_iter()
         .map(|(key, ctx, inserts)| (key, (ctx, inserts)))
         .unzip();
@@ -459,17 +465,17 @@ async fn ingest_bulk(
     let outputs: Vec<_> = keys
         .iter()
         .zip(expected_rows)
-        .map(|((_, table), expected)| match outputs.next() {
+        .map(|(key, expected)| match outputs.next() {
             Some(Ok(Output {
                 data: OutputData::AffectedRows(0),
                 ..
             })) if expected > 0 => InternalSnafu {
-                err_msg: format!("the write of table [{table}] reported no rows"),
+                err_msg: format!("the write of table [{}] reported no rows", key.table),
             }
             .fail(),
             Some(output) => output,
             None => InternalSnafu {
-                err_msg: format!("the write of table [{table}] reported no result"),
+                err_msg: format!("the write of table [{}] reported no result", key.table),
             }
             .fail(),
         })
@@ -482,10 +488,9 @@ async fn ingest_bulk(
         &METRIC_HTTP_LOGS_INGESTION_ELAPSED,
     );
 
-    // Documents of one table and option group share one write, and its result. A document
-    // whose rows went to several groups fails if any of them failed, though the others
-    // are written.
-    let results: HashMap<(ContextOpt, String), Option<ItemResult>> = keys
+    // Documents of one batch share one write, and its result. A document whose rows went
+    // to several batches fails if any of them failed, though the others are written.
+    let results: HashMap<BatchKey, Option<ItemResult>> = keys
         .into_iter()
         .zip(outputs)
         .map(|(key, output)| (key, output.err().map(|e| ItemResult::failed(&e))))
@@ -499,10 +504,10 @@ async fn ingest_bulk(
 
     let mut created: Vec<String> = results
         .iter()
-        .filter(|((_, table), failure)| {
-            failure.is_none() && tables.get(table).is_some_and(Option::is_none)
+        .filter(|(key, failure)| {
+            failure.is_none() && tables.get(&key.table).is_some_and(Option::is_none)
         })
-        .map(|((_, table), _)| table.clone())
+        .map(|(key, _)| key.table.clone())
         .collect();
     created.sort();
     created.dedup();

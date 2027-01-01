@@ -199,8 +199,9 @@ fn is_live(body: &Value, table: Option<&TableRef>) -> bool {
 }
 
 /// Binds what the tables a `_bulk` request created mean to Elasticsearch to those tables:
-/// the index created by `PUT /<index>`, and the data stream that a matching index template
-/// asks for.
+/// the index created by `PUT /<index>` or the data stream created by
+/// `PUT /_data_stream/<name>` before the write, or else the data stream a matching index
+/// template asks for. A table is one or the other, never both.
 ///
 /// When this fails, the rows are already written; the bodies stay unbound, so they also
 /// describe a table of the same name created after this one is dropped.
@@ -216,36 +217,51 @@ pub(super) async fn record_created_tables(
             continue;
         };
         let table_id = u64::from(table.table_info().table_id());
-        let pending = metadata
+        let unbound = |body: &Value| body.get(TABLE_ID_KEY).is_none();
+        let pending_index = metadata
             .stored_index(handler, name, query_ctx)
             .await?
-            .filter(|body| body.get(TABLE_ID_KEY).is_none())
+            .filter(|body| unbound(body))
             .cloned();
-        if let Some(Value::Object(mut body)) = pending {
-            body.insert(TABLE_ID_KEY.to_string(), json!(table_id));
-            handler
-                .put_elasticsearch_metadata(
-                    ElasticsearchMetadataKind::Index,
-                    &db,
-                    name,
-                    &Value::Object(body).to_string(),
-                    query_ctx.clone(),
-                )
-                .await?;
-        }
-        let (index_templates, _) = metadata.templates(handler, query_ctx).await?;
-        if let Some(template) = data_stream_template(name, index_templates) {
-            let body = json!({"template": template, TABLE_ID_KEY: table_id});
-            handler
-                .put_elasticsearch_metadata(
+        let (kind, body) = match pending_index {
+            Some(body) => (ElasticsearchMetadataKind::Index, body),
+            None => {
+                let pending_stream = stored_document(
+                    handler,
                     ElasticsearchMetadataKind::DataStream,
-                    &db,
                     name,
-                    &body.to_string(),
-                    query_ctx.clone(),
+                    query_ctx,
                 )
-                .await?;
-        }
+                .await?
+                .filter(unbound);
+                match pending_stream {
+                    Some(body) => (ElasticsearchMetadataKind::DataStream, body),
+                    None => {
+                        let (index_templates, _) = metadata.templates(handler, query_ctx).await?;
+                        match data_stream_template(name, index_templates) {
+                            Some(template) => (
+                                ElasticsearchMetadataKind::DataStream,
+                                json!({"template": template}),
+                            ),
+                            None => continue,
+                        }
+                    }
+                }
+            }
+        };
+        let Value::Object(mut body) = body else {
+            continue;
+        };
+        body.insert(TABLE_ID_KEY.to_string(), json!(table_id));
+        handler
+            .put_elasticsearch_metadata(
+                kind,
+                &db,
+                name,
+                &Value::Object(body).to_string(),
+                query_ctx.clone(),
+            )
+            .await?;
     }
     Ok(())
 }
@@ -760,9 +776,17 @@ pub async fn handle_put_index(
         );
     }
     let body = match parse_object(&payload) {
-        Ok(body) => Value::Object(body),
+        Ok(body) => body,
         Err(response) => return response,
     };
+    if body.contains_key(TABLE_ID_KEY) {
+        return es_error(
+            StatusCode::BAD_REQUEST,
+            "illegal_argument_exception",
+            &format!("unknown key [{TABLE_ID_KEY}] for create index"),
+        );
+    }
+    let body = Value::Object(body);
     let query_ctx = Arc::new(query_ctx);
     match index_state(&log_state.log_handler, &index, &query_ctx).await {
         Ok(state) if state.exists() => return state.already_exists(&index),
