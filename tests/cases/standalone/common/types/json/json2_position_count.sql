@@ -15,7 +15,7 @@ INSERT INTO json2_position_count VALUES
 SELECT to_low_cardinality(payload.event.kind) AS event, count(*) AS n
 FROM json2_position_count GROUP BY event ORDER BY n DESC, event ASC NULLS LAST;
 
--- Mixed input keeps ordinary string grouping when the scan declines dictionary output.
+-- Mixed input reads dictionaries too; memtable rows are counted from the scanned rows.
 -- SQLNESS REPLACE (?m)^\|.*PositionCountExec.*$ PositionCountExec
 -- SQLNESS REPLACE (?m)^\|.*AggregateExec:\s+mode=Partial.*$ Partial aggregate
 -- SQLNESS REPLACE (?m)^\|.*UnorderedScan:.*"physical_field_overrides":.*Dictionary\(Int32,\s*Utf8\).*$ Dictionary scan

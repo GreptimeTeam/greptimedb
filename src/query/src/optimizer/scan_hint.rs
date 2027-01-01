@@ -25,7 +25,7 @@ use common_recordbatch::filter::SimpleFilterEvaluator;
 use common_time::range::TimestampRange;
 use common_time::timestamp::TimeUnit as CommonTimeUnit;
 use datafusion::datasource::{DefaultTableSource, provider_as_source};
-use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion, TreeNodeRewriter};
+use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRewriter};
 use datafusion_common::{Column, ExprSchema, Result};
 use datafusion_expr::expr::{NullTreatment, Sort};
 use datafusion_expr::{Aggregate, Expr, Filter, LogicalPlan, Operator, TableScan, utils};
@@ -43,7 +43,7 @@ use store_api::storage::{
     ColumnStatFlags, MetadataAggrHint, StatAggrKind, TimeSeriesDistribution, TimeSeriesRowSelector,
     TimeTopK,
 };
-use table::predicate::{build_time_range_predicate, implied_time_range_from_exprs};
+use table::predicate::{build_time_range_predicate, column_reads, implied_time_range_from_exprs};
 
 use crate::dummy_catalog::DummyTableProvider;
 use crate::optimizer::apply_scan_type_hint;
@@ -178,59 +178,6 @@ fn term_filter(input: &LogicalPlan) -> Option<TermFilter<'_>> {
         term_columns,
         has_others: !others.is_empty(),
     })
-}
-
-/// Columns of `predicate` that appear only compared with literals by `=`,
-/// `<>`, `IN`, or a null test, the comparisons Arrow evaluates on dictionary
-/// values. Returns `None` if the predicate has no such column.
-fn literal_compared_columns(predicate: &Expr) -> Option<HashSet<Column>> {
-    fn literal(expr: &Expr) -> bool {
-        matches!(expr, Expr::Literal(..))
-    }
-    let mut compared = HashSet::new();
-    let mut others = HashSet::new();
-    predicate
-        .apply(|expr| {
-            let column = match expr {
-                Expr::BinaryExpr(binary)
-                    if matches!(binary.op, Operator::Eq | Operator::NotEq) =>
-                {
-                    match (binary.left.as_ref(), binary.right.as_ref()) {
-                        (Expr::Column(column), other) | (other, Expr::Column(column))
-                            if literal(other) =>
-                        {
-                            Some(column)
-                        }
-                        _ => None,
-                    }
-                }
-                Expr::InList(in_list) if in_list.list.iter().all(literal) => {
-                    match in_list.expr.as_ref() {
-                        Expr::Column(column) => Some(column),
-                        _ => None,
-                    }
-                }
-                Expr::IsNull(inner) | Expr::IsNotNull(inner) => match inner.as_ref() {
-                    Expr::Column(column) => Some(column),
-                    _ => None,
-                },
-                Expr::Column(column) => {
-                    others.insert(column.clone());
-                    None
-                }
-                _ => None,
-            };
-            Ok(match column {
-                Some(column) => {
-                    compared.insert(column.clone());
-                    TreeNodeRecursion::Jump
-                }
-                None => TreeNodeRecursion::Continue,
-            })
-        })
-        .ok()?;
-    compared.retain(|column| !others.contains(column));
-    (!compared.is_empty()).then_some(compared)
 }
 
 /// Replaces the table scan at the bottom of a single-input chain.
@@ -463,15 +410,15 @@ impl ScanHintRule {
         if scan.fetch.is_some() {
             return Ok(Transformed::no(plan));
         }
-        let Some(mut columns) = literal_compared_columns(&filter.predicate) else {
-            return Ok(Transformed::no(plan));
-        };
+        let reads = column_reads(&filter.predicate);
+        let mut columns = reads.literal_compared;
         let mut referenced = HashSet::default();
         for expr in plan.expressions() {
             utils::expr_to_columns(&expr, &mut referenced)?;
         }
         columns.retain(|column| {
-            !referenced.contains(column)
+            !reads.others.contains(column)
+                && !referenced.contains(column)
                 && scan
                     .projected_schema
                     .field_from_column(column)
@@ -3052,15 +2999,30 @@ mod test {
         let region_id = RegionId::new(1, 1);
         let mut builder = RegionMetadataBuilder::new(region_id);
         for (id, name, data_type, semantic_type) in [
-            (1, "k0", ConcreteDataType::string_datatype(), SemanticType::Tag),
+            (
+                1,
+                "k0",
+                ConcreteDataType::string_datatype(),
+                SemanticType::Tag,
+            ),
             (
                 2,
                 "ts",
                 ConcreteDataType::timestamp_millisecond_datatype(),
                 SemanticType::Timestamp,
             ),
-            (3, "level", ConcreteDataType::string_datatype(), SemanticType::Field),
-            (4, "service", ConcreteDataType::string_datatype(), SemanticType::Field),
+            (
+                3,
+                "level",
+                ConcreteDataType::string_datatype(),
+                SemanticType::Field,
+            ),
+            (
+                4,
+                "service",
+                ConcreteDataType::string_datatype(),
+                SemanticType::Field,
+            ),
         ] {
             builder.push_column_metadata(ColumnMetadata {
                 column_schema: ColumnSchema::new(name, data_type, id != 2),
@@ -3098,7 +3060,10 @@ mod test {
                 .unwrap()
         };
 
-        assert_eq!(hinted(count_by(col("level").eq(lit("ERROR")), vec![])), ["level"]);
+        assert_eq!(
+            hinted(count_by(col("level").eq(lit("ERROR")), vec![])),
+            ["level"]
+        );
         assert_eq!(
             hinted(count_by(
                 in_list(col("level"), vec![lit("ERROR"), lit("WARN")], false)
@@ -3111,7 +3076,9 @@ mod test {
         // The group reads `service`, so only `level` is hinted.
         assert_eq!(
             hinted(count_by(
-                col("level").eq(lit("ERROR")).and(col("service").eq(lit("api"))),
+                col("level")
+                    .eq(lit("ERROR"))
+                    .and(col("service").eq(lit("api"))),
                 vec![col("service")],
             )),
             ["level"]
