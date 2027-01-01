@@ -249,8 +249,8 @@ impl NativeIndexWriter {
     /// then be discarded, since the row is not indexed.
     pub fn push(&mut self, text: &str) -> Result<()> {
         if let Some(tokens) = self.tokenizer.as_ref().map(|t| t.tokens(text)) {
-            // Prefix lookups can only tell the rows of a prefix when every
-            // token is a term.
+            // Every token of a tokenizer is a term, so a lookup that finds no
+            // term also rules the rows out.
             if !tokens.iter().all(|token| is_indexed_term(token.as_ref())) {
                 return Err(too_large("a token of the tokenizer is too long to index"));
             }
