@@ -43,6 +43,7 @@ use datatypes::extension::json::{
 use datatypes::prelude::ConcreteDataType;
 use datatypes::types::json_type::JsonNativeType;
 use datatypes::vectors::json::array::JsonArray;
+use parquet::arrow::ProjectionMask;
 use parquet::schema::types::SchemaDescriptor;
 use parquet::variant::VariantType;
 use store_api::metadata::{ColumnMetadata, RegionMetadata, RegionMetadataRef};
@@ -50,7 +51,7 @@ use store_api::storage::ColumnId;
 use table::predicate::Predicate;
 
 use crate::sst::parquet::flat_format::FlatReadFormat;
-use crate::sst::parquet::read_columns::find_leaf_index;
+use crate::sst::parquet::read_columns::{find_leaf_index, find_remainder_leaves};
 
 /// Physical storage of the value a binding reads.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -261,6 +262,7 @@ pub(crate) fn bind_json_predicate(
     read_format: &FlatReadFormat,
     parquet_schema: &SchemaDescriptor,
     mode: BindingMode,
+    projection: &ProjectionMask,
 ) -> Option<BoundJsonLeafPredicate> {
     if !read_format.batch_has_raw_pk_columns() {
         return None;
@@ -273,6 +275,7 @@ pub(crate) fn bind_json_predicate(
         arrow_schema: read_format.arrow_schema(),
         parquet_schema,
         mode,
+        projection,
         bindings: Vec::new(),
         by_key: HashMap::new(),
         by_name: HashMap::new(),
@@ -337,6 +340,7 @@ struct BindingBuilder<'a> {
     arrow_schema: &'a SchemaRef,
     parquet_schema: &'a SchemaDescriptor,
     mode: BindingMode,
+    projection: &'a ProjectionMask,
     bindings: Vec<JsonFilterBinding>,
     by_key: HashMap<JsonLeafKey, usize>,
     by_name: HashMap<String, JsonFilterBinding>,
@@ -435,13 +439,13 @@ impl BindingBuilder<'_> {
 
     fn bind_materialized(&self, call: &JsonLeafCall) -> Option<usize> {
         let (root_index, root_field) = self.arrow_schema.column_with_name(&call.root_name)?;
-        if self
-            .parquet_schema
-            .root_schema()
-            .get_fields()
-            .get(root_index)?
-            .name()
-            != call.root_name
+        let root_fields = self.parquet_schema.root_schema().get_fields();
+        if root_fields.get(root_index)?.name() != call.root_name
+            || root_fields
+                .iter()
+                .filter(|field| field.name() == call.root_name)
+                .count()
+                != 1
         {
             return None;
         }
@@ -477,7 +481,28 @@ impl BindingBuilder<'_> {
         let mut full_path = Vec::with_capacity(call.path.len() + 1);
         full_path.push(call.root_name.clone());
         full_path.extend(call.path.iter().cloned());
-        find_leaf_index(self.parquet_schema, &full_path)
+        let leaf_index = find_leaf_index(self.parquet_schema, &full_path)?;
+
+        if matches!(
+            raw_leaf_type,
+            ArrowDataType::Float32 | ArrowDataType::Float64
+        ) {
+            // Only bind directly projected floats. For reconstructed objects, let
+            // the residual predicate evaluate the final projected value.
+            let Some(JsonNativeType::Object(_)) = target else {
+                return None;
+            };
+            let remainder_leaves = find_remainder_leaves(self.parquet_schema, root_index);
+            if !self.projection.leaf_included(leaf_index)
+                || remainder_leaves
+                    .iter()
+                    .any(|index| self.projection.leaf_included(*index))
+            {
+                return None;
+            }
+        }
+
+        Some(leaf_index)
     }
 
     fn bind_remainder(&self, call: &JsonLeafCall) -> Option<JsonFilterSource> {

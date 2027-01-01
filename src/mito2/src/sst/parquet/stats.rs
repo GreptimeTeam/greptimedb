@@ -21,7 +21,8 @@ use std::sync::Arc;
 use api::v1::SemanticType;
 use datafusion_common::pruning::PruningStatistics;
 use datafusion_common::{Column, ScalarValue};
-use datatypes::arrow::array::{ArrayRef, BooleanArray, UInt64Array};
+use datatypes::arrow::array::{ArrayRef, BooleanArray, UInt64Array, new_null_array};
+use datatypes::arrow::datatypes::DataType as ArrowDataType;
 use datatypes::data_type::{ConcreteDataType, DataType};
 use parquet::file::metadata::RowGroupMetaData;
 use store_api::metadata::RegionMetadataRef;
@@ -168,6 +169,15 @@ impl<'a, T> RowGroupPruningStats<'a, T> {
 }
 
 impl<T: Borrow<RowGroupMetaData>> RowGroupPruningStats<'_, T> {
+    /// Parquet min/max can omit NaNs, which take part in DataFusion's float ordering.
+    fn json_leaf_values(&self, binding: &JsonFilterBinding, is_min: bool) -> Option<ArrayRef> {
+        let data_type = binding.leaf_type();
+        if matches!(data_type, ArrowDataType::Float32 | ArrowDataType::Float64) {
+            return Some(new_null_array(data_type, self.row_groups.len()));
+        }
+        leaf_values_by_type(self.row_groups, data_type, binding.leaf_index()?, is_min)
+    }
+
     /// Returns the null count of all row groups for `column` according to the metadata.
     fn compat_null_count(&self, column: &str) -> Option<ArrayRef> {
         let metadata = self.expected_metadata.as_ref()?;
@@ -190,12 +200,7 @@ impl<T: Borrow<RowGroupMetaData>> RowGroupPruningStats<'_, T> {
 impl<T: Borrow<RowGroupMetaData>> PruningStatistics for RowGroupPruningStats<'_, T> {
     fn min_values(&self, column: &Column) -> Option<ArrayRef> {
         if let Some(binding) = self.binding(&column.name) {
-            return leaf_values_by_type(
-                self.row_groups,
-                binding.leaf_type(),
-                binding.leaf_index()?,
-                true,
-            );
+            return self.json_leaf_values(binding, true);
         }
         let column_id = self.column_id_to_prune(&column.name)?;
         match self.read_format.min_values(self.row_groups, column_id) {
@@ -207,12 +212,7 @@ impl<T: Borrow<RowGroupMetaData>> PruningStatistics for RowGroupPruningStats<'_,
 
     fn max_values(&self, column: &Column) -> Option<ArrayRef> {
         if let Some(binding) = self.binding(&column.name) {
-            return leaf_values_by_type(
-                self.row_groups,
-                binding.leaf_type(),
-                binding.leaf_index()?,
-                false,
-            );
+            return self.json_leaf_values(binding, false);
         }
         let column_id = self.column_id_to_prune(&column.name)?;
         match self.read_format.max_values(self.row_groups, column_id) {
@@ -444,6 +444,77 @@ mod tests {
             false,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn test_json2_float_leaf_stats_fall_back_conservatively() {
+        let metadata: RegionMetadataRef =
+            Arc::new(sst_region_metadata_with_encoding(PrimaryKeyEncoding::Dense));
+        let read_format = read_format_for(&metadata);
+        for (data_type, physical_type) in [
+            (ArrowDataType::Float32, PhysicalType::FLOAT),
+            (ArrowDataType::Float64, PhysicalType::DOUBLE),
+        ] {
+            let field = Arc::new(
+                Type::primitive_type_builder("f", physical_type)
+                    .build()
+                    .unwrap(),
+            );
+            let schema = Arc::new(SchemaDescriptor::new(Arc::new(
+                Type::group_type_builder("schema")
+                    .with_fields(vec![field])
+                    .build()
+                    .unwrap(),
+            )));
+            let groups = (0..3)
+                .map(|group| {
+                    let statistics = match data_type {
+                        ArrowDataType::Float32 => {
+                            let bound = if group == 2 { f32::NAN } else { 1.25 };
+                            Statistics::float(Some(bound), Some(bound), None, Some(1), true)
+                        }
+                        ArrowDataType::Float64 => {
+                            let bound = if group == 2 { f64::NAN } else { 1.25 };
+                            Statistics::double(Some(bound), Some(bound), None, Some(1), true)
+                        }
+                        _ => unreachable!(),
+                    };
+                    let chunk = ColumnChunkMetaData::builder(schema.column(0))
+                        .set_statistics(statistics)
+                        .build()
+                        .unwrap();
+                    RowGroupMetaData::builder(schema.clone())
+                        .set_num_rows(2)
+                        .set_total_byte_size(0)
+                        .set_column_metadata(vec![chunk])
+                        .build()
+                        .unwrap()
+                })
+                .collect::<Vec<_>>();
+            let binding = JsonFilterBinding {
+                synthetic_name: "f".to_string(),
+                root_column_name: "j".to_string(),
+                root_column_id: 0,
+                path: vec!["f".to_string()],
+                leaf_type: data_type.clone(),
+                source: crate::sst::parquet::json_leaf::JsonFilterSource::Materialized {
+                    leaf_index: 0,
+                },
+            };
+            let stats = RowGroupPruningStats::new(&groups, &read_format, None, false);
+            for is_min in [true, false] {
+                let values = stats.json_leaf_values(&binding, is_min).unwrap();
+                assert_eq!(&data_type, values.data_type());
+                assert_eq!(3, values.len());
+                assert_eq!(3, values.null_count());
+            }
+            let nulls = leaf_null_counts(&groups, 0).unwrap();
+            let nulls = nulls.as_any().downcast_ref::<UInt64Array>().unwrap();
+            assert_eq!(
+                vec![Some(1), Some(1), Some(1)],
+                nulls.iter().collect::<Vec<_>>()
+            );
+        }
     }
 
     #[test]

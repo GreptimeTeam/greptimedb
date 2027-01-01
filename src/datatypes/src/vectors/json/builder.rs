@@ -28,7 +28,9 @@ use crate::error::{
     UnsupportedOperationSnafu,
 };
 use crate::extension::json::JSON2_REMAINDER_FIELD_NAME;
-use crate::json::value::{JsonNumber, JsonVariant, JsonVariantRef, encode_json_variant};
+use crate::json::value::{
+    JsonNumber, JsonVariant, JsonVariantRef, encode_json_variant, encode_json2_variant,
+};
 use crate::json::{
     JSON2_DEFAULT_MAX_AUTO_EXPANDED_PATHS, JSON2_MAX_STRUCTURED_DEPTH, JsonSettings,
 };
@@ -880,7 +882,11 @@ fn json_variant_into_value(
                 .collect::<Result<Vec<_>>>()?;
             Value::List(ListValue::new(values, Arc::new(item_type)))
         }
-        (value, ConcreteDataType::Binary(_)) => Value::from(encode_json_variant(value)?),
+        (value, ConcreteDataType::Binary(_)) => Value::from(if preserve_empty_structs {
+            encode_json2_variant(value)?
+        } else {
+            encode_json_variant(value)?
+        }),
         (value, expected_type) => {
             return TryFromValueSnafu {
                 reason: format!("unable to convert json value {value:?} to {expected_type}"),
