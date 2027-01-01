@@ -97,6 +97,7 @@ use crate::sst::parquet::format::{INTERNAL_COLUMN_NUM, need_override_sequence};
 use crate::sst::parquet::json_align::{AlignMode, JsonSchemaAligner, ProjectedRecordBatchStream};
 use crate::sst::parquet::json_leaf::{
     BindingMode, JsonFilterBinding, JsonLeafBindings, bind_json_predicate, predicate_has_json_get,
+    predicate_has_json_leaf,
 };
 use crate::sst::parquet::metadata::{FooterReads, MetadataLoader};
 use crate::sst::parquet::prefilter::{
@@ -706,7 +707,7 @@ impl ParquetReaderBuilder {
         // binding applies there.
         let leaf_binding_allowed = !self.compaction
             && self.json2_rewrite_targets.is_empty()
-            && self.predicate.as_ref().is_some_and(predicate_has_json_get);
+            && self.predicate.as_ref().is_some_and(predicate_has_json_leaf);
         let bound_json_leaf_predicate =
             if !leaf_binding_allowed || self.pre_filter_mode.skip_fields() {
                 None
@@ -3392,6 +3393,7 @@ mod tests {
     use crate::sst::parquet::PARQUET_METADATA_KEY;
     use api::v1::OpType;
     use common_error::ext::WhateverResult;
+    use common_function::scalars::json::JsonPathCheck;
     use common_function::scalars::json::json_get::JsonGetWithType;
     use common_recordbatch::ext::RecordBatchExt;
     use common_recordbatch::filter::batch_filter;
@@ -7884,9 +7886,26 @@ mod tests {
             let groups = json_leaf_groups(json_leaf_builder(&sst, i_eq_50(), targets)).await;
             assert_eq!(vec![2], groups);
         }
+        let path_filter = || {
+            Predicate::new(vec![
+                JsonPathCheck::Match.operator(col("j"), lit("$.i == 50")),
+            ])
+        };
+        let selected =
+            json_leaf_projection(&sst, JsonNativeType::ProjectedVariant(["i".into()].into()));
+        assert_eq!(
+            vec![2],
+            json_leaf_groups(json_leaf_builder(&sst, path_filter(), selected)).await
+        );
         let omitted = json_leaf_projection(
             &sst,
             JsonNativeType::ProjectedVariant(["code".into()].into()),
+        );
+        assert_eq!(
+            all_groups,
+            json_leaf_groups(json_leaf_builder(&sst, path_filter(), omitted.clone()))
+                .await
+                .as_slice()
         );
         let groups = json_leaf_groups(json_leaf_builder(&sst, i_eq_50(), omitted)).await;
         assert_eq!(all_groups, groups.as_slice());
@@ -8934,6 +8953,58 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_json_path_match_materialized_prefilter() {
+        let sst = two_json_leaf_no_stats_sst().await;
+        let read_cols = two_json_leaf_read_columns(&sst).with_json_target_types(BTreeMap::from([
+            (
+                0,
+                JsonNativeType::ProjectedVariant(
+                    ["status".into(), "region".into(), "note".into()].into(),
+                ),
+            ),
+            (1, JsonNativeType::Variant),
+        ]));
+        let status = two_json_leaf_index(&sst, &["j", "status"]);
+        let region = two_json_leaf_index(&sst, &["j", "region"]);
+        for (path, leaf) in [
+            ("$.status == 500", status),
+            ("strict $.status >= 500", status),
+            (r#"$.region == "us-east""#, region),
+        ] {
+            let expr = JsonPathCheck::Match.operator(col("j"), lit(path));
+            let predicate = Predicate::new(vec![expr.clone()]);
+            assert_two_json_prefilter(
+                &sst,
+                predicate.clone(),
+                read_cols.clone(),
+                &[leaf],
+                &[two_json_remainder_leaf(&sst, "j", "value")],
+            )
+            .await;
+            let actual = read_json_objects(&sst, predicate, read_cols.clone()).await;
+            let reference = read_json_objects_filtered_above(&sst, expr, read_cols.clone()).await;
+            assert_eq!(actual, reference, "{path}");
+        }
+        let check = |path: &str| JsonPathCheck::Match.operator(col("j"), lit(path));
+        for expr in [
+            check(r#"$.note == "a0""#),    // remainder-only
+            check(r#"$.status == "500""#), // incompatible type
+            check("$.status != 500"),
+            check("$.status == null"),
+            check("$.status == 500").is_false(),
+            JsonPathCheck::Exists.operator(col("j"), lit("$.status == 500")),
+        ] {
+            let (_, bound) = json_leaf_read_timestamps(json_leaf_prefilter_builder(
+                &sst,
+                Predicate::new(vec![expr.clone()]),
+                read_cols.clone(),
+            ))
+            .await;
+            assert!(!bound, "{expr}");
+        }
     }
 
     #[tokio::test]

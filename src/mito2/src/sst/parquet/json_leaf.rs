@@ -21,18 +21,21 @@
 //! internal column names once per file so row-group pruning and prefiltering can share the
 //! ordinary column machinery.
 //!
-//! Remainder-only paths can be bound for prefiltering after row-group pruning.
+//! Remainder-only `json_get` paths can be bound after row-group pruning. Direct
+//! `@@` filters can only use materialized scalars: a cast from the remainder
+//! could lose a matching array or change the JSON type.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use api::v1::SemanticType;
 use arrow_schema::extension::ExtensionType;
+use common_function::scalars::json::JsonPathFilter;
 use common_query::json_get;
 use common_telemetry::debug;
 use datafusion_common::Column;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion_expr::Expr;
+use datafusion_expr::{Expr, binary_expr, lit};
 use datatypes::arrow::array::{ArrayRef, StructArray};
 use datatypes::arrow::compute::cast;
 use datatypes::arrow::datatypes::{DataType as ArrowDataType, Field, SchemaRef};
@@ -247,6 +250,10 @@ pub(crate) struct BoundJsonLeafPredicate {
     pub(crate) bindings: JsonLeafBindings,
 }
 
+pub(crate) fn predicate_has_json_leaf(predicate: &Predicate) -> bool {
+    predicate.exprs().iter().any(JsonPathFilter::is_candidate) || predicate_has_json_get(predicate)
+}
+
 pub(crate) fn predicate_has_json_get(predicate: &Predicate) -> bool {
     predicate
         .exprs()
@@ -281,6 +288,14 @@ pub(crate) fn bind_json_predicate(
 
     let mut exprs = Vec::with_capacity(predicate.exprs().len());
     for expr in predicate.exprs() {
+        // Only a top-level filter needs to preserve the set of TRUE rows.
+        // Under NOT, IS FALSE, etc. UNKNOWN and FALSE are not interchangeable.
+        if mode == BindingMode::Materialized
+            && let Some(filter) = builder.bind_match_filter(expr)
+        {
+            exprs.push(filter);
+            continue;
+        }
         let transformed = expr
             .clone()
             .transform_down(|node| {
@@ -366,7 +381,32 @@ impl BindingBuilder<'_> {
         if function.func.name() != json_get::NAME {
             return None;
         }
-        let call = self.resolve_call(function)?;
+        let (root_name, path, return_type) = parse_json_get_call(function)?;
+        let call = self.resolve_call(root_name, path, return_type)?;
+        self.bind_call(call)
+    }
+
+    fn bind_match_filter(&mut self, expr: &Expr) -> Option<Expr> {
+        let filter = JsonPathFilter::from_expr(expr)?;
+        let call = self.resolve_call(filter.column, filter.path, filter.value.data_type())?;
+        let target = self
+            .read_format
+            .json_target_types()
+            .get(&call.root_column_id)?;
+        if !reads_as_variant(target.source_type(), &call.path) {
+            return None;
+        }
+        // bind_materialized proves that this file stores exactly the literal's
+        // type, not just that today's schema declares it. A null leaf can only
+        // be missing or JSON null, neither of which passes this comparison.
+        Some(binary_expr(
+            self.bind_call(call)?,
+            filter.op,
+            lit(filter.value),
+        ))
+    }
+
+    fn bind_call(&mut self, call: JsonLeafCall) -> Option<Expr> {
         let key = call.key();
         if let Some(bound) = self.bound_column(&key) {
             return Some(bound);
@@ -390,9 +430,10 @@ impl BindingBuilder<'_> {
 
     fn resolve_call(
         &self,
-        function: &datafusion_expr::expr::ScalarFunction,
+        root_name: String,
+        path: Vec<String>,
+        return_type: ArrowDataType,
     ) -> Option<JsonLeafCall> {
-        let (root_name, path, return_type) = parse_json_get_call(function)?;
         let column = root_column(self.sst_meta, self.expected_meta, &root_name)?;
         if column.semantic_type != SemanticType::Field || !column.column_schema.data_type.is_json2()
         {

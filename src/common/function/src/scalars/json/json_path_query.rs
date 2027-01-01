@@ -25,7 +25,7 @@ use std::sync::{Arc, LazyLock};
 use arrow::array::{Array, ArrayBuilder, AsArray, BinaryViewBuilder, BooleanBuilder, ListBuilder};
 use arrow::compute;
 use arrow_schema::{DataType, Field, FieldRef};
-use datafusion_common::{Result, exec_datafusion_err, plan_err};
+use datafusion_common::{Result, ScalarValue, exec_datafusion_err, plan_err};
 use datafusion_expr::{
     ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, Signature, TypeSignature,
     Volatility, lit,
@@ -233,6 +233,9 @@ pub enum JsonPathCheck {
     Match,
 }
 
+static EMPTY_VARIABLES: LazyLock<ScalarValue> =
+    LazyLock::new(|| ScalarValue::Binary(Some(jsonb::Value::Object(Default::default()).to_vec())));
+
 impl JsonPathCheck {
     /// Possible SQL/JSON operands before scan concretization. The return-field
     /// check also verifies that struct arguments have JSON2 metadata.
@@ -259,8 +262,7 @@ impl JsonPathCheck {
             Self::Exists => &*EXISTS,
             Self::Match => &*MATCH,
         };
-        let vars = jsonb::Value::Object(Default::default()).to_vec();
-        check.call(vec![doc, path, lit(vars), lit(true)])
+        check.call(vec![doc, path, lit(EMPTY_VARIABLES.clone()), lit(true)])
     }
 
     /// Preserves all legacy signatures, including their coercion order.
@@ -452,6 +454,96 @@ pub fn projected_json_path_members(
         _ => return None,
     }
     QueryPath::projected_members(path)
+}
+
+/// A necessary condition for a direct `@@` filter to be true, **only** if the
+/// file stores `path` as one scalar of exactly `value.data_type()`. This is
+/// not an equivalent scalar expression: a missing member and JSON null may
+/// produce different truth values. Keep the original predicate as a residual.
+pub struct JsonPathFilter {
+    pub column: String,
+    pub path: Vec<String>,
+    pub op: datafusion_expr::Operator,
+    pub value: ScalarValue,
+}
+
+impl JsonPathFilter {
+    /// Cheap check for direct operator calls before setting up leaf bindings.
+    pub fn is_candidate(expr: &Expr) -> bool {
+        Self::inputs(expr).is_some()
+    }
+
+    // Check the operator's exact signature. Do not skip validation of
+    // user-supplied variables or per-row flags.
+    fn inputs(expr: &Expr) -> Option<(&str, &str)> {
+        let Expr::ScalarFunction(function) = expr else {
+            return None;
+        };
+        let [Expr::Column(column), path, vars, silent] = function.args.as_slice() else {
+            return None;
+        };
+        if function.func.name() != "json_path_match"
+            || silent.as_literal()? != &ScalarValue::Boolean(Some(true))
+            || vars.as_literal()? != &*EMPTY_VARIABLES
+        {
+            return None;
+        }
+        Some((&column.name, path.as_literal()?.try_as_str()??))
+    }
+
+    /// Extract a scalar comparison using the evaluator's AST, not a second grammar.
+    pub fn from_expr(expr: &Expr) -> Option<Self> {
+        use datafusion_expr::Operator as Op;
+
+        let (column, path) = Self::inputs(expr)?;
+        let parsed = QueryPath::parse(path).ok()?;
+        let Expression::Predicate(predicate) = parsed.expression else {
+            return None;
+        };
+        let Predicate::Compare(
+            Expression::Path(Source::Root, steps),
+            op,
+            Expression::Literal(value),
+        ) = *predicate
+        else {
+            return None;
+        };
+        let path = steps
+            .into_iter()
+            .map(|step| match step {
+                Accessor::Member(key) => key,
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+        if path.is_empty() {
+            return None;
+        }
+        let raw = value.as_raw();
+        let value = if let Some(n) = raw.as_i64().ok()? {
+            ScalarValue::Int64(Some(n))
+        } else if let Some(s) = raw.as_str().ok()? {
+            ScalarValue::Utf8View(Some(s.into_owned()))
+        } else {
+            ScalarValue::Boolean(Some(raw.as_bool().ok()??))
+        };
+        // JSON null != a non-null literal is true, even though a null Arrow
+        // leaf cannot pass an SQL comparison. Never bind inequality.
+        let op = match op {
+            Comparison::Eq => Op::Eq,
+            _ if !matches!(value, ScalarValue::Int64(_)) => return None,
+            Comparison::Lt => Op::Lt,
+            Comparison::Le => Op::LtEq,
+            Comparison::Gt => Op::Gt,
+            Comparison::Ge => Op::GtEq,
+            _ => return None,
+        };
+        Some(Self {
+            column: column.to_string(),
+            path,
+            op,
+            value,
+        })
+    }
 }
 
 struct QueryPath {
@@ -996,7 +1088,6 @@ impl Evaluation<'_> {
 #[cfg(test)]
 mod tests {
     use arrow::array::{BinaryArray, StringArray};
-    use datafusion_common::ScalarValue;
     use datatypes::extension::json::Json2ExtensionType;
 
     use super::*;
@@ -1008,6 +1099,72 @@ mod tests {
             .query(root.as_raw(), None, kind, false)
             .unwrap()
             .map(|v| v.to_string())
+    }
+
+    #[test]
+    fn test_json_path_filter() {
+        use datafusion_expr::{Operator as Op, col};
+
+        let filter = |path: &str| JsonPathCheck::Match.operator(col("j"), lit(path));
+        for (path, op, value) in [
+            (
+                r#"strict $."a.b".c == "x""#,
+                Op::Eq,
+                ScalarValue::Utf8View(Some("x".into())),
+            ),
+            (
+                r#"$."a.b".c == false"#,
+                Op::Eq,
+                ScalarValue::Boolean(Some(false)),
+            ),
+            (
+                r#"lax $."a.b".c >= 9007199254740993"#,
+                Op::GtEq,
+                ScalarValue::Int64(Some(9007199254740993)),
+            ),
+        ] {
+            let candidate = JsonPathFilter::from_expr(&filter(path)).unwrap();
+            assert_eq!(candidate.column, "j");
+            assert_eq!(candidate.path, ["a.b", "c"]);
+            assert_eq!(candidate.op, op);
+            assert_eq!(candidate.value, value);
+        }
+        for path in [
+            "$[",
+            "$ == 1",
+            "$.x",
+            "$.x == null",
+            "$.x != 1",
+            "$.x == 1.5",
+            "$.x == $n",
+            "$.x == $.y",
+            "$.x[*] == 1",
+            "$.x.number() == 1",
+            "$.x == 1 || $.y == 2",
+            "($.x == 1) is unknown",
+            "$.x > true",
+            "$.x == 9223372036854775808",
+        ] {
+            assert!(JsonPathFilter::from_expr(&filter(path)).is_none(), "{path}");
+        }
+        let expr = filter("$.x == 1");
+        assert!(JsonPathFilter::from_expr(&expr.clone().is_false()).is_none());
+        let Expr::ScalarFunction(mut func) = expr else {
+            unreachable!()
+        };
+        for (i, arg) in [
+            (1, col("p")),
+            (2, col("v")),
+            (2, lit(vec![1_u8])),
+            (3, lit(false)),
+            (3, col("quiet")),
+        ] {
+            let mut changed = func.clone();
+            changed.args[i] = arg;
+            assert!(JsonPathFilter::from_expr(&Expr::ScalarFunction(changed)).is_none());
+        }
+        func.args.truncate(2);
+        assert!(JsonPathFilter::from_expr(&Expr::ScalarFunction(func)).is_none());
     }
 
     #[test]
