@@ -23,7 +23,7 @@ use catalog::kvbackend::KvBackendCatalogManagerBuilder;
 use catalog::process_manager::ProcessManager;
 use common_base::Plugins;
 use common_base::readable_size::ReadableSize;
-use common_catalog::consts::{MIN_USER_FLOW_ID, MIN_USER_TABLE_ID};
+use common_catalog::consts::MIN_USER_FLOW_ID;
 use common_config::KvBackendConfig;
 use common_datasource::object_store::LocalFileAccess;
 use common_event_recorder::EventRecorderOptions;
@@ -54,7 +54,7 @@ use frontend::service_config::{
     BatcherOptions, PendingRowsBatcherOptions, PromqlRollupCacheOptions,
 };
 use frontend_server::FrontendServerBuilder;
-use meta_srv::metasrv::{FLOW_ID_SEQ, TABLE_ID_SEQ};
+use meta_srv::metasrv::{FLOW_ID_SEQ, table_id_sequence};
 use servers::grpc::GrpcOptions;
 use standalone::options::StandaloneOptions;
 use standalone::{
@@ -325,12 +325,7 @@ impl GreptimeDbStandaloneBuilder {
             flow_server: flownode.flow_engine(),
         });
 
-        let table_id_allocator = Arc::new(
-            SequenceBuilder::new(TABLE_ID_SEQ, kv_backend.clone())
-                .initial(MIN_USER_TABLE_ID as u64)
-                .step(10)
-                .build(),
-        );
+        let table_id_allocator = Arc::new(table_id_sequence(kv_backend.clone()));
         let flow_id_sequence = Arc::new(
             SequenceBuilder::new(FLOW_ID_SEQ, kv_backend.clone())
                 .initial(MIN_USER_FLOW_ID as u64)

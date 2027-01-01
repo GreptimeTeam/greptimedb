@@ -27,7 +27,7 @@ use catalog::process_manager::ProcessManager;
 use clap::Parser;
 use common_base::Plugins;
 use common_base::secrets::SecretString;
-use common_catalog::consts::{MIN_USER_FLOW_ID, MIN_USER_TABLE_ID};
+use common_catalog::consts::MIN_USER_FLOW_ID;
 use common_config::metadata_store_dir;
 use common_datasource::object_store::{LocalFileAccess, configured_local_path};
 use common_error::ext::BoxedError;
@@ -67,7 +67,7 @@ use flow::{
 use frontend::frontend::Frontend;
 use frontend::instance::builder::FrontendBuilder;
 use frontend_server::FrontendServerBuilder;
-use meta_srv::metasrv::{FLOW_ID_SEQ, TABLE_ID_SEQ};
+use meta_srv::metasrv::{FLOW_ID_SEQ, table_id_sequence};
 use plugins::PluginOptions;
 use plugins::frontend::context::{
     CatalogManagerConfigureContext, StandaloneCatalogManagerConfigureContext,
@@ -902,12 +902,7 @@ struct DefaultTableIdAllocatorCreator;
 
 impl TableIdAllocatorCreator for DefaultTableIdAllocatorCreator {
     fn create(&self, kv_backend: &KvBackendRef) -> Arc<Sequence> {
-        Arc::new(
-            SequenceBuilder::new(TABLE_ID_SEQ, kv_backend.clone())
-                .initial(MIN_USER_TABLE_ID as u64)
-                .step(10)
-                .build(),
-        )
+        Arc::new(table_id_sequence(kv_backend.clone()))
     }
 }
 
