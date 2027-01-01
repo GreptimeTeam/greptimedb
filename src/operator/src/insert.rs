@@ -7150,6 +7150,8 @@ mod tests {
             .unwrap();
         assert!(matches!(result.data, OutputData::AffectedRows(0)));
         assert!(datanode_rx.try_recv().is_err());
+        // A notification is reserved before its send is spawned; wait for any to land.
+        settle_flow_budget(&inserter).await;
         assert!(flownode_rx.try_recv().is_err());
         assert_eq!(
             crate::metrics::DIST_MIRROR_DROPPED_ROW_COUNT.get(),
@@ -7934,7 +7936,7 @@ mod tests {
     async fn failed_write_notifies_nothing() {
         let _guard = lock_notification_metrics().await;
         let kv_backend = prepare_mocked_backend().await;
-        let (inserter, _datanode_rx, mut flownode_rx) =
+        let (inserter, mut datanode_rx, mut flownode_rx) =
             ack_test_inserter(&kv_backend, 0, None, Vec::new(), true).await;
         cache_test_flow(
             &inserter.table_flownode_set_cache,
@@ -7965,16 +7967,17 @@ mod tests {
             } else {
                 ctx
             };
-            let result = inserter
+            let output = inserter
                 .do_request(request.clone(), &table_infos, &ctx)
-                .await;
-            if let Ok(output) = result {
-                // Storage acknowledged no rows, so nothing is persisted or marked.
-                assert!(
-                    matches!(output.data, OutputData::AffectedRows(0)),
-                    "confirmed={confirmed}"
-                );
-            }
+                .await
+                .unwrap();
+            // Storage received the row but acknowledged none, so nothing is marked.
+            assert_eq!(1, datanode_rx.try_recv().unwrap(), "confirmed={confirmed}");
+            assert!(
+                matches!(output.data, OutputData::AffectedRows(0)),
+                "confirmed={confirmed}"
+            );
+            settle_flow_budget(&inserter).await;
             assert!(flownode_rx.try_recv().is_err(), "confirmed={confirmed}");
         }
     }
