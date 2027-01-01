@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use datafusion_expr::Between;
+use datafusion_expr::{Between, Operator};
 use index::inverted_index::search::predicate::{Bound, Predicate, Range, RangePredicate};
 
 use crate::error::Result;
@@ -35,6 +35,17 @@ impl InvertedIndexApplierBuilder<'_> {
             return Ok(());
         };
 
+        // The index and the filter order NaNs differently, so a NaN can't bound a range of keys.
+        // Comparisons handle NaN literals, so collect each bound as one.
+        if [low, high]
+            .into_iter()
+            .any(|lit| Self::nan_is_negative(lit).is_some())
+        {
+            self.collect_comparison_expr(&between.expr, &Operator::GtEq, &between.low)?;
+            return self.collect_comparison_expr(&between.expr, &Operator::LtEq, &between.high);
+        }
+
+        // No NaN is between two other values, so the range needs no extra key.
         let predicate = Predicate::Range(RangePredicate {
             range: Range {
                 lower: Some(Bound {
@@ -46,6 +57,7 @@ impl InvertedIndexApplierBuilder<'_> {
                     value: Self::encode_lit(high, data_type)?,
                 }),
             },
+            extra_key: None,
         });
 
         self.add_predicate(target, predicate);
@@ -55,15 +67,20 @@ impl InvertedIndexApplierBuilder<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
+    use std::collections::{BTreeSet, HashSet};
 
+    use datafusion_common::ScalarValue;
+    use datafusion_expr::{col, lit};
+    use datatypes::data_type::ConcreteDataType;
+    use index::inverted_index::search::predicate::InListPredicate;
+    use rstest::rstest;
     use store_api::region_request::PathType;
 
     use super::*;
     use crate::error::Error;
     use crate::sst::index::inverted_index::applier::builder::tests::{
-        encoded_string, field_column, int64_lit, nonexistent_column, string_lit, tag_column,
-        test_object_store, test_region_metadata,
+        collect_predicates, encoded_string, field_column, int64_lit, nonexistent_column,
+        string_lit, tag_column, test_object_store, test_region_metadata,
     };
     use crate::sst::index::puffin_manager::PuffinManagerFactory;
 
@@ -106,9 +123,60 @@ mod tests {
                         inclusive: true,
                         value: encoded_string("def"),
                     }),
-                }
+                },
+                extra_key: None,
             })
         );
+    }
+
+    #[rstest]
+    #[case::float32([-f32::NAN, 1.0, 2.0, f32::NAN].map(ScalarValue::from))]
+    #[case::float64([-f64::NAN, 1.0, 2.0, f64::NAN].map(ScalarValue::from))]
+    fn test_collect_float_between(#[case] values: [ScalarValue; 4]) {
+        let [negative_nan, one, two, nan] = values;
+        let data_type = ConcreteDataType::from_arrow_type(&nan.data_type());
+        let encode = |value: &ScalarValue| {
+            InvertedIndexApplierBuilder::encode_lit(value, data_type.clone()).unwrap()
+        };
+        let range = |lower: Option<&ScalarValue>, upper: Option<&ScalarValue>, extra_key| {
+            let bound = |value: &ScalarValue| Bound {
+                inclusive: true,
+                value: encode(value),
+            };
+            Predicate::Range(RangePredicate {
+                range: Range {
+                    lower: lower.map(bound),
+                    upper: upper.map(bound),
+                },
+                extra_key,
+            })
+        };
+
+        let nan_key = encode(&nan);
+        let ge_one = range(Some(&one), None, None);
+        let le_one = range(None, Some(&one), Some(nan_key.clone()));
+        let only_nan = Predicate::InList(InListPredicate {
+            list: BTreeSet::from([nan_key]),
+        });
+
+        let cases = [
+            (&one, &two, vec![range(Some(&one), Some(&two), None)]),
+            (&two, &one, vec![range(Some(&two), Some(&one), None)]),
+            (&negative_nan, &one, vec![le_one.clone()]),
+            (&one, &nan, vec![ge_one.clone()]),
+            (&negative_nan, &nan, vec![]),
+            (&negative_nan, &negative_nan, vec![only_nan.clone()]),
+            (&nan, &nan, vec![only_nan.clone()]),
+            // These match no value, but the index can't tell the sign of a stored NaN.
+            (&one, &negative_nan, vec![ge_one, only_nan.clone()]),
+            (&nan, &one, vec![only_nan.clone(), le_one]),
+            (&nan, &negative_nan, vec![only_nan.clone(), only_nan]),
+        ];
+        for (low, high, expected) in cases {
+            let expr = col("v").between(lit(low.clone()), lit(high.clone()));
+            let predicates = collect_predicates(data_type.clone(), &expr);
+            assert_eq!(predicates, expected, "{low:?} {high:?}");
+        }
     }
 
     #[test]
@@ -176,7 +244,8 @@ mod tests {
                         inclusive: true,
                         value: encoded_string("def"),
                     }),
-                }
+                },
+                extra_key: None,
             })
         );
     }

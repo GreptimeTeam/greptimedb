@@ -110,32 +110,14 @@ impl KeysFstApplier {
 
     fn filter_by_ranges(mut keys: Vec<Bytes>, ranges: &[Predicate]) -> Vec<Bytes> {
         #[inline]
-        fn range_contains(p: &Predicate, key: &Bytes) -> bool {
-            let (lower, upper) = match p {
-                Predicate::Range(r) => (&r.range.lower, &r.range.upper),
+        fn range_matches(p: &Predicate, key: &Bytes) -> bool {
+            match p {
+                Predicate::Range(r) => r.matches(key),
                 _ => unreachable!(), // `ranges` is filtered by `split_at_ranges`
-            };
-
-            match (lower, upper) {
-                (Some(lower), Some(upper)) => match (lower.inclusive, upper.inclusive) {
-                    (true, true) => &lower.value <= key && key <= &upper.value,
-                    (true, false) => &lower.value <= key && key < &upper.value,
-                    (false, true) => &lower.value < key && key <= &upper.value,
-                    (false, false) => &lower.value < key && key < &upper.value,
-                },
-                (Some(lower), None) => match lower.inclusive {
-                    true => &lower.value <= key,
-                    false => &lower.value < key,
-                },
-                (None, Some(upper)) => match upper.inclusive {
-                    true => key <= &upper.value,
-                    false => key < &upper.value,
-                },
-                (None, None) => true,
             }
         }
 
-        keys.retain(|k| ranges.iter().all(|r| range_contains(r, k)));
+        keys.retain(|k| ranges.iter().all(|r| range_matches(r, k)));
         keys
     }
 
@@ -239,6 +221,7 @@ mod tests {
                     }),
                     upper: None,
                 },
+                extra_key: None,
             }),
             Predicate::RegexMatch(RegexMatchPredicate {
                 pattern: ".*r".to_string(),
@@ -262,6 +245,7 @@ mod tests {
                     }),
                     upper: None,
                 },
+                extra_key: None,
             }),
             Predicate::RegexMatch(RegexMatchPredicate {
                 pattern: ".*o".to_string(),
@@ -269,6 +253,34 @@ mod tests {
         ];
         let applier = KeysFstApplier::try_from(predicates).unwrap();
         assert_eq!(applier.keys, vec![b("foo")]);
+    }
+
+    #[test]
+    fn test_keys_fst_applier_try_from_with_range_extra_key() {
+        let in_list = Predicate::InList(InListPredicate {
+            list: BTreeSet::from_iter(vec![b("a"), b("y"), b("z")]),
+        });
+        let below_b = |extra_key| {
+            Predicate::Range(RangePredicate {
+                range: Range {
+                    lower: None,
+                    upper: Some(Bound {
+                        value: b("b"),
+                        inclusive: false,
+                    }),
+                },
+                extra_key,
+            })
+        };
+
+        let predicates = vec![in_list.clone(), below_b(Some(b("z")))];
+        let applier = KeysFstApplier::try_from(predicates).unwrap();
+        assert_eq!(applier.keys, vec![b("a"), b("z")]);
+
+        // A key must satisfy every range.
+        let predicates = vec![in_list, below_b(Some(b("z"))), below_b(None)];
+        let applier = KeysFstApplier::try_from(predicates).unwrap();
+        assert_eq!(applier.keys, vec![b("a")]);
     }
 
     #[test]
@@ -288,6 +300,7 @@ mod tests {
                 }),
                 upper: None,
             },
+            extra_key: None,
         })];
         let result = KeysFstApplier::try_from(predicates);
         assert!(matches!(

@@ -466,6 +466,7 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet, HashSet};
 
     use api::v1::SemanticType;
+    use datafusion_common::ScalarValue;
     use datafusion_expr::{Expr as DfExpr, Operator, binary_expr, col, lit};
     use datatypes::arrow::array::{Array, ArrayRef, Int64Array, StructArray};
     use datatypes::arrow::buffer::NullBuffer;
@@ -482,6 +483,7 @@ mod tests {
     use object_store::services::Memory;
     use puffin::puffin_manager::cache::PuffinMetadataCache;
     use puffin::puffin_manager::{PuffinManager, PuffinReader};
+    use rstest::rstest;
     use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder};
     use store_api::region_request::PathType;
     use store_api::storage::RegionId;
@@ -1082,5 +1084,252 @@ mod tests {
         let expr = binary_expr(col("tag_str"), Operator::RegexMatch, lit("^aaa$"));
         let res = applier_factory(expr).await;
         assert_eq!(res, vec![0, 1, 2]);
+    }
+
+    /// Indexes `values` as a float field `v` with one row per segment, then checks the exact
+    /// segments each predicate matches. Reports all mismatches together.
+    async fn check_float_predicates(
+        values: impl IntoIterator<Item = ScalarValue>,
+        cases: impl IntoIterator<Item = (DfExpr, Vec<usize>)>,
+    ) {
+        let values = ScalarValue::iter_to_array(values).unwrap();
+        let num_rows = values.len();
+
+        let mut builder = RegionMetadataBuilder::new(RegionId::new(1, 2));
+        builder
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "v",
+                    ConcreteDataType::from_arrow_type(values.data_type()),
+                    true,
+                ),
+                semantic_type: SemanticType::Field,
+                column_id: 1,
+            })
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                ),
+                semantic_type: SemanticType::Timestamp,
+                column_id: 2,
+            });
+        let metadata = Arc::new(builder.build().unwrap());
+
+        let (dir, factory) =
+            PuffinManagerFactory::new_for_test_async("test_float_predicates_").await;
+        let file_id = FileId::random();
+        let mut creator = InvertedIndexer::new(
+            file_id,
+            &metadata,
+            new_intm_mgr(dir.path().to_string_lossy()).await,
+            None,
+            NonZeroUsize::new(1).unwrap(),
+            vec![IndexTarget::ColumnId(1)],
+        );
+        let batch = RecordBatch::try_from_iter([("v", values)]).unwrap();
+        creator.update_flat(&batch).await.unwrap();
+
+        let store = mock_object_store();
+        let manager = factory.build(
+            store.clone(),
+            RegionFilePathFactory::new("table0".into(), PathType::Bare),
+        );
+        let index_id = RegionIndexId::new(RegionFileId::new(metadata.region_id, file_id), 0);
+        let mut writer = manager.writer(&index_id).await.unwrap();
+        let (row_count, _) = creator.finish(&mut writer).await.unwrap();
+        assert_eq!(row_count, num_rows);
+        writer.finish().await.unwrap();
+
+        let mut mismatches = vec![];
+        for (expr, expected) in cases {
+            let applier = InvertedIndexApplierBuilder::new(
+                "table0".into(),
+                PathType::Bare,
+                store.clone(),
+                &metadata,
+                HashSet::from([1]),
+                factory.clone(),
+            )
+            .build(std::slice::from_ref(&expr))
+            .unwrap();
+            let actual: Vec<usize> = if let Some(applier) = applier {
+                let plan = applier.plan_for_sst(&metadata).unwrap().unwrap();
+                let output = applier
+                    .apply(index_id, None, &plan.index_applier, None)
+                    .await
+                    .unwrap();
+                output.matched_segment_ids.iter_ones().collect()
+            } else {
+                // Without an applier the scan reads every segment.
+                (0..num_rows).collect()
+            };
+            if actual != expected {
+                mismatches.push(format!("{expr}: expected {expected:?}, got {actual:?}"));
+            }
+        }
+        assert!(mismatches.is_empty(), "{mismatches:#?}");
+    }
+
+    /// Filters compare floats by total order, which sorts `-NaN` below every other value here.
+    #[rstest]
+    #[case::float32([-5.0, -f32::NAN, 0.0, 1.0, 2.0, 10.0].map(ScalarValue::from))]
+    #[case::float64([-5.0, -f64::NAN, 0.0, 1.0, 2.0, 10.0].map(ScalarValue::from))]
+    #[tokio::test]
+    async fn test_float_range_matches_stored_negative_nan(#[case] values: [ScalarValue; 6]) {
+        let [negative_five, negative_nan, zero, one, two, ten] = values;
+        let stored = [negative_five, negative_nan.clone(), one.clone(), ten];
+        let [negative_nan, zero, one, two] = [negative_nan, zero, one, two].map(lit);
+
+        check_float_predicates(
+            stored,
+            [
+                (col("v").lt(zero.clone()), vec![0, 1]),
+                (col("v").lt_eq(zero.clone()), vec![0, 1]),
+                // Ranges also filter the keys collected from equality and list predicates.
+                (
+                    col("v").eq(negative_nan.clone()).and(col("v").lt(zero)),
+                    vec![1],
+                ),
+                (
+                    col("v")
+                        .in_list(vec![negative_nan, one], false)
+                        .and(col("v").lt(two)),
+                    vec![1, 2],
+                ),
+            ],
+        )
+        .await;
+    }
+
+    /// No NaN is within two non-NaN bounds, so such ranges prune both stored NaNs.
+    #[rstest]
+    #[case::float32([-5.0, -f32::NAN, 0.0, 1.0, 2.0, 3.0, f32::NAN, 10.0].map(ScalarValue::from))]
+    #[case::float64([-5.0, -f64::NAN, 0.0, 1.0, 2.0, 3.0, f64::NAN, 10.0].map(ScalarValue::from))]
+    #[tokio::test]
+    async fn test_two_sided_float_range_prunes_stored_nans(#[case] values: [ScalarValue; 8]) {
+        let [negative_five, negative_nan, zero, one, two, three, nan, ten] = values;
+        let stored = [
+            negative_five,
+            negative_nan.clone(),
+            one.clone(),
+            two.clone(),
+            nan,
+            ten,
+        ];
+        let [negative_nan, zero, one, two, three] = [negative_nan, zero, one, two, three].map(lit);
+
+        check_float_predicates(
+            stored,
+            [
+                (col("v").gt(one.clone()).and(col("v").lt(three)), vec![3]),
+                (
+                    col("v")
+                        .in_list(vec![negative_nan.clone(), one.clone()], false)
+                        .and(col("v").gt(zero.clone()))
+                        .and(col("v").lt(two.clone())),
+                    vec![2],
+                ),
+                (col("v").gt_eq(one).and(col("v").lt_eq(two)), vec![2, 3]),
+                // A `-NaN` lower bound doesn't exclude the stored `-NaN`. The stored `+NaN` has the
+                // same key, so the index can't prune it here.
+                (
+                    col("v").gt(negative_nan).and(col("v").lt(zero)),
+                    vec![0, 1, 4],
+                ),
+            ],
+        )
+        .await;
+    }
+
+    /// A `-NaN` lower bound excludes no finite value, so it matters even without stored NaNs.
+    #[rstest]
+    #[case::float32([-f32::NAN, 1.0, 2.0, 3.0].map(ScalarValue::from))]
+    #[case::float64([-f64::NAN, 1.0, 2.0, 3.0].map(ScalarValue::from))]
+    #[tokio::test]
+    async fn test_float_range_with_negative_nan_bound(#[case] values: [ScalarValue; 4]) {
+        let [negative_nan, one, two, three] = values;
+        let stored = [one, two.clone(), three];
+        let [negative_nan, two] = [negative_nan, two].map(lit);
+
+        check_float_predicates(
+            stored,
+            [
+                (col("v").gt(negative_nan.clone()), vec![0, 1, 2]),
+                (col("v").gt_eq(negative_nan.clone()), vec![0, 1, 2]),
+                (negative_nan.clone().lt(col("v")), vec![0, 1, 2]),
+                (
+                    col("v").between(negative_nan.clone(), two.clone()),
+                    vec![0, 1],
+                ),
+                (
+                    col("v").gt_eq(negative_nan).and(col("v").lt_eq(two)),
+                    vec![0, 1],
+                ),
+            ],
+        )
+        .await;
+    }
+
+    #[rstest]
+    #[case::float32([1.0_f32, 2.0, 3.0].map(ScalarValue::from))]
+    #[case::float64([1.0_f64, 2.0, 3.0].map(ScalarValue::from))]
+    #[tokio::test]
+    async fn test_float_range_prunes_finite_values(#[case] values: [ScalarValue; 3]) {
+        let [one, two, three] = values.clone().map(lit);
+
+        check_float_predicates(
+            values,
+            [
+                (col("v").lt(two), vec![0]),
+                (col("v").gt(one).and(col("v").lt(three)), vec![1]),
+            ],
+        )
+        .await;
+    }
+
+    /// Payload bits sort a NaN above or below the canonical NaN of the same sign. The finite value
+    /// stored after it is below `+NaN` and above `-NaN`.
+    #[rstest]
+    #[case::float32_above_nan(
+        [f32::from_bits(0x7fc0_0001), 1.0].map(ScalarValue::from),
+        col("v").gt(lit(f32::NAN)),
+        vec![0]
+    )]
+    #[case::float32_signaling_below_nan(
+        [f32::from_bits(0x7f80_0002), 1.0].map(ScalarValue::from),
+        col("v").lt(lit(f32::NAN)),
+        vec![0, 1]
+    )]
+    #[case::float32_below_negative_nan(
+        [f32::from_bits(0xffc0_0001), 1.0].map(ScalarValue::from),
+        col("v").lt(lit(-f32::NAN)),
+        vec![0]
+    )]
+    // Go's `math.NaN()`.
+    #[case::float64_above_nan(
+        [f64::from_bits(0x7ff8_0000_0000_0001), 1.0].map(ScalarValue::from),
+        col("v").gt(lit(f64::NAN)),
+        vec![0]
+    )]
+    // The Prometheus stale marker.
+    #[case::float64_signaling_below_nan(
+        [f64::from_bits(0x7ff0_0000_0000_0002), 1.0].map(ScalarValue::from),
+        col("v").lt(lit(f64::NAN)),
+        vec![0, 1]
+    )]
+    #[case::float64_below_negative_nan(
+        [f64::from_bits(0xfff8_0000_0000_0001), 1.0].map(ScalarValue::from),
+        col("v").lt(lit(-f64::NAN)),
+        vec![0]
+    )]
+    #[tokio::test]
+    async fn test_float_range_matches_nan_payload(
+        #[case] stored: [ScalarValue; 2],
+        #[case] predicate: DfExpr,
+        #[case] expected: Vec<usize>,
+    ) {
+        check_float_predicates(stored, [(predicate, expected)]).await;
     }
 }

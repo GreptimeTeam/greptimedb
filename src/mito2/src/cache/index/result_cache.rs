@@ -525,7 +525,10 @@ impl InvertedIndexKey {
                             Predicate::InList(predicate) => {
                                 predicate.list.iter().map(|list| list.len()).sum::<usize>()
                             }
-                            Predicate::Range(_) => size_of::<RangePredicate>(),
+                            Predicate::Range(predicate) => {
+                                size_of::<RangePredicate>()
+                                    + predicate.extra_key.as_ref().map_or(0, |key| key.len())
+                            }
                             Predicate::RegexMatch(predicate) => predicate.pattern.len(),
                         })
                         .sum::<usize>()
@@ -620,6 +623,8 @@ impl MinMaxKey {
 
 #[cfg(test)]
 mod tests {
+    use std::hash::{BuildHasher, RandomState};
+
     use datafusion_common::ScalarValue;
     use datafusion_expr::{col, lit};
     use datatypes::arrow::datatypes::DataType as ArrowDataType;
@@ -638,6 +643,7 @@ mod tests {
                         lower: None,
                         upper: None,
                     },
+                    extra_key: None,
                 })],
             )])))
         };
@@ -650,6 +656,31 @@ mod tests {
             .await;
         assert!(cache.get(&a, file).await.is_some());
         assert!(cache.get(&b, file).await.is_none());
+    }
+
+    #[test]
+    fn test_inverted_key_should_distinguish_extra_key() {
+        let key = |extra_key: Option<&str>| {
+            PredicateKey::new_inverted(Arc::new(BTreeMap::from([(
+                IndexTarget::ColumnId(1),
+                vec![Predicate::Range(RangePredicate {
+                    range: Range {
+                        lower: None,
+                        upper: None,
+                    },
+                    extra_key: extra_key.map(Into::into),
+                })],
+            )])))
+        };
+        let hasher = RandomState::new();
+
+        let foo = key(Some("foo"));
+        assert_eq!(foo, key(Some("foo")));
+        assert_eq!(hasher.hash_one(&foo), hasher.hash_one(key(Some("foo"))));
+        for other in [key(None), key(Some("bar"))] {
+            assert_ne!(foo, other);
+        }
+        assert_eq!(foo.mem_usage(), key(None).mem_usage() + 3);
     }
 
     #[test]
