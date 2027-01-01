@@ -135,8 +135,8 @@ ORDER BY ts;
 
 For `json_path_query_first(j, '$.meta.name')` a scan can return `{"meta": ...}` instead of rebuilding unrelated members. Keep the entire `meta` value, including its shape: it might be an array that lax member access must unwrap. A missing member yields `{}`, a present null yields `{"meta":null}`, and an SQL null document stays SQL `NULL`.
 
-- `JsonTypeConcretizeRule` uses the SQL/JSON parser to recognize a direct column and a literal path starting with a named root member in two-argument first, array and row queries. Member steps, wildcards, literal subscripts, methods and descent within the subtree are safe. Filters and computed subscripts can refer back to `$`; these, dynamic paths, variables and Boolean checks keep full input. Multiple consumers may share a projection of the same member. A different member, `json_get` or a whole-document consumer on that column forces the original full `Variant` scan.
-- `ProjectedVariant` is a scan-only hint, not a new encoded type. Cache keys distinguish the member; Arrow output and `MergeScan` still use binary JSON. Mito reads the selected typed branch **and** the remainder, even for a typed scalar. The remainder can carry an explicit null or additional children. Look up the member in the Parquet Variant before converting to JSON, then use the same merge as whole-document reconstruction. The remainder bytes still have to be read. Legacy layouts without a remainder retain whole-root reads.
+- The original optimization recognized one named member in two-argument first, array and row queries. The follow-up below extends it to all SQL/JSON consumers, including operators.
+- `ProjectedVariant` is a scan-only hint, not a new encoded type. Cache keys distinguish the sorted member set; Arrow output and `MergeScan` still use binary JSON. Mito reads the selected typed branches **and** the remainder, even for a typed scalar. The remainder can carry an explicit null or additional children. Look up the selected members in the Parquet Variant before converting to JSON, then use the same merge as whole-document reconstruction. The remainder bytes still have to be read. Legacy layouts without a remainder retain whole-root reads.
 - `json_path_query_first` tries the leftmost branch for lax named members, single nonnegative literal indexes and `[*]`. A miss, implicit wrapping/unwrapping, strict mode or any potentially failing later step falls back to ordinary evaluation. Lax existence probes read a bounded array prefix by index, then switch to linear traversal on long misses because `jsonb` index lookups scan from the beginning. Array and row queries still materialize all matches.
 
 ### Measurement
@@ -183,7 +183,38 @@ End-to-end median milliseconds on a Ryzen AI 9 HX 370, with both server and HTTP
 | Remainder `meta.name` (512) | 359 → 17.8 | 363 → 17.0 |
 | Expanded span names (65,536) | 418 → 415 | 416 → 412 |
 
-This fixture favors pruning for the two small fields. Selecting `spans` still requires reconstructing almost the entire document. Use `EXPLAIN ANALYZE VERBOSE` to check `json_target_types`: `{"ProjectedVariant":"meta"}` selects one subtree, while `"Variant"` reads the whole value. The list projection can run below `MergeScan` even when `UNNEST` stays above it.
+This fixture favors pruning for the two small fields. Selecting `spans` still requires reconstructing almost the entire document. Use `EXPLAIN ANALYZE VERBOSE` to check `json_target_types`: `{"ProjectedVariant":["meta"]}` selects one subtree, while `"Variant"` reads the whole value. The list projection can run below `MergeScan` even when `UNNEST` stays above it.
+
+### Follow-up: compare JSONPath predicates with ordinary SQL
+
+`JsonTypeConcretizeRule` collects the first named member of **every** `$` in a literal path on a direct column. For example, `j @? '$.vals[*] ? (@ > $.score)'` reads `score` and `vals`, not the rest of `j`. This includes nested predicates, computed bounds, arithmetic, methods and `_tz` calls. The parser distinguishes `$` from `@` and `$variables`; the optimizer visits the SQL expressions supplying variables and `silent` separately. Other paths and exact `json_get` projections on the same column contribute their own members.
+
+A bare root, root wildcard or root descent anywhere in the expression, a dynamic path, invalid syntax, a whole-document consumer or a legacy two-argument Boolean call keeps the full scan. The evaluator still handles ordering, duplicates, unwrapping, unknowns and errors. In particular, **do not substitute a typed SQL comparison** based only on the current schema: after `ALTER TABLE`, older files can contain a string, an array or a missing member at a newly declared integer path. A top-level predicate passed to `json_path_match` can return its truth value directly; a non-predicate sequence still requires the single-Boolean check.
+
+Run the paired benchmark against an isolated standalone server. It creates and drops its own table, checks the expected count on every request, warms each plan using `EXPLAIN ANALYZE VERBOSE`, then interleaves queries in a seeded random order and reports median HTTP latency before and after flush.
+
+```sh
+python3 scripts/bench-json-path.py --rows 512 --spans 128
+python3 scripts/bench-json-path.py --rows 8192 --spans 0
+```
+
+Local debug builds on the same Ryzen AI 9 HX 370, server pinned to CPUs 0–3. Median milliseconds for the fixture above, compared with `bcc9adaf7a` (five rounds for the wide baseline, seven otherwise). The SQL controls use dot access on the **same JSON2 column** on the optimized build. The string predicate on a separate ordinary `STRING` column took 15.3 ms before flush and 15.5 ms after flush for the wide fixture.
+
+| Rows / spans, counted result | Before flush: old path → new path / SQL | After flush: old path → new path / SQL |
+| --- | ---: | ---: |
+| 512 / 128, `service` equality (`@@`) | 373.9 → 20.1 / 242.5 | 369.9 → 18.4 / 16.4 |
+| 512 / 128, same equality as a filter (`@?`) | 371.6 → 20.8 / 242.5 | 371.7 → 19.1 / 16.4 |
+| 512 / 128, same equality with a variable | 372.9 → 20.2 / 242.5 | 369.1 → 19.5 / 16.4 |
+| 512 / 128, `meta.name` equality | 371.7 → 20.9 / 242.9 | 369.0 → 19.8 / 239.0 |
+| 512 / 128, `score >= 50` | 374.3 → 19.4 / 242.5 | 368.6 → 18.9 / 16.3 |
+| 512 / 128, `active` | 371.1 → 19.2 / 241.6 | 370.3 → 18.6 / 15.4 |
+| 512 / 128, `service` and `score` | 371.4 → 20.9 / 243.9 | 370.4 → 19.5 / 17.8 |
+| 512 / 128, count `j.service` filtered by `score` | 369.4 → 20.2 / 242.2 | 372.8 → 19.7 / 15.7 |
+| 512 / 128, first `service` | 17.3 → 16.0 / 238.3 | 16.7 → 15.5 / 13.4 |
+| 8,192 / 0, `service` equality | 72.9 → 36.6 / 42.2 | 131.8 → 60.5 / 17.4 |
+| 8,192 / 0, `service` and `score` | 74.4 → 44.5 / 44.5 | 134.8 → 76.5 / 18.3 |
+
+The wide fixture measures avoidance of an unrelated array. The original dot-access scan also converts the remainder in memory and for unexpanded fields on disk. After flush, a declared scalar SQL projection can skip the remainder entirely; a JSONPath projection cannot. The compact fixture exposes the remaining gap: the JSONPath scan reconstructs binary objects and evaluates per row instead of applying an Arrow comparison to an already typed array. For compact `service` equality the filter alone took about 23 ms versus 0.43 ms in the SQL plan. These debug measurements are not release throughput estimates.
 
 ## Ninth milestone: suppress evaluation errors
 
@@ -316,7 +347,7 @@ RUST_MIN_STACK=8388608 cargo nextest run -p common-function -p query -p datatype
 | --- | --- | --- |
 | 1–4 | `query`, `filter`, `check`, `expressions` | Presence, lexical scope, ordered traversal, three-valued predicates, regex flags and evaluation limits |
 | 5–6 | `methods`, `expressions` | Arithmetic, precision, conversions and invalid operands |
-| 7–8 | `rows`, `projection` | Row counts, duplicate order, padding, projected reads and full-document fallback |
+| 7–8 | `rows`, `projection`, `member_scan`, `member_evolution` | Row counts, duplicate order, padding, multi-member predicates, mixed SQL projections, schema changes and full-document fallback |
 | 9–10 | `silent`, `operators`, `operator_scan`, `operator_compat` | Completed matches, error boundaries, operator dispatch, precedence and protocols |
 | 11 | `keyvalue`, `keyvalue_scan`, `keyvalue_identity` | Member order, source identity, generated pairs and filters over typed and unexpanded members |
 | 11 | `temporal`, `temporal_templates`, `temporal_tz`, `temporal_scan`, `temporal_session` | Typed comparisons, templates, rounding, session changes, daylight saving transitions and view execution |

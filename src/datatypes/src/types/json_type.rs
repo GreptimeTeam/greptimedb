@@ -65,11 +65,10 @@ pub enum JsonNativeType {
     /// "lifted" type of two conflicting JSON types. For example, when merging JSON types of "Bool"
     /// and "Number".
     Variant,
-    /// Scan-only hint: return a binary document containing just this top-level
-    /// member, preserving absence and JSON null. Never a stored schema type.
-    /// Unlike a typed object, merging with any different hint requires Variant.
+    /// Scan-only hint: return a binary object containing these complete root
+    /// members, preserving absence and JSON null. Sorted for stable cache keys.
     #[serde(skip)]
-    ProjectedVariant(String),
+    ProjectedVariant(std::collections::BTreeSet<String>),
 }
 
 /// Arrow representation for explicit JSON2 strings, including nested lists.
@@ -129,6 +128,19 @@ impl JsonNativeType {
 
         let zelf = std::mem::take(self);
         *self = match (zelf, other) {
+            (Self::ProjectedVariant(mut keys), Self::ProjectedVariant(other)) => {
+                keys.extend(other.iter().cloned());
+                Self::ProjectedVariant(keys)
+            }
+            // Exact json_get paths can consume binary JSON too. Keep their
+            // complete root members, without coercing the SQL/JSON input.
+            (Self::ProjectedVariant(mut keys), Self::Object(fields)) if !fields.is_empty() => {
+                keys.extend(fields.keys().cloned());
+                Self::ProjectedVariant(keys)
+            }
+            (Self::Object(fields), Self::ProjectedVariant(keys)) if !fields.is_empty() => {
+                Self::ProjectedVariant(fields.into_keys().chain(keys.iter().cloned()).collect())
+            }
             (JsonNativeType::Object(mut this), JsonNativeType::Object(that)) => {
                 merge_object(&mut this, that);
                 JsonNativeType::Object(this)
@@ -313,7 +325,7 @@ impl Display for JsonNativeType {
                 )
             }
             JsonNativeType::Variant => write!(f, r#""<Variant>""#),
-            JsonNativeType::ProjectedVariant(key) => write!(f, "ProjectedVariant({key:?})"),
+            JsonNativeType::ProjectedVariant(keys) => write!(f, "ProjectedVariant({keys:?})"),
         }
     }
 }

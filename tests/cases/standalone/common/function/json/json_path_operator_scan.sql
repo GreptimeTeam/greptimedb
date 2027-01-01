@@ -29,7 +29,7 @@ SELECT ts, j @? '$.flag' AS present, j @@ '$.active' AS active,
 
 SELECT ts FROM path_ops WHERE j @? '$.a[*] ? (@ > 4)' AND j @@ '$.active' ORDER BY ts;
 
--- A whole-document check must not lose its input to a sibling member projection.
+-- The Boolean check and its sibling query need all three named members.
 SELECT ts, json_to_string(json_path_query_first(j, '$.a')) AS arr,
        j @@ '$.active == true && exists($.flag)' AS active_with_flag
 FROM path_ops ORDER BY ts;

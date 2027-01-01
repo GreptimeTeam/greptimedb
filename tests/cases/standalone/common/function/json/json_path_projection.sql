@@ -30,7 +30,7 @@ SELECT ts, json_to_string(json_path_query_first(j, '$.meta')) AS meta FROM path_
 
 SELECT ts, json_to_string(json_path_query(j, '$.cold[*].n')) AS n FROM path_projection ORDER BY ts, n;
 
--- Whole-document fallback: conflicting projections, dynamic paths and references back to the root.
+-- Merge named members used by json_get and filters. Dynamic paths need the whole document.
 SELECT ts, json_get(j, '$.hot') AS hot,
        json_to_string(json_path_query_array(j, '$.cold')) AS cold FROM path_projection ORDER BY ts;
 

@@ -28,7 +28,7 @@ use json_get_rewriter::JsonGetRewriter;
 use json_is::{
     JsonIsArray, JsonIsBool, JsonIsFloat, JsonIsInt, JsonIsNull, JsonIsObject, JsonIsString,
 };
-pub use json_path_query::{JsonPathCheck, projected_json_path_member};
+pub use json_path_query::{JsonPathCheck, projected_json_path_members};
 use json_path_query::{JsonPathQuery, TzFunction};
 use json_to_string::JsonToStringFunction;
 use parse_json::ParseJsonFunction;

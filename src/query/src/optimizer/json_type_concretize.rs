@@ -144,6 +144,15 @@ fn collect_expr_hints(
 ) -> Result<TreeNodeRecursion> {
     expr.apply(|expr| {
         if let Some((column, json_type)) = deduce_json_type(expr)? {
+            // Skip the document (otherwise it gets a whole-column hint), but
+            // still visit variables and silent flags, even when they reuse it.
+            if matches!(json_type, JsonNativeType::ProjectedVariant(_))
+                && let Expr::ScalarFunction(f) = expr
+            {
+                for arg in f.args.iter().skip(2) {
+                    collect_expr_hints(arg, hints)?;
+                }
+            }
             merge_column_hint(hints, column, json_type);
             Ok(TreeNodeRecursion::Jump)
         } else {
@@ -190,16 +199,14 @@ fn deduce_json_type(expr: &Expr) -> Result<Option<(&Column, JsonNativeType)>> {
     let f = match expr {
         Expr::ScalarFunction(f) if f.name().eq_ignore_ascii_case(JsonGetWithType::NAME) => f,
         Expr::ScalarFunction(f) => {
-            use common_function::scalars::json::projected_json_path_member;
+            use common_function::scalars::json::projected_json_path_members;
 
-            // Jump over children only for a direct column and a literal. In
-            // particular a variables column must still get its own full hint.
-            if let [doc, path] = f.args.as_slice()
+            if let [doc, path, ..] = f.args.as_slice()
                 && let Some(column) = projected_column(doc)
                 && let Some(path) = path.as_literal().and_then(|v| v.try_as_str()).flatten()
-                && let Some(key) = projected_json_path_member(f.name(), path)
+                && let Some(keys) = projected_json_path_members(f.name(), f.args.len(), path)
             {
-                return Ok(Some((column, JsonNativeType::ProjectedVariant(key))));
+                return Ok(Some((column, JsonNativeType::ProjectedVariant(keys))));
             }
             return Ok(None);
         }
@@ -773,26 +780,39 @@ mod tests {
             let (_, plan) = build_json2_plan(exprs)?;
             Ok(scan_hints(plan)?[0]["j"].clone())
         };
+        let projected = |keys: &[&str]| {
+            JsonNativeType::ProjectedVariant(keys.iter().map(|k| k.to_string()).collect())
+        };
         let first = query("json_path_query_first", path_expr("$.a[0].b"));
         let rows = query("json_path_query", path_expr("$.a[*]"));
-        assert_eq!(
-            hint(vec![first.clone(), rows])?,
-            JsonNativeType::ProjectedVariant("a".into())
-        );
+        assert_eq!(hint(vec![first.clone(), rows])?, projected(&["a"]));
         assert_eq!(
             hint(vec![query(
                 "json_path_query_array",
                 path_expr(r#"strict $."a.b".x"#)
             )])?,
-            JsonNativeType::ProjectedVariant("a.b".into())
+            projected(&["a.b"])
         );
+        for path in [
+            "$.a[$.b]",
+            "$.a ? (@ > $.b)",
+            "$.a == $.b",
+            "$.a[$.b to $.b + 1]",
+            "$.a ? (exists(@.c ? (@ > $.b)))",
+        ] {
+            assert_eq!(
+                hint(vec![query("json_path_query_array", path_expr(path))])?,
+                projected(&["a", "b"]),
+                "{path}"
+            );
+        }
         for path in [
             "$",
             "$.*",
             "$.**.x",
-            "$.a[$.b]",
-            "$.a ? (@ > $.b)",
-            "$.a == 1",
+            "$.a[$.*]",
+            "$.a ? (@ > $)",
+            "$.a == $.**.x",
             "$.a[",
         ] {
             assert_eq!(
@@ -801,12 +821,39 @@ mod tests {
                 "{path}"
             );
         }
+        use common_function::scalars::json::JsonPathCheck;
+        let check = JsonPathCheck::Match.operator(col("j"), path_expr("$.c == 1 && $.b == 2"));
+        assert_eq!(
+            hint(vec![first.clone(), check])?,
+            projected(&["a", "b", "c"])
+        );
+        assert_eq!(
+            hint(vec![query("json_path_exists_tz", path_expr("$.a"))])?,
+            projected(&["a"])
+        );
+        let mut vars =
+            JsonPathCheck::Exists.operator(col("j"), path_expr("$.a ? (@ > $threshold)"));
+        if let Expr::ScalarFunction(f) = &mut vars {
+            f.args[2] = col("j");
+        }
+        let get = json_get_expr(col("j"), path_expr("b.c"), None)?;
+        for exprs in [vec![get.clone(), first.clone()], vec![first.clone(), get]] {
+            assert_eq!(hint(exprs)?, projected(&["a", "b"]));
+        }
         for other in [
             col("j"),
-            json_get_expr(col("j"), path_expr("b"), None)?,
-            query("json_path_query_array", path_expr("$.b")),
+            vars,
+            json_get_expr(col("j"), path_expr("$"), None)?,
+            json_get_expr(col("j"), path_expr("$.b[*]"), None)?,
         ] {
             assert_eq!(hint(vec![first.clone(), other])?, JsonNativeType::Variant);
+        }
+        // Legacy overloads take binary inputs, not the mock scan's unresolved
+        // struct. Check hint collection without coercing their arguments.
+        for name in ["json_path_match", "json_path_exists"] {
+            let mut hints = HashMap::new();
+            collect_expr_hints(&query(name, path_expr("$.a")), &mut hints)?;
+            assert_eq!(hints[&Column::from_name("j")], JsonNativeType::Variant);
         }
         Ok(())
     }

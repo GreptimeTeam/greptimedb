@@ -2142,7 +2142,7 @@ pub(crate) struct RowGroupReaderBuilder {
     output_schema: SchemaRef,
     /// JSON2 columns that must be semantically rewritten into the projected target layout.
     json2_rewrite_targets: HashMap<String, Json2TargetLayout>,
-    json2_projected_members: Arc<HashMap<String, String>>,
+    json2_projected_members: Arc<super::json_align::ProjectedMembers>,
     /// Object store as an Operator.
     object_store: ObjectStore,
     /// Projection mask.

@@ -652,15 +652,15 @@ fn json_target_nested_paths(
 }
 
 fn json_nested_paths(column_name: &str, json_type: &JsonNativeType) -> Vec<NestedPath> {
-    if let JsonNativeType::ProjectedVariant(key) = json_type {
+    if let JsonNativeType::ProjectedVariant(keys) = json_type {
         // Even an explicit scalar may have a JSON null in the remainder.
-        return vec![
-            vec![column_name.to_string(), key.clone()],
-            vec![
-                column_name.to_string(),
-                JSON2_REMAINDER_FIELD_NAME.to_string(),
-            ],
-        ];
+        return keys
+            .iter()
+            .map(String::as_str)
+            .filter(|key| *key != JSON2_REMAINDER_FIELD_NAME)
+            .chain([JSON2_REMAINDER_FIELD_NAME])
+            .map(|key| vec![column_name.to_string(), key.to_string()])
+            .collect();
     }
     let mut paths = Vec::new();
     let mut current = vec![column_name.to_string()];
@@ -982,6 +982,22 @@ mod tests {
         assert_eq!(
             &[1, 2, 3, 4, 5],
             read_format.parquet_read_columns().root_indices()
+        );
+    }
+
+    #[test]
+    fn test_binary_member_projection_reads_complete_branches_and_remainder() {
+        let keys = ["a.b", "meta", JSON2_REMAINDER_FIELD_NAME]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(
+            json_nested_paths("j", &JsonNativeType::ProjectedVariant(keys)),
+            [
+                vec!["j", "a.b"],
+                vec!["j", "meta"],
+                vec!["j", JSON2_REMAINDER_FIELD_NAME]
+            ]
         );
     }
 

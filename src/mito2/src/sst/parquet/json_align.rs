@@ -15,7 +15,7 @@
 //! Shared JSON2 conversion for Parquet streams and in-memory query batches.
 //! Query types must agree before merge/dedup; compaction Rewrite retains physical layouts.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -45,6 +45,9 @@ use crate::read::read_columns::JSON_KEY_PROJECTION;
 use crate::sst::parquet::Json2TargetLayout;
 
 pub(crate) type ProjectedRecordBatchStream = BoxStream<'static, Result<RecordBatch>>;
+
+/// Complete top-level subtrees needed for each binary JSON2 query target.
+pub(crate) type ProjectedMembers = HashMap<String, BTreeSet<String>>;
 
 /// Specifies how JSON columns in a record batch are aligned.
 #[derive(Debug)]
@@ -96,8 +99,7 @@ pub struct JsonSchemaAligner<S> {
     all_roots_present: bool,
     /// Alignment mode with parsed and validated rewrite settings.
     mode: ResolvedAlignMode,
-    /// Optional top-level member per JSON2 column, for binary query targets only.
-    projected_members: Arc<HashMap<String, String>>,
+    projected_members: Arc<ProjectedMembers>,
     /// The cache for whether incoming batches already match output schema.
     is_schema_matched: Option<bool>,
 }
@@ -144,7 +146,7 @@ where
         })
     }
 
-    pub(crate) fn with_projected_members(mut self, members: Arc<HashMap<String, String>>) -> Self {
+    pub(crate) fn with_projected_members(mut self, members: Arc<ProjectedMembers>) -> Self {
         self.projected_members = members;
         self
     }
@@ -154,18 +156,18 @@ where
 pub(crate) fn projected_members(
     metadata: &RegionMetadata,
     read_cols: &crate::read::read_columns::ReadColumns,
-) -> HashMap<String, String> {
+) -> ProjectedMembers {
     use datatypes::types::json_type::JsonNativeType;
 
     read_cols
         .json_target_types()
         .keys()
         .filter_map(|id| {
-            let JsonNativeType::ProjectedVariant(key) = read_cols.json_target_type(*id)? else {
+            let JsonNativeType::ProjectedVariant(keys) = read_cols.json_target_type(*id)? else {
                 return None;
             };
             let name = &metadata.column_by_id(*id)?.column_schema.name;
-            Some((name.clone(), key.clone()))
+            Some((name.clone(), keys.clone()))
         })
         .collect()
 }
@@ -210,7 +212,7 @@ where
 pub(crate) fn align_query_batch_with_members(
     batch: RecordBatch,
     query_schema: &SchemaRef,
-    members: &HashMap<String, String>,
+    members: &ProjectedMembers,
 ) -> Result<RecordBatch> {
     if members.is_empty() {
         return align_query_batch(batch, query_schema);
@@ -275,16 +277,16 @@ fn align_projected_array(
     source_array: &ArrayRef,
     source_field: &Field,
     target_field: &FieldRef,
-    members: &HashMap<String, String>,
+    members: &ProjectedMembers,
 ) -> Result<ArrayRef> {
     if target_field.data_type() == &DataType::Binary
-        && let Some(member) = members.get(target_field.name())
+        && let Some(keys) = members.get(target_field.name())
         && is_json2_extension_type(target_field)
         && is_json2_extension_type(source_field)
         && source_array.data_type() != target_field.data_type()
     {
         return JsonArray::from(source_array)
-            .project_json2_member(source_field, member)
+            .project_json2_members(source_field, keys)
             .context(DataTypeMismatchSnafu);
     }
     align_array(source_array, source_field, target_field)
@@ -296,7 +298,7 @@ fn align_projected_batch(
     projected_root_presence: &[bool],
     expected_input_col_num: usize,
     mode: &ResolvedAlignMode,
-    members: &HashMap<String, String>,
+    members: &ProjectedMembers,
 ) -> Result<RecordBatch> {
     ensure!(
         rb.columns().len() == expected_input_col_num,

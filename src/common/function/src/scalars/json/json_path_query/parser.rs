@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeSet;
+
 use arrow::compute::kernels::cast_utils;
 use arrow::datatypes::Decimal128Type;
 use datafusion_common::{Result, exec_datafusion_err, exec_err};
@@ -32,31 +34,53 @@ struct Parser<'a> {
     in_subscript: bool,
     needs_identity: bool,
     needs_temporal: bool,
+    // Only populated at planning time. None disables collection, including
+    // after a reference that needs the entire document.
+    root_members: Option<BTreeSet<String>>,
 }
 
 impl QueryPath {
     pub(crate) fn parse(path: &str) -> Result<Self> {
-        let mut parser = Parser {
-            rest: path.trim(),
+        Parser::new(path).parse()
+    }
+
+    pub(super) fn projected_members(path: &str) -> Option<BTreeSet<String>> {
+        let mut parser = Parser::new(path);
+        parser.root_members = Some(BTreeSet::new());
+        parser.parse().ok()?;
+        parser.root_members.filter(|keys| !keys.is_empty())
+    }
+}
+
+impl<'a> Parser<'a> {
+    fn new(path: &'a str) -> Self {
+        Self {
+            rest: path,
             in_subscript: false,
             needs_identity: false,
             needs_temporal: false,
-        };
-        let strict = parser.take("strict");
-        if !strict {
-            parser.take("lax");
+            root_members: None,
         }
-        let expression = parser
+    }
+
+    fn parse(&mut self) -> Result<QueryPath> {
+        let path = self.rest;
+        self.rest = path.trim();
+        let strict = self.take("strict");
+        if !strict {
+            self.take("lax");
+        }
+        let expression = self
             .expression(0, false)
             .map_err(|e| exec_datafusion_err!("Invalid JSONPath {path:?}: {}", e.message()))?;
-        if !parser.rest.is_empty() {
+        if !self.rest.is_empty() {
             return exec_err!("Unsupported JSONPath expression {path:?}");
         }
-        Ok(Self {
+        Ok(QueryPath {
             strict,
             expression,
-            needs_identity: parser.needs_identity,
-            needs_temporal: parser.needs_temporal,
+            needs_identity: self.needs_identity,
+            needs_temporal: self.needs_temporal,
             session: None,
         })
     }
@@ -290,7 +314,19 @@ impl Parser<'_> {
         } else {
             return exec_err!("expected a path or JSON scalar");
         };
-        self.accessors(base, depth, current)
+        let expr = self.accessors(base, depth, current)?;
+        // Every `$` passes through operand(), including those in filters,
+        // subscript bounds and arithmetic. `@` and variables aren't roots.
+        if let Some(keys) = &mut self.root_members
+            && let Expression::Path(Source::Root, steps) = &expr
+        {
+            if let Some(Accessor::Member(Some(key))) = steps.first() {
+                keys.insert(key.clone());
+            } else {
+                self.root_members = None;
+            }
+        }
+        Ok(expr)
     }
 
     fn accessors(&mut self, base: Expression, depth: usize, current: bool) -> Result<Expression> {

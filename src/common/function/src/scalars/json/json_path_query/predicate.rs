@@ -95,11 +95,20 @@ impl Evaluation<'_> {
             }
             Predicate::Compare(left, op, right) => {
                 let left = self.operands(left, scope)?;
-                // The prefix is a single string, not a sequence of alternatives.
-                let right = if matches!(op, Comparison::StartsWith) {
-                    self.evaluate(right, scope)?
+                // A parsed literal is always a scalar. Borrow it rather than
+                // cloning its bytes and allocating a sequence per candidate.
+                let values;
+                let right = if let Expression::Literal(value) = right {
+                    self.charge(1 + value.len() / 64)?;
+                    std::slice::from_ref(value)
                 } else {
-                    self.operands(right, scope)?
+                    // A prefix is one string, not a sequence of alternatives.
+                    values = if matches!(op, Comparison::StartsWith) {
+                        self.evaluate(right, scope)?
+                    } else {
+                        self.operands(right, scope)?
+                    };
+                    &values
                 };
                 self.any_match(left.iter().flat_map(|a| {
                     right

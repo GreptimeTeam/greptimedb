@@ -2860,7 +2860,7 @@ fn explain_json_type(target: &JsonNativeType) -> JsonValue {
             .collect(),
         JsonNativeType::Array(item) => JsonValue::Array(vec![explain_json_type(item)]),
         JsonNativeType::Number(number) => json!(number),
-        JsonNativeType::ProjectedVariant(key) => json!({"ProjectedVariant": key}),
+        JsonNativeType::ProjectedVariant(keys) => json!({"ProjectedVariant": keys}),
         JsonNativeType::Null
         | JsonNativeType::Bool
         | JsonNativeType::String
@@ -3578,6 +3578,15 @@ mod tests {
     use crate::sst::file::FileMeta;
     use crate::test_util::memtable_util::metadata_with_primary_key;
     use crate::test_util::scheduler_util::SchedulerEnv;
+
+    #[test]
+    fn test_explain_projected_members() {
+        let keys = ["b".into(), "a".into()].into();
+        assert_eq!(
+            explain_json_type(&JsonNativeType::ProjectedVariant(keys)),
+            json!({"ProjectedVariant": ["a", "b"]})
+        );
+    }
 
     #[test]
     fn test_explain_json_type_nested_array() {

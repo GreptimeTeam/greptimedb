@@ -77,7 +77,7 @@ SELECT ts FROM path_ops WHERE j @? '$.a[*] ? (@ > 4)' AND j @@ '$.active' ORDER 
 | 1970-01-01T00:00:00.007 |
 +-------------------------+
 
--- A whole-document check must not lose its input to a sibling member projection.
+-- The Boolean check and its sibling query need all three named members.
 SELECT ts, json_to_string(json_path_query_first(j, '$.a')) AS arr,
        j @@ '$.active == true && exists($.flag)' AS active_with_flag
 FROM path_ops ORDER BY ts;

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use arrow::buffer::NullBuffer;
@@ -55,7 +56,7 @@ use crate::vectors::json::variant::variant_to_json_values;
 pub struct JsonArray<'a> {
     inner: &'a ArrayRef,
     /// Only set on a temporary view used for a binary member projection.
-    projected_member: Option<&'a str>,
+    projected_members: Option<&'a BTreeSet<String>>,
 }
 
 /// Keys of the selected object and top-level string columns in request order.
@@ -100,14 +101,34 @@ impl ObjectProjectionBuilder {
 }
 
 impl JsonArray<'_> {
-    /// Reconstruct one top-level member as a binary JSON object. Legacy layouts
-    /// without a remainder use the normal whole-document projection.
-    pub fn project_json2_member(&self, field: &Field, member: &str) -> Result<ArrayRef> {
-        JsonArray {
-            inner: self.inner,
-            projected_member: Some(member),
+    /// Reconstruct selected top-level members as a binary JSON object. Legacy
+    /// layouts without a remainder use the normal whole-document projection.
+    pub fn project_json2_members(
+        &self,
+        field: &Field,
+        members: &BTreeSet<String>,
+    ) -> Result<ArrayRef> {
+        if json2_remainder_field(field)?.is_none() {
+            return self.project_to(&DataType::Binary);
         }
-        .project_to_v2(field, &DataType::Binary)
+        // Encode the reconstructed objects directly into the binary batch,
+        // reusing the encoding buffer across rows.
+        let view = JsonArray {
+            inner: self.inner,
+            projected_members: Some(members),
+        };
+        let mut builder = arrow_array::builder::BinaryBuilder::with_capacity(self.inner.len(), 0);
+        let mut buf = Vec::new();
+        for value in view.json2_values()? {
+            if value.is_null() {
+                builder.append_null();
+            } else {
+                buf.clear();
+                jsonb::Value::from(value).write_to_vec(&mut buf);
+                builder.append_value(&buf);
+            }
+        }
+        Ok(Arc::new(builder.finish()))
     }
 
     /// Try to get the value (as a [Value]) at the index `i`.
@@ -510,10 +531,22 @@ impl JsonArray<'_> {
         let structs = self.inner.as_struct_opt().context(AlignJsonArraySnafu {
             reason: "JSON2 layout v2 root array must be a struct",
         })?;
+        // Select explicit branches once per batch, not once per row.
+        let children = structs
+            .fields()
+            .iter()
+            .zip(structs.columns())
+            .filter(|(field, _)| {
+                field.name() != JSON2_REMAINDER_FIELD_NAME
+                    && self
+                        .projected_members
+                        .is_none_or(|keys| keys.contains(field.name()))
+            })
+            .collect::<Vec<_>>();
         let remainder = structs.column_by_name(JSON2_REMAINDER_FIELD_NAME);
         let mut remainders = if let Some(remainder) = remainder {
-            match self.projected_member {
-                Some(key) => super::variant::project_variant_values(remainder, Some(key))?,
+            match self.projected_members {
+                Some(keys) => super::variant::project_variant_values(remainder, Some(keys))?,
                 None => variant_to_json_values(remainder)?,
             }
         } else {
@@ -538,12 +571,7 @@ impl JsonArray<'_> {
                 }
             };
 
-            for (child, column) in structs.fields().iter().zip(structs.columns()) {
-                if child.name() == JSON2_REMAINDER_FIELD_NAME
-                    || self.projected_member.is_some_and(|key| child.name() != key)
-                {
-                    continue;
-                }
+            for &(child, column) in &children {
                 let mut value = JsonArray::from(column).try_get_value(i)?;
                 // Arrow child nulls cannot distinguish a missing path from an explicit JSON
                 // null. Builders preserve explicit null presence in the remainder, so nulls
@@ -813,7 +841,7 @@ impl<'a> From<&'a ArrayRef> for JsonArray<'a> {
     fn from(inner: &'a ArrayRef) -> Self {
         Self {
             inner,
-            projected_member: None,
+            projected_members: None,
         }
     }
 }
@@ -1185,7 +1213,8 @@ mod test {
             "missing",
             JSON2_REMAINDER_FIELD_NAME,
         ] {
-            let partial = JsonArray::from(&array).project_json2_member(&field, key)?;
+            let keys = BTreeSet::from([key.to_string()]);
+            let partial = JsonArray::from(&array).project_json2_members(&field, &keys)?;
             for (row, doc) in full.iter().enumerate() {
                 let expected = doc
                     .get(key)
@@ -1193,6 +1222,16 @@ mod test {
                 assert_eq!(expected, JsonArray::from(&partial).try_get_value(row)?);
             }
         }
+        let keys = BTreeSet::from(["nested".into(), "count".into(), "missing".into()]);
+        let partial = JsonArray::from(&array).project_json2_members(&field, &keys)?;
+        assert_eq!(
+            JsonArray::from(&partial).try_get_value(0)?,
+            json!({"count": 42, "nested": {"left":"value", "right":true}})
+        );
+        assert_eq!(
+            JsonArray::from(&partial).try_get_value(1)?,
+            json!({"nested":{}})
+        );
         Ok(())
     }
 

@@ -18,7 +18,7 @@ mod parser;
 mod predicate;
 mod temporal;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::{self, Display};
 use std::sync::{Arc, LazyLock};
 
@@ -306,14 +306,19 @@ impl JsonPathCheck {
         vars: Option<RawJsonb<'_>>,
         silent: bool,
     ) -> EvalResult<Option<bool>> {
+        let (mut eval, scope) = path.context(root, vars, silent)?;
         if matches!(self, Self::Exists) {
-            let (mut eval, scope) = path.context(root, vars, silent)?;
             return match eval.exists(&path.expression, scope) {
                 Err(e) if silent && e.suppressible() => Ok(None),
                 result => result.map(Some),
             };
         }
-        let items = path.items(root, vars, silent)?;
+        // A predicate always emits exactly one Boolean or JSON null. Use its
+        // truth value directly instead of encoding and decoding a JSON item.
+        if let Expression::Predicate(predicate) = &path.expression {
+            return eval.test(predicate, scope);
+        }
+        let items = eval.results(&path.expression, scope)?;
         if let [item] = items.as_slice() {
             let raw = item.as_raw();
             if raw.is_null()? {
@@ -427,36 +432,26 @@ fn map_paths<T>(
     Ok(ColumnarValue::Array(output.finish()))
 }
 
-/// A named first step can read just that subtree if no later expression
-/// can refer back to `$`. Leave validation and errors to normal execution.
-pub fn projected_json_path_member(function: &str, path: &str) -> Option<String> {
-    if !matches!(
-        function,
-        JSON_PATH_QUERY | "json_path_query_first" | "json_path_query_array"
-    ) {
-        return None;
+/// Complete root members needed by a literal SQL/JSON path. Legacy Boolean
+/// calls use a different grammar. Leave validation errors to normal execution.
+pub fn projected_json_path_members(
+    function: &str,
+    arity: usize,
+    path: &str,
+) -> Option<BTreeSet<String>> {
+    match function {
+        JSON_PATH_QUERY
+        | JSON_PATH_QUERY_TZ
+        | "json_path_query_first"
+        | "json_path_query_array"
+        | "json_path_query_first_tz"
+        | "json_path_query_array_tz"
+        | "json_path_exists_tz"
+        | "json_path_match_tz" => (),
+        "json_path_exists" | "json_path_match" if arity >= 3 => (),
+        _ => return None,
     }
-    let Expression::Path(Source::Root, steps) = QueryPath::parse(path).ok()?.expression else {
-        return None;
-    };
-    let mut steps = steps.into_iter();
-    let Accessor::Member(Some(key)) = steps.next()? else {
-        return None;
-    };
-    steps
-        .all(|step| match step {
-            Accessor::Member(_)
-            | Accessor::Array(None)
-            | Accessor::Method(_)
-            | Accessor::Temporal(_)
-            | Accessor::Descendants(_) => true,
-            Accessor::Array(Some(indices)) => indices.iter().all(|i| {
-                matches!(i.start, Index::Position(_))
-                    && matches!(i.end, None | Some(Index::Position(_)))
-            }),
-            Accessor::Filter(_) => false,
-        })
-        .then_some(key)
+    QueryPath::projected_members(path)
 }
 
 struct QueryPath {

@@ -1,0 +1,209 @@
+-- A predicate can depend on several complete subtrees, not just the first key.
+CREATE TABLE path_members (
+    ts TIMESTAMP TIME INDEX,
+    j JSON2(max_auto_expanded_paths=0, svc STRING, score BIGINT, meta.id BIGINT),
+    vars JSON2(max_auto_expanded_paths=0, threshold BIGINT),
+    quiet BOOLEAN
+) WITH (append_mode='true');
+
+Affected Rows: 0
+
+INSERT INTO path_members VALUES
+    (1, '{"svc":"api","score":4,"meta":{"id":1,"extra":true},"vals":[1,6,3],"a.b":4,"other":9}', '{"threshold":3}', true),
+    (2, '{"svc":"db","score":2,"meta":{"id":0,"extra":null},"vals":[2,0],"a.b":null,"other":2}', '{"threshold":3}', false),
+    (3, '{"svc":null,"score":null,"meta":{},"vals":[],"other":7}', '{"threshold":0}', true),
+    (4, '{"meta":{"id":null},"vals":null,"other":1}', '{"threshold":1}', true),
+    (5, NULL, '{"threshold":5}', true),
+    (6, '{"svc":"api","score":7,"meta":{"id":1},"vals":[3,8],"a.b":7,"other":8}', NULL, NULL);
+
+Affected Rows: 6
+
+SELECT ts, j @@ '$.svc == "api" && $.score >= 4' AS both,
+       j @? '$.vals[*] ? (@ > $.score)' AS above,
+       j @@ '$."a.b" == $.score' AS same,
+       json_path_match(j, '$.score > $threshold', vars, quiet) AS bound,
+       json_path_exists_tz(j, '$.meta.extra') AS present
+FROM path_members ORDER BY ts;
+
++-------------------------+-------+-------+-------+-------+---------+
+| ts                      | both  | above | same  | bound | present |
++-------------------------+-------+-------+-------+-------+---------+
+| 1970-01-01T00:00:00.001 | true  | true  | true  | true  | true    |
+| 1970-01-01T00:00:00.002 | false | false | false | false | true    |
+| 1970-01-01T00:00:00.003 | false | false | false | false | false   |
+| 1970-01-01T00:00:00.004 | false | false | false | false | false   |
+| 1970-01-01T00:00:00.005 |       |       |       |       |         |
+| 1970-01-01T00:00:00.006 | true  | true  | true  |       | false   |
++-------------------------+-------+-------+-------+-------+---------+
+
+SELECT ts, json_to_string(json_path_query_array(j, '$.vals[$.meta.id to $.score]', parse_json('{}'), true)) AS slice,
+       json_to_string(json_path_query_first(j, '$.meta')) AS complete,
+       json_to_string(json_path_query_array(j, '$.svc')) AS svc
+FROM path_members ORDER BY ts;
+
++-------------------------+-------+-----------------------+---------+
+| ts                      | slice | complete              | svc     |
++-------------------------+-------+-----------------------+---------+
+| 1970-01-01T00:00:00.001 | [6,3] | {"extra":true,"id":1} | ["api"] |
+| 1970-01-01T00:00:00.002 | [2,0] | {"extra":null,"id":0} | ["db"]  |
+| 1970-01-01T00:00:00.003 | []    | {"id":null}           | [null]  |
+| 1970-01-01T00:00:00.004 | []    | {"id":null}           | [null]  |
+| 1970-01-01T00:00:00.005 |       |                       |         |
+| 1970-01-01T00:00:00.006 | [8]   | {"id":1}              | ["api"] |
++-------------------------+-------+-----------------------+---------+
+
+SELECT ts FROM path_members WHERE j @@ '$.svc == "api"' AND j @? '$.vals[*] ? (@ > $.score)' ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.006 |
++-------------------------+
+
+-- Ordinary SQL projection and a path filter on another member share the scan.
+SELECT ts, j.svc AS svc, j.meta.id AS id FROM path_members WHERE j @@ '$.score >= 4' ORDER BY ts;
+
++-------------------------+-----+----+
+| ts                      | svc | id |
++-------------------------+-----+----+
+| 1970-01-01T00:00:00.001 | api | 1  |
+| 1970-01-01T00:00:00.006 | api | 1  |
++-------------------------+-----+----+
+
+ADMIN FLUSH_TABLE('path_members');
+
++-----------------------------------+
+| ADMIN FLUSH_TABLE('path_members') |
++-----------------------------------+
+| 0                                 |
++-----------------------------------+
+
+SELECT ts, j.svc AS svc, j.meta.id AS id FROM path_members WHERE j @@ '$.score >= 4' ORDER BY ts;
+
++-------------------------+-----+----+
+| ts                      | svc | id |
++-------------------------+-----+----+
+| 1970-01-01T00:00:00.001 | api | 1  |
+| 1970-01-01T00:00:00.006 | api | 1  |
++-------------------------+-----+----+
+
+SELECT ts, j @@ '$.svc == "api" && $.score >= 4' AS both,
+       j @? '$.vals[*] ? (@ > $.score)' AS above,
+       j @@ '$."a.b" == $.score' AS same,
+       json_path_match(j, '$.score > $threshold', vars, quiet) AS bound,
+       json_path_exists_tz(j, '$.meta.extra') AS present
+FROM path_members ORDER BY ts;
+
++-------------------------+-------+-------+-------+-------+---------+
+| ts                      | both  | above | same  | bound | present |
++-------------------------+-------+-------+-------+-------+---------+
+| 1970-01-01T00:00:00.001 | true  | true  | true  | true  | true    |
+| 1970-01-01T00:00:00.002 | false | false | false | false | true    |
+| 1970-01-01T00:00:00.003 | false | false | false | false | false   |
+| 1970-01-01T00:00:00.004 | false | false | false | false | false   |
+| 1970-01-01T00:00:00.005 |       |       |       |       |         |
+| 1970-01-01T00:00:00.006 | true  | true  | true  |       | false   |
++-------------------------+-------+-------+-------+-------+---------+
+
+SELECT ts, json_to_string(json_path_query_array(j, '$.vals[$.meta.id to $.score]', parse_json('{}'), true)) AS slice,
+       json_to_string(json_path_query_first(j, '$.meta')) AS complete,
+       json_to_string(json_path_query_array(j, '$.svc')) AS svc
+FROM path_members ORDER BY ts;
+
++-------------------------+-------+-----------------------+---------+
+| ts                      | slice | complete              | svc     |
++-------------------------+-------+-----------------------+---------+
+| 1970-01-01T00:00:00.001 | [6,3] | {"extra":true,"id":1} | ["api"] |
+| 1970-01-01T00:00:00.002 | [2,0] | {"extra":null,"id":0} | ["db"]  |
+| 1970-01-01T00:00:00.003 | []    | {"id":null}           | [null]  |
+| 1970-01-01T00:00:00.004 | []    | {"id":null}           | [null]  |
+| 1970-01-01T00:00:00.005 |       |                       |         |
+| 1970-01-01T00:00:00.006 | [8]   | {"id":1}              | ["api"] |
++-------------------------+-------+-----------------------+---------+
+
+SELECT ts FROM path_members WHERE j @@ '$.svc == "api"' AND j @? '$.vals[*] ? (@ > $.score)' ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.006 |
++-------------------------+
+
+SELECT ts, j.svc AS svc, json_to_string(json_path_query_first(j, '$.meta')) AS meta,
+       j.meta.extra AS extra FROM path_members ORDER BY ts;
+
++-------------------------+-----+-----------------------+-------+
+| ts                      | svc | meta                  | extra |
++-------------------------+-----+-----------------------+-------+
+| 1970-01-01T00:00:00.001 | api | {"extra":true,"id":1} | true  |
+| 1970-01-01T00:00:00.002 | db  | {"extra":null,"id":0} |       |
+| 1970-01-01T00:00:00.003 |     | {"id":null}           |       |
+| 1970-01-01T00:00:00.004 |     | {"id":null}           |       |
+| 1970-01-01T00:00:00.005 |     |                       |       |
+| 1970-01-01T00:00:00.006 | api | {"id":1}              |       |
++-------------------------+-----+-----------------------+-------+
+
+-- Returning the root, enumerating it, or using it as bindings requires the entire document.
+SELECT ts, j @@ '$.svc == "api"' AS api, json_to_string(json_path_query_first(j, '$')) AS doc
+FROM path_members WHERE ts IN (1, 4) ORDER BY ts;
+
++-------------------------+-------+---------------------------------------------------------------------------------------+
+| ts                      | api   | doc                                                                                   |
++-------------------------+-------+---------------------------------------------------------------------------------------+
+| 1970-01-01T00:00:00.001 | true  | {"a.b":4,"meta":{"extra":true,"id":1},"other":9,"score":4,"svc":"api","vals":[1,6,3]} |
+| 1970-01-01T00:00:00.004 | false | {"meta":{"id":null},"other":1,"score":null,"svc":null,"vals":null}                    |
++-------------------------+-------+---------------------------------------------------------------------------------------+
+
+SELECT ts, json_path_match(j, '$.score < $other', j) AS self_bound FROM path_members ORDER BY ts;
+
++-------------------------+------------+
+| ts                      | self_bound |
++-------------------------+------------+
+| 1970-01-01T00:00:00.001 | true       |
+| 1970-01-01T00:00:00.002 | false      |
+| 1970-01-01T00:00:00.003 | false      |
+| 1970-01-01T00:00:00.004 | false      |
+| 1970-01-01T00:00:00.005 |            |
+| 1970-01-01T00:00:00.006 | true       |
++-------------------------+------------+
+
+SELECT ts, j @@ '$.score == 4 || exists($.* ? (@ == 8))' AS any_eight
+FROM path_members ORDER BY ts;
+
++-------------------------+-----------+
+| ts                      | any_eight |
++-------------------------+-----------+
+| 1970-01-01T00:00:00.001 | true      |
+| 1970-01-01T00:00:00.002 | false     |
+| 1970-01-01T00:00:00.003 | false     |
+| 1970-01-01T00:00:00.004 | false     |
+| 1970-01-01T00:00:00.005 |           |
+| 1970-01-01T00:00:00.006 | true      |
++-------------------------+-----------+
+
+-- The selected subtrees still distinguish strict missing, explicit null, and no document.
+SELECT ts, j @? 'strict $.meta.extra' AS present, j @@ 'strict $.svc == null' AS is_json_null,
+       json_to_string(json_path_query_array(j, 'strict $.meta.extra', parse_json('{}'), true)) AS extra
+FROM path_members ORDER BY ts;
+
++-------------------------+---------+--------------+--------+
+| ts                      | present | is_json_null | extra  |
++-------------------------+---------+--------------+--------+
+| 1970-01-01T00:00:00.001 | true    | false        | [true] |
+| 1970-01-01T00:00:00.002 | true    | false        | [null] |
+| 1970-01-01T00:00:00.003 |         | true         | []     |
+| 1970-01-01T00:00:00.004 |         | true         | []     |
+| 1970-01-01T00:00:00.005 |         |              |        |
+| 1970-01-01T00:00:00.006 |         | false        | []     |
++-------------------------+---------+--------------+--------+
+
+SELECT json_path_exists(j, 'strict $.meta.extra', parse_json('{}')) FROM path_members WHERE ts = 4;
+
+Error: 3001(EngineExecuteQuery), Execution error: Failed to evaluate JSONPath "strict $.meta.extra": object has no member "extra"
+
+DROP TABLE path_members;
+
+Affected Rows: 0
+
