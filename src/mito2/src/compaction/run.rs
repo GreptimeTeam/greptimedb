@@ -160,15 +160,6 @@ impl Ranged for FileHandle {
     }
 }
 
-/// Tests exclusive time overlap and inclusive PK overlap in one pinned schema.
-pub(crate) fn files_overlap(
-    lhs: &FileHandle,
-    rhs: &FileHandle,
-    mapper: &PrimaryKeyRangeMapper,
-) -> bool {
-    lhs.overlap(rhs) && file_primary_keys_overlap(lhs, rhs, mapper)
-}
-
 /// Includes touching time and PK boundaries when checking file dependencies.
 pub(crate) fn files_overlap_inclusive(
     lhs: &FileHandle,
@@ -264,11 +255,6 @@ pub(crate) fn find_sorted_file_runs(
     files: &mut [FileHandle],
     mapper: &PrimaryKeyRangeMapper,
 ) -> Vec<SortedRun<FileHandle>> {
-    // A single comparison cannot reuse either file's key range.
-    if files.len() <= 2 {
-        return find_sorted_runs(files, |lhs, rhs| files_overlap(lhs, rhs, mapper));
-    }
-
     // The sorted positions are stable across runs. Keep each aligned range (including
     // unknown bounds) only for this mapper, and skip allocation for time-disjoint files.
     let cache = OnceCell::new();
@@ -276,9 +262,13 @@ pub(crate) fn find_sorted_file_runs(
         if !files[lhs].overlap(&files[rhs]) {
             return false;
         }
-        let ranges = cache.get_or_init(|| vec![OnceCell::new(); files.len()]);
-        let keys = |idx: usize| ranges[idx].get_or_init(|| files[idx].primary_key_range(mapper));
-        match (keys(lhs), keys(rhs)) {
+        let ranges = cache.get_or_init(|| {
+            files
+                .iter()
+                .map(|file| file.primary_key_range(mapper))
+                .collect::<Vec<_>>()
+        });
+        match (&ranges[lhs], &ranges[rhs]) {
             (Some(lhs), Some(rhs)) => primary_key_ranges_overlap(lhs, rhs),
             _ => true,
         }
@@ -800,30 +790,6 @@ mod tests {
     }
 
     #[test]
-    fn test_file_overlap_time_overlap_pk_disjoint() {
-        let lhs = new_file_handle_with_size_sequence_and_primary_key_range(
-            FileId::random(),
-            0,
-            100,
-            0,
-            1,
-            10,
-            pk_range(b"a", b"f"),
-        );
-        let rhs = new_file_handle_with_size_sequence_and_primary_key_range(
-            FileId::random(),
-            50,
-            150,
-            0,
-            2,
-            10,
-            pk_range(b"x", b"z"),
-        );
-
-        assert!(!files_overlap(&lhs, &rhs, &primary_key_mapper_for_test()));
-    }
-
-    #[test]
     fn test_find_sorted_runs_collapses_pk_disjoint_files_into_one_run() {
         let mut files = vec![
             new_file_handle_with_size_sequence_and_primary_key_range(
@@ -847,7 +813,7 @@ mod tests {
         ];
 
         let ranges = primary_key_mapper_for_test();
-        let runs = find_sorted_runs(&mut files, |lhs, rhs| files_overlap(lhs, rhs, &ranges));
+        let runs = find_sorted_file_runs(&mut files, &ranges);
 
         assert_eq!(1, runs.len());
         assert_eq!(2, runs[0].items().len());
@@ -927,7 +893,7 @@ mod tests {
         ];
 
         let ranges = primary_key_mapper_for_test();
-        let runs = find_sorted_runs(&mut files, |lhs, rhs| files_overlap(lhs, rhs, &ranges));
+        let runs = find_sorted_file_runs(&mut files, &ranges);
 
         assert_eq!(2, runs.len());
         assert_eq!(2, runs[0].items().len());
@@ -989,6 +955,8 @@ mod tests {
             pk_range(b"a", b"f"),
         );
 
-        assert!(!files_overlap(&lhs, &rhs, &primary_key_mapper_for_test()));
+        let runs = find_sorted_file_runs(&mut [lhs, rhs], &primary_key_mapper_for_test());
+        assert_eq!(1, runs.len());
+        assert_eq!(2, runs[0].items().len());
     }
 }
