@@ -18,13 +18,11 @@ use common_error::ext::BoxedError;
 use common_meta::key::schema_name::SchemaNameKey;
 use common_query::Output;
 use common_telemetry::tracing;
-use partition::manager::PartitionInfoWithVersion;
 use session::context::QueryContextRef;
 use session::table_name::table_idents_to_full_name;
 use snafu::{OptionExt, ResultExt};
 use sql::ast::ObjectNamePartExt;
 use sql::statements::OptionMap;
-use sql::statements::create::Partitions;
 use sql::statements::show::{
     ShowColumns, ShowCreateFlow, ShowCreateView, ShowDatabases, ShowFlowStatus, ShowFlows,
     ShowIndex, ShowKind, ShowProcessList, ShowRegion, ShowTableStatus, ShowTables, ShowVariables,
@@ -32,7 +30,7 @@ use sql::statements::show::{
 };
 use store_api::metric_engine_consts::{LOGICAL_TABLE_METADATA_KEY, is_metric_engine};
 use table::TableRef;
-use table::metadata::{TableInfo, TableInfoRef, TableType};
+use table::metadata::{TableInfoRef, TableType};
 use table::table_name::TableName;
 
 use crate::error::{
@@ -41,6 +39,7 @@ use crate::error::{
     ViewNotFoundSnafu,
 };
 use crate::statement::StatementExecutor;
+use crate::statement::partition::create_partitions_stmt;
 
 impl StatementExecutor {
     #[tracing::instrument(skip_all)]
@@ -180,7 +179,7 @@ impl StatementExecutor {
                 table_name: &table_name.table_name,
             })?;
 
-        let partitions = create_partitions_stmt(&table_info, &partition_info.partitions)?;
+        let partitions = create_partitions_stmt(&mut table_info, &partition_info.partitions)?;
 
         query::sql::show_create_table(table_info, schema_options, partitions, query_ctx)
             .context(ExecuteStatementSnafu)
@@ -465,31 +464,4 @@ impl StatementExecutor {
             .await
             .context(ExecLogicalPlanSnafu)
     }
-}
-
-pub(crate) fn create_partitions_stmt(
-    table_info: &TableInfo,
-    partitions: &[PartitionInfoWithVersion],
-) -> Result<Option<Partitions>> {
-    if partitions.is_empty() {
-        return Ok(None);
-    }
-
-    let column_list = table_info
-        .meta
-        .partition_column_names()
-        .map(|name| name[..].into())
-        .collect();
-
-    let exprs = partitions
-        .iter()
-        .filter_map(|partition| {
-            partition
-                .partition_expr
-                .as_ref()
-                .map(|expr| expr.as_ref().to_parser_expr())
-        })
-        .collect();
-
-    Ok(Some(Partitions { column_list, exprs }))
 }

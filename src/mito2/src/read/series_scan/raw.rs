@@ -19,7 +19,7 @@ use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use common_error::ext::BoxedError;
 use common_query::error::Error as QueryError;
@@ -50,7 +50,6 @@ use store_api::region_engine::{RawLabelSource, RawSeriesStream, SendableRawSerie
 use crate::error::{
     ComputeArrowSnafu, DataTypeMismatchSnafu, Error, ExternalSnafu, InvalidRecordBatchSnafu,
 };
-use crate::read::scan_util::PartitionMetrics;
 use crate::read::series_scan::SeriesBatch;
 use crate::read::stream::{ScanBatch, ScanBatchStream};
 use crate::sst::parquet::flat_format::{primary_key_column_index, time_index_column_index};
@@ -311,7 +310,7 @@ pub(crate) fn make_stream(
     schema: Arc<SeriesSchema>,
     label_source: RawLabelSource,
     fields: Vec<(usize, ConcreteDataType)>,
-    metrics: PartitionMetrics,
+    record_conversion: impl Fn(Duration) + Send + 'static,
     predicates: Vec<Arc<dyn PhysicalExpr>>,
     ordering: SeriesOrdering,
     append_mode: bool,
@@ -514,7 +513,7 @@ pub(crate) fn make_stream(
                     let current = match chunk(&record, start, end, key, &output_schema, &fields) {
                         Ok(chunk) => chunk, Err(error) => { yield Err(error); return; }
                     };
-                    metrics.inc_convert_batch_cost(begun.elapsed());
+                    record_conversion(begun.elapsed());
                     if let Some(old) = pending.as_ref()
                         && ordering == SeriesOrdering::KeyThenTime
                         && old.identity != current.identity

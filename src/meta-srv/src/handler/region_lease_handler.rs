@@ -205,6 +205,7 @@ mod test {
             min_timestamp: None,
             max_timestamp: None,
             has_pending_tails: false,
+            compaction_progress: None,
         }
     }
 
@@ -472,6 +473,7 @@ mod test {
                 leader_state: Some(LeaderState::Downgrading),
                 leader_down_since: Some(1),
                 write_route_policy: None,
+                ..Default::default()
             },
             RegionRoute {
                 region: Region::new_test(another_region_id),

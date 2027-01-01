@@ -218,19 +218,7 @@ pub(crate) fn parse_compact_options(
 
     let mut window_seconds = 0i64;
     let mut parallelism = DEFAULT_COMPACTION_PARALLELISM;
-    let mut start_time = None;
-    let mut end_time = None;
-
-    for pair in option_str.split(',') {
-        let Some((key, value)) = pair.trim().split_once('=') else {
-            return InvalidFuncArgsSnafu {
-                err_msg: format!("Invalid key-value pair: {}", pair.trim()),
-            }
-            .fail();
-        };
-        let key = key.trim();
-        let value = value.trim();
-
+    let time_range = parse_time_range_options(option_str, timezone, |key, value| {
         match key {
             "window" | "window_seconds" if strict_window => {
                 window_seconds = i64::from_str(value).map_err(|_| {
@@ -248,6 +236,39 @@ pub(crate) fn parse_compact_options(
                     .build()
                 })?;
             }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    })?;
+
+    let options = if strict_window {
+        compact_request::Options::StrictWindow(StrictWindow { window_seconds })
+    } else {
+        compact_request::Options::Regular(Default::default())
+    };
+    Ok((options, parallelism, time_range))
+}
+
+/// Parses paired time bounds, delegating operation-specific options to the caller.
+pub(crate) fn parse_time_range_options(
+    option_str: &str,
+    timezone: &Timezone,
+    mut extra: impl FnMut(&str, &str) -> Result<bool>,
+) -> Result<Option<TimestampRange>> {
+    let mut start_time = None;
+    let mut end_time = None;
+
+    for pair in option_str.split(',') {
+        let Some((key, value)) = pair.trim().split_once('=') else {
+            return InvalidFuncArgsSnafu {
+                err_msg: format!("Invalid key-value pair: {}", pair.trim()),
+            }
+            .fail();
+        };
+        let key = key.trim();
+        let value = value.trim();
+
+        match key {
             "start_time" => {
                 start_time = Some(Timestamp::from_str(value, Some(timezone)).map_err(|_| {
                     InvalidFuncArgsSnafu {
@@ -264,6 +285,7 @@ pub(crate) fn parse_compact_options(
                     .build()
                 })?);
             }
+            _ if extra(key, value)? => {}
             _ => {
                 return InvalidFuncArgsSnafu {
                     err_msg: format!("Unknown parameter: {}", key),
@@ -278,7 +300,7 @@ pub(crate) fn parse_compact_options(
         (Some(start), Some(end)) if start < end => {
             Some(TimestampRange::new(start, end).ok_or_else(|| {
                 InvalidFuncArgsSnafu {
-                    err_msg: "invalid compaction time range".to_string(),
+                    err_msg: "invalid time range".to_string(),
                 }
                 .build()
             })?)
@@ -297,12 +319,7 @@ pub(crate) fn parse_compact_options(
         }
     };
 
-    let options = if strict_window {
-        compact_request::Options::StrictWindow(StrictWindow { window_seconds })
-    } else {
-        compact_request::Options::Regular(Default::default())
-    };
-    Ok((options, parallelism, time_range))
+    Ok(time_range)
 }
 
 #[cfg(test)]

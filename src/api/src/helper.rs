@@ -981,6 +981,34 @@ pub fn encode_json_value(value: JsonValue) -> v1::JsonValue {
     helper(value.into_variant())
 }
 
+/// Decodes a JSON value without the native type that [pb_value_to_value_ref] attaches to it.
+pub fn decode_json_variant(value: &v1::JsonValue) -> JsonVariantRef<'_> {
+    let Some(value) = &value.value else {
+        return JsonVariantRef::Null;
+    };
+    match value {
+        json_value::Value::Boolean(x) => (*x).into(),
+        json_value::Value::Int(x) => (*x).into(),
+        json_value::Value::Uint(x) => (*x).into(),
+        json_value::Value::Float(x) => (*x).into(),
+        json_value::Value::Str(x) => x.as_str().into(),
+        json_value::Value::Array(array) => {
+            JsonVariantRef::Array(array.items.iter().map(decode_json_variant).collect())
+        }
+        json_value::Value::Object(object) => JsonVariantRef::Object(
+            object
+                .entries
+                .iter()
+                .filter_map(|entry| {
+                    let value = entry.value.as_ref()?;
+                    Some((entry.key.as_str(), decode_json_variant(value)))
+                })
+                .collect(),
+        ),
+        json_value::Value::Variant(x) => x.as_slice().into(),
+    }
+}
+
 fn decode_json_value(value: &v1::JsonValue) -> JsonValueRef<'_> {
     let (variant, json_type) = decode_json_value_parts(value);
     JsonValueRef::new_with_type(variant, json_type)
@@ -1092,7 +1120,12 @@ pub fn vectors_to_rows<'a>(
     columns: impl Iterator<Item = &'a VectorRef>,
     row_count: usize,
 ) -> Vec<Row> {
-    let mut rows = vec![Row { values: vec![] }; row_count];
+    let column_count = columns.size_hint().0;
+    let mut rows = (0..row_count)
+        .map(|_| Row {
+            values: Vec::with_capacity(column_count),
+        })
+        .collect::<Vec<_>>();
     for column in columns {
         for (row_index, row) in rows.iter_mut().enumerate() {
             row.values.push(to_grpc_value(column.get(row_index)))
@@ -1247,13 +1280,16 @@ pub fn to_pb_time_ranges(time_ranges: &[(Timestamp, Timestamp)]) -> Result<v1::T
 mod tests {
     use std::sync::Arc;
 
+    use common_error::ext::ErrorExt;
+    use common_error::status_code::StatusCode;
     use common_time::interval::IntervalUnit;
     use datatypes::scalars::ScalarVector;
     use datatypes::types::json_type::JsonObjectType;
-    use datatypes::types::{Int8Type, Int32Type, UInt8Type, UInt32Type};
+    use datatypes::types::{Int8Type, Int32Type, Int64Type, UInt8Type, UInt32Type};
     use datatypes::value::{ListValue, StructValue};
     use datatypes::vectors::{
-        BooleanVector, DateVector, Float32Vector, PrimitiveVector, StringVector,
+        BinaryVector, BooleanVector, DateVector, Float32Vector, PrimitiveVector, StringVector,
+        TimestampMillisecondVector,
     };
 
     use super::*;
@@ -1396,6 +1432,31 @@ mod tests {
                 datatype
             );
         }
+    }
+
+    #[test]
+    fn test_native_json_unsupported_inner_type_path() {
+        let (datatype, extension) = ColumnDataTypeWrapper::struct_datatype(vec![(
+            "items".to_string(),
+            ColumnDataTypeWrapper::list_datatype(ColumnDataTypeWrapper::date_datatype()),
+        )])
+        .into_parts();
+        let wrapper = ColumnDataTypeWrapper::new(
+            ColumnDataType::Json,
+            Some(ColumnDataTypeExtension {
+                type_ext: Some(TypeExt::JsonNativeType(Box::new(JsonNativeTypeExtension {
+                    datatype: datatype.into(),
+                    datatype_extension: extension.map(Box::new),
+                }))),
+            }),
+        );
+
+        let err = ConcreteDataType::try_from(wrapper).unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+        assert_eq!(
+            err.output_msg(),
+            r#"Type Date at $["items"][] can't be held by a native JSON type"#
+        );
     }
 
     #[test]
@@ -1958,6 +2019,28 @@ mod tests {
         assert_eq!(values[5], ValueData::F32Value(3.3));
         assert_eq!(values[6], ValueData::DateValue(30));
         assert_eq!(values[7], ValueData::StringValue("c".to_string()));
+    }
+
+    #[test]
+    fn test_vectors_to_rows_with_nulls_and_lazy_iterator() {
+        let int64_vec = PrimitiveVector::<Int64Type>::from(vec![Some(1), None]);
+        let timestamp_vec = TimestampMillisecondVector::from(vec![Some(1_700_000_000_000), None]);
+        let string_vec = StringVector::from(vec![Some("a".to_string()), None]);
+        let binary_vec = BinaryVector::from(vec![Some(vec![1u8, 2]), None]);
+
+        let vector_refs: Vec<VectorRef> = vec![
+            Arc::new(int64_vec),
+            Arc::new(timestamp_vec),
+            Arc::new(string_vec),
+            Arc::new(binary_vec),
+        ];
+
+        let exact = vectors_to_rows(vector_refs.iter(), 2);
+        let lazy = vectors_to_rows(vector_refs.iter().filter(|_| true), 2);
+        assert_eq!(exact, lazy);
+        assert_eq!(exact.len(), 2);
+        assert!(exact.iter().all(|row| row.values.len() == 4));
+        assert!(exact[1].values.iter().all(|v| v.value_data.is_none()));
     }
 
     #[test]

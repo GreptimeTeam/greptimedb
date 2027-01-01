@@ -48,6 +48,7 @@ datafusion-common.workspace = true
 datafusion-expr.workspace = true
 datatypes.workspace = true
 rand.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [[bench]]
 name = "bench_main"

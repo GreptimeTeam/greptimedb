@@ -36,11 +36,11 @@ use crate::series_index::samples::ColumnarSamplesFormat;
 use crate::series_index::samples::metadata::{self, Group, KeyRef, Page, PayloadReference};
 use crate::series_index::{TABLE_ID_COLUMN, TSID_COLUMN};
 use crate::sst::file::FileHandle;
-use crate::test_util::sst_util::new_sparse_primary_key;
+use crate::test_util::sst_util::{new_sparse_primary_key, record_reads};
 
 use super::{
-    REGION_DIR, RecordingRead, build_legacy as build, exact, keyed_batch, request, rewrite_part,
-    root_page, sample_batch, store,
+    REGION_DIR, build_legacy as build, exact, keyed_batch, request, rewrite_part, root_page,
+    sample_batch, store,
 };
 
 /// `(table_id, tsid, timestamp)` of every returned row, in output order.
@@ -385,26 +385,10 @@ async fn key_area_traffic(
     handle: &FileHandle,
     query: SamplesReadRequest,
 ) -> (usize, u64, usize) {
-    use object_store::layers::mock::{MockLayerBuilder, oio};
-
-    let reads = Arc::new(Mutex::new(Vec::new()));
-    let observed = reads.clone();
-    let layer = MockLayerBuilder::default()
-        .reader_factory(Arc::new(move |path, _, inner: oio::Reader| {
-            Box::new(RecordingRead {
-                inner,
-                path: path.into(),
-                reads: observed.clone(),
-            })
-        }))
-        .build()
-        .unwrap();
-    let reader = format
-        .reader(store.clone().layer(layer), handle.clone())
-        .await
-        .unwrap();
+    let (observed, reads) = record_reads(store.clone());
+    let reader = format.reader(observed, handle.clone()).await.unwrap();
     // The manifest was read above; only the query's own reads matter here.
-    reads.lock().unwrap().clear();
+    reads.clear();
     let batches = reader
         .read(query)
         .unwrap()
@@ -414,7 +398,7 @@ async fn key_area_traffic(
     let rows = batches.iter().map(|batch| batch.num_rows()).sum::<usize>();
     let (_, trailer, _, _) = root_page(store, handle).await;
     let area = trailer.keys();
-    let reads = reads.lock().unwrap();
+    let reads = reads.take();
     let (mut count, mut bytes) = (0usize, 0u64);
     for (_, range) in reads.iter() {
         let start = range.offset();
@@ -574,25 +558,9 @@ async fn recorded_key_area_reads(
     handle: &FileHandle,
     query: SamplesReadRequest,
 ) -> (usize, u64, crate::error::Result<usize>) {
-    use object_store::layers::mock::{MockLayerBuilder, oio};
-
-    let reads = Arc::new(Mutex::new(Vec::new()));
-    let observed = reads.clone();
-    let layer = MockLayerBuilder::default()
-        .reader_factory(Arc::new(move |path, _, inner: oio::Reader| {
-            Box::new(RecordingRead {
-                inner,
-                path: path.into(),
-                reads: observed.clone(),
-            })
-        }))
-        .build()
-        .unwrap();
-    let reader = format
-        .reader(store.clone().layer(layer), handle.clone())
-        .await
-        .unwrap();
-    reads.lock().unwrap().clear();
+    let (observed, reads) = record_reads(store.clone());
+    let reader = format.reader(observed, handle.clone()).await.unwrap();
+    reads.clear();
     let result = reader
         .read(query)
         .unwrap()
@@ -601,7 +569,7 @@ async fn recorded_key_area_reads(
         .map(|batches| batches.iter().map(|batch| batch.num_rows()).sum::<usize>());
     let (_, trailer, _, _) = root_page(store, handle).await;
     let area = trailer.keys();
-    let reads = reads.lock().unwrap();
+    let reads = reads.take();
     let (mut count, mut bytes) = (0usize, 0u64);
     for (_, range) in reads.iter() {
         let start = range.offset();

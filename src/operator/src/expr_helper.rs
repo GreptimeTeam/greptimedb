@@ -44,10 +44,10 @@ use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::{
     COLUMN_FULLTEXT_OPT_KEY_ANALYZER, COLUMN_FULLTEXT_OPT_KEY_BACKEND,
     COLUMN_FULLTEXT_OPT_KEY_CASE_SENSITIVE, COLUMN_FULLTEXT_OPT_KEY_FALSE_POSITIVE_RATE,
-    COLUMN_FULLTEXT_OPT_KEY_GRANULARITY, COLUMN_SKIPPING_INDEX_OPT_KEY_FALSE_POSITIVE_RATE,
-    COLUMN_SKIPPING_INDEX_OPT_KEY_GRANULARITY, COLUMN_SKIPPING_INDEX_OPT_KEY_TYPE, COMMENT_KEY,
-    ColumnDefaultConstraint, ColumnSchema, FulltextAnalyzer, FulltextBackend, Schema,
-    SkippingIndexType,
+    COLUMN_FULLTEXT_OPT_KEY_GRANULARITY, COLUMN_FULLTEXT_OPT_KEY_POSITIONS,
+    COLUMN_SKIPPING_INDEX_OPT_KEY_FALSE_POSITIVE_RATE, COLUMN_SKIPPING_INDEX_OPT_KEY_GRANULARITY,
+    COLUMN_SKIPPING_INDEX_OPT_KEY_TYPE, COMMENT_KEY, ColumnDefaultConstraint, ColumnSchema,
+    FulltextAnalyzer, FulltextBackend, Schema, SkippingIndexType,
 };
 use file_engine::FileOptions;
 use query::sql::{
@@ -445,15 +445,7 @@ pub fn create_to_expr(
             .context(ExternalSnafu)?;
 
     let time_index = find_time_index(&create.constraints)?;
-    let mut table_options = HashMap::from(
-        &TableOptions::try_from_iter(create.options.to_str_map())
-            .context(UnrecognizedTableOptionSnafu)?,
-    );
-
-    if table_options.contains_key(COMPACTION_TYPE) {
-        table_options.insert(COMPACTION_OVERRIDE.to_string(), "true".to_string());
-    }
-
+    let table_options = create_table_options(&create.options)?;
     let primary_keys = find_primary_keys(&create.columns, &create.constraints)?;
 
     let expr = CreateTableExpr {
@@ -477,6 +469,18 @@ pub fn create_to_expr(
 
     validate_create_expr(&expr)?;
     Ok(expr)
+}
+
+pub(crate) fn create_table_options(options: &OptionMap) -> Result<HashMap<String, String>> {
+    let mut table_options = HashMap::from(
+        &TableOptions::try_from_iter(options.to_str_map()).context(UnrecognizedTableOptionSnafu)?,
+    );
+
+    if table_options.contains_key(COMPACTION_TYPE) {
+        table_options.insert(COMPACTION_OVERRIDE.to_string(), "true".to_string());
+    }
+
+    Ok(table_options)
 }
 
 /// Convert gRPC's [`CreateTableExpr`] back to `CreateTable` statement.
@@ -585,6 +589,12 @@ pub fn expr_to_create(expr: &CreateTableExpr, quote_style: Option<char>) -> Resu
                 map.insert(
                     COLUMN_FULLTEXT_OPT_KEY_FALSE_POSITIVE_RATE.to_string(),
                     opt.false_positive_rate().to_string(),
+                );
+            }
+            if opt.positions {
+                map.insert(
+                    COLUMN_FULLTEXT_OPT_KEY_POSITIONS.to_string(),
+                    opt.positions.to_string(),
                 );
             }
             extensions.fulltext_index_options = Some(map.into());
@@ -1165,7 +1175,7 @@ pub(crate) fn to_alter_table_expr(
         }),
         AlterTableOperation::RenameTable { new_table_name } => {
             AlterTableKind::RenameTable(RenameTable {
-                new_table_name: new_table_name.clone(),
+                new_table_name: new_table_name.value.clone(),
             })
         }
         AlterTableOperation::SetTableOptions { options } => {
@@ -1208,6 +1218,7 @@ pub(crate) fn to_alter_table_expr(
                         },
                         granularity: options.granularity as u64,
                         false_positive_rate: options.false_positive_rate(),
+                        positions: options.positions,
                     })),
                 },
                 sql::statements::alter::SetIndexOperation::Hll {

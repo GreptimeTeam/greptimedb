@@ -796,11 +796,11 @@ impl DatanodeBuilder {
         plugins: Plugins,
     ) -> Result<MitoEngine> {
         let opts = &self.opts;
-        if opts.storage.is_object_storage() {
-            // Enable the write cache when setting object storage
-            config.enable_write_cache = true;
+        let enable_write_cache = should_enable_mito_write_cache(&config, &opts.storage, &plugins);
+        if enable_write_cache && config.enable_write_cache.is_none() {
             info!("Configured 'enable_write_cache=true' for mito engine.");
         }
+        config.enable_write_cache = Some(enable_write_cache);
 
         let mito_engine = match &opts.wal {
             DatanodeWalConfig::RaftEngine(raft_engine_config) => {
@@ -1171,6 +1171,29 @@ async fn open_all_regions(
     Ok(())
 }
 
+/// Resolves whether the local Mito write cache should be enabled for this datanode.
+///
+/// Explicit configuration always wins. When unset, object storage enables the write cache
+/// by default unless a shared remote cache plugin is installed.
+fn should_enable_mito_write_cache(
+    config: &MitoConfig,
+    storage: &StorageConfig,
+    #[cfg_attr(not(feature = "enterprise"), allow(unused_variables))] plugins: &Plugins,
+) -> bool {
+    if let Some(enabled) = config.enable_write_cache {
+        return enabled;
+    }
+
+    #[cfg(feature = "enterprise")]
+    let has_remote_cache = plugins
+        .get::<mito2::cache::remote_cache::RemoteCacheRef>()
+        .is_some();
+    #[cfg(not(feature = "enterprise"))]
+    let has_remote_cache = false;
+
+    storage.is_object_storage() && !has_remote_cache
+}
+
 #[cfg(test)]
 mod tests {
     use std::assert_matches;
@@ -1207,6 +1230,7 @@ mod tests {
     use log_store::ObjectStoreLogStore;
     use log_store::error::Error as LogStoreError;
     use meta_client::client::MetaClientBuilder;
+    use mito2::config::MitoConfig;
     use mito2::engine::MITO_ENGINE_NAME;
     use mito2::sst::file_ref::FileReferenceManager;
     use mito2::test_util::{CreateRequestBuilder, build_rows, rows_schema};
@@ -1222,8 +1246,8 @@ mod tests {
 
     use crate::config::{DatanodeOptions, ObjectStoreConfig, RegionEngineConfig, StorageConfig};
     use crate::datanode::{
-        Datanode, DatanodeBuilder, validate_object_store_wal_config, validate_region_engine_config,
-        wal_object_store,
+        Datanode, DatanodeBuilder, should_enable_mito_write_cache,
+        validate_object_store_wal_config, validate_region_engine_config, wal_object_store,
     };
     use crate::error::{self, Error};
     use crate::region_query::DatanodeRegionQueryHandler;
@@ -1475,6 +1499,13 @@ mod tests {
             ),
             (
                 ObjectStoreWalConfig {
+                    durable_batch_wait: Duration::from_millis(101),
+                    ..Default::default()
+                },
+                "durable_batch_wait",
+            ),
+            (
+                ObjectStoreWalConfig {
                     max_batch_bytes: ReadableSize(0),
                     ..Default::default()
                 },
@@ -1500,6 +1531,7 @@ mod tests {
             let expected_value = match expected_field {
                 "prefix" => config.prefix.clone(),
                 "flush_interval" => format!("{:?}", config.flush_interval),
+                "durable_batch_wait" => format!("{:?}", config.durable_batch_wait),
                 "max_unpersisted_bytes" => config.max_unpersisted_bytes.to_string(),
                 "max_unpersisted_age" => format!("{:?}", config.max_unpersisted_age),
                 _ => config.max_batch_bytes.to_string(),
@@ -1522,6 +1554,10 @@ mod tests {
             match expected_field {
                 "prefix" => {}
                 "flush_interval" => assert_eq!(reason, "must be at least 10ms"),
+                "durable_batch_wait" => assert_eq!(
+                    reason,
+                    "must be greater than 0 and at most flush_interval (100ms)"
+                ),
                 _ => assert_eq!(reason, "must be greater than 0"),
             }
             assert_eq!(StatusCode::InvalidArguments, err.status_code());
@@ -2298,6 +2334,97 @@ mod tests {
             assert!(
                 names.contains(&expected),
                 "engine {expected:?} not registered, got: {names:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_write_cache_resolution_honors_explicit_config_and_storage_type() {
+        let plugins = Plugins::default();
+        let file_storage = StorageConfig::default();
+        let s3_storage = StorageConfig {
+            store: ObjectStoreConfig::S3(S3Config::default()),
+            ..Default::default()
+        };
+
+        let cases = [
+            (&file_storage, None, false),
+            (&file_storage, Some(false), false),
+            (&file_storage, Some(true), true),
+            (&s3_storage, None, true),
+            (&s3_storage, Some(false), false),
+            (&s3_storage, Some(true), true),
+        ];
+
+        for (storage, configured, expected) in cases {
+            let cfg = MitoConfig {
+                enable_write_cache: configured,
+                ..Default::default()
+            };
+            assert_eq!(
+                should_enable_mito_write_cache(&cfg, storage, &plugins),
+                expected,
+                "is_object_storage={}, configured={configured:?}",
+                storage.is_object_storage()
+            );
+        }
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[test]
+    fn test_object_storage_write_cache_stays_disabled_when_remote_cache_is_installed() {
+        use bytes::Bytes;
+        use mito2::cache::remote_cache::{
+            BoxBytesStream, BoxWriteFrameStream, CacheObject, CacheSlice, RemoteCache,
+            RemoteCacheRef,
+        };
+
+        struct NoopRemoteCache;
+
+        #[async_trait::async_trait]
+        impl RemoteCache for NoopRemoteCache {
+            async fn get(&self, _obj: &CacheObject<'_>, _slice: &CacheSlice) -> Option<Bytes> {
+                None
+            }
+
+            async fn get_batch(
+                &self,
+                _obj: &CacheObject<'_>,
+                slices: &[CacheSlice],
+                _prefetch: &[CacheSlice],
+            ) -> Vec<Option<Bytes>> {
+                vec![None; slices.len()]
+            }
+
+            async fn get_stream(
+                &self,
+                _obj: &CacheObject<'_>,
+                _slice: &CacheSlice,
+            ) -> Option<BoxBytesStream> {
+                None
+            }
+
+            async fn put(&self, _obj: &CacheObject<'_>, _slice: &CacheSlice, _value: Bytes) {}
+
+            async fn put_object(&self, _obj: &CacheObject<'_>, _frames: BoxWriteFrameStream) {}
+        }
+
+        let plugins = Plugins::new();
+        plugins.insert::<RemoteCacheRef>(Arc::new(NoopRemoteCache));
+        let s3_storage = StorageConfig {
+            store: ObjectStoreConfig::S3(S3Config::default()),
+            ..Default::default()
+        };
+
+        for (configured, expected) in [(None, false), (Some(false), false), (Some(true), true)] {
+            let cfg = MitoConfig {
+                enable_write_cache: configured,
+                ..Default::default()
+            };
+            assert_eq!(
+                should_enable_mito_write_cache(&cfg, &s3_storage, &plugins),
+                expected,
+                "configured={configured:?}"
             );
         }
     }

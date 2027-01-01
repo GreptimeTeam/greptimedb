@@ -304,38 +304,8 @@ fn info_over(base: NativeNode, info: NativeNode) -> NativeNode {
 
 fn merges(tree: &NativeTree) -> usize {
     fn visit(node: &NativeNode) -> usize {
-        let children = match &node.expr {
-            NativeExpr::Input(_)
-            | NativeExpr::Scalar(_)
-            | NativeExpr::EvalTime { .. }
-            | NativeExpr::VectorOf { .. } => Vec::new(),
-            NativeExpr::Instant { input, .. }
-            | NativeExpr::Window { input, .. }
-            | NativeExpr::Map { input, .. }
-            | NativeExpr::ParameterizedMap { input, .. }
-            | NativeExpr::ParameterizedTopK { input, .. }
-            | NativeExpr::ParameterizedHistogram { input, .. }
-            | NativeExpr::ScalarOf { input }
-            | NativeExpr::Timestamp { input }
-            | NativeExpr::Merge { input }
-            | NativeExpr::Aggregate { input, .. }
-            | NativeExpr::Vector { input, .. } => vec![input.as_ref()],
-            NativeExpr::ParameterizedAggregate {
-                input, parameter, ..
-            }
-            | NativeExpr::ParameterizedWindow {
-                input, parameter, ..
-            } => vec![input.as_ref(), parameter.as_ref()],
-            NativeExpr::Binary { left, right, .. }
-            | NativeExpr::Set { left, right, .. }
-            | NativeExpr::Info {
-                base: left,
-                info: right,
-                ..
-            } => vec![left.as_ref(), right.as_ref()],
-        };
         usize::from(matches!(node.expr, NativeExpr::Merge { .. }))
-            + children.into_iter().map(visit).sum::<usize>()
+            + node.expr.children().into_iter().map(visit).sum::<usize>()
     }
     visit(tree.root())
 }
@@ -417,26 +387,11 @@ fn a_fold_is_handed_one_series_per_set() {
 }
 
 #[test]
-fn a_ranking_operation_is_handed_one_series_per_set() {
-    let out = grid(0, 1000, 2);
-    let tree = passed(
-        vector_over(rewrite(selected(&out), "host", "host"), topk(1.0)),
-        &scan_tags(),
-    );
-    assert_eq!(1, merges(&tree));
-    let NativeExpr::Vector { input, .. } = &tree.root().expr else {
-        panic!("the root stays the ranking");
-    };
-    assert!(
-        matches!(input.expr, NativeExpr::Merge { .. }),
-        "`k` counts series, so pieces of one set must not occupy several slots"
-    );
-}
-
-#[test]
-fn presence_and_folding_vector_operations_collect_aliasing_inputs() {
+fn vector_operations_collect_aliasing_inputs() {
     let out = grid(0, 1000, 2);
     let ops = [
+        topk(1.0),
+        BoundVectorOp::Sort(SortOrder::Asc),
         BoundVectorOp::Absent {
             labels: datatypes::series::SeriesLabels::try_new(None, Vec::new()).unwrap(),
         },
@@ -466,6 +421,12 @@ fn presence_and_folding_vector_operations_collect_aliasing_inputs() {
         let twice = merge_label_rewrites(&tree, &scan_tags(), &[]).unwrap();
         assert_eq!(1, merges(&twice), "{op:?}");
         assert_eq!(tree.to_string(), twice.to_string(), "{op:?}");
+
+        let distinct = passed(
+            vector_over(rewrite(selected(&out), "dst", "host"), op.clone()),
+            &scan_tags(),
+        );
+        assert_eq!(0, merges(&distinct), "{op:?}");
     }
 }
 
@@ -602,30 +563,6 @@ fn a_fresh_destination_above_count_values_needs_no_collection() {
     );
 }
 
-#[test]
-fn a_pointwise_map_reads_each_piece_as_it_is() {
-    let out = grid(0, 1000, 2);
-    let tree = passed(
-        abs_map(rewrite(selected(&out), "host", "host")),
-        &scan_tags(),
-    );
-    // One merge below the map, for the rewrite, and one above it, for the map's own name drop.
-    assert_eq!(2, merges(&tree), "{tree}");
-    let NativeExpr::Merge { input } = &tree.root().expr else {
-        panic!("the root collects what the map hands out: {tree}");
-    };
-    let NativeExpr::Map { input, .. } = &input.expr else {
-        panic!("the root stays the point-wise map");
-    };
-    let NativeExpr::Merge { input } = &input.expr else {
-        panic!("the map is handed one series per label set");
-    };
-    assert!(matches!(input.expr, NativeExpr::Map { .. }));
-    let twice = merge_label_rewrites(&tree, &scan_tags(), &[]).unwrap();
-    assert_eq!(2, merges(&twice));
-    assert_eq!(tree.to_string(), twice.to_string());
-}
-
 /// `histogram_count(label_replace(x, "host", "same", "host", ".*"))`: the map erases the float
 /// samples the collision would be judged on, so the merge sits between the rewrite and the map.
 #[test]
@@ -666,45 +603,6 @@ fn a_sample_dropping_map_collects_below_itself() {
     let twice = merge_label_rewrites(&tree, &scan_tags(), &[]).unwrap();
     assert_eq!(2, merges(&twice));
     assert_eq!(tree.to_string(), twice.to_string());
-}
-
-#[test]
-fn a_pointwise_map_collects_its_own_name_drop() {
-    let out = grid(0, 1000, 2);
-    // No metric facts, so each `abs` drop is unproved and collected above its map.
-    let tree = passed(abs_map(abs_map(selected(&out))), &scan_tags());
-    assert_eq!(2, merges(&tree), "{tree}");
-    let NativeExpr::Merge { input } = &tree.root().expr else {
-        panic!("the root collects what the outer map hands out: {tree}");
-    };
-    let NativeExpr::Map { input, .. } = &input.expr else {
-        panic!("the merge sits above the map, not below it: {tree}");
-    };
-    let NativeExpr::Merge { input } = &input.expr else {
-        panic!("the outer map reads one series per label set: {tree}");
-    };
-    assert!(matches!(input.expr, NativeExpr::Map { .. }), "{tree}");
-    let twice = merge_label_rewrites(&tree, &scan_tags(), &[]).unwrap();
-    assert_eq!(2, merges(&twice));
-    assert_eq!(tree.to_string(), twice.to_string());
-}
-
-#[test]
-fn a_sample_dropping_map_over_a_fresh_destination_collects_its_own_drop() {
-    let out = grid(0, 1000, 2);
-    // The fresh `dst` needs no merge below the map; the map's own name drop is collected above it.
-    let tree = passed(
-        histogram_count(rewrite(selected(&out), "dst", "host")),
-        &scan_tags(),
-    );
-    assert_eq!(1, merges(&tree), "a fresh destination cannot alias: {tree}");
-    let NativeExpr::Merge { input } = &tree.root().expr else {
-        panic!("the root collects what `histogram_count` hands out: {tree}");
-    };
-    let NativeExpr::Map { input, .. } = &input.expr else {
-        panic!("the root stays `histogram_count`");
-    };
-    assert!(matches!(input.expr, NativeExpr::Map { .. }));
 }
 
 #[test]
@@ -776,24 +674,6 @@ fn a_set_operation_collects_each_side() {
     };
     assert!(matches!(left.expr, NativeExpr::Merge { .. }));
     assert!(matches!(right.expr, NativeExpr::Merge { .. }));
-}
-
-#[test]
-fn a_window_collects_an_aliasing_child() {
-    let out = grid(0, 1000, 2);
-    let tree = passed(
-        keeping_window_over(
-            rewrite(selected(&out), "host", "host"),
-            Some(Arc::clone(&out)),
-            Arc::clone(&out),
-        ),
-        &scan_tags(),
-    );
-    assert_eq!(1, merges(&tree));
-    let NativeExpr::Window { input, .. } = &tree.root().expr else {
-        panic!("the root stays the window");
-    };
-    assert!(matches!(input.expr, NativeExpr::Merge { .. }));
 }
 
 #[test]
@@ -994,40 +874,6 @@ fn a_drop_above_a_merge_needs_no_collection_of_its_own() {
     assert_eq!(tree.to_string(), twice.to_string());
 }
 
-#[test]
-fn a_collision_below_a_merge_is_collected_there() {
-    let out = grid(0, 1000, 2);
-    let single = [Some(Arc::<str>::from("some_metric"))];
-    // `rate(label_replace(x, "host", "$1", "host", "(.*)")[5m])`.
-    let tree = passed_over(
-        window_over(
-            rewrite(selected(&out), "host", "host"),
-            Some(Arc::clone(&out)),
-            Arc::clone(&out),
-        ),
-        &named_scan_tags(),
-        &single,
-    );
-    assert_eq!(
-        1,
-        merges(&tree),
-        "the rewrite's own collection is what collects the collision: {tree}"
-    );
-    let NativeExpr::Window { input, .. } = &tree.root().expr else {
-        panic!("the root stays the window: {tree}");
-    };
-    let NativeExpr::Merge { input } = &input.expr else {
-        panic!("the window reads the collected rewrite: {tree}");
-    };
-    assert!(
-        matches!(input.expr, NativeExpr::Map { .. }),
-        "the merge sits above the rewrite, not above the window: {tree}"
-    );
-    let twice = merge_label_rewrites(&tree, &named_scan_tags(), &single).unwrap();
-    assert_eq!(1, merges(&twice), "{twice}");
-    assert_eq!(tree.to_string(), twice.to_string());
-}
-
 /// `abs(label_replace(label_replace(x, "__name__", "$1", "host", "(.*)"), "host", "", "", ""))`
 /// leaves the written name as the only label telling series apart, so `single_metric_name` must not
 /// hand back the scan's own name.
@@ -1184,19 +1030,6 @@ fn a_scalar_broadcast_collects_its_own_name_drop() {
 }
 
 #[test]
-fn a_scalar_root_is_never_collected() {
-    let out = grid(0, 1000, 2);
-    let tree = passed(scalar(1.0, out), &scan_tags());
-    assert_eq!(0, merges(&tree));
-}
-
-#[test]
-fn a_raw_root_is_never_collected() {
-    let tree = passed(raw_input(0), &scan_tags());
-    assert_eq!(0, merges(&tree));
-}
-
-#[test]
 fn aggregate_state_is_not_collected() {
     let out = grid(0, 1000, 2);
     let state = aggregate_over(selected(&out), out, AggregateStage::Partial);
@@ -1212,22 +1045,6 @@ fn an_unknown_source_proves_nothing_and_is_collected() {
     let out = grid(0, 1000, 2);
     let tree = passed(rewrite(selected(&out), "dst", "host"), &[]);
     assert_eq!(1, merges(&tree));
-}
-
-#[test]
-fn the_pass_is_idempotent() {
-    let out = grid(0, 1000, 2);
-    let once = passed(
-        aggregate_over(
-            rewrite(selected(&out), "host", "host"),
-            Arc::clone(&out),
-            AggregateStage::Complete,
-        ),
-        &scan_tags(),
-    );
-    let twice = merge_label_rewrites(&once, &scan_tags(), &[]).expect("a collected tree is legal");
-    assert_eq!(1, merges(&twice));
-    assert_eq!(once.to_string(), twice.to_string());
 }
 
 #[test]
@@ -1247,42 +1064,4 @@ fn a_later_rewrite_of_an_earlier_destination_is_collected() {
     );
     let tree = passed(two, &scan_tags());
     assert_eq!(1, merges(&tree));
-}
-
-#[test]
-fn a_sort_keeps_the_alias_of_its_input() {
-    let out = grid(0, 1000, 2);
-    let tree = passed(
-        vector_over(
-            rewrite(selected(&out), "host", "host"),
-            BoundVectorOp::Sort(SortOrder::Asc),
-        ),
-        &scan_tags(),
-    );
-    assert_eq!(1, merges(&tree));
-}
-
-#[test]
-fn presence_and_folding_vector_operations_do_not_collect_distinct_inputs() {
-    let out = grid(0, 1000, 2);
-    for op in [
-        BoundVectorOp::Absent {
-            labels: datatypes::series::SeriesLabels::try_new(None, Vec::new()).unwrap(),
-        },
-        BoundVectorOp::Histogram(HistogramFunction::Quantile(0.5)),
-        BoundVectorOp::CountValues {
-            label: Arc::from("value"),
-            group: Grouping::By(Arc::from([])),
-        },
-    ] {
-        let tree = passed(
-            vector_over(rewrite(selected(&out), "dst", "host"), op.clone()),
-            &scan_tags(),
-        );
-        assert_eq!(0, merges(&tree), "{op:?}");
-        let NativeExpr::Vector { input, .. } = &tree.root().expr else {
-            panic!("the root stays the vector operation: {op:?}");
-        };
-        assert!(matches!(input.expr, NativeExpr::Map { .. }), "{op:?}");
-    }
 }

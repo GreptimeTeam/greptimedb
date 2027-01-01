@@ -176,6 +176,11 @@ pub enum RemoteJob {
 pub struct CompactionJob {
     pub compaction_region: CompactionRegion,
     pub picker_output: PickerOutput,
+    /// Window the planning region authorized for write-through, in seconds.
+    ///
+    /// `None` disables the bypass; `Some(0)` is the epoch window. The job field
+    /// is what a remote executor restores, so it survives plan serialization.
+    pub cache_window_start: Option<i64>,
     pub start_time: Instant,
     pub ttl: TimeToLive,
     /// Send the result of the compaction job to these waiters.

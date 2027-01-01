@@ -14,6 +14,20 @@
 
 //! Sorted strings tables.
 
+pub(crate) mod byte_range;
+pub mod file;
+pub mod file_map;
+pub mod file_metadata;
+pub mod file_purger;
+pub mod file_ref;
+pub mod index;
+pub mod location;
+pub(crate) mod narthex;
+pub mod parquet;
+pub(crate) mod primary_key;
+pub(crate) mod upload;
+pub(crate) mod version;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -40,18 +54,6 @@ use store_api::storage::consts::{
 
 use crate::error::{InvalidNativeHistogramFieldIdSnafu, InvalidNativeHistogramSubfieldSnafu};
 use crate::sst::parquet::flat_format::time_index_column_index;
-
-pub mod file;
-pub mod file_metadata;
-pub mod file_purger;
-pub mod file_ref;
-pub mod index;
-pub mod location;
-pub(crate) mod narthex;
-pub mod parquet;
-pub(crate) mod primary_key;
-pub(crate) mod upload;
-pub(crate) mod version;
 
 /// Default write buffer size, it should be greater than the default minimum upload part of S3 (5mb).
 pub const DEFAULT_WRITE_BUFFER_SIZE: ReadableSize = ReadableSize::mb(8);

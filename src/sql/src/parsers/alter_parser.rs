@@ -20,13 +20,13 @@ use std::collections::HashMap;
 use common_query::AddColumnLocation;
 use datatypes::schema::COLUMN_FULLTEXT_CHANGE_OPT_KEY_ENABLE;
 use snafu::{ResultExt, ensure};
-use sqlparser::ast::{BinaryOperator, Expr, Ident};
+use sqlparser::ast::{BinaryOperator, Expr, Ident, ObjectNamePart};
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::IsOptional::Mandatory;
 use sqlparser::parser::{Parser, ParserError};
 use sqlparser::tokenizer::{Token, TokenWithSpan};
 
-use crate::ast::{ColumnOption, ObjectNamePartExt};
+use crate::ast::ColumnOption;
 use crate::error::{self, InvalidColumnOptionSnafu, Result, SetFulltextOptionSnafu};
 use crate::parser::ParserContext;
 use crate::parsers::create_parser::{INVERTED, parse_json2_type_and_options};
@@ -154,7 +154,7 @@ impl ParserContext<'_> {
                             let new_table_name_obj =
                                 Self::canonicalize_object_name(new_table_name_obj_raw)?;
                             let new_table_name = match &new_table_name_obj.0[..] {
-                                [table] => table.to_string_unquoted(),
+                                [ObjectNamePart::Identifier(table)] => table.clone(),
                                 _ => {
                                     return Err(ParserError::ParserError(format!(
                                         "expect table name, actual: {new_table_name_obj}"
@@ -945,6 +945,30 @@ mod tests {
                 panic!("expected AFTER location, got: {reparsed}");
             };
             assert_eq!(expected, column_name.as_str());
+        }
+    }
+
+    #[test]
+    fn test_rename_table_roundtrips_table_name() {
+        let roundtrip = |sql: &str, dialect: &dyn sqlparser::dialect::Dialect| {
+            let stmt = ParserContext::create_with_dialect(sql, dialect, ParseOptions::default())
+                .unwrap()
+                .pop()
+                .unwrap();
+            assert_eq!(sql, stmt.to_string());
+        };
+        for sql in [
+            "ALTER TABLE t RENAME t_new",
+            r#"ALTER TABLE t RENAME "T_New""#,
+            r#"ALTER TABLE t RENAME "t.new""#,
+        ] {
+            roundtrip(sql, &GreptimeDbDialect {});
+        }
+        for sql in [
+            "ALTER TABLE t RENAME `T_New`",
+            "ALTER TABLE t RENAME `t.new`",
+        ] {
+            roundtrip(sql, &sqlparser::dialect::MySqlDialect {});
         }
     }
 
@@ -1948,7 +1972,7 @@ MODIFY COLUMN attrs JSON2 (
                 assert_matches!(alter_operation, AlterTableOperation::RenameTable { .. });
                 match alter_operation {
                     AlterTableOperation::RenameTable { new_table_name } => {
-                        assert_eq!("table_t", new_table_name);
+                        assert_eq!("table_t", new_table_name.value);
                     }
                     _ => unreachable!(),
                 }

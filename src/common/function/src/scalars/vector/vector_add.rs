@@ -27,21 +27,21 @@ use crate::scalars::vector::{VectorCalculator, define_args_of_two_vector_literal
 const NAME: &str = "vec_add";
 
 define_args_of_two_vector_literals_udf!(
-/// Adds corresponding elements of two vectors, returns a vector.
-///
-/// # Example
-///
-/// ```sql
-/// SELECT vec_to_string(vec_add("[1.0, 1.0]", "[1.0, 2.0]")) as result;
-///
-/// +---------------------------------------------------------------+
-/// | vec_to_string(vec_add(Utf8("[1.0, 1.0]"),Utf8("[1.0, 2.0]"))) |
-/// +---------------------------------------------------------------+
-/// | [2,3]                                                         |
-/// +---------------------------------------------------------------+
-///
-
-VectorAddFunction);
+    /// Adds corresponding elements of two vectors, returns a vector.
+    ///
+    /// # Example
+    ///
+    /// ```sql
+    /// SELECT vec_to_string(vec_add("[1.0, 1.0]", "[1.0, 2.0]")) as result;
+    ///
+    /// +---------------------------------------------------------------+
+    /// | vec_to_string(vec_add(Utf8("[1.0, 1.0]"),Utf8("[1.0, 2.0]"))) |
+    /// +---------------------------------------------------------------+
+    /// | [2,3]                                                         |
+    /// +---------------------------------------------------------------+
+    ///
+    VectorAddFunction
+);
 
 impl Function for VectorAddFunction {
     fn name(&self) -> &str {

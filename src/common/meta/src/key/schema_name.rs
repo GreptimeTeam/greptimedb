@@ -22,8 +22,10 @@ use humantime_serde::re::humantime;
 use serde::{Deserialize, Serialize};
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::mito_engine_options::{
-    TWCS_ACTIVE_WINDOW_TRIGGER_FILE_NUM, TWCS_TRIGGER_FILE_NUM, normalize_twcs_trigger_options,
+    APPEND_MODE_KEY, MERGE_MODE_KEY, TWCS_ACTIVE_WINDOW_TRIGGER_FILE_NUM, TWCS_TRIGGER_FILE_NUM,
+    normalize_twcs_trigger_options,
 };
+use table::requests::normalize_database_options;
 
 use crate::ensure_values;
 use crate::error::{
@@ -83,11 +85,31 @@ impl Display for SchemaNameValue {
     }
 }
 
+pub(crate) fn ensure_schema_extra_options_compatible(
+    extra_options: &BTreeMap<String, String>,
+) -> Result<()> {
+    if let Some(append_mode) = extra_options.get(APPEND_MODE_KEY)
+        && append_mode == "true"
+        && let Some(merge_mode) = extra_options.get(MERGE_MODE_KEY)
+        && !merge_mode.is_empty()
+    {
+        return ConflictingSchemaOptionsSnafu {
+            first_key: APPEND_MODE_KEY,
+            first_value: append_mode.clone(),
+            second_key: MERGE_MODE_KEY,
+            second_value: merge_mode.clone(),
+        }
+        .fail();
+    }
+    Ok(())
+}
+
 impl TryFrom<&HashMap<String, String>> for SchemaNameValue {
     type Error = Error;
 
     fn try_from(value: &HashMap<String, String>) -> std::result::Result<Self, Self::Error> {
         let mut value = value.clone();
+        normalize_database_options(&mut value).context(error::TableSnafu)?;
         normalize_twcs_trigger_options(&mut value).map_err(|conflict| {
             ConflictingSchemaOptionsSnafu {
                 first_key: TWCS_TRIGGER_FILE_NUM,
@@ -111,7 +133,7 @@ impl TryFrom<&HashMap<String, String>> for SchemaNameValue {
             })
             .transpose()?
             .map(|ttl| ttl.into());
-        let extra_options = value
+        let extra_options: BTreeMap<String, String> = value
             .iter()
             .filter_map(|(k, v)| {
                 if k == OPT_KEY_TTL {
@@ -121,6 +143,7 @@ impl TryFrom<&HashMap<String, String>> for SchemaNameValue {
                 }
             })
             .collect();
+        ensure_schema_extra_options_compatible(&extra_options)?;
 
         Ok(Self {
             ttl,
@@ -557,6 +580,44 @@ mod tests {
 
         let err_empty = SchemaNameValue::try_from_raw_value("".as_bytes());
         assert!(err_empty.is_err());
+    }
+
+    #[test]
+    fn test_schema_value_normalizes_storage_options() {
+        let mut options = HashMap::from([
+            ("COMPACTION.TYPE".to_string(), "Twcs".to_string()),
+            ("SST_FORMAT".to_string(), "Narthex".to_string()),
+            ("Storage".to_string(), "ArchiveStore".to_string()),
+            ("Extension.Key".to_string(), "KeepCase".to_string()),
+        ]);
+        let value = SchemaNameValue::try_from(&options).unwrap();
+        assert_eq!(value.extra_options["compaction.type"], "twcs");
+        assert_eq!(value.extra_options["sst_format"], "narthex");
+        assert_eq!(value.extra_options["storage"], "ArchiveStore");
+        assert_eq!(value.extra_options["Extension.Key"], "KeepCase");
+
+        options.insert("sst_format".to_string(), "flat".to_string());
+        assert!(SchemaNameValue::try_from(&options).is_err());
+
+        // Table-only keys like WRITE_BUFFER_SIZE must not be normalized into active DB defaults.
+        let table_only = HashMap::from([("WRITE_BUFFER_SIZE".to_string(), "invalid".to_string())]);
+        let value = SchemaNameValue::try_from(&table_only).unwrap();
+        assert!(!value.extra_options.contains_key("write_buffer_size"));
+        assert_eq!(value.extra_options["WRITE_BUFFER_SIZE"], "invalid");
+    }
+
+    #[test]
+    fn test_schema_value_rejects_append_mode_with_merge_mode() {
+        let options = HashMap::from([
+            ("APPEND_MODE".to_string(), "TrUe".to_string()),
+            ("MERGE_MODE".to_string(), "Last_Non_Null".to_string()),
+        ]);
+        let err = SchemaNameValue::try_from(&options).unwrap_err();
+        assert_eq!(StatusCode::InvalidArguments, err.status_code());
+        assert!(
+            matches!(err, Error::ConflictingSchemaOptions { .. }),
+            "{err}"
+        );
     }
 
     #[test]

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use arrow_array::ArrayRef;
@@ -220,11 +221,11 @@ pub fn variant_to_json_values(array: &ArrayRef) -> Result<Vec<Option<serde_json:
     project_variant_values(array, None)
 }
 
-/// Select a remainder member before converting its subtree to JSON. Keep the
-/// enclosing object so a present null is distinct from an absent member.
+/// Select remainder members before converting their subtrees to JSON. Keep
+/// the enclosing object so a present null is distinct from an absent member.
 pub(super) fn project_variant_values(
     array: &ArrayRef,
-    member: Option<&str>,
+    members: Option<&BTreeSet<String>>,
 ) -> Result<Vec<Option<serde_json::Value>>> {
     let variants = VariantArray::try_new(array.as_ref()).context(ArrowComputeSnafu)?;
     (0..variants.len())
@@ -233,14 +234,18 @@ pub(super) fn project_variant_values(
                 Ok(None)
             } else {
                 let value = variants.try_value(i).context(ArrowComputeSnafu)?;
-                if let Some(key) = member
+                if let Some(keys) = members
                     && value.as_object().is_some()
                 {
-                    let Some(child) = value.get_object_field(key) else {
-                        return Ok(None);
-                    };
-                    let child = child.to_json_value().context(ArrowComputeSnafu)?;
-                    let object = [(key.to_string(), child)].into_iter().collect();
+                    let mut object = serde_json::Map::new();
+                    for key in keys {
+                        if let Some(child) = value.get_object_field(key) {
+                            object.insert(
+                                key.clone(),
+                                child.to_json_value().context(ArrowComputeSnafu)?,
+                            );
+                        }
+                    }
                     Ok(Some(serde_json::Value::Object(object)))
                 } else {
                     value.to_json_value().context(ArrowComputeSnafu).map(Some)

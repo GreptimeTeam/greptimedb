@@ -23,6 +23,7 @@
 //! column types.
 
 use std::fmt::{Display, Formatter};
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use datafusion_common::arrow::array::{Array, ArrayRef, AsArray, Int32Array};
@@ -70,10 +71,24 @@ impl IcebergHash {
         ConcreteDataType::int32_datatype()
     }
 
+    /// Strict interior cuts for equal-width buckets, capped by the number of
+    /// distinct hashes in the range. A full INT32 domain has 2^32 values.
+    pub fn split_points(range: RangeInclusive<i32>, buckets: usize) -> impl Iterator<Item = i32> {
+        let start = i128::from(*range.start());
+        let width = i128::from(*range.end()) - start + 1;
+        let count = width.min(buckets as i128);
+        (1..count).map(move |i| (start + i * width / count) as i32)
+    }
+
+    /// Hashes a borrowed UTF-8 key without constructing an owned scalar.
+    pub fn evaluate_str(value: &str) -> i32 {
+        murmur3_32(value.as_bytes())
+    }
+
     pub fn evaluate_value(value: &Value) -> Result<Value> {
         let hash = match value {
             Value::Null => return Ok(Value::Null),
-            Value::String(v) => murmur3_32(v.as_utf8().as_bytes()),
+            Value::String(v) => Self::evaluate_str(v.as_utf8()),
             Value::Int8(v) => hash_long(*v as i64),
             Value::Int16(v) => hash_long(*v as i64),
             Value::Int32(v) => hash_long(*v as i64),
@@ -134,17 +149,17 @@ fn iceberg_hash_array(array: &dyn Array) -> datafusion_common::Result<ArrayRef> 
         DataType::Utf8 => array
             .as_string::<i32>()
             .iter()
-            .map(|v| v.map(|v| murmur3_32(v.as_bytes())))
+            .map(|v| v.map(IcebergHash::evaluate_str))
             .collect(),
         DataType::LargeUtf8 => array
             .as_string::<i64>()
             .iter()
-            .map(|v| v.map(|v| murmur3_32(v.as_bytes())))
+            .map(|v| v.map(IcebergHash::evaluate_str))
             .collect(),
         DataType::Utf8View => array
             .as_string_view()
             .iter()
-            .map(|v| v.map(|v| murmur3_32(v.as_bytes())))
+            .map(|v| v.map(IcebergHash::evaluate_str))
             .collect(),
         DataType::Int8 => array
             .as_primitive::<Int8Type>()
@@ -283,6 +298,22 @@ mod tests {
     use datafusion_common::arrow::datatypes::UInt16Type;
 
     use super::*;
+
+    #[test]
+    fn test_hash_split_points() {
+        for (range, buckets, expected) in [
+            (i32::MIN..=i32::MAX, 3, vec![-715827883, 715827882]),
+            (i32::MIN..=-1, 2, vec![-1073741824]),
+            (-2..=1, 10, vec![-1, 0, 1]),
+            (i32::MAX - 1..=i32::MAX, 2, vec![i32::MAX]),
+            (7..=7, 3, vec![]),
+        ] {
+            assert_eq!(
+                IcebergHash::split_points(range, buckets).collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn test_iceberg_spec_vectors() {

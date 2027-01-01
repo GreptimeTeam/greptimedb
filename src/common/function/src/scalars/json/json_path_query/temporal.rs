@@ -24,8 +24,9 @@ use chrono::{Datelike, LocalResult, NaiveDate, NaiveDateTime, Offset, TimeDelta,
 use common_time::Timezone;
 use jsonb::RawJsonb;
 
-use super::{EvalResult, PathError};
 pub(super) use template::Template;
+
+use crate::scalars::json::json_path_query::{EvalResult, PathError};
 
 const SECOND: i64 = 1_000_000;
 const DAY: i64 = 86_400 * SECOND;

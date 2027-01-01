@@ -29,7 +29,7 @@ pub enum Error {
     Catalog {
         #[snafu(implicit)]
         location: Location,
-        source: catalog::error::Error,
+        source: catalog_api::error::Error,
     },
 
     #[snafu(display("Internal error during building DataFusion plan"))]
@@ -73,6 +73,16 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display(
+        "Positional column index {index} is out of range, the input has {num_columns} columns"
+    ))]
+    PositionalIdentOutOfRange {
+        index: usize,
+        num_columns: usize,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Unexpected log expression: {expr:?}, expected {expected}"))]
     UnexpectedLogExpr {
         expr: LogExpr,
@@ -88,11 +98,13 @@ impl ErrorExt for Error {
         match self {
             Catalog { source, .. } => source.status_code(),
             DataFusionPlanning { .. } => StatusCode::External,
-            UnknownTable { .. } | TimeIndexNotFound { .. } => StatusCode::Internal,
+            UnknownTable { .. } => StatusCode::Internal,
             Unimplemented { .. } => StatusCode::Unsupported,
-            UnknownAggregateFunction { .. }
+            TimeIndexNotFound { .. }
+            | UnknownAggregateFunction { .. }
             | UnknownScalarFunction { .. }
-            | UnexpectedLogExpr { .. } => StatusCode::InvalidArguments,
+            | UnexpectedLogExpr { .. }
+            | PositionalIdentOutOfRange { .. } => StatusCode::InvalidArguments,
         }
     }
 

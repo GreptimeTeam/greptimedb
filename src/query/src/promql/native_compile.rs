@@ -27,7 +27,7 @@
 //! Tree legality is checked by [`NativeTree::try_new`], not here. An `Interleaved` scan ordering is
 //! refused at the entry because no node can consume interleaved series.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -44,7 +44,7 @@ use promql::map_time::DateFunction;
 use promql::native::plan::{
     AggregateKind, AggregateStage, BoundAggregate, BoundInput, BoundInstant, BoundMap, BoundScalar,
     BoundSetOp, BoundVectorOp, BoundWindow, Grouping, InstantValue, MapOp, NativeExpr, NativeNode,
-    NativeTree, NativeType, ParameterizedOp,
+    NativeTree, NativeType, ParameterizedOp, fused_output_tags,
 };
 use promql::range_eval::{RangeFunction, RangeWindow, subquery_grid};
 use promql::select::{LabelMatcher, MatchOp, SortOrder, absent_labels};
@@ -69,7 +69,7 @@ pub enum SelectorTiming {
     Window { range_ms: i64 },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SelectorRequirement {
     pub metric: Option<String>,
     pub matchers: Matchers,
@@ -107,13 +107,32 @@ impl SelectorRequirement {
     }
 }
 
+/// Where a compiled input comes from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CompiledInputOrigin {
+    /// A selector bound at this occurrence in the compiler's traversal order.
+    Selector {
+        binding_index: usize,
+        requirement: SelectorRequirement,
+    },
+    /// The typed empty input standing in for a subquery body whose child grid names no evaluation
+    /// point. `layout_binding` names the first selector of that body, whose time column the empty
+    /// input publishes; `tags` are the labels the body publishes (`None` when they cannot be
+    /// derived), and `output_kind` is the kind the body's root publishes.
+    TypedEmpty {
+        layout_binding: Option<usize>,
+        output_kind: Option<FieldKind>,
+        tags: Option<Vec<String>>,
+    },
+}
+
 /// One compiled selector occurrence and the scan layout bound for it.
 #[derive(Clone, Debug)]
 pub struct CompiledInput {
     /// Occurrence number in compiler traversal order, starting at zero. Several occurrences may map
     /// to one scan.
     pub source_index: usize,
-    pub requirement: SelectorRequirement,
+    pub origin: CompiledInputOrigin,
     pub schema: Arc<SeriesSchema>,
     pub ordering: SeriesOrdering,
 }
@@ -136,16 +155,20 @@ pub fn compile(
     ordering: SeriesOrdering,
 ) -> Result<NativeTree> {
     // The planner passes the table's field kind through `compile_selectors_with_grid`.
+    let bindings = Cell::new(0usize);
     let compiled = compile_selectors(
         stmt,
-        &|_| Ok(Arc::clone(&input)),
+        &|_| {
+            bindings.set(bindings.get() + 1);
+            Ok(Arc::clone(&input))
+        },
         ordering,
         Some(FieldKind::Float),
     )?;
-    if compiled.inputs.len() != 1 {
+    if bindings.get() != 1 {
         return Err(not_implemented(&format!(
             "`compile` with {} selector inputs; use `compile_selectors` to bind each input",
-            compiled.inputs.len()
+            bindings.get()
         )));
     }
     Ok(compiled.tree)
@@ -168,8 +191,8 @@ fn data_free_value_field(stmt: &EvalStmt) -> Arc<str> {
                         }
                     }
                 }
-                // `topk` and friends take an expression parameter, whose groupings count too: an
-                // aggregate refuses to group by the field it folds.
+                // `topk` and friends take an expression parameter, whose groupings count too:
+                // a grouping label name must not collide with the synthetic value field.
                 if let Some(param) = &aggregate.param {
                     visit(param, targets);
                 }
@@ -227,6 +250,7 @@ pub(crate) fn compile_statement(stmt: &EvalStmt) -> Result<NativeTree> {
         output_field,
         // No source, so no source kind; the walk reads it only at an input node.
         None,
+        &[],
     )?;
     Ok(compiled.tree)
 }
@@ -238,9 +262,9 @@ pub(crate) fn compile_statement(stmt: &EvalStmt) -> Result<NativeTree> {
 pub(crate) fn compile_statement_with_grid(
     stmt: &EvalStmt,
     grid: Arc<EvalGrid>,
-) -> Result<NativeTree> {
+) -> Result<CompiledTree> {
     let output_field = data_free_value_field(stmt);
-    let compiled = compile_selectors_with_grid_and_value_field(
+    compile_selectors_with_grid_and_value_field(
         stmt,
         &|_| {
             Err(not_implemented(&format!(
@@ -252,8 +276,8 @@ pub(crate) fn compile_statement_with_grid(
         output_field,
         Some(grid),
         None,
-    )?;
-    Ok(compiled.tree)
+        &[],
+    )
 }
 
 /// Compiles `stmt` into a tree and returns a binding record for each selector occurrence.
@@ -271,16 +295,21 @@ pub fn compile_selectors(
         ordering,
         Arc::from(VECTOR_FIELD),
         source_kind,
+        &[],
     )
 }
 
 /// Compiles `stmt` with an explicit evaluation grid. See [`compile_statement_with_grid`].
+///
+/// `selector_tags` carries the runtime label names of each selector binding occurrence, in binding
+/// order; a typed empty subquery body derives its published labels from them.
 pub(crate) fn compile_selectors_with_grid(
     stmt: &EvalStmt,
     bindings: &dyn Fn(&SelectorRequirement) -> Result<Arc<SeriesSchema>>,
     ordering: SeriesOrdering,
     grid: Arc<EvalGrid>,
     source_kind: Option<FieldKind>,
+    selector_tags: &[Vec<String>],
 ) -> Result<CompiledTree> {
     compile_selectors_with_grid_and_value_field(
         stmt,
@@ -289,6 +318,7 @@ pub(crate) fn compile_selectors_with_grid(
         Arc::from(VECTOR_FIELD),
         Some(grid),
         source_kind,
+        selector_tags,
     )
 }
 
@@ -298,6 +328,7 @@ fn compile_selectors_with_value_field(
     ordering: SeriesOrdering,
     value_field: Arc<str>,
     source_kind: Option<FieldKind>,
+    selector_tags: &[Vec<String>],
 ) -> Result<CompiledTree> {
     compile_selectors_with_grid_and_value_field(
         stmt,
@@ -306,6 +337,7 @@ fn compile_selectors_with_value_field(
         value_field,
         None,
         source_kind,
+        selector_tags,
     )
 }
 
@@ -316,6 +348,7 @@ fn compile_selectors_with_grid_and_value_field(
     value_field: Arc<str>,
     grid: Option<Arc<EvalGrid>>,
     source_kind: Option<FieldKind>,
+    selector_tags: &[Vec<String>],
 ) -> Result<CompiledTree> {
     if ordering == SeriesOrdering::Interleaved {
         return Err(not_implemented(
@@ -336,17 +369,20 @@ fn compile_selectors_with_grid_and_value_field(
         )));
     }
     let inputs = RefCell::new(Vec::new());
+    let bindings_seen = Cell::new(0usize);
     let context = Context {
         stmt,
         bindings,
         ordering,
         inputs: &inputs,
+        bindings_seen: &bindings_seen,
         grid: match grid {
             Some(grid) => grid,
             None => statement_grid(stmt)?,
         },
         value_field,
         source_kind,
+        selector_tags,
     };
     let tree = NativeTree::try_new(compile_expr(&context, &stmt.expr)?)?;
     let inputs = inputs.into_inner();
@@ -389,10 +425,25 @@ struct Context<'a> {
     bindings: &'a dyn Fn(&SelectorRequirement) -> Result<Arc<SeriesSchema>>,
     ordering: SeriesOrdering,
     inputs: &'a RefCell<Vec<CompiledInput>>,
+    /// Selector bindings made so far in traversal order, matching the planner's selector order.
+    bindings_seen: &'a Cell<usize>,
     grid: Arc<EvalGrid>,
     value_field: Arc<str>,
     /// The field kind of the statement's sources; `None` for a statement without sources.
     source_kind: Option<FieldKind>,
+    /// The runtime label names each selector binding publishes, indexed by binding occurrence.
+    selector_tags: &'a [Vec<String>],
+}
+
+impl Context<'_> {
+    /// The kind `node` publishes, with each typed empty input standing for the body it replaced.
+    fn output_field_kind(&self, node: &NativeNode) -> Option<FieldKind> {
+        let inputs = self.inputs.borrow();
+        node.output_field_kind_by_source(&|index| match inputs.get(index).map(|i| &i.origin) {
+            Some(CompiledInputOrigin::TypedEmpty { output_kind, .. }) => *output_kind,
+            Some(CompiledInputOrigin::Selector { .. }) | None => self.source_kind,
+        })
+    }
 }
 
 fn compile_expr(context: &Context, expr: &PromExpr) -> Result<NativeNode> {
@@ -771,7 +822,7 @@ fn aggregate_expr(context: &Context, aggregate: &AggregateExpr) -> Result<Native
     // `sum(count_over_time(h[5m]))` folds floats built from histograms. An unnameable kind over
     // histogram sources is refused. Over float sources it is a float: a histogram sample can only
     // come from a histogram source.
-    let field_kind = match input.output_field_kind(context.source_kind) {
+    let field_kind = match context.output_field_kind(&input) {
         Some(kind) => kind,
         None if context.source_kind == Some(FieldKind::Histogram) => {
             return Err(not_implemented(&format!(
@@ -986,8 +1037,9 @@ pub(crate) struct InfoInput {
 /// Splits the arguments of `info` into the selector of its info series and the kernel's selector.
 ///
 /// Shared by the compiler and the planner, which bind the info scan at the same position. The
-/// metric must be `target_info` or one `__name__="..."` matcher, since one info metric is one
-/// table. `__field__`, `__schema__` and `__database__` matchers are refused.
+/// metric must be [`sql::util::DEFAULT_INFO_METRIC`] or one `__name__="..."` matcher, since
+/// one info metric is one table. `__field__`, `__schema__` and `__database__` matchers are
+/// refused.
 pub(crate) fn info_input(stmt: &EvalStmt, args: &[Box<PromExpr>]) -> Result<InfoInput> {
     let (base, labels) = match args {
         [base] => (base, None),
@@ -1018,7 +1070,7 @@ pub(crate) fn info_input(stmt: &EvalStmt, args: &[Box<PromExpr>]) -> Result<Info
         .iter()
         .partition(|matcher| matcher.name == "__name__");
     let metric = match names.as_slice() {
-        [] => "target_info".to_string(),
+        [] => sql::util::DEFAULT_INFO_METRIC.to_string(),
         [name] if name.op == ParserMatchOp::Equal => name.value.clone(),
         _ => {
             return Err(not_implemented(
@@ -1829,15 +1881,87 @@ pub(crate) struct SubqueryGrid {
     pub(crate) grid: Arc<EvalGrid>,
 }
 
+/// The typed empty input an outer window reads in place of a subquery body whose child grid names
+/// no evaluation point.
+///
+/// The body is compiled for its fields, selector bindings and output tags; none of it reaches the
+/// tree, so no body kernel runs on an empty grid. The input is an evaluated series frame on that
+/// empty grid, which the planner fills with an `EmptyRelation`.
+fn typed_empty_subquery_body(
+    context: &Context,
+    expr: &PromExpr,
+    child_grid: &Arc<EvalGrid>,
+) -> Result<NativeNode> {
+    let layout_start = context.bindings_seen.get();
+    let layout_inputs = RefCell::new(Vec::new());
+    let body_context = Context {
+        stmt: context.stmt,
+        bindings: context.bindings,
+        ordering: context.ordering,
+        inputs: &layout_inputs,
+        bindings_seen: context.bindings_seen,
+        grid: Arc::clone(child_grid),
+        value_field: Arc::clone(&context.value_field),
+        source_kind: context.source_kind,
+        selector_tags: context.selector_tags,
+    };
+    let body = compile_expr(&body_context, expr)?;
+    let output_kind = body_context.output_field_kind(&body);
+    let layout_end = context.bindings_seen.get();
+    let NativeType::Samples(body_schema) = &body.output else {
+        return Err(DataFusionError::Internal(
+            "subquery body did not produce samples".into(),
+        ));
+    };
+    let fields = Arc::clone(&body_schema.fields);
+    body.validate()?;
+    let source_tags = layout_inputs
+        .into_inner()
+        .into_iter()
+        .map(|input| match input.origin {
+            CompiledInputOrigin::Selector { binding_index, .. } => {
+                context.selector_tags.get(binding_index).cloned()
+            }
+            CompiledInputOrigin::TypedEmpty { tags, .. } => tags,
+        })
+        .collect::<Option<Vec<_>>>();
+    let tags = source_tags.and_then(|source_tags| fused_output_tags(&body, &source_tags));
+    let schema = Arc::new(SeriesSchema {
+        fields,
+        eval_grid: Some(Arc::clone(child_grid)),
+    });
+    let source_index = context.inputs.borrow().len();
+    context.inputs.borrow_mut().push(CompiledInput {
+        source_index,
+        origin: CompiledInputOrigin::TypedEmpty {
+            layout_binding: (layout_start < layout_end).then_some(layout_start),
+            output_kind,
+            tags,
+        },
+        schema: Arc::clone(&schema),
+        ordering: SeriesOrdering::Contiguous,
+    });
+    Ok(NativeNode {
+        expr: NativeExpr::Input(BoundInput {
+            output: NativeType::Samples(Arc::clone(&schema)),
+            source_index,
+            ordering: SeriesOrdering::Contiguous,
+            time_unit: Default::default(),
+        }),
+        output: NativeType::Samples(schema),
+    })
+}
+
 /// Derives the [`SubqueryGrid`] of `subquery`, whose outer statement is evaluated on `outer`.
 ///
-/// The child grid has one point per `step` over the interval the subquery's window reads. `None`
-/// when that interval contains no step boundary. Errors on a zero step or an out-of-range duration.
+/// The child grid has one point per `step` over the interval the subquery's window reads, or names
+/// no point when that interval holds no step boundary. Errors on a zero step or an out-of-range
+/// duration.
 pub(crate) fn subquery_child_grid(
     stmt: &EvalStmt,
     outer: &EvalGrid,
     subquery: &SubqueryExpr,
-) -> Result<Option<SubqueryGrid>> {
+) -> Result<SubqueryGrid> {
     let anchor_ms = selector_anchor_ms(&subquery.at, stmt)?;
     let range_ms = range_millis(subquery.range.as_millis())?;
     let step_ms = match subquery.step {
@@ -1854,24 +1978,23 @@ pub(crate) fn subquery_child_grid(
             "the subquery's step is {step_ms}ms, and a step has to be longer than zero"
         )));
     }
-    let offset_ms = selector_offset_ms(&subquery.offset)?;
     let window = RangeWindow {
         range_ms,
-        offset_ms,
+        offset_ms: selector_offset_ms(&subquery.offset)?,
         anchor_ms,
         modifier: None,
     };
-    let Some(spec) = subquery_grid(outer.spec(), window, step_ms)? else {
-        return Ok(None);
-    };
+    let spec = subquery_grid(outer.spec(), window, step_ms)?;
     // Keep subquery grids deferred: selector binding needs only their spec endpoints, not a
     // materialized timestamp vector proportional to the range.
     let grid = Arc::new(EvalGrid::try_deferred(spec).map_err(grid_error)?);
-    Ok(Some(SubqueryGrid { window, grid }))
+    Ok(SubqueryGrid { window, grid })
 }
 
 /// Binds `function` over `subquery`, whose inner expression is compiled on the subquery's child
 /// grid. The window's `input_grid` is that child grid; its output grid is the enclosing one.
+///
+/// On an empty child grid, the window reads a typed empty input instead of the body.
 fn subquery_window(
     context: &Context,
     name: &str,
@@ -1886,28 +2009,28 @@ fn subquery_window(
             expr.value_type()
         )));
     }
-    let Some(SubqueryGrid {
+    let SubqueryGrid {
         window,
         grid: child_grid,
-    }) = subquery_child_grid(context.stmt, &context.grid, subquery)?
-    else {
-        return Err(not_implemented(&format!(
-            "the subquery `{subquery}`, which names no evaluation point in its anchored interval or \
-             the statement's range"
-        )));
+    } = subquery_child_grid(context.stmt, &context.grid, subquery)?;
+    let inner = if child_grid.spec().len == 0 {
+        typed_empty_subquery_body(context, expr, &child_grid)?
+    } else {
+        compile_expr(
+            &Context {
+                stmt: context.stmt,
+                bindings: context.bindings,
+                inputs: context.inputs,
+                bindings_seen: context.bindings_seen,
+                ordering: context.ordering,
+                grid: Arc::clone(&child_grid),
+                value_field: Arc::clone(&context.value_field),
+                source_kind: context.source_kind,
+                selector_tags: context.selector_tags,
+            },
+            expr,
+        )?
     };
-    let inner = compile_expr(
-        &Context {
-            stmt: context.stmt,
-            bindings: context.bindings,
-            inputs: context.inputs,
-            ordering: context.ordering,
-            grid: Arc::clone(&child_grid),
-            value_field: Arc::clone(&context.value_field),
-            source_kind: context.source_kind,
-        },
-        expr,
-    )?;
 
     let inner_schema = inner
         .output
@@ -1997,19 +2120,31 @@ fn bind_selector(
     context: &Context,
     requirement: SelectorRequirement,
 ) -> Result<(usize, Arc<SeriesSchema>)> {
+    let binding_index = context.bindings_seen.get();
+    context.bindings_seen.set(binding_index + 1);
     let schema = (context.bindings)(&requirement)?;
     let source_index = context.inputs.borrow().len();
     context.inputs.borrow_mut().push(CompiledInput {
         source_index,
-        requirement,
+        origin: CompiledInputOrigin::Selector {
+            binding_index,
+            requirement,
+        },
         schema: Arc::clone(&schema),
         ordering: context.ordering,
     });
     Ok((source_index, schema))
 }
 
+/// The first and last timestamp of `grid`, in milliseconds.
+///
+/// A grid of no points has no last point: both endpoints are its start, which names no instant of
+/// its own. Selectors compile on such a grid only for a layout that is never scanned.
 fn grid_endpoints(grid: &EvalGrid) -> Result<(i64, i64)> {
     let spec = grid.spec();
+    if spec.len == 0 {
+        return Ok((spec.start_ms, spec.start_ms));
+    }
     let end = i128::from(spec.start_ms) + i128::from(spec.len - 1) * i128::from(spec.step_ms);
     let end = i64::try_from(end)
         .map_err(|_| DataFusionError::Internal("evaluation grid endpoint overflows".into()))?;

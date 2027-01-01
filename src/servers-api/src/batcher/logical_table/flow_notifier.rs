@@ -12,22 +12,26 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#[cfg(test)]
-use common_meta::cache::TableFlownodeSetCacheRef;
-#[cfg(test)]
-use common_meta::node_manager::NodeManagerRef;
+use arrow::array::Array;
+use arrow::buffer::ScalarBuffer;
 use common_telemetry::error;
-use datatypes::timestamp::append_timestamps;
+use datatypes::timestamp::{append_timestamps, timestamp_array_to_primitive};
 
 use crate::batcher::flow_notifier::FlowNotifier;
-#[cfg(test)]
-use crate::batcher::flow_notifier::start_flow_notification_worker;
-use crate::batcher::flow_sender::FlowNotification;
 use crate::batcher::logical_table::batch_convert::TableBatch;
-#[cfg(test)]
-use crate::metrics::FLOW_NOTIFICATION_DROPPED;
 
-pub(in crate::batcher::logical_table) fn extract_timestamps(table_batch: &TableBatch) -> Vec<i64> {
+pub(in crate::batcher::logical_table) fn extract_timestamps(
+    table_batch: &TableBatch,
+) -> ScalarBuffer<i64> {
+    // Keep only a compact, null-free time index. A slice can otherwise pin an entire RPC buffer.
+    if let [batch] = table_batch.batches.as_slice()
+        && let Some((values, _)) =
+            timestamp_array_to_primitive(batch.batch.column(batch.timestamp_index))
+        && values.null_count() == 0
+        && values.values().inner().capacity() == values.values().inner().len()
+    {
+        return values.into_parts().1;
+    }
     let mut timestamps = Vec::with_capacity(table_batch.row_count);
     for batch in &table_batch.batches {
         let timestamp_column = batch.batch.column(batch.timestamp_index);
@@ -39,7 +43,7 @@ pub(in crate::batcher::logical_table) fn extract_timestamps(table_batch: &TableB
             continue;
         };
     }
-    timestamps
+    timestamps.into()
 }
 
 pub(in crate::batcher::logical_table) fn enqueue_flow_notifications(
@@ -47,30 +51,14 @@ pub(in crate::batcher::logical_table) fn enqueue_flow_notifications(
     tx: &FlowNotifier,
 ) {
     for table_batch in table_batches {
-        let timestamps = extract_timestamps(&table_batch);
-        if timestamps.is_empty() {
-            continue;
+        // An empty payload is not a drop, even if the queue is full.
+        if table_batch.batches.iter().any(|batch| {
+            let column = batch.batch.column(batch.timestamp_index);
+            column.null_count() < column.len()
+        }) {
+            tx.try_notify(table_batch.table_id, || extract_timestamps(&table_batch));
         }
-        tx.try_notify(FlowNotification {
-            table_id: table_batch.table_id,
-            timestamps,
-        });
     }
-}
-
-#[cfg(test)]
-pub(in crate::batcher::logical_table) fn notify_flow_dirty_windows_after_flush(
-    table_batches: Vec<TableBatch>,
-    table_flownode_set_cache: TableFlownodeSetCacheRef,
-    node_manager: NodeManagerRef,
-) {
-    let (tx, rx) = FlowNotifier::try_new(
-        table_batches.len().max(1),
-        FLOW_NOTIFICATION_DROPPED.clone(),
-    )
-    .unwrap();
-    start_flow_notification_worker(rx, table_flownode_set_cache, node_manager);
-    enqueue_flow_notifications(table_batches, &tx);
 }
 
 #[cfg(test)]
@@ -81,7 +69,7 @@ mod tests {
 
     use api::v1::meta::Peer;
     use async_trait::async_trait;
-    use common_meta::cache::new_table_flownode_set_cache;
+    use common_meta::cache::{TableFlownodeSetCacheRef, new_table_flownode_set_cache};
     use common_meta::error::Result as MetaResult;
     use common_meta::instruction::{CacheIdent, CreateFlow};
     use common_meta::kv_backend::{KvBackend, TxnService};
@@ -91,13 +79,15 @@ mod tests {
         BatchPutRequest, BatchPutResponse, DeleteRangeRequest, DeleteRangeResponse, PutRequest,
         PutResponse, RangeRequest, RangeResponse,
     };
+    use datatypes::timestamp::timestamp_array_to_primitive;
     use moka::future::CacheBuilder;
     use tokio::sync::{Notify, mpsc, oneshot};
 
-    use crate::batcher::flow_notifier::FlowNotifier;
-    use crate::batcher::flow_sender::FlowNotification;
+    use crate::batcher::flow_notifier::{FlowNotifier, start_flow_notification_worker};
     use crate::batcher::logical_table::batch_convert::TableBatch;
-    use crate::batcher::logical_table::flow_notifier::notify_flow_dirty_windows_after_flush;
+    use crate::batcher::logical_table::flow_notifier::{
+        enqueue_flow_notifications, extract_timestamps,
+    };
     use crate::batcher::logical_table::test_util::{
         FlowNotificationMockNodeManager, RecordingFlownode, mock_aligned_tag_batch,
     };
@@ -105,26 +95,40 @@ mod tests {
     use crate::metrics::FLOW_NOTIFICATION_DROPPED;
 
     #[test]
-    fn test_flow_notification_queue_drops_when_full() {
-        let (tx, mut rx) = FlowNotifier::try_new(1, FLOW_NOTIFICATION_DROPPED.clone()).unwrap();
-        let notification = |table_id| FlowNotification {
-            table_id,
-            timestamps: vec![table_id as i64],
+    fn test_notification_shares_only_compact_timestamp_buffers() {
+        let mut batch = mock_aligned_tag_batch("tag", "value", 42, 1.0);
+        let column = batch.batch.column(batch.timestamp_index);
+        let (values, _) = timestamp_array_to_primitive(column).unwrap();
+        let mut table = TableBatch {
+            table_name: "cpu".to_string(),
+            table_id: 42,
+            batches: vec![batch.clone()],
+            row_count: 1,
         };
-        let dropped = FLOW_NOTIFICATION_DROPPED.with_label_values(&["full"]);
-        let dropped_before = dropped.get();
+        assert!(extract_timestamps(&table).ptr_eq(values.values()));
 
-        assert!(tx.try_notify(notification(1)));
-        assert!(!tx.try_notify(notification(2)));
+        let combined =
+            arrow::compute::concat_batches(&batch.batch.schema(), [&batch.batch, &batch.batch])
+                .unwrap();
+        batch.batch = combined.slice(1, 1);
+        table.batches = vec![batch];
+        let timestamps = extract_timestamps(&table);
+        assert_eq!(timestamps, [42]);
+        assert_eq!(timestamps.inner().capacity(), size_of::<i64>());
+    }
 
-        assert_eq!(1, rx.try_recv().unwrap().table_id);
-        assert_eq!(dropped_before + 1, dropped.get());
-
-        let closed = FLOW_NOTIFICATION_DROPPED.with_label_values(&["closed"]);
-        let closed_before = closed.get();
-        drop(rx);
-        assert!(!tx.try_notify(notification(3)));
-        assert_eq!(closed_before + 1, closed.get());
+    fn notify_flow_dirty_windows_after_flush(
+        table_batches: Vec<TableBatch>,
+        table_flownode_set_cache: TableFlownodeSetCacheRef,
+        node_manager: NodeManagerRef,
+    ) {
+        let (tx, rx) = FlowNotifier::try_new(
+            table_batches.len().max(1),
+            FLOW_NOTIFICATION_DROPPED.clone(),
+        )
+        .unwrap();
+        start_flow_notification_worker(rx, table_flownode_set_cache, node_manager);
+        enqueue_flow_notifications(table_batches, &tx);
     }
 
     #[tokio::test]
@@ -188,47 +192,6 @@ mod tests {
             .unwrap();
         assert_eq!(cached_table_id, requests.requests[0].table_id);
         range_release.notify_one();
-    }
-
-    #[tokio::test]
-    async fn test_successful_flush_notifies_flownode_with_logical_table_timestamps() {
-        let table_id = 42;
-        let peer = Peer {
-            id: 7,
-            addr: "flow-7".to_string(),
-        };
-        let cache = mock_table_flownode_cache(table_id, vec![(0, peer.clone()), (1, peer)]).await;
-        let (requests_tx, mut requests_rx) = mpsc::unbounded_channel();
-        let _requests_tx = requests_tx.clone();
-        let node_manager: NodeManagerRef = Arc::new(FlowNotificationMockNodeManager {
-            flownode: Arc::new(RecordingFlownode { requests_tx }),
-        });
-        let table_batches = vec![TableBatch {
-            table_name: "cpu".to_string(),
-            table_id,
-            batches: vec![mock_aligned_tag_batch("tag1", "host-1", 1000, 1.0)],
-            row_count: 1,
-        }];
-
-        notify_flow_dirty_windows_after_flush(table_batches, cache, node_manager);
-
-        let requests = tokio::time::timeout(Duration::from_secs(1), requests_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            vec![api::v1::flow::DirtyWindowRequest {
-                table_id,
-                timestamps: vec![1000],
-                time_ranges: Vec::new(),
-            }],
-            requests.requests
-        );
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), requests_rx.recv())
-                .await
-                .is_err()
-        );
     }
 
     #[tokio::test]

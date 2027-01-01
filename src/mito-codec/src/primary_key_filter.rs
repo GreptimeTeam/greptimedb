@@ -351,12 +351,14 @@ mod tests {
     use datatypes::prelude::ConcreteDataType;
     use datatypes::schema::ColumnSchema;
     use datatypes::value::{OrderedFloat, ValueRef};
+    use store_api::codec::PrimaryKeyEncoding;
     use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder};
     use store_api::metric_engine_consts::DATA_SCHEMA_TABLE_ID_COLUMN_NAME;
+    use store_api::storage::consts::ReservedColumnId;
     use store_api::storage::{ColumnId, RegionId};
 
     use super::*;
-    use crate::row_converter::PrimaryKeyCodecExt;
+    use crate::row_converter::{PrimaryKeyCodecExt, build_primary_key_read_codec};
 
     fn setup_metadata() -> RegionMetadataRef {
         let mut builder = RegionMetadataBuilder::new(RegionId::new(1, 1));
@@ -524,6 +526,34 @@ mod tests {
         let codec = SparsePrimaryKeyCodec::new(&metadata);
         let mut filter = SparsePrimaryKeyFilter::new(metadata, filters, codec);
         assert!(filter.matches(&pk).unwrap());
+    }
+
+    #[test]
+    fn read_codec_filters_tags_after_a_column_missing_from_the_metadata() {
+        let mut metadata = setup_metadata().as_ref().clone();
+        metadata.primary_key_encoding = PrimaryKeyEncoding::Sparse;
+        assert!(metadata.column_by_id(99).is_none());
+        let metadata = Arc::new(metadata);
+        let mut pk = Vec::new();
+        SparsePrimaryKeyCodec::schemaless()
+            .encode_to_vec(
+                [
+                    (ReservedColumnId::table_id(), ValueRef::UInt32(1)),
+                    (ReservedColumnId::tsid(), ValueRef::UInt64(2)),
+                    (99, ValueRef::String("added later")),
+                    (1, ValueRef::String("pod-1")),
+                ]
+                .into_iter(),
+                &mut pk,
+            )
+            .unwrap();
+
+        let codec = build_primary_key_read_codec(&metadata);
+        for (pod, expected) in [("pod-1", true), ("pod-2", false)] {
+            let filters = Arc::new(vec![create_filter("pod", pod)]);
+            let mut filter = codec.primary_key_filter(&metadata, filters);
+            assert_eq!(expected, filter.matches(&pk).unwrap());
+        }
     }
 
     #[test]

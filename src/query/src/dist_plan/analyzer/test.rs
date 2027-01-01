@@ -24,7 +24,6 @@ use common_function::aggrs::aggr_wrapper::{StateMergeHelper, StateWrapper};
 use common_recordbatch::adapter::RecordBatchMetrics;
 use common_recordbatch::error::Result as RecordBatchResult;
 use common_recordbatch::{OrderOption, RecordBatch, RecordBatchStream, SendableRecordBatchStream};
-use common_telemetry::init_default_ut_logging;
 use datafusion::datasource::DefaultTableSource;
 use datafusion::execution::SessionState;
 use datafusion::functions_aggregate::expr_fn::avg;
@@ -77,6 +76,51 @@ fn collect_merge_scan_remote_dyn_filter_producer_ids(
 
 fn analyzer() -> DistPlannerAnalyzer {
     DistPlannerAnalyzer::default()
+}
+
+fn analyze(plan: LogicalPlan) -> LogicalPlan {
+    analyzer().analyze(plan, &ConfigOptions::default()).unwrap()
+}
+
+fn test_table_source(table_id: TableId, name: &str) -> Arc<DefaultTableSource> {
+    Arc::new(DefaultTableSource::new(Arc::new(
+        DfTableProviderAdapter::new(TestTable::table_with_name(table_id, name.to_string())),
+    )))
+}
+
+fn test_scan(table_id: TableId, name: &str) -> LogicalPlanBuilder {
+    LogicalPlanBuilder::scan_with_filters(name, test_table_source(table_id, name), None, vec![])
+        .unwrap()
+}
+
+#[test]
+fn test_catalog_table_function_distribution() {
+    use datafusion::catalog::TableProvider;
+    use datafusion::catalog::streaming::StreamingTable;
+    use datafusion::datasource::provider_as_source;
+
+    // Same table type, schema and display name: only the bound instance runs locally.
+    let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+        "x",
+        DataType::Int64,
+        false,
+    )]));
+    let ordinary: Arc<dyn TableProvider> =
+        Arc::new(StreamingTable::try_new(schema, vec![]).unwrap());
+    let bound: Arc<dyn TableProvider> =
+        Arc::new(crate::query_engine::BoundTableProvider(ordinary.clone()));
+    for (provider, distributed) in [(bound, false), (ordinary, true)] {
+        let scan = LogicalPlanBuilder::scan("probe()", provider_as_source(provider), None)
+            .unwrap()
+            .build()
+            .unwrap();
+        for plan in [
+            analyzer().try_push_down(scan.clone()).unwrap(),
+            analyzer().use_fallback(scan).unwrap(),
+        ] {
+            assert_eq!(count_merge_scans(&plan), usize::from(distributed), "{plan}");
+        }
+    }
 }
 
 #[test]
@@ -561,9 +605,7 @@ fn frontend_only_histogram_folds_stay_above_merge_scan() {
             "{name}"
         );
 
-        let result = DistPlannerAnalyzer::default()
-            .analyze(plan.clone(), &ConfigOptions::default())
-            .unwrap();
+        let result = analyze(plan.clone());
         let result_text = result.to_string();
         assert!(
             result_text.contains("HistogramFold:"),
@@ -608,9 +650,7 @@ fn unencodable_unnest_stays_above_merge_scan() {
             .is_err()
     );
 
-    let result = DistPlannerAnalyzer::default()
-        .analyze(plan.clone(), &ConfigOptions::default())
-        .unwrap();
+    let result = analyze(plan.clone());
     let result_text = result.to_string();
     assert!(result_text.contains("Unnest:"), "{result_text}");
 
@@ -712,9 +752,7 @@ fn empty_requirements_leave_a_multi_input_subtree_untouched() {
 
     // The same plan through the analyzer, which reaches the same conclusion and carries on: a join
     // nothing requires a column of is planned as before.
-    let analyzed = DistPlannerAnalyzer::default()
-        .analyze(plan.clone(), &ConfigOptions::default())
-        .unwrap();
+    let analyzed = analyze(plan.clone());
     assert_eq!(
         2,
         count_merge_scans(&analyzed),
@@ -830,7 +868,7 @@ fn dictionary_literals_are_unwrapped_before_pushdown() {
         .build()
         .unwrap();
 
-    let result = analyzer().analyze(plan, &ConfigOptions::default()).unwrap();
+    let result = analyze(plan);
     assert!(
         result
             .to_string()
@@ -920,9 +958,7 @@ fn like_filters_are_pushed_down() {
             .build()
             .unwrap();
 
-        let result = DistPlannerAnalyzer::default()
-            .analyze(plan, &ConfigOptions::default())
-            .unwrap();
+        let result = analyze(plan);
         let remote_input = find_merge_scan(&result).unwrap().input();
         assert!(
             has_filter_above_table_scan(remote_input, "t", &predicate),
@@ -964,14 +1000,7 @@ fn try_encode_decode_substrait(plan: &LogicalPlan, state: SessionState) {
 
 #[test]
 fn expand_proj_sort_proj() {
-    // use logging for better debugging
-    init_default_ut_logging();
-    let test_table = TestTable::table_with_name(0, "t".to_string());
-    let table_source = Arc::new(DefaultTableSource::new(Arc::new(
-        DfTableProviderAdapter::new(test_table),
-    )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
-        .unwrap()
+    let plan = test_scan(0, "t")
         .project(vec![col("number"), col("pk1"), col("pk2"), col("pk3")])
         .unwrap()
         .project(vec![
@@ -990,8 +1019,7 @@ fn expand_proj_sort_proj() {
         .build()
         .unwrap();
 
-    let config = ConfigOptions::default();
-    let result = analyzer().analyze(plan, &config).unwrap();
+    let result = analyze(plan);
 
     let expected = [
         "Projection: t.number",
@@ -1011,14 +1039,7 @@ fn expand_proj_sort_proj() {
 
 #[test]
 fn expand_proj_sort_partial_proj() {
-    // use logging for better debugging
-    init_default_ut_logging();
-    let test_table = TestTable::table_with_name(0, "t".to_string());
-    let table_source = Arc::new(DefaultTableSource::new(Arc::new(
-        DfTableProviderAdapter::new(test_table),
-    )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
-        .unwrap()
+    let plan = test_scan(0, "t")
         .project(vec![col("number"), col("pk1"), col("pk2"), col("pk3")])
         .unwrap()
         .project(vec![
@@ -1037,8 +1058,7 @@ fn expand_proj_sort_partial_proj() {
         .build()
         .unwrap();
 
-    let config = ConfigOptions::default();
-    let result = analyzer().analyze(plan, &config).unwrap();
+    let result = analyze(plan);
 
     let expected = [
         "Projection: t.number",
@@ -1058,14 +1078,7 @@ fn expand_proj_sort_partial_proj() {
 
 #[test]
 fn expand_sort_limit() {
-    // use logging for better debugging
-    init_default_ut_logging();
-    let test_table = TestTable::table_with_name(0, "t".to_string());
-    let table_source = Arc::new(DefaultTableSource::new(Arc::new(
-        DfTableProviderAdapter::new(test_table),
-    )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
-        .unwrap()
+    let plan = test_scan(0, "t")
         .sort(vec![col("pk1").sort(true, false)])
         .unwrap()
         .limit(0, Some(10))
@@ -1073,8 +1086,7 @@ fn expand_sort_limit() {
         .build()
         .unwrap();
 
-    let config = ConfigOptions::default();
-    let result = analyzer().analyze(plan, &config).unwrap();
+    let result = analyze(plan);
 
     let expected = [
         "Projection: t.pk1, t.pk2, t.pk3, t.ts, t.number",
@@ -1094,14 +1106,7 @@ fn expand_sort_limit() {
 /// a aliased sort column, there is no need to add a duplicate sort column using it's original column name
 #[test]
 fn expand_sort_alias_limit() {
-    // use logging for better debugging
-    init_default_ut_logging();
-    let test_table = TestTable::table_with_name(0, "t".to_string());
-    let table_source = Arc::new(DefaultTableSource::new(Arc::new(
-        DfTableProviderAdapter::new(test_table),
-    )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
-        .unwrap()
+    let plan = test_scan(0, "t")
         .sort(vec![col("pk1").sort(true, false)])
         .unwrap()
         .project(vec![col("pk1").alias("something")])
@@ -1111,8 +1116,7 @@ fn expand_sort_alias_limit() {
         .build()
         .unwrap();
 
-    let config = ConfigOptions::default();
-    let result = analyzer().analyze(plan, &config).unwrap();
+    let result = analyze(plan);
 
     let expected = [
         "Projection: something",
@@ -1133,14 +1137,7 @@ fn expand_sort_alias_limit() {
 /// for now since it bugged, will use fallback plan rewriter to only push down table scan node
 #[test]
 fn expand_sort_alias_conflict_limit() {
-    // use logging for better debugging
-    init_default_ut_logging();
-    let test_table = TestTable::table_with_name(0, "t".to_string());
-    let table_source = Arc::new(DefaultTableSource::new(Arc::new(
-        DfTableProviderAdapter::new(test_table),
-    )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
-        .unwrap()
+    let plan = test_scan(0, "t")
         .sort(vec![col("pk1").sort(true, false)])
         .unwrap()
         .project(vec![col("pk2").alias("pk1")])
@@ -1173,16 +1170,76 @@ fn expand_sort_alias_conflict_limit() {
     assert_eq!(expected, result.to_string());
 }
 
+/// Fallback must also wrap the scans inside expression subqueries.
 #[test]
-fn expand_sort_alias_conflict_but_not_really_limit() {
-    // use logging for better debugging
-    init_default_ut_logging();
-    let test_table = TestTable::table_with_name(0, "t".to_string());
-    let table_source = Arc::new(DefaultTableSource::new(Arc::new(
-        DfTableProviderAdapter::new(test_table),
-    )));
+fn expand_fallback_scalar_subquery() {
+    let table_source = test_table_source(0, "t");
+    // SELECT max(number) FROM t
+    let subquery = LogicalPlanBuilder::scan_with_filters("t", table_source.clone(), None, vec![])
+        .unwrap()
+        .aggregate(Vec::<Expr>::new(), vec![max(col("number"))])
+        .unwrap()
+        .build()
+        .unwrap();
+    // The alias conflicts with the sort key, so the normal push down fails.
     let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
         .unwrap()
+        .sort(vec![col("pk1").sort(true, false)])
+        .unwrap()
+        .project(vec![col("pk2").alias("pk1")])
+        .unwrap()
+        .limit(0, Some(10))
+        .unwrap()
+        .project(vec![
+            col("pk1"),
+            Expr::ScalarSubquery(Subquery {
+                subquery: Arc::new(subquery),
+                outer_ref_columns: vec![],
+                spans: Default::default(),
+            })
+            .alias("n"),
+        ])
+        .unwrap()
+        .build()
+        .unwrap();
+
+    let mut config = ConfigOptions::default();
+    let err = analyzer().analyze(plan.clone(), &config).unwrap_err();
+    assert!(format!("{err:?}").contains("AmbiguousReference"));
+
+    config.extensions.insert(DistPlannerOptions {
+        allow_query_fallback: true,
+    });
+    let result = analyzer().analyze(plan.clone(), &config).unwrap();
+    assert_eq!(plan.schema(), result.schema());
+
+    // The walk cannot see into a MergeScan, so any TableScan it reaches is unwrapped.
+    let mut merge_scan_count = 0;
+    result
+        .apply_with_subqueries(|node| {
+            assert!(
+                !matches!(node, LogicalPlan::TableScan(_)),
+                "unwrapped TableScan in plan:\n{result}"
+            );
+            if let LogicalPlan::Extension(extension) = node
+                && let Some(merge_scan) = extension
+                    .node
+                    .as_any()
+                    .downcast_ref::<MergeScanLogicalPlan>()
+            {
+                // Everything above the scan, such as the aggregate, stays on the frontend.
+                assert!(matches!(merge_scan.input(), LogicalPlan::TableScan(_)));
+                merge_scan_count += 1;
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+    assert_eq!(2, merge_scan_count, "unexpected plan:\n{result}");
+}
+
+#[test]
+fn expand_sort_alias_conflict_but_not_really_limit() {
+    let plan = test_scan(0, "t")
         .sort(vec![col("pk1").sort(true, false)])
         .unwrap()
         .project(vec![col("pk2").alias("t.pk1")])
@@ -1192,8 +1249,7 @@ fn expand_sort_alias_conflict_but_not_really_limit() {
         .build()
         .unwrap();
 
-    let config = ConfigOptions::default();
-    let result = analyzer().analyze(plan, &config).unwrap();
+    let result = analyze(plan);
 
     let expected = [
         "Projection: t.pk1",
@@ -1215,14 +1271,7 @@ fn expand_sort_alias_conflict_but_not_really_limit() {
 /// greatly reduces the amount of data to sort.
 #[test]
 fn expand_limit_sort() {
-    // use logging for better debugging
-    init_default_ut_logging();
-    let test_table = TestTable::table_with_name(0, "t".to_string());
-    let table_source = Arc::new(DefaultTableSource::new(Arc::new(
-        DfTableProviderAdapter::new(test_table),
-    )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
-        .unwrap()
+    let plan = test_scan(0, "t")
         .limit(0, Some(10))
         .unwrap()
         .sort(vec![col("pk1").sort(true, false)])
@@ -1230,8 +1279,7 @@ fn expand_limit_sort() {
         .build()
         .unwrap();
 
-    let config = ConfigOptions::default();
-    let result = analyzer().analyze(plan, &config).unwrap();
+    let result = analyze(plan);
 
     let expected = [
         "Sort: t.pk1 ASC NULLS LAST",
@@ -1248,14 +1296,7 @@ fn expand_limit_sort() {
 
 #[test]
 fn expand_sort_limit_sort() {
-    // use logging for better debugging
-    init_default_ut_logging();
-    let test_table = TestTable::table_with_name(0, "t".to_string());
-    let table_source = Arc::new(DefaultTableSource::new(Arc::new(
-        DfTableProviderAdapter::new(test_table),
-    )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
-        .unwrap()
+    let plan = test_scan(0, "t")
         .sort(vec![col("pk1").sort(true, false)])
         .unwrap()
         .limit(0, Some(10))
@@ -1265,8 +1306,7 @@ fn expand_sort_limit_sort() {
         .build()
         .unwrap();
 
-    let config = ConfigOptions::default();
-    let result = analyzer().analyze(plan, &config).unwrap();
+    let result = analyze(plan);
 
     let expected = [
         "Sort: t.pk1 ASC NULLS LAST",
@@ -1295,14 +1335,7 @@ fn expand_sort_limit_sort() {
 /// only `Sort/Aggregate` does, and for now since `aggregate` get expanded immediately, it's col requirements are not used anyway
 #[test]
 fn expand_proj_step_aggr() {
-    // use logging for better debugging
-    init_default_ut_logging();
-    let test_table = TestTable::table_with_name(0, "t".to_string());
-    let table_source = Arc::new(DefaultTableSource::new(Arc::new(
-        DfTableProviderAdapter::new(test_table),
-    )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
-        .unwrap()
+    let plan = test_scan(0, "t")
         .project(vec![col("number")])
         .unwrap()
         .aggregate(Vec::<Expr>::new(), vec![min(col("number"))])
@@ -1310,8 +1343,7 @@ fn expand_proj_step_aggr() {
         .build()
         .unwrap();
 
-    let config = ConfigOptions::default();
-    let result = analyzer().analyze(plan, &config).unwrap();
+    let result = analyze(plan);
 
     let expected = [
         "Projection: min(t.number)",
@@ -1330,14 +1362,7 @@ fn expand_proj_step_aggr() {
 /// as the `pk1` is a alias for `pk3` which is not partition column
 #[test]
 fn expand_proj_alias_fake_part_col_aggr() {
-    // use logging for better debugging
-    init_default_ut_logging();
-    let test_table = TestTable::table_with_name(0, "t".to_string());
-    let table_source = Arc::new(DefaultTableSource::new(Arc::new(
-        DfTableProviderAdapter::new(test_table),
-    )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
-        .unwrap()
+    let plan = test_scan(0, "t")
         .project(vec![
             col("number"),
             col("pk3").alias("pk1"),
@@ -1355,8 +1380,7 @@ fn expand_proj_alias_fake_part_col_aggr() {
         .build()
         .unwrap();
 
-    let config = ConfigOptions::default();
-    let result = analyzer().analyze(plan, &config).unwrap();
+    let result = analyze(plan);
 
     let expected = [
         "Projection: pk1, pk2, min(t.number)",
@@ -1374,14 +1398,7 @@ fn expand_proj_alias_fake_part_col_aggr() {
 
 #[test]
 fn expand_proj_alias_aliased_part_col_aggr() {
-    // use logging for better debugging
-    init_default_ut_logging();
-    let test_table = TestTable::table_with_name(0, "t".to_string());
-    let table_source = Arc::new(DefaultTableSource::new(Arc::new(
-        DfTableProviderAdapter::new(test_table),
-    )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
-        .unwrap()
+    let plan = test_scan(0, "t")
         .project(vec![
             col("number"),
             col("pk1").alias("pk3"),
@@ -1399,8 +1416,7 @@ fn expand_proj_alias_aliased_part_col_aggr() {
         .build()
         .unwrap();
 
-    let config = ConfigOptions::default();
-    let result = analyzer().analyze(plan, &config).unwrap();
+    let result = analyze(plan);
 
     let expected = [
         "Projection: pk42, pk43, min(t.number)",
@@ -1419,13 +1435,7 @@ fn expand_proj_alias_aliased_part_col_aggr() {
 /// aggregate has to be merged on the frontend even though it references `pk1`.
 #[test]
 fn expand_expr_over_part_col_aggr() {
-    init_default_ut_logging();
-    let test_table = TestTable::table_with_name(0, "t".to_string());
-    let table_source = Arc::new(DefaultTableSource::new(Arc::new(
-        DfTableProviderAdapter::new(test_table),
-    )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
-        .unwrap()
+    let plan = test_scan(0, "t")
         .aggregate(
             vec![substring(col("pk1"), lit(1i64), lit(1i64)), col("pk2")],
             vec![min(col("number"))],
@@ -1434,8 +1444,7 @@ fn expand_expr_over_part_col_aggr() {
         .build()
         .unwrap();
 
-    let config = ConfigOptions::default();
-    let result = analyzer().analyze(plan, &config).unwrap();
+    let result = analyze(plan);
 
     let expected = [
         "Projection: substr(t.pk1,Int64(1),Int64(1)), t.pk2, min(t.number)",
@@ -1454,14 +1463,7 @@ fn expand_expr_over_part_col_aggr() {
 /// so here only test part col aggr -> step aggr case
 #[test]
 fn expand_part_col_aggr_step_aggr() {
-    // use logging for better debugging
-    init_default_ut_logging();
-    let test_table = TestTable::table_with_name(0, "t".to_string());
-    let table_source = Arc::new(DefaultTableSource::new(Arc::new(
-        DfTableProviderAdapter::new(test_table),
-    )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
-        .unwrap()
+    let plan = test_scan(0, "t")
         .aggregate(vec![col("pk1"), col("pk2")], vec![max(col("number"))])
         .unwrap()
         .aggregate(Vec::<Expr>::new(), vec![min(col("max(t.number)"))])
@@ -1469,8 +1471,7 @@ fn expand_part_col_aggr_step_aggr() {
         .build()
         .unwrap();
 
-    let config = ConfigOptions::default();
-    let result = analyzer().analyze(plan, &config).unwrap();
+    let result = analyze(plan);
 
     let expected = [
         "Projection: min(max(t.number))",
@@ -1487,14 +1488,7 @@ fn expand_part_col_aggr_step_aggr() {
 
 #[test]
 fn expand_step_aggr_step_aggr() {
-    // use logging for better debugging
-    init_default_ut_logging();
-    let test_table = TestTable::table_with_name(0, "t".to_string());
-    let table_source = Arc::new(DefaultTableSource::new(Arc::new(
-        DfTableProviderAdapter::new(test_table),
-    )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
-        .unwrap()
+    let plan = test_scan(0, "t")
         .aggregate(Vec::<Expr>::new(), vec![max(col("number"))])
         .unwrap()
         .aggregate(Vec::<Expr>::new(), vec![min(col("max(t.number)"))])
@@ -1502,8 +1496,7 @@ fn expand_step_aggr_step_aggr() {
         .build()
         .unwrap();
 
-    let config = ConfigOptions::default();
-    let result = analyzer().analyze(plan, &config).unwrap();
+    let result = analyze(plan);
 
     let expected = [
         "Aggregate: groupBy=[[]], aggr=[[min(max(t.number))]]",
@@ -1520,14 +1513,7 @@ fn expand_step_aggr_step_aggr() {
 
 #[test]
 fn expand_part_col_aggr_part_col_aggr() {
-    // use logging for better debugging
-    init_default_ut_logging();
-    let test_table = TestTable::table_with_name(0, "t".to_string());
-    let table_source = Arc::new(DefaultTableSource::new(Arc::new(
-        DfTableProviderAdapter::new(test_table),
-    )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
-        .unwrap()
+    let plan = test_scan(0, "t")
         .aggregate(vec![col("pk1"), col("pk2")], vec![max(col("number"))])
         .unwrap()
         .aggregate(
@@ -1547,8 +1533,7 @@ fn expand_part_col_aggr_part_col_aggr() {
     .join("\n");
     assert_eq!(expected_original, plan.to_string());
 
-    let config = ConfigOptions::default();
-    let result = analyzer().analyze(plan, &config).unwrap();
+    let result = analyze(plan);
 
     let expected = [
         "Projection: t.pk1, t.pk2, min(max(t.number))",
@@ -1564,14 +1549,7 @@ fn expand_part_col_aggr_part_col_aggr() {
 
 #[test]
 fn expand_step_aggr_proj() {
-    // use logging for better debugging
-    init_default_ut_logging();
-    let test_table = TestTable::table_with_name(0, "t".to_string());
-    let table_source = Arc::new(DefaultTableSource::new(Arc::new(
-        DfTableProviderAdapter::new(test_table),
-    )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
-        .unwrap()
+    let plan = test_scan(0, "t")
         .aggregate(vec![col("pk1")], vec![min(col("number"))])
         .unwrap()
         .project(vec![col("min(t.number)")])
@@ -1579,8 +1557,7 @@ fn expand_step_aggr_proj() {
         .build()
         .unwrap();
 
-    let config = ConfigOptions::default();
-    let result = analyzer().analyze(plan, &config).unwrap();
+    let result = analyze(plan);
 
     let expected = [
         "Projection: min(t.number)",
@@ -1598,12 +1575,7 @@ fn expand_step_aggr_proj() {
 /// Make sure that `SeriesDivide` special handling correctly clean up column requirements from it's previous sort
 #[test]
 fn expand_complex_col_req_sort_pql() {
-    // use logging for better debugging
-    init_default_ut_logging();
-    let test_table = TestTable::table_with_name(0, "t".to_string());
-    let table_source = Arc::new(DefaultTableSource::new(Arc::new(
-        DfTableProviderAdapter::new(test_table),
-    )));
+    let table_source = test_table_source(0, "t");
 
     let plan = LogicalPlanBuilder::scan_with_filters("t", table_source.clone(), None, vec![])
         .unwrap()
@@ -1637,8 +1609,7 @@ fn expand_complex_col_req_sort_pql() {
         .build()
         .unwrap();
 
-    let config = ConfigOptions::default();
-    let result = analyzer().analyze(plan, &config).unwrap();
+    let result = analyze(plan);
 
     let expected = [
         "Projection: t.pk1, t.pk2",
@@ -1661,14 +1632,7 @@ fn expand_complex_col_req_sort_pql() {
 /// for now, still handle that be expanding the `Sort` node
 #[test]
 fn expand_proj_sort_step_aggr_limit() {
-    // use logging for better debugging
-    init_default_ut_logging();
-    let test_table = TestTable::table_with_name(0, "t".to_string());
-    let table_source = Arc::new(DefaultTableSource::new(Arc::new(
-        DfTableProviderAdapter::new(test_table),
-    )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
-        .unwrap()
+    let plan = test_scan(0, "t")
         .sort(vec![col("pk1").sort(true, false)])
         .unwrap()
         .project(vec![Expr::Column(Column::new(
@@ -1683,8 +1647,7 @@ fn expand_proj_sort_step_aggr_limit() {
         .build()
         .unwrap();
 
-    let config = ConfigOptions::default();
-    let result = analyzer().analyze(plan, &config).unwrap();
+    let result = analyze(plan);
     let expected = [
         "Limit: skip=0, fetch=10",
         "  Aggregate: groupBy=[[]], aggr=[[min(t.number)]]",
@@ -1702,14 +1665,7 @@ fn expand_proj_sort_step_aggr_limit() {
 
 #[test]
 fn expand_proj_sort_limit_step_aggr() {
-    // use logging for better debugging
-    init_default_ut_logging();
-    let test_table = TestTable::table_with_name(0, "t".to_string());
-    let table_source = Arc::new(DefaultTableSource::new(Arc::new(
-        DfTableProviderAdapter::new(test_table),
-    )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
-        .unwrap()
+    let plan = test_scan(0, "t")
         .sort(vec![col("pk1").sort(true, false)])
         .unwrap()
         .project(vec![Expr::Column(Column::new(
@@ -1724,8 +1680,7 @@ fn expand_proj_sort_limit_step_aggr() {
         .build()
         .unwrap();
 
-    let config = ConfigOptions::default();
-    let result = analyzer().analyze(plan, &config).unwrap();
+    let result = analyze(plan);
     let expected = [
         "Aggregate: groupBy=[[]], aggr=[[min(t.number)]]",
         "  Projection: t.number",
@@ -1744,14 +1699,7 @@ fn expand_proj_sort_limit_step_aggr() {
 
 #[test]
 fn expand_proj_limit_step_aggr_sort() {
-    // use logging for better debugging
-    init_default_ut_logging();
-    let test_table = TestTable::table_with_name(0, "t".to_string());
-    let table_source = Arc::new(DefaultTableSource::new(Arc::new(
-        DfTableProviderAdapter::new(test_table),
-    )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
-        .unwrap()
+    let plan = test_scan(0, "t")
         .project(vec![Expr::Column(Column::new(
             Some(TableReference::bare("t")),
             "number",
@@ -1766,8 +1714,7 @@ fn expand_proj_limit_step_aggr_sort() {
         .build()
         .unwrap();
 
-    let config = ConfigOptions::default();
-    let result = analyzer().analyze(plan, &config).unwrap();
+    let result = analyze(plan);
     let expected = [
         "Sort: min(t.number) ASC NULLS LAST",
         "  Aggregate: groupBy=[[]], aggr=[[min(t.number)]]",
@@ -1785,14 +1732,7 @@ fn expand_proj_limit_step_aggr_sort() {
 
 #[test]
 fn expand_proj_sort_part_col_aggr_limit() {
-    // use logging for better debugging
-    init_default_ut_logging();
-    let test_table = TestTable::table_with_name(0, "t".to_string());
-    let table_source = Arc::new(DefaultTableSource::new(Arc::new(
-        DfTableProviderAdapter::new(test_table),
-    )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
-        .unwrap()
+    let plan = test_scan(0, "t")
         .sort(vec![col("pk3").sort(true, false)])
         .unwrap()
         .project(vec![
@@ -1808,8 +1748,7 @@ fn expand_proj_sort_part_col_aggr_limit() {
         .build()
         .unwrap();
 
-    let config = ConfigOptions::default();
-    let result = analyzer().analyze(plan, &config).unwrap();
+    let result = analyze(plan);
     let expected = [
         "Limit: skip=0, fetch=10",
         "  Aggregate: groupBy=[[t.pk1, t.pk2]], aggr=[[min(t.number)]]",
@@ -1827,14 +1766,7 @@ fn expand_proj_sort_part_col_aggr_limit() {
 
 #[test]
 fn expand_proj_sort_limit_part_col_aggr() {
-    // use logging for better debugging
-    init_default_ut_logging();
-    let test_table = TestTable::table_with_name(0, "t".to_string());
-    let table_source = Arc::new(DefaultTableSource::new(Arc::new(
-        DfTableProviderAdapter::new(test_table),
-    )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
-        .unwrap()
+    let plan = test_scan(0, "t")
         .sort(vec![col("pk3").sort(true, false)])
         .unwrap()
         .project(vec![
@@ -1850,8 +1782,7 @@ fn expand_proj_sort_limit_part_col_aggr() {
         .build()
         .unwrap();
 
-    let config = ConfigOptions::default();
-    let result = analyzer().analyze(plan, &config).unwrap();
+    let result = analyze(plan);
     let expected = [
         "Aggregate: groupBy=[[t.pk1, t.pk2]], aggr=[[min(t.number)]]",
         "  Projection: t.number, t.pk1, t.pk2",
@@ -1869,14 +1800,7 @@ fn expand_proj_sort_limit_part_col_aggr() {
 }
 #[test]
 fn expand_proj_part_col_aggr_limit_sort() {
-    // use logging for better debugging
-    init_default_ut_logging();
-    let test_table = TestTable::table_with_name(0, "t".to_string());
-    let table_source = Arc::new(DefaultTableSource::new(Arc::new(
-        DfTableProviderAdapter::new(test_table),
-    )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
-        .unwrap()
+    let plan = test_scan(0, "t")
         .project(vec![
             Expr::Column(Column::new(Some(TableReference::bare("t")), "number")),
             col("pk1"),
@@ -1892,8 +1816,7 @@ fn expand_proj_part_col_aggr_limit_sort() {
         .build()
         .unwrap();
 
-    let config = ConfigOptions::default();
-    let result = analyzer().analyze(plan, &config).unwrap();
+    let result = analyze(plan);
     let expected = [
         "Sort: t.pk2 ASC NULLS LAST",
         "  Projection: t.pk1, t.pk2, min(t.number)",
@@ -1911,14 +1834,7 @@ fn expand_proj_part_col_aggr_limit_sort() {
 
 #[test]
 fn expand_proj_part_col_aggr_sort_limit() {
-    // use logging for better debugging
-    init_default_ut_logging();
-    let test_table = TestTable::table_with_name(0, "t".to_string());
-    let table_source = Arc::new(DefaultTableSource::new(Arc::new(
-        DfTableProviderAdapter::new(test_table),
-    )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
-        .unwrap()
+    let plan = test_scan(0, "t")
         .project(vec![
             Expr::Column(Column::new(Some(TableReference::bare("t")), "number")),
             col("pk1"),
@@ -1934,8 +1850,7 @@ fn expand_proj_part_col_aggr_sort_limit() {
         .build()
         .unwrap();
 
-    let config = ConfigOptions::default();
-    let result = analyzer().analyze(plan, &config).unwrap();
+    let result = analyze(plan);
     let expected = [
         "Projection: t.pk1, t.pk2, min(t.number)",
         "  Limit: skip=0, fetch=10",
@@ -1954,7 +1869,6 @@ fn expand_proj_part_col_aggr_sort_limit() {
 
 #[test]
 fn test_simplify_select_now_expression() {
-    init_default_ut_logging();
     let test_table = TestTable::table_with_name(0, "t".to_string());
     let table_provider = Arc::new(DfTableProviderAdapter::new(test_table));
     let table_source = Arc::new(DefaultTableSource::new(table_provider.clone()));
@@ -1999,7 +1913,6 @@ fn test_simplify_select_now_expression() {
 
 #[test]
 fn sibling_merge_scans_have_unique_remote_dyn_filter_producer_ids() {
-    init_default_ut_logging();
     let left_table = TestTable::table_with_name(0, "left_table".to_string());
     let right_table = TestTable::table_with_name(1, "right_table".to_string());
 
@@ -2032,8 +1945,7 @@ fn sibling_merge_scans_have_unique_remote_dyn_filter_producer_ids() {
         .build()
         .unwrap();
 
-    let config = ConfigOptions::default();
-    let result = analyzer().analyze(plan, &config).unwrap();
+    let result = analyze(plan);
 
     let mut producer_ids = Vec::new();
     collect_merge_scan_remote_dyn_filter_producer_id_list(&result, &mut producer_ids);
@@ -2163,7 +2075,6 @@ async fn frontend_having_does_not_reinfer_remote_bounds() {
 
 #[test]
 fn pre_merge_scan_optimizer_eliminates_projected_false_filter() {
-    init_default_ut_logging();
     let left_table =
         TestTable::table_with_filter_pushdown(0, "i1".to_string(), FilterPushDownType::Inexact);
     let right_table =
@@ -2197,19 +2108,14 @@ fn pre_merge_scan_optimizer_eliminates_projected_false_filter() {
         .build()
         .unwrap();
 
-    let config = ConfigOptions::default();
-    let result = analyzer().analyze(plan, &config).unwrap();
+    let result = analyze(plan);
 
     assert_eq!("EmptyRelation: rows=0", result.to_string());
 }
 
 #[test]
 fn test_simplify_now_expression() {
-    init_default_ut_logging();
-    let test_table = TestTable::table_with_name(0, "t".to_string());
-    let table_source = Arc::new(DefaultTableSource::new(Arc::new(
-        DfTableProviderAdapter::new(test_table),
-    )));
+    let table_source = test_table_source(0, "t");
     let plan = LogicalPlanBuilder::scan_with_filters("t", table_source.clone(), None, vec![])
         .unwrap()
         .build()
@@ -2245,8 +2151,7 @@ fn test_simplify_now_expression() {
         .build()
         .unwrap();
 
-    let config = ConfigOptions::default();
-    let result = analyzer().analyze(plan, &config).unwrap();
+    let result = analyze(plan);
 
     let plan_str = result.to_string();
     common_telemetry::info!("Analyzed plan: {}", plan_str);
@@ -2261,14 +2166,7 @@ fn test_simplify_now_expression() {
 
 #[test]
 fn expand_proj_limit_part_col_aggr_sort() {
-    // use logging for better debugging
-    init_default_ut_logging();
-    let test_table = TestTable::table_with_name(0, "t".to_string());
-    let table_source = Arc::new(DefaultTableSource::new(Arc::new(
-        DfTableProviderAdapter::new(test_table),
-    )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
-        .unwrap()
+    let plan = test_scan(0, "t")
         .project(vec![
             Expr::Column(Column::new(Some(TableReference::bare("t")), "number")),
             col("pk1"),
@@ -2284,8 +2182,7 @@ fn expand_proj_limit_part_col_aggr_sort() {
         .build()
         .unwrap();
 
-    let config = ConfigOptions::default();
-    let result = analyzer().analyze(plan, &config).unwrap();
+    let result = analyze(plan);
     // Pre-MergeScan optimizer intentionally excludes PushDownLimit, so the
     // remote plan shows an explicit Limit node instead of `fetch=10` on
     // TableScan.
@@ -2306,14 +2203,7 @@ fn expand_proj_limit_part_col_aggr_sort() {
 
 #[test]
 fn expand_proj_limit_sort_part_col_aggr() {
-    // use logging for better debugging
-    init_default_ut_logging();
-    let test_table = TestTable::table_with_name(0, "t".to_string());
-    let table_source = Arc::new(DefaultTableSource::new(Arc::new(
-        DfTableProviderAdapter::new(test_table),
-    )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
-        .unwrap()
+    let plan = test_scan(0, "t")
         .project(vec![
             Expr::Column(Column::new(Some(TableReference::bare("t")), "number")),
             col("pk1"),
@@ -2329,8 +2219,7 @@ fn expand_proj_limit_sort_part_col_aggr() {
         .build()
         .unwrap();
 
-    let config = ConfigOptions::default();
-    let result = analyzer().analyze(plan, &config).unwrap();
+    let result = analyze(plan);
     // Pre-MergeScan optimizer intentionally excludes PushDownLimit, so the
     // remote plan shows an explicit Limit node instead of `fetch=10` on
     // TableScan.
@@ -2352,14 +2241,7 @@ fn expand_proj_limit_sort_part_col_aggr() {
 /// Notice how this limit can't be push down, or results will be wrong
 #[test]
 fn expand_step_aggr_limit() {
-    // use logging for better debugging
-    init_default_ut_logging();
-    let test_table = TestTable::table_with_name(0, "t".to_string());
-    let table_source = Arc::new(DefaultTableSource::new(Arc::new(
-        DfTableProviderAdapter::new(test_table),
-    )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
-        .unwrap()
+    let plan = test_scan(0, "t")
         .aggregate(vec![col("pk1")], vec![min(col("number"))])
         .unwrap()
         .limit(0, Some(10))
@@ -2367,8 +2249,7 @@ fn expand_step_aggr_limit() {
         .build()
         .unwrap();
 
-    let config = ConfigOptions::default();
-    let result = analyzer().analyze(plan, &config).unwrap();
+    let result = analyze(plan);
     let expected = [
         "Limit: skip=0, fetch=10",
         "  Projection: t.pk1, min(t.number)",
@@ -2385,14 +2266,7 @@ fn expand_step_aggr_limit() {
 /// Test how avg get expanded
 #[test]
 fn expand_step_aggr_avg_limit() {
-    // use logging for better debugging
-    init_default_ut_logging();
-    let test_table = TestTable::table_with_name(0, "t".to_string());
-    let table_source = Arc::new(DefaultTableSource::new(Arc::new(
-        DfTableProviderAdapter::new(test_table),
-    )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
-        .unwrap()
+    let plan = test_scan(0, "t")
         .aggregate(vec![col("pk1")], vec![avg(col("number"))])
         .unwrap()
         .limit(0, Some(10))
@@ -2400,8 +2274,7 @@ fn expand_step_aggr_avg_limit() {
         .build()
         .unwrap();
 
-    let config = ConfigOptions::default();
-    let result = analyzer().analyze(plan, &config).unwrap();
+    let result = analyze(plan);
     let expected = [
         "Limit: skip=0, fetch=10",
         "  Projection: t.pk1, avg(t.number)",
@@ -2419,13 +2292,7 @@ fn expand_step_aggr_avg_limit() {
 /// all three share one state expression and must share one state column.
 #[test]
 fn expand_step_aggr_count_wildcard_and_time_index() {
-    init_default_ut_logging();
-    let test_table = TestTable::table_with_name(0, "t".to_string());
-    let table_source = Arc::new(DefaultTableSource::new(Arc::new(
-        DfTableProviderAdapter::new(test_table),
-    )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
-        .unwrap()
+    let plan = test_scan(0, "t")
         .aggregate(
             Vec::<Expr>::new(),
             vec![
@@ -2467,13 +2334,7 @@ fn expand_step_aggr_count_wildcard_and_time_index() {
 /// cast make sure a renamed state never takes a name that is already allocated.
 #[test]
 fn expand_step_aggr_count_wildcard_and_cast_time_index() {
-    init_default_ut_logging();
-    let test_table = TestTable::table_with_name(0, "t".to_string());
-    let table_source = Arc::new(DefaultTableSource::new(Arc::new(
-        DfTableProviderAdapter::new(test_table),
-    )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
-        .unwrap()
+    let plan = test_scan(0, "t")
         .aggregate(
             Vec::<Expr>::new(),
             vec![
@@ -2514,14 +2375,7 @@ fn expand_step_aggr_count_wildcard_and_cast_time_index() {
 /// notice how `Limit` can still get expanded
 #[test]
 fn expand_part_col_aggr_limit() {
-    // use logging for better debugging
-    init_default_ut_logging();
-    let test_table = TestTable::table_with_name(0, "t".to_string());
-    let table_source = Arc::new(DefaultTableSource::new(Arc::new(
-        DfTableProviderAdapter::new(test_table),
-    )));
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
-        .unwrap()
+    let plan = test_scan(0, "t")
         .aggregate(vec![col("pk1"), col("pk2")], vec![min(col("number"))])
         .unwrap()
         .limit(0, Some(10))
@@ -2529,8 +2383,7 @@ fn expand_part_col_aggr_limit() {
         .build()
         .unwrap();
 
-    let config = ConfigOptions::default();
-    let result = analyzer().analyze(plan, &config).unwrap();
+    let result = analyze(plan);
     let expected = [
         "Projection: t.pk1, t.pk2, min(t.number)",
         "  Limit: skip=0, fetch=10",
@@ -2558,8 +2411,7 @@ fn transform_aggregator() {
         .build()
         .unwrap();
 
-    let config = ConfigOptions::default();
-    let result = analyzer().analyze(plan, &config).unwrap();
+    let result = analyze(plan);
     let expected = "Projection: avg(t.number)\
         \n  MergeScan [is_placeholder=false, remote_input=[\
         \nAggregate: groupBy=[[]], aggr=[[avg(t.number)]]\
@@ -2623,8 +2475,7 @@ fn transform_distinct_order() {
         .build()
         .unwrap();
 
-    let config = ConfigOptions::default();
-    let result = analyzer().analyze(plan, &config).unwrap();
+    let result = analyze(plan);
     let expected = [
         "Projection: t.number",
         "  MergeScan [is_placeholder=false, remote_input=[
@@ -2651,8 +2502,7 @@ fn transform_single_limit() {
         .build()
         .unwrap();
 
-    let config = ConfigOptions::default();
-    let result = analyzer().analyze(plan, &config).unwrap();
+    let result = analyze(plan);
     let expected = "Projection: t.number\
         \n  MergeScan [is_placeholder=false, remote_input=[
 Limit: skip=0, fetch=1
@@ -2692,8 +2542,7 @@ fn transform_unalighed_join_with_alias() {
         .build()
         .unwrap();
 
-    let config = ConfigOptions::default();
-    let result = analyzer().analyze(plan, &config).unwrap();
+    let result = analyze(plan);
     let expected = [
         "Limit: skip=0, fetch=1",
         "  LeftSemi Join: t.number = right.number",
@@ -2713,12 +2562,7 @@ fn transform_unalighed_join_with_alias() {
 
 #[test]
 fn transform_subquery_sort_alias() {
-    init_default_ut_logging();
-
-    let test_table = TestTable::table_with_name(0, "numbers".to_string());
-    let table_source = Arc::new(DefaultTableSource::new(Arc::new(
-        DfTableProviderAdapter::new(test_table),
-    )));
+    let table_source = test_table_source(0, "numbers");
 
     let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
         .unwrap()
@@ -2728,8 +2572,7 @@ fn transform_subquery_sort_alias() {
         .unwrap()
         .build()
         .unwrap();
-    let config = ConfigOptions::default();
-    let result = analyzer().analyze(plan, &config).unwrap();
+    let result = analyze(plan);
     let expected = [
         "Projection: a.pk1, a.pk2, a.pk3, a.ts, a.number",
         "  MergeSort: a.number ASC NULLS LAST",
@@ -2745,11 +2588,7 @@ fn transform_subquery_sort_alias() {
 
 #[test]
 fn transform_sort_subquery_alias() {
-    init_default_ut_logging();
-    let test_table = TestTable::table_with_name(0, "numbers".to_string());
-    let table_source = Arc::new(DefaultTableSource::new(Arc::new(
-        DfTableProviderAdapter::new(test_table),
-    )));
+    let table_source = test_table_source(0, "numbers");
 
     let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
         .unwrap()
@@ -2759,8 +2598,7 @@ fn transform_sort_subquery_alias() {
         .unwrap()
         .build()
         .unwrap();
-    let config = ConfigOptions::default();
-    let result = analyzer().analyze(plan, &config).unwrap();
+    let result = analyze(plan);
     let expected = [
         "Projection: a.pk1, a.pk2, a.pk3, a.ts, a.number",
         "  MergeSort: a.number ASC NULLS LAST",
@@ -2776,10 +2614,7 @@ fn transform_sort_subquery_alias() {
 
 #[test]
 fn remote_dyn_filter_producer_ids_do_not_collide_between_subquery_and_outer_plan() {
-    let test_table = TestTable::table_with_name(0, "numbers".to_string());
-    let table_source = Arc::new(DefaultTableSource::new(Arc::new(
-        DfTableProviderAdapter::new(test_table),
-    )));
+    let table_source = test_table_source(0, "numbers");
     let subquery_plan =
         LogicalPlanBuilder::scan_with_filters("inner", table_source.clone(), None, vec![])
             .unwrap()
@@ -2811,12 +2646,7 @@ fn remote_dyn_filter_producer_ids_do_not_collide_between_subquery_and_outer_plan
 /// each named as the extension names it: `col` would re-parse a stored name as identifier text.
 #[test]
 fn subquery_over_an_extension_projects_its_mixed_case_field() {
-    let test_table = TestTable::table_with_name(0, "t".to_string());
-    let table_source = Arc::new(DefaultTableSource::new(Arc::new(
-        DfTableProviderAdapter::new(test_table),
-    )));
-    let inner = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
-        .unwrap()
+    let inner = test_scan(0, "t")
         .project(vec![col("pk1").alias("Tag"), col("pk2").alias("tag")])
         .unwrap()
         .build()
@@ -2848,11 +2678,7 @@ fn subquery_over_an_extension_projects_its_mixed_case_field() {
 
 #[test]
 fn date_bin_ts_group_by() {
-    init_default_ut_logging();
-    let test_table = TestTable::table_with_name(0, "t".to_string());
-    let table_source = Arc::new(DefaultTableSource::new(Arc::new(
-        DfTableProviderAdapter::new(test_table),
-    )));
+    let table_source = test_table_source(0, "t");
     let date_bin_call = Expr::ScalarFunction(ScalarFunction::new_udf(
         date_bin(),
         vec![
@@ -2869,8 +2695,7 @@ fn date_bin_ts_group_by() {
         .build()
         .unwrap();
 
-    let config = ConfigOptions::default();
-    let result = analyzer().analyze(plan, &config).unwrap();
+    let result = analyze(plan);
 
     let expected = [
         r#"Projection: date_bin(IntervalDayTime("IntervalDayTime { days: 0, milliseconds: 60000 }"),t.ts), min(t.number)"#,
@@ -2928,9 +2753,7 @@ fn ignore_nulls_aggregate_stays_on_frontend() {
             .unwrap()
             .build()
             .unwrap();
-        let analyzed = DistPlannerAnalyzer::default()
-            .analyze(plan.clone(), &ConfigOptions::default())
-            .unwrap();
+        let analyzed = analyze(plan.clone());
         if null_treatment == Some(NullTreatment::IgnoreNulls) {
             let LogicalPlan::Aggregate(aggregate) = &analyzed else {
                 panic!("IGNORE NULLS aggregate must remain on the frontend: {analyzed}");
@@ -2955,7 +2778,6 @@ fn ignore_nulls_aggregate_stays_on_frontend() {
 
 #[test]
 fn test_last_value_order_by() {
-    init_default_ut_logging();
     let test_table = TestTable::table_with_name(0, "t".to_string());
     let table_provider = Arc::new(DfTableProviderAdapter::new(test_table));
     let table_source = Arc::new(DefaultTableSource::new(table_provider.clone() as _));
@@ -3011,7 +2833,6 @@ fn test_last_value_order_by() {
 /// try remove the order by to see if it still works
 #[test]
 fn test_last_value_no_order_by() {
-    init_default_ut_logging();
     let test_table = TestTable::table_with_name(0, "t".to_string());
     let table_provider = Arc::new(DfTableProviderAdapter::new(test_table));
     let table_source = Arc::new(DefaultTableSource::new(table_provider.clone() as _));
@@ -3064,7 +2885,6 @@ fn test_last_value_no_order_by() {
 
 #[test]
 fn test_table_scan_projection() {
-    init_default_ut_logging();
     let test_table = TestTable::table_with_name(0, "t".to_string());
     let table_provider = Arc::new(DfTableProviderAdapter::new(test_table));
     let table_source = Arc::new(DefaultTableSource::new(table_provider.clone() as _));
@@ -3088,7 +2908,6 @@ fn test_table_scan_projection() {
 
 #[test]
 fn test_table_scan_cast_projection_pushdown() {
-    init_default_ut_logging();
     let test_table = TestTable::table_with_name(0, "t".to_string());
     let table_provider = Arc::new(DfTableProviderAdapter::new(test_table));
     let table_source = Arc::new(DefaultTableSource::new(table_provider.clone() as _));
@@ -3126,7 +2945,6 @@ fn test_cast_filter_simplified_after_pushdown() {
     // pre-MergeScan pass can do this by running DataFusion `SimplifyExpressions`
     // after `PushDownFilter` has pushed the alias predicate through the cast
     // projection into `TableScan.filters`.
-    init_default_ut_logging();
     let test_table =
         TestTable::table_with_filter_pushdown(0, "t".to_string(), FilterPushDownType::Inexact);
     let table_provider = Arc::new(DfTableProviderAdapter::new(test_table));
@@ -3170,7 +2988,6 @@ fn test_cast_filter_simplified_after_pushdown() {
 /// time-index / bloom / skipping pruning.
 #[test]
 fn test_join_side_local_filter_pushdown_into_merge_scan() {
-    init_default_ut_logging();
     let left_table =
         TestTable::table_with_filter_pushdown(0, "t1".to_string(), FilterPushDownType::Inexact);
     let right_table =
@@ -3201,8 +3018,7 @@ fn test_join_side_local_filter_pushdown_into_merge_scan() {
         .build()
         .unwrap();
 
-    let config = ConfigOptions::default();
-    let result = analyzer().analyze(plan, &config).unwrap();
+    let result = analyze(plan);
     assert_remote_table_scan_filters_are_safe(&result);
 
     let predicate = col("t1.pk1").eq(lit("v"));
@@ -3243,7 +3059,6 @@ fn test_join_side_local_filter_pushdown_into_merge_scan() {
 /// to push into the left scan before MergeScan wrapping.
 #[test]
 fn test_left_join_left_side_filter_pushdown_into_merge_scan() {
-    init_default_ut_logging();
     let left_table =
         TestTable::table_with_filter_pushdown(0, "t1".to_string(), FilterPushDownType::Inexact);
     let right_table =
@@ -3273,8 +3088,7 @@ fn test_left_join_left_side_filter_pushdown_into_merge_scan() {
         .build()
         .unwrap();
 
-    let config = ConfigOptions::default();
-    let result = analyzer().analyze(plan, &config).unwrap();
+    let result = analyze(plan);
     assert_remote_table_scan_filters_are_safe(&result);
 
     let plan_str = result.to_string();
@@ -3296,7 +3110,6 @@ fn test_left_join_left_side_filter_pushdown_into_merge_scan() {
 /// side-local scan filter but remain as a join filter.
 #[test]
 fn test_join_cross_table_predicate_not_pushed_to_single_side() {
-    init_default_ut_logging();
     let left_table =
         TestTable::table_with_filter_pushdown(0, "t1".to_string(), FilterPushDownType::Inexact);
     let right_table =
@@ -3329,8 +3142,7 @@ fn test_join_cross_table_predicate_not_pushed_to_single_side() {
         .build()
         .unwrap();
 
-    let config = ConfigOptions::default();
-    let result = analyzer().analyze(plan, &config).unwrap();
+    let result = analyze(plan);
     assert_remote_table_scan_filters_are_safe(&result);
 
     let plan_str = result.to_string();
@@ -3361,15 +3173,11 @@ fn test_join_cross_table_predicate_not_pushed_to_single_side() {
 /// the scheduled literal — not a variable wall-clock value.
 #[test]
 fn scheduled_now_yields_stable_literal_in_remote_plan() {
-    init_default_ut_logging();
     let scheduled_time =
         chrono::DateTime::<chrono::Utc>::from_timestamp_millis(1700000000000).unwrap();
     let scheduled_ns = 1700000000000000000i64;
 
-    let test_table = TestTable::table_with_name(0, "t".to_string());
-    let table_source = Arc::new(DefaultTableSource::new(Arc::new(
-        DfTableProviderAdapter::new(test_table),
-    )));
+    let table_source = test_table_source(0, "t");
 
     // Build a plan with `now()` in filter and both `now()` and its
     // `current_timestamp()` alias in projection.
@@ -3448,7 +3256,6 @@ fn scheduled_now_yields_stable_literal_in_remote_plan() {
 /// pre-MergeScan pushdown / remote planning path.
 #[test]
 fn scheduled_current_timestamp_filter_folds_before_remote_pushdown() {
-    init_default_ut_logging();
     let scheduled_time =
         chrono::DateTime::<chrono::Utc>::from_timestamp_millis(1700000000000).unwrap();
 
@@ -3513,23 +3320,14 @@ fn scheduled_current_timestamp_filter_folds_before_remote_pushdown() {
 /// inside another scalar subquery.
 #[test]
 fn expand_nested_scalar_subquery() {
-    init_default_ut_logging();
-    let table_source = || {
-        Arc::new(DefaultTableSource::new(Arc::new(
-            DfTableProviderAdapter::new(TestTable::table_with_name(0, "t".to_string())),
-        ))) as _
-    };
-
     // Innermost: SELECT max(t.number) FROM t
-    let innermost = LogicalPlanBuilder::scan_with_filters("t", table_source(), None, vec![])
-        .unwrap()
+    let innermost = test_scan(0, "t")
         .aggregate(Vec::<Expr>::new(), vec![max(col("number"))])
         .unwrap()
         .build()
         .unwrap();
     // Middle: SELECT max(t.number) FROM t WHERE t.number > (<innermost>)
-    let middle = LogicalPlanBuilder::scan_with_filters("t", table_source(), None, vec![])
-        .unwrap()
+    let middle = test_scan(0, "t")
         .filter(col("number").gt(Expr::ScalarSubquery(Subquery {
             subquery: Arc::new(innermost),
             outer_ref_columns: vec![],
@@ -3541,8 +3339,7 @@ fn expand_nested_scalar_subquery() {
         .build()
         .unwrap();
     // Outermost projection: SELECT (<middle>) AS m FROM t
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source(), None, vec![])
-        .unwrap()
+    let plan = test_scan(0, "t")
         .project(vec![
             Expr::ScalarSubquery(Subquery {
                 subquery: Arc::new(middle),
@@ -3555,8 +3352,7 @@ fn expand_nested_scalar_subquery() {
         .build()
         .unwrap();
 
-    let config = ConfigOptions::default();
-    let result = analyzer().analyze(plan, &config).unwrap();
+    let result = analyze(plan);
     let result_str = result.to_string();
 
     // The main scan and both subquery levels must each be wrapped in a MergeScan.

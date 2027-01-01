@@ -40,7 +40,11 @@ abstraction, election, key encoding, and the DDL manager live in `common-meta`;
   runs the handler chain in `handler/`; responses carry mailbox messages (DDL
   results, cache invalidation). Heartbeats rejected by `CheckLeaderHandler` stop
   before node information or datanode/flownode leases are written to `in_memory`;
-  for admitted heartbeats, `OnLeaderStartHandler` runs before those writes.
+  the election loop resets `in_memory` before publishing the current term in
+  `State`. `Metasrv::leader_since` exposes the same admission time to services
+  using the shared store. On the first admitted heartbeat, `OnLeaderStartHandler`
+  clears only the leader region registry. Concurrent heartbeats may already
+  have renewed other nodes' leases in `in_memory`.
   Datanode statistics collection and flownode remapping share `handler/utils.rs`
   for per-node address persistence. Datanode address
   updates retain the statistics handler's per-node ordering. Address epochs are
@@ -82,9 +86,10 @@ abstraction, election, key encoding, and the DDL manager live in `common-meta`;
   Node registration cleanup follows leadership when election is enabled and the
   metasrv lifecycle otherwise. The builder sets role-specific idle limits on
   the shared `NodeExpiryListener`. The region supervisor, WAL prune, region
-  flush, and GC tickers, along with any `LeadershipChangeNotifierCustomizerRef`
-  plugin listeners, also follow leadership transitions when election is enabled
-  and the metasrv start/shutdown lifecycle when election is disabled.
+  flush, and GC tickers, the dropped-table GC of `common-meta`, and any
+  `LeadershipChangeNotifierCustomizerRef` plugin listeners also follow
+  leadership transitions when election is enabled and the metasrv start/shutdown
+  lifecycle when election is disabled.
 
 ## Public surface
 

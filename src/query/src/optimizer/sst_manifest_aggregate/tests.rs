@@ -101,6 +101,8 @@ fn batch(sizes: Vec<u64>) -> RecordBatch {
             visible: true,
             primary_key_min: None,
             primary_key_max: None,
+            file_format: "parquet".to_string(),
+            num_parts: 1,
         })
         .collect::<Vec<_>>();
     ManifestSstEntry::to_record_batch(&entries).unwrap()

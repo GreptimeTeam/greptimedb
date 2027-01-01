@@ -92,11 +92,11 @@ WHERE c.tier = 'gold';
 |_|_|_MergeScanExec: REDACTED
 |_|_|_|
 | 1_| 0_|_FilterExec: customer_id@1 IS NOT NULL metrics=REDACTED_|
-|_|_|_CooperativeExec metrics=REDACTED_|
+|_|_|_RepartitionExec: partitioning=REDACTED
 |_|_|_SeqScan: region=REDACTED, {"partition_count":REDACTED, "projection": ["id", "customer_id", "amount"], "filters": ["customer_id IS NOT NULL"], "time_range":REDACTED
 |_|_|_|
 | 1_| 0_|_FilterExec: customer_id@0 IS NOT NULL AND tier@2 = gold metrics=REDACTED_|
-|_|_|_CooperativeExec metrics=REDACTED_|
+|_|_|_RepartitionExec: partitioning=REDACTED
 |_|_|_SeqScan: region=REDACTED, {"partition_count":REDACTED, "projection": ["customer_id", "name", "tier"], "filters": ["customer_id IS NOT NULL", "tier = Utf8(\"gold\")"], "dyn_filters":REDACTED
 |_|_|_|
 |_|_| Total rows: REDACTED_|
@@ -218,11 +218,11 @@ WHERE c.tier IN ('gold', 'silver');
 |_|_|_|
 | 1_| 0_|_ProjectionExec: expr=[id@0 as id, customer_id@1 as cid, amount@2 as amount] metrics=REDACTED_|
 |_|_|_FilterExec: customer_id@1 IS NOT NULL metrics=REDACTED_|
-|_|_|_CooperativeExec metrics=REDACTED_|
+|_|_|_RepartitionExec: partitioning=REDACTED
 |_|_|_SeqScan: region=REDACTED, {"partition_count":REDACTED, "projection": ["id", "customer_id", "amount"], "filters": ["customer_id IS NOT NULL"], "time_range":REDACTED
 |_|_|_|
 | 1_| 0_|_FilterExec: customer_id@0 IS NOT NULL AND (tier@2 = gold OR tier@2 = silver) metrics=REDACTED_|
-|_|_|_CooperativeExec metrics=REDACTED_|
+|_|_|_RepartitionExec: partitioning=REDACTED
 |_|_|_SeqScan: region=REDACTED, {"partition_count":REDACTED, "projection": ["customer_id", "name", "tier"], "filters": ["customer_id IS NOT NULL", "tier = Utf8(\"gold\") OR tier = Utf8(\"silver\")"], "dyn_filters":REDACTED
 |_|_|_|
 |_|_| Total rows: REDACTED_|

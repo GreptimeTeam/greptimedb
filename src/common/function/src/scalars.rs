@@ -38,3 +38,7 @@ pub(crate) mod uddsketch_calc;
 pub(crate) mod uddsketch_rank;
 pub mod udf;
 pub(crate) mod welford_stddev;
+
+pub use iceberg_hash::{
+    MAX_BUCKETS as ICEBERG_HASH_MAX_BUCKETS, equal_split_breakpoints as iceberg_hash_bounds,
+};

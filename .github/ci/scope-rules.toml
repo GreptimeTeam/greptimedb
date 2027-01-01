@@ -78,6 +78,7 @@ server = [
   "src/operator/**",
   "src/sql/**",
   "src/catalog/**",
+  "src/catalog-api/**",
   "src/datatypes/**",
   "src/table/**",
   "src/store-api/**",

@@ -170,7 +170,7 @@ impl SystemTable for InformationSchemaClusterInfo {
                     .make_cluster_info(Some(request))
                     .await
                     .map(|x| x.into_df_record_batch())
-                    .map_err(Into::into)
+                    .map_err(utils::map_stream_error)
             }),
         ));
         Ok(Box::pin(
@@ -331,7 +331,7 @@ impl DfPartitionStream for InformationSchemaClusterInfo {
                     .make_cluster_info(None)
                     .await
                     .map(|x| x.into_df_record_batch())
-                    .map_err(Into::into)
+                    .map_err(utils::map_stream_error)
             }),
         ))
     }

@@ -48,7 +48,7 @@ use crate::sst::file::FileHandle;
 use crate::sst::parquet::flat_format::{
     DecodedPrimaryKeys, FlatReadFormat, decode_primary_keys, time_index_column_index,
 };
-use crate::sst::parquet::push_decoder::PrefetchedRanges;
+use crate::sst::parquet::push_decoder::{FirstFetch, PrefetchedRanges};
 use crate::sst::parquet::reader::{
     FlatRowGroupReader, MaybeFilter, RowGroupBuildContext, RowGroupReaderBuilder,
     SimpleFilterContext,
@@ -116,6 +116,14 @@ impl FileRange {
         self.prefetched = Some(prefetched);
     }
 
+    /// Returns whether the row group may contain deletes. Undecodable statistics count
+    /// as deletes.
+    pub(crate) fn may_contain_delete(&self) -> bool {
+        self.context
+            .contains_delete(self.row_group_idx)
+            .unwrap_or(true)
+    }
+
     pub(crate) fn take_prefetched(&mut self) -> Option<PrefetchedRanges> {
         self.prefetched.take()
     }
@@ -180,6 +188,26 @@ impl FileRange {
         )
     }
 
+    pub(crate) async fn dictionary_counts(
+        &self,
+        path: &[String],
+        metrics: Option<&ParquetFetchMetrics>,
+        prefetched: &mut Option<FirstFetch>,
+    ) -> Result<Option<store_api::region_engine::DictionaryCounts>> {
+        if !self.select_all()
+            || self.compat_batch().is_some()
+            || self.context.has_partition_filter()
+            || !self.context.filters().is_empty()
+            || !self.context.base.dyn_filters.is_empty()
+        {
+            return Ok(None);
+        }
+        self.context
+            .reader_builder
+            .dictionary_counts(self.row_group_idx, path, metrics, prefetched)
+            .await
+    }
+
     /// Creates a flat reader that returns RecordBatch.
     pub async fn flat_reader(
         &self,
@@ -196,19 +224,25 @@ impl FileRange {
         &self,
         selector: Option<TimeSeriesRowSelector>,
         fetch_metrics: Option<&ParquetFetchMetrics>,
-        prefetched: Option<PrefetchedRanges>,
+        prefetched: Option<FirstFetch>,
     ) -> Result<Option<FlatPruneReader>> {
         if !self.in_dynamic_filter_range() {
             return Ok(None);
         }
         // Compute skip_fields once for this row group
         let skip_fields = self.context.base.pre_filter_mode.skip_fields();
+        // Only a whole-group probe can return a chunk. Omit an identity selection
+        // so the decoder asks for that chunk, not individual page ranges.
+        let selection = match &prefetched {
+            Some(FirstFetch::Chunk { .. }) => None,
+            _ => self.row_selection.clone(),
+        };
         let parquet_reader = self
             .context
             .reader_builder
             .build(self.context.build_context(
                 self.row_group_idx,
-                self.row_selection.clone(),
+                selection,
                 fetch_metrics,
                 prefetched,
             ))
@@ -251,6 +285,7 @@ impl FileRange {
                 cache_strategy,
                 self.context.read_format().parquet_read_columns(),
                 self.context.read_format().json_target_types().clone(),
+                self.context.read_format().override_sequence(),
                 flat_row_group_reader,
             );
             FlatPruneReader::new_with_last_row_reader(self.context.clone(), reader, skip_fields)
@@ -363,7 +398,7 @@ impl FileRangeContext {
         row_group_idx: usize,
         row_selection: Option<RowSelection>,
         fetch_metrics: Option<&'a ParquetFetchMetrics>,
-        prefetched: Option<PrefetchedRanges>,
+        prefetched: Option<FirstFetch>,
     ) -> RowGroupBuildContext<'a> {
         RowGroupBuildContext {
             row_group_idx,

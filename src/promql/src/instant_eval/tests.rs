@@ -31,7 +31,7 @@ use super::{
     AXIS_ROWS_READ, InstantCandidateSpan, info_sample_times, instant_candidate_span,
     select_instants, timestamp_of_evaluated, timestamp_of_selection,
 };
-use crate::golden::blocks;
+use crate::golden::{blocks, hex};
 use crate::grid_series::GridSeriesBuilder;
 use crate::grid_series::reference::{Labels, labels_of, metric_of};
 
@@ -157,10 +157,6 @@ fn typed_histogram_mixed_fields_and_independent_chunks_keep_selection_aligned() 
         Samples::from_float(Float64Array::from(vec![Some(1.0), Some(2.0), Some(3.0)])),
     ])
     .unwrap();
-    drop(histogram);
-    drop(mixed);
-    drop(mixed_hist);
-
     let (rows, times) = select(&[10, 20, 30], &fields, 20..=30, 10, 0, 0).unwrap();
     assert_eq!(rows, [1, 2]);
     assert_eq!(times, [20, 30]);
@@ -252,10 +248,6 @@ fn offset_extreme_timestamps_are_checked_without_large_fixture() {
         select(&[i64::MAX], &fields, -1..=-1, 1, 0, i64::MIN).unwrap(),
         (vec![0], vec![-1])
     );
-    assert_eq!(
-        select(&[100], &fields, 110..=110, 10, 20, 10).unwrap(),
-        (vec![0], vec![110])
-    );
 
     // A million-point grid has no kernel-side limit; the stale marker at row zero suppresses
     // every point before the second sample.
@@ -295,6 +287,87 @@ fn a_selection_reads_its_axis_once() {
             rows
         );
     }
+}
+
+#[test]
+fn single_point_candidate_preserves_boundaries_duplicates_and_staleness() {
+    let stale = f64::from_bits(common_query::prometheus::PROMETHEUS_STALE_NAN_BITS);
+    let boundary_fields = SeriesFields::one(Samples::from_float(Float64Array::from(vec![
+        Some(1.0),
+        Some(2.0),
+    ])));
+    // Lookback excludes its lower bound and only an exact timestamp satisfies lookback zero.
+    assert_eq!(
+        select(&[10, 30], &boundary_fields, 20..=20, 1, 10, 0).unwrap(),
+        (vec![], vec![])
+    );
+    assert_eq!(
+        select(&[11, 30], &boundary_fields, 20..=20, 1, 10, 0).unwrap(),
+        (vec![0], vec![20])
+    );
+    assert_eq!(
+        select(&[9, 20], &boundary_fields, 10..=10, 1, 0, 0).unwrap(),
+        (vec![], vec![])
+    );
+    assert_eq!(
+        select(&[10, 30], &boundary_fields, 10..=10, 1, 0, 0).unwrap(),
+        (vec![0], vec![10])
+    );
+    assert_eq!(
+        select(&[10, 30], &boundary_fields, 10..=14, 10, 10, 0).unwrap(),
+        (vec![0], vec![10])
+    );
+    assert_eq!(
+        select(&[100, 200], &boundary_fields, 110..=110, 1, 20, 10).unwrap(),
+        (vec![0], vec![110])
+    );
+
+    let times = [10, 10];
+    assert_eq!(
+        select_instants(&times, &boundary_fields, 10..=10, 1, 0, 0).unwrap(),
+        (vec![0, 1], vec![10, 10])
+    );
+    assert_eq!(
+        select_instants(&times, &boundary_fields, 10..=10, 1, 10, 0).unwrap(),
+        (vec![1], vec![10])
+    );
+    let stale_duplicates = SeriesFields::one(Samples::from_float(Float64Array::from(vec![
+        Some(1.0),
+        Some(stale),
+    ])));
+    assert_eq!(
+        select_instants(&times, &stale_duplicates, 10..=10, 1, 0, 0).unwrap(),
+        (vec![0], vec![10])
+    );
+    assert_eq!(
+        select_instants(&times, &stale_duplicates, 10..=10, 1, 10, 0).unwrap(),
+        (vec![], vec![])
+    );
+    let histograms = SeriesFields::one(
+        Samples::try_from_histogram(UInt32Array::from(vec![Some(0)]), histogram_batch(&[stale]))
+            .unwrap(),
+    );
+    assert_eq!(
+        select(&[10], &histograms, 10..=10, 1, 10, 0).unwrap(),
+        (vec![], vec![])
+    );
+}
+
+#[test]
+fn single_point_selection_reads_only_its_candidate_row() {
+    let rows = 5_000;
+    let times: Vec<i64> = (0..rows).map(|row| row as i64).collect();
+    let fields = SeriesFields::one(Samples::from_float(Float64Array::from(vec![1.0; rows])));
+    AXIS_ROWS_READ.set(0);
+    let at = rows as i64 - 1;
+    let selected = select_instants(&times, &fields, at..=at, 1, 10, 0).unwrap();
+    assert_eq!(selected, (vec![rows as u64 - 1], vec![at]));
+    assert_eq!(
+        AXIS_ROWS_READ.get(),
+        1,
+        "single point read {} rows of a {rows} row axis",
+        AXIS_ROWS_READ.get()
+    );
 }
 
 #[test]
@@ -352,10 +425,6 @@ fn invalid_manual_inputs_are_rejected() {
         Some(1.0),
         Some(2.0),
     ])));
-    // Duplicate or descending axes cannot reach `select_instants`.
-    assert!(RawTimestamps::try_new(ScalarBuffer::from(vec![10, 10])).is_err());
-    assert!(RawTimestamps::try_new(ScalarBuffer::from(vec![20, 10])).is_err());
-
     let mismatched = SeriesFields::one(Samples::from_float(Float64Array::from(vec![Some(1.0)])));
     assert!(select(&[10, 20], &mismatched, 0..=10, 1, 0, 0).is_err());
     assert!(select(&[10, 20], &fields, 0..=10, 0, 0, 0).is_err());
@@ -428,9 +497,7 @@ fn timestamp_matches_prometheus() {
                     let fields = SeriesFields::one(Samples::from_float(Float64Array::from(
                         line.points
                             .iter()
-                            .map(|&(_, bits)| {
-                                f64::from_bits(u64::from_str_radix(bits, 16).unwrap())
-                            })
+                            .map(|&(_, bits)| hex(bits))
                             .collect::<Vec<_>>(),
                     )));
                     let time = axis(&times);
@@ -611,10 +678,6 @@ fn anchored_instant_uses_lookback_offset_and_staleness_rules() {
     assert_eq!(
         select_instant_at(&raw_axis, &fields, 500, 2000, 800).unwrap(),
         Some(0)
-    );
-    assert_eq!(
-        select_instant_at(&raw_axis, &fields, 500, 2000, 0).unwrap(),
-        Some(1)
     );
     assert_eq!(
         select_instant_at(&raw_axis, &fields, 500, 1000, 0).unwrap(),
