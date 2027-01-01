@@ -249,15 +249,6 @@ impl QueueCallSnapshot {
     }
 }
 
-fn use_linear_lookup(requested: usize, partitions: usize, routes: usize) -> bool {
-    // Benchmarks favor linear lookup for sparse requests on large tables
-    // below this threshold. Also keep it when the total scan cost is small.
-    const MIN_INDEXED_REQUESTS: usize = 57;
-    const MIN_INDEXED_COMPARISONS: usize = 8192;
-    requested < MIN_INDEXED_REQUESTS
-        || requested.saturating_mul(partitions.saturating_add(routes)) < MIN_INDEXED_COMPARISONS
-}
-
 struct RequestedRegion<'a> {
     version: u64,
     partition: Option<&'a PartitionInfoWithVersion>,
@@ -336,28 +327,9 @@ async fn eligible_snapshot(
                 "route changed for table {table_id}"
             )));
         }
-        if use_linear_lookup(
-            regions.len(),
-            partition_info.partitions.len(),
-            route.region_routes.len(),
-        ) {
-            for (&id, region) in &mut regions {
-                region.partition = partition_info.partitions.iter().find(|p| p.id == id);
-                region.route = route.region_routes.iter().find(|r| r.region.id == id);
-            }
-        } else {
-            // Reuse the requested IDs as the index and keep the first match,
-            // including a route with no leader.
-            for partition in &partition_info.partitions {
-                if let Some(region) = regions.get_mut(&partition.id) {
-                    region.partition.get_or_insert(partition);
-                }
-            }
-            for entry in &route.region_routes {
-                if let Some(region) = regions.get_mut(&entry.region.id) {
-                    region.route.get_or_insert(entry);
-                }
-            }
+        for (&id, region) in &mut regions {
+            region.partition = partition_info.partitions.iter().find(|p| p.id == id);
+            region.route = route.region_routes.iter().find(|r| r.region.id == id);
         }
         let mut expectations = HashMap::with_capacity(regions.len());
         for (region_id, region) in validation_order(regions) {
