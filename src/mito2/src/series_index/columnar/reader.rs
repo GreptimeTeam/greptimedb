@@ -23,6 +23,7 @@ use common_time::Timestamp;
 use datafusion_common::ScalarValue;
 use datatypes::arrow::array::{
     Array, ArrayRef, BooleanArray, DictionaryArray, StringArray, UInt32Array, UInt64Array,
+    new_null_array,
 };
 use datatypes::arrow::datatypes::{DataType, Field, Schema, SchemaRef, UInt32Type};
 use datatypes::arrow::record_batch::{RecordBatch, RecordBatchOptions};
@@ -352,6 +353,7 @@ impl FormatReader for ColumnarReader {
                 .ok_or_else(|| invalid(format!("unknown series projection {name}")))?;
             projection.push(*index);
         }
+        let projected_names = Arc::new(request.projection.iter().cloned().collect::<HashSet<_>>());
         for filter in &request.filters {
             if !positions.contains_key(filter.column_name()) {
                 return Err(invalid(format!(
@@ -360,11 +362,13 @@ impl FormatReader for ColumnarReader {
                 )));
             }
         }
-        let projected = Arc::new(
-            schema
-                .project(&projection)
-                .map_err(|e| invalid(format!("series projection: {e}")))?,
-        );
+        let mut projected = schema
+            .project(&projection)
+            .map_err(|e| invalid(format!("series projection: {e}")))?;
+        if request.dictionary_labels {
+            projected = dictionary_labels(&projected);
+        }
+        let projected = Arc::new(projected);
         // Rounding the scan bounds outward into the file unit can only keep more series.
         // Files without bounds are never pruned.
         let time_range =
@@ -415,8 +419,12 @@ impl FormatReader for ColumnarReader {
                         };
                         let Some(i) = selected.next() else { break; };
                         let (area, page) = (area.clone(), page.clone());
-                        let (request, projected, projection) =
-                            (request.clone(), projected.clone(), projection.clone());
+                        let (request, projected, projection, projected_names) = (
+                            request.clone(),
+                            projected.clone(),
+                            projection.clone(),
+                            projected_names.clone(),
+                        );
                         // A block load can hold a cache initializer that other queries wait on.
                         // It runs in a task so that a paused stream cannot stall them.
                         let task = common_runtime::spawn_query(async move {
@@ -425,7 +433,7 @@ impl FormatReader for ColumnarReader {
                             let block = &page.blocks()?[i];
                             metrics.series_blocks_read += 1;
                             metrics.series_rows_examined += u64::from(block.rows);
-                            read_block(&area, block, &request, &projection, time_range, projected, metrics).await
+                            read_block(&area, block, &request, &projection, &projected_names, time_range, projected, metrics).await
                         });
                         let abort = AbortOnDrop(task.abort_handle());
                         blocks.push_back((task, abort, permit));
@@ -1118,7 +1126,7 @@ impl Decoded {
                 selected.iter().map(|&i| dict.label(i)),
             )),
             Self::Table(value) => Arc::new(UInt32Array::from(vec![*value; selected.len()])),
-            Self::Null(_) => Arc::new(StringArray::from(vec![None::<&str>; selected.len()])),
+            Self::Null(_) => new_null_array(&DataType::Utf8, selected.len()),
         }
     }
     fn filter(&self, filter: &SimpleFilterEvaluator, selected: &mut Vec<usize>) -> Result<()> {
@@ -1583,7 +1591,7 @@ async fn load_block_projection(
 async fn cached_block_projection(
     area: &PartArea,
     block: &Block,
-    projection: &[String],
+    projection: &HashSet<String>,
     decoded: &mut DecodedProjection,
     metrics: &mut SeriesReadMetrics,
 ) -> Result<bool> {
@@ -1595,15 +1603,11 @@ async fn cached_block_projection(
         return Ok(false);
     }
     if has_tag_groups(block) {
-        let projected = projection
-            .iter()
-            .map(String::as_str)
-            .collect::<HashSet<_>>();
         // Only a projection covering every tag fills these slices: a partial one would
         // decode tags it does not read.
         if !tags
             .iter()
-            .all(|column| projected.contains(column.name.as_ref()))
+            .all(|column| projection.contains(column.name.as_ref()))
         {
             return Ok(false);
         }
@@ -1623,7 +1627,7 @@ async fn cached_block_projection(
         || !fits_projection(columns.clone())
         || !columns
             .clone()
-            .all(|column| projection.iter().any(|name| name == column.name.as_ref()))
+            .all(|column| projection.contains(column.name.as_ref()))
     {
         return Ok(false);
     }
@@ -1694,11 +1698,13 @@ fn check_time_bounds(mins: &[u64], maxs: &[u64]) -> Result<()> {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn read_block(
     area: &PartArea,
     block: &Block,
     request: &SeriesReadRequest,
     projection: &[usize],
+    projected_names: &HashSet<String>,
     time_range: Option<(TimeBounds, Option<i64>, Option<i64>)>,
     schema: SchemaRef,
     metrics: &mut SeriesReadMetrics,
@@ -1810,48 +1816,41 @@ async fn read_block(
     if selected.is_empty() {
         return Ok(None);
     }
-    let used =
-        cached_block_projection(area, block, &request.projection, &mut decoded, metrics).await?;
+    let used = cached_block_projection(area, block, projected_names, &mut decoded, metrics).await?;
     metrics.series_block_projection += u64::from(used);
-    let mut columns = Vec::with_capacity(request.projection.len());
+    let mut columns = Vec::with_capacity(block.columns.len().min(request.projection.len()) + 1);
     // Catalog tags start at schema index 3; adaptation only appends missing tags.
-    for (name, &index) in request.projection.iter().zip(projection) {
+    for (position, (name, &index)) in request.projection.iter().zip(projection).enumerate() {
         let name = name.as_str();
-        if !decoded.contains_key(name) {
-            metrics.series_projection_columns += 1;
-            let index = if name == TABLE_ID_COLUMN {
-                None
-            } else if index >= 3 {
+        let index = if name == TABLE_ID_COLUMN {
+            None
+        } else {
+            let index = if index >= 3 {
                 block.tag_column_index(index - 3)
             } else {
                 block.column_index(name)
             };
+            // A wide projection names many tags that the block does not store.
+            if index.is_none() {
+                continue;
+            }
+            index
+        };
+        if !decoded.contains_key(name) {
+            metrics.series_projection_columns += 1;
             decoded.insert(
                 Arc::from(name),
                 get_query_column(area, block, name, index, &mut groups, metrics).await?,
             );
         }
-        columns.push(
+        columns.push((
+            position,
             decoded
                 .get(name)
                 .ok_or_else(|| invalid("missing decoded output column"))?
                 .clone(),
-        );
+        ));
     }
-    let schema = if request.dictionary_labels {
-        let mut fields = schema.fields().to_vec();
-        for (field, column) in fields.iter_mut().zip(&columns) {
-            if matches!(column.as_ref(), Decoded::Strings(_)) {
-                *field = Arc::new(field.as_ref().clone().with_data_type(DataType::Dictionary(
-                    Box::new(DataType::UInt32),
-                    Box::new(DataType::Utf8),
-                )));
-            }
-        }
-        Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
-    } else {
-        schema
-    };
     Ok(Some(ProjectedBlock {
         columns,
         selected,
@@ -1860,10 +1859,68 @@ async fn read_block(
     }))
 }
 
+fn dictionary_labels(schema: &Schema) -> Schema {
+    let fields = schema.fields().iter().map(|field| {
+        if field.data_type() != &DataType::Utf8 {
+            return field.clone();
+        }
+        Arc::new(field.as_ref().clone().with_data_type(DataType::Dictionary(
+            Box::new(DataType::UInt32),
+            Box::new(DataType::Utf8),
+        )))
+    });
+    Schema::new_with_metadata(fields.collect::<Vec<_>>(), schema.metadata().clone())
+}
+
+/// Builds the selected rows of each column in the type `schema` declares for it.
+///
+/// A block stores the tags of its own series, while the projection can name thousands of tags of
+/// the physical table. `columns` holds the ones the block has, with their positions in `schema`.
+/// The others share one null array per type.
+fn project_arrays(
+    columns: &[(usize, Arc<Decoded>)],
+    schema: &Schema,
+    selected: &[usize],
+) -> Result<Vec<ArrayRef>> {
+    let mut nulls: Vec<ArrayRef> = Vec::new();
+    let mut columns = columns.iter().peekable();
+    schema
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(position, field)| {
+            let data_type = field.data_type();
+            match columns
+                .next_if(|(stored, _)| *stored == position)
+                .map(|(_, column)| column.as_ref())
+            {
+                None | Some(Decoded::Null(_)) => {
+                    if let Some(array) = nulls.iter().find(|array| array.data_type() == data_type) {
+                        return Ok(array.clone());
+                    }
+                    let array = new_null_array(data_type, selected.len());
+                    nulls.push(array.clone());
+                    Ok(array)
+                }
+                Some(Decoded::Strings(dict)) if matches!(data_type, DataType::Dictionary(..)) => {
+                    let array = DictionaryArray::<UInt32Type>::try_new(
+                        dict.keys(selected),
+                        dict.values.clone(),
+                    )
+                    .map_err(|e| invalid(format!("invalid dictionary keys: {e}")))?;
+                    Ok(Arc::new(array) as ArrayRef)
+                }
+                Some(column) => Ok(column.array(selected)),
+            }
+        })
+        .collect()
+}
+
 /// Dictionary expansion can be much larger than the stored chunk. Bound each
 /// materialized batch, allowing one oversized row, without expanding the block.
 struct ProjectedBlock {
-    columns: Vec<Arc<Decoded>>,
+    /// The stored columns, by ascending position in `schema`.
+    columns: Vec<(usize, Arc<Decoded>)>,
     selected: Vec<usize>,
     schema: SchemaRef,
     position: usize,
@@ -1875,7 +1932,7 @@ impl ProjectedBlock {
             return Ok(None);
         }
         let start = self.position;
-        let max_row_bytes = self.columns.iter().fold(0usize, |sum, column| {
+        let max_row_bytes = self.columns.iter().fold(0usize, |sum, (_, column)| {
             sum.saturating_add(column.max_value_bytes())
         });
         if (self.selected.len() - start).saturating_mul(max_row_bytes) <= TARGET_BYTES {
@@ -1884,7 +1941,7 @@ impl ProjectedBlock {
             let mut bytes = 0usize;
             while self.position < self.selected.len() {
                 let index = self.selected[self.position];
-                let row_bytes = self.columns.iter().fold(0usize, |sum, column| {
+                let row_bytes = self.columns.iter().fold(0usize, |sum, (_, column)| {
                     sum.saturating_add(column.value_bytes(index))
                 });
                 if self.position > start && bytes.saturating_add(row_bytes) > TARGET_BYTES {
@@ -1895,24 +1952,7 @@ impl ProjectedBlock {
             }
         }
         let selected = &self.selected[start..self.position];
-        let arrays = self
-            .columns
-            .iter()
-            .zip(self.schema.fields())
-            .map(|(column, field)| -> Result<ArrayRef> {
-                if let Decoded::Strings(dict) = column.as_ref()
-                    && matches!(field.data_type(), DataType::Dictionary(..))
-                {
-                    let array = DictionaryArray::<UInt32Type>::try_new(
-                        dict.keys(selected),
-                        dict.values.clone(),
-                    )
-                    .map_err(|e| invalid(format!("invalid dictionary keys: {e}")))?;
-                    return Ok(Arc::new(array));
-                }
-                Ok(column.array(selected))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let arrays = project_arrays(&self.columns, &self.schema, selected)?;
         Ok(Some(
             RecordBatch::try_new_with_options(
                 self.schema.clone(),
@@ -2096,6 +2136,12 @@ impl super::writer::EncodedSeries {
                 return None;
             }
             Some((|| {
+                let stored: HashMap<&str, _> = block
+                    .columns
+                    .iter()
+                    .zip(chunks)
+                    .map(|(column, bytes)| (column.name.as_ref(), (column, bytes)))
+                    .collect();
                 let mut decoded = HashMap::new();
                 let mut load = |name: &str| -> Result<Arc<Decoded>> {
                     if let Some(column) = decoded.get(name) {
@@ -2103,12 +2149,7 @@ impl super::writer::EncodedSeries {
                     }
                     let value = if name == TABLE_ID_COLUMN {
                         Decoded::Table(block.table_id)
-                    } else if let Some((column, bytes)) = block
-                        .columns
-                        .iter()
-                        .zip(chunks)
-                        .find(|(c, _)| c.name.as_ref() == name)
-                    {
+                    } else if let Some((column, bytes)) = stored.get(name) {
                         decode_column_bytes(
                             column,
                             block.rows as usize,
@@ -2143,8 +2184,13 @@ impl super::writer::EncodedSeries {
                 let columns = request
                     .projection
                     .iter()
-                    .map(|name| Ok(load(name)?.array(&selected)))
+                    .enumerate()
+                    .filter(|(_, name)| {
+                        name.as_str() == TABLE_ID_COLUMN || stored.contains_key(name.as_str())
+                    })
+                    .map(|(position, name)| Ok((position, load(name)?)))
                     .collect::<Result<Vec<_>>>()?;
+                let columns = project_arrays(&columns, schema, &selected)?;
                 RecordBatch::try_new(schema.clone(), columns).context(NewRecordBatchSnafu)
             })())
         })

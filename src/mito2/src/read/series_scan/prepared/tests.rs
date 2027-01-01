@@ -2556,16 +2556,13 @@ fn sparse_labels_prune_unused_large_value_and_preserve_null_and_empty() {
     ]));
     let keys = UInt32Array::from(vec![Some(1), Some(2), None, Some(3), Some(3)]);
     let dict: ArrayRef = Arc::new(DictionaryArray::<UInt32Type>::try_new(keys, values).unwrap());
-    let dense = RecordBatch::try_from_iter([("tag", dict.clone())]).unwrap();
-    let dense = compact_label_dictionaries(dense).unwrap();
-    assert!(Arc::ptr_eq(dense.column(0), &dict));
-    let fresh = take_record_batch(&dense, &UInt64Array::from(vec![1, 2, 3, 4])).unwrap();
+    let dense = compact_label_dictionary(dict.clone()).unwrap();
+    assert!(Arc::ptr_eq(&dense, &dict));
+    let fresh = take(&dense, &UInt32Array::from(vec![1, 2, 3, 4]), None).unwrap();
     // More rows than non-null slots, but the largest value is no longer referenced.
     for sparse in [fresh, dense.slice(1, 4)] {
-        let retained = compact_label_dictionaries(sparse).unwrap();
-        assert!(Arc::ptr_eq(retained.schema_ref(), dense.schema_ref()));
+        let retained = compact_label_dictionary(sparse).unwrap();
         let dict = retained
-            .column(0)
             .as_any()
             .downcast_ref::<DictionaryArray<UInt32Type>>()
             .unwrap();
@@ -2591,13 +2588,11 @@ fn label_dictionary_shares_dense_values_and_prunes_sparse_values() {
         (0..1024).map(|id| format!("{id:0256}")),
     ));
     let keys = UInt32Array::from_iter_values(0..1024);
-    let dict: ArrayRef =
+    let labels: ArrayRef =
         Arc::new(DictionaryArray::<UInt32Type>::try_new(keys, values.clone()).unwrap());
-    let batch = RecordBatch::try_from_iter([("tag", dict)]).unwrap();
     for (rows, shared) in [(768, true), (512, true), (256, false)] {
-        let retained = compact_label_dictionaries(batch.slice(0, rows)).unwrap();
+        let retained = compact_label_dictionary(labels.slice(0, rows)).unwrap();
         let dict = retained
-            .column(0)
             .as_any()
             .downcast_ref::<DictionaryArray<UInt32Type>>()
             .unwrap();
@@ -2616,14 +2611,12 @@ fn one_fresh_label_does_not_pin_a_dense_dictionary() {
     ]));
     let keys = UInt32Array::from(vec![1, 2, 3]);
     let dict: ArrayRef = Arc::new(DictionaryArray::<UInt32Type>::try_new(keys, values).unwrap());
-    let batch = RecordBatch::try_from_iter([("tag", dict.clone())]).unwrap();
-    let full = compact_label_dictionaries(batch).unwrap();
-    assert!(Arc::ptr_eq(full.column(0), &dict));
-    let fresh = take_record_batch(&full, &UInt64Array::from(vec![2])).unwrap();
+    let full = compact_label_dictionary(dict.clone()).unwrap();
+    assert!(Arc::ptr_eq(&full, &dict));
+    let fresh = take(&full, &UInt32Array::from(vec![2]), None).unwrap();
     for sparse in [fresh, full.slice(2, 1)] {
-        let retained = compact_label_dictionaries(sparse).unwrap();
+        let retained = compact_label_dictionary(sparse).unwrap();
         let dict = retained
-            .column(0)
             .as_any()
             .downcast_ref::<DictionaryArray<UInt32Type>>()
             .unwrap();
@@ -2644,12 +2637,10 @@ fn one_fresh_label_does_not_pin_a_dense_dictionary() {
 fn small_key_slice_keeps_shared_label_values() {
     let values: ArrayRef = Arc::new(StringArray::from(vec![None, Some("a")]));
     let keys = UInt32Array::from(vec![1; 1024]);
-    let dict: ArrayRef =
+    let labels: ArrayRef =
         Arc::new(DictionaryArray::<UInt32Type>::try_new(keys, values.clone()).unwrap());
-    let batch = RecordBatch::try_from_iter([("tag", dict)]).unwrap();
-    let retained = compact_label_dictionaries(batch.slice(0, 1)).unwrap();
+    let retained = compact_label_dictionary(labels.slice(0, 1)).unwrap();
     let dict = retained
-        .column(0)
         .as_any()
         .downcast_ref::<DictionaryArray<UInt32Type>>()
         .unwrap();

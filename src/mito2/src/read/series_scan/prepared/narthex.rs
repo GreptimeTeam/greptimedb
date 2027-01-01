@@ -14,14 +14,16 @@
 
 //! Authoritative narthex inputs for scanner-wide series preparation.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
 use api::v1::SemanticType;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion_expr::Expr;
-use datatypes::arrow::array::{ArrayRef, StringBuilder, UInt32Array, UInt64Array};
+use datatypes::arrow::array::{
+    ArrayBuilder, ArrayRef, StringBuilder, UInt32Array, UInt64Array, new_null_array,
+};
 use datatypes::arrow::compute::filter_record_batch;
 use datatypes::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datatypes::arrow::record_batch::RecordBatch;
@@ -946,7 +948,7 @@ fn select_samples(
     use crate::series_index::samples::{SampleIds, encode_metric_prefix};
     use crate::sst::parquet::flat_format::primary_key_column_index;
     use datatypes::arrow::array::{
-        ArrayBuilder, BinaryBuilder, BooleanArray, BooleanBufferBuilder, DictionaryArray,
+        BinaryBuilder, BooleanArray, BooleanBufferBuilder, DictionaryArray,
     };
     use datatypes::arrow::datatypes::UInt32Type;
 
@@ -1241,23 +1243,31 @@ fn series_batch(
     request: &SeriesReadRequest,
 ) -> Result<RecordBatch> {
     let codec = SparsePrimaryKeyCodec::schemaless();
-    let mut values: Vec<_> = tags
-        .iter()
-        .map(|_| StringBuilder::with_capacity(keys.len(), 0))
-        .collect();
-    for key in keys {
+    let positions: HashMap<u32, usize> = tags.iter().copied().zip(0..).collect();
+    // A key has a few of the tags that a physical table can have thousands of, so a column exists
+    // once a key has its tag.
+    let mut values: Vec<Option<StringBuilder>> = tags.iter().map(|_| None).collect();
+    for (row, key) in keys.iter().enumerate() {
         let CompositeValues::Sparse(decoded) = codec.decode(key.bytes()).context(DecodeSnafu)?
         else {
             return Err(invalid("narthex series requires sparse keys"));
         };
-        for (id, column) in tags.iter().zip(&mut values) {
-            match decoded.get_or_null(*id) {
-                Value::String(value) => column.append_value(value.as_utf8()),
-                Value::Null => column.append_null(),
+        for (id, value) in decoded.iter() {
+            let Some(position) = positions.get(id) else {
+                continue;
+            };
+            let value = match value {
+                Value::String(value) => value.as_utf8(),
+                Value::Null => continue,
                 _ => return Err(invalid("narthex series requires string tags")),
-            }
+            };
+            let column = values[*position]
+                .get_or_insert_with(|| StringBuilder::with_capacity(keys.len(), 0));
+            column.append_nulls(row - column.len());
+            column.append_value(value);
         }
     }
+    let nulls = new_null_array(&DataType::Utf8, keys.len());
     let mut columns: Vec<ArrayRef> = vec![
         Arc::new(UInt32Array::from(
             keys.iter().map(|key| key.id().table_id).collect::<Vec<_>>(),
@@ -1267,11 +1277,13 @@ fn series_batch(
         )),
         Arc::new(UInt64Array::from(vec![1; keys.len()])),
     ];
-    columns.extend(
-        values
-            .iter_mut()
-            .map(|column| Arc::new(column.finish()) as ArrayRef),
-    );
+    columns.extend(values.into_iter().map(|column| match column {
+        Some(mut column) => {
+            column.append_nulls(keys.len() - column.len());
+            Arc::new(column.finish()) as ArrayRef
+        }
+        None => nulls.clone(),
+    }));
     let batch = RecordBatch::try_new(schema.clone(), columns).context(NewRecordBatchSnafu)?;
     project_series(batch, request)
 }

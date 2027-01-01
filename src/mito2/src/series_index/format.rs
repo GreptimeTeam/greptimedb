@@ -108,7 +108,7 @@ impl TableIdSelection {
 pub(crate) struct SeriesReadRequest {
     pub(crate) metrics: Option<crate::read::scan_util::PartitionMetrics>,
     pub(crate) projection: Vec<String>,
-    /// Direct-label discovery accepts dictionary-encoded UTF-8 tags as well as plain strings.
+    /// Lets a reader return tags as dictionary-encoded UTF-8. Readers may still return plain strings.
     pub(crate) dictionary_labels: bool,
     pub(crate) table_ids: TableIdSelection,
     pub(crate) ids: Option<BTreeSet<MetricSeriesId>>,
