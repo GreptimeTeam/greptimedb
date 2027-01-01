@@ -563,7 +563,7 @@ impl RegionMigrationManager {
         }
 
         if let Some(leader) = &analysis.route_from_peer {
-            utils::fill_from_peer_addr(&mut task.from_peer, leader, &task.region_ids);
+            utils::fill_from_peer_addr(&mut task.from_peer, leader);
         }
         analysis.pending = task.region_ids.clone();
         let pending = task.region_ids.iter().copied().collect::<HashSet<_>>();
@@ -677,7 +677,7 @@ impl RegionMigrationManager {
                 .fail();
             }
             LeaderMigrationState::Pending { leader } => {
-                utils::fill_from_peer_addr(&mut task.from_peer, leader, &[region_id]);
+                utils::fill_from_peer_addr(&mut task.from_peer, leader);
             }
         }
         let table_info = self.retrieve_table_info(region_id).await?;
@@ -1325,7 +1325,6 @@ mod test {
                 pending: vec![pending],
                 migrated: vec![migrated],
                 migrating: vec![migrating],
-                route_from_peer: Some(Peer::empty(1)),
                 ..Default::default()
             },
             batch.analysis
