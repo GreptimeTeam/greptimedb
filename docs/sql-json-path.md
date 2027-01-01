@@ -304,7 +304,23 @@ Address SQL-standard `JSON_EXISTS`, `JSON_VALUE`, `JSON_QUERY` and `JSON_TABLE` 
 
 ## Verification
 
-Run `RUST_MIN_STACK=8388608 cargo nextest run -p common-function -p query -p datatypes -p mito2` and `cargo sqlness bare -t ':(atat|json_path_(query|filter|check|methods|rows|projection|silent|operators|operator_scan|operator_compat|keyvalue|keyvalue_scan|temporal|temporal_scan|temporal_tz))$'`. Verify typed and remainder fields before and after flush, SQL nulls, explicit JSON nulls, missing fields, array and object traversal, and strict errors. Keep legacy JSON cases passing. No storage format, protocol or configuration changes are required.
+Run the dedicated SQLness suite on the head of the stack. The prefix selects all `json_path_*.sql` files in `tests/cases/standalone/common/function/json/`, including cases inherited from earlier milestones. SQLness runs the same files in standalone and distributed mode. The broader selection also checks legacy JSON, JSON2 storage, text `@@` and `UNNEST`.
+
+```sh
+cargo sqlness bare -t ':json_path_.*$'
+cargo sqlness bare -t ':(atat|unnest|json.*)$'
+RUST_MIN_STACK=8388608 cargo nextest run -p common-function -p query -p datatypes -p mito2
+```
+
+| Milestones | SQLness cases (omit `json_path_`) | What to check |
+| --- | --- | --- |
+| 1–4 | `query`, `filter`, `check`, `expressions` | Presence, lexical scope, ordered traversal, three-valued predicates, regex flags and evaluation limits |
+| 5–6 | `methods`, `expressions` | Arithmetic, precision, conversions and invalid operands |
+| 7–8 | `rows`, `projection` | Row counts, duplicate order, padding, projected reads and full-document fallback |
+| 9–10 | `silent`, `operators`, `operator_scan`, `operator_compat` | Completed matches, error boundaries, operator dispatch, precedence and protocols |
+| 11 | `keyvalue`, `keyvalue_scan`, `keyvalue_identity` | Member order, source identity, generated pairs and filters over typed and unexpanded members |
+| 11 | `temporal`, `temporal_templates`, `temporal_tz`, `temporal_scan`, `temporal_session` | Typed comparisons, templates, rounding, session changes, daylight saving transitions and view execution |
+| Across milestones | `consumers` | The same dynamic paths, bindings and `silent` flags through all ten functions before and after flush; distinguish SQL `NULL`, JSON null, empty sequences and errors |
 
 Compare the operators directly with PostgreSQL's `doc::jsonb @? p::jsonpath` and `doc::jsonb @@ p::jsonpath`. For a PostgreSQL function reference use `jsonb_path_query`, `jsonb_path_query_array`, `jsonb_path_query_first`, `jsonb_path_exists` and `jsonb_path_match` with equivalent `jsonb` documents and variables. Compare JSON values rather than serialized whitespace. Keep SQL `NULL` distinct from JSON `null`, and compare errors separately. For example, this PostgreSQL 18.7 query demonstrates why testing for a match is different from testing for an item:
 

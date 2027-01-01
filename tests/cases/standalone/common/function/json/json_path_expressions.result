@@ -1,0 +1,160 @@
+-- Quoted member and variable names, including punctuation, inside nested filters.
+-- The inner @ is a number; the outer @ is an object; $ stays the document.
+SELECT json_to_string(json_path_query_array(
+    parse_json('{"min":3,"a.b":[{"x":[1,3],"tag":"ok"},{"x":[4],"tag":"no"},{"x":[2],"tag":"ok"}]}'),
+    '$."a.b"[*] ? (exists(@.x[*] ? (@ >= $.min && @ < $"max value")) && @.tag starts with $"prefix!").x',
+    parse_json('{"max value":5,"prefix!":"o"}'))) AS nested;
+
++---------+
+| nested  |
++---------+
+| [[1,3]] |
++---------+
+
+-- A true pair overrides unknown only in lax mode. Test all three truth values.
+SELECT j @@ '$[*] == 1' AS lax_pair, j @@ 'strict $[*] == 1' AS strict_pair,
+       j @@ 'strict $[*] == 1 || 1 == 1' AS unknown_or_true,
+       j @@ 'strict $[*] == 1 && 1 == 2' AS unknown_and_false,
+       j @@ '($[*] == 2) is unknown' AS unknown_pair,
+       j @@ '$.missing == 1' AS empty_pair
+FROM (SELECT parse_json('[1,"a"]') AS j) t;
+
++----------+-------------+-----------------+-------------------+--------------+------------+
+| lax_pair | strict_pair | unknown_or_true | unknown_and_false | unknown_pair | empty_pair |
++----------+-------------+-----------------+-------------------+--------------+------------+
+| true     |             | true            | false             | true         | false      |
++----------+-------------+-----------------+-------------------+--------------+------------+
+
+SELECT json_to_string(json_path_query_array(j, '$[*] ? (@ == 1 || @ >= 2 && @ < 3)')) AS precedence,
+       json_to_string(json_path_query_array(j, '$[*] ? (!(@ <= 1 || @ >= 3))')) AS negated,
+       json_to_string(json_path_query_array(j, '$[*] ? (@ <> 2)')) AS unequal
+FROM (SELECT parse_json('[1,2,3,null]') AS j) t;
+
++------------+----------+------------+
+| precedence | negated  | unequal    |
++------------+----------+------------+
+| [1,2]      | [2,null] | [1,3,null] |
++------------+----------+------------+
+
+-- Literal (q), case-insensitive (i), multiline (m) and dot-all (s) flags.
+SELECT json_to_string(json_path_query_array(j, '$[*] ? (@ like_regex "a.b" flag "iq")')) AS literal_match,
+       json_to_string(json_path_query_array(j, '$[*] ? (@ like_regex "^b$" flag "m")')) AS line_match,
+       json_to_string(json_path_query_array(j, '$[*] ? (@ like_regex "^a.b$" flag "s")')) AS dot_all
+FROM (SELECT parse_json('["a.b","A.B","axb","a\nb",1]') AS j) t;
+
++---------------+------------+----------------------+
+| literal_match | line_match | dot_all              |
++---------------+------------+----------------------+
+| ["a.b","A.B"] | ["a\nb"]   | ["a.b","axb","a\nb"] |
++---------------+------------+----------------------+
+
+-- Each last is scoped to its own array. Ranges clip, keep duplicates, and do not reverse.
+SELECT json_to_string(json_path_query_array(j, '$.a[$.indices[last] to last,last - 1]')) AS local_last,
+       json_to_string(json_path_query_array(j, '$.a[-2 to 1,2 to 0,2 to 9,1e0]')) AS clipped,
+       json_to_string(json_path_query_array(j, '$.a[0,$.missing,1]', parse_json('{}'), true)) AS prefix
+FROM (SELECT parse_json('{"a":[10,20,30,40],"indices":[0,2]}') AS j) t;
+
++------------+------------------+--------+
+| local_last | clipped          | prefix |
++------------+------------------+--------+
+| [30,40,30] | [10,20,30,40,20] | [10]   |
++------------+------------------+--------+
+
+SELECT json_to_string(json_path_query_array(j, 'strict $.**{0}.x')) AS root_only,
+       json_to_string(json_path_query_array(j, 'strict $.**{2 to last}.x')) AS descendants,
+       json_to_string(json_path_query_array(j, '$.**{last}')) AS leaves
+FROM (SELECT parse_json('{"a":[{},[],{"x":1},{"x":2}],"x":0}') AS j) t;
+
++-----------+-------------+---------+
+| root_only | descendants | leaves  |
++-----------+-------------+---------+
+| [0]       | [1,2]       | [1,2,0] |
++-----------+-------------+---------+
+
+-- Binary arithmetic is left associative; unary signs map over sequences.
+SELECT json_to_string(json_path_query_array(j, '+$[*]')) AS positive,
+       json_to_string(json_path_query_array(j, '(-$[*]).abs()')) AS absolute,
+       json_to_string(json_path_query_first(j, '$[0]+$[1]*4-1')) AS product_first,
+       json_to_string(json_path_query_first(j, '10 - 3 - 2')) AS left_first,
+       json_to_string(json_path_query_first(j, '-5.5 % 2')) AS remainder
+FROM (SELECT parse_json('[2,3]') AS j) t;
+
++----------+----------+---------------+------------+-----------+
+| positive | absolute | product_first | left_first | remainder |
++----------+----------+---------------+------------+-----------+
+| [2,3]    | [2,3]    | 13            | 5          | -1.5      |
++----------+----------+---------------+------------+-----------+
+
+SELECT json_to_string(json_path_query_array(parse_json('["1e2","-0.15"]'), '$.decimal()')) AS unconstrained,
+       json_to_string(json_path_query_array(parse_json('[-1.5,1.5]'), '$.decimal(2)')) AS scale_zero,
+       json_to_string(json_path_query_array(parse_json('["1","0","ye","of","F",-2]'), '$.boolean()')) AS converted,
+       json_to_string(json_path_query_array(parse_json('[" true ","2",1.5,null]'), '$[*] ? ((@.boolean() == false) is unknown)')) AS invalid_flags;
+
++---------------+------------+------------------------------------+-------------------------+
+| unconstrained | scale_zero | converted                          | invalid_flags           |
++---------------+------------+------------------------------------+-------------------------+
+| [100,-0.15]   | [-2,2]     | [true,false,true,false,false,true] | [" true ","2",1.5,null] |
++---------------+------------+------------------------------------+-------------------------+
+
+-- Bound errors, non-singleton operands, invalid precision and malformed predicates.
+SELECT json_path_query_first(parse_json('[1,2]'), '$[$[*]]');
+
+Error: 3001(EngineExecuteQuery), Execution error: Failed to evaluate JSONPath "$[$[*]]": array subscript must be a single numeric value
+
+SELECT json_path_query_first(parse_json('[1,2]'), '$[last + 2147483647]');
+
+Error: 3001(EngineExecuteQuery), Execution error: Failed to evaluate JSONPath "$[last + 2147483647]": array subscript must be a single numeric value
+
+SELECT json_path_query_first(parse_json('[1,2]'), '$[2147483648]', parse_json('{}'), true);
+
+Error: 3001(EngineExecuteQuery), Execution error: Invalid JSONPath "$[2147483648]": expected a numeric subscript in integer range
+
+SELECT json_path_query_array(parse_json('9.99'), '$.decimal(2,1)');
+
+Error: 3001(EngineExecuteQuery), Execution error: Failed to evaluate JSONPath "$.decimal(2,1)": numeric result out of range
+
+SELECT json_path_query_first(parse_json('1'), '$.decimal(1,2)', parse_json('{}'), true);
+
+Error: 3001(EngineExecuteQuery), Execution error: Invalid JSONPath "$.decimal(1,2)": decimal requires 0 <= scale <= precision <= 28
+
+SELECT json_path_query_first(parse_json('"9223372036854775808"'), '$.bigint()');
+
+Error: 3001(EngineExecuteQuery), Execution error: Failed to evaluate JSONPath "$.bigint()": invalid or out-of-range integer
+
+SELECT json_path_query_first(parse_json('"NaN"'), '$.double()');
+
+Error: 3001(EngineExecuteQuery), Execution error: Failed to evaluate JSONPath "$.double()": expected a finite number in decimal range
+
+SELECT json_path_query_first(parse_json('1'), '$ % 0');
+
+Error: 3001(EngineExecuteQuery), Execution error: Failed to evaluate JSONPath "$ % 0": division by zero
+
+SELECT parse_json('{}') @? '$.missing.**{1 to}';
+
+Error: 3001(EngineExecuteQuery), Execution error: Invalid JSONPath "$.missing.**{1 to}": expected a 32-bit integer
+
+SELECT parse_json('{}') @@ '@.a == 1';
+
+Error: 3001(EngineExecuteQuery), Execution error: Invalid JSONPath "@.a == 1": expected a path or JSON scalar
+
+SELECT parse_json('{}') @@ '$ like_regex "abc" flag "z"';
+
+Error: 3001(EngineExecuteQuery), Execution error: Invalid JSONPath "$ like_regex \"abc\" flag \"z\"": invalid like_regex flags "z"
+
+SELECT parse_json('{}') @? '$.missing ? (@ like_regex "[")';
+
+Error: 3001(EngineExecuteQuery), Execution error: Invalid JSONPath "$.missing ? (@ like_regex \"[\")": invalid like_regex pattern: regex parse error:
+    [
+    ^
+error: unclosed character class
+
+-- Neither syntax depth nor shared work limits can be silenced. Ten repeated
+-- indexes at each of three steps produce 1,000 items; the fourth doubles it.
+SELECT json_path_query_first(parse_json('1'), '((((((((((((((((( $ )))))))))))))))))', parse_json('{}'), true);
+
+Error: 3001(EngineExecuteQuery), Execution error: Invalid JSONPath "((((((((((((((((( $ )))))))))))))))))": JSONPath nesting exceeds 16
+
+SELECT parse_json('1') @@ '$[0,0,0,0,0,0,0,0,0,0][0,0,0,0,0,0,0,0,0,0][0,0,0,0,0,0,0,0,0,0][0,0] == $[0,0,0,0,0,0,0,0,0,0][0,0,0,0,0,0,0,0,0,0][0,0,0,0,0,0,0,0,0,0].string()';
+
+Error: 3001(EngineExecuteQuery), Execution error: Failed to evaluate JSONPath "$[0,0,0,0,0,0,0,0,0,0][0,0,0,0,0,0,0,0,0,0][0,0,0,0,0,0,0,0,0,0][0,0] == $[0,0,0,0,0,0,0,0,0,0][0,0,0,0,0,0,0,0,0,0][0,0,0,0,0,0,0,0,0,0].string()": JSONPath evaluation limit exceeded
+
