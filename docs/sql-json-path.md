@@ -239,7 +239,83 @@ Median milliseconds after flush (same debug benchmark setup, seven rounds, all b
 | 512 / 128, `@@` service equality | 339.6 | 19.0 | 18.6 | 0 |
 | 8,192 / 0, `@@` service equality | 123.6 | 57.0 | 56.0 | 0 |
 
-This restores **SQL** filters alongside JSONPath projections. It does not translate `@@` or `@?` to SQL comparisons or prefilter memtables. The compact, flushed `@@` case still evaluates all 8,192 documents, versus 2,048 surviving rows for ordinary SQL.
+At `f68b39e93a` this restored **SQL** filters alongside JSONPath projections. It did not translate `@@` or `@?` to SQL comparisons or prefilter memtables. The compact, flushed `@@` case still evaluated all 8,192 documents, versus 2,048 surviving rows for ordinary SQL.
+
+### Benchmark against PostgreSQL 18
+
+Use `scripts/bench-json-path-postgres.py` to compare **warm, single-client query latency** for GreptimeDB `JSON2` and PostgreSQL 18 `jsonb`. This measures the whole query, including planning, storage, JSONPath evaluation and one round trip. It is not a parser microbenchmark or a concurrent throughput test.
+
+Run a **release** build of standalone GreptimeDB and a production build of PostgreSQL 18 on the same host, with the same CPU and memory budgets. Use isolated databases and the same connection transport. Record the build revisions, CPU affinity, worker settings and PostgreSQL JIT configuration. Do not compare the debug timings above with an optimized PostgreSQL server.
+
+```sh
+# Set credentials through libpq, e.g. ~/.pgpass. Both users need CREATE TABLE.
+export GREPTIME_DSN='host=127.0.0.1 port=4003 dbname=public user=greptime sslmode=disable'
+export POSTGRES_DSN='host=127.0.0.1 port=5432 dbname=postgres user=postgres sslmode=disable'
+bench=scripts/bench-json-path-postgres.py
+
+# Match row counts across widths before testing larger scans.
+for width in 0 8 128; do
+  uv run "$bench" --rows 8192 --spans "$width" --phase both \
+    --csv "width-$width.csv" --plans "plans-$width"
+done
+# Remove the GreptimeDB type hints. PostgreSQL still reads the same jsonb.
+uv run "$bench" --rows 8192 --spans 128 --layout remainder --csv remainder.csv
+# Scale up only scalar predicates so array expansion doesn't dominate the run.
+uv run "$bench" --rows 262144 --cases round_trip scalar member_sql match exists nested compound --csv scale.csv
+# Separate indexed experiment; check whether PostgreSQL chose the GIN index.
+uv run "$bench" --rows 65536 --spans 8 --pg-gin --cases match exists select_path --plans plans-gin --csv gin.csv
+```
+
+| Question | Cases and interpretation |
+| --- | --- |
+| What is the baseline? | `round_trip` runs `SELECT 1`; `scalar` filters a separate string column; `member_sql` uses `j.service` or `j->>'service'`. All equality filters select roughly 25%. |
+| Does width matter for a single key? | Compare `match` (`@@`), `exists` (`@?` with a filter), `first` and `nested` with zero, eight and 128 unrelated spans. Only `service` and `score` are declared in the typed layout. |
+| What does more complex evaluation cost? | `compound` reads two members; `variable` passes a constant variables object; `dynamic` alternates equivalent paths stored as text, including PostgreSQL's cast to `jsonpath`. `date` parses dates and `keys` expands `.keyvalue()` results. |
+| Does existence stop early? | `early`, `late` and `miss` look for the first, last or absent duration with `@?`. Compare within the same width. `array` counts constructed arrays; `expand` counts every emitted item. |
+| Can the scan avoid reconstructing rejected rows? | `select_sql` and `select_path` both extract the first span name on about 1% of rows. Only the predicate changes: native member access versus `@@`. Inspect rows filtered before reconstruction, not just elapsed time. |
+
+The runner creates uniquely named tables, inserts identical JSON text and drops both tables on exit. It runs `VACUUM ANALYZE` on PostgreSQL. There is no user-created index by default; `--pg-gin` adds `jsonb_path_ops` without forcing a plan. `--phase both` repeats the PostgreSQL control before and after **GreptimeDB's** explicit flush. Check the saved plans for automatic flushes, leaf prefilter counts, PostgreSQL buffers and index use. The repeated span payload is compressible; width is not physical bytes read.
+
+Each server uses one persistent psycopg simple-query connection. The runner shuffles workloads and the order within each engine pair using the same seed. It excludes loading, index creation, plans and three warmup rounds, checks the expected scalar on every request, then reports median milliseconds and the ratio of medians (GreptimeDB / PostgreSQL). The CSV contains all timed samples. Use `--rounds 101` for tail comparisons; p95 is suppressed below 20 rounds. Compare `match / member_sql` within each engine as well as absolute latency across engines. A large `scalar` gap is not evidence of a JSONPath evaluator regression.
+
+#### Release measurements against PostgreSQL 18.7
+
+GreptimeDB `f55a4c9dd4` (`cargo build --locked --release --bin greptime`), standalone, versus PostgreSQL 18.7 on a Ryzen AI 9 HX 370. Both servers were pinned to physical cores 0–3, the client to 4–7, using loopback TCP without TLS. GreptimeDB used four global workers. PostgreSQL used 128 MiB of shared buffers, up to two parallel workers per gather, and no JIT provider. These are **median milliseconds per query** over 21 measured rounds after three warmups (seed 11). Counts were checked on every run. The wide scalar and array workloads ran in separate batches on identical generated data.
+
+Flushed, typed JSON2 versus unindexed `jsonb`, 8,192 documents. Each cell is **GreptimeDB / PostgreSQL** in ms, not a speedup.
+
+| Query | No spans | 8 spans | 128 spans |
+| --- | ---: | ---: | ---: |
+| Separate string column | 2.98 / 0.77 | 3.51 / 1.33 | 3.45 / 1.80 |
+| Native JSON member equality | 3.11 / 1.08 | 3.53 / 1.75 | 3.82 / 10.01 |
+| `@@` service equality | 6.66 / 1.29 | 7.08 / 2.97 | 7.37 / 10.13 |
+| `@?` service filter | 7.14 / 1.50 | 7.66 / 3.35 | 7.59 / 10.80 |
+| `@@` nested equality | 9.32 / 1.24 | 9.87 / 3.02 | 10.01 / 10.78 |
+| `@@` two members | 7.78 / 1.21 | 8.21 / 3.05 | 8.34 / 10.70 |
+| First service | 4.70 / 1.20 | 5.06 / 1.97 | 5.28 / 10.16 |
+| Dynamic `@@` | 18.23 / 3.38 | 53.32 / 5.57 | 554.83 / 13.28 |
+| `@?` first span matches | — | 42.36 / 3.71 | 540.94 / 10.84 |
+| `@?` last span matches | — | 52.80 / 7.59 | 700.98 / 62.20 |
+| `@?` no span matches | — | 52.53 / 7.11 | 699.68 / 61.87 |
+| Collect names in an array | — | 44.51 / 5.38 | 610.38 / 40.19 |
+| Expand names into rows | — | 44.63 / 8.03 | 602.77 / 62.72 |
+| First span name, SQL score filter | — | 4.10 / 2.07 | 8.87 / 10.43 |
+| First span name, `@@` score filter | — | 42.80 / 2.25 | 541.37 / 10.32 |
+
+Literal member projection kept GreptimeDB's `@@` equality nearly flat as unrelated arrays grew. This did not hold when reading the array itself. For the first-span existence probe, one wide `EXPLAIN ANALYZE VERBOSE` attributed 541 ms to the scan and 6.5 ms to the filter. Short-circuiting the filter does not avoid constructing the `spans` member. For the selective extraction, the SQL filter discarded 8,110 rows before reconstruction while `@@` passed all 8,192 to the filter. Both returned 82 matches. The prefilter advantage depends on storage: with eight spans **before** flush these two GreptimeDB queries took 41.33 and 41.91 ms respectively.
+
+Two controls on the 128-span fixture isolate the storage effects. **Before flush**, GreptimeDB took 7.43 ms for literal `@@` service equality but 368.13 ms for native member access. With **no type hints after flush**, the same queries took 9.70 and 101.68 ms. The fast 3.82 ms native member read in the table above requires the flushed, typed layout. The SQL and JSONPath score filters both took about 535 ms before flush.
+
+At 262,144 compact rows, GreptimeDB's native member comparison took **4.66 ms** versus PostgreSQL's **12.33 ms**, but `@@` took **44.28 ms** versus **15.35 ms**. The native GreptimeDB scan prefiltered 196,608 rows; `@@` evaluated every document. PostgreSQL launched two parallel workers for both queries. This distinguishes the per-row JSONPath cost from fixed query overhead.
+
+Separate index control: run `--rows 65536 --spans 8 --cases match exists select_sql select_path` with and without `--pg-gin`. Only PostgreSQL gets the index. Its plans confirmed bitmap index scans for the three JSONPath predicates and a sequential scan for the native SQL predicate.
+
+| Query | GreptimeDB baseline | PostgreSQL, no GIN | PostgreSQL, GIN available |
+| --- | ---: | ---: | ---: |
+| `@@` service equality | 23.28 | 17.40 | 8.98 |
+| `@?` service filter | 23.75 | 17.32 | 8.69 |
+| First span name, SQL score filter | 7.28 | 9.11 | 9.16 |
+| First span name, `@@` score filter | 302.71 | 10.33 | 1.32 |
 
 ## Ninth milestone: suppress evaluation errors
 
