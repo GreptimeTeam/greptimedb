@@ -281,17 +281,20 @@ impl SeriesScan {
                 }
                 let mut ids = HashSet::new();
                 let mut names = HashSet::new();
+                let binds_tsid = input.requires_narthex_preparation();
                 for tag in logical_tags.iter() {
                     let column = metadata.column_by_id(tag.column_id).filter(|column| {
                         column.semantic_type == SemanticType::Tag
                             && metadata.primary_key.contains(&tag.column_id)
                     });
                     let valid = column.is_some_and(|column| {
+                        let tsid = binds_tsid && tag.column_id == ReservedColumnId::tsid();
                         column.column_schema.name == tag.name.as_ref()
-                            && tag.name.as_ref() != "__name__"
-                            && !is_internal_column(tag.name.as_ref())
-                            && !is_metric_engine_internal_column(tag.name.as_ref())
-                            && !ReservedColumnId::is_reserved(tag.column_id)
+                            && (tsid
+                                || tag.name.as_ref() != "__name__"
+                                    && !is_internal_column(tag.name.as_ref())
+                                    && !is_metric_engine_internal_column(tag.name.as_ref())
+                                    && !ReservedColumnId::is_reserved(tag.column_id))
                     });
                     let unique_id = valid && ids.insert(tag.column_id);
                     let unique_name = unique_id && names.insert(tag.name.as_ref());

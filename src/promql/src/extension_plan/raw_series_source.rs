@@ -220,6 +220,19 @@ impl RawSeriesSource {
         )?))
     }
 
+    /// This source reading only `tags`, from `input`.
+    pub fn with_tags(&self, tags: Vec<String>, input: LogicalPlan) -> Self {
+        Self {
+            metric_name: Arc::clone(&self.metric_name),
+            bindings: self.bindings.clone(),
+            tags,
+            fields: self.fields.clone(),
+            merges_label_sets: self.merges_label_sets,
+            input,
+            schema: Arc::clone(&self.schema),
+        }
+    }
+
     pub fn metric_name(&self) -> &str {
         &self.metric_name
     }

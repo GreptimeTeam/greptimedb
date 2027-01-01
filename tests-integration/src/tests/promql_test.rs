@@ -23783,6 +23783,216 @@ async fn distributed_native_promql_over_a_time_partitioned_narthex_table_matches
     assert_time_split_narthex_matches_reference(cluster.fe_instance()).await;
 }
 
+/// Creates `wide_a`, `wide_b` and `wide_info` in `db` on one physical metric table with many tags
+/// that most series lack. With `narthex`, the physical table has two regions split by `pod`.
+/// Otherwise it is a default-storage reference in one region.
+async fn setup_wide_label_database(instance: &Arc<Instance>, db: &str, narthex: bool) {
+    execute_all(
+        instance,
+        &format!("CREATE DATABASE {db}"),
+        QueryContext::arc(),
+    )
+    .await;
+    let ctx = Arc::new(QueryContext::with_db_name(Some(db)));
+    let wide = (0..40).map(|i| format!("label_{i:02}")).collect::<Vec<_>>();
+    let keys = ["job", "pod"]
+        .into_iter()
+        .chain(wide.iter().map(String::as_str))
+        .collect::<Vec<_>>();
+    let columns = format!(
+        "{}, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY({})",
+        keys.iter()
+            .map(|key| format!("{key} STRING"))
+            .collect::<Vec<_>>()
+            .join(", "),
+        keys.join(", ")
+    );
+    if narthex {
+        crate::test_util::create_legacy_narthex_table(
+            instance,
+            &format!(
+                "CREATE TABLE phy ({columns}) PARTITION ON COLUMNS (pod) (pod < 'p4', pod >= 'p4') \
+                 ENGINE=metric WITH ('physical_metric_table'='true', 'sst_format'='narthex')"
+            ),
+            ctx.clone(),
+        )
+        .await;
+    } else {
+        execute_all(
+            instance,
+            &format!(
+                "CREATE TABLE phy ({columns}) ENGINE=metric WITH ('physical_metric_table'='true')"
+            ),
+            ctx.clone(),
+        )
+        .await;
+    }
+    for metric in ["wide_a", "wide_b", "wide_info"] {
+        execute_all(
+            instance,
+            &format!(
+                "CREATE TABLE {metric} ({columns}) ENGINE=metric WITH ('on_physical_table'='phy')"
+            ),
+            ctx.clone(),
+        )
+        .await;
+    }
+    // `wide_a` has two series per pod that differ in one wide label only. `wide_info` has one
+    // series per pod, except for two on `p7`, which make a match on `pod` ambiguous.
+    for (times, flush) in [(0u32..=300, true), (330..=600, false)] {
+        for (metric, scale) in [("wide_a", 1), ("wide_b", 2), ("wide_info", 0)] {
+            for pod in 0..8usize {
+                let copies = match metric {
+                    "wide_a" => 2,
+                    "wide_info" if pod == 7 => 2,
+                    _ => 1,
+                };
+                for copy in 0..copies {
+                    let label = &wide[pod * 2 + copy];
+                    let rows = times
+                        .clone()
+                        .step_by(30)
+                        .map(|t| {
+                            let value = if scale == 0 {
+                                1
+                            } else {
+                                scale * (pod as u32 + 1) * (copy as u32 + 1) * t / 30 + 1
+                            };
+                            format!(
+                                "('job{}', 'p{pod}', 'v{copy}', {}, {value})",
+                                pod % 2,
+                                u64::from(t) * 1000
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    execute_all(
+                        instance,
+                        &format!("INSERT INTO {metric} (job, pod, {label}, ts, val) VALUES {rows}"),
+                        ctx.clone(),
+                    )
+                    .await;
+                }
+            }
+        }
+        if flush {
+            execute_all(instance, "ADMIN FLUSH_TABLE('phy')", ctx.clone()).await;
+        }
+    }
+}
+
+/// Queries whose scans drop labels answer like the same rows in the default storage format, and
+/// fail where that fails: the dropped labels still tell series apart.
+async fn assert_wide_label_queries_match_reference(instance: &Arc<Instance>) {
+    setup_wide_label_database(instance, "wide_narthex", true).await;
+    setup_wide_label_database(instance, "wide_ref", false).await;
+    for query in [
+        "wide_a",
+        "wide_a > 20",
+        "wide_a and on(pod) wide_info",
+        "wide_a unless on(pod) wide_info{pod=~\"p[0-3]\"}",
+        "wide_b or on(pod) wide_a",
+        "wide_a * on(pod) group_left(label_02) wide_info{pod!=\"p7\"}",
+        "sum by (job) (wide_a * on(pod) group_left() wide_info{pod!=\"p7\"})",
+        "sum by (label_02) (wide_a * on(pod) group_left(label_02) wide_info{pod!=\"p7\"})",
+        "sum by (job) (rate(wide_a[2m]) and on(pod) wide_info)",
+        "sum by (job) (wide_info{pod!=\"p7\"} * on(pod) group_right() rate(wide_a[2m]))",
+        "wide_b / on(pod) wide_info{pod!=\"p7\"}",
+        "count(wide_b / on(pod) wide_info{pod!=\"p7\"})",
+        "count(wide_a)",
+        "quantile(0.5, wide_a)",
+        "quantile by (job) (0.5, rate(wide_a[2m]))",
+        "stddev by (job) (wide_a)",
+        "count_values by (job) (\"v\", wide_info)",
+        "topk(3, wide_a)",
+        "scalar(wide_b{pod=\"p1\"}) + sum(wide_a)",
+        "absent(wide_a{pod=\"none\"})",
+        "sum by (x) (label_replace(wide_a, \"x\", \"$1\", \"label_01\", \"(.*)\"))",
+        "quantile by (job) (0.5, {__name__=~\"wide_a|wide_b\"})",
+        "sum by (job) ({__name__=~\"wide_a|wide_b\"})",
+        "count by (__name__) ({__name__=~\"wide_a|wide_b\"} and on(pod) wide_info)",
+    ] {
+        let (expected, _) = time_split_rows(instance, "wide_ref", false, query).await;
+        assert!(
+            !expected.is_empty(),
+            "{query}: the reference answered nothing"
+        );
+        let (rows, ran_natively) = time_split_rows(instance, "wide_narthex", true, query).await;
+        assert!(ran_natively, "{query}: the native route must run");
+        assert_eq!(rows.len(), expected.len(), "{query}: {rows:?}");
+        for (actual, expected) in rows.iter().zip(&expected) {
+            assert_eq!((actual.0, &actual.1), (expected.0, &expected.1), "{query}");
+            assert!(
+                (actual.2 - expected.2).abs() <= 1e-9 * actual.2.abs().max(expected.2.abs()),
+                "{query}: {actual:?} != {expected:?}"
+            );
+        }
+    }
+    // Two series of one match group differ only in a label that the scan does not read.
+    for query in [
+        "wide_a * on(pod) group_left() wide_info",
+        "sum(wide_a * on(pod) group_left() wide_info)",
+        "count(wide_a / on(pod) wide_b)",
+    ] {
+        let mut ctx = QueryContext::with_db_name(Some("wide_narthex"));
+        ctx.set_extension(NATIVE_PROMQL_EXTENSION_KEY, "true".to_string());
+        let query = PromQuery {
+            query: query.to_string(),
+            start: "60".to_string(),
+            end: "600".to_string(),
+            step: "60s".to_string(),
+            ..PromQuery::default()
+        };
+        let error = match instance
+            .do_promql_query(&query, Arc::new(ctx))
+            .await
+            .remove(0)
+        {
+            Ok(output) => match output.data {
+                OutputData::Stream(stream) => common_recordbatch::util::collect(stream)
+                    .await
+                    .unwrap_err()
+                    .output_msg(),
+                _ => panic!("{}: expected an error", query.query),
+            },
+            Err(error) => error.output_msg(),
+        };
+        assert!(
+            error.contains("match") && !error.contains("__tsid"),
+            "{}: {error}",
+            query.query
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_over_wide_labels_matches_reference() {
+    common_telemetry::init_default_ut_logging();
+    let standalone = GreptimeDbStandaloneBuilder::new("native_promql_wide_labels")
+        .with_query_options(QueryOptions {
+            experimental_native_promql: true,
+            ..Default::default()
+        })
+        .build()
+        .await;
+    assert_wide_label_queries_match_reference(standalone.fe_instance()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn distributed_native_promql_over_wide_labels_matches_reference() {
+    common_telemetry::init_default_ut_logging();
+    let cluster = GreptimeDbClusterBuilder::new("distributed_native_promql_wide_labels")
+        .await
+        .with_datanodes(2)
+        .with_query_options(QueryOptions {
+            experimental_native_promql: true,
+            ..Default::default()
+        })
+        .build(false)
+        .await;
+    assert_wide_label_queries_match_reference(cluster.fe_instance()).await;
+}
+
 /// Creates `http_errors_total` and `http_requests_total` on one narthex physical metric table
 /// partitioned by `instance`, so every series stays whole in one of the two regions while each
 /// job keeps one series per region. A series' value is its per-second slope times the timestamp,

@@ -81,6 +81,7 @@ use store_api::region_engine::{
     RegionScannerRef, ScanSplit, ScanSplitKind, SendableRawSeriesStream, TableScanProgress,
     TimeRangeRows,
 };
+use store_api::storage::consts::ReservedColumnId;
 use store_api::storage::{ColumnId, ScanRequest, TimeSeriesDistribution};
 
 use crate::table::metrics::StreamMetrics;
@@ -873,6 +874,8 @@ impl RegionScanExec {
         let (metadata, expected_field_ids, fields, tags) = {
             let scanner = self.scanner.read().unwrap();
             let metadata = scanner.metadata();
+            let identified_by_tsid =
+                scanner.raw_series_identity_encoding() == SeriesIdentityEncoding::MetricId;
             let primary_key_ids = metadata
                 .primary_key_columns()
                 .map(|column| column.column_id)
@@ -881,6 +884,17 @@ impl RegionScanExec {
             let mut column_ids = HashSet::new();
             let mut tags = Vec::with_capacity(logical_tags.len());
             for name in logical_tags {
+                // A planner that drops labels binds the TSID to keep the series apart.
+                if name == DATA_SCHEMA_TSID_COLUMN_NAME
+                    && identified_by_tsid
+                    && names.insert(name.as_str())
+                {
+                    tags.push(BoundTag {
+                        column_id: ReservedColumnId::tsid(),
+                        name: Arc::from(name.as_str()),
+                    });
+                    continue;
+                }
                 if !names.insert(name.as_str())
                     || name == "__name__"
                     || store_api::metric_engine_consts::is_metric_engine_internal_column(name)
