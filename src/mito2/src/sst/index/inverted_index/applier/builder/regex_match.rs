@@ -50,7 +50,8 @@ impl InvertedIndexApplierBuilder<'_> {
         }
     }
 
-    /// Collects `starts_with(column, prefix)` as a regex.
+    /// Collects `starts_with(column, prefix)` as a regex. An empty prefix
+    /// matches every key, so it is left out.
     pub(crate) fn collect_starts_with(&mut self, args: &[DfExpr]) -> Result<()> {
         let [column, prefix] = args else {
             return Ok(());
@@ -58,6 +59,7 @@ impl InvertedIndexApplierBuilder<'_> {
         let Some(prefix) = Self::nonnull_lit(prefix)
             .and_then(|value| value.try_as_str())
             .flatten()
+            .filter(|prefix| !prefix.is_empty())
         else {
             return Ok(());
         };
@@ -240,9 +242,11 @@ mod tests {
                 .collect_like(&like(tag_column(), pattern, false, false))
                 .unwrap();
         }
-        builder
-            .collect_starts_with(&[tag_column(), string_lit("host-1*")])
-            .unwrap();
+        for prefix in ["host-1*", ""] {
+            builder
+                .collect_starts_with(&[tag_column(), string_lit(prefix)])
+                .unwrap();
+        }
         // Left out: negated, case-insensitive, with a backslash, without a
         // literal prefix, and on a column without the index.
         for like in [
