@@ -125,6 +125,25 @@ ON p.p_key = b.b_key AND p.p_val + b.b_val > 105
 WHERE p.p_id < 200
 ORDER BY p.p_val, p.p_id, b.b_val, b.b_id;
 
+-- No probe predicate: only the completed build reveals that every matching
+-- p_id is below 100. Expect one remote join, not three, and five matching rows.
+-- SQLNESS PROTOCOL MYSQL
+-- SQLNESS REPLACE (-+) -
+-- SQLNESS REPLACE (\s\s+) _
+-- SQLNESS REPLACE (RoundRobinBatch.*) REDACTED
+-- SQLNESS REPLACE (Hash\(.*) REDACTED
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE (SeqScan:.*) SeqScan
+-- SQLNESS REPLACE (UnorderedScan:.*) UnorderedScan
+-- SQLNESS REPLACE (metrics=.*) REDACTED
+EXPLAIN ANALYZE SELECT p.p_id, b.b_id
+FROM dist_join_probe p JOIN dist_join_build b ON p.p_id = b.b_val;
+
+-- SQLNESS PROTOCOL MYSQL
+SELECT p.p_id, b.b_id
+FROM dist_join_probe p JOIN dist_join_build b ON p.p_id = b.b_val
+ORDER BY p.p_id, b.b_id;
+
 -- The two sides share the column name `ts`, and the sort below pushes a dynamic filter on
 -- `b.ts` down. The broadcast stage publishes no remote dynamic filter, so no bound of `b.ts`
 -- can be resolved to the `ts` of the probe side and drop the rows that join here.
