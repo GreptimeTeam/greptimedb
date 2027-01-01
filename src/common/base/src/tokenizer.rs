@@ -31,7 +31,8 @@ use std::sync::{Arc, LazyLock, RwLock};
 pub trait Tokenizer: Send + Sync {
     /// Returns the terms of `text` in text order. Must return none for an
     /// empty `text`: the index stores NULL as an empty string, and NULL
-    /// matches no phrase.
+    /// matches no phrase. A term longer than the index's term limit, 1024
+    /// bytes, can't be indexed, so a file with one has no index of the column.
     fn tokens<'a>(&self, text: &'a str) -> Vec<Cow<'a, str>>;
 }
 

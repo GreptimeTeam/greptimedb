@@ -885,3 +885,10 @@ async fn token_phrase_over_walk_budget_returns_rows_with_every_token() {
         PhraseRows::Superset(RoaringBitmap::from_iter([0, 1]))
     );
 }
+
+#[test]
+fn tokenizer_rejects_tokens_too_long_to_index() {
+    let mut writer = NativeIndexWriter::with_tokenizer(Arc::new(Whitespace), MAX_TERM_BUDGET);
+    writer.push(&"x".repeat(MAX_TERM_BYTES)).unwrap();
+    assert!(writer.push(&"x".repeat(MAX_TERM_BYTES + 1)).is_err());
+}
