@@ -273,7 +273,7 @@ struct SequenceLowerer {
 }
 
 impl SequenceLowerer {
-    /// Returns the scan that replaces the [`ScanSequenceBinding`] `plan`, and
+    /// Returns the input that replaces the [`ScanSequenceBinding`] `plan`, and
     /// leaves any other node unchanged.
     fn lower(&mut self, plan: LogicalPlan) -> DfResult<Transformed<LogicalPlan>> {
         let LogicalPlan::Extension(extension) = plan else {
@@ -289,14 +289,25 @@ impl SequenceLowerer {
         };
 
         let scan_id = binding.scan_id();
-        let Some(mut scan) = binding.table_scan().cloned() else {
-            return plan_err!(
-                "cannot lower {} of scan_id {}: it does not wrap a TableScan",
-                ScanSequenceBinding::name(),
-                scan_id
-            );
+        // Inexact pushdown can leave a residual filter and a projection below
+        // the binding. Keep both intact and replace only the scan's source.
+        let mut input = binding.input().clone();
+        let mut child = &mut input;
+        let scan = loop {
+            match child {
+                LogicalPlan::TableScan(scan) => break scan,
+                LogicalPlan::Filter(filter) => child = Arc::make_mut(&mut filter.input),
+                LogicalPlan::Projection(projection) => child = Arc::make_mut(&mut projection.input),
+                _ => {
+                    return plan_err!(
+                        "cannot lower {} of scan_id {}: expected a TableScan below optional filters and projections",
+                        ScanSequenceBinding::name(),
+                        scan_id
+                    );
+                }
+            }
         };
-        let Some(provider) = region_provider(&scan) else {
+        let Some(provider) = region_provider(scan) else {
             return plan_err!(
                 "cannot lower {} of scan_id {} on table {}: the scan does not read a {}",
                 ScanSequenceBinding::name(),
@@ -352,7 +363,7 @@ impl SequenceLowerer {
         adapter.with_scan_id(scan_id);
         scan.source = Arc::new(DefaultTableSource::new(Arc::new(adapter)));
 
-        Ok(Transformed::yes(LogicalPlan::TableScan(scan)))
+        Ok(Transformed::yes(input))
     }
 }
 
@@ -1002,6 +1013,43 @@ mod tests {
             assert_eq!(before.input(), after.input());
         }
         assert_eq!(3, count_table_scans(&bound));
+    }
+
+    #[test]
+    fn test_lower_preserves_residual_filter_and_projection() {
+        let provider = Arc::new(mock_table_provider(1.into()));
+        let scan = scan_plan(provider.clone(), "devices");
+        let binding =
+            ScanSequenceBinding::new(3, RegionSeqs::from([(1, 2)]), into_scan(scan.clone()))
+                .with_upper_seqs(RegionSeqs::from([(1, 5)]));
+        let input = LogicalPlanBuilder::from(scan)
+            .filter(col("v0").is_not_null())
+            .unwrap()
+            .project(vec![col("k0")])
+            .unwrap()
+            .build()
+            .unwrap();
+        let rewritten = binding
+            .with_exprs_and_inputs(vec![], vec![input.clone()])
+            .unwrap();
+        let lowered =
+            lower_sequence_bindings(rewritten.into_logical_plan(), RegionSeqs::from([(1, 7)]))
+                .unwrap();
+        assert_eq!(input, lowered);
+        let scans = collect_scans(&lowered);
+        let request = provider_of(&scans[0]).scan_request();
+        assert_eq!(Some(3), request.scan_id);
+        assert_eq!(Some(2), request.memtable_min_sequence);
+        assert_eq!(Some(5), request.memtable_max_sequence);
+        assert!(request.exact_sequence_range);
+        assert_eq!(None, provider.scan_request().scan_id);
+
+        let union = union_of_two_scans(provider, "devices");
+        let ambiguous = binding.with_exprs_and_inputs(vec![], vec![union]).unwrap();
+        assert!(
+            lower_sequence_bindings(ambiguous.into_logical_plan(), RegionSeqs::from([(1, 7)]))
+                .is_err()
+        );
     }
 
     #[test]
