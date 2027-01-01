@@ -229,7 +229,7 @@ FROM samples WHERE j.score = 99;
 
 The scan needs `score` and `spans`. The `score` read is identical to that of a full binary document because the projection preserves complete top-level members. Mito can therefore bind `j.score` to its physical leaf and filter rows before reconstructing `spans`. Both the materialized and remainder binding paths check membership by the **first literal key**, not a dotted prefix. The usual per-file schema, type and layout checks and residual SQL filter still apply.
 
-Median milliseconds after flush (same debug benchmark setup, seven rounds, all builds based on `c1d27758e8`). The columns compare the five-PR stack, that stack plus `876f1dad73`, and the same code with projected-member binding enabled. The counts are from `EXPLAIN ANALYZE VERBOSE` on the last build.
+Median milliseconds after flush (same debug benchmark setup, seven rounds, all builds based on `c1d27758e8`). The columns compare the five-PR stack integrated with `main` (`c75430bba0`), the same stack with member projection (`5abdfb4f1a`), and the same code with projected-member binding enabled (`f68b39e93a`). The counts are from `EXPLAIN ANALYZE VERBOSE` on the last build.
 
 | Rows / spans, counted result | Stack | Member projection | Projection + binding | Rows prefiltered |
 | --- | ---: | ---: | ---: | ---: |
