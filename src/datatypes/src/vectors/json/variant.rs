@@ -16,7 +16,9 @@ use std::sync::Arc;
 
 use arrow_array::ArrayRef;
 use arrow_schema::{ArrowError, DataType, Field};
-use parquet_variant::{ObjectFieldBuilder, Variant, VariantBuilderExt, VariantDecimal16};
+use parquet_variant::{
+    ObjectFieldBuilder, Variant, VariantBuilderExt, VariantDecimal16, VariantList, VariantObject,
+};
 #[cfg(test)]
 use parquet_variant_compute::VariantArrayBuilder;
 use parquet_variant_compute::{VariantArray, VariantType};
@@ -25,7 +27,7 @@ use snafu::ResultExt;
 
 use crate::error::{ArrowComputeSnafu, Result};
 use crate::json::value::{JsonNumber, JsonVariant, JsonVariantRef, decode_json_variant};
-use crate::types::json_type::{JsonArrayProbe, JsonProjection};
+use crate::types::json_type::{JsonArrayProjection, JsonProjection};
 
 /// Returns the canonical Arrow field for an unshredded Parquet Variant array.
 pub fn variant_field(name: impl Into<String>, nullable: bool) -> Field {
@@ -221,11 +223,10 @@ pub fn variant_to_json_values(array: &ArrayRef) -> Result<Vec<Option<serde_json:
     project_variant_values(array, None)
 }
 
-/// A lax existence test needs at most one witness. Stop at the first hit and
-/// convert only that element. On any shape requiring SQL/JSON unwrapping or
-/// numeric coercion, let the evaluator inspect the original array instead.
-fn probe_array(value: &Variant<'_, '_>, probe: &JsonArrayProbe) -> Option<serde_json::Value> {
-    let list = value.as_list()?;
+fn bounded_list<'a, 'm, 'v>(value: &'a Variant<'m, 'v>) -> Option<&'a VariantList<'m, 'v>> {
+    let Variant::List(list) = value else {
+        return None;
+    };
     // The evaluator charges for both encoded bytes and visited elements.
     // Bound expansion even if every byte references the longest dictionary
     // key. Large inputs must retain the ordinary evaluation-limit behavior.
@@ -238,31 +239,77 @@ fn probe_array(value: &Variant<'_, '_>, probe: &JsonArrayProbe) -> Option<serde_
     {
         return None;
     }
+    Some(list)
+}
+
+// Field positions are local to each object, not to the dictionary. Reuse
+// the first position only while the name still matches there.
+fn array_field<'m, 'v>(
+    object: &VariantObject<'m, 'v>,
+    name: &str,
+    slot: &mut Option<usize>,
+) -> Option<Variant<'m, 'v>> {
+    match *slot {
+        Some(i) if object.field_name(i) == Some(name) => object.field(i),
+        Some(_) => object.get(name),
+        None => {
+            let i = (0..object.len()).find(|&i| object.field_name(i) == Some(name))?;
+            *slot = Some(i);
+            object.field(i)
+        }
+    }
+}
+
+/// Borrow strings from the Variant batch, optionally retaining the enclosing
+/// objects for a shape-preserving projection. Publish only complete rows:
+/// on failure the next row overwrites every retained slot.
+pub(super) fn project_array_strings<'v>(
+    child: &Variant<'_, 'v>,
+    field: &str,
+    items: &mut Vec<jsonb::Value<'v>>,
+    keep_objects: bool,
+) -> Option<()> {
+    let list = bounded_list(child)?;
+    items.truncate(if keep_objects { list.len() } else { 0 });
+    let mut slot = None;
+    for (i, item) in list.iter().enumerate() {
+        let Variant::Object(object) = item else {
+            return None;
+        };
+        let string = match array_field(&object, field, &mut slot)? {
+            Variant::String(s) => s,
+            Variant::ShortString(s) => s.as_str(),
+            _ => return None,
+        };
+        let value = jsonb::Value::String(string.into());
+        if !keep_objects {
+            items.push(value);
+        } else if let Some(jsonb::Value::Object(object)) = items.get_mut(i) {
+            *object.values_mut().next()? = value;
+        } else {
+            items.push(jsonb::Value::Object([(field.to_owned(), value)].into()));
+        }
+    }
+    Some(())
+}
+
+/// A lax existence test needs at most one witness. Stop at the first hit and
+/// convert only that element. On any shape requiring SQL/JSON unwrapping or
+/// numeric coercion, let the evaluator inspect the original array instead.
+fn probe_array(value: &Variant<'_, '_>, name: &str, expected: i64) -> Option<serde_json::Value> {
+    let list = bounded_list(value)?;
     // Use the same shallow traversal as VariantToJson on the JSON2 remainder.
     // iter_try() would recursively validate every sibling of the probed field.
     let mut slot = None;
-    let name = probe.field.as_str();
     for item in list.iter() {
-        let object = item.as_object()?;
-        // Field positions are local to each object, not to the dictionary.
-        // Reuse the first position only while the name still matches there.
-        let field = match slot {
-            Some(i) if object.field_name(i) == Some(name) => object.field(i)?,
-            Some(_) => object.get(name)?,
-            None => {
-                let i = (0..object.len()).find(|&i| object.field_name(i) == Some(name))?;
-                slot = Some(i);
-                object.field(i)?
-            }
-        };
-        let number = match field {
+        let number = match array_field(item.as_object()?, name, &mut slot)? {
             Variant::Int8(n) => i64::from(n),
             Variant::Int16(n) => i64::from(n),
             Variant::Int32(n) => i64::from(n),
             Variant::Int64(n) => n,
             _ => return None,
         };
-        if number == probe.value {
+        if number == expected {
             return Some(serde_json::Value::Array(vec![item.to_json_value().ok()?]));
         }
     }
@@ -288,10 +335,12 @@ pub(super) fn project_variant_values(
                     let mut object = serde_json::Map::new();
                     for key in &projection.members {
                         if let Some(child) = value.get_object_field(key) {
-                            let projected = projection
-                                .probe
-                                .as_ref()
-                                .and_then(|probe| probe_array(&child, probe));
+                            let projected = match projection.array.as_deref() {
+                                Some(JsonArrayProjection::Probe { field, value }) => {
+                                    probe_array(&child, field, *value)
+                                }
+                                _ => None,
+                            };
                             let json = match projected {
                                 Some(json) => json,
                                 None => child.to_json_value().context(ArrowComputeSnafu)?,
@@ -340,7 +389,7 @@ mod tests {
         let array = json_values_to_variant(&values)?;
         let mut projection = JsonProjection::complete(["a".into()].into());
         assert_eq!(project_variant_values(&array, Some(&projection))?, values);
-        projection.probe = Some(Box::new(JsonArrayProbe {
+        projection.array = Some(Box::new(JsonArrayProjection::Probe {
             field: "n".into(),
             value: 7,
         }));
@@ -361,10 +410,6 @@ mod tests {
 
     #[test]
     fn test_array_probe_checks_each_object_layout() -> Result<()> {
-        let probe = JsonArrayProbe {
-            field: "n".into(),
-            value: 7,
-        };
         let values = [
             // The cached position contains a decoy, then is out of bounds.
             json!([{"a":0,"n":0}, {"n":1,"z":7}, {"n":7}]),
@@ -375,7 +420,7 @@ mod tests {
         ];
         let input = json_values_to_variant(&values.map(Some))?;
         let array = VariantArray::try_new(input.as_ref()).context(ArrowComputeSnafu)?;
-        let result = |i| probe_array(&array.value(i), &probe);
+        let result = |i| probe_array(&array.value(i), "n", 7);
         assert_eq!(result(0), Some(json!([{"n":7}])));
         assert_eq!(result(1), Some(json!([])));
         for i in 2..5 {

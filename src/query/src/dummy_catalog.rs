@@ -413,6 +413,23 @@ impl DummyTableProvider {
         })
     }
 
+    pub(crate) fn json_type_hint(&self, name: &str) -> DfResult<Option<JsonNativeType>> {
+        Ok(self.lock_request()?.json_type_hint.get(name).cloned())
+    }
+
+    pub(crate) fn for_json_array_result(
+        &self,
+        name: String,
+        hint: JsonNativeType,
+    ) -> DfResult<Option<Self>> {
+        if self.engine.name() != MITO_ENGINE {
+            return Ok(None);
+        }
+        let provider = self.clone_for_scan()?;
+        provider.lock_request()?.json_type_hint.insert(name, hint);
+        Ok(Some(provider))
+    }
+
     pub(crate) fn for_json_keys(
         &self,
         name: String,

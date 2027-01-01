@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use arrow::buffer::NullBuffer;
 use arrow::compute::{CastOptions, can_cast_types, cast};
-use arrow_array::builder::{ListBuilder, StringViewBuilder};
+use arrow_array::builder::{BinaryViewBuilder, ListBuilder, StringViewBuilder};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
     Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type,
@@ -47,10 +47,10 @@ use crate::extension::json::{
 };
 use crate::json::value::decode_json_variant;
 use crate::json::{JsonSettings, TypeHintMismatchPolicy, coerce_json_value_to_type};
-use crate::types::json_type::{JsonProjection, JsonStringEncoding};
+use crate::types::json_type::{JsonArrayProjection, JsonProjection, JsonStringEncoding};
 use crate::vectors::MutableVector;
 use crate::vectors::json::builder::{JsonVectorBuilder, json2_physical_data_type_with_strings};
-use crate::vectors::json::variant::variant_to_json_values;
+use crate::vectors::json::variant::{project_array_strings, variant_to_json_values};
 
 pub struct JsonArray<'a> {
     inner: &'a ArrayRef,
@@ -110,6 +110,17 @@ impl JsonArray<'_> {
         if json2_remainder_field(field)?.is_none() {
             return self.project_to(&DataType::Binary);
         }
+        // An explicitly stored branch can require merging with the remainder.
+        // Only bypass reconstruction when the remainder owns the whole array.
+        if let Some(JsonArrayProjection::Field(name)) = members.array.as_deref()
+            && members.members.len() == 1
+            && let Some(key) = members.members.first()
+            && let Some(root) = self.inner.as_struct_opt()
+            && root.column_by_name(key).is_none()
+            && let Some(column) = root.column_by_name(JSON2_REMAINDER_FIELD_NAME)
+        {
+            return project_array_field(root, column, key, name);
+        }
         // Encode the reconstructed objects directly into the binary batch,
         // reusing the encoding buffer across rows.
         let view = JsonArray {
@@ -128,6 +139,99 @@ impl JsonArray<'_> {
             }
         }
         Ok(Arc::new(builder.finish()))
+    }
+
+    /// Materialize the final JSONB array or list of JSONB items when the whole
+    /// member lives in Variant. Otherwise supply the normal input document to
+    /// the residual expression. Never evaluate a potentially failing path here.
+    pub fn project_json2_array_result(
+        &self,
+        field: &Field,
+        key: &str,
+        name: &str,
+        rows: bool,
+    ) -> Result<ArrayRef> {
+        let ty = crate::types::json_type::json_array_result_type(rows).as_arrow_type();
+        let DataType::Struct(fields) = ty else {
+            unreachable!()
+        };
+        let len = self.inner.len();
+        let root = self.inner.as_struct_opt();
+        let remainder = root
+            .filter(|r| r.column_by_name(key).is_none())
+            .and_then(|r| r.column_by_name(JSON2_REMAINDER_FIELD_NAME));
+        let (Some(column), Some(_)) = (remainder, json2_remainder_field(field)?) else {
+            let document = self
+                .project_json2_members(field, &JsonProjection::complete([key.to_owned()].into()))?;
+            let result = new_null_array(fields[0].data_type(), len);
+            let document = cast(&document, &DataType::BinaryView).context(ArrowComputeSnafu)?;
+            return Ok(Arc::new(StructArray::new(
+                fields,
+                vec![result, document],
+                self.inner.nulls().cloned(),
+            )));
+        };
+        let remainder = VariantArray::try_new(column.as_ref()).context(ArrowComputeSnafu)?;
+        let mut documents = BinaryViewBuilder::with_capacity(len);
+        let mut arrays = BinaryViewBuilder::with_capacity(len);
+        let mut lists = ListBuilder::with_capacity(BinaryViewBuilder::new(), len);
+        let mut strings = jsonb::Value::Array(Vec::new());
+        let mut buf = Vec::new();
+        for i in 0..len {
+            let child = if self.inner.is_null(i) {
+                None
+            } else {
+                remainder_object(&remainder, i)?.and_then(|object| object.get(key))
+            };
+            if let Some(child) = &child
+                && let jsonb::Value::Array(items) = &mut strings
+                && project_array_strings(child, name, items, false).is_some()
+            {
+                if rows {
+                    for item in items {
+                        buf.clear();
+                        item.write_to_vec(&mut buf);
+                        lists.values().append_value(&buf);
+                    }
+                    lists.append(true);
+                } else {
+                    buf.clear();
+                    strings.write_to_vec(&mut buf);
+                    arrays.append_value(&buf);
+                }
+                documents.append_null();
+            } else {
+                if rows {
+                    lists.append(false);
+                } else {
+                    arrays.append_null();
+                }
+                if self.inner.is_null(i) {
+                    documents.append_null();
+                    continue;
+                }
+                let mut object = std::collections::BTreeMap::new();
+                if let Some(child) = child {
+                    object.insert(
+                        key.to_owned(),
+                        child.to_json_value().context(ArrowComputeSnafu)?.into(),
+                    );
+                }
+                buf.clear();
+                jsonb::Value::Object(object).write_to_vec(&mut buf);
+                documents.append_value(&buf);
+            }
+        }
+        let result: ArrayRef = if rows {
+            Arc::new(lists.finish())
+        } else {
+            Arc::new(arrays.finish())
+        };
+        Ok(Arc::new(StructArray::new(
+            fields,
+            vec![result, Arc::new(documents.finish())],
+            self.inner.nulls().cloned(),
+        )))
     }
 
     /// Try to get the value (as a [Value]) at the index `i`.
@@ -726,6 +830,45 @@ fn append_json_string(builder: &mut StringViewBuilder, value: &Value) {
         Value::String(s) => builder.append_value(s),
         v => builder.append_value(v.to_string()),
     }
+}
+
+/// Preserve the object/array shape for the ordinary SQL/JSON evaluator.
+/// Only strings take the borrowed path; other values use normal conversion.
+fn project_array_field(
+    root: &StructArray,
+    column: &ArrayRef,
+    key: &str,
+    name: &str,
+) -> Result<ArrayRef> {
+    let remainder = VariantArray::try_new(column.as_ref()).context(ArrowComputeSnafu)?;
+    let mut builder = arrow_array::builder::BinaryBuilder::with_capacity(root.len(), 0);
+    let mut buf = Vec::new();
+    let mut projected =
+        jsonb::Value::Object([(key.to_owned(), jsonb::Value::Array(Vec::new()))].into());
+    for i in 0..root.len() {
+        if root.is_null(i) {
+            builder.append_null();
+            continue;
+        }
+        buf.clear();
+        let child = remainder_object(&remainder, i)?.and_then(|object| object.get(key));
+        if let Some(child) = child {
+            if let jsonb::Value::Object(object) = &mut projected
+                && let Some(jsonb::Value::Array(items)) = object.get_mut(key)
+                && project_array_strings(&child, name, items, true).is_some()
+            {
+                projected.write_to_vec(&mut buf);
+            } else {
+                let original = child.to_json_value().context(ArrowComputeSnafu)?;
+                jsonb::Value::Object([(key.to_owned(), original.into())].into())
+                    .write_to_vec(&mut buf);
+            }
+        } else {
+            jsonb::Value::Object(Default::default()).write_to_vec(&mut buf);
+        }
+        builder.append_value(&buf);
+    }
+    Ok(Arc::new(builder.finish()))
 }
 
 fn remainder_object(remainder: &VariantArray, i: usize) -> Result<Option<VariantObject<'_, '_>>> {
@@ -1613,6 +1756,90 @@ mod test {
             "path {segments:?}, target {target:?} mismatch"
         );
         Ok(extracted)
+    }
+
+    #[test]
+    fn test_project_array_field_reuses_only_complete_rows() -> Result<()> {
+        let settings = JsonSettings::try_new(vec![], Some(0))?;
+        let values = vec![
+            Some(json!({"a":[{"n":"one","z":0},{"b":"decoy","n":"two"},{"n":"one"}]})),
+            // Abort after writing the first slot, then reuse it in a shorter row.
+            Some(json!({"a":[{"n":"discard","z":7},{"m":"decoy"}]})),
+            Some(json!({"a":[{"n":"new","z":1}]})),
+            None,
+            Some(json!({})),
+            Some(json!({"a":null})),
+            Some(json!({"a":[]})),
+            Some(json!({"a":[{"n":[1,2],"z":0}]})),
+            Some(json!({"a":[{"n":null,"z":0}]})),
+            Some(json!({"a":[{"n":"x".repeat(100),"other":"ignored"},{"n":""}]})),
+        ];
+        let array = build_json2_v2(&settings, &values)?;
+        let field = json2_v2_field(&settings, array.data_type().clone());
+        let mut projection = JsonProjection::complete(["a".into()].into());
+        projection.array = Some(Box::new(JsonArrayProjection::Field("n".into())));
+        let output = JsonArray::from(&array).project_json2_members(&field, &projection)?;
+        let mut expected = values;
+        expected[0] = Some(json!({"a":[{"n":"one"},{"n":"two"},{"n":"one"}]}));
+        expected[2] = Some(json!({"a":[{"n":"new"}]}));
+        expected[9] = Some(json!({"a":[{"n":"x".repeat(100)},{"n":""}]}));
+        for (i, value) in expected.into_iter().enumerate() {
+            assert_eq!(output.is_null(i), value.is_none());
+            assert_eq!(
+                JsonArray::from(&output).try_get_value(i)?,
+                value.unwrap_or(Value::Null)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_array_result_commits_whole_rows_only() -> Result<()> {
+        let settings = JsonSettings::try_new(vec![], Some(0))?;
+        let values = vec![
+            Some(json!({"a":[{"n":"one"},{"n":"two"},{"n":"one"}]})),
+            Some(json!({"a":[{"n":"discard"},{"n":null}]})),
+            Some(json!({"a":[{"n":"new"}]})),
+            Some(json!({"a":[]})),
+            Some(json!({})),
+            None,
+            Some(json!({"a":vec![json!({"n":"x"}); 16_385]})),
+        ];
+        let array = build_json2_v2(&settings, &values)?;
+        let field = json2_v2_field(&settings, array.data_type().clone());
+        for rows in [false, true] {
+            let output =
+                JsonArray::from(&array).project_json2_array_result(&field, "a", "n", rows)?;
+            let result = output.as_struct().column(0);
+            let document = output.as_struct().column(1);
+            for (i, value) in values.iter().enumerate() {
+                assert_eq!(output.is_null(i), value.is_none());
+                assert_eq!(result.is_valid(i), matches!(i, 0 | 2 | 3));
+                assert_eq!(document.is_valid(i), matches!(i, 1 | 4 | 6));
+                if document.is_valid(i) {
+                    assert_eq!(
+                        &JsonArray::from(document).try_get_value(i)?,
+                        value.as_ref().unwrap()
+                    );
+                }
+            }
+            if rows {
+                let list = result.as_list::<i32>();
+                assert_eq!(list.value_offsets(), &[0, 3, 3, 4, 4, 4, 4, 4]);
+                for (i, expected) in ["one", "two", "one", "new"].iter().enumerate() {
+                    assert_eq!(
+                        JsonArray::from(list.values()).try_get_value(i)?,
+                        json!(expected)
+                    );
+                }
+            } else {
+                let result = JsonArray::from(result);
+                assert_eq!(result.try_get_value(0)?, json!(["one", "two", "one"]));
+                assert_eq!(result.try_get_value(2)?, json!(["new"]));
+                assert_eq!(result.try_get_value(3)?, json!([]));
+            }
+        }
+        Ok(())
     }
 
     #[test]

@@ -729,7 +729,7 @@ fn reads_as_variant(target: &JsonNativeType, path: &[String]) -> bool {
     match target {
         JsonNativeType::Variant => true,
         JsonNativeType::ProjectedVariant(projection) => {
-            projection.probe.is_none()
+            projection.array.is_none()
                 && path
                     .first()
                     .is_some_and(|key| projection.members.contains(key))

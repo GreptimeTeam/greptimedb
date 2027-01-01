@@ -17,7 +17,7 @@ use std::collections::BTreeSet;
 use arrow::compute::kernels::cast_utils;
 use arrow::datatypes::Decimal128Type;
 use datafusion_common::{Result, exec_datafusion_err, exec_err};
-use datatypes::types::json_type::{JsonArrayProbe, JsonProjection};
+use datatypes::types::json_type::{JsonArrayProjection, JsonProjection};
 use regex::RegexBuilder;
 
 use crate::scalars::json::json_path_query::item::{self, Method, Operator};
@@ -25,6 +25,7 @@ use crate::scalars::json::json_path_query::temporal::{Template, TemporalMethod};
 use crate::scalars::json::json_path_query::{
     Accessor, Comparison, Expression, Index, Levels, Predicate, QueryPath, Source, Subscript,
 };
+use crate::scalars::json::{JSON_PATH_QUERY, JSON_PATH_QUERY_TZ};
 
 // Limit recursive syntax, not the number of steps in a path or terms in a Boolean chain.
 const MAX_NESTING: usize = 16;
@@ -45,31 +46,38 @@ impl QueryPath {
         Parser::new(path).parse()
     }
 
-    pub(super) fn projected_members(path: &str, exists: bool) -> Option<JsonProjection> {
+    pub(super) fn projected_members(path: &str, function: &str) -> Option<JsonProjection> {
         let mut parser = Parser::new(path);
         parser.root_members = Some(BTreeSet::new());
         let parsed = parser.parse().ok()?;
         let members = parser.root_members.filter(|keys| !keys.is_empty())?;
         let mut projection = JsonProjection::complete(members);
-        if exists && !parsed.strict {
-            projection.probe = parsed.array_probe().map(Box::new);
+        if !parsed.strict {
+            projection.array = parsed.array_projection(function).map(Box::new);
         }
         Some(projection)
     }
 
-    // Only a terminal filter in a lax existence check can discard every
-    // element except one witness. The exact shape excludes other root reads.
-    fn array_probe(&self) -> Option<JsonArrayProbe> {
+    // The exact three steps exclude other root reads and nested consumers.
+    fn array_projection(&self, function: &str) -> Option<JsonArrayProjection> {
         let Expression::Path(Source::Root, steps) = &self.expression else {
             return None;
         };
-        let [
-            Accessor::Member(Some(_)),
-            Accessor::Array(None),
-            Accessor::Filter(filter),
-        ] = steps.as_slice()
-        else {
+        let [Accessor::Member(Some(_)), Accessor::Array(None), last] = steps.as_slice() else {
             return None;
+        };
+        let filter = match (function, last) {
+            (
+                JSON_PATH_QUERY
+                | JSON_PATH_QUERY_TZ
+                | "json_path_query_array"
+                | "json_path_query_array_tz",
+                Accessor::Member(Some(field)),
+            ) => {
+                return Some(JsonArrayProjection::Field(field.clone()));
+            }
+            ("json_path_exists" | "json_path_exists_tz", Accessor::Filter(filter)) => filter,
+            _ => return None,
         };
         let Predicate::Compare(
             Expression::Path(Source::Current, fields),
@@ -82,7 +90,7 @@ impl QueryPath {
         let [Accessor::Member(Some(field))] = fields.as_slice() else {
             return None;
         };
-        Some(JsonArrayProbe {
+        Some(JsonArrayProjection::Probe {
             field: field.clone(),
             value: value.as_raw().as_i64().ok()??,
         })

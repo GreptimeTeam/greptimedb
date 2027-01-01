@@ -395,6 +395,68 @@ Another 315 checked pairs at seed 29 covered all compact cases at 8,192 rows and
 
 For correctness, we repeated the 54-query comparison on the original 1,024 mixed documents and on 1,024 more with varying key positions, decoy values and missing fields. Across mixed and flushed storage, all 200,648 rows matched both earlier GreptimeDB builds and PostgreSQL 18.7.
 
+### Projecting string fields for array collection and row expansion
+
+For `json_path_query_array(j, '$.spans[*].name')` and the SELECT-list `json_path_query` equivalent, the scan can retain only `name` in each object. For example, `{"spans":[{"name":"a","duration":2},{"duration":3,"name":"a"}]}` becomes `{"spans":[{"name":"a"},{"name":"a"}]}`. The evaluator still sees the original array shape, order and duplicates. It collects the items or passes them to the existing non-outer `UNNEST`. This differs from an existence probe, which can stop at one match.
+
+`EXPLAIN` shows `ArrayField` for a literal lax path with exactly a named root member, `[*]` and a named child. The `_tz` variants qualify too. The field name is part of the scan cache key. Different requests on the same column, including a probe and a field projection, require complete members or a full document. The reader does not bind SQL leaf filters against a partial array.
+
+When the array lives entirely in the Variant remainder, the reader borrows short and long strings and reuses one-field JSON objects within a batch. A missing field, non-string value, non-object element, non-array member or oversized list falls back to converting the entire original member for that row. Explicit Arrow branches still use ordinary reconstruction. Strict paths, dynamic paths, `json_path_query_first` and subsequent path steps do not request this projection.
+
+#### Array field release measurements
+
+Compare the release engine from `6971f6b7c4` with the field projection on the same hardware and transport as above. Run `uv run scripts/bench-json-path-postgres.py --rows 8192 --spans 128 --cases expand array first early select_path` and repeat with `--vary-spans` and with `--spans 8 --phase both` instead of 128 spans. The three warmups and 21 timed rounds at seed 11 produced 840 checked pairs across both builds. The table shows medians in ms. PostgreSQL 18.7 is unindexed and measured alongside the revised build. `expand` counts all returned items (1,048,576 for 128 spans); `array` counts non-null result arrays (8,192). Neither transfers the expanded payload to the client.
+
+| Spans and layout | Phase | Operation | Baseline | ArrayField | PostgreSQL |
+| --- | --- | --- | ---: | ---: | ---: |
+| 8 fixed | Before flush | Expand | 44.12 | 13.97 | 7.81 |
+| 8 fixed | Before flush | Collect | 44.11 | 13.91 | 5.98 |
+| 8 fixed | After flush | Expand | 43.61 | 14.08 | 7.71 |
+| 8 fixed | After flush | Collect | 43.14 | 14.01 | 5.89 |
+| 128 fixed | After flush | Expand | 617.15 | 140.89 | 61.05 |
+| 128 fixed | After flush | Collect | 616.44 | 148.86 | 39.94 |
+| 128 varied | After flush | Expand | 717.86 | 163.32 | 64.72 |
+| 128 varied | After flush | Collect | 706.97 | 169.41 | 46.15 |
+
+A second run on 128 fixed elements reversed the build order with `--seed 29` (210 more checked pairs). Expansion went from 609.42 to 143.96 ms versus 61.79 ms on PostgreSQL. Collection went from 611.00 to 148.97 ms versus 39.52 ms. The two runs agree on a 4.2–4.4× speedup for expansion and 4.1× for collection, still above the 100 ms target. The `first` and `select_path` controls moved in the opposite direction in the repeat, from 5.56 to 5.33 ms and 9.21 to 8.87 ms.
+
+On 128 fixed elements, `EXPLAIN ANALYZE VERBOSE` showed `ArrayField` on both extraction scans. The row projection still took 59 ms and the array aggregate 69 ms. In this first version the scan still encoded intermediate objects and the evaluator decoded them. The first-hit probe control changed from 13.71 to 13.42 ms, the `first` service control from 5.33 to 5.57 ms and `select_path` from 9.05 to 9.18 ms. On eight spans after flush, the latter two rose from 4.76 to 5.18 ms and 3.55 to 3.76 ms respectively.
+
+Separately, 32 queries over 1,024 randomized documents returned 90,512 rows with mixed storage and again after flush. Results matched the baseline and PostgreSQL 18.7, including JSON null versus SQL NULL, order within collected arrays, and duplicate counts in expanded rows.
+
+#### Returning array results directly from Variant
+
+`ArrayResult` removes the intermediate one-field objects for a region-local projection or aggregate directly above an unfiltered Mito scan. Only two-argument calls qualify. All uses of the column must agree on the literal lax path and on the result type. Multiple consumers asking for both collection and expansion keep `ArrayField`; a different field or a full-document use still requires a complete read. A sort between the projection and the scan can also prevent direct output.
+
+The scan returns an internal struct with `result` and `document` fields. For a bounded list of objects with string values, it borrows the strings, then writes a JSONB array (`BinaryView`) for collection or one JSONB string per child (`List<BinaryView>`) for expansion. A row commits only after the last element passes validation. An empty list is a successful non-null result. If any element fails, the scan instead supplies the original member in `document`. An explicit branch or legacy layout uses normal reconstruction. SQL NULL makes both fields null.
+
+The region planner selects `CASE WHEN result IS NOT NULL THEN result ELSE original_call(document, path) END` before the distributed boundary. This leaves fallback evaluation, including resource errors, in the original expression context. The struct does not cross `MergeScan`, and the existing `UNNEST` still controls row expansion and padding. The scan cache distinguishes collection from expansion, the selected field and ordinary member projections. No stored layout or wire format changes.
+
+#### Direct result release measurements
+
+Repeat the `ArrayField` workloads with fresh runs of the `6971f6b7c4` baseline and the direct result build. These are separate measurements from the intermediate checkpoint above. Each cell below is a median in ms over 21 rounds. PostgreSQL 18.7 ran unindexed alongside the direct result build. Exclude and rerun batches that overlap compilation.
+
+| Spans and layout | Phase | Seed | Operation | Baseline | ArrayResult | PostgreSQL |
+| --- | --- | ---: | --- | ---: | ---: | ---: |
+| 8 fixed | Before flush | 11 | Expand | 44.13 | 9.81 | 7.95 |
+| 8 fixed | Before flush | 11 | Collect | 44.09 | 8.39 | 5.46 |
+| 8 fixed | After flush | 11 | Expand | 44.46 | 9.62 | 7.37 |
+| 8 fixed | After flush | 11 | Collect | 43.55 | 7.94 | 4.80 |
+| 128 fixed | After flush | 11 | Expand | 617.45 | 81.99 | 61.32 |
+| 128 fixed | After flush | 11 | Collect | 620.31 | 72.06 | 39.79 |
+| 128 varied | After flush | 11 | Expand | 717.56 | 98.48 | 64.89 |
+| 128 varied | After flush | 11 | Collect | 709.15 | 88.88 | 46.40 |
+| 128 fixed | After flush | 29 | Expand | 611.99 | 82.83 | 62.18 |
+| 128 fixed | After flush | 29 | Collect | 611.88 | 73.04 | 40.80 |
+| 128 varied | After flush | 29 | Expand | 718.06 | 98.45 | 65.04 |
+| 128 varied | After flush | 29 | Collect | 707.29 | 88.56 | 46.57 |
+
+The repeat reversed the build order with `--seed 29` for both 128-element layouts (420 checked pairs in addition to 840 at seed 11). Both runs met the 100 ms median target, though expansion with changing field positions has little margin. On fixed arrays the speedup over the baseline was 7.4–7.5× for expansion and 8.4–8.6× for collection. GreptimeDB still took 1.33–1.34× and 1.79–1.81× as long as PostgreSQL respectively. The varied layout widened those ratios to 1.51–1.52× and 1.90–1.92×.
+
+On 128 fixed elements at seed 11 the region projection took 27 µs and the region aggregate took 16 µs. `EXPLAIN ANALYZE VERBOSE` showed `ArrayResult` with `rows: true` and `rows: false` respectively. Scan times were 76 and 69 ms. The separate `early`, `first` and `select_path` controls changed from 13.47 to 13.16 ms, 5.70 to 5.50 ms and 9.44 to 9.07 ms. Selective extraction before flush remains expensive (41.50 ms for eight spans versus 1.60 ms on PostgreSQL).
+
+For correctness, repeat the 32-query comparison against PostgreSQL 18.7, the baseline and the intermediate `ArrayField` build. Sort results on the client to avoid introducing a sort below the projection. Verify that `ArrayResult` ran for both collection and expansion, but not `json_path_query_first`. All 181,024 rows matched across mixed and flushed storage.
+
 ## Ninth milestone: suppress evaluation errors
 
 All five functions accept `(doc, path, vars, silent)`. Use `parse_json('{}')` when there are no variables. The fourth argument is a Boolean literal or column. Omitting it or passing `false` preserves normal error reporting. An SQL `NULL` flag produces SQL `NULL` for scalar calls and zero rows for `json_path_query`.
@@ -526,7 +588,7 @@ RUST_MIN_STACK=8388608 cargo nextest run -p common-function -p query -p datatype
 | --- | --- | --- |
 | 1–4 | `query`, `filter`, `check`, `expressions` | Presence, lexical scope, ordered traversal, three-valued predicates, regex flags and evaluation limits |
 | 5–6 | `methods`, `expressions` | Arithmetic, precision, conversions and invalid operands |
-| 7–8 | `rows`, `projection`, `member_scan`, `member_evolution`, `prefilter` | Row counts, duplicate order, padding, multi-member predicates, mixed SQL projections and leaf filters, schema changes and full-document fallback |
+| 7–8 | `rows`, `projection`, `member_scan`, `member_evolution`, `prefilter`, `array_fields` | Row counts, duplicate order, padding, array field extraction, multi-member predicates, mixed SQL projections and leaf filters, schema changes and full-document fallback |
 | 9–10 | `silent`, `operators`, `operator_scan`, `operator_compat`, `match_pushdown`, `array_probe` | Completed matches, error boundaries, operator dispatch, precedence, protocols, per-file comparison filters and array existence probes |
 | 11 | `keyvalue`, `keyvalue_scan`, `keyvalue_identity` | Member order, source identity, generated pairs and filters over typed and unexpanded members |
 | 11 | `temporal`, `temporal_templates`, `temporal_tz`, `temporal_scan`, `temporal_session` | Typed comparisons, templates, rounding, session changes, daylight saving transitions and view execution |

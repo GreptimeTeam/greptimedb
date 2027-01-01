@@ -41,12 +41,12 @@ use crate::error::{
     CastColumnSnafu, ComputeArrowSnafu, DataTypeMismatchSnafu, NewRecordBatchSnafu, Result,
     UnexpectedSnafu,
 };
-use crate::read::read_columns::JSON_KEY_PROJECTION;
+use crate::read::read_columns::{JSON_ARRAY_RESULT, JSON_KEY_PROJECTION};
 use crate::sst::parquet::Json2TargetLayout;
 
 pub(crate) type ProjectedRecordBatchStream = BoxStream<'static, Result<RecordBatch>>;
 
-/// Root members and optional existence probe for each binary JSON2 query target.
+/// Root members and optional array projection for each binary JSON2 query target.
 pub(crate) type ProjectedMembers = HashMap<String, datatypes::types::json_type::JsonProjection>;
 
 /// Specifies how JSON columns in a record batch are aligned.
@@ -255,7 +255,9 @@ fn align_query_batch_by(
                     batch.columns().to_vec(),
                 )
             });
-            fields[index] = if target.metadata().contains_key(JSON_KEY_PROJECTION) {
+            fields[index] = if target.metadata().contains_key(JSON_KEY_PROJECTION)
+                || target.metadata().contains_key(JSON_ARRAY_RESULT)
+            {
                 target.clone()
             } else {
                 Arc::new(source.clone().with_data_type(target.data_type().clone()))
@@ -340,6 +342,7 @@ fn align_projected_batch(
 fn alignment_matches(source: &Field, target: &Field) -> bool {
     source.data_type() == target.data_type()
         && source.metadata().get(JSON_KEY_PROJECTION) == target.metadata().get(JSON_KEY_PROJECTION)
+        && source.metadata().get(JSON_ARRAY_RESULT) == target.metadata().get(JSON_ARRAY_RESULT)
 }
 
 fn align_array(
@@ -349,6 +352,18 @@ fn align_array(
 ) -> Result<ArrayRef> {
     if alignment_matches(source_field, target_field) {
         return Ok(source_array.clone());
+    }
+
+    if let Some(result) = target_field.metadata().get(JSON_ARRAY_RESULT) {
+        let (key, name, rows) = from_str::<(String, String, bool)>(result).map_err(|e| {
+            UnexpectedSnafu {
+                reason: format!("invalid JSON array projection: {e}"),
+            }
+            .build()
+        })?;
+        return JsonArray::from(source_array)
+            .project_json2_array_result(source_field, &key, &name, rows)
+            .context(DataTypeMismatchSnafu);
     }
 
     if let Some(path) = target_field.metadata().get(JSON_KEY_PROJECTION) {

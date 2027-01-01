@@ -454,10 +454,7 @@ pub fn projected_json_path_members(
         "json_path_exists" | "json_path_match" if arity >= 3 => (),
         _ => return None,
     }
-    QueryPath::projected_members(
-        path,
-        matches!(function, "json_path_exists" | "json_path_exists_tz"),
-    )
+    QueryPath::projected_members(path, function)
 }
 
 /// A necessary condition for a direct `@@` filter to be true, **only** if the

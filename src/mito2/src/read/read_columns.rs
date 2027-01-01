@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use datatypes::arrow::datatypes::{Field, FieldRef};
 use datatypes::prelude::ConcreteDataType;
-use datatypes::types::json_type::JsonNativeType;
+use datatypes::types::json_type::{JsonArrayProjection, JsonNativeType, json_array_result_type};
 use serde_json::json;
 use store_api::storage::{ColumnId, JsonKeyProjection};
 
@@ -27,6 +27,7 @@ pub(crate) type JsonTargetTypes = Arc<BTreeMap<ColumnId, JsonReadTarget>>;
 
 /// Marks an internal merge field. Never infer key projection from user field names.
 pub(crate) const JSON_KEY_PROJECTION: &str = "greptime:json_key_projection";
+pub(crate) const JSON_ARRAY_RESULT: &str = "greptime:json_array_result";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum JsonReadTarget {
@@ -43,7 +44,22 @@ impl JsonReadTarget {
         }
     }
 
+    pub(crate) fn array_result(&self) -> Option<(&str, &str, bool)> {
+        let Self::Value(JsonNativeType::ProjectedVariant(projection)) = self else {
+            return None;
+        };
+        let JsonArrayProjection::DirectField { field, rows } = projection.array.as_deref()? else {
+            return None;
+        };
+        Some((projection.members.first()?, field, *rows))
+    }
+
     pub(crate) fn mark_projection(&self, field: &mut Field) {
+        if let Some(result) = self.array_result() {
+            field
+                .metadata_mut()
+                .insert(JSON_ARRAY_RESULT.into(), json!(result).to_string());
+        }
         if let Self::ObjectKeys(projection) = self {
             field.metadata_mut().insert(
                 JSON_KEY_PROJECTION.into(),
@@ -53,6 +69,9 @@ impl JsonReadTarget {
     }
 
     pub(crate) fn output_type(&self) -> ConcreteDataType {
+        if let Some((_, _, rows)) = self.array_result() {
+            return json_array_result_type(rows);
+        }
         let Self::ObjectKeys(projection) = self else {
             return ConcreteDataType::json2(self.source_type().clone());
         };
