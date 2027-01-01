@@ -25,7 +25,7 @@ use pipeline::ContextReq;
 use serde_json::{Value, json};
 use table::TableRef;
 
-use super::ID_COLUMN;
+use crate::elasticsearch::ID_COLUMN;
 
 /// The column types decided by earlier documents of the request, by table, for the tables
 /// and columns that do not exist yet.
