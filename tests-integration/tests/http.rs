@@ -289,6 +289,7 @@ macro_rules! http_tests {
                 test_elasticsearch_logs_with_new_field,
                 test_elasticsearch_custom_time_index,
                 test_elasticsearch_pipeline_version,
+                test_elasticsearch_ids,
                 test_splunk_logs,
                 test_splunk_raw,
                 test_log_query,
@@ -21550,7 +21551,10 @@ pub async fn test_elasticsearch_logs_with_new_field(store_type: StorageType) {
     assert_eq!(response["errors"], json!(false));
     assert_eq!(
         response["items"],
-        json!(vec![json!({"create": {"status": 201}}); 4])
+        json!(vec![
+            json!({"create": {"_index": "es_new_field", "result": "created", "status": 201}});
+            4
+        ])
     );
 
     let expected = r#"[["1",null],["2",null],[null,"3"],["4",null]]"#;
@@ -21866,6 +21870,76 @@ transform:
         &client,
         "select name_v2 from es_precedence;",
         "[[\"alice\"]]",
+    )
+    .await;
+
+    guard.remove_all().await;
+}
+
+pub async fn test_elasticsearch_ids(store_type: StorageType) {
+    common_telemetry::init_default_ut_logging();
+    let (app, mut guard) =
+        setup_test_http_app_with_frontend(store_type, "test_elasticsearch_ids").await;
+
+    let client = TestClient::new(app).await;
+    let bulk = |body: &'static str| {
+        send_req(
+            &client,
+            vec![(
+                HeaderName::from_static("content-type"),
+                HeaderValue::from_static("application/json"),
+            )],
+            "/v1/elasticsearch/_bulk",
+            body.as_bytes().to_vec(),
+            false,
+        )
+    };
+
+    // The table is created without an `_id` column; the next request adds it.
+    let res = bulk(
+        r#"
+        {"create":{"_index":"es_ids"}}
+        {"msg":"a"}
+    "#,
+    )
+    .await;
+    assert_eq!(StatusCode::OK, res.status());
+
+    let res = bulk(
+        r#"
+        {"index":{"_index":"es_ids","_id":"1"}}
+        {"msg":"b"}
+        {"create":{"_index":"es_ids","_id":"1"}}
+        {"msg":"c"}
+        {"index":{"_index":"es_ids","_id":"9"}}
+        {"_id":"x","msg":"d"}
+    "#,
+    )
+    .await;
+    assert_eq!(StatusCode::OK, res.status());
+    let response: Value = serde_json::from_str(&res.text().await).unwrap();
+    assert_eq!(response["errors"], json!(true));
+    assert_eq!(
+        response["items"][0],
+        json!({"index": {"_index": "es_ids", "_id": "1", "result": "created", "status": 201}})
+    );
+    assert_eq!(
+        response["items"][1],
+        json!({"create": {"_index": "es_ids", "_id": "1", "result": "created", "status": 201}})
+    );
+    assert_eq!(response["items"][2]["index"]["status"], json!(400));
+    assert_eq!(
+        response["items"][2]["index"]["error"]["type"],
+        json!("document_parsing_exception")
+    );
+
+    // Writes append: the second `1` does not replace the first, and the rejected document
+    // is not stored.
+    validate_data(
+        "test_elasticsearch_ids",
+        &client,
+        "select \"_id\", msg from es_ids order by msg;",
+        r#"[[null,"a"],["1","b"],["1","c"]]"#,
     )
     .await;
 

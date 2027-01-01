@@ -185,9 +185,8 @@ async fn do_handle_bulk_api(
                 return (
                     status,
                     elasticsearch_headers(),
-                    axum::Json(write_bulk_response(
+                    axum::Json(bulk_request_error(
                         start.elapsed().as_millis() as i64,
-                        0,
                         status.as_u16() as u32,
                         reason.as_str(),
                     )),
@@ -200,21 +199,21 @@ async fn do_handle_bulk_api(
     let pipeline_version = params.version.as_deref().or(header_version.as_deref());
 
     // Read the ndjson payload and convert it to a vector of Value.
-    let requests = match parse_bulk_request(&payload, &index, &params.msg_field) {
-        Ok(requests) => requests,
-        Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                elasticsearch_headers(),
-                axum::Json(write_bulk_response(
-                    start.elapsed().as_millis() as i64,
-                    0,
-                    StatusCode::BAD_REQUEST.as_u16() as u32,
-                    e.output_msg().as_str(),
-                )),
-            );
-        }
-    };
+    let ParsedBulk { items, requests } =
+        match parse_bulk_request(&payload, &index, &params.msg_field) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    elasticsearch_headers(),
+                    axum::Json(bulk_request_error(
+                        start.elapsed().as_millis() as i64,
+                        StatusCode::BAD_REQUEST.as_u16() as u32,
+                        e.output_msg().as_str(),
+                    )),
+                );
+            }
+        };
     let log_num = requests.len();
 
     let ignore_errors = params
@@ -233,6 +232,16 @@ async fn do_handle_bulk_api(
     };
     let pipeline_params =
         GreptimePipelineParams::from_map(extract_pipeline_params_map_from_headers(&headers));
+    if requests.is_empty() {
+        return (
+            StatusCode::OK,
+            elasticsearch_headers(),
+            axum::Json(bulk_items_response(
+                start.elapsed().as_millis() as i64,
+                &items,
+            )),
+        );
+    }
     match ingest_logs_inner(
         log_state.log_handler,
         pipeline,
@@ -263,59 +272,78 @@ async fn do_handle_bulk_api(
     (
         StatusCode::OK,
         elasticsearch_headers(),
-        axum::Json(write_bulk_response(
+        axum::Json(bulk_items_response(
             start.elapsed().as_millis() as i64,
-            log_num,
-            StatusCode::CREATED.as_u16() as u32,
-            "",
+            &items,
         )),
     )
 }
 
-// It will generate the following response when write _bulk request to GreptimeDB successfully:
-// {
-//     "took": 1000,
-//     "errors": false,
-//     "items": [
-//         { "create": { "status": 201 } },
-//         { "create": { "status": 201 } },
-//         ...
-//     ]
-// }
-// If the status code is not 201, it will generate the following response:
-// {
-//     "took": 1000,
-//     "errors": true,
-//     "items": [
-//         { "create": { "status": 400, "error": { "type": "illegal_argument_exception", "reason": "<error_reason>" } } }
-//     ]
-// }
-fn write_bulk_response(took_ms: i64, n: usize, status_code: u32, error_reason: &str) -> Value {
-    if error_reason.is_empty() {
-        let items: Vec<Value> = (0..n)
-            .map(|_| {
-                json!({
-                    "create": {
-                        "status": status_code
-                    }
-                })
-            })
-            .collect();
-        let mut response = json!({
-            "took": took_ms,
-            "errors": false,
-        });
-        response["items"] = Value::Array(items);
-        response
-    } else {
-        json!({
-            "took": took_ms,
-            "errors": true,
-            "items": [
-                { "create": { "status": status_code, "error": { "type": "illegal_argument_exception", "reason": error_reason } } }
-            ]
+/// One action of a `_bulk` request, in request order.
+#[derive(Debug, PartialEq)]
+struct BulkItem {
+    /// `create` or `index`.
+    action: &'static str,
+    index: String,
+    id: Option<String>,
+    /// The Elasticsearch error of an item rejected before ingestion.
+    error: Option<Value>,
+}
+
+#[derive(Debug, PartialEq)]
+struct ParsedBulk {
+    items: Vec<BulkItem>,
+    /// The documents of the items without an error.
+    requests: Vec<PipelineIngestRequest>,
+}
+
+/// The response of a bulk request whose accepted documents were all written, in the shape
+/// of Elasticsearch's, e.g.
+/// `{"took":1,"errors":false,"items":[{"index":{"_index":"logs","_id":"1","result":"created","status":201}}]}`.
+fn bulk_items_response(took_ms: i64, items: &[BulkItem]) -> Value {
+    let mut errors = false;
+    let items = items
+        .iter()
+        .map(|item| {
+            let mut body = serde_json::Map::new();
+            body.insert("_index".to_string(), json!(item.index));
+            if let Some(id) = &item.id {
+                body.insert("_id".to_string(), json!(id));
+            }
+            match &item.error {
+                None => {
+                    body.insert("result".to_string(), json!("created"));
+                    body.insert("status".to_string(), json!(StatusCode::CREATED.as_u16()));
+                }
+                Some(error) => {
+                    errors = true;
+                    body.insert(
+                        "status".to_string(),
+                        json!(StatusCode::BAD_REQUEST.as_u16()),
+                    );
+                    body.insert("error".to_string(), error.clone());
+                }
+            }
+            json!({ item.action: body })
         })
-    }
+        .collect::<Vec<_>>();
+    json!({
+        "took": took_ms,
+        "errors": errors,
+        "items": items,
+    })
+}
+
+/// The response of a bulk request that failed as a whole:
+/// `{"took":1,"errors":true,"items":[{"create":{"status":400,"error":{"type":"illegal_argument_exception","reason":"..."}}}]}`.
+fn bulk_request_error(took_ms: i64, status_code: u32, error_reason: &str) -> Value {
+    json!({
+        "took": took_ms,
+        "errors": true,
+        "items": [
+            { "create": { "status": status_code, "error": { "type": "illegal_argument_exception", "reason": error_reason } } }
+        ]
+    })
 }
 
 /// Builds the response of a bulk request that failed as a whole.
@@ -337,9 +365,8 @@ fn bulk_failure_response(
     (
         http_status,
         elasticsearch_headers(),
-        axum::Json(write_bulk_response(
+        axum::Json(bulk_request_error(
             start.elapsed().as_millis() as i64,
-            0,
             http_status.as_u16() as u32,
             reason,
         )),
@@ -351,6 +378,9 @@ pub fn elasticsearch_headers() -> HeaderMap {
     ELASTICSEARCH_HEADERS.clone()
 }
 
+/// The column that stores the `_id` of a document from the action line.
+const ID_COLUMN: &str = "_id";
+
 // Parse the Elasticsearch bulk request and convert it to multiple LogIngestRequests.
 // The input will be Elasticsearch bulk request in NDJSON format.
 // For example, the input will be like this:
@@ -358,11 +388,15 @@ pub fn elasticsearch_headers() -> HeaderMap {
 // { "field1" : "value1" }
 // { "index" : { "_index" : "test", "_id" : "2" } }
 // { "field2" : "value2" }
+//
+// The `_id` of an action is stored in the `_id` column of the document's row. `create` and
+// `index` both append: nothing checks that an `_id` is unique, so a document written twice
+// with the same `_id` is stored twice, and `index` does not replace the earlier one.
 fn parse_bulk_request(
     input: &str,
     index_from_url: &Option<String>,
     msg_field: &Option<String>,
-) -> ServersResult<Vec<PipelineIngestRequest>> {
+) -> ServersResult<ParsedBulk> {
     // Read the ndjson payload and convert it to `Vec<Value>`. Return error if the input is not a valid JSON.
     let values: Vec<VrlValue> = Deserializer::from_str(input)
         .into_iter::<VrlValue>()
@@ -377,6 +411,7 @@ fn parse_bulk_request(
         }
     );
 
+    let mut items = Vec::with_capacity(values.len() / 2);
     let mut requests: Vec<PipelineIngestRequest> = Vec::with_capacity(values.len() / 2);
     let mut values = values.into_iter();
 
@@ -385,12 +420,12 @@ fn parse_bulk_request(
     //   1. The first object is the command, it should be `create` or `index`.
     //   2. The second object is the document data.
     while let Some(cmd) = values.next() {
-        // NOTE: Although the native Elasticsearch API supports upsert in `index` command, we don't support change any data in `index` command and it's same as `create` command.
         let mut cmd = cmd.into_object();
-        let index = if let Some(cmd) = cmd.as_mut().and_then(|c| c.remove("create")) {
-            get_index_from_cmd(cmd)?
+        let (action, (index, id)) = if let Some(cmd) = cmd.as_mut().and_then(|c| c.remove("create"))
+        {
+            ("create", parse_action(cmd)?)
         } else if let Some(cmd) = cmd.as_mut().and_then(|c| c.remove("index")) {
-            get_index_from_cmd(cmd)?
+            ("index", parse_action(cmd)?)
         } else {
             return InvalidElasticsearchInputSnafu {
                 reason: format!(
@@ -404,22 +439,31 @@ fn parse_bulk_request(
         // Read the second object to get the document data. Stop the loop if there is no document.
         if let Some(document) = values.next() {
             // If the msg_field is provided, fetch the value of the field from the document data.
-            let log_value = if let Some(msg_field) = msg_field {
+            let mut log_value = if let Some(msg_field) = msg_field {
                 get_log_value_from_msg_field(document, msg_field)
             } else {
                 document
             };
 
-            ensure!(
-                index.is_some() || index_from_url.is_some(),
-                InvalidElasticsearchInputSnafu {
+            let Some(index) = index.or_else(|| index_from_url.clone()) else {
+                return InvalidElasticsearchInputSnafu {
                     reason: "missing index in bulk request".to_string(),
                 }
-            );
+                .fail();
+            };
 
-            requests.push(PipelineIngestRequest {
-                table: index.unwrap_or_else(|| index_from_url.as_ref().unwrap().clone()),
-                values: vec![log_value],
+            let error = attach_id(&mut log_value, id.as_deref());
+            if error.is_none() {
+                requests.push(PipelineIngestRequest {
+                    table: index.clone(),
+                    values: vec![log_value],
+                });
+            }
+            items.push(BulkItem {
+                action,
+                index,
+                id,
+                error,
             });
         }
     }
@@ -430,24 +474,82 @@ fn parse_bulk_request(
         requests
     );
 
-    Ok(requests)
+    Ok(ParsedBulk { items, requests })
 }
 
-// Get the index from the command. We will take index as the table name in GreptimeDB.
-fn get_index_from_cmd(v: VrlValue) -> ServersResult<Option<String>> {
-    let Some(index) = v.into_object().and_then(|mut m| m.remove("_index")) else {
-        return Ok(None);
+/// Reads `_index` and `_id` from an action. We take the index as the table name in GreptimeDB.
+fn parse_action(v: VrlValue) -> ServersResult<(Option<String>, Option<String>)> {
+    let Some(mut action) = v.into_object() else {
+        return Ok((None, None));
     };
 
-    if let VrlValue::Bytes(index) = index {
-        Ok(Some(String::from_utf8_lossy(&index).to_string()))
-    } else {
+    let index = match action.remove("_index") {
+        None => None,
+        Some(VrlValue::Bytes(index)) => Some(String::from_utf8_lossy(&index).to_string()),
         // If the `_index` exists, it should be a string.
-        InvalidElasticsearchInputSnafu {
-            reason: "index is not a string in bulk request",
+        Some(_) => {
+            return InvalidElasticsearchInputSnafu {
+                reason: "index is not a string in bulk request",
+            }
+            .fail();
         }
-        .fail()
+    };
+
+    // Elasticsearch takes the string form of a scalar `_id`.
+    let id = match action.remove("_id") {
+        None | Some(VrlValue::Null) => None,
+        Some(VrlValue::Bytes(id)) => Some(String::from_utf8_lossy(&id).to_string()),
+        Some(id @ (VrlValue::Integer(_) | VrlValue::Float(_) | VrlValue::Boolean(_))) => {
+            Some(id.to_string())
+        }
+        Some(_) => {
+            return InvalidElasticsearchInputSnafu {
+                reason: "_id is not a string in bulk request",
+            }
+            .fail();
+        }
+    };
+
+    Ok((index, id))
+}
+
+/// Puts the action's `_id` into the document, or returns the Elasticsearch error that rejects
+/// the document.
+fn attach_id(document: &mut VrlValue, id: Option<&str>) -> Option<Value> {
+    let VrlValue::Object(fields) = document else {
+        // Without an `_id`, the pipeline decides what a non-object document means.
+        return id.map(|_| {
+            json!({
+                "type": "document_parsing_exception",
+                "reason": "Malformed content, must start with an object",
+            })
+        });
+    };
+
+    if let Some(value) = fields.get(ID_COLUMN) {
+        let preview = match value {
+            VrlValue::Bytes(bytes) => String::from_utf8_lossy(bytes).to_string(),
+            value => value.to_string(),
+        };
+        let document_id = id
+            .map(|id| format!(" in document with id '{id}'"))
+            .unwrap_or_default();
+        return Some(json!({
+            "type": "document_parsing_exception",
+            "reason": format!(
+                "failed to parse field [_id] of type [_id]{document_id}. Preview of field's value: '{preview}'"
+            ),
+            "caused_by": {
+                "type": "document_parsing_exception",
+                "reason": "Field [_id] is a metadata field and cannot be added inside a document. Use the index API request parameters.",
+            },
+        }));
     }
+
+    if let Some(id) = id {
+        fields.insert(ID_COLUMN.into(), VrlValue::Bytes(id.to_string().into()));
+    }
+    None
 }
 
 // If the msg_field is provided, fetch the value of the field from the document data.
@@ -519,13 +621,13 @@ mod tests {
                     PipelineIngestRequest {
                         table: "test".to_string(),
                         values: vec![
-                            json!({"foo1": "foo1_value", "bar1": "bar1_value"}).into(),
+                            json!({"foo1": "foo1_value", "bar1": "bar1_value", "_id": "1"}).into(),
                         ],
                     },
                     PipelineIngestRequest {
                         table: "test".to_string(),
                         values: vec![
-                            json!({"foo2": "foo2_value", "bar2": "bar2_value"}).into(),
+                            json!({"foo2": "foo2_value", "bar2": "bar2_value", "_id": "2"}).into(),
                         ],
                     },
                 ]),
@@ -544,13 +646,13 @@ mod tests {
                     PipelineIngestRequest {
                         table: "test".to_string(),
                         values: vec![
-                            json!({"foo1": "foo1_value", "bar1": "bar1_value"}).into(),
+                            json!({"foo1": "foo1_value", "bar1": "bar1_value", "_id": "1"}).into(),
                         ],
                     },
                     PipelineIngestRequest {
                         table: "logs".to_string(),
                         values: vec![
-                            json!({"foo2": "foo2_value", "bar2": "bar2_value"}).into(),
+                            json!({"foo2": "foo2_value", "bar2": "bar2_value", "_id": "2"}).into(),
                         ],
                     },
                 ]),
@@ -569,13 +671,13 @@ mod tests {
                     PipelineIngestRequest {
                         table: "test".to_string(),
                         values: vec![
-                            json!({"foo1": "foo1_value", "bar1": "bar1_value"}).into(),
+                            json!({"foo1": "foo1_value", "bar1": "bar1_value", "_id": "1"}).into(),
                         ],
                     },
                     PipelineIngestRequest {
                         table: "logs".to_string(),
                         values: vec![
-                            json!({"foo2": "foo2_value", "bar2": "bar2_value"}).into(),
+                            json!({"foo2": "foo2_value", "bar2": "bar2_value", "_id": "2"}).into(),
                         ],
                     },
                 ]),
@@ -593,7 +695,7 @@ mod tests {
                     PipelineIngestRequest {
                         table: "test".to_string(),
                         values: vec![
-                            json!({"foo1": "foo1_value", "bar1": "bar1_value"}).into(),
+                            json!({"foo1": "foo1_value", "bar1": "bar1_value", "_id": "1"}).into(),
                         ],
                     },
                 ]),
@@ -612,13 +714,13 @@ mod tests {
                     PipelineIngestRequest {
                         table: "test".to_string(),
                         values: vec![
-                            json!({"foo1": "foo1_value", "bar1": "bar1_value"}).into(),
+                            json!({"foo1": "foo1_value", "bar1": "bar1_value", "_id": "1"}).into(),
                         ],
                     },
                     PipelineIngestRequest {
                         table: "test".to_string(),
                         values: vec![
-                            json!({"foo2": "foo2_value", "bar2": "bar2_value"}).into(),
+                            json!({"foo2": "foo2_value", "bar2": "bar2_value", "_id": "2"}).into(),
                         ],
                     },
                 ]),
@@ -663,12 +765,88 @@ mod tests {
         ];
 
         for (input, index, msg_field, expected) in test_cases {
-            let requests = parse_bulk_request(input, &index, &msg_field);
+            let requests = parse_bulk_request(input, &index, &msg_field).map(|p| p.requests);
             if let Ok(expected) = expected {
                 assert_eq!(requests.unwrap(), expected);
             } else {
                 assert!(requests.is_err());
             }
         }
+    }
+
+    #[test]
+    fn test_parse_bulk_request_ids() {
+        let input = r#"
+            {"index":{"_index":"logs","_id":7}}
+            {"a":"x"}
+            {"create":{"_index":"logs"}}
+            {"a":"y"}
+            {"create":{"_index":"logs","_id":"3"}}
+            {"_id":"q","a":"z"}
+            {"index":{"_index":"logs"}}
+            {"_id":"q"}
+            {"index":{"_index":"logs","_id":"5"}}
+            "not an object"
+            {"create":{"_index":"logs"}}
+            "no id"
+        "#;
+        let ParsedBulk { items, requests } = parse_bulk_request(input, &None, &None).unwrap();
+
+        let requests: Vec<VrlValue> = requests
+            .into_iter()
+            .flat_map(|r| {
+                assert_eq!(r.table, "logs");
+                r.values
+            })
+            .collect();
+        assert_eq!(
+            requests,
+            vec![
+                json!({"a": "x", "_id": "7"}).into(),
+                json!({"a": "y"}).into(),
+                VrlValue::from("no id"),
+            ]
+        );
+
+        let response = bulk_items_response(1, &items);
+        assert_eq!(response["errors"], json!(true));
+        let source_id_error = |reason: &str| {
+            json!({
+                "type": "document_parsing_exception",
+                "reason": reason,
+                "caused_by": {
+                    "type": "document_parsing_exception",
+                    "reason": "Field [_id] is a metadata field and cannot be added inside a document. Use the index API request parameters.",
+                },
+            })
+        };
+        assert_eq!(
+            response["items"],
+            json!([
+                {"index": {"_index": "logs", "_id": "7", "result": "created", "status": 201}},
+                {"create": {"_index": "logs", "result": "created", "status": 201}},
+                {"create": {"_index": "logs", "_id": "3", "status": 400, "error": source_id_error(
+                    "failed to parse field [_id] of type [_id] in document with id '3'. Preview of field's value: 'q'"
+                )}},
+                {"index": {"_index": "logs", "status": 400, "error": source_id_error(
+                    "failed to parse field [_id] of type [_id]. Preview of field's value: 'q'"
+                )}},
+                {"index": {"_index": "logs", "_id": "5", "status": 400, "error": {
+                    "type": "document_parsing_exception",
+                    "reason": "Malformed content, must start with an object",
+                }}},
+                {"create": {"_index": "logs", "result": "created", "status": 201}},
+            ])
+        );
+
+        assert!(
+            parse_bulk_request(
+                r#"{"index":{"_index":"logs","_id":{"a":1}}}
+            {"a":"x"}"#,
+                &None,
+                &None
+            )
+            .is_err()
+        );
     }
 }
