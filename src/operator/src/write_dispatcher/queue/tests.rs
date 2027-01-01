@@ -73,7 +73,7 @@ use crate::req_convert::insert::{RowToRegion, fill_reqs_with_impure_default};
 use crate::write_dispatcher::queue::{
     INITIAL_MAP_BYTES, PreparedWriteCall, WriteQueueRuntime, add_column_schema,
     all_records_fit_individually, compatibility_metadata, eligible_snapshot, header_bytes,
-    retained_bytes, table_metadata_bytes, vec_capacity_bytes,
+    retained_bytes, table_metadata_bytes, validation_order, vec_capacity_bytes,
 };
 use crate::write_dispatcher::{EntryNotifications, WriteDispatcher, WriteRetryOptions};
 
@@ -939,7 +939,7 @@ async fn test_traceparent_only_input_remains_queue_eligible() {
 }
 
 #[tokio::test]
-async fn test_unmeasurable_cost_keeps_legacy_order_and_progress() {
+async fn test_unmeasurable_cost_keeps_legacy_progress() {
     let env = two_regions(1).await;
     let handler = RecordingHandler::new(vec![]);
     let runtime = Arc::new(WriteQueueRuntime::new(u64::MAX));
@@ -1448,13 +1448,24 @@ async fn test_mixed_eligibility_selects_legacy_owner_for_whole_call() {
 }
 
 async fn update_table_leader(backend: &KvBackendRef, table_id: TableId, new_peer: Option<Peer>) {
+    update_routes(backend, table_id, |routes| {
+        for route in routes {
+            route.leader_peer = new_peer.clone();
+        }
+    })
+    .await;
+}
+
+async fn update_routes(
+    backend: &KvBackendRef,
+    table_id: TableId,
+    update: impl FnOnce(&mut [RegionRoute]),
+) {
     let manager = TableRouteManager::new(backend.clone());
     let storage = manager.table_route_storage();
     let current = storage.get_with_raw_bytes(table_id).await.unwrap().unwrap();
     let mut routes = current.region_routes().unwrap().clone();
-    for route in &mut routes {
-        route.leader_peer = new_peer.clone();
-    }
+    update(&mut routes);
     let updated = current.update(routes).unwrap();
     let (txn, _) = storage
         .build_update_txn(table_id, &current, &updated)
@@ -1668,6 +1679,108 @@ async fn test_preparation_rejects_leader_drift_and_releases_cancelled_call() {
         _ = barrier.wait() => {}
     }
     assert_eq!(Arc::strong_count(&progress), 1);
+}
+
+#[tokio::test]
+async fn test_preflight_selects_preparation_error_deterministically() {
+    let env = two_regions(1).await;
+    let lower = RegionId::new(TABLE_1, 1);
+    let higher = RegionId::new(TABLE_1, 2);
+    // Exercise a known reversed traversal without depending on a random hash seed.
+    assert_eq!(
+        validation_order([(higher, ()), (lower, ())]),
+        [(lower, ()), (higher, ())]
+    );
+    update_routes(&env.backend, TABLE_1, |routes| {
+        routes
+            .iter_mut()
+            .find(|r| r.region.id == higher)
+            .unwrap()
+            .leader_peer = None;
+    })
+    .await;
+    env.registry
+        .invalidate(&Default::default(), &[CacheIdent::TableId(TABLE_1)])
+        .await
+        .unwrap();
+    let handler = RecordingHandler::new(vec![]);
+    let dispatcher = env.dispatcher(
+        handler.clone(),
+        &Arc::new(WriteQueueRuntime::new(1 << 20)),
+        2,
+    );
+    let mut request = env.request(&[(TABLE_1, 1, 1), (TABLE_1, 2, 1)]);
+    // With both versions valid, the higher Region's missing leader is observable.
+    assert!(matches!(
+        dispatcher.prepare_write_call(prepare_requests(request.clone()), Some(&env.table_infos), None).await,
+        Err(error::Error::FindRegionLeader { source: partition::error::Error::FindLeader {region_id, ..}, .. }) if region_id == higher
+    ));
+    let Some(Body::Inserts(inserts)) = &mut request.body else {
+        unreachable!()
+    };
+    inserts.requests[0]
+        .partition_expr_version
+        .as_mut()
+        .unwrap()
+        .value ^= 1;
+    let forward = request.clone();
+    let Some(Body::Inserts(inserts)) = &mut request.body else {
+        unreachable!()
+    };
+    inserts.requests.reverse();
+    for input in [forward, request] {
+        let Err(err) = dispatcher
+            .prepare_write_call(prepare_requests(input), Some(&env.table_infos), None)
+            .await
+        else {
+            panic!("stale partition must reject preparation")
+        };
+        assert!(
+            matches!(&err, error::Error::Unexpected { violated, .. } if violated == &format!("partition changed for region {lower}"))
+        );
+        assert_eq!(err.status_code(), StatusCode::Unexpected);
+        assert_eq!(err.retry_hint(), RetryHint::NonRetryable);
+    }
+    assert_eq!(handler.call_count(), 0);
+}
+
+#[tokio::test]
+async fn test_preflight_rejects_initial_partition_route_version_mismatch() {
+    let env = two_regions(1).await;
+    let manager = &env.partition_manager;
+    let partitions = manager.find_physical_partition_info(TABLE_1).await.unwrap();
+    let (_, old) = manager
+        .find_physical_table_route_with_id(TABLE_1)
+        .await
+        .unwrap();
+    assert_eq!(partitions.route_version, old.version());
+    update_table_leader(&env.backend, TABLE_1, Some(peer(1))).await;
+    let routes = env.registry.get::<TableRouteCacheRef>().unwrap();
+    routes
+        .invalidate(&[CacheIdent::TableId(TABLE_1)])
+        .await
+        .unwrap();
+    let (_, fresh) = manager
+        .find_physical_table_route_with_id(TABLE_1)
+        .await
+        .unwrap();
+    let cached = manager.find_physical_partition_info(TABLE_1).await.unwrap();
+    assert_eq!(cached.route_version, partitions.route_version);
+    assert_eq!((cached.route_version, fresh.version()), (0, 1));
+    assert_eq!(old.region_routes, fresh.region_routes);
+
+    let handler = RecordingHandler::new(vec![]);
+    let dispatcher = env.dispatcher(
+        handler.clone(),
+        &Arc::new(WriteQueueRuntime::new(1 << 20)),
+        0,
+    );
+    let request = env.request(&[(TABLE_1, 1, 1)]);
+    assert!(matches!(
+        dispatcher.prepare_write_call(prepare_requests(request), Some(&env.table_infos), None).await,
+        Err(error::Error::Unexpected { violated, .. }) if violated == format!("route changed for table {TABLE_1}")
+    ));
+    assert_eq!(handler.call_count(), 0);
 }
 
 #[tokio::test]

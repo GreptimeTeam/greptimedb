@@ -162,7 +162,7 @@ impl WriteDispatcher {
         snapshot.validate(&prepared)?;
         // Peer resolution exposes the leader but not the route version.
         // A partition change can keep the same leader.
-        for (&id, table) in &snapshot.tables {
+        for (&id, table) in validation_order(&snapshot.tables) {
             let (physical_id, route) = self
                 .partition_manager
                 .find_physical_table_route_with_id(id)
@@ -259,6 +259,14 @@ struct RequestedRegion<'a> {
     route: Option<&'a RegionRoute>,
 }
 
+// Competing preparation errors can carry different retry hints. Check tables
+// and their Regions by ascending ID, independently of first-round ordinals.
+fn validation_order<K: Ord + Copy, V>(entries: impl IntoIterator<Item = (K, V)>) -> Vec<(K, V)> {
+    let mut entries: Vec<_> = entries.into_iter().collect();
+    entries.sort_unstable_by_key(|&(id, _)| id);
+    entries
+}
+
 async fn eligible_snapshot(
     partition_manager: &PartitionRuleManager,
     inserts: &[RegionInsertRequest],
@@ -304,7 +312,7 @@ async fn eligible_snapshot(
     }
 
     let mut tables = HashMap::with_capacity(region_requests.len());
-    for (table_id, (info, mut regions)) in region_requests {
+    for (table_id, (info, mut regions)) in validation_order(region_requests) {
         let (physical_id, route) = partition_manager
             .find_physical_table_route_with_id(table_id)
             .await
@@ -343,7 +351,7 @@ async fn eligible_snapshot(
             }
         }
         let mut expectations = HashMap::with_capacity(regions.len());
-        for (region_id, region) in regions {
+        for (region_id, region) in validation_order(regions) {
             let version = region.version;
             let partition = region.partition.ok_or_else(|| {
                 inconsistent_metadata(format!("missing writable partition for region {region_id}"))
