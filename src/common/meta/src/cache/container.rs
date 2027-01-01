@@ -25,7 +25,7 @@ use common_cache::batch;
 use futures::future::{BoxFuture, try_join_all};
 use moka::future::Cache;
 use moka::ops::compute::Op;
-use snafu::{OptionExt, ResultExt};
+use snafu::OptionExt;
 
 pub(crate) use self::concurrency::BatchConcurrency;
 use crate::cache::container::cross_request::{
@@ -289,7 +289,9 @@ where
             {
                 Err(err)
             }
-            Err(err) => Err(Arc::new(err)).context(error::GetCacheSnafu),
+            Err(err) => Err(Error::GetCache {
+                error: Arc::new(err),
+            }),
         }
     }
 
@@ -372,7 +374,10 @@ where
                         .context(error::UnexpectedSnafu {
                             err_msg: "Cache batch reply dropped",
                         })?;
-                Ok(values.context(error::GetCacheSnafu)?.get(key).cloned())
+                Ok(values
+                    .map_err(|error| Error::GetCache { error })?
+                    .get(key)
+                    .cloned())
             })
         })
     }
@@ -619,6 +624,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_get_many_reloads_after_backend_error() {
+        use common_error::ext::ErrorExt;
+        use common_error::status_code::StatusCode;
+
         let attempts = Arc::new(AtomicUsize::new(0));
         let loads = attempts.clone();
         let cache = batch_test_cache(Arc::new(|_| {
@@ -636,7 +644,10 @@ mod tests {
                 Ok(keys.into_iter().map(|k| (k, k * 10)).collect())
             })
         }));
-        assert!(cache.get_many(&[1, 2]).await.is_err());
+        assert_eq!(
+            cache.get_many(&[1, 2]).await.unwrap_err().status_code(),
+            StatusCode::Unexpected
+        );
         assert!(!cache.contains_key(&1));
         assert_eq!(
             cache.get_many(&[1, 2]).await.unwrap(),
@@ -1127,10 +1138,10 @@ mod tests {
             .fail(),
         )
         .unwrap();
-        let Error::GetCache { source } = new.await.unwrap_err() else {
+        let Error::GetCache { error } = new.await.unwrap_err() else {
             panic!("expected a cache load error");
         };
-        assert!(matches!(*source, Error::Unexpected { .. }));
+        assert!(matches!(*error, Error::Unexpected { .. }));
         assert!(futures::poll!(&mut waiter).is_pending());
         let (_, release) = batches.recv().await.unwrap();
         release.send(Ok(())).unwrap();

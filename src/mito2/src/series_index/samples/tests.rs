@@ -1277,7 +1277,9 @@ fn frozen_decimal_float_bytes() {
         assert_eq!(Some(&bytes), pack_decimal(&values).as_ref());
         assert_eq!(
             values,
-            codec::decode_decimal_float(&bytes, values.len(), 0..values.len()).unwrap()
+            codec::decode_decimal_float(&bytes, values.len(), 0..values.len())
+                .unwrap()
+                .0
         );
     }
 }
@@ -1338,7 +1340,7 @@ fn decimal_float_restores_every_range() {
             assert_eq!(55, bytes[18]);
         }
         for selected in [0..rows, 0..1, 255..257, 200..rows - 1, rows - 1..rows, 5..5] {
-            let decoded = codec::decode_decimal_float(&bytes, rows, selected.clone()).unwrap();
+            let (decoded, _) = codec::decode_decimal_float(&bytes, rows, selected.clone()).unwrap();
             assert_eq!(bits(&values[selected.clone()]), bits(&decoded), "{name}");
             if let Some(planes) = &planes {
                 let decoded = codec::decode_decimal_planes(planes, rows, selected.clone()).unwrap();
@@ -4158,7 +4160,8 @@ impl mock::Write for FaultyWriter {
     }
 }
 
-/// The samples have already finished when the series writer closes.
+/// The samples and the series index finalize concurrently, so either side can finish or fail
+/// while the other is still in flight.
 #[rstest::rstest]
 #[case::success(false, true)]
 #[case::series_close_error(true, true)]
@@ -4193,14 +4196,7 @@ async fn external_narthex_pair(#[case] fail_series: bool, #[case] use_file_seque
     let result =
         access_layer::write_narthex_pair(&store, REGION_DIR, metadata, source, use_file_sequence)
             .await;
-    let objects: Vec<_> = store
-        .list_with(REGION_DIR)
-        .recursive(true)
-        .await
-        .unwrap()
-        .into_iter()
-        .filter(|e| e.metadata().is_file())
-        .collect();
+    let objects = region_files(&store).await;
     if fail_series || !use_file_sequence {
         assert!(result.is_err());
         assert!(
@@ -4214,11 +4210,87 @@ async fn external_narthex_pair(#[case] fail_series: bool, #[case] use_file_seque
         assert!(matches!(index.format, FileFormat::NarthexSeriesIndex(_)));
         let samples_dir = location::narthex_samples_dir(REGION_DIR, samples.file_id);
         let index_dir = location::narthex_series_index_dir(REGION_DIR, index.file_id);
-        let paths = objects.iter().map(|e| e.path()).collect::<Vec<_>>();
-        assert_eq!(paths.len(), 2);
-        assert!(paths.contains(&location::narthex_part_path(&samples_dir, 0, "samples").as_str()));
-        assert!(paths.contains(&location::narthex_part_path(&index_dir, 0, "series").as_str()));
+        assert_eq!(objects.len(), 2);
+        assert!(objects.contains(&location::narthex_part_path(&samples_dir, 0, "samples")));
+        assert!(objects.contains(&location::narthex_part_path(&index_dir, 0, "series")));
     }
+}
+
+#[rstest::rstest]
+#[case::series_first(".samples", ".series")]
+#[case::samples_first(".series", ".samples")]
+#[tokio::test]
+async fn cancelled_external_narthex_pair_cleans_up_finished_peer(
+    #[case] stalled_suffix: &'static str,
+    #[case] finished_suffix: &str,
+) {
+    use crate::access_layer;
+    use crate::test_util::sst_util::new_flat_source_from_record_batches;
+
+    let closing = Arc::new(tokio::sync::Notify::new());
+    let stalled = closing.clone();
+    let store = store().layer(
+        MockLayerBuilder::default()
+            .writer_factory(Arc::new(move |path, _, inner| {
+                if path.ends_with(stalled_suffix) {
+                    Box::new(FaultyWriter {
+                        inner,
+                        fail_write: false,
+                        closing: Some(stalled.clone()),
+                    })
+                } else {
+                    inner
+                }
+            }))
+            .build()
+            .unwrap(),
+    );
+    let metadata = metadata();
+    let source = new_flat_source_from_record_batches(vec![batch(
+        &metadata,
+        &[(1, 1, 0, 1, 1, Some(7)), (1, 2, 1, 1, 1, Some(8))],
+        false,
+    )]);
+    let mut write = Box::pin(access_layer::write_narthex_pair(
+        &store, REGION_DIR, metadata, source, true,
+    ));
+
+    // Poll the pair until one close is blocked and the other object is visible.
+    let peer_uploaded = async {
+        closing.notified().await;
+        while !region_files(&store)
+            .await
+            .iter()
+            .any(|path| path.ends_with(finished_suffix))
+        {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::select! {
+        _ = &mut write => panic!("{stalled_suffix} close should be pending"),
+        uploaded = tokio::time::timeout(Duration::from_secs(5), peer_uploaded) => uploaded.expect("peer upload"),
+    }
+    drop(write);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !region_files(&store).await.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("cancelling the pair must clean up the finished object");
+}
+
+async fn region_files(store: &ObjectStore) -> Vec<String> {
+    store
+        .list_with(REGION_DIR)
+        .recursive(true)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|entry| entry.metadata().is_file())
+        .map(|entry| entry.path().to_string())
+        .collect()
 }
 
 #[rstest::rstest]
@@ -4420,7 +4492,7 @@ async fn narthex_copy_keeps_imported_rows_above_compacted_ones(#[case] foreign: 
         let manifest = engine
             .find_region(other)
             .unwrap()
-            .manifest_ctx
+            .region_ctx
             .manifest()
             .await;
         let edit = RegionEdit {
@@ -4579,11 +4651,14 @@ async fn narthex_sequence_override_uses_producer_choice(
             .collect::<Vec<_>>();
         let file = build(&format, &store, metadata.clone(), &batches).await;
         assert_eq!(sample_parts(&file).len(), 2);
-        for preserve_row_sequence in [false, true] {
+        for (preserve_row_sequence, inherits_source_sequence) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
             let handle = FileHandle::new(
                 FileMeta {
                     sequence: std::num::NonZeroU64::new(7),
                     preserve_row_sequence,
+                    inherits_source_sequence,
                     ..file.meta_ref().clone()
                 },
                 new_noop_file_purger(),
@@ -4591,11 +4666,15 @@ async fn narthex_sequence_override_uses_producer_choice(
             let reader = reader::SamplesReader::open(store.clone(), handle, REGION_DIR)
                 .await
                 .unwrap();
-            assert_eq!(
-                reader.sequence_override(owner),
-                (!preserve_row_sequence && use_file_sequence).then_some(7)
-            );
-            assert_eq!(reader.sequence_override(foreign), Some(7));
+            let local = (!preserve_row_sequence && use_file_sequence).then_some(7);
+            assert_eq!(reader.sequence_override(owner), local);
+            // A split target reads a file that it took over like the source does.
+            let expected = if inherits_source_sequence {
+                local
+            } else {
+                Some(7)
+            };
+            assert_eq!(reader.sequence_override(foreign), expected);
         }
     }
 }
@@ -5843,6 +5922,17 @@ async fn concurrent_ipc_reads_share_cached_pages() {
         assert_eq!(expected_reads, reads.take().len());
         // One directory read loads the page with every sample, so the payload only hits it.
         let report = format!("{round:?}");
+        let json: serde_json::Value = serde_json::from_str(&report).unwrap();
+        let io = &json["metrics"]["narthex_metrics"];
+        assert_eq!(
+            io["counts"]["samples_store_ranges"].as_u64(),
+            (expected_reads == 1).then_some(1)
+        );
+        assert_eq!(
+            io["bytes"]["samples_store"].as_u64(),
+            (expected_reads == 1).then_some(bytes.len() as u64)
+        );
+        assert!(io["bytes"]["series_store"].is_null());
         let directory = group.root.payload.end().unwrap() - group.root.payload.offset;
         let fetched = format!("\"fetched\": {}", bytes.len() as u64 - directory);
         assert_eq!(expected_reads == 1, report.contains(&fetched), "{report}");
@@ -7112,6 +7202,51 @@ async fn samples_preserve_opaque_label_suffix() {
     assert!(ExactSeriesKey::from_prevalidated_sparse_key(&key[..21]).is_none());
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn ipc_page_decisions_span_input_batches(#[values(15, 16)] series: u64) {
+    use crate::access_layer::{NarthexSeriesCacheOptions, write_narthex_pair_with_cache};
+    use crate::series_index::cache::{SeriesIndexCache, SeriesWriteDecision};
+    use crate::test_util::sst_util::new_flat_source_from_record_batches;
+
+    let id = |tsid| MetricSeriesId { table_id: 1, tsid };
+    let cache = SeriesIndexCache::new(1 << 20, 21_600, "datanode").unwrap();
+    let mut committed = cache.new_delta(cache.acquire_scope(1, 0, 0).unwrap());
+    cache.record(&mut committed, id(1), SeriesWriteDecision::WriteCover);
+    cache.record(&mut committed, id(2), SeriesWriteDecision::WriteTight);
+    cache.commit_written(&committed);
+
+    // The first page straddles the batching threshold across cases. Its last
+    // series continues into a small page and must be recorded only once.
+    let meta = metadata();
+    let first = (1..=series)
+        .map(|i| (1, i, 1, 1, 1, Some(i)))
+        .collect::<Vec<_>>();
+    let second = [
+        (1, series, 2, 1, 1, Some(series)),
+        (1, series + 1, 1, 1, 1, Some(series + 1)),
+    ];
+    let source = new_flat_source_from_record_batches(vec![
+        batch(&meta, &first, false),
+        batch(&meta, &second, false),
+    ]);
+    let options = NarthexSeriesCacheOptions {
+        cache,
+        owner: 1,
+        version: 0,
+        time_range: None,
+    };
+    let output =
+        write_narthex_pair_with_cache(&store(), REGION_DIR, meta, source, true, Some(options))
+            .await
+            .unwrap();
+    assert_eq!(output.samples.num_series, series + 1);
+    assert_eq!(output.series.unwrap().num_series, series);
+    let delta = output.delta.unwrap();
+    assert_eq!(delta.covered(), &[id(2)]);
+    assert_eq!(delta.tight(), (3..=series + 1).map(id).collect::<Vec<_>>());
+}
+
 #[tokio::test]
 async fn ipc_pages_round_trip_with_series_spanning_parts() {
     let store = store();
@@ -7650,4 +7785,189 @@ async fn independent_windows_share_labels_across_sample_layouts() {
     let count: usize = rows.iter().map(|b| b.df_record_batch().num_rows()).sum();
     assert_eq!(242, count);
     engine.stop().await.unwrap();
+}
+
+fn sample_partition_metrics(meta: &RegionMetadataRef) -> crate::read::scan_util::PartitionMetrics {
+    crate::read::scan_util::PartitionMetrics::new(
+        meta.region_id,
+        0,
+        "test",
+        std::time::Instant::now(),
+        true,
+        &Default::default(),
+    )
+}
+
+fn narthex_sample_counts(metrics: &crate::read::scan_util::PartitionMetrics) -> serde_json::Value {
+    let report = format!("{metrics:?}");
+    let json: serde_json::Value = serde_json::from_str(&report).unwrap();
+    json["metrics"]["narthex_metrics"]["counts"].clone()
+}
+
+fn assert_sample_count(counts: &serde_json::Value, name: &str, expected: u64) {
+    assert_eq!(counts[name].as_u64(), Some(expected), "{name} in {counts}");
+}
+
+/// `expected_tail` is the expected value-decoding row count when the block hits the tail, or
+/// `None` when the request must not hit it.
+async fn check_tail_metrics(
+    name: &str,
+    values: Vec<f64>,
+    encoding: u16,
+    operation: u8,
+    expected_tail: Option<u64>,
+    end: Option<i64>,
+) {
+    let store = store();
+    let meta = metadata();
+    let rows: Vec<Sample> = values
+        .into_iter()
+        .enumerate()
+        .map(|(index, value)| (1, 7, index as i64, 1, operation, Some(value.to_bits())))
+        .collect();
+    let format = ColumnarSamplesFormat::default();
+    let handle = build(&format, &store, meta.clone(), &[batch(&meta, &rows, true)]).await;
+    let (_, _, page, _) = root_page(&store, &handle).await;
+    let Page::Leaf(blocks) = page else {
+        panic!("expected a leaf");
+    };
+    assert_eq!(1, blocks.len(), "{name}");
+    assert_eq!(blocks[0].columns[3].payload.encoding, encoding, "{name}");
+    let reader = format.reader(store, handle).await.unwrap();
+    let expected_output = expected_tail.map_or(rows.len(), |_| 2);
+    for float_put in [false, true] {
+        let metrics = sample_partition_metrics(&meta);
+        let mut request = full_request();
+        request.selection = select_ids(1, [7]);
+        request.end = end;
+        request.last_row_block_tail = true;
+        request.metrics = Some(metrics.clone());
+        if float_put {
+            let mut stream = reader.read_for_merge(request, true).unwrap();
+            let mut output = 0;
+            while let Some(sample) = stream.try_next().await.unwrap() {
+                output += match sample {
+                    MergeSamples::Batch(batch) => batch.num_rows(),
+                    MergeSamples::FloatPut { block, .. } => block.time.len(),
+                };
+            }
+            assert_eq!(expected_output, output, "{name} float_put");
+        } else {
+            let batches = reader
+                .read(request)
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(
+                expected_output,
+                collect_rows(&batches).len(),
+                "{name} arrow"
+            );
+        }
+        let counts = narthex_sample_counts(&metrics);
+        assert_sample_count(&counts, "blocks", 1);
+        assert_sample_count(&counts, "batches", 1);
+        assert_sample_count(&counts, "decoded_rows", rows.len() as u64);
+        assert_sample_count(&counts, "output_rows", expected_output as u64);
+        assert_sample_count(&counts, "shared_times_decoded", 1);
+        assert_eq!(
+            counts["last_row_tail_blocks"].as_u64(),
+            expected_tail.map(|_| 1),
+            "{name} {counts}"
+        );
+        assert_eq!(
+            counts["last_row_tail_value_decoded_rows"].as_u64(),
+            expected_tail,
+            "{name} {counts}"
+        );
+        assert_eq!(
+            counts["float_put_blocks"].as_u64(),
+            (float_put && expected_tail.is_some()).then_some(1),
+            "{name} {counts}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn last_row_tail_metrics_follow_real_value_decoders() {
+    let noisy = |index: i64| {
+        let x = (index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        ((x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9) >> 44) as i64
+    };
+    let runs: Vec<f64> = (0..2048i64)
+        .scan(1_000_000_000, |value, index| {
+            *value += noisy(index) / 256;
+            Some(*value as f64)
+        })
+        .collect();
+    let bits = [
+        0,
+        1 << 63,
+        0x7ff8_0000_0000_0042,
+        f64::INFINITY.to_bits(),
+        1,
+    ];
+    let shuffled: Vec<f64> = (0..2048)
+        .map(|index| f64::from_bits(bits[index % bits.len()]))
+        .collect();
+    let linear: Vec<f64> = (0..2048).map(|index| index as f64 * 0.25).collect();
+    let planes: Vec<f64> = (0..2048i64)
+        .map(|index| (index * 50 + index * index % 97) as f64)
+        .collect();
+    let put = api::v1::OpType::Put as u8;
+    type TailCase = (&'static str, Vec<f64>, u16, u8, Option<u64>, Option<i64>);
+    let cases: [TailCase; 6] = [
+        (
+            "linear decimal",
+            linear,
+            DECIMAL_FLOAT64_ENCODING,
+            put,
+            Some(2),
+            None,
+        ),
+        (
+            "packed decimal runs",
+            runs,
+            DECIMAL_FLOAT64_ENCODING,
+            put,
+            Some(codec::DECIMAL_RUN as u64),
+            None,
+        ),
+        (
+            "decimal planes",
+            planes.clone(),
+            DECIMAL_PLANES_ENCODING,
+            put,
+            Some((8 * codec::DECIMAL_RUN) as u64),
+            None,
+        ),
+        (
+            "decimal planes clipped",
+            planes,
+            DECIMAL_PLANES_ENCODING,
+            put,
+            Some((6 * codec::DECIMAL_RUN) as u64),
+            Some(1500),
+        ),
+        (
+            "shuffled byte planes",
+            shuffled,
+            SHUFFLED_FLOAT64_ENCODING,
+            put,
+            Some(2),
+            None,
+        ),
+        (
+            "tail miss",
+            vec![0.25; 2048],
+            DECIMAL_FLOAT64_ENCODING,
+            api::v1::OpType::Delete as u8,
+            None,
+            None,
+        ),
+    ];
+    for (name, values, encoding, operation, expected_tail, end) in cases {
+        check_tail_metrics(name, values, encoding, operation, expected_tail, end).await;
+    }
 }

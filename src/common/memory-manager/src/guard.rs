@@ -14,7 +14,6 @@
 
 use std::{fmt, mem};
 
-use snafu::ensure;
 use tokio::sync::{OwnedSemaphorePermit, TryAcquireError};
 
 use crate::error::{MemoryAcquireTimeoutSnafu, MemoryLimitExceededSnafu, Result};
@@ -139,13 +138,9 @@ impl<M: MemoryMetrics> MemoryGuard<M> {
                 let additional_permits = quota.bytes_to_permits(bytes);
                 let current_permits = permit.num_permits() as u32;
 
-                ensure!(
-                    current_permits.saturating_add(additional_permits) <= quota.limit_permits,
-                    MemoryLimitExceededSnafu {
-                        requested_bytes: bytes,
-                        limit_bytes: quota.permits_to_bytes(quota.limit_permits)
-                    }
-                );
+                if current_permits.saturating_add(additional_permits) > quota.limit_permits {
+                    return Err(quota.reject_over_limit(bytes));
+                }
 
                 let additional_permit = quota.acquire_permits(additional_permits).await?;
 
@@ -219,11 +214,17 @@ impl<M: MemoryMetrics> MemoryGuard<M> {
                 match tokio::time::timeout(timeout, self.acquire_additional(bytes)).await {
                     Ok(Ok(())) => Ok(()),
                     Ok(Err(e)) => Err(e),
-                    Err(_elapsed) => MemoryAcquireTimeoutSnafu {
-                        requested_bytes: bytes,
-                        waited: timeout,
+                    Err(_elapsed) => {
+                        // Unlimited quotas never wait.
+                        if let GuardState::Limited { quota, .. } = &self.state {
+                            quota.metrics.inc_exhausted("acquire_timeout");
+                        }
+                        MemoryAcquireTimeoutSnafu {
+                            requested_bytes: bytes,
+                            waited: timeout,
+                        }
+                        .fail()
                     }
-                    .fail(),
                 }
             }
             OnExhaustedPolicy::Fail => {

@@ -43,6 +43,7 @@ use crate::sst::index::bloom_filter::INDEX_BLOB_TYPE as BLOOM_BLOB_TYPE;
 use crate::sst::index::fulltext_index::{
     FULLTEXT_BLOOM_VERSION, INDEX_BLOB_TYPE_BLOOM as FULLTEXT_BLOOM_BLOB_TYPE,
     INDEX_BLOB_TYPE_BLOOM_V1 as FULLTEXT_BLOOM_V1_BLOB_TYPE,
+    INDEX_BLOB_TYPE_BLOOM_V2 as FULLTEXT_BLOOM_V2_BLOB_TYPE,
     INDEX_BLOB_TYPE_NATIVE as FULLTEXT_NATIVE_BLOB_TYPE,
     INDEX_BLOB_TYPE_TANTIVY as FULLTEXT_TANTIVY_BLOB_TYPE,
 };
@@ -460,13 +461,17 @@ impl<'a> BlobIndexTypeTargetKey<'a> {
         if let Some(target_key) = Self::target_key_from_blob(blob_type, BLOOM_BLOB_TYPE) {
             Some(BlobIndexTypeTargetKey::BloomFilter(target_key))
         } else if let Some(target_key) =
-            // v2 goes first: the v1 type is a prefix of it.
+            // v3 and v2 go first: the v1 type is a prefix of both.
             Self::target_key_from_blob(blob_type, FULLTEXT_BLOOM_BLOB_TYPE)
         {
             Some(BlobIndexTypeTargetKey::FulltextBloom(
                 target_key,
                 FULLTEXT_BLOOM_VERSION,
             ))
+        } else if let Some(target_key) =
+            Self::target_key_from_blob(blob_type, FULLTEXT_BLOOM_V2_BLOB_TYPE)
+        {
+            Some(BlobIndexTypeTargetKey::FulltextBloom(target_key, 2))
         } else if let Some(target_key) =
             Self::target_key_from_blob(blob_type, FULLTEXT_BLOOM_V1_BLOB_TYPE)
         {

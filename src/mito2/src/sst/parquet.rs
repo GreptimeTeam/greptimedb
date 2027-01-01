@@ -43,6 +43,7 @@ use crate::sst::file::{FileFormat, FileTimeRange};
 use crate::sst::index::IndexOutput;
 use crate::sst::parquet::parallel_writer::EncodeRuntime;
 
+mod dictionary_count;
 pub mod file_range;
 pub mod flat_format;
 pub mod format;
@@ -1764,7 +1765,11 @@ mod tests {
             let reads_before = reads.load(std::sync::atomic::Ordering::Relaxed);
             let fetch_metrics = ParquetFetchMetrics::default();
             let mut reader = range
-                .flat_reader_with_prefetched(None, Some(&fetch_metrics), prefetched)
+                .flat_reader_with_prefetched(
+                    None,
+                    Some(&fetch_metrics),
+                    prefetched.map(push_decoder::FirstFetch::Ahead),
+                )
                 .await
                 .unwrap()
                 .unwrap();
@@ -4309,8 +4314,8 @@ mod tests {
             .unwrap();
         let footer = reader.metadata().await.unwrap();
         for key in [
-            "greptime-fulltext-index-bloom-v2-1",
-            "greptime-fulltext-index-native-v1-2",
+            "greptime-fulltext-index-bloom-v3-1",
+            "greptime-fulltext-index-native-v2-2",
         ] {
             assert!(
                 footer
@@ -4320,7 +4325,7 @@ mod tests {
             );
         }
         let blob = reader
-            .blob("greptime-fulltext-index-bloom-v2-1")
+            .blob("greptime-fulltext-index-bloom-v3-1")
             .await
             .unwrap();
         let bloom = BloomFilterReaderImpl::new(blob.reader().await.unwrap());

@@ -176,20 +176,6 @@ pub struct HandoffFloor {
     pub entry_id: EntryId,
 }
 
-/// Caps a release of the WAL of node `node_id` at `entry_id`, so that it keeps every
-/// pending tail of the node.
-pub(crate) fn cap_wal_release(
-    pending_tails: &[PendingTail],
-    node_id: Option<u64>,
-    entry_id: EntryId,
-) -> EntryId {
-    pending_tails
-        .iter()
-        .filter(|tail| Some(tail.node_id) == node_id)
-        .map(|tail| tail.after)
-        .fold(entry_id, EntryId::min)
-}
-
 impl RegionEdit {
     /// Whether this edit adds or removes data files or series indexes.
     pub(crate) fn has_file_changes(&self) -> bool {
@@ -300,6 +286,33 @@ pub struct RegionManifest {
 impl RegionManifest {
     pub(crate) fn all_files(&self) -> impl Iterator<Item = &FileMetaRef> {
         self.files.values().chain(self.series_indexes.values())
+    }
+
+    /// Returns the indexes touched by a partial truncate that no surviving sample overlaps.
+    pub(crate) fn series_indexes_to_retire(
+        &self,
+        files_to_remove: &[FileMeta],
+        ranges: &[file::FileTimeRange],
+    ) -> Vec<file::RegionFileId> {
+        let removed: HashSet<_> = files_to_remove.iter().map(|file| file.file_id).collect();
+        let surviving_ranges: Vec<_> = self
+            .files
+            .values()
+            .filter(|sample| !removed.contains(&sample.file_id))
+            .map(|sample| sample.time_range)
+            .collect();
+        self.series_indexes
+            .values()
+            .filter(|index| {
+                ranges
+                    .iter()
+                    .any(|range| file::overlaps(&index.time_range, range))
+                    && !surviving_ranges
+                        .iter()
+                        .any(|range| file::overlaps(&index.time_range, range))
+            })
+            .map(|index| index.file_id())
+            .collect()
     }
 
     /// Returns the entry id after which node `node_id` replays its WAL when it opens
@@ -2235,16 +2248,6 @@ mod tests {
         assert_eq!(manifest.wal_replay_start(Some(3)), 40);
         assert_eq!(manifest.wal_replay_start(Some(4)), 10);
         assert_eq!(manifest.wal_replay_start(None), 10);
-    }
-
-    #[test]
-    fn test_cap_wal_release() {
-        let tails = [tail(1, 20, 25), tail(2, 5, 60), tail(1, 30, 40)];
-
-        assert_eq!(cap_wal_release(&tails, Some(1), 50), 20);
-        assert_eq!(cap_wal_release(&tails, Some(1), 10), 10);
-        assert_eq!(cap_wal_release(&tails, Some(3), 50), 50);
-        assert_eq!(cap_wal_release(&tails, None, 50), 50);
     }
 
     const PENDING_TAILS_DELTA: &str =

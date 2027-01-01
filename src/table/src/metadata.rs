@@ -233,7 +233,6 @@ impl<'de> Deserialize<'de> for TableMeta {
 
 impl TableMetaBuilder {
     /// Note: Please always use [new_meta_builder] to create new [TableMetaBuilder].
-    #[cfg(any(test, feature = "testing"))]
     pub fn empty() -> Self {
         Self {
             schema: None,

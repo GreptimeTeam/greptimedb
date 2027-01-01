@@ -16,6 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::sync::Arc;
 
+use futures::TryStreamExt;
 use serde::{Deserialize, Deserializer, Serialize};
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::storage::{MAX_REGION_SEQ, RegionId, RegionNumber};
@@ -33,8 +34,9 @@ use crate::key::{
 };
 use crate::kv_backend::KvBackendRef;
 use crate::kv_backend::txn::Txn;
+use crate::range_stream::{DEFAULT_PAGE_SIZE, PaginationStream};
 use crate::rpc::router::{RegionRoute, region_distribution};
-use crate::rpc::store::BatchGetRequest;
+use crate::rpc::store::{BatchGetRequest, RangeRequest};
 
 /// The key stores table routes
 ///
@@ -441,6 +443,23 @@ impl TableRouteManager {
             }
         }
         Ok(physical_ids)
+    }
+
+    /// Returns whether any logical table uses the physical table. Scans the routes of all tables.
+    pub async fn has_logical_tables(&self, physical_table_id: TableId) -> Result<bool> {
+        let request = RangeRequest::new().with_prefix(TableRouteKey::range_prefix());
+        PaginationStream::new(
+            self.storage.kv_backend.clone(),
+            request,
+            DEFAULT_PAGE_SIZE,
+            |kv| TableRouteValue::try_from_raw_value(&kv.value),
+        )
+        .into_stream()
+        .try_any(|route| async move {
+            matches!(route, TableRouteValue::Logical(route)
+                if route.physical_table_id == physical_table_id)
+        })
+        .await
     }
 
     /// Returns the [TableRouteValue::Physical] recursively.

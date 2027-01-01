@@ -23,6 +23,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use common_error::ext::BoxedError;
 use common_time::Timestamp;
 use futures::stream::BoxStream;
 use store_api::storage::RegionId;
@@ -98,7 +99,7 @@ pub enum WriteFrame {
 pub type BoxWriteFrameStream = BoxStream<'static, WriteFrame>;
 
 /// Stream of bytes returned by [RemoteCache::get_stream].
-pub type BoxBytesStream = BoxStream<'static, Bytes>;
+pub type BoxBytesStream = BoxStream<'static, Result<Bytes, BoxedError>>;
 
 /// Optional shared cache.
 ///
@@ -121,7 +122,13 @@ pub trait RemoteCache: Send + Sync + 'static {
         prefetch: &[CacheSlice],
     ) -> Vec<Option<Bytes>>;
 
-    /// Reads one slice as a stream, for ranges too large for one response.
+    /// Reads a slice as a stream of non-empty chunks.
+    ///
+    /// Returns `None` on a cache miss or failure to open the stream.
+    /// On a hit, the chunks form a contiguous prefix of the requested slice.
+    /// An empty slice yields no chunks. Clean EOF means the entire slice was
+    /// delivered, even when the object size is unknown. Otherwise the stream
+    /// must yield an `Err` and terminate. All preceding chunks remain valid.
     async fn get_stream(&self, obj: &CacheObject<'_>, slice: &CacheSlice)
     -> Option<BoxBytesStream>;
 
@@ -409,6 +416,7 @@ fn slice(kind: SliceKind, range: Range<u64>) -> CacheSlice {
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
+    use futures::StreamExt;
     use store_api::storage::RegionId;
 
     use super::*;
@@ -479,6 +487,24 @@ mod tests {
                 CacheSlice::Metadata(Some(4..20)),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn test_get_stream() {
+        let cache = InMemoryRemoteCache::default();
+        let object = test_remote_object("p", 4);
+        let obj = object.object();
+        let slice = CacheSlice::Data(Some(1..3));
+        assert!(cache.get_stream(&obj, &slice).await.is_none());
+
+        cache.insert(&object, Bytes::from_static(b"abcd"));
+        let mut stream = cache.get_stream(&obj, &slice).await.unwrap();
+        assert_eq!(stream.next().await.unwrap().unwrap(), &b"bc"[..]);
+        assert!(stream.next().await.is_none());
+
+        let empty = CacheSlice::Data(Some(2..2));
+        let mut stream = cache.get_stream(&obj, &empty).await.unwrap();
+        assert!(stream.next().await.is_none());
     }
 
     #[tokio::test]

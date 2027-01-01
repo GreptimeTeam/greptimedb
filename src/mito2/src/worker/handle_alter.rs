@@ -38,10 +38,10 @@ use crate::error::{InvalidMetadataSnafu, InvalidRegionRequestSnafu, RegionBusySn
 use crate::flush::FlushReason;
 use crate::manifest::action::RegionChange;
 use crate::memtable::ensure_json2_uses_flat_format;
-use crate::region::MitoRegionRef;
 use crate::region::options::CompactionOptions::Twcs;
 use crate::region::options::{RegionOptions, TwcsOptions, is_valid_compaction_time_window};
 use crate::region::version::VersionRef;
+use crate::region::{MitoRegionRef, RegionAction};
 use crate::request::{DdlRequest, OptionOutputTx, SenderDdlRequest};
 use crate::sst::FormatType;
 use crate::worker::RegionWorkerLoop;
@@ -54,23 +54,23 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         sender: OptionOutputTx,
     ) {
         let requested_skip_wal = skip_wal_value(&request.kind);
-        let (region, follower_skip_wal) = match self.regions.writable_non_staging_region(region_id)
-        {
-            Ok(region) => (region, None),
-            Err(_) if requested_skip_wal.is_some() => {
-                match self.regions.follower_region(region_id) {
-                    Ok(region) => (region, requested_skip_wal),
-                    Err(e) => {
-                        sender.send(Err(e));
-                        return;
+        let (region, follower_skip_wal) =
+            match self.get_region_for_action(region_id, RegionAction::Alter) {
+                Ok(region) => (region, None),
+                Err(_) if requested_skip_wal.is_some() => {
+                    match self.regions.follower_region(region_id) {
+                        Ok(region) => (region, requested_skip_wal),
+                        Err(e) => {
+                            sender.send(Err(e));
+                            return;
+                        }
                     }
                 }
-            }
-            Err(e) => {
-                sender.send(Err(e));
-                return;
-            }
-        };
+                Err(e) => {
+                    sender.send(Err(e));
+                    return;
+                }
+            };
 
         info!("Try to alter region: {}, request: {:?}", region_id, request);
 
@@ -153,7 +153,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         #[cfg(feature = "enterprise")]
         let request = {
             let mut request = request;
-            if let AlterKind::SyncColumns { column_metadatas } = &mut request.kind {
+            if let AlterKind::SyncColumns {
+                column_metadatas, ..
+            } = &mut request.kind
+            {
                 let width = version
                     .metadata
                     .time_index_column()
@@ -189,10 +192,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             }));
         if !version.memtables.is_empty() && !live_add {
             // A region that awaits its Leader lease cannot commit the flush.
-            if let Err(e) = region
-                .manifest_ctx
-                .ensure_leader_lease_or_downgrading(region_id)
-            {
+            if let Err(e) = region.state_control().ensure_leader_lease_or_downgrading() {
                 sender.send(Err(e));
                 return;
             }
@@ -212,12 +212,11 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             }
 
             // Safety: We have requested flush.
-            self.flush_scheduler
-                .add_ddl_request_to_pending(SenderDdlRequest {
-                    region_id,
-                    sender,
-                    request: DdlRequest::Alter(request),
-                });
+            self.wait_for_flush(SenderDdlRequest {
+                region_id,
+                sender,
+                request: DdlRequest::Alter(request),
+            });
 
             return;
         }
@@ -455,6 +454,17 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     }
 }
 
+/// Returns the requested value when the ALTER changes only `skip_wal`.
+pub(crate) fn skip_wal_value(kind: &AlterKind) -> Option<bool> {
+    let AlterKind::SetRegionOptions { options } = kind else {
+        return None;
+    };
+    let [SetRegionOption::SkipWal(skip_wal)] = options.as_slice() else {
+        return None;
+    };
+    Some(*skip_wal)
+}
+
 /// Returns true if `kind` only changes region options or only adds nullable columns
 /// without a default value, which rows replayed from a pending tail can lack.
 fn is_allowed_with_pending_tails(kind: &AlterKind) -> bool {
@@ -466,16 +476,6 @@ fn is_allowed_with_pending_tails(kind: &AlterKind) -> bool {
         AlterKind::SetRegionOptions { .. } | AlterKind::UnsetRegionOptions { .. } => true,
         _ => false,
     }
-}
-
-fn skip_wal_value(kind: &AlterKind) -> Option<bool> {
-    let AlterKind::SetRegionOptions { options } = kind else {
-        return None;
-    };
-    let [SetRegionOption::SkipWal(skip_wal)] = options.as_slice() else {
-        return None;
-    };
-    Some(*skip_wal)
 }
 
 fn validate_skip_wal_change(

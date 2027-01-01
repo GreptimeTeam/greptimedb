@@ -16,6 +16,13 @@
 
 use crossbeam_utils::atomic::AtomicCell;
 use store_api::region_engine::RegionRole;
+use store_api::storage::RegionId;
+
+use crate::error::{
+    Error, FlushableRegionStateSnafu, RegionBusySnafu, RegionStateSnafu, Result,
+    UpdateManifestSnafu,
+};
+use crate::region::{TailPublication, TailPublicationStale};
 
 /// The observed or expected region state reported in [crate::error::Error].
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -35,7 +42,7 @@ impl std::fmt::Debug for RegionState {
 
 /// The mode an idle leader occupies or a temporary operation returns to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LeaderMode {
+enum LeaderMode {
     Normal,
     Staging,
     Downgrading,
@@ -87,8 +94,13 @@ impl LeaderState {
         Self::STAGING.with_operation(RegionOperation::EndStaging);
 
     /// Returns the underlying leader mode.
-    pub(crate) fn mode(self) -> LeaderMode {
+    fn mode(self) -> LeaderMode {
         self.mode
+    }
+
+    /// Checks whether the edit began in staging mode.
+    pub(crate) fn is_staged_edit(self) -> bool {
+        self == Self::EDITING_IN_STAGING
     }
 
     /// Returns the exclusive worker operation, if present.
@@ -159,13 +171,172 @@ pub(crate) enum WriteAdmission {
     Reject,
 }
 
+/// Operations submitted to a region, including work that does not change its state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RegionAction {
+    Edit,
+    Alter,
+    Truncate,
+    Drop,
+    Compact,
+    EnterStaging,
+    ApplyStaging,
+    Flush,
+    BuildIndex,
+    Copy,
+    Remap,
+    SplitBase,
+    SplitDelta,
+    DiscardTails,
+    BackgroundFlush,
+    BackgroundIndex,
+    SeriesIndex,
+}
+
+/// Only the worker can retain a request and arrange its wakeup.
+#[derive(Debug)]
+pub(crate) enum Admission {
+    Proceed,
+    Enqueue,
+    Reject(Error),
+}
+
+/// The state required under the manifest write lock.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Publication {
+    Operation(LeaderState),
+    Flush,
+    Index,
+}
+
 impl RegionState {
-    /// Returns whether the leader admits writes before lease and partition checks.
-    pub(crate) fn is_writable(self) -> bool {
+    /// Returns whether this snapshot represents a follower.
+    pub(crate) fn is_follower(self) -> bool {
+        self == Self::Follower
+    }
+
+    /// Returns whether the region is an idle leader outside staging and downgrade.
+    pub(crate) fn is_normal(self) -> bool {
+        self == Self::Leader(LeaderState::NORMAL)
+    }
+
+    /// Preserves the historical region-info flag and the idle leader role transitions.
+    pub(crate) fn is_normal_or_staging(self) -> bool {
         matches!(
             self,
             Self::Leader(LeaderState::NORMAL | LeaderState::STAGING)
         )
+    }
+
+    /// Classifies a request against one snapshot. Queue order, lease validity and
+    /// request-specific prerequisites are checked separately by the worker.
+    pub(crate) fn admission(self, region_id: RegionId, action: RegionAction) -> Admission {
+        let normal = self.is_normal();
+        let allowed = match action {
+            RegionAction::Copy | RegionAction::DiscardTails | RegionAction::SplitBase => normal,
+            RegionAction::SplitDelta => self == Self::Leader(LeaderState::STAGING),
+            // Remap reads the committed manifest, even during a staged edit.
+            RegionAction::Remap => {
+                self.is_staged_edit() || self == Self::Leader(LeaderState::STAGING)
+            }
+            RegionAction::BackgroundIndex if self == Self::Leader(LeaderState::ALTERING) => {
+                return Admission::Enqueue;
+            }
+            RegionAction::SeriesIndex
+            | RegionAction::BackgroundFlush
+            | RegionAction::BackgroundIndex => self.is_normal_or_editing(),
+            RegionAction::Edit => {
+                if matches!(
+                    self.operation(),
+                    Some(RegionOperation::Edit | RegionOperation::Alter)
+                ) {
+                    return Admission::Enqueue;
+                }
+                if !self.is_normal_or_staging() {
+                    return Admission::Reject(RegionBusySnafu { region_id }.build());
+                }
+                true
+            }
+            _ if self.blocks_ddl()
+                && (action == RegionAction::Drop
+                    || self.operation() != Some(RegionOperation::EndStaging)) =>
+            {
+                return Admission::Enqueue;
+            }
+            RegionAction::Alter | RegionAction::Truncate => normal,
+            RegionAction::Flush => {
+                if !self.is_flushable() {
+                    return Admission::Reject(
+                        FlushableRegionStateSnafu {
+                            region_id,
+                            state: self,
+                        }
+                        .build(),
+                    );
+                }
+                true
+            }
+            RegionAction::Drop
+            | RegionAction::Compact
+            | RegionAction::EnterStaging
+            | RegionAction::ApplyStaging
+            | RegionAction::BuildIndex => self.is_normal_or_staging(),
+        };
+        if allowed {
+            Admission::Proceed
+        } else {
+            let expect = if matches!(action, RegionAction::Remap | RegionAction::SplitDelta) {
+                LeaderState::STAGING
+            } else {
+                LeaderState::NORMAL
+            };
+            Admission::Reject(
+                RegionStateSnafu {
+                    region_id,
+                    state: self,
+                    expect: Self::Leader(expect),
+                }
+                .build(),
+            )
+        }
+    }
+
+    /// Checks the region state under the manifest lock before validating publication inputs.
+    pub(crate) fn validate_publication(
+        self,
+        region_id: RegionId,
+        publication: Publication,
+    ) -> Result<()> {
+        let allowed = match publication {
+            Publication::Operation(LeaderState::DOWNGRADING) => {
+                let expect = Self::Leader(LeaderState::DOWNGRADING);
+                if self != expect {
+                    return RegionStateSnafu {
+                        region_id,
+                        state: self,
+                        expect,
+                    }
+                    .fail();
+                }
+                true
+            }
+            Publication::Operation(expected) => {
+                self == Self::Leader(expected) || self == Self::Leader(LeaderState::DOWNGRADING)
+            }
+            // An ordinary edit neither changes the schema nor retires frozen memtables.
+            // Index publication also checks the source file and schema generation.
+            Publication::Flush | Publication::Index => {
+                self.is_normal_or_editing() || self == Self::Leader(LeaderState::DOWNGRADING)
+            }
+        };
+        if !allowed {
+            return UpdateManifestSnafu {
+                region_id,
+                state: self,
+            }
+            .fail();
+        }
+        Ok(())
     }
 
     /// Returns the exclusive worker operation, if present.
@@ -177,8 +348,27 @@ impl RegionState {
     pub(crate) fn blocks_ddl(self) -> bool {
         matches!(
             self.operation(),
-            Some(RegionOperation::Edit | RegionOperation::Alter | RegionOperation::EnterStaging)
+            Some(
+                RegionOperation::Edit
+                    | RegionOperation::Alter
+                    | RegionOperation::EnterStaging
+                    | RegionOperation::Truncate
+                    | RegionOperation::EndStaging
+            )
         )
+    }
+
+    /// Returns whether the region should abort index building.
+    pub(crate) fn should_abort_index(self) -> bool {
+        self.in_staging_session()
+            || matches!(
+                self,
+                Self::Follower | Self::Leader(LeaderState::DOWNGRADING)
+            )
+            || matches!(
+                self.operation(),
+                Some(RegionOperation::Drop | RegionOperation::Truncate)
+            )
     }
 
     /// Classifies writes before request-specific checks.
@@ -227,11 +417,12 @@ impl RegionState {
 
     /// Returns whether an edit belongs to the staging session.
     pub(crate) fn is_staged_edit(self) -> bool {
-        self == Self::Leader(LeaderState::EDITING_IN_STAGING)
+        self.into_leader_state()
+            .is_some_and(LeaderState::is_staged_edit)
     }
 
-    /// Allows series index maintenance only on an idle or editing normal leader.
-    pub(crate) fn can_run_series_index_maintenance(self) -> bool {
+    /// Ordinary edits keep the committed schema and frozen memtables valid.
+    pub(crate) fn is_normal_or_editing(self) -> bool {
         matches!(
             self,
             Self::Leader(LeaderState::NORMAL | LeaderState::EDITING)
@@ -253,11 +444,22 @@ impl RegionState {
 
     /// A region with pending tails cannot enter staging.
     pub(crate) fn can_replay_tails(self) -> bool {
-        self == Self::Leader(LeaderState::NORMAL)
+        self.is_normal()
             || matches!(
                 self.operation(),
                 Some(RegionOperation::Alter | RegionOperation::Edit)
             )
+    }
+
+    /// Replay may run during Alter or Edit, but publication must wait for their completion.
+    pub(crate) fn tail_publication_blocker(self) -> Option<TailPublication> {
+        if self.is_normal() {
+            None
+        } else if self.can_replay_tails() {
+            Some(TailPublication::Busy)
+        } else {
+            Some(TailPublication::Stale(TailPublicationStale::State(self)))
+        }
     }
 
     /// Returns the leader state, or [None] for a follower.
@@ -344,7 +546,7 @@ pub(crate) enum RoleTransition {
     Refuse,
 }
 
-/// The role transition table of [super::ManifestContext::set_role].
+/// The role transition table of [super::RegionStateControl::set_role].
 /// A role notification cannot enter staging. EndStaging owns the decision
 /// until the commit result, lease and any concurrent downgrade are known.
 pub(crate) fn next_state(current: RegionState, role: RegionRole) -> RoleTransition {
@@ -405,6 +607,95 @@ impl Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_split_export_requires_idle_leader() {
+        let id = RegionId::new(1, 1);
+        for (action, expected) in [
+            (RegionAction::SplitBase, LeaderState::NORMAL),
+            (RegionAction::SplitDelta, LeaderState::STAGING),
+        ] {
+            for state in [
+                LeaderState::NORMAL,
+                LeaderState::STAGING,
+                LeaderState::EDITING,
+                LeaderState::EDITING_IN_STAGING,
+            ] {
+                let admission = RegionState::Leader(state).admission(id, action);
+                if state == expected {
+                    assert!(matches!(admission, Admission::Proceed));
+                } else {
+                    assert!(matches!(
+                        admission,
+                        Admission::Reject(Error::RegionState { expect, .. })
+                            if expect == RegionState::Leader(expected)
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_admission_and_publication_during_edit() {
+        let id = RegionId::new(1, 1);
+        let editing = RegionState::Leader(LeaderState::EDITING);
+        for action in [
+            RegionAction::Edit,
+            RegionAction::Alter,
+            RegionAction::BuildIndex,
+            RegionAction::Flush,
+            RegionAction::Drop,
+        ] {
+            assert!(
+                matches!(editing.admission(id, action), Admission::Enqueue),
+                "{action:?}"
+            );
+        }
+        for action in [
+            RegionAction::BackgroundFlush,
+            RegionAction::BackgroundIndex,
+            RegionAction::SeriesIndex,
+        ] {
+            assert!(
+                matches!(editing.admission(id, action), Admission::Proceed),
+                "{action:?}"
+            );
+        }
+        for state in [
+            RegionState::Follower,
+            RegionState::Leader(LeaderState::STAGING),
+            RegionState::Leader(LeaderState::EDITING_IN_STAGING),
+            RegionState::Leader(LeaderState::ENDING_STAGING),
+        ] {
+            assert!(matches!(
+                state.admission(id, RegionAction::BackgroundFlush),
+                Admission::Reject(Error::RegionState { .. })
+            ));
+            for publication in [Publication::Flush, Publication::Index] {
+                editing.validate_publication(id, publication).unwrap();
+                assert!(matches!(
+                    state.validate_publication(id, publication),
+                    Err(Error::UpdateManifest { .. })
+                ));
+            }
+        }
+        assert!(
+            editing
+                .validate_publication(id, Publication::Operation(LeaderState::DOWNGRADING))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn test_downgrading_leader_can_flush_but_cannot_accept_edits() {
+        let state = RegionState::Leader(LeaderState::DOWNGRADING);
+        assert!(state.is_flushable());
+        assert!(!state.is_normal_or_staging());
+        assert!(matches!(
+            state.admission(RegionId::new(1, 1), RegionAction::Edit),
+            Admission::Reject(Error::RegionBusy { .. })
+        ));
+    }
 
     #[test]
     fn test_role_transition_table() {

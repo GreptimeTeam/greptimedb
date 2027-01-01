@@ -1,0 +1,8 @@
+name = "downgrade_fulltext_bloom_cjk"
+reason = "Verify v1.3.3, which stores kana and Hangul runs as whole bloom tokens, returns every matching row from fulltext bloom SSTs written by the current binary, which splits those runs into bigrams. v1.3.3 must not find the current bloom blob and scans instead of probing it with its own tokens."
+introduced_by = "feat(fulltext): decide CJK terms and phrases from native postings"
+topologies = ["distributed", "standalone"]
+from_range = [">=v1.4.0"]
+to_range = ["=v1.3.3"]
+features = ["table", "downgrade", "sst", "fulltext"]
+owner = "storage"

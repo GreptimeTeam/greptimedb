@@ -60,7 +60,7 @@ use crate::error::{
 };
 use crate::read::FlatSource;
 use crate::region::options::MergeMode;
-use crate::sst::file::{NarthexFileKind, RegionFileId};
+use crate::sst::file::{FileMeta, NarthexFileKind, RegionFileId};
 use crate::sst::index::{Indexer, IndexerBuilder};
 use crate::sst::parquet::flat_format::{
     FlatWriteFormat, primary_key_column_index, time_index_column_index,
@@ -265,8 +265,11 @@ pub(crate) trait SstWriteGuard: Send + Sync {
         kind: NarthexFileKind,
     ) -> Result<()>;
 
-    /// Records the complete part inventory for cleanup after a later write fails.
+    /// Each writer hands off its part inventory before waiting for the other writer.
     fn narthex_samples_written(&self, _info: &crate::sst::parquet::SstInfo) {}
+
+    /// Tracks the series-index parts even if the samples never finish.
+    fn narthex_series_index_written(&self, _file: &FileMeta) {}
 }
 
 /// Optional ownership and cancellation for an SST write.

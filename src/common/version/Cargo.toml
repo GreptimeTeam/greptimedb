@@ -13,7 +13,3 @@ codec = ["dep:serde"]
 [dependencies]
 const_format.workspace = true
 serde = { workspace = true, optional = true }
-
-[build-dependencies]
-cargo-manifest = "0.19"
-git2 = { version = "0.20", default-features = false }

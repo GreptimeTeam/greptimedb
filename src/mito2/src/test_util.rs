@@ -132,13 +132,6 @@ pub fn tail(node_id: u64, after: EntryId, upto: EntryId) -> PendingTail {
 /// Returns an edit that replaces the pending tails of a region with `pending_tails`.
 pub fn pending_tails_edit(pending_tails: Vec<PendingTail>) -> RegionEdit {
     RegionEdit {
-        files_to_add: vec![],
-        files_to_remove: vec![],
-        timestamp_ms: None,
-        compaction_time_window: None,
-        flushed_entry_id: None,
-        flushed_sequence: None,
-        committed_sequence: None,
         wal_recovery: WalRecoveryEdit {
             pending_tails: Some(pending_tails),
             handoff_floor: None,

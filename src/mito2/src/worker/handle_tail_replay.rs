@@ -15,21 +15,15 @@
 //! Starting, applying and ending background replays of pending WAL tails, and discarding
 //! pending tails without replaying them.
 
-use std::sync::Arc;
-
 use common_telemetry::{error, info, warn};
 use store_api::logstore::LogStore;
 use store_api::storage::RegionId;
 use tokio::sync::mpsc::Sender;
 
 use crate::config::IndexBuildMode;
-use crate::error::{RegionBusySnafu, RegionStateSnafu};
-use crate::manifest::action::{
-    PendingTail, RegionEdit, RegionMetaAction, RegionMetaActionList, WalRecoveryEdit,
-};
-use crate::region::{
-    LeaderState, MitoRegion, MitoRegionRef, RegionState, TailPublication, TailsEditor,
-};
+use crate::error::RegionBusySnafu;
+use crate::manifest::action::{PendingTail, RegionEdit, WalRecoveryEdit};
+use crate::region::{MitoRegion, MitoRegionRef, RegionAction, TailPublication};
 use crate::request::{BackgroundNotify, BuildIndexRequest, OptionOutputTx, WorkerRequestWithTime};
 use crate::schedule::CancellableTaskState;
 use crate::sst::index::IndexBuildType;
@@ -104,14 +98,14 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     /// a replay or a sync that changed them first makes it fail as busy, and a running replay
     /// of the region is left to find the tails changed. Without conditional publication it also
     /// fails as busy while a replay's update has an uncertain result, see
-    /// [ManifestContext::update_manifest_for_tails](crate::region::ManifestContext::update_manifest_for_tails).
+    /// `ManifestWriter::discard_tails`.
     pub(crate) fn handle_discard_pending_tails(
         &mut self,
         region_id: RegionId,
         node_id: u64,
         sender: OptionOutputTx,
     ) {
-        let region = match self.regions.writable_non_staging_region(region_id) {
+        let region = match self.get_region_for_action(region_id, RegionAction::DiscardTails) {
             Ok(region) => region,
             Err(e) => {
                 sender.send(Err(e));
@@ -148,11 +142,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         let request_sender = self.sender.clone();
         let listener = self.listener.clone();
         common_runtime::spawn_global(async move {
-            let action_list =
-                RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
             match region
-                .manifest_ctx
-                .update_manifest_for_tails(&tails, action_list, TailsEditor::Discard)
+                .region_ctx
+                .manifest_writer()
+                .discard_tails(&tails, edit.clone())
                 .await
             {
                 Ok(TailPublication::Committed(manifest_version)) => {
@@ -178,23 +171,11 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                     );
                     sender.send(RegionBusySnafu { region_id }.fail());
                 }
-                Ok(TailPublication::Stale) => {
-                    let state = region.state();
-                    if state == RegionState::Leader(LeaderState::NORMAL) {
-                        info!(
-                            "Region {region_id} changed its pending tails, not discarding the tails from node {node_id}"
-                        );
-                        sender.send(RegionBusySnafu { region_id }.fail());
-                    } else {
-                        sender.send(
-                            RegionStateSnafu {
-                                region_id,
-                                state,
-                                expect: RegionState::Leader(LeaderState::NORMAL),
-                            }
-                            .fail(),
-                        );
-                    }
+                Ok(TailPublication::Stale(reason)) => {
+                    info!(
+                        "Region {region_id} cannot discard tails from node {node_id}: {reason:?}"
+                    );
+                    sender.send(Err(reason.into_discard_error(region_id)));
                 }
                 Err(e) => {
                     error!(e; "Failed to discard the pending WAL tails of region {region_id} from node {node_id}");
@@ -232,8 +213,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         edit: RegionEdit,
         tails: &[PendingTail],
     ) {
-        let registered = self.regions.get_region(region_id);
-        if !registered.is_some_and(|registered| Arc::ptr_eq(&registered, region)) {
+        if !self.regions.is_registered(region) {
             info!("Region {region_id} changed after its tails were published");
             return;
         }
@@ -262,8 +242,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     /// Cancels the tail replay of the region unless `region`, the instance a role change made
     /// unable to replay, was replaced since.
     pub(crate) fn handle_region_cannot_replay(&self, region_id: RegionId, region: MitoRegionRef) {
-        let registered = self.regions.get_region(region_id);
-        if registered.is_some_and(|registered| Arc::ptr_eq(&registered, &region)) {
+        if self.regions.is_registered(&region) {
             self.cancel_tail_replay(region_id);
         }
     }
@@ -292,7 +271,7 @@ pub(crate) fn raise_last_entry_id(region: &MitoRegion, edit: &RegionEdit) {
 pub(crate) fn notify_writable(sender: &Sender<WorkerRequestWithTime>, region: &MitoRegionRef) {
     #[cfg(test)]
     region
-        .manifest_ctx
+        .region_ctx
         .writable_notifications
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let sender = sender.clone();

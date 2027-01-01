@@ -37,14 +37,14 @@ use pipeline::{
     ContextReq, GreptimePipelineParams, PipelineContext, PipelineWay, SchemaInfo, SelectInfo,
 };
 use session::context::QueryContextRef;
-use snafu::ensure;
+use snafu::{OptionExt, ensure};
 use table::requests::TABLE_DATA_MODEL_LOG_V1;
 use vrl::prelude::NotNan;
 use vrl::value::{KeyString, Value as VrlValue};
 
 use crate::error::{
     Error, IncompatibleSchemaSnafu, InvalidParameterSnafu, NotSupportedSnafu, Result,
-    UnsupportedJsonDataTypeForTagSnafu,
+    TimestampOverflowSnafu, UnsupportedJsonDataTypeForTagSnafu,
 };
 use crate::http::event::PipelineIngestRequest;
 use crate::otlp::coerce::{coerce_value_data, is_supported_signed_to_unsigned_coercion};
@@ -102,7 +102,7 @@ pub async fn to_grpc_insert_requests(
             Ok(ContextReq::default_opt_with_reqs(vec![insert_request]))
         }
         PipelineWay::Pipeline(pipeline_def) => {
-            let array = parse_export_logs_service_request(request);
+            let array = parse_export_logs_service_request(request)?;
 
             let pipeline_ctx =
                 PipelineContext::new(&pipeline_def, &pipeline_params, query_ctx.channel());
@@ -151,6 +151,12 @@ fn scope_to_jsonb(
         .unwrap_or((JsonbValue::Null, None, None))
 }
 
+fn checked_nanos(value: u64, field: &str) -> Result<i64> {
+    i64::try_from(value)
+        .ok()
+        .context(TimestampOverflowSnafu { error: field })
+}
+
 fn log_to_pipeline_value(
     log: LogRecord,
     resource_schema_url: VrlValue,
@@ -159,16 +165,19 @@ fn log_to_pipeline_value(
     scope_name: VrlValue,
     scope_version: VrlValue,
     scope_attrs: VrlValue,
-) -> VrlValue {
+) -> Result<VrlValue> {
     let log_attrs = VrlValue::Object(key_value_to_map(log.attributes));
     let mut map = BTreeMap::new();
     map.insert(
         "Timestamp".into(),
-        VrlValue::Integer(log.time_unix_nano as i64),
+        VrlValue::Integer(checked_nanos(log.time_unix_nano, "log.time_unix_nano")?),
     );
     map.insert(
         "ObservedTimestamp".into(),
-        VrlValue::Integer(log.observed_time_unix_nano as i64),
+        VrlValue::Integer(checked_nanos(
+            log.observed_time_unix_nano,
+            "log.observed_time_unix_nano",
+        )?),
     );
 
     // need to be convert to string
@@ -205,7 +214,7 @@ fn log_to_pipeline_value(
     map.insert("ScopeVersion".into(), scope_version);
     map.insert("ScopeAttributes".into(), scope_attrs);
     map.insert("LogAttributes".into(), log_attrs);
-    VrlValue::Object(map)
+    Ok(VrlValue::Object(map))
 }
 
 /// Built-in columns of a direct OTLP log row, in row order.
@@ -459,16 +468,18 @@ fn build_otlp_build_in_row(
     log_attr: &JsonbValue,
     service_name: Option<String>,
     parse_ctx: &ParseContext,
-) -> Row {
+) -> Result<Row> {
     let ts = if log.time_unix_nano != 0 {
-        log.time_unix_nano
+        checked_nanos(log.time_unix_nano, "log.time_unix_nano")?
+    } else if log.observed_time_unix_nano != 0 {
+        checked_nanos(log.observed_time_unix_nano, "log.observed_time_unix_nano")?
     } else {
-        log.observed_time_unix_nano
+        parse_ctx.receive_time_nanos
     };
 
     let mut row = vec![
         GreptimeValue {
-            value_data: Some(ValueData::TimestampNanosecondValue(ts as i64)),
+            value_data: Some(ValueData::TimestampNanosecondValue(ts)),
         },
         GreptimeValue {
             value_data: Some(ValueData::StringValue(bytes_to_hex_string(&log.trace_id))),
@@ -527,13 +538,16 @@ fn build_otlp_build_in_row(
                     .then_some(ValueData::StringValue(log.event_name)),
             },
             GreptimeValue {
-                value_data: (log.observed_time_unix_nano != 0).then_some(
-                    ValueData::TimestampNanosecondValue(log.observed_time_unix_nano as i64),
-                ),
+                value_data: (log.observed_time_unix_nano != 0)
+                    .then(|| {
+                        checked_nanos(log.observed_time_unix_nano, "log.observed_time_unix_nano")
+                    })
+                    .transpose()?
+                    .map(ValueData::TimestampNanosecondValue),
             },
         ]);
     }
-    Row { values: row }
+    Ok(Row { values: row })
 }
 
 /// Reads a `service_name` value the request asked to extract from `attrs`, with
@@ -997,6 +1011,7 @@ fn parse_resource(
 }
 
 struct ParseContext<'a> {
+    receive_time_nanos: i64,
     // input selected keys
     select_info: Box<SelectInfo>,
     v1_schema: bool,
@@ -1034,6 +1049,7 @@ impl<'a> ParseContext<'a> {
     ) -> ParseContext<'a> {
         let len = select_info.keys.len();
         ParseContext {
+            receive_time_nanos: Timestamp::current_time(TimeUnit::Nanosecond).value(),
             select_info,
             v1_schema,
             extract_service_name,
@@ -1101,7 +1117,7 @@ fn parse_log(log_records: Vec<LogRecord>, parse_ctx: &mut ParseContext) -> Resul
         } else {
             None
         };
-        let mut row = build_otlp_build_in_row(log, &log_attr, service_name, parse_ctx);
+        let mut row = build_otlp_build_in_row(log, &log_attr, service_name, parse_ctx)?;
 
         let log_values = extract_field_from_attr_and_combine_schema(
             &parse_ctx.select_info,
@@ -1142,7 +1158,7 @@ fn merge_values(
 
 /// transform otlp logs request to pipeline value
 /// https://opentelemetry.io/docs/concepts/signals/logs/
-fn parse_export_logs_service_request(request: ExportLogsServiceRequest) -> Vec<VrlValue> {
+fn parse_export_logs_service_request(request: ExportLogsServiceRequest) -> Result<Vec<VrlValue>> {
     let mut result = Vec::new();
     for r in request.resource_logs {
         let resource_attr = r
@@ -1163,12 +1179,12 @@ fn parse_export_logs_service_request(request: ExportLogsServiceRequest) -> Vec<V
                     scope_name.clone(),
                     scope_version.clone(),
                     scope_attrs.clone(),
-                );
+                )?;
                 result.push(value);
             }
         }
     }
-    result
+    Ok(result)
 }
 
 // convert AnyValue to pipeline value
@@ -1313,6 +1329,78 @@ mod tests {
             .iter()
             .position(|schema| schema.column_name == name)
             .unwrap()
+    }
+
+    fn request_with_timestamps(time: u64, observed: u64) -> ExportLogsServiceRequest {
+        let mut request = request_with_log_attrs(vec![]);
+        let log = &mut request.resource_logs[0].scope_logs[0].log_records[0];
+        log.time_unix_nano = time;
+        log.observed_time_unix_nano = observed;
+        request
+    }
+
+    fn parse_timestamps(time: u64, observed: u64) -> Result<Rows> {
+        parse_with_select(request_with_timestamps(time, observed), "", None)
+    }
+
+    #[test]
+    fn test_log_timestamp_fallback() {
+        let now = || Timestamp::current_time(TimeUnit::Nanosecond).value();
+        let before = now();
+        let rows = parse_timestamps(0, 0).unwrap();
+        let Some(ValueData::TimestampNanosecondValue(ts)) = value_at(&rows, 0, "timestamp") else {
+            panic!("missing receive timestamp");
+        };
+        assert!((before..=now()).contains(&ts));
+        assert_eq!(None, value_at(&rows, 0, "observed_timestamp"));
+
+        let rows = parse_timestamps(0, 123).unwrap();
+        for column in ["timestamp", "observed_timestamp"] {
+            assert_eq!(
+                Some(ValueData::TimestampNanosecondValue(123)),
+                value_at(&rows, 0, column)
+            );
+        }
+    }
+
+    #[test]
+    fn test_log_timestamp_overflow() {
+        let overflow = i64::MAX as u64 + 1;
+        for (time, observed) in [(overflow, 0), (0, overflow), (1, overflow)] {
+            assert!(matches!(
+                parse_timestamps(time, observed),
+                Err(Error::TimestampOverflow { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn test_pipeline_log_timestamps_checked_and_raw() {
+        for (time, observed) in [
+            (0, 0),
+            (0, 123),
+            (100, 200),
+            (i64::MAX as u64, i64::MAX as u64),
+        ] {
+            let values =
+                parse_export_logs_service_request(request_with_timestamps(time, observed)).unwrap();
+            let VrlValue::Object(map) = &values[0] else {
+                panic!("expected pipeline log object");
+            };
+            assert_eq!(Some(&VrlValue::Integer(time as i64)), map.get("Timestamp"));
+            assert_eq!(
+                Some(&VrlValue::Integer(observed as i64)),
+                map.get("ObservedTimestamp")
+            );
+        }
+
+        let overflow = i64::MAX as u64 + 1;
+        for (time, observed) in [(overflow, 0), (0, overflow), (1, overflow)] {
+            assert!(matches!(
+                parse_export_logs_service_request(request_with_timestamps(time, observed)),
+                Err(Error::TimestampOverflow { .. })
+            ));
+        }
     }
 
     #[test]

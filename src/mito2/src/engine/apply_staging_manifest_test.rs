@@ -14,11 +14,13 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use std::{assert_matches, fs};
 
+use api::region::RegionResponse;
 use api::v1::Rows;
 use api::v1::region::{StrictWindow, compact_request};
-use common_error::ext::{ErrorExt, RetryHint};
+use common_error::ext::{BoxedError, ErrorExt, RetryHint};
 use common_function::utils::partition_expr_version;
 use common_recordbatch::RecordBatches;
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
@@ -31,28 +33,33 @@ use partition::expr::{PartitionExpr, col};
 use store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME;
 use store_api::region_engine::{
     BoundTag, QueryScanContext, RawLabelSource, RegionEngine, RegionRole, RemapManifestsRequest,
-    SettableRegionRoleState,
+    SettableRegionRoleState, SplitPhase,
 };
 use store_api::region_request::{
-    ApplyStagingManifestRequest, EnterStagingRequest, RegionCompactRequest, RegionFlushRequest,
+    ApplyStagingManifestRequest, EnterStagingRequest, PRIVATE_SPLIT_OPTION, PathType,
+    RegionCloseRequest, RegionCompactRequest, RegionCreateRequest, RegionFlushRequest,
     RegionPutRequest, RegionRequest, StagingPartitionDirective,
 };
 use store_api::storage::{FileId, RegionId, TimeSeriesDistribution};
 
 use super::ScanRequest;
 use crate::config::MitoConfig;
+use crate::engine::MitoEngine;
 use crate::error::Error;
 use crate::manifest::action::{
     RegionChange, RegionEdit, RegionManifest, RegionMetaAction, RegionMetaActionList,
     RemapStagingBlob,
 };
+use crate::region::{IndexBuildSource, IndexPublication};
+use crate::remap_manifest::split_manifest_prefix;
 use crate::sst::FormatType;
 use crate::sst::file::FileMeta;
 use crate::sst::file_metadata::MetadataRef;
 use crate::test_util::sst_util::new_sparse_primary_key;
 use crate::test_util::{
-    CreateRequestBuilder, DeltaFaults, TestEnv, build_rows, build_rows_for_key, flush_region,
-    put_rows, reopen_region, rows_schema, sparse_metric_create_request, sparse_metric_put,
+    CreateRequestBuilder, DeltaFaults, TestEnv, build_delete_rows_for_key, build_rows,
+    build_rows_for_key, delete_rows, delete_rows_schema, flush_region, put_rows, reopen_region,
+    rows_schema, sparse_metric_create_request, sparse_metric_put,
 };
 
 fn range_expr(col_name: &str, start: i64, end: i64) -> PartitionExpr {
@@ -96,7 +103,7 @@ async fn test_apply_staging_manifest_preserves_metadata_aggr_evidence(
     let source_manifest = engine
         .get_region(source)
         .unwrap()
-        .manifest_ctx
+        .region_ctx
         .manifest()
         .await;
     let source_file = source_manifest.files.values().next().unwrap();
@@ -174,7 +181,7 @@ async fn test_apply_staging_manifest_preserves_metadata_aggr_evidence(
         .unwrap();
 
     let region = engine.get_region(target).unwrap();
-    let manifest = region.manifest_ctx.manifest().await;
+    let manifest = region.region_ctx.manifest().await;
     let imported = &manifest.files[&source_file.file_id];
     assert!(imported.dedup_marker_trusted);
     assert_eq!(imported.partition_expr.as_deref(), Some(&source_expr));
@@ -194,6 +201,822 @@ async fn test_apply_staging_manifest_preserves_metadata_aggr_evidence(
         rows.iter().map(|batch| batch.num_rows()).sum::<usize>(),
         expected_rows
     );
+}
+
+/// The regions of a private split share files, so none of them may delete a file on its own.
+fn private_split_config() -> MitoConfig {
+    let mut config = MitoConfig::default();
+    config.gc.enable = true;
+    config
+}
+
+/// Returns the reason of the rejection.
+fn assert_rejected(result: std::result::Result<RegionResponse, BoxedError>) -> String {
+    let error = result.unwrap_err().into_inner();
+    match error.as_any().downcast_ref::<Error>() {
+        Some(Error::InvalidRequest { reason, .. }) => reason.clone(),
+        _ => panic!("unexpected error: {error:?}"),
+    }
+}
+
+/// Splits `source` by tag at `m`, and at `t` for a third target.
+async fn prepare_private_pass<const N: usize>(
+    engine: &MitoEngine,
+    source: RegionId,
+    targets: [RegionId; N],
+    create: &RegionCreateRequest,
+    phase: SplitPhase,
+) -> RemapManifestsRequest {
+    let expressions: [String; N] = std::array::from_fn(|i| {
+        let lower = col("tag_0").gt_eq(Value::from(["a", "m", "t"][i]));
+        let expr = if i + 1 < N {
+            lower.and(col("tag_0").lt(Value::from(["m", "t"][i])))
+        } else {
+            lower
+        };
+        expr.as_json_str().unwrap()
+    });
+    match phase {
+        SplitPhase::Base => {
+            for (target, expr) in targets.into_iter().zip(&expressions) {
+                let mut request = create.clone();
+                request.partition_expr_json = Some(expr.clone());
+                request
+                    .options
+                    .insert(PRIVATE_SPLIT_OPTION.into(), "true".into());
+                engine
+                    .handle_request(target, RegionRequest::Create(request))
+                    .await
+                    .unwrap();
+            }
+        }
+        SplitPhase::Delta => {
+            engine
+                .handle_request(
+                    source,
+                    RegionRequest::EnterStaging(EnterStagingRequest {
+                        partition_directive: StagingPartitionDirective::RejectAllWrites,
+                    }),
+                )
+                .await
+                .unwrap();
+        }
+    }
+    RemapManifestsRequest {
+        region_id: source,
+        input_regions: vec![source],
+        region_mapping: [(source, targets.to_vec())].into(),
+        new_partition_exprs: targets.into_iter().zip(expressions).collect(),
+        validate_only: false,
+        use_remap_staging_blob: false,
+        split_phase: Some(phase),
+    }
+}
+
+async fn remap_private_pass<const N: usize>(
+    engine: &MitoEngine,
+    targets: [RegionId; N],
+    request: RemapManifestsRequest,
+) -> [ApplyStagingManifestRequest; N] {
+    let source = request.region_id;
+    let mut expressions = targets.map(|id| request.new_partition_exprs[&id].clone());
+    let mut response = engine.remap_manifests(request).await.unwrap();
+    std::array::from_fn(|i| ApplyStagingManifestRequest {
+        partition_expr: std::mem::take(&mut expressions[i]),
+        central_region_id: source,
+        manifest_path: response.manifest_paths.remove(&targets[i]).unwrap(),
+    })
+}
+
+/// The old owner wrote a high physical sequence, but the source admitted its
+/// file at sequence 1. A split must not resurrect that physical row.
+async fn import_older_history(engine: &MitoEngine, source: RegionId, create: &RegionCreateRequest) {
+    let origin = RegionId::new(source.table_id(), 0);
+    engine
+        .handle_request(origin, RegionRequest::Create(create.clone()))
+        .await
+        .unwrap();
+    put_rows(
+        engine,
+        origin,
+        Rows {
+            schema: rows_schema(create),
+            rows: vec![build_rows_for_key("a", 0, 1, 99).pop().unwrap(); 32],
+        },
+    )
+    .await;
+    flush_region(engine, origin, None).await;
+    engine
+        .set_region_role_state_gracefully(origin, SettableRegionRoleState::StagingLeader)
+        .await
+        .unwrap();
+    let expr = col("tag_0").gt_eq(Value::from("a")).as_json_str().unwrap();
+    let result = engine
+        .remap_manifests(RemapManifestsRequest {
+            region_id: origin,
+            input_regions: vec![origin],
+            region_mapping: [(origin, vec![source])].into(),
+            new_partition_exprs: [(source, expr.clone())].into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    engine
+        .handle_request(
+            source,
+            RegionRequest::EnterStaging(EnterStagingRequest {
+                partition_directive: StagingPartitionDirective::UpdatePartitionExpr(expr.clone()),
+            }),
+        )
+        .await
+        .unwrap();
+    engine
+        .handle_request(
+            source,
+            RegionRequest::ApplyStagingManifest(ApplyStagingManifestRequest {
+                partition_expr: expr,
+                central_region_id: origin,
+                manifest_path: result.manifest_paths[&source].clone(),
+            }),
+        )
+        .await
+        .unwrap();
+    assert_target_value(engine, source, 99.0).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn test_private_split_orders_overwrites_and_deletes(#[values(false, true)] flat: bool) {
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            default_flat_format: flat,
+            min_compaction_interval: Duration::from_secs(3600),
+            schedule_compaction_after_edit: false,
+            ..private_split_config()
+        })
+        .await;
+    let source = RegionId::new(1, 1);
+    let targets @ [left, right] = [RegionId::new(1, 2), RegionId::new(1, 3)];
+    let create = CreateRequestBuilder::new().build();
+    engine
+        .handle_request(source, RegionRequest::Create(create.clone()))
+        .await
+        .unwrap();
+    import_older_history(&engine, source, &create).await;
+    let puts = |key: &str, end, value| Rows {
+        schema: rows_schema(&create),
+        rows: build_rows_for_key(key, 0, end, value),
+    };
+    let deletes = |key: &str, start, end| Rows {
+        schema: delete_rows_schema(&create),
+        rows: build_delete_rows_for_key(key, start, end),
+    };
+    let apply =
+        |id, request| engine.handle_request(id, RegionRequest::ApplyStagingManifest(request));
+
+    // Each operation has its own SST. Only timestamp 0 is reinserted.
+    let pause = engine.pause_compaction(source).await.unwrap();
+    put_rows(&engine, source, puts("a", 3, 20)).await;
+    flush_region(&engine, source, None).await;
+    delete_rows(&engine, source, deletes("a", 0, 2)).await;
+    flush_region(&engine, source, None).await;
+    put_rows(&engine, source, puts("a", 1, 30)).await;
+    flush_region(&engine, source, None).await;
+    drop(pause);
+    let base = prepare_private_pass(&engine, source, targets, &create, SplitPhase::Base).await;
+    let [base_left, base_right] = remap_private_pass(&engine, targets, base).await;
+    let mut other_range = base_left.clone();
+    other_range.partition_expr = base_right.partition_expr.clone();
+    assert_rejected(apply(left, other_range.clone()).await);
+    apply(left, base_left.clone()).await.unwrap();
+    assert_rejected(apply(left, other_range).await);
+    // The replies are lost, so metasrv sends the requests again.
+    prepare_private_pass(&engine, source, targets, &create, SplitPhase::Base).await;
+    apply(left, base_left.clone()).await.unwrap();
+    assert_eq!(
+        1,
+        engine
+            .get_region(left)
+            .unwrap()
+            .region_ctx
+            .manifest_version()
+            .await
+    );
+    let put = RegionPutRequest {
+        skip_wal: false,
+        rows: puts("a", 1, 99),
+        hint: None,
+        partition_expr_version: None,
+    };
+    let error = engine
+        .handle_request(left, RegionRequest::Put(put))
+        .await
+        .unwrap_err();
+    assert_matches!(
+        error.into_inner().as_any().downcast_ref::<Error>().unwrap(),
+        Error::RejectWriteInStaging { .. }
+    );
+
+    // Delete the left child's remaining base row and rewrite the right child
+    // while the source is writable. EnterStaging flushes the last put.
+    delete_rows(&engine, source, deletes("a", 2, 3)).await;
+    put_rows(&engine, source, puts("z", 2, 40)).await;
+    flush_region(&engine, source, None).await;
+    delete_rows(&engine, source, deletes("z", 0, 2)).await;
+    flush_region(&engine, source, None).await;
+    put_rows(&engine, source, puts("z", 1, 50)).await;
+    let delta = prepare_private_pass(&engine, source, targets, &create, SplitPhase::Delta).await;
+    // Lose the first reply. Apply only the paths returned by the retry.
+    engine.remap_manifests(delta.clone()).await.unwrap();
+    let [delta_left, delta_right] = remap_private_pass(&engine, targets, delta).await;
+    let reason = assert_rejected(apply(right, delta_right.clone()).await);
+    assert!(reason.contains("nothing"), "{reason}");
+    apply(right, base_right).await.unwrap();
+    apply(right, delta_right.clone()).await.unwrap();
+    apply(left, delta_left.clone()).await.unwrap();
+    let region = engine.get_region(left).unwrap();
+    let version = region.region_ctx.manifest_version().await;
+    apply(left, delta_left.clone()).await.unwrap();
+    let reason = assert_rejected(apply(left, base_left).await);
+    assert!(reason.ends_with(&delta_left.manifest_path), "{reason}");
+    assert_eq!(version, region.region_ctx.manifest_version().await);
+    drop(region);
+
+    // Another export is not a retry of the imported one.
+    let store = engine
+        .get_region(right)
+        .unwrap()
+        .region_ctx
+        .manifest_lock_for_test()
+        .read()
+        .await
+        .store();
+    let blobs = store.staging_storage().blob_storage();
+    let mut other = delta_right;
+    let bytes = blobs.get(&other.manifest_path).await.unwrap();
+    other.manifest_path = split_manifest_prefix(SplitPhase::Delta, source) + "other";
+    blobs.put(&other.manifest_path, bytes).await.unwrap();
+    assert_rejected(apply(right, other).await);
+
+    let frontier = engine.get_region(source).unwrap().find_committed_sequence();
+    for (id, expected) in [(left, 30.0), (right, 50.0)] {
+        engine
+            .set_region_role_state_gracefully(id, SettableRegionRoleState::Leader)
+            .await
+            .unwrap();
+        assert_target_value(&engine, id, expected).await;
+        reopen_region(
+            &engine,
+            id,
+            create.table_dir.clone(),
+            true,
+            create.options.clone(),
+        )
+        .await;
+        assert_target_value(&engine, id, expected).await;
+        let reopened = engine.get_region(id).unwrap();
+        assert_eq!(frontier, reopened.find_committed_sequence());
+        assert_eq!(frontier, reopened.flushed_sequence());
+        assert_eq!(0, reopened.version_control.current().last_entry_id);
+    }
+    assert_rejected(apply(left, delta_left).await);
+
+    engine
+        .handle_request(
+            left,
+            RegionRequest::Compact(RegionCompactRequest {
+                options: compact_request::Options::StrictWindow(StrictWindow {
+                    window_seconds: 60,
+                }),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(1, current_file_ids(&engine, left).len());
+    assert_target_value(&engine, left, 30.0).await;
+
+    // An open or closed region that is in use does not become the target of a split again.
+    let mut again = create.clone();
+    again.partition_expr_json = engine
+        .get_region(right)
+        .unwrap()
+        .metadata()
+        .partition_expr
+        .clone();
+    again
+        .options
+        .insert(PRIVATE_SPLIT_OPTION.into(), "true".into());
+    let create_again = async || {
+        let request = RegionRequest::Create(again.clone());
+        engine.handle_request(right, request).await
+    };
+    assert_rejected(create_again().await);
+    let close = RegionRequest::Close(RegionCloseRequest::default());
+    engine.handle_request(right, close).await.unwrap();
+    assert_rejected(create_again().await);
+
+    // The first target WAL entry must survive replay and beat the imported history.
+    put_rows(&engine, left, puts("a", 1, 60)).await;
+    assert_target_value(&engine, left, 60.0).await;
+    let written = engine.get_region(left).unwrap().version_control.current();
+    assert_eq!(1, written.last_entry_id);
+    assert_eq!(frontier + 1, written.committed_sequence);
+    reopen_region(&engine, left, create.table_dir, true, create.options).await;
+    assert_target_value(&engine, left, 60.0).await;
+}
+
+#[tokio::test]
+async fn test_private_split_into_three_targets() {
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(private_split_config()).await;
+    let source = RegionId::new(1, 1);
+    let targets = [2, 3, 4].map(|number| RegionId::new(1, number));
+    let create = CreateRequestBuilder::new().build();
+    engine
+        .handle_request(source, RegionRequest::Create(create.clone()))
+        .await
+        .unwrap();
+    let put = async |key: &str, value| {
+        let rows = Rows {
+            schema: rows_schema(&create),
+            rows: build_rows_for_key(key, 0, 1, value),
+        };
+        put_rows(&engine, source, rows).await;
+    };
+    for (key, value) in [("a", 1), ("m", 2), ("z", 3)] {
+        put(key, value).await;
+    }
+    flush_region(&engine, source, None).await;
+    let region = engine.get_region(source).unwrap();
+    let manifest = region.region_ctx.manifest().await;
+    let indexed = FileMeta::clone(manifest.files.values().next().unwrap());
+
+    // Only the middle target's row changes after the base.
+    let expected = [1.0, 4.0, 3.0];
+    let mut last_import = None;
+    for phase in [SplitPhase::Base, SplitPhase::Delta] {
+        if phase == SplitPhase::Delta {
+            put("m", 4).await;
+            // An index build of the base file also finishes after the base.
+            let updated = FileMeta {
+                index_version: indexed.index_version + 1,
+                ..indexed.clone()
+            };
+            let schema_version = region.version().metadata.schema_version;
+            let index_source = IndexBuildSource::new(indexed.clone(), schema_version);
+            let published = region
+                .region_ctx
+                .manifest_writer()
+                .index(&index_source, updated)
+                .await
+                .unwrap();
+            assert_matches!(published, IndexPublication::Committed { .. });
+        }
+        let request = prepare_private_pass(&engine, source, targets, &create, phase).await;
+        let applies = remap_private_pass(&engine, targets, request).await;
+        for (target, apply) in targets.into_iter().zip(applies) {
+            let import = RegionRequest::ApplyStagingManifest(apply.clone());
+            engine.handle_request(target, import).await.unwrap();
+            last_import = Some(apply);
+        }
+    }
+    for (target, expected) in targets.into_iter().zip(expected) {
+        engine
+            .set_region_role_state_gracefully(target, SettableRegionRoleState::Leader)
+            .await
+            .unwrap();
+        assert_target_value(&engine, target, expected).await;
+        let region = engine.get_region(target).unwrap();
+        let manifest = region.region_ctx.manifest().await;
+        let version = region.version();
+        let handle = version.ssts.levels()[0].files.get(&indexed.file_id);
+        for file in [
+            &*manifest.files[&indexed.file_id],
+            handle.unwrap().meta_ref(),
+        ] {
+            assert_eq!(indexed.index_version + 1, file.index_version);
+        }
+    }
+
+    // A later staging of a published target is not part of the split.
+    enter_staging(
+        &engine,
+        targets[2],
+        StagingPartitionDirective::RejectAllWrites,
+    )
+    .await;
+    let late = RegionRequest::ApplyStagingManifest(last_import.unwrap());
+    assert_rejected(engine.handle_request(targets[2], late).await);
+}
+
+#[tokio::test]
+async fn test_private_split_target_must_be_new() {
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(private_split_config()).await;
+    let create = CreateRequestBuilder::new().build();
+    let mut private = create.clone();
+    private
+        .options
+        .insert(PRIVATE_SPLIT_OPTION.into(), "true".into());
+    let requests = [create.clone(), private.clone()];
+    // Neither region changed its manifest after its creation.
+    for (id, request) in [RegionId::new(1, 1), RegionId::new(1, 2)]
+        .into_iter()
+        .zip(requests)
+    {
+        engine
+            .handle_request(id, RegionRequest::Create(request))
+            .await
+            .unwrap();
+        let close = RegionRequest::Close(RegionCloseRequest::default());
+        engine.handle_request(id, close).await.unwrap();
+        let again = RegionRequest::Create(private.clone());
+        assert_rejected(engine.handle_request(id, again).await);
+        assert!(engine.get_region(id).is_none());
+    }
+}
+
+#[tokio::test]
+async fn test_private_split_requires_gc() {
+    let id = RegionId::new(1, 1);
+    let create = CreateRequestBuilder::new()
+        .insert_option(PRIVATE_SPLIT_OPTION, "true")
+        .build();
+    // GC leaves the files of a metadata region to the region.
+    let mut metadata = create.clone();
+    metadata.path_type = PathType::Metadata;
+    for (config, create) in [
+        (MitoConfig::default(), create),
+        (private_split_config(), metadata),
+    ] {
+        let mut env = TestEnv::new().await;
+        let engine = env.create_engine(config).await;
+        let result = engine.handle_request(id, RegionRequest::Create(create));
+        assert_rejected(result.await);
+        assert!(engine.get_region(id).is_none());
+    }
+}
+
+#[tokio::test]
+async fn test_private_split_rejects_imports() {
+    let faults = DeltaFaults::default();
+    let mut env = TestEnv::with_prefix("private-split-imports")
+        .await
+        .with_mock_layer(faults.layer());
+    let engine = env.create_engine(private_split_config()).await;
+    let source = RegionId::new(1, 1);
+    let targets @ [left, right] = [RegionId::new(1, 2), RegionId::new(1, 3)];
+    let create = CreateRequestBuilder::new().build();
+    engine
+        .handle_request(source, RegionRequest::Create(create.clone()))
+        .await
+        .unwrap();
+    let rows = Rows {
+        schema: rows_schema(&create),
+        rows: build_rows_for_key("a", 0, 1, 1),
+    };
+    put_rows(&engine, source, rows).await;
+    flush_region(&engine, source, None).await;
+    let pass = prepare_private_pass(&engine, source, targets, &create, SplitPhase::Base).await;
+    let [base, base_right] = remap_private_pass(&engine, targets, pass).await;
+    let apply = |request: &ApplyStagingManifestRequest| {
+        engine.handle_request(left, RegionRequest::ApplyStagingManifest(request.clone()))
+    };
+    let mut wrong_source = base.clone();
+    wrong_source.central_region_id = right;
+    assert_rejected(apply(&wrong_source).await);
+    apply(&base).await.unwrap();
+    // The base came from another source.
+    wrong_source.manifest_path = split_manifest_prefix(SplitPhase::Delta, right) + "other";
+    assert_rejected(apply(&wrong_source).await);
+
+    // A target that is opened again does not know what it imported, even if it leads.
+    let options = create.options.clone();
+    reopen_region(&engine, right, create.table_dir.clone(), true, options).await;
+    let import = RegionRequest::ApplyStagingManifest(base_right);
+    assert_rejected(engine.handle_request(right, import).await);
+    assert!(
+        engine.get_region(right).unwrap().version().ssts.levels()[0]
+            .files
+            .is_empty()
+    );
+
+    let region = engine.get_region(left).unwrap();
+    let store = region
+        .region_ctx
+        .manifest_lock_for_test()
+        .read()
+        .await
+        .store();
+    let blobs = store.staging_storage().blob_storage();
+    let exported = blobs.get(&base.manifest_path).await.unwrap();
+    let exported = RegionManifest::decode(&exported).unwrap();
+    let imported = region.region_ctx.manifest().await;
+    // Each one spoils a manifest that brings a newer index of the base file.
+    let changes: [fn(&mut RegionManifest, &mut FileId, &mut FileMeta); 9] = [
+        // The base file without a newer index.
+        |_, _, file| file.index_version -= 1,
+        // Other rows.
+        |_, _, file| file.num_rows += 1,
+        // A file of the target.
+        |_, id, file| {
+            *id = FileId::random();
+            file.region_id = RegionId::new(1, 2);
+            file.file_id = *id;
+        },
+        // A file under the ID of another one.
+        |_, id, _| *id = FileId::random(),
+        // The manifest of another target, or of another range.
+        |manifest, _, _| Arc::make_mut(&mut manifest.metadata).region_id = RegionId::new(1, 3),
+        |manifest, _, _| Arc::make_mut(&mut manifest.metadata).partition_expr = None,
+        |manifest, _, _| manifest.sst_format = FormatType::Narthex,
+        |manifest, _, _| manifest.committed_sequence = None,
+        |manifest, _, _| manifest.committed_sequence = Some(0),
+    ];
+    let mut delta = base.clone();
+    delta.manifest_path = split_manifest_prefix(SplitPhase::Delta, source) + "bad";
+    for change in changes {
+        let mut manifest = exported.clone();
+        let mut file = FileMeta::clone(manifest.files.values().next().unwrap());
+        let mut id = file.file_id;
+        file.index_version += 1;
+        change(&mut manifest, &mut id, &mut file);
+        manifest.files = [(id, file.into())].into_iter().collect();
+        let bytes = serde_json::to_vec(&manifest).unwrap();
+        blobs.put(&delta.manifest_path, bytes).await.unwrap();
+        assert_rejected(apply(&delta).await);
+    }
+    assert_eq!(imported, region.region_ctx.manifest().await);
+
+    // The region cannot tell whether it holds the delta after this, so it accepts no request.
+    let pass = prepare_private_pass(&engine, source, targets, &create, SplitPhase::Delta).await;
+    let [delta, _] = remap_private_pass(&engine, targets, pass).await;
+    faults.lose_next_response();
+    let error = apply(&delta).await.unwrap_err().into_inner();
+    let error = error.as_any().downcast_ref::<Error>().unwrap();
+    assert!(error.may_have_persisted_manifest_update());
+    for request in [delta, base] {
+        assert_rejected(apply(&request).await);
+    }
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn test_private_split_then_ordinary_split_keeps_visible_sequences(
+    #[values(false, true)] flat: bool,
+) {
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            default_flat_format: flat,
+            min_compaction_interval: Duration::from_secs(3600),
+            schedule_compaction_after_edit: false,
+            ..private_split_config()
+        })
+        .await;
+    engine.require_write_lease();
+    let now = Instant::now();
+    engine.freeze_lease_clock(now);
+    engine.renew_node_lease(now + Duration::from_secs(10));
+
+    let source = RegionId::new(1, 1);
+    let targets @ [left, _] = [RegionId::new(1, 2), RegionId::new(1, 3)];
+    let fresh = RegionId::new(1, 4);
+    let create = CreateRequestBuilder::new().build();
+    engine
+        .handle_request(source, RegionRequest::Create(create.clone()))
+        .await
+        .unwrap();
+    import_older_history(&engine, source, &create).await;
+
+    let later = now + Duration::from_secs(15);
+    let deadline = later + Duration::from_secs(10);
+    let grant = |id, role| {
+        let sent = Instant::now();
+        let granted = engine.set_region_role_with_lease(id, role, sent, deadline, None);
+        assert!(granted.unwrap());
+    };
+    // The base has a foreign admission barrier. The delta has the source's own
+    // rows, which the private children read with their physical sequences.
+    for phase in [SplitPhase::Base, SplitPhase::Delta] {
+        if phase == SplitPhase::Delta {
+            // The first leases ran out. Metasrv renews those of a split with this role.
+            engine.freeze_lease_clock(later);
+            engine.renew_node_lease(deadline);
+            for id in [source, targets[0], targets[1]] {
+                grant(id, RegionRole::StagingLeader);
+            }
+            let mut rows = build_rows_for_key("a", 0, 2, 20);
+            rows.extend(build_rows_for_key("h", 0, 1, 40));
+            put_rows(
+                &engine,
+                source,
+                Rows {
+                    schema: rows_schema(&create),
+                    rows,
+                },
+            )
+            .await;
+        }
+        let request = prepare_private_pass(&engine, source, targets, &create, phase).await;
+        let requests = remap_private_pass(&engine, targets, request).await;
+        for (id, request) in targets.into_iter().zip(requests) {
+            engine
+                .handle_request(id, RegionRequest::ApplyStagingManifest(request))
+                .await
+                .unwrap();
+        }
+    }
+    // The staging directory is cleared by the promotion, not when a lease runs out before it.
+    let region = engine.get_region(left).unwrap();
+    let store = region
+        .region_ctx
+        .manifest_lock_for_test()
+        .read()
+        .await
+        .store();
+    let blobs = store.staging_storage().blob_storage();
+    let has_blobs = async || {
+        let entries = blobs.object_store().list(blobs.path()).await.unwrap();
+        entries.iter().any(|e| e.metadata().is_file())
+    };
+    engine.set_region_role(left, RegionRole::Follower).unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(has_blobs().await);
+    for id in targets {
+        grant(id, RegionRole::Leader);
+    }
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while has_blobs().await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the imported manifests stayed in the staging directory");
+    put_rows(
+        &engine,
+        left,
+        Rows {
+            schema: rows_schema(&create),
+            rows: build_rows_for_key("a", 0, 1, 60),
+        },
+    )
+    .await;
+    delete_rows(
+        &engine,
+        left,
+        Rows {
+            schema: delete_rows_schema(&create),
+            rows: build_delete_rows_for_key("a", 1, 2),
+        },
+    )
+    .await;
+    flush_region(&engine, left, None).await;
+    let region = engine.get_region(left).unwrap();
+    let before = region.region_ctx.manifest().await;
+    assert!(before.files.values().any(|f| f.inherits_source_sequence));
+    assert!(before.files.values().any(|f| !f.uses_local_sequence(left)));
+
+    // Ordinary repartition reuses the left child and sends it the full inventory.
+    let partitions = [(left, "a", "g"), (fresh, "g", "m")].map(|(id, start, end)| {
+        let expr = col("tag_0")
+            .gt_eq(Value::from(start))
+            .and(col("tag_0").lt(Value::from(end)));
+        (id, expr.as_json_str().unwrap())
+    });
+    let mut request = create.clone();
+    request.partition_expr_json = Some(partitions[1].1.clone());
+    engine
+        .handle_request(fresh, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    for (id, expr) in &partitions {
+        engine
+            .handle_request(
+                *id,
+                RegionRequest::EnterStaging(EnterStagingRequest {
+                    partition_directive: StagingPartitionDirective::UpdatePartitionExpr(
+                        expr.clone(),
+                    ),
+                }),
+            )
+            .await
+            .unwrap();
+    }
+    let result = engine
+        .remap_manifests(RemapManifestsRequest {
+            region_id: left,
+            input_regions: vec![left],
+            region_mapping: [(left, vec![left, fresh])].into(),
+            new_partition_exprs: partitions.clone().into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    // Apply to the new region before the central region cleans up its staging directory.
+    for (id, partition_expr) in partitions.into_iter().rev() {
+        engine
+            .handle_request(
+                id,
+                RegionRequest::ApplyStagingManifest(ApplyStagingManifestRequest {
+                    partition_expr,
+                    central_region_id: left,
+                    manifest_path: result.manifest_paths[&id].clone(),
+                }),
+            )
+            .await
+            .unwrap();
+    }
+
+    for (id, value) in [(left, 60.0), (fresh, 40.0)] {
+        assert_target_value(&engine, id, value).await;
+        reopen_region(
+            &engine,
+            id,
+            create.table_dir.clone(),
+            false,
+            create.options.clone(),
+        )
+        .await;
+        assert_target_value(&engine, id, value).await;
+    }
+    let reopened = engine.get_region(left).unwrap();
+    assert_eq!(before.files, reopened.region_ctx.manifest().await.files);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn test_private_split_exact_sequences_with_empty_pass(
+    #[values(false, true)] empty_base: bool,
+) {
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(private_split_config()).await;
+    let source = RegionId::new(1, 1);
+    let targets @ [left, right] = [RegionId::new(1, 2), RegionId::new(1, 3)];
+    let create = CreateRequestBuilder::new()
+        .insert_option("append_mode", "true")
+        .insert_option("preserve_row_sequence", "true")
+        .build();
+    engine
+        .handle_request(source, RegionRequest::Create(create.clone()))
+        .await
+        .unwrap();
+    let write_phase = if empty_base {
+        SplitPhase::Delta
+    } else {
+        SplitPhase::Base
+    };
+    for phase in [SplitPhase::Base, SplitPhase::Delta] {
+        if phase == write_phase {
+            put_rows(
+                &engine,
+                source,
+                Rows {
+                    schema: rows_schema(&create),
+                    rows: build_rows_for_key("a", 0, 3, 0),
+                },
+            )
+            .await;
+            flush_region(&engine, source, None).await;
+        }
+        let request = prepare_private_pass(&engine, source, targets, &create, phase).await;
+        let requests = remap_private_pass(&engine, targets, request).await;
+        for (id, request) in targets.into_iter().zip(requests) {
+            engine
+                .handle_request(id, RegionRequest::ApplyStagingManifest(request.clone()))
+                .await
+                .unwrap();
+            if phase == SplitPhase::Delta {
+                engine
+                    .handle_request(id, RegionRequest::ApplyStagingManifest(request))
+                    .await
+                    .unwrap();
+                engine
+                    .set_region_role_state_gracefully(id, SettableRegionRoleState::Leader)
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+    reopen_region(&engine, left, create.table_dir, true, create.options).await;
+    let scan = ScanRequest {
+        exact_sequence_range: true,
+        memtable_min_sequence: Some(1),
+        memtable_max_sequence: Some(2),
+        ..Default::default()
+    };
+    assert_scan_value(&engine, left, scan, 1.0).await;
+    let batches = RecordBatches::try_collect(
+        engine
+            .scan_to_stream(right, ScanRequest::default())
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(0, batches.iter().map(|b| b.num_rows()).sum::<usize>());
 }
 
 #[tokio::test]
@@ -261,7 +1084,7 @@ async fn test_apply_staging_manifest_sequence_domain_with_format(
     let source_manifest = engine
         .get_region(source)
         .unwrap()
-        .manifest_ctx
+        .region_ctx
         .manifest()
         .await;
     assert_eq!(source_manifest.files.len(), 1);
@@ -319,7 +1142,7 @@ async fn test_apply_staging_manifest_sequence_domain_with_format(
     let manifest = engine
         .get_region(target)
         .unwrap()
-        .manifest_ctx
+        .region_ctx
         .manifest()
         .await;
     assert_eq!(manifest.files.len(), 1);
@@ -568,7 +1391,7 @@ async fn test_apply_staging_manifest_keeps_the_creator_row_sequence_proof() {
     )
     .await;
     let reopened = engine.get_region(target).unwrap();
-    let manifest = reopened.manifest_ctx.manifest().await;
+    let manifest = reopened.region_ctx.manifest().await;
     assert_eq!(
         source_file.row_sequence_provenance,
         manifest.files[&source_file.file_id].row_sequence_provenance,
@@ -595,7 +1418,16 @@ async fn assert_target_value(
     region_id: RegionId,
     expected: f64,
 ) {
-    let values = scan_values(engine, region_id, ScanRequest::default()).await;
+    assert_scan_value(engine, region_id, ScanRequest::default(), expected).await;
+}
+
+async fn assert_scan_value(
+    engine: &MitoEngine,
+    region_id: RegionId,
+    request: ScanRequest,
+    expected: f64,
+) {
+    let values = scan_values(engine, region_id, request).await;
     assert_eq!(values, [expected]);
 }
 
@@ -822,7 +1654,7 @@ async fn test_apply_staging_manifest_success_with_format(flat_format: bool) {
         .await
         .unwrap();
     let region = engine.get_region(region_id).unwrap();
-    let manager = region.manifest_ctx.manifest_manager.write().await;
+    let manager = region.region_ctx.manifest_lock_for_test().write().await;
     let manifest_storage = manager.store();
     let blob_store = manifest_storage.staging_storage().blob_storage();
 
@@ -860,9 +1692,9 @@ async fn test_apply_staging_manifest_success_with_format(flat_format: bool) {
         .unwrap();
     // Before apply staging manifest, the files should be empty
     let region = engine.get_region(new_region_id_1).unwrap();
-    let manifest = region.manifest_ctx.manifest().await;
+    let manifest = region.region_ctx.manifest().await;
     assert_eq!(manifest.files.len(), 0);
-    let staging_manifest = region.manifest_ctx.staging_manifest().await.unwrap();
+    let staging_manifest = region.region_ctx.staged_manifest().await.unwrap();
     assert_eq!(staging_manifest.files.len(), 0);
     // A delta that an older binary left in the staging directory goes when staging ends.
     let data_home = env.data_home();
@@ -888,7 +1720,7 @@ async fn test_apply_staging_manifest_success_with_format(flat_format: bool) {
         .unwrap();
     // After apply staging manifest, the files should be the same as the new manifest
     let region = engine.get_region(new_region_id_1).unwrap();
-    let manifest = region.manifest_ctx.manifest().await;
+    let manifest = region.region_ctx.manifest().await;
     assert_eq!(manifest.files.len(), 3);
     assert!(region.is_writable());
     assert!(!region.is_staging());
@@ -898,10 +1730,10 @@ async fn test_apply_staging_manifest_success_with_format(flat_format: bool) {
         &range_expr("tag_0", 0, 50).as_json_str().unwrap()
     );
     // The staging manifest should be cleared.
-    let staging_manifest = region.manifest_ctx.staging_manifest().await;
+    let staging_manifest = region.region_ctx.staged_manifest().await;
     assert!(staging_manifest.is_none());
     // The staging partition expr should be cleared.
-    assert!(region.manifest_ctx.staging_partition_info().is_none());
+    assert!(region.state_control().staging_partition_info().is_none());
     // The staging manifest directory should be empty.
     let staging_files = fs::read_dir(&staging_manifest_dir)
         .map(|entries| {
@@ -914,7 +1746,7 @@ async fn test_apply_staging_manifest_success_with_format(flat_format: bool) {
     assert_eq!(staging_files.len(), 0, "staging_files: {:?}", staging_files);
 
     let region = engine.get_region(region_id).unwrap();
-    let manager = region.manifest_ctx.manifest_manager.write().await;
+    let manager = region.region_ctx.manifest_lock_for_test().write().await;
     let manifest_storage = manager.store();
     let blob_store = manifest_storage.staging_storage().blob_storage();
 
@@ -956,7 +1788,7 @@ async fn test_apply_staging_manifest_success_with_format(flat_format: bool) {
         .unwrap();
     // The files number should not change.
     let region = engine.get_region(new_region_id_1).unwrap();
-    let manifest = region.manifest_ctx.manifest().await;
+    let manifest = region.region_ctx.manifest().await;
     assert_eq!(manifest.files.len(), 3);
 }
 
@@ -1011,7 +1843,7 @@ async fn test_apply_staging_manifest_invalid_files_to_add_with_format(flat_forma
 
     // Apply staging manifest with invalid bytes.
     let region = engine.get_region(region_id).unwrap();
-    let manager = region.manifest_ctx.manifest_manager.write().await;
+    let manager = region.region_ctx.manifest_lock_for_test().write().await;
     let manifest_storage = manager.store();
     let blob_store = manifest_storage.staging_storage().blob_storage();
     blob_store
@@ -1100,7 +1932,7 @@ async fn test_apply_staging_manifest_change_edit_different_columns_fails_with_fo
         .unwrap();
 
     let region = engine.get_region(region_id).unwrap();
-    let mut manager = region.manifest_ctx.manifest_manager.write().await;
+    let mut manager = region.region_ctx.manifest_lock_for_test().write().await;
     let manifest_storage = manager.store();
     let blob_store = manifest_storage.staging_storage().blob_storage();
     let remap_manifest_path = remap_result.manifest_paths[&region_id].clone();
@@ -1311,7 +2143,7 @@ async fn test_split_preserves_partition_filtering(#[case] use_remap_staging_blob
         .unwrap();
 
     let source_region = engine.get_region(source_region_id).unwrap();
-    let source_manifest = source_region.manifest_ctx.manifest().await;
+    let source_manifest = source_region.region_ctx.manifest().await;
     let source_file_count = source_manifest.files.len();
     assert_eq!(source_file_count, 1);
 
@@ -1408,8 +2240,8 @@ async fn test_split_preserves_partition_filtering(#[case] use_remap_staging_blob
 
     let target_region_1 = engine.get_region(target_region_id_1).unwrap();
     let target_region_2 = engine.get_region(target_region_id_2).unwrap();
-    let manifest_1 = target_region_1.manifest_ctx.manifest().await;
-    let manifest_2 = target_region_2.manifest_ctx.manifest().await;
+    let manifest_1 = target_region_1.region_ctx.manifest().await;
+    let manifest_2 = target_region_2.region_ctx.manifest().await;
 
     assert_eq!(manifest_1.files.len(), source_file_count);
     assert_eq!(manifest_2.files.len(), source_file_count);
@@ -1499,13 +2331,13 @@ async fn test_split_preserves_partition_filtering(#[case] use_remap_staging_blob
     let recovered_1 = engine
         .get_region(target_region_id_1)
         .unwrap()
-        .manifest_ctx
+        .region_ctx
         .manifest()
         .await;
     let recovered_2 = engine
         .get_region(target_region_id_2)
         .unwrap()
-        .manifest_ctx
+        .region_ctx
         .manifest()
         .await;
     assert!(MetadataRef::ptr_eq(
@@ -1591,8 +2423,8 @@ async fn test_merge_repartition_data_integrity() {
 
     let source_region_1 = engine.get_region(source_region_id_1).unwrap();
     let source_region_2 = engine.get_region(source_region_id_2).unwrap();
-    let source_manifest_1 = source_region_1.manifest_ctx.manifest().await;
-    let source_manifest_2 = source_region_2.manifest_ctx.manifest().await;
+    let source_manifest_1 = source_region_1.region_ctx.manifest().await;
+    let source_manifest_2 = source_region_2.region_ctx.manifest().await;
     let source_1_file_count = source_manifest_1.files.len();
     let source_2_file_count = source_manifest_2.files.len();
     assert_eq!(source_1_file_count, 1);
@@ -1638,7 +2470,11 @@ async fn test_merge_repartition_data_integrity() {
     assert_eq!(remap_result.manifest_paths.len(), 1);
 
     let target_region = engine.get_region(target_region_id).unwrap();
-    let manager = target_region.manifest_ctx.manifest_manager.write().await;
+    let manager = target_region
+        .region_ctx
+        .manifest_lock_for_test()
+        .write()
+        .await;
     let manifest_storage = manager.store();
     let blob_store = manifest_storage.staging_storage().blob_storage();
 
@@ -1677,7 +2513,7 @@ async fn test_merge_repartition_data_integrity() {
         .unwrap();
 
     let target_region = engine.get_region(target_region_id).unwrap();
-    let manifest = target_region.manifest_ctx.manifest().await;
+    let manifest = target_region.region_ctx.manifest().await;
 
     assert_eq!(
         manifest.files.len(),
@@ -1791,7 +2627,7 @@ async fn test_apply_staging_manifest_retries_failed_commit(#[case] landed: bool)
         })
     };
     let region = engine.get_region(region_id).unwrap();
-    let version = region.manifest_ctx.manifest_version().await;
+    let version = region.region_ctx.manifest_version().await;
 
     if landed {
         faults.lose_next_response();
@@ -1828,8 +2664,8 @@ async fn test_apply_staging_manifest_retries_failed_commit(#[case] landed: bool)
     assert!(region.is_staging());
     assert!(
         !region
-            .manifest_ctx
-            .manifest_manager
+            .region_ctx
+            .manifest_lock_for_test()
             .read()
             .await
             .is_stopped()
@@ -1838,15 +2674,15 @@ async fn test_apply_staging_manifest_retries_failed_commit(#[case] landed: bool)
     // The retry writes the same delta at the next version.
     engine.handle_request(region_id, apply()).await.unwrap();
     assert!(!region.is_staging());
-    let committed = region.manifest_ctx.manifest().await;
+    let committed = region.region_ctx.manifest().await;
     assert_eq!(version + 2, committed.manifest_version);
     assert_eq!(
         Some(partition_expr.as_str()),
         committed.metadata.partition_expr.as_deref()
     );
     let deltas = region
-        .manifest_ctx
-        .manifest_manager
+        .region_ctx
+        .manifest_lock_for_test()
         .read()
         .await
         .store()
@@ -1871,7 +2707,7 @@ async fn test_apply_staging_manifest_retries_failed_commit(#[case] landed: bool)
     let reopened = engine
         .get_region(region_id)
         .unwrap()
-        .manifest_ctx
+        .region_ctx
         .manifest()
         .await;
     assert_eq!(version + 2, reopened.manifest_version);
@@ -2013,7 +2849,7 @@ async fn file_sequence(
     creator: RegionId,
 ) -> u64 {
     let region = engine.get_region(region_id).unwrap();
-    let manifest = region.manifest_ctx.manifest().await;
+    let manifest = region.region_ctx.manifest().await;
     let mut files = manifest
         .files
         .values()

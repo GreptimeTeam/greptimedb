@@ -543,7 +543,7 @@ async fn test_metadata_aggr_replacement_with_duplicate_rows_falls_back(#[case] m
                 .await;
         }
         let region = engine.get_region(region_id).unwrap();
-        let manifest = region.manifest_ctx.manifest().await;
+        let manifest = region.region_ctx.manifest().await;
         assert!(!manifest.files[&replacement_id].dedup_marker_trusted);
         let scan = engine
             .handle_query(region_id, request.clone())
@@ -588,7 +588,7 @@ async fn test_metadata_aggr_replacement_with_duplicate_rows_falls_back(#[case] m
 
     compact(&engine, region_id).await;
     let region = engine.get_region(region_id).unwrap();
-    let manifest = region.manifest_ctx.manifest().await;
+    let manifest = region.region_ctx.manifest().await;
     assert!(!manifest.files.contains_key(&replacement_id));
     assert_eq!(manifest.files.len(), 1);
     assert!(manifest.files.values().next().unwrap().dedup_marker_trusted);
@@ -653,7 +653,7 @@ async fn test_metadata_aggr_preserves_dedup_across_residual_row_groups() {
         .find(|file| file.time_range() == (time, time))
         .unwrap();
     let replacement = replace_sst_rows(&engine, file, vec![0, 0], true, Some(1)).await;
-    let manifest = region.manifest_ctx.manifest().await;
+    let manifest = region.region_ctx.manifest().await;
     assert_eq!(manifest.files.len(), 4);
     let imported = &manifest.files[&replacement.file_id()];
     assert_eq!(imported.num_row_groups, 2);
@@ -848,7 +848,7 @@ async fn test_metadata_aggr_external_reimport_revokes_trust_on_indexed_sst(
     };
 
     let region = engine.get_region(region_id).unwrap();
-    let manifest = region.manifest_ctx.manifest().await;
+    let manifest = region.region_ctx.manifest().await;
     let file = manifest.files.values().next().unwrap().as_ref().clone();
     assert!(file.dedup_marker_trusted && file.exists_index());
     let request = ScanRequest {
@@ -883,7 +883,7 @@ async fn test_metadata_aggr_external_reimport_revokes_trust_on_indexed_sst(
                 .await;
         }
         let region = engine.get_region(region_id).unwrap();
-        let manifest = region.manifest_ctx.manifest().await;
+        let manifest = region.region_ctx.manifest().await;
         let version = region.version();
         let handle = &version.ssts.levels()[0].files[&file.file_id];
         assert!(!manifest.files[&file.file_id].dedup_marker_trusted);
@@ -990,7 +990,7 @@ async fn test_metadata_aggr_falls_back_after_legacy_checkpoint_rewrite() {
 
     let (version, mut file) = {
         let region = engine.get_region(region_id).unwrap();
-        let manager = region.manifest_ctx.manifest_manager.read().await;
+        let manager = region.region_ctx.manifest_lock_for_test().read().await;
         let manifest = manager.manifest();
         let version = manifest.manifest_version;
         assert_eq!(manifest.files.len(), 1);
@@ -1025,7 +1025,7 @@ async fn test_metadata_aggr_falls_back_after_legacy_checkpoint_rewrite() {
 
     test_util::reopen_region(&engine, region_id, table_dir, true, options).await;
     let region = engine.get_region(region_id).unwrap();
-    let recovered = region.manifest_ctx.manifest().await;
+    let recovered = region.region_ctx.manifest().await;
     assert_eq!(recovered.manifest_version, version);
     file.dedup_marker_trusted = false;
     assert_eq!(recovered.files[&file.file_id].as_ref(), &file);
@@ -1394,7 +1394,7 @@ async fn test_metadata_aggr_cold_residual_footer_falls_back_without_reads() {
     let engine = env
         .create_engine(MitoConfig {
             experimental_metadata_aggr: true,
-            enable_write_cache: false,
+            enable_write_cache: Some(false),
             ..Default::default()
         })
         .await;
@@ -1542,7 +1542,7 @@ async fn flush_disjoint_ssts(engine: &MitoEngine, region_id: RegionId) -> Region
     }
 
     let region = engine.get_region(region_id).unwrap();
-    let manifest = region.manifest_ctx.manifest().await;
+    let manifest = region.region_ctx.manifest().await;
     assert_eq!(manifest.files.len(), 2);
     assert!(
         manifest
@@ -1623,7 +1623,7 @@ async fn test_metadata_aggr_time_pruning_skips_cold_footers() {
     let mut env = TestEnv::new().await.with_mock_layer(layer);
     let config = MitoConfig {
         experimental_metadata_aggr: true,
-        enable_write_cache: false,
+        enable_write_cache: Some(false),
         preload_index_cache: false,
         schedule_compaction_after_edit: false,
         ..Default::default()
@@ -2354,6 +2354,10 @@ impl RegionScanner for CountingScanner {
         filter_exprs: Vec<Arc<dyn datafusion::physical_plan::PhysicalExpr>>,
     ) -> Vec<bool> {
         self.inner.add_dyn_filter_to_predicate(filter_exprs)
+    }
+
+    fn dyn_filters(&self) -> Vec<Arc<dyn datafusion::physical_plan::PhysicalExpr>> {
+        self.inner.dyn_filters()
     }
 
     fn reset_state(&mut self) {
@@ -3569,7 +3573,7 @@ async fn test_metadata_aggr_min_max_ts_exact_empty_and_split() {
     let manifest = region
         .get_region(region_id)
         .unwrap()
-        .manifest_ctx
+        .region_ctx
         .manifest()
         .await;
     assert_eq!(manifest.files.len(), 2);
@@ -3662,7 +3666,7 @@ async fn test_metadata_aggr_min_max_ts_exact_empty_and_split() {
     let manifest = region
         .get_region(region_id)
         .unwrap()
-        .manifest_ctx
+        .region_ctx
         .manifest()
         .await;
     assert_eq!(manifest.files.len(), 3);
@@ -4236,6 +4240,45 @@ async fn test_metadata_aggr_counts_term_postings() {
         .await
         .unwrap();
     let key = IndexKey::new(region_id, file.file_id().file_id(), FileType::Parquet);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !write_cache.file_cache().contains_key(&key) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // A footer read for metadata only, such as the evidence of a count, warms
+    // the metadata cache too; the next read of the file downloads it.
+    let write_cache = env
+        .create_write_cache_from_path(
+            &env.data_home().join("refill_footer").display().to_string(),
+            ReadableSize::mb(32),
+        )
+        .await;
+    let cold = CacheStrategy::EnableAll(Arc::new(
+        CacheManager::builder()
+            .sst_meta_cache_size(1 << 20)
+            .write_cache(Some(write_cache.clone()))
+            .build(),
+    ));
+    let fresh = FileHandle::new(file.meta_ref().clone(), file.file_purger());
+    region
+        .access_layer
+        .read_sst(fresh.clone())
+        .cache(cold.clone())
+        .read_statistics()
+        .await
+        .unwrap();
+    assert!(!write_cache.file_cache().contains_key(&key));
+    region
+        .access_layer
+        .read_sst(fresh)
+        .cache(cold)
+        .build()
+        .await
+        .unwrap()
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         while !write_cache.file_cache().contains_key(&key) {
             tokio::time::sleep(Duration::from_millis(10)).await;

@@ -645,7 +645,8 @@ async fn test_analyze_stream_route_accepts_explicit_format_json() {
         .header(header::ACCEPT, "text/event-stream")
         .form(&http_handler::SqlQuery {
             sql: Some(
-                "EXPLAIN ANALYZE VERBOSE FORMAT JSON SELECT sum(uint32s) FROM numbers".to_string(),
+                "EXPLAIN ANALYZE VERBOSE FORMAT JSON SELECT uint32s FROM numbers LIMIT 5"
+                    .to_string(),
             ),
             ..Default::default()
         })
@@ -654,7 +655,25 @@ async fn test_analyze_stream_route_accepts_explicit_format_json() {
 
     assert_eq!(response.status(), StatusCode::OK);
     let body = response.text().await;
-    assert!(sse_event_payload(&body, "final").is_some(), "{body}");
+    let final_event = sse_event_payload(&body, "final").expect(&body);
+    let final_payload: Value = serde_json::from_str(&final_event).unwrap();
+
+    // Terminal `metrics` must reuse DistAnalyzeExec's pre-execution Stage 0 snapshot so
+    // `metrics[0].plan.estimated_rows` matches the Stage 0 JSON in `output`.
+    let output_stage0_str = final_payload["output"]["records"]["rows"][0][2]
+        .as_str()
+        .expect("stage 0 output JSON string");
+    let output_stage0: Value = serde_json::from_str(output_stage0_str).unwrap();
+    let terminal_metrics_stage0 = &final_payload["metrics"][0]["plan"];
+    assert_eq!(
+        terminal_metrics_stage0["estimated_rows"], output_stage0["estimated_rows"],
+        "terminal metrics must reuse Stage 0 estimated_rows snapshot: {final_payload}"
+    );
+    assert_eq!(
+        terminal_metrics_stage0["estimated_rows"]["rows"],
+        serde_json::json!(5),
+        "LIMIT 5 Stage 0 estimate must not be absent in terminal metrics: {final_payload}"
+    );
 }
 
 #[tokio::test]

@@ -25,11 +25,11 @@ use common_query::request::{
 };
 use common_telemetry::debug;
 use query::dist_plan::query_context_has_read_fences;
-use servers_api::error::SuspendedSnafu;
+use servers_api::error::{InvalidParameterSnafu, SuspendedSnafu};
 use session::context::QueryContext;
 use snafu::ensure;
 use store_api::region_engine::RegionScanBoundsRequest;
-use tonic::{Response, Result as TonicResult, Status as TonicStatus};
+use tonic::{Response, Result as TonicResult};
 
 use crate::region_server::{RegionEngineWithStatus, RegionServer};
 
@@ -166,17 +166,18 @@ impl RegionServer {
     ) -> TonicResult<Response<FlightInfo>> {
         ensure!(!self.is_suspended(), SuspendedSnafu);
 
-        if descriptor.r#type != DescriptorType::Cmd as i32 {
-            return Err(TonicStatus::invalid_argument(
-                "Expected Cmd FlightDescriptor for batch scan_bounds",
-            ));
-        }
+        ensure!(
+            descriptor.r#type == DescriptorType::Cmd as i32,
+            InvalidParameterSnafu {
+                reason: "Expected Cmd FlightDescriptor for batch scan_bounds"
+            }
+        );
 
         let received_at = Instant::now();
         let wire_request = BatchScanBoundsWireRequest::from_cmd(descriptor.cmd)
-            .map_err(TonicStatus::invalid_argument)?;
+            .map_err(|reason| InvalidParameterSnafu { reason }.build())?;
         let fallback_regions: Vec<_> = wire_request
-            .region_ids
+            .region_ids()
             .iter()
             .copied()
             .map(store_api::storage::RegionId::from_u64)
@@ -232,6 +233,24 @@ mod tests {
             FlightCompression::default(),
         );
         server.register_engine(Arc::new(mito.clone()));
+
+        for descriptor in [
+            FlightDescriptor::new_path(vec!["t".to_string()]),
+            FlightDescriptor::new_cmd(vec![0xff]),
+        ] {
+            use common_error::ext::ErrorExt;
+            use common_error::status_code::StatusCode;
+
+            let status = server
+                .get_flight_info(Request::new(descriptor))
+                .await
+                .unwrap_err();
+            assert_eq!(status.code(), tonic::Code::InvalidArgument);
+            assert_eq!(
+                client::Error::from(status).status_code(),
+                StatusCode::InvalidArguments
+            );
+        }
 
         let region_id = RegionId::new(500, 0);
         let create = CreateRequestBuilder::new()

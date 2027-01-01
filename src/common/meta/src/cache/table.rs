@@ -143,7 +143,7 @@ mod tests {
             assert!(Arc::ptr_eq(healthy, values[1].as_ref().unwrap()));
             assert!(matches!(
                 bad.await,
-                Err(Error::GetCache { source }) if matches!(*source, Error::SerdeJson { .. })
+                Err(Error::GetCache { error }) if matches!(*error, Error::SerdeJson { .. })
             ));
             assert!(cache.contains_key(&1024));
             assert!(!cache.contains_key(&1025));

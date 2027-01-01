@@ -93,6 +93,24 @@ SELECT host, msg FROM ft_sel_idx WHERE matches_term(lower(msg), 'error') ORDER B
 
 SELECT host, msg FROM ft_sel_plain WHERE matches_term(lower(msg), 'error') ORDER BY host, ts;
 
+-- Rows of a term under a limit without an order: counts of them, with an
+-- offset, and all of them under a limit that keeps every row.
+SELECT count(*) FROM (SELECT host, ts FROM ft_sel_idx WHERE matches_term(lower(msg), 'error') AND code > 4 LIMIT 2 OFFSET 2);
+
+SELECT count(*) FROM (SELECT host, ts FROM ft_sel_plain WHERE matches_term(lower(msg), 'error') AND code > 4 LIMIT 2 OFFSET 2);
+
+SELECT count(*) FROM (SELECT 1 FROM ft_sel_idx WHERE matches_term(lower(msg), 'error') LIMIT 3 OFFSET 4);
+
+SELECT count(*) FROM (SELECT 1 FROM ft_sel_plain WHERE matches_term(lower(msg), 'error') LIMIT 3 OFFSET 4);
+
+SELECT * FROM (SELECT host, ts, code FROM ft_sel_idx WHERE matches_term(lower(msg), 'error') LIMIT 100) ORDER BY host, ts;
+
+SELECT * FROM (SELECT host, ts, code FROM ft_sel_plain WHERE matches_term(lower(msg), 'error') LIMIT 100) ORDER BY host, ts;
+
+-- A limit keeps reading the proven rows from postings.
+-- SQLNESS REPLACE (?s).*("term_files_proven":\d+,\s"term_rows_proven":\d+).* ${1}
+EXPLAIN ANALYZE VERBOSE SELECT ts, code FROM ft_sel_idx WHERE host = 'a' AND matches_term(lower(msg), 'error') LIMIT 10;
+
 -- A table that deduplicates rows reads its files without the postings: an
 -- overwritten or deleted row that matched a term must not come back.
 CREATE TABLE ft_sel_upsert (

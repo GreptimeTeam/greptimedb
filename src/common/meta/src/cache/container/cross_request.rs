@@ -25,8 +25,8 @@ use snafu::OptionExt;
 use tokio::sync::Notify;
 use tokio::time::{Instant, sleep_until};
 
-use super::concurrency::{Action, BatchConcurrency, Expansion};
 use crate::cache::Initializer;
+use crate::cache::container::concurrency::{Action, BatchConcurrency, Expansion};
 use crate::error::{self, Error, Result};
 
 const BATCH_SIZE: usize = 128;
@@ -315,10 +315,10 @@ impl<K: Send + 'static, V: Send + 'static> CrossRequestBatchLoader<K, V> {
                 }
             }
             Err(err) => {
-                let source = Arc::new(err);
+                let error = Arc::new(err);
                 for reply in replies {
                     let _ = reply.send(Err(Error::GetCache {
-                        source: source.clone(),
+                        error: error.clone(),
                     }));
                 }
             }

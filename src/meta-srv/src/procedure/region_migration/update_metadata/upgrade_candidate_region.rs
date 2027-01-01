@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use common_error::ext::BoxedError;
-use common_meta::key::datanode_table::RegionInfo;
 use common_meta::lock_key::TableLock;
 use common_meta::rpc::router::{RegionRoute, region_distribution};
 use common_procedure::ContextProviderRef;
@@ -174,12 +173,6 @@ impl UpdateMetadata {
                 continue;
             }
             let datanode_table_value = ctx.get_from_peer_datanode_table_value(table_id).await?;
-            let RegionInfo {
-                region_storage_path,
-                region_options,
-                region_wal_options,
-                engine,
-            } = datanode_table_value.region_info.clone();
             let new_region_routes = self.build_upgrade_candidate_region_metadata(
                 ctx,
                 &region_ids,
@@ -192,18 +185,11 @@ impl UpdateMetadata {
             );
 
             if let Err(err) = table_metadata_manager
-                .update_table_route(
+                .update_region_routes(
                     table_id,
-                    RegionInfo {
-                        engine: engine.clone(),
-                        region_storage_path: region_storage_path.clone(),
-                        region_options: region_options.clone(),
-                        region_wal_options: region_wal_options.clone(),
-                    },
+                    &datanode_table_value.region_info,
                     &table_route_value,
                     new_region_routes,
-                    &region_options,
-                    &region_wal_options,
                 )
                 .await
                 .context(error::TableMetadataManagerSnafu)

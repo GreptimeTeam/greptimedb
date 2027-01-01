@@ -398,7 +398,7 @@ impl StorageSstEntry {
     }
 }
 
-fn timestamp_array(values: impl Iterator<Item = Timestamp>) -> ArrayRef {
+pub(crate) fn timestamp_array(values: impl Iterator<Item = Timestamp>) -> ArrayRef {
     Arc::new(TimestampNanosecondArray::from_iter(values.map(|ts| {
         ts.convert_to(TimeUnit::Nanosecond).map(|ts| ts.value())
     })))
