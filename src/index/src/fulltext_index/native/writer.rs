@@ -245,9 +245,15 @@ impl NativeIndexWriter {
     /// Indexes one row. A NULL row is pushed as an empty string.
     ///
     /// Returns an error if the distinct terms of this row alone exceed the
-    /// budget; the writer must then be discarded, since the row is not indexed.
+    /// budget, or a token of a tokenizer can't be indexed; the writer must
+    /// then be discarded, since the row is not indexed.
     pub fn push(&mut self, text: &str) -> Result<()> {
         if let Some(tokens) = self.tokenizer.as_ref().map(|t| t.tokens(text)) {
+            // Prefix lookups can only tell the rows of a prefix when every
+            // token is a term.
+            if !tokens.iter().all(|token| is_indexed_term(token.as_ref())) {
+                return Err(too_large("a token of the tokenizer is too long to index"));
+            }
             // The phrases of a tokenizer don't read separators.
             return self.push_tokens(text, tokens, false);
         }

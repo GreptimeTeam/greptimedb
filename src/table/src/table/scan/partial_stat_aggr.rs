@@ -191,8 +191,8 @@ pub struct PartialStatAggrRule {
     classify_aggr: fn(&AggregateUDF) -> Option<StatAggrKind>,
 }
 
-fn is_phrase_function(name: &str) -> bool {
-    common_base::tokenizer::phrase_function_tokenizer(name).is_some()
+fn is_token_function(name: &str) -> bool {
+    common_base::tokenizer::token_function(name).is_some()
 }
 
 impl PartialStatAggrRule {
@@ -302,7 +302,7 @@ impl PartialStatAggrRule {
                         .map(|expr| match expr {
                             Expr::ScalarFunction(func)
                                 if func.name() == "matches_term"
-                                    || is_phrase_function(func.name()) =>
+                                    || is_token_function(func.name()) =>
                             {
                                 Some(func)
                             }
@@ -320,7 +320,7 @@ impl PartialStatAggrRule {
     }
 
     /// Whether the physical `predicate` is the logical `func`, which must be
-    /// `matches_term(lower(column), literal)` or a registered phrase function
+    /// `matches_term(lower(column), literal)` or a registered token function
     /// `f(column, literal)` on a scan column.
     fn is_term_leaf(
         schema: &SchemaRef,
@@ -328,8 +328,8 @@ impl PartialStatAggrRule {
         func: &datafusion_expr::expr::ScalarFunction,
         predicate: &Arc<dyn PhysicalExpr>,
     ) -> bool {
-        if is_phrase_function(func.name()) {
-            return Self::is_phrase_leaf(schema, chain, func, predicate);
+        if is_token_function(func.name()) {
+            return Self::is_token_leaf(schema, chain, func, predicate);
         }
         let [Expr::ScalarFunction(lower), Expr::Literal(term, _)] = func.args.as_slice() else {
             return false;
@@ -369,9 +369,9 @@ impl PartialStatAggrRule {
                 .is_some_and(|literal| !literal.value().is_null() && literal.value() == term)
     }
 
-    /// Whether the physical `predicate` is `func`, a phrase function call
+    /// Whether the physical `predicate` is `func`, a token function call
     /// `f(column, literal)` on a scan column.
-    fn is_phrase_leaf(
+    fn is_token_leaf(
         schema: &SchemaRef,
         chain: &[&dyn ExecutionPlan],
         func: &datafusion_expr::expr::ScalarFunction,

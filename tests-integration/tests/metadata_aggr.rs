@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use common_base::readable_size::ReadableSize;
 use common_base::tokenizer::testing::LowercaseAlnum;
-use common_function::scalars::token_phrase::register_phrase_function;
+use common_function::scalars::token_phrase::{register_phrase_function, register_prefix_function};
 use common_query::{Output, OutputData};
 use common_recordbatch::RecordBatches;
 use datatypes::arrow::array::Int64Array;
@@ -1383,8 +1383,9 @@ async fn check_fulltext_time_topk(frontend: &Instance) {
     }
 }
 
-/// Registers the tokenizer `test_alnum` and its phrase function
-/// `test_phrase`. Must run before any instance is built.
+/// Registers the tokenizer `test_alnum`, its phrase function `test_phrase`
+/// and its prefix function `test_prefix`. Must run before any instance is
+/// built.
 fn register_test_tokenizer() {
     static REGISTER: Once = Once::new();
     REGISTER.call_once(|| {
@@ -1393,6 +1394,7 @@ fn register_test_tokenizer() {
             Arc::new(LowercaseAlnum)
         ));
         assert!(register_phrase_function("test_phrase", "test_alnum"));
+        assert!(register_prefix_function("test_prefix", "test_alnum"));
     });
 }
 
@@ -1530,7 +1532,7 @@ async fn test_fulltext_tokenizer_distributed() {
     check_fulltext_tokenizer(cluster.fe_instance()).await;
 }
 
-/// Phrase function calls on a column indexed with their tokenizer must return
+/// Token function calls on a column indexed with their tokenizer must return
 /// the rows of the same table without an index, over files and memtables.
 async fn check_fulltext_tokenizer(frontend: &Instance) {
     for (table, index) in [
@@ -1592,6 +1594,18 @@ async fn check_fulltext_tokenizer(frontend: &Instance) {
         ),
         // A phrase without tokens matches nothing.
         ("test_phrase(msg, '...')", true),
+        ("test_prefix(msg, 'conn')", true),
+        // Indexed tokens are lowercase, and a prefix is compared as given.
+        ("test_prefix(msg, 'Conn')", true),
+        (
+            "test_prefix(msg, 'reset') AND NOT test_prefix(msg, 'resetting')",
+            true,
+        ),
+        // One count decides the calls of one function.
+        (
+            "test_prefix(msg, 'conn') AND test_phrase(msg, 'reset')",
+            false,
+        ),
     ] {
         let truth = count_rows(
             frontend,
@@ -1618,6 +1632,11 @@ async fn check_fulltext_tokenizer(frontend: &Instance) {
         ),
         (
             "test_phrase(msg, 'connection reset') OR test_phrase(msg, 'reset connection')",
+            false,
+        ),
+        ("test_prefix(msg, 'resett')", true),
+        (
+            "test_prefix(msg, 'resett') OR test_phrase(msg, 'connection reset')",
             false,
         ),
     ] {

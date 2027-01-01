@@ -15,6 +15,7 @@
 use std::collections::BTreeMap;
 
 use common_base::term_token::{extract_like_probes, extract_regex_probes};
+use common_base::tokenizer::TokenMatch;
 use common_telemetry::warn;
 use datafusion_common::ScalarValue;
 use datafusion_expr::expr::{Like, ScalarFunction};
@@ -45,11 +46,18 @@ pub struct FulltextRequest {
     /// every leaf probe of it must be present. Groups are conjoined with each other
     /// and with `terms`/`likes`.
     pub or_groups: Vec<Vec<OrBranch>>,
-    /// Conjuncts `phrase_function(column, phrase)`, or disjunctions of them,
-    /// of a registered phrase function whose tokenizer indexes the column,
+    /// Conjuncts `token_function(column, literal)`, or disjunctions of them,
+    /// of registered token functions whose tokenizer indexes the column,
     /// decided from the column's postings of that tokenizer. Each inner `Vec`
-    /// holds the phrases of one disjunction.
-    pub phrases: Vec<Vec<String>>,
+    /// holds the calls of one disjunction.
+    pub phrases: Vec<Vec<TokenQuery>>,
+}
+
+/// A call of a token function (`common_base::tokenizer`) with its literal.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TokenQuery {
+    pub kind: TokenMatch,
+    pub literal: String,
 }
 
 /// A term to be matched in fulltext index.
@@ -245,12 +253,12 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
         Ok(())
     }
 
-    /// Returns the phrases of an `OR` chain whose operands are all phrase
+    /// Returns the calls of an `OR` chain whose operands are all token
     /// function calls on one target (see [`Self::expr_to_phrase`]).
     fn phrase_disjunction(
         metadata: &RegionMetadata,
         expr: &Expr,
-    ) -> Result<Option<(IndexTarget, Vec<String>)>> {
+    ) -> Result<Option<(IndexTarget, Vec<TokenQuery>)>> {
         let mut target = None;
         let mut phrases = Vec::new();
         for operand in datafusion_expr::utils::split_binary(expr, Operator::Or) {
@@ -423,16 +431,16 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
     fn expr_to_phrase(
         metadata: &RegionMetadata,
         f: &ScalarFunction,
-    ) -> Result<Option<(IndexTarget, String)>> {
-        let [column, Expr::Literal(phrase, _)] = f.args.as_slice() else {
+    ) -> Result<Option<(IndexTarget, TokenQuery)>> {
+        let [column, Expr::Literal(literal, _)] = f.args.as_slice() else {
             return Ok(None);
         };
-        let Some(tokenizer) = common_base::tokenizer::phrase_function_tokenizer(f.name()) else {
+        let Some(function) = common_base::tokenizer::token_function(f.name()) else {
             return Ok(None);
         };
-        let (ScalarValue::Utf8(Some(phrase))
-        | ScalarValue::LargeUtf8(Some(phrase))
-        | ScalarValue::Utf8View(Some(phrase))) = phrase
+        let (ScalarValue::Utf8(Some(literal))
+        | ScalarValue::LargeUtf8(Some(literal))
+        | ScalarValue::Utf8View(Some(literal))) = literal
         else {
             return Ok(None);
         };
@@ -440,9 +448,17 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
             return Ok(None);
         };
         let indexed = fulltext_target_options(metadata, &target)?.is_some_and(|options| {
-            options.enable && options.tokenizer.as_deref() == Some(tokenizer.as_str())
+            options.enable && options.tokenizer.as_deref() == Some(function.tokenizer.as_str())
         });
-        Ok(indexed.then(|| (target, phrase.clone())))
+        Ok(indexed.then(|| {
+            (
+                target,
+                TokenQuery {
+                    kind: function.kind,
+                    literal: literal.clone(),
+                },
+            )
+        }))
     }
 
     fn expr_to_like(

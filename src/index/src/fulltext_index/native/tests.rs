@@ -885,3 +885,75 @@ async fn token_phrase_over_walk_budget_returns_rows_with_every_token() {
         PhraseRows::Superset(RoaringBitmap::from_iter([0, 1]))
     );
 }
+
+#[tokio::test]
+async fn prefix_finds_rows_of_every_term_with_it() {
+    // Frequent words get direct postings, the others share blocks, and the
+    // second segment repeats some words of the first.
+    let mut texts: Vec<String> = (0..DIRECT_MIN_ROWS as usize)
+        .map(|i| format!("conn{} common", i % 7))
+        .collect();
+    texts.extend((0..600).map(|i| format!("w{i:03} conn{} z{}", i % 11, i % 3)));
+    let mut writer = NativeIndexWriter::with_tokenizer(Arc::new(Whitespace), MAX_TERM_BUDGET);
+    for (row, text) in texts.iter().enumerate() {
+        if row == DIRECT_MIN_ROWS as usize {
+            writer.encode_segment().unwrap();
+        }
+        writer.push(text).unwrap();
+    }
+    let blob = writer.finish().unwrap();
+    let reader = NativeIndexReader::open(&blob, texts.len()).await.unwrap();
+    assert_eq!(reader.directories.len(), 2);
+
+    let truth = |prefix: &str| -> RoaringBitmap {
+        texts
+            .iter()
+            .enumerate()
+            .filter(|(_, text)| text.split_whitespace().any(|t| t.starts_with(prefix)))
+            .map(|(row, _)| row as u32)
+            .collect()
+    };
+    let mut prefixes: Vec<String> = [
+        "", "c", "co", "con", "conn1", "w", "w05", "w599", "w6", "z", "a", "zz", "~",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    for text in texts.iter().step_by(37) {
+        for token in text.split_whitespace() {
+            prefixes.extend((1..=token.len()).map(|len| token[..len].to_string()));
+        }
+    }
+    for prefix in &prefixes {
+        assert_eq!(
+            reader.prefix(prefix.as_bytes(), usize::MAX).await.unwrap(),
+            Some(truth(prefix)),
+            "{prefix}"
+        );
+    }
+    // The limit counts the terms of each segment: `w` has 600 in the second,
+    // `conn` 7 in the first and 11 in the second.
+    assert_eq!(reader.prefix(b"w", 599).await.unwrap(), None);
+    assert!(reader.prefix(b"conn", 18).await.unwrap().is_some());
+    assert_eq!(reader.prefix(b"conn", 17).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn prefix_leaves_nul_terms_undecided() {
+    let mut writer = NativeIndexWriter::with_tokenizer(Arc::new(Whitespace), MAX_TERM_BUDGET);
+    writer.push("a\0b ab").unwrap();
+    let blob = writer.finish().unwrap();
+    let reader = NativeIndexReader::open(&blob, 1).await.unwrap();
+    assert_eq!(reader.prefix(b"a", usize::MAX).await.unwrap(), None);
+    assert_eq!(
+        reader.prefix(b"ab", usize::MAX).await.unwrap(),
+        Some(RoaringBitmap::from_iter([0]))
+    );
+}
+
+#[test]
+fn tokenizer_rejects_tokens_too_long_to_index() {
+    let mut writer = NativeIndexWriter::with_tokenizer(Arc::new(Whitespace), MAX_TERM_BUDGET);
+    writer.push(&"x".repeat(MAX_TERM_BYTES)).unwrap();
+    assert!(writer.push(&"x".repeat(MAX_TERM_BYTES + 1)).is_err());
+}

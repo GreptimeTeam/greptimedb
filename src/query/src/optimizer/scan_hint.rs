@@ -131,7 +131,7 @@ fn term_filter(input: &LogicalPlan) -> Option<TermFilter<'_>> {
     let is_term = |expr: &Expr| {
         matches!(expr, Expr::ScalarFunction(f)
             if f.name() == "matches_term"
-                || common_base::tokenizer::phrase_function_tokenizer(f.name()).is_some())
+                || common_base::tokenizer::token_function(f.name()).is_some())
     };
     let column_names = |expr: &Expr| -> Result<HashSet<String>> {
         let mut columns = HashSet::default();
