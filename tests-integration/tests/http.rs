@@ -22192,12 +22192,44 @@ pub async fn test_elasticsearch_index_templates(store_type: StorageType) {
     }
     assert_eq!(get("/_data_stream/es_tpl_ds").await.status(), 200);
 
+    // Templates belong to the database they were put in.
+    let res = client
+        .get("/v1/sql?sql=create database es_other")
+        .send()
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        get("/_index_template/es_tpl?db=es_other").await.status(),
+        404
+    );
+    let res = send_req(
+        &client,
+        vec![(
+            HeaderName::from_static("content-type"),
+            HeaderValue::from_static("application/json"),
+        )],
+        "/v1/elasticsearch/_bulk?db=es_other",
+        r#"
+        {"create":{"_index":"es_tpl_other"}}
+        {"message":"hello"}
+        "#
+        .as_bytes()
+        .to_vec(),
+        false,
+    )
+    .await;
+    assert_eq!(json_body(res).await["errors"], json!(false));
+    assert_eq!(
+        column_index(&client, "es_other.es_tpl_other", "message").await,
+        "none"
+    );
+
     // One row per template: the replaced version is gone.
     validate_data(
         "test_elasticsearch_index_templates",
         &client,
         "select kind, db, name from greptime_private.elasticsearch_metadata order by kind, name;",
-        r#"[["index","public","es_idx"],["index_template","","es_tpl"],["template","","es_legacy"]]"#,
+        r#"[["index","public","es_idx"],["index_template","public","es_tpl"],["template","public","es_legacy"]]"#,
     )
     .await;
 

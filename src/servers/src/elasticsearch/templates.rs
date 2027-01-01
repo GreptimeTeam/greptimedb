@@ -15,6 +15,10 @@
 //! Elasticsearch index template, index creation and data stream APIs, as far as log
 //! shippers call them before writing with `_bulk`: they store the mappings that decide
 //! which new string columns are `text` and which are `keyword`.
+//!
+//! Elasticsearch keeps templates cluster-wide. Here they belong to the database of the
+//! request, like the tables `_bulk` writes, so a writer of one database cannot change how
+//! another database indexes its columns.
 
 use std::sync::{Arc, LazyLock};
 
@@ -105,7 +109,7 @@ pub(super) async fn apply_string_mappings(
                 list_documents(
                     handler,
                     ElasticsearchMetadataKind::IndexTemplate,
-                    "",
+                    &db,
                     None,
                     query_ctx,
                 )
@@ -113,7 +117,7 @@ pub(super) async fn apply_string_mappings(
                 list_documents(
                     handler,
                     ElasticsearchMetadataKind::LegacyTemplate,
-                    "",
+                    &db,
                     None,
                     query_ctx,
                 )
@@ -235,7 +239,8 @@ async fn matching_templates(
     query_ctx: &QueryContextRef,
 ) -> Result<Vec<(String, Value)>, Response> {
     let exact = expression.filter(|e| !is_wildcard(e));
-    let documents = list_documents(handler, kind, "", exact, query_ctx)
+    let db = query_ctx.current_schema();
+    let documents = list_documents(handler, kind, &db, exact, query_ctx)
         .await
         .map_err(internal_error)?;
     Ok(documents
@@ -277,9 +282,10 @@ async fn put_template(
             "Validation Failed: 1: index patterns are missing;",
         );
     }
+    let db = query_ctx.current_schema();
     match log_state
         .log_handler
-        .put_elasticsearch_metadata(kind, "", &name, &template.to_string(), Arc::new(query_ctx))
+        .put_elasticsearch_metadata(kind, &db, &name, &template.to_string(), Arc::new(query_ctx))
         .await
     {
         Ok(()) => acknowledged(),
@@ -360,10 +366,11 @@ async fn delete_templates(
     if templates.is_empty() && !is_wildcard(&expression) {
         return missing_template(kind, &expression);
     }
+    let db = query_ctx.current_schema();
     for (name, _) in templates {
         if let Err(e) = log_state
             .log_handler
-            .delete_elasticsearch_metadata(kind, "", &name, query_ctx.clone())
+            .delete_elasticsearch_metadata(kind, &db, &name, query_ctx.clone())
             .await
         {
             return internal_error(e);

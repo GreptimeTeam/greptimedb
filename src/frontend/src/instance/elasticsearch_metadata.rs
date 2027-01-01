@@ -18,7 +18,7 @@
 //! | column | type | |
 //! | --- | --- | --- |
 //! | `kind` | string, tag | `index_template`, `template` or `index` |
-//! | `db` | string, tag | the database of an `index`; empty for templates |
+//! | `db` | string, tag | the database the template or index belongs to |
 //! | `name` | string, tag | the template or index name |
 //! | `body` | string | the JSON document as the client sent it |
 //! | `ts` | timestamp(ms), time index | always 0, so a write replaces the row with the same key |
