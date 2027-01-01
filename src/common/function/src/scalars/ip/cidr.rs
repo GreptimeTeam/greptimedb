@@ -178,7 +178,10 @@ impl Default for Ipv6ToCidr {
             signature: Signature::one_of(
                 vec![
                     TypeSignature::String(1),
-                    TypeSignature::Exact(vec![DataType::Utf8, DataType::UInt8]),
+                    TypeSignature::Coercible(vec![
+                        Coercion::new_exact(TypeSignatureClass::Native(types::logical_string())),
+                        Coercion::new_exact(TypeSignatureClass::Integer),
+                    ]),
                 ],
                 Volatility::Immutable,
             ),
@@ -398,8 +401,11 @@ fn auto_detect_ipv6_subnet(addr: &Ipv6Addr) -> u8 {
 mod tests {
     use arrow_schema::Field;
     use datafusion_common::arrow::array::{ArrayRef, Int64Array, StringViewArray, UInt8Array};
+    use datafusion_expr::type_coercion::functions::fields_with_udf;
 
     use super::*;
+    use crate::function::FunctionRef;
+    use crate::scalars::udf::create_udf;
 
     #[test]
     fn test_ipv4_to_cidr_auto() {
@@ -608,5 +614,29 @@ mod tests {
         assert_eq!(result.value(0), "::/0");
         assert_eq!(result.value(1), "2001:db8::1/128");
         assert!((2..ips.len()).all(|i| result.is_null(i)));
+    }
+
+    #[test]
+    fn test_to_cidr_accepts_any_integer_subnet_type() {
+        // SQL integer literals are Int64, so the signatures must not require UInt8.
+        let functions: [FunctionRef; 2] = [
+            Arc::new(Ipv4ToCidr::default()),
+            Arc::new(Ipv6ToCidr::default()),
+        ];
+        for function in functions {
+            let udf = create_udf(function);
+            for subnet_type in [DataType::Int64, DataType::Int32, DataType::UInt8] {
+                let fields = [
+                    Arc::new(Field::new("ip", DataType::Utf8, true)),
+                    Arc::new(Field::new("subnet", subnet_type.clone(), true)),
+                ];
+                let result = fields_with_udf(&fields, &udf);
+                assert!(
+                    result.is_ok(),
+                    "{} rejects {subnet_type}: {result:?}",
+                    udf.name()
+                );
+            }
+        }
     }
 }
