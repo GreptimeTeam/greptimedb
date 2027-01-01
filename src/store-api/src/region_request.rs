@@ -1337,6 +1337,25 @@ impl AlterKind {
                         ),
                     }
                 );
+
+                // Every existing column ID (including Field and reserved IDs) must keep the same
+                // name so persisted SST columns keyed by column ID cannot be silently rebound.
+                for col in column_metadatas {
+                    if let Some(existing_column) = metadata.column_by_id(col.column_id) {
+                        ensure!(
+                            existing_column.column_schema.name == col.column_schema.name,
+                            InvalidRegionRequestSnafu {
+                                region_id: metadata.region_id,
+                                err: format!(
+                                    "column id {} already exists with different name {}, got {}",
+                                    col.column_id,
+                                    existing_column.column_schema.name,
+                                    col.column_schema.name
+                                ),
+                            }
+                        );
+                    }
+                }
             }
         }
         Ok(())
@@ -3945,13 +3964,158 @@ mod tests {
         column_metadatas_with_new_field_column.push(ColumnMetadata {
             column_schema: ColumnSchema::new("field_2", ConcreteDataType::string_datatype(), true),
             semantic_type: SemanticType::Field,
-            column_id: 4,
+            column_id: 5,
         });
         let kind = AlterKind::SyncColumns {
             primary_key: vec![],
             column_metadatas: column_metadatas_with_new_field_column,
         };
         kind.validate(&metadata).unwrap();
+    }
+
+    #[test]
+    fn test_sync_columns_rejects_field_and_reserved_id_rebind() {
+        use crate::storage::consts::ReservedColumnId;
+        use datatypes::schema::COMMENT_KEY;
+
+        let mut metadata = new_metadata();
+        metadata.column_metadatas.push(ColumnMetadata {
+            column_schema: ColumnSchema::new("col_a", ConcreteDataType::string_datatype(), true),
+            semantic_type: SemanticType::Field,
+            column_id: 4140,
+        });
+        metadata.column_metadatas.push(ColumnMetadata {
+            column_schema: ColumnSchema::new("__tsid", ConcreteDataType::uint64_datatype(), false),
+            semantic_type: SemanticType::Field,
+            column_id: ReservedColumnId::tsid(),
+        });
+        let metadata = RegionMetadataBuilder::from_existing(metadata)
+            .build()
+            .unwrap();
+
+        // Rebind Field column ID 4140 from col_a -> col_b.
+        let mut rebound = metadata.column_metadatas.clone();
+        rebound
+            .iter_mut()
+            .find(|c| c.column_id == 4140)
+            .unwrap()
+            .column_schema
+            .name = "col_b".to_string();
+        let err = AlterKind::SyncColumns {
+            primary_key: vec![],
+            column_metadatas: rebound,
+        }
+        .validate(&metadata)
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("4140"), "{msg}");
+        assert!(msg.contains("col_a"), "{msg}");
+        assert!(msg.contains("col_b"), "{msg}");
+
+        // Duplicate ID in SyncColumns where first entry conflicts with existing name.
+        let mut dup = metadata.column_metadatas.clone();
+        dup.insert(
+            0,
+            ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "dup_conflict",
+                    ConcreteDataType::string_datatype(),
+                    true,
+                ),
+                semantic_type: SemanticType::Field,
+                column_id: 4140,
+            },
+        );
+        let err = AlterKind::SyncColumns {
+            primary_key: vec![],
+            column_metadatas: dup,
+        }
+        .validate(&metadata)
+        .unwrap_err();
+        assert!(err.to_string().contains("dup_conflict"), "{err}");
+
+        // Reserved column ID rebound to a different name must be rejected.
+        let mut reserved = metadata.column_metadatas.clone();
+        reserved
+            .iter_mut()
+            .find(|c| c.column_id == ReservedColumnId::tsid())
+            .unwrap()
+            .column_schema
+            .name = "bad_tsid".to_string();
+        let err = AlterKind::SyncColumns {
+            primary_key: vec![],
+            column_metadatas: reserved,
+        }
+        .validate(&metadata)
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(&ReservedColumnId::tsid().to_string()),
+            "{err}"
+        );
+
+        // Valid evolution: drop col_a, re-add col_a with fresh ID, modify field type & comment.
+        let mut valid = metadata.column_metadatas.clone();
+        valid.retain(|c| c.column_id != 4140);
+        valid.push(ColumnMetadata {
+            column_schema: ColumnSchema::new("col_a", ConcreteDataType::string_datatype(), true),
+            semantic_type: SemanticType::Field,
+            column_id: 4141,
+        });
+        let field = valid
+            .iter_mut()
+            .find(|c| {
+                c.semantic_type == SemanticType::Field
+                    && c.column_id != 4141
+                    && c.column_id != ReservedColumnId::tsid()
+            })
+            .unwrap();
+        field.column_schema = ColumnSchema::new(
+            field.column_schema.name.clone(),
+            ConcreteDataType::string_datatype(),
+            true,
+        );
+        field
+            .column_schema
+            .mut_metadata()
+            .insert(COMMENT_KEY.to_string(), "new comment".to_string());
+        // Note: same-name/different-ID for Field is intentionally left accepted (out of scope).
+        AlterKind::SyncColumns {
+            primary_key: vec![],
+            column_metadatas: valid,
+        }
+        .validate(&metadata)
+        .unwrap();
+
+        // Wide-schema scaling check.
+        let make_meta = |n: usize| {
+            let mut m = new_metadata();
+            let base = m
+                .column_metadatas
+                .iter()
+                .map(|c| c.column_id)
+                .max()
+                .unwrap()
+                + 1;
+            m.column_metadatas.extend((0..n).map(|i| ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    format!("f_{i}"),
+                    ConcreteDataType::float64_datatype(),
+                    true,
+                ),
+                semantic_type: SemanticType::Field,
+                column_id: base + i as u32,
+            }));
+            RegionMetadataBuilder::from_existing(m).build().unwrap()
+        };
+        for n in [1_000usize, 4_000, 16_000] {
+            let m = make_meta(n);
+            let kind = AlterKind::SyncColumns {
+                primary_key: vec![],
+                column_metadatas: m.column_metadatas.clone(),
+            };
+            kind.validate(&m).unwrap();
+        }
     }
 
     #[test]

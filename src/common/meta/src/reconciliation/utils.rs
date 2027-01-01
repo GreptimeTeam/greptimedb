@@ -296,6 +296,7 @@ pub(crate) fn build_reconciliation_column_metadata(
 /// Invariants:
 /// - Primary key (Tag) columns must exist in the new metadata, with identical name and ID.
 /// - Timestamp column must remain exactly the same in name and ID.
+/// - Any column ID present in both metadata sets must keep the same column name.
 pub(crate) fn check_column_metadata_invariants(
     new_column_metadatas: &[ColumnMetadata],
     column_metadatas: &[ColumnMetadata],
@@ -354,6 +355,26 @@ pub(crate) fn check_column_metadata_invariants(
             actual_column_id: new_ts_column.1,
         }
     );
+
+    // Every existing column ID (including Field and reserved IDs) must keep the same name
+    // so persisted SST columns keyed by column ID cannot be silently rebound.
+    let old_names_by_id = column_metadatas
+        .iter()
+        .map(|c| (c.column_id, c.column_schema.name.as_str()))
+        .collect::<HashMap<_, _>>();
+    for col in new_column_metadatas {
+        if let Some(&existing_name) = old_names_by_id.get(&col.column_id) {
+            ensure!(
+                existing_name == col.column_schema.name,
+                UnexpectedSnafu {
+                    err_msg: format!(
+                        "Column id {} already exists with different name, existing: {}, new: {}",
+                        col.column_id, existing_name, col.column_schema.name
+                    ),
+                }
+            );
+        }
+    }
 
     Ok(())
 }
@@ -1797,5 +1818,157 @@ mod tests {
             resolve_column_metadatas_with_latest(&[region_metadata1, region_metadata2]).unwrap();
         assert_eq!(region_ids, vec![RegionId::new(1024, 0)]);
         assert_eq!(resolved_column_metadatas, new_column_metadatas);
+    }
+
+    #[test]
+    fn test_check_column_metadata_invariants_rejects_field_id_rebind() {
+        let mut old_cols = new_test_column_metadatas();
+        old_cols.push(ColumnMetadata {
+            column_schema: ColumnSchema::new("col_a", ConcreteDataType::string_datatype(), true),
+            semantic_type: SemanticType::Field,
+            column_id: 4140,
+        });
+        let mut new_cols = new_test_column_metadatas();
+        new_cols.push(ColumnMetadata {
+            column_schema: ColumnSchema::new("col_b", ConcreteDataType::string_datatype(), true),
+            semantic_type: SemanticType::Field,
+            column_id: 4140,
+        });
+
+        let err = check_column_metadata_invariants(&new_cols, &old_cols).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("4140"), "{msg}");
+        assert!(msg.contains("col_a"), "{msg}");
+        assert!(msg.contains("col_b"), "{msg}");
+
+        // Both UseLatest and UseMetasrv must reject before dispatching SyncColumns.
+        let mut r0 = build_region_metadata(RegionId::new(1052, 0), &old_cols);
+        r0.schema_version = 1;
+        let mut r1 = build_region_metadata(RegionId::new(1052, 1), &new_cols);
+        r1.schema_version = 2;
+
+        let latest_err = resolve_column_metadatas_with_latest(&[r0.clone(), r1]).unwrap_err();
+        assert!(latest_err.to_string().contains("4140"), "{latest_err}");
+        assert!(latest_err.to_string().contains("col_a"), "{latest_err}");
+        assert!(latest_err.to_string().contains("col_b"), "{latest_err}");
+
+        let metasrv_err = resolve_column_metadatas_with_metasrv(&new_cols, &[r0]).unwrap_err();
+        assert!(metasrv_err.to_string().contains("4140"), "{metasrv_err}");
+        assert!(metasrv_err.to_string().contains("col_a"), "{metasrv_err}");
+        assert!(metasrv_err.to_string().contains("col_b"), "{metasrv_err}");
+    }
+
+    #[test]
+    fn test_check_column_metadata_invariants_rejects_duplicate_id_and_reserved_rebind() {
+        let mut old_cols = new_test_column_metadatas();
+        old_cols.push(ColumnMetadata {
+            column_schema: ColumnSchema::new("col_a", ConcreteDataType::string_datatype(), true),
+            semantic_type: SemanticType::Field,
+            column_id: 10,
+        });
+        // Duplicate column_id in `new` where the first entry conflicts and the second matches.
+        let mut dup_new = old_cols.clone();
+        dup_new.insert(
+            dup_new.len() - 1,
+            ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "col_conflict",
+                    ConcreteDataType::string_datatype(),
+                    true,
+                ),
+                semantic_type: SemanticType::Field,
+                column_id: 10,
+            },
+        );
+        let err = check_column_metadata_invariants(&dup_new, &old_cols).unwrap_err();
+        assert!(err.to_string().contains("col_conflict"), "{err}");
+
+        // Reserved column ID rebound to a different name must also be rejected.
+        let mut old_reserved = new_test_column_metadatas();
+        old_reserved.push(ColumnMetadata {
+            column_schema: ColumnSchema::new("__tsid", ConcreteDataType::uint64_datatype(), false),
+            semantic_type: SemanticType::Field,
+            column_id: ReservedColumnId::tsid(),
+        });
+        let mut new_reserved = new_test_column_metadatas();
+        new_reserved.push(ColumnMetadata {
+            column_schema: ColumnSchema::new(
+                "not_tsid",
+                ConcreteDataType::uint64_datatype(),
+                false,
+            ),
+            semantic_type: SemanticType::Field,
+            column_id: ReservedColumnId::tsid(),
+        });
+        let err = check_column_metadata_invariants(&new_reserved, &old_reserved).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(&ReservedColumnId::tsid().to_string()),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_check_column_metadata_invariants_valid_evolution_and_same_name_diff_id() {
+        let mut old_cols = new_test_column_metadatas();
+        old_cols.push(ColumnMetadata {
+            column_schema: ColumnSchema::new("col_a", ConcreteDataType::string_datatype(), true),
+            semantic_type: SemanticType::Field,
+            column_id: 10,
+        });
+
+        // Drop col_a, re-add col_a with fresh ID 11, add col_b with fresh ID 12.
+        let mut evolved = new_test_column_metadatas();
+        evolved.push(ColumnMetadata {
+            column_schema: ColumnSchema::new("col_a", ConcreteDataType::string_datatype(), true),
+            semantic_type: SemanticType::Field,
+            column_id: 11,
+        });
+        evolved.push(ColumnMetadata {
+            column_schema: ColumnSchema::new("col_b", ConcreteDataType::int64_datatype(), true),
+            semantic_type: SemanticType::Field,
+            column_id: 12,
+        });
+        // Same-name/different-ID for Field is intentionally outside this patch.
+        check_column_metadata_invariants(&evolved, &old_cols).unwrap();
+
+        // Pure drop of col_a and type + comment change of an existing field keep same ID + name.
+        let mut modified = new_test_column_metadatas();
+        let field = modified
+            .iter_mut()
+            .find(|c| c.semantic_type == SemanticType::Field)
+            .unwrap();
+        field.column_schema = ColumnSchema::new(
+            field.column_schema.name.clone(),
+            ConcreteDataType::string_datatype(),
+            true,
+        );
+        field
+            .column_schema
+            .mut_metadata()
+            .insert(COMMENT_KEY.to_string(), "updated".to_string());
+        check_column_metadata_invariants(&modified, &old_cols).unwrap();
+    }
+
+    #[test]
+    fn test_check_column_metadata_invariants_wide_schema() {
+        let make_cols = |n: usize| {
+            let mut cols = new_test_column_metadatas();
+            let base = cols.iter().map(|c| c.column_id).max().unwrap() + 1;
+            cols.extend((0..n).map(|i| ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    format!("f_{i}"),
+                    ConcreteDataType::float64_datatype(),
+                    true,
+                ),
+                semantic_type: SemanticType::Field,
+                column_id: base + i as u32,
+            }));
+            cols
+        };
+        for n in [1_000usize, 4_000, 16_000] {
+            let cols = make_cols(n);
+            check_column_metadata_invariants(&cols, &cols).unwrap();
+        }
     }
 }
