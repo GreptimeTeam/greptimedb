@@ -30,6 +30,14 @@ SELECT count(*) FROM string_filter_dictionary WHERE `level` <> 'INFO';
 
 SELECT count(*) FROM string_filter_dictionary WHERE `level` IS NULL;
 
+-- Lists longer than three stay `IN` lists and reach the SST prefilter.
+SELECT count(*) FROM string_filter_dictionary
+WHERE `level` NOT IN ('DEBUG', 'INFO', 'WARN', 'TRACE');
+
+SELECT count(*) FROM string_filter_dictionary WHERE `level` IN ('ERROR', 'WARN', 'INFO', NULL);
+
+SELECT count(*) FROM string_filter_dictionary WHERE `level` NOT IN ('ERROR', 'WARN', 'INFO', NULL);
+
 SELECT svc, count(*) AS n FROM string_filter_dictionary
 WHERE `level` = 'ERROR' GROUP BY svc ORDER BY svc;
 
@@ -57,6 +65,13 @@ SELECT count(*) FROM string_filter_dictionary WHERE `level` LIKE 'ERR%';
 ADMIN FLUSH_TABLE('string_filter_dictionary');
 
 SELECT count(*) FROM string_filter_dictionary WHERE `level` = 'ERROR';
+
+SELECT count(*) FROM string_filter_dictionary
+WHERE `level` NOT IN ('DEBUG', 'INFO', 'WARN', 'TRACE');
+
+SELECT count(*) FROM string_filter_dictionary WHERE `level` IN ('ERROR', 'WARN', 'INFO', NULL);
+
+SELECT count(*) FROM string_filter_dictionary WHERE `level` NOT IN ('ERROR', 'WARN', 'INFO', NULL);
 
 SELECT svc, count(*) AS n FROM string_filter_dictionary
 WHERE `level` = 'ERROR' GROUP BY svc ORDER BY svc;
@@ -90,5 +105,12 @@ SELECT count(*) FROM string_filter_dictionary_merge WHERE `level` = 'ERROR';
 -- SQLNESS REPLACE (?m)^\|.*SeqScan:.*"physical_field_overrides":.*Dictionary\(Int32,\s*Utf8\).*$ Dictionary scan
 -- SQLNESS REPLACE (?m)^[+|].*\n?
 EXPLAIN ANALYZE VERBOSE SELECT count(*) FROM string_filter_dictionary_merge WHERE `level` = 'ERROR';
+
+-- Scans of the same tag range read `level` in both layouts, in either order.
+SELECT count(*) FROM string_filter_dictionary_merge WHERE host = 'h3' AND `level` = 'ERROR';
+
+SELECT `level` FROM string_filter_dictionary_merge WHERE host = 'h3' AND `level` = 'ERROR';
+
+SELECT count(*) FROM string_filter_dictionary_merge WHERE host = 'h3' AND `level` = 'ERROR';
 
 DROP TABLE string_filter_dictionary_merge;

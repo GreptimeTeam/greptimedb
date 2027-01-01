@@ -2894,6 +2894,11 @@ impl PhysicalFilterContext {
             });
         }
         let column_metadata = Self::validated_column(sst_meta, expected_meta, &column_name)?;
+        // The filter is bound to the logical type, which a hinted layout may
+        // not read. Filters above the scan still check every row.
+        if read_format.has_physical_field_override(column_metadata.column_id) {
+            return None;
+        }
 
         // The column must be present in the projected arrow schema for the
         // prefilter to be able to read it.

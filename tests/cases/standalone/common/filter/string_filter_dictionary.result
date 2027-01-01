@@ -66,6 +66,32 @@ SELECT count(*) FROM string_filter_dictionary WHERE `level` IS NULL;
 | 2        |
 +----------+
 
+-- Lists longer than three stay `IN` lists and reach the SST prefilter.
+SELECT count(*) FROM string_filter_dictionary
+WHERE `level` NOT IN ('DEBUG', 'INFO', 'WARN', 'TRACE');
+
++----------+
+| count(*) |
++----------+
+| 3        |
++----------+
+
+SELECT count(*) FROM string_filter_dictionary WHERE `level` IN ('ERROR', 'WARN', 'INFO', NULL);
+
++----------+
+| count(*) |
++----------+
+| 5        |
++----------+
+
+SELECT count(*) FROM string_filter_dictionary WHERE `level` NOT IN ('ERROR', 'WARN', 'INFO', NULL);
+
++----------+
+| count(*) |
++----------+
+| 0        |
++----------+
+
 SELECT svc, count(*) AS n FROM string_filter_dictionary
 WHERE `level` = 'ERROR' GROUP BY svc ORDER BY svc;
 
@@ -131,6 +157,31 @@ SELECT count(*) FROM string_filter_dictionary WHERE `level` = 'ERROR';
 | count(*) |
 +----------+
 | 3        |
++----------+
+
+SELECT count(*) FROM string_filter_dictionary
+WHERE `level` NOT IN ('DEBUG', 'INFO', 'WARN', 'TRACE');
+
++----------+
+| count(*) |
++----------+
+| 3        |
++----------+
+
+SELECT count(*) FROM string_filter_dictionary WHERE `level` IN ('ERROR', 'WARN', 'INFO', NULL);
+
++----------+
+| count(*) |
++----------+
+| 5        |
++----------+
+
+SELECT count(*) FROM string_filter_dictionary WHERE `level` NOT IN ('ERROR', 'WARN', 'INFO', NULL);
+
++----------+
+| count(*) |
++----------+
+| 0        |
 +----------+
 
 SELECT svc, count(*) AS n FROM string_filter_dictionary
@@ -209,6 +260,31 @@ EXPLAIN ANALYZE VERBOSE SELECT count(*) FROM string_filter_dictionary_merge WHER
 
 Dictionary scan
 
+
+-- Scans of the same tag range read `level` in both layouts, in either order.
+SELECT count(*) FROM string_filter_dictionary_merge WHERE host = 'h3' AND `level` = 'ERROR';
+
++----------+
+| count(*) |
++----------+
+| 1        |
++----------+
+
+SELECT `level` FROM string_filter_dictionary_merge WHERE host = 'h3' AND `level` = 'ERROR';
+
++-------+
+| level |
++-------+
+| ERROR |
++-------+
+
+SELECT count(*) FROM string_filter_dictionary_merge WHERE host = 'h3' AND `level` = 'ERROR';
+
++----------+
+| count(*) |
++----------+
+| 1        |
++----------+
 
 DROP TABLE string_filter_dictionary_merge;
 

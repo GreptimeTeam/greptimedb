@@ -626,8 +626,7 @@ impl ScanRegion {
         // covered.
         let series_scan = self.use_series_scan();
         let unordered_scan = self.use_unordered_scan();
-        let allow_partial =
-            (!self.use_unordered_scan() || self.may_split_term_count()) && !series_scan;
+        let allow_partial = (!unordered_scan || self.may_split_term_count()) && !series_scan;
         let time_range = self.build_time_range_predicate();
         #[cfg(feature = "enterprise")]
         let (extension_ranges, replace_memtables) = if !self.request.skip_sst_files
