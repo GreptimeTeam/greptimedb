@@ -1116,10 +1116,14 @@ async fn test_reopened_region_waits_for_acknowledged_rows(#[case] lost: bool) {
     }
     if lost {
         log_store.crash().await;
-        let error = format!("{:?}", open.await.unwrap_err());
+        let error = open.await.unwrap_err();
         assert!(
-            error.contains("Failed to wait for the WAL to be durable"),
-            "{error}"
+            matches!(
+                error.as_any().downcast_ref::<Error>(),
+                Some(Error::OpenRegion { source, .. })
+                    if matches!(source.as_ref(), Error::WaitWalDurable { .. })
+            ),
+            "{error:?}"
         );
         assert!(engine.get_region(region_id).is_none());
         return;
