@@ -500,7 +500,8 @@ mod tests {
         let handler = PersistStatsHandler::new(Box::new(inserter), Duration::from_secs(10));
 
         let region_stat = create_test_region_stat(1, 1, 1000, "mito");
-        let timestamp_millis = 1640995200000;
+        // Two minutes past a 10-minute boundary; the row carries the aligned timestamp.
+        let timestamp_millis = 1640995200000 + 120_000;
         let datanode_id = 1;
         let region_id = RegionId::new(1, 1);
         let mut acc = HeartbeatAccumulator {
@@ -520,13 +521,20 @@ mod tests {
                 written_bytes: 500,
             },
         );
-        let (expected_row, expected_persisted_region_stat) = to_persisted_if_leader(
-            &region_stat,
-            &handler.last_persisted_region_stats,
+        let expected_row = PersistRegionStat {
+            table_id: 1,
+            region_id: region_id.as_u64(),
+            region_number: 1,
+            manifest_size: 256,
             datanode_id,
-            timestamp_millis,
-        )
-        .unwrap();
+            engine: "mito",
+            num_rows: 1000,
+            sst_num: 5,
+            sst_size: 2048,
+            write_bytes_delta: 500,
+            timestamp_millis: 1640995200000,
+        }
+        .to_row();
         let before_insert_time = Instant::now();
         // Persist
         handler
@@ -560,7 +568,10 @@ mod tests {
                 .get(&region_id)
                 .unwrap()
                 .value(),
-            &expected_persisted_region_stat
+            &PersistedRegionStat {
+                region_id,
+                written_bytes: 1000,
+            }
         );
     }
 }

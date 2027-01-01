@@ -65,5 +65,6 @@ mod tests {
             .handle(&req, &mut ctx, &mut acc)
             .await
             .unwrap();
+        assert_eq!(PROTOCOL_VERSION, acc.header.unwrap().protocol_version);
     }
 }
