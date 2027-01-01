@@ -35,7 +35,8 @@ pub enum JsonReadTarget {
 }
 
 impl JsonReadTarget {
-    /// Key discovery needs all siblings, even when predicates use a single leaf.
+    /// Key discovery reads uncoerced values. Parquet selects the requested
+    /// subtree separately from the type used to bind filters.
     pub(crate) fn source_type(&self) -> &JsonNativeType {
         match self {
             Self::Value(ty) => ty,

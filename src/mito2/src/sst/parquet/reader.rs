@@ -78,7 +78,7 @@ use crate::metrics::{READ_ROWS_TOTAL, READ_STAGE_ELAPSED};
 use crate::read::compat::read_format_matches_mapper;
 use crate::read::flat_projection::FlatProjectionMapper;
 use crate::read::prune::FlatPruneReader;
-use crate::read::read_columns::ReadColumns;
+use crate::read::read_columns::{JsonReadTarget, ReadColumns};
 use crate::sst::file::FileHandle;
 use crate::sst::index::bloom_filter::applier::{
     BloomFilterIndexApplierRef, BloomFilterIndexApplyMetrics,
@@ -697,8 +697,23 @@ impl ParquetReaderBuilder {
 
         // Computes the projection mask.
         let parquet_read_cols = read_format.parquet_read_columns();
-        let projection_plan =
+        let mut projection_plan =
             build_projection_plan(parquet_read_cols, parquet_schema_desc, file_schema)?;
+        // A legacy JSON2 SST has no remainder. If no requested leaf exists,
+        // read the root to distinguish a missing object from a SQL NULL before
+        // last_non_null merges versions of the row.
+        for (&id, target) in read_format.json_target_types().iter() {
+            if matches!(target, JsonReadTarget::ObjectKeys(_))
+                && let Some(idx) = read_format.parquet_projected_index_by_id(id)
+                && !projection_plan.projected_root_presence[idx]
+            {
+                let root = parquet_read_cols.root_indices()[idx];
+                projection_plan
+                    .mask
+                    .union(&ProjectionMask::roots(parquet_schema_desc, [root]));
+                projection_plan.projected_root_presence[idx] = true;
+            }
+        }
         let has_nested_projection = parquet_read_cols.has_nested();
         // A compaction rewrites its JSON2 columns and must keep every row it reads, so no
         // binding applies there.
@@ -3414,7 +3429,9 @@ mod tests {
     use datatypes::arrow::datatypes::{Fields, Schema, UInt32Type};
     use datatypes::arrow::record_batch::RecordBatch;
     use datatypes::extension::json::{Json2ExtensionType, Json2PhysicalLayout, JsonMetadata};
-    use datatypes::json::{JsonSettings, JsonTypeHint, TypeHintMismatchPolicy};
+    use datatypes::json::{
+        JSON2_REMAINDER_FIELD_NAME, JsonSettings, JsonTypeHint, TypeHintMismatchPolicy,
+    };
     use datatypes::prelude::ConcreteDataType;
     use datatypes::schema::ColumnSchema;
     use datatypes::types::json_type::{JsonNativeType, JsonObjectType};
@@ -3436,7 +3453,7 @@ mod tests {
     use super::*;
     use crate::cache::CacheManager;
     use crate::cache::test_util::{GatedStorageReader, parquet_file_data_with_region_metadata};
-    use crate::read::read_columns::JsonReadTarget;
+    use crate::read::flat_dedup::{FlatDedupIterator, FlatLastNonNull};
     use crate::sst::parquet::metadata::MetadataLoader;
     use crate::sst::parquet::prefilter::{
         build_reader_filter_plan, eval_simple_filter_mask, evaluate_physical_mask,
@@ -6914,16 +6931,16 @@ mod tests {
     }
 
     async fn json_leaf_behavior_sst() -> WrittenJsonLeafSst {
-        json_leaf_behavior_sst_with_layout(false, None).await
+        json_leaf_behavior_sst_with_layout(false, None, None).await
     }
 
     /// Same rows and metadata as [`json_leaf_behavior_sst`], written in the legacy V1 layout.
     async fn json_leaf_behavior_v1_sst() -> WrittenJsonLeafSst {
-        json_leaf_behavior_sst_with_layout(true, None).await
+        json_leaf_behavior_sst_with_layout(true, None, None).await
     }
 
     async fn json_leaf_behavior_no_stats_sst() -> WrittenJsonLeafSst {
-        json_leaf_behavior_sst_with_layout(false, Some(EnabledStatistics::None)).await
+        json_leaf_behavior_sst_with_layout(false, Some(EnabledStatistics::None), None).await
     }
 
     /// Eight rows over four row groups of two rows, with the matching ordinary columns
@@ -6931,6 +6948,7 @@ mod tests {
     async fn json_leaf_behavior_sst_with_layout(
         v1: bool,
         statistics: Option<EnabledStatistics>,
+        root_nulls: Option<NullBuffer>,
     ) -> WrittenJsonLeafSst {
         let settings = json_leaf_settings();
         let nested = StructArray::new(
@@ -7030,7 +7048,7 @@ mod tests {
                 ord_dot.clone(),
                 ord_code.clone(),
             ],
-            None,
+            root_nulls,
         ));
         let physical = if v1 {
             legacy.clone()
@@ -8872,6 +8890,93 @@ mod tests {
             &[0, 4],
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn test_json_key_projection_missing_v1_path_preserves_root() -> WhateverResult<()> {
+        let validity = NullBuffer::from(vec![true, false, true, true, true, true, true, true]);
+        let newer = json_leaf_behavior_sst_with_layout(true, None, Some(validity)).await;
+        let older = json_leaf_behavior_v1_sst().await;
+        let ts = newer.metadata.time_index_column().column_id;
+        let columns = |name: &str| {
+            let target = JsonReadTarget::ObjectKeys(JsonKeyProjection {
+                path: vec![name.into()],
+                ..Default::default()
+            });
+            ReadColumns::new([0, ts]).with_json_targets(BTreeMap::from([(0, target)]))
+        };
+
+        // Model a path absent from the newer SST but present in the older one.
+        let new = read_json_leaf_batches(&newer, None, columns("missing")).await;
+        let old = read_json_leaf_batches(&older, None, columns("a")).await;
+        assert!(new[0].column(0).is_valid(0));
+        assert!(new[0].column(0).is_null(1));
+
+        // Only the SQL NULL root at ts=1 can inherit the older object's keys.
+        for i in 0..2 {
+            let versions = [Ok(new[0].slice(i, 1)), Ok(old[0].slice(i, 1))];
+            let mut merged =
+                FlatDedupIterator::new(versions.into_iter(), FlatLastNonNull::new(0, true));
+            let batch = merged
+                .next()
+                .transpose()?
+                .ok_or_else(|| "missing merged row".to_string())?;
+            let keys = JsonArray::from(batch.column(0)).try_get_value(0)?;
+            assert_eq!(
+                keys,
+                if i == 0 {
+                    json!({"keys": null})
+                } else {
+                    json!({"keys": ["b"]})
+                }
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_nested_json_key_projection_prunes_siblings() -> WhateverResult<()> {
+        for sst in [
+            json_leaf_behavior_v1_sst().await,
+            json_leaf_behavior_sst().await,
+        ] {
+            let ts = sst.metadata.time_index_column().column_id;
+            let target = JsonReadTarget::ObjectKeys(JsonKeyProjection {
+                path: vec!["a".into()],
+                strings: ["s".into()].into(),
+            });
+            let cols =
+                ReadColumns::new(vec![0, ts]).with_json_targets(BTreeMap::from([(0, target)]));
+            let (context, selection) = json_leaf_builder(&sst, Predicate::new(vec![]), cols)
+                .build_reader_input(&mut ReaderMetrics::default())
+                .await?
+                .ok_or_else(|| "expected a non-empty SST".to_string())?;
+
+            // Include j.a.b, but not the unrelated literal field j."a.b".
+            let mask = &context.reader_builder().projection.mask;
+            let schema = sst.parquet_meta.file_metadata().schema_descr();
+            for (idx, leaf) in schema.columns().iter().enumerate() {
+                let parts = leaf.path().parts();
+                if parts[0] == "j" {
+                    assert_eq!(
+                        mask.leaf_included(idx),
+                        matches!(parts[1].as_str(), "a" | "s" | JSON2_REMAINDER_FIELD_NAME),
+                        "{parts:?}"
+                    );
+                }
+            }
+
+            let mut reader = ParquetReader::new(Arc::new(context), selection).await?;
+            let batch = reader
+                .next_record_batch()
+                .await?
+                .ok_or_else(|| "expected a projected batch".to_string())?;
+            assert_eq!(
+                JsonArray::from(batch.column(0)).try_get_value(0)?,
+                json!({"keys": ["b"], "paths": {"s": "a"}})
+            );
+        }
+        Ok(())
     }
 
     #[tokio::test]

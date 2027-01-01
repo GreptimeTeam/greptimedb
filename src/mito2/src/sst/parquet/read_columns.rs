@@ -349,7 +349,14 @@ fn select_json2_leaves(
     let prefix_matched = select_prefix_leaves(schema, leaf_range.clone(), col, selected);
     let mut needs_remainder = false;
     for (matched, path) in prefix_matched.iter().zip(&col.nested_paths) {
-        if *matched {
+        // A logical path can collide with a physical Variant child such as
+        // !__remainder__!.metadata. The remainder must always be read as a unit.
+        if path
+            .get(1)
+            .is_some_and(|name| name == JSON2_REMAINDER_FIELD_NAME)
+        {
+            needs_remainder = true;
+        } else if *matched {
             needs_remainder |= path_points_to_struct(schema, col.root_index, path);
         } else if let Some(idx) = find_nearest_variant_parent(schema, leaf_range.clone(), path) {
             selected.insert(idx);
@@ -635,6 +642,24 @@ mod tests {
             build_projection_plan(&projection, &parquet, &[Some(NestedSelectionPolicy::Json2)]);
 
         assert_eq!(vec![true], plan.projected_root_presence);
+        assert_eq!(ProjectionMask::leaves(&parquet, [0, 1]), plan.mask);
+        Ok(())
+    }
+
+    #[test]
+    fn test_json2_v2_remainder_child_name_reads_whole_variant() -> Result<(), ParquetError> {
+        let parquet = build_test_v2_schema()?;
+        let path = vec![
+            "j".into(),
+            JSON2_REMAINDER_FIELD_NAME.into(),
+            "metadata".into(),
+        ];
+        let projection = ParquetReadColumns::from_deduped(vec![
+            ParquetReadColumn::new(0).with_nested_paths(vec![path]),
+        ]);
+        let plan =
+            build_projection_plan(&projection, &parquet, &[Some(NestedSelectionPolicy::Json2)]);
+
         assert_eq!(ProjectionMask::leaves(&parquet, [0, 1]), plan.mask);
         Ok(())
     }
