@@ -77,7 +77,7 @@ pub(crate) async fn flush_region(
             match error_strategy {
                 ErrorStrategy::Ignore => {
                     warn!(
-                        "Failed to flush regions({:?}), the datanode({}) is unreachable: {}. Skip flush operation.",
+                        "Skipping flush for regions {:?} on datanode {} after send failure: {}",
                         region_ids, datanode, err
                     );
                     return Ok(());
