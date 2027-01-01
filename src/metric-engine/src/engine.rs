@@ -26,7 +26,6 @@ mod options;
 mod put;
 mod read;
 mod region_metadata;
-mod staging;
 pub(crate) mod state;
 mod sync;
 
@@ -225,12 +224,15 @@ impl RegionEngine for MetricEngine {
         let mut extension_return_value = HashMap::new();
 
         let result = match request {
-            RegionRequest::EnterStaging(_) => {
-                if self.inner.is_physical_region(region_id) {
-                    self.handle_enter_staging_request(region_id, request).await
-                } else {
-                    UnsupportedRegionRequestSnafu { request }.fail()
-                }
+            // These requests apply to the data region only; the metadata region is left
+            // unchanged.
+            RegionRequest::EnterStaging(_)
+            | RegionRequest::Compact(_)
+            | RegionRequest::CancelCompaction(_)
+            | RegionRequest::BuildIndex(_)
+            | RegionRequest::Truncate(RegionTruncateRequest::Unflushed)
+            | RegionRequest::DiscardPendingTails(_) => {
+                self.inner.forward_to_data_region(region_id, request).await
             }
             RegionRequest::ApplyStagingManifest(_) => {
                 if self.inner.is_physical_region(region_id) {
@@ -256,66 +258,11 @@ impl RegionEngine for MetricEngine {
                     .alter_regions(vec![(region_id, alter)], &mut extension_return_value)
                     .await
             }
-            RegionRequest::Compact(_) | RegionRequest::CancelCompaction(_) => {
-                if self.inner.is_physical_region(region_id) {
-                    self.inner
-                        .mito
-                        .handle_request(region_id, request)
-                        .await
-                        .context(error::MitoFlushOperationSnafu)
-                        .map(|response| response.affected_rows)
-                } else {
-                    UnsupportedRegionRequestSnafu { request }.fail()
-                }
-            }
             RegionRequest::Flush(req) => self.inner.flush_region(region_id, req).await,
-            RegionRequest::BuildIndex(_) => {
-                if self.inner.is_physical_region(region_id) {
-                    self.inner
-                        .mito
-                        .handle_request(region_id, request)
-                        .await
-                        .context(error::MitoFlushOperationSnafu)
-                        .map(|response| response.affected_rows)
-                } else {
-                    UnsupportedRegionRequestSnafu { request }.fail()
-                }
-            }
-            RegionRequest::Truncate(RegionTruncateRequest::Unflushed) => {
-                if self.inner.is_physical_region(region_id) {
-                    self.inner
-                        .mito
-                        .handle_request(
-                            utils::to_data_region_id(region_id),
-                            RegionRequest::Truncate(RegionTruncateRequest::Unflushed),
-                        )
-                        .await
-                        .context(error::MitoTruncateOperationSnafu)
-                        .map(|response| response.affected_rows)
-                } else {
-                    UnsupportedRegionRequestSnafu {
-                        request: RegionRequest::Truncate(RegionTruncateRequest::Unflushed),
-                    }
-                    .fail()
-                }
-            }
             RegionRequest::Truncate(request) => UnsupportedRegionRequestSnafu {
                 request: RegionRequest::Truncate(request),
             }
             .fail(),
-            // Only the data region's pending tails are discarded; the metadata region's are not.
-            RegionRequest::DiscardPendingTails(_) => {
-                if self.inner.is_physical_region(region_id) {
-                    self.inner
-                        .mito
-                        .handle_request(utils::to_data_region_id(region_id), request)
-                        .await
-                        .context(error::MitoDiscardPendingTailsOperationSnafu)
-                        .map(|response| response.affected_rows)
-                } else {
-                    UnsupportedRegionRequestSnafu { request }.fail()
-                }
-            }
             RegionRequest::Delete(delete) => self.inner.delete_region(region_id, delete).await,
             RegionRequest::Catchup(_) => {
                 let mut response = self
@@ -791,6 +738,23 @@ struct MetricEngineInner {
 }
 
 impl MetricEngineInner {
+    /// Forwards a request that only physical regions accept to their data region.
+    async fn forward_to_data_region(
+        &self,
+        region_id: RegionId,
+        request: RegionRequest,
+    ) -> Result<AffectedRows> {
+        if !self.is_physical_region(region_id) {
+            return UnsupportedRegionRequestSnafu { request }.fail();
+        }
+        let request_type = request.request_type();
+        self.mito
+            .handle_request(utils::to_data_region_id(region_id), request)
+            .await
+            .context(error::MitoOperationSnafu { request_type })
+            .map(|response| response.affected_rows)
+    }
+
     /// Returns the hash that produces the `__tsid` keys of a data region.
     ///
     /// It comes from the SST format the opened region stores, never from the options of the

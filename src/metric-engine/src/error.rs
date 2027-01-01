@@ -193,15 +193,9 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Mito truncate operation fails"))]
-    MitoTruncateOperation {
-        source: BoxedError,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display("Mito discard pending tails operation fails"))]
-    MitoDiscardPendingTailsOperation {
+    #[snafu(display("Mito {} operation fails", request_type))]
+    MitoOperation {
+        request_type: &'static str,
         source: BoxedError,
         #[snafu(implicit)]
         location: Location,
@@ -209,13 +203,6 @@ pub enum Error {
 
     #[snafu(display("Mito sync operation fails"))]
     MitoSyncOperation {
-        source: BoxedError,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display("Mito enter staging operation fails"))]
-    MitoEnterStagingOperation {
         source: BoxedError,
         #[snafu(implicit)]
         location: Location,
@@ -508,10 +495,8 @@ impl ErrorExt for Error {
             | MitoReadOperation { source, .. }
             | MitoWriteOperation { source, .. }
             | MitoFlushOperation { source, .. }
-            | MitoTruncateOperation { source, .. }
-            | MitoDiscardPendingTailsOperation { source, .. }
+            | MitoOperation { source, .. }
             | MitoSyncOperation { source, .. }
-            | MitoEnterStagingOperation { source, .. }
             | BatchOpenMitoRegion { source, .. }
             | BatchCatchupMitoRegion { source, .. }
             | MitoCopyRegionFromOperation { source, .. }
@@ -552,10 +537,8 @@ impl ErrorExt for Error {
             | MitoReadOperation { source, .. }
             | MitoWriteOperation { source, .. }
             | MitoFlushOperation { source, .. }
-            | MitoTruncateOperation { source, .. }
-            | MitoDiscardPendingTailsOperation { source, .. }
+            | MitoOperation { source, .. }
             | MitoSyncOperation { source, .. }
-            | MitoEnterStagingOperation { source, .. }
             | MitoCopyRegionFromOperation { source, .. }
             | MitoPauseCompactionOperation { source, .. }
             | MitoEditRegion { source, .. } => source.retry_hint(),
