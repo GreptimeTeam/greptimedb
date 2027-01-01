@@ -292,6 +292,7 @@ macro_rules! http_tests {
                 test_elasticsearch_ids,
                 test_elasticsearch_v2_pipeline_flatten,
                 test_elasticsearch_index_templates,
+                test_elasticsearch_bulk_failures,
                 test_splunk_logs,
                 test_splunk_raw,
                 test_log_query,
@@ -22013,6 +22014,91 @@ processors:
         &client,
         "select to_unixtime(\"@timestamp\"), \"host.name\", msg, \"_id\" from es_auto;",
         r#"[[1704067200,"web-1","hi","1"]]"#,
+    )
+    .await;
+
+    guard.remove_all().await;
+}
+
+pub async fn test_elasticsearch_bulk_failures(store_type: StorageType) {
+    common_telemetry::init_default_ut_logging();
+    let (app, mut guard) =
+        setup_test_http_app_with_frontend(store_type, "test_elasticsearch_bulk_failures").await;
+
+    let client = TestClient::new(app).await;
+    let bulk = |body: &'static str| {
+        send_req(
+            &client,
+            vec![(
+                HeaderName::from_static("content-type"),
+                HeaderValue::from_static("application/json"),
+            )],
+            "/v1/elasticsearch/_bulk",
+            body.as_bytes().to_vec(),
+            false,
+        )
+    };
+
+    // An index that cannot be a table name fails alone; the other documents are written.
+    let res = bulk(
+        r#"
+        {"create":{"_index":".hidden"}}
+        {"msg":"a"}
+        {"create":{"_index":"es_bulk_ok"}}
+        {"msg":"b"}
+    "#,
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let response: Value = serde_json::from_str(&res.text().await).unwrap();
+    assert_eq!(response["errors"], json!(true));
+    assert_eq!(response["items"][0]["create"]["status"], json!(400));
+    assert_eq!(
+        response["items"][0]["create"]["error"]["type"],
+        json!("invalid_index_name_exception")
+    );
+    assert_eq!(
+        response["items"][1],
+        json!({"create": {"_index": "es_bulk_ok", "result": "created", "status": 201}})
+    );
+    validate_data(
+        "test_elasticsearch_bulk_failures",
+        &client,
+        "select msg from es_bulk_ok;",
+        r#"[["b"]]"#,
+    )
+    .await;
+
+    // When the write fails, no item is reported as created.
+    let res = client
+        .get("/v1/sql?sql=create table es_bulk_conflict (ts timestamp time index, n bigint)")
+        .send()
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let res = bulk(
+        r#"
+        {"create":{"_index":"es_bulk_conflict"}}
+        {"n":"not a number"}
+        {"create":{"_index":"es_bulk_ok"}}
+        {"msg":"c"}
+    "#,
+    )
+    .await;
+    let status = res.status().as_u16();
+    assert_ne!(status, 200);
+    let response: Value = serde_json::from_str(&res.text().await).unwrap();
+    assert_eq!(response["errors"], json!(true));
+    let items = response["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    for item in items {
+        assert_eq!(item["create"]["status"], json!(status), "{item}");
+        assert!(item["create"]["error"]["reason"].is_string(), "{item}");
+    }
+    validate_data(
+        "test_elasticsearch_bulk_failures",
+        &client,
+        "select msg from es_bulk_ok;",
+        r#"[["b"]]"#,
     )
     .await;
 

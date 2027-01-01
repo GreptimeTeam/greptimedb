@@ -21,6 +21,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::IntoResponse;
 use axum_extra::TypedHeader;
+use common_base::regex_pattern::{NAME_PATTERN, NAME_PATTERN_REG};
 use common_error::ext::ErrorExt;
 use common_telemetry::{debug, error};
 use headers::ContentType;
@@ -242,7 +243,7 @@ async fn do_handle_bulk_api(
         Ok(pipeline) => pipeline,
         Err(e) => {
             error!(e; "Failed to ingest logs");
-            return bulk_error_response(start, &e);
+            return bulk_error_response(start, &e, &items);
         }
     };
     let pipeline_params =
@@ -254,6 +255,7 @@ async fn do_handle_bulk_api(
             axum::Json(bulk_items_response(
                 start.elapsed().as_millis() as i64,
                 &items,
+                None,
             )),
         );
     }
@@ -268,13 +270,13 @@ async fn do_handle_bulk_api(
     {
         Err(e) => {
             error!(e; "Failed to ingest logs");
-            return bulk_error_response(start, &e);
+            return bulk_error_response(start, &e, &items);
         }
         // Insert failures come back as `Ok(HttpResponse::Error)`.
         Ok(HttpResponse::Error(resp)) => {
             let code = common_error::status_code::StatusCode::from_u32(resp.code())
                 .unwrap_or(common_error::status_code::StatusCode::Unknown);
-            return bulk_failure_response(start, code, resp.error());
+            return bulk_failure_response(start, code, resp.error(), &items);
         }
         Ok(_) => {}
     }
@@ -290,6 +292,7 @@ async fn do_handle_bulk_api(
         axum::Json(bulk_items_response(
             start.elapsed().as_millis() as i64,
             &items,
+            None,
         )),
     )
 }
@@ -342,7 +345,11 @@ struct ParsedBulk {
 /// The response of a bulk request whose accepted documents were all written, in the shape
 /// of Elasticsearch's, e.g.
 /// `{"took":1,"errors":false,"items":[{"index":{"_index":"logs","_id":"1","result":"created","status":201}}]}`.
-fn bulk_items_response(took_ms: i64, items: &[BulkItem]) -> Value {
+fn bulk_items_response(
+    took_ms: i64,
+    items: &[BulkItem],
+    failure: Option<(StatusCode, &Value)>,
+) -> Value {
     let mut errors = false;
     let items = items
         .iter()
@@ -352,17 +359,18 @@ fn bulk_items_response(took_ms: i64, items: &[BulkItem]) -> Value {
             if let Some(id) = &item.id {
                 body.insert("_id".to_string(), json!(id));
             }
-            match &item.error {
+            let error = match (&item.error, failure) {
+                (Some(error), _) => Some((StatusCode::BAD_REQUEST, error)),
+                (None, failure) => failure,
+            };
+            match error {
                 None => {
                     body.insert("result".to_string(), json!("created"));
                     body.insert("status".to_string(), json!(StatusCode::CREATED.as_u16()));
                 }
-                Some(error) => {
+                Some((status, error)) => {
                     errors = true;
-                    body.insert(
-                        "status".to_string(),
-                        json!(StatusCode::BAD_REQUEST.as_u16()),
-                    );
+                    body.insert("status".to_string(), json!(status.as_u16()));
                     body.insert("error".to_string(), error.clone());
                 }
             }
@@ -388,29 +396,34 @@ fn bulk_request_error(took_ms: i64, status_code: u32, error_reason: &str) -> Val
     })
 }
 
-/// Builds the response of a bulk request that failed as a whole.
+/// Builds the response of a bulk request whose accepted documents were not written.
 fn bulk_error_response(
     start: Instant,
     error: &impl ErrorExt,
+    items: &[BulkItem],
 ) -> (StatusCode, HeaderMap, axum::Json<Value>) {
-    bulk_failure_response(start, error.status_code(), &error.output_msg())
+    bulk_failure_response(start, error.status_code(), &error.output_msg(), items)
 }
 
+/// Every item that was not rejected on its own carries the error, so a client that reads
+/// the items, not the HTTP status, does not take an unwritten document as created.
 fn bulk_failure_response(
     start: Instant,
     code: common_error::status_code::StatusCode,
     reason: &str,
+    items: &[BulkItem],
 ) -> (StatusCode, HeaderMap, axum::Json<Value>) {
-    // Elasticsearch clients inspect `items[].create.status`, so report the
+    // Elasticsearch clients inspect `items[].<action>.status`, so report the
     // HTTP status rather than GreptimeDB's internal status code.
     let http_status = status_code_to_http_status(&code);
+    let error = json!({"type": "illegal_argument_exception", "reason": reason});
     (
         http_status,
         elasticsearch_headers(),
-        axum::Json(bulk_request_error(
+        axum::Json(bulk_items_response(
             start.elapsed().as_millis() as i64,
-            http_status.as_u16() as u32,
-            reason,
+            items,
+            Some((http_status, &error)),
         )),
     )
 }
@@ -494,7 +507,8 @@ fn parse_bulk_request(
                 .fail();
             };
 
-            let error = attach_id(&mut log_value, id.as_deref());
+            let error =
+                invalid_index_error(&index).or_else(|| attach_id(&mut log_value, id.as_deref()));
             if error.is_none() {
                 requests.push(PipelineIngestRequest {
                     table: index.clone(),
@@ -553,6 +567,19 @@ fn parse_action(v: VrlValue) -> ServersResult<(Option<String>, Option<String>)> 
     };
 
     Ok((index, id))
+}
+
+/// Rejects an index that cannot be a table name on its own, so the other documents of the
+/// request are still written.
+fn invalid_index_error(index: &str) -> Option<Value> {
+    if NAME_PATTERN_REG.is_match(index) {
+        return None;
+    }
+    Some(json!({
+        "type": "invalid_index_name_exception",
+        "reason": format!("Invalid index name [{index}], must match {NAME_PATTERN}"),
+        "index": index,
+    }))
 }
 
 /// Puts the action's `_id` into the document, or returns the Elasticsearch error that rejects
@@ -635,11 +662,18 @@ mod tests {
             err_msg: "region worker crashed",
         }
         .build();
-        let (status, _, axum::Json(body)) = bulk_error_response(Instant::now(), &err);
+        let items = [BulkItem {
+            action: "create",
+            index: "logs".to_string(),
+            id: None,
+            error: None,
+        }];
+        let (status, _, axum::Json(body)) = bulk_error_response(Instant::now(), &err, &items);
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(
             body["items"][0]["create"],
             json!({
+                "_index": "logs",
                 "status": 500,
                 "error": {"type": "illegal_argument_exception", "reason": err.output_msg()}
             })
@@ -850,7 +884,7 @@ mod tests {
             ]
         );
 
-        let response = bulk_items_response(1, &items);
+        let response = bulk_items_response(1, &items, None);
         assert_eq!(response["errors"], json!(true));
         let source_id_error = |reason: &str| {
             json!({
