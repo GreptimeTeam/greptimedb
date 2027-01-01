@@ -25,7 +25,7 @@ use common_recordbatch::filter::SimpleFilterEvaluator;
 use common_time::range::TimestampRange;
 use common_time::timestamp::TimeUnit as CommonTimeUnit;
 use datafusion::datasource::{DefaultTableSource, provider_as_source};
-use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRewriter};
+use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion, TreeNodeRewriter};
 use datafusion_common::{Column, ExprSchema, Result};
 use datafusion_expr::expr::{NullTreatment, Sort};
 use datafusion_expr::{Aggregate, Expr, Filter, LogicalPlan, Operator, TableScan, utils};
@@ -178,6 +178,59 @@ fn term_filter(input: &LogicalPlan) -> Option<TermFilter<'_>> {
         term_columns,
         has_others: !others.is_empty(),
     })
+}
+
+/// Columns of `predicate` that appear only compared with literals by `=`,
+/// `<>`, `IN`, or a null test, the comparisons Arrow evaluates on dictionary
+/// values. Returns `None` if the predicate has no such column.
+fn literal_compared_columns(predicate: &Expr) -> Option<HashSet<Column>> {
+    fn literal(expr: &Expr) -> bool {
+        matches!(expr, Expr::Literal(..))
+    }
+    let mut compared = HashSet::new();
+    let mut others = HashSet::new();
+    predicate
+        .apply(|expr| {
+            let column = match expr {
+                Expr::BinaryExpr(binary)
+                    if matches!(binary.op, Operator::Eq | Operator::NotEq) =>
+                {
+                    match (binary.left.as_ref(), binary.right.as_ref()) {
+                        (Expr::Column(column), other) | (other, Expr::Column(column))
+                            if literal(other) =>
+                        {
+                            Some(column)
+                        }
+                        _ => None,
+                    }
+                }
+                Expr::InList(in_list) if in_list.list.iter().all(literal) => {
+                    match in_list.expr.as_ref() {
+                        Expr::Column(column) => Some(column),
+                        _ => None,
+                    }
+                }
+                Expr::IsNull(inner) | Expr::IsNotNull(inner) => match inner.as_ref() {
+                    Expr::Column(column) => Some(column),
+                    _ => None,
+                },
+                Expr::Column(column) => {
+                    others.insert(column.clone());
+                    None
+                }
+                _ => None,
+            };
+            Ok(match column {
+                Some(column) => {
+                    compared.insert(column.clone());
+                    TreeNodeRecursion::Jump
+                }
+                None => TreeNodeRecursion::Continue,
+            })
+        })
+        .ok()?;
+    compared.retain(|column| !others.contains(column));
+    (!compared.is_empty()).then_some(compared)
 }
 
 /// Replaces the table scan at the bottom of a single-input chain.
@@ -388,6 +441,64 @@ impl ScanHintRule {
             return Ok(Transformed::no(plan));
         }
         Self::with_select_term_rows(&plan, input, term.scan, provider)
+    }
+
+    /// Asks the scan to read string fields that only a filter compares with
+    /// literals as dictionaries, so the comparison runs once per distinct
+    /// value instead of materializing every row's string. The plan must be an
+    /// aggregate or a projection, which pass on only their own expressions, so
+    /// no node above sees the dictionary type.
+    fn set_filter_dictionary_hint(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+        let input = match &plan {
+            LogicalPlan::Aggregate(aggregate) => aggregate.input.as_ref(),
+            LogicalPlan::Projection(projection) => projection.input.as_ref(),
+            _ => return Ok(Transformed::no(plan)),
+        };
+        let LogicalPlan::Filter(filter) = input else {
+            return Ok(Transformed::no(plan));
+        };
+        let LogicalPlan::TableScan(scan) = filter.input.as_ref() else {
+            return Ok(Transformed::no(plan));
+        };
+        if scan.fetch.is_some() {
+            return Ok(Transformed::no(plan));
+        }
+        let Some(mut columns) = literal_compared_columns(&filter.predicate) else {
+            return Ok(Transformed::no(plan));
+        };
+        let mut referenced = HashSet::default();
+        for expr in plan.expressions() {
+            utils::expr_to_columns(&expr, &mut referenced)?;
+        }
+        columns.retain(|column| {
+            !referenced.contains(column)
+                && scan
+                    .projected_schema
+                    .field_from_column(column)
+                    .is_ok_and(|field| field.data_type() == &DataType::Utf8)
+        });
+        if columns.is_empty() {
+            return Ok(Transformed::no(plan));
+        }
+        let mut scan = scan.clone();
+        let changed = apply_scan_type_hint(&mut scan, |p| {
+            let mut changed = false;
+            for column in &columns {
+                changed |=
+                    p.with_physical_type_hint(column.name.clone(), STRING_DICTIONARY_TYPE.clone())?;
+            }
+            Ok(changed)
+        })?;
+        if !changed {
+            return Ok(Transformed::no(plan));
+        }
+        let filter = LogicalPlan::Filter(Filter::try_new(
+            filter.predicate.clone(),
+            Arc::new(LogicalPlan::TableScan(scan)),
+        )?);
+        Ok(Transformed::yes(
+            plan.with_new_exprs(plan.expressions(), vec![filter])?,
+        ))
     }
 
     /// The physical rule maps only plain column projections onto the proven
@@ -918,10 +1029,15 @@ impl TreeNodeRewriter for ScanHintRewriter {
         let topk = ScanHintRule::set_time_topk_hint(node)?;
         let counted = ScanHintRule::set_aggregate_hint(topk.data)?;
         let selected = ScanHintRule::set_select_term_rows_hint(counted.data)?;
-        let hinted = ScanHintRule::set_hints(selected.data, self, fused_series_input)?;
+        let dictionary = ScanHintRule::set_filter_dictionary_hint(selected.data)?;
+        let hinted = ScanHintRule::set_hints(dictionary.data, self, fused_series_input)?;
         Ok(Transformed::new(
             hinted.data,
-            topk.transformed || counted.transformed || selected.transformed || hinted.transformed,
+            topk.transformed
+                || counted.transformed
+                || selected.transformed
+                || dictionary.transformed
+                || hinted.transformed,
             hinted.tnr,
         ))
     }
