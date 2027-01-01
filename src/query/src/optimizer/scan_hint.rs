@@ -3043,4 +3043,110 @@ mod test {
             Some(TimeSeriesRowSelector::LastRow { after_merge: true })
         );
     }
+
+    #[test]
+    fn filter_dictionary_hint_covers_columns_only_compared_with_literals() {
+        use datafusion::functions_aggregate::expr_fn::count;
+        use datafusion_expr::in_list;
+
+        let region_id = RegionId::new(1, 1);
+        let mut builder = RegionMetadataBuilder::new(region_id);
+        for (id, name, data_type, semantic_type) in [
+            (1, "k0", ConcreteDataType::string_datatype(), SemanticType::Tag),
+            (
+                2,
+                "ts",
+                ConcreteDataType::timestamp_millisecond_datatype(),
+                SemanticType::Timestamp,
+            ),
+            (3, "level", ConcreteDataType::string_datatype(), SemanticType::Field),
+            (4, "service", ConcreteDataType::string_datatype(), SemanticType::Field),
+        ] {
+            builder.push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(name, data_type, id != 2),
+                semantic_type,
+                column_id: id,
+            });
+        }
+        builder.primary_key(vec![1]);
+        let metadata = Arc::new(builder.build().unwrap());
+        let provider = Arc::new(DummyTableProvider::new(
+            region_id,
+            Arc::new(MetaRegionEngine::with_metadata(metadata.clone()).with_engine_name("mito")),
+            metadata,
+        ));
+        let hinted = |plan: LogicalPlan| {
+            let rewritten = ScanHintRule::optimize(plan).unwrap().data;
+            let mut names: Vec<_> = scan_requests(&rewritten)[0]
+                .physical_type_hints
+                .keys()
+                .cloned()
+                .collect();
+            names.sort();
+            names
+        };
+        let filtered = |predicate: Expr| {
+            LogicalPlanBuilder::from(scan_plan(provider.clone(), "t"))
+                .filter(predicate)
+                .unwrap()
+        };
+        let count_by = |predicate: Expr, groups: Vec<Expr>| {
+            filtered(predicate)
+                .aggregate(groups, vec![count(lit(1i64))])
+                .unwrap()
+                .build()
+                .unwrap()
+        };
+
+        assert_eq!(hinted(count_by(col("level").eq(lit("ERROR")), vec![])), ["level"]);
+        assert_eq!(
+            hinted(count_by(
+                in_list(col("level"), vec![lit("ERROR"), lit("WARN")], false)
+                    .and(lit("x").not_eq(col("service")))
+                    .and(col("k0").is_not_null()),
+                vec![],
+            )),
+            ["level", "service"]
+        );
+        // The group reads `service`, so only `level` is hinted.
+        assert_eq!(
+            hinted(count_by(
+                col("level").eq(lit("ERROR")).and(col("service").eq(lit("api"))),
+                vec![col("service")],
+            )),
+            ["level"]
+        );
+        // A non-literal comparison reads the strings.
+        assert!(
+            hinted(count_by(
+                col("level")
+                    .eq(lit("ERROR"))
+                    .or(col("level").like(lit("E%"))),
+                vec![],
+            ))
+            .is_empty()
+        );
+        assert!(hinted(count_by(col("level").eq(col("service")), vec![])).is_empty());
+        // A projection that outputs the column, or a node that passes it on.
+        let projected = filtered(col("level").eq(lit("ERROR")))
+            .project(vec![col("ts"), col("level")])
+            .unwrap()
+            .build()
+            .unwrap();
+        assert!(hinted(projected).is_empty());
+        let limited = filtered(col("level").eq(lit("ERROR")))
+            .limit(0, Some(10))
+            .unwrap()
+            .project(vec![col("ts")])
+            .unwrap()
+            .build()
+            .unwrap();
+        assert!(hinted(limited).is_empty());
+        let projected = filtered(col("level").eq(lit("ERROR")))
+            .project(vec![col("ts")])
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(hinted(projected), ["level"]);
+    }
 }
