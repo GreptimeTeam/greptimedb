@@ -25,6 +25,8 @@ use pipeline::ContextReq;
 use serde_json::{Value, json};
 use table::TableRef;
 
+use super::ID_COLUMN;
+
 /// The column types decided by earlier documents of the request, by table, for the tables
 /// and columns that do not exist yet.
 pub(super) type SeenTypes = HashMap<String, HashMap<String, ColumnDataType>>;
@@ -73,6 +75,22 @@ pub(super) fn coerce_document(
                     }
                 },
             };
+            if column.column_name == ID_COLUMN {
+                // `_id` values are strings: "001" and "1" are different documents.
+                if target != ColumnDataType::String {
+                    return Err(json!({
+                        "type": "document_parsing_exception",
+                        "reason": format!(
+                            "the [{ID_COLUMN}] column has type [{}], but document ids are strings",
+                            target.as_str_name()
+                        ),
+                    }));
+                }
+                continue;
+            }
+            if !converts_to(target) {
+                continue;
+            }
             for (r, row) in rows.rows.iter().enumerate() {
                 let Some(value) = row.values.get(c).and_then(|v| v.value_data.as_ref()) else {
                     continue;
@@ -118,8 +136,33 @@ pub(super) fn coerce_document(
     Ok(())
 }
 
-/// `Some(None)` when the value already has the target type or the type is not one this
-/// converts, `Some(Some(_))` with the converted value, `None` when it cannot be converted.
+/// Whether [`coerce_value`] converts values to `target`; values for other types are left to
+/// the insert to check.
+fn converts_to(target: ColumnDataType) -> bool {
+    use ColumnDataType as T;
+    matches!(
+        target,
+        T::Int8
+            | T::Int16
+            | T::Int32
+            | T::Int64
+            | T::Uint8
+            | T::Uint16
+            | T::Uint32
+            | T::Uint64
+            | T::Float32
+            | T::Float64
+            | T::Boolean
+            | T::String
+            | T::TimestampSecond
+            | T::TimestampMillisecond
+            | T::TimestampMicrosecond
+            | T::TimestampNanosecond
+    )
+}
+
+/// `Some(None)` when the value already has the target type, `Some(Some(_))` with the
+/// converted value, `None` when it cannot be converted.
 fn coerce_value(value: &ValueData, target: ColumnDataType) -> Option<Option<ValueData>> {
     use ColumnDataType as T;
     use ValueData as V;
@@ -182,8 +225,12 @@ fn coerce_value(value: &ValueData, target: ColumnDataType) -> Option<Option<Valu
             .map(|v| V::U16Value(v as u32)),
         (T::Uint32, _) => integer.and_then(|v| u32::try_from(v).ok()).map(V::U32Value),
         (T::Uint64, _) => integer.and_then(|v| u64::try_from(v).ok()).map(V::U64Value),
-        (T::Float32, _) => float.map(|v| V::F32Value(v as f32)),
-        (T::Float64, _) => float.map(V::F64Value),
+        // Elasticsearch rejects numbers that overflow the field, such as 1e40 for a `float`.
+        (T::Float32, _) => float
+            .map(|v| v as f32)
+            .filter(|v| v.is_finite())
+            .map(V::F32Value),
+        (T::Float64, _) => float.filter(|v| v.is_finite()).map(V::F64Value),
         (T::String, V::BoolValue(v)) => Some(V::StringValue(v.to_string())),
         (T::String, V::F32Value(v)) => Some(V::StringValue(v.to_string())),
         (T::String, V::F64Value(v)) => Some(V::StringValue(v.to_string())),
@@ -193,6 +240,7 @@ fn coerce_value(value: &ValueData, target: ColumnDataType) -> Option<Option<Valu
         (T::TimestampMicrosecond, _) => timestamp(1_000).map(V::TimestampMicrosecondValue),
         (T::TimestampNanosecond, _) => timestamp(1).map(V::TimestampNanosecondValue),
         (T::Boolean, _) => None,
+        // Not reached: callers check `converts_to` first.
         _ => return Some(None),
     };
     converted.map(Some)
@@ -247,7 +295,8 @@ mod tests {
                 Some(Some(V::TimestampMillisecondValue(-1))),
             ),
             (V::F64Value(1.0), T::Float64, Some(None)),
-            (V::StringValue("x".into()), T::Json, Some(None)),
+            (V::F64Value(1e40), T::Float32, None),
+            (V::StringValue("1e999".into()), T::Float64, None),
         ] {
             assert_eq!(
                 coerce_value(&value, target),

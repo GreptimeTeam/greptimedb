@@ -23,7 +23,9 @@ use axum::response::{IntoResponse, Response};
 use axum_extra::TypedHeader;
 use common_base::regex_pattern::{NAME_PATTERN, NAME_PATTERN_REG};
 use common_error::ext::ErrorExt;
+use common_query::{Output, OutputData};
 use common_telemetry::{debug, error};
+use common_time::timestamp::TimeUnit;
 use headers::ContentType;
 use once_cell::sync::Lazy;
 use pipeline::util::to_pipeline_version;
@@ -33,8 +35,8 @@ use pipeline::{
 };
 use serde_json::{Deserializer, Value, json};
 use servers_api::error::{
-    InvalidElasticsearchInputSnafu, ParseJsonSnafu, PipelineSnafu, Result as ServersResult,
-    status_code_to_http_status,
+    InternalSnafu, InvalidElasticsearchInputSnafu, ParseJsonSnafu, PipelineSnafu,
+    Result as ServersResult, status_code_to_http_status,
 };
 use session::context::{Channel, QueryContext, QueryContextRef};
 use snafu::{ResultExt, ensure};
@@ -317,47 +319,72 @@ async fn ingest_bulk(
         }
     }
 
-    // Without an explicit time index, a new table takes `@timestamp` as its time index
-    // when its first document has it, like the `date` field Elasticsearch maps it to.
-    let date_tables: HashSet<&str> =
-        if matches!(pipeline, PipelineDefinition::GreptimeIdentityPipeline(None)) {
-            let mut first_docs: HashMap<&str, &VrlValue> = HashMap::new();
-            for (_, req) in &requests {
-                if let Some(doc) = req.values.first() {
-                    first_docs.entry(req.table.as_str()).or_insert(doc);
-                }
+    // With the identity pipeline and no explicit time index, a new table takes `@timestamp`
+    // as its time index, in milliseconds, when its first document has it, like the `date`
+    // field Elasticsearch maps it to. A table whose time index is already `@timestamp`
+    // keeps reading it at the column's precision.
+    let mut date_units: HashMap<String, TimeUnit> = HashMap::new();
+    if matches!(pipeline, PipelineDefinition::GreptimeIdentityPipeline(None)) {
+        let mut decided = HashSet::new();
+        for (_, req) in &requests {
+            if !decided.insert(req.table.as_str()) {
+                continue;
             }
-            first_docs
-                .into_iter()
-                .filter(|(table, doc)| match &tables[*table] {
-                    Some(table) => table
-                        .schema()
-                        .timestamp_column()
-                        .is_some_and(|c| c.name == ES_TIMESTAMP_FIELD),
-                    None => doc
-                        .as_object()
-                        .is_some_and(|doc| doc.contains_key(ES_TIMESTAMP_FIELD)),
-                })
-                .map(|(table, _)| table)
-                .collect()
-        } else {
-            HashSet::new()
-        };
-    let date_tables: HashSet<String> = date_tables.into_iter().map(str::to_string).collect();
-    let date_pipeline = PipelineDefinition::GreptimeIdentityPipeline(Some(
-        IdentityTimeIndex::ElasticsearchDate(ES_TIMESTAMP_FIELD.to_string(), ignore_errors),
-    ));
+            let unit = match &tables[&req.table] {
+                Some(table) => table
+                    .schema()
+                    .timestamp_column()
+                    .filter(|c| c.name == ES_TIMESTAMP_FIELD)
+                    .and_then(|c| c.data_type.as_timestamp())
+                    .map(|t| t.unit()),
+                None => req
+                    .values
+                    .first()
+                    .and_then(VrlValue::as_object)
+                    .filter(|doc| doc.contains_key(ES_TIMESTAMP_FIELD))
+                    .map(|_| TimeUnit::Millisecond),
+            };
+            if let Some(unit) = unit {
+                date_units.insert(req.table.clone(), unit);
+            }
+        }
+    }
+    let date_pipelines = [
+        TimeUnit::Second,
+        TimeUnit::Millisecond,
+        TimeUnit::Microsecond,
+        TimeUnit::Nanosecond,
+    ]
+    .map(|unit| {
+        (
+            unit,
+            PipelineDefinition::GreptimeIdentityPipeline(Some(
+                IdentityTimeIndex::ElasticsearchDate(
+                    ES_TIMESTAMP_FIELD.to_string(),
+                    unit,
+                    ignore_errors,
+                ),
+            )),
+        )
+    });
     let channel = query_ctx.channel();
     let pipeline_ctx = PipelineContext::new(&pipeline, &pipeline_params, channel);
-    let date_pipeline_ctx = PipelineContext::new(&date_pipeline, &pipeline_params, channel);
+    let date_pipeline_ctxs = date_pipelines
+        .iter()
+        .map(|(unit, pipeline)| {
+            (
+                *unit,
+                PipelineContext::new(pipeline, &pipeline_params, channel),
+            )
+        })
+        .collect::<Vec<_>>();
 
     let mut docs = Vec::with_capacity(requests.len());
     for (item, req) in requests {
-        let ctx = if date_tables.contains(&req.table) {
-            &date_pipeline_ctx
-        } else {
-            &pipeline_ctx
-        };
+        let ctx = date_units
+            .get(&req.table)
+            .and_then(|unit| date_pipeline_ctxs.iter().find(|(u, _)| u == unit))
+            .map_or(&pipeline_ctx, |(_, ctx)| ctx);
         let result = if ctx.pipeline_definition.is_identity() {
             let table = tables.get(&req.table).cloned().flatten();
             identity_pipeline(req.values, table, ctx)
@@ -409,13 +436,44 @@ async fn ingest_bulk(
         return Ok(());
     }
 
-    templates::apply_string_mappings(handler, &mut merged, &tables, &query_ctx).await?;
+    let mut metadata = templates::BulkMetadata::default();
+    templates::apply_string_mappings(handler, &mut merged, &tables, &mut metadata, &query_ctx)
+        .await?;
     let (keys, batches): (Vec<_>, Vec<_>) = merged
         .into_table_batches(query_ctx.clone())
         .into_iter()
         .map(|(key, ctx, inserts)| (key, (ctx, inserts)))
         .unzip();
-    let outputs = handler.insert_all(batches).await?;
+    let expected_rows: Vec<usize> = batches
+        .iter()
+        .map(|(_, inserts)| {
+            inserts
+                .inserts
+                .iter()
+                .map(|insert| insert.rows.as_ref().map_or(0, |rows| rows.rows.len()))
+                .sum()
+        })
+        .collect();
+    let mut outputs = handler.insert_all(batches).await?.into_iter();
+    // A batch is written only when its insert reports its rows.
+    let outputs: Vec<_> = keys
+        .iter()
+        .zip(expected_rows)
+        .map(|((_, table), expected)| match outputs.next() {
+            Some(Ok(Output {
+                data: OutputData::AffectedRows(0),
+                ..
+            })) if expected > 0 => InternalSnafu {
+                err_msg: format!("the write of table [{table}] reported no rows"),
+            }
+            .fail(),
+            Some(output) => output,
+            None => InternalSnafu {
+                err_msg: format!("the write of table [{table}] reported no result"),
+            }
+            .fail(),
+        })
+        .collect();
     record_ingestion_metrics(
         &query_ctx.get_db_string(),
         &outputs,
@@ -424,6 +482,9 @@ async fn ingest_bulk(
         &METRIC_HTTP_LOGS_INGESTION_ELAPSED,
     );
 
+    // Documents of one table and option group share one write, and its result. A document
+    // whose rows went to several groups fails if any of them failed, though the others
+    // are written.
     let results: HashMap<(ContextOpt, String), Option<ItemResult>> = keys
         .into_iter()
         .zip(outputs)
@@ -447,7 +508,9 @@ async fn ingest_bulk(
     created.dedup();
     // The documents are written; failing to record what the new tables mean to
     // Elasticsearch must not report them as failed.
-    if let Err(e) = templates::record_created_tables(handler, &created, &query_ctx).await {
+    if let Err(e) =
+        templates::record_created_tables(handler, &created, &mut metadata, &query_ctx).await
+    {
         error!(e; "Failed to record the Elasticsearch indices created by a bulk request");
     }
     Ok(())
@@ -686,44 +749,52 @@ fn parse_bulk_request(
             .fail();
         };
 
-        // Read the second object to get the document data. Stop the loop if there is no document.
-        if let Some(document) = values.next() {
-            // If the msg_field is provided, fetch the value of the field from the document data.
-            let mut log_value = if let Some(msg_field) = msg_field {
-                get_log_value_from_msg_field(document, msg_field)
-            } else {
-                document
-            };
+        // Read the second object to get the document data. An action without one fails
+        // the whole request before anything is written, so no item goes unanswered.
+        let Some(document) = values.next() else {
+            return InvalidElasticsearchInputSnafu {
+                reason: format!(
+                    "the [{action}] action of item [{}] has no document",
+                    items.len()
+                ),
+            }
+            .fail();
+        };
+        // If the msg_field is provided, fetch the value of the field from the document data.
+        let mut log_value = if let Some(msg_field) = msg_field {
+            get_log_value_from_msg_field(document, msg_field)
+        } else {
+            document
+        };
 
-            let Some(index) = index.or_else(|| index_from_url.clone()) else {
-                return InvalidElasticsearchInputSnafu {
-                    reason: "missing index in bulk request".to_string(),
-                }
-                .fail();
-            };
+        let Some(index) = index.or_else(|| index_from_url.clone()) else {
+            return InvalidElasticsearchInputSnafu {
+                reason: "missing index in bulk request".to_string(),
+            }
+            .fail();
+        };
 
-            let error =
-                invalid_index_error(&index).or_else(|| attach_id(&mut log_value, id.as_deref()));
-            let result = match error {
-                Some(error) => ItemResult::Failed(StatusCode::BAD_REQUEST, error),
-                None => {
-                    requests.push((
-                        items.len(),
-                        PipelineIngestRequest {
-                            table: index.clone(),
-                            values: vec![log_value],
-                        },
-                    ));
-                    ItemResult::Pending
-                }
-            };
-            items.push(BulkItem {
-                action,
-                index,
-                id,
-                result,
-            });
-        }
+        let error =
+            invalid_index_error(&index).or_else(|| attach_id(&mut log_value, id.as_deref()));
+        let result = match error {
+            Some(error) => ItemResult::Failed(StatusCode::BAD_REQUEST, error),
+            None => {
+                requests.push((
+                    items.len(),
+                    PipelineIngestRequest {
+                        table: index.clone(),
+                        values: vec![log_value],
+                    },
+                ));
+                ItemResult::Pending
+            }
+        };
+        items.push(BulkItem {
+            action,
+            index,
+            id,
+            result,
+        });
     }
 
     debug!(
@@ -990,7 +1061,7 @@ mod tests {
                     },
                 ]),
             ),
-            // Case with incomplete bulk request.
+            // An action without a document fails the request.
             (
                 r#"
                 {"create":{"_index":"test","_id":"1"}}
@@ -999,14 +1070,17 @@ mod tests {
                 "#,
                 Some("logs".to_string()),
                 None,
-                Ok(vec![
-                    PipelineIngestRequest {
-                        table: "test".to_string(),
-                        values: vec![
-                            json!({"foo1": "foo1_value", "bar1": "bar1_value", "_id": "1"}).into(),
-                        ],
-                    },
-                ]),
+                Err(InvalidElasticsearchInputSnafu {
+                    reason: "no document".to_string(),
+                }),
+            ),
+            (
+                r#"{"create":{"_index":"logs"}}"#,
+                None,
+                None,
+                Err(InvalidElasticsearchInputSnafu {
+                    reason: "no document".to_string(),
+                }),
             ),
             // Specify the `data` field as the message field and the value is a JSON string.
             (

@@ -59,22 +59,78 @@ static KEYWORD_OPTIONS: LazyLock<ColumnOptions> = LazyLock::new(|| {
         .expect("skipping index options are not empty")
 });
 
+type Documents = Vec<(String, Value)>;
+
+/// The stored metadata one `_bulk` request reads: the templates at most once, and the
+/// `PUT /<index>` body of each table at most once, so the index options of new columns
+/// and the data stream decision for a new table come from the same read.
+#[derive(Default)]
+pub(super) struct BulkMetadata {
+    templates: Option<(Documents, Documents)>,
+    indices: HashMap<String, Option<Value>>,
+}
+
+impl BulkMetadata {
+    async fn templates(
+        &mut self,
+        handler: &PipelineHandlerRef,
+        query_ctx: &QueryContextRef,
+    ) -> ServersResult<&(Documents, Documents)> {
+        if self.templates.is_none() {
+            let db = query_ctx.current_schema();
+            let index_templates = list_documents(
+                handler,
+                ElasticsearchMetadataKind::IndexTemplate,
+                &db,
+                None,
+                query_ctx,
+            )
+            .await?;
+            let legacy_templates = list_documents(
+                handler,
+                ElasticsearchMetadataKind::LegacyTemplate,
+                &db,
+                None,
+                query_ctx,
+            )
+            .await?;
+            self.templates = Some((index_templates, legacy_templates));
+        }
+        // SAFETY: set above.
+        Ok(self.templates.as_ref().unwrap())
+    }
+
+    /// The stored `PUT /<index>` body of `index`, live or not.
+    async fn stored_index(
+        &mut self,
+        handler: &PipelineHandlerRef,
+        index: &str,
+        query_ctx: &QueryContextRef,
+    ) -> ServersResult<Option<&Value>> {
+        if !self.indices.contains_key(index) {
+            let stored =
+                stored_document(handler, ElasticsearchMetadataKind::Index, index, query_ctx)
+                    .await?;
+            self.indices.insert(index.to_string(), stored);
+        }
+        Ok(self.indices[index].as_ref())
+    }
+}
+
 /// Gives the new string columns of the inserts the index options their Elasticsearch
 /// mapping asks for: a full-text index for `text`, a skipping index for `keyword`.
 ///
 /// Options only take effect where an insert creates the table or adds the column, so
 /// the stored mappings are read only when an insert brings a string column the table does
-/// not have yet, and at most once per table. `tables` holds every table of `req`, `None`
-/// for one that does not exist yet. Columns that already carry options, or that no mapping
-/// covers, are left alone.
+/// not have yet. `tables` holds every table of `req`, `None` for one that does not exist
+/// yet. Columns that already carry options, or that no mapping covers, are left alone.
 pub(super) async fn apply_string_mappings(
     handler: &PipelineHandlerRef,
     req: &mut ContextReq,
     tables: &HashMap<String, Option<TableRef>>,
+    metadata: &mut BulkMetadata,
     query_ctx: &QueryContextRef,
 ) -> ServersResult<()> {
-    let db = query_ctx.current_schema();
-    let mut templates = None;
     let mut mappings: HashMap<String, mapping::StringMapping> = HashMap::new();
     for insert in req.all_req_mut() {
         let Some(rows) = insert.rows.as_mut() else {
@@ -99,35 +155,19 @@ pub(super) async fn apply_string_mappings(
         }
 
         if !mappings.contains_key(&insert.table_name) {
-            if templates.is_none() {
-                templates = Some((
-                    list_documents(
-                        handler,
-                        ElasticsearchMetadataKind::IndexTemplate,
-                        &db,
-                        None,
-                        query_ctx,
-                    )
-                    .await?,
-                    list_documents(
-                        handler,
-                        ElasticsearchMetadataKind::LegacyTemplate,
-                        &db,
-                        None,
-                        query_ctx,
-                    )
-                    .await?,
-                ));
-            }
-            // SAFETY: set above.
-            let (index_templates, legacy_templates) = templates.as_ref().unwrap();
-            let own = live_index_document(handler, &insert.table_name, table.is_some(), query_ctx)
-                .await?;
+            let own = metadata
+                .stored_index(handler, &insert.table_name, query_ctx)
+                .await?
+                .filter(|body| is_live(body, table))
+                .and_then(|body| body.get("mappings"))
+                .cloned();
+            let (index_templates, legacy_templates) =
+                metadata.templates(handler, query_ctx).await?;
             let resolved = mapping::resolve(
                 &insert.table_name,
                 index_templates,
                 legacy_templates,
-                own.as_ref().and_then(|body| body.get("mappings")),
+                own.as_ref(),
             );
             mappings.insert(insert.table_name.clone(), resolved);
         }
@@ -144,81 +184,89 @@ pub(super) async fn apply_string_mappings(
     Ok(())
 }
 
-/// Set in the stored body of `PUT /<index>` once a write created the index's table, so
-/// the index no longer exists when the table is dropped.
-const TABLE_CREATED_KEY: &str = "greptime_table_created";
+/// Set in a stored `PUT /<index>` or data stream body once a write created its table: the
+/// body belongs to that table, and is gone with it when the table is dropped, even if a
+/// table of the same name is created again.
+const TABLE_ID_KEY: &str = "greptime_table_id";
 
-/// The stored `PUT /<index>` body of an index that still exists: one whose table exists,
-/// or whose table no write has created yet.
-async fn live_index_document(
-    handler: &PipelineHandlerRef,
-    index: &str,
-    table_exists: bool,
-    query_ctx: &QueryContextRef,
-) -> ServersResult<Option<Value>> {
-    let db = query_ctx.current_schema();
-    let stored = list_documents(
-        handler,
-        ElasticsearchMetadataKind::Index,
-        &db,
-        Some(index),
-        query_ctx,
-    )
-    .await?
-    .into_iter()
-    .next()
-    .map(|(_, body)| body);
-    Ok(stored.filter(|body| table_exists || body.get(TABLE_CREATED_KEY).is_none()))
+/// Whether a stored index or data stream body still describes an index: one bound to the
+/// current table, or one whose table no write has created yet.
+fn is_live(body: &Value, table: Option<&TableRef>) -> bool {
+    match body.get(TABLE_ID_KEY).and_then(Value::as_u64) {
+        Some(id) => table.is_some_and(|t| u64::from(t.table_info().table_id()) == id),
+        None => true,
+    }
 }
 
-/// Records what the tables a `_bulk` request created mean to Elasticsearch: the index
-/// created by `PUT /<index>` now has its table, and a table whose index template asks for
-/// a data stream is one.
+/// Binds what the tables a `_bulk` request created mean to Elasticsearch to those tables:
+/// the index created by `PUT /<index>`, and the data stream that a matching index template
+/// asks for.
+///
+/// When this fails, the rows are already written; the bodies stay unbound, so they also
+/// describe a table of the same name created after this one is dropped.
 pub(super) async fn record_created_tables(
     handler: &PipelineHandlerRef,
     created: &[String],
+    metadata: &mut BulkMetadata,
     query_ctx: &QueryContextRef,
 ) -> ServersResult<()> {
-    if created.is_empty() {
-        return Ok(());
-    }
     let db = query_ctx.current_schema();
-    let index_templates = list_documents(
-        handler,
-        ElasticsearchMetadataKind::IndexTemplate,
-        &db,
-        None,
-        query_ctx,
-    )
-    .await?;
-    for table in created {
-        if let Some(Value::Object(mut body)) =
-            live_index_document(handler, table, false, query_ctx).await?
-        {
-            body.insert(TABLE_CREATED_KEY.to_string(), Value::Bool(true));
+    for name in created {
+        let Some(table) = handler.get_table(name, query_ctx).await? else {
+            continue;
+        };
+        let table_id = u64::from(table.table_info().table_id());
+        let pending = metadata
+            .stored_index(handler, name, query_ctx)
+            .await?
+            .filter(|body| body.get(TABLE_ID_KEY).is_none())
+            .cloned();
+        if let Some(Value::Object(mut body)) = pending {
+            body.insert(TABLE_ID_KEY.to_string(), json!(table_id));
             handler
                 .put_elasticsearch_metadata(
                     ElasticsearchMetadataKind::Index,
                     &db,
-                    table,
+                    name,
                     &Value::Object(body).to_string(),
                     query_ctx.clone(),
                 )
                 .await?;
         }
-        if let Some(template) = data_stream_template(table, &index_templates) {
+        let (index_templates, _) = metadata.templates(handler, query_ctx).await?;
+        if let Some(template) = data_stream_template(name, index_templates) {
+            let body = json!({"template": template, TABLE_ID_KEY: table_id});
             handler
                 .put_elasticsearch_metadata(
                     ElasticsearchMetadataKind::DataStream,
                     &db,
-                    table,
-                    &json!({"template": template}).to_string(),
+                    name,
+                    &body.to_string(),
                     query_ctx.clone(),
                 )
                 .await?;
         }
     }
     Ok(())
+}
+
+async fn stored_document(
+    handler: &PipelineHandlerRef,
+    kind: ElasticsearchMetadataKind,
+    name: &str,
+    query_ctx: &QueryContextRef,
+) -> ServersResult<Option<Value>> {
+    Ok(list_documents(
+        handler,
+        kind,
+        &query_ctx.current_schema(),
+        Some(name),
+        query_ctx,
+    )
+    .await?
+    .into_iter()
+    .next()
+    .map(|(_, body)| body))
 }
 
 /// The name of the index template that makes `name` a data stream.
@@ -640,20 +688,60 @@ pub async fn handle_delete_legacy_template(
     .await
 }
 
-/// Whether the index exists, and its stored `PUT /<index>` body.
+/// What a name refers to: a table, and the live stored `PUT /<index>` and data stream
+/// bodies. Plain indices and data streams share names, so both check all three.
+struct IndexState {
+    table: Option<TableRef>,
+    index: Option<Value>,
+    stream: Option<Value>,
+}
+
+impl IndexState {
+    fn exists(&self) -> bool {
+        self.table.is_some() || self.index.is_some() || self.stream.is_some()
+    }
+
+    /// The error for creating an index or data stream over this one.
+    fn already_exists(&self, name: &str) -> Response {
+        let reason = if self.stream.is_some() {
+            format!("data_stream [{name}] already exists")
+        } else {
+            format!("index [{name}] already exists")
+        };
+        es_error(
+            StatusCode::BAD_REQUEST,
+            "resource_already_exists_exception",
+            &reason,
+        )
+    }
+}
+
 async fn index_state(
     handler: &PipelineHandlerRef,
-    index: &str,
+    name: &str,
     query_ctx: &QueryContextRef,
-) -> Result<(bool, Option<Value>), Response> {
+) -> Result<IndexState, Response> {
     let table = handler
-        .get_table(index, query_ctx)
+        .get_table(name, query_ctx)
         .await
         .map_err(internal_error)?;
-    let stored = live_index_document(handler, index, table.is_some(), query_ctx)
+    let live = |body: Option<Value>| body.filter(|body| is_live(body, table.as_ref()));
+    let index = stored_document(handler, ElasticsearchMetadataKind::Index, name, query_ctx)
         .await
         .map_err(internal_error)?;
-    Ok((table.is_some() || stored.is_some(), stored))
+    let stream = stored_document(
+        handler,
+        ElasticsearchMetadataKind::DataStream,
+        name,
+        query_ctx,
+    )
+    .await
+    .map_err(internal_error)?;
+    Ok(IndexState {
+        index: live(index),
+        stream: live(stream),
+        table,
+    })
 }
 
 /// `PUT /<index>`: records the index's mappings for the table its first write creates.
@@ -677,14 +765,8 @@ pub async fn handle_put_index(
     };
     let query_ctx = Arc::new(query_ctx);
     match index_state(&log_state.log_handler, &index, &query_ctx).await {
-        Ok((true, _)) => {
-            return es_error(
-                StatusCode::BAD_REQUEST,
-                "resource_already_exists_exception",
-                &format!("index [{index}] already exists"),
-            );
-        }
-        Ok((false, _)) => {}
+        Ok(state) if state.exists() => return state.already_exists(&index),
+        Ok(_) => {}
         Err(response) => return response,
     }
     let db = query_ctx.current_schema();
@@ -716,7 +798,7 @@ async fn get_index(
 ) -> Response {
     let query_ctx = Arc::new(query_ctx);
     let (exists, stored) = match index_state(&log_state.log_handler, &index, &query_ctx).await {
-        Ok(state) => state,
+        Ok(state) => (state.exists(), state.index),
         Err(response) => return response,
     };
     if head {
@@ -768,25 +850,6 @@ pub async fn handle_head_index(
     get_index(log_state, index, query_ctx, true).await
 }
 
-async fn stored_data_stream(
-    handler: &PipelineHandlerRef,
-    name: &str,
-    query_ctx: &QueryContextRef,
-) -> Result<Option<Value>, Response> {
-    Ok(list_documents(
-        handler,
-        ElasticsearchMetadataKind::DataStream,
-        &query_ctx.current_schema(),
-        Some(name),
-        query_ctx,
-    )
-    .await
-    .map_err(internal_error)?
-    .into_iter()
-    .next()
-    .map(|(_, body)| body))
-}
-
 /// `GET /_data_stream/<name>`: a data stream created by `PUT /_data_stream/<name>`, or by
 /// a write that created its table while a data stream template matched. Backing indices
 /// and rollover do not exist here; the stream is one table.
@@ -797,7 +860,10 @@ pub async fn handle_get_data_stream(
     Extension(query_ctx): Extension<QueryContext>,
 ) -> Response {
     let query_ctx = Arc::new(query_ctx);
-    match stored_data_stream(&log_state.log_handler, &name, &query_ctx).await {
+    match index_state(&log_state.log_handler, &name, &query_ctx)
+        .await
+        .map(|state| state.stream)
+    {
         Ok(Some(stream)) => ok(json!({"data_streams": [{
             "name": name,
             "timestamp_field": {"name": "@timestamp"},
@@ -854,15 +920,9 @@ pub async fn handle_put_data_stream(
             &format!("no matching index template found for data stream [{name}]"),
         );
     };
-    match stored_data_stream(handler, &name, &query_ctx).await {
-        Ok(Some(_)) => {
-            return es_error(
-                StatusCode::BAD_REQUEST,
-                "resource_already_exists_exception",
-                &format!("data_stream [{name}] already exists"),
-            );
-        }
-        Ok(None) => {}
+    match index_state(handler, &name, &query_ctx).await {
+        Ok(state) if state.exists() => return state.already_exists(&name),
+        Ok(_) => {}
         Err(response) => return response,
     }
     match handler
