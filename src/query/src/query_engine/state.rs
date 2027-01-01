@@ -76,7 +76,9 @@ use crate::optimizer::global_limit::EnsureGlobalLimitForFetch;
 use crate::optimizer::global_topk::GlobalTopKOverFilteredScan;
 use crate::optimizer::infer_aggregate_input_bounds::InferAggregateInputBoundsRule;
 use crate::optimizer::json_schema_concretize::JsonSchemaConcretizeRule;
-use crate::optimizer::json_type_concretize::{JsonTypeConcretizeRule, project_json_keys};
+use crate::optimizer::json_type_concretize::{
+    JsonTypeConcretizeRule, project_json_array_result, project_json_keys,
+};
 use crate::optimizer::merge_scan_projection::MergeScanProjection;
 use crate::optimizer::parallelize_scan::{
     ParallelizeScan, ParallelizeScanOptions, adaptive_scan_row_budget_target,
@@ -883,7 +885,10 @@ impl QueryPlanner for DfQueryPlanner {
         logical_plan: &DfLogicalPlan,
         session: &dyn Session,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
-        let projected = project_json_keys(logical_plan)?;
+        let projected = match project_json_keys(logical_plan)? {
+            Some(plan) => Some(plan),
+            None => project_json_array_result(logical_plan)?,
+        };
         let logical_plan = projected.as_ref().unwrap_or(logical_plan);
         let rewritten = crate::optimizer::share_percentiles::share_percentiles(logical_plan)?;
         let logical_plan = rewritten.as_ref().unwrap_or(logical_plan);

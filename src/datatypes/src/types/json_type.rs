@@ -40,26 +40,47 @@ const JSON2_TYPE_NAME: &str = "Json2";
 
 pub type JsonObjectType = BTreeMap<String, JsonNativeType>;
 
-/// Scan-only binary JSON projection. A probe is valid only when every consumer
-/// needs the same existence check on a single member. It is part of the cache key.
+/// Scan-only binary JSON projection. Array projections require all consumers
+/// to request the same operation on a single member. They are part of the cache key.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct JsonProjection {
     pub members: BTreeSet<String>,
-    pub probe: Option<Box<JsonArrayProbe>>,
+    pub array: Option<Box<JsonArrayProjection>>,
 }
 
-/// Lax existence of an array element with an integer field equal to `value`.
+/// How to reduce a selected array while preserving the SQL/JSON path result.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct JsonArrayProbe {
-    pub field: String,
-    pub value: i64,
+pub enum JsonArrayProjection {
+    /// Keep at most one matching object for a lax existence check.
+    Probe { field: String, value: i64 },
+    /// Keep the requested member of every object, in order.
+    Field(String),
+    /// Region-local result plus a document for rows requiring normal evaluation.
+    DirectField { field: String, rows: bool },
+}
+
+/// The two arms of the region-local CASE expression. Neither arm alone
+/// can represent a mixed batch. A non-null empty result is a successful hit.
+pub fn json_array_result_type(rows: bool) -> ConcreteDataType {
+    use crate::types::{StructField, StructType};
+
+    let binary = ConcreteDataType::binary_view_datatype();
+    let result = if rows {
+        ConcreteDataType::list_datatype(Arc::new(binary.clone()))
+    } else {
+        binary.clone()
+    };
+    ConcreteDataType::struct_datatype(StructType::from([
+        StructField::new("result", result, true),
+        StructField::new("document", binary, true),
+    ]))
 }
 
 impl JsonProjection {
     pub fn complete(members: BTreeSet<String>) -> Self {
         Self {
             members,
-            probe: None,
+            array: None,
         }
     }
 }
@@ -156,7 +177,7 @@ impl JsonNativeType {
 
         let zelf = std::mem::take(self);
         *self = match (zelf, other) {
-            // Identical probes returned above. For different consumers, read
+            // Identical projections returned above. For different consumers, read
             // complete members even if both ask for the same array.
             (Self::ProjectedVariant(mut projection), Self::ProjectedVariant(other)) => {
                 projection.members.extend(other.members.iter().cloned());

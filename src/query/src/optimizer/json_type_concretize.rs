@@ -294,6 +294,119 @@ fn json_get_path(function: &datafusion_expr::expr::ScalarFunction) -> Option<&st
         .flatten()
 }
 
+/// Lower only a region-local projection or aggregate directly over a scan.
+/// The temporary struct cannot escape into a join, union or MergeScan. Keep the
+/// original call on the fallback arm, including its evaluation limit and errors.
+pub(crate) fn project_json_array_result(plan: &LogicalPlan) -> Result<Option<LogicalPlan>> {
+    use common_function::scalars::json::{JSON_PATH_QUERY, JSON_PATH_QUERY_TZ};
+    use datatypes::types::json_type::{JsonArrayProjection, json_array_result_type};
+
+    let input = match plan {
+        LogicalPlan::Projection(p) => &p.input,
+        LogicalPlan::Aggregate(a) => &a.input,
+        _ => return Ok(None),
+    };
+    let LogicalPlan::TableScan(scan) = input.as_ref() else {
+        return Ok(None);
+    };
+    if !scan.filters.is_empty() {
+        return Ok(None);
+    }
+    let Some(provider) = scan
+        .source
+        .downcast_ref::<DefaultTableSource>()
+        .and_then(|source| source.table_provider.downcast_ref::<DummyTableProvider>())
+    else {
+        return Ok(None);
+    };
+    let schema = &scan.projected_schema;
+    for (index, (qualifier, field)) in schema.iter().enumerate() {
+        if !is_json2_extension_type(field) {
+            continue;
+        }
+        let hint = provider.json_type_hint(field.name())?;
+        let Some(hint @ JsonNativeType::ProjectedVariant(projection)) = hint.as_ref() else {
+            continue;
+        };
+        let Some(JsonArrayProjection::Field(name)) = projection.array.as_deref() else {
+            continue;
+        };
+        let column = Column::from((qualifier, field));
+        let mut rows = None;
+        let mut compatible = true;
+        let rewritten = plan
+            .clone()
+            .map_expressions(|expr| {
+                let original = expr.name_for_alias()?;
+                let rewritten = expr.transform_down(|expr| {
+                    if let Expr::ScalarFunction(f) = &expr
+                        && f.args.len() == 2
+                        && matches!(
+                            f.name(),
+                            JSON_PATH_QUERY
+                                | JSON_PATH_QUERY_TZ
+                                | "json_path_query_array"
+                                | "json_path_query_array_tz"
+                        )
+                        && let Some((root, ty)) = deduce_json_type(&expr)?
+                        && root == &column
+                        && &ty == hint
+                    {
+                        let expand = matches!(f.name(), JSON_PATH_QUERY | JSON_PATH_QUERY_TZ);
+                        compatible &= rows.replace(expand).is_none_or(|old| old == expand);
+                        let mut fallback = f.clone();
+                        let doc = Expr::Column(column.clone());
+                        fallback.args[0] = get_field(doc.clone(), "document");
+                        let result = get_field(doc, "result");
+                        let case = datafusion_expr::when(result.clone().is_not_null(), result)
+                            .otherwise(Expr::ScalarFunction(fallback))?;
+                        return Ok(Transformed::new(case, true, TreeNodeRecursion::Jump));
+                    }
+                    if matches!(&expr, Expr::Column(c) if c.name == column.name) {
+                        compatible = false;
+                    }
+                    Ok(Transformed::no(expr))
+                })?;
+                rewritten.map_data(|expr| expr.alias_if_changed(original))
+            })?
+            .data;
+        let Some(rows) = rows.filter(|_| compatible) else {
+            continue;
+        };
+        let mut projection = projection.clone();
+        projection.array = Some(Box::new(JsonArrayProjection::DirectField {
+            field: name.clone(),
+            rows,
+        }));
+        let Some(provider) = provider.for_json_array_result(
+            column.name.clone(),
+            JsonNativeType::ProjectedVariant(projection),
+        )?
+        else {
+            return Ok(None);
+        };
+        let mut scan = scan.clone();
+        scan.source = provider_as_source(Arc::new(provider));
+        let mut fields = schema
+            .iter()
+            .map(|(q, f)| (q.cloned(), Arc::clone(f)))
+            .collect::<Vec<_>>();
+        fields[index].1 = Arc::new(Field::new(
+            &column.name,
+            json_array_result_type(rows).as_arrow_type(),
+            field.is_nullable(),
+        ));
+        scan.projected_schema = Arc::new(DFSchema::new_with_metadata(
+            fields,
+            schema.metadata().clone(),
+        )?);
+        return rewritten
+            .map_children(|_| Ok(Transformed::yes(LogicalPlan::TableScan(scan.clone()))))
+            .map(|p| Some(p.data));
+    }
+    Ok(None)
+}
+
 /// Lower a region-local projection after logical optimization. The scan filters
 /// still refer to the stored JSON2 column. Only the residual filter and output
 /// projection see the internal struct, which must never cross MergeScan.
@@ -546,6 +659,64 @@ mod tests {
             .ok_or_else(|| plan_datafusion_err!("missing json_object_keys"))?
             .provide(Default::default());
         Ok(keys.call(vec![arg]))
+    }
+
+    #[test]
+    fn test_array_result_region_projection() -> Result<()> {
+        use datatypes::types::json_type::json_array_result_type;
+
+        let call = |name: &str, path: &str| {
+            FUNCTION_REGISTRY
+                .get_function(name)
+                .unwrap()
+                .provide(Default::default())
+                .call(vec![col("j"), lit(path)])
+        };
+        let array = call("json_path_query_array", "$.a[*].n");
+        let rows = call("json_path_query", "$.a[*].n");
+        let optimize = |plan| {
+            JsonTypeConcretizeRule
+                .rewrite(plan, &OptimizerContext::default())
+                .map(|r| r.data)
+        };
+        for (expr, expand) in [(array.clone(), false), (rows.clone(), true)] {
+            let (provider, plan) = build_json2_plan(vec![col("ts"), expr.alias("items")])?;
+            let plan = optimize(plan)?;
+            let lowered = project_json_array_result(&plan)?.unwrap();
+            assert_eq!(plan.schema(), lowered.schema());
+            let LogicalPlan::Projection(p) = &lowered else {
+                unreachable!()
+            };
+            assert_eq!(
+                p.input
+                    .schema()
+                    .field_with_unqualified_name("j")?
+                    .data_type(),
+                &json_array_result_type(expand).as_arrow_type()
+            );
+            assert!(p.expr[1].to_string().contains("CASE WHEN"));
+            assert!(provider.scan_request().json_type_hint.is_empty());
+            assert!(project_json_array_result(&lowered)?.is_none());
+        }
+        let (_, scan) = build_json2_scan()?;
+        let plan = optimize(
+            scan.aggregate(Vec::<Expr>::new(), [count(array.clone())])?
+                .build()?,
+        )?;
+        assert_eq!(
+            plan.schema(),
+            project_json_array_result(&plan)?.unwrap().schema()
+        );
+        for exprs in [
+            vec![array.clone(), rows],
+            vec![array.clone(), col("j")],
+            vec![array, call("json_path_query_array", "$.a[*].other")],
+            vec![call("json_path_query_array", "strict $.a[*].n")],
+        ] {
+            let (_, plan) = build_json2_plan(exprs)?;
+            assert!(project_json_array_result(&optimize(plan)?)?.is_none());
+        }
+        Ok(())
     }
 
     #[test]
@@ -827,8 +998,38 @@ mod tests {
         let JsonNativeType::ProjectedVariant(projection) = hint(vec![probe(path)])? else {
             panic!("expected projected JSON2 input");
         };
-        let array = projection.probe.unwrap();
-        assert_eq!((array.field.as_str(), array.value), ("n", 7));
+        use datatypes::types::json_type::JsonArrayProjection;
+        assert_eq!(
+            projection.array.as_deref(),
+            Some(&JsonArrayProjection::Probe {
+                field: "n".into(),
+                value: 7
+            })
+        );
+        let extract = |p| query("json_path_query_array", path_expr(p));
+        let names = extract("$.a[*].n");
+        let JsonNativeType::ProjectedVariant(projection) = hint(vec![
+            names.clone(),
+            query("json_path_query", path_expr("$.a[*].n")),
+        ])?
+        else {
+            panic!("expected shared array member projection");
+        };
+        assert_eq!(
+            projection.array.as_deref(),
+            Some(&JsonArrayProjection::Field("n".into()))
+        );
+        for other in [
+            probe(path),
+            extract("$.a[*].z"),
+            extract("strict $.a[*].n"),
+            extract("$.a[*].n.x"),
+            extract("$.a[*]"),
+            first.clone(),
+        ] {
+            assert_eq!(hint(vec![names.clone(), other.clone()])?, projected(&["a"]));
+            assert_eq!(hint(vec![other, names.clone()])?, projected(&["a"]));
+        }
         for other in [
             probe("$.a[*] ? (@.n == 8)"),
             probe("strict $.a[*] ? (@.n == 7)"),

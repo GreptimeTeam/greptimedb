@@ -46,7 +46,7 @@ use datafusion_expr::utils::expr_to_columns;
 use datatypes::arrow::array::{ArrayRef, BooleanArray, UInt64Array};
 use datatypes::arrow::datatypes::DataType as ArrowType;
 use datatypes::extension::json::is_json2_extension_type;
-use datatypes::types::json_type::JsonNativeType;
+use datatypes::types::json_type::{JsonArrayProjection, JsonNativeType};
 use datatypes::value::timestamp_to_scalar_value;
 use futures::{FutureExt, StreamExt};
 use mito_codec::row_converter::{SortField, build_primary_key_codec_with_fields};
@@ -2860,9 +2860,15 @@ fn explain_json_type(target: &JsonNativeType) -> JsonValue {
             .collect(),
         JsonNativeType::Array(item) => JsonValue::Array(vec![explain_json_type(item)]),
         JsonNativeType::Number(number) => json!(number),
-        JsonNativeType::ProjectedVariant(projection) => match &projection.probe {
-            Some(probe) => {
-                json!({"ArrayProbe": {"members": projection.members, "field": probe.field, "value": probe.value}})
+        JsonNativeType::ProjectedVariant(projection) => match projection.array.as_deref() {
+            Some(JsonArrayProjection::Probe { field, value }) => {
+                json!({"ArrayProbe": {"members": projection.members, "field": field, "value": value}})
+            }
+            Some(JsonArrayProjection::DirectField { field, rows }) => {
+                json!({"ArrayResult": {"members": projection.members, "field": field, "rows": rows}})
+            }
+            Some(JsonArrayProjection::Field(field)) => {
+                json!({"ArrayField": {"members": projection.members, "field": field}})
             }
             None => json!({"ProjectedVariant": projection.members}),
         },
@@ -4254,6 +4260,32 @@ mod tests {
             .scan_fingerprint()
             .ok_or("expected string scan fingerprint")?;
         assert_ne!(string_fingerprint, int_fingerprint);
+        let array_target = |array| {
+            let mut projection =
+                datatypes::types::json_type::JsonProjection::complete(["a".into()].into());
+            projection.array = Some(Box::new(array));
+            JsonReadTarget::Value(JsonNativeType::ProjectedVariant(projection))
+        };
+        let field = make_input(array_target(JsonArrayProjection::Field("n".into()))).await;
+        let mut previous = vec![
+            field
+                .scan_fingerprint()
+                .cloned()
+                .ok_or("expected field fingerprint")?,
+        ];
+        for (name, rows) in [("n", false), ("n", true), ("other", true)] {
+            let input = make_input(array_target(JsonArrayProjection::DirectField {
+                field: name.into(),
+                rows,
+            }))
+            .await;
+            let fingerprint = input
+                .scan_fingerprint()
+                .cloned()
+                .ok_or("expected result fingerprint")?;
+            assert!(!previous.contains(&fingerprint));
+            previous.push(fingerprint);
+        }
         let keys = make_input(JsonReadTarget::ObjectKeys(Default::default())).await;
         let joint = make_input(JsonReadTarget::ObjectKeys(JsonKeyProjection {
             strings: ["collection".into()].into(),

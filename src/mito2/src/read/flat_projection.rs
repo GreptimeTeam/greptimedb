@@ -134,7 +134,9 @@ impl FlatProjectionMapper {
 
             let mut schema = col.column_schema.clone();
             if let Some(target) = read_cols.json_target_types().get(&col.column_id) {
-                if matches!(target, JsonReadTarget::ObjectKeys(_)) {
+                if matches!(target, JsonReadTarget::ObjectKeys(_))
+                    || target.array_result().is_some()
+                {
                     // The result is a query struct, not the original JSON2 extension.
                     schema =
                         ColumnSchema::new(&schema.name, target.output_type(), schema.is_nullable());
