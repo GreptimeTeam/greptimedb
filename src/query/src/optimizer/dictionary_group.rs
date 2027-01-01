@@ -14,7 +14,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use arrow::array::{
     Array, AsArray, DictionaryArray, Int32Array, Int64Array, RecordBatch, StringViewArray,
@@ -32,7 +32,7 @@ use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
 use datafusion::physical_plan::execution_plan::EmissionType;
 use datafusion::physical_plan::metrics::{
-    ExecutionPlanMetricsSet, Metric, MetricBuilder, MetricType, MetricValue, MetricsSet,
+    ExecutionPlanMetricsSet, Metric, MetricBuilder, MetricType, MetricsSet,
 };
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
@@ -437,12 +437,22 @@ impl PositionCountExec {
         // counted group pending while the aggregate pulls rows from the scan.
         let (mut tx, counts) = futures::channel::mpsc::channel(0);
         let schema = self.schema();
+        let metrics = self.stream_metrics.clone();
+        // Rows-only partitions already have the aggregate's compute timer.
+        let count_time = LazyLock::new(move || {
+            MetricBuilder::new(&metrics)
+                .with_type(MetricType::Summary)
+                .elapsed_compute(partition)
+        });
         let rows = try_stream! {
             while let Some(item) = input.try_next().await? {
                 match item {
                     DictionaryCountBatch::Rows(batch) => yield batch,
                     DictionaryCountBatch::Counts(groups) => {
-                        let batch = count_batch(&schema, groups.iter().map(|(k, n)| (k.as_deref(), *n)))?;
+                        let batch = {
+                            let _timer = count_time.timer();
+                            count_batch(&schema, groups.iter().map(|(k, n)| (k.as_deref(), *n)))?
+                        };
                         if tx.send(Ok(batch)).await.is_err() {
                             break;
                         }
@@ -462,7 +472,7 @@ impl PositionCountExec {
         if let Some(metrics) = aggregate.metrics() {
             self.register_aggregate_metrics(partition, metrics);
         }
-        // Count both outputs, not just the rows emitted by the aggregate.
+        // DataFusion already records the partial aggregate's output.
         let rows = MetricBuilder::new(&self.stream_metrics)
             .with_type(MetricType::Summary)
             .output_rows(partition);
@@ -470,29 +480,20 @@ impl PositionCountExec {
             .with_type(MetricType::Summary)
             .output_bytes(partition);
         let batches = MetricBuilder::new(&self.stream_metrics).output_batches(partition);
-        let output = futures::stream::select(counts, partial).inspect_ok(move |batch| {
+        let counts = counts.inspect_ok(move |batch| {
             rows.add(batch.num_rows());
             bytes.add(get_record_batch_memory_size(batch));
             batches.add(1);
         });
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             self.schema(),
-            output,
+            futures::stream::select(counts, partial),
         )))
     }
 
-    // The stream adapter has only partition 0. Keep live counters from execute(),
-    // but attribute them to the scan partition and measure output after merging.
+    // The stream adapter has only partition 0. Attribute its live metrics to the scan partition.
     fn register_aggregate_metrics(&self, partition: usize, metrics: MetricsSet) {
         for metric in metrics.iter() {
-            if matches!(
-                metric.value(),
-                MetricValue::OutputRows(_)
-                    | MetricValue::OutputBatches(_)
-                    | MetricValue::OutputBytes(_)
-            ) {
-                continue;
-            }
             let mut mapped = Metric::new_with_labels(
                 metric.value().clone(),
                 metric.partition().map(|_| partition),
@@ -680,6 +681,7 @@ mod tests {
     use datafusion::functions_aggregate::count::count_udaf;
     use datafusion::physical_expr::expressions::lit;
     use datafusion::physical_plan::collect;
+    use datafusion::physical_plan::metrics::MetricValue;
     use datafusion::physical_plan::streaming::StreamingTableExec;
     use datafusion::prelude::{SessionConfig, SessionContext};
     use datafusion_expr::ScalarUDF;
@@ -810,6 +812,11 @@ mod tests {
         .unwrap()?;
         let metrics = exec.metrics().unwrap();
         assert_eq!(metrics.output_rows(), Some(7));
+        // Both the partial aggregate and the conversion of counted groups did work.
+        let timers = metrics
+            .iter()
+            .filter(|m| matches!(m.value(), MetricValue::ElapsedCompute(time) if time.value() > 0));
+        assert_eq!(timers.count(), 2);
         assert_eq!(
             metrics
                 .sum(|m| matches!(m.value(), MetricValue::OutputBatches(_)))
