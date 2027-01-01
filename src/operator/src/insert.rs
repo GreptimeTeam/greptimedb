@@ -7792,6 +7792,90 @@ mod tests {
         assert!(sent.try_recv().is_err());
 
         // A closed runtime makes an accidental Queue selection observable.
+        let mut append_tables = tables.clone();
+        Arc::make_mut(append_tables.get_mut(&2).unwrap())
+            .meta
+            .options
+            .extra_options
+            .insert(APPEND_MODE_KEY.into(), "true".into());
+        inserter
+            .do_request(batch(), &append_tables, &ctx)
+            .await
+            .unwrap();
+        assert_eq!(sent.try_recv().unwrap(), 2);
+        assert!(sent.try_recv().is_err());
+
+        let mut instant = new_test_table_info(1, "table_1", [1, 2, 3].into_iter());
+        instant.meta.options.ttl = Some(common_time::ttl::TimeToLive::Instant);
+        let mut with_instant = tables.clone();
+        with_instant.insert(1, Arc::new(instant));
+        let converter = RowToRegion::new(
+            with_instant
+                .values()
+                .map(|info| (info.name.clone(), info.clone()))
+                .collect(),
+            HashSet::from_iter([1]),
+            &inserter.partition_manager,
+        );
+        let input = |name: &str, timestamps: &[i64]| {
+            let mut rows = timestamp_insert(2, 3, timestamps).rows.unwrap();
+            rows.schema.push(api::v1::helper::tag_column_schema(
+                "a",
+                ColumnDataType::Int32,
+            ));
+            for row in &mut rows.rows {
+                row.values.push(ValueData::I32Value(1).into());
+            }
+            RowInsertRequest {
+                table_name: name.into(),
+                rows: Some(rows),
+            }
+        };
+        let mut routed = converter
+            .convert(
+                RowInsertRequests {
+                    inserts: vec![input("table_2", &[10]), input("table_1", &[20, 30])],
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(routed.normal_requests.requests.len(), 1);
+        assert_eq!(
+            routed.normal_requests.requests[0].region_id,
+            RegionId::new(2, 3).as_u64()
+        );
+        assert_eq!(routed.instant_requests.requests.len(), 1);
+        assert_eq!(
+            routed.instant_requests.requests[0].region_id,
+            RegionId::new(1, 3).as_u64()
+        );
+        assert_eq!(
+            routed.normal_requests.requests[0].rows,
+            input("table_2", &[10]).rows
+        );
+        assert_eq!(
+            routed.instant_requests.requests[0].rows,
+            input("table_1", &[20, 30]).rows
+        );
+
+        // The same normal fragment alone would select the closed queue.
+        let instant = std::mem::take(&mut routed.instant_requests);
+        assert!(matches!(
+            inserter
+                .do_request(routed.clone(), &with_instant, &ctx)
+                .await,
+            Err(crate::error::Error::WriteQueueUnavailable { .. })
+        ));
+        assert!(sent.try_recv().is_err());
+        routed.instant_requests = instant;
+        inserter
+            .do_request(routed, &with_instant, &ctx)
+            .await
+            .unwrap();
+        assert_eq!(sent.try_recv().unwrap(), 1);
+        assert!(sent.try_recv().is_err());
+
         let mut mixed = batch();
         mixed.normal_requests.requests[1] = timestamp_insert(1, 3, &[20]);
         let mut mixed_tables = tables.clone();

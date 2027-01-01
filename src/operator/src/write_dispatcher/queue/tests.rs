@@ -141,15 +141,21 @@ fn region_routes(spec: &TableSpec) -> Vec<RegionRoute> {
         .iter()
         .enumerate()
         .map(|(index, (region_number, peer_id))| {
-            let partition_expr = PartitionExpr::new(
-                Operand::Column(ROW_COLUMN.to_string()),
-                if index == 0 {
-                    RestrictedOp::Lt
-                } else {
-                    RestrictedOp::GtEq
-                },
-                Operand::Value(datatypes::value::Value::Int32(10)),
-            )
+            let bound = |op, value| {
+                PartitionExpr::new(
+                    Operand::Column(ROW_COLUMN.to_string()),
+                    op,
+                    Operand::Value(datatypes::value::Value::Int32(value)),
+                )
+            };
+            let lower = index as i32 * 10;
+            let partition_expr = if index == 0 {
+                bound(RestrictedOp::Lt, 10)
+            } else if index + 1 == spec.regions.len() {
+                bound(RestrictedOp::GtEq, lower)
+            } else {
+                bound(RestrictedOp::GtEq, lower).and(bound(RestrictedOp::Lt, lower + 10))
+            }
             .as_json_str()
             .unwrap();
             RegionRoute {
@@ -502,6 +508,48 @@ async fn test_per_record_limit_precedes_owner_selection() {
         PreparedWriteCall::Queue(_)
     ));
     runtime.close();
+    // Only the second Region has spare capacity. Its logical payload is unchanged.
+    let mut padded = env.request(&[(TABLE_1, 2, 1), (TABLE_1, 1, 1)]);
+    let original = padded.clone();
+    let Some(Body::Inserts(batch)) = &mut padded.body else {
+        unreachable!()
+    };
+    let insert = &mut batch.requests[1];
+    fn grow<T>(items: &mut Vec<T>) -> usize {
+        let old = items.capacity();
+        items.reserve(128);
+        assert!(items.capacity() > old);
+        (items.capacity() - old) * size_of::<T>()
+    }
+
+    let estimate = |request: &InsertRequest| {
+        retained_bytes(request, header, &snapshot, false, u64::MAX).unwrap()
+    };
+    let before = estimate(insert);
+    let schema_bytes = grow(&mut insert.rows.as_mut().unwrap().schema);
+    let after_schema = estimate(insert);
+    assert_eq!(after_schema - before, schema_bytes as u64);
+
+    let row_bytes = grow(&mut insert.rows.as_mut().unwrap().rows);
+    let after_rows = estimate(insert);
+    assert_eq!(after_rows - after_schema, row_bytes as u64);
+
+    let value_bytes = grow(&mut insert.rows.as_mut().unwrap().rows[0].values);
+    let after = estimate(insert);
+    assert_eq!(after - after_rows, value_bytes as u64);
+    let added = schema_bytes + row_bytes + value_bytes;
+    assert_eq!(after - before, added as u64);
+    assert!(after > limit);
+    assert_eq!(padded, original);
+    assert!(matches!(
+        dispatcher
+            .prepare_write_call(prepare_requests(padded), Some(&env.table_infos), None)
+            .await
+            .unwrap(),
+        PreparedWriteCall::Legacy { .. }
+    ));
+    assert_eq!(handler.call_count(), 0);
+
     let mut mixed = env.request(&[(TABLE_1, 2, 10), (TABLE_1, 1, 1)]);
     mixed.header = Some(RegionRequestHeader::default());
     let Some(Body::Inserts(inserts)) = &mut mixed.body else {
@@ -553,16 +601,20 @@ async fn test_preflight_matches_large_region_subset_by_id() {
     let regions = &snapshot.tables[&TABLE_1].regions;
     assert_eq!(regions.len(), entries.len());
     for (_, n, _) in entries {
+        let id = RegionId::new(TABLE_1, n);
+        assert_eq!(regions[&id].leader_peer, peer(n % 7 + 1));
         assert_eq!(
-            regions[&RegionId::new(TABLE_1, n)].leader_peer,
-            peer(n % 7 + 1)
+            regions[&id].partition_expr_version,
+            env.partition_versions[&id]
         );
     }
-    inserts.requests[0]
-        .partition_expr_version
-        .as_mut()
-        .unwrap()
-        .value ^= 1;
+    // Both versions are valid for the table, but only for their own Regions.
+    let (first, rest) = inserts.requests.split_first_mut().unwrap();
+    assert_ne!(first.partition_expr_version, rest[0].partition_expr_version);
+    std::mem::swap(
+        &mut first.partition_expr_version,
+        &mut rest[0].partition_expr_version,
+    );
     assert!(matches!(
         eligible_snapshot(&env.partition_manager, &inserts.requests, &env.table_infos).await,
         Err(error::Error::Unexpected { .. })
