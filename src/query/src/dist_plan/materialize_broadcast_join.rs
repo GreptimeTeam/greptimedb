@@ -37,6 +37,12 @@
 //!   fragment may carry a shell (a filter above a renamed partition column, for instance) whose
 //!   predicates an ordinary `MergeScan` never routes on.
 //!
+//! The stage also serves a `LEFT` join whose small side is its preserved left input: the remote
+//! template runs an `INNER` join over a data slot that carries an internal UInt64 occurrence-id
+//! column per build row, and the frontend appends the null-extended build rows no probe region
+//! matched after the merge stage finished. Such a stage exposes the schema of the `LEFT` join it
+//! replaces, which has no occurrence-id column.
+//!
 //! The stage publishes no remote dynamic filters. Its output spans both joined tables, and a
 //! region remaps a pushed filter to its plan by unqualified column name, so a filter on a
 //! column both sides share (`ts`) would land on the other side and silently drop rows.
@@ -63,32 +69,32 @@ pub struct MaterializeBroadcastJoin {
     /// The plan the merge stage routes and prunes its regions with: the probe side's merge scan
     /// input. The fragment stays what the regions run; this plan selects them.
     probe_routing: Arc<LogicalPlan>,
-    /// Schema exposed to the local stage, i.e. the schema of `remote_input`.
-    output_schema: DFSchemaRef,
+    /// Schema of the original `LEFT` join when `build_input` is its preserved left side, whose
+    /// remote template runs an `INNER` join carrying an internal occurrence-id column; `None`
+    /// for an ordinary stage, whose schema is the schema of `remote_input`.
+    preserved_left_schema: Option<DFSchemaRef>,
 }
 
 impl PartialOrd for MaterializeBroadcastJoin {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        let Self {
-            remote_input,
-            build_input,
-            probe_routing,
-            output_schema,
-        } = self;
-        let Self {
-            remote_input: other_remote_input,
-            build_input: other_build_input,
-            probe_routing: other_probe_routing,
-            output_schema: other_output_schema,
-        } = other;
-
-        let ordering = (remote_input, build_input, probe_routing).partial_cmp(&(
-            other_remote_input,
-            other_build_input,
-            other_probe_routing,
-        ));
+        let ordering = (
+            &self.remote_input,
+            &self.build_input,
+            &self.probe_routing,
+            self.preserves_build(),
+        )
+            .partial_cmp(&(
+                &other.remote_input,
+                &other.build_input,
+                &other.probe_routing,
+                other.preserves_build(),
+            ));
         match ordering {
-            Some(std::cmp::Ordering::Equal) if output_schema != other_output_schema => None,
+            Some(std::cmp::Ordering::Equal)
+                if self.preserved_left_schema != other.preserved_left_schema =>
+            {
+                None
+            }
             ordering => ordering,
         }
     }
@@ -106,7 +112,9 @@ impl UserDefinedLogicalNodeCore for MaterializeBroadcastJoin {
     }
 
     fn schema(&self) -> &DFSchemaRef {
-        &self.output_schema
+        self.preserved_left_schema
+            .as_ref()
+            .unwrap_or(self.remote_input.schema())
     }
 
     // Prevent further optimization
@@ -154,11 +162,32 @@ impl MaterializeBroadcastJoin {
         probe_routing: LogicalPlan,
     ) -> Self {
         Self {
-            output_schema: remote_input.schema().clone(),
             remote_input,
             build_input,
             probe_routing: Arc::new(probe_routing),
+            preserved_left_schema: None,
         }
+    }
+
+    /// Creates a broadcast merge stage whose materialized build side is the preserved left input
+    /// of a `LEFT` join. `remote_input` runs an `INNER` join in the regions and carries an
+    /// internal occurrence-id column per build row; `preserved_left_schema` is the schema of the
+    /// `LEFT` join the stage replaces, which has no occurrence-id column.
+    pub fn new_preserved_build(
+        remote_input: LogicalPlan,
+        build_input: LogicalPlan,
+        probe_routing: LogicalPlan,
+        preserved_left_schema: DFSchemaRef,
+    ) -> Self {
+        Self {
+            preserved_left_schema: Some(preserved_left_schema),
+            ..Self::new(remote_input, build_input, probe_routing)
+        }
+    }
+
+    /// Whether the materialized build side is the preserved left input of a `LEFT` join.
+    pub fn preserves_build(&self) -> bool {
+        self.preserved_left_schema.is_some()
     }
 
     pub fn name() -> &'static str {
