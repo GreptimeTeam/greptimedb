@@ -348,8 +348,8 @@ pub(crate) fn build_bulk_filter_plan(
 /// full projection).
 ///
 /// The prefilter pass is *best-effort pruning*: a physical-filter predicate is silently
-/// dropped when [`PhysicalFilterContext::new_opt_with_bindings`] returns `None` (column not in the
-/// projected arrow schema). This is safe because the DataFusion `FilterExec` above the
+/// dropped when [`PhysicalFilterContext::new_opt_with_bindings`] returns `None` (the column
+/// can't be bound to what the reader reads). This is safe because the DataFusion `FilterExec` above the
 /// reader always re-applies the original predicate, so the prefilter pass is purely a
 /// pruning hint.
 ///
@@ -490,10 +490,7 @@ pub(crate) fn build_reader_filter_plan(
             continue;
         }
 
-        // Best-effort physical-filter prefilter (see fn-level doc): `new_opt_with_bindings`
-        // returning `None` means the column is not in the projected arrow
-        // schema, and dropping the predicate is safe because the upper
-        // `FilterExec` re-applies it.
+        // Best-effort, see the fn-level doc.
         let physical_filter = PhysicalFilterContext::new_opt_with_bindings(
             metadata,
             expected_metadata,
