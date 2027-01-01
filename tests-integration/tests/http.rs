@@ -22054,17 +22054,18 @@ pub async fn test_elasticsearch_bulk_failures(store_type: StorageType) {
     let item =
         |action: &str, status: u64, error: &str| (action.to_string(), status, error.to_string());
 
-    // An index that cannot be a table name, or breaks Elasticsearch's index name rules,
-    // fails alone; the other documents are written.
+    // An index that cannot be a table name fails alone; the other documents are written.
     let res = bulk(
         "",
         None,
         r#"
         {"create":{"_index":".hidden"}}
         {"msg":"a"}
-        {"create":{"_index":"Logs"}}
+        {"create":{"_index":"logs*"}}
         {"msg":"a"}
         {"create":{"_index":"1logs"}}
+        {"msg":"a"}
+        {"create":{"_index":"Es_Bulk_Upper"}}
         {"msg":"a"}
         {"create":{"_index":"es_bulk_ok"}}
         {"msg":"b"}
@@ -22080,11 +22081,13 @@ pub async fn test_elasticsearch_bulk_failures(store_type: StorageType) {
             item("create", 400, "invalid_index_name_exception"),
             item("create", 400, "invalid_index_name_exception"),
             item("create", 400, "invalid_index_name_exception"),
+            // Uppercase names stay accepted, as before.
+            item("create", 201, ""),
             item("create", 201, ""),
         ]
     );
     // `PUT /<index>` applies the same rule.
-    for index in [".hidden", "Logs", "1logs"] {
+    for index in [".hidden", "logs%2A", "1logs"] {
         let res = client
             .put(&format!("/v1/elasticsearch/{index}"))
             .header("content-type", "application/json")

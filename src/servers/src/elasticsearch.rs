@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::time::Instant;
 
 use axum::Extension;
@@ -21,6 +21,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum_extra::TypedHeader;
+use common_base::regex_pattern::{NAME_PATTERN, NAME_PATTERN_REG};
 use common_error::ext::ErrorExt;
 use common_telemetry::{debug, error};
 use headers::ContentType;
@@ -30,7 +31,6 @@ use pipeline::{
     ContextOpt, ContextReq, GREPTIME_INTERNAL_IDENTITY_PIPELINE_NAME, GreptimePipelineParams,
     IdentityTimeIndex, PipelineContext, PipelineDefinition, identity_pipeline,
 };
-use regex::Regex;
 use serde_json::{Deserializer, Value, json};
 use servers_api::error::{
     InvalidElasticsearchInputSnafu, ParseJsonSnafu, PipelineSnafu, Result as ServersResult,
@@ -771,27 +771,15 @@ fn parse_action(v: VrlValue) -> ServersResult<(Option<String>, Option<String>)> 
     Ok((index, id))
 }
 
-/// Why `index` cannot name an index: Elasticsearch's index name rules, narrowed to the
-/// names that are also valid table names. `PUT /<index>` and `_bulk` share the rule.
+/// Why `index` cannot name an index. `PUT /<index>` and `_bulk` share the rule: the
+/// table name rule `_bulk` applied before. It accepts some names Elasticsearch rejects,
+/// such as uppercase ones or ones with `:` or `#`, so that writes that worked keep working.
 pub(crate) fn invalid_index_reason(index: &str) -> Option<String> {
-    static INDEX_NAME: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"^[a-z][a-z0-9_.@-]*$").unwrap());
-    if index.starts_with(['_', '-', '+']) {
-        return Some("must not start with '_', '-', or '+'".to_string());
+    if NAME_PATTERN_REG.is_match(index) {
+        None
+    } else {
+        Some(format!("must match {NAME_PATTERN}"))
     }
-    if index.chars().any(|c| c.is_uppercase()) {
-        return Some("must be lowercase".to_string());
-    }
-    if index.contains(['*', ',', ' ', '"', '\\', '/', '?', '<', '>', '|', '#', ':']) {
-        return Some(
-            r#"must not contain the following characters [ , ", *, \, <, |, ,, >, /, ?, #, :]"#
-                .to_string(),
-        );
-    }
-    if !INDEX_NAME.is_match(index) {
-        return Some(format!("must match {}", INDEX_NAME.as_str()));
-    }
-    None
 }
 
 /// Rejects the document of an invalid index on its own, so the other documents of the
@@ -910,13 +898,14 @@ mod tests {
         for (index, valid) in [
             ("logs-app.1@x_y", true),
             ("logs", true),
-            ("Logs", false),
+            // Accepted by `_bulk` before, though Elasticsearch rejects them.
+            ("Logs", true),
+            ("_logs", true),
+            ("logs:a#b", true),
             ("1logs", false),
-            ("_logs", false),
-            ("-logs", false),
+            (".hidden", false),
             ("logs*", false),
-            ("logs:a", false),
-            ("logs#a", false),
+            ("logs a", false),
             ("日志", false),
         ] {
             assert_eq!(invalid_index_reason(index).is_none(), valid, "{index}");
