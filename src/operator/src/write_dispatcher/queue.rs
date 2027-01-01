@@ -137,7 +137,7 @@ impl WriteDispatcher {
         else {
             return self.prepare_legacy_write_call(requests).await;
         };
-        if !records_fit(
+        if !all_records_fit_individually(
             &inserts.requests,
             header_bytes(request.header.as_ref()),
             &snapshot,
@@ -376,7 +376,7 @@ async fn eligible_snapshot(
             TablePlanSnapshot {
                 table_version: info.ident.version,
                 route_version: route.version(),
-                // Only records_fit can exclude the call on size. Finish every
+                // Only all_records_fit_individually can exclude the call on size. Finish every
                 // table's route checks even if an earlier estimate is unknown.
                 metadata_bytes: table_metadata_bytes(info),
                 regions: expectations,
@@ -593,7 +593,7 @@ fn retained_bytes(
     add_rows(insert.rows.as_ref()?, bytes, max_bytes)
 }
 
-fn records_fit(
+fn all_records_fit_individually(
     inserts: &[RegionInsertRequest],
     header_bytes: Option<u64>,
     snapshot: &QueueCallSnapshot,
@@ -603,29 +603,27 @@ fn records_fit(
     let Some(header) = header_bytes else {
         return false;
     };
+    if snapshot
+        .tables
+        .values()
+        .any(|table| table.metadata_bytes.is_none())
+    {
+        return false;
+    }
     inserts
         .iter()
         .all(|insert| retained_bytes(insert, header, snapshot, has_progress, max_bytes).is_some())
 }
 
-fn add(left: u64, right: u64) -> Option<u64> {
-    left.checked_add(right)
+fn vec_capacity_bytes<T>(capacity: usize) -> Option<u64> {
+    capacity.checked_mul(size_of::<T>())?.try_into().ok()
 }
 
 fn add_rows(rows: &Rows, mut total: u64, max_bytes: u64) -> Option<u64> {
-    total = add(
-        total,
-        u64::try_from(
-            rows.schema
-                .capacity()
-                .checked_mul(size_of::<ProtoColumnSchema>())?,
-        )
-        .ok()?,
-    )?;
-    total = add(
-        total,
-        u64::try_from(rows.rows.capacity().checked_mul(size_of::<Row>())?).ok()?,
-    )?;
+    total = total.checked_add(vec_capacity_bytes::<ProtoColumnSchema>(
+        rows.schema.capacity(),
+    )?)?;
+    total = total.checked_add(vec_capacity_bytes::<Row>(rows.rows.capacity())?)?;
     if total > max_bytes {
         return None;
     }
@@ -633,10 +631,7 @@ fn add_rows(rows: &Rows, mut total: u64, max_bytes: u64) -> Option<u64> {
         total = add_column_schema(schema, total)?;
     }
     for row in &rows.rows {
-        total = add(
-            total,
-            u64::try_from(row.values.capacity().checked_mul(size_of::<Value>())?).ok()?,
-        )?;
+        total = total.checked_add(vec_capacity_bytes::<Value>(row.values.capacity())?)?;
         if total > max_bytes {
             return None;
         }
@@ -648,7 +643,7 @@ fn add_rows(rows: &Rows, mut total: u64, max_bytes: u64) -> Option<u64> {
 }
 
 fn add_column_schema(schema: &ProtoColumnSchema, mut total: u64) -> Option<u64> {
-    total = add(total, u64::try_from(schema.column_name.capacity()).ok()?)?;
+    total = total.checked_add(u64::try_from(schema.column_name.capacity()).ok()?)?;
     if let Some(extension) = &schema.datatype_extension {
         total = add_extension_contents(extension, total)?;
     }
@@ -667,57 +662,42 @@ fn add_extension_contents(extension: &ColumnDataTypeExtension, mut total: u64) -
     match type_ext {
         TypeExt::DecimalType(_) | TypeExt::JsonType(_) | TypeExt::VectorType(_) => {}
         TypeExt::ListType(inner) => {
-            total = add(total, u64::try_from(size_of_val(inner.as_ref())).ok()?)?;
+            total = total.checked_add(u64::try_from(size_of_val(inner.as_ref())).ok()?)?;
             if let Some(child) = &inner.datatype_extension {
-                total = add(
-                    total,
-                    u64::try_from(size_of::<ColumnDataTypeExtension>()).ok()?,
-                )?;
+                total =
+                    total.checked_add(u64::try_from(size_of::<ColumnDataTypeExtension>()).ok()?)?;
                 total = add_extension_contents(child, total)?;
             }
         }
         TypeExt::StructType(inner) => {
-            total = add(
-                total,
-                u64::try_from(
-                    inner
-                        .fields
-                        .capacity()
-                        .checked_mul(size_of::<api::v1::StructField>())?,
-                )
-                .ok()?,
-            )?;
+            total = total.checked_add(vec_capacity_bytes::<api::v1::StructField>(
+                inner.fields.capacity(),
+            )?)?;
             for field in &inner.fields {
-                total = add(total, u64::try_from(field.name.capacity()).ok()?)?;
+                total = total.checked_add(u64::try_from(field.name.capacity()).ok()?)?;
                 if let Some(extension) = &field.datatype_extension {
                     total = add_extension_contents(extension, total)?;
                 }
             }
         }
         TypeExt::JsonNativeType(inner) => {
-            total = add(total, u64::try_from(size_of_val(inner.as_ref())).ok()?)?;
+            total = total.checked_add(u64::try_from(size_of_val(inner.as_ref())).ok()?)?;
             if let Some(child) = &inner.datatype_extension {
-                total = add(
-                    total,
-                    u64::try_from(size_of::<ColumnDataTypeExtension>()).ok()?,
-                )?;
+                total =
+                    total.checked_add(u64::try_from(size_of::<ColumnDataTypeExtension>()).ok()?)?;
                 total = add_extension_contents(child, total)?;
             }
         }
         TypeExt::DictionaryType(inner) => {
-            total = add(total, u64::try_from(size_of_val(inner.as_ref())).ok()?)?;
+            total = total.checked_add(u64::try_from(size_of_val(inner.as_ref())).ok()?)?;
             if let Some(child) = &inner.key_datatype_extension {
-                total = add(
-                    total,
-                    u64::try_from(size_of::<ColumnDataTypeExtension>()).ok()?,
-                )?;
+                total =
+                    total.checked_add(u64::try_from(size_of::<ColumnDataTypeExtension>()).ok()?)?;
                 total = add_extension_contents(child, total)?;
             }
             if let Some(child) = &inner.value_datatype_extension {
-                total = add(
-                    total,
-                    u64::try_from(size_of::<ColumnDataTypeExtension>()).ok()?,
-                )?;
+                total =
+                    total.checked_add(u64::try_from(size_of::<ColumnDataTypeExtension>()).ok()?)?;
                 total = add_extension_contents(child, total)?;
             }
         }
@@ -731,25 +711,19 @@ fn add_value(value: &Value, mut total: u64) -> Option<u64> {
     };
     match data {
         ValueData::BinaryValue(bytes) => {
-            total = add(total, u64::try_from(bytes.capacity()).ok()?)?;
+            total = total.checked_add(u64::try_from(bytes.capacity()).ok()?)?;
         }
         ValueData::StringValue(string) => {
-            total = add(total, u64::try_from(string.capacity()).ok()?)?;
+            total = total.checked_add(u64::try_from(string.capacity()).ok()?)?;
         }
         ValueData::ListValue(list) => {
-            total = add(
-                total,
-                u64::try_from(list.items.capacity().checked_mul(size_of::<Value>())?).ok()?,
-            )?;
+            total = total.checked_add(vec_capacity_bytes::<Value>(list.items.capacity())?)?;
             for item in &list.items {
                 total = add_value(item, total)?;
             }
         }
         ValueData::StructValue(value) => {
-            total = add(
-                total,
-                u64::try_from(value.items.capacity().checked_mul(size_of::<Value>())?).ok()?,
-            )?;
+            total = total.checked_add(vec_capacity_bytes::<Value>(value.items.capacity())?)?;
             for item in &value.items {
                 total = add_value(item, total)?;
             }
@@ -768,33 +742,23 @@ fn add_json_value(json: &JsonValue, mut total: u64) -> Option<u64> {
     };
     match value {
         ProtoJsonValue::Str(string) => {
-            total = add(total, u64::try_from(string.capacity()).ok()?)?;
+            total = total.checked_add(u64::try_from(string.capacity()).ok()?)?;
         }
         ProtoJsonValue::Variant(bytes) => {
-            total = add(total, u64::try_from(bytes.capacity()).ok()?)?;
+            total = total.checked_add(u64::try_from(bytes.capacity()).ok()?)?;
         }
         ProtoJsonValue::Array(array) => {
-            total = add(
-                total,
-                u64::try_from(array.items.capacity().checked_mul(size_of::<JsonValue>())?).ok()?,
-            )?;
+            total = total.checked_add(vec_capacity_bytes::<JsonValue>(array.items.capacity())?)?;
             for item in &array.items {
                 total = add_json_value(item, total)?;
             }
         }
         ProtoJsonValue::Object(object) => {
-            total = add(
-                total,
-                u64::try_from(
-                    object
-                        .entries
-                        .capacity()
-                        .checked_mul(size_of::<api::v1::json_object::Entry>())?,
-                )
-                .ok()?,
-            )?;
+            total = total.checked_add(vec_capacity_bytes::<api::v1::json_object::Entry>(
+                object.entries.capacity(),
+            )?)?;
             for entry in &object.entries {
-                total = add(total, u64::try_from(entry.key.capacity()).ok()?)?;
+                total = total.checked_add(u64::try_from(entry.key.capacity()).ok()?)?;
                 if let Some(value) = &entry.value {
                     total = add_json_value(value, total)?;
                 }

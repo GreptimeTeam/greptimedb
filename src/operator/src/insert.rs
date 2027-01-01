@@ -7751,13 +7751,13 @@ mod tests {
             .find_physical_partition_info(2)
             .await
             .unwrap();
-        let partition = partitions
-            .partitions
-            .iter()
-            .find(|p| p.id.region_number() == 3)
-            .unwrap();
-        let entry = |timestamp| {
-            let mut insert = timestamp_insert(2, 3, &[timestamp]);
+        let entry = |region, timestamps: &[i64]| {
+            let partition = partitions
+                .partitions
+                .iter()
+                .find(|p| p.id.region_number() == region)
+                .unwrap();
+            let mut insert = timestamp_insert(2, region, timestamps);
             insert.partition_expr_version = Some(api::v1::PartitionExprVersion {
                 value: partition.partition_expr_version.unwrap(),
             });
@@ -7765,7 +7765,7 @@ mod tests {
         };
         let batch = || InstantAndNormalInsertRequests {
             normal_requests: RegionInsertRequests {
-                requests: vec![entry(10), entry(20)],
+                requests: vec![entry(3, &[10]), entry(3, &[20])],
             },
             ..Default::default()
         };
@@ -7777,10 +7777,30 @@ mod tests {
             .unwrap_err();
         assert_eq!(sent.try_recv().unwrap(), 2);
         assert!(sent.try_recv().is_err());
-        inserter.do_request(batch(), &tables, &ctx).await.unwrap();
-        assert_eq!(sent.try_recv().unwrap(), 2);
+        // Two peers acknowledge different row counts so a repeated or missing reply is visible.
+        let mut success = batch();
+        success.normal_requests.requests[1] = entry(2, &[20, 30]);
+        let progress = Arc::new(session::write_progress::WriteProgress::default());
+        let mut success_ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
+        success_ctx.set_write_progress(progress.clone());
+        let success_ctx = Arc::new(success_ctx);
+        let result = inserter
+            .do_request(success.clone(), &tables, &success_ctx)
+            .await
+            .unwrap();
+        assert!(matches!(result.data, OutputData::AffectedRows(3)));
+        assert_eq!(progress.written(), 3);
+        let mut replies = [sent.try_recv().unwrap(), sent.try_recv().unwrap()];
+        replies.sort_unstable();
+        assert_eq!(replies, [1, 2]);
+        assert!(sent.try_recv().is_err());
 
         runtime.close();
+        assert!(matches!(
+            inserter.do_request(success, &tables, &success_ctx).await,
+            Err(crate::error::Error::WriteQueueUnavailable { .. })
+        ));
+        assert!(sent.try_recv().is_err());
         let error = inserter
             .do_request(batch(), &tables, &ctx)
             .await

@@ -72,8 +72,8 @@ use crate::region_req_factory::RegionRequestFactory;
 use crate::req_convert::insert::{RowToRegion, fill_reqs_with_impure_default};
 use crate::write_dispatcher::queue::{
     INITIAL_MAP_BYTES, PreparedWriteCall, WriteQueueRuntime, add_column_schema,
-    compatibility_metadata, eligible_snapshot, header_bytes, records_fit, retained_bytes,
-    table_metadata_bytes,
+    all_records_fit_individually, compatibility_metadata, eligible_snapshot, header_bytes,
+    retained_bytes, table_metadata_bytes, vec_capacity_bytes,
 };
 use crate::write_dispatcher::{EntryNotifications, WriteDispatcher, WriteRetryOptions};
 
@@ -441,6 +441,27 @@ async fn two_regions(second_peer: u32) -> TestEnv {
     .await
 }
 
+#[test]
+fn test_vec_capacity_bytes() {
+    assert_eq!(vec_capacity_bytes::<u32>(0), Some(0));
+    assert_eq!(vec_capacity_bytes::<u32>(3), Some(12));
+    assert_eq!(vec_capacity_bytes::<u32>(usize::MAX), None);
+}
+
+fn grow<T>(items: &mut Vec<T>) -> usize {
+    let old = items.capacity();
+    items.reserve(128);
+    assert!(items.capacity() > old);
+    (items.capacity() - old) * size_of::<T>()
+}
+
+fn grow_string(text: &mut String) -> usize {
+    let old = text.capacity();
+    text.reserve(128);
+    assert!(text.capacity() > old);
+    text.capacity() - old
+}
+
 #[tokio::test]
 async fn test_per_record_limit_precedes_owner_selection() {
     let env = two_regions(1).await;
@@ -458,19 +479,31 @@ async fn test_per_record_limit_precedes_owner_selection() {
     let limit = retained_bytes(&inserts[0], header, &snapshot, false, u64::MAX).unwrap();
     for (max, fits) in [(limit - 1, false), (limit, true), (limit + 1, true)] {
         assert_eq!(
-            records_fit(&inserts[..1], Some(header), &snapshot, false, max),
+            all_records_fit_individually(&inserts[..1], Some(header), &snapshot, false, max),
             fits
         );
     }
-    assert!(records_fit(inserts, Some(header), &snapshot, false, limit));
-    assert!(!records_fit(
+    assert!(all_records_fit_individually(
+        inserts,
+        Some(header),
+        &snapshot,
+        false,
+        limit
+    ));
+    assert!(!all_records_fit_individually(
         inserts,
         Some(header),
         &snapshot,
         false,
         limit - 1
     ));
-    assert!(!records_fit(inserts, Some(header), &snapshot, true, limit));
+    assert!(!all_records_fit_individually(
+        inserts,
+        Some(header),
+        &snapshot,
+        true,
+        limit
+    ));
 
     // A larger allocation with unchanged contents must increase the charge.
     let mut spare = inserts[0].clone();
@@ -515,12 +548,6 @@ async fn test_per_record_limit_precedes_owner_selection() {
         unreachable!()
     };
     let insert = &mut batch.requests[1];
-    fn grow<T>(items: &mut Vec<T>) -> usize {
-        let old = items.capacity();
-        items.reserve(128);
-        assert!(items.capacity() > old);
-        (items.capacity() - old) * size_of::<T>()
-    }
 
     let estimate = |request: &InsertRequest| {
         retained_bytes(request, header, &snapshot, false, u64::MAX).unwrap()
@@ -575,6 +602,113 @@ async fn test_per_record_limit_precedes_owner_selection() {
         rows
     );
     assert_eq!(handler.call_count(), 0);
+}
+
+#[tokio::test]
+async fn test_retained_binary_and_json_payload_capacities() {
+    use api::v1::{JsonList, JsonObject, JsonValue, json_object::Entry, json_value::Value as Json};
+
+    let mut env = two_regions(1).await;
+    let info = Arc::make_mut(env.table_infos.get_mut(&TABLE_1).unwrap());
+    let mut columns = info.meta.schema.column_schemas().to_vec();
+    columns[2] = ColumnSchema::new("b", ConcreteDataType::binary_datatype(), true);
+    columns.push(ColumnSchema::new(
+        "j",
+        ConcreteDataType::json_datatype(),
+        true,
+    ));
+    info.meta.column_ids.push(4);
+    info.meta.next_column_id = 5;
+    info.meta.schema = Arc::new(Schema::new(columns));
+
+    let mut request = env.request(&[(TABLE_1, 2, 1)]);
+    let Some(Body::Inserts(inserts)) = &mut request.body else {
+        unreachable!()
+    };
+    let rows = inserts.requests[0].rows.as_mut().unwrap();
+    let mut json = api::v1::helper::field_column_schema("j", ColumnDataType::Json);
+    json.datatype_extension =
+        api::helper::ColumnDataTypeWrapper::try_from(ConcreteDataType::json_datatype())
+            .unwrap()
+            .into_parts()
+            .1;
+    rows.schema.extend([
+        api::v1::helper::field_column_schema("b", ColumnDataType::Binary),
+        json,
+    ]);
+    let wrap = |value| JsonValue { value: Some(value) };
+    let snapshot = eligible_snapshot(&env.partition_manager, &inserts.requests, &env.table_infos)
+        .await
+        .unwrap()
+        .unwrap();
+    let insert = &mut inserts.requests[0];
+    let estimate = |request: &InsertRequest| {
+        retained_bytes(
+            request,
+            header_bytes(None).unwrap(),
+            &snapshot,
+            false,
+            u64::MAX,
+        )
+        .unwrap()
+    };
+    let mut check = |binary: Vec<u8>, json: Json, extra: usize| {
+        let values = &mut insert.rows.as_mut().unwrap().rows[0].values;
+        values.truncate(1);
+        values.push(ValueData::BinaryValue(binary).into());
+        values.push(ValueData::JsonValue(wrap(json)).into());
+        // Compact only the payload buffers, leaving the enclosing row allocations intact.
+        let padded = estimate(insert);
+        for value in &mut insert.rows.as_mut().unwrap().rows[0].values[1..] {
+            *value = value.clone();
+        }
+        assert_eq!(padded - estimate(insert), extra as u64);
+    };
+
+    let mut binary = vec![1];
+    let extra = grow(&mut binary);
+    check(binary, Json::Int(1), extra);
+
+    let array = |items| Json::Array(JsonList { items });
+    let object = |entries| Json::Object(JsonObject { entries });
+    let entry = |key, value| Entry {
+        key,
+        value: Some(wrap(value)),
+    };
+
+    let mut items = vec![wrap(Json::Int(1))];
+    let extra = grow(&mut items);
+    check(vec![], array(items), extra);
+
+    let mut text = String::from("text");
+    let extra = grow_string(&mut text);
+    check(vec![], array(vec![wrap(Json::Str(text))]), extra);
+
+    let mut entries = vec![entry("k".into(), Json::Int(1))];
+    let extra = grow(&mut entries);
+    check(vec![], object(entries), extra);
+
+    let mut key = String::from("key");
+    let extra = grow_string(&mut key);
+    check(vec![], object(vec![entry(key, Json::Int(1))]), extra);
+
+    let mut variant = vec![1];
+    let extra = grow(&mut variant);
+    check(
+        vec![],
+        object(vec![entry("k".into(), Json::Variant(variant))]),
+        extra,
+    );
+
+    let handler = RecordingHandler::new(vec![]);
+    let dispatcher = env.dispatcher(handler, &Arc::new(WriteQueueRuntime::new(1 << 20)), 0);
+    assert!(matches!(
+        dispatcher
+            .prepare_write_call(prepare_requests(request), Some(&env.table_infos), None)
+            .await
+            .unwrap(),
+        PreparedWriteCall::Queue(_)
+    ));
 }
 
 #[tokio::test]
@@ -676,7 +810,7 @@ async fn test_unmeasurable_column_options_exclude_the_whole_call() {
         reused,
         HashMap::new(),
         cleared,
-        empty_map_with_deleted_slots(),
+        empty_map_with_retained_capacity(),
     ] {
         let mut request = env.request(&[(TABLE_1, 2, 1), (TABLE_1, 1, 1)]);
         let Some(Body::Inserts(inserts)) = &mut request.body else {
@@ -704,24 +838,12 @@ async fn test_unmeasurable_column_options_exclude_the_whole_call() {
     }
 }
 
-fn empty_map_with_deleted_slots() -> HashMap<String, String> {
-    use std::hash::BuildHasher;
-
-    // Fill consecutive slots on the pinned toolchain so retain leaves
-    // tombstones regardless of the random hash seed.
-    let mut map = HashMap::with_capacity(28);
-    let mask = map.capacity().next_power_of_two() - 1;
-    let mut keys = (0..=u16::MAX).map(|n| n.to_string());
-    for slot in 0..map.capacity() {
-        let key = keys
-            .find(|key| map.hasher().hash_one(key) as usize & mask == slot)
-            .unwrap();
-        map.insert(key, String::new());
-    }
-    assert!(!map.is_empty());
+fn empty_map_with_retained_capacity() -> HashMap<String, String> {
+    let mut map = HashMap::with_capacity(32);
+    map.insert("key".into(), "value".into());
     map.retain(|_, _| false);
     assert!(map.is_empty());
-    assert_eq!(map.capacity(), 0);
+    assert!(map.capacity() > 0);
     map
 }
 
@@ -1040,7 +1162,7 @@ async fn two_tables() -> TestEnv {
 #[test]
 fn test_compatibility_metadata_does_not_retain_catalog_storage() {
     let mut column = ColumnSchema::new("a", ConcreteDataType::int32_datatype(), false);
-    *column.mut_metadata() = empty_map_with_deleted_slots();
+    *column.mut_metadata() = empty_map_with_retained_capacity();
     let empty = compatibility_metadata(&column).unwrap();
     assert_eq!(empty, column.metadata());
     assert!(!std::ptr::eq(empty, column.metadata()));
@@ -1074,6 +1196,24 @@ async fn test_opaque_column_metadata_excludes_both_tables() {
     Arc::make_mut(info).meta.schema = Arc::new(Schema::new(columns));
     assert_eq!(table_metadata_bytes(info), None);
     let original = prepare_requests(env.request(&[(TABLE_2, 1, 2), (TABLE_1, 1, 1)]));
+    let Some(Body::Inserts(inserts)) = &original[0].0.body else {
+        unreachable!()
+    };
+    let snapshot = eligible_snapshot(&env.partition_manager, &inserts.requests, &planning)
+        .await
+        .unwrap()
+        .unwrap();
+    // Even the measurable prefix must be rejected when the call snapshot is incomplete.
+    let first = &inserts.requests[..1];
+    assert!(retained_bytes(&first[0], 0, &snapshot, false, u64::MAX).is_some());
+    assert!(!all_records_fit_individually(
+        first,
+        Some(0),
+        &snapshot,
+        false,
+        u64::MAX
+    ));
+
     let PreparedWriteCall::Legacy { writes } = dispatcher
         .prepare_write_call(original.clone(), Some(&planning), None)
         .await
@@ -1083,6 +1223,21 @@ async fn test_opaque_column_metadata_excludes_both_tables() {
     };
     assert_eq!(writes.len(), 1);
     assert_eq!(writes[0].1, original[0].0);
+
+    // An unmeasurable table must not mask a stale partition on its sibling.
+    let mut stale = original;
+    let Some(Body::Inserts(inserts)) = &mut stale[0].0.body else {
+        unreachable!()
+    };
+    inserts.requests[0]
+        .partition_expr_version
+        .as_mut()
+        .unwrap()
+        .value ^= 1;
+    assert!(matches!(
+        dispatcher.prepare_write_call(stale, Some(&planning), None).await,
+        Err(error::Error::Unexpected { violated, .. }) if violated.contains("partition changed")
+    ));
     assert_eq!(handler.call_count(), 0);
 }
 
@@ -1154,6 +1309,100 @@ async fn test_effective_primary_key_encoding_selects_owner() {
             .unwrap();
         assert_eq!(matches!(prepared, PreparedWriteCall::Queue(_)), eligible);
     }
+}
+
+#[tokio::test]
+async fn test_ineligible_table_or_schema_excludes_the_whole_call() {
+    use datatypes::types::{StructType, json_type::JsonNativeType};
+    use store_api::metric_engine_consts::PHYSICAL_TABLE_METADATA_KEY;
+    use table::metadata::TableType;
+
+    let env = two_tables().await;
+    let handler = RecordingHandler::new(vec![]);
+    let dispatcher = env.dispatcher(
+        handler.clone(),
+        &Arc::new(WriteQueueRuntime::new(1 << 20)),
+        0,
+    );
+    let request = || prepare_requests(env.request(&[(TABLE_1, 1, 1), (TABLE_2, 1, 1)]));
+    assert!(matches!(
+        dispatcher
+            .prepare_write_call(request(), Some(&env.table_infos), None)
+            .await
+            .unwrap(),
+        PreparedWriteCall::Queue(_)
+    ));
+
+    let base = env.table_infos[&TABLE_2].as_ref();
+    let mut view = base.clone();
+    view.table_type = TableType::View;
+    let mut metric = base.clone();
+    metric
+        .meta
+        .options
+        .extra_options
+        .insert(PHYSICAL_TABLE_METADATA_KEY.into(), String::new());
+    let mut duplicate = base.clone();
+    duplicate.meta.column_ids[2] = duplicate.meta.column_ids[1];
+    let mut excluded = vec![view, metric, duplicate];
+    for ty in [
+        ConcreteDataType::list_datatype(Arc::new(ConcreteDataType::int32_datatype())),
+        ConcreteDataType::dictionary_datatype(
+            ConcreteDataType::int32_datatype(),
+            ConcreteDataType::string_datatype(),
+        ),
+        ConcreteDataType::struct_datatype(StructType::new(Arc::new(vec![]))),
+        ConcreteDataType::json2(JsonNativeType::object()),
+    ] {
+        let mut info = base.clone();
+        let mut columns = info.meta.schema.column_schemas().to_vec();
+        columns[2] = ColumnSchema::new("b", ty, true);
+        info.meta.schema = Arc::new(Schema::new(columns));
+        excluded.push(info);
+    }
+    let mut planning = env.table_infos.clone();
+    for info in excluded {
+        planning.insert(TABLE_2, Arc::new(info));
+        let PreparedWriteCall::Legacy { writes } = dispatcher
+            .prepare_write_call(request(), Some(&planning), None)
+            .await
+            .unwrap()
+        else {
+            panic!(
+                "second table should exclude the call: {:?}",
+                planning[&TABLE_2]
+            );
+        };
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].1, request()[0].0);
+    }
+
+    // A logical route can resolve a leader through its backing table.
+    let mut logical = base.clone();
+    logical.ident.table_id = 3;
+    logical.name = "logical".into();
+    TableMetadataManager::new(env.backend.clone())
+        .create_table_metadata(
+            logical.clone(),
+            common_meta::key::table_route::TableRouteValue::logical(TABLE_2),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    planning.insert(3, Arc::new(logical));
+    let mut mixed = request();
+    let Some(Body::Inserts(inserts)) = &mut mixed[0].0.body else {
+        unreachable!()
+    };
+    inserts.requests[1].region_id = RegionId::new(3, 1).as_u64();
+    assert!(matches!(
+        dispatcher
+            .prepare_write_call(mixed, Some(&planning), None)
+            .await
+            .unwrap(),
+        PreparedWriteCall::Legacy { .. }
+    ));
+    assert_eq!(handler.call_count(), 0);
 }
 
 #[tokio::test]
