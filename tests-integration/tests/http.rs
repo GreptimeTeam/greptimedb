@@ -290,6 +290,7 @@ macro_rules! http_tests {
                 test_elasticsearch_custom_time_index,
                 test_elasticsearch_pipeline_version,
                 test_elasticsearch_ids,
+                test_elasticsearch_v2_pipeline_flatten,
                 test_splunk_logs,
                 test_splunk_raw,
                 test_log_query,
@@ -21940,6 +21941,77 @@ pub async fn test_elasticsearch_ids(store_type: StorageType) {
         &client,
         "select \"_id\", msg from es_ids order by msg;",
         r#"[[null,"a"],["1","b"],["1","c"]]"#,
+    )
+    .await;
+
+    guard.remove_all().await;
+}
+
+pub async fn test_elasticsearch_v2_pipeline_flatten(store_type: StorageType) {
+    common_telemetry::init_default_ut_logging();
+    let (app, mut guard) =
+        setup_test_http_app_with_frontend(store_type, "test_elasticsearch_v2_pipeline_flatten")
+            .await;
+
+    let client = TestClient::new(app).await;
+
+    let date = r#"
+version: 2
+processors:
+  - date:
+      field: "@timestamp"
+      formats:
+        - "%Y-%m-%dT%H:%M:%S%.fZ"
+"#;
+    let with_transform = format!(
+        r#"{date}transform:
+  - field: "@timestamp"
+    type: time, ms
+    index: timestamp
+"#
+    );
+    for (name, pipeline) in [("es_v2", with_transform.as_str()), ("es_auto", date)] {
+        let res = client
+            .post(&format!("/v1/pipelines/{name}"))
+            .header("Content-Type", "application/x-yaml")
+            .body(pipeline.to_string())
+            .send()
+            .await;
+        assert_eq!(res.status(), StatusCode::OK, "{name}");
+    }
+
+    for name in ["es_v2", "es_auto"] {
+        let body = format!(
+            "{{\"create\":{{\"_index\":\"{name}\",\"_id\":\"1\"}}}}\n{{\"@timestamp\":\"2024-01-01T00:00:00.000Z\",\"host\":{{\"name\":\"web-1\"}},\"msg\":\"hi\"}}\n"
+        );
+        let res = send_req(
+            &client,
+            vec![(
+                HeaderName::from_static("content-type"),
+                HeaderValue::from_static("application/json"),
+            )],
+            &format!("/v1/elasticsearch/_bulk?pipeline_name={name}"),
+            body.into_bytes(),
+            false,
+        )
+        .await;
+        assert_eq!(StatusCode::OK, res.status(), "{name}");
+        let response: Value = serde_json::from_str(&res.text().await).unwrap();
+        assert_eq!(response["errors"], json!(false), "{response}");
+    }
+
+    validate_data(
+        "test_elasticsearch_v2_pipeline_flatten",
+        &client,
+        "select \"@timestamp\", \"host.name\", msg, \"_id\" from es_v2;",
+        r#"[[1704067200000,"web-1","hi","1"]]"#,
+    )
+    .await;
+    validate_data(
+        "test_elasticsearch_auto_transform_flatten",
+        &client,
+        "select to_unixtime(\"@timestamp\"), \"host.name\", msg, \"_id\" from es_auto;",
+        r#"[[1704067200,"web-1","hi","1"]]"#,
     )
     .await;
 
