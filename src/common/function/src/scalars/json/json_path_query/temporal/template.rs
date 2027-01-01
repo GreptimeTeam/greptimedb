@@ -18,7 +18,7 @@
 use chrono::NaiveDate;
 use datafusion_common::{Result, exec_datafusion_err, exec_err};
 
-use super::{SECOND, Temporal};
+use crate::scalars::json::json_path_query::temporal::{SECOND, Temporal};
 
 fn number(input: &mut &str, width: usize) -> Option<u32> {
     let n = input
