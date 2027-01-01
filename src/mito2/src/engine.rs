@@ -36,6 +36,8 @@ mod cache_inspect;
 #[cfg(test)]
 mod catchup_test;
 #[cfg(test)]
+mod change_read_test;
+#[cfg(test)]
 mod close_test;
 #[cfg(test)]
 pub(crate) mod compaction_test;
