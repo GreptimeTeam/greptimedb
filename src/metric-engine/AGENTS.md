@@ -97,6 +97,10 @@ cargo nextest run -p metric-engine
 - Metadata reads use an LRU cache. Metadata writes take the per-region cache
   write lock and invalidate the cache after the Mito2 write succeeds; preserve
   that ordering when adding a metadata mutation path.
+- Logical CREATE publishes the columns it resolved from the physical schema in
+  the engine state after its metadata write, so the first write after CREATE
+  serves them without reloading the metadata cache. Keep the definitions CREATE
+  writes to the metadata region and the ones it publishes in sync.
 - A WAL may acknowledge a metadata write before it is durable. CREATE and ALTER of logical
   regions wait once per request with `MetadataRegion::wait_durable`, DROP once per region, all
   outside the logical region locks. The metadata copy of a repartition waits before it

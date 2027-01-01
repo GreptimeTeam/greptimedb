@@ -14,11 +14,19 @@
 
 use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::IntoResponse;
+use common_query::prelude::GREPTIME_PHYSICAL_TABLE;
+use session::context::QueryContext;
 
 use crate::http::header::GREPTIME_DB_HEADER_METRICS;
 use crate::query_handler::PromStoreResponse;
 
 pub const PHYSICAL_TABLE_PARAM: &str = "physical_table";
+
+/// Resolves the physical target shared by metric writes, DDL and worker keys.
+pub fn physical_table_name(ctx: &QueryContext) -> &str {
+    ctx.extension(PHYSICAL_TABLE_PARAM)
+        .unwrap_or(GREPTIME_PHYSICAL_TABLE)
+}
 
 impl IntoResponse for PromStoreResponse {
     fn into_response(self) -> axum::response::Response {

@@ -168,7 +168,7 @@ datasketches = { git = "https://github.com/WenyXu/datasketches-rust.git", rev = 
 deadpool = "0.12"
 deadpool-postgres = "0.14"
 derive_builder = "0.20"
-derive_more = { version = "2.1", features = ["full"] }
+derive_more = { version = "2.1", features = ["debug", "display", "eq"] }
 dotenv = "0.15"
 either = "1.15"
 etcd-client = { version = "0.17", features = [
@@ -180,7 +180,7 @@ fst = "0.4.7"
 futures = "0.3"
 futures-util = "0.3"
 fxhash = "0.2"
-greptime-proto = { git = "https://github.com/GreptimeTeam/greptime-proto.git", rev = "c8c90d3c2d1028f7809ad6c2f43e54dbd9d31144" }
+greptime-proto = { git = "https://github.com/GreptimeTeam/greptime-proto.git", rev = "0fea047d308e9105dde30370cb774b69496a17db" }
 h2 = "0.4"
 hashbrown = "0.16"
 headers = "0.4"
@@ -313,9 +313,10 @@ tokio-stream = "0.1"
 tokio-util = { version = "0.7", features = ["io-util", "compat"] }
 toml = "0.8.8"
 url = "2.5.9"
+# Releases before 0.14.3 do not bound the size of a decompressed message.
 # Pin below 0.14.5 to avoid the `connection_timeout_future` "async fn resumed after
 # completion" panic (greptimedb#8265 / grpc-rust#2522). Remove once tonic ships a fix.
-tonic = { version = "0.14, <0.14.5", features = ["tls-aws-lc", "gzip", "zstd"] }
+tonic = { version = "0.14.3, <0.14.5", features = ["tls-aws-lc", "gzip", "zstd"] }
 tonic-prost = "0.14"
 tower = "0.5"
 tracing = "0.1"
@@ -424,25 +425,25 @@ rev = "f743c3a5fe8c1f57363eac5866c356b7d91f9b39"
 # tikv/raft-engine ships a release without protobuf 2.
 raft-engine = { git = "https://github.com/GreptimeTeam/raft-engine.git", rev = "a049cf52bd6597417b60f4f6d9447e3f3839a5b7" }
 substrait = { git = "https://github.com/GreptimeTeam/substrait-rs.git", rev = "91ec978b0649417ad3da8390e7a515baec723b1b" }
-datafusion = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
-datafusion-catalog = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
-datafusion-common = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
-datafusion-datasource = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
-datafusion-execution = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
-datafusion-expr = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
-datafusion-expr-common = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
-datafusion-functions = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
-datafusion-functions-aggregate = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
-datafusion-functions-aggregate-common = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
-datafusion-functions-window-common = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
-datafusion-optimizer = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
-datafusion-physical-expr = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
-datafusion-physical-expr-common = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
-datafusion-physical-optimizer = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
-datafusion-physical-plan = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
-datafusion-proto = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
-datafusion-sql = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
-datafusion-substrait = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
+datafusion = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "f457a1e2620a818d908c3e8a61b243754637ccaf" }
+datafusion-catalog = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "f457a1e2620a818d908c3e8a61b243754637ccaf" }
+datafusion-common = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "f457a1e2620a818d908c3e8a61b243754637ccaf" }
+datafusion-datasource = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "f457a1e2620a818d908c3e8a61b243754637ccaf" }
+datafusion-execution = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "f457a1e2620a818d908c3e8a61b243754637ccaf" }
+datafusion-expr = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "f457a1e2620a818d908c3e8a61b243754637ccaf" }
+datafusion-expr-common = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "f457a1e2620a818d908c3e8a61b243754637ccaf" }
+datafusion-functions = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "f457a1e2620a818d908c3e8a61b243754637ccaf" }
+datafusion-functions-aggregate = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "f457a1e2620a818d908c3e8a61b243754637ccaf" }
+datafusion-functions-aggregate-common = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "f457a1e2620a818d908c3e8a61b243754637ccaf" }
+datafusion-functions-window-common = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "f457a1e2620a818d908c3e8a61b243754637ccaf" }
+datafusion-optimizer = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "f457a1e2620a818d908c3e8a61b243754637ccaf" }
+datafusion-physical-expr = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "f457a1e2620a818d908c3e8a61b243754637ccaf" }
+datafusion-physical-expr-common = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "f457a1e2620a818d908c3e8a61b243754637ccaf" }
+datafusion-physical-optimizer = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "f457a1e2620a818d908c3e8a61b243754637ccaf" }
+datafusion-physical-plan = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "f457a1e2620a818d908c3e8a61b243754637ccaf" }
+datafusion-proto = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "f457a1e2620a818d908c3e8a61b243754637ccaf" }
+datafusion-sql = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "f457a1e2620a818d908c3e8a61b243754637ccaf" }
+datafusion-substrait = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "f457a1e2620a818d908c3e8a61b243754637ccaf" }
 datafusion-pg-catalog = { git = "https://github.com/datafusion-contrib/datafusion-postgres.git", rev = "3ae0a6cb30b1c5131687f4637247ff4f84ac11e4" }
 arrow-pg = { git = "https://github.com/datafusion-contrib/datafusion-postgres.git", rev = "3ae0a6cb30b1c5131687f4637247ff4f84ac11e4" }
 sqlparser = { git = "https://github.com/GreptimeTeam/sqlparser-rs.git", rev = "9e9019bb1c7040ed956f654e39378dd42ab17884" }
@@ -457,6 +458,16 @@ pprof = { git = "https://github.com/tikv/pprof-rs", rev = "01cff82dbe6fe110a707b
 # window. Remove once tikv/jemallocator ships a jemalloc snapshot that
 # includes the fix. See GreptimeTeam/jemalloc#1.
 tikv-jemalloc-sys = { git = "https://github.com/GreptimeTeam/jemallocator", rev = "e254a7eaf13a9ede04953ddefd173b5303018530" }
+
+[profile.dev]
+# Keep file and line numbers in backtraces while cutting DWARF size, disk usage,
+# and debug link times substantially. Override with CARGO_PROFILE_DEV_DEBUG=2 when
+# full variable-level DWARF is needed for gdb/lldb.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+# Omit debug info for third-party dependencies in dev builds.
+debug = 0
 
 [profile.release]
 debug = 1

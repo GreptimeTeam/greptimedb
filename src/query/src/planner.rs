@@ -487,8 +487,11 @@ impl DfLogicalPlanner {
         explain: &ExplainStatement,
         query_ctx: QueryContextRef,
     ) -> Result<LogicalPlan> {
-        let plan = self.plan_sql(&explain.statement, query_ctx).await?;
-        if matches!(plan, LogicalPlan::Explain(_)) {
+        if matches!(explain.statement.as_ref(), Statement::Explain(_)) {
+            return plan_err!("Nested EXPLAINs are not supported").context(PlanSqlSnafu);
+        }
+        let plan = self.plan_sql(&explain.statement, query_ctx.clone()).await?;
+        if matches!(plan, LogicalPlan::Explain(_) | LogicalPlan::Analyze(_)) {
             return plan_err!("Nested EXPLAINs are not supported").context(PlanSqlSnafu);
         }
 
@@ -500,15 +503,27 @@ impl DfLogicalPlanner {
         let schema = LogicalPlan::explain_schema();
         let schema = ToDFSchema::to_dfschema_ref(schema)?;
 
-        if verbose && format.is_some() {
+        if !analyze && verbose && format.is_some() {
             return plan_err!("EXPLAIN VERBOSE with FORMAT is not supported").context(PlanSqlSnafu);
         }
 
         if analyze {
-            // notice format is already set in query context, so can be ignore here
+            let analyze_explain_format = match explain.format {
+                None | Some(sqlparser::ast::AnalyzeFormat::TEXT) => ExplainFormat::Indent,
+                Some(sqlparser::ast::AnalyzeFormat::JSON) => ExplainFormat::PostgresJSON,
+                Some(other) => {
+                    return plan_err!(
+                        "EXPLAIN ANALYZE does not support FORMAT {other}, expected TEXT or JSON"
+                    )
+                    .context(PlanSqlSnafu);
+                }
+            };
+            if let Some(analyze_format) = explain.format {
+                query_ctx.set_explain_format(analyze_format.to_string());
+            }
             Ok(LogicalPlan::Analyze(Analyze {
                 verbose,
-                format: ExplainFormat::Indent,
+                format: analyze_explain_format,
                 input: plan,
                 schema,
                 analyze_level: None,
@@ -517,7 +532,8 @@ impl DfLogicalPlanner {
         } else {
             let stringified_plans = vec![plan.to_stringified(PlanType::InitialLogicalPlan)];
 
-            let options = self.session_state.config().options();
+            let ctx = self.derive_session_state_with_scheduled_time(query_ctx)?;
+            let options = ctx.state().config().options();
             let format = format
                 .map(|x| ExplainFormat::from_str(&x))
                 .transpose()?
@@ -1264,6 +1280,7 @@ mod tests {
     use common_time::Timezone;
     use datafusion::physical_plan::ExecutionPlan;
     use datatypes::arrow::array::{Array, Float64Array, StringArray};
+    use datatypes::extension::json::Json2ExtensionType;
     use datatypes::prelude::ConcreteDataType;
     use datatypes::schema::{ColumnSchema, Schema};
     use datatypes::series::frame::{FrameContent, SeriesFrameDeclaration};
@@ -1280,6 +1297,7 @@ mod tests {
 
     use super::*;
     use crate::datafusion::QUERY_FALLBACK_HINT;
+    use crate::error::Error;
     use crate::parser::{PromQuery, QueryLanguageParser};
     use crate::promql::planner::NATIVE_PROMQL_EXTENSION_KEY;
     use crate::promql::planner::native::{take_native_attempts, take_reported_decline};
@@ -1867,6 +1885,75 @@ mod tests {
                 .unwrap();
         }
         (engine, backend, table_route_cache)
+    }
+
+    #[tokio::test]
+    async fn test_json2_distinct_order_by() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let mut column = ColumnSchema::new("j", ConcreteDataType::json2(Default::default()), true);
+        column.with_extension_type(&Json2ExtensionType::default());
+        let columns = vec![column];
+        let meta = TableMetaBuilder::empty()
+            .schema(Arc::new(Schema::new(columns)))
+            .primary_key_indices(vec![])
+            .next_column_id(1)
+            .build()?;
+        let info = TableInfoBuilder::new("test", meta).build()?;
+        let engine = crate::tests::new_query_engine_with_table(EmptyTable::from_table_info(&info));
+        let ctx = QueryContext::arc();
+        let planner = engine.planner();
+
+        for (sql, expected) in [
+            (
+                "SELECT DISTINCT j.a.b FROM test ORDER BY j.a.b",
+                "SELECT DISTINCT j.a.b FROM test ORDER BY 1",
+            ),
+            (
+                r#"SELECT DISTINCT (t.j.a.b) AS "Value" FROM test t ORDER BY J.a.b DESC"#,
+                r#"SELECT DISTINCT (t.j.a.b) AS "Value" FROM test t ORDER BY 1 DESC"#,
+            ),
+            (
+                r#"SELECT DISTINCT j."a" FROM test ORDER BY test.j.a"#,
+                r#"SELECT DISTINCT j."a" FROM test ORDER BY 1"#,
+            ),
+            (
+                "SELECT DISTINCT j.arr[0] FROM test ORDER BY j.arr[0]",
+                "SELECT DISTINCT j.arr[0] FROM test ORDER BY 1",
+            ),
+            (
+                "SELECT DISTINCT t.j.a AS j FROM test t ORDER BY t.j.a",
+                "SELECT DISTINCT t.j.a AS j FROM test t ORDER BY 1",
+            ),
+            (
+                "SELECT DISTINCT j.a, j.b FROM test ORDER BY j.b NULLS FIRST, j.a DESC",
+                "SELECT DISTINCT j.a, j.b FROM test ORDER BY 2 NULLS FIRST, 1 DESC",
+            ),
+        ] {
+            let stmt = QueryLanguageParser::parse_sql(sql, &ctx)?;
+            let expected = QueryLanguageParser::parse_sql(expected, &ctx)?;
+            assert_eq!(
+                planner.plan(&stmt, ctx.clone()).await?,
+                planner.plan(&expected, ctx.clone()).await?,
+                "{sql}"
+            );
+        }
+
+        for sql in [
+            "SELECT DISTINCT j.a FROM test ORDER BY j.b",
+            r#"SELECT DISTINCT j.a FROM test ORDER BY j."A""#,
+            "SELECT DISTINCT l.j.a FROM test l CROSS JOIN test r ORDER BY r.j.a",
+            "SELECT DISTINCT j.missing.a FROM test j ORDER BY j.missing.b",
+        ] {
+            let stmt = QueryLanguageParser::parse_sql(sql, &ctx)?;
+            let result = planner.plan(&stmt, ctx.clone()).await;
+            let Err(Error::PlanSql { error, .. }) = &result else {
+                panic!("Expected a SQL planning error for {sql}, got {result:?}");
+            };
+            assert!(
+                error.to_string().contains("must appear in select list"),
+                "{sql}: {error}"
+            );
+        }
+        Ok(())
     }
 
     async fn parse_sql_to_plan(sql: &str) -> LogicalPlan {
@@ -2971,6 +3058,8 @@ mod tests {
             let NativeExpr::Vector { op, .. } = &candidate.tree().root().expr else {
                 unreachable!("topk_candidates matched a ranking");
             };
+            // A statement over one source reads the one frame its cut replaces, so its own ranking
+            // is the candidate's one consumer.
             let global = match (&root.expr, under_sum) {
                 (NativeExpr::Aggregate { input, .. }, true) => &input.expr,
                 (expr, false) => expr,
@@ -2985,6 +3074,266 @@ mod tests {
                 "{query}: the matching global ranking reads the candidate frame: {display}"
             );
         }
+    }
+
+    /// A ranking composed with another operand runs on the region that reads its own source,
+    /// whichever side of the composition it is written on, and the frontend keeps one ranking over
+    /// the frames it publishes.
+    ///
+    /// The candidate's frame is ranked by a stage of its own: that stage is the candidate's one
+    /// consumer, the pairing the dist planner proves before it moves a candidate below a merge
+    /// scan. A route that does not prove the series whole, or an input the ranking cannot carry,
+    /// keeps the ranking in the frontend and nothing in a region.
+    #[tokio::test]
+    async fn test_native_topk_candidate_ranks_a_composed_statement_on_the_regions() {
+        use promql::native::plan::{AggregateStage, NativeExpr};
+
+        let (engine, _, _) = create_routed_promql_test_engine(crate::options::QueryOptions {
+            experimental_native_promql: true,
+            ..Default::default()
+        })
+        .await;
+        let query_ctx = native_promql_query_ctx();
+        for (query, on_left) in [
+            (
+                "topk(5, rate(some_metric[5m])) / \
+                 on(tag_0) group_left() sum by(tag_0)(rate(other_metric[5m]))",
+                true,
+            ),
+            (
+                "sum by(tag_0)(rate(other_metric[5m])) / \
+                 on(tag_0) group_right() topk(5, rate(some_metric[5m]))",
+                false,
+            ),
+        ] {
+            let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
+            let display = plan.display_indent().to_string();
+            // The other operand keeps the placement it would have alone: its fold exports
+            // `Partial` state from the region that reads it, and the frontend folds the `Final`.
+            let statement = fused_series_nodes(&plan)
+                .first()
+                .copied()
+                .unwrap_or_else(|| panic!("{query}: {display}"));
+            let other = statement
+                .children()
+                .iter()
+                .find(|child| {
+                    !fused_series_nodes(child).into_iter().any(|fused| {
+                        matches!(&fused.tree().root().expr,
+                            NativeExpr::Vector { input, .. }
+                                if matches!(input.expr, NativeExpr::Input(_)))
+                    })
+                })
+                .unwrap_or_else(|| {
+                    panic!("{query}: the match reads the other side's frame: {display}")
+                });
+            let (final_node, partial) = side_state_split(other, query, "the other side", &display);
+            assert!(
+                fused_stage(final_node, AggregateStage::Final),
+                "{query}: the other side answers the `Final` stage: {display}"
+            );
+            assert!(
+                fused_stage(partial, AggregateStage::Partial),
+                "{query}: the other side exports `Partial` state from its region: {display}"
+            );
+            let analyzed = analyzed_plan(plan);
+            let (candidate, stage) = regional_candidate(&analyzed).unwrap_or_else(|| {
+                panic!(
+                    "{query}: the region ranks one candidate: {}",
+                    analyzed.display_indent()
+                )
+            });
+            // The region ranks the window it reads, not the window alone.
+            assert!(
+                matches!(
+                    &candidate.tree().root().expr,
+                    NativeExpr::Vector { input, .. }
+                        if matches!(&input.expr, NativeExpr::Window { input, .. }
+                            if matches!(input.expr, NativeExpr::Input(_)))
+                ),
+                "{query}: the region ranks its own window: {}",
+                candidate.tree()
+            );
+            // The stage is the candidate's one consumer, and it keeps the candidate's ranking.
+            assert!(
+                matches!(
+                    &stage.tree().root().expr,
+                    NativeExpr::Vector { op: global, input }
+                        if matches!(&input.expr, NativeExpr::Input(bound) if bound.source_index == 0)
+                            && matches!(&candidate.tree().root().expr,
+                                NativeExpr::Vector { op, .. } if op == global)
+                ),
+                "{query}: the frontend keeps the statement's ranking: {display}"
+            );
+            // The statement's own tree reads that frame instead of ranking it again, on the side
+            // the query wrote.
+            let root = fused_series_nodes(&analyzed)
+                .first()
+                .copied()
+                .unwrap_or_else(|| panic!("{query}: {display}"));
+            let NativeExpr::Binary { left, right, .. } = &root.tree().root().expr else {
+                panic!("{query}: the statement's operands are one match: {display}");
+            };
+            let ranked = if on_left { left } else { right };
+            assert!(
+                !root
+                    .tree()
+                    .root()
+                    .any(&|node| matches!(&node.expr, NativeExpr::Vector { .. })),
+                "{query}: the ranking runs in its own stage: {display}"
+            );
+            let NativeExpr::Input(bound) = &ranked.expr else {
+                panic!("{query}: the match reads the ranked frame: {display}");
+            };
+            let producing = root
+                .children()
+                .get(bound.source_index)
+                .unwrap_or_else(|| panic!("{query}: the ranked frame is a root child: {display}"));
+            let consumed = fused_series_nodes(producing).into_iter().next();
+            assert!(
+                consumed.is_some_and(|fused| std::ptr::eq(fused, stage)),
+                "{query}: the ranking stage is the operand the query ranked: {display}"
+            );
+        }
+        // Rewriting an existing label requires a merge only on the rewritten operand.
+        let ranked = "topk(5, rate(some_metric[5m]))";
+        let rewritten =
+            r#"sum by(tag_0)(label_replace(other_metric, "tag_0", "x", "tag_0", "(.*)"))"#;
+        for query in [
+            format!("{ranked} / on(tag_0) group_left() {rewritten}"),
+            format!("{rewritten} / on(tag_0) group_right() {ranked}"),
+        ] {
+            let plan = plan_remote_native_promql(&engine, &query_ctx, &query).await;
+            let analyzed = analyzed_plan(plan);
+            assert!(
+                fused_series_nodes(&analyzed).iter().any(|stage| stage
+                    .tree()
+                    .root()
+                    .any(&|node| matches!(node.expr, NativeExpr::Merge { .. }))),
+                "{query}: missing canonical merge: {}",
+                analyzed.display_indent()
+            );
+            let (candidate, stage) = regional_candidate(&analyzed).unwrap_or_else(|| {
+                panic!(
+                    "{query}: missing regional ranking: {}",
+                    analyzed.display_indent()
+                )
+            });
+            assert!(
+                promql::native::plan::paired_candidate_ranking(
+                    candidate.tree().root(),
+                    stage.tree().root()
+                ),
+                "{query}: missing matching global ranking"
+            );
+        }
+        for query in [
+            "topk(5, rate(ts_routed_metric[5m])) / \
+             on(tag_0) group_left() sum by(tag_0)(rate(other_metric[5m]))",
+            r#"topk(5, label_join(some_metric, "l", "-", "tag_0")) / on(tag_0) group_left() sum by(tag_0)(rate(other_metric[5m]))"#,
+        ] {
+            let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
+            let analyzed = analyzed_plan(plan);
+            assert!(
+                regional_candidate(&analyzed).is_none(),
+                "{query}: no ranking runs below a merge scan: {}",
+                analyzed.display_indent()
+            );
+        }
+    }
+
+    /// `plan` with the distributed analyzer applied, which is where a candidate becomes a region's
+    /// work: only the pairing proof moves one below its merge scan.
+    fn analyzed_plan(plan: LogicalPlan) -> LogicalPlan {
+        datafusion_optimizer::analyzer::AnalyzerRule::analyze(
+            &crate::dist_plan::DistPlannerAnalyzer::default(),
+            plan,
+            &datafusion_common::config::ConfigOptions::default(),
+        )
+        .expect("the distributed analyzer accepts the plan")
+    }
+
+    /// The candidate a plan runs in a region, and the ranking stage that consumes its frame: the
+    /// stage's only child is the merge scan the candidate is the input of.
+    fn regional_candidate(
+        plan: &LogicalPlan,
+    ) -> Option<(
+        &promql::extension_plan::FusedSeries,
+        &promql::extension_plan::FusedSeries,
+    )> {
+        use promql::native::plan::{BoundVectorOp, NativeExpr};
+
+        let stage = fused_series_nodes(plan).into_iter().find(|fused| {
+            matches!(&fused.tree().root().expr,
+                NativeExpr::Vector { op: BoundVectorOp::TopK { .. }, input }
+                    if matches!(input.expr, NativeExpr::Input(_)))
+                && matches!(fused.children(), [LogicalPlan::Extension(extension)]
+                    if extension.node.as_any().is::<crate::dist_plan::MergeScanLogicalPlan>())
+        })?;
+        let [LogicalPlan::Extension(merge)] = stage.children() else {
+            return None;
+        };
+        let merge = merge
+            .node
+            .as_any()
+            .downcast_ref::<crate::dist_plan::MergeScanLogicalPlan>()?;
+        let candidate = fused_series_nodes(merge.input())
+            .into_iter()
+            .find(|fused| {
+                matches!(&fused.tree().root().expr,
+                    NativeExpr::Vector { input, .. } if !matches!(input.expr, NativeExpr::Input(_)))
+            })?;
+        Some((candidate, stage))
+    }
+
+    /// A selector that matches no metric table answers nothing, and the rest of the statement still
+    /// places: the proven side evaluates its window where its samples are read, and the empty side
+    /// folds in the frontend over the typed empty input.
+    ///
+    /// A typed empty input reads no rows, so it has no source to run a `Partial` above. A state
+    /// boundary taken for it cannot be built, which used to drop every cut of the statement with
+    /// it and leave the window above the regions.
+    #[tokio::test]
+    async fn test_native_match_with_a_typed_empty_side_keeps_the_window_on_the_regions() {
+        use promql::native::plan::NativeExpr;
+
+        let (engine, _, _) = create_routed_promql_test_engine(crate::options::QueryOptions {
+            experimental_native_promql: true,
+            ..Default::default()
+        })
+        .await;
+        let query_ctx = native_promql_query_ctx();
+        let query = "rate(some_metric[5m]) * on(tag_0) group_left() max by(tag_0)(missing_metric)";
+        let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
+        let display = plan.display_indent().to_string();
+        assert!(!display.contains("RawSeriesSource"), "{query}: {display}");
+        let window = fused_series_nodes(&plan).into_iter().find(|fused| {
+            matches!(
+                &fused.tree().root().expr,
+                NativeExpr::Window { input, op }
+                    if matches!(input.expr, NativeExpr::Input(_))
+                        && std::mem::discriminant(&op.function)
+                            == std::mem::discriminant(&promql::range_eval::RangeFunction::Rate)
+            )
+        });
+        let window =
+            window.unwrap_or_else(|| panic!("{query}: the region evaluates the window: {display}"));
+        assert!(
+            matches!(window.children(), [LogicalPlan::TableScan(_)]),
+            "{query}: the window reads the bare scan: {display}"
+        );
+        assert!(
+            logical_plan_nodes(&plan)
+                .into_iter()
+                .any(|node| matches!(node, LogicalPlan::EmptyRelation(_))),
+            "{query}: the empty side reads the empty relation: {display}"
+        );
+        assert!(
+            fused_series_nodes(&plan)
+                .into_iter()
+                .all(|fused| !fused.reads_aggregate_state()),
+            "{query}: no side exports aggregate state: {display}"
+        );
     }
 
     fn fused_node(plan: &LogicalPlan) -> Option<&promql::extension_plan::FusedSeries> {
@@ -3034,6 +3383,7 @@ mod tests {
     #[tokio::test]
     async fn test_native_subtree_aggregates_push_each_side() {
         use promql::native::plan::{AggregateStage, NativeExpr};
+        use promql::vector_match::BinaryOp;
 
         let (engine, _backend, _routes) =
             create_routed_promql_test_engine(crate::options::QueryOptions {
@@ -3046,10 +3396,18 @@ mod tests {
                 .set_extension(NATIVE_PROMQL_EXTENSION_KEY.to_string(), "true".to_string())
                 .build(),
         );
-        for query in [
-            "sum by (tag_0) (rate(some_metric[5m])) / sum by (tag_0) (rate(other_metric[5m]))",
-            "sum by (tag_0) (rate(some_metric[5m])) / \
-             sum by (tag_0) (rate(other_metric[5m])) * 100",
+        // `expect_scale` comes from the statement, not from the plan: a plan that drops the
+        // multiplication, or adds one, fails instead of deciding what the test checks.
+        for (query, expect_scale) in [
+            (
+                "sum by (tag_0) (rate(some_metric[5m])) / sum by (tag_0) (rate(other_metric[5m]))",
+                false,
+            ),
+            (
+                "sum by (tag_0) (rate(some_metric[5m])) / \
+                 sum by (tag_0) (rate(other_metric[5m])) * 100",
+                true,
+            ),
         ] {
             let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
             let display = plan.display_indent().to_string();
@@ -3057,29 +3415,48 @@ mod tests {
                 .first()
                 .copied()
                 .unwrap_or_else(|| panic!("{query}: {display}"));
-            let root = if let NativeExpr::Binary { left, right, .. } = &root.tree().root().expr {
-                if matches!(left.expr, NativeExpr::Scalar(_))
-                    || matches!(right.expr, NativeExpr::Scalar(_))
-                {
-                    let [frame] = root.children() else {
-                        panic!("{query}: the broadcast reads one frame: {display}");
-                    };
-                    fused_node(frame).unwrap_or_else(|| {
-                        panic!("{query}: the frame is one fused node: {display}")
-                    })
-                } else {
-                    root
-                }
+            let NativeExpr::Binary {
+                left,
+                right,
+                matching,
+            } = &root.tree().root().expr
+            else {
+                panic!("{query}: the root matches the two frames: {display}");
+            };
+            // A scalar beside the match broadcasts in the frame that already matches the two
+            // sides: it scales the matched value in place and reads no frame of its own.
+            let (left, right, matching) = if expect_scale {
+                assert_eq!(
+                    BinaryOp::Mul,
+                    matching.op,
+                    "{query}: the statement multiplies the match: {display}"
+                );
+                assert!(
+                    matches!(&right.expr, NativeExpr::Scalar(scalar) if scalar.value == 100.0),
+                    "{query}: `* 100` scales the matched value with the scalar on the right: \
+                     {display}"
+                );
+                let NativeExpr::Binary {
+                    left,
+                    right,
+                    matching,
+                } = &left.expr
+                else {
+                    panic!("{query}: the scaled value is the match of the two sides: {display}");
+                };
+                (left, right, matching)
             } else {
-                panic!("{query}: the root matches the two frames: {display}");
+                (left, right, matching)
             };
-            let NativeExpr::Binary { left, right, .. } = &root.tree().root().expr else {
-                panic!("{query}: the root matches the two frames: {display}");
-            };
+            assert_eq!(
+                BinaryOp::Div,
+                matching.op,
+                "{query}: the match divides the two sides: {display}"
+            );
             assert!(
                 matches!(left.expr, NativeExpr::Input(_))
                     && matches!(right.expr, NativeExpr::Input(_)),
-                "{query}: {display}"
+                "{query}: the match reads the two side frames: {display}"
             );
             let [left_plan, right_plan] = root.children() else {
                 panic!("{query}: the root reads the two frames: {display}");
@@ -3128,9 +3505,14 @@ mod tests {
     /// A side whose routes may split a series keeps its raw source merging the fragments above
     /// the regions, while the other side folds on the regions: each subtree decides its own
     /// placement, and neither answer changes.
+    ///
+    /// A fold above the match reads both answers, so one operand's unproven routes decide that
+    /// operand's placement alone: the count stays above the match instead of refusing the whole
+    /// tree.
     #[tokio::test]
     async fn test_native_subtree_aggregates_fall_back_per_side() {
-        use promql::native::plan::AggregateStage;
+        use promql::native::plan::{AggregateKind, AggregateStage, NativeExpr};
+        use promql::vector_match::BinaryOp;
 
         let (engine, _backend, _routes) =
             create_routed_promql_test_engine(crate::options::QueryOptions {
@@ -3187,6 +3569,81 @@ mod tests {
                     "{query}: {side} keeps the fragment-merge of its own routes: {display}"
                 );
             }
+        }
+
+        let query = "count(sum by (tag_0) (rate(some_metric[5m])) / \
+                     sum by (tag_0) (rate(ts_routed_metric[5m])))";
+        let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
+        let display = plan.display_indent().to_string();
+        // The count folds the matched value, so the statement keeps the whole tree: the match may
+        // publish a frame of its own below the count, which this walk follows instead of pinning
+        // how many frames the statement's width adds.
+        let folds_count = |fused: &promql::extension_plan::FusedSeries| {
+            fused.tree().root().any(&|node| {
+                matches!(&node.expr, NativeExpr::Aggregate { op, .. }
+                    if op.kind == AggregateKind::Count && op.stage == AggregateStage::Complete)
+            })
+        };
+        let divides = |fused: &promql::extension_plan::FusedSeries| {
+            fused.tree().root().any(&|node| {
+                matches!(&node.expr, NativeExpr::Binary { left, right, matching }
+                    if matching.op == BinaryOp::Div
+                        && matches!(left.expr, NativeExpr::Input(_))
+                        && matches!(right.expr, NativeExpr::Input(_)))
+            })
+        };
+        let root = fused_series_nodes(&plan)
+            .first()
+            .copied()
+            .unwrap_or_else(|| panic!("{query}: {display}"));
+        assert!(
+            folds_count(root),
+            "{query}: the count folds the two sides' answers: {display}"
+        );
+        let mut matched = root;
+        while !divides(matched) {
+            let [child] = matched.children() else {
+                panic!("{query}: the count reads the match of the two sides: {display}");
+            };
+            matched = fused_node(child)
+                .unwrap_or_else(|| panic!("{query}: the match publishes a frame: {display}"));
+        }
+        let [left_plan, right_plan] = matched.children() else {
+            panic!("{query}: the match reads the two frames: {display}");
+        };
+        for (side, child, reads_a_scan) in [("left", left_plan, true), ("right", right_plan, false)]
+        {
+            let (final_node, partial) = side_state_split(child, query, side, &display);
+            assert!(
+                final_node.reads_aggregate_state()
+                    && fused_stage(final_node, AggregateStage::Final),
+                "{query}: {side} answers the `Final` stage: {display}"
+            );
+            assert!(
+                fused_stage(partial, AggregateStage::Partial),
+                "{query}: {side} answers the `Partial` stage: {display}"
+            );
+            let [input] = partial.children() else {
+                panic!("{query}: {side} `Partial` reads one input: {display}");
+            };
+            assert_eq!(
+                reads_a_scan,
+                matches!(input, LogicalPlan::TableScan(_)),
+                "{query}: {side} folds where its series are read: {display}"
+            );
+            if !reads_a_scan {
+                assert!(
+                    matches!(input, LogicalPlan::Extension(extension)
+                        if extension.node.as_any().is::<promql::extension_plan::RawSeriesSource>()),
+                    "{query}: {side} folds the raw source of its own routes: {display}"
+                );
+            }
+            assert!(
+                fused_series_nodes(child)
+                    .into_iter()
+                    .all(|fused| !folds_count(fused)),
+                "{query}: the count stays above the match, not in {side}: {display}"
+            );
         }
     }
 
@@ -3382,7 +3839,8 @@ mod tests {
     /// label-set merge, which no split crosses, so that side keeps the segment it plans itself.
     #[tokio::test]
     async fn test_native_subtree_aggregates_keep_unpushed_sides_above_regions() {
-        use promql::native::plan::AggregateStage;
+        use promql::native::plan::{AggregateStage, NativeExpr};
+        use promql::vector_match::BinaryOp;
 
         let (engine, _backend, _routes) =
             create_routed_promql_test_engine(crate::options::QueryOptions {
@@ -3437,9 +3895,41 @@ mod tests {
             .first()
             .copied()
             .unwrap_or_else(|| panic!("{query}: {display}"));
-        let [left_plan, right_plan] = root.children() else {
-            panic!("{query}: the root reads the two frames: {display}");
+        // A frame's children follow `source_index`, not the order the operator reads its sides.
+        let NativeExpr::Binary {
+            left,
+            right,
+            matching,
+        } = &root.tree().root().expr
+        else {
+            panic!("{query}: the root divides the two frames: {display}");
         };
+        assert_eq!(
+            BinaryOp::Div,
+            matching.op,
+            "{query}: the root divides the two frames: {display}"
+        );
+        let (left_input, right_input) = match (&left.expr, &right.expr) {
+            (NativeExpr::Input(left), NativeExpr::Input(right)) => (left, right),
+            _ => panic!("{query}: the division reads both side frames: {display}"),
+        };
+        assert_ne!(
+            left_input.source_index, right_input.source_index,
+            "{query}: the division reads two frames: {display}"
+        );
+        assert_eq!(
+            2,
+            root.children().len(),
+            "{query}: the root reads the two frames: {display}"
+        );
+        let left_plan = root
+            .children()
+            .get(left_input.source_index)
+            .unwrap_or_else(|| panic!("{query}: the empty side reads a root child: {display}"));
+        let right_plan = root
+            .children()
+            .get(right_input.source_index)
+            .unwrap_or_else(|| panic!("{query}: the proven side reads a root child: {display}"));
         let left = fused_node(left_plan).unwrap_or_else(|| panic!("{query}: {display}"));
         assert!(
             !left.reads_aggregate_state() && fused_stage(left, AggregateStage::Complete),
@@ -3456,6 +3946,12 @@ mod tests {
                     .to_string()
                     .contains("Merge: canonical label-set merge"),
             "{query}: the empty side keeps its canonical merge above the regions: {display}"
+        );
+        assert!(
+            logical_plan_nodes(left_plan)
+                .into_iter()
+                .any(|node| matches!(node, LogicalPlan::EmptyRelation(_))),
+            "{query}: the empty side reads the empty relation: {display}"
         );
         let (final_node, partial) = side_state_split(right_plan, query, "right", &display);
         assert!(

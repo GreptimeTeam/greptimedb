@@ -2307,7 +2307,7 @@ mod tests {
         // the window is NOT compacted under the inactive rules.
         let env = SchedulerEnv::new().await;
         let metadata = metadata_for_test();
-        let manifest_ctx = env.mock_manifest_context(metadata.clone()).await;
+        let region_ctx = env.mock_region_context(metadata.clone()).await;
         let mut ssts = SstVersion::new(metadata.clone());
         ssts.add_files(
             Arc::new(crate::sst::file_purger::NoopFilePurger),
@@ -2330,7 +2330,7 @@ mod tests {
                 engine_config: Arc::new(MitoConfig::default()),
                 region_metadata: metadata.clone(),
                 access_layer: env.access_layer,
-                manifest_ctx,
+                region_ctx,
                 plugins: Plugins::new(),
             },
             cache_manager: Arc::new(CacheManager::default()),

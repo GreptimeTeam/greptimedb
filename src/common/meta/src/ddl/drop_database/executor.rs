@@ -17,7 +17,6 @@ use std::any::Any;
 use common_procedure::Status;
 use common_telemetry::info;
 use serde::{Deserialize, Serialize};
-use snafu::OptionExt;
 use table::metadata::TableId;
 use table::table_name::TableName;
 
@@ -26,7 +25,7 @@ use crate::ddl::DdlContext;
 use crate::ddl::drop_database::cursor::DropDatabaseCursor;
 use crate::ddl::drop_database::{DropDatabaseContext, DropTableTarget, State};
 use crate::ddl::drop_table::executor::DropTableExecutor;
-use crate::ddl::utils::get_region_wal_options;
+use crate::ddl::utils::get_region_wal_options_for_drop;
 use crate::error::{self, Result};
 use crate::instruction::CacheIdent;
 use crate::key::table_route::TableRouteValue;
@@ -72,18 +71,12 @@ impl DropDatabaseExecutor {
             return Ok(());
         }
         let dropping_regions = operating_leader_region_roles(&self.physical_region_routes);
-        let mut dropping_region_guards = Vec::with_capacity(dropping_regions.len());
-        for (region_id, datanode_id, role) in dropping_regions {
-            let guard = ddl_ctx
-                .memory_region_keeper
-                .register_with_role(datanode_id, region_id, role)
-                .context(error::RegionOperatingRaceSnafu {
-                    region_id,
-                    peer_id: datanode_id,
-                })?;
-            dropping_region_guards.push(guard);
-        }
-        self.dropping_regions = dropping_region_guards;
+        self.dropping_regions = ddl_ctx
+            .memory_region_keeper
+            .register_regions(dropping_regions)
+            .map_err(|(peer_id, region_id)| {
+                error::RegionOperatingRaceSnafu { peer_id, region_id }.build()
+            })?;
         Ok(())
     }
 }
@@ -125,13 +118,30 @@ impl State for DropDatabaseExecutor {
         );
 
         // Deletes topic-region mapping if dropping physical table
-        let region_wal_options = get_region_wal_options(
+        let region_wal_options = get_region_wal_options_for_drop(
             &ddl_ctx.table_metadata_manager,
             &table_route_value,
             self.physical_table_id,
         )
         .await?;
 
+        let table_metadata_manager = &ddl_ctx.table_metadata_manager;
+        // A retry may not find the table info any more. It must keep the record of the first attempt.
+        if self.target == DropTableTarget::Physical
+            && let Some(table_info) = table_metadata_manager
+                .table_info_manager()
+                .get(self.table_id)
+                .await?
+        {
+            table_metadata_manager
+                .dropped_table_manager()
+                .record(
+                    &table_info.table_info,
+                    &self.physical_region_routes,
+                    &region_wal_options,
+                )
+                .await?;
+        }
         executor
             .on_destroy_metadata(ddl_ctx, &table_route_value, &region_wal_options)
             .await?;
@@ -284,6 +294,9 @@ mod tests {
             let cursor = state.as_any().downcast_ref::<DropDatabaseCursor>().unwrap();
             assert_eq!(cursor.target, DropTableTarget::Physical);
         }
+        let dropped_table_manager = ddl_context.table_metadata_manager.dropped_table_manager();
+        let record = dropped_table_manager.get(physical_table_id).await.unwrap();
+        assert!(record.is_some());
         // Execute again
         let mut ctx = DropDatabaseContext {
             catalog: DEFAULT_CATALOG_NAME.to_string(),
@@ -303,6 +316,44 @@ mod tests {
         assert!(!status.need_persist());
         let cursor = state.as_any().downcast_ref::<DropDatabaseCursor>().unwrap();
         assert_eq!(cursor.target, DropTableTarget::Physical);
+        let kept = dropped_table_manager.get(physical_table_id).await.unwrap();
+        assert_eq!(kept, record);
+    }
+
+    #[tokio::test]
+    async fn test_next_keeps_metadata_if_table_is_not_recorded() {
+        let ddl_context = new_ddl_context(Arc::new(MockDatanodeManager::new(NaiveDatanodeHandler)));
+        let table_id = create_physical_table(&ddl_context, "phy").await;
+        let region_without_leader = RegionRoute {
+            region: Region::new_test(RegionId::new(table_id, 0)),
+            ..Default::default()
+        };
+        let mut state = DropDatabaseExecutor::new(
+            table_id,
+            table_id,
+            TableName::new(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, "phy"),
+            vec![region_without_leader],
+            DropTableTarget::Physical,
+        );
+        let mut ctx = DropDatabaseContext {
+            catalog: DEFAULT_CATALOG_NAME.to_string(),
+            schema: DEFAULT_SCHEMA_NAME.to_string(),
+            drop_if_exists: false,
+            tables: None,
+            retrying: false,
+        };
+        let err = state.next(&ddl_context, &mut ctx).await.unwrap_err();
+
+        assert!(matches!(err, Error::NoLeader { .. }), "{err:?}");
+        let table_metadata_manager = &ddl_context.table_metadata_manager;
+        let record = table_metadata_manager
+            .dropped_table_manager()
+            .get(table_id)
+            .await
+            .unwrap();
+        assert!(record.is_none());
+        let table_info_manager = table_metadata_manager.table_info_manager();
+        assert!(table_info_manager.get(table_id).await.unwrap().is_some());
     }
 
     #[tokio::test]
@@ -357,6 +408,9 @@ mod tests {
         assert!(!status.need_persist());
         let cursor = state.as_any().downcast_ref::<DropDatabaseCursor>().unwrap();
         assert_eq!(cursor.target, DropTableTarget::Logical);
+        // The regions belong to the physical table.
+        let dropped_table_manager = ddl_context.table_metadata_manager.dropped_table_manager();
+        assert!(dropped_table_manager.table_ids().await.unwrap().is_empty());
         // Checks table info
         ddl_context
             .table_metadata_manager
@@ -492,6 +546,7 @@ mod tests {
                 leader_state: Some(LeaderState::Downgrading),
                 leader_down_since: None,
                 write_route_policy: None,
+                ..Default::default()
             }],
             DropTableTarget::Physical,
         );

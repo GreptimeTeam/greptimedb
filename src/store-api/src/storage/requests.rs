@@ -12,13 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::{Display, Formatter};
+use std::sync::Arc;
 
 use common_recordbatch::OrderOption;
 use datafusion_expr::expr::Expr;
 use datatypes::arrow::datatypes::DataType as ArrowDataType;
+use datatypes::prelude::ConcreteDataType;
 use datatypes::types::json_type::JsonNativeType;
+use datatypes::types::{StructField, StructType};
 use itertools::Itertools;
 use strum::Display;
 
@@ -190,6 +193,40 @@ pub enum ReplicaRequirement {
     Leader,
 }
 
+/// Query-time projection of one JSON2 object and optional root predicates.
+#[derive(Default, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct JsonKeyProjection {
+    /// Literal object field names relative to the JSON2 column. Empty selects the root.
+    pub path: Vec<String>,
+    /// Top-level STRING fields needed independently of the selected object.
+    pub strings: BTreeSet<String>,
+}
+
+impl JsonKeyProjection {
+    /// Scan result shared by the region planner and Mito.
+    pub fn output_type(&self) -> ConcreteDataType {
+        let string = ConcreteDataType::utf8_view_datatype();
+        let mut fields = vec![StructField::new(
+            "keys",
+            ConcreteDataType::list_datatype(Arc::new(string.clone())),
+            true,
+        )];
+        if !self.strings.is_empty() {
+            let paths = self
+                .strings
+                .iter()
+                .map(|name| StructField::new(name, string.clone(), true))
+                .collect();
+            fields.push(StructField::new(
+                "paths",
+                ConcreteDataType::struct_datatype(StructType::new(Arc::new(paths))),
+                true,
+            ));
+        }
+        ConcreteDataType::struct_datatype(StructType::new(Arc::new(fields)))
+    }
+}
+
 #[derive(Default, Clone, Debug, PartialEq)]
 pub struct ScanRequest {
     /// Constrains replica selection at the scan snapshot. Internal reads default to [`ReplicaRequirement::Any`].
@@ -251,6 +288,10 @@ pub struct ScanRequest {
     pub distribution: Option<TimeSeriesDistribution>,
     /// Optional hint from query-driven JSON type concretization.
     pub json_type_hint: HashMap<String, JsonNativeType>,
+    /// Project JSON2 roots to a struct containing `keys` and, when requested,
+    /// `paths` with the named top-level strings. An empty set requests only keys.
+    /// A root cannot also have a `json_type_hint`.
+    pub json_key_projections: HashMap<String, JsonKeyProjection>,
     /// Preferred Arrow layouts by root column. Engines may decline hints and
     /// must preserve the logical values and nullability of every column.
     pub physical_type_hints: HashMap<String, ArrowDataType>,
@@ -401,6 +442,14 @@ impl Display for ScanRequest {
                     .iter()
                     .map(|(column, json_type)| format!("({column}: {json_type})"))
                     .join(", ")
+            )?;
+        }
+        if !self.json_key_projections.is_empty() {
+            write!(
+                f,
+                "{}json_key_projections: {:?}",
+                delimiter.as_str(),
+                self.json_key_projections.iter().collect::<BTreeMap<_, _>>()
             )?;
         }
         if !self.physical_type_hints.is_empty() {

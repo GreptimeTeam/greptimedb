@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub(crate) mod metric_column_ids;
 pub(crate) mod raw_table_info;
 pub(crate) mod region_metadata_lister;
 pub(crate) mod table_id;
@@ -228,6 +229,30 @@ pub async fn get_region_wal_options(
             HashMap::new()
         };
     Ok(region_wal_options)
+}
+
+/// Gets the WAL options of a table that is about to be dropped. They are in the tombstones if the
+/// rollback of an earlier drop failed before it restored any datanode entry. An entry has the options
+/// of every region, so any entry that is left is enough.
+pub(crate) async fn get_region_wal_options_for_drop(
+    table_metadata_manager: &TableMetadataManager,
+    table_route_value: &TableRouteValue,
+    physical_table_id: TableId,
+) -> Result<RegionWalOptions> {
+    let TableRouteValue::Physical(table_route) = table_route_value else {
+        return Ok(RegionWalOptions::new());
+    };
+    let datanode_table_values = table_metadata_manager
+        .datanode_table_manager()
+        .regions(physical_table_id, table_route)
+        .await?;
+    if datanode_table_values.is_empty() {
+        table_metadata_manager
+            .dropped_region_wal_options(physical_table_id, table_route_value)
+            .await
+    } else {
+        extract_region_wal_options(&datanode_table_values)
+    }
 }
 
 /// Extracts region wal options from [DatanodeTableValue]s.

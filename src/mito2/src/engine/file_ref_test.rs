@@ -103,7 +103,7 @@ async fn get_snapshot_preserves_related_region_old_index_readers() {
         target.file_purger.clone(),
     );
     target
-        .manifest_ctx
+        .region_ctx
         .update_committed(
             LeaderState::NORMAL,
             RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
@@ -208,7 +208,7 @@ async fn get_snapshot_preserves_old_index_readers_until_release(
         [current_meta.clone()].into_iter(),
     );
     region
-        .manifest_ctx
+        .region_ctx
         .update_committed(
             LeaderState::NORMAL,
             RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {

@@ -269,6 +269,25 @@ impl TimePartitions {
         }
     }
 
+    /// Rebuild the sparse write codec but share the buffered parts with old snapshots.
+    pub(crate) fn with_added_tags(&self, metadata: &RegionMetadataRef) -> Self {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for part in &inner.parts {
+            part.memtable.update_narthex_tags(metadata);
+        }
+        Self {
+            inner: Mutex::new(inner.clone()),
+            metadata: metadata.clone(),
+            primary_key_codec: build_primary_key_codec(metadata),
+            part_duration: self.part_duration,
+            builder: self.builder.clone(),
+            bulk_schema: self.bulk_schema.clone(),
+        }
+    }
+
     /// Write key values to memtables.
     ///
     /// It creates new partitions if necessary.
@@ -641,9 +660,8 @@ impl TimePartitions {
         min: Timestamp,
         max: Timestamp,
     ) -> Result<(Vec<&'a TimePartition>, Vec<Timestamp>)> {
-        // No partition holds the largest timestamp, so its row would be filtered out.
         ensure!(
-            max.value() < i64::MAX,
+            fits_time_partition(max.value()),
             InvalidRequestSnafu {
                 region_id: self.metadata.region_id,
                 reason: format!("Timestamp out of range: {max:?}"),
@@ -822,12 +840,19 @@ impl TimePartitions {
     }
 }
 
+/// Returns whether a time partition can hold the time index `value`. Partitions are cut at both
+/// ends of the time index and their end is exclusive, so none holds the largest value. Writes check
+/// this before the WAL append, so the replay of an accepted write never fails on it.
+pub(crate) fn fits_time_partition(value: i64) -> bool {
+    value < i64::MAX
+}
+
 /// Computes the start timestamp of the partition for `ts`.
 fn partition_start_timestamp(ts: Timestamp, bucket: Duration) -> Option<Timestamp> {
     PartTimeRange::containing(ts, bucket).map(|range| range.min_timestamp)
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct PartitionsInner {
     /// All partitions.
     parts: PartitionVec,

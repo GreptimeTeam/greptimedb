@@ -41,7 +41,7 @@ use crate::metrics::compaction_progress::{
     remove_region_sst_layout_metrics, set_region_compaction_progress, set_region_sst_layout,
 };
 use crate::region::options::RegionOptions;
-use crate::region::{ManifestContext, RegionState};
+use crate::region::{RegionState, RegionStateControl};
 use crate::sst::file::{FileMeta, FileMetaRef, RegionFileId};
 use crate::sst::file_purger::FilePurgerRef;
 use crate::sst::version::{LevelMeta, SstVersion, SstVersionRef};
@@ -172,10 +172,10 @@ impl VersionControl {
     /// Samples the role while the version is pinned by the read lock.
     pub(crate) fn current_with_state(
         &self,
-        manifest: &ManifestContext,
+        state_control: &RegionStateControl,
     ) -> (VersionControlData, RegionState) {
         let data = self.data.read().unwrap();
-        let state = manifest.current_state();
+        let state = state_control.current_state();
         (data.clone(), state)
     }
 
@@ -307,19 +307,27 @@ impl VersionControl {
 
     /// Alter schema of the region.
     ///
-    /// It replaces existing mutable memtable with a memtable that uses the
-    /// new schema. Memtables of the version must be empty.
+    /// Only Narthex tag additions can reach here with buffered rows.
     pub(crate) fn alter_schema(&self, metadata: RegionMetadataRef) {
         let version = self.current().version;
-        let memtable_builder = version.memtables.mutable.memtable_builder().clone();
-        let new_mutable =
-            Self::new_mutable_from_version(&version, metadata.clone(), memtable_builder);
-        debug_assert!(version.memtables.mutable.is_empty());
-        debug_assert!(version.memtables.immutables().is_empty());
+        let memtables = if version.memtables.is_empty() {
+            let builder = version.memtables.mutable.memtable_builder().clone();
+            MemtableVersion::new(Self::new_mutable_from_version(
+                &version,
+                metadata.clone(),
+                builder,
+            ))
+        } else {
+            debug_assert_eq!(
+                version.options.sst_format,
+                Some(crate::sst::FormatType::Narthex)
+            );
+            version.memtables.with_added_tags(&metadata)
+        };
         let new_version = Arc::new(
             VersionBuilder::from_version(version)
                 .metadata(metadata)
-                .memtables(MemtableVersion::new(new_mutable))
+                .memtables(memtables)
                 .build(),
         );
 

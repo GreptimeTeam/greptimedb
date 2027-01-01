@@ -10,5 +10,6 @@ from_versions = ["v1.2.1", "v1.3.3"]
 
 # Recent releases that must be able to reopen tables written by the PR build.
 # v1.2.0 is the oldest reader that splits inverted-index segments at row group
-# boundaries, which SSTs written since #10528 rely on.
-downgrade_to_versions = ["v1.2.0", "v1.2.1"]
+# boundaries, which SSTs written since #10528 rely on. v1.3.3 is the newest
+# release that reads version 2 fulltext bloom blobs.
+downgrade_to_versions = ["v1.2.0", "v1.2.1", "v1.3.3"]

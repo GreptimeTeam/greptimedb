@@ -45,8 +45,8 @@ use store_api::metadata::RegionMetadataRef;
 use store_api::metric_engine_consts::is_metric_engine;
 use store_api::region_engine::RegionEngineRef;
 use store_api::storage::{
-    MetadataAggrHint, MetadataTagScan, RegionId, ReplicaRequirement, ScanRequest,
-    TimeSeriesDistribution, TimeSeriesRowSelector, TimeTopK,
+    JsonKeyProjection, MetadataAggrHint, MetadataTagScan, RegionId, ReplicaRequirement,
+    ScanRequest, TimeSeriesDistribution, TimeSeriesRowSelector, TimeTopK,
 };
 use table::TableRef;
 use table::metadata::{TableId, TableInfoRef};
@@ -411,6 +411,23 @@ impl DummyTableProvider {
             scan_request: Arc::new(Mutex::new(self.lock_request()?.clone())),
             ..self.clone()
         })
+    }
+
+    pub(crate) fn for_json_keys(
+        &self,
+        name: String,
+        projection: JsonKeyProjection,
+    ) -> DfResult<Option<Self>> {
+        if self.engine.name() != MITO_ENGINE {
+            return Ok(None);
+        }
+        let provider = self.clone_for_scan()?;
+        {
+            let mut request = provider.lock_request()?;
+            request.json_type_hint.remove(&name);
+            request.json_key_projections.insert(name, projection);
+        }
+        Ok(Some(provider))
     }
 
     pub fn with_sequence(&self, sequence: u64) {

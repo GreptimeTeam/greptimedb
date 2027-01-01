@@ -48,7 +48,7 @@ use crate::error::{
     ColumnTypeMismatchSnafu, ConflictRegionOptionSnafu, CreateMitoRegionSnafu,
     InternalColumnOccupiedSnafu, InvalidMetadataSnafu, MissingRegionOptionSnafu,
     MultipleFieldColumnSnafu, NoFieldColumnSnafu, ParseRegionIdSnafu, PhysicalRegionNotFoundSnafu,
-    Result, SerializeColumnMetadataSnafu, UnexpectedRequestSnafu,
+    Result, UnexpectedRequestSnafu,
 };
 use crate::utils::{
     self, append_manifest_info, encode_manifest_info_to_extensions, to_data_region_id,
@@ -280,7 +280,17 @@ impl MetricEngineInner {
             let mut skipped = Vec::with_capacity(requests.len());
             let mut kept_requests = Vec::with_capacity(requests.len());
 
-            for (region_id, request) in requests {
+            for (region_id, mut request) in requests {
+                // Legacy CREATE carries logical ordinals. Normalize these to the
+                // same unassigned ID used by legacy logical ALTER.
+                if !request
+                    .options
+                    .contains_key(store_api::metric_engine_consts::METRIC_ASSIGNED_COLUMN_IDS_KEY)
+                {
+                    for column in &mut request.column_metadatas {
+                        column.column_id = 0;
+                    }
+                }
                 if state.is_logical_region_exist(region_id) {
                     skipped.push(region_id);
                 } else {
@@ -345,13 +355,24 @@ impl MetricEngineInner {
             }
             logical_region_columns.push((*region_id, column_metadata));
         }
+        // Intern the definitions this call writes before writing them: the metadata region will
+        // hold exactly these columns for the new logical regions, see the state update below.
+        let mut created_logical_columns = Vec::with_capacity(logical_region_columns.len());
+        for (region_id, columns) in &logical_region_columns {
+            let columns = self.intern_logical_columns_to_write(
+                physical_region_id,
+                columns.values().map(|column| (*column).clone()),
+            )?;
+            created_logical_columns.push((*region_id, columns));
+        }
 
         self.cache_new_physical_columns(&physical_metadata, new_column_indices.keys().copied())?;
 
+        let encoded_physical_columns =
+            self.encode_physical_columns(physical_region_id, &physical_metadata)?;
         extension_return_value.insert(
             ALTER_PHYSICAL_EXTENSION_KEY.to_string(),
-            ColumnMetadata::encode_list(&physical_metadata.column_metadatas)
-                .context(SerializeColumnMetadataSnafu)?,
+            encoded_physical_columns.as_slice().to_vec(),
         );
 
         // Writes logical regions metadata to metadata region
@@ -359,10 +380,20 @@ impl MetricEngineInner {
             .add_logical_regions(physical_region_id, true, logical_region_columns.into_iter())
             .await?;
 
-        self.state
-            .write()
-            .unwrap()
-            .add_logical_regions(physical_region_id, logical_regions.clone());
+        {
+            let mut state = self.state.write().unwrap();
+            state.add_logical_regions(physical_region_id, logical_regions.clone());
+            // The write just stored these columns for logical regions this engine did not know,
+            // and a retry of a failed attempt writes the same definitions for the same region ids,
+            // so the metadata region holds exactly the columns published here. The logical region
+            // locks are registered only after this update, so no ALTER or DROP can write other
+            // columns for them first, and a load that finds the regions published here serves
+            // these columns. Publishing them keeps the first write after CREATE from loading every
+            // other logical region of the metadata region into its cache.
+            for (logical_region_id, columns) in created_logical_columns {
+                state.set_logical_columns(logical_region_id, columns);
+            }
+        }
         for logical_region_id in logical_regions {
             self.metadata_region
                 .open_logical_region(logical_region_id)
@@ -718,6 +749,7 @@ mod test {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
+    use api::v1::Rows;
     use common_error::ext::{BoxedError, ErrorExt};
     use common_meta::ddl::test_util::assert_column_name_and_id;
     use common_meta::ddl::utils::{parse_column_metadatas, parse_manifest_infos_from_extensions};
@@ -731,7 +763,8 @@ mod test {
     };
     use store_api::metric_engine_consts::{METRIC_ENGINE_NAME, PHYSICAL_TABLE_METADATA_KEY};
     use store_api::region_request::{
-        BatchRegionDdlRequest, RegionCleanUpRequest, RegionCloseRequest, RegionRequirements,
+        BatchRegionDdlRequest, RegionCleanUpRequest, RegionCloseRequest, RegionPutRequest,
+        RegionRequirements,
     };
     use tokio::sync::Notify;
 
@@ -740,7 +773,8 @@ mod test {
     use crate::engine::MetricEngine;
     use crate::error::Error;
     use crate::test_util::{
-        TestEnv, create_logical_region_request, open_default_physical_region_request,
+        TestEnv, alter_logical_region_request, build_rows, create_logical_region_request,
+        open_default_physical_region_request, row_schema_with_tags,
     };
 
     #[test]
@@ -1832,5 +1866,111 @@ mod test {
         concurrent_close.await.unwrap().unwrap();
         assert_physical_region_open(&engine, physical_id, false);
         assert!(engine.inner.physical_region_lifecycle_locks.is_empty());
+    }
+
+    /// A CREATE publishes the columns it resolved and wrote, so the first write after it reads
+    /// them from the engine state instead of loading the whole metadata region into its cache.
+    #[tokio::test]
+    async fn test_create_logical_region_publishes_resolved_columns() {
+        let env = TestEnv::new().await;
+        let engine = env.metric();
+        let inner = engine.inner.clone();
+        let physical_region_id = RegionId::new(1024, 0);
+        let logical_region_id = RegionId::new(1025, 0);
+        env.create_physical_region(physical_region_id, "/test_dir1", vec![])
+            .await;
+
+        let create = || {
+            RegionRequest::Create(create_logical_region_request(
+                &["job"],
+                physical_region_id,
+                "logical1",
+            ))
+        };
+        engine
+            .handle_request(logical_region_id, create())
+            .await
+            .unwrap();
+
+        let published = inner
+            .state
+            .read()
+            .unwrap()
+            .logical_columns()
+            .get(&logical_region_id)
+            .expect("the create must publish the logical columns")
+            .clone();
+        assert!(
+            !inner.metadata_region.is_cached(physical_region_id).await,
+            "the create must not fill the metadata cache"
+        );
+
+        let put = RegionPutRequest {
+            skip_wal: false,
+            rows: Rows {
+                schema: row_schema_with_tags(&["job"]),
+                rows: build_rows(1, 5),
+            },
+            hint: None,
+            partition_expr_version: None,
+        };
+        engine
+            .handle_request(logical_region_id, RegionRequest::Put(put))
+            .await
+            .unwrap();
+        assert!(
+            !inner.metadata_region.is_cached(physical_region_id).await,
+            "the first write after the create must not load the metadata region"
+        );
+
+        // The published columns are the definitions the metadata region holds.
+        let mut stored = inner
+            .metadata_region
+            .logical_columns(physical_region_id, logical_region_id)
+            .await
+            .unwrap();
+        stored.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let published = published
+            .iter()
+            .map(|column| {
+                let column: &ColumnMetadata = column;
+                (column.column_schema.name.clone(), column.clone())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(published, stored);
+
+        // A retried create skips the logical region and leaves the published columns alone.
+        engine
+            .handle_request(logical_region_id, create())
+            .await
+            .unwrap();
+        let columns = inner
+            .load_logical_columns(physical_region_id, logical_region_id)
+            .await
+            .unwrap();
+        assert_eq!(columns.len(), published.len());
+
+        // An ALTER still drops the published columns, so the next read observes the new column.
+        engine
+            .handle_request(
+                logical_region_id,
+                RegionRequest::Alter(alter_logical_region_request(&["tag1"])),
+            )
+            .await
+            .unwrap();
+        assert!(
+            inner
+                .state
+                .read()
+                .unwrap()
+                .logical_columns()
+                .get(&logical_region_id)
+                .is_none()
+        );
+        let columns = inner
+            .load_logical_columns(physical_region_id, logical_region_id)
+            .await
+            .unwrap();
+        assert!(columns.iter().any(|c| c.column_schema.name == "tag1"));
     }
 }

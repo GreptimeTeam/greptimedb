@@ -193,6 +193,12 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("A row matched multiple write partitions"))]
+    OverlappingPartitionRoutes {
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Checkpoint `{}` is not covered", checkpoint))]
     CheckpointNotCovered {
         checkpoint: String,
@@ -212,6 +218,7 @@ impl ErrorExt for Error {
     fn status_code(&self) -> StatusCode {
         match self {
             Error::FindLeader { .. } => StatusCode::TableUnavailable,
+            Error::OverlappingPartitionRoutes { .. } => StatusCode::RegionNotReady,
 
             Error::InvalidExpr { .. }
             | Error::NoExprOperand { .. }
@@ -249,6 +256,7 @@ impl ErrorExt for Error {
     fn retry_hint(&self) -> RetryHint {
         match self {
             Error::FindLeader { .. } => RetryHint::Retryable,
+            Error::OverlappingPartitionRoutes { .. } => RetryHint::RetryAfterRouteRefresh,
             Error::TableRouteManager { source, .. } | Error::GetPartitionInfo { source, .. } => {
                 source.retry_hint()
             }

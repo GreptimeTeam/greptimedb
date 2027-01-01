@@ -20,7 +20,7 @@ use std::time::Duration;
 use client::client_manager::NodeClients;
 use client::inserter::InsertOptions;
 use common_base::Plugins;
-use common_catalog::consts::{MIN_USER_FLOW_ID, MIN_USER_TABLE_ID};
+use common_catalog::consts::MIN_USER_FLOW_ID;
 use common_event_recorder::{DEFAULT_COMPACTION_TIME_WINDOW, EventRecorderImpl, EventRecorderRef};
 use common_meta::affinity::{AffinityFallback, AffinityRef, NoopAffinity};
 use common_meta::cache_invalidator::CacheInvalidatorRef;
@@ -36,6 +36,7 @@ use common_meta::ddl_manager::{
 use common_meta::distributed_time_constants::{
     DistributedTimeConstants, default_distributed_time_constants,
 };
+use common_meta::dropped_table_gc::DroppedTableGc;
 use common_meta::key::flow::FlowMetadataManager;
 use common_meta::key::flow::flow_state::FlowStateManager;
 use common_meta::key::runtime_switch::{RuntimeSwitchManager, RuntimeSwitchManagerRef};
@@ -76,7 +77,7 @@ use crate::handler::{HeartbeatHandlerGroupBuilder, HeartbeatMailbox, Pushers};
 use crate::metasrv::{
     ElectionRef, FLOW_ID_SEQ, METASRV_DATA_DIR, Metasrv, MetasrvInfo, MetasrvOptions,
     RegionStatAwareSelectorRef, SelectTarget, SelectorContext, SelectorFactoryRef, SelectorRef,
-    TABLE_ID_SEQ,
+    table_id_sequence,
 };
 use crate::node_scheduling::NodeSchedulingManager;
 use crate::peer::MetasrvPeerAllocator;
@@ -355,12 +356,7 @@ impl MetasrvBuilder {
         let wal_provider = Arc::new(wal_provider);
         let is_remote_wal = wal_provider.is_remote_wal();
         let table_metadata_allocator = table_metadata_allocator.unwrap_or_else(|| {
-            let sequence = Arc::new(
-                SequenceBuilder::new(TABLE_ID_SEQ, kv_backend.clone())
-                    .initial(MIN_USER_TABLE_ID as u64)
-                    .step(10)
-                    .build(),
-            );
+            let sequence = Arc::new(table_id_sequence(kv_backend.clone()));
             let peer_allocator = Arc::new(
                 MetasrvPeerAllocator::new(selector_ctx.clone(), selector.clone())
                     .with_max_items(MAX_REGION_SEQ),
@@ -669,6 +665,11 @@ impl MetasrvBuilder {
             None
         };
 
+        let dropped_table_gc = Arc::new(DroppedTableGc::new(
+            ddl_manager.clone(),
+            runtime_switch_manager.clone(),
+        ));
+
         let customized_region_lease_renewer = plugins
             .as_ref()
             .and_then(|plugins| plugins.get::<CustomizedRegionLeaseRenewerRef>());
@@ -786,6 +787,7 @@ impl MetasrvBuilder {
             topic_stats_registry,
             resource_stat: Arc::new(resource_stat),
             gc_ticker,
+            dropped_table_gc,
             database_operator,
             node_scheduling_manager,
         })

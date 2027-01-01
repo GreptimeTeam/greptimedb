@@ -38,10 +38,10 @@ use common_recordbatch::RecordBatches;
 use common_telemetry::{debug, tracing};
 use datatypes::data_type::ConcreteDataType;
 use datatypes::schema::Schema;
+use operator::batcher::logical_table::{LogicalTableAlter, LogicalTableCreate};
 use operator::insert::{
-    AutoCreateTableType, ExemplarBatch, InserterRef, PerTableSemanticIndex,
-    apply_per_table_semantic_options, build_create_table_expr, fill_table_options_for_create,
-    parse_per_table_semantic_index,
+    AutoCreateTableType, ExemplarBatch, InserterRef, build_create_table_expr,
+    fill_table_options_for_create,
 };
 use operator::statement::StatementExecutor;
 use prost::Message;
@@ -51,7 +51,7 @@ use servers_api::error::{self, AuthSnafu, Result as ServerResult};
 use servers_api::http::header::{
     CONTENT_ENCODING_SNAPPY, CONTENT_TYPE_PROTOBUF, collect_plan_metrics,
 };
-use servers_api::http::prom_store::PHYSICAL_TABLE_PARAM;
+use servers_api::http::prom_store::physical_table_name;
 use servers_api::interceptor::{PromStoreProtocolInterceptor, PromStoreProtocolInterceptorRef};
 use servers_api::prom_store;
 use servers_api::query_handler::{
@@ -62,6 +62,7 @@ use session::protocol_ctx::{PromStoreCtx, ProtocolCtx};
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::metric_engine_consts::METRIC_ENGINE_NAME;
 use table::TableRef;
+use table::table_name::TableName;
 use table::table_reference::TableReference;
 use tracing::instrument;
 
@@ -302,17 +303,14 @@ impl PendingRowsSchemaAlterer for Instance {
         &self,
         catalog: &str,
         schema: &str,
-        tables: &[(&str, &[api::v1::ColumnSchema])],
+        tables: &[LogicalTableCreate],
         ctx: QueryContextRef,
     ) -> ServerResult<()> {
         if tables.is_empty() {
             return Ok(());
         }
 
-        let physical_table = ctx
-            .extension(PHYSICAL_TABLE_PARAM)
-            .unwrap_or(GREPTIME_PHYSICAL_TABLE)
-            .to_string();
+        let physical_table = physical_table_name(&ctx).to_string();
         self.inserter
             .create_physical_table_on_demand(&ctx, physical_table.clone(), &self.statement_executor)
             .await
@@ -323,37 +321,30 @@ impl PendingRowsSchemaAlterer for Instance {
         // Check which tables actually still need to be created (may have been
         // concurrently created by another request).
         let mut create_exprs: Vec<CreateTableExpr> = Vec::with_capacity(tables.len());
-        let mut per_table_semantics: Option<Option<PerTableSemanticIndex>> = None;
-        for &(table_name, request_schema) in tables {
-            let existing = self
-                .catalog_manager()
-                .table(catalog, schema, table_name, Some(ctx.as_ref()))
-                .await
-                .map_err(BoxedError::new)
-                .context(error::ExecuteGrpcQuerySnafu)?;
+        let names = tables
+            .iter()
+            .map(|table| TableName::new(catalog, schema, &table.name))
+            .collect::<Vec<_>>();
+        let ids = self
+            .catalog_manager()
+            .table_ids(&names)
+            .await
+            .map_err(BoxedError::new)
+            .context(error::ExecuteGrpcQuerySnafu)?;
+        for (table, existing) in tables.iter().zip(ids) {
             if existing.is_some() {
                 continue;
             }
 
-            let table_ref = TableReference::full(catalog, schema, table_name);
+            let table_ref = TableReference::full(catalog, schema, table.name.as_str());
             let mut create_table_expr =
-                build_create_table_expr(&table_ref, request_schema, METRIC_ENGINE_NAME)
+                build_create_table_expr(&table_ref, &table.columns, METRIC_ENGINE_NAME)
                     .map_err(BoxedError::new)
                     .context(error::ExecuteGrpcQuerySnafu)?;
 
             let mut table_options = std::collections::HashMap::with_capacity(4);
             fill_table_options_for_create(&mut table_options, &create_type, &ctx);
-            // The batched create path bypasses the operator's auto-create, so
-            // fold the per-table semantic index in here too.
-            let semantic_index = per_table_semantics
-                .get_or_insert_with(|| parse_per_table_semantic_index(&ctx))
-                .as_ref();
-            apply_per_table_semantic_options(
-                &mut table_options,
-                semantic_index,
-                schema,
-                table_name,
-            );
+            table_options.extend(table.semantic_options.clone());
             create_table_expr.table_options.extend(table_options);
             create_exprs.push(create_table_expr);
         }
@@ -375,19 +366,20 @@ impl PendingRowsSchemaAlterer for Instance {
         &self,
         catalog: &str,
         schema: &str,
-        tables: &[(&str, &[String])],
+        tables: &[LogicalTableAlter],
         ctx: QueryContextRef,
     ) -> ServerResult<()> {
         if tables.is_empty() {
             return Ok(());
         }
 
-        let alter_exprs: Vec<AlterTableExpr> = tables
+        let alter_exprs: Vec<_> = tables
             .iter()
-            .filter(|(_, columns)| !columns.is_empty())
-            .map(|&(table_name, columns)| {
+            .filter(|table| !table.columns.is_empty())
+            .map(|table| {
                 let add_columns = AddColumns {
-                    add_columns: columns
+                    add_columns: table
+                        .columns
                         .iter()
                         .map(|column_name| AddColumn {
                             column_def: Some(ColumnDef {
@@ -404,12 +396,15 @@ impl PendingRowsSchemaAlterer for Instance {
                         .collect(),
                 };
 
-                AlterTableExpr {
-                    catalog_name: catalog.to_string(),
-                    schema_name: schema.to_string(),
-                    table_name: table_name.to_string(),
-                    kind: Some(Kind::AddColumns(add_columns)),
-                }
+                (
+                    table.table_id,
+                    AlterTableExpr {
+                        catalog_name: catalog.to_string(),
+                        schema_name: schema.to_string(),
+                        table_name: table.name.clone(),
+                        kind: Some(Kind::AddColumns(add_columns)),
+                    },
+                )
             })
             .collect();
 
@@ -418,7 +413,7 @@ impl PendingRowsSchemaAlterer for Instance {
         }
 
         self.statement_executor
-            .alter_logical_tables(alter_exprs, ctx, TriggerReason::AutoAlter)
+            .alter_logical_tables_with_ids(alter_exprs, ctx, TriggerReason::AutoAlter)
             .await
             .map_err(BoxedError::new)
             .context(error::ExecuteGrpcQuerySnafu)?;
@@ -459,10 +454,7 @@ impl Instance {
         with_metric_engine: bool,
     ) -> ServerResult<Output> {
         let output = if with_metric_engine {
-            let physical_table = ctx
-                .extension(PHYSICAL_TABLE_PARAM)
-                .unwrap_or(GREPTIME_PHYSICAL_TABLE)
-                .to_string();
+            let physical_table = physical_table_name(&ctx).to_string();
             self.handle_metric_row_inserts(request, ctx.clone(), physical_table.clone())
                 .await
                 .map_err(BoxedError::new)
@@ -485,10 +477,7 @@ impl PromStoreProtocolHandler for Instance {
         request: RowInsertRequests,
         ctx: QueryContextRef,
     ) -> ServerResult<operator::insert::PreparedMetricInserts> {
-        let physical_table = ctx
-            .extension(PHYSICAL_TABLE_PARAM)
-            .unwrap_or(GREPTIME_PHYSICAL_TABLE)
-            .to_string();
+        let physical_table = physical_table_name(&ctx).to_string();
         self.inserter
             .prepare_metric_row_inserts(request, ctx, &self.statement_executor, physical_table)
             .await
@@ -567,9 +556,7 @@ impl PromStoreProtocolHandler for Instance {
                 Some(table) => super::exemplar::logical_exemplar_destination(&table.table_info()),
                 None if !with_metric_engine => None,
                 None => {
-                    let phy = ctx
-                        .extension(PHYSICAL_TABLE_PARAM)
-                        .unwrap_or(GREPTIME_PHYSICAL_TABLE);
+                    let phy = physical_table_name(&ctx);
                     if phy.is_empty() {
                         empty_physical = true;
                         None
@@ -622,9 +609,7 @@ impl PromStoreProtocolHandler for Instance {
             .is_none_or(|prom_ctx| prom_ctx.with_metric_engine)
         {
             // After the interceptor, which may redirect the context's schema.
-            let physical_table = ctx
-                .extension(PHYSICAL_TABLE_PARAM)
-                .unwrap_or(GREPTIME_PHYSICAL_TABLE);
+            let physical_table = physical_table_name(&ctx);
             self.inserter
                 .ensure_narthex_metric_targets(request, &ctx, physical_table)
                 .await

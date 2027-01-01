@@ -86,9 +86,10 @@ abstraction, election, key encoding, and the DDL manager live in `common-meta`;
   Node registration cleanup follows leadership when election is enabled and the
   metasrv lifecycle otherwise. The builder sets role-specific idle limits on
   the shared `NodeExpiryListener`. The region supervisor, WAL prune, region
-  flush, and GC tickers, along with any `LeadershipChangeNotifierCustomizerRef`
-  plugin listeners, also follow leadership transitions when election is enabled
-  and the metasrv start/shutdown lifecycle when election is disabled.
+  flush, and GC tickers, the dropped-table GC of `common-meta`, and any
+  `LeadershipChangeNotifierCustomizerRef` plugin listeners also follow
+  leadership transitions when election is enabled and the metasrv start/shutdown
+  lifecycle when election is disabled.
 
 ## Public surface
 

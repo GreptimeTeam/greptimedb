@@ -30,7 +30,6 @@ use common_catalog::consts::{
     metrics_exemplar_table_name, trace_operations_table_name, trace_services_table_name,
 };
 use common_error::ext::BoxedError;
-use common_query::prelude::GREPTIME_PHYSICAL_TABLE;
 use common_telemetry::{tracing, warn};
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
@@ -38,7 +37,7 @@ use operator::insert::{self, Inserter, admit_row_insert_batches, admit_write};
 use otel_arrow_rust::proto::opentelemetry::collector::metrics::v1::ExportMetricsServiceRequest;
 use pipeline::{GreptimePipelineParams, PipelineWay};
 use servers_api::error::{self, AuthSnafu, Result as ServerResult};
-use servers_api::http::prom_store::PHYSICAL_TABLE_PARAM;
+use servers_api::http::prom_store::physical_table_name;
 use servers_api::interceptor::{
     OpenTelemetryProtocolInterceptor, OpenTelemetryProtocolInterceptorRef,
 };
@@ -149,8 +148,7 @@ impl OpenTelemetryProtocolHandler for Instance {
                 &mut prepared.requests,
                 &ctx,
                 metric_ctx.with_metric_engine,
-                ctx.extension(PHYSICAL_TABLE_PARAM)
-                    .unwrap_or(GREPTIME_PHYSICAL_TABLE),
+                physical_table_name(&ctx),
             )
             .await
             .map_err(BoxedError::new)
@@ -287,9 +285,7 @@ impl OpenTelemetryProtocolHandler for Instance {
                     },
                     confirmed.clone(),
                     &self.statement_executor,
-                    ctx.extension(PHYSICAL_TABLE_PARAM)
-                        .unwrap_or(GREPTIME_PHYSICAL_TABLE)
-                        .to_string(),
+                    physical_table_name(&ctx).to_string(),
                 )
                 .await
                 .map_err(BoxedError::new)
@@ -523,9 +519,7 @@ impl Instance {
         ctx: QueryContextRef,
         metric_ctx: &OtlpMetricCtx,
     ) -> ServerResult<Output> {
-        let physical_table = ctx
-            .extension(PHYSICAL_TABLE_PARAM)
-            .unwrap_or(GREPTIME_PHYSICAL_TABLE);
+        let physical_table = physical_table_name(&ctx);
         if !metric_ctx.with_metric_engine {
             return self
                 .handle_row_inserts(requests, ctx, false, true)

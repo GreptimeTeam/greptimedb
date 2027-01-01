@@ -50,8 +50,8 @@ impl Default for SoftDropGcOptions {
 #[serde(default)]
 pub struct GcSchedulerOptions {
     /// Whether GC is enabled. Default to false.
-    /// If set to false, no GC will be performed, and potentially some
-    /// files from datanodes will never be deleted.
+    /// If set to false, only what is left of dropped tables is deleted, and potentially some
+    /// other files from datanodes will never be deleted.
     pub enable: bool,
     /// Experimental soft-drop garbage collection options.
     pub experimental_soft_drop: SoftDropGcOptions,

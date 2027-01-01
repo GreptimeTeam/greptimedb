@@ -69,8 +69,9 @@ pub type PartitionInfoCacheRef = Arc<PartitionInfoCache>;
 
 /// Parses partition expressions once and returns the writable and read-side views.
 ///
-/// Read-side pruning must see `IgnoreAllWrites` regions because they can still
-/// contain historical rows. A malformed expression on such a region must not
+/// Write routing skips retiring merge sources and overlapping split targets.
+/// Read pruning keeps both because retiring sources can still contain data.
+/// A malformed expression on an `IgnoreAllWrites` region must not
 /// fail the write cache, so only the read view becomes unavailable and callers
 /// conservatively fall back to all regions.
 pub(crate) fn create_partition_info_from_region_routes(
@@ -199,6 +200,7 @@ mod tests {
                 leader_state: None,
                 leader_down_since: None,
                 write_route_policy: Some(WriteRoutePolicy::IgnoreAllWrites),
+                ..Default::default()
             },
             RegionRoute {
                 region: Region {

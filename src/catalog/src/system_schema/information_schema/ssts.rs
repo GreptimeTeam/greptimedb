@@ -18,13 +18,10 @@ use common_catalog::consts::{
     INFORMATION_SCHEMA_SSTS_INDEX_META_TABLE_ID, INFORMATION_SCHEMA_SSTS_MANIFEST_TABLE_ID,
     INFORMATION_SCHEMA_SSTS_STORAGE_TABLE_ID,
 };
-use common_error::ext::BoxedError;
 use common_recordbatch::SendableRecordBatchStream;
-use common_recordbatch::adapter::AsyncRecordBatchStreamAdapter;
 use datafusion::physical_plan::ExecutionPlan;
 use datatypes::schema::SchemaRef;
-use snafu::ResultExt;
-use store_api::sst_entry::{ManifestSstEntry, PuffinIndexMetaEntry, StorageSstEntry};
+use store_api::sst_entry::{IndexMetaEntry, ManifestSstEntry, StorageSstEntry};
 use store_api::storage::{ScanRequest, TableId};
 
 use crate::CatalogManager;
@@ -71,21 +68,12 @@ impl SystemTable for InformationSchemaSstsManifest {
     }
 
     fn to_stream(&self, request: ScanRequest) -> Result<SendableRecordBatchStream> {
-        let schema = utils::projected_schema(&self.schema, &request)?;
-        let info_ext = utils::information_extension(&self.catalog_manager)?;
-        let req = utils::inspect_request(DatanodeInspectKind::SstManifest, &self.schema, request)?;
-
-        let future = async move {
-            info_ext
-                .inspect_datanode(req)
-                .await
-                .map_err(BoxedError::new)
-                .context(common_recordbatch::error::ExternalSnafu)
-        };
-        Ok(Box::pin(AsyncRecordBatchStreamAdapter::new(
-            schema,
-            Box::pin(future),
-        )))
+        utils::inspect_stream(
+            &self.catalog_manager,
+            DatanodeInspectKind::SstManifest,
+            &self.schema,
+            request,
+        )
     }
 
     fn scan_plan(&self, request: ScanRequest) -> Result<Option<Arc<dyn ExecutionPlan>>> {
@@ -133,22 +121,12 @@ impl SystemTable for InformationSchemaSstsStorage {
     }
 
     fn to_stream(&self, request: ScanRequest) -> Result<SendableRecordBatchStream> {
-        let schema = utils::projected_schema(&self.schema, &request)?;
-
-        let info_ext = utils::information_extension(&self.catalog_manager)?;
-        let req = utils::inspect_request(DatanodeInspectKind::SstStorage, &self.schema, request)?;
-
-        let future = async move {
-            info_ext
-                .inspect_datanode(req)
-                .await
-                .map_err(BoxedError::new)
-                .context(common_recordbatch::error::ExternalSnafu)
-        };
-        Ok(Box::pin(AsyncRecordBatchStreamAdapter::new(
-            schema,
-            Box::pin(future),
-        )))
+        utils::inspect_stream(
+            &self.catalog_manager,
+            DatanodeInspectKind::SstStorage,
+            &self.schema,
+            request,
+        )
     }
 
     fn scan_plan(&self, request: ScanRequest) -> Result<Option<Arc<dyn ExecutionPlan>>> {
@@ -170,7 +148,7 @@ pub struct InformationSchemaSstsIndexMeta {
 impl InformationSchemaSstsIndexMeta {
     pub(super) fn new(catalog_manager: Weak<dyn CatalogManager>) -> Self {
         Self {
-            schema: PuffinIndexMetaEntry::schema(),
+            schema: IndexMetaEntry::schema(),
             catalog_manager,
         }
     }
@@ -196,22 +174,12 @@ impl SystemTable for InformationSchemaSstsIndexMeta {
     }
 
     fn to_stream(&self, request: ScanRequest) -> Result<SendableRecordBatchStream> {
-        let schema = utils::projected_schema(&self.schema, &request)?;
-
-        let info_ext = utils::information_extension(&self.catalog_manager)?;
-        let req = utils::inspect_request(DatanodeInspectKind::SstIndexMeta, &self.schema, request)?;
-
-        let future = async move {
-            info_ext
-                .inspect_datanode(req)
-                .await
-                .map_err(BoxedError::new)
-                .context(common_recordbatch::error::ExternalSnafu)
-        };
-        Ok(Box::pin(AsyncRecordBatchStreamAdapter::new(
-            schema,
-            Box::pin(future),
-        )))
+        utils::inspect_stream(
+            &self.catalog_manager,
+            DatanodeInspectKind::SstIndexMeta,
+            &self.schema,
+            request,
+        )
     }
 
     fn scan_plan(&self, request: ScanRequest) -> Result<Option<Arc<dyn ExecutionPlan>>> {
@@ -300,12 +268,17 @@ mod tests {
                 DatanodeInspectKind::CompactionProgress,
                 store_api::compaction_progress::CompactionProgressEntry::schema(),
             ),
+            (
+                DatanodeInspectKind::Caches,
+                store_api::cache_inspect::CacheEntry::schema(),
+            ),
+            (
+                DatanodeInspectKind::SstCache,
+                store_api::cache_inspect::SstCacheEntry::schema(),
+            ),
             (DatanodeInspectKind::SstManifest, ManifestSstEntry::schema()),
             (DatanodeInspectKind::SstStorage, StorageSstEntry::schema()),
-            (
-                DatanodeInspectKind::SstIndexMeta,
-                PuffinIndexMetaEntry::schema(),
-            ),
+            (DatanodeInspectKind::SstIndexMeta, IndexMetaEntry::schema()),
         ] {
             let safe = ident(&schema.column_schemas()[0].name).is_not_null();
             let scan = ScanRequest {

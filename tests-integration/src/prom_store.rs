@@ -740,6 +740,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_standalone_prom_batcher_auto_create_microsecond_physical_table() {
+        use operator::batcher::logical_table::LogicalTableCreate;
         use servers::batcher::logical_table::PendingRowsSchemaAlterer;
 
         common_telemetry::init_default_ut_logging();
@@ -798,7 +799,11 @@ mod tests {
             .create_tables_if_missing_batch(
                 DEFAULT_CATALOG_NAME,
                 db,
-                &[("metric1", request_schema.as_slice())],
+                &[LogicalTableCreate {
+                    name: "metric1".into(),
+                    columns: request_schema,
+                    ..Default::default()
+                }],
                 ctx.clone(),
             )
             .await

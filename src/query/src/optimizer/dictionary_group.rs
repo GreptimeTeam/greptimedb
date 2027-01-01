@@ -14,7 +14,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use arrow::array::{
     Array, AsArray, DictionaryArray, Int32Array, Int64Array, RecordBatch, StringViewArray,
@@ -24,26 +24,34 @@ use arrow::datatypes::Int32Type;
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use async_stream::try_stream;
 use common_function::scalars::json::json_get::{JsonGetWithType, json_object_path};
+use common_query::stream::StreamScanAdapter;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::functions_aggregate::count::Count;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
 use datafusion::physical_plan::execution_plan::EmissionType;
+use datafusion::physical_plan::metrics::{
+    ExecutionPlanMetricsSet, Metric, MetricBuilder, MetricType, MetricsSet,
+};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
-    DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, Partitioning,
-    PlanProperties, apply_expression_roots,
+    ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties,
+    Partitioning, PlanProperties, ReplaceChildrenOptions, apply_expression_roots,
 };
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion_common::utils::memory::get_record_batch_memory_size;
 use datafusion_common::{Result, ScalarValue, internal_datafusion_err, internal_err};
 use datafusion_physical_expr::expressions::{Column as PhysicalColumn, Literal};
 use datafusion_physical_expr::{EquivalenceProperties, PhysicalExpr, ScalarFunctionExpr};
 use datatypes::extension::json::is_json2_extension_type;
 use datatypes::schema::STRING_DICTIONARY_TYPE;
-use futures::TryStreamExt;
+use futures::stream::BoxStream;
+use futures::{SinkExt, StreamExt, TryStreamExt};
+use store_api::region_engine::DictionaryCountBatch;
+use table::table::scan::RegionScanExec;
 
 /// Group on dictionary keys and restore the original string type at the aggregate output.
 #[derive(Debug)]
@@ -79,17 +87,24 @@ fn specialize_dictionary_aggregate(
     let [arg] = function.args() else {
         return Ok(Transformed::no(plan));
     };
+    // Keep the original partial aggregate for tag batches the reader cannot count.
+    if let Some(key) = tag_count_key(agg, arg)
+        && can_count_rows(agg)?
+    {
+        let exec = PositionCountExec::new(agg.input().clone(), key, agg.schema(), Some(plan));
+        return Ok(Transformed::yes(Arc::new(exec)));
+    }
     let Some(key) = dictionary_key(arg, &agg.input().schema())? else {
         return Ok(Transformed::no(plan));
     };
     // Position counts need a final aggregate to merge equal keys across batches.
     if agg.mode() == &AggregateMode::Partial && can_count_rows(agg)? {
-        let exec = PositionCountExec::new(agg.input().clone(), key, agg.schema());
+        let exec = PositionCountExec::new(agg.input().clone(), key, agg.schema(), None);
         return Ok(Transformed::yes(Arc::new(exec)));
     }
     let grouped = AggregateExec::try_new(
         *agg.mode(),
-        PhysicalGroupBy::new_single(vec![(key, name.to_owned())]),
+        PhysicalGroupBy::new_single(vec![(key.expr, name.to_owned())]),
         agg.aggr_expr().to_vec(),
         agg.filter_expr().to_vec(),
         agg.input().clone(),
@@ -101,6 +116,26 @@ fn specialize_dictionary_aggregate(
         &agg.schema(),
         function,
     )?)))
+}
+
+fn tag_count_key(agg: &AggregateExec, expr: &Arc<dyn PhysicalExpr>) -> Option<DictionaryKey> {
+    if agg.mode() != &AggregateMode::Partial || agg.limit_options().is_some() {
+        return None;
+    }
+    let column = expr.downcast_ref::<PhysicalColumn>()?;
+    let scan = agg.input().downcast_ref::<RegionScanExec>()?;
+    let schema = scan.schema();
+    let field = schema.fields().get(column.index())?;
+    if !matches!(field.data_type(), DataType::Dictionary(key, value)
+        if **key == DataType::UInt32 && **value == DataType::Utf8)
+        || !scan.can_count_tag(field.name())
+    {
+        return None;
+    }
+    Some(DictionaryKey {
+        expr: expr.clone(),
+        path: Arc::from([field.name().clone()]),
+    })
 }
 
 fn string_group(agg: &AggregateExec) -> Option<(&ScalarFunctionExpr, &str)> {
@@ -135,12 +170,22 @@ fn dictionary_result(function: &ScalarFunctionExpr) -> Arc<dyn PhysicalExpr> {
     ))
 }
 
-fn dictionary_key(
-    arg: &Arc<dyn PhysicalExpr>,
-    schema: &Schema,
-) -> Result<Option<Arc<dyn PhysicalExpr>>> {
+/// Keep the validated column path alongside its Arrow expression so a scanner
+/// can count a string field or nested leaf without reinterpreting the expression.
+#[derive(Debug, Clone)]
+struct DictionaryKey {
+    expr: Arc<dyn PhysicalExpr>,
+    path: Arc<[String]>,
+}
+
+fn dictionary_key(arg: &Arc<dyn PhysicalExpr>, schema: &Schema) -> Result<Option<DictionaryKey>> {
     if let Some(column) = arg.downcast_ref::<PhysicalColumn>() {
-        return Ok((column.data_type(schema)? == *STRING_DICTIONARY_TYPE).then(|| arg.clone()));
+        return Ok(
+            (column.data_type(schema)? == *STRING_DICTIONARY_TYPE).then(|| DictionaryKey {
+                expr: arg.clone(),
+                path: Arc::from([schema.field(column.index()).name().clone()]),
+            }),
+        );
     }
     let Some(get) = arg.downcast_ref::<ScalarFunctionExpr>() else {
         return Ok(None);
@@ -149,10 +194,7 @@ fn dictionary_key(
 }
 
 /// Only a direct JSON2 object path can return the scan's dictionary without encoding.
-fn dictionary_json_get(
-    get: &ScalarFunctionExpr,
-    schema: &Schema,
-) -> Result<Option<Arc<dyn PhysicalExpr>>> {
+fn dictionary_json_get(get: &ScalarFunctionExpr, schema: &Schema) -> Result<Option<DictionaryKey>> {
     if get.name() != JsonGetWithType::NAME || get.return_type() != &DataType::Utf8View {
         return Ok(None);
     }
@@ -181,7 +223,7 @@ fn dictionary_json_get(
     if !is_json2_extension_type(field) {
         return Ok(None);
     }
-    let Some(keys) = json_object_path(path)? else {
+    let Some(mut keys) = json_object_path(path)? else {
         return Ok(None);
     };
     let leaf = keys.iter().try_fold(field.data_type(), |ty, key| {
@@ -190,7 +232,14 @@ fn dictionary_json_get(
         };
         Some(fields.find(key)?.1.data_type())
     });
-    Ok((leaf == Some(&*STRING_DICTIONARY_TYPE)).then(|| dictionary_result(get)))
+    if leaf != Some(&*STRING_DICTIONARY_TYPE) {
+        return Ok(None);
+    }
+    keys.insert(0, field.name().clone());
+    Ok(Some(DictionaryKey {
+        expr: dictionary_result(get),
+        path: keys.into(),
+    }))
 }
 
 fn restore_string_group(
@@ -216,7 +265,8 @@ fn restore_string_group(
     ProjectionExec::try_new(columns, Arc::new(grouped))
 }
 
-// Only COUNT of a non-null input column has the same semantics as counting rows.
+// Counting a non-null literal or column counts rows. Other expressions must
+// still be evaluated, even when their result is non-nullable.
 fn can_count_rows(agg: &AggregateExec) -> Result<bool> {
     let [expr] = agg.aggr_expr() else {
         return Ok(false);
@@ -234,18 +284,28 @@ fn can_count_rows(agg: &AggregateExec) -> Result<bool> {
     let [arg] = args.as_slice() else {
         return Ok(false);
     };
+    if let Some(literal) = arg.downcast_ref::<Literal>() {
+        return Ok(!literal.value().is_null());
+    }
     Ok(arg.downcast_ref::<PhysicalColumn>().is_some() && !arg.nullable(&agg.input().schema())?)
 }
 
 #[derive(Debug)]
 struct PositionCountExec {
     input: Arc<dyn ExecutionPlan>,
-    key: Arc<dyn PhysicalExpr>,
+    key: DictionaryKey,
+    tag_aggregate: Option<Arc<dyn ExecutionPlan>>,
+    stream_metrics: ExecutionPlanMetricsSet,
     properties: Arc<PlanProperties>,
 }
 
 impl PositionCountExec {
-    fn new(input: Arc<dyn ExecutionPlan>, key: Arc<dyn PhysicalExpr>, schema: SchemaRef) -> Self {
+    fn new(
+        input: Arc<dyn ExecutionPlan>,
+        key: DictionaryKey,
+        schema: SchemaRef,
+        tag_aggregate: Option<Arc<dyn ExecutionPlan>>,
+    ) -> Self {
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(schema),
             Partitioning::UnknownPartitioning(input.output_partitioning().partition_count()),
@@ -255,6 +315,8 @@ impl PositionCountExec {
         Self {
             input,
             key,
+            tag_aggregate,
+            stream_metrics: ExecutionPlanMetricsSet::new(),
             properties,
         }
     }
@@ -262,7 +324,7 @@ impl PositionCountExec {
 
 impl DisplayAs for PositionCountExec {
     fn fmt_as(&self, _: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "PositionCountExec: key={}", self.key)
+        write!(f, "PositionCountExec: key={}", self.key.expr)
     }
 }
 
@@ -279,11 +341,21 @@ impl ExecutionPlan for PositionCountExec {
         vec![&self.input]
     }
 
+    fn metrics(&self) -> Option<MetricsSet> {
+        // Direct fallback executes the original aggregate. Streamed partitions
+        // execute independent aggregates with their own live counters.
+        let mut metrics = self.tag_aggregate.as_ref()?.metrics()?;
+        for metric in self.stream_metrics.clone_inner().iter() {
+            metrics.push(metric.clone());
+        }
+        Some(metrics)
+    }
+
     fn apply_expressions(
         &self,
         f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
     ) -> Result<TreeNodeRecursion> {
-        apply_expression_roots([&self.key], f)
+        apply_expression_roots([&self.key.expr], f)
     }
 
     fn with_new_children(
@@ -297,6 +369,15 @@ impl ExecutionPlan for PositionCountExec {
             input.clone(),
             self.key.clone(),
             self.schema(),
+            self.tag_aggregate
+                .as_ref()
+                .map(|agg| {
+                    agg.clone().replace_children(
+                        children,
+                        ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+                    )
+                })
+                .transpose()?,
         )))
     }
 
@@ -305,28 +386,170 @@ impl ExecutionPlan for PositionCountExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
-        let key = self.key.clone();
-        let schema = self.schema();
+        let counts = self
+            .input
+            .downcast_ref::<RegionScanExec>()
+            .and_then(|scan| {
+                scan.scan_dictionary_counts(self.key.path.clone(), partition, &context)
+            });
+        let counts = counts.map(|stream| {
+            stream
+                .map_err(|e| datafusion_common::DataFusionError::External(Box::new(e)))
+                .boxed()
+        });
+        if let Some(agg) = &self.tag_aggregate {
+            let Some(counts) = counts else {
+                return agg.execute(partition, context);
+            };
+            return self.count_tags(partition, counts, agg.clone(), context);
+        }
         let reservation = MemoryConsumer::new(format!("PositionCountExec[{partition}]"))
             .register(context.memory_pool());
-        let mut input = self.input.execute(partition, context)?;
+        let input = match counts {
+            Some(stream) => stream,
+            None => self
+                .input
+                .execute(partition, context)?
+                .map_ok(DictionaryCountBatch::Rows)
+                .boxed(),
+        };
+        Ok(Self::count_stream(
+            input,
+            self.key.expr.clone(),
+            self.schema(),
+            reservation,
+        ))
+    }
+}
+
+impl PositionCountExec {
+    // A tag dictionary can be as wide as the batch. Let DataFusion handle decoded
+    // rows, including its adaptive partial-aggregation bypass. Already counted
+    // groups have the same partial schema and go straight to the final aggregate.
+    fn count_tags(
+        &self,
+        partition: usize,
+        mut input: BoxStream<'static, Result<DictionaryCountBatch>>,
+        aggregate: Arc<dyn ExecutionPlan>,
+        context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        // Poll both outputs in the same task. A bounded channel keeps only one
+        // counted group pending while the aggregate pulls rows from the scan.
+        let (mut tx, counts) = futures::channel::mpsc::channel(0);
+        let schema = self.schema();
+        let metrics = self.stream_metrics.clone();
+        // Rows-only partitions already have the aggregate's compute timer.
+        let count_time = LazyLock::new(move || {
+            MetricBuilder::new(&metrics)
+                .with_type(MetricType::Summary)
+                .elapsed_compute(partition)
+        });
+        let rows = try_stream! {
+            while let Some(item) = input.try_next().await? {
+                match item {
+                    DictionaryCountBatch::Rows(batch) => yield batch,
+                    DictionaryCountBatch::Counts(groups) => {
+                        let batch = {
+                            let _timer = count_time.timer();
+                            count_batch(&schema, groups.iter().map(|(k, n)| (k.as_deref(), *n)))?
+                        };
+                        if tx.send(Ok(batch)).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        };
+        let rows = RecordBatchStreamAdapter::new(self.input.schema(), rows);
+        let rows = common_recordbatch::adapter::RecordBatchStreamAdapter::try_new(Box::pin(rows))
+            .map_err(|e| datafusion_common::DataFusionError::External(Box::new(e)))?;
+        let scan = Arc::new(StreamScanAdapter::new(Box::pin(rows)));
+        let aggregate = aggregate.replace_children(
+            vec![scan],
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )?;
+        let partial = aggregate.execute(0, context)?;
+        if let Some(metrics) = aggregate.metrics() {
+            self.register_aggregate_metrics(partition, metrics);
+        }
+        // DataFusion already records the partial aggregate's output.
+        let rows = MetricBuilder::new(&self.stream_metrics)
+            .with_type(MetricType::Summary)
+            .output_rows(partition);
+        let bytes = MetricBuilder::new(&self.stream_metrics)
+            .with_type(MetricType::Summary)
+            .output_bytes(partition);
+        let batches = MetricBuilder::new(&self.stream_metrics).output_batches(partition);
+        let counts = counts.inspect_ok(move |batch| {
+            rows.add(batch.num_rows());
+            bytes.add(get_record_batch_memory_size(batch));
+            batches.add(1);
+        });
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            self.schema(),
+            futures::stream::select(counts, partial),
+        )))
+    }
+
+    // The stream adapter has only partition 0. Attribute its live metrics to the scan partition.
+    fn register_aggregate_metrics(&self, partition: usize, metrics: MetricsSet) {
+        for metric in metrics.iter() {
+            let mut mapped = Metric::new_with_labels(
+                metric.value().clone(),
+                metric.partition().map(|_| partition),
+                metric.labels().to_vec(),
+            )
+            .with_type(metric.metric_type());
+            if let Some(category) = metric.metric_category() {
+                mapped = mapped.with_category(category);
+            }
+            self.stream_metrics.register(Arc::new(mapped));
+        }
+    }
+
+    fn count_stream(
+        mut input: BoxStream<'static, Result<DictionaryCountBatch>>,
+        key: Arc<dyn PhysicalExpr>,
+        schema: SchemaRef,
+        reservation: MemoryReservation,
+    ) -> SendableRecordBatchStream {
+        let output_schema = schema.clone();
         let stream = try_stream! {
             let mut totals = Totals::new();
-            while let Some(batch) = input.try_next().await? {
-                let array = key.evaluate(&batch)?.into_array(batch.num_rows())?;
-                let dict = array.as_dictionary_opt::<Int32Type>()
-                    .ok_or_else(|| internal_datafusion_err!("Expected Int32 dictionary"))?;
-                if !reserve_counts(dict, &totals, &reservation) {
-                    if !totals.is_empty() {
-                        yield emit_counts(&schema, &mut totals)?;
-                        reservation.free();
+            while let Some(item) = input.try_next().await? {
+                match item {
+                    DictionaryCountBatch::Rows(batch) => {
+                        let array = key.evaluate(&batch)?.into_array(batch.num_rows())?;
+                        let dict = array.as_dictionary_opt::<Int32Type>()
+                            .ok_or_else(|| internal_datafusion_err!("Expected Int32 dictionary"))?;
+                        if !reserve_counts(dict, &totals, &reservation) {
+                            if !totals.is_empty() {
+                                yield emit_counts(&schema, &mut totals)?;
+                                reservation.free();
+                            }
+                            for partial in batch_counts(&schema, dict) {
+                                yield partial?;
+                            }
+                            continue;
+                        }
+                        add_positions(dict, &mut totals);
                     }
-                    for partial in batch_counts(&schema, dict) {
-                        yield partial?;
+                    DictionaryCountBatch::Counts(counts) => {
+                        let bytes = counts.iter().filter_map(|(key, _)| key.as_ref()).map(String::len).sum();
+                        if !reserve_groups(counts.len(), bytes, &totals, &reservation) {
+                            // Make room for later batches to aggregate locally.
+                            if !totals.is_empty() {
+                                yield emit_counts(&schema, &mut totals)?;
+                                reservation.free();
+                            }
+                            yield count_batch(&schema, counts.iter().map(|(k, n)| (k.as_deref(), *n)))?;
+                            continue;
+                        }
+                        for (key, count) in counts {
+                            *totals.entry(key).or_default() += count;
+                        }
                     }
-                    continue;
                 }
-                add_positions(dict, &mut totals);
                 if totals.len() >= MAX_GROUPS {
                     yield emit_counts(&schema, &mut totals)?;
                     reservation.free();
@@ -336,10 +559,7 @@ impl ExecutionPlan for PositionCountExec {
                 yield emit_counts(&schema, &mut totals)?;
             }
         };
-        Ok(Box::pin(RecordBatchStreamAdapter::new(
-            self.schema(),
-            stream,
-        )))
+        Box::pin(RecordBatchStreamAdapter::new(output_schema, stream))
     }
 }
 
@@ -357,10 +577,17 @@ fn reserve_counts(
     if values.len() > MAX_GROUPS {
         return false;
     }
-    // Reserve before copying strings. Allow for both the live tree and its output arrays.
-    let slots = values.len() + 1;
-    let key_bytes =
-        totals.keys().flatten().map(String::len).sum::<usize>() + values.value_data().len();
+    reserve_groups(values.len() + 1, values.value_data().len(), totals, pool)
+}
+
+// Allow for both the live tree and the output arrays.
+fn reserve_groups(
+    slots: usize,
+    incoming_bytes: usize,
+    totals: &Totals,
+    pool: &MemoryReservation,
+) -> bool {
+    let key_bytes = totals.keys().flatten().map(String::len).sum::<usize>() + incoming_bytes;
     if key_bytes > MAX_KEY_BYTES {
         return false;
     }
@@ -398,9 +625,22 @@ fn batch_counts(
 
 fn add_positions(dict: &DictionaryArray<Int32Type>, totals: &mut Totals) {
     let values = dict.values().as_string::<i32>();
+    let keys = dict.keys();
     let mut counts = vec![0i64; values.len() + 1];
-    for key in dict.keys().iter() {
-        counts[key.map_or(values.len(), |k| k as usize)] += 1;
+    // Null slots may hold arbitrary indices. Count them once and keep the
+    // inner loop over contiguous runs of valid keys free of null checks.
+    counts[values.len()] = keys.null_count() as i64;
+    let mut count = |run: &[i32]| {
+        for &key in run {
+            counts[key as usize] += 1;
+        }
+    };
+    if let Some(nulls) = keys.nulls() {
+        for (start, end) in nulls.valid_slices() {
+            count(&keys.values()[start..end]);
+        }
+    } else {
+        count(keys.values());
     }
     // Key indices are batch-local. Merge by value, including null values and null keys.
     for (i, n) in counts.into_iter().enumerate().filter(|(_, n)| *n > 0) {
@@ -410,9 +650,20 @@ fn add_positions(dict: &DictionaryArray<Int32Type>, totals: &mut Totals) {
 }
 
 fn emit_counts(schema: &SchemaRef, totals: &mut Totals) -> Result<RecordBatch> {
-    let names = StringViewArray::from_iter(totals.keys().map(Option::as_deref));
-    let counts = Int64Array::from_iter_values(totals.values().copied());
+    let batch = count_batch(
+        schema,
+        totals.iter().map(|(key, count)| (key.as_deref(), *count)),
+    )?;
     totals.clear();
+    Ok(batch)
+}
+
+fn count_batch<'a>(
+    schema: &SchemaRef,
+    entries: impl Iterator<Item = (Option<&'a str>, i64)> + Clone,
+) -> Result<RecordBatch> {
+    let names = StringViewArray::from_iter(entries.clone().map(|(key, _)| key));
+    let counts = Int64Array::from_iter_values(entries.map(|(_, count)| count));
     Ok(RecordBatch::try_new(
         schema.clone(),
         vec![cast(&names, schema.field(0).data_type())?, Arc::new(counts)],
@@ -425,11 +676,16 @@ mod tests {
     use arrow::datatypes::Int64Type;
     use common_function::function_registry::FUNCTION_REGISTRY;
     use datafusion::datasource::MemTable;
+    use datafusion::datasource::memory::MemorySourceConfig;
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+    use datafusion::functions_aggregate::count::count_udaf;
+    use datafusion::physical_expr::expressions::lit;
     use datafusion::physical_plan::collect;
+    use datafusion::physical_plan::metrics::MetricValue;
     use datafusion::physical_plan::streaming::StreamingTableExec;
     use datafusion::prelude::{SessionConfig, SessionContext};
     use datafusion_expr::ScalarUDF;
+    use datafusion_physical_expr::aggregate::AggregateExprBuilder;
 
     use super::*;
 
@@ -455,6 +711,142 @@ mod tests {
             ("host", Arc::new(dict) as ArrayRef),
             ("ts", Arc::new(ts)),
         ])?)
+    }
+
+    fn tag_count_exec() -> Result<(PositionCountExec, RecordBatch)> {
+        let host = DictionaryArray::<arrow::datatypes::UInt32Type>::from_iter([
+            Some("a"),
+            Some("b"),
+            None,
+            Some("a"),
+        ]);
+        let batch = RecordBatch::try_from_iter([("host", Arc::new(host) as ArrayRef)])?;
+        let schema = batch.schema();
+        let input = MemorySourceConfig::try_new_exec(
+            &[vec![batch.clone()], vec![batch.clone()]],
+            schema.clone(),
+            None,
+        )?;
+        let key = DictionaryKey {
+            expr: Arc::new(PhysicalColumn::new("host", 0)),
+            path: Arc::from(["host".to_string()]),
+        };
+        let marker = ScalarFunctionExpr::try_new(
+            Arc::new(low_cardinality_udf()?),
+            vec![key.expr.clone()],
+            &schema,
+            Arc::default(),
+        )?;
+        let count = AggregateExprBuilder::new(count_udaf(), vec![lit(1_i64)])
+            .schema(schema.clone())
+            .alias("n")
+            .build()?;
+        let agg = Arc::new(AggregateExec::try_new(
+            AggregateMode::Partial,
+            PhysicalGroupBy::new_single(vec![(Arc::new(marker), "k".into())]),
+            vec![Arc::new(count)],
+            vec![None],
+            input.clone(),
+            schema,
+        )?);
+        Ok((
+            PositionCountExec::new(input, key, agg.schema(), Some(agg)),
+            batch,
+        ))
+    }
+
+    #[tokio::test]
+    async fn test_tag_count_fallback_metrics() -> Result<()> {
+        let (exec, batch) = tag_count_exec()?;
+        let ctx = SessionContext::new();
+        // The memory source takes the direct fallback. The second partition
+        // models a scanner that returns only decoded rows.
+        let direct = exec.execute(0, ctx.task_ctx())?;
+        let rows = futures::stream::iter([Ok(DictionaryCountBatch::Rows(batch))]).boxed();
+        let streamed =
+            exec.count_tags(1, rows, exec.tag_aggregate.clone().unwrap(), ctx.task_ctx())?;
+        direct.try_collect::<Vec<_>>().await?;
+        streamed.try_collect::<Vec<_>>().await?;
+        let metrics = exec.metrics().unwrap();
+        assert_eq!(metrics.output_rows(), Some(6));
+        let mut partitions = metrics
+            .iter()
+            .filter_map(|m| {
+                if let MetricValue::ElapsedCompute(time) = m.value() {
+                    assert!(time.value() > 0);
+                    return m.partition();
+                }
+                None
+            })
+            .collect::<Vec<_>>();
+        partitions.sort_unstable();
+        assert_eq!(partitions, [0, 1]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_tag_counts_around_decoded_rows() -> Result<()> {
+        let (exec, batch) = tag_count_exec()?;
+        let input = futures::stream::iter([
+            Ok(DictionaryCountBatch::Counts(vec![
+                (Some("a".into()), 3),
+                (None, 2),
+            ])),
+            Ok(DictionaryCountBatch::Rows(batch)),
+            Ok(DictionaryCountBatch::Counts(vec![
+                (Some("a".into()), 5),
+                (None, 4),
+            ])),
+        ]);
+        let stream = exec.count_tags(
+            0,
+            input.boxed(),
+            exec.tag_aggregate.clone().unwrap(),
+            SessionContext::new().task_ctx(),
+        )?;
+        let batches = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            stream.try_collect::<Vec<_>>(),
+        )
+        .await
+        .unwrap()?;
+        let metrics = exec.metrics().unwrap();
+        assert_eq!(metrics.output_rows(), Some(7));
+        // Both the partial aggregate and the conversion of counted groups did work.
+        let timers = metrics
+            .iter()
+            .filter(|m| matches!(m.value(), MetricValue::ElapsedCompute(time) if time.value() > 0));
+        assert_eq!(timers.count(), 2);
+        assert_eq!(
+            metrics
+                .sum(|m| matches!(m.value(), MetricValue::OutputBatches(_)))
+                .unwrap()
+                .as_usize(),
+            batches.len()
+        );
+        assert_eq!(
+            metrics
+                .sum(|m| matches!(m.value(), MetricValue::OutputBytes(_)))
+                .unwrap()
+                .as_usize(),
+            batches
+                .iter()
+                .map(get_record_batch_memory_size)
+                .sum::<usize>()
+        );
+        let mut totals = Totals::new();
+        for batch in batches {
+            let keys = batch.column(0).as_string_view();
+            let counts = batch.column(1).as_primitive::<Int64Type>();
+            for (key, n) in keys.iter().zip(counts.values()) {
+                *totals.entry(key.map(str::to_owned)).or_default() += n;
+            }
+        }
+        assert_eq!(
+            totals,
+            Totals::from([(Some("a".into()), 10), (Some("b".into()), 1), (None, 7)])
+        );
+        Ok(())
     }
 
     #[tokio::test]
@@ -492,6 +884,36 @@ mod tests {
             batches[0].column(1).as_primitive::<Int64Type>().value(0),
             8191
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_dictionary_count_literals() -> Result<()> {
+        let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(2));
+        ctx.register_udf(low_cardinality_udf()?);
+        let batch = dictionary_batch(vec![0, 0, 0], vec!["a"])?;
+        let table = MemTable::try_new(batch.schema(), vec![vec![batch], vec![]])?;
+        ctx.register_table("t", Arc::new(table))?;
+        for (arg, expected) in [("*", 3), ("2", 3), ("NULL", 0)] {
+            let plan = ctx
+                .sql(&format!(
+                    "SELECT to_low_cardinality(host) AS k, count({arg}) FROM t GROUP BY k"
+                ))
+                .await?
+                .create_physical_plan()
+                .await?;
+            let plan = DictionaryGroupPhysicalRule.optimize(plan, &ConfigOptions::default())?;
+            assert_eq!(
+                plan.exists(|node| Ok(node.is::<PositionCountExec>()))?,
+                expected != 0
+            );
+            let batches = collect(plan, ctx.task_ctx()).await?;
+            assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+            assert_eq!(
+                batches[0].column(1).as_primitive::<Int64Type>().value(0),
+                expected
+            );
+        }
         Ok(())
     }
 
@@ -593,6 +1015,22 @@ mod tests {
     }
 
     #[test]
+    fn test_sliced_dictionary_with_null_runs() -> Result<()> {
+        let mut keys = vec![0; 150];
+        let mut valid = vec![true; keys.len()];
+        for i in [1, 64, 65, 130, 148] {
+            keys[i] = -1;
+            valid[i] = false;
+        }
+        let keys = Int32Array::new(keys.into(), Some(valid.into())).slice(1, 148);
+        let dict = DictionaryArray::try_new(keys, Arc::new(StringArray::from(vec!["a"])))?;
+        let mut totals = Totals::new();
+        add_positions(&dict, &mut totals);
+        assert_eq!(totals, Totals::from([(None, 5), (Some("a".into()), 143)]));
+        Ok(())
+    }
+
+    #[test]
     fn test_long_dictionary_value_fallback() -> Result<()> {
         let value = "x".repeat(300 * 1024);
         let dict = DictionaryArray::try_new(
@@ -609,6 +1047,36 @@ mod tests {
         assert_eq!(rows.num_rows(), 1);
         assert_eq!(rows.column(0).as_string::<i32>().value(0), value);
         assert_eq!(rows.column(1).as_ref(), &Int64Array::from(vec![8192]));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_counts_resume_aggregation_after_flush() -> Result<()> {
+        // Each batch fits alone, but the first two exceed the key budget together.
+        let large = "a".repeat(200 * 1024);
+        let repeated = "b".repeat(64 * 1024);
+        let input = [&large, &repeated, &repeated, &repeated]
+            .map(|key| Ok(DictionaryCountBatch::Counts(vec![(Some(key.clone()), 1)])));
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+        let mut stream = PositionCountExec::count_stream(
+            futures::stream::iter(input).boxed(),
+            Arc::new(PhysicalColumn::new("key", 0)),
+            output_schema(DataType::Utf8),
+            MemoryConsumer::new("test").register(&pool),
+        );
+
+        let mut partials = Vec::new();
+        while let Some(batch) = stream.try_next().await? {
+            let keys = batch.column(0).as_string::<i32>();
+            let counts = batch.column(1).as_primitive::<Int64Type>();
+            for row in 0..batch.num_rows() {
+                partials.push((keys.value(row).len(), counts.value(row)));
+            }
+        }
+        assert_eq!(
+            partials,
+            [(large.len(), 1), (repeated.len(), 1), (repeated.len(), 2)]
+        );
         Ok(())
     }
 
