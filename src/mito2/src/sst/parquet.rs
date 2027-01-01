@@ -3595,6 +3595,85 @@ mod tests {
         assert_eq!(metrics.filter_metrics.rows_inverted_filtered, 50);
     }
 
+    /// `LIKE` and `starts_with` on an indexed tag select rows inside a row
+    /// group, which min/max statistics can't.
+    #[tokio::test]
+    async fn test_write_flat_read_with_inverted_index_prefix() {
+        let mut env = TestEnv::new().await;
+        let object_store = env.init_object_store_manager();
+        let file_path = RegionFilePathFactory::new(FILE_DIR.to_string(), PathType::Bare);
+        let metadata = Arc::new(sst_region_metadata());
+        // RG 0 holds `a` and `bx`, RG 1 holds `c`.
+        let flat_source = new_flat_source_from_record_batches(vec![
+            new_record_batch_by_range(&["a", "d"], 0, 50),
+            new_record_batch_by_range(&["bx", "d"], 50, 100),
+            new_record_batch_by_range(&["c", "d"], 100, 200),
+        ]);
+        let write_opts = WriteOptions {
+            row_group_size: 100,
+            ..Default::default()
+        };
+        let indexer_builder = create_test_indexer_builder(
+            &env,
+            object_store.clone(),
+            file_path.clone(),
+            metadata.clone(),
+        );
+        let info = write_flat_sst(
+            object_store.clone(),
+            metadata.clone(),
+            indexer_builder,
+            file_path.clone(),
+            flat_source,
+            &write_opts,
+        )
+        .await;
+        let handle = create_file_handle_from_sst_info(&info, &metadata);
+        let cache = create_test_cache();
+
+        for pred in [
+            col("tag_0").like(lit("b%")),
+            col("tag_0").like(lit("_x")),
+            datafusion::functions::string::expr_fn::starts_with(col("tag_0"), lit("b")),
+        ] {
+            let preds = vec![pred];
+            let inverted_index_applier = InvertedIndexApplierBuilder::new(
+                FILE_DIR.to_string(),
+                PathType::Bare,
+                object_store.clone(),
+                &metadata,
+                HashSet::from_iter([0]),
+                env.get_puffin_manager(),
+            )
+            .with_puffin_metadata_cache(cache.puffin_metadata_cache().cloned())
+            .with_inverted_index_cache(cache.inverted_index_cache().cloned())
+            .build(&preds)
+            .unwrap()
+            .map(Arc::new);
+            let builder = ParquetReaderBuilder::new(
+                FILE_DIR.to_string(),
+                PathType::Bare,
+                handle.clone(),
+                object_store.clone(),
+            )
+            .predicate(Some(Predicate::new(preds.clone())))
+            .inverted_index_appliers([inverted_index_applier, None])
+            .cache(CacheStrategy::EnableAll(cache.clone()));
+            let mut metrics = ReaderMetrics::default();
+            let (_context, selection) = builder
+                .build_reader_input(&mut metrics)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(selection.row_group_count(), 1, "{preds:?}");
+            assert_eq!(50, selection.get(0).unwrap().row_count(), "{preds:?}");
+            assert!(
+                metrics.filter_metrics.rows_inverted_filtered > 0,
+                "{preds:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn test_write_flat_read_with_bloom_filter() {
         let mut env = TestEnv::new().await;

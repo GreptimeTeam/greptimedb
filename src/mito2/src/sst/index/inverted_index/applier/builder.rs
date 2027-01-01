@@ -198,6 +198,10 @@ impl<'a> InvertedIndexApplierBuilder<'a> {
                 Operator::RegexMatch => self.collect_regex_match(left, right),
                 _ => Ok(()),
             },
+            Expr::Like(like) => self.collect_like(like),
+            Expr::ScalarFunction(func) if func.name() == "starts_with" => {
+                self.collect_starts_with(&func.args)
+            }
 
             // TODO(zhongzc): support more expressions, e.g. IsNull, IsNotNull, ...
             _ => Ok(()),
