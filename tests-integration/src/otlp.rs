@@ -812,13 +812,13 @@ mod test {
   "trace_id" STRING NULL SKIPPING INDEX WITH(false_positive_rate = '0.01', granularity = '10240', type = 'BLOOM'),
   "span_id" STRING NULL COMPRESSION WITH(encoding = 'plain', page_size = '64KiB', type = 'zstd'),
   "span_kind" STRING NULL,
-  "span_name" STRING NULL,
+  "span_name" STRING NULL SKIPPING INDEX WITH(false_positive_rate = '0.01', granularity = '10240', type = 'BLOOM'),
   "span_status_code" STRING NULL,
   "span_status_message" STRING NULL,
   "trace_state" STRING NULL,
   "scope_name" STRING NULL,
   "scope_version" STRING NULL,
-  "service_name" STRING NULL SKIPPING INDEX WITH(false_positive_rate = '0.01', granularity = '10240', type = 'BLOOM'),
+  "service_name" STRING NULL,
   "span_attributes" JSON2(
     max_auto_expanded_paths = 100
   ) NULL,
