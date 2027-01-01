@@ -157,6 +157,7 @@ impl SeriesScan {
         } else {
             SeriesScanMode::Legacy
         };
+        StreamContext::prepare_cached_execution(&mut input);
         let mut properties = input.scanner_properties();
         let stream_ctx = Arc::new(StreamContext::seq_scan_ctx(input));
         properties.partitions = vec![stream_ctx.partition_ranges()];
@@ -1043,7 +1044,7 @@ impl RegionScanner for SeriesScan {
         self.properties.clear_dyn_filters_mask();
         self.prepared = Arc::new(prepared::Preparation::default());
         self.clear_preflight_cache();
-        self.stream_ctx.input.predicate.clear_dyn_filters();
+        StreamContext::reset_execution(&mut self.stream_ctx);
         let num_workers = common_stat::get_total_cpu_cores().max(1);
         self.pruner = Arc::new(Pruner::new(self.stream_ctx.clone(), num_workers));
         self.legacy_receivers.lock().unwrap().clear();

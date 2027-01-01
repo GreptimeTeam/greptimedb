@@ -124,6 +124,7 @@ impl SeqScan {
 
     fn with_stream_ctx(mut stream_ctx: StreamContext) -> Self {
         let split = stream_ctx.input.split.take();
+        StreamContext::prepare_cached_execution(&mut stream_ctx.input);
         let mut properties = stream_ctx.input.scanner_properties();
         let stream_ctx = Arc::new(stream_ctx);
         properties.partitions = vec![stream_ctx.partition_ranges()];
@@ -804,7 +805,7 @@ impl RegionScanner for SeqScan {
             *preparation = Arc::default();
         }
         self.properties.clear_dyn_filters_mask();
-        self.stream_ctx.input.predicate.clear_dyn_filters();
+        StreamContext::reset_execution(&mut self.stream_ctx);
         let num_workers = common_stat::get_total_cpu_cores().max(1);
         self.pruner = Arc::new(Pruner::new(self.stream_ctx.clone(), num_workers));
         self.metrics_list = PartitionMetricsList::default();
@@ -845,9 +846,23 @@ pub(crate) fn compaction_input_channel_size() -> usize {
 
 /// Returns whether a sequential scan reads row groups ahead across the partition
 /// ranges of a partition. Not when the range result cache may serve a range, whose
-/// row groups would be read for nothing.
-fn read_ahead_across_ranges(stream_ctx: &StreamContext) -> bool {
-    read_ahead_enabled(&stream_ctx.input) && !may_cache_range_results(stream_ctx)
+/// row groups would be read for nothing. A dynamic scan only replays published
+/// static results though: its cold misses build the ranges themselves and never
+/// fill the cache, so it keeps reading ahead. A range that a warm cache serves
+/// then drops the read prefetched for it.
+pub(super) fn read_ahead_across_ranges(stream_ctx: &StreamContext) -> bool {
+    read_ahead_enabled(&stream_ctx.input)
+        && (!may_cache_range_results(stream_ctx) || has_dyn_filters(stream_ctx))
+}
+
+/// Returns whether the scan carries dynamic filters, whose range cache lookups
+/// never publish a result.
+fn has_dyn_filters(stream_ctx: &StreamContext) -> bool {
+    stream_ctx
+        .input
+        .predicate_group()
+        .predicate()
+        .is_some_and(|predicate| !predicate.dyn_filters().is_empty())
 }
 
 /// Builds flat sources for the partition range and push them to the `sources` vector.

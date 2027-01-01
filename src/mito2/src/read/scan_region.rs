@@ -22,7 +22,7 @@ pub use aggr::overlap as metadata_aggr_overlap;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::num::NonZeroU64;
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Instant;
 
 use api::v1::SemanticType;
@@ -1523,7 +1523,7 @@ pub struct ScanInput {
     pub(crate) remote_read: Option<Arc<RemoteReadContext>>,
     #[cfg(feature = "enterprise")]
     /// Some even when the extension provider returns only SSTs.
-    extension_ranges: Option<Vec<ExtensionRange>>,
+    extension_ranges: Option<Arc<[ExtensionRange]>>,
 }
 
 /// Cached output of scan request analysis: the optional range-cache fingerprint
@@ -1587,7 +1587,11 @@ impl ScanInput {
         if !self.extension_ranges().is_empty() {
             return None;
         }
-        Some(Self {
+        Some(self.copy_with_sources(files, memtables))
+    }
+
+    fn copy_with_sources(&self, files: Vec<FileHandle>, memtables: Vec<MemRangeBuilder>) -> Self {
+        Self {
             metadata_aggr_stats: None,
             row_preserving_request: self.row_preserving_request,
             split: None,
@@ -1631,8 +1635,17 @@ impl ScanInput {
             #[cfg(feature = "enterprise")]
             remote_read: self.remote_read.clone(),
             #[cfg(feature = "enterprise")]
-            extension_ranges: self.extension_ranges.as_ref().map(|_| Vec::new()),
-        })
+            extension_ranges: self.extension_ranges.clone(),
+        }
+    }
+
+    fn next_cached_execution(&self) -> Self {
+        debug_assert!(self.scan_fingerprint().is_some());
+        let mut next = self.copy_with_sources(self.files.clone(), self.memtables.clone());
+        next.predicate = self.predicate.retire_cached_execution();
+        next.metadata_aggr_stats = self.metadata_aggr_stats.clone();
+        next.term_count = self.term_count;
+        next
     }
 
     /// Creates a new [ScanInputBuilder].
@@ -2079,7 +2092,7 @@ impl ScanInputBuilder {
     #[cfg(feature = "enterprise")]
     #[must_use]
     pub(crate) fn with_extension_ranges(mut self, extension_ranges: Vec<ExtensionRange>) -> Self {
-        self.input.extension_ranges = Some(extension_ranges);
+        self.input.extension_ranges = Some(extension_ranges.into());
         self
     }
 }
@@ -2897,6 +2910,32 @@ pub(crate) fn residual_properties(
 }
 
 impl StreamContext {
+    /// Memtable ranges retain their original predicate. Isolate the SST handles
+    /// before a cache loader can outlive this scanner through another reader.
+    pub(crate) fn prepare_cached_execution(input: &mut ScanInput) {
+        if input.cache_strategy.has_range_result_cache()
+            && input.scan_fingerprint().is_some()
+            && !input.memtables.is_empty()
+            && !input.requires_narthex_preparation()
+        {
+            input.predicate.preserve_memtable_predicate();
+        }
+    }
+
+    pub(crate) fn reset_execution(ctx: &mut Arc<Self>) {
+        if crate::read::range_cache::may_cache_range_results(ctx)
+            && !ctx.input.requires_narthex_preparation()
+        {
+            *ctx = Arc::new(Self::with_ranges(
+                ctx.input.next_cached_execution(),
+                ctx.ranges.clone(),
+                ctx.query_start,
+            ));
+        } else {
+            ctx.input.predicate.clear_dyn_filters();
+        }
+    }
+
     /// See [RegionScanner::time_range_fingerprints].
     ///
     /// A memtable read yields no rows outside the time range of the scan range that holds
@@ -3385,7 +3424,9 @@ impl StreamContext {
             }
             })
             .collect();
-        self.input.predicate.add_dyn_filters(filter_expr);
+        if !self.input.predicate.add_dyn_filters(filter_expr) {
+            supported.fill(false);
+        }
         supported
     }
 
@@ -3407,6 +3448,23 @@ impl StreamContext {
     }
 }
 
+/// Admission state shared by a scanner's predicate and memtable ranges.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum DynamicInstallState {
+    #[default]
+    Open,
+    /// A static range-cache key was admitted during this execution.
+    CacheClosed,
+    /// The execution ended; its cache admission is permanently closed.
+    Retired,
+}
+
+pub(crate) enum RangeCacheMode {
+    Bypass,
+    ReadOnly,
+    Shared,
+}
+
 /// Predicates to evaluate.
 /// It only keeps filters that [SimpleFilterEvaluator] supports.
 #[derive(Clone, Default)]
@@ -3418,6 +3476,8 @@ pub struct PredicateGroup {
     predicate_without_region: Predicate,
     /// Region partition expression restored from metadata.
     region_partition_expr: Option<PartitionExpr>,
+    dynamic_install_state: Arc<Mutex<DynamicInstallState>>,
+    memtable_predicate: Option<Predicate>,
 }
 
 impl PredicateGroup {
@@ -3481,6 +3541,8 @@ impl PredicateGroup {
             predicate_all,
             predicate_without_region,
             region_partition_expr,
+            dynamic_install_state: Arc::default(),
+            memtable_predicate: None,
         })
     }
 
@@ -3507,16 +3569,91 @@ impl PredicateGroup {
         }
     }
 
-    /// Add dynamic filters in the predicates.
-    pub(crate) fn add_dyn_filters(&self, dyn_filters: Vec<Arc<DynamicFilterPhysicalExpr>>) {
-        self.predicate_all.add_dyn_filters(dyn_filters.clone());
-        self.predicate_without_region.add_dyn_filters(dyn_filters);
+    /// Keeps the original all-predicate live for captured memtable ranges while
+    /// giving SST pruning an independent predicate handle with the same filters.
+    fn preserve_memtable_predicate(&mut self) {
+        let memtable_predicate = self.predicate_all.clone();
+        let dyn_filters = memtable_predicate.dyn_filters();
+        self.predicate_all = Predicate::with_dyn_filters(
+            memtable_predicate.exprs().to_vec(),
+            dyn_filters.as_ref().clone(),
+        );
+        self.memtable_predicate = Some(memtable_predicate);
     }
 
-    /// Removes dynamic filters while preserving the static and region predicates.
-    pub(crate) fn clear_dyn_filters(&self) {
+    fn add_dyn_filter_handles(&self, dyn_filters: Vec<Arc<DynamicFilterPhysicalExpr>>) {
+        self.predicate_all.add_dyn_filters(dyn_filters.clone());
+        self.predicate_without_region
+            .add_dyn_filters(dyn_filters.clone());
+        if let Some(memtable_predicate) = &self.memtable_predicate {
+            memtable_predicate.add_dyn_filters(dyn_filters);
+        }
+    }
+
+    fn clear_dyn_filter_handles(&self) {
         self.predicate_all.clear_dyn_filters();
         self.predicate_without_region.clear_dyn_filters();
+        if let Some(memtable_predicate) = &self.memtable_predicate {
+            memtable_predicate.clear_dyn_filters();
+        }
+    }
+
+    /// Install atomically with static range-cache admission. A rejected filter remains
+    /// the responsibility of the residual filter above the scan.
+    pub(crate) fn add_dyn_filters(&self, dyn_filters: Vec<Arc<DynamicFilterPhysicalExpr>>) -> bool {
+        if dyn_filters.is_empty() {
+            return true;
+        }
+        let state = self.dynamic_install_state.lock().unwrap();
+        if matches!(
+            *state,
+            DynamicInstallState::CacheClosed | DynamicInstallState::Retired
+        ) {
+            return false;
+        }
+        self.add_dyn_filter_handles(dyn_filters);
+        true
+    }
+
+    /// Close installation only if the entire execution has no dynamic filters. A static
+    /// key then remains static through prefetch, shared loaders and both series phases.
+    pub(crate) fn range_cache_mode(&self) -> RangeCacheMode {
+        let mut state = self.dynamic_install_state.lock().unwrap();
+        if *state == DynamicInstallState::Retired {
+            return RangeCacheMode::Bypass;
+        }
+        if !self.predicate_all.dyn_filters().is_empty() {
+            return RangeCacheMode::ReadOnly;
+        }
+        *state = DynamicInstallState::CacheClosed;
+        RangeCacheMode::Shared
+    }
+
+    /// Detached series tasks and other readers of a shared scan must not publish
+    /// a pruned result after reset, nor observe the next execution’s filters.
+    fn retire_cached_execution(&self) -> Self {
+        let mut state = self.dynamic_install_state.lock().unwrap();
+        *state = DynamicInstallState::Retired;
+        self.clear_dyn_filter_handles();
+        Self {
+            time_filters: self.time_filters.clone(),
+            predicate_all: Predicate::new(self.predicate_all.exprs().to_vec()),
+            predicate_without_region: Predicate::new(
+                self.predicate_without_region.exprs().to_vec(),
+            ),
+            region_partition_expr: self.region_partition_expr.clone(),
+            dynamic_install_state: Arc::new(Mutex::new(DynamicInstallState::Open)),
+            memtable_predicate: self.memtable_predicate.clone(),
+        }
+    }
+
+    /// Reset an execution that cannot have a shared range loader.
+    pub(crate) fn clear_dyn_filters(&self) {
+        let mut state = self.dynamic_install_state.lock().unwrap();
+        self.clear_dyn_filter_handles();
+        if *state == DynamicInstallState::CacheClosed {
+            *state = DynamicInstallState::Open;
+        }
     }
 
     /// Returns the region partition expr from metadata, if any.
@@ -4375,6 +4512,38 @@ mod tests {
         let predicate_without_region = predicate_group.predicate_without_region().unwrap();
         assert!(predicate_without_region.exprs().is_empty());
         assert_eq!(1, predicate_without_region.dyn_filters().len());
+    }
+
+    #[test]
+    fn series_reset_isolates_cache_loaders_and_keeps_memtable_filters_live() {
+        let mut old = PredicateGroup::default();
+        let memtable = old.predicate_all.clone();
+        old.preserve_memtable_predicate();
+        let filter = Arc::new(DynamicFilterPhysicalExpr::new(vec![], physical_lit(true)));
+        assert!(old.add_dyn_filters(vec![filter.clone()]));
+        assert!(matches!(
+            old.range_cache_mode(),
+            super::RangeCacheMode::ReadOnly
+        ));
+        let next = old.retire_cached_execution();
+        assert!(matches!(
+            old.range_cache_mode(),
+            super::RangeCacheMode::Bypass
+        ));
+        assert!(memtable.dyn_filters().is_empty());
+        assert!(matches!(
+            next.range_cache_mode(),
+            super::RangeCacheMode::Shared
+        ));
+        assert!(!next.add_dyn_filters(vec![filter.clone()]));
+        let third = next.retire_cached_execution();
+        assert!(third.add_dyn_filters(vec![filter]));
+        assert_eq!(1, memtable.dyn_filters().len());
+        assert!(next.predicate_all.dyn_filters().is_empty());
+        assert!(matches!(
+            next.range_cache_mode(),
+            super::RangeCacheMode::Bypass
+        ));
     }
 
     #[test]
