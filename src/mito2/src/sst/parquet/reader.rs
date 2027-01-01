@@ -2355,8 +2355,12 @@ impl RowGroupReaderBuilder {
                 refined_selection,
                 self.projection.mask.clone(),
                 build_ctx.fetch_metrics,
-                // Read ahead for the full projection when the prefilter read no column.
-                build_ctx.prefetched,
+                prefilter_ctx
+                    .chunk
+                    .and_then(Arc::into_inner)
+                    .and_then(|slot| slot.into_inner())
+                    .map(FirstFetch::Reuse)
+                    .or(build_ctx.prefetched),
             )
             .await?;
         Ok(hold(self.make_projected_stream(stream)?, selectors))
@@ -4732,6 +4736,66 @@ mod tests {
         (result, fetch_metrics)
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn dynamic_prefilter_reuses_key_chunk_with_optional_memory() {
+        let handle = new_test_dynamic_filter();
+        publish_membership(&handle, &dynamic_producer_schema(), vec![1, 8]);
+        let (mut builder, _) = prefilter_test_builder_with(
+            ObjectStore::new(Memory::default()).unwrap(),
+            10,
+            1,
+            PageIndexPolicy::Skip,
+            None,
+            Predicate::with_dyn_filters(vec![], vec![handle]),
+            CacheStrategy::Disabled,
+        )
+        .await;
+        let (_, control) = read_test_row_group(&builder, 0, None).await;
+        let full = control.data.lock().unwrap().page_size_needed;
+        let key = builder
+            .parquet_meta
+            .row_group(0)
+            .column(0)
+            .compressed_size() as u64;
+        assert!(key > 0);
+        // Size the optional pool for exactly one retained key chunk.
+        let charge = crate::sst::parquet::row_group::align_to_pooled_buf_size(key) as usize;
+        for (share, ahead) in [(0, false), (20, false), (20, true)] {
+            let tracker = QueryMemoryTracker::builder(5 * charge)
+                .optional_percent(share)
+                .build();
+            builder.memory_tracker = Some(tracker.clone());
+            let prefetched = ahead
+                .then(|| FirstFetch::Ahead(builder.read_ahead_request(0, None, u64::MAX).unwrap()));
+            if ahead {
+                assert_eq!(tracker.optional_current(), charge);
+                assert!(tracker.try_reserve_optional(charge).is_none());
+            }
+            let metrics = ParquetFetchMetrics::default();
+            let mut stream = builder
+                .build(RowGroupBuildContext {
+                    row_group_idx: 0,
+                    row_selection: None,
+                    fetch_metrics: Some(&metrics),
+                    prefetched,
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                tracker.optional_current(),
+                if share == 0 { 0 } else { charge }
+            );
+            let batch = stream.next().await.unwrap().unwrap();
+            assert_eq!(test_field_values(&[batch]), vec![1, 8]);
+            drop(stream);
+            assert_eq!(tracker.optional_current(), 0);
+            let data = metrics.data.lock().unwrap();
+            let expected = if share == 0 { full + key } else { full };
+            assert_eq!(data.page_size_needed, expected);
+            assert_eq!(data.page_size_to_fetch_store, expected);
+        }
+    }
+
     /// A dynamic filter starts as `true` and is published after the plan and the reader
     /// are constructed. Each row group snapshots the current generation when its prefilter
     /// starts, so a later publication still prunes.
@@ -5124,6 +5188,53 @@ mod tests {
             selected.page_size_to_fetch_store,
             all.page_size_to_fetch_store
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn dynamic_prefilter_reuses_noncontiguous_key_pages() {
+        let handle = new_test_dynamic_filter();
+        publish_membership(&handle, &dynamic_producer_schema(), vec![1, 99_998]);
+        let props = WriterProperties::builder()
+            .set_data_page_row_count_limit(10_000)
+            .set_write_batch_size(1024)
+            .build();
+        let (mut builder, _) = prefilter_test_builder_with(
+            ObjectStore::new(Memory::default()).unwrap(),
+            100_000,
+            1,
+            PageIndexPolicy::Optional,
+            Some(props),
+            Predicate::with_dyn_filters(vec![], vec![handle]),
+            CacheStrategy::Disabled,
+        )
+        .await;
+        let index = builder.parquet_meta.offset_index().unwrap();
+        assert!(index[0][0].page_locations().len() > 2);
+        let mut needed = Vec::new();
+        for share in [0, 20] {
+            builder.memory_tracker = Some(
+                QueryMemoryTracker::builder(64 * 1024 * 1024)
+                    .optional_percent(share)
+                    .build(),
+            );
+            let metrics = ParquetFetchMetrics::default();
+            let mut stream = builder
+                .build(RowGroupBuildContext {
+                    row_group_idx: 0,
+                    row_selection: None,
+                    fetch_metrics: Some(&metrics),
+                    prefetched: None,
+                })
+                .await
+                .unwrap();
+            let mut batches = Vec::new();
+            while let Some(batch) = stream.next().await {
+                batches.push(batch.unwrap());
+            }
+            assert_eq!(test_field_values(&batches), vec![1, 99_998]);
+            needed.push(metrics.data.lock().unwrap().page_size_needed);
+        }
+        assert!(needed[1] < needed[0], "{needed:?}");
     }
 
     /// Reads one row group of the projected columns through the projected reader and

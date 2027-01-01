@@ -252,9 +252,88 @@ impl SstParquetRangeFetcher {
         Ok(counts)
     }
 
+    fn reserve_chunk(&self, range: &Range<u64>) -> Option<Arc<QueryMemoryReservation>> {
+        #[cfg(feature = "enterprise")]
+        if self.remote.is_some() {
+            return None;
+        }
+        let page_size = self
+            .cache_strategy
+            .sst_page_cache()
+            .map(|cache| cache.page_size());
+        let charge = PrefetchedRanges::charge_of(std::slice::from_ref(range), page_size);
+        let tracker = self.memory_tracker.as_ref()?;
+        tracker
+            .try_reserve_optional(usize::try_from(charge).ok()?)
+            .map(Arc::new)
+    }
+
     /// Consume the first prefetched read only if it covers exactly these ranges.
     async fn fetch_ranges(&mut self, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
         match self.prefetched.take() {
+            Some(FirstFetch::Capture(slot, ahead)) => {
+                let mut reservation = None;
+                let bytes = match ahead {
+                    Some(read) => {
+                        let held = read.held.reservation.clone();
+                        let bytes = read.bytes_of(ranges, self.fetch_metrics.as_ref()).await;
+                        if bytes.is_some() {
+                            reservation = held;
+                        }
+                        bytes
+                    }
+                    None => None,
+                };
+                let bytes = match bytes {
+                    Some(bytes) => bytes,
+                    None => self.fetch_bytes_with_cache(ranges).await?,
+                };
+                // Only retain a single contiguous column chunk. Page selections
+                // and multiple prefilter columns can still use the normal path.
+                if let ([range], [chunk]) = (ranges, bytes.as_slice())
+                    && !range.is_empty()
+                    && range.end - range.start == chunk.len() as u64
+                    && let Some(reservation) = reservation.or_else(|| self.reserve_chunk(range))
+                {
+                    let _ = slot.set(PrefilterChunk {
+                        range: range.clone(),
+                        bytes: chunk.clone(),
+                        reservation: Some(reservation),
+                    });
+                }
+                return Ok(bytes);
+            }
+            Some(FirstFetch::Reuse(chunk)) => {
+                let mut missing = Vec::new();
+                let mut output = Vec::with_capacity(ranges.len());
+                for range in ranges {
+                    if chunk.range.start <= range.start
+                        && range.start <= range.end
+                        && range.end <= chunk.range.end
+                    {
+                        let start = (range.start - chunk.range.start) as usize;
+                        let end = (range.end - chunk.range.start) as usize;
+                        output.push(Some(chunk.bytes.slice(start..end)));
+                    } else {
+                        missing.push(range.clone());
+                        output.push(None);
+                    }
+                }
+                if !missing.is_empty() {
+                    let mut fetched = self.fetch_bytes_with_cache(&missing).await?.into_iter();
+                    for item in &mut output {
+                        if item.is_none() {
+                            *item = fetched.next();
+                        }
+                    }
+                }
+                return output
+                    .into_iter()
+                    .collect::<Option<Vec<_>>>()
+                    .context(UnexpectedSnafu {
+                        reason: "Missing projected column bytes",
+                    });
+            }
             Some(FirstFetch::Ahead(read)) => {
                 if let Some(bytes) = read.bytes_of(ranges, self.fetch_metrics.as_ref()).await {
                     return Ok(bytes);
@@ -334,10 +413,19 @@ impl SstParquetRangeFetcher {
     }
 }
 
+/// Immutable bytes of the same SST and row group, independent of mask generation.
+pub(crate) struct PrefilterChunk {
+    range: Range<u64>,
+    bytes: Bytes,
+    reservation: Option<Arc<QueryMemoryReservation>>,
+}
+
 /// Bytes available to the decoder before its first storage request.
 pub(crate) enum FirstFetch {
     /// The consumer accounts for the read when it takes the bytes.
     Ahead(PrefetchedRanges),
+    Capture(Arc<OnceLock<PrefilterChunk>>, Option<PrefetchedRanges>),
+    Reuse(PrefilterChunk),
     /// A dictionary probe already accounted for this chunk, including any read-ahead.
     Chunk {
         range: Range<u64>,
@@ -355,15 +443,14 @@ pub(crate) struct PrefetchedRanges {
     bytes: Shared<BoxFuture<'static, Option<Arc<Vec<Bytes>>>>>,
     /// Metrics of the read, added to the metrics of the reader that uses the bytes.
     fetch_metrics: ParquetFetchMetrics,
-    /// Memory and window charge released when every clone is dropped, which is when a
-    /// reader takes the bytes or the read is discarded.
+    /// A decoder retaining the bytes shares the memory charge but not the window slot.
     held: Arc<Held>,
 }
 
 struct Held {
     /// Memory the bytes can keep alive, charged to the reservation and the window.
     charge: u64,
-    _reservation: Option<QueryMemoryReservation>,
+    reservation: Option<Arc<QueryMemoryReservation>>,
     /// Bytes held by the read-ahead window the read belongs to.
     window: OnceLock<Arc<AtomicU64>>,
 }
@@ -407,7 +494,7 @@ impl PrefetchedRanges {
         .shared();
         let held = Arc::new(Held {
             charge,
-            _reservation: reservation,
+            reservation: reservation.map(Arc::new),
             window: OnceLock::new(),
         });
         Self {
@@ -709,6 +796,12 @@ pub fn build_sst_parquet_record_batch_stream(
         .context(ReadParquetSnafu { path: &file_path })?;
 
     Ok(async_stream::try_stream! {
+        // The decoder can keep slices until its stream is dropped. This optional
+        // charge never replaces the full projection's required decode reservation.
+        let _retained = match &mut fetcher.prefetched {
+            Some(FirstFetch::Reuse(chunk)) => chunk.reservation.take(),
+            _ => None,
+        };
         let _reservation = match &mut fetcher.prefetched {
             Some(FirstFetch::Chunk { reservation, .. }) => reservation.take(),
             _ => fetcher.memory_tracker.as_ref()

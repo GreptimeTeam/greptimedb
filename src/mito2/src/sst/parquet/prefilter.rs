@@ -22,7 +22,7 @@ use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::ops::{BitAnd, Range};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use api::v1::SemanticType;
 use common_recordbatch::filter::SimpleFilterEvaluator;
@@ -58,7 +58,7 @@ use crate::sst::parquet::file_range::PreFilterMode;
 use crate::sst::parquet::flat_format::FlatReadFormat;
 use crate::sst::parquet::format::{FIXED_POS_COLUMN_NUM, PrimaryKeyArray, StatValues};
 use crate::sst::parquet::json_leaf::{JsonFilterBinding, JsonLeafBindings};
-use crate::sst::parquet::push_decoder::FirstFetch;
+use crate::sst::parquet::push_decoder::{FirstFetch, PrefilterChunk};
 use crate::sst::parquet::reader::{
     DynamicFilterSnapshot, MaybeFilter, PhysicalFilterContext, RowGroupBuildContext,
     RowGroupReaderBuilder, SimpleFilterContext, expr_has_timestamp_timezone_literal,
@@ -591,6 +591,7 @@ fn cacheable_prefilter_expr(expr: &Expr) -> bool {
 
 /// Context for prefiltering a row group.
 pub(crate) struct PrefilterContext {
+    pub(super) chunk: Option<Arc<OnceLock<PrefilterChunk>>>,
     /// Optional PK filter for legacy primary-key-format parquet.
     pk_filter: Option<Box<dyn PrimaryKeyFilter>>,
     /// Simple filters that can be evaluated directly from the prefilter batch.
@@ -825,6 +826,7 @@ impl PrefilterContextBuilder {
             .build_primary_key_filter()
             .map(|filter| Box::new(filter) as Box<dyn PrimaryKeyFilter>);
         PrefilterContext {
+            chunk: None,
             pk_filter,
             filters: self.filters.clone(),
             physical_filters: self.physical_filters.clone(),
@@ -1266,16 +1268,27 @@ async fn build_prefilter_masks(
         .schema_descr();
     let projection = prefilter_projection(prefilter_ctx, entries, parquet_schema);
 
+    let ahead = match &build_ctx.prefetched {
+        Some(FirstFetch::Ahead(read)) => Some(read.clone()),
+        _ => None,
+    };
+    let dynamic = entries.iter().any(|entry| {
+        matches!(entry.kind, PrefilterEntryKind::Physical(idx) if prefilter_ctx.physical_filters[idx].is_dynamic())
+    });
+    let first = if dynamic {
+        let slot = Arc::new(OnceLock::new());
+        prefilter_ctx.chunk = Some(slot.clone());
+        Some(FirstFetch::Capture(slot, ahead))
+    } else {
+        ahead.map(FirstFetch::Ahead)
+    };
     let mut stream = reader_builder
         .build_with_projection(
             build_ctx.row_group_idx,
             build_ctx.row_selection.clone(),
             projection,
             build_ctx.fetch_metrics,
-            match &build_ctx.prefetched {
-                Some(FirstFetch::Ahead(read)) => Some(FirstFetch::Ahead(read.clone())),
-                _ => None,
-            },
+            first,
         )
         .await?;
 
@@ -2513,6 +2526,7 @@ mod tests {
             &[col("field_0").gt(lit(1_u64)), col("field_0").lt(lit(9_u64))],
         );
         let context = PrefilterContext {
+            chunk: None,
             pk_filter: None,
             filters,
             physical_filters: Vec::new(),
@@ -2576,6 +2590,7 @@ mod tests {
                 PhysicalFilterContext::new_dynamic(&metadata, None, &read_format, &handle).unwrap();
             let snapshot = filter.capture_dynamic_snapshot();
             PrefilterContext {
+                chunk: None,
                 pk_filter: None,
                 filters: Vec::new(),
                 physical_filters: vec![filter],
