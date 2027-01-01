@@ -249,9 +249,14 @@ impl QueueCallSnapshot {
     }
 }
 
-// Below this fan-out, linear searches typically cost less than hashing every
-// partition and route, especially for writes to a small subset of a large table.
-const INDEXED_LOOKUP_MIN_REGIONS: usize = 64;
+fn use_linear_lookup(requested: usize, partitions: usize, routes: usize) -> bool {
+    // A few linear searches can beat probing the requested-ID map for each
+    // source entry. Also keep linear lookup when the total scan cost is small.
+    const MIN_INDEXED_REQUESTS: usize = 48;
+    const MIN_INDEXED_COMPARISONS: usize = 8192;
+    requested < MIN_INDEXED_REQUESTS
+        || requested.saturating_mul(partitions.saturating_add(routes)) < MIN_INDEXED_COMPARISONS
+}
 
 struct RequestedRegion<'a> {
     version: u64,
@@ -331,7 +336,11 @@ async fn eligible_snapshot(
                 "route changed for table {table_id}"
             )));
         }
-        if regions.len() < INDEXED_LOOKUP_MIN_REGIONS {
+        if use_linear_lookup(
+            regions.len(),
+            partition_info.partitions.len(),
+            route.region_routes.len(),
+        ) {
             for (&id, region) in &mut regions {
                 region.partition = partition_info.partitions.iter().find(|p| p.id == id);
                 region.route = route.region_routes.iter().find(|r| r.region.id == id);

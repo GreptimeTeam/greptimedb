@@ -73,7 +73,7 @@ use crate::req_convert::insert::{RowToRegion, fill_reqs_with_impure_default};
 use crate::write_dispatcher::queue::{
     INITIAL_MAP_BYTES, PreparedWriteCall, WriteQueueRuntime, add_column_schema,
     all_records_fit_individually, compatibility_metadata, eligible_snapshot, header_bytes,
-    retained_bytes, table_metadata_bytes, validation_order, vec_capacity_bytes,
+    retained_bytes, table_metadata_bytes, use_linear_lookup, validation_order, vec_capacity_bytes,
 };
 use crate::write_dispatcher::{EntryNotifications, WriteDispatcher, WriteRetryOptions};
 
@@ -711,36 +711,63 @@ async fn test_retained_binary_and_json_payload_capacities() {
     ));
 }
 
+#[test]
+fn test_region_lookup_cost() {
+    assert!(use_linear_lookup(2, 8, 8));
+    assert!(use_linear_lookup(2, 1024, 1024));
+    assert!(use_linear_lookup(63, 65, 65)); // 8190 comparisons
+    assert!(!use_linear_lookup(64, 64, 64)); // 8192 comparisons
+    assert!(!use_linear_lookup(63, 64, 1024));
+    assert!(!use_linear_lookup(63, 1024, 64));
+    assert!(use_linear_lookup(47, 1024, 1024));
+    for count in [48, 63, 64, 1024] {
+        assert!(!use_linear_lookup(count, 1024, 1024));
+    }
+}
+
 #[tokio::test]
 async fn test_preflight_matches_large_region_subset_by_id() {
     let env = create_env(vec![TableSpec {
         table_id: TABLE_1,
         engine: MITO_ENGINE,
         table_version: 1,
-        regions: (1..=128).map(|n| (n, n % 7 + 1)).collect(),
+        regions: (1..=1024).map(|n| (n, n % 7 + 1)).collect(),
     }])
     .await;
-    let entries = (1..=128)
+    let entries = (1..=1024)
         .rev()
         .step_by(2)
+        .chain((1..1024).step_by(2))
         .map(|n| (TABLE_1, n, 1))
         .collect::<Vec<_>>();
     let Some(Body::Inserts(mut inserts)) = env.request(&entries).body else {
         unreachable!()
     };
-    let snapshot = eligible_snapshot(&env.partition_manager, &inserts.requests, &env.table_infos)
-        .await
-        .unwrap()
-        .unwrap();
-    let regions = &snapshot.tables[&TABLE_1].regions;
-    assert_eq!(regions.len(), entries.len());
-    for (_, n, _) in entries {
-        let id = RegionId::new(TABLE_1, n);
-        assert_eq!(regions[&id].leader_peer, peer(n % 7 + 1));
-        assert_eq!(
-            regions[&id].partition_expr_version,
-            env.partition_versions[&id]
-        );
+    // Vary the request count to exercise both strategies against the same table.
+    for count in [2, 63, 64, 1024] {
+        let requests = &mut inserts.requests[..count];
+        let snapshot = eligible_snapshot(&env.partition_manager, requests, &env.table_infos)
+            .await
+            .unwrap()
+            .unwrap();
+        let regions = &snapshot.tables[&TABLE_1].regions;
+        assert_eq!(regions.len(), count);
+        for &(_, n, _) in &entries[..count] {
+            let id = RegionId::new(TABLE_1, n);
+            assert_eq!(regions[&id].leader_peer, peer(n % 7 + 1));
+            assert_eq!(
+                regions[&id].partition_expr_version,
+                env.partition_versions[&id]
+            );
+        }
+        let missing = RegionId::new(TABLE_1, 1025);
+        let original = std::mem::replace(&mut requests[0].region_id, missing.as_u64());
+        assert!(matches!(
+            eligible_snapshot(&env.partition_manager, requests, &env.table_infos).await,
+            Err(error::Error::Unexpected { violated, .. })
+                if violated == format!("missing writable partition for region {missing}")
+        ));
+        requests[0].region_id = original;
     }
     // Both versions are valid for the table, but only for their own Regions.
     let (first, rest) = inserts.requests.split_first_mut().unwrap();
