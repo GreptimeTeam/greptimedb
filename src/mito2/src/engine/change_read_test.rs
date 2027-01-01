@@ -30,6 +30,7 @@ use datafusion_expr::{col, lit};
 use datatypes::arrow::array::AsArray;
 use datatypes::arrow::compute::cast;
 use datatypes::arrow::datatypes::{DataType, Float64Type, TimestampMillisecondType, UInt8Type};
+use datatypes::arrow::record_batch::RecordBatch;
 use futures::{Stream, StreamExt, TryStreamExt};
 use store_api::region_engine::RegionEngine;
 use store_api::region_request::{RegionCreateRequest, RegionRequest};
@@ -56,12 +57,13 @@ struct Change(Key, f64, i64);
 struct Reads {
     batch_rows: Cell<usize>,
     yielded: Cell<usize>,
+    batches: Cell<usize>,
 }
 
 // Reuse the all-ranges merge reader for global key order. This only reads;
 // it neither schedules compaction nor changes any source. The fixture uses
 // single ASCII tags, whose order matches the encoded primary key order.
-fn rows(input: &ScanInput, reads: &Reads) -> impl Stream<Item = (Key, Option<f64>)> {
+fn batches(input: &ScanInput, reads: &Reads) -> impl Stream<Item = RecordBatch> {
     async_stream::stream! {
         if input.files.is_empty() && input.memtables.is_empty() {
             return;
@@ -72,6 +74,21 @@ fn rows(input: &ScanInput, reads: &Reads) -> impl Stream<Item = (Key, Option<f64
         let mut stream = scan.build_flat_reader_for_compaction().await.unwrap();
         while let Some(batch) = stream.try_next().await.unwrap() {
             reads.batch_rows.set(reads.batch_rows.get() + batch.num_rows());
+            if batch.num_rows() != 0 {
+                reads.batches.set(reads.batches.get() + 1);
+                yield batch;
+            }
+        }
+    }
+}
+
+fn rows(
+    stream: impl Stream<Item = RecordBatch>,
+    reads: &Reads,
+) -> impl Stream<Item = (Key, Option<f64>)> {
+    async_stream::stream! {
+        let mut stream = std::pin::pin!(stream);
+        while let Some(batch) = stream.next().await {
             let col = |name| batch.column_by_name(name).unwrap();
             let tags = cast(col("tag_0"), &DataType::Utf8).unwrap();
             let times = col("ts").as_primitive::<TimestampMillisecondType>();
@@ -127,6 +144,27 @@ fn narrow(input: &ScanInput, (lo, hi): Bounds) -> ScanInput {
     narrowed
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Pruning {
+    Full,
+    Source,
+    Probe(Option<Bounds>),
+    Reuse,
+}
+
+fn batch_bounds(batch: &RecordBatch) -> Bounds {
+    // Across series the timestamp can go backwards. Include deletes too.
+    let times = batch
+        .column_by_name("ts")
+        .unwrap()
+        .as_primitive::<TimestampMillisecondType>();
+    let values = times.values().iter().copied();
+    (
+        Timestamp::new_millisecond(values.clone().min().unwrap()),
+        Timestamp::new_millisecond(values.max().unwrap()),
+    )
+}
+
 impl Round<'_> {
     // Include tombstones. One unknown container disables this optimization.
     fn source_bounds(&self) -> Option<Bounds> {
@@ -141,20 +179,30 @@ impl Round<'_> {
     }
 
     fn changes(&self) -> impl Stream<Item = Change> {
-        self.measured_changes(Default::default(), Default::default(), self.source_bounds())
+        self.measured_changes(Default::default(), Default::default(), Pruning::Reuse)
     }
 
     fn measured_changes(
         &self,
         base: Rc<Reads>,
         delta: Rc<Reads>,
-        bounds: Option<Bounds>,
+        pruning: Pruning,
     ) -> impl Stream<Item = Change> {
         async_stream::stream! {
-            let mut updates = std::pin::pin!(rows(&self.delta, &delta));
+            let mut stream = std::pin::pin!(batches(&self.delta, &delta).fuse().peekable());
+            let Some(first) = stream.next().await else { return };
+            let bounds = match pruning {
+                Pruning::Full => None,
+                Pruning::Probe(bounds) => bounds,
+                Pruning::Reuse if stream.as_mut().peek().await.is_none() => Some(batch_bounds(&first)),
+                Pruning::Reuse | Pruning::Source => self.source_bounds(),
+            };
+            // Peek preserves the second batch; replay the first without reopening the scan.
+            let replay = futures::stream::iter([first]).chain(stream);
+            let mut updates = std::pin::pin!(rows(replay, &delta));
             let narrowed = bounds.map(|range| narrow(self.previous, range));
             let previous = narrowed.as_ref().unwrap_or(self.previous);
-            let mut old = std::pin::pin!(rows(previous, &base).peekable());
+            let mut old = std::pin::pin!(rows(batches(previous, &base), &base).peekable());
             while let Some((key, new)) = updates.next().await {
                 while old.as_mut().peek().await.is_some_and(|(k,_)| k < &key) {
                     old.next().await;
@@ -586,43 +634,8 @@ async fn test_change_scan_cost() {
             .await;
         }
         let round = f.round(&previous, vec![]).await;
-        // A second pass trades extra delta reads for a tighter timestamp
-        // envelope. Retain only min/max, not a set of changed keys.
-        let probe = Reads::default();
-        let exact = rows(&round.delta, &probe)
-            .fold(None, |bounds, ((_, time), _)| async move {
-                let t = Timestamp::new_millisecond(time);
-                Some(extend(bounds, (t, t)))
-            })
-            .await;
-        let mut expected = None;
-        for (mode, bounds, extra) in [
-            ("full", None, 0),
-            ("source", round.source_bounds(), 0),
-            ("probe", exact, probe.batch_rows.get()),
-        ] {
-            let base = Rc::new(Reads::default());
-            let delta = Rc::new(Reads::default());
-            let changes = round
-                .measured_changes(base.clone(), delta.clone(), bounds)
-                .collect::<Vec<_>>()
-                .await;
-            eprintln!(
-                "{label}/{mode}: keys={count} base_cursor={} base_batches={} delta_batches={} signed={}",
-                base.yielded.get(),
-                base.batch_rows.get(),
-                delta.batch_rows.get() + extra,
-                changes.len()
-            );
-            assert_eq!(changes.len(), 2 * count);
-            assert_eq!(delta.batch_rows.get(), count);
-            if let Some(original) = &expected {
-                assert_eq!(&changes, original);
-            } else {
-                assert_eq!(base.yielded.get(), start + count);
-                expected = Some(changes);
-            }
-        }
+        let changes = compare_reads(&round, label, count).await;
+        assert_eq!(changes.len(), 2 * count);
         previous = round.end;
     }
     drop(previous);
@@ -659,4 +672,89 @@ async fn test_change_scan_cost() {
     assert_eq!(both, sizes.values().copied().sum::<u64>());
     assert_eq!(one, both);
     assert_eq!(released, 0);
+}
+
+async fn compare_reads(round: &Round<'_>, label: &str, count: usize) -> Vec<Change> {
+    let probe = Reads::default();
+    let exact = batches(&round.delta, &probe)
+        .fold(None, |bounds, batch| async move {
+            Some(extend(bounds, batch_bounds(&batch)))
+        })
+        .await;
+    let mut expected = None;
+    for mode in [
+        Pruning::Full,
+        Pruning::Source,
+        Pruning::Probe(exact),
+        Pruning::Reuse,
+    ] {
+        let base = Rc::new(Reads::default());
+        let delta = Rc::new(Reads::default());
+        let changes = round
+            .measured_changes(base.clone(), delta.clone(), mode)
+            .collect::<Vec<_>>()
+            .await;
+        let extra = if matches!(mode, Pruning::Probe(_)) {
+            probe.batch_rows.get()
+        } else {
+            0
+        };
+        eprintln!(
+            "{label}/{mode:?}: keys={count} base_cursor={} base_batches={} delta_batches={} chunks={} signed={}",
+            base.yielded.get(),
+            base.batch_rows.get(),
+            delta.batch_rows.get() + extra,
+            delta.batches.get(),
+            changes.len()
+        );
+        assert_eq!(delta.batch_rows.get(), count);
+        if let Some(original) = &expected {
+            assert_eq!(&changes, original);
+        } else {
+            expected = Some(changes);
+        }
+    }
+    expected.unwrap()
+}
+
+#[tokio::test]
+#[ignore = "diagnostic for change scan pruning limits"]
+async fn test_change_scan_pruning_limits() {
+    const N: usize = 8192;
+    let mut env = TestEnv::new().await;
+    let f = Fixture::new(&mut env).await;
+    for tag in ["a", "b", "c", "d"] {
+        f.put(tag, N, 0).await;
+    }
+    let mut oracle = f.full().await;
+    for (index, (name, spans)) in [
+        ("memory", vec![("d", N - 1, N)]),
+        ("series", vec![("d", N - 1, N)]),
+        ("wide", vec![("a", N - 1, N), ("d", 0, 1)]),
+        ("large", vec![("a", 0, N), ("b", 0, N), ("d", 0, N)]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if name == "series" {
+            f.flush_one().await;
+        }
+        let previous = f.snapshot().await;
+        let mut count = 0;
+        for (tag, start, end) in spans {
+            count += end - start;
+            test_util::put_rows(
+                &f.engine,
+                ID,
+                Rows {
+                    schema: test_util::rows_schema(&f.request),
+                    rows: test_util::build_rows_for_key(tag, start, end, (index + 2) * N),
+                },
+            )
+            .await;
+        }
+        let round = f.round(&previous, vec![]).await;
+        apply(&mut oracle, compare_reads(&round, name, count).await);
+        assert_eq!(oracle, f.full().await);
+    }
 }

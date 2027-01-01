@@ -106,10 +106,10 @@ compaction output that may have discarded deletes.
 ## Measuring the cost
 
 ```sh
-cargo nextest run -p mito2 --lib --run-ignored ignored-only --no-capture test_change_scan_cost
+cargo nextest run -p mito2 --lib --run-ignored ignored-only --no-capture test_change_scan_
 ```
 
-The diagnostic starts with 32,768 timestamps for one tag. After flushing
+`test_change_scan_cost` starts with 32,768 timestamps for one tag. After flushing
 that base, it advances through an empty interval, single overwrites at the
 first, middle and last timestamps, and a contiguous overwrite of the last
 1,024 timestamps. Each round inherits the previous round's sources.
@@ -154,7 +154,7 @@ these charges; readers at different boundaries can pin distinct sources.
 
 ## Pruning the retained read
 
-The diagnostic replays each sealed interval three ways and compares the
+Each diagnostic replays each sealed interval four ways and compares the
 ordered signed rows, not just their counts:
 
 - `full` aligns from the beginning of the retained read.
@@ -165,8 +165,15 @@ ordered signed rows, not just their counts:
 - `probe` first reads the deduplicated incremental stream to find its minimum
   and maximum timestamp, then reads it again for alignment. `delta_batches`
   includes both passes. Only two timestamps survive the first pass.
+- `reuse` peeks for a second nonempty incremental batch. If the stream has
+  ended, it uses the minimum and maximum over the entire first batch,
+  including deletes. Timestamps need not be monotone across series. If a
+  second batch exists, it falls back to `source`. It passes the first batch
+  and the rest of the stream, including the peeked batch, to alignment in
+  order. This adds one batch of lookahead, not a second incremental scan.
+  The test-only reader uses this mode by default.
 
-A changed key has the same timestamp as its predecessor. Both narrowed reads
+A changed key has the same timestamp as its predecessor. The narrowed reads
 therefore discard disjoint base files and memory ranges and give the SST
 reader a time predicate. Overlapping memory ranges keep their original
 captured reader; they can still return unrelated rows. The prototype does
@@ -176,7 +183,7 @@ can still span the entire table.
 
 In the same run, the readers delivered these row counts:
 
-| Overwrite | Base: full | Base: source | Base: probe | Delta: full or source | Delta: probe |
+| Overwrite | Base: full | Base: source | Base: probe or reuse | Delta: full, source or reuse | Delta: probe |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Empty | 0 | 0 | 0 | 0 | 0 |
 | First | 8,192 | 1 | 1 | 1 | 2 |
@@ -190,6 +197,27 @@ after sequence filtering excludes their rows. Probing avoided that prefix
 on the SST, but the overlapping base memory range still contributed two
 unrelated timestamps in the tail case. This comparison does not establish
 that a second pass is faster or reduces storage traffic.
+
+`test_change_scan_pruning_limits` uses four series sharing 8,192 timestamps
+apiece. It overwrites the last timestamp of the last series first in memory
+and then after flush. It also changes two keys at opposite ends of the time
+range and finally overwrites three whole series. Each round checks the
+signed rows against the unpruned reader and applies them to an independent
+image for comparison with an ordinary region scan.
+
+| Case | Changed keys | Base rows: full | Base rows: reuse | Incremental rows: reuse | Incremental batches: reuse |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Memory only | 1 | 32,768 | 32,768 | 1 | 1 |
+| Same key after flush | 1 | 32,768 | 4 | 1 | 1 |
+| Opposite timestamps | 2 | 32,768 | 32,768 | 2 | 1 |
+| Three whole series | 24,576 | 32,768 | 32,768 | 24,576 | 3 |
+
+For the single-series cases above, reuse matched the probe's base row
+counts with one pass over the incremental input. But exact bounds alone do
+not help when all captured memory ranges overlap the timestamp. After flush,
+the SST time predicate returns one matching row per series, not per changed
+key. Two distant timestamps defeat even the exact envelope. The three-batch
+case exercised the fallback and emitted all 49,152 signed rows in order.
 
 ## Questions before a production implementation
 
