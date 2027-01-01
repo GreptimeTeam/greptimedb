@@ -37,14 +37,14 @@ use jsonb::Number;
 use once_cell::sync::OnceCell;
 use serde_json as serde_json_crate;
 use session::context::Channel;
-use snafu::OptionExt;
+use snafu::{OptionExt, ensure};
 use table::Table;
 use vrl::prelude::{Bytes, VrlValueConvert};
 use vrl::value::value::StdError;
 use vrl::value::{KeyString, Value as VrlValue};
 
 use crate::error::{
-    ArrayElementMustBeObjectSnafu, CoerceIncompatibleTypesSnafu,
+    ArrayElementMustBeObjectSnafu, CoerceIncompatibleTypesSnafu, DuplicateFlattenedKeySnafu,
     IdentifyPipelineColumnTypeMismatchSnafu, InvalidTimestampSnafu, Result,
     TimeIndexMustBeNonNullSnafu, TransformColumnNameMustBeUniqueSnafu,
     TransformMultipleTimestampIndexSnafu, TransformTimestampIndexCountSnafu, ValueMustBeMapSnafu,
@@ -905,8 +905,14 @@ fn identity_pipeline_inner(
     let len = pipeline_maps.len();
 
     for pipeline_map in pipeline_maps {
-        let mut pipeline_map =
-            unwrap_or_continue_if_err!(flatten_object(pipeline_map, max_nested_levels), skip_error);
+        let mut pipeline_map = unwrap_or_continue_if_err!(
+            flatten_object_checked(
+                pipeline_map,
+                max_nested_levels,
+                pipeline_ctx.channel == Channel::Elasticsearch
+            ),
+            skip_error
+        );
         let opt = unwrap_or_continue_if_err!(
             ContextOpt::from_pipeline_map_to_opt(&mut pipeline_map),
             skip_error
@@ -985,12 +991,29 @@ pub fn identity_pipeline(
 /// When the maximum level is reached, the remaining nested structure is serialized to a JSON
 /// string and stored at the current flattened key.
 pub fn flatten_object(object: VrlValue, max_nested_levels: usize) -> Result<VrlValue> {
+    flatten_object_checked(object, max_nested_levels, false)
+}
+
+/// Like [`flatten_object`]; with `reject_duplicates`, a key that two fields flatten to,
+/// such as `{"a": {"b": 1}, "a.b": 2}`, is an error instead of keeping the last value.
+pub fn flatten_object_checked(
+    object: VrlValue,
+    max_nested_levels: usize,
+    reject_duplicates: bool,
+) -> Result<VrlValue> {
     let mut flattened = BTreeMap::new();
     let object = object.into_object().context(ValueMustBeMapSnafu)?;
 
     if !object.is_empty() {
         // it will use recursion to flatten the object.
-        do_flatten_object(&mut flattened, None, object, 1, max_nested_levels);
+        do_flatten_object(
+            &mut flattened,
+            None,
+            object,
+            1,
+            max_nested_levels,
+            reject_duplicates,
+        )?;
     }
 
     Ok(VrlValue::Object(flattened))
@@ -1026,7 +1049,19 @@ fn do_flatten_object(
     object: BTreeMap<KeyString, VrlValue>,
     current_level: usize,
     max_nested_levels: usize,
-) {
+    reject_duplicates: bool,
+) -> Result<()> {
+    let insert =
+        |dest: &mut BTreeMap<KeyString, VrlValue>, key: KeyString, value: VrlValue| -> Result<()> {
+            ensure!(
+                !(reject_duplicates && dest.contains_key(&key)),
+                DuplicateFlattenedKeySnafu {
+                    key: key.to_string()
+                }
+            );
+            dest.insert(key, value);
+            Ok(())
+        };
     for (key, value) in object {
         let new_key = base.map_or_else(
             || key.clone(),
@@ -1041,7 +1076,7 @@ fn do_flatten_object(
                         &VrlValue::Object(object),
                     ))
                     .unwrap_or_else(|_| String::from("{}"));
-                    dest.insert(new_key, VrlValue::Bytes(Bytes::from(json_string)));
+                    insert(dest, new_key, VrlValue::Bytes(Bytes::from(json_string)))?;
                 } else {
                     do_flatten_object(
                         dest,
@@ -1049,21 +1084,21 @@ fn do_flatten_object(
                         object,
                         current_level + 1,
                         max_nested_levels,
-                    );
+                        reject_duplicates,
+                    )?;
                 }
             }
             // Arrays are stringified to ensure no JSON column types in the result.
             VrlValue::Array(_) => {
                 let json_string = serde_json_crate::to_string(&vrl_value_to_serde_json(&value))
                     .unwrap_or_else(|_| String::from("[]"));
-                dest.insert(new_key, VrlValue::Bytes(Bytes::from(json_string)));
+                insert(dest, new_key, VrlValue::Bytes(Bytes::from(json_string)))?;
             }
             // Other leaf types are inserted as-is.
-            _ => {
-                dest.insert(new_key, value);
-            }
+            _ => insert(dest, new_key, value)?,
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1518,6 +1553,14 @@ table_suffix: _${device}
             let flattened_object = flatten_object(input, max_depth).ok();
             assert_eq!(flattened_object, expected);
         }
+    }
+
+    #[test]
+    fn test_flatten_duplicate_keys() {
+        let input = || serde_json::json!({"host": {"name": "a"}, "host.name": "b"}).into();
+        assert!(flatten_object_checked(input(), 10, true).is_err());
+        // Other channels keep one of the values, as before.
+        assert!(flatten_object(input(), 10).is_ok());
     }
 
     #[test]

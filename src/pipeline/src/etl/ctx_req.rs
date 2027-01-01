@@ -230,6 +230,50 @@ impl ContextReq {
     pub fn map_len(&self) -> usize {
         self.req.len()
     }
+
+    /// The option group and table of every insert request.
+    pub fn batch_keys(&self) -> impl Iterator<Item = (&ContextOpt, &str)> {
+        self.req
+            .iter()
+            .flat_map(|(opt, reqs)| reqs.iter().map(move |req| (opt, req.table_name.as_str())))
+    }
+
+    /// Splits the requests into one batch per option group and table, so that a table whose
+    /// write fails does not fail the other tables.
+    pub fn into_table_batches(
+        self,
+        ctx: QueryContextRef,
+    ) -> Vec<((ContextOpt, String), QueryContextRef, RowInsertRequests)> {
+        let template = ctx.fork();
+        let mut batches = Vec::new();
+        for (opt, reqs) in self.req {
+            let mut ctx = template.fork();
+            if let Some(schema) = &opt.schema {
+                ctx.set_current_schema(schema);
+            }
+            opt.clone().set_query_context(&mut ctx);
+            let ctx: QueryContextRef = Arc::new(ctx);
+
+            let mut by_table: Vec<(String, Vec<RowInsertRequest>)> = Vec::new();
+            for req in reqs {
+                match by_table
+                    .iter_mut()
+                    .find(|(table, _)| *table == req.table_name)
+                {
+                    Some((_, inserts)) => inserts.push(req),
+                    None => by_table.push((req.table_name.clone(), vec![req])),
+                }
+            }
+            for (table, inserts) in by_table {
+                batches.push((
+                    (opt.clone(), table),
+                    ctx.clone(),
+                    RowInsertRequests { inserts },
+                ));
+            }
+        }
+        batches
+    }
 }
 
 // ContextReqIter is an iterator that iterates over the ContextReq.

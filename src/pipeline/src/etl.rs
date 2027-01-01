@@ -39,7 +39,7 @@ use crate::error::{
 };
 use crate::etl::processor::ProcessorKind;
 use crate::etl::transform::transformer::greptime::{
-    RowWithTableSuffix, flatten_object, values_to_row, values_to_rows,
+    RowWithTableSuffix, flatten_object_checked, values_to_row, values_to_rows,
 };
 use crate::tablesuffix::TableSuffixTemplate;
 use crate::{
@@ -361,9 +361,10 @@ impl Pipeline {
                     // SAFETY: `val` was wrapped into an array above.
                     for element in val.as_array_mut().unwrap().iter_mut() {
                         if element.is_object() {
-                            *element = flatten_object(
+                            *element = flatten_object_checked(
                                 std::mem::replace(element, VrlValue::Null),
                                 max_nested_levels,
+                                true,
                             )?;
                         }
                     }
@@ -468,7 +469,11 @@ fn transform_array_elements_by_ctx(
             );
             if flattens_remaining_fields(pipeline_ctx) {
                 value = unwrap_or_continue_if_err!(
-                    flatten_object(value, pipeline_ctx.pipeline_param.max_nested_levels()),
+                    flatten_object_checked(
+                        value,
+                        pipeline_ctx.pipeline_param.max_nested_levels(),
+                        true
+                    ),
                     skip_error
                 );
             }

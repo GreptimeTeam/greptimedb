@@ -783,6 +783,13 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("Field [{key}] is set more than once after flattening"))]
+    DuplicateFlattenedKey {
+        key: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Top level value must be map"))]
     ValueMustBeMap {
         #[snafu(implicit)]
@@ -919,7 +926,8 @@ impl ErrorExt for Error {
             PipelineNotFound { .. }
             | InvalidPipelineVersion { .. }
             | InvalidCustomTimeIndex { .. }
-            | TimeIndexMustBeNonNull { .. } => StatusCode::InvalidArguments,
+            | TimeIndexMustBeNonNull { .. }
+            | DuplicateFlattenedKey { .. } => StatusCode::InvalidArguments,
             MultiPipelineWithDiffSchema { .. }
             | ValueMustBeMap { .. }
             | ArrayElementMustBeObject { .. } => StatusCode::IllegalState,
