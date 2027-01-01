@@ -21,7 +21,7 @@ use snafu::{OptionExt, ensure};
 use store_api::metric_engine_consts::{is_metric_engine, is_metric_engine_internal_column};
 
 use crate::ddl::create_logical_tables::CreateLogicalTablesProcedure;
-use crate::error::{NextSequenceSnafu, Result};
+use crate::error::Result;
 use crate::key::table_info::TableInfoValue;
 use crate::rpc::router::RegionRoute;
 
@@ -152,18 +152,9 @@ impl CreateLogicalTablesProcedure {
                 unassigned.push(task);
             }
         }
-        let ids = allocator
-            .table_id_allocator()
-            .next_batch(unassigned.len())
-            .await?;
-        ensure!(
-            ids.len() == unassigned.len() && ids.iter().all(|id| *id <= u32::MAX as u64),
-            NextSequenceSnafu {
-                err_msg: "invalid logical table ID allocation"
-            }
-        );
+        let ids = allocator.allocate_table_ids(unassigned.len()).await?;
         for (task, id) in unassigned.into_iter().zip(ids) {
-            task.set_table_id(id as u32);
+            task.set_table_id(id);
         }
 
         Ok(())

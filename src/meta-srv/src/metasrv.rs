@@ -25,6 +25,7 @@ use clap::ValueEnum;
 use common_base::Plugins;
 use common_base::readable_size::ReadableSize;
 use common_base::secrets::SecretString;
+use common_catalog::consts::{MAX_USER_TABLE_ID, MIN_USER_TABLE_ID};
 use common_config::{Configurable, DEFAULT_DATA_HOME};
 use common_event_recorder::EventRecorderOptions;
 use common_greptimedb_telemetry::GreptimeDBTelemetryTask;
@@ -48,6 +49,7 @@ use common_meta::peer::{Peer, PeerDiscoveryRef};
 use common_meta::reconciliation::manager::ReconciliationManagerRef;
 use common_meta::region_keeper::MemoryRegionKeeperRef;
 use common_meta::region_registry::LeaderRegionRegistryRef;
+use common_meta::sequence::{Sequence, SequenceBuilder};
 use common_meta::stats::topic::TopicStatsRegistryRef;
 use common_meta::wal_provider::WalProviderRef;
 use common_options::datanode::DatanodeClientOptions;
@@ -100,6 +102,17 @@ use crate::utils::database::DatabaseOperatorRef;
 pub const TABLE_ID_SEQ: &str = "table_id";
 pub const FLOW_ID_SEQ: &str = "flow_id";
 pub const METASRV_DATA_DIR: &str = "metasrv";
+
+/// Builds the table ID sequence shared by standalone, metasrv, and the integration harness.
+///
+/// The sequence allocates IDs in `[MIN_USER_TABLE_ID, MAX_USER_TABLE_ID]`.
+pub fn table_id_sequence(kv_backend: KvBackendRef) -> Sequence {
+    SequenceBuilder::new(TABLE_ID_SEQ, kv_backend)
+        .initial(u64::from(MIN_USER_TABLE_ID))
+        .max(u64::from(MAX_USER_TABLE_ID) + 1)
+        .step(10)
+        .build()
+}
 
 // The datastores that implements metadata kvbackend.
 #[derive(Clone, Debug, PartialEq, Serialize, Default, Deserialize, ValueEnum)]
@@ -1252,6 +1265,17 @@ mod tests {
 
     use super::*;
     use crate::metasrv::MetasrvNodeInfo;
+
+    #[tokio::test]
+    async fn test_table_id_sequence_bounds() {
+        let sequence = table_id_sequence(Arc::new(
+            common_meta::kv_backend::memory::MemoryKvBackend::new(),
+        ));
+        assert_eq!(
+            u64::from(MIN_USER_TABLE_ID)..u64::from(MAX_USER_TABLE_ID) + 1,
+            sequence.min_max().await
+        );
+    }
 
     #[test]
     fn test_election_retry_delay() {
