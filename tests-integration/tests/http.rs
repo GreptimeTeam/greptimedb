@@ -291,6 +291,7 @@ macro_rules! http_tests {
                 test_elasticsearch_pipeline_version,
                 test_elasticsearch_ids,
                 test_elasticsearch_v2_pipeline_flatten,
+                test_elasticsearch_index_templates,
                 test_splunk_logs,
                 test_splunk_raw,
                 test_log_query,
@@ -22014,6 +22015,199 @@ processors:
         r#"[[1704067200,"web-1","hi","1"]]"#,
     )
     .await;
+
+    guard.remove_all().await;
+}
+
+pub async fn test_elasticsearch_index_templates(store_type: StorageType) {
+    common_telemetry::init_default_ut_logging();
+    let (app, mut guard) =
+        setup_test_http_app_with_frontend(store_type, "test_elasticsearch_index_templates").await;
+
+    let client = TestClient::new(app).await;
+    let put = |path: &str, body: Value| {
+        client
+            .put(&format!("/v1/elasticsearch{path}"))
+            .header("content-type", "application/json")
+            .body(body.to_string())
+            .send()
+    };
+    let get = |path: &str| client.get(&format!("/v1/elasticsearch{path}")).send();
+    let head = |path: &str| client.head(&format!("/v1/elasticsearch{path}")).send();
+    let delete = |path: &str| client.delete(&format!("/v1/elasticsearch{path}")).send();
+    let json_body = |res: TestResponse| async move {
+        serde_json::from_str::<Value>(&res.text().await).unwrap()
+    };
+
+    // Composable index templates: the check-then-install sequence of Beats.
+    assert_eq!(head("/_index_template/es_tpl").await.status(), 404);
+    let first = json!({"index_patterns": ["es_tpl*"], "priority": 1});
+    assert_eq!(put("/_index_template/es_tpl", first).await.status(), 200);
+    let template = json!({
+        "index_patterns": ["es_tpl*"],
+        "priority": 10,
+        "data_stream": {},
+        "template": {"mappings": {
+            "dynamic_templates": [
+                {"strings_as_keyword": {"match_mapping_type": "string", "unmatch": "raw*", "mapping": {"type": "keyword"}}}
+            ],
+            "properties": {
+                "message": {"type": "match_only_text"},
+                "host": {"properties": {"name": {"type": "keyword"}}},
+                "raw_text": {"type": "text"}
+            }
+        }}
+    });
+    let res = put("/_index_template/es_tpl", template.clone()).await;
+    assert_eq!(res.status(), 200);
+    assert_eq!(json_body(res).await, json!({"acknowledged": true}));
+    assert_eq!(head("/_index_template/es_tpl").await.status(), 200);
+    // A second PUT replaces the template.
+    let expected = json!({"index_templates": [{"name": "es_tpl", "index_template": template}]});
+    assert_eq!(
+        json_body(get("/_index_template/es_tpl").await).await,
+        expected
+    );
+    assert_eq!(
+        json_body(get("/_index_template/es_t*").await).await,
+        expected
+    );
+    assert_eq!(json_body(get("/_index_template").await).await, expected);
+    assert_eq!(get("/_index_template/missing").await.status(), 404);
+    assert_eq!(
+        put("/_index_template/bad", json!({"priority": 1}))
+            .await
+            .status(),
+        400
+    );
+
+    // Legacy templates: the check-then-install sequence of Logstash.
+    assert_eq!(head("/_template/es_legacy").await.status(), 404);
+    let legacy = json!({
+        "index_patterns": ["es_legacy*"],
+        "order": 1,
+        "mappings": {"properties": {"msg": {"type": "text"}}}
+    });
+    assert_eq!(
+        put("/_template/es_legacy", legacy.clone()).await.status(),
+        200
+    );
+    assert_eq!(head("/_template/es_legacy").await.status(), 200);
+    assert_eq!(
+        json_body(get("/_template/es_legacy").await).await,
+        json!({"es_legacy": legacy})
+    );
+    let res = get("/_template/missing").await;
+    assert_eq!(res.status(), 404);
+    assert_eq!(json_body(res).await, json!({}));
+
+    // Data streams need a matching template with `data_stream`.
+    assert_eq!(get("/_data_stream/es_tpl_ds").await.status(), 404);
+    assert_eq!(
+        put("/_data_stream/es_tpl_ds", json!({})).await.status(),
+        200
+    );
+    assert_eq!(put("/_data_stream/other_ds", json!({})).await.status(), 400);
+
+    // Index creation stores the mappings for the table the first write creates.
+    let index = json!({"mappings": {"properties": {"note": {"type": "text"}}}});
+    let res = put("/es_idx", index.clone()).await;
+    assert_eq!(res.status(), 200);
+    assert_eq!(
+        json_body(res).await,
+        json!({"acknowledged": true, "shards_acknowledged": true, "index": "es_idx"})
+    );
+    assert_eq!(head("/es_idx").await.status(), 200);
+    assert_eq!(
+        json_body(get("/es_idx").await).await,
+        json!({"es_idx": {"aliases": {}, "mappings": index["mappings"], "settings": {}}})
+    );
+    assert_eq!(put("/es_idx", json!({})).await.status(), 400);
+    assert_eq!(head("/es_missing").await.status(), 404);
+    assert_eq!(get("/es_missing").await.status(), 404);
+
+    let res = send_req(
+        &client,
+        vec![(
+            HeaderName::from_static("content-type"),
+            HeaderValue::from_static("application/json"),
+        )],
+        "/v1/elasticsearch/_bulk",
+        r#"
+        {"create":{"_index":"es_tpl_ds"}}
+        {"message":"hello world","host":{"name":"h1"},"tag":"t","raw_text":"r","raw_line":"l","count":1}
+        {"create":{"_index":"es_legacy_1"}}
+        {"msg":"m","other":"o"}
+        {"create":{"_index":"es_idx"}}
+        {"note":"n","plain":"p"}
+        "#
+        .as_bytes()
+        .to_vec(),
+        false,
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(json_body(res).await["errors"], json!(false));
+
+    async fn column_index(client: &TestClient, table: &str, column: &str) -> &'static str {
+        let res = client
+            .get(&format!("/v1/sql?sql=show create table {table}"))
+            .send()
+            .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body: Value = serde_json::from_str(&res.text().await).unwrap();
+        let sql = body["output"][0]["records"]["rows"][0][1].as_str().unwrap();
+        let line = sql
+            .lines()
+            .find(|l| l.trim_start().starts_with(&format!("\"{column}\"")))
+            .unwrap_or_else(|| panic!("no column {column} in {sql}"));
+        match (
+            line.contains("FULLTEXT INDEX"),
+            line.contains("SKIPPING INDEX"),
+        ) {
+            (true, false) => "fulltext",
+            (false, true) => "skipping",
+            (false, false) => "none",
+            _ => panic!("both indexes on {line}"),
+        }
+    }
+    for (table, column, expected) in [
+        ("es_tpl_ds", "message", "fulltext"),
+        ("es_tpl_ds", "host.name", "skipping"),
+        // Explicit properties win over dynamic templates.
+        ("es_tpl_ds", "raw_text", "fulltext"),
+        // Strings left to the dynamic template.
+        ("es_tpl_ds", "tag", "skipping"),
+        ("es_tpl_ds", "raw_line", "none"),
+        ("es_legacy_1", "msg", "fulltext"),
+        ("es_legacy_1", "other", "none"),
+        ("es_idx", "note", "fulltext"),
+        ("es_idx", "plain", "none"),
+    ] {
+        assert_eq!(
+            column_index(&client, table, column).await,
+            expected,
+            "{table}.{column}"
+        );
+    }
+    assert_eq!(get("/_data_stream/es_tpl_ds").await.status(), 200);
+
+    // One row per template: the replaced version is gone.
+    validate_data(
+        "test_elasticsearch_index_templates",
+        &client,
+        "select kind, db, name from greptime_private.elasticsearch_metadata order by kind, name;",
+        r#"[["index","public","es_idx"],["index_template","","es_tpl"],["template","","es_legacy"]]"#,
+    )
+    .await;
+
+    let res = delete("/_index_template/es_tpl").await;
+    assert_eq!(res.status(), 200);
+    assert_eq!(head("/_index_template/es_tpl").await.status(), 404);
+    assert_eq!(delete("/_index_template/es_tpl").await.status(), 404);
+    assert_eq!(delete("/_template/es_legacy").await.status(), 200);
+    assert_eq!(get("/_template").await.status(), 200);
+    assert_eq!(json_body(get("/_template").await).await, json!({}));
 
     guard.remove_all().await;
 }

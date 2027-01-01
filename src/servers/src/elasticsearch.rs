@@ -27,14 +27,15 @@ use headers::ContentType;
 use once_cell::sync::Lazy;
 use pipeline::util::to_pipeline_version;
 use pipeline::{
-    GREPTIME_INTERNAL_IDENTITY_PIPELINE_NAME, GreptimePipelineParams, PipelineDefinition,
+    ContextReq, GREPTIME_INTERNAL_IDENTITY_PIPELINE_NAME, GreptimePipelineParams, PipelineContext,
+    PipelineDefinition,
 };
 use serde_json::{Deserializer, Value, json};
 use servers_api::error::{
     InvalidElasticsearchInputSnafu, ParseJsonSnafu, Result as ServersResult,
     status_code_to_http_status,
 };
-use session::context::{Channel, QueryContext};
+use session::context::{Channel, QueryContext, QueryContextRef};
 use snafu::{ResultExt, ensure};
 use table::requests::{
     SEMANTIC_SIGNAL_TYPE, SEMANTIC_SOURCE, SIGNAL_TYPE_LOG, SOURCE_ELASTICSEARCH,
@@ -43,8 +44,8 @@ use vrl::value::Value as VrlValue;
 
 use crate::http::HttpResponse;
 use crate::http::event::{
-    LogIngesterQueryParams, LogState, PipelineIngestRequest,
-    extract_pipeline_params_map_from_headers, ingest_logs_inner,
+    LogIngesterQueryParams, LogState, PipelineIngestRequest, execute_log_context_req,
+    extract_pipeline_params_map_from_headers,
 };
 use crate::http::extractor::string_value_from_header;
 use crate::http::header::constants::{
@@ -52,6 +53,20 @@ use crate::http::header::constants::{
 };
 use crate::metrics::{
     METRIC_ELASTICSEARCH_LOGS_DOCS_COUNT, METRIC_ELASTICSEARCH_LOGS_INGESTION_ELAPSED,
+    METRIC_HTTP_LOGS_INGESTION_COUNTER, METRIC_HTTP_LOGS_INGESTION_ELAPSED,
+};
+use crate::pipeline::run_pipeline;
+use crate::query_handler::PipelineHandlerRef;
+
+mod mapping;
+mod templates;
+
+pub use templates::{
+    handle_delete_index_template, handle_delete_legacy_template, handle_get_data_stream,
+    handle_get_index, handle_get_index_template, handle_get_index_templates,
+    handle_get_legacy_template, handle_get_legacy_templates, handle_head_index,
+    handle_head_index_template, handle_head_legacy_template, handle_put_data_stream,
+    handle_put_index, handle_put_index_template, handle_put_legacy_template,
 };
 
 // The headers for every response of Elasticsearch API.
@@ -242,7 +257,7 @@ async fn do_handle_bulk_api(
             )),
         );
     }
-    match ingest_logs_inner(
+    match ingest_bulk(
         log_state.log_handler,
         pipeline,
         requests,
@@ -277,6 +292,33 @@ async fn do_handle_bulk_api(
             &items,
         )),
     )
+}
+
+/// Runs the pipeline over the documents and writes the rows, with the index options that
+/// the stored Elasticsearch mappings ask for on new string columns.
+async fn ingest_bulk(
+    handler: PipelineHandlerRef,
+    pipeline: PipelineDefinition,
+    requests: Vec<PipelineIngestRequest>,
+    query_ctx: QueryContextRef,
+    pipeline_params: GreptimePipelineParams,
+) -> ServersResult<HttpResponse> {
+    let exec_timer = Instant::now();
+    let pipeline_ctx = PipelineContext::new(&pipeline, &pipeline_params, query_ctx.channel());
+    let mut ctx_req = ContextReq::default();
+    for req in requests {
+        ctx_req.merge(run_pipeline(&handler, &pipeline_ctx, req, &query_ctx, true).await?);
+    }
+    templates::apply_string_mappings(&handler, &mut ctx_req, &query_ctx).await?;
+    execute_log_context_req(
+        handler,
+        ctx_req,
+        query_ctx,
+        exec_timer,
+        &METRIC_HTTP_LOGS_INGESTION_COUNTER,
+        &METRIC_HTTP_LOGS_INGESTION_ELAPSED,
+    )
+    .await
 }
 
 /// One action of a `_bulk` request, in request order.
