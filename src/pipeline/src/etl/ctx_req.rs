@@ -231,21 +231,31 @@ impl ContextReq {
         self.req.len()
     }
 
-    /// The option group and table of every insert request.
-    pub fn batch_keys(&self) -> impl Iterator<Item = (&ContextOpt, &str)> {
+    /// The batch of [`Self::into_table_batches`] each insert request goes to.
+    pub fn batch_keys(&self, keeps_omission: &impl Fn(&str, &str) -> bool) -> Vec<BatchKey> {
         self.req
             .iter()
-            .flat_map(|(opt, reqs)| reqs.iter().map(move |req| (opt, req.table_name.as_str())))
+            .flat_map(|(opt, reqs)| {
+                reqs.iter()
+                    .map(move |req| BatchKey::new(opt, req, keeps_omission))
+            })
+            .collect()
     }
 
-    /// Splits the requests into one batch per option group and table, so that a table whose
-    /// write fails does not fail the other tables. The rows of one table are merged into
-    /// one insert request, so a region receives them in one write that succeeds or fails
-    /// as a whole.
+    /// Splits the requests into batches by option group and table, so that a table whose
+    /// write fails does not fail the other tables, and merges the rows of a batch into one
+    /// insert request, so a region receives them in one write that succeeds or fails as a
+    /// whole.
+    ///
+    /// `keeps_omission(table, column)` tells whether leaving out a column differs from
+    /// writing null to it, as for an existing column with a default or `NOT NULL`. Rows
+    /// that leave out different such columns go to different batches, so merging only
+    /// fills nulls where a null means the same as leaving the column out.
     pub fn into_table_batches(
         self,
         ctx: QueryContextRef,
-    ) -> Vec<((ContextOpt, String), QueryContextRef, RowInsertRequests)> {
+        keeps_omission: &impl Fn(&str, &str) -> bool,
+    ) -> Vec<(BatchKey, QueryContextRef, RowInsertRequests)> {
         let template = ctx.fork();
         let mut batches = Vec::new();
         for (opt, reqs) in self.req {
@@ -256,30 +266,54 @@ impl ContextReq {
             opt.clone().set_query_context(&mut ctx);
             let ctx: QueryContextRef = Arc::new(ctx);
 
-            let mut by_table: Vec<(String, Vec<RowInsertRequest>)> = Vec::new();
+            let mut by_key: HashMap<BatchKey, Vec<RowInsertRequest>> = HashMap::new();
             for req in reqs {
-                match by_table
-                    .iter_mut()
-                    .find(|(table, _)| *table == req.table_name)
-                {
-                    Some((_, inserts)) => inserts.push(req),
-                    None => by_table.push((req.table_name.clone(), vec![req])),
-                }
+                by_key
+                    .entry(BatchKey::new(&opt, &req, keeps_omission))
+                    .or_default()
+                    .push(req);
             }
-            for (table, inserts) in by_table {
+            for (key, inserts) in by_key {
                 let inserts = merge_table_inserts(inserts);
-                batches.push((
-                    (opt.clone(), table),
-                    ctx.clone(),
-                    RowInsertRequests { inserts },
-                ));
+                batches.push((key, ctx.clone(), RowInsertRequests { inserts }));
             }
         }
         batches
     }
 }
 
-/// Merges the insert requests of one table into as few as possible: requests whose common
+/// A batch of [`ContextReq::into_table_batches`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct BatchKey {
+    pub opt: ContextOpt,
+    pub table: String,
+    /// The columns the rows have, of those whose omission differs from a null.
+    omission_sensitive: Vec<String>,
+}
+
+impl BatchKey {
+    fn new(
+        opt: &ContextOpt,
+        req: &RowInsertRequest,
+        keeps_omission: &impl Fn(&str, &str) -> bool,
+    ) -> Self {
+        let mut omission_sensitive: Vec<String> = req
+            .rows
+            .iter()
+            .flat_map(|rows| &rows.schema)
+            .filter(|c| keeps_omission(&req.table_name, &c.column_name))
+            .map(|c| c.column_name.clone())
+            .collect();
+        omission_sensitive.sort_unstable();
+        Self {
+            opt: opt.clone(),
+            table: req.table_name.clone(),
+            omission_sensitive,
+        }
+    }
+}
+
+/// Merges insert requests of one table into as few as possible: requests whose common
 /// columns have the same type and semantic become one request over the union of their
 /// columns, with nulls for the columns a row does not have.
 fn merge_table_inserts(inserts: Vec<RowInsertRequest>) -> Vec<RowInsertRequest> {
@@ -330,16 +364,20 @@ fn merge_table_inserts(inserts: Vec<RowInsertRequest>) -> Vec<RowInsertRequest> 
                 }
             })
             .collect();
+        // Earlier rows are padded to the final width once, after all merges.
         let width = target.schema.len();
-        for row in &mut target.rows {
-            row.values.resize(width, GreptimeValue { value_data: None });
-        }
         for row in rows.rows {
             let mut values = vec![GreptimeValue { value_data: None }; width];
             for (value, position) in row.values.into_iter().zip(&positions) {
                 values[*position] = value;
             }
             target.rows.push(Row { values });
+        }
+    }
+    for rows in merged.iter_mut().filter_map(|m| m.rows.as_mut()) {
+        let width = rows.schema.len();
+        for row in &mut rows.rows {
+            row.values.resize(width, GreptimeValue { value_data: None });
         }
     }
     merged

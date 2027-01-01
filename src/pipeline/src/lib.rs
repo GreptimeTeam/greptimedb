@@ -20,7 +20,7 @@ mod metrics;
 pub mod options;
 mod tablesuffix;
 
-pub use etl::ctx_req::{ContextOpt, ContextReq};
+pub use etl::ctx_req::{BatchKey, ContextOpt, ContextReq};
 pub use etl::processor::Processor;
 pub use etl::transform::GreptimeTransformer;
 pub use etl::transform::transformer::greptime::{GreptimePipelineParams, SchemaInfo};
