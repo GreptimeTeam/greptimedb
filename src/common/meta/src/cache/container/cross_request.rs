@@ -307,7 +307,11 @@ impl<K: Send + 'static, V: Send + 'static> CrossRequestBatchLoader<K, V> {
             }
             .fail()
         });
-        let ok = matches!(result.as_deref(), Ok([Ok(_)]));
+        // A missing key still confirms that the backend answered the probe.
+        let ok = matches!(
+            result.as_deref(),
+            Ok([Ok(_) | Err(Error::ValueNotExist { .. })])
+        );
         match result {
             Ok(values) => {
                 for (reply, value) in replies.into_iter().zip(values) {

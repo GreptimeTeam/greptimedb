@@ -37,6 +37,20 @@ pub fn new_table_route_cache(
     cache: Cache<(usize, TableId), Arc<TableRoute>>,
     kv_backend: KvBackendRef,
 ) -> TableRouteCache {
+    new_table_route_cache_with_concurrency(
+        name,
+        cache,
+        kv_backend,
+        BatchConcurrency::Progressive(super::DEFAULT_BATCH_CONCURRENCY),
+    )
+}
+
+pub(super) fn new_table_route_cache_with_concurrency(
+    name: String,
+    cache: Cache<(usize, TableId), Arc<TableRoute>>,
+    kv_backend: KvBackendRef,
+    concurrency: BatchConcurrency,
+) -> TableRouteCache {
     let table_route_manager = Arc::new(TableRouteManager::new(kv_backend));
     let init = init_factory(table_route_manager.clone());
 
@@ -55,7 +69,7 @@ pub fn new_table_route_cache(
                         .collect())
                 })
             }),
-            BatchConcurrency::Progressive(crate::cache::table::DEFAULT_BATCH_CONCURRENCY),
+            concurrency,
         )
 }
 

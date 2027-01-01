@@ -972,6 +972,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_missing_probe_drains_queued_batch() {
+        let (cache, mut batches) = gated_cache(BatchConcurrency::Progressive(NonZeroU16::MIN));
+        let mut blocked = Box::pin(cache.get(1));
+        assert!(futures::poll!(&mut blocked).is_pending());
+        let (_, release) = batches.recv().await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut probe = Box::pin(cache.get(2));
+            assert!(futures::poll!(&mut probe).is_pending());
+            let (keys, missing) = batches.recv().await.unwrap();
+            assert_eq!(keys, [2]);
+            let mut queued = Box::pin(cache.get_many(&[3, 4]));
+            assert!(futures::poll!(&mut queued).is_pending());
+            missing.send(error::ValueNotExistSnafu.fail()).unwrap();
+            assert_eq!(probe.await.unwrap(), None);
+            assert!(!cache.contains_key(&2));
+
+            // A replacement probe would take only one key.
+            let (keys, reply) = batches.recv().await.unwrap();
+            assert_eq!(keys, [3, 4]);
+            reply.send(Ok(())).unwrap();
+            assert_eq!(queued.await.unwrap(), [Some(3), Some(4)]);
+        })
+        .await
+        .unwrap();
+        release.send(Ok(())).unwrap();
+        assert_eq!(blocked.await.unwrap(), Some(1));
+    }
+
+    #[tokio::test]
     async fn test_failed_probe_restarts_watch_without_new_arrivals() {
         let (cache, mut batches) = gated_cache(BatchConcurrency::Progressive(NonZeroU16::MIN));
         let mut blocked = Box::pin(cache.get(1));

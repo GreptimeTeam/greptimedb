@@ -43,6 +43,7 @@ mod tests {
 
     use super::*;
     use crate::cache::CacheContainer;
+    use crate::cache::container::BatchConcurrency;
     use crate::ddl::test_util::create_table::test_create_table_task;
     use crate::error::Error;
     use crate::instruction::CacheIdent;
@@ -56,26 +57,30 @@ mod tests {
 
     #[tokio::test]
     async fn test_cross_request_batch_table_info_isolates_decode_errors() {
-        let [healthy, retried] = assert_cross_request_batch(new_table_info_cache, |id| {
-            let info = test_create_table_task("cpu", id).table_info;
-            KeyValue {
-                key: TableInfoKey::new(id).to_bytes(),
-                value: TableInfoValue::new(info).try_as_raw_value().unwrap(),
-            }
-        })
-        .await;
+        let [healthy, retried] =
+            assert_cross_request_batch(table_info::new_table_info_cache_with_concurrency, |id| {
+                let info = test_create_table_task("cpu", id).table_info;
+                KeyValue {
+                    key: TableInfoKey::new(id).to_bytes(),
+                    value: TableInfoValue::new(info).try_as_raw_value().unwrap(),
+                }
+            })
+            .await;
         assert_eq!([healthy.table_id(), retried.table_id()], [1024, 1025]);
     }
 
     #[tokio::test]
     async fn test_cross_request_batch_table_route_isolates_decode_errors() {
-        let routes = assert_cross_request_batch(new_table_route_cache, |id| KeyValue {
-            key: TableRouteKey::new(id).to_bytes(),
-            value: TableRouteValue::logical(id + 100)
-                .try_as_raw_value()
-                .unwrap(),
-        })
-        .await;
+        let routes =
+            assert_cross_request_batch(table_route::new_table_route_cache_with_concurrency, |id| {
+                KeyValue {
+                    key: TableRouteKey::new(id).to_bytes(),
+                    value: TableRouteValue::logical(id + 100)
+                        .try_as_raw_value()
+                        .unwrap(),
+                }
+            })
+            .await;
         let physical_ids = routes.map(|route| match route.as_ref() {
             TableRoute::Logical(logical) => logical.physical_table_id(),
             TableRoute::Physical(_) => panic!("expected a logical route"),
@@ -88,6 +93,7 @@ mod tests {
             String,
             Cache<(usize, TableId), Arc<V>>,
             KvBackendRef,
+            BatchConcurrency,
         ) -> CacheContainer<TableId, Arc<V>, CacheIdent>,
         fixture: impl Fn(TableId) -> KeyValue,
     ) -> [Arc<V>; 2] {
@@ -114,7 +120,12 @@ mod tests {
             }))
             .build()
             .unwrap();
-        let cache = new_cache("test".into(), Cache::new(8), Arc::new(backend));
+        let cache = new_cache(
+            "test".into(),
+            Cache::new(8),
+            Arc::new(backend),
+            BatchConcurrency::Fixed(DEFAULT_BATCH_CONCURRENCY),
+        );
         tokio::time::timeout(Duration::from_secs(5), async {
             // With every slot busy, both independent misses share the next batch.
             let mut pending = Vec::new();

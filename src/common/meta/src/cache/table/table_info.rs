@@ -37,6 +37,20 @@ pub fn new_table_info_cache(
     cache: Cache<(usize, TableId), Arc<TableInfo>>,
     kv_backend: KvBackendRef,
 ) -> TableInfoCache {
+    new_table_info_cache_with_concurrency(
+        name,
+        cache,
+        kv_backend,
+        BatchConcurrency::Progressive(super::DEFAULT_BATCH_CONCURRENCY),
+    )
+}
+
+pub(super) fn new_table_info_cache_with_concurrency(
+    name: String,
+    cache: Cache<(usize, TableId), Arc<TableInfo>>,
+    kv_backend: KvBackendRef,
+    concurrency: BatchConcurrency,
+) -> TableInfoCache {
     let table_info_manager = Arc::new(TableInfoManager::new(kv_backend));
     let init = init_factory(table_info_manager.clone());
 
@@ -54,7 +68,7 @@ pub fn new_table_info_cache(
                         .collect())
                 })
             }),
-            BatchConcurrency::Progressive(crate::cache::table::DEFAULT_BATCH_CONCURRENCY),
+            concurrency,
         )
 }
 
