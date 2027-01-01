@@ -250,9 +250,9 @@ impl QueueCallSnapshot {
 }
 
 fn use_linear_lookup(requested: usize, partitions: usize, routes: usize) -> bool {
-    // A few linear searches can beat probing the requested-ID map for each
-    // source entry. Also keep linear lookup when the total scan cost is small.
-    const MIN_INDEXED_REQUESTS: usize = 48;
+    // Benchmarks favor linear lookup for sparse requests on large tables
+    // below this threshold. Also keep it when the total scan cost is small.
+    const MIN_INDEXED_REQUESTS: usize = 57;
     const MIN_INDEXED_COMPARISONS: usize = 8192;
     requested < MIN_INDEXED_REQUESTS
         || requested.saturating_mul(partitions.saturating_add(routes)) < MIN_INDEXED_COMPARISONS

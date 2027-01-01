@@ -719,8 +719,9 @@ fn test_region_lookup_cost() {
     assert!(!use_linear_lookup(64, 64, 64)); // 8192 comparisons
     assert!(!use_linear_lookup(63, 64, 1024));
     assert!(!use_linear_lookup(63, 1024, 64));
-    assert!(use_linear_lookup(47, 1024, 1024));
-    for count in [48, 63, 64, 1024] {
+    assert!(use_linear_lookup(56, 8192, 8192));
+    assert!(!use_linear_lookup(57, 8192, 8192));
+    for count in [57, 63, 64, 1024] {
         assert!(!use_linear_lookup(count, 1024, 1024));
     }
 }
