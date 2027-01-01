@@ -37,6 +37,8 @@ pub(crate) enum ErrorStrategy {
 ///
 /// Retry Or Ignore:
 /// - [PusherNotFound](error::Error::PusherNotFound), The datanode is unreachable.
+/// - [PushMessage](error::Error::PushMessage), The receiver is dropped.
+/// - [MailboxChannelClosed](error::Error::MailboxChannelClosed).
 /// - Failed to flush region on the Datanode.
 ///
 /// Abort:
@@ -71,23 +73,26 @@ pub(crate) async fn flush_region(
     let receiver = mailbox.send(&ch, msg, timeout).await;
     let receiver = match receiver {
         Ok(receiver) => receiver,
-        Err(error::Error::PusherNotFound { .. }) => match error_strategy {
-            ErrorStrategy::Ignore => {
-                warn!(
-                    "Failed to flush regions({:?}), the datanode({}) is unreachable(PusherNotFound). Skip flush operation.",
-                    region_ids, datanode
-                );
-                return Ok(());
+        Err(err @ (error::Error::PusherNotFound { .. } | error::Error::PushMessage { .. })) => {
+            match error_strategy {
+                ErrorStrategy::Ignore => {
+                    warn!(
+                        "Failed to flush regions({:?}), the datanode({}) is unreachable: {}. Skip flush operation.",
+                        region_ids, datanode, err
+                    );
+                    return Ok(());
+                }
+                ErrorStrategy::Retry => error::RetryLaterSnafu {
+                    reason: format!(
+                        "Failed to send flush regions to datanode {:?}: {}, elapsed: {:?}",
+                        datanode,
+                        err,
+                        now.elapsed()
+                    ),
+                }
+                .fail()?,
             }
-            ErrorStrategy::Retry => error::RetryLaterSnafu {
-                reason: format!(
-                    "Pusher not found for flush regions on datanode {:?}, elapsed: {:?}",
-                    datanode,
-                    now.elapsed()
-                ),
-            }
-            .fail()?,
-        },
+        }
         Err(err) => {
             return Err(err);
         }
@@ -308,5 +313,47 @@ mod tests {
         .await
         .unwrap();
         reply_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_flush_region_dropped_receiver() {
+        let kv_backend = Arc::new(MemoryKvBackend::new());
+        let mailbox_sequence =
+            SequenceBuilder::new("test_flush_region_dropped_receiver", kv_backend).build();
+        let mut mailbox_ctx = MailboxContext::new(mailbox_sequence);
+        let datanode = Peer::new(1, "127.0.0.1:4001");
+        let region_id = RegionId::new(1024, 1);
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        mailbox_ctx
+            .insert_heartbeat_response_receiver(Channel::Datanode(datanode.id), tx)
+            .await;
+        drop(rx);
+        let mailbox = mailbox_ctx.mailbox().clone();
+
+        flush_region(
+            &mailbox,
+            "127.0.0.1:3002",
+            &[region_id],
+            &datanode,
+            Duration::from_secs(5),
+            ErrorStrategy::Ignore,
+            Some(RegionFlushReason::RegionMigration),
+        )
+        .await
+        .unwrap();
+
+        let err = flush_region(
+            &mailbox,
+            "127.0.0.1:3002",
+            &[region_id],
+            &datanode,
+            Duration::from_secs(5),
+            ErrorStrategy::Retry,
+            Some(RegionFlushReason::Repartition),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::RetryLater { .. }), "{err:?}");
+        assert!(err.is_retryable());
     }
 }
