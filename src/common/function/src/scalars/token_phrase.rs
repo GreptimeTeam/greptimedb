@@ -21,6 +21,7 @@
 //! native index of a column with the same tokenizer decides these calls, so
 //! this evaluation and the index must agree on every input.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
@@ -34,6 +35,8 @@ use datafusion_expr::{
     Coercion, ColumnarValue, ScalarFunctionArgs, Signature, TypeSignature, TypeSignatureClass,
     Volatility,
 };
+
+use common_query::token_phrase::phrase_slop;
 
 use crate::function::{Function, FunctionRef};
 use crate::function_registry::{
@@ -112,10 +115,9 @@ impl fmt::Display for TokenPhraseFunction {
 struct PhraseMatcher<'a> {
     tokenizer: &'a dyn Tokenizer,
     terms: Vec<String>,
-    slop: u32,
-    /// The distinct terms, and for each term the index of its distinct term.
-    distinct: Vec<String>,
-    slots: Vec<usize>,
+    /// With a positive slop, the distinct terms and the index into them of
+    /// each term.
+    sloppy: Option<(u32, Vec<String>, Vec<usize>)>,
 }
 
 impl<'a> PhraseMatcher<'a> {
@@ -125,23 +127,24 @@ impl<'a> PhraseMatcher<'a> {
             .into_iter()
             .map(|term| term.into_owned())
             .collect();
-        let mut distinct: Vec<String> = Vec::new();
-        let slots = terms
-            .iter()
-            .map(|term| match distinct.iter().position(|d| d == term) {
-                Some(slot) => slot,
-                None => {
-                    distinct.push(term.clone());
-                    distinct.len() - 1
-                }
-            })
-            .collect();
+        let sloppy = (slop > 0 && terms.len() > 1).then(|| {
+            let mut distinct: Vec<String> = Vec::new();
+            let mut slot_of = HashMap::new();
+            let slots = terms
+                .iter()
+                .map(|term| {
+                    *slot_of.entry(term.as_str()).or_insert_with(|| {
+                        distinct.push(term.clone());
+                        distinct.len() - 1
+                    })
+                })
+                .collect();
+            (slop, distinct, slots)
+        });
         Self {
             tokenizer,
             terms,
-            slop,
-            distinct,
-            slots,
+            sloppy,
         }
     }
 
@@ -150,19 +153,21 @@ impl<'a> PhraseMatcher<'a> {
             return false;
         }
         let tokens = self.tokenizer.tokens(text);
-        if self.slop == 0 {
+        let Some((slop, distinct, slots)) = &self.sloppy else {
             return tokens
                 .windows(self.terms.len())
                 .any(|window| window.iter().zip(&self.terms).all(|(a, b)| a == b));
-        }
-        let mut occurrences = vec![Vec::new(); self.distinct.len()];
+        };
+        let mut occurrences = vec![Vec::new(); distinct.len()];
         for (ordinal, token) in tokens.iter().enumerate() {
-            if let Some(slot) = self.distinct.iter().position(|d| d == token) {
+            if let Some(slot) = distinct.iter().position(|d| d == token) {
                 occurrences[slot].push(ordinal as u32);
             }
         }
         let occurrences: Vec<&[u32]> = occurrences.iter().map(Vec::as_slice).collect();
-        sloppy_phrase_matches(&occurrences, &self.slots, self.slop)
+        let mut work_left = usize::MAX;
+        sloppy_phrase_matches(&occurrences, slots, *slop, &mut work_left)
+            .expect("row evaluation has no work limit")
     }
 }
 
@@ -175,16 +180,7 @@ fn slop_arg(name: &str, slop: Option<&ColumnarValue>) -> datafusion_common::Resu
     let ColumnarValue::Scalar(slop) = slop else {
         return exec_err!("{name}: slop must be a constant");
     };
-    if slop.is_null() {
-        return Ok(None);
-    }
-    let ScalarValue::Int64(Some(slop)) = slop.cast_to(&DataType::Int64)? else {
-        return exec_err!("{name}: slop must be an integer");
-    };
-    if slop < 0 {
-        return exec_err!("{name}: slop must not be negative, got {slop}");
-    }
-    Ok(Some(u32::try_from(slop).unwrap_or(u32::MAX)))
+    phrase_slop(slop).or_else(|reason| exec_err!("{name}: {reason}"))
 }
 
 fn as_str(v: &ScalarValue) -> Option<&str> {
@@ -313,23 +309,42 @@ mod tests {
         }
     }
 
+    /// Expected results are those of a Lucene sloppy phrase query.
     #[test]
-    fn test_sloppy_phrase_counts_moves_over_text_tokens() {
-        let text = "Reset: connection by peer, connection lost";
-        for (phrase, slop, expected) in [
-            ("connection reset", 1, false),
-            ("connection reset", 2, true),
-            ("reset peer", 1, false),
-            ("reset peer", 2, true),
-            ("connection connection", 1, false),
-            ("connection connection", 2, true),
-            ("connection connection connection", 100, false),
+    fn test_sloppy_phrase_matches_like_lucene() {
+        for (text, phrase, slop, expected) in [
+            ("quick brown fox", "quick fox", 0, false),
+            ("quick brown fox", "quick fox", 1, true),
+            ("a b c d e f g h i j", "a j", 7, false),
+            ("a b c d e f g h i j", "a j", 8, true),
+            ("fox quick", "quick fox", 1, false),
+            ("fox quick", "quick fox", 2, true),
+            ("fox brown quick", "quick fox", 2, false),
+            ("fox brown quick", "quick fox", 3, true),
+            ("c b a", "a b c", 3, false),
+            ("c b a", "a b c", 4, true),
+            ("b c a", "a b c", 2, false),
+            ("b c a", "a b c", 3, true),
+            ("quick x x fox quick", "quick fox", 1, false),
+            ("a", "a a", 1, false),
+            ("a b a", "a a", 0, false),
+            ("a b a", "a a", 1, true),
+            ("b a a", "a b a", 1, false),
+            ("b a a", "a b a", 2, true),
+            ("a x a x a", "a a a", 1, false),
+            ("a x a x a", "a a a", 2, true),
+            ("quick", "quick fox", 5, false),
+            ("Quick, BROWN; fox!", "quick fox", 1, true),
         ] {
             assert_eq!(
                 PhraseMatcher::new(&LowercaseAlnum, phrase, slop).matches(text),
                 expected,
-                "{phrase} {slop}"
+                "{text:?} {phrase:?} {slop}"
             );
         }
+        // Long runs of a repeated term.
+        let run = "a ".repeat(4096);
+        assert!(PhraseMatcher::new(&LowercaseAlnum, &run, 1).matches(&run));
+        assert!(!PhraseMatcher::new(&LowercaseAlnum, "a b", 1).matches(&run));
     }
 }

@@ -105,40 +105,57 @@ pub fn phrase_function_tokenizer(function: &str) -> Option<String> {
 /// swapping two adjacent terms costs 2.
 ///
 /// `occurrences[t]` holds the ordinals of distinct term `t` in ascending
-/// order and `slots[i]` the distinct term of the phrase's `i`-th term. Takes
-/// time quadratic in the number of occurrences.
-pub fn sloppy_phrase_matches(occurrences: &[&[u32]], slots: &[usize], slop: u32) -> bool {
-    if slots.is_empty() {
-        return false;
+/// order and `slots[i]` the distinct term of the phrase's `i`-th term. Each
+/// binary search takes one unit of `work_left`; returns `None` once it runs
+/// out.
+pub fn sloppy_phrase_matches(
+    occurrences: &[&[u32]],
+    slots: &[usize],
+    slop: u32,
+    work_left: &mut usize,
+) -> Option<bool> {
+    let Some(&first) = slots.first() else {
+        return Some(false);
+    };
+    let mut needed = vec![0; occurrences.len()];
+    for &slot in slots {
+        needed[slot] += 1;
     }
-    // A match's smallest `p_i - i` is one of these.
-    let mut starts: Vec<i64> = slots
+    if needed
         .iter()
-        .enumerate()
-        .flat_map(|(i, &slot)| occurrences[slot].iter().map(move |&p| p as i64 - i as i64))
-        .collect();
-    starts.sort_unstable();
-    starts.dedup();
-    let mut next = vec![0; occurrences.len()];
-    for start in starts {
-        next.fill(0);
-        // The windows of a repeated term shift right with `i`, so taking the
-        // first free occurrence in each window is an assignment if one exists.
-        let fits = slots.iter().enumerate().all(|(i, &slot)| {
-            let lower = start + i as i64;
-            let ordinals = occurrences[slot];
-            let mut k = next[slot];
-            while k < ordinals.len() && (ordinals[k] as i64) < lower {
-                k += 1;
-            }
-            next[slot] = k + 1;
-            k < ordinals.len() && ordinals[k] as i64 <= lower + slop as i64
-        });
-        if fits {
-            return true;
-        }
+        .zip(occurrences)
+        .any(|(&needed, ordinals)| ordinals.len() < needed)
+    {
+        return Some(false);
     }
-    false
+    let slop = slop as i64;
+    // `left` is the smallest `p_i - i` of the window tried. Every term `i`
+    // must then sit in `[left + i, left + i + slop]`; the windows of a
+    // repeated term shift right with `i`, so taking the first free occurrence
+    // in each is an assignment if one exists.
+    let mut left = occurrences[first][0] as i64 - slop;
+    let mut next = vec![0; occurrences.len()];
+    'window: loop {
+        next.fill(0);
+        for (i, &slot) in slots.iter().enumerate() {
+            *work_left = work_left.checked_sub(1)?;
+            let ordinals = &occurrences[slot][next[slot]..];
+            let lower = left + i as i64;
+            let k = ordinals.partition_point(|&p| (p as i64) < lower);
+            let Some(&p) = ordinals.get(k) else {
+                return Some(false);
+            };
+            let start = p as i64 - i as i64;
+            if start > left + slop {
+                // Moving `left` right only moves each first free occurrence
+                // right, so no window before this one fits.
+                left = start - slop;
+                continue 'window;
+            }
+            next[slot] += k + 1;
+        }
+        return Some(true);
+    }
 }
 
 #[cfg(any(test, feature = "testing"))]
@@ -174,64 +191,26 @@ mod tests {
         }
     }
 
-    /// Expected results are those of a Lucene sloppy phrase query.
     #[test]
-    fn test_sloppy_phrase_matches_like_lucene() {
-        let matches = |text: &str, phrase: &str, slop: u32| {
-            let tokens = LowercaseAlnum.tokens(text);
-            let terms = LowercaseAlnum.tokens(phrase);
-            let mut distinct: Vec<&str> = Vec::new();
-            let slots: Vec<usize> = terms
-                .iter()
-                .map(|term| match distinct.iter().position(|d| d == term) {
-                    Some(slot) => slot,
-                    None => {
-                        distinct.push(term);
-                        distinct.len() - 1
-                    }
-                })
-                .collect();
-            let occurrences: Vec<Vec<u32>> = distinct
-                .iter()
-                .map(|term| {
-                    (0..tokens.len() as u32)
-                        .filter(|&i| tokens[i as usize] == *term)
-                        .collect()
-                })
-                .collect();
-            let occurrences: Vec<&[u32]> = occurrences.iter().map(Vec::as_slice).collect();
-            sloppy_phrase_matches(&occurrences, &slots, slop)
-        };
-        for (text, phrase, slop, expected) in [
-            ("quick brown fox", "quick fox", 0, false),
-            ("quick brown fox", "quick fox", 1, true),
-            ("a b c d e f g h i j", "a j", 7, false),
-            ("a b c d e f g h i j", "a j", 8, true),
-            ("fox quick", "quick fox", 1, false),
-            ("fox quick", "quick fox", 2, true),
-            ("fox brown quick", "quick fox", 2, false),
-            ("fox brown quick", "quick fox", 3, true),
-            ("c b a", "a b c", 3, false),
-            ("c b a", "a b c", 4, true),
-            ("b c a", "a b c", 2, false),
-            ("b c a", "a b c", 3, true),
-            ("quick x x fox quick", "quick fox", 1, false),
-            ("a", "a a", 1, false),
-            ("a b a", "a a", 0, false),
-            ("a b a", "a a", 1, true),
-            ("b a a", "a b a", 1, false),
-            ("b a a", "a b a", 2, true),
-            ("a x a x a", "a a a", 1, false),
-            ("a x a x a", "a a a", 2, true),
-            ("quick", "quick fox", 5, false),
-            ("Quick, BROWN; fox!", "quick fox", 1, true),
-        ] {
-            assert_eq!(
-                matches(text, phrase, slop),
-                expected,
-                "{text:?} {phrase:?} {slop}"
-            );
-        }
+    fn test_sloppy_phrase_matches_stops_when_work_runs_out() {
+        let a: Vec<u32> = (0..4096).collect();
+        let slots = vec![0; 4096];
+        let mut work_left = usize::MAX;
+        assert_eq!(
+            sloppy_phrase_matches(&[&a], &slots, 1, &mut work_left),
+            Some(true)
+        );
+        let mut work_left = 100;
+        assert_eq!(
+            sloppy_phrase_matches(&[&a], &slots, 1, &mut work_left),
+            None
+        );
+        // A term with too few occurrences decides the row without searching.
+        let mut work_left = 0;
+        assert_eq!(
+            sloppy_phrase_matches(&[&a[..1]], &[0, 0], 5, &mut work_left),
+            Some(false)
+        );
     }
 
     #[test]

@@ -15,9 +15,9 @@
 use std::collections::BTreeMap;
 
 use common_base::term_token::{extract_like_probes, extract_regex_probes};
+use common_query::token_phrase::phrase_slop;
 use common_telemetry::warn;
 use datafusion_common::ScalarValue;
-use datafusion_common::arrow::datatypes::DataType;
 use datafusion_expr::expr::{Like, ScalarFunction};
 use datafusion_expr::{BinaryExpr, Expr, Operator};
 use index::target::IndexTarget;
@@ -53,7 +53,6 @@ pub struct FulltextRequest {
     pub phrases: Vec<Vec<TokenPhrase>>,
 }
 
-/// A phrase of a phrase function call.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TokenPhrase {
     pub phrase: String,
@@ -435,14 +434,11 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
         let (column, phrase, slop) = match f.args.as_slice() {
             [column, Expr::Literal(phrase, _)] => (column, phrase, 0),
             [column, Expr::Literal(phrase, _), Expr::Literal(slop, _)] => {
-                // A NULL or negative slop is left to the function.
-                let Ok(ScalarValue::Int64(Some(slop))) = slop.cast_to(&DataType::Int64) else {
+                // A NULL or invalid slop is left to the function.
+                let Ok(Some(slop)) = phrase_slop(slop) else {
                     return Ok(None);
                 };
-                let Ok(slop) = u64::try_from(slop) else {
-                    return Ok(None);
-                };
-                (column, phrase, u32::try_from(slop).unwrap_or(u32::MAX))
+                (column, phrase, slop)
             }
             _ => return Ok(None),
         };

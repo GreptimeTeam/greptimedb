@@ -856,13 +856,13 @@ fn match_rows(
         // With distinct words, a start's searches find occurrences of later
         // words that no other start finds, plus at most one miss, so they never
         // exceed the occurrences of the row. Twice that only stops repeated
-        // words, whose searches per start grow with the phrase length.
+        // words, whose searches per start grow with the phrase length. A sloppy
+        // check spends the same allowance, one unit per binary search.
         budget.searches_left += 2 * cursors
             .iter()
             .map(|cursor| cursor.occurrences.len())
             .sum::<usize>();
         if slop > 0 {
-            // The walk budget bounds the occurrences, and so this check.
             let ordinals: Vec<Vec<u32>> = cursors
                 .iter()
                 .map(|cursor| {
@@ -874,8 +874,12 @@ fn match_rows(
                 })
                 .collect();
             let ordinals: Vec<&[u32]> = ordinals.iter().map(Vec::as_slice).collect();
-            if sloppy_phrase_matches(&ordinals, slots, slop) {
-                found.insert(row);
+            match sloppy_phrase_matches(&ordinals, slots, slop, &mut budget.searches_left) {
+                Some(true) => {
+                    found.insert(row);
+                }
+                Some(false) => {}
+                None => return Ok(None),
             }
             continue;
         }
