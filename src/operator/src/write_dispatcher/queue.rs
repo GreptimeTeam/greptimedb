@@ -32,10 +32,11 @@ use common_catalog::consts::{MITO_ENGINE, MITO2_ENGINE};
 use common_meta::error::Error as MetaError;
 use common_meta::error::Result as MetaResult;
 use common_meta::peer::{Peer, PeerRef};
+use common_meta::rpc::router::RegionRoute;
 use datatypes::data_type::ConcreteDataType;
 use datatypes::schema::{ColumnDefaultConstraint, ColumnSchema, Metadata, TIME_INDEX_KEY};
 use datatypes::value::Value as DatatypesValue;
-use partition::manager::PartitionRuleManager;
+use partition::manager::{PartitionInfoWithVersion, PartitionRuleManager};
 use session::write_progress::WriteProgress;
 use snafu::{OptionExt, ResultExt};
 use store_api::metric_engine_consts::{
@@ -248,6 +249,16 @@ impl QueueCallSnapshot {
     }
 }
 
+// Below this fan-out, linear searches typically cost less than hashing every
+// partition and route, especially for writes to a small subset of a large table.
+const INDEXED_LOOKUP_MIN_REGIONS: usize = 64;
+
+struct RequestedRegion<'a> {
+    version: u64,
+    partition: Option<&'a PartitionInfoWithVersion>,
+    route: Option<&'a RegionRoute>,
+}
+
 async fn eligible_snapshot(
     partition_manager: &PartitionRuleManager,
     inserts: &[RegionInsertRequest],
@@ -278,8 +289,13 @@ async fn eligible_snapshot(
                 entry.insert((info, HashMap::new()))
             }
         };
-        if let Some(existing) = regions.insert(region_id, version)
-            && existing != version
+        let requested = RequestedRegion {
+            version,
+            partition: None,
+            route: None,
+        };
+        if let Some(existing) = regions.insert(region_id, requested)
+            && existing.version != version
         {
             return Err(inconsistent_metadata(format!(
                 "conflicting partition versions for region {region_id}"
@@ -288,7 +304,7 @@ async fn eligible_snapshot(
     }
 
     let mut tables = HashMap::with_capacity(region_requests.len());
-    for (table_id, (info, regions)) in region_requests {
+    for (table_id, (info, mut regions)) in region_requests {
         let (physical_id, route) = partition_manager
             .find_physical_table_route_with_id(table_id)
             .await
@@ -307,17 +323,31 @@ async fn eligible_snapshot(
                 "route changed for table {table_id}"
             )));
         }
+        if regions.len() < INDEXED_LOOKUP_MIN_REGIONS {
+            for (&id, region) in &mut regions {
+                region.partition = partition_info.partitions.iter().find(|p| p.id == id);
+                region.route = route.region_routes.iter().find(|r| r.region.id == id);
+            }
+        } else {
+            // Reuse the requested IDs as the index and keep the first match,
+            // including a route with no leader.
+            for partition in &partition_info.partitions {
+                if let Some(region) = regions.get_mut(&partition.id) {
+                    region.partition.get_or_insert(partition);
+                }
+            }
+            for entry in &route.region_routes {
+                if let Some(region) = regions.get_mut(&entry.region.id) {
+                    region.route.get_or_insert(entry);
+                }
+            }
+        }
         let mut expectations = HashMap::with_capacity(regions.len());
-        for (region_id, version) in regions {
-            let partition = partition_info
-                .partitions
-                .iter()
-                .find(|partition| partition.id == region_id)
-                .ok_or_else(|| {
-                    inconsistent_metadata(format!(
-                        "missing writable partition for region {region_id}"
-                    ))
-                })?;
+        for (region_id, region) in regions {
+            let version = region.version;
+            let partition = region.partition.ok_or_else(|| {
+                inconsistent_metadata(format!("missing writable partition for region {region_id}"))
+            })?;
             if partition.partition_expr.is_none()
                 || partition.partition_expr_version != Some(version)
             {
@@ -325,10 +355,8 @@ async fn eligible_snapshot(
                     "partition changed for region {region_id}"
                 )));
             }
-            let leader_peer = route
-                .region_routes
-                .iter()
-                .find(|r| r.region.id == region_id)
+            let leader_peer = region
+                .route
                 .and_then(|r| r.leader_peer.clone())
                 .context(partition::error::FindLeaderSnafu {
                     table_id,
@@ -531,11 +559,13 @@ fn header_bytes(header: Option<&RegionRequestHeader>) -> Option<u64> {
     total.try_into().ok()
 }
 
+// A record that exceeds the limit or cannot be measured excludes the whole call.
 fn retained_bytes(
     insert: &RegionInsertRequest,
     header: u64,
     snapshot: &QueueCallSnapshot,
     has_progress: bool,
+    max_bytes: u64,
 ) -> Option<u64> {
     let id = RegionId::from_u64(insert.region_id);
     let table = snapshot.tables.get(&id.table_id())?;
@@ -560,7 +590,7 @@ fn retained_bytes(
             .checked_add(shared_progress_bytes()?)?
             .checked_add(u64::try_from(2 * size_of::<SharedCharge>()).ok()?)?;
     }
-    add_rows(insert.rows.as_ref()?, bytes)
+    add_rows(insert.rows.as_ref()?, bytes, max_bytes)
 }
 
 fn records_fit(
@@ -573,17 +603,16 @@ fn records_fit(
     let Some(header) = header_bytes else {
         return false;
     };
-    inserts.iter().all(|insert| {
-        retained_bytes(insert, header, snapshot, has_progress)
-            .is_some_and(|bytes| bytes <= max_bytes)
-    })
+    inserts
+        .iter()
+        .all(|insert| retained_bytes(insert, header, snapshot, has_progress, max_bytes).is_some())
 }
 
 fn add(left: u64, right: u64) -> Option<u64> {
     left.checked_add(right)
 }
 
-fn add_rows(rows: &Rows, mut total: u64) -> Option<u64> {
+fn add_rows(rows: &Rows, mut total: u64, max_bytes: u64) -> Option<u64> {
     total = add(
         total,
         u64::try_from(
@@ -593,23 +622,29 @@ fn add_rows(rows: &Rows, mut total: u64) -> Option<u64> {
         )
         .ok()?,
     )?;
-    for schema in &rows.schema {
-        total = add_column_schema(schema, total)?;
-    }
     total = add(
         total,
         u64::try_from(rows.rows.capacity().checked_mul(size_of::<Row>())?).ok()?,
     )?;
+    if total > max_bytes {
+        return None;
+    }
+    for schema in &rows.schema {
+        total = add_column_schema(schema, total)?;
+    }
     for row in &rows.rows {
         total = add(
             total,
             u64::try_from(row.values.capacity().checked_mul(size_of::<Value>())?).ok()?,
         )?;
+        if total > max_bytes {
+            return None;
+        }
         for value in &row.values {
             total = add_value(value, total)?;
         }
     }
-    Some(total)
+    (total <= max_bytes).then_some(total)
 }
 
 fn add_column_schema(schema: &ProtoColumnSchema, mut total: u64) -> Option<u64> {

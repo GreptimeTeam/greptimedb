@@ -449,7 +449,7 @@ async fn test_per_record_limit_precedes_owner_selection() {
         .unwrap()
         .unwrap();
     let header = header_bytes(pair[0].0.header.as_ref()).unwrap();
-    let limit = retained_bytes(&inserts[0], header, &snapshot, false).unwrap();
+    let limit = retained_bytes(&inserts[0], header, &snapshot, false, u64::MAX).unwrap();
     for (max, fits) in [(limit - 1, false), (limit, true), (limit + 1, true)] {
         assert_eq!(
             records_fit(&inserts[..1], Some(header), &snapshot, false, max),
@@ -468,14 +468,28 @@ async fn test_per_record_limit_precedes_owner_selection() {
 
     // A larger allocation with unchanged contents must increase the charge.
     let mut spare = inserts[0].clone();
-    let original_charge = retained_bytes(&spare, header, &snapshot, false).unwrap();
+    let original_charge = retained_bytes(&spare, header, &snapshot, false, u64::MAX).unwrap();
     let name = &mut spare.rows.as_mut().unwrap().schema[0].column_name;
     let before = name.capacity();
     name.reserve(128);
     let extra = name.capacity() - before;
     assert_eq!(
-        retained_bytes(&spare, header, &snapshot, false),
+        retained_bytes(&spare, header, &snapshot, false, u64::MAX),
         Some(original_charge + extra as u64)
+    );
+    // The last value can push the record over the limit after the last row check.
+    let rows = spare.rows.as_mut().unwrap();
+    rows.schema[0].datatype = ColumnDataType::String as i32;
+    let payload = String::from("payload");
+    let bytes = original_charge + extra as u64 + payload.capacity() as u64;
+    rows.rows[0].values[0].value_data = Some(ValueData::StringValue(payload));
+    assert_eq!(
+        retained_bytes(&spare, header, &snapshot, false, bytes),
+        Some(bytes)
+    );
+    assert_eq!(
+        retained_bytes(&spare, header, &snapshot, false, bytes - 1),
+        None
     );
     let runtime = Arc::new(WriteQueueRuntime::new(limit));
     let dispatcher = env.dispatcher(handler.clone(), &runtime, 0);
@@ -513,6 +527,46 @@ async fn test_per_record_limit_precedes_owner_selection() {
         rows
     );
     assert_eq!(handler.call_count(), 0);
+}
+
+#[tokio::test]
+async fn test_preflight_matches_large_region_subset_by_id() {
+    let env = create_env(vec![TableSpec {
+        table_id: TABLE_1,
+        engine: MITO_ENGINE,
+        table_version: 1,
+        regions: (1..=128).map(|n| (n, n % 7 + 1)).collect(),
+    }])
+    .await;
+    let entries = (1..=128)
+        .rev()
+        .step_by(2)
+        .map(|n| (TABLE_1, n, 1))
+        .collect::<Vec<_>>();
+    let Some(Body::Inserts(mut inserts)) = env.request(&entries).body else {
+        unreachable!()
+    };
+    let snapshot = eligible_snapshot(&env.partition_manager, &inserts.requests, &env.table_infos)
+        .await
+        .unwrap()
+        .unwrap();
+    let regions = &snapshot.tables[&TABLE_1].regions;
+    assert_eq!(regions.len(), entries.len());
+    for (_, n, _) in entries {
+        assert_eq!(
+            regions[&RegionId::new(TABLE_1, n)].leader_peer,
+            peer(n % 7 + 1)
+        );
+    }
+    inserts.requests[0]
+        .partition_expr_version
+        .as_mut()
+        .unwrap()
+        .value ^= 1;
+    assert!(matches!(
+        eligible_snapshot(&env.partition_manager, &inserts.requests, &env.table_infos).await,
+        Err(error::Error::Unexpected { .. })
+    ));
 }
 
 #[tokio::test]
