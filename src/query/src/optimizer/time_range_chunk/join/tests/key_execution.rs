@@ -696,7 +696,9 @@ fn single_collect_left_requires_matching_group_key_and_one_partition() {
             assert_eq!(child.output_partitioning().partition_count(), 1);
         }
     }
-    assert!(try_wrap_join(&valid, &chunk_config).unwrap().is_none());
+    // Without a bucket rewrite, the same join qualifies for time windows.
+    let time_only = try_wrap_join(&valid, &chunk_config).unwrap().unwrap();
+    assert_eq!(time_windows(&time_only).len(), 2);
     let unsupported_flow = single_join_plan(
         &provider,
         &handler,
@@ -779,6 +781,11 @@ fn single_collect_left_requires_matching_group_key_and_one_partition() {
         true,
     );
     assert!(wrap(&multiple_partitions).is_none());
+    assert!(
+        try_wrap_join(&multiple_partitions, &chunk_config)
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]

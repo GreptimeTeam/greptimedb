@@ -14,8 +14,8 @@
 
 //! Experimental fixed-window chunking of a complete FE join subtree.
 //!
-//! The rule matches one `HashJoinExec` whose two children are `RepartitionExec`
-//! stages over `MergeScanExec` leaves. Both remote inputs must be linear plans
+//! The rule matches a partitioned hash join over repartitioned merge scans or a
+//! single-partition collect-left join over cooperative merge scans. Both inputs must be linear plans
 //! with one time-indexed `TableScan`, join on the raw time index, and declare
 //! the same explicit half-open time range. A window replaces only each
 //! `MergeScanExec` remote input: an ordinary logical filter `[lo, hi)` is
@@ -284,7 +284,9 @@ fn rebuild_join_window(
     let right = rebuild_join_child(join.right(), right)?;
     let rebuilt = HashJoinExecBuilder::new(left, right, join.on().to_vec(), *join.join_type())
         .with_projection_ref(join.projection.clone())
-        .with_partition_mode(*join.partition_mode())
+        // With one partition on each side no exchange is needed. Avoid retaining
+        // a collect-left build future on each window after its stream drains.
+        .with_partition_mode(PartitionMode::Partitioned)
         .with_null_equality(join.null_equality())
         .with_null_aware(join.null_aware)
         .with_fetch(join.fetch())
@@ -348,7 +350,7 @@ fn same_join_output_partitioning(left: &Partitioning, right: &Partitioning) -> b
 }
 
 fn find_join_candidate(plan: &Arc<dyn ExecutionPlan>) -> DfResult<Option<Arc<dyn ExecutionPlan>>> {
-    find_join_candidate_with_mode(plan, false)
+    find_join_candidate_with_mode(plan, true)
 }
 
 fn find_join_candidate_with_mode(
@@ -1540,6 +1542,34 @@ mod tests {
             }
         }
         assert_eq!(leaves.len(), 4);
+    }
+
+    #[test]
+    fn single_collect_left_windows_use_partition_local_builds() {
+        let provider = test_table_provider();
+        let ctx = query_context_with(&[(FLOW_RETURN_REGION_SEQ, "true")]);
+        let input = |alias| {
+            Arc::new(super::CooperativeExec::new(merge_scan(
+                remote_plan(&provider, alias, 0, FULL_SPAN_MS),
+                &ctx,
+            ))) as Arc<dyn ExecutionPlan>
+        };
+        let plan = HashJoinExecBuilder::new(input("l"), input("r"), ts_join_on(), JoinType::Inner)
+            .with_partition_mode(PartitionMode::CollectLeft)
+            .build_exec()
+            .unwrap();
+        let wrapped = try_wrap_join(&plan, &ConfigOptions::default())
+            .unwrap()
+            .unwrap();
+        let throttle = wrapped.downcast_ref::<ThrottleExec>().unwrap();
+        let union = throttle.input().downcast_ref::<UnionExec>().unwrap();
+        assert_eq!(union.inputs().len(), 2);
+        for window in union.inputs() {
+            let coalesce = window.downcast_ref::<CoalescePartitionsExec>().unwrap();
+            let join = coalesce.input().downcast_ref::<HashJoinExec>().unwrap();
+            assert_eq!(*join.partition_mode(), PartitionMode::Partitioned);
+            assert_eq!(join.properties().output_partitioning().partition_count(), 1);
+        }
     }
 
     #[test]

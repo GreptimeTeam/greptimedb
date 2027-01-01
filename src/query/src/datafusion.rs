@@ -254,9 +254,33 @@ enum WriteTarget {
     /// An `INSERT` into a plain Mito base table, the only target whose identity proves that a
     /// read of another table cannot touch the rows being written.
     Insert(TableId),
-    /// A `DELETE`, whose input reads the rows it deletes, or an `INSERT` into a table whose engine
-    /// or type cannot be confirmed: no read of the input is proven to leave the target alone.
-    SelfRead,
+    /// Self-reads, unconfirmed targets and append-only Flow sinks keep the original plan.
+    Unchunked,
+}
+
+fn insert_write_target(table: &TableRef, query_ctx: &QueryContextRef) -> WriteTarget {
+    use store_api::mito_engine_options::APPEND_MODE_KEY;
+
+    let Some(table_id) = plan::mito_base_table_id(table) else {
+        return WriteTarget::Unchunked;
+    };
+    // Batching Flow requests terminal watermarks even on full snapshots and manual flushes.
+    // A retry can duplicate batches written before a later branch failed. Keeping the
+    // original plan avoids introducing new partial writes, not all partial writes.
+    if query_ctx
+        .extension(crate::options::FLOW_RETURN_REGION_SEQ)
+        .is_some()
+        && table
+            .table_info()
+            .meta
+            .options
+            .extra_options
+            .get(APPEND_MODE_KEY)
+            .is_some_and(|mode| mode.eq_ignore_ascii_case("true"))
+    {
+        return WriteTarget::Unchunked;
+    }
+    WriteTarget::Insert(table_id)
 }
 
 #[derive(Clone)]
@@ -989,7 +1013,7 @@ impl DatafusionQueryEngine {
         }
         let reads_other_tables = match write_target {
             WriteTarget::Insert(table_id) => plan::reads_provably_other_tables(plan, table_id),
-            WriteTarget::SelfRead => false,
+            WriteTarget::Unchunked => false,
         };
         if reads_other_tables {
             return;
@@ -1085,9 +1109,9 @@ impl DatafusionQueryEngine {
         let table = self.find_table(&table_name, &query_ctx).await?;
 
         let write_target = if matches!(dml.op, WriteOp::Insert(_)) {
-            plan::mito_base_table_id(&table).map_or(WriteTarget::SelfRead, WriteTarget::Insert)
+            insert_write_target(&table, &query_ctx)
         } else {
-            WriteTarget::SelfRead
+            WriteTarget::Unchunked
         };
         let Output { data, meta } = self
             .exec_query_plan((*dml.input).clone(), query_ctx.clone(), Some(write_target))
@@ -1663,7 +1687,7 @@ impl BroadcastFallback {
             // table is not known here, so neither chunking switch is planned for it.
             DatafusionQueryEngine::restrict_bucket_source_planning(
                 &mut ctx,
-                Some(WriteTarget::SelfRead),
+                Some(WriteTarget::Unchunked),
                 &plan,
             );
             let physical_plan = engine.plan_query(&mut ctx, &plan).await?;
@@ -6533,7 +6557,7 @@ mod tests {
         enable(&mut ctx, true, false);
         DatafusionQueryEngine::restrict_bucket_source_planning(
             &mut ctx,
-            Some(WriteTarget::SelfRead),
+            Some(WriteTarget::Unchunked),
             &other,
         );
         assert_eq!(Some((false, false, false)), chunk_options(&ctx));
@@ -6559,7 +6583,7 @@ mod tests {
         enable(&mut ctx, true, true);
         DatafusionQueryEngine::restrict_bucket_source_planning(
             &mut ctx,
-            Some(WriteTarget::SelfRead),
+            Some(WriteTarget::Unchunked),
             &other,
         );
         assert_eq!(Some((false, false, false)), chunk_options(&ctx));
@@ -8203,5 +8227,44 @@ mod tests {
             assert_eq!(terminal.plan_metrics[0].estimated_rows, expected);
             assert_eq!(input.statistics_calls(), before + 1);
         }
+    }
+
+    #[test]
+    fn test_flow_append_only_sink_keeps_original_plan() {
+        use store_api::mito_engine_options::APPEND_MODE_KEY;
+
+        let mut info = test_table_info(
+            PROBE_TABLE_ID,
+            "sink",
+            DEFAULT_SCHEMA_NAME,
+            DEFAULT_CATALOG_NAME,
+            dist_join_test_schema(),
+        );
+        info.meta.engine = "mito".to_string();
+        let flow = Arc::new(
+            QueryContextBuilder::default()
+                .set_extension(
+                    crate::options::FLOW_RETURN_REGION_SEQ.to_string(),
+                    "true".to_string(),
+                )
+                .build(),
+        );
+        assert!(matches!(
+            insert_write_target(&EmptyTable::from_table_info(&info), &flow),
+            WriteTarget::Insert(PROBE_TABLE_ID)
+        ));
+        info.meta
+            .options
+            .extra_options
+            .insert(APPEND_MODE_KEY.to_string(), "TrUe".to_string());
+        let sink = EmptyTable::from_table_info(&info);
+        assert!(matches!(
+            insert_write_target(&sink, &flow),
+            WriteTarget::Unchunked
+        ));
+        assert!(matches!(
+            insert_write_target(&sink, &QueryContext::arc()),
+            WriteTarget::Insert(PROBE_TABLE_ID)
+        ));
     }
 }
