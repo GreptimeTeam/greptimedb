@@ -57,7 +57,9 @@ use crate::error::{
 use crate::metrics::INDEX_APPLY_ELAPSED;
 use crate::sst::file::{FileMeta, IndexType, RegionIndexId};
 use crate::sst::index::column::fulltext_target_options;
-use crate::sst::index::fulltext_index::applier::builder::{FulltextRequest, OrBranchLeaf};
+use crate::sst::index::fulltext_index::applier::builder::{
+    FulltextRequest, OrBranchLeaf, TokenPhrase,
+};
 use crate::sst::index::fulltext_index::{
     FULLTEXT_NATIVE_VERSION, INDEX_BLOB_TYPE_BLOOM, INDEX_BLOB_TYPE_BLOOM_V2,
     INDEX_BLOB_TYPE_NATIVE, native_tokenizer_blob_type,
@@ -518,7 +520,7 @@ impl FulltextIndexApplier {
         file_rows: usize,
         target: &IndexTarget,
         tokenizer: &str,
-        phrases: &[Vec<String>],
+        phrases: &[Vec<TokenPhrase>],
         output: &mut [(usize, Vec<Range<usize>>)],
         metrics: Option<&mut FulltextIndexApplyMetrics>,
     ) -> Result<bool> {
@@ -562,18 +564,18 @@ impl FulltextIndexApplier {
         source: &impl RangeReader,
         file_rows: usize,
         tokenizer: &dyn Tokenizer,
-        phrases: &[Vec<String>],
+        phrases: &[Vec<TokenPhrase>],
     ) -> IndexResult<Option<RoaringBitmap>> {
         let reader = NativeIndexReader::open(source, file_rows).await?;
         let mut rows: Option<RoaringBitmap> = None;
         'disjunctions: for disjunction in phrases {
             let mut found = RoaringBitmap::new();
             for phrase in disjunction {
-                let tokens = tokenizer.tokens(phrase);
+                let tokens = tokenizer.tokens(&phrase.phrase);
                 let terms: Vec<&str> = tokens.iter().map(AsRef::as_ref).collect();
                 // The phrase function is still evaluated on the selected
                 // rows, so a superset only prunes less.
-                let Some(phrase_rows) = reader.token_phrase(&terms).await? else {
+                let Some(phrase_rows) = reader.token_phrase(&terms, phrase.slop).await? else {
                     continue 'disjunctions;
                 };
                 found |= phrase_rows.into_rows();
@@ -720,7 +722,7 @@ impl FulltextIndexApplier {
     ) -> IndexResult<Option<RoaringBitmap>> {
         let tokens = tokenizer.tokens(phrase);
         let terms: Vec<&str> = tokens.iter().map(AsRef::as_ref).collect();
-        Ok(match reader.token_phrase(&terms).await? {
+        Ok(match reader.token_phrase(&terms, 0).await? {
             Some(PhraseRows::Exact(rows)) => Some(rows),
             Some(PhraseRows::Superset(_)) | None => None,
         })

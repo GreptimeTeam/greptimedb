@@ -1592,6 +1592,12 @@ async fn check_fulltext_tokenizer(frontend: &Instance) {
         ),
         // A phrase without tokens matches nothing.
         ("test_phrase(msg, '...')", true),
+        // The postings prune by a slop but don't count it.
+        ("test_phrase(msg, 'reset connection', 2)", false),
+        (
+            "test_phrase(msg, 'connection reset', 1) OR test_phrase(msg, 'reset peer', 1)",
+            false,
+        ),
     ] {
         let truth = count_rows(
             frontend,
@@ -1620,6 +1626,7 @@ async fn check_fulltext_tokenizer(frontend: &Instance) {
             "test_phrase(msg, 'connection reset') OR test_phrase(msg, 'reset connection')",
             false,
         ),
+        ("test_phrase(msg, 'reset connection', 2)", false),
     ] {
         let query = format!("SELECT host, ts FROM {{t}} WHERE {filter} ORDER BY host, ts");
         let truth = execute_sql(frontend, &query.replace("{t}", "ft_tok_truth"))

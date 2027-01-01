@@ -17,6 +17,7 @@ use std::collections::BTreeMap;
 use common_base::term_token::{extract_like_probes, extract_regex_probes};
 use common_telemetry::warn;
 use datafusion_common::ScalarValue;
+use datafusion_common::arrow::datatypes::DataType;
 use datafusion_expr::expr::{Like, ScalarFunction};
 use datafusion_expr::{BinaryExpr, Expr, Operator};
 use index::target::IndexTarget;
@@ -45,11 +46,18 @@ pub struct FulltextRequest {
     /// every leaf probe of it must be present. Groups are conjoined with each other
     /// and with `terms`/`likes`.
     pub or_groups: Vec<Vec<OrBranch>>,
-    /// Conjuncts `phrase_function(column, phrase)`, or disjunctions of them,
-    /// of a registered phrase function whose tokenizer indexes the column,
-    /// decided from the column's postings of that tokenizer. Each inner `Vec`
-    /// holds the phrases of one disjunction.
-    pub phrases: Vec<Vec<String>>,
+    /// Conjuncts `phrase_function(column, phrase[, slop])`, or disjunctions
+    /// of them, of a registered phrase function whose tokenizer indexes the
+    /// column, decided from the column's postings of that tokenizer. Each
+    /// inner `Vec` holds the phrases of one disjunction.
+    pub phrases: Vec<Vec<TokenPhrase>>,
+}
+
+/// A phrase of a phrase function call.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TokenPhrase {
+    pub phrase: String,
+    pub slop: u32,
 }
 
 /// A term to be matched in fulltext index.
@@ -250,7 +258,7 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
     fn phrase_disjunction(
         metadata: &RegionMetadata,
         expr: &Expr,
-    ) -> Result<Option<(IndexTarget, Vec<String>)>> {
+    ) -> Result<Option<(IndexTarget, Vec<TokenPhrase>)>> {
         let mut target = None;
         let mut phrases = Vec::new();
         for operand in datafusion_expr::utils::split_binary(expr, Operator::Or) {
@@ -423,9 +431,20 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
     fn expr_to_phrase(
         metadata: &RegionMetadata,
         f: &ScalarFunction,
-    ) -> Result<Option<(IndexTarget, String)>> {
-        let [column, Expr::Literal(phrase, _)] = f.args.as_slice() else {
-            return Ok(None);
+    ) -> Result<Option<(IndexTarget, TokenPhrase)>> {
+        let (column, phrase, slop) = match f.args.as_slice() {
+            [column, Expr::Literal(phrase, _)] => (column, phrase, 0),
+            [column, Expr::Literal(phrase, _), Expr::Literal(slop, _)] => {
+                // A NULL or negative slop is left to the function.
+                let Ok(ScalarValue::Int64(Some(slop))) = slop.cast_to(&DataType::Int64) else {
+                    return Ok(None);
+                };
+                let Ok(slop) = u64::try_from(slop) else {
+                    return Ok(None);
+                };
+                (column, phrase, u32::try_from(slop).unwrap_or(u32::MAX))
+            }
+            _ => return Ok(None),
         };
         let Some(tokenizer) = common_base::tokenizer::phrase_function_tokenizer(f.name()) else {
             return Ok(None);
@@ -442,7 +461,15 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
         let indexed = fulltext_target_options(metadata, &target)?.is_some_and(|options| {
             options.enable && options.tokenizer.as_deref() == Some(tokenizer.as_str())
         });
-        Ok(indexed.then(|| (target, phrase.clone())))
+        Ok(indexed.then(|| {
+            (
+                target,
+                TokenPhrase {
+                    phrase: phrase.clone(),
+                    slop,
+                },
+            )
+        }))
     }
 
     fn expr_to_like(
