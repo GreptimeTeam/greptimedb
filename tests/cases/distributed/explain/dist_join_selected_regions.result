@@ -112,13 +112,15 @@ FROM priced_fact f JOIN priced_dim d ON f.k = d.k WHERE f.shard = 0 AND f.ts < 1
 |_|_|_AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1)), sum(f.v + d.w)] REDACTED
 |_|_|_CoalescePartitionsExec REDACTED
 |_|_|_AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1)), sum(f.v + d.w)] REDACTED
-|_|_|_HashJoinExec: mode=Partitioned, join_type=Inner, on=[(k@0, k@0)], projection=[v@1, w@3] REDACTED
 |_|_|_RepartitionExec: partitioning=REDACTED
+|_|_|_ProjectionExec: expr=[v@1 as v, w@3 as w] REDACTED
 |_|_|_MergeScanExec: REDACTED
-|_|_|_RepartitionExec: partitioning=REDACTED
+|_|_|_MaterializeExec REDACTED
 |_|_|_MergeScanExec: REDACTED
 |_|_|_|
-| 1_| 0_|_CooperativeExec REDACTED
+| 1_| 0_|_HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(k@0, k@0)] REDACTED
+|_|_|_DataSourceExec: partitions=1, partition_sizes=[1] REDACTED
+|_|_|_CooperativeExec REDACTED
 |_|_|_UnorderedScan
 |_|_|_|
 | 1_| 0_|_CooperativeExec REDACTED
@@ -147,9 +149,8 @@ FROM priced_fact f JOIN priced_dim d ON f.k = d.k WHERE f.shard = 0 AND f.ts < 1
 | 128      | 12745775985    |
 +----------+----------------+
 
--- Selecting a cold pruned region does not broadcast the dimension (the selected
--- probe region is smaller) and does not reverse the orientation either (the
--- build side is priced from the whole fact table), so it keeps the frontend join.
+-- The dimension is too large for the cold probe region. Try the filtered fact
+-- side as the build instead, measuring its actual IPC output at execution.
 -- SQLNESS PROTOCOL MYSQL
 -- SQLNESS REPLACE (-+) -
 -- SQLNESS REPLACE (\s\s+) _
@@ -168,13 +169,15 @@ FROM priced_fact f JOIN priced_dim d ON f.k = d.k WHERE f.shard = 1;
 |_|_|_AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1)), sum(f.v + d.w)] REDACTED
 |_|_|_CoalescePartitionsExec REDACTED
 |_|_|_AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1)), sum(f.v + d.w)] REDACTED
-|_|_|_HashJoinExec: mode=Partitioned, join_type=Inner, on=[(k@0, k@0)], projection=[v@1, w@3] REDACTED
 |_|_|_RepartitionExec: partitioning=REDACTED
+|_|_|_ProjectionExec: expr=[v@1 as v, w@3 as w] REDACTED
 |_|_|_MergeScanExec: REDACTED
-|_|_|_RepartitionExec: partitioning=REDACTED
+|_|_|_MaterializeExec REDACTED
 |_|_|_MergeScanExec: REDACTED
 |_|_|_|
-| 1_| 0_|_CooperativeExec REDACTED
+| 1_| 0_|_HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(k@0, k@0)] REDACTED
+|_|_|_DataSourceExec: partitions=1, partition_sizes=[1] REDACTED
+|_|_|_CooperativeExec REDACTED
 |_|_|_UnorderedScan
 |_|_|_|
 | 1_| 0_|_CooperativeExec REDACTED

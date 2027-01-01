@@ -571,8 +571,7 @@ impl Drop for SubscriberRollbackGuard<'_> {
 ///
 /// A region request carries the whole encoded remote join in one gRPC message, and the default
 /// transport limit is 512 MiB (`common_grpc::channel_manager::DEFAULT_MAX_GRPC_SEND_MESSAGE_SIZE`).
-/// The build side is bounded by its on-disk size while the plan is built, which uncompressed IPC
-/// can expand beyond that limit, so the size of the payload is checked before it is shipped.
+/// The IPC limit covers only the build, not the rest of the encoded remote plan.
 ///
 /// The bound is that default constant rather than the configured `[datanode] client` limit: this
 /// stage is planned here from a `SessionState`, the query context and the [`RegionQueryHandler`],
