@@ -40,14 +40,13 @@ use datafusion_physical_expr::expressions::{
     BinaryExpr as PhysicalBinaryExpr, DynamicFilterPhysicalExpr, InListExpr,
     Literal as PhysicalLiteral,
 };
-use datafusion_physical_expr::{PhysicalExpr, create_physical_expr};
+use datafusion_physical_expr::{PhysicalExpr, create_physical_expr, split_conjunction};
 use datafusion_physical_optimizer::pruning::{MAX_IN_LIST_SIZE, PruningPredicateBuilder};
 use datatypes::arrow;
 use datatypes::arrow::array::{Array, BooleanArray};
 use datatypes::arrow::datatypes::{DataType as ArrowDataType, Schema as ArrowSchema};
 use datatypes::value::scalar_value_to_timestamp;
 use snafu::ResultExt;
-use store_api::metric_engine_consts::DATA_SCHEMA_TABLE_ID_COLUMN_NAME;
 
 use crate::error;
 
@@ -488,7 +487,11 @@ impl Predicate {
                 df_schema.as_ref(),
             ));
         }
-        physical_exprs.extend(dyn_filters);
+        // Keep each dynamic AND conjunct separate: raising the pruning cap for a
+        // compact integer IN must not expand an unrelated list into comparisons.
+        for filter in dyn_filters {
+            physical_exprs.extend(split_conjunction(&filter).into_iter().cloned());
+        }
 
         Ok(physical_exprs)
     }
@@ -551,9 +554,9 @@ impl Predicate {
             .collect()
     }
 
-    /// Returns the `IN` list length when `expr` is a positive `__table_id IN (...)`
-    /// directly over `UInt32` literals and the list exceeds DataFusion's default cap.
-    fn table_id_in_list_cap(expr: &Arc<dyn PhysicalExpr>) -> Option<usize> {
+    /// Raise the cap only for a standalone positive list that DataFusion can
+    /// represent as a compact ordered domain, never for a nested OR/CASE branch.
+    fn compact_in_list_cap(expr: &Arc<dyn PhysicalExpr>, schema: &ArrowSchema) -> Option<usize> {
         let in_list = expr.downcast_ref::<InListExpr>()?;
         if in_list.negated() || in_list.list().len() <= MAX_IN_LIST_SIZE {
             return None;
@@ -561,7 +564,9 @@ impl Predicate {
         let column = in_list
             .expr()
             .downcast_ref::<datafusion_physical_expr::expressions::Column>()?;
-        if column.name() != DATA_SCHEMA_TABLE_ID_COLUMN_NAME {
+        let field = schema.fields().get(column.index())?;
+        let ty = field.data_type();
+        if field.name() != column.name() || !ty.is_integer() {
             return None;
         }
         in_list
@@ -569,7 +574,9 @@ impl Predicate {
             .iter()
             .all(|item| {
                 item.downcast_ref::<PhysicalLiteral>()
-                    .is_some_and(|literal| matches!(literal.value(), ScalarValue::UInt32(Some(_))))
+                    .is_some_and(|literal| {
+                        !literal.value().is_null() && literal.value().data_type() == *ty
+                    })
             })
             .then_some(in_list.list().len())
     }
@@ -592,7 +599,7 @@ impl Predicate {
 
         for expr in &physical_exprs {
             let builder = PruningPredicateBuilder::new().with_file_schema(schema.clone());
-            let builder = match Self::table_id_in_list_cap(expr) {
+            let builder = match Self::compact_in_list_cap(expr, schema) {
                 Some(cap) => builder.with_max_in_list_size(cap),
                 None => builder,
             };
@@ -2881,6 +2888,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sparse_dynamic_integer_list_prunes_gaps_inside_join_bounds() {
+        use datafusion_physical_expr::expressions::Column as PhysicalColumn;
+
+        let dir = create_temp_dir("dynamic_sparse_join");
+        let (path, arrow_schema) = gen_test_parquet_file(&dir, 30).await;
+        let schema = Arc::new(datatypes::schema::Schema::try_from(arrow_schema.clone()).unwrap());
+        let builder =
+            ParquetRecordBatchStreamBuilder::new(tokio::fs::File::open(path).await.unwrap())
+                .await
+                .unwrap();
+        let stats = RowGroupPruningStatistics::new(builder.metadata().row_groups(), &schema);
+        let bounds = col("cnt")
+            .gt_eq(lit(0_i32))
+            .and(col("cnt").lt_eq(lit(6000_i32)));
+        let keys = (0..=300_i32).map(|i| lit(i * 20)).collect();
+        let expr = bounds.and(col("cnt").in_list(keys, false));
+        let handle = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![Arc::new(PhysicalColumn::new("cnt", 1))],
+            Predicate::to_physical_expr(&expr, &arrow_schema).unwrap(),
+        ));
+        let predicate = Predicate::with_dyn_filters(vec![], vec![handle]);
+        assert_eq!(
+            predicate.prune_with_stats(&stats, &arrow_schema),
+            vec![true, false, true]
+        );
+    }
+
+    #[tokio::test]
     async fn test_clear_dyn_filters_restores_static_row_group_pruning() {
         use datafusion_physical_expr::expressions::{
             Column as PhysicalColumn, lit as physical_lit,
@@ -3570,6 +3605,7 @@ mod tests {
 
     #[test]
     fn test_prune_with_stats_raises_cap_for_large_table_id_in_list() {
+        use store_api::metric_engine_consts::DATA_SCHEMA_TABLE_ID_COLUMN_NAME;
         struct TableIdStats {
             min: ArrayRef,
             max: ArrayRef,

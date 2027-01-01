@@ -198,6 +198,76 @@ async fn test_remote_dyn_filter_large_join_e2e() {
     assert_no_seq_scan_dyn_filter(&explain_without_rdf);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn test_remote_dyn_filter_sparse_int_membership_e2e() {
+    common_telemetry::init_default_ut_logging();
+
+    let distributed =
+        tests::create_distributed_instance("test_remote_dyn_filter_sparse_int_membership_e2e")
+            .await;
+    let frontend = distributed.frontend();
+
+    prepare_remote_dyn_filter_large_tables(&frontend).await;
+    // Past the 150-distinct in-list pushdown default, a widely spaced build side makes
+    // DataFusion publish bounds plus a hash lookup instead of an `IN` list.
+    let spaced_keys = (1..=300)
+        .map(|i| format!("({}, {})", -i * 10_000, i))
+        .collect::<Vec<_>>()
+        .join(",");
+    execute_sql(
+        &frontend,
+        &format!("INSERT INTO rdf_large_build(k, ts) VALUES {spaced_keys}"),
+    )
+    .await;
+
+    let join_sql = remote_dyn_filter_large_join_sql();
+    let expected = r#"+------+---------+
+| k    | v       |
++------+---------+
+| 3    | 30.0    |
+| 129  | 1290.0  |
+| 511  | 5110.0  |
+| 900  | 9000.0  |
+| 8195 | 81950.0 |
++------+---------+"#;
+    for enabled in [true, false] {
+        let result = output_to_pretty_string(
+            execute_sql_with_query_parallelism_one(&frontend, join_sql, enabled).await,
+        )
+        .await;
+        assert_eq!(result, expected);
+    }
+
+    let explain_sql = format!("EXPLAIN ANALYZE VERBOSE {join_sql}");
+    let explain = output_to_pretty_string(
+        execute_sql_with_query_parallelism_one(&frontend, &explain_sql, true).await,
+    )
+    .await;
+    assert_seq_scan_dyn_filter_contains(
+        &explain,
+        &[
+            "DynamicFilter [ k@0 >= -3000000 AND k@0 <= 8195",
+            "k@0 IN (SET) ([",
+            "-2900000",
+        ],
+    );
+    // Only the first SST contains a build key. 8195 is in the last region's
+    // memtable, beyond that region's flushed keys (7168..=8191).
+    let pruned = explain
+        .lines()
+        .filter(|line| {
+            line.contains("SeqScan: region=")
+                && line.contains("\"dyn_filters\"")
+                && (line.contains("\"files_manifest_pruned\":1")
+                    || line.contains("\"rg_minmax_filtered\":1"))
+        })
+        .count();
+    assert_eq!(
+        pruned, 7,
+        "expected all seven disjoint SSTs to be pruned: {explain}"
+    );
+}
+
 async fn prepare_remote_dyn_filter_tables(frontend: &Arc<Instance>) {
     execute_sql(
         frontend,

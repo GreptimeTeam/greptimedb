@@ -24,11 +24,16 @@ pub use self::batch_scan_bounds::{
 };
 
 use std::cell::Cell;
+use std::collections::HashSet;
+use std::hash::Hash;
 use std::sync::Arc;
 
 use api::v1::region::RegionRequestHeader;
-use datafusion_common::arrow::array::{Array, ArrayRef, StringArray};
-use datafusion_common::arrow::datatypes::Schema;
+use datafusion_common::arrow::array::{Array, ArrayRef, PrimitiveArray, StringArray};
+use datafusion_common::arrow::datatypes::{
+    ArrowPrimitiveType, DataType, Int8Type, Int16Type, Int32Type, Int64Type, Schema, UInt8Type,
+    UInt16Type, UInt32Type, UInt64Type,
+};
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{DataFusionError, Result as DataFusionResult, ScalarValue};
 use datafusion_execution::TaskContext;
@@ -134,8 +139,9 @@ impl DynFilterPayload {
     /// presence can admit collisions, so a predicate that inspects the *negation* of a
     /// lookup is not universally equivalent.
     ///
-    /// The conversion is decided by the lookup alone (single-column `Utf8`, non-empty,
-    /// `NULL`-free build keys — see [`HashTableLookupExpr::build_key_membership`]).
+    /// The conversion is decided by the lookup alone (single-column `Utf8` or signed/
+    /// unsigned integer, non-empty, `NULL`-free build keys — see
+    /// [`HashTableLookupExpr::build_key_membership`]).
     /// Exactly one node changes: every [`HashTableLookupExpr`] is written as its key
     /// list, wherever it sits in the tree (`NOT lookup` included, which is why it
     /// becomes `NOT IN`). No node is ever replaced by a *weaker stand-in* — in
@@ -179,8 +185,8 @@ impl DynFilterPayload {
     /// problem:
     ///
     /// - [`CommonQueryError::DynFilterUnsupported`]: no conjunct can be retained because
-    ///   every one of them holds a lookup with no UTF-8 key list (`NOT lookup`, `CASE` /
-    ///   `OR` over such a membership). The wire has no form for the predicate.
+    ///   every one of them holds a lookup with no membership key list (`NOT lookup`,
+    ///   `CASE` / `OR` over such a membership). The wire has no form for the predicate.
     /// - [`CommonQueryError::DynFilterPayloadTooLarge`]: the predicate is representable but
     ///   does not fit `max_payload_bytes` - either a key list itself exceeds the budget, or
     ///   the retained conjuncts still do not fit. An over-budget key list is never reported
@@ -318,11 +324,12 @@ impl BoundedPhysicalExprEncoder {
     /// node against the payload budget.
     ///
     /// The decision only looks at the lookup itself: if DataFusion can hand out the
-    /// single-column `Utf8` build-key list it is written as `key IN (...)`; otherwise the
-    /// whole payload aborts. A lookup is a real predicate that DataFusion only degrades to
-    /// `true` in its own proto encoder, so this transport must not write any substitute for
-    /// it, and the abort keeps the two reasons apart: no key list at all (unsupported) is
-    /// not the same thing as a key list that exceeds the budget (too large).
+    /// single-column `Utf8` or integer build-key list it is written as `key IN (...)`;
+    /// otherwise the whole payload aborts. A lookup is a real predicate that DataFusion
+    /// only degrades to `true` in its own proto encoder, so this transport must not write
+    /// any substitute for it, and the abort keeps the two reasons apart: no key list at
+    /// all (unsupported) is not the same thing as a key list that exceeds the budget (too
+    /// large).
     fn membership_to_proto(
         &self,
         lookup: &HashTableLookupExpr,
@@ -341,9 +348,9 @@ impl BoundedPhysicalExprEncoder {
         };
         // The count bound is enforced once more before any literal exists, so a build side
         // larger than the budget can hold is never materialized. This cannot fail for any
-        // other reason here: the accessor already guaranteed a non-empty, `NULL`-free
-        // `Utf8` list, so a refusal is again a size refusal.
-        let Some(literals) = utf8_list_literals(
+        // other reason here: the accessor already guaranteed a non-empty, `NULL`-free list
+        // of a supported key type, so a refusal is again a size refusal.
+        let Some(literals) = membership_list_literals(
             &membership.values,
             max_membership_values(self.max_payload_bytes),
         ) else {
@@ -360,9 +367,9 @@ impl BoundedPhysicalExprEncoder {
         // serializer: that path needs an `InListExpr`, whose only constructors
         // (`InListExpr::try_new` / `try_new_from_array`) require an input `Schema` to
         // resolve the key expression's data type, and this encoder converts a bare
-        // expression without one. The key is known to be `Utf8` (see
-        // `HashTableLookupExpr::build_key_membership`), which is exactly what the list
-        // below writes, so no type check is lost.
+        // expression without one. The list holds the build keys' own scalars and the key
+        // is the join key of the same type (see
+        // `HashTableLookupExpr::build_key_membership`), so no type check is lost.
         let proto = PhysicalExprNode {
             expr_id: None,
             expr_type: Some(PhysicalExprNodeType::InList(Box::new(PhysicalInListNode {
@@ -384,7 +391,7 @@ impl BoundedPhysicalExprEncoder {
     fn abort_unsupported_lookup(&self) -> DataFusionError {
         self.unsupported.set(true);
         DataFusionError::NotImplemented(
-            "hash table lookup has no UTF-8 build-key membership to encode".to_string(),
+            "hash table lookup has no UTF-8 or integer build-key membership to encode".to_string(),
         )
     }
 
@@ -485,8 +492,8 @@ fn encode_bounded_physical_expr_to_bytes(
     validate_payload_size(encoder.encoded_bytes.get(), max_payload_bytes)?;
     if unsupported {
         return Err(DynFilterUnsupportedSnafu {
-            reason: "the predicate holds a hash table lookup without a UTF-8 build-key \
-                     membership",
+            reason: "the predicate holds a hash table lookup without a UTF-8 or integer \
+                     build-key membership",
         }
         .build());
     }
@@ -532,8 +539,8 @@ fn retain_membership_free_conjuncts(
         Ok(None) => Err(match retention {
             ConjunctRetention::UnrepresentableLookup => DynFilterUnsupportedSnafu {
                 reason: "every top-level conjunct of the predicate holds a hash table \
-                         lookup without a UTF-8 build-key membership, so the wire has no \
-                         form for it",
+                         lookup without a UTF-8 or integer build-key membership, so the \
+                         wire has no form for it",
             }
             .build()
             .into(),
@@ -630,9 +637,10 @@ impl RemoteMembership {
     /// node by node.
     ///
     /// The accessor keeps the value-level limitations — it returns `None` for lookups
-    /// without a build lease (e.g. a test-only lookup), composite keys, non-`Utf8` keys
-    /// (integer/float/decimal/dictionary/unknown), and `NULL`-containing or empty build
-    /// keys — and [`utf8_list_literals`] re-checks everything it materializes. Those are
+    /// without a build lease (e.g. a test-only lookup), composite keys, key types other
+    /// than `Utf8` and the signed/unsigned integer widths (float/decimal/dictionary/
+    /// `Utf8View`/`LargeUtf8`/unknown), and `NULL`-containing or empty build keys — and
+    /// [`membership_list_literals`] re-checks everything it materializes. Those are
     /// accessor and materialization limitations, not encoder policy.
     ///
     /// The accessor folds its shape and size checks into one `None`, so a key list that
@@ -669,8 +677,9 @@ impl RemoteMembership {
 /// large for the payload budget, which the encoder reports as a size refusal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MembershipRefusal {
-    /// The lookup has no single-column `Utf8` build-key list at all: no build lease,
-    /// composite key, unsupported key type, or an empty / `NULL`-containing build side.
+    /// The lookup has no single-column `Utf8` or integer build-key list at all: no build
+    /// lease, composite key, unsupported key type, or an empty / `NULL`-containing build
+    /// side.
     NoKeyList,
     /// The build-key list exists but exceeds the caller's bounds. `build_keys` is how many
     /// literals it would have written, measured from the unbounded accessor.
@@ -679,26 +688,95 @@ enum MembershipRefusal {
 
 /// Materializes the `IN` list literals for a build-key membership.
 ///
-/// This is the authoritative value check: the list is only built for a non-empty,
-/// `NULL`-free, non-dictionary `Utf8` array of at most `max_values` entries. `max_values`
-/// is checked *before* a [`Literal`] is created for every build key, so an over-large
-/// build side is refused instead of being materialized and then measured. The caller has
-/// already been through [`RemoteMembership::from_lookup`], so a refusal here can only be
-/// the count bound and is reported as a size refusal, not as a missing wire form.
-fn utf8_list_literals(values: &ArrayRef, max_values: usize) -> Option<Vec<Arc<dyn PhysicalExpr>>> {
+/// This is the authoritative value check: the list is only built for an array of at most
+/// `max_values` entries whose data type is one of the membership key types (`Utf8` or a
+/// signed/unsigned integer width), which is non-empty and `NULL`-free. `max_values` is
+/// checked *before* a [`Literal`] is created for every build key, so an over-large build
+/// side is refused instead of being materialized and then measured. Every literal is the
+/// build key's own scalar value, so the list compares the probe key against the exact
+/// build-side value of the same type instead of a cast or a rounded stand-in.
+///
+/// The caller has already been through [`RemoteMembership::from_lookup`], so a refusal
+/// here can only be the count bound and is reported as a size refusal, not as a missing
+/// wire form.
+fn membership_list_literals(
+    values: &ArrayRef,
+    max_values: usize,
+) -> Option<Vec<Arc<dyn PhysicalExpr>>> {
+    match values.data_type() {
+        DataType::Utf8 => string_list_literals(values, max_values),
+        DataType::Int8 => primitive_list_literals::<Int8Type>(values, max_values, |value| {
+            ScalarValue::Int8(Some(value))
+        }),
+        DataType::Int16 => primitive_list_literals::<Int16Type>(values, max_values, |value| {
+            ScalarValue::Int16(Some(value))
+        }),
+        DataType::Int32 => primitive_list_literals::<Int32Type>(values, max_values, |value| {
+            ScalarValue::Int32(Some(value))
+        }),
+        DataType::Int64 => primitive_list_literals::<Int64Type>(values, max_values, |value| {
+            ScalarValue::Int64(Some(value))
+        }),
+        DataType::UInt8 => primitive_list_literals::<UInt8Type>(values, max_values, |value| {
+            ScalarValue::UInt8(Some(value))
+        }),
+        DataType::UInt16 => primitive_list_literals::<UInt16Type>(values, max_values, |value| {
+            ScalarValue::UInt16(Some(value))
+        }),
+        DataType::UInt32 => primitive_list_literals::<UInt32Type>(values, max_values, |value| {
+            ScalarValue::UInt32(Some(value))
+        }),
+        DataType::UInt64 => primitive_list_literals::<UInt64Type>(values, max_values, |value| {
+            ScalarValue::UInt64(Some(value))
+        }),
+        _ => None,
+    }
+}
+
+/// `Utf8` membership literals; see [`membership_list_literals`].
+fn string_list_literals(
+    values: &ArrayRef,
+    max_values: usize,
+) -> Option<Vec<Arc<dyn PhysicalExpr>>> {
     let values = values.as_any().downcast_ref::<StringArray>()?;
     if values.is_empty() || values.null_count() != 0 || values.len() > max_values {
         return None;
     }
+    Some(distinct_literals(values.iter().flatten(), |value| {
+        ScalarValue::Utf8(Some(value.to_owned()))
+    }))
+}
+
+/// Keep first-occurrence order for deterministic frames. The input bounds still
+/// apply before hashing, so a refresh never walks an unbounded build side.
+fn distinct_literals<T: Eq + Hash + Copy>(
+    values: impl Iterator<Item = T>,
+    to_scalar: impl Fn(T) -> ScalarValue,
+) -> Vec<Arc<dyn PhysicalExpr>> {
+    let mut seen = HashSet::new();
     values
-        .iter()
-        .map(|value| {
-            value.map(|value| {
-                Arc::new(Literal::new(ScalarValue::Utf8(Some(value.to_owned()))))
-                    as Arc<dyn PhysicalExpr>
-            })
-        })
+        .filter(|v| seen.insert(*v))
+        .map(|v| Arc::new(Literal::new(to_scalar(v))) as Arc<dyn PhysicalExpr>)
         .collect()
+}
+
+fn primitive_list_literals<T>(
+    values: &ArrayRef,
+    max_values: usize,
+    to_scalar: impl Fn(T::Native) -> ScalarValue,
+) -> Option<Vec<Arc<dyn PhysicalExpr>>>
+where
+    T: ArrowPrimitiveType,
+    T::Native: Eq + Hash,
+{
+    let values = values.as_any().downcast_ref::<PrimitiveArray<T>>()?;
+    if values.is_empty() || values.null_count() != 0 || values.len() > max_values {
+        return None;
+    }
+    Some(distinct_literals(
+        values.values().iter().copied(),
+        to_scalar,
+    ))
 }
 
 pub(crate) fn decode_physical_expr_from_bytes(
@@ -961,9 +1039,13 @@ mod tests {
 
     use base64::Engine;
     use base64::prelude::BASE64_STANDARD;
-    use datafusion::arrow::array::{ArrayRef, Int32Array, StringArray};
+    use datafusion::arrow::array::{
+        ArrayRef, Float64Array, Int8Array, Int32Array, Int64Array, StringArray, UInt64Array,
+    };
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
-    use datafusion::physical_expr::expressions::{BinaryExpr, Column, InListExpr, NotExpr, lit};
+    use datafusion::physical_expr::expressions::{
+        BinaryExpr, Column, InListExpr, Literal, NotExpr, lit,
+    };
     use datafusion::physical_plan::expressions::col;
     use datafusion::physical_plan::joins::join_hash_map::JoinHashMapU32;
     use datafusion::physical_plan::joins::{HashTableLookupExpr, Map, SeededRandomState};
@@ -1448,6 +1530,44 @@ mod tests {
     }
 
     #[test]
+    fn integer_in_list_keeps_signed_and_unsigned_extremes_through_the_wire() {
+        // The membership is written as an ordinary `InList`; this pins the wire half of an
+        // integer membership independently of any build lease: the extremes survive as the
+        // same typed scalars, so a receiver compares them exactly.
+        let schema = Schema::new(vec![Field::new("device_id", DataType::Int64, false)]);
+        let device_id = Arc::new(Column::new("device_id", 0)) as Arc<dyn PhysicalExpr>;
+        let list = vec![
+            ScalarValue::Int64(Some(i64::MIN)),
+            ScalarValue::Int64(Some(0)),
+            ScalarValue::Int64(Some(i64::MAX)),
+        ];
+        let expr = Arc::new(
+            InListExpr::try_new(
+                device_id,
+                list.iter().map(|value| lit(value.clone())).collect(),
+                false,
+                &schema,
+            )
+            .unwrap(),
+        ) as Arc<dyn PhysicalExpr>;
+
+        let decoded = decode(
+            &expr,
+            &Arc::new(schema),
+            REMOTE_DYN_FILTER_PAYLOAD_MAX_BYTES,
+        );
+        let in_list = decoded
+            .downcast_ref::<InListExpr>()
+            .expect("IN list survives");
+        let recovered = in_list
+            .list()
+            .iter()
+            .map(|literal| literal.downcast_ref::<Literal>().unwrap().value().clone())
+            .collect::<Vec<_>>();
+        assert_eq!(recovered, list);
+    }
+
+    #[test]
     fn bounded_encoding_stops_before_later_children() {
         let schema = Schema::new(vec![Field::new("host", DataType::Utf8, false)]);
         let expr = Arc::new(
@@ -1531,20 +1651,71 @@ mod tests {
     }
 
     #[test]
-    fn utf8_list_literals_is_the_authoritative_value_check() {
+    fn membership_list_literals_is_the_authoritative_value_check() {
+        fn literal_scalars(literals: Option<Vec<Arc<dyn PhysicalExpr>>>) -> Vec<ScalarValue> {
+            literals
+                .unwrap()
+                .iter()
+                .map(|literal| literal.downcast_ref::<Literal>().unwrap().value().clone())
+                .collect()
+        }
+
         let values: ArrayRef = Arc::new(StringArray::from(vec!["a", "b", "c"]));
-        assert!(utf8_list_literals(&values, 3).is_some());
+        assert_eq!(
+            literal_scalars(membership_list_literals(&values, 3)),
+            vec![
+                ScalarValue::Utf8(Some("a".to_string())),
+                ScalarValue::Utf8(Some("b".to_string())),
+                ScalarValue::Utf8(Some("c".to_string())),
+            ]
+        );
+        let repeated: ArrayRef = Arc::new(StringArray::from(vec!["b", "a", "b"]));
+        assert_eq!(
+            literal_scalars(membership_list_literals(&repeated, 3)),
+            vec![ScalarValue::from("b"), ScalarValue::from("a")]
+        );
         // The count is bounded before a single `Literal` is built.
-        assert!(utf8_list_literals(&values, 2).is_none());
-        assert!(utf8_list_literals(&values, 0).is_none());
-        // NULL-containing, empty and non-`Utf8` arrays are refused here, not only by the
-        // `HashTableLookupExpr` accessor.
+        assert!(membership_list_literals(&values, 2).is_none());
+        assert!(membership_list_literals(&values, 0).is_none());
+
+        // Every integer width keeps its own scalar type, extremes included: the list is
+        // built from the build keys themselves, never from a cast.
+        let int8: ArrayRef = Arc::new(Int8Array::from(vec![i8::MIN, i8::MAX]));
+        assert_eq!(
+            literal_scalars(membership_list_literals(&int8, 2)),
+            vec![
+                ScalarValue::Int8(Some(i8::MIN)),
+                ScalarValue::Int8(Some(i8::MAX)),
+            ]
+        );
+        let int32: ArrayRef = Arc::new(Int32Array::from(vec![-1, 7]));
+        assert_eq!(
+            literal_scalars(membership_list_literals(&int32, 2)),
+            vec![ScalarValue::Int32(Some(-1)), ScalarValue::Int32(Some(7))]
+        );
+        // The count bound applies to integer memberships as well.
+        assert!(membership_list_literals(&int32, 1).is_none());
+        let uint64: ArrayRef = Arc::new(UInt64Array::from(vec![0, u64::MAX]));
+        assert_eq!(
+            literal_scalars(membership_list_literals(&uint64, 2)),
+            vec![
+                ScalarValue::UInt64(Some(0)),
+                ScalarValue::UInt64(Some(u64::MAX)),
+            ]
+        );
+
+        // NULL-containing, empty and non-membership-type arrays are refused here, not only
+        // by the `HashTableLookupExpr` accessor.
         let with_null: ArrayRef = Arc::new(StringArray::from(vec![Some("a"), None]));
-        assert!(utf8_list_literals(&with_null, 8).is_none());
+        assert!(membership_list_literals(&with_null, 8).is_none());
+        let null_int: ArrayRef = Arc::new(Int32Array::from(vec![Some(1), None]));
+        assert!(membership_list_literals(&null_int, 8).is_none());
         let empty: ArrayRef = Arc::new(StringArray::from(Vec::<&str>::new()));
-        assert!(utf8_list_literals(&empty, 8).is_none());
-        let not_utf8: ArrayRef = Arc::new(Int32Array::from(vec![1, 2]));
-        assert!(utf8_list_literals(&not_utf8, 8).is_none());
+        assert!(membership_list_literals(&empty, 8).is_none());
+        let empty_int: ArrayRef = Arc::new(Int64Array::from(Vec::<i64>::new()));
+        assert!(membership_list_literals(&empty_int, 8).is_none());
+        let float: ArrayRef = Arc::new(Float64Array::from(vec![1.0, 2.0]));
+        assert!(membership_list_literals(&float, 8).is_none());
     }
 }
 
@@ -1566,7 +1737,8 @@ mod remote_membership_tests {
     use std::collections::BTreeMap;
 
     use datafusion::arrow::array::{
-        ArrayRef, BooleanArray, Float64Array, Int32Array, StringArray, StringDictionaryBuilder,
+        ArrayRef, BooleanArray, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array,
+        StringArray, StringDictionaryBuilder, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
     };
     use datafusion::arrow::datatypes::{DataType, Field, Int32Type, Schema};
     use datafusion::arrow::record_batch::RecordBatch;
@@ -1609,6 +1781,17 @@ mod remote_membership_tests {
                     .trim_matches('\'')
                     .to_string()
             })
+            .collect()
+    }
+
+    /// Scalars of the single `IN` list in `expr`, in list order.
+    fn in_list_scalars(expr: &Arc<dyn PhysicalExpr>) -> Vec<ScalarValue> {
+        let in_list = expr.downcast_ref::<InListExpr>().unwrap();
+        assert!(!in_list.negated());
+        in_list
+            .list()
+            .iter()
+            .map(|literal| literal.downcast_ref::<Literal>().unwrap().value().clone())
             .collect()
     }
 
@@ -1878,10 +2061,338 @@ mod remote_membership_tests {
         (schema, filter, values)
     }
 
+    /// Runs a real one-partition integer hash join over `key_type` keys.
+    async fn real_integer_join(
+        key_type: DataType,
+        build_values: ArrayRef,
+        probe_values: ArrayRef,
+    ) -> (Arc<Schema>, RealDynFilter) {
+        let schema = one_column_schema("k", key_type);
+        let k = key("k", 0);
+        let filter = run_real_hash_join(
+            1,
+            Arc::clone(&schema),
+            Arc::clone(&schema),
+            partitions(&schema, vec![vec![build_values]]),
+            partitions(&schema, vec![vec![probe_values]]),
+            vec![(Arc::clone(&k), Arc::clone(&k))],
+        )
+        .await;
+        (schema, filter)
+    }
+
     #[tokio::test]
-    async fn bounds_survive_unrepresentable_integer_lookup() {
-        // Integer keys are not a single-column `Utf8` membership, so this real lookup has
-        // no wire form. Retention keeps the top-level bounds and drops the lookup
+    async fn repeated_build_keys_fit_the_wire_budget_as_distinct_literals() {
+        let build = Int32Array::from_iter_values((0..80_000).map(|i| i % 200));
+        let probe = Int32Array::from(vec![0, 199, 200]);
+        let (_, filter) =
+            real_integer_join(DataType::Int32, Arc::new(build), Arc::new(probe)).await;
+        assert!(has_expr::<HashTableLookupExpr>(&filter.expr));
+        let decoded = decode(
+            &filter.expr,
+            &filter.probe_schema,
+            REMOTE_DYN_FILTER_PAYLOAD_MAX_BYTES,
+        );
+        let lists = in_lists(&decoded);
+        assert_eq!(lists.len(), 1);
+        assert_eq!(
+            in_list_scalars(&lists[0]),
+            (0..200)
+                .map(|i| ScalarValue::Int32(Some(i)))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn integer_membership_round_trips_every_signed_and_unsigned_width() {
+        // One case per integer width, each with the type's own extremes: the recovered
+        // list must hold exactly those typed scalars, not a wider or narrower stand-in.
+        let cases: Vec<(DataType, ArrayRef, Vec<ScalarValue>)> = vec![
+            (
+                DataType::Int8,
+                Arc::new(Int8Array::from(vec![i8::MIN, -1, 0, i8::MAX])) as ArrayRef,
+                vec![
+                    ScalarValue::Int8(Some(i8::MIN)),
+                    ScalarValue::Int8(Some(-1)),
+                    ScalarValue::Int8(Some(0)),
+                    ScalarValue::Int8(Some(i8::MAX)),
+                ],
+            ),
+            (
+                DataType::Int16,
+                Arc::new(Int16Array::from(vec![i16::MIN, -1, 0, i16::MAX])) as ArrayRef,
+                vec![
+                    ScalarValue::Int16(Some(i16::MIN)),
+                    ScalarValue::Int16(Some(-1)),
+                    ScalarValue::Int16(Some(0)),
+                    ScalarValue::Int16(Some(i16::MAX)),
+                ],
+            ),
+            (
+                DataType::Int32,
+                Arc::new(Int32Array::from(vec![i32::MIN, -1, 0, i32::MAX])) as ArrayRef,
+                vec![
+                    ScalarValue::Int32(Some(i32::MIN)),
+                    ScalarValue::Int32(Some(-1)),
+                    ScalarValue::Int32(Some(0)),
+                    ScalarValue::Int32(Some(i32::MAX)),
+                ],
+            ),
+            (
+                DataType::Int64,
+                Arc::new(Int64Array::from(vec![i64::MIN, -1, 0, i64::MAX])) as ArrayRef,
+                vec![
+                    ScalarValue::Int64(Some(i64::MIN)),
+                    ScalarValue::Int64(Some(-1)),
+                    ScalarValue::Int64(Some(0)),
+                    ScalarValue::Int64(Some(i64::MAX)),
+                ],
+            ),
+            (
+                DataType::UInt8,
+                Arc::new(UInt8Array::from(vec![0, 1, u8::MAX])) as ArrayRef,
+                vec![
+                    ScalarValue::UInt8(Some(0)),
+                    ScalarValue::UInt8(Some(1)),
+                    ScalarValue::UInt8(Some(u8::MAX)),
+                ],
+            ),
+            (
+                DataType::UInt16,
+                Arc::new(UInt16Array::from(vec![0, 1, u16::MAX])) as ArrayRef,
+                vec![
+                    ScalarValue::UInt16(Some(0)),
+                    ScalarValue::UInt16(Some(1)),
+                    ScalarValue::UInt16(Some(u16::MAX)),
+                ],
+            ),
+            (
+                DataType::UInt32,
+                Arc::new(UInt32Array::from(vec![0, 1, u32::MAX])) as ArrayRef,
+                vec![
+                    ScalarValue::UInt32(Some(0)),
+                    ScalarValue::UInt32(Some(1)),
+                    ScalarValue::UInt32(Some(u32::MAX)),
+                ],
+            ),
+            (
+                DataType::UInt64,
+                Arc::new(UInt64Array::from(vec![0, 1, u64::MAX])) as ArrayRef,
+                vec![
+                    ScalarValue::UInt64(Some(0)),
+                    ScalarValue::UInt64(Some(1)),
+                    ScalarValue::UInt64(Some(u64::MAX)),
+                ],
+            ),
+        ];
+
+        for (data_type, build_values, expected) in cases {
+            let (_, filter) =
+                real_integer_join(data_type.clone(), Arc::clone(&build_values), build_values).await;
+            assert!(
+                has_expr::<HashTableLookupExpr>(&filter.expr),
+                "{data_type}: producer must hold a runtime lookup"
+            );
+
+            let decoded = decode(
+                &filter.expr,
+                &filter.probe_schema,
+                REMOTE_DYN_FILTER_PAYLOAD_MAX_BYTES,
+            );
+            assert!(
+                !has_expr::<HashTableLookupExpr>(&decoded),
+                "{data_type}: {decoded}"
+            );
+            let lists = in_lists(&decoded);
+            assert_eq!(lists.len(), 1, "{data_type}: {decoded}");
+            assert_eq!(
+                in_list_scalars(&lists[0]),
+                expected,
+                "{data_type}: the membership must keep the build keys' own scalar type"
+            );
+            assert_has_bounds(&decoded);
+        }
+    }
+
+    #[tokio::test]
+    async fn integer_membership_keeps_signed_and_unsigned_extremes_exact() {
+        // Signed extremes: a neighbouring value must not be mistaken for `i64::MIN` or
+        // `i64::MAX`, so nothing was rounded, saturated or re-scaled on the way.
+        let build: ArrayRef = Arc::new(Int64Array::from(vec![i64::MIN, -1, 0, i64::MAX]));
+        let (schema, filter) =
+            real_integer_join(DataType::Int64, Arc::clone(&build), Arc::clone(&build)).await;
+        let decoded = decode(
+            &filter.expr,
+            &filter.probe_schema,
+            REMOTE_DYN_FILTER_PAYLOAD_MAX_BYTES,
+        );
+        let lists = in_lists(&decoded);
+        assert_eq!(lists.len(), 1, "{decoded}");
+        assert_eq!(
+            in_list_scalars(&lists[0]),
+            vec![
+                ScalarValue::Int64(Some(i64::MIN)),
+                ScalarValue::Int64(Some(-1)),
+                ScalarValue::Int64(Some(0)),
+                ScalarValue::Int64(Some(i64::MAX)),
+            ]
+        );
+
+        let rows: ArrayRef = Arc::new(Int64Array::from(vec![
+            i64::MIN,
+            i64::MIN + 1,
+            i64::MAX - 1,
+            i64::MAX,
+        ]));
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![rows]).unwrap();
+        let (original_selected, decoded_selected) =
+            assert_fail_open(&filter.expr, &decoded, &batch);
+        assert_eq!(decoded_selected, vec![true, false, false, true]);
+        assert_eq!(original_selected, vec![true, false, false, true]);
+
+        // Unsigned extremes: `u64::MAX` is the largest value the list has to write.
+        let build: ArrayRef = Arc::new(UInt64Array::from(vec![0, u64::MAX]));
+        let (schema, filter) =
+            real_integer_join(DataType::UInt64, Arc::clone(&build), Arc::clone(&build)).await;
+        let decoded = decode(
+            &filter.expr,
+            &filter.probe_schema,
+            REMOTE_DYN_FILTER_PAYLOAD_MAX_BYTES,
+        );
+        let lists = in_lists(&decoded);
+        assert_eq!(lists.len(), 1, "{decoded}");
+        assert_eq!(
+            in_list_scalars(&lists[0]),
+            vec![
+                ScalarValue::UInt64(Some(0)),
+                ScalarValue::UInt64(Some(u64::MAX)),
+            ]
+        );
+
+        let rows: ArrayRef = Arc::new(UInt64Array::from(vec![0, 1, u64::MAX - 1, u64::MAX]));
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![rows]).unwrap();
+        let (original_selected, decoded_selected) =
+            assert_fail_open(&filter.expr, &decoded, &batch);
+        assert_eq!(decoded_selected, vec![true, false, false, true]);
+        assert_eq!(original_selected, vec![true, false, false, true]);
+    }
+
+    #[tokio::test]
+    async fn integer_membership_preserves_three_branch_case_structure() {
+        let schema = one_column_schema("k", DataType::Int64);
+        let k = key("k", 0);
+        let values = (0..24).map(|i| i64::from(i) - 12).collect::<Vec<_>>();
+        let column: ArrayRef = Arc::new(Int64Array::from(values.clone()));
+        let build = partitions(&schema, vec![vec![Arc::clone(&column)]]);
+        let probe = partitions(&schema, vec![vec![column]]);
+        let filter = run_real_hash_join(
+            3,
+            Arc::clone(&schema),
+            Arc::clone(&schema),
+            build,
+            probe,
+            vec![(Arc::clone(&k), Arc::clone(&k))],
+        )
+        .await;
+
+        // Three hash-routed partitions produce a three-branch CASE over integer keys.
+        let original_case = filter
+            .expr
+            .downcast_ref::<CaseExpr>()
+            .expect("real three-branch CASE");
+        assert_eq!(original_case.when_then_expr().len(), 3);
+
+        let decoded = decode(
+            &filter.expr,
+            &filter.probe_schema,
+            REMOTE_DYN_FILTER_PAYLOAD_MAX_BYTES,
+        );
+        let case = decoded.downcast_ref::<CaseExpr>().expect("CASE preserved");
+        assert_eq!(case.when_then_expr().len(), 3);
+        assert!(case.else_expr().is_some());
+
+        // Routing is untouched: same operand expression and same `HashExpr` seed, so the
+        // receiver selects the same branch for every row.
+        assert_eq!(
+            original_case.expr().unwrap().to_string(),
+            case.expr().unwrap().to_string()
+        );
+        assert_eq!(
+            hash_seed(original_case.expr().unwrap()),
+            hash_seed(case.expr().unwrap())
+        );
+
+        // Branch-specific membership: the WHEN literal names the branch, so the values
+        // recovered for each branch can be checked individually.
+        let mut branch_values: BTreeMap<u64, Vec<i64>> = BTreeMap::new();
+        for (when, then) in case.when_then_expr() {
+            let branch = match when.downcast_ref::<Literal>().unwrap().value() {
+                ScalarValue::UInt64(Some(branch)) => *branch,
+                other => panic!("unexpected CASE routing literal: {other:?}"),
+            };
+            let lists = in_lists(then);
+            assert_eq!(lists.len(), 1, "each branch keeps its membership: {then}");
+            let mut branch_list = in_list_scalars(&lists[0])
+                .into_iter()
+                .map(|scalar| match scalar {
+                    ScalarValue::Int64(Some(value)) => value,
+                    other => {
+                        panic!("unexpected membership literal in branch {branch}: {other:?}")
+                    }
+                })
+                .collect::<Vec<i64>>();
+            branch_list.sort();
+            assert!(
+                branch_values.insert(branch, branch_list).is_none(),
+                "branch {branch} appears twice"
+            );
+            assert_has_bounds(then);
+        }
+        assert_eq!(branch_values.len(), 3, "three distinct branches");
+
+        // Every build key is recovered exactly once, in its own branch.
+        let mut recovered = branch_values
+            .values()
+            .flatten()
+            .copied()
+            .collect::<Vec<i64>>();
+        recovered.sort();
+        assert_eq!(recovered, values);
+
+        // Evaluation proves branch-specific routing: a row is selected iff its key is in
+        // the membership of the branch the routing sends it to.
+        let mut rows = values.clone();
+        rows.extend((0..4).map(|i| i64::from(i) + 100));
+        let column: ArrayRef = Arc::new(Int64Array::from(rows.clone()));
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![column]).unwrap();
+        let (original_selected, decoded_selected) =
+            assert_fail_open(&filter.expr, &decoded, &batch);
+        let branches = routed_branch(case, &batch);
+        for (row, value) in rows.iter().enumerate() {
+            let branch = branches[row];
+            let expected = branch_values
+                .get(&branch)
+                .is_some_and(|members| members.binary_search(value).is_ok());
+            assert_eq!(
+                decoded_selected[row], expected,
+                "row {value} routed to branch {branch} must be selected iff it is a \
+                 member of that branch's list"
+            );
+            // Build members must keep their decision; misses only ever widen.
+            if expected {
+                assert!(
+                    original_selected[row],
+                    "producer must select its own build member {value}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn integer_bounds_survive_null_build_key_lookup() {
+        // A `NULL` build key makes the membership unavailable (an `IN` list cannot express
+        // `NULL` equality), so this real integer lookup has no wire form even though its
+        // key type is supported. Retention keeps the top-level bounds and drops the lookup
         // conjunct, so the decoded predicate only ever gets wider.
         let schema = one_column_schema("k", DataType::Int32);
         let k = key("k", 0);
@@ -1891,7 +2402,9 @@ mod remote_membership_tests {
             Arc::clone(&schema),
             partitions(
                 &schema,
-                vec![vec![Arc::new(Int32Array::from(vec![1, 2, 3])) as ArrayRef]],
+                vec![vec![
+                    Arc::new(Int32Array::from(vec![Some(1), Some(2), Some(3), None])) as ArrayRef,
+                ]],
             ),
             partitions(
                 &schema,
@@ -2275,7 +2788,8 @@ mod remote_membership_tests {
 
     #[tokio::test]
     async fn unsupported_float_composite_and_dictionary_keys_keep_only_safe_conjuncts() {
-        // Float64 keys: the key-list accessor only exposes a single `Utf8` column.
+        // Float64 keys: the key-list accessor exposes `Utf8` and the signed/unsigned
+        // integer widths only, never floats.
         let float_schema = one_column_schema("k", DataType::Float64);
         let float_on = key("k", 0);
         let float_filter = run_real_hash_join(
