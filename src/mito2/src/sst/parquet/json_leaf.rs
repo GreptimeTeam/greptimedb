@@ -495,7 +495,7 @@ impl BindingBuilder<'_> {
             .get(&call.root_column_id)?
             .source_type();
         let intermediate_type = match target {
-            JsonNativeType::Variant => None,
+            _ if reads_as_variant(target, &call.path) => None,
             JsonNativeType::Object(_) => {
                 let declared = resolve_read_target_leaf(target, &call.path)?;
                 Some(normalize_json_string_type(&declared.as_arrow_type()))
@@ -682,16 +682,28 @@ fn resolve_read_target_leaf<'a>(
     current.is_primitive().then_some(current)
 }
 
+/// A binary projection preserves the entire subtree of each selected member.
+/// A `json_get` on that subtree sees the same value as on the full document.
+fn reads_as_variant(target: &JsonNativeType, path: &[String]) -> bool {
+    match target {
+        JsonNativeType::Variant => true,
+        JsonNativeType::ProjectedVariant(keys) => {
+            path.first().is_some_and(|key| keys.contains(key))
+        }
+        _ => false,
+    }
+}
+
 fn leaf_matches_read_target(
     target: Option<&JsonNativeType>,
     path: &[String],
     leaf_type: &ArrowDataType,
 ) -> bool {
-    match target {
-        None | Some(JsonNativeType::Variant) => true,
-        Some(target) => resolve_read_target_leaf(target, path)
-            .is_some_and(|leaf| normalize_json_string_type(&leaf.as_arrow_type()) == *leaf_type),
-    }
+    target.is_none_or(|target| {
+        reads_as_variant(target, path)
+            || resolve_read_target_leaf(target, path)
+                .is_some_and(|leaf| normalize_json_string_type(&leaf.as_arrow_type()) == *leaf_type)
+    })
 }
 
 fn root_column<'a>(

@@ -216,6 +216,31 @@ Local debug builds on the same Ryzen AI 9 HX 370, server pinned to CPUs 0–3. M
 
 The wide fixture measures avoidance of an unrelated array. The original dot-access scan also converts the remainder in memory and for unexpanded fields on disk. After flush, a declared scalar SQL projection can skip the remainder entirely; a JSONPath projection cannot. The compact fixture exposes the remaining gap: the JSONPath scan reconstructs binary objects and evaluates per row instead of applying an Arrow comparison to an already typed array. For compact `service` equality the filter alone took about 23 ms versus 0.43 ms in the SQL plan. These debug measurements are not release throughput estimates.
 
+### Integration with Parquet leaf filtering
+
+On `main` at `c1d27758e8`, Mito can prune row groups and prefilter rows for eligible SQL `json_get` predicates, including dot access. Remainder-only paths can prefilter but have no single leaf for statistics. These optimizations do not recognize SQL/JSON predicates. The earlier SQL timings above predate this work. On this newer base the wide, flushed `j.meta.name = 'svc1'` SQL control took 70.8 ms, not 239.0 ms: its scan discarded 384 of 512 rows before reconstructing the projected values.
+
+Projection and filtering must work together. For example:
+
+```sql
+SELECT count(json_path_query_first(j, '$.spans[0].name'))
+FROM samples WHERE j.score = 99;
+```
+
+The scan needs `score` and `spans`. The `score` read is identical to that of a full binary document because the projection preserves complete top-level members. Mito can therefore bind `j.score` to its physical leaf and filter rows before reconstructing `spans`. Both the materialized and remainder binding paths check membership by the **first literal key**, not a dotted prefix. The usual per-file schema, type and layout checks and residual SQL filter still apply.
+
+Median milliseconds after flush (same debug benchmark setup, seven rounds, all builds based on `c1d27758e8`). The columns compare the five-PR stack, that stack plus `876f1dad73`, and the same code with projected-member binding enabled. The counts are from `EXPLAIN ANALYZE VERBOSE` on the last build.
+
+| Rows / spans, counted result | Stack | Member projection | Projection + binding | Rows prefiltered |
+| --- | ---: | ---: | ---: | ---: |
+| 512 / 128, `select_spans` | 20.6 | 335.6 | 20.7 | 507 |
+| 512 / 128, `select_service` | 21.6 | 19.3 | 17.1 | 507 |
+| 8,192 / 0, `select_service` | 18.7 | 54.4 | 18.3 | 8,111 |
+| 512 / 128, `@@` service equality | 339.6 | 19.0 | 18.6 | 0 |
+| 8,192 / 0, `@@` service equality | 123.6 | 57.0 | 56.0 | 0 |
+
+This restores **SQL** filters alongside JSONPath projections. It does not translate `@@` or `@?` to SQL comparisons or prefilter memtables. The compact, flushed `@@` case still evaluates all 8,192 documents, versus 2,048 surviving rows for ordinary SQL.
+
 ## Ninth milestone: suppress evaluation errors
 
 All five functions accept `(doc, path, vars, silent)`. Use `parse_json('{}')` when there are no variables. The fourth argument is a Boolean literal or column. Omitting it or passing `false` preserves normal error reporting. An SQL `NULL` flag produces SQL `NULL` for scalar calls and zero rows for `json_path_query`.
@@ -347,7 +372,7 @@ RUST_MIN_STACK=8388608 cargo nextest run -p common-function -p query -p datatype
 | --- | --- | --- |
 | 1–4 | `query`, `filter`, `check`, `expressions` | Presence, lexical scope, ordered traversal, three-valued predicates, regex flags and evaluation limits |
 | 5–6 | `methods`, `expressions` | Arithmetic, precision, conversions and invalid operands |
-| 7–8 | `rows`, `projection`, `member_scan`, `member_evolution` | Row counts, duplicate order, padding, multi-member predicates, mixed SQL projections, schema changes and full-document fallback |
+| 7–8 | `rows`, `projection`, `member_scan`, `member_evolution`, `prefilter` | Row counts, duplicate order, padding, multi-member predicates, mixed SQL projections and leaf filters, schema changes and full-document fallback |
 | 9–10 | `silent`, `operators`, `operator_scan`, `operator_compat` | Completed matches, error boundaries, operator dispatch, precedence and protocols |
 | 11 | `keyvalue`, `keyvalue_scan`, `keyvalue_identity` | Member order, source identity, generated pairs and filters over typed and unexpanded members |
 | 11 | `temporal`, `temporal_templates`, `temporal_tz`, `temporal_scan`, `temporal_session` | Typed comparisons, templates, rounding, session changes, daylight saving transitions and view execution |

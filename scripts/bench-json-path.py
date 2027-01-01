@@ -24,7 +24,7 @@ import urllib.request
 import uuid
 
 
-def measure(sql, table, rows, rounds, phase):
+def measure(sql, table, rows, spans, rounds, phase):
     service = sum(i % 4 == 1 for i in range(rows))
     score = sum(i % 100 >= 50 for i in range(rows))
     both = sum(i % 4 == 1 and i % 100 >= 50 for i in range(rows))
@@ -63,6 +63,21 @@ def measure(sql, table, rows, rounds, phase):
         queries["mixed_" + kind] = (
             f"SELECT count(j.service) FROM {table} WHERE {predicate}",
             expected,
+        )
+
+    # Reverse the mixed case: SQL filters the rows before JSONPath reads a
+    # member. Selecting the large array makes a missing prefilter visible.
+    selected = rows // 100
+    queries["selective_sql"] = (
+        f"SELECT count(j.service) FROM {table} WHERE j.score = 99",
+        selected,
+    )
+    for name, path in [("service", "$.service"), ("spans", "$.spans[0].name")]:
+        if name == "spans" and not spans:
+            continue
+        queries["select_" + name] = (
+            f"SELECT count(json_path_query_first(j, '{path}')) FROM {table} WHERE j.score = 99",
+            selected,
         )
 
     for query, _ in queries.values():
@@ -123,9 +138,9 @@ def main():
                 text = json.dumps(doc, separators=(",", ":"))
                 values.append(f"({i},'{text}','{service}',{score},{active})")
             sql(f"INSERT INTO {table} VALUES " + ",".join(values))
-        measure(sql, table, args.rows, args.rounds, "mem")
+        measure(sql, table, args.rows, args.spans, args.rounds, "mem")
         sql(f"ADMIN FLUSH_TABLE('{table}')")
-        measure(sql, table, args.rows, args.rounds, "sst")
+        measure(sql, table, args.rows, args.spans, args.rounds, "sst")
     finally:
         sql(f"DROP TABLE {table}")
 

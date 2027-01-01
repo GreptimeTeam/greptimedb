@@ -7879,10 +7879,17 @@ mod tests {
                 )])),
             ),
             json_leaf_projection(&sst, JsonNativeType::Variant),
+            json_leaf_projection(&sst, JsonNativeType::ProjectedVariant(["i".into()].into())),
         ] {
             let groups = json_leaf_groups(json_leaf_builder(&sst, i_eq_50(), targets)).await;
             assert_eq!(vec![2], groups);
         }
+        let omitted = json_leaf_projection(
+            &sst,
+            JsonNativeType::ProjectedVariant(["code".into()].into()),
+        );
+        let groups = json_leaf_groups(json_leaf_builder(&sst, i_eq_50(), omitted)).await;
+        assert_eq!(all_groups, groups.as_slice());
 
         assert!(json_leaf_root_layout(&sst).is_version_2());
         let v1 = json_leaf_behavior_v1_sst().await;
@@ -8927,6 +8934,55 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_json_projected_members_preserve_leaf_prefilter() {
+        let sst = two_json_leaf_no_stats_sst().await;
+        let projection = |keys: &[&str]| {
+            let members = keys.iter().map(|key| key.to_string()).collect();
+            two_json_leaf_read_columns(&sst).with_json_target_types(BTreeMap::from([
+                (0, JsonNativeType::ProjectedVariant(members)),
+                (1, JsonNativeType::Variant),
+            ]))
+        };
+        let status = json_leaf_i("status").eq(lit(500_i64));
+        let note = json_leaf_s("note").eq(lit(ScalarValue::Utf8View(Some("a0".into()))));
+        let predicate = Predicate::new(vec![status.clone(), note.clone()]);
+        let read_cols = projection(&["status", "note", "region"]);
+        assert_two_json_prefilter(
+            &sst,
+            predicate.clone(),
+            read_cols.clone(),
+            &[
+                two_json_leaf_index(&sst, &["j", "status"]),
+                two_json_remainder_leaf(&sst, "j", "metadata"),
+                two_json_remainder_leaf(&sst, "j", "value"),
+            ],
+            &[two_json_leaf_index(&sst, &["j", "region"])],
+        )
+        .await;
+        let rows = read_json_objects(&sst, predicate, read_cols.clone()).await;
+        let reference =
+            read_json_objects_filtered_above(&sst, status.clone().and(note.clone()), read_cols)
+                .await;
+        assert_eq!(rows, reference);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].1,
+            json!({"status": 500, "note": "a0", "region": "us-east"})
+        );
+
+        // Never bind a physical leaf whose member is absent from the read target.
+        for expr in [status, note] {
+            let (_, bound) = json_leaf_read_timestamps(json_leaf_prefilter_builder(
+                &sst,
+                Predicate::new(vec![expr]),
+                projection(&["region"]),
+            ))
+            .await;
+            assert!(!bound);
+        }
     }
 
     #[tokio::test]
