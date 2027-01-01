@@ -31,6 +31,14 @@ use crate::runtime_throttleable::ThrottleableRuntime;
 // configurations
 pub type Runtime = DefaultRuntime;
 
+/// Stack size of the runtime threads, instead of the default 2 MiB.
+///
+/// Planning a query recurses once per level of the statement and plan. sqlparser accepts
+/// 400 set operations per statement, which is too close to overflowing 2 MiB, and debug
+/// builds use even more stack (https://github.com/rust-lang/rust/issues/34283).
+/// Stack pages are only committed when used.
+const THREAD_STACK_SIZE: usize = 8 * 1024 * 1024;
+
 static RUNTIME_ID: AtomicUsize = AtomicUsize::new(0);
 
 /// Dropping the dropper will cause runtime to shutdown.
@@ -142,25 +150,17 @@ impl Builder {
 
 impl BuilderBuild<DefaultRuntime> for Builder {
     fn build(&mut self) -> Result<DefaultRuntime> {
-        let builder = self
+        let runtime = self
             .builder
             .enable_all()
+            .thread_stack_size(THREAD_STACK_SIZE)
             .thread_name(self.thread_name.clone())
             .on_thread_start(on_thread_start(self.thread_name.clone()))
             .on_thread_stop(on_thread_stop(self.thread_name.clone()))
             .on_thread_park(on_thread_park(self.thread_name.clone()))
-            .on_thread_unpark(on_thread_unpark(self.thread_name.clone()));
-        let runtime = if cfg!(debug_assertions) {
-            // Set the stack size to 8MB for the thread so it wouldn't overflow on large stack usage in debug mode
-            // This is necessary to avoid stack overflow while running sqlness.
-            // https://github.com/rust-lang/rust/issues/34283
-            builder
-                .thread_stack_size(8 * 1024 * 1024)
-                .build()
-                .context(BuildRuntimeSnafu)?
-        } else {
-            builder.build().context(BuildRuntimeSnafu)?
-        };
+            .on_thread_unpark(on_thread_unpark(self.thread_name.clone()))
+            .build()
+            .context(BuildRuntimeSnafu)?;
 
         let name = self.runtime_name.clone();
         let handle = runtime.handle().clone();
@@ -188,6 +188,7 @@ impl BuilderBuild<ThrottleableRuntime> for Builder {
         let runtime = self
             .builder
             .enable_all()
+            .thread_stack_size(THREAD_STACK_SIZE)
             .thread_name(self.thread_name.clone())
             .on_thread_start(on_thread_start(self.thread_name.clone()))
             .on_thread_stop(on_thread_stop(self.thread_name.clone()))

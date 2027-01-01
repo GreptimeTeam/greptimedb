@@ -16,7 +16,7 @@ use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
 use snafu::{OptionExt, ResultExt};
-use sqlparser::ast::{Ident, Query, SetExpr, Value};
+use sqlparser::ast::{Ident, Query, Value};
 use sqlparser::dialect::Dialect;
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError, ParserOptions};
@@ -30,48 +30,6 @@ use crate::statements::statement::Statement;
 use crate::statements::transform_statements;
 
 pub const FLOW: &str = "FLOW";
-
-/// The maximum set-expression nesting depth allowed in a single query, i.e. the
-/// number of chained `UNION` / `EXCEPT` / `INTERSECT` operations (and
-/// parenthesized subqueries) in its body.
-///
-/// Parsing such a chain is iterative and cheap, but later stages each recurse
-/// once per level: cloning the statement in `TryFrom<&Statement> for
-/// DfStatement`, the Substrait encode in `PlanRewriter::new`, DataFusion's
-/// `insert_to_plan`, and sqlparser's own `Clone` / `Display` / `Drop` / `span`
-/// impls. A long enough chain overflows the worker thread's stack and aborts the
-/// whole process (see #11064). Rejecting over-deep chains right after parsing
-/// bounds every one of those paths with a single limit.
-///
-/// The limit is deliberately conservative: GreptimeDB polls queries on 2 MiB
-/// worker stacks, where the overflow is reached in the low thousands of
-/// branches, so this leaves a wide safety margin while staying far above any
-/// realistic query.
-const MAX_SET_EXPR_DEPTH: usize = 400;
-
-/// Returns the maximum set-expression nesting depth of `query`.
-///
-/// The walk is iterative (an explicit stack, not recursion) so that measuring a
-/// deep chain cannot itself overflow the thread stack.
-fn set_expr_depth(query: &Query) -> usize {
-    let mut max_depth = 0;
-    // Each entry is a set expression and the nesting depth at which it sits.
-    let mut stack = vec![(query.body.as_ref(), 1usize)];
-    while let Some((expr, depth)) = stack.pop() {
-        max_depth = max_depth.max(depth);
-        match expr {
-            SetExpr::SetOperation { left, right, .. } => {
-                stack.push((left.as_ref(), depth + 1));
-                stack.push((right.as_ref(), depth + 1));
-            }
-            SetExpr::Query(inner) => {
-                stack.push((inner.body.as_ref(), depth + 1));
-            }
-            _ => {}
-        }
-    }
-    max_depth
-}
 
 /// SQL Parser options.
 #[derive(Clone, Debug, Default)]
@@ -135,22 +93,6 @@ impl ParserContext<'_> {
             }
 
             let statement = parser_ctx.parse_statement()?;
-            // Reject over-deep set-expression chains before any later stage walks
-            // the statement recursively (see `MAX_SET_EXPR_DEPTH`). This runs
-            // before `transform_statements` below, which also recurses.
-            if let Statement::Query(query) = &statement {
-                let depth = set_expr_depth(&query.inner);
-                if depth > MAX_SET_EXPR_DEPTH {
-                    return InvalidSqlSnafu {
-                        msg: format!(
-                            "query set-expression chain is too deep ({depth} levels, limit \
-                             {MAX_SET_EXPR_DEPTH}); reduce the number of \
-                             UNION/EXCEPT/INTERSECT branches"
-                        ),
-                    }
-                    .fail();
-                }
-            }
             stmts.push(statement);
             expecting_statement_delimiter = true;
         }
@@ -445,6 +387,7 @@ impl ParserContext<'_> {
 
 #[cfg(test)]
 mod tests {
+    use common_error::ext::ErrorExt;
 
     use datatypes::prelude::ConcreteDataType;
     use sqlparser::dialect::MySqlDialect;
@@ -456,43 +399,50 @@ mod tests {
     use crate::statements::sql_data_type_to_concrete_data_type;
 
     #[test]
-    fn reject_deep_set_expr_chain() {
-        // Regression for #11064: a long `UNION ALL` chain used to abort the whole
-        // process with a stack overflow in the stages that run after parsing.
-        // Parsing is iterative, so we reject over-deep chains right after it. The
-        // check runs on a deliberately small (1 MiB) stack here to prove that
-        // neither the depth walk nor the error path depends on a deep stack.
-        std::thread::Builder::new()
-            .stack_size(1024 * 1024)
-            .spawn(|| {
-                let branch = " UNION ALL SELECT 1 AS a";
+    fn reject_long_set_operation_chain() {
+        // Regression for #11064: a long `UNION ALL` chain overflowed the stack in
+        // the stages after parsing. sqlparser allows 400 set operations per statement.
+        const LIMIT: usize = 400;
 
-                let too_deep = format!("SELECT 1 AS a{}", branch.repeat(MAX_SET_EXPR_DEPTH + 50));
-                let err = ParserContext::create_with_dialect(
-                    &too_deep,
-                    &GreptimeDbDialect {},
-                    ParseOptions::default(),
-                )
-                .unwrap_err();
+        fn parse(sql: &str) -> Result<Vec<Statement>> {
+            ParserContext::create_with_dialect(sql, &GreptimeDbDialect {}, ParseOptions::default())
+        }
+        fn chain(operations: usize) -> String {
+            format!(
+                "SELECT 1 AS a{}",
+                " UNION ALL SELECT 1 AS a".repeat(operations)
+            )
+        }
+
+        for template in [
+            "{}",
+            "EXPLAIN {}",
+            "EXPLAIN ANALYZE {}",
+            "SELECT * FROM ({}) t",
+            "EXPLAIN SELECT * FROM ({}) t",
+            "WITH t AS ({}) SELECT * FROM t",
+            "SELECT ({})",
+            "SELECT * FROM t WHERE a IN ({})",
+            "INSERT INTO t {}",
+            "CREATE VIEW v AS {}",
+            "CREATE FLOW f SINK TO s AS {}",
+        ] {
+            let stmts = parse(&template.replace("{}", &chain(LIMIT))).unwrap();
+            assert_eq!(stmts.len(), 1, "{template}");
+
+            // The last one is far past what could be built and dropped safely.
+            for operations in [LIMIT + 1, 100_000] {
+                let err = parse(&template.replace("{}", &chain(operations))).unwrap_err();
                 assert!(
-                    matches!(err, error::Error::InvalidSql { .. }),
-                    "expected InvalidSql, got {err:?}"
+                    err.output_msg().contains("recursion limit exceeded"),
+                    "{template}: {err:?}"
                 );
+            }
+        }
 
-                // A shallow chain is unaffected.
-                let shallow = format!("SELECT 1 AS a{}", branch.repeat(5));
-                let stmts = ParserContext::create_with_dialect(
-                    &shallow,
-                    &GreptimeDbDialect {},
-                    ParseOptions::default(),
-                )
-                .unwrap();
-                assert_eq!(stmts.len(), 1);
-                assert!(matches!(stmts[0], Statement::Query(_)));
-            })
-            .unwrap()
-            .join()
-            .unwrap();
+        // The limit applies to each statement, not to the whole input.
+        let sql = format!("{0}; EXPLAIN {0}; {0}", chain(LIMIT));
+        assert_eq!(parse(&sql).unwrap().len(), 3);
     }
 
     fn test_timestamp_precision(sql: &str, expected_type: ConcreteDataType) {

@@ -14253,7 +14253,7 @@ dependencies = [
 [[package]]
 name = "sqlparser"
 version = "0.62.0"
-source = "git+https://github.com/GreptimeTeam/sqlparser-rs.git?rev=9e9019bb1c7040ed956f654e39378dd42ab17884#9e9019bb1c7040ed956f654e39378dd42ab17884"
+source = "git+https://github.com/GreptimeTeam/sqlparser-rs.git?rev=df2e694e75a5ecf637a375ced8055c6b32bfbe12#df2e694e75a5ecf637a375ced8055c6b32bfbe12"
 dependencies = [
  "log",
  "recursive",
@@ -14275,7 +14275,7 @@ dependencies = [
 [[package]]
 name = "sqlparser_derive"
 version = "0.5.0"
-source = "git+https://github.com/GreptimeTeam/sqlparser-rs.git?rev=9e9019bb1c7040ed956f654e39378dd42ab17884#9e9019bb1c7040ed956f654e39378dd42ab17884"
+source = "git+https://github.com/GreptimeTeam/sqlparser-rs.git?rev=df2e694e75a5ecf637a375ced8055c6b32bfbe12#df2e694e75a5ecf637a375ced8055c6b32bfbe12"
 dependencies = [
  "proc-macro2",
  "quote",
