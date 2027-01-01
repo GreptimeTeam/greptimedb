@@ -286,9 +286,9 @@ async fn test_time_range_join_chunk_select_e2e() {
 | 2024-01-01T00:00:00 | 4             | 50.0        | 1.118034     |
 +---------------------+---------------+-------------+--------------+";
 
-    for enabled in [false, true] {
+    for (enabled, parallelism) in [(false, "2"), (true, "2"), (true, "1")] {
         let Output { data, meta } =
-            execute_sql_with_time_range_join_chunk(&frontend, query, enabled).await;
+            execute_chunk_query(&frontend, query, enabled, parallelism).await;
         let plan = meta
             .plan
             .expect("the query output retains its physical plan");
@@ -315,6 +315,10 @@ async fn test_time_range_join_chunk_select_e2e() {
             let rows = if enabled { [3, 1, 0, 0][index] } else { 4 };
             assert_eq!(join["output_rows"].as_u64(), Some(rows), "{metrics}");
             for name in ["RepartitionExec", "MergeScanExec"] {
+                if name == "RepartitionExec" && parallelism == "1" {
+                    assert!(plan_nodes(join, name).is_empty());
+                    continue;
+                }
                 let inputs = plan_nodes(join, name);
                 assert_eq!(inputs.len(), 2, "{metrics}");
                 for input in inputs {
@@ -325,7 +329,7 @@ async fn test_time_range_join_chunk_select_e2e() {
 
         for prefix in ["EXPLAIN", "EXPLAIN ANALYZE"] {
             let sql = format!("{prefix} {query}");
-            let output = execute_sql_with_time_range_join_chunk(&frontend, &sql, enabled).await;
+            let output = execute_chunk_query(&frontend, &sql, enabled, parallelism).await;
             let explain = output_to_pretty_string(output).await;
             assert_eq!(
                 explain.contains("UnionExec"),
@@ -644,8 +648,17 @@ async fn execute_sql_with_time_range_join_chunk(
     sql: &str,
     enabled: bool,
 ) -> Output {
+    execute_chunk_query(instance, sql, enabled, "2").await
+}
+
+async fn execute_chunk_query(
+    instance: &Arc<Instance>,
+    sql: &str,
+    enabled: bool,
+    parallelism: &str,
+) -> Output {
     let mut query_ctx = QueryContext::with_db_name(None);
-    query_ctx.set_extension(QUERY_PARALLELISM_HINT, "2");
+    query_ctx.set_extension(QUERY_PARALLELISM_HINT, parallelism);
     query_ctx.set_extension(
         "query.experimental_time_range_join_chunk",
         enabled.to_string(),
