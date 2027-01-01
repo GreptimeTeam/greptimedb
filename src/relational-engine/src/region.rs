@@ -233,7 +233,10 @@ mod tests {
         for (connection, remote_table) in [
             ("mysql://user:***@127.0.0.1:3306/db", "remote_table"),
             ("MySQL://user:***@127.0.0.1:3306/db", "remote_table"),
-            ("postgres://reader@offline.invalid/db", "sales.orders"),
+            (
+                "postgres://reader@offline.invalid/db?sslmode=disable",
+                "sales.orders",
+            ),
         ] {
             reopen_and_drop(connection, remote_table).await;
         }

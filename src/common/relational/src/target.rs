@@ -84,7 +84,7 @@ fn parse_postgres(connection: &str, name: &str) -> Result<RemoteTable, TargetErr
     if connection.contains('#')
         || connection
             .split_once('?')
-            .is_some_and(|(_, q)| q != "sslmode=disable")
+            .is_none_or(|(_, q)| q != "sslmode=disable")
     {
         return Err(TargetError::UnsupportedOptions);
     }
@@ -150,7 +150,7 @@ mod tests {
     #[test]
     fn postgres_identity() {
         for scheme in ["postgres", "postgresql"] {
-            let uri = format!("{scheme}://reader@host/biz%20db");
+            let uri = format!("{scheme}://reader@host/biz%20db?sslmode=disable");
             assert_eq!(
                 RemoteTable::parse(&uri, "Sales.T_1").unwrap(),
                 RemoteTable::PostgreSql {
@@ -165,12 +165,12 @@ mod tests {
         }
         for uri in [
             "other://u@h/db",
-            "postgres://u@h",
-            "postgres:///db",
-            "postgres://host/db",
-            "postgresql://@host/db",
-            "postgres://:secret@host/db",
-            "postgres://u@a,b/db",
+            "postgres://u@h?sslmode=disable",
+            "postgres:///db?sslmode=disable",
+            "postgres://host/db?sslmode=disable",
+            "postgresql://@host/db?sslmode=disable",
+            "postgres://:secret@host/db?sslmode=disable",
+            "postgres://u@a,b/db?sslmode=disable",
             "postgres://a/db?host=b",
             "postgres://a/db?sslmode=require",
         ] {
@@ -181,7 +181,7 @@ mod tests {
     #[test]
     fn same_qualified_name_has_driver_specific_meaning() {
         let mysql = "mysql://reader@host/business";
-        let pg = "postgresql://reader@host/business";
+        let pg = "postgresql://reader@host/business?sslmode=disable";
         assert_eq!(
             RemoteTable::parse(mysql, "Sales.Orders").unwrap(),
             RemoteTable::MySql {
@@ -202,7 +202,7 @@ mod tests {
             Some("business")
         );
         for uri in [
-            "postgres://reader@[::1]:5433/biz%20ops",
+            "postgres://reader@[::1]:5433/biz%20ops?sslmode=disable",
             "postgresql://reader@localhost/Business?sslmode=disable",
         ] {
             let RemoteTable::PostgreSql { database, .. } = RemoteTable::parse(uri, "s.t").unwrap()
@@ -216,12 +216,16 @@ mod tests {
 
     #[test]
     fn reject_ambiguous_or_unsafe_targets_without_echoing_credentials() {
+        assert_eq!(
+            RemoteTable::parse("postgres://reader@host/db", "s.t"),
+            Err(TargetError::UnsupportedOptions)
+        );
         for tail in [
-            "",
-            ":5432/db",
-            "h:bad/db",
-            "h/db/other",
-            "a,b/db",
+            "?sslmode=disable",
+            ":5432/db?sslmode=disable",
+            "h:bad/db?sslmode=disable",
+            "h/db/other?sslmode=disable",
+            "a,b/db?sslmode=disable",
             "h/db?dbname=other",
             "h/db?hostaddr=127.0.0.1",
             "h/db?password=s%40fe",
@@ -247,7 +251,7 @@ mod tests {
             "sales.`orders`",
         ] {
             assert_eq!(
-                RemoteTable::parse("postgres://reader@host/db", name),
+                RemoteTable::parse("postgres://reader@host/db?sslmode=disable", name),
                 Err(TargetError::InvalidPostgresName)
             );
         }

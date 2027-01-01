@@ -83,7 +83,7 @@ pub(crate) async fn resolve_columns(
         }
         .build(),
         TargetError::UnsupportedOptions => InvalidSqlSnafu {
-            err_msg: "Unsupported PostgreSQL URI options. Only sslmode=disable is supported"
+            err_msg: "PostgreSQL requires explicit ?sslmode=disable because TLS is unsupported"
                 .to_string(),
         }
         .build(),

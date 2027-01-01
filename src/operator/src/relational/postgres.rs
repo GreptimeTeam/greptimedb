@@ -22,11 +22,11 @@ use tokio::time::timeout;
 use tokio_postgres::config::Host;
 use tokio_postgres::{Config, NoTls, Row};
 
-use super::{CONNECT_TIMEOUT, QUERY_TIMEOUT, RemoteColumn, box_timeout_error};
 use crate::error::{
     ConnectRemoteSnafu, FetchMetadataSnafu, NotSupportedSnafu, RemotePermissionDeniedSnafu,
     RemoteTableNotFoundSnafu, Result,
 };
+use crate::relational::{CONNECT_TIMEOUT, QUERY_TIMEOUT, RemoteColumn, box_timeout_error};
 
 const COLUMNS: &str = r#"
 SELECT a.attname, a.atttypid, pg_catalog.format_type(a.atttypid,a.atttypmod),
@@ -35,7 +35,7 @@ SELECT a.attname, a.atttypid, pg_catalog.format_type(a.atttypid,a.atttypmod),
 FROM pg_catalog.pg_namespace n
 JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid
 JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid
-WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('r','p')
+WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('r', 'p', 'v', 'm')
   AND a.attnum > 0 AND NOT a.attisdropped
 ORDER BY a.attnum
 "#;
@@ -82,10 +82,13 @@ pub(super) async fn fetch_columns(
         let socket = TcpStream::connect(addresses.as_slice())
             .await
             .map_err(|_| failure("PostgreSQL TCP connection failed"))?;
-        config
-            .connect_raw(socket, NoTls)
-            .await
-            .map_err(|_| failure("PostgreSQL handshake or authentication failed"))
+        config.connect_raw(socket, NoTls).await.map_err(|err| {
+            let message = "PostgreSQL handshake or authentication failed";
+            match err.code() {
+                Some(code) => failure(&format!("{message} (SQLSTATE {})", code.code())),
+                None => failure(message),
+            }
+        })
     };
     let (client, driver) = timeout(CONNECT_TIMEOUT, connect)
         .await
@@ -174,33 +177,6 @@ mod tests {
     use datatypes::schema::ColumnSchema;
 
     #[tokio::test]
-    #[ignore = "requires GREPTIME_TEST_POSTGRES_URI with read access to pg_catalog"]
-    async fn real_catalog_projection() {
-        let uri = std::env::var("GREPTIME_TEST_POSTGRES_URI").unwrap();
-        let access = common_datasource::object_store::RemoteStorageAccess::unrestricted();
-        let declared = [
-            ColumnSchema::new("attnotnull", ConcreteDataType::boolean_datatype(), true),
-            ColumnSchema::new("attnum", ConcreteDataType::int16_datatype(), true),
-        ];
-        let selected = super::super::resolve_columns(
-            &uri,
-            "pg_catalog.pg_attribute",
-            Some(&declared),
-            &access,
-        )
-        .await
-        .unwrap();
-        assert_eq!(selected[0].name, "attnotnull");
-        assert_eq!(selected[1].name, "attnum");
-        // pg_attribute also contains unsupported oid and name columns.
-        assert!(
-            super::super::resolve_columns(&uri, "pg_catalog.pg_attribute", None, &access)
-                .await
-                .is_err()
-        );
-    }
-
-    #[tokio::test]
     async fn allowlist_precedes_dns_and_errors_hide_credentials() {
         let access = common_datasource::object_store::RemoteStorageAccess::new(
             &["allowed.invalid:5432".into()],
@@ -208,7 +184,7 @@ mod tests {
         )
         .unwrap();
         let err = super::super::resolve_columns(
-            "postgres://reader:s%40fe@allowed.invalid:5433/db",
+            "postgres://reader:s%40fe@allowed.invalid:5433/db?sslmode=disable",
             "sales.orders",
             None,
             &access,

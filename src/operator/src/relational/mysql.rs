@@ -12,10 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{CONNECT_TIMEOUT, QUERY_TIMEOUT, box_timeout_error};
 use crate::error::{
     ConnectRemoteSnafu, FetchMetadataSnafu, NotSupportedSnafu, RemoteTableNotFoundSnafu, Result,
 };
+use crate::relational::{CONNECT_TIMEOUT, QUERY_TIMEOUT, box_timeout_error};
 use common_error::ext::{BoxedError, PlainError};
 use common_error::status_code::StatusCode;
 use datatypes::prelude::ConcreteDataType;

@@ -192,6 +192,8 @@ pub struct QueryOptions {
     pub experimental_slice_agg_cache_idle_timeout: Duration,
     /// Hosts that object stores built from SQL statements (`COPY`, `COPY DATABASE`,
     /// `EXPORT/IMPORT DATABASE` and external tables) may connect to. Empty means no restriction.
+    /// The list also applies to PostgreSQL external table metadata discovery.
+    /// MySQL external tables are not checked.
     pub remote_allowed_hosts: Vec<String>,
     /// Whether such an object store without credentials in its connection options may use the
     /// server's own credentials.

@@ -90,6 +90,7 @@ async fn catalog_cases(source: &Client, uri: &str, schema: &str, db: &mut MySqlC
         INSERT INTO {schema}.orders(id) VALUES (42);
         CREATE TABLE {schema}.parts (id bigint, title text) PARTITION BY RANGE(id);
         CREATE VIEW {schema}.order_view AS SELECT id FROM {schema}.orders;
+        CREATE MATERIALIZED VIEW {schema}.order_mv AS SELECT id FROM {schema}.orders;
         CREATE TABLE {schema}.empty_columns ();
         CREATE TABLE {schema}.reserved (id bigint, greptime_timestamp integer);
         CREATE DOMAIN {schema}.custom_int AS integer;
@@ -133,7 +134,12 @@ async fn catalog_cases(source: &Client, uri: &str, schema: &str, db: &mut MySqlC
         .get(0);
     assert_eq!(id, 42);
 
-    for table in ["absent", "order_view", "empty_columns"] {
+    for table in ["order_view", "order_mv"] {
+        execute(db, ddl(uri, schema, table, "")).await.unwrap();
+        describe(db, &[("id", "Int64")]).await;
+        drop_local(db).await;
+    }
+    for table in ["absent", "empty_columns"] {
         rejected(db, ddl(uri, schema, table, ""), &["not found"]).await;
     }
     rejected(
@@ -270,12 +276,20 @@ async fn permission_cases(source: &Client, uri: &str, schema: &str, db: &mut MyS
 
 #[allow(clippy::print_stderr)]
 async fn run_fixture(permissions: bool) {
-    let Ok(uri) = std::env::var("GT_POSTGRES_ENDPOINTS") else {
+    let Ok(mut uri) = std::env::var("GT_POSTGRES_ENDPOINTS") else {
         eprintln!("skipping PostgreSQL external DDL: GT_POSTGRES_ENDPOINTS is unset");
         return;
     };
+    // The shared endpoint is also used by tests that require TLS.
+    if !uri.contains('?') {
+        uri.push_str("?sslmode=disable");
+    }
     let reader = if permissions {
         let Ok(reader) = std::env::var("GT_POSTGRES_READER_URI") else {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "missing GT_POSTGRES_READER_URI"
+            );
             eprintln!("skipping column privileges: GT_POSTGRES_READER_URI is unset");
             return;
         };
@@ -363,6 +377,7 @@ async fn test_postgres_external_table_failed_handshake() {
     let failure = async {
         let err = execute(&mut db, statement).await.unwrap_err();
         let detail = format!("{err:?}");
+        assert!(detail.contains("SQLSTATE 28P01"));
         assert!(
             !detail.contains("probe@secret")
                 && !detail.contains("probe%40secret")
