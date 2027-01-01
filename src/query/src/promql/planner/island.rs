@@ -20,7 +20,7 @@ use common_query::prelude::OTLP_AGGREGATION_TEMPORALITY_LABEL;
 use datafusion::common::DFSchemaRef;
 use datafusion::logical_expr::expr::Alias;
 use datafusion::logical_expr::{LogicalPlan, LogicalPlanBuilder};
-use datafusion::prelude::{Column, Expr as DfExpr, JoinType};
+use datafusion::prelude::{Expr as DfExpr, JoinType};
 use datafusion_common::{NullEquality, TableReference};
 use datafusion_expr::lit;
 use promql_parser::label::{METRIC_NAME, MatchOp, Matcher};
@@ -322,7 +322,7 @@ impl PromPlanner {
                 .iter()
                 .chain(&right_leaf.ctx.tag_columns)
                 .any(|tag| tag == OTLP_AGGREGATION_TEMPORALITY_LABEL);
-        let (mut left_keys, mut right_keys, force_empty_join) = self.binary_join_key_columns(
+        let (left_tags, right_tags, force_empty_join) = self.binary_join_key_columns(
             left.schema(),
             right_leaf.plan.schema(),
             &first_leaf.ctx,
@@ -331,28 +331,22 @@ impl PromPlanner {
             &None,
         )?;
 
-        if let (Some(left_time_index_column), Some(right_time_index_column)) = (
-            first_leaf.ctx.time_index_column.clone(),
-            right_leaf.ctx.time_index_column.clone(),
-        ) {
-            left_keys.insert(left_time_index_column);
-            right_keys.insert(right_time_index_column);
-        }
+        let join_keys = Self::paired_binary_join_keys(
+            left_tags,
+            right_tags,
+            first_leaf
+                .ctx
+                .time_index_column
+                .as_deref()
+                .zip(right_leaf.ctx.time_index_column.as_deref()),
+            Some((&first_leaf.alias, &right_leaf.alias)),
+        );
 
         LogicalPlanBuilder::from(left)
             .join_detailed(
                 right_leaf.plan.clone(),
                 JoinType::Inner,
-                (
-                    left_keys
-                        .into_iter()
-                        .map(|name| Column::new(Some(first_leaf.alias.clone()), name))
-                        .collect::<Vec<_>>(),
-                    right_keys
-                        .into_iter()
-                        .map(|name| Column::new(Some(right_leaf.alias.clone()), name))
-                        .collect::<Vec<_>>(),
-                ),
+                join_keys,
                 force_empty_join.then_some(lit(false)),
                 NullEquality::NullEqualsNull,
             )

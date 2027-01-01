@@ -25,12 +25,25 @@ and durable DDL procedures. Metasrv process and service wiring live in
   `tests/compatibility/`.
 - Multi-key metadata changes must preserve transaction boundaries and cache
   invalidation.
+- `TableMetadataManager::update_leader_region_status` and `RegionRoute::set_leader_staging`
+  issue an ownership term when they mark a leader as downgrading or remove that mark. Other
+  route rewrites by procedures, including the switch to the migration target and leaving
+  staging, keep the current term, so start them from the current routes. The metadata CLI
+  takes the ownership of each region from the submitted route.
 - Procedure changes must preserve persisted state and `TYPE_NAME`; new
   procedures need loader registration in `src/common/meta/src/ddl_manager.rs`.
 - Database drops persist bounded logical-table batches before deleting metadata.
   Replays must finish cache invalidation even after table-name keys are gone;
   physical-region removal follows the logical phase. Keep the legacy single-table
   executor readable for in-flight procedures from older versions.
+- The answer of a datanode to a drop doesn't prove that the region is gone: it deletes the files in
+  the background, and reports success for a region that isn't open. So `DROP TABLE` and `DROP
+  DATABASE` write a record with `DroppedTableManager::record` before they change the metadata of a
+  mito or metric physical table that they drop for good, and
+  `src/common/meta/src/dropped_table_gc.rs` deletes what is left, on the metasrv leader and in
+  standalone, whatever `gc.enable` says. The cleanup finds the regions from the record alone, and
+  skips a table that still exists or can be restored. A drop with a retention deletes the record of
+  an earlier failed drop.
 - Marker-style table options that no region consumes (`greptime.semantic.*`,
   `repartition.column.hint`) go through `AnnotationFamily` in
   `src/table/src/requests.rs` — classification, validation, logical-table

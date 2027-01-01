@@ -37,7 +37,9 @@ use common_meta::ddl::flow_meta::FlowMetadataAllocator;
 use common_meta::ddl::table_meta::TableMetadataAllocator;
 use common_meta::ddl::{DdlContext, NoopRegionFailureDetectorControl};
 use common_meta::ddl_manager::{DdlManager, DdlManagerConfiguratorRef, DdlManagerRef};
+use common_meta::dropped_table_gc::DroppedTableGc;
 use common_meta::key::flow::FlowMetadataManager;
+use common_meta::key::runtime_switch::RuntimeSwitchManager;
 use common_meta::key::{TableMetadataManager, TableMetadataManagerRef};
 use common_meta::kv_backend::{ClosableKvBackendRef, KvBackendRef};
 use common_meta::node_manager::{FlownodeRef, NodeManagerRef};
@@ -85,6 +87,7 @@ use crate::error::{OtherSnafu, Result, StartFlownodeSnafu};
 use crate::options::{GlobalOptions, GreptimeOptions};
 use crate::{
     BuiltinApp, create_resource_limit_metrics, error, log_versions, maybe_activate_heap_profile,
+    maybe_enable_jemalloc_background_threads,
 };
 
 pub const APP_NAME: &str = "greptime-standalone";
@@ -223,6 +226,7 @@ pub struct Instance {
     frontend: Frontend,
     flownode: FlownodeInstance,
     procedure_manager: ProcedureManagerRef,
+    dropped_table_gc: DroppedTableGc,
     leader_services_controller: Box<dyn StandaloneLeaderServicesController>,
     leader_services_context: LeaderServicesContext,
     /// Closed last on shutdown, see [ClosableKvBackend](common_meta::kv_backend::ClosableKvBackend).
@@ -261,6 +265,7 @@ impl BuiltinApp for Instance {
         self.leader_services_controller
             .start(self.leader_services_context.clone())
             .await?;
+        self.dropped_table_gc.start();
 
         plugins::start_frontend_plugins(&self.frontend.instance)
             .await
@@ -297,6 +302,7 @@ impl BuiltinApp for Instance {
                 .context(error::ShutdownFrontendSnafu),
         );
 
+        self.dropped_table_gc.stop();
         record_shutdown_error(
             self.leader_services_controller
                 .stop(
@@ -501,6 +507,7 @@ impl StartCommand {
 
         crate::options::flush_deferred_config_diagnostics();
         log_versions(verbose_version(), short_version(), APP_NAME);
+        maybe_enable_jemalloc_background_threads();
         maybe_activate_heap_profile(&opts.component.memory);
         create_resource_limit_metrics(APP_NAME);
 
@@ -732,9 +739,15 @@ impl StartCommand {
             .register_loaders()
             .context(error::InitDdlManagerSnafu)?;
 
+        let ddl_manager = Arc::new(ddl_manager);
+        let dropped_table_gc = DroppedTableGc::new(
+            ddl_manager.clone(),
+            Arc::new(RuntimeSwitchManager::new(kv_backend.clone())),
+        );
+
         let procedure_executor = creator
             .procedure_executor_creator
-            .create(Arc::new(ddl_manager), procedure_manager.clone())
+            .create(ddl_manager, procedure_manager.clone())
             .await?;
 
         let fe_instance = FrontendBuilder::new(
@@ -796,6 +809,7 @@ impl StartCommand {
             frontend,
             flownode,
             procedure_manager,
+            dropped_table_gc,
             leader_services_controller: creator.leader_services_controller,
             leader_services_context,
             metadata_kv_backend,

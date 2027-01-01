@@ -15,18 +15,25 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use common_function::scalars::json::json_get::{JsonGetWithType, parse_json_get_path};
-use datafusion::datasource::{DefaultTableSource, TableProvider, provider_as_source};
+use arrow_schema::{DataType, Field};
+use common_function::scalars::json::json_get::{
+    JsonGetWithType, json_object_path, parse_json_get_path,
+};
+use datafusion::datasource::{DefaultTableSource, provider_as_source};
+use datafusion::functions::core::expr_fn::get_field;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion_common::{Column, Result, plan_datafusion_err, plan_err};
-use datafusion_expr::{Expr, LogicalPlan, TableScan};
+use datafusion_common::{Column, DFSchema, Result, plan_datafusion_err, plan_err};
+use datafusion_expr::{Expr, Filter, LogicalPlan, TableScan};
 use datafusion_optimizer::{OptimizerConfig, OptimizerRule};
+use datatypes::data_type::DataType as _;
 use datatypes::extension::json::is_json2_extension_type;
+use datatypes::schema::{STRING_DICTIONARY_TYPE, replace_single_json_leaf};
 use datatypes::types::json_type::{JsonNativeType, JsonObjectType};
 use jsonb::jsonpath::Path;
-use table::table::adapter::DfTableProviderAdapter;
+use store_api::storage::JsonKeyProjection;
 
 use crate::dummy_catalog::DummyTableProvider;
+use crate::optimizer::apply_scan_type_hint;
 
 /// Concretize (deduce) the expected JSON type from query.
 ///
@@ -110,10 +117,7 @@ fn apply_json_type_hint(
     mut scan: TableScan,
     hints: HashMap<Column, JsonNativeType>,
 ) -> Result<Transformed<LogicalPlan>> {
-    let Some(source) = scan.source.downcast_ref::<DefaultTableSource>() else {
-        return Ok(Transformed::no(LogicalPlan::TableScan(scan)));
-    };
-    let schema = source.table_provider.schema();
+    let schema = scan.source.schema();
     let mut json_types = HashMap::<String, JsonNativeType>::new();
     for (column, hint) in hints {
         if schema
@@ -127,23 +131,11 @@ fn apply_json_type_hint(
         return Ok(Transformed::no(LogicalPlan::TableScan(scan)));
     }
 
-    let provider: Arc<dyn TableProvider> =
-        if let Some(adapter) = source.table_provider.downcast_ref::<DummyTableProvider>() {
-            let adapter = adapter.clone_for_scan();
-            adapter.with_json_type_hint(json_types);
-            Arc::new(adapter)
-        } else if let Some(adapter) = source
-            .table_provider
-            .downcast_ref::<DfTableProviderAdapter>()
-        {
-            let adapter = adapter.clone_for_scan()?;
-            adapter.with_json_type_hint(json_types);
-            Arc::new(adapter)
-        } else {
-            return Ok(Transformed::no(LogicalPlan::TableScan(scan)));
-        };
-    scan.source = provider_as_source(provider);
-    Ok(Transformed::yes(LogicalPlan::TableScan(scan)))
+    let changed = apply_scan_type_hint(&mut scan, |p| p.with_json_type_hint(json_types))?;
+    Ok(Transformed::new_transformed(
+        LogicalPlan::TableScan(scan),
+        changed,
+    ))
 }
 
 fn collect_expr_hints(
@@ -179,6 +171,19 @@ fn projected_column(expr: &Expr) -> Option<&Column> {
         Expr::Alias(alias) => projected_column(&alias.expr),
         _ => None,
     }
+}
+
+/// Preserve the projected object shape while changing only the string leaf.
+pub(super) fn json_dictionary_hint(expr: &Expr) -> Result<Option<(&Column, DataType)>> {
+    let Some((root, hint @ JsonNativeType::Object(_))) = deduce_json_type(expr)? else {
+        return Ok(None);
+    };
+    Ok(replace_single_json_leaf(
+        &hint.as_arrow_type(),
+        &DataType::Utf8View,
+        &STRING_DICTIONARY_TYPE,
+    )
+    .map(|ty| (root, ty)))
 }
 
 fn deduce_json_type(expr: &Expr) -> Result<Option<(&Column, JsonNativeType)>> {
@@ -236,7 +241,12 @@ fn deduce_json_type(expr: &Expr) -> Result<Option<(&Column, JsonNativeType)>> {
         .iter()
         .all(|segment| matches!(segment, Path::Root))
     {
-        return Ok(Some((column, JsonNativeType::String)));
+        // A JSON-consuming parent can request the entire root as JSONB.
+        let target = match f.args.get(2).and_then(Expr::as_literal) {
+            Some(value) if value.data_type() == DataType::Binary => JsonNativeType::Variant,
+            _ => JsonNativeType::String,
+        };
+        return Ok(Some((column, target)));
     }
 
     let with_type = f
@@ -277,13 +287,166 @@ fn json_get_path(function: &datafusion_expr::expr::ScalarFunction) -> Option<&st
         .flatten()
 }
 
+/// Lower a region-local projection after logical optimization. The scan filters
+/// still refer to the stored JSON2 column. Only the residual filter and output
+/// projection see the internal struct, which must never cross MergeScan.
+pub(crate) fn project_json_keys(plan: &LogicalPlan) -> Result<Option<LogicalPlan>> {
+    let LogicalPlan::Projection(output) = plan else {
+        return Ok(None);
+    };
+    let [expr] = output.expr.as_slice() else {
+        return Ok(None);
+    };
+    let Some((column, path)) = object_keys_target(expr)? else {
+        return Ok(None);
+    };
+    let (input, predicate) = match output.input.as_ref() {
+        LogicalPlan::Filter(filter) => (filter.input.as_ref(), Some(&filter.predicate)),
+        input => (input, None),
+    };
+    let LogicalPlan::TableScan(scan) = input else {
+        return Ok(None);
+    };
+    let Some(source) = scan.source.downcast_ref::<DefaultTableSource>() else {
+        return Ok(None);
+    };
+    let Some(provider) = source.table_provider.downcast_ref::<DummyTableProvider>() else {
+        return Ok(None);
+    };
+    let schema = &scan.projected_schema;
+    let Some(index) = schema.maybe_index_of_column(column) else {
+        return Ok(None);
+    };
+    if !is_json2_extension_type(schema.field(index)) {
+        return Ok(None);
+    }
+
+    let mut projection = JsonKeyProjection {
+        path,
+        ..Default::default()
+    };
+    // Mito only accepts exact filters on tags and timestamps. Every JSON2
+    // predicate is therefore present in the residual, even after pushdown.
+    let residual = if let Some(filter) = predicate {
+        let Some(expr) = project_key_filter(filter, column, &mut projection)? else {
+            return Ok(None);
+        };
+        Some(expr)
+    } else {
+        None
+    };
+
+    let ty = projection.output_type().as_arrow_type();
+    let Some(provider) = provider.for_json_keys(column.name.clone(), projection)? else {
+        return Ok(None);
+    };
+    let mut scan = scan.clone();
+    scan.source = provider_as_source(Arc::new(provider));
+    let mut fields = schema
+        .iter()
+        .map(|(q, f)| (q.cloned(), Arc::clone(f)))
+        .collect::<Vec<_>>();
+    fields[index].1 = Arc::new(Field::new(
+        &column.name,
+        ty,
+        schema.field(index).is_nullable(),
+    ));
+    scan.projected_schema = Arc::new(DFSchema::new_with_metadata(
+        fields,
+        schema.metadata().clone(),
+    )?);
+    let mut input = LogicalPlan::TableScan(scan);
+    if let Some(predicate) = residual {
+        input = LogicalPlan::Filter(Filter::try_new(predicate, Arc::new(input))?);
+    }
+    let mut output = output.clone();
+    output.input = Arc::new(input);
+    output.expr =
+        vec![get_field(Expr::Column(column.clone()), "keys").alias(output.schema.field(0).name())];
+    Ok(Some(LogicalPlan::Projection(output)))
+}
+
+fn object_keys_target(expr: &Expr) -> Result<Option<(&Column, Vec<String>)>> {
+    if let Expr::Alias(alias) = expr {
+        return object_keys_target(&alias.expr);
+    }
+    let Expr::ScalarFunction(keys) = expr else {
+        return Ok(None);
+    };
+    if keys.name() != "json_object_keys" {
+        return Ok(None);
+    }
+    match keys.args.as_slice() {
+        [Expr::Column(column)] => Ok(Some((column, Vec::new()))),
+        [Expr::ScalarFunction(get)] if get.name() == JsonGetWithType::NAME => {
+            if let [Expr::Column(column), _, hint] = get.args.as_slice()
+                && hint
+                    .as_literal()
+                    .is_some_and(|v| v.data_type() == DataType::Binary)
+                && let Some(path) = json_get_path(get)
+            {
+                return Ok(json_object_path(path)?.map(|path| (column, path)));
+            }
+            Ok(None)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Stop at a successful extraction so its column is not counted as a raw
+/// use. Any remaining use of this root requires the original JSON value.
+fn project_key_filter(
+    filter: &Expr,
+    column: &Column,
+    projection: &mut JsonKeyProjection,
+) -> Result<Option<Expr>> {
+    let rewritten = filter.clone().transform_down(|expr| {
+        if let Expr::ScalarFunction(get) = &expr
+            && get.name() == JsonGetWithType::NAME
+            && let [Expr::Column(root), _, hint @ ..] = get.args.as_slice()
+            && root.name == column.name
+            && is_string_hint(hint)
+            && let Some(path) = json_get_path(get)
+            && let Some(names) = json_object_path(path)?
+            && let [name] = names.as_slice()
+        {
+            projection.strings.insert(name.clone());
+            let paths = get_field(Expr::Column(column.clone()), "paths");
+            return Ok(Transformed::new(
+                get_field(paths, name.as_str()),
+                true,
+                TreeNodeRecursion::Jump,
+            ));
+        }
+        if matches!(&expr, Expr::Column(c) if c.name == column.name) {
+            return Ok(Transformed::new(expr, false, TreeNodeRecursion::Stop));
+        }
+        Ok(Transformed::no(expr))
+    })?;
+    Ok((rewritten.tnr != TreeNodeRecursion::Stop).then_some(rewritten.data))
+}
+
+fn is_string_hint(hint: &[Expr]) -> bool {
+    match hint {
+        [] => true,
+        [ty] => ty.as_literal().is_some_and(|v| {
+            matches!(
+                v.data_type(),
+                DataType::Utf8View | DataType::Utf8 | DataType::LargeUtf8
+            )
+        }),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
     use api::v1::SemanticType;
     use arrow_schema::DataType;
-    use datafusion::datasource::provider_as_source;
+    use common_catalog::consts::MITO_ENGINE;
+    use common_function::function_registry::FUNCTION_REGISTRY;
     use datafusion::functions_aggregate::expr_fn::count;
     use datafusion_common::{Column, ScalarValue};
     use datafusion_expr::expr::ScalarFunction;
@@ -355,7 +518,10 @@ mod tests {
                 column_id: 2,
             });
         let metadata = Arc::new(builder.build().unwrap());
-        let engine = Arc::new(MetaRegionEngine::with_metadata(metadata.clone()));
+        let engine = Arc::new(MetaRegionEngine::with_name_and_metadata(
+            MITO_ENGINE,
+            metadata.clone(),
+        ));
         let provider = Arc::new(DummyTableProvider::new(region_id, engine, metadata));
         let plan = LogicalPlanBuilder::scan("t", provider_as_source(provider.clone()), None)?;
         Ok((provider, plan))
@@ -365,6 +531,80 @@ mod tests {
         let (provider, plan) = build_json2_scan()?;
         let plan = plan.project(exprs)?.build()?;
         Ok((provider, plan))
+    }
+
+    fn keys_expr(arg: Expr) -> Result<Expr> {
+        let keys = FUNCTION_REGISTRY
+            .get_function("json_object_keys")
+            .ok_or_else(|| plan_datafusion_err!("missing json_object_keys"))?
+            .provide(Default::default());
+        Ok(keys.call(vec![arg]))
+    }
+
+    #[test]
+    fn test_json_keys_region_projection() -> Result<()> {
+        let (provider, scan) = build_json2_scan()?;
+        let nested = json_get_expr(col("j"), path_expr(r#"$.a."b.c""#), Some(DataType::Binary))?;
+        let tenant = json_get_expr(
+            col("j"),
+            path_expr(r#"$."tenant.id""#),
+            Some(DataType::Utf8View),
+        )?;
+        let plan = scan
+            .filter(tenant.eq(lit("a")))?
+            .project([keys_expr(nested)?.alias("k")])?
+            .build()?;
+        let plan = JsonTypeConcretizeRule
+            .rewrite(plan, &OptimizerContext::default())?
+            .data;
+        let lowered = project_json_keys(&plan)?
+            .ok_or_else(|| plan_datafusion_err!("expected key projection"))?;
+        assert_eq!(plan.schema(), lowered.schema());
+        assert!(provider.scan_request().json_key_projections.is_empty());
+        let LogicalPlan::Projection(output) = lowered else {
+            return plan_err!("missing projection");
+        };
+        let LogicalPlan::Filter(filter) = output.input.as_ref() else {
+            return plan_err!("missing filter");
+        };
+        assert!(!filter.predicate.to_string().contains("json_get"));
+        let LogicalPlan::TableScan(scan) = filter.input.as_ref() else {
+            return plan_err!("missing scan");
+        };
+        let request = scan
+            .source
+            .downcast_ref::<DefaultTableSource>()
+            .and_then(|s| s.table_provider.downcast_ref::<DummyTableProvider>())
+            .ok_or_else(|| plan_datafusion_err!("missing provider"))?
+            .scan_request();
+        assert!(request.json_type_hint.is_empty());
+        assert_eq!(
+            request.json_key_projections["j"],
+            JsonKeyProjection {
+                path: vec!["a".into(), "b.c".into()],
+                strings: ["tenant.id".into()].into(),
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_json_keys_fallback() -> Result<()> {
+        let keys = keys_expr(col("j"))?;
+        let (_, plan) = build_json2_plan(vec![keys.clone()])?;
+        assert!(project_json_keys(&plan)?.is_some());
+        let (_, plan) = build_json2_plan(vec![keys.clone(), col("j")])?;
+        assert!(project_json_keys(&plan)?.is_none());
+        let array = json_get_expr(col("j"), path_expr("$.items[0]"), Some(DataType::Binary))?;
+        let (_, plan) = build_json2_plan(vec![keys_expr(array)?])?;
+        assert!(project_json_keys(&plan)?.is_none());
+        for (path, ty) in [("$.a.b", DataType::Utf8View), ("$.a", DataType::Int64)] {
+            let (_, scan) = build_json2_scan()?;
+            let predicate = json_get_expr(col("j"), path_expr(path), Some(ty))?.is_not_null();
+            let plan = scan.filter(predicate)?.project([keys.clone()])?.build()?;
+            assert!(project_json_keys(&plan)?.is_none());
+        }
+        Ok(())
     }
 
     fn scan_hints(plan: LogicalPlan) -> Result<Vec<HashMap<String, JsonNativeType>>> {
@@ -380,6 +620,44 @@ mod tests {
             Ok(TreeNodeRecursion::Continue)
         })?;
         Ok(hints)
+    }
+
+    #[test]
+    fn test_json_hint_preserves_physical_hint_and_is_idempotent() -> Result<()> {
+        let (provider, scan) = build_json2_scan()?;
+        let LogicalPlan::TableScan(mut scan) = scan.build()? else {
+            return plan_err!("expected a table scan");
+        };
+        let expr = json_get_expr(col("j"), path_expr("kind"), None)?;
+        let (_, ty) = json_dictionary_hint(&expr)?
+            .ok_or_else(|| plan_datafusion_err!("expected a dictionary hint"))?;
+        let hint = |scan: &mut TableScan| {
+            apply_scan_type_hint(scan, |p| p.with_physical_type_hint("j".into(), ty.clone()))
+        };
+        assert!(hint(&mut scan)?);
+        assert!(!hint(&mut scan)?);
+
+        let plan = LogicalPlanBuilder::from(LogicalPlan::TableScan(scan))
+            .project(vec![expr])?
+            .build()?;
+        let ctx = OptimizerContext::default();
+        let first = JsonTypeConcretizeRule.rewrite(plan, &ctx)?;
+        assert!(first.transformed);
+        let second = JsonTypeConcretizeRule.rewrite(first.data, &ctx)?;
+        assert!(!second.transformed);
+        let LogicalPlan::TableScan(scan) = second.data.inputs()[0] else {
+            return plan_err!("expected a table scan under projection");
+        };
+        let request = scan
+            .source
+            .downcast_ref::<DefaultTableSource>()
+            .and_then(|s| s.table_provider.downcast_ref::<DummyTableProvider>())
+            .ok_or_else(|| plan_datafusion_err!("expected a dummy provider"))?
+            .scan_request();
+        assert_eq!(request.physical_type_hints.get("j"), Some(&ty));
+        assert!(request.json_type_hint.contains_key("j"));
+        assert!(provider.scan_request().physical_type_hints.is_empty());
+        Ok(())
     }
 
     #[test]

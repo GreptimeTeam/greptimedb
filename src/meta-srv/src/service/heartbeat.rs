@@ -22,6 +22,8 @@ use api::v1::meta::{
     AskLeaderRequest, AskLeaderResponse, Error, HeartbeatRequest, HeartbeatResponse,
     PROTOCOL_VERSION, Peer, RequestHeader, ResponseHeader, Role, heartbeat_server,
 };
+use common_error::ext::RetryHint;
+use common_error::status_code::{StatusCode, with_error_metadata};
 use common_meta::election::LeaderChangeMessage;
 use common_meta::key::MetadataValue;
 use common_meta::key::datanode_epoch::{DatanodeEpochKey, DatanodeEpochValue};
@@ -331,13 +333,12 @@ where
     }
 
     async fn send_not_leader_error(&mut self) {
-        let _ = self
-            .tx
-            .send(Err(Status::aborted(format!(
-                "The requested metasrv node is not leader, node addr: {}",
-                self.ctx.server_addr
-            ))))
-            .await;
+        let status = with_error_metadata(
+            Status::aborted("The requested metasrv node is not leader"),
+            StatusCode::NotLeader,
+            RetryHint::Retryable,
+        );
+        let _ = self.tx.send(Err(status)).await;
     }
 
     async fn send_election_unavailable_error(&mut self) {
@@ -786,6 +787,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_heartbeat_session_leader_step_down_sends_aborted_and_deregisters() {
+        use common_error::ext::{ErrorExt, RetryHint};
+        use common_error::status_code::StatusCode;
+
         let (tx, mut rx) = mpsc::channel(8);
         let handler_group = test_handler_group();
         let sender_id = sender_id(Role::Flownode, 42);
@@ -807,6 +811,9 @@ mod tests {
 
         let status = recv_response(&mut rx).await.unwrap_err();
         assert_eq!(Code::Aborted, status.code());
+        let err = client::Error::from(status);
+        assert_eq!(err.status_code(), StatusCode::NotLeader);
+        assert_eq!(err.retry_hint(), RetryHint::Retryable);
         assert!(!handler_group.contains_pusher(&sender_id).await);
     }
 
@@ -1246,6 +1253,49 @@ mod tests {
             };
             assert!(a1.session.handle_request(req, false).await);
             assert!(a1.rx.recv().await.unwrap().is_err());
+        }
+
+        #[tokio::test]
+        async fn test_late_mailbox_reply_after_reconnect() {
+            let group = new_group();
+            let mut ctx = TestEnv::new().ctx();
+            ctx.mailbox = mailbox(group.pushers());
+            let (epoch, _) = epochs();
+            let mut old = Stream::open(&group, &ctx).await;
+            old.send(heartbeat(epoch, "a1")).await;
+            let send = || {
+                ctx.mailbox.send(
+                    &Channel::Datanode(NODE_ID),
+                    MailboxMessage::default(),
+                    Duration::from_secs(10),
+                )
+            };
+            let closed = send().await.unwrap();
+            let waiting = send().await.unwrap();
+            let closed_id = closed.message_id();
+            let waiting_id = waiting.message_id();
+
+            let mut new = Stream::open(&group, &ctx).await;
+            new.send(heartbeat(epoch, "a1")).await;
+            // Only the first waiter observes the old pusher's removal before its reply.
+            assert!(matches!(
+                closed.await,
+                Err(crate::error::Error::MailboxChannelClosed { .. })
+            ));
+            for id in [closed_id, waiting_id] {
+                let reply = old.rx.try_recv().unwrap().unwrap().mailbox_message.unwrap();
+                assert_eq!(reply.id, id);
+                let mut req = heartbeat(epoch, "a1");
+                req.mailbox_message = Some(reply);
+                new.send(req).await;
+            }
+            assert_eq!(waiting.await.unwrap().id, waiting_id);
+            assert!(
+                new.send(heartbeat(epoch, "a1"))
+                    .await
+                    .region_lease
+                    .is_some()
+            );
         }
 
         #[tokio::test]

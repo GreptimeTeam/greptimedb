@@ -1033,10 +1033,12 @@ impl Instance {
         &self,
         pipeline: &PipelineWay,
         table_name: String,
-        groups: Vec<TraceSpanGroup>,
+        mut groups: Vec<TraceSpanGroup>,
         conventions: &str,
         ctx: QueryContextRef,
     ) -> ServerResult<TraceIngestOutcome> {
+        let mut failure_messages = TraceFailureMessages::default();
+        let rejected_spans = Self::reject_unrepresentable_spans(&mut groups, &mut failure_messages);
         let aux_limiter = self
             .trace_aux_limiter
             .as_ref()
@@ -1110,8 +1112,11 @@ impl Instance {
             needs_aux_write: aux_limiter.is_none() || aux_permit.is_some(),
             aux_data: TraceAuxData::default(),
             pending_aux_data: Vec::new(),
-            outcome: TraceIngestOutcome::default(),
-            failure_messages: TraceFailureMessages::default(),
+            outcome: TraceIngestOutcome {
+                rejected_spans,
+                ..Default::default()
+            },
+            failure_messages,
         };
 
         let main_result: ServerResult<()> = async {
@@ -1312,6 +1317,36 @@ impl Instance {
         }
 
         Ok(ingest_state.outcome)
+    }
+
+    /// Drops spans whose timestamps do not fit the signed nanoseconds stored in
+    /// trace tables, recording each as rejected, so every data model reports
+    /// them per span instead of failing a chunk after earlier chunks committed.
+    fn reject_unrepresentable_spans(
+        groups: &mut [TraceSpanGroup],
+        failure_messages: &mut TraceFailureMessages,
+    ) -> usize {
+        let mut rejected = 0;
+        for group in groups {
+            group.spans.retain(|span| match span.timestamps_nano() {
+                Ok(_) => true,
+                Err(err) => {
+                    rejected += 1;
+                    let (cause, shown_cause) = Self::trace_failure_cause(&err);
+                    Self::push_trace_failure_message(
+                        failure_messages,
+                        "span_rejected",
+                        &cause,
+                        format!(
+                            "Rejected span {}:{}: {}",
+                            span.trace_id, span.span_id, shown_cause
+                        ),
+                    );
+                    false
+                }
+            });
+        }
+        rejected
     }
 
     fn prepare_trace_aux_write(

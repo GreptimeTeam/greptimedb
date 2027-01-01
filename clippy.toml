@@ -1,0 +1,4 @@
+# `DFSchema` caches a name index in a `OnceLock`. Its `Hash` and `Eq` ignore the index,
+# so `Expr` and `LogicalPlan` are safe hash keys.
+# `src/flow/clippy.toml` replaces this file for that crate; keep the entry in both.
+ignore-interior-mutability = ["bytes::Bytes", "datafusion_common::DFSchema"]

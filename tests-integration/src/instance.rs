@@ -671,7 +671,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_exemplar_authorization_and_interception() {
-        use common_catalog::consts::METRICS_EXEMPLARS_TABLE;
+        const DEFAULT_EXEMPLAR: &str = "greptime_physical_table_metrics_exemplar";
         use servers::exemplar::query::Query;
         use servers::interceptor::{PromQueryInterceptor, PromQueryInterceptorRef};
         use servers::prometheus_handler::PrometheusHandler;
@@ -694,10 +694,13 @@ mod tests {
                 ctx: QueryContextRef,
             ) -> servers::error::Result<()> {
                 assert_eq!(query.bounds, (0, 1_000_999_999));
-                assert!(query.expression.starts_with("metric"));
+                assert!(
+                    query.expression.starts_with("metric")
+                        || query.expression == r#"{__name__=~"metric.*"}"#
+                );
                 assert_eq!(table.catalog, ctx.current_catalog());
                 assert_eq!(table.schema, ctx.current_schema());
-                assert_eq!(table.table, METRICS_EXEMPLARS_TABLE);
+                assert_eq!(table.table, DEFAULT_EXEMPLAR);
                 self.tables.lock().unwrap().push(table.to_string());
                 if self.reject.load(Ordering::Relaxed) {
                     return servers::error::NotSupportedSnafu {
@@ -723,17 +726,18 @@ mod tests {
                 _: auth::UserInfoRef,
                 req: auth::PermissionReq,
                 targets: auth::PermissionTableTargets,
-                _current_schema: Option<&str>,
+                current_schema: Option<&str>,
             ) -> auth::error::Result<auth::PermissionResp> {
                 if !matches!(req, auth::PermissionReq::Action(auth::PROMQL_QUERY)) {
                     return Ok(auth::PermissionResp::Allow);
                 }
                 self.0.lock().unwrap().push(targets.clone());
                 let denied = match targets {
-                    auth::PermissionTableTargets::Unresolved => true,
+                    auth::PermissionTableTargets::Unresolved => current_schema != Some("other"),
                     auth::PermissionTableTargets::Resolved(targets) => targets.iter().any(|t| {
                         t.schema == "secret" && t.table == "metric"
-                            || t.schema == "shared_denied" && t.table == METRICS_EXEMPLARS_TABLE
+                            || t.schema == "shared_denied" && t.table == DEFAULT_EXEMPLAR
+                            || t.table == "denied_metrics_exemplar"
                     }),
                 };
                 Ok(if denied {
@@ -754,10 +758,73 @@ mod tests {
             .await;
         let instance = standalone.fe_instance();
         query(instance, "CREATE DATABASE other").await;
-        for schema in ["public", "other"] {
-            create_table(instance, &format!("CREATE TABLE {schema}.{METRICS_EXEMPLARS_TABLE} (__table_id INT UNSIGNED NOT NULL, __tsid BIGINT UNSIGNED NOT NULL, greptime_timestamp TIMESTAMP(9) TIME INDEX, greptime_metric STRING, greptime_value DOUBLE, greptime_exemplar_labels JSON2, PRIMARY KEY (__table_id, __tsid, greptime_metric)) WITH ('append_mode'='true', 'primary_key_encoding'='sparse')")).await;
+        let create_companion = |table: &str| {
+            format!(
+                "CREATE TABLE {table} (__table_id INT UNSIGNED NOT NULL, __tsid BIGINT UNSIGNED NOT NULL, greptime_timestamp TIMESTAMP(9) TIME INDEX, greptime_metric STRING, greptime_value DOUBLE, greptime_exemplar_labels JSON2, PRIMARY KEY (__table_id, __tsid, greptime_metric)) WITH ('append_mode'='true', 'primary_key_encoding'='sparse')"
+            )
+        };
+        for table in [DEFAULT_EXEMPLAR, "denied_metrics_exemplar"] {
+            create_table(instance, &create_companion(&format!("public.{table}"))).await;
         }
+        create_table(instance, "CREATE TABLE greptime_physical_table (ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric WITH ('physical_metric_table'='')").await;
+        create_table(instance, "CREATE TABLE metric (ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric WITH ('on_physical_table'='greptime_physical_table')").await;
+        create_table(
+            instance,
+            "CREATE TABLE other.denied_metrics_exemplar (ts TIMESTAMP TIME INDEX, val DOUBLE)",
+        )
+        .await;
+
+        // Exercise both the default permission fallback and an actual companion scan.
+        for has_companion in [false, true] {
+            if has_companion {
+                create_table(
+                    instance,
+                    &create_companion(&format!("other.{DEFAULT_EXEMPLAR}")),
+                )
+                .await;
+            }
+            for (expression, expected_selector) in [
+                (
+                    "metric",
+                    auth::PermissionTableTargets::resolved(vec![auth::PermissionTableTarget::new(
+                        "greptime", "other", "metric",
+                    )]),
+                ),
+                (
+                    r#"{__name__=~"metric.*"}"#,
+                    auth::PermissionTableTargets::Unresolved,
+                ),
+            ] {
+                checker.0.lock().unwrap().clear();
+                let query = Query::parse(expression.into(), "0", "1", "other").unwrap();
+                assert!(
+                    instance
+                        .query_exemplars(query, QueryContext::arc())
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
+                assert_eq!(
+                    *checker.0.lock().unwrap(),
+                    vec![
+                        expected_selector,
+                        auth::PermissionTableTargets::resolved(vec![
+                            auth::PermissionTableTarget::new("greptime", "other", DEFAULT_EXEMPLAR),
+                        ]),
+                    ],
+                );
+                let tables = std::mem::take(&mut *hook.tables.lock().unwrap());
+                if has_companion {
+                    assert_eq!(tables, [format!("greptime.other.{DEFAULT_EXEMPLAR}")]);
+                } else {
+                    assert!(tables.is_empty());
+                }
+            }
+        }
+
+        // A missing public source must authorize the denied companion before either scan.
         for expression in [
+            r#"metric{__schema__="other"} + absent_metric"#,
             "rate(metric{__schema__=\"public\"}[5m]) + metric{__database__=\"secret\"}",
             "metric{__schema__=\"public\" or __schema__=\"secret\"}",
             "metric{__database__=\"shared_denied\"}",
@@ -794,16 +861,17 @@ mod tests {
                 .is_empty()
         );
         let checks = checker.0.lock().unwrap().clone();
+        assert!(!checks.contains(&auth::PermissionTableTargets::Unresolved));
         for schema in ["public", "other"] {
-            for table in ["metric", METRICS_EXEMPLARS_TABLE] {
+            for table in ["metric", DEFAULT_EXEMPLAR] {
                 assert!(checks.iter().any(|c| matches!(c, auth::PermissionTableTargets::Resolved(t) if t.iter().any(|t| t.schema == schema && t.table == table))));
             }
         }
         assert_eq!(
             *hook.tables.lock().unwrap(),
             [
-                format!("greptime.other.{METRICS_EXEMPLARS_TABLE}"),
-                format!("greptime.public.{METRICS_EXEMPLARS_TABLE}"),
+                format!("greptime.other.{DEFAULT_EXEMPLAR}"),
+                format!("greptime.public.{DEFAULT_EXEMPLAR}"),
             ],
         );
         hook.tables.lock().unwrap().clear();
@@ -843,7 +911,6 @@ mod tests {
     async fn test_entity_graph_derivation_runs_as_caller() {
         common_telemetry::init_default_ut_logging();
 
-        /// Denies the entity-graph derivation on `secret_traces` only.
         struct DenySecretTraces;
 
         impl auth::PermissionChecker for DenySecretTraces {
@@ -857,16 +924,19 @@ mod tests {
 
             fn check_permission_with_table_targets(
                 &self,
-                _user_info: auth::UserInfoRef,
+                user_info: auth::UserInfoRef,
                 req: auth::PermissionReq,
                 targets: auth::PermissionTableTargets,
                 _current_schema: Option<&str>,
             ) -> auth::error::Result<auth::PermissionResp> {
-                if matches!(req, auth::PermissionReq::Action(auth::SEMANTIC_GRAPH_QUERY))
+                if user_info.username() != "admin"
+                    && matches!(req, auth::PermissionReq::Action(auth::SEMANTIC_GRAPH_QUERY))
                     && let auth::PermissionTableTargets::Resolved(targets) = targets
-                    && targets
-                        .iter()
-                        .any(|target| target.table.starts_with("secret_"))
+                    && targets.iter().any(|target| {
+                        target.table.starts_with("secret_")
+                            || (target.schema == "greptime_private"
+                                && target.table == "semantic_relationships_declared")
+                    })
                 {
                     return Ok(auth::PermissionResp::Reject);
                 }
@@ -947,6 +1017,9 @@ mod tests {
              (now(), 't9', 'c9', NULL, 'SPAN_KIND_CLIENT', 'STATUS_CODE_UNSET', 'client-cross', 0)",
             "insert into secret_cross_servers values \
              (now(), 't9', 's9', 'c9', 'SPAN_KIND_SERVER', 'STATUS_CODE_UNSET', 'server-cross', 100)",
+            "insert into greptime_private.semantic_relationships_declared \
+             (observed_at, src_type, src_id, rel_type, dst_type, dst_id, provenance, scope, generation_id) \
+             values (now(), 'service', 'declared-secret-src', 'depends_on', 'service', 'declared-dst', 'declared', '', '')",
         ] {
             let output = query(&instance, insert).await;
             let OutputData::AffectedRows(x) = output.data else {
@@ -955,42 +1028,100 @@ mod tests {
             assert_eq!(x, 1);
         }
 
-        let sql = "select src_id, dst_id from greptime_private.semantic_relationships \
-                   order by src_id";
-        let output = query(&instance, sql).await;
-        let OutputData::Stream(s) = output.data else {
-            unreachable!()
-        };
-        let batches = common_recordbatch::util::collect_batches(s).await.unwrap();
-        let pretty_print = batches.pretty_print().unwrap();
-        assert!(
-            pretty_print.contains("client-open_traces"),
-            "allowed edge missing:\n{pretty_print}"
-        );
-        assert!(
-            !pretty_print.contains("secret_traces"),
-            "denied source leaked into edges:\n{pretty_print}"
-        );
-        assert!(
-            !pretty_print.contains("client-cross"),
-            "edge with a denied join side leaked:\n{pretty_print}"
-        );
+        async fn rows(
+            instance: &Instance,
+            sql: &str,
+            ctx: QueryContextRef,
+        ) -> common_recordbatch::RecordBatches {
+            let output = SqlQueryHandler::do_query(instance, sql, ctx)
+                .await
+                .remove(0)
+                .unwrap();
+            let OutputData::Stream(stream) = output.data else {
+                panic!("expected a stream for {sql}");
+            };
+            common_recordbatch::util::collect_batches(stream)
+                .await
+                .unwrap()
+        }
 
-        let sql = "select entity_id from greptime_private.semantic_entities order by entity_id";
-        let output = query(&instance, sql).await;
-        let OutputData::Stream(s) = output.data else {
-            unreachable!()
-        };
-        let batches = common_recordbatch::util::collect_batches(s).await.unwrap();
-        let pretty_print = batches.pretty_print().unwrap();
-        assert!(
-            pretty_print.contains("client-open_traces"),
-            "allowed entity missing:\n{pretty_print}"
-        );
-        assert!(
-            !pretty_print.contains("secret_traces") && !pretty_print.contains("server-cross"),
-            "denied source leaked into entities:\n{pretty_print}"
-        );
+        use datatypes::arrow_array::{int_array_value_at_index, string_array_value_at_index};
+
+        for sql in [
+            "create view v_entities as select entity_id from greptime_private.semantic_entities",
+            "create view v_entities_nested as select * from v_entities",
+            "create view v_relationships as select src_id, dst_id, provenance from greptime_private.semantic_relationships",
+        ] {
+            query(&instance, sql).await;
+        }
+
+        let admin = QueryContext::arc();
+        admin.set_current_user(auth::userinfo_by_name(Some("admin".into())));
+        for (ctx, expected_ids, expected_edges) in [
+            (
+                QueryContext::arc(),
+                vec!["client-cross", "client-open_traces", "server-open_traces"],
+                vec![("client-open_traces", "server-open_traces", "trace")],
+            ),
+            (
+                admin,
+                vec![
+                    "client-cross",
+                    "client-open_traces",
+                    "client-secret_traces",
+                    "server-cross",
+                    "server-open_traces",
+                    "server-secret_traces",
+                ],
+                vec![
+                    ("client-cross", "server-cross", "trace"),
+                    ("client-open_traces", "server-open_traces", "trace"),
+                    ("client-secret_traces", "server-secret_traces", "trace"),
+                    ("declared-secret-src", "declared-dst", "declared"),
+                ],
+            ),
+        ] {
+            for source in [
+                "greptime_private.semantic_entities",
+                "v_entities",
+                "v_entities_nested",
+            ] {
+                let sql = format!("select entity_id from {source} order by entity_id");
+                let batches = rows(&instance, &sql, ctx.clone()).await;
+                let ids: Vec<_> = batches
+                    .iter()
+                    .flat_map(|batch| batch.iter_column_as_string(0).map(Option::unwrap))
+                    .collect();
+                assert_eq!(ids, expected_ids, "{sql}");
+
+                let sql = format!("select count(*) as n from {source}");
+                let counts = rows(&instance, &sql, ctx.clone()).await;
+                let counts: Vec<_> = counts
+                    .iter()
+                    .flat_map(|batch| {
+                        (0..batch.num_rows())
+                            .map(move |i| int_array_value_at_index(batch.column(0), i).unwrap())
+                    })
+                    .collect();
+                assert_eq!(counts, [expected_ids.len() as i64], "{sql}");
+            }
+
+            for source in ["greptime_private.semantic_relationships", "v_relationships"] {
+                let sql = format!(
+                    "select src_id, dst_id, provenance from {source} order by src_id, dst_id, provenance"
+                );
+                let batches = rows(&instance, &sql, ctx.clone()).await;
+                let mut edges = Vec::new();
+                for batch in batches.iter() {
+                    for i in 0..batch.num_rows() {
+                        let value =
+                            |column| string_array_value_at_index(batch.column(column), i).unwrap();
+                        edges.push((value(0), value(1), value(2)));
+                    }
+                }
+                assert_eq!(edges, expected_edges, "{sql}");
+            }
+        }
     }
 
     /// Denying the descriptor's table must not fail the request: the metric

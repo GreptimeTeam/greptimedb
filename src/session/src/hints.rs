@@ -27,8 +27,16 @@ pub const LIVE_ANALYZE_METRICS_EXTENSION_KEY: &str = "query.live_analyze_metrics
 pub const INSERT_SKIP_WAL_HINT: &str = "insert_skip_wal";
 
 pub const READ_PREFERENCE_HINT: &str = "read_preference";
+/// On gRPC `PromRangeQuery`, `v1` requests evaluated native vector samples with explicit
+/// labels and a grid. Missing samples are gaps, and tabular row order is not preserved.
+/// Older servers may ignore the hint, so readers must validate the returned frame schema.
+pub const PROMQL_SERIES_FRAME: &str = "promql-series-frame";
 /// Extension key marking a query as not cacheable by the rollup cache.
 pub const PROMQL_ROLLUP_CACHE_NOCACHE: &str = "internal.promql_rollup_cache_nocache";
+/// Extension key marking a Prometheus metadata label query intent.
+pub const PROMETHEUS_METADATA_LABEL_QUERY: &str = "internal.prometheus.metadata_label_query";
+/// Value carried by [`PROMETHEUS_METADATA_LABEL_QUERY`].
+pub const PROMETHEUS_METADATA_LABEL_QUERY_VALUE: &str = "v1";
 pub const READ_PREFERENCE_EXTENSION_KEY: &str = "query.read_preference";
 /// Set (to `"true"`) only by the Prometheus remote write endpoint from its
 /// `experimental_narthex` URL parameter. Auto-created physical metric tables
@@ -36,13 +44,18 @@ pub const READ_PREFERENCE_EXTENSION_KEY: &str = "query.read_preference";
 pub const EXPERIMENTAL_NARTHEX_EXTENSION_KEY: &str = "experimental_narthex";
 /// Read policy of the region scans in an internal query. Datanodes treat it as advisory.
 pub const SCAN_READ_POLICY_EXTENSION_KEY: &str = "internal.scan_read_policy";
-pub const RESERVED_EXTENSION_KEYS: [&str; 7] = [
+
+pub const RESERVED_EXTENSION_KEYS: [&str; 11] = [
+    common_catalog::consts::TABLE_DATA_MODEL,
+    common_catalog::consts::OTLP_METRIC_COMPAT_KEY,
+    common_catalog::consts::TRACE_TABLE_NAME_SESSION_KEY,
     REMOTE_QUERY_ID_EXTENSION_KEY,
     INITIAL_REMOTE_DYN_FILTER_REGISTRATIONS_EXTENSION_KEY,
     SUPPORT_FLIGHT_METRICS_BEFORE_BATCH_EXTENSION_KEY,
     LIVE_ANALYZE_METRICS_EXTENSION_KEY,
     READ_PREFERENCE_EXTENSION_KEY,
     EXPERIMENTAL_NARTHEX_EXTENSION_KEY,
+    PROMETHEUS_METADATA_LABEL_QUERY,
     SCAN_READ_POLICY_EXTENSION_KEY,
 ];
 
@@ -58,7 +71,9 @@ pub const HINT_KEYS: [&str; 7] = [
 ];
 
 pub fn is_reserved_extension_key(key: &str) -> bool {
-    RESERVED_EXTENSION_KEYS.contains(&key)
+    key.starts_with("greptime.internal.")
+        || key.starts_with("greptime.semantic.")
+        || RESERVED_EXTENSION_KEYS.contains(&key)
 }
 
 #[cfg(test)]
@@ -78,7 +93,21 @@ mod tests {
             LIVE_ANALYZE_METRICS_EXTENSION_KEY
         ));
         assert!(is_reserved_extension_key(READ_PREFERENCE_EXTENSION_KEY));
+        assert!(is_reserved_extension_key(PROMETHEUS_METADATA_LABEL_QUERY));
         assert!(is_reserved_extension_key(SCAN_READ_POLICY_EXTENSION_KEY));
-        assert!(!is_reserved_extension_key(READ_PREFERENCE_HINT));
+        for key in [
+            "table_data_model",
+            "otlp_metric_compat",
+            "trace_table_name",
+            "greptime.internal.semantic.per_table_index",
+            "greptime.semantic.pipeline",
+            "greptime.semantic.signal_type",
+            "greptime.semantic.entity.service.id",
+        ] {
+            assert!(is_reserved_extension_key(key), "{key}");
+        }
+        for key in ["ttl", "auto_create_table", READ_PREFERENCE_HINT] {
+            assert!(!is_reserved_extension_key(key), "{key}");
+        }
     }
 }

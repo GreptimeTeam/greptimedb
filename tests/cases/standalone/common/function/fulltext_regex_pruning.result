@@ -63,7 +63,7 @@ EXPLAIN ANALYZE VERBOSE SELECT ts, msg FROM ft_regex_pruning WHERE msg ~ 'code=a
 |_|_|_MergeScanExec: REDACTED
 |_|_|_|
 | 1_| 0_|_FilterExec: msg@1 ~ code=alpha .+ REDACTED
-|_|_|_CooperativeExec REDACTED
+|_|_|_RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=2 REDACTED
 |_|_|_SeqScan:_"filters": ["msg ~ Utf8(\"code=alpha .+\")"]_"rg_fulltext_filtered":1, "rows_fulltext_filtered":2
 |_|_|_|
 |_|_| Total rows: 1_|

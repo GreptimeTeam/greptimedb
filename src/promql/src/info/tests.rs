@@ -15,12 +15,12 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use datatypes::series::samples::{FieldSpec, SampleRef, Series, SeriesSchema};
+use datatypes::series::samples::{SampleRef, Series, SeriesSchema};
 use datatypes::series::time::{EvalGrid, GridSpec};
 
 use crate::golden::blocks;
 use crate::grid_series::reference::{
-    Labels, OwnedHistogram, Points, labels_of, metric_of, points_of, sparse_series,
+    Labels, OwnedHistogram, Points, field_schema, labels_of, metric_of, points_of, sparse_series,
 };
 use crate::grid_series::{GridSample, GridSeriesBuilder};
 use crate::histogram_eval::float_histogram::FloatHistogram;
@@ -56,13 +56,7 @@ fn info_matches_prometheus() {
             keep_unmatched: spec[1] == "true",
             name_matchers: list(spec[2]).into_iter().map(name_matcher).collect(),
         };
-        let schema = Arc::new(SeriesSchema {
-            fields: vec![FieldSpec {
-                name: Arc::from("value"),
-            }]
-            .into(),
-            eval_grid: Some(Arc::new(EvalGrid::try_new(case.grid).unwrap())),
-        });
+        let schema = field_schema(1, &Arc::new(EvalGrid::try_new(case.grid).unwrap()));
         let (mut base, mut infos) = (Vec::new(), Vec::new());
         let mut expected: BTreeMap<Labels, Points> = BTreeMap::new();
         for line in &case.lines {
@@ -112,17 +106,8 @@ fn info_matches_prometheus() {
 }
 
 fn grid_schema(fields: usize) -> Arc<SeriesSchema> {
-    Arc::new(SeriesSchema {
-        fields: (0..fields)
-            .map(|field| FieldSpec {
-                name: Arc::from(format!("f{field}")),
-            })
-            .collect::<Vec<_>>()
-            .into(),
-        eval_grid: Some(Arc::new(
-            EvalGrid::try_new(GridSpec::try_new(0, 10_000, 1).unwrap()).unwrap(),
-        )),
-    })
+    let grid = GridSpec::try_new(0, 10_000, 1).unwrap();
+    field_schema(fields, &Arc::new(EvalGrid::try_new(grid).unwrap()))
 }
 
 fn one_point(

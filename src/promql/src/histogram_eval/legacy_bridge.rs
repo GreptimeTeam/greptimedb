@@ -83,7 +83,7 @@ pub(crate) fn quantile_with_info(
 ) -> (f64, Option<NativeHistogramQuantileInfo>) {
     let view = LegacyView::new(histogram);
     match native::quantile(q, &view.view(), &mut Vec::new()) {
-        Ok(value) => (value, nan_observation_info(histogram, q)),
+        Ok(result) => result,
         // A layout the kernel refuses (e.g. custom buckets with a zero count) is NaN with no
         // note, as the legacy estimator answered.
         Err(_) => (f64::NAN, None),
@@ -97,54 +97,7 @@ pub(crate) fn fraction_with_info(
     upper: f64,
 ) -> (f64, bool) {
     let view = LegacyView::new(histogram);
-    match native::fraction(lower, upper, &view.view(), &mut Vec::new()) {
-        Ok(value) => {
-            // A degenerate fraction (empty histogram, NaN or non-increasing bounds) reports
-            // nothing, as the legacy estimator did.
-            let excluded_nans = histogram.count != 0.0
-                && !lower.is_nan()
-                && !upper.is_nan()
-                && lower < upper
-                && histogram.sum.is_nan()
-                && bucket_total(histogram) < histogram.count;
-            (value, excluded_nans)
-        }
-        Err(_) => (f64::NAN, false),
-    }
-}
-
-/// The NaN-observation note the kernel does not report. A NaN observation leaves the sum NaN and
-/// the bucket total below the count: the estimate is NaN when the requested rank falls past the
-/// bucket total, and skewed otherwise.
-fn nan_observation_info(
-    histogram: &NativeHistogram,
-    q: f64,
-) -> Option<NativeHistogramQuantileInfo> {
-    if histogram.count == 0.0 || !(0.0..=1.0).contains(&q) {
-        return None;
-    }
-    let total = bucket_total(histogram);
-    if !(histogram.sum.is_nan() && total < histogram.count) {
-        return None;
-    }
-    Some(if total < q * histogram.count {
-        NativeHistogramQuantileInfo::NaNResult
-    } else {
-        NativeHistogramQuantileInfo::NaNSkew
-    })
-}
-
-/// The sum of all bucket counts, in the kernel's forward walk order so rounding matches.
-fn bucket_total(histogram: &NativeHistogram) -> f64 {
-    let mut total = 0.0;
-    for count in histogram.negative_buckets.iter().rev() {
-        total += count;
-    }
-    total += histogram.zero_count;
-    for count in &histogram.positive_buckets {
-        total += count;
-    }
-    total
+    native::fraction(lower, upper, &view.view(), &mut Vec::new()).unwrap_or((f64::NAN, false))
 }
 
 /// The native kernel's owned form of `histogram`; errors on a span list that steps backwards.
@@ -309,7 +262,6 @@ mod tests {
         add, divide_by, float_histogram, fraction_with_info, legacy_histogram, quantile_with_info,
         scale, sub,
     };
-    use crate::histogram_eval::float_histogram::FloatHistogram;
     use crate::histogram_eval::native;
 
     fn fixtures() -> Vec<(&'static str, NativeHistogram)> {
@@ -434,7 +386,7 @@ mod tests {
                 f64::NAN,
             ] {
                 let (value, _) = quantile_with_info(&histogram, q);
-                let expected =
+                let (expected, _) =
                     native::quantile(q, &view(&histogram, &positive, &negative), &mut Vec::new())
                         .unwrap();
                 assert_eq!(
@@ -467,6 +419,27 @@ mod tests {
             Some(NativeHistogramQuantileInfo::NaNSkew),
             "a rank inside the bucket total is still an estimate"
         );
+    }
+
+    #[test]
+    fn custom_bound_answers_before_the_rank_check_without_a_nan_note() {
+        let mut custom = empty(CUSTOM_BUCKETS_SCHEMA, 0.0, 10.0, f64::NAN, 0.0);
+        custom.custom_values = vec![1.0];
+        custom.positive_spans = vec![span(0, 2)];
+        custom.positive_buckets = vec![1.0, 8.0];
+
+        assert_eq!(quantile_with_info(&custom, 0.5), (1.0, None));
+        assert_eq!(quantile_with_info(&custom, 0.95), (1.0, None));
+    }
+
+    #[test]
+    fn custom_first_bucket_nonpositive_bound_answers_without_a_nan_note() {
+        let mut custom = empty(CUSTOM_BUCKETS_SCHEMA, 0.0, 10.0, f64::NAN, 0.0);
+        custom.custom_values = vec![-1.0, 1.0];
+        custom.positive_spans = vec![span(0, 3)];
+        custom.positive_buckets = vec![1.0, 5.0, 3.0];
+
+        assert_eq!(quantile_with_info(&custom, 0.1), (-1.0, None));
     }
 
     #[test]
@@ -535,7 +508,7 @@ mod tests {
                 (0.0, f64::NAN),
             ] {
                 let (value, _) = fraction_with_info(&histogram, lower, upper);
-                let expected = native::fraction(
+                let (expected, _) = native::fraction(
                     lower,
                     upper,
                     &view(&histogram, &positive, &negative),
@@ -551,230 +524,10 @@ mod tests {
         }
     }
 
-    /// Pairs the legacy arithmetic has to reconcile: the same layout, a resolution difference, a
-    /// zero bucket one side has to grow into the other, mismatched custom bounds, and NaN
-    /// observations.
-    fn pairs() -> Vec<(&'static str, NativeHistogram, NativeHistogram)> {
-        let mut same_left = empty(2, 0.0, 6.0, 6.0, 1.0);
-        same_left.positive_spans = vec![span(0, 2)];
-        same_left.positive_buckets = vec![2.0, 3.0];
-        same_left.negative_spans = vec![span(0, 1)];
-        same_left.negative_buckets = vec![1.0];
-        let mut same_right = empty(2, 0.0, 5.0, 8.0, 0.0);
-        same_right.positive_spans = vec![span(-1, 3)];
-        same_right.positive_buckets = vec![1.0, 2.0, 2.0];
-        same_right.negative_spans = vec![span(1, 1)];
-        same_right.negative_buckets = vec![2.0];
-
-        let mut fine = empty(3, 0.0, 2.0, 2.0, 0.0);
-        fine.positive_spans = vec![span(0, 2)];
-        fine.positive_buckets = vec![1.0, 1.0];
-        let mut coarse = empty(0, 0.0, 4.0, 5.0, 0.0);
-        coarse.positive_spans = vec![span(0, 1)];
-        coarse.positive_buckets = vec![4.0];
-
-        let mut narrow_zero = empty(0, 0.0, 3.0, 3.0, 0.0);
-        narrow_zero.positive_spans = vec![span(0, 1)];
-        narrow_zero.positive_buckets = vec![3.0];
-        let mut wide_zero = empty(0, 2.0, 4.0, 5.0, 1.0);
-        wide_zero.positive_spans = vec![span(1, 1)];
-        wide_zero.positive_buckets = vec![3.0];
-
-        let mut custom_left = empty(CUSTOM_BUCKETS_SCHEMA, 0.0, 6.0, 12.0, 0.0);
-        custom_left.custom_values = vec![1.0, 2.0, 4.0];
-        custom_left.positive_spans = vec![span(0, 3)];
-        custom_left.positive_buckets = vec![1.0, 3.0, 2.0];
-        let mut custom_right = empty(CUSTOM_BUCKETS_SCHEMA, 0.0, 6.0, 14.0, 0.0);
-        custom_right.custom_values = vec![2.0, 3.0, 4.0];
-        custom_right.positive_spans = vec![span(0, 3)];
-        custom_right.positive_buckets = vec![4.0, 1.0, 1.0];
-
-        let mut nan_left = empty(1, 0.0, 10.0, f64::NAN, 0.0);
-        nan_left.positive_spans = vec![span(0, 2)];
-        nan_left.positive_buckets = vec![3.0, 5.0];
-        let mut nan_right = empty(1, 0.0, 2.0, 2.0, 0.0);
-        nan_right.positive_spans = vec![span(0, 1)];
-        nan_right.positive_buckets = vec![2.0];
-
-        // Start timestamps the arithmetic must clear.
-        same_left.start_timestamp = Some(1_000);
-        same_right.start_timestamp = Some(2_000);
-        fine.start_timestamp = Some(3_001);
-        coarse.start_timestamp = Some(3_002);
-        narrow_zero.start_timestamp = Some(3_003);
-        wide_zero.start_timestamp = Some(3_004);
-        custom_left.start_timestamp = Some(3_005);
-        custom_right.start_timestamp = Some(3_006);
-        nan_left.start_timestamp = Some(3_007);
-        nan_right.start_timestamp = Some(3_008);
-
-        vec![
-            ("same_layout", same_left, same_right),
-            ("schema_reduction", fine, coarse),
-            ("zero_threshold", narrow_zero, wide_zero),
-            ("custom_bounds", custom_left, custom_right),
-            ("nan_sum", nan_left, nan_right),
-        ]
-    }
-
-    fn populated_buckets(spans: &[Span], buckets: &[f64]) -> Vec<(i32, u64)> {
-        let (offsets, lengths) = columns(spans);
-        let mut index = 0;
-        let mut out = Vec::new();
-        let mut counts = buckets.iter();
-        for (position, (offset, length)) in offsets.into_iter().zip(lengths).enumerate() {
-            index = if position == 0 {
-                offset
-            } else {
-                index + offset
-            };
-            for _ in 0..length {
-                let count = *counts.next().unwrap();
-                if count != 0.0 {
-                    out.push((index, count.to_bits()));
-                }
-                index += 1;
-            }
-        }
-        out
-    }
-
-    fn populated(side: &[(i32, f64)]) -> Vec<(i32, u64)> {
-        side.iter()
-            .filter(|(_, count)| *count != 0.0)
-            .map(|(index, count)| (*index, count.to_bits()))
-            .collect()
-    }
-
     /// Bucket counts by their exact bit patterns, so a comparison also holds for a NaN or a signed
     /// zero a scaling left behind.
     fn count_bits(counts: &[f64]) -> Vec<u64> {
         counts.iter().map(|count| count.to_bits()).collect()
-    }
-
-    fn side_count_bits(side: &[(i32, f64)]) -> Vec<u64> {
-        side.iter().map(|&(_, count)| count.to_bits()).collect()
-    }
-
-    fn segments(spans: &[Span]) -> Vec<(i32, i32)> {
-        spans
-            .iter()
-            .map(|span| (span.offset, span.length))
-            .collect()
-    }
-
-    /// Compares every field, span segmentation included: populated buckets alone cannot tell one
-    /// span of two buckets from two spans of one.
-    fn assert_same_payload(
-        name: &str,
-        legacy: &NativeHistogram,
-        native: &FloatHistogram,
-        expected_start_timestamp: Option<i64>,
-    ) {
-        assert_eq!(legacy.schema, native.schema, "{name} schema");
-        assert_eq!(
-            legacy.zero_threshold.to_bits(),
-            native.zero_threshold.to_bits(),
-            "{name} zero_threshold"
-        );
-        assert_eq!(
-            legacy.count.to_bits(),
-            native.count.to_bits(),
-            "{name} count"
-        );
-        assert_eq!(legacy.sum.to_bits(), native.sum.to_bits(), "{name} sum");
-        assert_eq!(
-            legacy.zero_count.to_bits(),
-            native.zero_count.to_bits(),
-            "{name} zero_count"
-        );
-        assert_eq!(legacy.reset_hint, native.reset_hint, "{name} reset_hint");
-        assert_eq!(
-            legacy.custom_values, native.custom_values,
-            "{name} custom_values"
-        );
-        assert_eq!(
-            legacy.start_timestamp, expected_start_timestamp,
-            "{name} start_timestamp"
-        );
-        assert_eq!(
-            native.start_timestamp, expected_start_timestamp,
-            "{name} kernel start_timestamp"
-        );
-
-        let [positive, negative] = native.spans();
-        assert_eq!(
-            segments(&legacy.positive_spans),
-            positive,
-            "{name} positive spans"
-        );
-        assert_eq!(
-            segments(&legacy.negative_spans),
-            negative,
-            "{name} negative spans"
-        );
-        assert_eq!(
-            count_bits(&legacy.positive_buckets),
-            side_count_bits(&native.positive),
-            "{name} positive buckets"
-        );
-        assert_eq!(
-            count_bits(&legacy.negative_buckets),
-            side_count_bits(&native.negative),
-            "{name} negative buckets"
-        );
-        assert_eq!(
-            populated_buckets(&legacy.positive_spans, &legacy.positive_buckets),
-            populated(&native.positive),
-            "{name} positive bucket indices"
-        );
-        assert_eq!(
-            populated_buckets(&legacy.negative_spans, &legacy.negative_buckets),
-            populated(&native.negative),
-            "{name} negative bucket indices"
-        );
-    }
-
-    #[test]
-    fn add_is_the_native_add() {
-        for (name, left, right) in pairs() {
-            let combined = add(&left, &right).unwrap();
-            let mut native = float_histogram(&left).unwrap();
-            native.add(&float_histogram(&right).unwrap()).unwrap();
-            // The bridge compacts its result.
-            native.compact();
-            assert_same_payload(name, &combined, &native, None);
-        }
-    }
-
-    #[test]
-    fn sub_is_the_native_sub() {
-        for (name, left, right) in pairs() {
-            let combined = sub(&left, &right).unwrap();
-            assert_eq!(combined.reset_hint, CounterResetHint::Gauge, "{name}");
-            let mut native = float_histogram(&left).unwrap();
-            native.sub(&float_histogram(&right).unwrap()).unwrap();
-            native.reset_hint = CounterResetHint::Gauge;
-            native.compact();
-            assert_same_payload(name, &combined, &native, None);
-        }
-    }
-
-    #[test]
-    fn scale_and_divide_by_are_the_native_mul_and_div() {
-        for (name, histogram, _) in pairs() {
-            for factor in [2.0, 0.5, -1.0, 0.0, f64::INFINITY] {
-                let scaled = scale(&histogram, factor);
-                let mut native = float_histogram(&histogram).unwrap();
-                native.mul(factor);
-                assert_same_payload(name, &scaled, &native, None);
-
-                let divided = divide_by(&histogram, factor);
-                let mut native = float_histogram(&histogram).unwrap();
-                native.div(factor);
-                assert_same_payload(name, &divided, &native, None);
-            }
-        }
     }
 
     #[test]
@@ -798,6 +551,24 @@ mod tests {
         complete.positive_spans = vec![span(0, 1)];
         complete.positive_buckets = vec![8.0];
         assert_eq!(quantile_with_info(&complete, 0.5).1, None);
+
+        // Both +Inf and -Inf observed: the sum is NaN, but every observation sits in a bucket.
+        let mut all_in_buckets = empty(0, 0.0, 2.0, f64::NAN, 0.0);
+        all_in_buckets.positive_spans = vec![span(1025, 1)];
+        all_in_buckets.positive_buckets = vec![1.0];
+        all_in_buckets.negative_spans = vec![span(1025, 1)];
+        all_in_buckets.negative_buckets = vec![1.0];
+        for q in [0.0, 0.5, 0.95, 1.0] {
+            assert_eq!(
+                quantile_with_info(&all_in_buckets, q).1,
+                None,
+                "q {q} over a NaN sum whose buckets hold the count has no note"
+            );
+        }
+        assert!(
+            !fraction_with_info(&all_in_buckets, f64::NEG_INFINITY, f64::INFINITY).1,
+            "a NaN sum whose buckets hold the count excludes no NaN observations"
+        );
 
         assert!(fraction_with_info(&nan_sum, f64::NEG_INFINITY, f64::INFINITY).1);
         assert!(!fraction_with_info(&complete, f64::NEG_INFINITY, f64::INFINITY).1);

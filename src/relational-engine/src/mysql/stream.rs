@@ -37,6 +37,7 @@ pub(crate) fn create_stream(
     connection: String,
     remote_table: String,
     sql: String,
+    params: Vec<mysql_async::Value>,
     schema: SchemaRef,
     scan_to_remote: Vec<Option<usize>>,
 ) -> SendableRecordBatchStream {
@@ -79,22 +80,22 @@ pub(crate) fn create_stream(
             ))?,
         }
 
-        let mut result =
-            match tokio::time::timeout(QUERY_TIMEOUT, conn.exec_iter(sql.as_str(), ())).await {
-                Ok(Ok(result)) => result,
-                Ok(Err(e)) => Err(external(
-                    FetchRowsSnafu {
-                        remote_table: remote_table.clone(),
-                    }
-                    .into_error(box_foreign_error(e, &connection)),
-                ))?,
-                Err(_) => Err(external(
-                    FetchRowsSnafu {
-                        remote_table: remote_table.clone(),
-                    }
-                    .into_error(box_timeout_error("querying the remote database", QUERY_TIMEOUT)),
-                ))?,
-            };
+        let exec = conn.exec_iter(sql.as_str(), params);
+        let mut result = match tokio::time::timeout(QUERY_TIMEOUT, exec).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(e)) => Err(external(
+                FetchRowsSnafu {
+                    remote_table: remote_table.clone(),
+                }
+                .into_error(box_foreign_error(e, &connection)),
+            ))?,
+            Err(_) => Err(external(
+                FetchRowsSnafu {
+                    remote_table: remote_table.clone(),
+                }
+                .into_error(box_timeout_error("querying the remote database", QUERY_TIMEOUT)),
+            ))?,
+        };
 
         validate_remote_columns(result.columns_ref(), &column_schemas, &scan_to_remote)
             .map_err(external)?;

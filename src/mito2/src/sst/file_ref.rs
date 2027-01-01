@@ -112,7 +112,7 @@ impl FileReferenceManager {
         let mut cross_region_refs = HashMap::new();
 
         for (dst_region, src_regions) in &dst_region_to_src_regions {
-            let manifest = dst_region.manifest_ctx.manifest().await;
+            let manifest = dst_region.region_ctx.manifest().await;
             for meta in manifest.all_files() {
                 if src_regions.contains(&meta.region_id) {
                     cross_region_refs
@@ -135,7 +135,7 @@ impl FileReferenceManager {
         }
 
         for r in &query_regions_for_mem {
-            let manifest = r.manifest_ctx.manifest().await;
+            let manifest = r.region_ctx.manifest().await;
             // The manifest only protects its current index generation; older readers
             // still need their exact-version temporary references.
             ref_files.entry(r.region_id()).and_modify(|refs| {

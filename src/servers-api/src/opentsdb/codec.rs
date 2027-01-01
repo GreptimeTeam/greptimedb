@@ -55,10 +55,36 @@ impl DataPoint {
         // 999999999999 (12 digits) is "Sun Sep 09 2001 01:46:39 UTC",
         // so timestamp digits less than 13 means we got seconds here.
         // (We are not expecting to store data that is 21 years ago, are we?)
-        if t.abs().to_string().len() < 13 {
+        if t.unsigned_abs() < 1_000_000_000_000 {
             t * 1000
         } else {
             t
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_timestamp_to_millis() {
+        assert_eq!(
+            DataPoint::timestamp_to_millis(999_999_999_999),
+            999_999_999_999_000
+        );
+        assert_eq!(
+            DataPoint::timestamp_to_millis(1_000_000_000_000),
+            1_000_000_000_000
+        );
+        assert_eq!(
+            DataPoint::timestamp_to_millis(-999_999_999_999),
+            -999_999_999_999_000
+        );
+        assert_eq!(
+            DataPoint::timestamp_to_millis(-1_000_000_000_000),
+            -1_000_000_000_000
+        );
+        assert_eq!(DataPoint::timestamp_to_millis(i64::MIN), i64::MIN);
     }
 }

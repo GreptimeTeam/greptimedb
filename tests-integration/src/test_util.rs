@@ -27,7 +27,7 @@ use auth::{
 };
 use axum::Router;
 use catalog::kvbackend::KvBackendCatalogManager;
-use client::{Client, Database};
+use client::{Client, DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, Database};
 use common_base::Plugins;
 use common_catalog::consts::MIN_USER_TABLE_ID;
 use common_config::Configurable;
@@ -37,6 +37,7 @@ use common_meta::DatanodeId;
 use common_meta::key::TableMetadataManager;
 use common_meta::key::catalog_name::CatalogNameKey;
 use common_meta::key::schema_name::SchemaNameKey;
+use common_meta::key::table_name::TableNameKey;
 use common_meta::kv_backend::KvBackendRef;
 use common_query::Output;
 use common_runtime::runtime::BuilderBuild;
@@ -49,7 +50,6 @@ use datanode::config::{DatanodeOptions, StorageConfig};
 use datanode::datanode::Datanode;
 use frontend::instance::Instance;
 use frontend::service_config::{MysqlOptions, PostgresOptions};
-#[cfg(test)]
 use meta_srv::metasrv::Metasrv;
 use mito2::engine::MitoEngine;
 use mito2::gc::GcConfig;
@@ -77,7 +77,7 @@ use session::context::QueryContext;
 use store_api::metric_engine_consts::METRIC_METADATA_REGION_GROUP;
 use store_api::region_engine::RegionEngine;
 use store_api::region_request::{RegionFlushRequest, RegionRequest};
-use store_api::storage::RegionId;
+use store_api::storage::{RegionId, TableId};
 
 use crate::cluster::{GreptimeDbCluster, GreptimeDbClusterBuilder};
 use crate::standalone::{GreptimeDbStandalone, GreptimeDbStandaloneBuilder};
@@ -1340,6 +1340,54 @@ async fn prepare_another_catalog_and_schema_with_manager(
         .unwrap();
 }
 
+/// Replays a physical CREATE from an older frontend so readers still exercise
+/// Narthex layouts that new SQL statements can no longer create.
+pub async fn create_legacy_narthex_table(instance: &Instance, sql: &str, ctx: Arc<QueryContext>) {
+    use common_meta::rpc::ddl::{DdlTask, SubmitDdlTaskRequest};
+    use operator::statement::ddl::{create_table_info, parse_partitions};
+    use query::parser::{QueryLanguageParser, QueryStatement};
+    use sql::statements::statement::Statement;
+
+    let QueryStatement::Sql(Statement::CreateTable(stmt)) =
+        QueryLanguageParser::parse_sql(sql, &ctx).unwrap()
+    else {
+        panic!("expected CREATE TABLE");
+    };
+    let create = operator::expr_helper::create_to_expr(&stmt, &ctx).unwrap();
+    let (rules, keys) = parse_partitions(&create, stmt.partitions, &ctx).unwrap();
+    let info = create_table_info(&create, keys).unwrap();
+    let partitions = rules
+        .iter()
+        .map(|rule| rule.as_pb_partition().unwrap())
+        .collect();
+    let task = DdlTask::new_create_table(create, partitions, info);
+    let executor_ctx = common_meta::procedure_executor::ExecutorContext {
+        query_context: Some(operator::utils::to_meta_query_context(ctx)),
+        ..Default::default()
+    };
+    instance
+        .procedure_executor()
+        .submit_ddl_task(executor_ctx, SubmitDdlTaskRequest::new(task))
+        .await
+        .unwrap();
+}
+
+/// Looks up a table in the default catalog and schema on metasrv.
+pub async fn get_table_id(metasrv: &Metasrv, table_name: &str) -> TableId {
+    metasrv
+        .table_metadata_manager()
+        .table_name_manager()
+        .get(TableNameKey::new(
+            DEFAULT_CATALOG_NAME,
+            DEFAULT_SCHEMA_NAME,
+            table_name,
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .table_id()
+}
+
 pub async fn execute_sql(instance: &Arc<Instance>, sql: &str) -> Output {
     SqlQueryHandler::do_query(instance.as_ref(), sql, QueryContext::arc())
         .await
@@ -1360,4 +1408,14 @@ pub async fn execute_sql_and_expect(instance: &Arc<Instance>, sql: &str, expecte
     let output = execute_sql(instance, sql).await;
     let output = output.data.pretty_print().await;
     assert_eq!(output, expected.trim());
+}
+
+/// Creates a temporary local-file test directory inside the standalone test sandbox.
+pub fn create_local_file_test_dir(prefix: &str) -> tempfile::TempDir {
+    let parent = common_test_util::find_workspace_path("target/local-file-tests");
+    std::fs::create_dir_all(&parent).unwrap();
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir_in(parent)
+        .unwrap()
 }

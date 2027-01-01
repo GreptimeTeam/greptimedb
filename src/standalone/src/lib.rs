@@ -12,14 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod datanode_manager;
 pub mod error;
-pub mod information_extension;
 pub mod metadata;
 pub mod options;
 pub mod procedure;
 
-pub use datanode_manager::StandaloneDatanodeManager;
-pub use information_extension::StandaloneInformationExtension;
 pub use metadata::{build_metadata_kv_from_url, build_metadata_kvbackend, open_metadata_kvbackend};
 pub use procedure::{StandaloneRepartitionProcedureFactory, build_procedure_manager};
+pub use standalone_adapter::{
+    StandaloneDatanodeManager, StandaloneInformationExtension, information_extension,
+};

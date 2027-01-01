@@ -15,11 +15,14 @@
 //! Utilities for the partition range scan result cache.
 
 use std::future::Future;
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::mem;
 use std::sync::Arc;
 
 #[cfg(any(test, feature = "test"))]
 use async_stream::try_stream;
+use common_base::hash::FixedRandomState;
+use datafusion_expr::Expr;
 #[cfg(test)]
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::prelude::ConcreteDataType;
@@ -29,9 +32,9 @@ use store_api::region_engine::PartitionRange;
 use store_api::storage::{FileId, RegionId, SequenceRange, TimeSeriesRowSelector};
 pub(crate) use table::predicate::implied_time_range_from_exprs;
 
-use crate::cache::CacheStrategy;
 #[cfg(test)]
 use crate::cache::range_cache::{RANGE_CACHE_COMPACT_THRESHOLD_BYTES, RangeScanCacheValue};
+use crate::cache::{CacheStrategy, predicate_expr_size};
 use crate::error::Result;
 use crate::read::BoxedRecordBatchStream;
 use crate::read::pruner::PartitionPruner;
@@ -54,7 +57,7 @@ pub(crate) struct ScanRequestFingerprint {
     /// Projection and filters without the time index and partition exprs.
     inner: Arc<SharedScanRequestFingerprint>,
     /// Filters with the time index column.
-    time_filters: Option<Arc<Vec<String>>>,
+    time_filters: Option<Arc<RangeFilters>>,
     series_row_selector: Option<TimeSeriesRowSelector>,
     append_mode: bool,
     filter_deleted: bool,
@@ -83,8 +86,8 @@ enum RangeScanStage {
 pub(crate) struct ScanRequestFingerprintBuilder {
     pub(crate) read_columns: ReadColumns,
     pub(crate) read_column_types: Vec<Option<ConcreteDataType>>,
-    pub(crate) filters: Vec<String>,
-    pub(crate) time_filters: Vec<String>,
+    pub(crate) filters: Vec<Expr>,
+    pub(crate) time_filters: Vec<Expr>,
     pub(crate) series_row_selector: Option<TimeSeriesRowSelector>,
     pub(crate) append_mode: bool,
     pub(crate) filter_deleted: bool,
@@ -112,9 +115,10 @@ impl ScanRequestFingerprintBuilder {
             inner: Arc::new(SharedScanRequestFingerprint {
                 read_columns,
                 read_column_types,
-                filters,
+                filters: RangeFilters::new(filters),
             }),
-            time_filters: (!time_filters.is_empty()).then(|| Arc::new(time_filters)),
+            time_filters: (!time_filters.is_empty())
+                .then(|| Arc::new(RangeFilters::new(time_filters))),
             series_row_selector,
             append_mode,
             filter_deleted,
@@ -134,6 +138,7 @@ struct FileReadFingerprint {
     source_region: RegionId,
     file_sequence: Option<u64>,
     preserve_row_sequence: bool,
+    inherits_source_sequence: bool,
     snapshot_sequence: Option<u64>,
     pre_filter_mode: PreFilterMode,
 }
@@ -147,7 +152,48 @@ struct SharedScanRequestFingerprint {
     /// We keep this to ensure we won't reuse the fingerprint after a schema change.
     read_column_types: Vec<Option<ConcreteDataType>>,
     /// Filters without the time index column and region partition exprs.
-    filters: Vec<String>,
+    filters: RangeFilters,
+}
+
+/// Range lookups reuse the same predicates across many row groups. Cache
+/// their hash and size, but compare expressions for equality because displaying
+/// an IN list can lose the boundaries between string literals.
+#[derive(Debug)]
+struct RangeFilters {
+    exprs: Vec<Expr>,
+    hash: u64,
+    heap_size: usize,
+}
+
+impl RangeFilters {
+    fn new(mut exprs: Vec<Expr>) -> Self {
+        let state = FixedRandomState::new();
+        // Conjunct order does not matter. A tie may cost a cache hit but
+        // cannot make distinct lists equal.
+        exprs.sort_by_cached_key(|expr| state.hash_one(expr));
+        let hash = state.hash_one(&exprs);
+        let heap_size = (exprs.capacity() - exprs.len()) * size_of::<Expr>()
+            + exprs.iter().map(predicate_expr_size).sum::<usize>();
+        Self {
+            exprs,
+            hash,
+            heap_size,
+        }
+    }
+}
+
+impl PartialEq for RangeFilters {
+    fn eq(&self, other: &Self) -> bool {
+        self.hash == other.hash && self.exprs == other.exprs
+    }
+}
+
+impl Eq for RangeFilters {}
+
+impl Hash for RangeFilters {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.hash.hash(state);
+    }
 }
 
 impl ScanRequestFingerprint {
@@ -162,15 +208,15 @@ impl ScanRequestFingerprint {
     }
 
     #[cfg(test)]
-    pub(crate) fn filters(&self) -> &[String] {
-        &self.inner.filters
+    pub(crate) fn filters(&self) -> &[Expr] {
+        &self.inner.filters.exprs
     }
 
     #[cfg(test)]
-    pub(crate) fn time_filters(&self) -> &[String] {
+    pub(crate) fn time_filters(&self) -> &[Expr] {
         self.time_filters
             .as_deref()
-            .map(Vec::as_slice)
+            .map(|filters| filters.exprs.as_slice())
             .unwrap_or(&[])
     }
 
@@ -197,21 +243,11 @@ impl ScanRequestFingerprint {
             })
             + self.inner.read_columns.estimated_size()
             + self.inner.read_column_types.capacity() * mem::size_of::<Option<ConcreteDataType>>()
-            + self.inner.filters.capacity() * mem::size_of::<String>()
+            + self.inner.filters.heap_size
             + self
-                .inner
-                .filters
-                .iter()
-                .map(|filter| filter.capacity())
-                .sum::<usize>()
-            + self.time_filters.as_ref().map_or(0, |filters| {
-                mem::size_of::<Vec<String>>()
-                    + filters.capacity() * mem::size_of::<String>()
-                    + filters
-                        .iter()
-                        .map(|filter| filter.capacity())
-                        .sum::<usize>()
-            })
+                .time_filters
+                .as_ref()
+                .map_or(0, |filters| size_of::<RangeFilters>() + filters.heap_size)
     }
 }
 
@@ -276,6 +312,7 @@ pub(crate) fn build_range_cache_key(
                 source_region: handle.region_id(),
                 file_sequence: file.sequence.map(|sequence| sequence.get()),
                 preserve_row_sequence: file.preserve_row_sequence,
+                inherits_source_sequence: file.inherits_source_sequence,
                 snapshot_sequence: stream_ctx.input.snapshot_sequence,
                 pre_filter_mode: partition_pruner.map_or_else(
                     || stream_ctx.range_pre_filter_mode(part_range),
@@ -465,6 +502,7 @@ pub fn bench_cache_flat_range_stream(
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU64;
     use std::sync::Arc;
     use std::time::Instant;
 
@@ -475,6 +513,7 @@ mod tests {
     use datafusion_common::ScalarValue;
     use datafusion_expr::{Between, Expr, col, ident, lit};
     use smallvec::smallvec;
+    use store_api::region_engine::TimeRangeRows;
     use store_api::storage::{FileId, RegionId, ScanReadPolicy};
 
     use super::*;
@@ -497,8 +536,8 @@ mod tests {
     }
 
     fn test_scan_fingerprint(
-        filters: Vec<String>,
-        time_filters: Vec<String>,
+        filters: Vec<Expr>,
+        time_filters: Vec<Expr>,
         series_row_selector: Option<TimeSeriesRowSelector>,
         filter_deleted: bool,
         partition_expr_version: u64,
@@ -567,6 +606,7 @@ mod tests {
                 row_group_index: 0,
             }],
             num_rows: 10,
+            num_rows_unknown: false,
         };
         let partition_range = range_meta.new_partition_range(0);
         let stream_ctx = StreamContext {
@@ -734,15 +774,6 @@ mod tests {
         lit(ScalarValue::TimestampMillisecond(Some(val), None))
     }
 
-    fn normalized_exprs(exprs: impl IntoIterator<Item = Expr>) -> Vec<String> {
-        let mut exprs = exprs
-            .into_iter()
-            .map(|expr| expr.to_string())
-            .collect::<Vec<_>>();
-        exprs.sort_unstable();
-        exprs
-    }
-
     async fn assert_range_cache_filters(
         filters: Vec<Expr>,
         query_time_range: Option<TimestampRange>,
@@ -757,11 +788,11 @@ mod tests {
 
         assert_eq!(
             key.scan.filters(),
-            normalized_exprs(expected_filters).as_slice()
+            RangeFilters::new(expected_filters).exprs.as_slice()
         );
         assert_eq!(
             key.scan.time_filters(),
-            normalized_exprs(expected_time_filters).as_slice()
+            RangeFilters::new(expected_time_filters).exprs.as_slice()
         );
     }
 
@@ -928,10 +959,7 @@ mod tests {
         let key_a = build_range_cache_key(&ctx_a, &part_a, None).unwrap();
         let key_b = build_range_cache_key(&ctx_b, &part_b, None).unwrap();
         assert_ne!(key_a.scan, key_b.scan);
-        assert_eq!(
-            key_a.scan.time_filters(),
-            normalized_exprs([or_a]).as_slice()
-        );
+        assert_eq!(key_a.scan.time_filters(), &[or_a]);
     }
 
     #[tokio::test]
@@ -1157,16 +1185,37 @@ mod tests {
     }
 
     #[test]
+    fn test_range_filters_compare_expressions_independently_of_order_and_allocation() {
+        let tag = col("k0").eq(lit("bar"));
+        let value = "a".repeat(4096);
+        let mut reserved = value.clone();
+        reserved.reserve(8192);
+        let predicate = |s| {
+            let value = Expr::Literal(ScalarValue::Utf8(Some(s)), None);
+            col("k1").in_list(vec![value, lit("b")], false)
+        };
+        let compact = RangeFilters::new(vec![tag.clone(), predicate(value)]);
+        let larger = RangeFilters::new(vec![predicate(reserved), tag.clone()]);
+        assert!(compact.heap_size >= 4096);
+        assert!(larger.heap_size > compact.heap_size);
+        assert_eq!(compact, larger);
+
+        let mut other = RangeFilters::new(vec![tag, predicate("c".to_string())]);
+        other.hash = compact.hash;
+        assert_ne!(compact, other);
+    }
+
+    #[test]
     fn test_selector_after_merge_changes_fingerprint() {
         let ordinary = test_scan_fingerprint(
-            vec!["k0 = 'foo'".to_string()],
+            vec![col("k0").eq(lit("foo"))],
             vec![],
             Some(TimeSeriesRowSelector::LastRow { after_merge: false }),
             true,
             0,
         );
         let after_merge = test_scan_fingerprint(
-            vec!["k0 = 'foo'".to_string()],
+            vec![col("k0").eq(lit("foo"))],
             vec![],
             Some(TimeSeriesRowSelector::LastRow { after_merge: true }),
             true,
@@ -1179,13 +1228,13 @@ mod tests {
     #[test]
     fn test_true_selector_after_merge_is_preserved_by_fingerprint_transforms() {
         let normalized =
-            test_scan_fingerprint(vec!["k0 = 'foo'".to_string()], vec![], None, true, 0);
+            test_scan_fingerprint(vec![col("k0").eq(lit("foo"))], vec![], None, true, 0);
 
         assert!(normalized.time_filters().is_empty());
 
         let fingerprint = test_scan_fingerprint(
-            vec!["k0 = 'foo'".to_string()],
-            vec!["ts >= 1000".to_string()],
+            vec![col("k0").eq(lit("foo"))],
+            vec![col("ts").gt_eq(ts_lit(1000))],
             Some(TimeSeriesRowSelector::LastRow { after_merge: true }),
             true,
             7,
@@ -1320,6 +1369,26 @@ mod tests {
                 .iter()
                 .all(|source| source.snapshot_sequence == Some(42))
         );
+
+        // The same file read at its own sequences and at the import sequence.
+        Arc::get_mut(&mut context).unwrap().input.snapshot_sequence = None;
+        let bounds = [(
+            Timestamp::new_millisecond(0),
+            Timestamp::new_millisecond(100),
+        )];
+        let keys = [false, true].map(|inherits_source_sequence| {
+            let input = &mut Arc::get_mut(&mut context).unwrap().input;
+            let file = input.files.last_mut().unwrap();
+            let mut meta = file.meta_ref().clone();
+            meta.sequence = NonZeroU64::new(5);
+            meta.inherits_source_sequence = inherits_source_sequence;
+            *file = file.with_updated_index(meta);
+            let rows = context.time_range_fingerprints(&bounds);
+            assert!(matches!(rows[0], TimeRangeRows::Fingerprint(_)));
+            (rows, build_range_cache_key(&context, &range, None).unwrap())
+        });
+        assert_ne!(keys[0].0, keys[1].0);
+        assert_ne!(keys[0].1, keys[1].1);
     }
 
     fn new_partition_pruner(
@@ -1610,6 +1679,48 @@ mod tests {
         let context = Arc::new(StreamContext::seq_scan_ctx(input));
         let ranges = context.partition_ranges().try_into().unwrap();
         (context, ranges)
+    }
+
+    #[rstest::rstest]
+    #[case(false)]
+    #[case(true)]
+    #[tokio::test]
+    async fn test_range_cache_distinguishes_equal_display_in_lists(#[case] matching_first: bool) {
+        let env = SchedulerEnv::new().await;
+        let (metadata, files) = write_overlapping_sst_files(&env).await;
+        // One literal contains the delimiter used by Display between two values.
+        let separator = "\"), Utf8(\"";
+        let tag = col("tag_0");
+        let miss = tag
+            .clone()
+            .in_list(vec![lit(format!("a{separator}b")), lit("c")], false);
+        let hit = tag.in_list(vec![lit("a"), lit(format!("b{separator}c"))], false);
+        assert_ne!(miss, hit);
+        assert_eq!(miss.to_string(), hit.to_string());
+
+        // Only the range cache is enabled. The first group has two rows with tag_0 = 'a'.
+        let strategy = test_cache_strategy();
+        for matches in [matching_first, !matching_first] {
+            let expr = if matches { &hit } else { &miss };
+            let mapper =
+                FlatProjectionMapper::new(&metadata, 0..metadata.column_metadatas.len()).unwrap();
+            let input = ScanInput::builder(env.access_layer.clone(), mapper)
+                .with_files(vec![files[0].clone()])
+                .with_cache(strategy.clone())
+                .with_predicate(PredicateGroup::new(&metadata, std::slice::from_ref(expr)).unwrap())
+                .build();
+            let context = Arc::new(StreamContext::seq_scan_ctx(input));
+            let range = context.ranges[0].new_partition_range(0);
+            let key = build_range_cache_key(&context, &range, None).unwrap();
+            let ranges = std::slice::from_ref(&range);
+            let cold = scan_file_ranges(&context, ranges).await;
+            assert_eq!(cold.rows, if matches { 2 } else { 0 });
+            assert_eq!((cold.cache_hits, cold.cache_misses), (0, 1));
+            wait_cached(&strategy, &key).await;
+            let warm = scan_file_ranges(&context, ranges).await;
+            assert_eq!(cold.rows, warm.rows);
+            assert_eq!((warm.cache_hits, warm.cache_misses), (1, 0));
+        }
     }
 
     fn range_cache_generation(context: &StreamContext) -> u64 {

@@ -21,7 +21,7 @@ pub type Writer = Box<dyn AsyncWrite + Unpin + Send>;
 pub type Reader = Box<dyn AsyncRead + Unpin + Send>;
 
 /// Trait for managing intermediate files to control memory usage for a particular index.
-#[mockall::automock]
+#[cfg_attr(test, mockall::automock)]
 #[async_trait]
 pub trait ExternalTempFileProvider: Send + Sync {
     /// Creates and opens a new intermediate file associated with a specific `file_group` for writing.

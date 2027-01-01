@@ -91,7 +91,7 @@ impl RegionEngine for RelationalEngine {
         // data to partition. Wrap it in `SinglePartitionScanner` so the query
         // optimizer's `parallelize_scan` rule leaves it at one partition instead
         // of splitting it into `target_partitions` copies of the same full scan.
-        let stream = plan.create_stream();
+        let stream = plan.into_stream();
         Ok(Box::new(SinglePartitionScanner::new(
             stream,
             false,

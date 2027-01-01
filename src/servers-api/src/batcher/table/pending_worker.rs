@@ -27,6 +27,7 @@ use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until};
 
+use crate::batcher::acquire_flush_permit;
 use crate::batcher::table::batch::{Batch, flush_batch};
 use crate::batcher::table::flow_notifier::FlowNotifier;
 use crate::batcher::table::metrics::{PENDING_BATCHES, PENDING_ROWS, PENDING_WORKERS};
@@ -35,11 +36,6 @@ use crate::batcher::table::{BatchKey, PendingWorkers};
 
 pub(in crate::batcher::table) enum WorkerCommand {
     Submit(PendingBatch),
-}
-
-/// The sender handle does not own the worker's processing state.
-pub(in crate::batcher::table) struct PendingWorker {
-    pub tx: mpsc::Sender<WorkerCommand>,
 }
 
 /// Identifies submissions that can share a batch and overlapping writes.
@@ -73,14 +69,16 @@ pub(in crate::batcher::table) fn start_worker(
     notifier: FlowNotifier,
     idle_timeout: Duration,
 ) {
+    // Subscribe before spawning so a shutdown sent before the worker's first poll is not missed.
+    let mut shutdown_rx = shutdown.subscribe();
     spawn_global(async move {
         let mut pending = PendingCore::new(flush_policy);
         let mut identity: Option<BatchIdentity> = None;
         // Handles are retained only for the table identity and schema transition barrier. Dropping
         // them on shutdown detaches writes, matching the Prom worker contract.
         let mut flushes: Vec<JoinHandle<()>> = Vec::new();
-        let mut shutdown_rx = shutdown.subscribe();
         let mut closing = false;
+        let mut shutting_down = false;
         let idle_timer = sleep_until(Instant::now() + idle_timeout);
         tokio::pin!(idle_timer);
         loop {
@@ -92,7 +90,7 @@ pub(in crate::batcher::table) fn start_worker(
                             let next_identity = BatchIdentity::new(&batch);
                             if identity.as_ref().is_some_and(|identity| *identity != next_identity) {
                                 if let Some(old) = drain_batch(&mut pending, None)
-                                    && let Some(task) = spawn_flush(old, &flush_limiter, inserter.clone(), notifier.clone()).await {
+                                    && let Some(task) = dispatch_flush(old, &mut shutting_down, &mut shutdown_rx, &mut rx, &flush_limiter, inserter.clone(), notifier.clone()).await {
                                     flushes.push(task);
                                 }
                                 // Finish writes from the previous table definition before switching.
@@ -117,26 +115,40 @@ pub(in crate::batcher::table) fn start_worker(
                 }
                 _ = pending.wait_flush() => drain_batch(&mut pending, Some(FlushTrigger::Deadline)),
                 _ = &mut idle_timer, if !closing => {
-                    if pending.is_empty() && rx.is_empty() && flushes.iter().all(JoinHandle::is_finished) {
-                        // Keep table identity while writes are in flight. Closing
-                        // still allows previously reserved sends to be received.
+                    // Keep table identity while writes are in flight. Holding the whole
+                    // channel excludes queued batches and reserved sends, so no batch of
+                    // the old definition can arrive after a replacement worker starts.
+                    if pending.is_empty()
+                        && flushes.iter().all(JoinHandle::is_finished)
+                        && let Ok(_reservation) = worker_tx.try_reserve_many(worker_tx.max_capacity())
+                    {
                         rx.close();
                         closing = true;
                     }
                     idle_timer.as_mut().reset(Instant::now() + idle_timeout);
                     None
                 }
-                _ = shutdown_rx.recv() => {
-                    if let Some(batch) = drain_batch(&mut pending, None) {
-                        flush_batch(batch, inserter.clone(), notifier.clone()).await;
-                    }
-                    break;
+                _ = shutdown_rx.recv(), if !shutting_down => {
+                    // Queued submissions were already admitted, and some may be
+                    // acknowledged. Drain them; `None` flushes the remainder.
+                    rx.close();
+                    closing = true;
+                    shutting_down = true;
+                    None
                 }
             };
             if let Some(batch) = batch {
                 flushes.retain(|task| !task.is_finished());
-                if let Some(task) =
-                    spawn_flush(batch, &flush_limiter, inserter.clone(), notifier.clone()).await
+                if let Some(task) = dispatch_flush(
+                    batch,
+                    &mut shutting_down,
+                    &mut shutdown_rx,
+                    &mut rx,
+                    &flush_limiter,
+                    inserter.clone(),
+                    notifier.clone(),
+                )
+                .await
                 {
                     flushes.push(task);
                 }
@@ -165,19 +177,21 @@ fn drain_batch(
     })
 }
 
-async fn spawn_flush(
+async fn dispatch_flush(
     batch: Batch,
+    shutting_down: &mut bool,
+    shutdown_rx: &mut broadcast::Receiver<()>,
+    rx: &mut mpsc::Receiver<WorkerCommand>,
     limiter: &FlushLimiter,
     inserter: Arc<Inserter>,
     notifier: FlowNotifier,
 ) -> Option<JoinHandle<()>> {
-    match limiter.acquire().await {
-        Ok(permit) => Some(spawn_global(async move {
+    match acquire_flush_permit(limiter, shutting_down, shutdown_rx, rx).await {
+        Some(permit) => Some(spawn_global(async move {
             let _permit = permit;
             flush_batch(batch, inserter, notifier).await;
         })),
-        Err(error) => {
-            warn!(error; "Flush limiter closed, flushing inline");
+        None => {
             flush_batch(batch, inserter, notifier).await;
             None
         }
