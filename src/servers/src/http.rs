@@ -35,6 +35,7 @@ pub mod pprof;
 pub mod prom_store;
 pub mod prometheus;
 mod read_preference;
+mod response_memory;
 pub mod result;
 mod skip_wal;
 pub mod splunk;
@@ -102,6 +103,7 @@ use crate::http::prometheus::{
     build_info_query, format_query, instant_query, label_values_query, labels_query,
     metadata_query, parse_query, query_exemplars, range_query, series_query,
 };
+use crate::http::response_memory::ResponseMemoryLimiter;
 use crate::http::result::arrow_result::ArrowResponse;
 use crate::http::result::csv_result::CsvResponse;
 use crate::http::result::error_result::ErrorResponse;
@@ -196,6 +198,7 @@ pub struct HttpServer {
     user_provider: Option<UserProviderRef>,
     admin_checker: Option<PermissionCheckerRef>,
     memory_limiter: ServerMemoryLimiter,
+    response_memory_limiter: ResponseMemoryLimiter,
 
     // server configs
     options: HttpOptions,
@@ -558,11 +561,13 @@ pub struct HttpServerBuilder {
     admin_checker: Option<PermissionCheckerRef>,
     router: Router,
     memory_limiter: ServerMemoryLimiter,
+    response_memory_limiter: ResponseMemoryLimiter,
 }
 
 impl HttpServerBuilder {
     pub fn new(options: HttpOptions) -> Self {
         Self {
+            response_memory_limiter: ResponseMemoryLimiter::new(options.response_memory_limit),
             options,
             batching_protocols: Vec::new(),
             logical_batching_protocols: Vec::new(),
@@ -836,6 +841,7 @@ impl HttpServerBuilder {
             router: StdMutex::new(self.router),
             bind_addr: None,
             memory_limiter: self.memory_limiter,
+            response_memory_limiter: self.response_memory_limiter,
             kind: HttpServerKind::Full,
         }
     }
@@ -873,6 +879,7 @@ impl HttpServerBuilder {
             router: StdMutex::new(self.router.clone()),
             bind_addr: None,
             memory_limiter: self.memory_limiter.clone(),
+            response_memory_limiter: self.response_memory_limiter.clone(),
             kind: HttpServerKind::Full,
         };
 
@@ -894,6 +901,7 @@ impl HttpServerBuilder {
                 router: StdMutex::new(self.router),
                 bind_addr: None,
                 memory_limiter: self.memory_limiter,
+                response_memory_limiter: self.response_memory_limiter,
                 kind: HttpServerKind::Api,
             })
         } else {
@@ -1036,6 +1044,10 @@ impl HttpServer {
                     .layer(middleware::from_fn_with_state(
                         self.memory_limiter.clone(),
                         memory_limit_middleware,
+                    ))
+                    .layer(middleware::from_fn_with_state(
+                        self.response_memory_limiter.clone(),
+                        response_memory::response_memory_middleware,
                     ))
                     // auth layer
                     .layer(middleware::from_fn_with_state(
@@ -2689,6 +2701,98 @@ mod test {
             }
         } else {
             panic!("invalid format")
+        }
+    }
+
+    /// Answers every query with the same rows.
+    struct RowsInstance(RecordBatch);
+
+    #[async_trait]
+    impl SqlQueryHandler for RowsInstance {
+        async fn do_query(&self, _: &str, _: QueryContextRef) -> Vec<Result<Output>> {
+            let rows = RecordBatches::try_new(self.0.schema.clone(), vec![self.0.clone()]).unwrap();
+            vec![Ok(Output::new_with_stream(rows.as_stream()))]
+        }
+
+        async fn do_analyze_stream_query(&self, _: &str, _: QueryContextRef) -> Result<Output> {
+            unimplemented!()
+        }
+
+        async fn do_promql_query(&self, _: &PromQuery, _: QueryContextRef) -> Vec<Result<Output>> {
+            unimplemented!()
+        }
+
+        async fn do_exec_plan(
+            &self,
+            _: LogicalPlan,
+            _: Option<Statement>,
+            _: QueryContextRef,
+        ) -> Result<Output> {
+            unimplemented!()
+        }
+
+        async fn do_describe(
+            &self,
+            _: Statement,
+            _: QueryContextRef,
+        ) -> Result<Option<DescribeResult>> {
+            unimplemented!()
+        }
+
+        async fn is_valid_schema(&self, _: &str, _: &str) -> Result<bool> {
+            Ok(true)
+        }
+    }
+
+    #[tokio::test]
+    async fn test_response_memory_limit() {
+        let schema = Arc::new(Schema::new(vec![ColumnSchema::new(
+            "numbers",
+            ConcreteDataType::uint32_datatype(),
+            false,
+        )]));
+        let numbers: VectorRef = Arc::new(UInt32Vector::from_slice(vec![1; 10_000]));
+        let rows = RecordBatch::new(schema, vec![numbers]).unwrap();
+
+        for (limit, fits) in [
+            (ReadableSize(0), true),
+            (ReadableSize::mb(64), true),
+            (ReadableSize::kb(64), false),
+        ] {
+            let options = HttpOptions {
+                response_memory_limit: limit,
+                ..Default::default()
+            };
+            let server = HttpServerBuilder::new(options)
+                .with_sql_handler(Arc::new(RowsInstance(rows.clone())))
+                .build();
+            let app = server.build(server.make_app()).unwrap();
+            let client = TestClient::new(app).await;
+
+            for format in [
+                "greptimedb_v1",
+                "influxdb_v1",
+                "csv",
+                "table",
+                "arrow",
+                "json",
+            ] {
+                let response = client
+                    .get(&format!("/v1/sql?sql=select%201&format={format}"))
+                    .send()
+                    .await;
+                if fits {
+                    assert_eq!(StatusCode::OK, response.status(), "{format} {limit}");
+                    continue;
+                }
+                assert_eq!(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    response.status(),
+                    "{format} {limit}"
+                );
+                let body: serde_json::Value = response.json().await;
+                assert_eq!(6000, body["code"], "{format}: {body}");
+            }
         }
     }
 

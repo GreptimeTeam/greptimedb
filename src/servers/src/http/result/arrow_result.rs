@@ -30,7 +30,7 @@ use snafu::ResultExt;
 use crate::error::{self, Error};
 use crate::http::header::{GREPTIME_DB_HEADER_EXECUTION_TIME, GREPTIME_DB_HEADER_FORMAT};
 use crate::http::result::error_result::ErrorResponse;
-use crate::http::{HttpResponse, ResponseFormat};
+use crate::http::{HttpResponse, ResponseFormat, response_memory};
 
 #[derive(Serialize, Deserialize, Debug)]
 pub struct ArrowResponse {
@@ -53,6 +53,7 @@ async fn write_arrow_bytes(
 
         while let Some(rb) = recordbatches.next().await {
             let rb = rb.context(error::CollectRecordbatchSnafu)?;
+            response_memory::charge_arrow(&rb).context(error::CollectRecordbatchSnafu)?;
             writer
                 .write(&rb.into_df_record_batch())
                 .context(error::ArrowSnafu)?;

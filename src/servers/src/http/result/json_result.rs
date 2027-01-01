@@ -22,7 +22,7 @@ use serde_json::{Map, Value, json};
 
 use crate::http::header::{GREPTIME_DB_HEADER_EXECUTION_TIME, GREPTIME_DB_HEADER_FORMAT};
 use crate::http::result::error_result::ErrorResponse;
-use crate::http::{GreptimeQueryOutput, HttpResponse, ResponseFormat, handler};
+use crate::http::{GreptimeQueryOutput, HttpResponse, ResponseFormat, handler, response_memory};
 
 /// The json format here is different from the default json output of `GreptimedbV1` result.
 /// `JsonResponse` is intended to make it easier for user to consume data.
@@ -42,6 +42,13 @@ impl JsonResponse {
                         StatusCode::InvalidArguments,
                         "cannot output multi-statements result in json format".to_string(),
                     ))
+                } else if let Err(err) = output.iter().try_for_each(|output| match output {
+                    GreptimeQueryOutput::Records(records) => {
+                        response_memory::charge_objects(records)
+                    }
+                    GreptimeQueryOutput::AffectedRows(_) => Ok(()),
+                }) {
+                    HttpResponse::Error(ErrorResponse::from_error(err))
                 } else {
                     HttpResponse::Json(JsonResponse {
                         output,

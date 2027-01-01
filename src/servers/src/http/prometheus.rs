@@ -87,6 +87,7 @@ use table::requests::{
 pub use super::result::prometheus_resp::{PromSampleValue, PrometheusJsonResponse};
 use crate::http::authorize::{first_non_empty, select_database};
 use crate::http::header::collect_plan_metrics;
+use crate::http::response_memory;
 use crate::otlp::metrics::ucum_to_openmetrics_unit;
 use crate::prom_store::{FIELD_NAME_LABEL, METRIC_NAME_LABEL, is_database_selection_label};
 use crate::prometheus_handler::{
@@ -1219,10 +1220,11 @@ async fn retrieve_series_from_query_result(
 
     match result.data {
         OutputData::RecordBatches(batches) => {
+            response_memory::charge_batches(&batches).context(CollectRecordbatchSnafu)?;
             record_batches_to_series(batches, series, &target.table, &tag_columns)
         }
         OutputData::Stream(stream) => {
-            let batches = RecordBatches::try_collect(stream)
+            let batches = response_memory::collect_batches(stream)
                 .await
                 .context(CollectRecordbatchSnafu)?;
             record_batches_to_series(batches, series, &target.table, &tag_columns)
@@ -1247,9 +1249,12 @@ async fn retrieve_labels_name_from_query_result(
 ) -> Result<()> {
     let result = result?;
     match result.data {
-        OutputData::RecordBatches(batches) => record_batches_to_labels_name(batches, labels),
+        OutputData::RecordBatches(batches) => {
+            response_memory::charge_batches(&batches).context(CollectRecordbatchSnafu)?;
+            record_batches_to_labels_name(batches, labels)
+        }
         OutputData::Stream(stream) => {
-            let batches = RecordBatches::try_collect(stream)
+            let batches = response_memory::collect_batches(stream)
                 .await
                 .context(CollectRecordbatchSnafu)?;
             record_batches_to_labels_name(batches, labels)
