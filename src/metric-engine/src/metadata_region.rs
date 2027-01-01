@@ -1043,6 +1043,31 @@ mod test {
     }
 
     #[tokio::test]
+    async fn logical_regions_rejects_malformed_region_key() {
+        let env = TestEnv::new().await;
+        env.init_metric_region().await;
+        let metadata_region = env.metadata_region();
+        let metadata_region_id = to_metadata_region_id(env.default_physical_region_id());
+        let put = MetadataRegion::build_put_request_from_iter(std::iter::once((
+            "__region_bad".to_string(),
+            String::new(),
+        )));
+        metadata_region
+            .write_metadata(metadata_region_id, [RegionRequest::Put(put)])
+            .await
+            .unwrap();
+
+        let err = metadata_region
+            .logical_regions(metadata_region_id)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, crate::error::Error::ParseRegionId { .. }),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn metadata_writes_are_synchronized_per_region() {
         let env = TestEnv::new().await;
         env.init_metric_region().await;

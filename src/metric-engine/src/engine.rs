@@ -862,6 +862,16 @@ mod test {
             .handle_request(env.default_physical_region_id(), request())
             .await
             .unwrap_err();
+        assert!(
+            matches!(
+                error.as_any().downcast_ref::<crate::error::Error>(),
+                Some(crate::error::Error::MitoOperation {
+                    request_type: "BuildIndex",
+                    ..
+                })
+            ),
+            "{error:?}"
+        );
         let error = format!("{error:?}");
         assert!(
             error.contains("series indexes require Narthex storage"),
