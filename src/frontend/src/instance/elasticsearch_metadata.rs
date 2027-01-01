@@ -17,7 +17,7 @@
 //!
 //! | column | type | |
 //! | --- | --- | --- |
-//! | `kind` | string, tag | `index_template`, `template` or `index` |
+//! | `kind` | string, tag | `index_template`, `template`, `index` or `data_stream` |
 //! | `db` | string, tag | the database the template or index belongs to |
 //! | `name` | string, tag | the template or index name |
 //! | `body` | string | the JSON document as the client sent it |

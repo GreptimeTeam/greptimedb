@@ -1215,10 +1215,22 @@ impl HttpServer {
             .route("/", routing::get(elasticsearch::handle_get_version))
             // Return fake response for Elasticsearch license request.
             .route("/_license", routing::get(elasticsearch::handle_get_license))
-            .route("/_bulk", routing::post(elasticsearch::handle_bulk_api))
+            .route(
+                "/_bulk",
+                routing::post(elasticsearch::handle_bulk_api).put(elasticsearch::handle_bulk_api),
+            )
             .route(
                 "/{index}/_bulk",
-                routing::post(elasticsearch::handle_bulk_api_with_index),
+                routing::post(elasticsearch::handle_bulk_api_with_index)
+                    .put(elasticsearch::handle_bulk_api_with_index),
+            )
+            .route(
+                "/_refresh",
+                routing::get(elasticsearch::handle_refresh).post(elasticsearch::handle_refresh),
+            )
+            .route(
+                "/{index}/_refresh",
+                routing::get(elasticsearch::handle_refresh).post(elasticsearch::handle_refresh),
             )
             // Return fake response for Elasticsearch ilm request.
             .route(
@@ -1302,6 +1314,7 @@ impl HttpServer {
                     axum::Json(serde_json::json!({})),
                 )),
             )
+            .fallback(elasticsearch::handle_unknown_request)
             .layer(middleware::from_fn_with_state(
                 memory_limiter,
                 memory_limit::decoded_body_accounting_middleware,

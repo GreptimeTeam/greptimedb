@@ -137,37 +137,6 @@ impl crate::query_handler::PipelineHandler for UnreachableHandler {
     ) -> Result<(String, datatypes::timestamp::TimestampNanosecond)> {
         unreachable!()
     }
-
-    async fn put_elasticsearch_metadata(
-        &self,
-        _: crate::query_handler::ElasticsearchMetadataKind,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: QueryContextRef,
-    ) -> Result<()> {
-        unreachable!()
-    }
-
-    async fn list_elasticsearch_metadata(
-        &self,
-        _: crate::query_handler::ElasticsearchMetadataKind,
-        _: &str,
-        _: Option<&str>,
-        _: QueryContextRef,
-    ) -> Result<Vec<(String, String)>> {
-        unreachable!()
-    }
-
-    async fn delete_elasticsearch_metadata(
-        &self,
-        _: crate::query_handler::ElasticsearchMetadataKind,
-        _: &str,
-        _: &str,
-        _: QueryContextRef,
-    ) -> Result<bool> {
-        unreachable!()
-    }
 }
 
 #[async_trait]

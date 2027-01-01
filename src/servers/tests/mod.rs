@@ -152,37 +152,6 @@ impl servers::query_handler::PipelineHandler for CountingOtlpHandler {
     ) -> Result<(String, datatypes::timestamp::TimestampNanosecond)> {
         unimplemented!("not part of this test double")
     }
-
-    async fn put_elasticsearch_metadata(
-        &self,
-        _: servers::query_handler::ElasticsearchMetadataKind,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: QueryContextRef,
-    ) -> Result<()> {
-        unimplemented!("not part of this test double")
-    }
-
-    async fn list_elasticsearch_metadata(
-        &self,
-        _: servers::query_handler::ElasticsearchMetadataKind,
-        _: &str,
-        _: Option<&str>,
-        _: QueryContextRef,
-    ) -> Result<Vec<(String, String)>> {
-        unimplemented!("not part of this test double")
-    }
-
-    async fn delete_elasticsearch_metadata(
-        &self,
-        _: servers::query_handler::ElasticsearchMetadataKind,
-        _: &str,
-        _: &str,
-        _: QueryContextRef,
-    ) -> Result<bool> {
-        unimplemented!("not part of this test double")
-    }
 }
 
 #[async_trait]

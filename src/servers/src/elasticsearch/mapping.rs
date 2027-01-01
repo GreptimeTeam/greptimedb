@@ -40,7 +40,7 @@ impl StringIntent {
 }
 
 /// The string-field part of an Elasticsearch mapping.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default)]
 pub(crate) struct StringMapping {
     /// Explicit fields by dotted path. `None` is an explicit type that is neither text nor
     /// keyword; it still hides the dynamic templates for that path.
@@ -56,12 +56,6 @@ struct DynamicTemplate {
     path_matches: Vec<Pattern>,
     path_unmatches: Vec<Pattern>,
     intent: Option<StringIntent>,
-}
-
-impl PartialEq for DynamicTemplate {
-    fn eq(&self, other: &Self) -> bool {
-        self.name == other.name
-    }
 }
 
 #[derive(Debug)]
@@ -137,11 +131,15 @@ impl DynamicTemplate {
     fn parse(name: &str, template: &Value) -> Option<Self> {
         let template = template.as_object()?;
         // Only templates that can apply to string values matter here.
-        if let Some(types) = template.get("match_mapping_type") {
-            let types = strings(types);
-            if !types.iter().any(|t| *t == "string" || *t == "*") {
-                return None;
-            }
+        let covers_string = |key: &str| {
+            template
+                .get(key)
+                .map(|types| strings(types).iter().any(|t| *t == "string" || *t == "*"))
+        };
+        if covers_string("match_mapping_type") == Some(false)
+            || covers_string("unmatch_mapping_type") == Some(true)
+        {
+            return None;
         }
         let regex = template.get("match_pattern").and_then(Value::as_str) == Some("regex");
         let patterns = |key: &str| -> Option<Vec<Pattern>> {
@@ -275,6 +273,47 @@ fn matches_index(template: &Value, index: &str) -> bool {
         .any(|p| simple_match(p, index))
 }
 
+/// Whether some index name matches both patterns, `*` matching any sequence in either.
+fn patterns_overlap(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    // `overlap[i][j]`: whether `a[i..]` and `b[j..]` match a common string.
+    let mut overlap = vec![vec![false; b.len() + 1]; a.len() + 1];
+    for i in (0..=a.len()).rev() {
+        for j in (0..=b.len()).rev() {
+            overlap[i][j] = match (a.get(i), b.get(j)) {
+                (None, None) => true,
+                (Some(b'*'), _) => overlap[i + 1][j] || (j < b.len() && overlap[i][j + 1]),
+                (_, Some(b'*')) => overlap[i][j + 1] || (i < a.len() && overlap[i + 1][j]),
+                (Some(x), Some(y)) => x == y && overlap[i + 1][j + 1],
+                _ => false,
+            };
+        }
+    }
+    overlap[0][0]
+}
+
+/// The stored composable templates, other than `name`, that have the same priority as
+/// `template` and an index pattern overlapping one of its patterns. Elasticsearch rejects
+/// such a template, since no single template would win for an index both match.
+pub(crate) fn same_priority_overlaps<'a>(
+    name: &str,
+    template: &Value,
+    index_templates: &'a [(String, Value)],
+) -> Vec<&'a (String, Value)> {
+    let priority = number(template, "priority");
+    let patterns = index_patterns(template);
+    index_templates
+        .iter()
+        .filter(|(other_name, other)| {
+            other_name != name
+                && number(other, "priority") == priority
+                && index_patterns(other)
+                    .iter()
+                    .any(|p| patterns.iter().any(|q| patterns_overlap(p, q)))
+        })
+        .collect()
+}
+
 fn number(template: &Value, key: &str) -> i64 {
     template.get(key).and_then(Value::as_i64).unwrap_or(0)
 }
@@ -288,8 +327,8 @@ pub(crate) fn matching_index_template<'a>(
     index_templates
         .iter()
         .filter(|(_, t)| matches_index(t, index))
-        // Elasticsearch rejects overlapping templates of equal priority; the name keeps
-        // the choice deterministic anyway.
+        // Overlapping templates of equal priority are rejected when stored; the name keeps
+        // the choice deterministic for ones stored before that check.
         .max_by(|(a_name, a), (b_name, b)| {
             number(a, "priority")
                 .cmp(&number(b, "priority"))
@@ -368,6 +407,8 @@ mod tests {
                 {"messages": {"match_mapping_type": "string", "match": "*message", "mapping": {"type": "match_only_text"}}},
                 {"numbers": {"match_mapping_type": "long", "mapping": {"type": "keyword"}}},
                 {"codes": {"match_pattern": "regex", "match": "^[a-z]+_code$", "mapping": {"type": "keyword"}}},
+                {"path_codes": {"match_pattern": "regex", "path_match": "^http\\.[a-z]+$", "mapping": {"type": "text"}}},
+                {"not_strings": {"unmatch_mapping_type": "string", "match": "level", "mapping": {"type": "text"}}},
                 {"strings_as_keyword": {"match_mapping_type": ["string"], "unmatch": "raw_*", "mapping": {"type": "keyword"}}}
             ],
             "properties": {
@@ -388,6 +429,11 @@ mod tests {
             ("error.message", Some(StringIntent::Text)),
             ("status_code", Some(StringIntent::Keyword)),
             ("user.name", Some(StringIntent::Keyword)),
+            // The regex applies to `path_match` too.
+            ("http.version", Some(StringIntent::Text)),
+            ("http.v1.version", Some(StringIntent::Keyword)),
+            // A template that excludes strings does not decide a string field.
+            ("level", Some(StringIntent::Keyword)),
             ("raw_line", None),
         ] {
             assert_eq!(mapping.intent(path), expected, "{path}");
@@ -447,8 +493,25 @@ mod tests {
         assert_eq!(mapping.intent("a"), Some(StringIntent::Text));
 
         assert_eq!(
-            resolve("nothing", &index_templates, &[], None),
-            StringMapping::default()
+            resolve("nothing", &index_templates, &[], None).intent("a"),
+            None
         );
+    }
+
+    #[test]
+    fn test_patterns_overlap() {
+        for (a, b, expected) in [
+            ("logs-*", "logs-app*", true),
+            ("logs-*", "metrics-*", false),
+            ("*-a", "b-*", true),
+            ("a*b", "*c", false),
+            ("a*c", "ab*", true),
+            ("exact", "exact", true),
+            ("exact", "exac", false),
+            ("*", "anything", true),
+        ] {
+            assert_eq!(patterns_overlap(a, b), expected, "{a} {b}");
+            assert_eq!(patterns_overlap(b, a), expected, "{b} {a}");
+        }
     }
 }

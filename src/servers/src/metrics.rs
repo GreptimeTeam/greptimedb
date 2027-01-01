@@ -43,9 +43,7 @@ mod tests {
     use crate::http::{HttpOptions, HttpServerBuilder};
     use crate::influxdb::InfluxdbRequest;
     use crate::prometheus_handler::PrometheusHandler;
-    use crate::query_handler::{
-        ElasticsearchMetadataKind, InfluxdbLineProtocolHandler, PipelineHandler,
-    };
+    use crate::query_handler::{InfluxdbLineProtocolHandler, PipelineHandler};
 
     #[tokio::test]
     async fn test_http_metrics_deferred_schema_selection() {
@@ -408,37 +406,6 @@ mod tests {
             _: PipelineVersion,
             _: QueryContextRef,
         ) -> Result<(String, TimestampNanosecond)> {
-            unreachable!()
-        }
-
-        async fn put_elasticsearch_metadata(
-            &self,
-            _: ElasticsearchMetadataKind,
-            _: &str,
-            _: &str,
-            _: &str,
-            _: QueryContextRef,
-        ) -> Result<()> {
-            unreachable!()
-        }
-
-        async fn list_elasticsearch_metadata(
-            &self,
-            _: ElasticsearchMetadataKind,
-            _: &str,
-            _: Option<&str>,
-            _: QueryContextRef,
-        ) -> Result<Vec<(String, String)>> {
-            unreachable!()
-        }
-
-        async fn delete_elasticsearch_metadata(
-            &self,
-            _: ElasticsearchMetadataKind,
-            _: &str,
-            _: &str,
-            _: QueryContextRef,
-        ) -> Result<bool> {
             unreachable!()
         }
     }

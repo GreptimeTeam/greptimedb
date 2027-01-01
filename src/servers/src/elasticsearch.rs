@@ -12,41 +12,41 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
 use axum::Extension;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
-use axum::response::IntoResponse;
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
 use axum_extra::TypedHeader;
-use common_base::regex_pattern::{NAME_PATTERN, NAME_PATTERN_REG};
 use common_error::ext::ErrorExt;
 use common_telemetry::{debug, error};
 use headers::ContentType;
 use once_cell::sync::Lazy;
 use pipeline::util::to_pipeline_version;
 use pipeline::{
-    ContextReq, GREPTIME_INTERNAL_IDENTITY_PIPELINE_NAME, GreptimePipelineParams, PipelineContext,
-    PipelineDefinition,
+    ContextOpt, ContextReq, GREPTIME_INTERNAL_IDENTITY_PIPELINE_NAME, GreptimePipelineParams,
+    IdentityTimeIndex, PipelineContext, PipelineDefinition, identity_pipeline,
 };
+use regex::Regex;
 use serde_json::{Deserializer, Value, json};
 use servers_api::error::{
-    InvalidElasticsearchInputSnafu, ParseJsonSnafu, Result as ServersResult,
+    InvalidElasticsearchInputSnafu, ParseJsonSnafu, PipelineSnafu, Result as ServersResult,
     status_code_to_http_status,
 };
 use session::context::{Channel, QueryContext, QueryContextRef};
 use snafu::{ResultExt, ensure};
+use table::TableRef;
 use table::requests::{
     SEMANTIC_SIGNAL_TYPE, SEMANTIC_SOURCE, SIGNAL_TYPE_LOG, SOURCE_ELASTICSEARCH,
 };
 use vrl::value::Value as VrlValue;
 
-use crate::http::HttpResponse;
 use crate::http::event::{
-    LogIngesterQueryParams, LogState, PipelineIngestRequest, execute_log_context_req,
-    extract_pipeline_params_map_from_headers,
+    LogIngesterQueryParams, LogState, PipelineIngestRequest,
+    extract_pipeline_params_map_from_headers, record_ingestion_metrics,
 };
 use crate::http::extractor::string_value_from_header;
 use crate::http::header::constants::{
@@ -59,6 +59,7 @@ use crate::metrics::{
 use crate::pipeline::run_pipeline;
 use crate::query_handler::PipelineHandlerRef;
 
+mod coerce;
 mod mapping;
 mod templates;
 
@@ -162,7 +163,7 @@ async fn do_handle_bulk_api(
     mut query_ctx: QueryContext,
     headers: HeaderMap,
     payload: String,
-) -> impl IntoResponse {
+) -> Response {
     let start = Instant::now();
     debug!(
         "Received bulk request, params: {:?}, payload: {:?}",
@@ -198,15 +199,7 @@ async fn do_handle_bulk_api(
         match string_value_from_header(&headers, &[GREPTIME_PIPELINE_VERSION_HEADER_NAME]) {
             Ok(version) => version,
             Err((status, reason)) => {
-                return (
-                    status,
-                    elasticsearch_headers(),
-                    axum::Json(bulk_request_error(
-                        start.elapsed().as_millis() as i64,
-                        status.as_u16() as u32,
-                        reason.as_str(),
-                    )),
-                );
+                return es_error(status, "illegal_argument_exception", &reason);
             }
         }
     } else {
@@ -215,22 +208,20 @@ async fn do_handle_bulk_api(
     let pipeline_version = params.version.as_deref().or(header_version.as_deref());
 
     // Read the ndjson payload and convert it to a vector of Value.
-    let ParsedBulk { items, requests } =
-        match parse_bulk_request(&payload, &index, &params.msg_field) {
-            Ok(parsed) => parsed,
-            Err(e) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    elasticsearch_headers(),
-                    axum::Json(bulk_request_error(
-                        start.elapsed().as_millis() as i64,
-                        StatusCode::BAD_REQUEST.as_u16() as u32,
-                        e.output_msg().as_str(),
-                    )),
-                );
-            }
-        };
-    let log_num = requests.len();
+    let ParsedBulk {
+        mut items,
+        requests,
+    } = match parse_bulk_request(&payload, &index, &params.msg_field) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            return es_error(
+                StatusCode::BAD_REQUEST,
+                "illegal_argument_exception",
+                &e.output_msg(),
+            );
+        }
+    };
+    let executed: Vec<usize> = requests.iter().map(|(item, _)| *item).collect();
 
     let ignore_errors = params
         .ignore_errors
@@ -239,89 +230,241 @@ async fn do_handle_bulk_api(
     let pipeline_result = to_pipeline_version(pipeline_version).and_then(|version| {
         PipelineDefinition::from_name(pipeline_name, version, custom_time_index)
     });
-    let pipeline = match pipeline_result {
-        Ok(pipeline) => pipeline,
+    match pipeline_result {
         Err(e) => {
             error!(e; "Failed to ingest logs");
-            return bulk_error_response(start, &e, &items);
+            fail_pending(&mut items, &e);
         }
-    };
-    let pipeline_params =
-        GreptimePipelineParams::from_map(extract_pipeline_params_map_from_headers(&headers));
-    if requests.is_empty() {
-        return (
-            StatusCode::OK,
-            elasticsearch_headers(),
-            axum::Json(bulk_items_response(
-                start.elapsed().as_millis() as i64,
-                &items,
-                None,
-            )),
-        );
-    }
-    match ingest_bulk(
-        log_state.log_handler,
-        pipeline,
-        requests,
-        Arc::new(query_ctx),
-        pipeline_params,
-    )
-    .await
-    {
-        Err(e) => {
-            error!(e; "Failed to ingest logs");
-            return bulk_error_response(start, &e, &items);
+        Ok(_) if requests.is_empty() => {}
+        Ok(pipeline) => {
+            let pipeline_params = GreptimePipelineParams::from_map(
+                extract_pipeline_params_map_from_headers(&headers),
+            );
+            // A document the pipeline cannot process is a failed item, not a skipped one.
+            let _ = pipeline_params.skip_error.set(false);
+            if let Err(e) = ingest_bulk(
+                &log_state.log_handler,
+                pipeline,
+                ignore_errors,
+                requests,
+                &mut items,
+                Arc::new(query_ctx),
+                pipeline_params,
+            )
+            .await
+            {
+                error!(e; "Failed to ingest logs");
+                fail_pending(&mut items, &e);
+            }
         }
-        // Insert failures come back as `Ok(HttpResponse::Error)`.
-        Ok(HttpResponse::Error(resp)) => {
-            let code = common_error::status_code::StatusCode::from_u32(resp.code())
-                .unwrap_or(common_error::status_code::StatusCode::Unknown);
-            return bulk_failure_response(start, code, resp.error(), &items);
-        }
-        Ok(_) => {}
     }
 
-    // Record the number of documents ingested.
+    let created = items
+        .iter()
+        .filter(|item| item.result == ItemResult::Created)
+        .count();
     METRIC_ELASTICSEARCH_LOGS_DOCS_COUNT
         .with_label_values(&[&db])
-        .inc_by(log_num as u64);
+        .inc_by(created as u64);
 
+    // Like before per-item results, a request none of whose documents could be written
+    // answers with the status of the failure; items rejected while parsing do not count.
+    let written = executed
+        .iter()
+        .any(|i| matches!(items[*i].result, ItemResult::Created | ItemResult::Noop));
+    let status = if written {
+        StatusCode::OK
+    } else {
+        executed
+            .iter()
+            .find_map(|i| match &items[*i].result {
+                ItemResult::Failed(status, _) => Some(*status),
+                _ => None,
+            })
+            .unwrap_or(StatusCode::OK)
+    };
     (
-        StatusCode::OK,
+        status,
         elasticsearch_headers(),
         axum::Json(bulk_items_response(
             start.elapsed().as_millis() as i64,
             &items,
-            None,
+            accepts_v7_compatibility(&headers),
         )),
     )
+        .into_response()
 }
 
-/// Runs the pipeline over the documents and writes the rows, with the index options that
-/// the stored Elasticsearch mappings ask for on new string columns.
+/// Runs the pipeline over each document and writes the rows, with the index options that
+/// the stored Elasticsearch mappings ask for on new string columns, and sets the result of
+/// each document's item. An error is a failure before any write, shared by the items that
+/// have no result yet.
 async fn ingest_bulk(
-    handler: PipelineHandlerRef,
+    handler: &PipelineHandlerRef,
     pipeline: PipelineDefinition,
-    requests: Vec<PipelineIngestRequest>,
+    ignore_errors: bool,
+    requests: Vec<(usize, PipelineIngestRequest)>,
+    items: &mut [BulkItem],
     query_ctx: QueryContextRef,
     pipeline_params: GreptimePipelineParams,
-) -> ServersResult<HttpResponse> {
+) -> ServersResult<()> {
     let exec_timer = Instant::now();
-    let pipeline_ctx = PipelineContext::new(&pipeline, &pipeline_params, query_ctx.channel());
-    let mut ctx_req = ContextReq::default();
-    for req in requests {
-        ctx_req.merge(run_pipeline(&handler, &pipeline_ctx, req, &query_ctx, true).await?);
+    let mut tables: HashMap<String, Option<TableRef>> = HashMap::new();
+    for (_, req) in &requests {
+        if !tables.contains_key(&req.table) {
+            let table = handler.get_table(&req.table, &query_ctx).await?;
+            tables.insert(req.table.clone(), table);
+        }
     }
-    templates::apply_string_mappings(&handler, &mut ctx_req, &query_ctx).await?;
-    execute_log_context_req(
-        handler,
-        ctx_req,
-        query_ctx,
+
+    // Without an explicit time index, a new table takes `@timestamp` as its time index
+    // when its first document has it, like the `date` field Elasticsearch maps it to.
+    let date_tables: HashSet<&str> =
+        if matches!(pipeline, PipelineDefinition::GreptimeIdentityPipeline(None)) {
+            let mut first_docs: HashMap<&str, &VrlValue> = HashMap::new();
+            for (_, req) in &requests {
+                if let Some(doc) = req.values.first() {
+                    first_docs.entry(req.table.as_str()).or_insert(doc);
+                }
+            }
+            first_docs
+                .into_iter()
+                .filter(|(table, doc)| match &tables[*table] {
+                    Some(table) => table
+                        .schema()
+                        .timestamp_column()
+                        .is_some_and(|c| c.name == ES_TIMESTAMP_FIELD),
+                    None => doc
+                        .as_object()
+                        .is_some_and(|doc| doc.contains_key(ES_TIMESTAMP_FIELD)),
+                })
+                .map(|(table, _)| table)
+                .collect()
+        } else {
+            HashSet::new()
+        };
+    let date_tables: HashSet<String> = date_tables.into_iter().map(str::to_string).collect();
+    let date_pipeline = PipelineDefinition::GreptimeIdentityPipeline(Some(
+        IdentityTimeIndex::ElasticsearchDate(ES_TIMESTAMP_FIELD.to_string(), ignore_errors),
+    ));
+    let channel = query_ctx.channel();
+    let pipeline_ctx = PipelineContext::new(&pipeline, &pipeline_params, channel);
+    let date_pipeline_ctx = PipelineContext::new(&date_pipeline, &pipeline_params, channel);
+
+    let mut docs = Vec::with_capacity(requests.len());
+    for (item, req) in requests {
+        let ctx = if date_tables.contains(&req.table) {
+            &date_pipeline_ctx
+        } else {
+            &pipeline_ctx
+        };
+        let result = if ctx.pipeline_definition.is_identity() {
+            let table = tables.get(&req.table).cloned().flatten();
+            identity_pipeline(req.values, table, ctx)
+                .map(|rows| ContextReq::from_opt_map(rows, req.table))
+                .context(PipelineSnafu)
+        } else {
+            run_pipeline(handler, ctx, req, &query_ctx, true).await
+        };
+        match result {
+            Err(e) => items[item].result = ItemResult::failed(&e),
+            // The pipeline dropped the document, like an Elasticsearch `drop` processor.
+            Ok(req)
+                if req
+                    .ref_all_req()
+                    .all(|r| r.rows.as_ref().is_none_or(|rows| rows.rows.is_empty())) =>
+            {
+                items[item].result = ItemResult::Noop
+            }
+            Ok(req) => docs.push((item, req)),
+        }
+    }
+
+    // A custom pipeline may route documents to other tables.
+    for (_, req) in &docs {
+        for insert in req.ref_all_req() {
+            if !tables.contains_key(&insert.table_name) {
+                let table = handler.get_table(&insert.table_name, &query_ctx).await?;
+                tables.insert(insert.table_name.clone(), table);
+            }
+        }
+    }
+
+    let mut seen_types = HashMap::new();
+    let mut merged = ContextReq::default();
+    let mut doc_batches = Vec::with_capacity(docs.len());
+    for (item, mut req) in docs {
+        if let Err(error) = coerce::coerce_document(&mut req, &tables, &mut seen_types) {
+            items[item].result = ItemResult::Failed(StatusCode::BAD_REQUEST, error);
+            continue;
+        }
+        let keys: Vec<(ContextOpt, String)> = req
+            .batch_keys()
+            .map(|(opt, table)| (opt.clone(), table.to_string()))
+            .collect();
+        doc_batches.push((item, keys));
+        merged.merge(req);
+    }
+    if doc_batches.is_empty() {
+        return Ok(());
+    }
+
+    templates::apply_string_mappings(handler, &mut merged, &tables, &query_ctx).await?;
+    let (keys, batches): (Vec<_>, Vec<_>) = merged
+        .into_table_batches(query_ctx.clone())
+        .into_iter()
+        .map(|(key, ctx, inserts)| (key, (ctx, inserts)))
+        .unzip();
+    let outputs = handler.insert_all(batches).await?;
+    record_ingestion_metrics(
+        &query_ctx.get_db_string(),
+        &outputs,
         exec_timer,
         &METRIC_HTTP_LOGS_INGESTION_COUNTER,
         &METRIC_HTTP_LOGS_INGESTION_ELAPSED,
-    )
-    .await
+    );
+
+    let results: HashMap<(ContextOpt, String), Option<ItemResult>> = keys
+        .into_iter()
+        .zip(outputs)
+        .map(|(key, output)| (key, output.err().map(|e| ItemResult::failed(&e))))
+        .collect();
+    for (item, keys) in doc_batches {
+        let failure = keys
+            .iter()
+            .find_map(|key| results.get(key).cloned().flatten());
+        items[item].result = failure.unwrap_or(ItemResult::Created);
+    }
+
+    let mut created: Vec<String> = results
+        .iter()
+        .filter(|((_, table), failure)| {
+            failure.is_none() && tables.get(table).is_some_and(Option::is_none)
+        })
+        .map(|((_, table), _)| table.clone())
+        .collect();
+    created.sort();
+    created.dedup();
+    // The documents are written; failing to record what the new tables mean to
+    // Elasticsearch must not report them as failed.
+    if let Err(e) = templates::record_created_tables(handler, &created, &query_ctx).await {
+        error!(e; "Failed to record the Elasticsearch indices created by a bulk request");
+    }
+    Ok(())
+}
+
+/// The field Elasticsearch clients put a document's time in.
+const ES_TIMESTAMP_FIELD: &str = "@timestamp";
+
+/// Whether the client asked for Elasticsearch 7 compatible responses, as the 7.x
+/// high-level REST client does against Elasticsearch 8.
+fn accepts_v7_compatibility(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(axum::http::header::ACCEPT)
+        .iter()
+        .chain(headers.get_all(axum::http::header::CONTENT_TYPE).iter())
+        .filter_map(|v| v.to_str().ok())
+        .any(|v| v.replace(' ', "").contains("compatible-with=7"))
 }
 
 /// One action of a `_bulk` request, in request order.
@@ -331,47 +474,103 @@ struct BulkItem {
     action: &'static str,
     index: String,
     id: Option<String>,
-    /// The Elasticsearch error of an item rejected before ingestion.
-    error: Option<Value>,
+    result: ItemResult,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum ItemResult {
+    /// Accepted and not processed yet.
+    Pending,
+    Created,
+    /// Dropped by the pipeline.
+    Noop,
+    /// The HTTP status and the Elasticsearch error of the item.
+    Failed(StatusCode, Value),
+}
+
+impl ItemResult {
+    fn failed(error: &impl ErrorExt) -> Self {
+        // Elasticsearch clients inspect `items[].<action>.status`, so report the
+        // HTTP status rather than GreptimeDB's internal status code.
+        ItemResult::Failed(
+            status_code_to_http_status(&error.status_code()),
+            json!({"type": "illegal_argument_exception", "reason": error.output_msg()}),
+        )
+    }
+}
+
+/// Every item still pending carries the error, so a client that reads the items, not
+/// the HTTP status, does not take an unwritten document as created.
+fn fail_pending(items: &mut [BulkItem], error: &impl ErrorExt) {
+    let failed = ItemResult::failed(error);
+    for item in items
+        .iter_mut()
+        .filter(|item| item.result == ItemResult::Pending)
+    {
+        item.result = failed.clone();
+    }
 }
 
 #[derive(Debug, PartialEq)]
 struct ParsedBulk {
     items: Vec<BulkItem>,
-    /// The documents of the items without an error.
-    requests: Vec<PipelineIngestRequest>,
+    /// The documents of the items not rejected while parsing, with their item's position.
+    requests: Vec<(usize, PipelineIngestRequest)>,
 }
 
-/// The response of a bulk request whose accepted documents were all written, in the shape
-/// of Elasticsearch's, e.g.
-/// `{"took":1,"errors":false,"items":[{"index":{"_index":"logs","_id":"1","result":"created","status":201}}]}`.
-fn bulk_items_response(
-    took_ms: i64,
-    items: &[BulkItem],
-    failure: Option<(StatusCode, &Value)>,
-) -> Value {
+/// The response of a bulk request in the shape of Elasticsearch's, e.g.
+/// `{"took":1,"errors":false,"items":[{"index":{"_index":"logs","_id":"1","_version":1,"result":"created",...,"status":201}}]}`.
+/// Clients such as the Elasticsearch Java client require the `_shards`, `_seq_no` and
+/// `_primary_term` of a written document.
+fn bulk_items_response(took_ms: i64, items: &[BulkItem], v7_compatibility: bool) -> Value {
     let mut errors = false;
     let items = items
         .iter()
         .map(|item| {
             let mut body = serde_json::Map::new();
             body.insert("_index".to_string(), json!(item.index));
+            if v7_compatibility {
+                body.insert("_type".to_string(), json!("_doc"));
+            }
             if let Some(id) = &item.id {
                 body.insert("_id".to_string(), json!(id));
             }
-            let error = match (&item.error, failure) {
-                (Some(error), _) => Some((StatusCode::BAD_REQUEST, error)),
-                (None, failure) => failure,
-            };
-            match error {
-                None => {
+            match &item.result {
+                ItemResult::Created => {
+                    body.insert("_version".to_string(), json!(1));
                     body.insert("result".to_string(), json!("created"));
+                    body.insert(
+                        "_shards".to_string(),
+                        json!({"total": 1, "successful": 1, "failed": 0}),
+                    );
+                    body.insert("_seq_no".to_string(), json!(0));
+                    body.insert("_primary_term".to_string(), json!(1));
                     body.insert("status".to_string(), json!(StatusCode::CREATED.as_u16()));
                 }
-                Some((status, error)) => {
+                ItemResult::Noop => {
+                    body.insert("_version".to_string(), json!(-1));
+                    body.insert("result".to_string(), json!("noop"));
+                    body.insert(
+                        "_shards".to_string(),
+                        json!({"total": 0, "successful": 0, "failed": 0}),
+                    );
+                    body.insert("status".to_string(), json!(StatusCode::OK.as_u16()));
+                }
+                ItemResult::Failed(status, error) => {
                     errors = true;
                     body.insert("status".to_string(), json!(status.as_u16()));
                     body.insert("error".to_string(), error.clone());
+                }
+                ItemResult::Pending => {
+                    errors = true;
+                    body.insert(
+                        "status".to_string(),
+                        json!(StatusCode::INTERNAL_SERVER_ERROR.as_u16()),
+                    );
+                    body.insert(
+                        "error".to_string(),
+                        json!({"type": "exception", "reason": "the document was not processed"}),
+                    );
                 }
             }
             json!({ item.action: body })
@@ -384,48 +583,44 @@ fn bulk_items_response(
     })
 }
 
-/// The response of a bulk request that failed as a whole:
-/// `{"took":1,"errors":true,"items":[{"create":{"status":400,"error":{"type":"illegal_argument_exception","reason":"..."}}}]}`.
-fn bulk_request_error(took_ms: i64, status_code: u32, error_reason: &str) -> Value {
-    json!({
-        "took": took_ms,
-        "errors": true,
-        "items": [
-            { "create": { "status": status_code, "error": { "type": "illegal_argument_exception", "reason": error_reason } } }
-        ]
-    })
-}
-
-/// Builds the response of a bulk request whose accepted documents were not written.
-fn bulk_error_response(
-    start: Instant,
-    error: &impl ErrorExt,
-    items: &[BulkItem],
-) -> (StatusCode, HeaderMap, axum::Json<Value>) {
-    bulk_failure_response(start, error.status_code(), &error.output_msg(), items)
-}
-
-/// Every item that was not rejected on its own carries the error, so a client that reads
-/// the items, not the HTTP status, does not take an unwritten document as created.
-fn bulk_failure_response(
-    start: Instant,
-    code: common_error::status_code::StatusCode,
-    reason: &str,
-    items: &[BulkItem],
-) -> (StatusCode, HeaderMap, axum::Json<Value>) {
-    // Elasticsearch clients inspect `items[].<action>.status`, so report the
-    // HTTP status rather than GreptimeDB's internal status code.
-    let http_status = status_code_to_http_status(&code);
-    let error = json!({"type": "illegal_argument_exception", "reason": reason});
+/// An Elasticsearch error response:
+/// `{"error":{"root_cause":[{"type":"...","reason":"..."}],"type":"...","reason":"..."},"status":400}`.
+pub(crate) fn es_error(status: StatusCode, ty: &str, reason: &str) -> Response {
     (
-        http_status,
+        status,
         elasticsearch_headers(),
-        axum::Json(bulk_items_response(
-            start.elapsed().as_millis() as i64,
-            items,
-            Some((http_status, &error)),
-        )),
+        axum::Json(json!({
+            "error": {
+                "root_cause": [{"type": ty, "reason": reason}],
+                "type": ty,
+                "reason": reason,
+            },
+            "status": status.as_u16(),
+        })),
     )
+        .into_response()
+}
+
+/// Answers a request no route handles the way Elasticsearch does.
+pub async fn handle_unknown_request(method: Method, uri: Uri) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        elasticsearch_headers(),
+        axum::Json(json!({
+            "error": format!("no handler found for uri [{uri}] and method [{method}]"),
+        })),
+    )
+        .into_response()
+}
+
+/// `_refresh`: written rows are visible to queries without a refresh.
+pub async fn handle_refresh() -> Response {
+    (
+        StatusCode::OK,
+        elasticsearch_headers(),
+        axum::Json(json!({"_shards": {"total": 1, "successful": 1, "failed": 0}})),
+    )
+        .into_response()
 }
 
 /// Returns the headers for every response of Elasticsearch API.
@@ -467,7 +662,7 @@ fn parse_bulk_request(
     );
 
     let mut items = Vec::with_capacity(values.len() / 2);
-    let mut requests: Vec<PipelineIngestRequest> = Vec::with_capacity(values.len() / 2);
+    let mut requests = Vec::with_capacity(values.len() / 2);
     let mut values = values.into_iter();
 
     // Read the ndjson payload and convert it to a (index, value) vector.
@@ -509,17 +704,24 @@ fn parse_bulk_request(
 
             let error =
                 invalid_index_error(&index).or_else(|| attach_id(&mut log_value, id.as_deref()));
-            if error.is_none() {
-                requests.push(PipelineIngestRequest {
-                    table: index.clone(),
-                    values: vec![log_value],
-                });
-            }
+            let result = match error {
+                Some(error) => ItemResult::Failed(StatusCode::BAD_REQUEST, error),
+                None => {
+                    requests.push((
+                        items.len(),
+                        PipelineIngestRequest {
+                            table: index.clone(),
+                            values: vec![log_value],
+                        },
+                    ));
+                    ItemResult::Pending
+                }
+            };
             items.push(BulkItem {
                 action,
                 index,
                 id,
-                error,
+                result,
             });
         }
     }
@@ -569,16 +771,38 @@ fn parse_action(v: VrlValue) -> ServersResult<(Option<String>, Option<String>)> 
     Ok((index, id))
 }
 
-/// Rejects an index that cannot be a table name on its own, so the other documents of the
+/// Why `index` cannot name an index: Elasticsearch's index name rules, narrowed to the
+/// names that are also valid table names. `PUT /<index>` and `_bulk` share the rule.
+pub(crate) fn invalid_index_reason(index: &str) -> Option<String> {
+    static INDEX_NAME: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^[a-z][a-z0-9_.@-]*$").unwrap());
+    if index.starts_with(['_', '-', '+']) {
+        return Some("must not start with '_', '-', or '+'".to_string());
+    }
+    if index.chars().any(|c| c.is_uppercase()) {
+        return Some("must be lowercase".to_string());
+    }
+    if index.contains(['*', ',', ' ', '"', '\\', '/', '?', '<', '>', '|', '#', ':']) {
+        return Some(
+            r#"must not contain the following characters [ , ", *, \, <, |, ,, >, /, ?, #, :]"#
+                .to_string(),
+        );
+    }
+    if !INDEX_NAME.is_match(index) {
+        return Some(format!("must match {}", INDEX_NAME.as_str()));
+    }
+    None
+}
+
+/// Rejects the document of an invalid index on its own, so the other documents of the
 /// request are still written.
 fn invalid_index_error(index: &str) -> Option<Value> {
-    if NAME_PATTERN_REG.is_match(index) {
-        return None;
-    }
+    let reason = invalid_index_reason(index)?;
     Some(json!({
         "type": "invalid_index_name_exception",
-        "reason": format!("Invalid index name [{index}], must match {NAME_PATTERN}"),
+        "reason": format!("Invalid index name [{index}], {reason}"),
         "index": index,
+        "index_uuid": "_na_",
     }))
 }
 
@@ -657,19 +881,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_bulk_error_response_masks_internal_errors() {
+    fn test_failed_items_mask_internal_errors() {
         let err = servers_api::error::InternalSnafu {
             err_msg: "region worker crashed",
         }
         .build();
-        let items = [BulkItem {
+        let mut items = [BulkItem {
             action: "create",
             index: "logs".to_string(),
             id: None,
-            error: None,
+            result: ItemResult::Pending,
         }];
-        let (status, _, axum::Json(body)) = bulk_error_response(Instant::now(), &err, &items);
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        fail_pending(&mut items, &err);
+        let body = bulk_items_response(1, &items, false);
         assert_eq!(
             body["items"][0]["create"],
             json!({
@@ -678,6 +902,25 @@ mod tests {
                 "error": {"type": "illegal_argument_exception", "reason": err.output_msg()}
             })
         );
+        assert!(!err.output_msg().contains("region worker crashed"));
+    }
+
+    #[test]
+    fn test_invalid_index_reason() {
+        for (index, valid) in [
+            ("logs-app.1@x_y", true),
+            ("logs", true),
+            ("Logs", false),
+            ("1logs", false),
+            ("_logs", false),
+            ("-logs", false),
+            ("logs*", false),
+            ("logs:a", false),
+            ("logs#a", false),
+            ("日志", false),
+        ] {
+            assert_eq!(invalid_index_reason(index).is_none(), valid, "{index}");
+        }
     }
 
     #[test]
@@ -841,7 +1084,8 @@ mod tests {
         ];
 
         for (input, index, msg_field, expected) in test_cases {
-            let requests = parse_bulk_request(input, &index, &msg_field).map(|p| p.requests);
+            let requests = parse_bulk_request(input, &index, &msg_field)
+                .map(|p| p.requests.into_iter().map(|(_, r)| r).collect::<Vec<_>>());
             if let Ok(expected) = expected {
                 assert_eq!(requests.unwrap(), expected);
             } else {
@@ -866,11 +1110,23 @@ mod tests {
             {"create":{"_index":"logs"}}
             "no id"
         "#;
-        let ParsedBulk { items, requests } = parse_bulk_request(input, &None, &None).unwrap();
+        let ParsedBulk {
+            mut items,
+            requests,
+        } = parse_bulk_request(input, &None, &None).unwrap();
+        assert_eq!(
+            requests.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
+            vec![0, 1, 5]
+        );
+        for item in items.iter_mut() {
+            if item.result == ItemResult::Pending {
+                item.result = ItemResult::Created;
+            }
+        }
 
         let requests: Vec<VrlValue> = requests
             .into_iter()
-            .flat_map(|r| {
+            .flat_map(|(_, r)| {
                 assert_eq!(r.table, "logs");
                 r.values
             })
@@ -884,7 +1140,7 @@ mod tests {
             ]
         );
 
-        let response = bulk_items_response(1, &items, None);
+        let response = bulk_items_response(1, &items, false);
         assert_eq!(response["errors"], json!(true));
         let source_id_error = |reason: &str| {
             json!({
@@ -896,11 +1152,26 @@ mod tests {
                 },
             })
         };
+        let created = |action: &str, id: Option<&str>| {
+            let mut item = json!({
+                "_index": "logs",
+                "_version": 1,
+                "result": "created",
+                "_shards": {"total": 1, "successful": 1, "failed": 0},
+                "_seq_no": 0,
+                "_primary_term": 1,
+                "status": 201,
+            });
+            if let Some(id) = id {
+                item["_id"] = json!(id);
+            }
+            json!({ action: item })
+        };
         assert_eq!(
             response["items"],
             json!([
-                {"index": {"_index": "logs", "_id": "7", "result": "created", "status": 201}},
-                {"create": {"_index": "logs", "result": "created", "status": 201}},
+                created("index", Some("7")),
+                created("create", None),
                 {"create": {"_index": "logs", "_id": "3", "status": 400, "error": source_id_error(
                     "failed to parse field [_id] of type [_id] in document with id '3'. Preview of field's value: 'q'"
                 )}},
@@ -911,7 +1182,7 @@ mod tests {
                     "type": "document_parsing_exception",
                     "reason": "Malformed content, must start with an object",
                 }}},
-                {"create": {"_index": "logs", "result": "created", "status": 201}},
+                created("create", None),
             ])
         );
 
