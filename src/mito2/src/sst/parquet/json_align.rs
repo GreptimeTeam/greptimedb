@@ -15,7 +15,7 @@
 //! Shared JSON2 conversion for Parquet streams and in-memory query batches.
 //! Query types must agree before merge/dedup; compaction Rewrite retains physical layouts.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -46,8 +46,8 @@ use crate::sst::parquet::Json2TargetLayout;
 
 pub(crate) type ProjectedRecordBatchStream = BoxStream<'static, Result<RecordBatch>>;
 
-/// Complete top-level subtrees needed for each binary JSON2 query target.
-pub(crate) type ProjectedMembers = HashMap<String, BTreeSet<String>>;
+/// Root members and optional existence probe for each binary JSON2 query target.
+pub(crate) type ProjectedMembers = HashMap<String, datatypes::types::json_type::JsonProjection>;
 
 /// Specifies how JSON columns in a record batch are aligned.
 #[derive(Debug)]

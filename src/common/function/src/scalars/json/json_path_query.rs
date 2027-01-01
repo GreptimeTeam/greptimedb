@@ -18,7 +18,7 @@ mod parser;
 mod predicate;
 mod temporal;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::fmt::{self, Display};
 use std::sync::{Arc, LazyLock};
 
@@ -31,6 +31,7 @@ use datafusion_expr::{
     Volatility, lit,
 };
 use datatypes::extension::json::is_json2_extension_type;
+use datatypes::types::json_type::JsonProjection;
 use jsonb::{OwnedJsonb, RawJsonb};
 use regex::Regex;
 use snafu::Snafu;
@@ -434,13 +435,13 @@ fn map_paths<T>(
     Ok(ColumnarValue::Array(output.finish()))
 }
 
-/// Complete root members needed by a literal SQL/JSON path. Legacy Boolean
+/// Root projection needed by a literal SQL/JSON path. Legacy Boolean
 /// calls use a different grammar. Leave validation errors to normal execution.
 pub fn projected_json_path_members(
     function: &str,
     arity: usize,
     path: &str,
-) -> Option<BTreeSet<String>> {
+) -> Option<JsonProjection> {
     match function {
         JSON_PATH_QUERY
         | JSON_PATH_QUERY_TZ
@@ -453,7 +454,10 @@ pub fn projected_json_path_members(
         "json_path_exists" | "json_path_match" if arity >= 3 => (),
         _ => return None,
     }
-    QueryPath::projected_members(path)
+    QueryPath::projected_members(
+        path,
+        matches!(function, "json_path_exists" | "json_path_exists_tz"),
+    )
 }
 
 /// A necessary condition for a direct `@@` filter to be true, **only** if the

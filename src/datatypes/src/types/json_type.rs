@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Arguments, Debug, Display, Formatter};
 use std::sync::Arc;
 
@@ -40,6 +40,30 @@ const JSON2_TYPE_NAME: &str = "Json2";
 
 pub type JsonObjectType = BTreeMap<String, JsonNativeType>;
 
+/// Scan-only binary JSON projection. A probe is valid only when every consumer
+/// needs the same existence check on a single member. It is part of the cache key.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct JsonProjection {
+    pub members: BTreeSet<String>,
+    pub probe: Option<Box<JsonArrayProbe>>,
+}
+
+/// Lax existence of an array element with an integer field equal to `value`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct JsonArrayProbe {
+    pub field: String,
+    pub value: i64,
+}
+
+impl JsonProjection {
+    pub fn complete(members: BTreeSet<String>) -> Self {
+        Self {
+            members,
+            probe: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum JsonNumberType {
     U64,
@@ -65,10 +89,9 @@ pub enum JsonNativeType {
     /// "lifted" type of two conflicting JSON types. For example, when merging JSON types of "Bool"
     /// and "Number".
     Variant,
-    /// Scan-only hint: return a binary object containing these complete root
-    /// members, preserving absence and JSON null. Sorted for stable cache keys.
+    /// Scan-only hint for projecting root members into a binary object.
     #[serde(skip)]
-    ProjectedVariant(std::collections::BTreeSet<String>),
+    ProjectedVariant(JsonProjection),
 }
 
 /// Arrow representation for explicit JSON2 strings, including nested lists.
@@ -108,6 +131,11 @@ impl JsonNativeType {
         Self::Object(JsonObjectType::new())
     }
 
+    /// Request the complete value of each selected root member.
+    pub fn projected_variant(members: BTreeSet<String>) -> Self {
+        Self::ProjectedVariant(JsonProjection::complete(members))
+    }
+
     /// Merge other [JsonNativeType] into this.
     /// Conflicting fields will be resolved to the "Variant" type.
     pub fn merge(&mut self, other: &JsonNativeType) {
@@ -128,18 +156,27 @@ impl JsonNativeType {
 
         let zelf = std::mem::take(self);
         *self = match (zelf, other) {
-            (Self::ProjectedVariant(mut keys), Self::ProjectedVariant(other)) => {
-                keys.extend(other.iter().cloned());
-                Self::ProjectedVariant(keys)
+            // Identical probes returned above. For different consumers, read
+            // complete members even if both ask for the same array.
+            (Self::ProjectedVariant(mut projection), Self::ProjectedVariant(other)) => {
+                projection.members.extend(other.members.iter().cloned());
+                Self::ProjectedVariant(JsonProjection::complete(projection.members))
             }
             // Exact json_get paths can consume binary JSON too. Keep their
             // complete root members, without coercing the SQL/JSON input.
-            (Self::ProjectedVariant(mut keys), Self::Object(fields)) if !fields.is_empty() => {
-                keys.extend(fields.keys().cloned());
-                Self::ProjectedVariant(keys)
+            (Self::ProjectedVariant(mut projection), Self::Object(fields))
+                if !fields.is_empty() =>
+            {
+                projection.members.extend(fields.keys().cloned());
+                Self::ProjectedVariant(JsonProjection::complete(projection.members))
             }
-            (Self::Object(fields), Self::ProjectedVariant(keys)) if !fields.is_empty() => {
-                Self::ProjectedVariant(fields.into_keys().chain(keys.iter().cloned()).collect())
+            (Self::Object(fields), Self::ProjectedVariant(projection)) if !fields.is_empty() => {
+                Self::projected_variant(
+                    fields
+                        .into_keys()
+                        .chain(projection.members.iter().cloned())
+                        .collect(),
+                )
             }
             (JsonNativeType::Object(mut this), JsonNativeType::Object(that)) => {
                 merge_object(&mut this, that);

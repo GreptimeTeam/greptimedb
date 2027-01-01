@@ -274,7 +274,7 @@ uv run "$bench" --rows 65536 --spans 8 --pg-gin --cases match exists select_path
 | Does existence stop early? | `early`, `late` and `miss` look for the first, last or absent duration with `@?`. Compare within the same width. `array` counts constructed arrays; `expand` counts every emitted item. |
 | Can the scan avoid reconstructing rejected rows? | `select_sql` and `select_path` both extract the first span name on about 1% of rows. Only the predicate changes: native member access versus `@@`. Inspect rows filtered before reconstruction, not just elapsed time. |
 
-The runner creates uniquely named tables, inserts identical JSON text and drops both tables on exit. It runs `VACUUM ANALYZE` on PostgreSQL. There is no user-created index by default; `--pg-gin` adds `jsonb_path_ops` without forcing a plan. `--phase both` repeats the PostgreSQL control before and after **GreptimeDB's** explicit flush. Check the saved plans for automatic flushes, leaf prefilter counts, PostgreSQL buffers and index use. The repeated span payload is compressible; width is not physical bytes read.
+The runner creates uniquely named tables, inserts identical JSON text and drops both tables on exit. It runs `VACUUM ANALYZE` on PostgreSQL. There is no user-created index by default; `--pg-gin` adds `jsonb_path_ops` without forcing a plan. `--phase both` repeats the PostgreSQL control before and after **GreptimeDB's** explicit flush. Check the saved plans for automatic flushes, leaf prefilter counts, PostgreSQL buffers and index use. The repeated span payload is compressible; width is not physical bytes read. For a second layout, add `--vary-spans` with a positive span count. This adds a unique integer to every element, alternating between `attempt` and `worker`. The position of `duration` in sorted object keys changes without moving the matching element. This fixture is wider, so compare builds within each layout.
 
 Each server uses one persistent psycopg simple-query connection. The runner shuffles workloads and the order within each engine pair using the same seed. It excludes loading, index creation, plans and three warmup rounds, checks the expected scalar on every request, then reports median milliseconds and the ratio of medians (GreptimeDB / PostgreSQL). The CSV contains all timed samples. Use `--rounds 101` for tail comparisons; p95 is suppressed below 20 rounds. Compare `match / member_sql` within each engine as well as absolute latency across engines. A large `scalar` gap is not evidence of a JSONPath evaluator regression.
 
@@ -341,6 +341,59 @@ The follow-up repeated 68 workload/configuration combinations (1,428 measured qu
 For the 128-span score filter, `EXPLAIN ANALYZE VERBOSE` showed 82 rows entering the residual `json_path_match` instead of 8,192. Avoiding array reconstruction for rejected rows accounts for the roughly 63× speedup. This is **not** faster array traversal. With the same data but no materialized score, `select_path` still took 536.51 ms and prefiltered zero rows. Before flush on the eight-span, 8,192-row fixture it took 42.06 ms. On the 65,536-row fixture with PostgreSQL GIN enabled, PostgreSQL used a bitmap index scan and took 1.51 ms versus GreptimeDB's 6.99 ms.
 
 A separate check compared 108 filters on 1,024 documents across old remainder-only files, newly typed files and a memtable, then repeated them after flushing. Both phases returned the same 37,219 rows across queries. Row IDs matched PostgreSQL 18.7 and the projected arrays matched the previous GreptimeDB release build.
+
+### Direct array existence checks on the Variant remainder
+
+For `j @? '$.spans[*] ? (@.duration == 0)'` the scan can look for a matching object directly in the Parquet Variant list. It converts only the first matching object, or supplies an empty array after a complete miss. The original existence function still evaluates the projected document. This is a scan projection, not a row filter: `NOT`, Boolean results in the select list, and SQL NULL still work. `EXPLAIN` shows `ArrayProbe` with the member, field and literal. The field and value are part of the scan cache key.
+
+Only a lax existence call with this exact sequence of steps and an integer literal qualifies. Different consumers of the column force a complete member projection or a whole-document read. Missing fields, arrays requiring implicit unwrapping, non-integer values and non-array members encountered during the probe fall back to the original conversion. Large lists and large estimated decoded payloads also fall back to preserve the evaluator's work limit. Explicit Arrow list columns, strict paths, dynamic paths, `@@`, retrieving matches and expanding arrays into rows do not use this shortcut.
+
+#### Initial release measurements for array probes
+
+Using the same setup as the PostgreSQL 18.7 comparison, run `scripts/bench-json-path-postgres.py --rows 8192 --spans 128 --cases early late miss match select_path` and repeat with `--spans 8 --phase both`. The baseline is the release binary built from the engine changes in `c48328bf1a` before commit. The builds ran separately, each paired with unindexed PostgreSQL. Every case ran three warmups and 21 timed rounds. All 315 pairs per build returned the expected counts. Times below are medians in milliseconds; the PostgreSQL column is from the new run.
+
+| Spans | Phase | Match position | Baseline | Array probe | PostgreSQL |
+| ---: | --- | --- | ---: | ---: | ---: |
+| 8 | Before flush | First | 41.97 | 12.28 | 3.86 |
+| 8 | Before flush | Last | 46.96 | 23.49 | 7.80 |
+| 8 | Before flush | None | 46.67 | 19.12 | 7.59 |
+| 8 | After flush | First | 42.00 | 13.65 | 3.28 |
+| 8 | After flush | Last | 52.48 | 24.64 | 7.45 |
+| 8 | After flush | None | 52.36 | 18.89 | 6.91 |
+| 128 | After flush | First | 561.08 | 14.55 | 10.91 |
+| 128 | After flush | Last | 726.80 | 212.51 | 63.30 |
+| 128 | After flush | None | 721.50 | 206.14 | 63.45 |
+
+The early hit avoids decoding the remaining 127 objects. In this initial version, a late hit or miss visited every element and was more than three times slower than PostgreSQL. The wide `@@` controls changed from 4.78 to 4.73 ms for service equality and 9.56 to 9.10 ms for selective extraction. Before flush on the eight-span fixture, the service control rose from 6.32 to 6.84 ms. These controls do not use the probe.
+
+Separately, 54 queries over 1,024 mixed documents returned 50,233 rows per phase. Values and row IDs matched both the baseline and PostgreSQL 18.7 with a mixture of SSTs and in-memory data, and again after flush.
+
+#### Reducing work on late hits and misses
+
+The initial probe called `VariantList::iter_try()`, which recursively validates every visited element, including its unrelated fields. The revised probe uses the same shallow `iter()` traversal as `VariantToJson` on the stored JSON2 remainder. It finds the requested field's position in the first object and checks the name at that position on every subsequent object. If the position is out of bounds or the name changes, it looks up the field by name. A missing field or unsupported value still sends the original array to the evaluator. The position is local to a single list, never shared across rows or batches.
+
+The two release runs below compare the **initial probe**, not the original full conversion, with the revised traversal. Repeat the five cases above with `--seed 11` (initial build first) and `--seed 29` (revised build first), adding a third fixture with `--spans 128 --vary-spans`. The same three warmups and 21 timed rounds gave 1,680 checked GreptimeDB/PostgreSQL pairs across both builds. We excluded batches with observed concurrent compilation and reran affected comparisons. Each cell shows the two medians in milliseconds, seed 11 / seed 29. PostgreSQL 18.7 is unindexed and paired with the revised build.
+
+| Spans and layout | Phase | Match | Initial probe | Revised probe | PostgreSQL |
+| --- | --- | --- | ---: | ---: | ---: |
+| 8 fixed | Before flush | First | 13.07 / 14.60 | 12.11 / 11.42 | 2.94 / 3.27 |
+| 8 fixed | Before flush | Last | 24.75 / 24.63 | 15.38 / 14.71 | 7.18 / 7.53 |
+| 8 fixed | Before flush | None | 20.19 / 21.37 | 10.36 / 10.25 | 7.06 / 7.53 |
+| 8 fixed | After flush | First | 14.78 / 15.01 | 12.63 / 13.12 | 2.89 / 2.94 |
+| 8 fixed | After flush | Last | 27.79 / 27.20 | 15.81 / 17.44 | 7.02 / 7.26 |
+| 8 fixed | After flush | None | 20.28 / 19.93 | 10.14 / 9.80 | 6.99 / 7.31 |
+| 128 fixed | After flush | First | 15.53 / 15.21 | 12.74 / 13.72 | 10.47 / 10.88 |
+| 128 fixed | After flush | Last | 233.55 / 223.67 | 67.30 / 72.14 | 62.43 / 64.48 |
+| 128 fixed | After flush | None | 226.19 / 215.81 | 61.06 / 66.55 | 62.47 / 63.98 |
+| 128 varied | After flush | First | 25.82 / 25.46 | 22.87 / 23.77 | 15.50 / 15.07 |
+| 128 varied | After flush | Last | 271.62 / 271.27 | 94.04 / 97.34 | 67.76 / 70.44 |
+| 128 varied | After flush | None | 262.55 / 263.63 | 85.53 / 88.84 | 67.75 / 70.44 |
+
+On 128 fixed elements the last hit improved 3.1–3.5× and a miss 3.2–3.7×. Misses were within 4% of PostgreSQL in both runs, not consistently faster. The PostgreSQL last-hit control itself moved from 67.50 to 62.43 ms between builds at seed 11, so the reversed run is an important check. On varied arrays the revised last hit and miss were still about 38–39% and 26% slower than PostgreSQL. Small arrays remained slower too. The fixed 128-element `@@` controls stayed close between builds: revised service equality took 4.56 / 4.31 ms, selective extraction 8.82 / 8.89 ms. Plans still filtered 6,144 and 8,110 rows respectively before reconstruction.
+
+Another 315 checked pairs at seed 29 covered all compact cases at 8,192 rows and `member_sql match exists` at 262,144 rows, without spans. The larger run took 4.37 / 14.04 / 46.30 ms in GreptimeDB versus 12.06 / 15.13 / 16.04 ms in PostgreSQL, respectively. These are controls, not array speedups.
+
+For correctness, we repeated the 54-query comparison on the original 1,024 mixed documents and on 1,024 more with varying key positions, decoy values and missing fields. Across mixed and flushed storage, all 200,648 rows matched both earlier GreptimeDB builds and PostgreSQL 18.7.
 
 ## Ninth milestone: suppress evaluation errors
 
@@ -474,7 +527,7 @@ RUST_MIN_STACK=8388608 cargo nextest run -p common-function -p query -p datatype
 | 1–4 | `query`, `filter`, `check`, `expressions` | Presence, lexical scope, ordered traversal, three-valued predicates, regex flags and evaluation limits |
 | 5–6 | `methods`, `expressions` | Arithmetic, precision, conversions and invalid operands |
 | 7–8 | `rows`, `projection`, `member_scan`, `member_evolution`, `prefilter` | Row counts, duplicate order, padding, multi-member predicates, mixed SQL projections and leaf filters, schema changes and full-document fallback |
-| 9–10 | `silent`, `operators`, `operator_scan`, `operator_compat`, `match_pushdown` | Completed matches, error boundaries, operator dispatch, precedence, protocols and per-file comparison filters |
+| 9–10 | `silent`, `operators`, `operator_scan`, `operator_compat`, `match_pushdown`, `array_probe` | Completed matches, error boundaries, operator dispatch, precedence, protocols, per-file comparison filters and array existence probes |
 | 11 | `keyvalue`, `keyvalue_scan`, `keyvalue_identity` | Member order, source identity, generated pairs and filters over typed and unexpanded members |
 | 11 | `temporal`, `temporal_templates`, `temporal_tz`, `temporal_scan`, `temporal_session` | Typed comparisons, templates, rounding, session changes, daylight saving transitions and view execution |
 | Across milestones | `consumers` | The same dynamic paths, bindings and `silent` flags through all ten functions before and after flush; distinguish SQL `NULL`, JSON null, empty sequences and errors |
