@@ -31,13 +31,45 @@ use datafusion::physical_optimizer::enforce_sorting::{
     PlanWithCorrespondingCoalescePartitions, PlanWithCorrespondingSort, ensure_sorting,
     parallelize_sorts, replace_with_partial_sort,
 };
+use datafusion::physical_optimizer::output_requirements::OutputRequirementExec;
 use datafusion::physical_plan::limit::GlobalLimitExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
-use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
+use datafusion::physical_plan::{
+    ExecutionPlan, ExecutionPlanProperties, replace_children_if_necessary,
+};
 use datafusion_common::Result;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
+use datafusion_physical_expr::{Distribution, OrderingRequirements};
+
+use crate::dist_plan::MergeSortExec;
+
+/// DataFusion's OutputRequirements recognizes a bare SortPreservingMergeExec but
+/// not our opaque merge. Mirror its search through order-preserving unary nodes
+/// so distribution enforcement doesn't discard ordering above a filtered TopK.
+fn require_merge_order(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    if let Some(merge) = plan.downcast_ref::<MergeSortExec>() {
+        return Ok(Some(Arc::new(OutputRequirementExec::new(
+            Arc::clone(plan),
+            merge.required_input_ordering().remove(0),
+            Distribution::SinglePartition,
+            merge.fetch(),
+        ))));
+    }
+    let children = plan.children();
+    if let [child] = children.as_slice()
+        && plan.maintains_input_order()[0]
+        && !matches!(
+            plan.required_input_ordering()[0],
+            Some(OrderingRequirements::Hard(_))
+        )
+        && let Some(input) = require_merge_order(child)?
+    {
+        return replace_children_if_necessary(Arc::clone(plan), vec![input]).map(Some);
+    }
+    Ok(None)
+}
 
 /// Runs the standalone sorting-enforcement pipeline removed in DataFusion 55.
 #[derive(Debug)]
@@ -49,6 +81,21 @@ impl PhysicalOptimizerRule for EnforceSorting {
         plan: Arc<dyn ExecutionPlan>,
         config: &ConfigOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        // Only replace the empty fallback marker installed by OutputRequirements.
+        let plan = if let Some(root) = plan.downcast_ref::<OutputRequirementExec>()
+            && root.required_input_ordering()[0].is_none()
+            && root.fetch().is_none()
+            && matches!(
+                root.input_distribution_requirements().child_distribution(0),
+                Some(Distribution::UnspecifiedDistribution)
+            )
+            && let Some(ordered) = require_merge_order(&root.input())?
+        {
+            ordered
+        } else {
+            plan
+        };
+
         // Phase 1: ensure sorting requirements and remove redundant sorts.
         let sorting = PlanWithCorrespondingSort::new_default(plan);
         let sorting = sorting.transform_up(ensure_sorting)?.data;
