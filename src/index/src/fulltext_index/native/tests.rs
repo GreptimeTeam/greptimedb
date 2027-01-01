@@ -892,6 +892,22 @@ async fn token_phrase_over_walk_budget_returns_rows_with_every_token() {
     );
 }
 
+#[tokio::test]
+async fn sloppy_token_phrase_over_search_budget_returns_rows_with_every_token() {
+    let mut writer = NativeIndexWriter::with_tokenizer(Arc::new(Whitespace), MAX_TERM_BUDGET);
+    // The first row leaves 4 searches; the second earns 8 and needs 13.
+    for text in ["a a a a", "a x a x a x a x", "a a a a"] {
+        writer.push(text).unwrap();
+        writer.encode_segment().unwrap();
+    }
+    let blob = writer.finish().unwrap();
+    let reader = NativeIndexReader::open(&blob, 3).await.unwrap();
+    assert_eq!(
+        reader.token_phrase(&["a", "a", "a", "a"], 3).await.unwrap(),
+        Some(PhraseRows::Superset(RoaringBitmap::from_iter([0, 1, 2])))
+    );
+}
+
 #[test]
 fn tokenizer_rejects_tokens_too_long_to_index() {
     let mut writer = NativeIndexWriter::with_tokenizer(Arc::new(Whitespace), MAX_TERM_BUDGET);

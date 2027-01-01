@@ -25,6 +25,9 @@ pub fn phrase_slop(slop: &ScalarValue) -> Result<Option<u32>, String> {
     if slop.is_null() {
         return Ok(None);
     }
+    if !slop.data_type().is_integer() {
+        return Err(format!("slop must be an integer, got {slop}"));
+    }
     let slop = match slop {
         ScalarValue::UInt64(Some(slop)) => *slop,
         _ => match slop.cast_to(&DataType::Int64) {
@@ -59,5 +62,6 @@ mod tests {
             assert_eq!(phrase_slop(&slop), expected, "{slop:?}");
         }
         assert!(phrase_slop(&ScalarValue::Int32(Some(-1))).is_err());
+        assert!(phrase_slop(&ScalarValue::Float64(Some(1.5))).is_err());
     }
 }

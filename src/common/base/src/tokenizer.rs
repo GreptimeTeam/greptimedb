@@ -120,13 +120,9 @@ pub fn sloppy_phrase_matches(
     let mut needed = vec![0; occurrences.len()];
     for &slot in slots {
         needed[slot] += 1;
-    }
-    if needed
-        .iter()
-        .zip(occurrences)
-        .any(|(&needed, ordinals)| ordinals.len() < needed)
-    {
-        return Some(false);
+        if needed[slot] > occurrences[slot].len() {
+            return Some(false);
+        }
     }
     let slop = slop as i64;
     // `left` is the smallest `p_i - i` of the window tried. Every term `i`

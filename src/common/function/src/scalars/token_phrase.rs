@@ -342,7 +342,6 @@ mod tests {
                 "{text:?} {phrase:?} {slop}"
             );
         }
-        // Long runs of a repeated term.
         let run = "a ".repeat(4096);
         assert!(PhraseMatcher::new(&LowercaseAlnum, &run, 1).matches(&run));
         assert!(!PhraseMatcher::new(&LowercaseAlnum, "a b", 1).matches(&run));
