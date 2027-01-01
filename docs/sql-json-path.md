@@ -317,6 +317,31 @@ Separate index control: run `--rows 65536 --spans 8 --cases match exists select_
 | First span name, SQL score filter | 7.28 | 9.11 | 9.16 |
 | First span name, `@@` score filter | 302.71 | 10.33 | 1.32 |
 
+### Direct `@@` filtering on materialized JSON2 leaves
+
+For a top-level filter such as `WHERE j @@ '$.score == 99'`, `JsonPathFilter` uses the SQL/JSON parser to extract a chain of named members, a comparison and a scalar literal. The operator must have its normal empty variables object and `silent = true`. A literal dot in a quoted member stays part of the key. Equality supports strings, Booleans and exact `Int64` literals; integer comparisons also support `<`, `<=`, `>` and `>=`. Unary expressions, including a leading minus, stay in the evaluator.
+
+Mito checks the path **per SST**. Only a matching scalar in the flat V2 layout and a binary read target retaining the complete member qualify. The existing materialized leaf binding then supplies row-group statistics and, when enabled and worthwhile, an Arrow prefilter. The original SQL/JSON predicate still runs above the scan. A historical file containing `{"score":[99]}` must use the evaluator: lax comparison can match the array even if the current schema declares `score BIGINT`.
+
+The proof preserves which rows pass a filter, not every scalar truth value. Neither a missing key nor JSON null satisfies these comparisons against a non-null literal. In contrast, JSON null **does** satisfy `!= 99`. Never substitute this test inside `NOT`, `IS FALSE` or an arbitrary Boolean expression. `@?` checks for an item, including a false result, so it is not a match filter. Remainder-only paths, dynamic paths, variables, methods, compound JSONPath predicates and memtables do not use this optimization.
+
+#### Release results with the direct filter
+
+The follow-up repeated 68 workload/configuration combinations (1,428 measured query pairs) with the same hardware, CPU allocation, runner and PostgreSQL 18.7 settings. All counts matched. **Before** is the `f55a4c9dd4` run above, not interleaved with the new build. **After**, native GreptimeDB SQL and unindexed PostgreSQL `@@` are from the follow-up run. Times are median milliseconds after flush with typed leaves. Native SQL uses `j.service` or `j.score` on the same JSON2 column, not a separate scalar column.
+
+| `@@` query | Rows × spans | Before | After | Native SQL | PostgreSQL `@@` | Rows prefiltered |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Service equality | 8,192 × 0 | 6.66 | 4.02 | 3.15 | 1.50 | 6,144 |
+| Service equality | 8,192 × 128 | 7.37 | 4.49 | 3.69 | 10.41 | 6,144 |
+| Service equality | 262,144 × 0 | 44.28 | 14.22 | 4.56 | 15.30 | 196,608 |
+| First span name, score filter | 8,192 × 8 | 42.80 | 3.44 | 3.66 | 1.93 | 8,110 |
+| First span name, score filter | 8,192 × 128 | 541.37 | 8.60 | 9.01 | 11.11 | 8,110 |
+| First span name, score filter | 65,536 × 8 | 302.71 | 6.89 | 6.95 | 11.16 | 64,880 |
+
+For the 128-span score filter, `EXPLAIN ANALYZE VERBOSE` showed 82 rows entering the residual `json_path_match` instead of 8,192. Avoiding array reconstruction for rejected rows accounts for the roughly 63× speedup. This is **not** faster array traversal. With the same data but no materialized score, `select_path` still took 536.51 ms and prefiltered zero rows. Before flush on the eight-span, 8,192-row fixture it took 42.06 ms. On the 65,536-row fixture with PostgreSQL GIN enabled, PostgreSQL used a bitmap index scan and took 1.51 ms versus GreptimeDB's 6.99 ms.
+
+A separate check compared 108 filters on 1,024 documents across old remainder-only files, newly typed files and a memtable, then repeated them after flushing. Both phases returned the same 37,219 rows across queries. Row IDs matched PostgreSQL 18.7 and the projected arrays matched the previous GreptimeDB release build.
+
 ## Ninth milestone: suppress evaluation errors
 
 All five functions accept `(doc, path, vars, silent)`. Use `parse_json('{}')` when there are no variables. The fourth argument is a Boolean literal or column. Omitting it or passing `false` preserves normal error reporting. An SQL `NULL` flag produces SQL `NULL` for scalar calls and zero rows for `json_path_query`.
@@ -449,7 +474,7 @@ RUST_MIN_STACK=8388608 cargo nextest run -p common-function -p query -p datatype
 | 1–4 | `query`, `filter`, `check`, `expressions` | Presence, lexical scope, ordered traversal, three-valued predicates, regex flags and evaluation limits |
 | 5–6 | `methods`, `expressions` | Arithmetic, precision, conversions and invalid operands |
 | 7–8 | `rows`, `projection`, `member_scan`, `member_evolution`, `prefilter` | Row counts, duplicate order, padding, multi-member predicates, mixed SQL projections and leaf filters, schema changes and full-document fallback |
-| 9–10 | `silent`, `operators`, `operator_scan`, `operator_compat` | Completed matches, error boundaries, operator dispatch, precedence and protocols |
+| 9–10 | `silent`, `operators`, `operator_scan`, `operator_compat`, `match_pushdown` | Completed matches, error boundaries, operator dispatch, precedence, protocols and per-file comparison filters |
 | 11 | `keyvalue`, `keyvalue_scan`, `keyvalue_identity` | Member order, source identity, generated pairs and filters over typed and unexpanded members |
 | 11 | `temporal`, `temporal_templates`, `temporal_tz`, `temporal_scan`, `temporal_session` | Typed comparisons, templates, rounding, session changes, daylight saving transitions and view execution |
 | Across milestones | `consumers` | The same dynamic paths, bindings and `silent` flags through all ten functions before and after flush; distinguish SQL `NULL`, JSON null, empty sequences and errors |
