@@ -329,6 +329,12 @@ impl MitoRegion {
         })
     }
 
+    /// Returns the committed partition version observed together with the Leader role.
+    pub fn leader_partition_expr_version(&self) -> Result<u64> {
+        let current = self.leader_read_version()?;
+        Ok(current.version.metadata.partition_expr_version)
+    }
+
     /// Catchup installs its edit before promoting the follower. A separate role
     /// check could pair the pre-catchup version with the new leader role.
     fn leader_read_version(&self) -> Result<VersionControlData> {
