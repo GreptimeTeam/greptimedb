@@ -612,6 +612,17 @@ pub(crate) struct PrefilterContext {
 }
 
 impl PrefilterContext {
+    /// Returns the literal that an `=` filter of this pass pins `column` to.
+    /// Rows the pass selects hold exactly that value in the column.
+    pub(crate) fn eq_literal(&self, column: &str) -> Option<ArrayRef> {
+        self.filters.iter().find_map(|filter| {
+            let filter = filter.filter().as_filter()?;
+            (filter.column_name() == column)
+                .then(|| filter.eq_literal())
+                .flatten()
+        })
+    }
+
     /// Returns true when the dynamic filter at `physical_filters[idx]` contributes no mask
     /// for this row group: no snapshot was captured, or the snapshot references no column.
     ///

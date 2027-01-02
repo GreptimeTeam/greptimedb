@@ -100,7 +100,7 @@ use crate::sst::parquet::json_leaf::{
 };
 use crate::sst::parquet::metadata::{FooterReads, MetadataLoader};
 use crate::sst::parquet::prefilter::{
-    PrefilterContextBuilder, build_reader_filter_plan, execute_prefilter,
+    PrefilterContext, PrefilterContextBuilder, build_reader_filter_plan, execute_prefilter,
     has_cached_prefilter_result, identity_row_selection, prefilter_read_projection,
 };
 #[cfg(feature = "enterprise")]
@@ -1773,6 +1773,31 @@ impl ParquetReaderBuilder {
 }
 
 /// Keeps `reservation` until `stream` is dropped.
+/// Whether values of `data_type` that compare equal are identical, so a value
+/// an `=` filter selected is the filter literal itself. Floats fail this
+/// (`-0.0 = 0.0`), so do decimals and other types with several encodings.
+fn equality_is_identity(data_type: &ArrowDataType) -> bool {
+    match data_type {
+        ArrowDataType::Dictionary(_, value) => equality_is_identity(value),
+        data_type => {
+            data_type.is_integer()
+                || matches!(
+                    data_type,
+                    ArrowDataType::Utf8
+                        | ArrowDataType::LargeUtf8
+                        | ArrowDataType::Utf8View
+                        | ArrowDataType::Binary
+                        | ArrowDataType::LargeBinary
+                        | ArrowDataType::BinaryView
+                        | ArrowDataType::Boolean
+                        | ArrowDataType::Timestamp(_, _)
+                        | ArrowDataType::Date32
+                        | ArrowDataType::Date64
+                )
+        }
+    }
+}
+
 fn hold(
     stream: ProjectedRecordBatchStream,
     reservation: Option<QueryMemoryReservation>,
@@ -2334,6 +2359,11 @@ impl RowGroupReaderBuilder {
             data.prefilter_filtered_rows += prefilter_result.filtered_rows;
         }
 
+        if let Some(stream) =
+            self.pinned_column_stream(&prefilter_ctx, &prefilter_result.refined_selection)?
+        {
+            return Ok(hold(stream, selectors));
+        }
         let refined_selection = Some(prefilter_result.refined_selection);
 
         let stream = self
@@ -2347,6 +2377,69 @@ impl RowGroupReaderBuilder {
             )
             .await?;
         Ok(hold(self.make_projected_stream(stream)?, selectors))
+    }
+
+    /// Returns the batches of the selected rows without reading them when an
+    /// `=` filter of the prefilter pass pins every projected column, so each
+    /// selected row holds the filter literals.
+    fn pinned_column_stream(
+        &self,
+        prefilter_ctx: &PrefilterContext,
+        selection: &RowSelection,
+    ) -> Result<Option<ProjectedRecordBatchStream>> {
+        if self.has_nested_projection || !self.json2_rewrite_targets.is_empty() {
+            return Ok(None);
+        }
+        let file_schema = self.arrow_metadata.schema();
+        // Roots map to leaves one to one only without nested columns.
+        if self
+            .parquet_meta
+            .file_metadata()
+            .schema_descr()
+            .num_columns()
+            != file_schema.fields().len()
+        {
+            return Ok(None);
+        }
+        let mut fields = Vec::new();
+        let mut literals = Vec::new();
+        for (index, field) in file_schema.fields().iter().enumerate() {
+            if !self.projection.mask.leaf_included(index) {
+                continue;
+            }
+            let Some(literal) = prefilter_ctx
+                .eq_literal(field.name())
+                .filter(|_| equality_is_identity(field.data_type()))
+            else {
+                return Ok(None);
+            };
+            let Ok(literal) = cast(&literal, field.data_type()) else {
+                return Ok(None);
+            };
+            fields.push(field.clone());
+            literals.push(literal);
+        }
+        if fields.is_empty() {
+            return Ok(None);
+        }
+        let schema = Arc::new(ArrowSchema::new(fields));
+        let batch_size = self.batch_size.max(1);
+        let mut left = selection.row_count();
+        let mut batches = Vec::with_capacity(left.div_ceil(batch_size));
+        while left > 0 {
+            let rows = left.min(batch_size);
+            let indices = datatypes::arrow::array::UInt32Array::from(vec![0; rows]);
+            let columns = literals
+                .iter()
+                .map(|literal| datatypes::arrow::compute::take(literal, &indices, None))
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .context(ComputeArrowSnafu)?;
+            batches.push(Ok(
+                RecordBatch::try_new(schema.clone(), columns).context(ComputeArrowSnafu)?
+            ));
+            left -= rows;
+        }
+        Ok(Some(futures::stream::iter(batches).boxed()))
     }
 
     fn make_projected_stream(
