@@ -729,28 +729,31 @@ async fn test_preflight_matches_large_region_subset_by_id() {
     let Some(Body::Inserts(mut inserts)) = env.request(&entries).body else {
         unreachable!()
     };
-    let snapshot = eligible_snapshot(&env.partition_manager, &inserts.requests, &env.table_infos)
-        .await
-        .unwrap()
-        .unwrap();
-    let regions = &snapshot.tables[&TABLE_1].regions;
-    assert_eq!(regions.len(), entries.len());
-    for &(_, n, _) in &entries {
-        let id = RegionId::new(TABLE_1, n);
-        assert_eq!(regions[&id].leader_peer, peer(n % 7 + 1));
-        assert_eq!(
-            regions[&id].partition_expr_version,
-            env.partition_versions[&id]
-        );
+    for count in [2, 64, 1024] {
+        let requests = &mut inserts.requests[..count];
+        let snapshot = eligible_snapshot(&env.partition_manager, requests, &env.table_infos)
+            .await
+            .unwrap()
+            .unwrap();
+        let regions = &snapshot.tables[&TABLE_1].regions;
+        assert_eq!(regions.len(), count);
+        for &(_, n, _) in &entries[..count] {
+            let id = RegionId::new(TABLE_1, n);
+            assert_eq!(regions[&id].leader_peer, peer(n % 7 + 1));
+            assert_eq!(
+                regions[&id].partition_expr_version,
+                env.partition_versions[&id]
+            );
+        }
+        let missing = RegionId::new(TABLE_1, 1025);
+        let original = std::mem::replace(&mut requests[0].region_id, missing.as_u64());
+        assert!(matches!(
+            eligible_snapshot(&env.partition_manager, requests, &env.table_infos).await,
+            Err(error::Error::Unexpected { violated, .. })
+                if violated == format!("missing writable partition for region {missing}")
+        ));
+        requests[0].region_id = original;
     }
-    let missing = RegionId::new(TABLE_1, 1025);
-    let original = std::mem::replace(&mut inserts.requests[0].region_id, missing.as_u64());
-    assert!(matches!(
-        eligible_snapshot(&env.partition_manager, &inserts.requests, &env.table_infos).await,
-        Err(error::Error::Unexpected { violated, .. })
-            if violated == format!("missing writable partition for region {missing}")
-    ));
-    inserts.requests[0].region_id = original;
     // Both versions are valid for the table, but only for their own Regions.
     let (first, rest) = inserts.requests.split_first_mut().unwrap();
     assert_ne!(first.partition_expr_version, rest[0].partition_expr_version);
@@ -1049,7 +1052,8 @@ async fn test_close_during_preparation_releases_progress_before_dispatch() {
     let (result, _) = tokio::join!(prepare, barrier.wait());
     assert!(matches!(
         result,
-        Err(error::Error::WriteQueueUnavailable { .. })
+        Err(error::Error::External { source, .. })
+            if source.output_msg() == error::write_queue_unavailable().output_msg()
     ));
     assert_eq!(handler.call_count(), 0);
     assert_eq!(Arc::strong_count(&progress), 1);
@@ -1618,10 +1622,7 @@ async fn test_owner_remains_immutable_and_closed_queue_refuses_before_rpc() {
         Ok(_) => panic!("closed queue must reject queue ownership"),
         Err(error) => error,
     };
-    assert!(matches!(
-        error,
-        crate::error::Error::WriteQueueUnavailable { .. }
-    ));
+    assert!(matches!(error, error::Error::External { .. }));
     assert_eq!(error.status_code(), StatusCode::StorageUnavailable);
     assert_eq!(
         error.submission_disposition(),
@@ -1629,7 +1630,7 @@ async fn test_owner_remains_immutable_and_closed_queue_refuses_before_rpc() {
     );
     assert_eq!(error.retry_hint(), RetryHint::Retryable);
     assert_eq!(
-        error.to_string(),
+        tonic::Status::from(error).message(),
         "Write queue closed before any Region write RPC was issued for this insert batch. This batch may be resubmitted."
     );
     assert_eq!(

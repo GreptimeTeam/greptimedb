@@ -7798,7 +7798,9 @@ mod tests {
         runtime.close();
         assert!(matches!(
             inserter.do_request(success, &tables, &success_ctx).await,
-            Err(crate::error::Error::WriteQueueUnavailable { .. })
+            Err(crate::error::Error::External { source, .. })
+                if source.output_msg()
+                    == "Write queue closed before any Region write RPC was issued for this insert batch. This batch may be resubmitted."
         ));
         assert!(sent.try_recv().is_err());
         let error = inserter
@@ -7807,7 +7809,9 @@ mod tests {
             .unwrap_err();
         assert!(matches!(
             error,
-            crate::error::Error::WriteQueueUnavailable { .. }
+            crate::error::Error::External { source, .. }
+                if source.output_msg()
+                    == "Write queue closed before any Region write RPC was issued for this insert batch. This batch may be resubmitted."
         ));
         assert!(sent.try_recv().is_err());
 
@@ -7885,7 +7889,9 @@ mod tests {
             inserter
                 .do_request(routed.clone(), &with_instant, &ctx)
                 .await,
-            Err(crate::error::Error::WriteQueueUnavailable { .. })
+            Err(crate::error::Error::External { source, .. })
+                if source.output_msg()
+                    == "Write queue closed before any Region write RPC was issued for this insert batch. This batch may be resubmitted."
         ));
         assert!(sent.try_recv().is_err());
         routed.instant_requests = instant;

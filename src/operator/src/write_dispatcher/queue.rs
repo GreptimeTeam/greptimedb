@@ -46,7 +46,7 @@ use store_api::mito_engine_options::APPEND_MODE_KEY;
 use store_api::storage::{RegionId, TableId};
 use table::metadata::{TableInfoRef, TableType};
 
-use crate::error::{self, RequestRegionSnafu, UnexpectedSnafu, WriteQueueUnavailableSnafu};
+use crate::error::{self, RequestRegionSnafu, UnexpectedSnafu};
 use crate::write_dispatcher::capture::PreparedFirstRound;
 use crate::write_dispatcher::{EntryNotifications, WriteDispatcher};
 use crate::write_queue::{
@@ -178,7 +178,7 @@ impl WriteDispatcher {
         // The last open observation selects the owner. Later closure cannot
         // send a prepared call back through inline retries.
         if !runtime.open.load(Ordering::Acquire) {
-            return WriteQueueUnavailableSnafu.fail();
+            return Err(error::write_queue_unavailable());
         }
         Ok(PreparedWriteCall::Queue(prepared))
     }
@@ -327,9 +327,17 @@ async fn eligible_snapshot(
                 "route changed for table {table_id}"
             )));
         }
-        for (&id, region) in &mut regions {
-            region.partition = partition_info.partitions.iter().find(|p| p.id == id);
-            region.route = route.region_routes.iter().find(|r| r.region.id == id);
+        // Reuse the requested IDs as the index and keep the first match,
+        // including a route with no leader.
+        for partition in &partition_info.partitions {
+            if let Some(region) = regions.get_mut(&partition.id) {
+                region.partition.get_or_insert(partition);
+            }
+        }
+        for entry in &route.region_routes {
+            if let Some(region) = regions.get_mut(&entry.region.id) {
+                region.route.get_or_insert(entry);
+            }
         }
         let mut expectations = HashMap::with_capacity(regions.len());
         for (region_id, region) in validation_order(regions) {
