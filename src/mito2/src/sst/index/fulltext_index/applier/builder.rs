@@ -58,6 +58,9 @@ pub struct FulltextRequest {
 /// A call of a token function (`common_base::tokenizer`) with its literal.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TokenQuery {
+    /// Keeps cached results of one tokenizer from answering calls of another
+    /// after the column's tokenizer changes.
+    pub tokenizer: String,
     pub kind: TokenMatch,
     pub literal: String,
     /// The slop of a phrase; 0 for a prefix.
@@ -471,6 +474,7 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
             (
                 target,
                 TokenQuery {
+                    tokenizer: function.tokenizer,
                     kind: function.kind,
                     literal: literal.clone(),
                     slop,

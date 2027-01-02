@@ -247,8 +247,6 @@ mod tests {
                 .collect_starts_with(&[tag_column(), string_lit(prefix)])
                 .unwrap();
         }
-        // Left out: negated, case-insensitive, with a backslash, without a
-        // literal prefix, and on a column without the index.
         for like in [
             like(tag_column(), "a%", true, false),
             like(tag_column(), "a%", false, true),
