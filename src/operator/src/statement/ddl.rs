@@ -405,6 +405,12 @@ pub(crate) fn validate_create_table_names<'a>(
     Ok(())
 }
 
+enum PreparedSchema {
+    Unloaded,
+    Missing,
+    Inherited,
+}
+
 impl StatementExecutor {
     pub fn catalog_manager(&self) -> CatalogManagerRef {
         self.catalog_manager.clone()
@@ -412,56 +418,53 @@ impl StatementExecutor {
 
     #[tracing::instrument(skip_all)]
     pub async fn create_table(&self, stmt: CreateTable, ctx: QueryContextRef) -> Result<TableRef> {
-        let mut create_expr = self.prepare_create_table(&stmt, &ctx).await?;
-        self.create_table_inner(
+        let (mut create_expr, prepared_schema) = self.prepare_create_table(&stmt, &ctx).await?;
+        self.create_table_with_options(
             &mut create_expr,
             stmt.partitions,
             ctx,
             TriggerReason::Manual,
+            None,
+            prepared_schema,
         )
         .await
+    }
+
+    pub(crate) async fn get_schema_options(
+        &self,
+        catalog: &str,
+        schema: &str,
+    ) -> Result<Option<common_meta::key::schema_name::SchemaNameValue>> {
+        Ok(self
+            .table_metadata_manager
+            .schema_manager()
+            .get(SchemaNameKey::new(catalog, schema))
+            .await
+            .context(TableMetadataManagerSnafu)?
+            .map(|v| v.into_inner()))
     }
 
     async fn prepare_create_table(
         &self,
         stmt: &CreateTable,
         ctx: &QueryContextRef,
-    ) -> Result<CreateTableExpr> {
+    ) -> Result<(CreateTableExpr, PreparedSchema)> {
         let (catalog, schema, _table) = table_idents_to_full_name(&stmt.name, ctx)
             .map_err(BoxedError::new)
             .context(error::ExternalSnafu)?;
 
-        let schema_options = self
-            .table_metadata_manager
-            .schema_manager()
-            .get(SchemaNameKey {
-                catalog: &catalog,
-                schema: &schema,
-            })
-            .await
-            .context(TableMetadataManagerSnafu)?
-            .map(|v| v.into_inner());
+        let schema_options = self.get_schema_options(&catalog, &schema).await?;
 
         let mut create_expr = expr_helper::create_to_expr(stmt, ctx)?;
-        // TTL and compaction options are handled separately; ingestion quota is database-only.
-        // Mixed-case storage keys in persisted schema extra_options came from pre-upgrade
-        // gRPC database creation where they were unrecognized and inert.
-        if let Some(schema_options) = schema_options {
-            for (key, value) in schema_options.extra_options.iter() {
-                if key == INGEST_ROWS_RATE_LIMIT_KEY
-                    || key.starts_with("compaction.")
-                    || canonical_storage_key(key).is_some()
-                {
-                    continue;
-                }
-                create_expr
-                    .table_options
-                    .entry(key.clone())
-                    .or_insert(value.clone());
+        let prepared_schema = match schema_options {
+            Some(schema_options) => {
+                Self::inherit_schema_table_options(&mut create_expr.table_options, &schema_options);
+                PreparedSchema::Inherited
             }
-        }
+            None => PreparedSchema::Missing,
+        };
 
-        Ok(create_expr)
+        Ok((create_expr, prepared_schema))
     }
 
     /// Prepares every explicit logical CREATE before submitting one batch procedure.
@@ -485,7 +488,7 @@ impl StatementExecutor {
                     err_msg: "batch requires explicit Metric logical CREATE TABLE statements"
                 }
             );
-            let expr = self.prepare_create_table(&statement, &ctx).await?;
+            let (expr, _) = self.prepare_create_table(&statement, &ctx).await?;
             let key = (
                 expr.catalog_name.clone(),
                 expr.schema_name.clone(),
@@ -552,16 +555,7 @@ impl StatementExecutor {
             .context(error::FindTablePartitionRuleSnafu { table_name: table })?;
 
         // CREATE TABLE LIKE also inherits database level options.
-        let schema_options = self
-            .table_metadata_manager
-            .schema_manager()
-            .get(SchemaNameKey {
-                catalog: &catalog,
-                schema: &schema,
-            })
-            .await
-            .context(TableMetadataManagerSnafu)?
-            .map(|v| v.into_inner());
+        let schema_options = self.get_schema_options(&catalog, &schema).await?;
 
         let quote_style = ctx.quote_style();
         let mut table_info = table_ref.table_info();
@@ -629,6 +623,44 @@ impl StatementExecutor {
         query_ctx: QueryContextRef,
         trigger_reason: TriggerReason,
     ) -> Result<TableRef> {
+        self.create_table_with_auto_options(
+            create_table,
+            partitions,
+            query_ctx,
+            trigger_reason,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn create_table_with_auto_options(
+        &self,
+        create_table: &mut CreateTableExpr,
+        partitions: Option<Partitions>,
+        query_ctx: QueryContextRef,
+        trigger_reason: TriggerReason,
+        auto_type: Option<&crate::insert::AutoCreateTableType>,
+    ) -> Result<TableRef> {
+        self.create_table_with_options(
+            create_table,
+            partitions,
+            query_ctx,
+            trigger_reason,
+            auto_type,
+            PreparedSchema::Unloaded,
+        )
+        .await
+    }
+
+    async fn create_table_with_options(
+        &self,
+        create_table: &mut CreateTableExpr,
+        partitions: Option<Partitions>,
+        query_ctx: QueryContextRef,
+        trigger_reason: TriggerReason,
+        auto_type: Option<&crate::insert::AutoCreateTableType>,
+        prepared_schema: PreparedSchema,
+    ) -> Result<TableRef> {
         ensure_table_definition_writable(&create_table.schema_name, &create_table.table_name)?;
         // Direct gRPC DDL bypasses SQL key normalization. Resolve the table kind afterwards.
         normalize_storage_options(&mut create_table.table_options)
@@ -655,12 +687,39 @@ impl StatementExecutor {
             })
         } else {
             // Create other normal table
-            self.create_non_logic_table(create_table, partitions, query_ctx, trigger_reason)
-                .await
+            self.create_non_logic_table_with_options(
+                create_table,
+                partitions,
+                query_ctx,
+                trigger_reason,
+                auto_type,
+                prepared_schema,
+            )
+            .await
         }
     }
 
-    #[tracing::instrument(skip_all)]
+    /// Copies database options onto a new table unless explicitly overridden.
+    /// TTL and compaction options are handled separately; ingestion quota is database-only.
+    /// Mixed-case storage keys in persisted schema extra_options came from pre-upgrade
+    /// gRPC database creation where they were unrecognized and inert.
+    pub(crate) fn inherit_schema_table_options(
+        table_options: &mut HashMap<String, String>,
+        schema_options: &common_meta::key::schema_name::SchemaNameValue,
+    ) {
+        for (key, value) in schema_options.extra_options.iter() {
+            if key == INGEST_ROWS_RATE_LIMIT_KEY
+                || key.starts_with("compaction.")
+                || canonical_storage_key(key).is_some()
+            {
+                continue;
+            }
+            table_options
+                .entry(key.clone())
+                .or_insert_with(|| value.clone());
+        }
+    }
+
     pub async fn create_non_logic_table(
         &self,
         create_table: &mut CreateTableExpr,
@@ -668,24 +727,51 @@ impl StatementExecutor {
         query_ctx: QueryContextRef,
         trigger_reason: TriggerReason,
     ) -> Result<TableRef> {
+        self.create_non_logic_table_with_options(
+            create_table,
+            partitions,
+            query_ctx,
+            trigger_reason,
+            None,
+            PreparedSchema::Unloaded,
+        )
+        .await
+    }
+
+    #[tracing::instrument(skip_all)]
+    async fn create_non_logic_table_with_options(
+        &self,
+        create_table: &mut CreateTableExpr,
+        partitions: Option<Partitions>,
+        query_ctx: QueryContextRef,
+        trigger_reason: TriggerReason,
+        auto_type: Option<&crate::insert::AutoCreateTableType>,
+        prepared_schema: PreparedSchema,
+    ) -> Result<TableRef> {
         let _timer = crate::metrics::DIST_CREATE_TABLE.start_timer();
 
-        // Check if schema exists
-        let schema = self
-            .table_metadata_manager
-            .schema_manager()
-            .get(SchemaNameKey::new(
-                &create_table.catalog_name,
-                &create_table.schema_name,
-            ))
-            .await
-            .context(TableMetadataManagerSnafu)?;
-        ensure!(
-            schema.is_some(),
-            SchemaNotFoundSnafu {
-                schema_info: &create_table.schema_name,
+        // Check if schema exists; SQL CREATE TABLE reuses the snapshot read during preparation.
+        let schema = match prepared_schema {
+            PreparedSchema::Unloaded => {
+                let schema = self
+                    .get_schema_options(&create_table.catalog_name, &create_table.schema_name)
+                    .await?;
+                ensure!(
+                    schema.is_some(),
+                    SchemaNotFoundSnafu {
+                        schema_info: &create_table.schema_name,
+                    }
+                );
+                schema
             }
-        );
+            PreparedSchema::Inherited => None,
+            PreparedSchema::Missing => {
+                return SchemaNotFoundSnafu {
+                    schema_info: &create_table.schema_name,
+                }
+                .fail();
+            }
+        };
 
         // if table exists.
         if let Some(table) = self
@@ -714,6 +800,18 @@ impl StatementExecutor {
         }
 
         validate_create_table_names([create_table.table_name.as_str()])?;
+
+        if let Some(schema_options) = schema {
+            if let Some(auto_type) = auto_type {
+                crate::insert::reconcile_auto_create_schema_options(
+                    &mut create_table.table_options,
+                    auto_type,
+                    &query_ctx,
+                    &schema_options,
+                );
+            }
+            Self::inherit_schema_table_options(&mut create_table.table_options, &schema_options);
+        }
 
         let table_name = TableName::new(
             &create_table.catalog_name,
@@ -5323,5 +5421,99 @@ WITH ('repartition.column.hint' = 'host')",
             err.to_string()
                 .contains("cannot set repartition.column.hint on a table with partition metadata")
         );
+    }
+
+    #[tokio::test]
+    async fn test_create_table_reuses_schema_options_snapshot() {
+        use store_api::mito_engine_options::MERGE_MODE_KEY;
+
+        let (_, executor, _, _, kv_backend) =
+            crate::insert::tests::make_ddl_test_harness(&[], false).await;
+        let schema_name = "snapshot_opts_db";
+        let schema_key = SchemaNameKey::new(DEFAULT_CATALOG_NAME, schema_name);
+        let schema_manager = SchemaManager::new(kv_backend);
+        schema_manager
+            .create(
+                schema_key,
+                Some(common_meta::key::schema_name::SchemaNameValue {
+                    ttl: None,
+                    extra_options: std::collections::BTreeMap::from([(
+                        APPEND_MODE_KEY.to_string(),
+                        "true".to_string(),
+                    )]),
+                    create_procedure_id: None,
+                }),
+                false,
+            )
+            .await
+            .unwrap();
+
+        let ctx = Arc::new(
+            session::context::QueryContextBuilder::default()
+                .current_catalog(DEFAULT_CATALOG_NAME.to_string())
+                .current_schema(schema_name.to_string())
+                .build(),
+        );
+        let sql = "CREATE TABLE t_sql (ts TIMESTAMP TIME INDEX, v INT);";
+        let stmts =
+            ParserContext::create_with_dialect(sql, &GreptimeDbDialect {}, ParseOptions::default())
+                .unwrap();
+        let Statement::CreateTable(stmt) = &stmts[0] else {
+            unreachable!();
+        };
+
+        let (mut expr, prepared_schema) = executor.prepare_create_table(stmt, &ctx).await.unwrap();
+
+        // Simulate an ALTER DATABASE between prepare_create_table and table creation.
+        let current = schema_manager.get(schema_key).await.unwrap().unwrap();
+        schema_manager
+            .update(
+                schema_key,
+                &current,
+                &common_meta::key::schema_name::SchemaNameValue {
+                    ttl: None,
+                    extra_options: std::collections::BTreeMap::from([(
+                        MERGE_MODE_KEY.to_string(),
+                        "last_non_null".to_string(),
+                    )]),
+                    create_procedure_id: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let sql_table = executor
+            .create_table_with_options(
+                &mut expr,
+                None,
+                ctx.clone(),
+                TriggerReason::Manual,
+                None,
+                prepared_schema,
+            )
+            .await
+            .unwrap();
+        let sql_opts = &sql_table.table_info().meta.options.extra_options;
+        assert_eq!(
+            sql_opts.get(APPEND_MODE_KEY).map(String::as_str),
+            Some("true")
+        );
+        assert!(!sql_opts.contains_key(MERGE_MODE_KEY));
+
+        // Direct callers without a prepared snapshot still inherit the current database options.
+        let mut direct_expr =
+            create_expr_from_sql("CREATE TABLE t_direct (ts TIMESTAMP TIME INDEX, v INT);");
+        direct_expr.catalog_name = DEFAULT_CATALOG_NAME.to_string();
+        direct_expr.schema_name = schema_name.to_string();
+        let direct_table = executor
+            .create_table_inner(&mut direct_expr, None, ctx, TriggerReason::Manual)
+            .await
+            .unwrap();
+        let direct_opts = &direct_table.table_info().meta.options.extra_options;
+        assert_eq!(
+            direct_opts.get(MERGE_MODE_KEY).map(String::as_str),
+            Some("last_non_null")
+        );
+        assert!(!direct_opts.contains_key(APPEND_MODE_KEY));
     }
 }
