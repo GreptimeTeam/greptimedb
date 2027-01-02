@@ -144,6 +144,7 @@ impl<'a> InvertedIndexApplierBuilder<'a> {
         if self.output.is_empty() {
             return Ok(None);
         }
+        self.clear_unmatchable_extra_keys();
 
         let expected_predicate_target_types = self.expected_predicate_target_types();
 
@@ -160,6 +161,27 @@ impl<'a> InvertedIndexApplierBuilder<'a> {
             .with_puffin_metadata_cache(self.puffin_metadata_cache)
             .with_index_cache(self.inverted_index_cache),
         ))
+    }
+
+    /// Clears the extra keys of ranges on targets that also have a lower bound.
+    ///
+    /// An extra key is the key all NaNs share, which an upper bound admits because `-NaN` is below
+    /// it. But `-NaN` is also below every lower bound, and `+NaN` is above every upper bound, so no
+    /// NaN satisfies both. This holds because NaN literals never become bounds.
+    fn clear_unmatchable_extra_keys(&mut self) {
+        for predicates in self.output.values_mut() {
+            let has_lower = predicates
+                .iter()
+                .any(|p| matches!(p, Predicate::Range(r) if r.range.lower.is_some()));
+            if !has_lower {
+                continue;
+            }
+            for predicate in predicates {
+                if let Predicate::Range(range) = predicate {
+                    range.extra_key = None;
+                }
+            }
+        }
     }
 
     /// Returns `(target, data_type)` pairs for predicate targets
@@ -263,6 +285,17 @@ impl<'a> InvertedIndexApplierBuilder<'a> {
         }
     }
 
+    /// Helper function to get whether a NaN literal is negative.
+    /// Returns `None` if the literal is not NaN.
+    fn nan_is_negative(lit: &ScalarValue) -> Option<bool> {
+        match lit {
+            ScalarValue::Float32(Some(v)) if v.is_nan() => Some(v.is_sign_negative()),
+            ScalarValue::Float64(Some(v)) if v.is_nan() => Some(v.is_sign_negative()),
+            ScalarValue::Dictionary(_, v) => Self::nan_is_negative(v),
+            _ => None,
+        }
+    }
+
     /// Helper function to get the column name of a column expression.
     fn column_name(expr: &Expr) -> Option<&str> {
         match expr {
@@ -279,6 +312,17 @@ impl<'a> InvertedIndexApplierBuilder<'a> {
         IndexValueCodec::encode_nonnull_value(value.as_value_ref(), &field, &mut bytes)
             .context(EncodeSnafu)?;
         Ok(bytes)
+    }
+
+    /// Helper function to encode the index key that all NaNs share, regardless of sign and
+    /// payload. Returns `None` if the type is not a float.
+    fn encode_nan(data_type: ConcreteDataType) -> Result<Option<Vec<u8>>> {
+        let nan = match SortField::new(data_type.clone()).encode_data_type() {
+            ConcreteDataType::Float32(_) => ScalarValue::from(f32::NAN),
+            ConcreteDataType::Float64(_) => ScalarValue::from(f64::NAN),
+            _ => return Ok(None),
+        };
+        Self::encode_lit(&nan, data_type).map(Some)
     }
 }
 
@@ -492,6 +536,22 @@ mod tests {
             );
         }
         builder.output.clear();
+        let expr = json_expr("$.f", Some(ScalarValue::Float64(None))).lt(lit(1.0_f64));
+        builder.traverse_and_collect(&expr);
+        let float_target = IndexTarget::new_json_path(1, vec!["f".into()]).unwrap();
+        let nan_key = InvertedIndexApplierBuilder::encode_lit(
+            &ScalarValue::from(f64::NAN),
+            ConcreteDataType::float64_datatype(),
+        )
+        .unwrap();
+        assert!(matches!(
+            builder.output.get(&float_target).unwrap().as_slice(),
+            [Predicate::Range(RangePredicate {
+                extra_key: Some(key),
+                ..
+            })] if *key == nan_key
+        ));
+        builder.output.clear();
         let expr = json_expr("$.a", None)
             .eq(lit("x"))
             .or(json_expr("$.b", None).eq(lit("y")));
@@ -570,9 +630,46 @@ mod tests {
                         inclusive: true,
                         value: encoded_int64(456),
                     }),
-                }
+                },
+                extra_key: None,
             })
         );
+    }
+
+    /// Collects the predicates of `expr` on an indexed column `v` of the given type.
+    pub(crate) fn collect_predicates(data_type: ConcreteDataType, expr: &Expr) -> Vec<Predicate> {
+        let mut builder = RegionMetadataBuilder::new(RegionId::new(1, 1));
+        builder
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new("v", data_type, true),
+                semantic_type: SemanticType::Field,
+                column_id: 1,
+            })
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                ),
+                semantic_type: SemanticType::Timestamp,
+                column_id: 2,
+            });
+        let metadata = builder.build().unwrap();
+
+        let (_d, factory) = PuffinManagerFactory::new_for_test_block("collect_predicates_");
+        let mut builder = InvertedIndexApplierBuilder::new(
+            "test".to_string(),
+            PathType::Bare,
+            test_object_store(),
+            &metadata,
+            HashSet::from([1]),
+            factory,
+        );
+        builder.traverse_and_collect(expr);
+        builder
+            .output
+            .remove(&IndexTarget::ColumnId(1))
+            .unwrap_or_default()
     }
 
     pub(crate) fn test_region_metadata() -> RegionMetadata {
@@ -689,13 +786,19 @@ mod tests {
             skipping_index: None,
             fulltext_index: None,
         })
-        .chain(std::iter::once(JsonTypeHint {
-            path: vec!["n".into()],
-            data_type: ConcreteDataType::int64_datatype(),
-            inverted_index: true,
-            skipping_index: None,
-            fulltext_index: None,
-        }))
+        .chain(
+            [
+                ("n", ConcreteDataType::int64_datatype()),
+                ("f", ConcreteDataType::float64_datatype()),
+            ]
+            .map(|(path, data_type)| JsonTypeHint {
+                path: vec![path.into()],
+                data_type,
+                inverted_index: true,
+                skipping_index: None,
+                fulltext_index: None,
+            }),
+        )
         .collect();
         column.with_extension_type(&Json2ExtensionType::new(Arc::new(JsonMetadata::new(
             JsonSettings::try_new(hints, Some(0)).unwrap(),

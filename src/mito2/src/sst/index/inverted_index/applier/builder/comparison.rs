@@ -12,9 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeSet;
+
 use datafusion_expr::{Expr as DfExpr, Operator};
 use index::Bytes;
-use index::inverted_index::search::predicate::{Bound, Predicate, Range, RangePredicate};
+use index::inverted_index::search::predicate::{
+    Bound, InListPredicate, Predicate, Range, RangePredicate,
+};
 
 use crate::error::Result;
 use crate::sst::index::inverted_index::applier::builder::InvertedIndexApplierBuilder;
@@ -107,6 +111,10 @@ impl InvertedIndexApplierBuilder<'_> {
         })
     }
 
+    /// Collects a comparison as the one-sided range from `range_builder`.
+    ///
+    /// Filters compare floats by total order, which sorts `-NaN` below and `+NaN` above all other
+    /// values. The index can't tell them apart: every NaN has the same key, which sorts last.
     fn collect_column_cmp_lit(
         &mut self,
         column: &DfExpr,
@@ -120,9 +128,27 @@ impl InvertedIndexApplierBuilder<'_> {
             return Ok(());
         };
 
-        let predicate = Predicate::Range(RangePredicate {
-            range: range_builder(Self::encode_lit(lit, data_type)?),
-        });
+        let value = Self::encode_lit(lit, data_type.clone())?;
+        let range = range_builder(value.clone());
+        let has_upper = range.upper.is_some();
+        let predicate = match Self::nan_is_negative(lit) {
+            // Only NaNs of the same sign can be below `-NaN` or above `+NaN`. The encoded literal
+            // is already the key all NaNs share.
+            Some(is_negative) if is_negative == has_upper => Predicate::InList(InListPredicate {
+                list: BTreeSet::from([value]),
+            }),
+            // Every other value is above `-NaN` and below `+NaN`, so nothing can be pruned.
+            Some(_) => return Ok(()),
+            None => {
+                // `-NaN` is below any upper bound, but its key is outside the range.
+                let extra_key = if has_upper {
+                    Self::encode_nan(data_type)?
+                } else {
+                    None
+                };
+                Predicate::Range(RangePredicate { range, extra_key })
+            }
+        };
 
         self.add_predicate(target, predicate);
         Ok(())
@@ -134,13 +160,18 @@ mod tests {
 
     use std::collections::HashSet;
 
+    use datafusion_common::ScalarValue;
+    use datafusion_expr::{binary_expr, col, lit};
+    use datatypes::arrow::datatypes::DataType as ArrowDataType;
+    use datatypes::data_type::ConcreteDataType;
+    use rstest::rstest;
     use store_api::region_request::PathType;
 
     use super::*;
     use crate::error::Error;
     use crate::sst::index::inverted_index::applier::builder::tests::{
-        encoded_string, field_column, int64_lit, nonexistent_column, string_lit, tag_column,
-        test_object_store, test_region_metadata,
+        collect_predicates, encoded_string, field_column, int64_lit, nonexistent_column,
+        string_lit, tag_column, test_object_store, test_region_metadata,
     };
     use crate::sst::index::puffin_manager::PuffinManagerFactory;
 
@@ -253,8 +284,76 @@ mod tests {
         for ((_, expected), actual) in cases.into_iter().zip(predicates) {
             assert_eq!(
                 actual,
-                &Predicate::Range(RangePredicate { range: expected })
+                &Predicate::Range(RangePredicate {
+                    range: expected,
+                    extra_key: None,
+                })
             );
+        }
+    }
+
+    #[rstest]
+    #[case::float32(
+        [-f32::NAN, f32::NEG_INFINITY, 1.0, f32::INFINITY, f32::NAN].map(ScalarValue::from)
+    )]
+    #[case::float64(
+        [-f64::NAN, f64::NEG_INFINITY, 1.0, f64::INFINITY, f64::NAN].map(ScalarValue::from)
+    )]
+    fn test_collect_float_comparison(#[case] values: [ScalarValue; 5]) {
+        let [negative_nan, negative_infinity, one, infinity, nan] = values;
+        let data_type = ConcreteDataType::from_arrow_type(&nan.data_type());
+        let encode = |value: &ScalarValue| {
+            InvertedIndexApplierBuilder::encode_lit(value, data_type.clone()).unwrap()
+        };
+        let nan_key = encode(&nan);
+        assert_eq!(encode(&negative_nan), nan_key);
+        assert!(encode(&infinity) < nan_key);
+
+        for literal in [&negative_infinity, &one, &infinity] {
+            let bound = |inclusive| {
+                Some(Bound {
+                    inclusive,
+                    value: encode(literal),
+                })
+            };
+            for (op, lower, upper, extra_key) in [
+                (Operator::Lt, None, bound(false), Some(nan_key.clone())),
+                (Operator::LtEq, None, bound(true), Some(nan_key.clone())),
+                (Operator::Gt, bound(false), None, None),
+                (Operator::GtEq, bound(true), None, None),
+            ] {
+                let expr = binary_expr(col("v"), op, lit(literal.clone()));
+                let expected = Predicate::Range(RangePredicate {
+                    range: Range { lower, upper },
+                    extra_key,
+                });
+                let predicates = collect_predicates(data_type.clone(), &expr);
+                assert_eq!(predicates, vec![expected], "{expr}");
+            }
+        }
+
+        let only_nan = vec![Predicate::InList(InListPredicate {
+            list: BTreeSet::from([nan_key]),
+        })];
+        let no_predicate = vec![];
+        let dictionary_negative_nan = ScalarValue::Dictionary(
+            Box::new(ArrowDataType::UInt32),
+            Box::new(negative_nan.clone()),
+        );
+        for (op, literal, expected) in [
+            (Operator::Lt, &negative_nan, &only_nan),
+            (Operator::LtEq, &negative_nan, &only_nan),
+            (Operator::Gt, &negative_nan, &no_predicate),
+            (Operator::GtEq, &negative_nan, &no_predicate),
+            (Operator::Gt, &dictionary_negative_nan, &no_predicate),
+            (Operator::Lt, &nan, &no_predicate),
+            (Operator::LtEq, &nan, &no_predicate),
+            (Operator::Gt, &nan, &only_nan),
+            (Operator::GtEq, &nan, &only_nan),
+        ] {
+            let expr = binary_expr(col("v"), op, lit(literal.clone()));
+            let predicates = collect_predicates(data_type.clone(), &expr);
+            assert_eq!(&predicates, expected, "{expr}");
         }
     }
 
@@ -309,7 +408,8 @@ mod tests {
                         inclusive: false,
                         value: encoded_string("abc"),
                     }),
-                }
+                },
+                extra_key: None,
             })
         );
     }
