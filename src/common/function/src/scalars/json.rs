@@ -28,6 +28,7 @@ use json_is::{
     JsonIsArray, JsonIsBool, JsonIsFloat, JsonIsInt, JsonIsNull, JsonIsObject, JsonIsString,
 };
 use json_to_string::JsonToStringFunction;
+use jsonb::jsonpath::{JsonPath, parse_json_path};
 use parse_json::ParseJsonFunction;
 
 use crate::function_registry::FunctionRegistry;
@@ -61,5 +62,26 @@ impl JsonFunction {
         registry.register_scalar(json_path_match::JsonPathMatchFunction::default());
 
         registry.register_function_rewrite(JsonGetRewriter);
+    }
+}
+
+/// Keep the last parsed path for one batch. Parse on demand so null rows
+/// never trigger a path error. Each function decides how to handle errors.
+#[derive(Default)]
+struct JsonPathCache<'a> {
+    last: Option<(&'a str, Result<JsonPath<'a>, jsonb::Error>)>,
+}
+
+impl<'a> JsonPathCache<'a> {
+    fn parse(&mut self, path: &'a str) -> Result<&JsonPath<'a>, jsonb::Error> {
+        if let Some((previous, _)) = &self.last
+            && *previous != path
+        {
+            self.last = None;
+        }
+        let (_, result) = self
+            .last
+            .get_or_insert_with(|| (path, parse_json_path(path.as_bytes())));
+        result.as_ref().map_err(Clone::clone)
     }
 }

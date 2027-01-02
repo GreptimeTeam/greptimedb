@@ -530,14 +530,14 @@ impl Function for JsonGetObject {
 
         let len = jsons.len();
         let mut builder = BinaryViewBuilder::with_capacity(len);
+        let mut cache = super::JsonPathCache::default();
 
         for i in 0..len {
             let json = jsons.is_valid(i).then(|| jsons.value(i));
             let path = paths.is_valid(i).then(|| paths.value(i));
             let result = if let (Some(json), Some(path)) = (json, path) {
-                let result = jsonb::jsonpath::parse_json_path(path.as_bytes()).and_then(|path| {
-                    let Some(value) = jsonb::RawJsonb::new(json).select_value_by_path(&path)?
-                    else {
+                let result = cache.parse(path).and_then(|path| {
+                    let Some(value) = jsonb::RawJsonb::new(json).select_value_by_path(path)? else {
                         return Ok(None);
                     };
                     value
@@ -1267,7 +1267,16 @@ mod tests {
         );
 
         let json_value = parse_string_to_jsonb(r#"{"a": {"b": {"c": {"d": 1}}}}"#).unwrap();
-        let paths = vec!["$", "$.a", "$.a.b", "$.a.b.c", "$.a.b.c.d", "$.e", "$.a.e"];
+        let paths = vec![
+            "$",
+            "$.a",
+            "$.a.b",
+            "$.a.b.c",
+            "$.a.b.c",
+            "$.a.b.c.d",
+            "$.e",
+            "$.a.e",
+        ];
         let number_rows = paths.len();
 
         let args = ScalarFunctionArgs {
@@ -1290,6 +1299,7 @@ mod tests {
                 Some(r#"{"a": {"b": {"c": {"d": 1}}}}"#),
                 Some(r#"{"b": {"c": {"d": 1}}}"#),
                 Some(r#"{"c": {"d": 1}}"#),
+                Some(r#"{"d": 1}"#),
                 Some(r#"{"d": 1}"#),
                 None,
                 None,
