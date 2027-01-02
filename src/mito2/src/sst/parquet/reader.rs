@@ -219,9 +219,12 @@ fn has_uniform_row_groups(parquet_meta: &ParquetMetaData) -> bool {
             .is_some_and(|last| last.num_rows() <= row_groups[0].num_rows())
 }
 
-/// Selects `rows`, offsets in the file, in the row groups `kept` holds, or in
-/// all of them. Row groups are split by the row count each actually has.
+/// Selects file offsets in `rows` using each row group's actual length.
 fn exact_row_selection(rows: &RoaringBitmap, parquet_meta: &ParquetMetaData) -> RowGroupSelection {
+    let num_hits = rows.len();
+    if num_hits == 0 {
+        return RowGroupSelection::default();
+    }
     let mut start = 0u64;
     let mut max_len = 0;
     let mut ranges = Vec::new();
@@ -231,12 +234,21 @@ fn exact_row_selection(rows: &RoaringBitmap, parquet_meta: &ParquetMetaData) -> 
         let mut row_group_ranges: Vec<Range<usize>> = Vec::new();
         if len > 0 && start <= u32::MAX as u64 {
             let last = (end - 1).min(u32::MAX as u64) as u32;
-            for row in rows.range(start as u32..=last) {
-                let offset = (row as u64 - start) as usize;
-                match row_group_ranges.last_mut() {
-                    Some(range) if range.end == offset => range.end += 1,
-                    _ => row_group_ranges.push(offset..offset + 1),
-                }
+            let group = start as u32..=last;
+            if len <= num_hits
+                && end <= u64::from(u32::MAX) + 1
+                && rows.contains_range(group.clone())
+            {
+                row_group_ranges.push(0..len as usize);
+            } else {
+                // Roaring specializes the fold behind for_each per container.
+                rows.range(group).for_each(|row| {
+                    let offset = (row as u64 - start) as usize;
+                    match row_group_ranges.last_mut() {
+                        Some(range) if range.end == offset => range.end += 1,
+                        _ => row_group_ranges.push(offset..offset + 1),
+                    }
+                });
             }
         }
         if !row_group_ranges.is_empty() {
@@ -6660,6 +6672,35 @@ mod tests {
         assert_eq!(
             vec![0, 1, 3, 5, 7],
             selected_proven_offsets(None, &rows, 10, 8, 5)
+        );
+    }
+
+    #[test]
+    fn test_exact_row_selection_across_bitmap_containers() {
+        let meta = parquet_meta_with_row_groups(&[65_535, 3, 2]);
+        let mut rows = RoaringBitmap::new();
+        rows.insert_range(65_535..65_539);
+        let selection = exact_row_selection(&rows, &meta);
+        assert_eq!(selection.row_count(), 4);
+        assert_eq!(
+            selection.get(1),
+            Some(&RowSelection::from(vec![RowSelector::select(3)]))
+        );
+        assert_eq!(
+            selection.get(2),
+            Some(&RowSelection::from(vec![RowSelector::select(1)]))
+        );
+
+        rows.remove(65_536);
+        let selection = exact_row_selection(&rows, &meta);
+        assert_eq!(selection.row_count(), 3);
+        assert_eq!(
+            selection.get(1),
+            Some(&RowSelection::from(vec![
+                RowSelector::select(1),
+                RowSelector::skip(1),
+                RowSelector::select(1),
+            ]))
         );
     }
 
