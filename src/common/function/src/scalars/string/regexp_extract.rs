@@ -143,6 +143,9 @@ impl Function for RegexpExtractFunction {
             None
         };
 
+        // Keep only the last two compiled patterns in this batch, so runs and
+        // alternating patterns can both reuse a regex.
+        let mut recent: [Option<Regex>; 2] = [None, None];
         for i in 0..len {
             if text.is_null(i) || pattern.is_null(i) {
                 builder.append_null();
@@ -155,10 +158,11 @@ impl Function for RegexpExtractFunction {
             // Compile or reuse regex
             let re = if let Some(ref compiled) = compiled_scalar {
                 compiled
+            } else if let Some(compiled) = recent.iter().flatten().find(|re| re.as_str() == pat) {
+                compiled
             } else {
-                // TODO: For performance-critical applications with repeating patterns,
-                // consider adding a small LRU cache here
-                &compile_regex_checked(pat)?
+                recent[1] = recent[0].take();
+                recent[0].insert(compile_regex_checked(pat)?)
             };
 
             // First match only
@@ -335,5 +339,46 @@ mod tests {
         } else {
             panic!("Expected array result");
         }
+    }
+
+    #[test]
+    fn test_regexp_extract_repeated_patterns() {
+        // Alternate two patterns, evict the first, then use it again.
+        // The invalid pattern on the null row must never be compiled.
+        let rows = [
+            (Some("x12"), Some("[0-9]+"), Some("12")),
+            (Some("a2"), Some("[a-z]+"), Some("a")),
+            (None, Some("["), None),
+            (Some("3b"), Some("[0-9]+"), Some("3")),
+            (Some("4c"), Some("[a-z]+"), Some("c")),
+            (Some("d56"), Some("d[0-9]"), Some("d5")),
+            (Some("e7"), Some("[a-z]+"), Some("e")),
+            (Some("8f"), Some("[0-9]+"), Some("8")),
+            (Some("g9"), None, None),
+        ];
+        let text = StringArray::from_iter(rows.iter().map(|row| row.0));
+        let patterns = StringArray::from_iter(rows.iter().map(|row| row.1));
+        let args = ScalarFunctionArgs {
+            args: vec![
+                ColumnarValue::Array(Arc::new(text)),
+                ColumnarValue::Array(Arc::new(patterns)),
+            ],
+            arg_fields: vec![
+                Arc::new(Field::new("text", DataType::Utf8, true)),
+                Arc::new(Field::new("pattern", DataType::Utf8, true)),
+            ],
+            return_field: Arc::new(Field::new("result", DataType::LargeUtf8, true)),
+            number_rows: rows.len(),
+            config_options: Arc::default(),
+        };
+        let result = RegexpExtractFunction::default()
+            .invoke_with_args(args)
+            .unwrap()
+            .into_array(rows.len())
+            .unwrap();
+        assert_eq!(
+            result.as_string::<i64>().iter().collect::<Vec<_>>(),
+            rows.map(|row| row.2)
+        );
     }
 }
