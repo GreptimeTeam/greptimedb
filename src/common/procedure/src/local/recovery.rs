@@ -425,6 +425,90 @@ mod tests {
         manager.stop().await.unwrap();
     }
 
+    #[tokio::test]
+    async fn test_recovered_procedures_leave_room_for_fresh_submissions() {
+        let dir = create_temp_dir("recovered-fresh-submission");
+        let manager = LocalManager::new(
+            ManagerConfig {
+                max_running_procedures: 1,
+                ..Default::default()
+            },
+            Arc::new(ObjectStateStore::new(test_util::new_object_store(&dir))),
+            Arc::new(InMemoryPoisonStore::new()),
+            None,
+            None,
+        );
+        // Blocks once it runs, so everything submitted below stays unfinished.
+        let blocked = MockChildProcedure {
+            checkpointed: true,
+            init_state: InitProcedureState::Running,
+            entered: Arc::new(Notify::new()),
+            release: Arc::new(Notify::new()),
+            recoveries: Arc::new(AtomicUsize::new(0)),
+            rollbacks: Arc::new(AtomicUsize::new(0)),
+        };
+        let child = blocked.clone();
+        manager
+            .register_loader(
+                "MockParentProcedure",
+                Box::new(move |_| {
+                    Ok(Box::new(MockParentProcedure {
+                        child: Some(ProcedureWithId::with_random_id(Box::new(child.clone()))),
+                        recovery: SubprocedureRecovery::Discard,
+                    }))
+                }),
+            )
+            .unwrap();
+        let stale = MockChildProcedure {
+            entered: Arc::new(Notify::new()),
+            ..blocked.clone()
+        };
+        manager
+            .register_loader(
+                "MockChildProcedure",
+                Box::new(move |_| Ok(Box::new(stale.clone()))),
+            )
+            .unwrap();
+
+        let message = |type_name: &str| ProcedureMessage {
+            type_name: type_name.to_string(),
+            data: String::new(),
+            parent_id: None,
+            subprocedure_recovery: SubprocedureRecovery::Discard,
+            step: 0,
+            error: None,
+            context: ProcedureContext::default(),
+        };
+        for _ in 0..2 {
+            manager
+                .procedure_store
+                .rollback_procedure(ProcedureId::random(), message("MockChildProcedure"))
+                .await
+                .unwrap();
+        }
+        manager
+            .procedure_store
+            .store_procedure_message(ProcedureId::random(), &message("MockParentProcedure"))
+            .await
+            .unwrap();
+
+        manager.start().await.unwrap();
+        // The recovered parent has submitted its child.
+        timeout(Duration::from_secs(5), blocked.entered.notified())
+            .await
+            .unwrap();
+        assert_eq!(manager.manager_ctx.procedures.read().unwrap().len(), 4);
+
+        let submit = || manager.submit(ProcedureWithId::with_random_id(Box::new(blocked.clone())));
+        submit().await.unwrap();
+        // Fresh submissions still count toward the limit.
+        assert!(matches!(
+            submit().await,
+            Err(error::Error::TooManyRunningProcedures { .. })
+        ));
+        manager.stop().await.unwrap();
+    }
+
     async fn check_child_recovery(policy: SubprocedureRecovery, init_state: InitProcedureState) {
         let dir = create_temp_dir("child-recovery");
         let state_store = Arc::new(ObjectStateStore::new(test_util::new_object_store(&dir)));

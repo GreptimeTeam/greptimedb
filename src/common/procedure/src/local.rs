@@ -85,6 +85,8 @@ pub(crate) struct ProcedureMeta {
     parent_id: Option<ProcedureId>,
     /// Recovery policy captured when the procedure is submitted as a child.
     subprocedure_recovery: SubprocedureRecovery,
+    /// Whether recovery resumed this procedure or the root it descends from.
+    recovered: bool,
     /// Context associated with the root submission.
     context: ProcedureContext,
     /// Notify to wait for subprocedures.
@@ -121,6 +123,7 @@ impl ProcedureMeta {
             id,
             parent_id,
             subprocedure_recovery: SubprocedureRecovery::Discard,
+            recovered: false,
             context,
             child_notify: Notify::new(),
             lock_key,
@@ -137,6 +140,12 @@ impl ProcedureMeta {
     /// Sets the recovery policy for this subprocedure.
     fn with_subprocedure_recovery(mut self, recovery: SubprocedureRecovery) -> Self {
         self.subprocedure_recovery = recovery;
+        self
+    }
+
+    /// Sets whether this procedure descends from a recovered root.
+    fn with_recovered(mut self, recovered: bool) -> Self {
+        self.recovered = recovered;
         self
     }
 
@@ -263,7 +272,9 @@ pub(crate) struct ManagerContext {
     dynamic_key_lock: DynamicKeyLock,
     /// Procedures in the manager.
     procedures: RwLock<HashMap<ProcedureId, ProcedureMetaRef>>,
-    /// Running procedures.
+    /// Running procedures that count toward [ManagerConfig::max_running_procedures].
+    /// Recovered procedures and their children don't, so a large backlog left in the
+    /// store can't block fresh submissions.
     running_procedures: Mutex<HashSet<ProcedureId>>,
     /// Ids and finished time of finished procedures.
     finished_procedures: Mutex<VecDeque<(ProcedureId, Instant)>>,
@@ -426,7 +437,7 @@ impl ManagerContext {
         procedures.contains_key(&procedure_id)
     }
 
-    /// Returns the number of running procedures.
+    /// Returns the number of running procedures that count toward the limit.
     fn num_running_procedures(&self) -> usize {
         self.running_procedures.lock().unwrap().len()
     }
@@ -437,6 +448,7 @@ impl ManagerContext {
     /// Returns `false` if there is already a procedure using the same [ProcedureId].
     fn try_insert_procedure(&self, meta: ProcedureMetaRef) -> bool {
         let procedure_id = meta.id;
+        let recovered = meta.recovered;
         let mut procedures = self.procedures.write().unwrap();
         match procedures.entry(procedure_id) {
             Entry::Occupied(_) => return false,
@@ -445,8 +457,9 @@ impl ManagerContext {
             }
         }
 
-        let mut running_procedures = self.running_procedures.lock().unwrap();
-        running_procedures.insert(procedure_id);
+        if !recovered {
+            self.running_procedures.lock().unwrap().insert(procedure_id);
+        }
 
         true
     }
@@ -737,7 +750,7 @@ impl LocalManager {
         origin: RootSubmissionOrigin,
     ) -> Result<Watcher> {
         ensure!(self.manager_ctx.running(), ManagerNotStartSnafu);
-        let meta = Arc::new(ProcedureMeta::new(
+        let meta = ProcedureMeta::new(
             procedure_id,
             procedure_state,
             None,
@@ -745,7 +758,9 @@ impl LocalManager {
             procedure.lock_key(),
             procedure.poison_keys(),
             procedure.type_name(),
-        ));
+        )
+        .with_recovered(matches!(origin, RootSubmissionOrigin::Recovery));
+        let meta = Arc::new(meta);
         let event_recorder = self.event_recorder.0.lock().unwrap();
         // Serialize admission and registration so concurrent fresh submissions cannot
         // exceed the limit. Recovery resumes already accepted work and bypasses it.
