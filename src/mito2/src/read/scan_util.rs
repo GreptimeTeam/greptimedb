@@ -922,15 +922,38 @@ impl std::fmt::Debug for NarthexMetrics {
 /// preparation is counted once, by the partition that ran it.
 #[derive(Default)]
 struct NarthexPlan {
-    /// Discovery time of the preparation that ran in this partition.
-    discovery: OnceLock<Time>,
-    /// Rows its discovery readers returned, not a count of distinct series.
-    discovered_rows: OnceLock<Count>,
+    discovery: OnceLock<NarthexTimedCount>,
     series: OnceLock<NarthexSeriesSummary>,
+    samples_fetch: OnceLock<NarthexTimedCount>,
     samples: OnceLock<NarthexSamplesSummary>,
-    samples_fetch: OnceLock<Time>,
-    samples_range_bytes: OnceLock<Count>,
-    samples_decode: OnceLock<Time>,
+}
+
+/// Register a stage's count and time together, even if the clock did not advance.
+struct NarthexTimedCount {
+    count: Count,
+    elapsed: Time,
+}
+
+impl NarthexTimedCount {
+    fn register(
+        set: &ExecutionPlanMetricsSet,
+        partition: usize,
+        count: &'static str,
+        elapsed: &'static str,
+    ) -> Self {
+        Self {
+            count: MetricBuilder::new(set).counter(count, partition),
+            elapsed: MetricBuilder::new(set).subset_time(elapsed, partition),
+        }
+    }
+
+    fn add(&self, count: u64, elapsed: Duration) {
+        self.count.add(count as usize);
+        // DataFusion rounds each add_duration(0) up to one nanosecond.
+        if !elapsed.is_zero() {
+            self.elapsed.add_duration(elapsed);
+        }
+    }
 }
 
 /// Series index figures summed over the readers of one partition.
@@ -951,8 +974,8 @@ struct NarthexSeriesSummary {
 
 /// Sample figures summed over the readers of one partition.
 struct NarthexSamplesSummary {
-    /// Rows a reader decoded.
-    decoded_rows: Count,
+    /// Columnar readers count whole visited blocks before clipping or tail selection.
+    decode: NarthexTimedCount,
     /// Rows a reader returned.
     output_rows: Count,
 }
@@ -972,10 +995,15 @@ impl NarthexSeriesSummary {
 
 impl NarthexSamplesSummary {
     fn register(metrics_set: &ExecutionPlanMetricsSet, partition: usize) -> Self {
-        let counter = |name: &'static str| MetricBuilder::new(metrics_set).counter(name, partition);
         Self {
-            decoded_rows: counter("narthex_samples_decoded_rows"),
-            output_rows: counter("narthex_samples_output_rows"),
+            decode: NarthexTimedCount::register(
+                metrics_set,
+                partition,
+                "narthex_samples_decoded_rows",
+                "narthex_samples_batch_decode_elapsed",
+            ),
+            output_rows: MetricBuilder::new(metrics_set)
+                .counter("narthex_samples_output_rows", partition),
         }
     }
 }
@@ -1368,33 +1396,26 @@ impl SamplesReadMetrics {
         };
         // Count ranges loaded (including keys and read-ahead), not sample values or origin
         // traffic. A page-cache hit can take time without loading any bytes.
-        if !fetch.is_zero() || bytes > 0 || self.column_ranges > 0 {
-            let plan = partition.narthex();
-            plan.samples_range_bytes
+        if !fetch.is_zero() || bytes > 0 || self.column_ranges > 0 || self.ipc_group_read > 0 {
+            partition
+                .narthex()
+                .samples_fetch
                 .get_or_init(|| {
-                    MetricBuilder::new(&partition.0.metrics_set)
-                        .counter("narthex_samples_range_fetched_bytes", partition.0.partition)
+                    NarthexTimedCount::register(
+                        &partition.0.metrics_set,
+                        partition.0.partition,
+                        "narthex_samples_range_fetched_bytes",
+                        "narthex_samples_range_fetch_elapsed",
+                    )
                 })
-                .add(bytes as usize);
-            partition.add_narthex_time(
-                &plan.samples_fetch,
-                "narthex_samples_range_fetch_elapsed",
-                fetch,
-            );
+                .add(bytes, fetch);
         }
         // Sample batch decode excludes IPC key decoding and downstream adaptation.
-        if !self.columnar_decode.is_zero() {
-            partition.add_narthex_time(
-                &partition.narthex().samples_decode,
-                "narthex_samples_batch_decode_elapsed",
-                self.columnar_decode,
-            );
-        }
-        if self.decoded_rows == 0 && self.output_rows == 0 {
+        if self.decoded_rows == 0 && self.output_rows == 0 && self.columnar_decode.is_zero() {
             return;
         }
         partition.report_narthex_samples(|summary| {
-            summary.decoded_rows.add(self.decoded_rows as usize);
+            summary.decode.add(self.decoded_rows, self.columnar_decode);
             summary.output_rows.add(self.output_rows as usize);
         });
     }
@@ -1638,25 +1659,20 @@ impl PartitionMetrics {
             .get_or_init(|| Box::new(NarthexPlan::default()))
     }
 
-    /// Reports the preparation that ran here: the rows its discovery readers returned, covering
-    /// memtables and persisted series but no sample SST I/O, and how long they took.
+    /// Rows delivered to the preparing partition and time it spent awaiting discovery
+    /// batches. Read-ahead work completed before the await is not timed here.
     fn report_narthex_prepare(&self, discovered_rows: u64, discovery: Duration) {
-        let plan = self.narthex();
-        let rows = plan.discovered_rows.get_or_init(|| {
-            MetricBuilder::new(&self.0.metrics_set)
-                .counter("narthex_prepare_discovered_rows", self.0.partition)
-        });
-        rows.add(discovered_rows as usize);
-        self.add_narthex_time(&plan.discovery, "narthex_discovery_elapsed", discovery);
-    }
-
-    fn add_narthex_time(&self, slot: &OnceLock<Time>, name: &'static str, elapsed: Duration) {
-        if !elapsed.is_zero() {
-            slot.get_or_init(|| {
-                MetricBuilder::new(&self.0.metrics_set).subset_time(name, self.0.partition)
+        self.narthex()
+            .discovery
+            .get_or_init(|| {
+                NarthexTimedCount::register(
+                    &self.0.metrics_set,
+                    self.0.partition,
+                    "narthex_prepare_discovered_rows",
+                    "narthex_discovery_elapsed",
+                )
             })
-            .add_duration(elapsed);
-        }
+            .add(discovered_rows, discovery);
     }
 
     /// Reports the series index figures of one reader.
@@ -2659,9 +2675,11 @@ mod tests {
         // A sample reader adds its own figures, with its zero output measured as well.
         let mut samples = SamplesReadMetrics::for_scan(Some(&metrics));
         samples.data.decoded_rows = 8;
+        samples.data.columnar_decode = Duration::from_nanos(12);
         drop(samples);
         assert_eq!(
-            "narthex_samples_decoded_rows=8,narthex_samples_output_rows=0,\
+            "narthex_samples_batch_decode_elapsed=12,narthex_samples_decoded_rows=8,\
+             narthex_samples_output_rows=0,\
              narthex_series_blocks_considered=0,narthex_series_blocks_read=0,\
              narthex_series_payload_fetched_bytes=512,narthex_series_rows_examined=10,\
              narthex_series_rows_output=0",
@@ -2716,16 +2734,9 @@ mod tests {
             series.data.series_payload_fetched_bytes = rows * 100;
             let mut samples = SamplesReadMetrics::for_scan(Some(&metrics));
             samples.data.decoded_rows = rows;
+            samples.data.columnar_decode = Duration::from_nanos(rows);
             samples.data.output_rows = rows;
         }
-        assert_eq!(
-            "narthex_samples_decoded_rows=25,narthex_samples_output_rows=25,\
-             narthex_series_blocks_considered=10,narthex_series_blocks_read=4,\
-             narthex_series_payload_fetched_bytes=2500,narthex_series_rows_examined=25,\
-             narthex_series_rows_output=25",
-            narthex_summary(&set)
-        );
-
         // Only the partition that ran the preparation reports it; the one that waited reports none.
         let owner = narthex_partition(2, false, &set);
         let mut prepared = PreparationMetrics::for_scan(Some(&owner));
@@ -2740,12 +2751,36 @@ mod tests {
         drop(waiting);
         assert_eq!(
             "narthex_discovery_elapsed=5000000,narthex_prepare_discovered_rows=40,\
-             narthex_samples_decoded_rows=25,narthex_samples_output_rows=25,\
+             narthex_samples_batch_decode_elapsed=25,narthex_samples_decoded_rows=25,\
+             narthex_samples_output_rows=25,\
              narthex_series_blocks_considered=10,narthex_series_blocks_read=4,\
              narthex_series_payload_fetched_bytes=2500,narthex_series_rows_examined=25,\
              narthex_series_rows_output=25",
             narthex_summary(&set)
         );
+    }
+
+    #[test]
+    fn test_narthex_zero_duration_keeps_the_stage_pair() {
+        let set = ExecutionPlanMetricsSet::new();
+        let partition = narthex_partition(0, false, &set);
+        partition.report_narthex_prepare(3, Duration::ZERO);
+        let mut samples = SamplesReadMetrics::for_scan(Some(&partition));
+        samples.data.column_ranges = 1;
+        samples.data.fetched_bytes = 20;
+        samples.data.decoded_rows = 4;
+        drop(samples);
+
+        // Inspect the partition before DataFusion rounds zero timers during aggregation.
+        let metrics = set.clone_inner();
+        for name in [
+            "narthex_discovery_elapsed",
+            "narthex_samples_range_fetch_elapsed",
+            "narthex_samples_batch_decode_elapsed",
+        ] {
+            let metric = metrics.iter().find(|m| m.value().name() == name).unwrap();
+            assert_eq!(0, metric.value().as_usize(), "{name}");
+        }
     }
 
     #[test]

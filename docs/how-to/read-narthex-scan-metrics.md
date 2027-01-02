@@ -29,8 +29,12 @@ The column names omit the `narthex_` prefix. A dash means the metric was absent.
   leave blocks unread, so subtraction does not give a predicate rejection count.
 - `h03x`: the index examined rows but returned none. No sample work was reported.
 - `h03`: two index rows matched. They need not represent two distinct series.
-  Compare decoded and output rows to see how many rows the disk sample reader
-  retained, not how many the query returned after further processing.
+  The disk sample reader returned 40 rows, not necessarily the final query count.
+
+For columnar samples, `narthex_samples_decoded_rows` counts all rows in visited
+blocks **before** time clipping or tail selection. A `LastRow` scan can count a
+whole block while reconstructing only two values. Do not subtract
+`narthex_samples_output_rows` to estimate how many decoded values were discarded.
 
 `narthex_prepare_discovered_rows` counts rows delivered to preparation before
 residual filtering. It includes in-memory discovery. A memtable-only scan can
@@ -41,7 +45,7 @@ zero belongs to a group that ran; a missing group gives no measurement.
 
 In one SQL scan of `h03`, `narthex_series_payload_fetched_bytes` was 1,040 and
 `narthex_samples_range_fetched_bytes` was 5,965. With warm caches both were zero,
-yet the reader still decoded 40 sample rows. These are bytes loaded at the
+yet the reader still returned 40 sample rows. These are bytes loaded at the
 reader's cache boundary, not traffic to object storage. Sample ranges can include
 keys, directories and read-ahead.
 
@@ -50,10 +54,12 @@ keys, directories and read-ahead.
   columnar metadata pages.
 - `narthex_samples_batch_decode_elapsed` measures batch decoding, not IPC key
   reconstruction or downstream adaptation.
-- `narthex_discovery_elapsed` measures index and in-memory discovery by the
-  partition doing preparation, not other partitions waiting for its result.
+- `narthex_discovery_elapsed` measures how long the preparing partition waited
+  for index and in-memory discovery batches. It excludes read-ahead work that
+  finished before the wait began and time other partitions spent waiting for
+  preparation.
 
-These times measure work, not a breakdown of query latency. Concurrent readers
+These times do not add up to query latency. Concurrent readers
 can accumulate more time than the query took. If discovery dominates and you
 can rerun the query, use `EXPLAIN ANALYZE VERBOSE` and inspect `narthex_metrics`
 for series metadata, payload fetch, decode, filtering and materialization.
