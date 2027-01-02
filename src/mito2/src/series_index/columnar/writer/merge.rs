@@ -140,6 +140,7 @@ where
                             if !cursors[first].0.labels().eq(next.labels()) {
                                 Err(E::from(invalid("conflicting labels for the same series ID")))?;
                             }
+                            cursors[index].0 = next;
                         }
                         Ordering::Greater => {
                             cursors[index].0 = next;
