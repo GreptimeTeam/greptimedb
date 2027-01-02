@@ -520,9 +520,7 @@ impl SeriesState {
             .primary_key
             .as_ref()
             .map_or(0, SeriesIdentity::retained_bytes);
-        let metric: usize =
-            self.metric.name().map_or(0, |name| name.len()) + self.metric.tag_sizes().1;
-        std::mem::size_of::<SeriesState>() + primary_key + metric
+        std::mem::size_of::<SeriesState>() + primary_key + self.metric.logical_byte_size()
     }
 }
 

@@ -5638,8 +5638,7 @@ async fn sliced_chunk_memory_is_charged_by_rows_and_released_after_success_drop_
     let slices = sliced_chunks(labels("sliced"));
     // Each slice holds two of the four rows of one float buffer, so the pair holds four values --
     // thirty-two bytes of samples -- inside the descriptors they are wrapped in. A pool of four
-    // descriptors and five kilobytes of labels, routing and merge metadata admits both slices, and is
-    // far below the two whole four-row allocations they are cut from.
+    // descriptors and five kilobytes of labels, routing and merge metadata admits both slices.
     let two_rows = 2 * std::mem::size_of::<f64>();
     let success_budget = 4 * std::mem::size_of::<Series>() + 5 * 1024;
     let pool = Arc::new(GreedyMemoryPool::new(success_budget));
@@ -6073,8 +6072,10 @@ async fn histogram_table_memory_is_charged_and_released_with_retained_chain() {
         .unwrap();
     let mut probe_output = unpack_evaluated_series(probe_stream, None).unwrap();
     let mut decoded_slices = Vec::new();
+    let mut label_bytes = 0;
     for _ in 0..2 {
         let (series, _) = probe_output.next().await.unwrap().unwrap();
+        label_bytes += series.metric.batch_size();
         let histogram_segments = series
             .fields
             .iter()
@@ -6102,7 +6103,7 @@ async fn histogram_table_memory_is_charged_and_released_with_retained_chain() {
     // descriptors, the labels of their frames and the control state beside it.
     assert_eq!(decoded_slices[0], decoded_slices[1]);
     let table_payload = 2 * decoded_slices[0];
-    let ceiling = table_payload + 2 * std::mem::size_of::<Series>() + 1536;
+    let ceiling = table_payload + 2 * std::mem::size_of::<Series>() + label_bytes + 1024;
     drop(probe_output);
     assert!(
         pool.reserved() >= table_payload,
