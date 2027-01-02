@@ -24,8 +24,9 @@ use index::bloom_filter::applier::InListPredicate;
 use index::inverted_index::search::predicate::{Predicate, RangePredicate};
 use index::target::IndexTarget;
 use prometheus::IntGauge;
+use roaring::RoaringBitmap;
 use snafu::IntoError;
-use store_api::storage::FileId;
+use store_api::storage::{ColumnId, FileId, IndexVersion};
 
 use crate::error::{Error, Result, ScanSeriesSnafu};
 use crate::metrics::{CACHE_BYTES, CACHE_EVICTION, CACHE_HIT, CACHE_MISS, cache_loading_metrics};
@@ -37,7 +38,7 @@ use crate::sst::parquet::json_leaf::JsonFilterBinding;
 use crate::sst::parquet::row_selection::RowGroupSelection;
 
 const INDEX_RESULT_TYPE: &str = "index_result";
-const UNDECIDED_TERMS_TYPE: &str = "index_result_undecided_terms";
+const TERM_ROWS_TYPE: &str = "index_result_term_rows";
 const SERIES_COLUMN_TYPE: &str = "index_result_series_column";
 const SERIES_BLOCK_TYPE: &str = "index_result_series_block";
 
@@ -52,8 +53,8 @@ pub(crate) struct SeriesIndexKey {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum IndexResultKey {
     Parquet(PredicateKey, FileId),
-    /// Term filters, by their hash, that the native postings of a file can't decide.
-    UndecidedTerms(FileId, u64),
+    /// The rows of a file that term filters select, decided from its native postings.
+    TermRows(FileId, Arc<TermRowsKey>),
     SeriesColumn(SeriesIndexKey),
     SeriesBlock(SeriesIndexKey),
 }
@@ -62,7 +63,7 @@ impl IndexResultKey {
     fn metric_type(&self) -> &'static str {
         match self {
             Self::Parquet(..) => INDEX_RESULT_TYPE,
-            Self::UndecidedTerms(..) => UNDECIDED_TERMS_TYPE,
+            Self::TermRows(..) => TERM_ROWS_TYPE,
             Self::SeriesColumn(_) => SERIES_COLUMN_TYPE,
             Self::SeriesBlock(_) => SERIES_BLOCK_TYPE,
         }
@@ -71,7 +72,8 @@ impl IndexResultKey {
 
 enum IndexResultValue {
     Parquet(Arc<RowGroupSelection>),
-    UndecidedTerms,
+    /// `None` if the postings can't decide the filters.
+    TermRows(Option<Arc<RoaringBitmap>>),
     SeriesColumn(Arc<Decoded>),
     SeriesBlock(Arc<DecodedProjection>),
 }
@@ -107,6 +109,39 @@ const ENTRY_OVERHEAD: usize =
 enum Uncached<T> {
     Oversized(Arc<T>),
     Error(Arc<Error>),
+}
+
+/// Term filters on a column, read from one version of a file's index.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct TermRowsKey {
+    pub(crate) index_version: IndexVersion,
+    pub(crate) column_id: ColumnId,
+    /// Each clause is a disjunction of terms.
+    pub(crate) clauses: Vec<Vec<String>>,
+    pub(crate) negatives: Vec<String>,
+}
+
+impl TermRowsKey {
+    fn mem_usage(&self) -> usize {
+        size_of::<Self>()
+            + self
+                .clauses
+                .iter()
+                .map(|clause| {
+                    size_of::<Vec<String>>()
+                        + clause.iter().map(|term| term_size(term)).sum::<usize>()
+                })
+                .sum::<usize>()
+            + self
+                .negatives
+                .iter()
+                .map(|term| term_size(term))
+                .sum::<usize>()
+    }
+}
+
+fn term_size(term: &str) -> usize {
+    size_of::<String>() + term.len()
 }
 
 /// A shared cache for Parquet predicate results and immutable decoded series index payloads.
@@ -170,23 +205,38 @@ impl IndexResultCache {
         Some(result.clone())
     }
 
-    /// Records that the native postings of `file_id` can't decide the term
-    /// filters hashed to `terms`.
-    pub(crate) async fn put_undecided_terms(&self, file_id: FileId, terms: u64) {
-        let key = IndexResultKey::UndecidedTerms(file_id, terms);
-        let entry = IndexResultEntry::new(
-            &key,
-            IndexResultValue::UndecidedTerms,
-            ENTRY_OVERHEAD as u32,
-        );
+    /// Records the rows of `file_id` that the term filters of `key` select,
+    /// or `None` if its native postings can't decide them.
+    pub(crate) async fn put_term_rows(
+        &self,
+        file_id: FileId,
+        key: Arc<TermRowsKey>,
+        rows: Option<Arc<RoaringBitmap>>,
+    ) {
+        let retained = ENTRY_OVERHEAD
+            .saturating_add(key.mem_usage())
+            .saturating_add(rows.as_ref().map_or(0, |rows| rows.serialized_size()));
+        let Ok(weight) = u32::try_from(retained) else {
+            return;
+        };
+        let key = IndexResultKey::TermRows(file_id, key);
+        let entry = IndexResultEntry::new(&key, IndexResultValue::TermRows(rows), weight);
         self.cache.insert(key, entry).await;
     }
 
-    /// Whether [`Self::put_undecided_terms`] recorded `terms` for `file_id`.
-    pub(crate) async fn has_undecided_terms(&self, file_id: FileId, terms: u64) -> bool {
-        self.lookup(&IndexResultKey::UndecidedTerms(file_id, terms))
-            .await
-            .is_some()
+    /// Returns what [`Self::put_term_rows`] recorded for `file_id` and `key`.
+    pub(crate) async fn get_term_rows(
+        &self,
+        file_id: FileId,
+        key: &Arc<TermRowsKey>,
+    ) -> Option<Option<Arc<RoaringBitmap>>> {
+        let entry = self
+            .lookup(&IndexResultKey::TermRows(file_id, key.clone()))
+            .await?;
+        let IndexResultValue::TermRows(rows) = &entry.value else {
+            unreachable!("term rows key contains a different payload");
+        };
+        Some(rows.clone())
     }
 
     /// Loads a decoded column in the calling scan and shares it with concurrent readers.
@@ -248,7 +298,7 @@ impl IndexResultCache {
     pub fn invalidate_file(&self, file_id: FileId) {
         self.cache
             .invalidate_if(move |key, _| {
-                matches!(key, IndexResultKey::Parquet(_, cached) | IndexResultKey::UndecidedTerms(cached, _) if *cached == file_id)
+                matches!(key, IndexResultKey::Parquet(_, cached) | IndexResultKey::TermRows(cached, _) if *cached == file_id)
             })
             .expect("cache should support invalidation closures");
     }
