@@ -387,6 +387,7 @@ impl ParserContext<'_> {
 
 #[cfg(test)]
 mod tests {
+    use common_error::ext::ErrorExt;
 
     use datatypes::prelude::ConcreteDataType;
     use sqlparser::dialect::MySqlDialect;
@@ -396,6 +397,53 @@ mod tests {
     use crate::dialect::GreptimeDbDialect;
     use crate::statements::create::CreateTable;
     use crate::statements::sql_data_type_to_concrete_data_type;
+
+    #[test]
+    fn reject_long_set_operation_chain() {
+        // Regression for #11064: a long `UNION ALL` chain overflowed the stack in
+        // the stages after parsing. sqlparser allows 400 set operations per statement.
+        const LIMIT: usize = 400;
+
+        fn parse(sql: &str) -> Result<Vec<Statement>> {
+            ParserContext::create_with_dialect(sql, &GreptimeDbDialect {}, ParseOptions::default())
+        }
+        fn chain(operations: usize) -> String {
+            format!(
+                "SELECT 1 AS a{}",
+                " UNION ALL SELECT 1 AS a".repeat(operations)
+            )
+        }
+
+        for template in [
+            "{}",
+            "EXPLAIN {}",
+            "EXPLAIN ANALYZE {}",
+            "SELECT * FROM ({}) t",
+            "EXPLAIN SELECT * FROM ({}) t",
+            "WITH t AS ({}) SELECT * FROM t",
+            "SELECT ({})",
+            "SELECT * FROM t WHERE a IN ({})",
+            "INSERT INTO t {}",
+            "CREATE VIEW v AS {}",
+            "CREATE FLOW f SINK TO s AS {}",
+        ] {
+            let stmts = parse(&template.replace("{}", &chain(LIMIT))).unwrap();
+            assert_eq!(stmts.len(), 1, "{template}");
+
+            // The last one is far past what could be built and dropped safely.
+            for operations in [LIMIT + 1, 100_000] {
+                let err = parse(&template.replace("{}", &chain(operations))).unwrap_err();
+                assert!(
+                    err.output_msg().contains("recursion limit exceeded"),
+                    "{template}: {err:?}"
+                );
+            }
+        }
+
+        // The limit applies to each statement, not to the whole input.
+        let sql = format!("{0}; EXPLAIN {0}; {0}", chain(LIMIT));
+        assert_eq!(parse(&sql).unwrap().len(), 3);
+    }
 
     fn test_timestamp_precision(sql: &str, expected_type: ConcreteDataType) {
         match ParserContext::create_with_dialect(

@@ -446,7 +446,7 @@ datafusion-sql = { git = "https://github.com/GreptimeTeam/datafusion.git", rev =
 datafusion-substrait = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "f457a1e2620a818d908c3e8a61b243754637ccaf" }
 datafusion-pg-catalog = { git = "https://github.com/datafusion-contrib/datafusion-postgres.git", rev = "3ae0a6cb30b1c5131687f4637247ff4f84ac11e4" }
 arrow-pg = { git = "https://github.com/datafusion-contrib/datafusion-postgres.git", rev = "3ae0a6cb30b1c5131687f4637247ff4f84ac11e4" }
-sqlparser = { git = "https://github.com/GreptimeTeam/sqlparser-rs.git", rev = "9e9019bb1c7040ed956f654e39378dd42ab17884" }
+sqlparser = { git = "https://github.com/GreptimeTeam/sqlparser-rs.git", rev = "df2e694e75a5ecf637a375ced8055c6b32bfbe12" }
 
 # pprof 0.15.0 initializes framehop inside SIGPROF; pin the unreleased fix
 # that initializes it before sampling. Remove once tikv/pprof-rs#282 is released.
