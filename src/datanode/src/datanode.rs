@@ -407,6 +407,7 @@ impl DatanodeBuilder {
             )
             .await?;
         self.region_server = Some(region_server.clone());
+        region_server.set_controlled_by_metasrv(controlled_by_metasrv);
         // A region acknowledges only writes whose WAL append completed within its lease from
         // the metasrv.
         if controlled_by_metasrv && let Some(mito) = region_server.mito_engine() {

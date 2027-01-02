@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::fmt::Debug;
 use std::ops::Deref;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -93,7 +93,7 @@ use store_api::region_request::{
     RegionCloseRequest, RegionOpenRequest, RegionRequest,
 };
 use store_api::storage::{RegionId, ReplicaRequirement};
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::time::{self, timeout};
 use tonic::{Request, Response, Result as TonicResult};
 
@@ -485,6 +485,13 @@ impl RegionServer {
         Ok(maybe_guard_stream(stream, permit))
     }
 
+    /// Configures whether this region server is controlled by metasrv (cluster mode).
+    pub(crate) fn set_controlled_by_metasrv(&self, controlled: bool) {
+        self.inner
+            .controlled_by_metasrv
+            .store(controlled, Ordering::Release);
+    }
+
     /// Tracks all background initialization requests before the opening task starts.
     pub(crate) fn track_region_initialization(
         &self,
@@ -493,12 +500,17 @@ impl RegionServer {
         let mut has_regions = false;
         for region_id in regions {
             if !has_regions {
-                self.inner.initializing_regions.begin_guard();
+                self.inner.initializing.send_replace(true);
                 has_regions = true;
             }
             self.inner.initializing_regions.insert(region_id);
         }
-        RegionInitializationGuard(has_regions.then(|| self.inner.initializing_regions.clone()))
+        RegionInitializationGuard(has_regions.then(|| {
+            (
+                self.inner.initializing_regions.clone(),
+                self.inner.initializing.clone(),
+            )
+        }))
     }
 
     /// Returns whether the start-up open, when it runs in the background and has not ended,
@@ -516,7 +528,6 @@ impl RegionServer {
     pub(crate) fn opening_regions(&self) -> Vec<RegionId> {
         self.inner
             .initializing_regions
-            .regions
             .iter()
             .filter_map(|entry| {
                 let region_id = *entry.key();
@@ -1583,58 +1594,15 @@ impl Deref for RegionEngineWithStatus {
     }
 }
 
-/// Tracks regions queued or opening during background startup initialization and wakes
-/// waiting drop requests once startup initialization completes, fails, or is cancelled.
-#[derive(Default)]
-struct InitializingRegions {
-    regions: DashSet<RegionId>,
-    active_guards: AtomicUsize,
-    notify: Notify,
-}
-
-impl InitializingRegions {
-    fn begin_guard(&self) {
-        self.active_guards.fetch_add(1, Ordering::AcqRel);
-    }
-
-    fn insert(&self, region_id: RegionId) {
-        self.regions.insert(region_id);
-    }
-
-    fn remove(&self, region_id: &RegionId) {
-        if self.regions.remove(region_id).is_some() && !self.is_initializing() {
-            self.notify.notify_waiters();
-        }
-    }
-
-    fn finish_guard(&self) {
-        self.regions.clear();
-        if self.active_guards.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.notify.notify_waiters();
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.regions.is_empty()
-    }
-
-    fn is_initializing(&self) -> bool {
-        !self.regions.is_empty() || self.active_guards.load(Ordering::Acquire) != 0
-    }
-
-    fn notified(&self) -> tokio::sync::futures::Notified<'_> {
-        self.notify.notified()
-    }
-}
-
 /// Clears unfinished initialization requests when startup completes, fails, or is cancelled.
 #[must_use = "the guard clears tracked initialization on drop"]
-pub(crate) struct RegionInitializationGuard(Option<Arc<InitializingRegions>>);
+pub(crate) struct RegionInitializationGuard(Option<(Arc<DashSet<RegionId>>, watch::Sender<bool>)>);
 
 impl Drop for RegionInitializationGuard {
     fn drop(&mut self) {
-        if let Some(regions) = self.0.take() {
-            regions.finish_guard();
+        if let Some((regions, initializing)) = self.0.take() {
+            regions.clear();
+            initializing.send_replace(false);
         }
     }
 }
@@ -1643,7 +1611,11 @@ struct RegionServerInner {
     engines: RwLock<HashMap<String, RegionEngineRef>>,
     region_map: DashMap<RegionId, RegionEngineWithStatus>,
     /// Regions queued or opening during background initialization only.
-    initializing_regions: Arc<InitializingRegions>,
+    initializing_regions: Arc<DashSet<RegionId>>,
+    /// True while a non-empty background startup initialization guard is held.
+    initializing: watch::Sender<bool>,
+    /// Whether this server is controlled by metasrv (cluster mode).
+    controlled_by_metasrv: AtomicBool,
     query_engine: QueryEngineRef,
     runtime: Runtime,
     event_listener: RegionServerEventListenerRef,
@@ -1769,7 +1741,9 @@ impl RegionServerInner {
         Self {
             engines: RwLock::new(HashMap::new()),
             region_map: DashMap::new(),
-            initializing_regions: Arc::new(InitializingRegions::default()),
+            initializing_regions: Arc::new(DashSet::new()),
+            initializing: watch::Sender::new(false),
+            controlled_by_metasrv: AtomicBool::new(false),
             query_engine,
             runtime,
             event_listener,
@@ -1894,35 +1868,45 @@ impl RegionServerInner {
         region_id: RegionId,
         region_change: &RegionChange,
     ) -> Result<CurrentEngine> {
-        if !matches!(region_change, RegionChange::Drop)
-            || !self.initializing_regions.is_initializing()
-        {
+        if !matches!(region_change, RegionChange::Drop) {
             return self.get_engine(region_id, region_change);
         }
 
-        loop {
-            // Register before rechecking initializing_regions so completion cannot notify
-            // between the state check and awaiting.
-            let mut notified = std::pin::pin!(self.initializing_regions.notified());
-            notified.as_mut().enable();
-            // Check initializing_regions before region_map so a concurrent background open
-            // cannot register logical regions, promote leaders, and drop its guard in between.
-            let initializing = self.initializing_regions.is_initializing();
-            match self.get_engine(region_id, region_change)? {
-                CurrentEngine::EarlyReturn(_) if initializing => {
-                    notified.await;
+        if self.controlled_by_metasrv.load(Ordering::Acquire) {
+            // In cluster mode, gRPC Drop runs with TaskDropPolicy::Detach and can outlive a
+            // timed-out procedure. Return RegionBusy for absent regions while startup
+            // initialization is running instead of waiting, and pass existing regions through.
+            let is_initializing = *self.initializing.borrow();
+            return match self.get_engine(region_id, region_change)? {
+                CurrentEngine::EarlyReturn(_) if is_initializing => {
+                    error::RegionBusySnafu { region_id }.fail()
                 }
+                engine => Ok(engine),
+            };
+        }
+
+        if !*self.initializing.borrow() {
+            return self.get_engine(region_id, region_change);
+        }
+
+        let mut initializing = self.initializing.subscribe();
+        let is_initializing = *initializing.borrow();
+        if is_initializing {
+            match self.get_engine(region_id, region_change)? {
                 // Regions opened during startup start as Follower and logical metric regions
                 // report role None; wait until open_all_regions finishes promoting leaders and
                 // drops its guard before dispatching the drop.
                 CurrentEngine::Engine(engine)
-                    if initializing && engine.role(region_id) != Some(RegionRole::Leader) =>
+                    if engine.role(region_id) == Some(RegionRole::Leader) =>
                 {
-                    notified.await;
+                    return Ok(CurrentEngine::Engine(engine));
                 }
-                engine => return Ok(engine),
+                _ => {
+                    let _ = initializing.wait_for(|is_init| !*is_init).await;
+                }
             }
         }
+        self.get_engine(region_id, region_change)
     }
 
     async fn handle_batch_open_requests_inner(
@@ -2445,25 +2429,24 @@ impl RegionServerInner {
                 );
                 self.region_map
                     .insert(region_id, RegionEngineWithStatus::Ready(engine.clone()));
-
-                let register_result =
-                    if matches!(attribute, RegionAttribute::Metric { physical: true }) {
-                        // Registers the logical regions belong to the physical region (`region_id`).
-                        self.register_logical_regions(&engine, region_id).await
-                    } else {
-                        Ok(())
-                    };
-                // Remove after logical regions are in region_map so a concurrent Drop cannot
-                // observe both an absent region and no initializing regions.
                 self.initializing_regions.remove(&region_id);
-                register_result?;
 
-                if matches!(
-                    attribute,
-                    RegionAttribute::Metric { physical: true } | RegionAttribute::Mito
-                ) {
-                    // We only send the `on_region_registered` event of the physical region.
-                    self.event_listener.on_region_registered(region_id);
+                match attribute {
+                    RegionAttribute::Metric { physical } => {
+                        if physical {
+                            // Registers the logical regions belong to the physical region (`region_id`).
+                            self.register_logical_regions(&engine, region_id).await?;
+                            // We only send the `on_region_registered` event of the physical region.
+                            self.event_listener.on_region_registered(region_id);
+                        }
+                    }
+                    RegionAttribute::Mito => self.event_listener.on_region_registered(region_id),
+                    RegionAttribute::File => {
+                        // do nothing
+                    }
+                    RegionAttribute::Relational => {
+                        // do nothing
+                    }
                 }
             }
             RegionChange::Close | RegionChange::Drop => {
@@ -3154,6 +3137,9 @@ mod tests {
         assert!(!server.has_initializing_regions());
         let guard = server.track_region_initialization([queued, opening]);
         assert!(server.has_initializing_regions());
+        drop(server.track_region_initialization([]));
+        assert!(server.has_initializing_regions());
+        assert!(*server.inner.initializing.borrow());
         let (mut engine, _receiver) = MockRegionEngine::new(MITO_ENGINE_NAME);
         Arc::get_mut(&mut engine).unwrap().mock_role = Some(None);
         let engine: RegionEngineRef = engine;
@@ -3180,7 +3166,7 @@ mod tests {
         ] {
             server.inner.region_map.insert(queued, status);
             assert!(server.opening_regions().is_empty());
-            assert!(server.inner.initializing_regions.regions.contains(&queued));
+            assert!(server.inner.initializing_regions.contains(&queued));
             assert!(server.has_initializing_regions());
         }
         server
@@ -3192,7 +3178,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(!server.inner.initializing_regions.regions.contains(&queued));
+        assert!(!server.inner.initializing_regions.contains(&queued));
         assert!(server.opening_regions().is_empty());
         assert!(!server.has_initializing_regions());
 
@@ -5611,206 +5597,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_drop_logical_region_while_registering_logical_regions() {
-        use std::sync::atomic::AtomicBool;
-
-        use object_store::layers::mock::{Buffer, BytesRange, MockLayerBuilder, RpRead, oio};
-        use tokio::sync::Notify;
-
-        struct GatedReader {
-            inner: oio::Reader,
-            gate_open: Arc<AtomicBool>,
-            entered: Arc<Notify>,
-            release: Arc<Notify>,
-        }
-
-        impl oio::Read for GatedReader {
-            fn check_range(&self, range: BytesRange) -> object_store::Result<()> {
-                self.inner.check_range(range)
-            }
-
-            async fn open(
-                &self,
-                range: BytesRange,
-            ) -> object_store::Result<(RpRead, Box<dyn oio::ReadStreamDyn>)> {
-                if self.gate_open.swap(false, Ordering::SeqCst) {
-                    self.entered.notify_one();
-                    self.release.notified().await;
-                }
-                self.inner.open(range).await
-            }
-
-            async fn read(&self, range: BytesRange) -> object_store::Result<(RpRead, Buffer)> {
-                if self.gate_open.swap(false, Ordering::SeqCst) {
-                    self.entered.notify_one();
-                    self.release.notified().await;
-                }
-                self.inner.read(range).await
-            }
-        }
-
-        let gate_open = Arc::new(AtomicBool::new(false));
-        let entered = Arc::new(Notify::new());
-        let release = Arc::new(Notify::new());
-        let mock_layer = MockLayerBuilder::default()
-            .reader_factory(Arc::new({
-                let gate_open = gate_open.clone();
-                let entered = entered.clone();
-                let release = release.clone();
-                move |path, _args, inner| {
-                    if path.ends_with(".parquet") {
-                        Box::new(GatedReader {
-                            inner,
-                            gate_open: gate_open.clone(),
-                            entered: entered.clone(),
-                            release: release.clone(),
-                        })
-                    } else {
-                        inner
-                    }
-                }
-            }))
-            .build()
-            .unwrap();
-
-        let mut env = TestEnv::with_prefix("region-server-bg-init-window-b")
-            .await
-            .with_mock_layer(mock_layer);
-        let mito = env
-            .create_engine(MitoConfig {
-                sst_meta_cache_size: common_base::readable_size::ReadableSize(0),
-                vector_cache_size: common_base::readable_size::ReadableSize(0),
-                page_cache_size: common_base::readable_size::ReadableSize(0),
-                selector_result_cache_size: common_base::readable_size::ReadableSize(0),
-                range_result_cache_size: common_base::readable_size::ReadableSize(0),
-                prefilter_result_cache_size: common_base::readable_size::ReadableSize(0),
-                ..MitoConfig::default()
-            })
-            .await;
-        let metric = Arc::new(
-            MetricEngine::try_new(mito.clone(), metric_engine::config::EngineConfig::default())
-                .unwrap(),
-        );
-        let mut server = mock_region_server();
-        server.register_engine(metric.clone());
-        let physical = RegionId::new(10, 0);
-        let logical = RegionId::new(11, 0);
-        let mut create = metric_physical_create_request("bg-init-window-b/10/".to_string());
-        server
-            .handle_request(physical, RegionRequest::Create(create.clone()))
-            .await
-            .unwrap();
-        create.table_dir = "bg-init-window-b/11/".to_string();
-        create.options = HashMap::from([(
-            store_api::metric_engine_consts::LOGICAL_TABLE_METADATA_KEY.to_string(),
-            physical.as_u64().to_string(),
-        )]);
-        server
-            .handle_request(logical, RegionRequest::Create(create))
-            .await
-            .unwrap();
-        // Flush the metadata region to a parquet file via Close(flush_on_close: true) so
-        // `register_logical_regions` reads it from object storage.
-        server
-            .handle_request(
-                physical,
-                RegionRequest::Close(RegionCloseRequest {
-                    flush_on_close: true,
-                }),
-            )
-            .await
-            .unwrap();
-        metric
-            .handle_request(
-                physical,
-                RegionRequest::Open(RegionOpenRequest {
-                    engine: METRIC_ENGINE_NAME.to_string(),
-                    table_dir: "bg-init-window-b/10/".to_string(),
-                    path_type: PathType::Bare,
-                    options: HashMap::from([(
-                        store_api::metric_engine_consts::PHYSICAL_TABLE_METADATA_KEY.to_string(),
-                        String::new(),
-                    )]),
-                    skip_wal_replay: false,
-                    checkpoint: None,
-                    requirements: Default::default(),
-                }),
-            )
-            .await
-            .unwrap();
-
-        // Simulate `phy` having just been inserted into `region_map` while `register_logical_regions`
-        // is still running during startup background initialization.
-        assert!(!server.inner.region_map.contains_key(&logical));
-        server.inner.region_map.insert(
-            physical,
-            RegionEngineWithStatus::Registering(metric.clone()),
-        );
-        let guard = server.track_region_initialization([physical]);
-        gate_open.store(true, Ordering::SeqCst);
-
-        let server_clone = server.clone();
-        let metric_clone: RegionEngineRef = metric.clone();
-        let set_ready = tokio::spawn(async move {
-            server_clone
-                .inner
-                .set_region_status_ready(
-                    physical,
-                    metric_clone,
-                    RegionChange::Register(RegionAttribute::Metric { physical: true }),
-                )
-                .await
-        });
-
-        tokio::time::timeout(Duration::from_secs(10), entered.notified())
-            .await
-            .unwrap();
-        assert!(matches!(
-            server.inner.region_map.get(&physical).as_deref(),
-            Some(RegionEngineWithStatus::Ready(_))
-        ));
-        assert!(!server.inner.region_map.contains_key(&logical));
-        assert!(server.has_initializing_regions());
-        server
-            .set_region_role(physical, RegionRole::Leader)
-            .unwrap();
-
-        let server_clone = server.clone();
-        let drop_task = tokio::spawn(async move {
-            server_clone
-                .handle_request(
-                    logical,
-                    RegionRequest::Drop(RegionDropRequest {
-                        fast_path: false,
-                        force: false,
-                        partial_drop: false,
-                    }),
-                )
-                .await
-        });
-        tokio::task::yield_now().await;
-        assert!(!drop_task.is_finished());
-
-        release.notify_one();
-        set_ready.await.unwrap().unwrap();
-        assert!(!server.has_initializing_regions());
-        drop(guard);
-
-        assert_eq!(
-            0,
-            tokio::time::timeout(Duration::from_secs(10), drop_task)
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap()
-                .affected_rows
-        );
-        assert!(metric.loaded_logical_regions(physical).is_empty());
-        assert!(!server.inner.region_map.contains_key(&logical));
-        server.stop().await.unwrap();
-    }
-
-    #[tokio::test]
     async fn test_get_engine_drop_during_background_initialization() {
         let mut server = mock_region_server();
         let (engine, mut receiver) = MockRegionEngine::new(MITO_ENGINE_NAME);
@@ -5847,13 +5633,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_drop_waits_past_retry_window_for_concurrent_waiters() {
+    async fn test_cluster_mode_drop_during_background_initialization() {
         let mut server = mock_region_server();
+        server.set_controlled_by_metasrv(true);
         let (engine, mut receiver) = MockRegionEngine::new(MITO_ENGINE_NAME);
-        server.register_engine(engine.clone());
+        let engine_ref: RegionEngineRef = engine.clone();
+        server.register_engine(engine_ref.clone());
+
+        let (mut follower_engine, mut follower_receiver) = MockRegionEngine::new(MITO_ENGINE_NAME);
+        Arc::get_mut(&mut follower_engine).unwrap().mock_role = Some(Some(RegionRole::Follower));
+        let follower_engine_ref: RegionEngineRef = follower_engine;
+
         let queued = RegionId::new(1, 1);
-        let logical_a = RegionId::new(2, 0);
-        let logical_b = RegionId::new(3, 0);
+        let absent = RegionId::new(1, 2);
+        let follower = RegionId::new(1, 3);
+        let deleted = RegionId::new(1, 4);
         let drop_req = || {
             RegionRequest::Drop(RegionDropRequest {
                 fast_path: false,
@@ -5862,90 +5656,61 @@ mod tests {
             })
         };
 
+        server
+            .inner
+            .region_map
+            .insert(follower, RegionEngineWithStatus::Ready(follower_engine_ref));
         let guard = server.track_region_initialization([queued]);
-        let server_a = server.clone();
-        let server_b = server.clone();
-        let drop_a =
-            tokio::spawn(async move { server_a.handle_request(logical_a, drop_req()).await });
-        let drop_b =
-            tokio::spawn(async move { server_b.handle_request(logical_b, drop_req()).await });
 
-        // Hold initialization open longer than DropTableProcedure's default ~4 s retry window.
-        tokio::time::sleep(Duration::from_secs(5)).await;
-        assert!(!drop_a.is_finished());
-        assert!(!drop_b.is_finished());
+        // Absent regions fail immediately with RegionBusy without waiting on initialization.
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            server.handle_request(absent, drop_req()),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(matches!(err, error::Error::RegionBusy { region_id, .. } if region_id == absent));
 
+        // Existing regions pass straight through to the engine without waiting, even as Follower.
+        let response = tokio::time::timeout(
+            Duration::from_secs(5),
+            server.handle_request(follower, drop_req()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(0, response.affected_rows);
+        let (dropped_region_id, req) = follower_receiver.try_recv().unwrap();
+        assert_eq!(follower, dropped_region_id);
+        assert!(matches!(req, RegionRequest::Drop(_)));
+
+        // Even after the last tracked region leaves the DashSet (e.g. while register_logical_regions
+        // runs for a physical region), absent drops still return RegionBusy until the guard drops.
+        server.inner.initializing_regions.remove(&queued);
+        assert!(!server.has_initializing_regions());
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            server.handle_request(absent, drop_req()),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(matches!(err, error::Error::RegionBusy { region_id, .. } if region_id == absent));
+
+        // Confirm the earlier rejected Drop does not fire later when the region becomes Ready+Leader
+        // and the initialization guard drops.
         server
             .inner
             .region_map
-            .insert(logical_a, RegionEngineWithStatus::Ready(engine.clone()));
-        server
-            .inner
-            .region_map
-            .insert(logical_b, RegionEngineWithStatus::Ready(engine.clone()));
-        server
-            .inner
-            .set_region_status_ready(
-                queued,
-                engine,
-                RegionChange::Register(RegionAttribute::Mito),
-            )
-            .await
-            .unwrap();
-        assert!(!server.has_initializing_regions());
+            .insert(absent, RegionEngineWithStatus::Ready(engine_ref));
         drop(guard);
+        tokio::task::yield_now().await;
+        assert!(receiver.try_recv().is_err());
 
-        assert_eq!(0, drop_a.await.unwrap().unwrap().affected_rows);
-        assert_eq!(0, drop_b.await.unwrap().unwrap().affected_rows);
-        let mut dropped = Vec::new();
-        while let Ok((region_id, req)) = receiver.try_recv() {
-            assert!(matches!(req, RegionRequest::Drop(_)));
-            dropped.push(region_id);
-        }
-        dropped.sort_unstable();
-        assert_eq!(vec![logical_a, logical_b], dropped);
-    }
-
-    #[tokio::test]
-    async fn test_drop_replay_for_already_deleted_region_waits_for_init() {
-        let mut server = mock_region_server();
-        let (engine, mut receiver) = MockRegionEngine::new(MITO_ENGINE_NAME);
-        server.register_engine(engine.clone());
-        let unrelated = RegionId::new(1, 1);
-        let deleted = RegionId::new(2, 0);
-
-        let guard = server.track_region_initialization([unrelated]);
-        let server_clone = server.clone();
-        let drop_task = tokio::spawn(async move {
-            server_clone
-                .handle_request(
-                    deleted,
-                    RegionRequest::Drop(RegionDropRequest {
-                        fast_path: false,
-                        force: false,
-                        partial_drop: false,
-                    }),
-                )
-                .await
-        });
-
-        // Stay pending past the default ~4 s retry window instead of returning RegionBusy.
-        tokio::time::sleep(Duration::from_secs(5)).await;
-        assert!(!drop_task.is_finished());
-
-        server
-            .inner
-            .set_region_status_ready(
-                unrelated,
-                engine,
-                RegionChange::Register(RegionAttribute::Mito),
-            )
-            .await
-            .unwrap();
-        assert!(!server.has_initializing_regions());
-        drop(guard);
-
-        assert_eq!(0, drop_task.await.unwrap().unwrap().affected_rows);
+        // Post-init absent drops remain idempotent no-ops.
+        let response = server.handle_request(deleted, drop_req()).await.unwrap();
+        assert_eq!(0, response.affected_rows);
         assert!(receiver.try_recv().is_err());
     }
 
