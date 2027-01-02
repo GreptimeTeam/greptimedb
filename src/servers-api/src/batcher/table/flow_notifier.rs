@@ -56,8 +56,10 @@ impl FlowNotifier {
         Some(Self { notifier })
     }
 
-    /// Enqueues one notification for batches from the same table.
-    /// Never waits for queue capacity or delivery and never changes the write result.
+    /// Enqueues one notification for batches from the same table, or returns
+    /// without enqueueing when the flow cache has a warm empty entry for the
+    /// table. Never waits for queue capacity or delivery and never changes the
+    /// write result.
     pub async fn notify<'a>(
         &self,
         table_info: TableInfoRef,

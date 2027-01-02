@@ -323,7 +323,7 @@ impl OpenTelemetryProtocolHandler for Instance {
                     if other.is_empty() {
                         Ok(Output::new_with_affected_rows(0))
                     } else {
-                        self.handle_otlp_metric_row_inserts_with_tables(
+                        self.handle_otlp_metric_row_inserts_inner(
                             RowInsertRequests { inserts: other },
                             confirmed.clone(),
                             &metric_ctx,
@@ -353,7 +353,7 @@ impl OpenTelemetryProtocolHandler for Instance {
                 .context(error::ExecuteGrpcQuerySnafu)?;
         } else {
             let output = self
-                .handle_otlp_metric_row_inserts_with_tables(
+                .handle_otlp_metric_row_inserts_inner(
                     requests,
                     ctx.clone(),
                     &metric_ctx,
@@ -525,11 +525,11 @@ impl Instance {
         ctx: QueryContextRef,
         metric_ctx: &OtlpMetricCtx,
     ) -> ServerResult<Output> {
-        self.handle_otlp_metric_row_inserts_with_tables(requests, ctx, metric_ctx, None)
+        self.handle_otlp_metric_row_inserts_inner(requests, ctx, metric_ctx, None)
             .await
     }
 
-    async fn handle_otlp_metric_row_inserts_with_tables(
+    async fn handle_otlp_metric_row_inserts_inner(
         &self,
         requests: RowInsertRequests,
         ctx: QueryContextRef,

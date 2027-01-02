@@ -293,32 +293,6 @@ fn metric_table_names<'a>(
 }
 
 impl Inserter {
-    async fn lookup_metric_tables(
-        &self,
-        names: Vec<TableName>,
-    ) -> Result<HashMap<String, Option<TableRef>>> {
-        if names.is_empty() {
-            return Ok(HashMap::new());
-        }
-        let tables = self
-            .catalog_manager
-            .tables_by_names(&names, None)
-            .await
-            .context(CatalogSnafu)?;
-        Ok(names
-            .into_iter()
-            .map(|name| name.table_name)
-            .zip(tables)
-            .collect())
-    }
-
-    fn is_metric_batching_disabled(&self, ctx: &QueryContextRef) -> Result<bool> {
-        Ok(self.auto_create_disabled_reason(ctx)?.is_some()
-            || ctx
-                .extension(TTL_KEY)
-                .is_some_and(|ttl| !is_retention_ttl(ttl)))
-    }
-
     /// Returns bulk and direct inserts in input order. Prefetched observations
     /// apply only to routing within the same catalog and schema. The batcher
     /// resolves its own schema before DDL.
@@ -398,6 +372,32 @@ impl Inserter {
             }
         }
         Ok((batched, direct))
+    }
+
+    async fn lookup_metric_tables(
+        &self,
+        names: Vec<TableName>,
+    ) -> Result<HashMap<String, Option<TableRef>>> {
+        if names.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let tables = self
+            .catalog_manager
+            .tables_by_names(&names, None)
+            .await
+            .context(CatalogSnafu)?;
+        Ok(names
+            .into_iter()
+            .map(|name| name.table_name)
+            .zip(tables)
+            .collect())
+    }
+
+    fn is_metric_batching_disabled(&self, ctx: &QueryContextRef) -> Result<bool> {
+        Ok(self.auto_create_disabled_reason(ctx)?.is_some()
+            || ctx
+                .extension(TTL_KEY)
+                .is_some_and(|ttl| !is_retention_ttl(ttl)))
     }
 
     /// Meters an original logical-table request before bulk routing, without
@@ -3819,9 +3819,23 @@ pub fn fill_table_options_for_create(
     }
 }
 
-// The logical bulk encoder only supports scalar metric schemas without datatype
-// extensions (for example JSON or vector types). Any time index unit is accepted
-// because batch alignment converts it to the destination table's unit.
+/// Checks the binding required to encode a logical table directly into physical regions.
+pub fn is_bulk_logical_table(info: &TableInfo, physical_table: &str) -> bool {
+    info.meta.engine == METRIC_ENGINE_NAME
+        && !info.is_ttl_instant_table()
+        && info
+            .meta
+            .options
+            .extra_options
+            .get(LOGICAL_TABLE_METADATA_KEY)
+            .map(String::as_str)
+            == Some(physical_table)
+}
+
+/// Checks whether a request uses only scalar metric column types supported by
+/// the logical bulk encoder (without datatype extensions such as JSON or vector
+/// types). Any time index unit is accepted because batch alignment converts it
+/// to the destination table's unit.
 fn is_scalar_metric_request(request: &RowInsertRequest) -> bool {
     request.rows.as_ref().is_none_or(|rows| {
         rows.schema.iter().all(|column| {
@@ -3854,19 +3868,6 @@ fn can_batch_metric_table(info: &TableInfo, physical_table: &str) -> bool {
         .primary_key_indices
         .iter()
         .all(|&index| columns[index].is_nullable())
-}
-
-/// Checks the binding required to encode a logical table directly into physical regions.
-pub fn is_bulk_logical_table(info: &TableInfo, physical_table: &str) -> bool {
-    info.meta.engine == METRIC_ENGINE_NAME
-        && !info.is_ttl_instant_table()
-        && info
-            .meta
-            .options
-            .extra_options
-            .get(LOGICAL_TABLE_METADATA_KEY)
-            .map(String::as_str)
-            == Some(physical_table)
 }
 
 /// The parsed per-table semantic index: `{schema -> {table -> {key -> value}}}`,
