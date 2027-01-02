@@ -1775,8 +1775,6 @@ impl PromPlanner {
         // Only a known Float, one-field selector chains; Histogram or unknown kinds keep the plan
         // they had, and a multi-field vector keeps the set operator's refusal.
         let chained_expr = (statement_kind == Some(FieldKind::Float)
-            && matches!(selectors.len(), 2 | 3)
-            && inputs.len() == selectors.len()
             && inputs.iter().all(|input| input.schema.fields.len() == 1))
         .then(|| chain_same_aggregate_scalar_filters(effective_expr))
         .flatten();

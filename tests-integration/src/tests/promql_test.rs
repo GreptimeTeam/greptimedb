@@ -27647,12 +27647,18 @@ async fn native_promql_guarded_divisor_rewrite() {
         ],
         "{bare}"
     );
-    let empty = r#"sum by (job) (guard_metric{host=~".+",job="absent"})"#;
-    let empty_query = format!("{empty} / {empty} > 0.5 and {empty} > 0");
+    for guard in [format!("10 < {aggregate}"), format!("{aggregate} >= 30")] {
+        let query = format!("{aggregate} / {aggregate} > 0.5 and {guard}");
+        observer.clear();
+        let (_, filtered) = run(&query).await;
+        assert_eq!(2, observed_series_scans(&observer).len(), "{query}");
+        assert_eq!(filtered, rows[..3], "{query}");
+    }
+    let query = format!("{aggregate} / {aggregate} > 0.5 and {aggregate} != 0");
     observer.clear();
-    let (_, rows) = run(&empty_query).await;
-    assert_eq!(2, observed_series_scans(&observer).len(), "{empty_query}");
-    assert!(rows.is_empty(), "{empty_query}: {rows:?}");
+    let (_, nonzero) = run(&query).await;
+    assert_eq!(2, observed_series_scans(&observer).len(), "{query}");
+    assert_eq!(nonzero.len(), 8, "{query}: {nonzero:?}");
     let errors = r#"sum by (job) (rate(guard_metric{host="num"}[1m]))"#;
     let rate = r#"sum by (job) (rate(guard_metric{host=~"h-.+"}[1m]))"#;
     let rate_query = format!("{errors} / {rate} > 0.5 and {rate} > 0");

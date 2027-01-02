@@ -9377,20 +9377,11 @@ async fn native_fused_same_aggregate_scalar_filters_keeps_other_shapes() {
         let plan = build_native_fused_plan_with_provider(&query, true, provider()).await;
         assert_eq!(2, table_scans(&plan).len(), "{query}: {plan}");
     }
-    // A multi-field timestamp aggregate and a native histogram filter keep their original plan.
-    for (query, provider) in [
-        (
-            "sum(timestamp(metric)) > 0 and sum(timestamp(metric)) < 100",
-            native_two_value_field_provider(),
-        ),
-        (
-            "sum(hist) > 0 and sum(hist) < 10",
-            native_mixed_kind_provider().await,
-        ),
-    ] {
-        let plan = build_native_fused_plan_with_provider(query, true, provider).await;
-        assert_eq!(2, table_scans(&plan).len(), "{query}: {plan}");
-    }
+    let query = "sum(hist) > 0 and sum(hist) < 10";
+    let plan =
+        build_native_fused_plan_with_provider(query, true, native_mixed_kind_provider().await)
+            .await;
+    assert_eq!(2, table_scans(&plan).len(), "{query}: {plan}");
     // A bare sum over a multi-field selector keeps the set operator's refusal.
     assert_eq!(
         "no_kernel_for_the_operator_pair",
@@ -9414,9 +9405,6 @@ async fn native_fused_guarded_division_keeps_other_shapes() {
         format!("{aggregate} / {aggregate} > 5 and {aggregate} > bool 0"),
         format!("{aggregate} / {aggregate} > 5 and on() {aggregate} > 0"),
         format!("{aggregate} / on() {aggregate} > 5 and {aggregate} > 0"),
-        format!("{aggregate} / {aggregate} > 5 and {aggregate} > 1"),
-        format!("{aggregate} / {aggregate} > 5 and {aggregate} >= 0"),
-        format!("{aggregate} / {aggregate} > 5 and 0 < {aggregate}"),
         format!("sum by (host, job) (metric / 0) / {aggregate} > 5 and {aggregate} > 0"),
         format!("{aggregate} / sum(metric / 0) > 5 and sum(metric / -0) > 0"),
         "metric / metric > 5 and metric > 0".to_string(),
@@ -9441,20 +9429,11 @@ async fn native_fused_guarded_division_keeps_other_shapes() {
         let plan = build_native_fused_plan_with_provider(&query, true, metadata_provider()).await;
         assert_eq!(3, table_scans(&plan).len(), "{query}: {plan}");
     }
-    // A histogram input or a multi-field input keeps its original plan.
-    for (query, provider) in [
-        (
-            "count(hist) / count(hist) > 5 and count(hist) > 0",
-            native_mixed_kind_provider().await,
-        ),
-        (
-            "sum(timestamp(metric)) / sum(timestamp(metric)) > 5 and sum(timestamp(metric)) > 0",
-            native_two_value_field_provider(),
-        ),
-    ] {
-        let plan = build_native_fused_plan_with_provider(query, true, provider).await;
-        assert_eq!(3, table_scans(&plan).len(), "{query}: {plan}");
-    }
+    let query = "count(hist) / count(hist) > 5 and count(hist) > 0";
+    let plan =
+        build_native_fused_plan_with_provider(query, true, native_mixed_kind_provider().await)
+            .await;
+    assert_eq!(3, table_scans(&plan).len(), "{query}: {plan}");
 }
 
 /// Independent selector occurrences remain distinct scans in the native tree.

@@ -666,8 +666,8 @@ pub(crate) fn chain_same_aggregate_scalar_filters(expr: &PromExpr) -> Option<Pro
     let PromExpr::Binary(right) = unparen(&and.rhs) else {
         return None;
     };
-    let (left_vector, _) = filter_parts(left)?;
-    let (right_vector, threshold) = filter_parts(right)?;
+    let left_vector = filter_vector(left)?;
+    let right_vector = filter_vector(right)?;
     if !same_aggregate_target(right_vector) {
         return None;
     }
@@ -679,9 +679,6 @@ pub(crate) fn chain_same_aggregate_scalar_filters(expr: &PromExpr) -> Option<Pro
     };
     if division.op.id() != token::T_DIV
         || refuses_modifier(division.modifier.as_ref())
-        || right.op.id() != token::T_GTR
-        || right.lhs.value_type() != ValueType::Vector
-        || threshold != 0.0
         || unparen(&division.rhs) != right_vector
         || !same_aggregate_target(&division.lhs)
     {
@@ -703,8 +700,8 @@ fn replace_filter_vector(comparison: &BinaryExpr, vector: PromExpr) -> PromExpr 
     PromExpr::Binary(replaced)
 }
 
-/// The vector side and scalar side of a constant scalar filtering comparison.
-fn filter_parts(comparison: &BinaryExpr) -> Option<(&PromExpr, f64)> {
+/// The vector side of a constant scalar filtering comparison.
+fn filter_vector(comparison: &BinaryExpr) -> Option<&PromExpr> {
     if !comparison.op.is_comparison_operator()
         || comparison.return_bool()
         || refuses_modifier(comparison.modifier.as_ref())
@@ -720,7 +717,8 @@ fn filter_parts(comparison: &BinaryExpr) -> Option<(&PromExpr, f64)> {
         }
         _ => return None,
     };
-    Some((unparen(vector), constant_value(scalar)?))
+    constant_value(scalar)?;
+    Some(unparen(vector))
 }
 
 /// Keep numeric expressions out of the repeated subtree: AST equality does not distinguish
