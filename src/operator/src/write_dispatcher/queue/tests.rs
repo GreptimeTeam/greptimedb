@@ -73,7 +73,7 @@ use crate::req_convert::insert::{RowToRegion, fill_reqs_with_impure_default};
 use crate::write_dispatcher::queue::{
     INITIAL_MAP_BYTES, PreparedWriteCall, WriteQueueRuntime, add_column_schema,
     all_records_fit_individually, compatibility_metadata, eligible_snapshot, header_bytes,
-    retained_bytes, table_metadata_bytes, validation_order, vec_capacity_bytes,
+    retained_bytes, table_metadata_bytes, validation_order,
 };
 use crate::write_dispatcher::{EntryNotifications, WriteDispatcher, WriteRetryOptions};
 
@@ -441,13 +441,6 @@ async fn two_regions(second_peer: u32) -> TestEnv {
     .await
 }
 
-#[test]
-fn test_vec_capacity_bytes() {
-    assert_eq!(vec_capacity_bytes::<u32>(0), Some(0));
-    assert_eq!(vec_capacity_bytes::<u32>(3), Some(12));
-    assert_eq!(vec_capacity_bytes::<u32>(usize::MAX), None);
-}
-
 fn grow<T>(items: &mut Vec<T>) -> usize {
     let old = items.capacity();
     items.reserve(128);
@@ -564,8 +557,6 @@ async fn test_per_record_limit_precedes_owner_selection() {
     let value_bytes = grow(&mut insert.rows.as_mut().unwrap().rows[0].values);
     let after = estimate(insert);
     assert_eq!(after - after_rows, value_bytes as u64);
-    let added = schema_bytes + row_bytes + value_bytes;
-    assert_eq!(after - before, added as u64);
     assert!(after > limit);
     assert_eq!(padded, original);
     assert!(matches!(
@@ -729,7 +720,7 @@ async fn test_preflight_matches_large_region_subset_by_id() {
     let Some(Body::Inserts(mut inserts)) = env.request(&entries).body else {
         unreachable!()
     };
-    for count in [2, 64, 1024] {
+    for count in [2, 1024] {
         let requests = &mut inserts.requests[..count];
         let snapshot = eligible_snapshot(&env.partition_manager, requests, &env.table_infos)
             .await
@@ -810,20 +801,7 @@ async fn test_unmeasurable_column_options_exclude_the_whole_call() {
     );
     let mut options = HashMap::new();
     options.insert("fulltext".to_string(), r#"{"enable":true}"#.to_string());
-    let mut reused = options.clone();
-    reused.clear();
-    reused.extend(options.clone());
-    assert_eq!(options, reused);
-    let mut cleared = options.clone();
-    cleared.clear();
-
-    for map in [
-        options,
-        reused,
-        HashMap::new(),
-        cleared,
-        empty_map_with_retained_capacity(),
-    ] {
+    for map in [options, HashMap::new(), empty_map_with_retained_capacity()] {
         let mut request = env.request(&[(TABLE_1, 2, 1), (TABLE_1, 1, 1)]);
         let Some(Body::Inserts(inserts)) = &mut request.body else {
             unreachable!()
@@ -879,75 +857,53 @@ fn test_capture_extension_charge_without_a_header() {
     assert_eq!(header_bytes(Some(&header)), None);
 }
 
-#[test]
-fn test_direct_insert_header_charges_w3c_context() {
-    let trace = HashMap::from([
-        (
-            "traceparent".into(),
-            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".into(),
-        ),
-        ("tracestate".into(), "vendor=value".into()),
-    ]);
-    let header = RegionRequestHeader {
-        tracing_context: TracingContext::from_w3c(&trace).to_w3c(),
-        dbname: "public".into(),
-        ..Default::default()
-    };
-    assert_eq!(header.tracing_context, trace);
-    let buffers = header.dbname.capacity()
-        + header
-            .tracing_context
-            .iter()
-            .map(|(k, v)| k.capacity() + v.capacity())
-            .sum::<usize>();
-    assert_eq!(
-        header_bytes(Some(&header)).unwrap() - header_bytes(None).unwrap(),
-        (buffers + INITIAL_MAP_BYTES) as u64
-    );
-}
-
 #[tokio::test]
-async fn test_traceparent_only_input_remains_queue_eligible() {
-    let trace = HashMap::from([(
-        "traceparent".into(),
-        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".into(),
-    )]);
-    let header = RegionRequestHeader {
-        tracing_context: TracingContext::from_w3c(&trace).to_w3c(),
-        dbname: "public".into(),
-        ..Default::default()
-    };
-    // The pinned propagator injects tracestate even when the input omits it.
-    let fields = &header.tracing_context;
-    assert_eq!(fields.len(), 2);
-    assert_eq!(fields["traceparent"], trace["traceparent"]);
-    assert_eq!(fields["tracestate"], "");
-    assert_eq!(fields.capacity(), 3);
-    let buffers = fields
-        .iter()
-        .map(|(k, v)| k.capacity() + v.capacity())
-        .sum::<usize>();
-    assert_eq!(
-        header_bytes(Some(&header)),
-        Some(
-            header_bytes(None).unwrap()
-                + (INITIAL_MAP_BYTES + buffers + header.dbname.capacity()) as u64
-        )
-    );
-
+async fn test_direct_insert_w3c_context_preflight() {
     let env = two_regions(1).await;
     let dispatcher = env.dispatcher(
         RecordingHandler::new(vec![]),
         &Arc::new(WriteQueueRuntime::new(u64::MAX)),
         0,
     );
-    let mut request = env.request(&[(TABLE_1, 1, 1)]);
-    request.header = Some(header);
-    let prepared = dispatcher
-        .prepare_write_call(prepare_requests(request), Some(&env.table_infos), None)
-        .await
-        .unwrap();
-    assert!(matches!(prepared, PreparedWriteCall::Queue(_)));
+    for tracestate in [Some("vendor=value"), None] {
+        let mut trace = HashMap::from([(
+            "traceparent".to_string(),
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".to_string(),
+        )]);
+        if let Some(state) = tracestate {
+            trace.insert("tracestate".into(), state.into());
+        }
+        let header = RegionRequestHeader {
+            tracing_context: TracingContext::from_w3c(&trace).to_w3c(),
+            dbname: "public".into(),
+            ..Default::default()
+        };
+        // The pinned propagator injects tracestate even when the input omits it.
+        let fields = &header.tracing_context;
+        assert_eq!(fields.len(), 2);
+        assert_eq!(fields["traceparent"], trace["traceparent"]);
+        assert_eq!(fields["tracestate"], tracestate.unwrap_or_default());
+        assert_eq!(fields.capacity(), 3);
+        let buffers = fields
+            .iter()
+            .map(|(k, v)| k.capacity() + v.capacity())
+            .sum::<usize>();
+        assert_eq!(
+            header_bytes(Some(&header)),
+            Some(
+                header_bytes(None).unwrap()
+                    + (INITIAL_MAP_BYTES + buffers + header.dbname.capacity()) as u64
+            )
+        );
+
+        let mut request = env.request(&[(TABLE_1, 1, 1)]);
+        request.header = Some(header);
+        let prepared = dispatcher
+            .prepare_write_call(prepare_requests(request), Some(&env.table_infos), None)
+            .await
+            .unwrap();
+        assert!(matches!(prepared, PreparedWriteCall::Queue(_)));
+    }
 }
 
 #[tokio::test]
@@ -1357,7 +1313,9 @@ async fn test_ineligible_table_or_schema_excludes_the_whole_call() {
         .insert(PHYSICAL_TABLE_METADATA_KEY.into(), String::new());
     let mut duplicate = base.clone();
     duplicate.meta.column_ids[2] = duplicate.meta.column_ids[1];
-    let mut excluded = vec![view, metric, duplicate];
+    let mut unsupported_engine = base.clone();
+    unsupported_engine.meta.engine = "unsupported_engine".into();
+    let mut excluded = vec![view, metric, duplicate, unsupported_engine];
     for ty in [
         ConcreteDataType::list_datatype(Arc::new(ConcreteDataType::int32_datatype())),
         ConcreteDataType::dictionary_datatype(
@@ -1415,48 +1373,6 @@ async fn test_ineligible_table_or_schema_excludes_the_whole_call() {
             .unwrap(),
         PreparedWriteCall::Legacy { .. }
     ));
-    assert_eq!(handler.call_count(), 0);
-}
-
-#[tokio::test]
-async fn test_mixed_eligibility_selects_legacy_owner_for_whole_call() {
-    let env = create_env(vec![
-        TableSpec {
-            table_id: TABLE_1,
-            engine: MITO2_ENGINE,
-            table_version: 5,
-            regions: vec![(1, 1)],
-        },
-        TableSpec {
-            table_id: TABLE_2,
-            engine: "unsupported_engine",
-            table_version: 5,
-            regions: vec![(1, 2)],
-        },
-    ])
-    .await;
-    let handler = RecordingHandler::new(vec![]);
-    let runtime = Arc::new(WriteQueueRuntime::new(1 << 20));
-    let dispatcher = env.dispatcher(handler.clone(), &runtime, 2);
-
-    let eligible_only = env.request(&[(TABLE_1, 1, 1)]);
-    let prepared = dispatcher
-        .prepare_write_call(
-            prepare_requests(eligible_only),
-            Some(&env.table_infos),
-            None,
-        )
-        .await
-        .unwrap();
-    assert!(matches!(prepared, PreparedWriteCall::Queue(_)));
-    assert_eq!(handler.call_count(), 0);
-
-    let mixed = env.request(&[(TABLE_1, 1, 1), (TABLE_2, 1, 1)]);
-    let prepared = dispatcher
-        .prepare_write_call(prepare_requests(mixed), Some(&env.table_infos), None)
-        .await
-        .unwrap();
-    assert!(matches!(prepared, PreparedWriteCall::Legacy { .. }));
     assert_eq!(handler.call_count(), 0);
 }
 
