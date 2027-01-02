@@ -4587,7 +4587,7 @@ fn collect_candidates(readers: &[Vec<u64>]) -> Vec<u64> {
         candidates.iter().map(Candidate::heap_bytes).sum::<usize>()
             + candidates.capacity() * size_of::<Candidate>()
     );
-    candidates.into_iter().map(|c| c.key.tsid).collect()
+    candidates.iter().map(|c| c.key.tsid).collect()
 }
 
 #[test]
@@ -4644,6 +4644,63 @@ fn candidate_runs_charge_growth_before_allocating() {
     }
     assert!(runs.finish_run(&reservation).is_err());
     assert!(pool.reserved() <= limit);
+}
+
+#[test]
+fn sorted_candidates_release_slots_on_another_worker() {
+    use common_memory_manager::MemoryAccount;
+    use datafusion::execution::memory_pool::UnboundedMemoryPool;
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+    let reservation = MemoryConsumer::new("test").register(&pool);
+    let account = MemoryAccount::default();
+    let mut runs = candidates::CandidateRuns::new(account.clone());
+    runs.push(tsid_candidate(1), &reservation).unwrap();
+    let candidates = runs.into_sorted(&reservation).unwrap();
+    assert_eq!(account.requested(), size_of::<Candidate>());
+    std::thread::spawn(move || drop((candidates, reservation)))
+        .join()
+        .unwrap();
+    assert_eq!(account.requested(), 0);
+    assert_eq!(pool.reserved(), 0);
+}
+
+#[test]
+fn candidate_merge_denial_preserves_live_run_across_threads() {
+    use common_memory_manager::MemoryAccount;
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+
+    let heap = tsid_candidate(0).heap_bytes();
+    let slot = size_of::<Candidate>();
+    // Three runs need 64 input slots; the 16-slot merge output exceeds the limit by one.
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(48 * heap + 79 * slot));
+    let reservation = MemoryConsumer::new("test").register(&pool);
+    let account = MemoryAccount::default();
+    let mut runs = candidates::CandidateRuns::new(account.clone());
+    for reader in [0..32, 32..40, 40..48] {
+        runs.finish_run(&reservation).unwrap();
+        for tsid in reader {
+            runs.push(tsid_candidate(tsid), &reservation).unwrap();
+        }
+    }
+    assert_eq!(pool.reserved(), 48 * heap + 64 * slot);
+    assert_eq!(account.requested(), 64 * slot);
+    let (runs, reservation) = std::thread::spawn(move || {
+        assert!(matches!(
+            runs.finish_run(&reservation),
+            Err(Error::ScanMemoryExhausted { .. })
+        ));
+        (runs, reservation)
+    })
+    .join()
+    .unwrap();
+    assert_eq!(runs.len(), 32);
+    assert_eq!(account.requested(), 32 * slot);
+    std::thread::spawn(move || drop((runs, reservation)))
+        .join()
+        .unwrap();
+    assert_eq!(account.requested(), 0);
+    assert_eq!(pool.reserved(), 0);
 }
 
 #[test]

@@ -13,8 +13,10 @@
 // limitations under the License.
 
 use std::cmp::Ordering;
+use std::ops::Deref;
 use std::sync::Arc;
 
+use common_memory_manager::{CollectionInit, MemoryAccount, TrackVec};
 use datafusion::execution::memory_pool::MemoryReservation;
 use snafu::ResultExt;
 
@@ -35,20 +37,63 @@ use crate::series_index::MetricSeriesId;
 ///
 /// The reservation covers each candidate's heap bytes and every allocated candidate slot,
 /// including spare capacity.
-#[derive(Default)]
 pub(crate) struct CandidateRuns {
-    stack: Vec<(Vec<Candidate>, usize)>,
-    run: Vec<Candidate>,
-    /// Candidate slots charged to the reservation.
-    slots: usize,
+    stack: Vec<(TrackVec<Candidate>, usize)>,
+    run: TrackVec<Candidate>,
     /// The current reader's previous input key, including keys found to be duplicates.
     /// Empty before the reader’s first ID.
     last_input: Option<MetricSeriesId>,
     run_unsorted: bool,
     unsorted_runs: u64,
+    account: MemoryAccount,
+}
+
+impl Drop for CandidateRuns {
+    fn drop(&mut self) {
+        let stack = std::mem::take(&mut self.stack);
+        let run = std::mem::replace(&mut self.run, TrackVec::new());
+        self.account.measure(|| drop((stack, run)));
+    }
+}
+
+impl Default for CandidateRuns {
+    fn default() -> Self {
+        Self::new(MemoryAccount::default())
+    }
+}
+
+pub(super) struct CandidateSet {
+    values: TrackVec<Candidate>,
+    account: MemoryAccount,
+}
+
+impl Drop for CandidateSet {
+    fn drop(&mut self) {
+        let values = std::mem::replace(&mut self.values, TrackVec::new());
+        self.account.measure(|| drop(values));
+    }
+}
+
+impl Deref for CandidateSet {
+    type Target = TrackVec<Candidate>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.values
+    }
 }
 
 impl CandidateRuns {
+    pub(super) fn new(account: MemoryAccount) -> Self {
+        Self {
+            stack: Vec::new(),
+            run: TrackVec::new(),
+            last_input: None,
+            run_unsorted: false,
+            unsorted_runs: 0,
+            account,
+        }
+    }
+
     /// Returns whether `key` is already a candidate.
     ///
     /// Within one reader, a repeated key must be adjacent or the reader is unsorted; fresh keys
@@ -95,13 +140,14 @@ impl CandidateRuns {
         } else {
             0
         };
+        let slot_bytes = additional * SLOT_BYTES;
         reservation
-            .try_grow(candidate.heap_bytes() + additional * SLOT_BYTES)
+            .try_grow(candidate.heap_bytes() + slot_bytes)
             .context(ScanMemoryExhaustedSnafu)?;
         if additional > 0 {
-            self.run.reserve_exact(additional);
-            self.slots += additional;
-            self.settle_slots(reservation);
+            let before = self.account.requested();
+            self.account.measure(|| self.run.reserve_exact(additional));
+            self.reconcile(reservation, before + slot_bytes);
         }
         self.run.push(candidate);
         Ok(())
@@ -113,7 +159,8 @@ impl CandidateRuns {
             *cursor = 0;
         }
         self.last_input = None;
-        let mut run = std::mem::take(&mut self.run);
+        let before = self.account.requested();
+        let mut run = std::mem::replace(&mut self.run, TrackVec::new());
         if std::mem::take(&mut self.run_unsorted) {
             run.sort_unstable_by_key(|candidate| candidate.key);
             let mut released = 0;
@@ -125,12 +172,14 @@ impl CandidateRuns {
                 duplicate
             });
             reservation.shrink(released);
-            run.shrink_to_fit();
+            self.account.measure(|| run.shrink_to_fit());
         }
         if !run.is_empty() {
             self.stack.push((run, 0));
+        } else {
+            self.account.measure(|| drop(run));
         }
-        self.settle_slots(reservation);
+        self.reconcile(reservation, before);
         while let [.., (below, _), (top, _)] = self.stack.as_slice()
             && top.len() * 2 >= below.len()
         {
@@ -163,14 +212,22 @@ impl CandidateRuns {
     }
 
     /// Returns one candidate per ID in strictly increasing order, including in append mode. Their charge stays in `reservation`.
-    pub(crate) fn into_sorted(mut self, reservation: &MemoryReservation) -> Result<Vec<Candidate>> {
+    pub(crate) fn into_sorted(mut self, reservation: &MemoryReservation) -> Result<CandidateSet> {
         self.finish_run(reservation)?;
         self.collapse(reservation)?;
+        let before = self.account.requested();
         if let Some((run, _)) = self.stack.last_mut() {
-            run.shrink_to_fit();
+            self.account.measure(|| run.shrink_to_fit());
         }
-        self.settle_slots(reservation);
-        Ok(self.stack.pop().map(|(run, _)| run).unwrap_or_default())
+        self.reconcile(reservation, before);
+        let values = match self.stack.pop() {
+            Some((run, _)) => run,
+            None => std::mem::replace(&mut self.run, TrackVec::new()),
+        };
+        Ok(CandidateSet {
+            values,
+            account: self.account.clone(),
+        })
     }
 
     pub(crate) fn collapse(&mut self, reservation: &MemoryReservation) -> Result<()> {
@@ -183,47 +240,50 @@ impl CandidateRuns {
     /// Merges the two topmost runs. The output buffer is charged before it is allocated,
     /// while both inputs are still held.
     fn merge_top(&mut self, reservation: &MemoryReservation) -> Result<()> {
-        let (Some((top, _)), Some((below, _))) = (self.stack.pop(), self.stack.pop()) else {
+        let Some((top, _)) = self.stack.pop() else {
+            return Err(invalid("merging fewer than two candidate runs"));
+        };
+        let Some((below, _)) = self.stack.pop() else {
+            self.account.measure(|| drop(top));
             return Err(invalid("merging fewer than two candidate runs"));
         };
         let len = top.len() + below.len();
-        reservation
-            .try_grow(len * SLOT_BYTES)
-            .context(ScanMemoryExhaustedSnafu)?;
-        self.slots += len;
-        let mut merged = Vec::with_capacity(len);
-        let mut top = top.into_iter().peekable();
-        let mut below = below.into_iter().peekable();
-        while let (Some(a), Some(b)) = (below.peek(), top.peek()) {
-            let next = if a.key < b.key {
-                below.next()
-            } else {
-                top.next()
-            };
-            merged.extend(next);
+        let before = self.account.requested();
+        let precharged = len * SLOT_BYTES;
+        if let Err(error) = reservation
+            .try_grow(precharged)
+            .context(ScanMemoryExhaustedSnafu)
+        {
+            // The popped runs free here, so the release settles before the error returns.
+            self.account.measure(|| drop((top, below)));
+            return Err(error);
         }
-        merged.extend(below);
-        merged.extend(top);
+        let merged = self.account.measure(|| {
+            let mut merged = TrackVec::with_capacity(len);
+            let mut top = top.into_iter().peekable();
+            let mut below = below.into_iter().peekable();
+            while let (Some(a), Some(b)) = (below.peek(), top.peek()) {
+                let next = if a.key < b.key {
+                    below.next()
+                } else {
+                    top.next()
+                };
+                merged.extend(next);
+            }
+            merged.extend(below);
+            merged.extend(top);
+            merged
+        });
         self.stack.push((merged, 0));
-        self.settle_slots(reservation);
+        self.reconcile(reservation, before + precharged);
         Ok(())
     }
 
-    /// Reconciles the slot charge with the capacity the runs hold. Growth was charged before
-    /// it was allocated, so this mostly releases freed or shrunk buffers.
-    fn settle_slots(&mut self, reservation: &MemoryReservation) {
-        let slots = self.run.capacity()
-            + self
-                .stack
-                .iter()
-                .map(|(run, _)| run.capacity())
-                .sum::<usize>();
-        match slots.cmp(&self.slots) {
-            Ordering::Greater => reservation.grow((slots - self.slots) * SLOT_BYTES),
-            Ordering::Less => reservation.shrink((self.slots - slots) * SLOT_BYTES),
-            Ordering::Equal => {}
-        }
-        self.slots = slots;
+    /// Reconciles the slot charge with the bytes the shared allocator holds after an
+    /// operation whose allocation was charged beforehand.
+    fn reconcile(&self, reservation: &MemoryReservation, charged: usize) {
+        let actual = self.account.requested();
+        reservation.resize(reservation.size() - charged + actual);
     }
 }
 

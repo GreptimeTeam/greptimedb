@@ -14,6 +14,7 @@
 
 use std::sync::Arc;
 
+use common_memory_manager::{CollectionInit, MemoryAccount, TrackVec};
 use datafusion::arrow::array::{Array, ArrayRef};
 use datafusion::common::cast::as_primitive_array;
 use datafusion::error::{DataFusionError, Result as DfResult};
@@ -35,11 +36,33 @@ const LONGITUDE_FIELD: &str = "lng";
 const TIMESTAMP_FIELD: &str = "timestamp";
 const DEFAULT_LIST_FIELD_NAME: &str = "item";
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct GeoPathAccumulator {
-    lat: Vec<Option<f64>>,
-    lng: Vec<Option<f64>>,
-    timestamp: Vec<Option<i64>>,
+    lat: TrackVec<Option<f64>>,
+    lng: TrackVec<Option<f64>>,
+    timestamp: TrackVec<Option<i64>>,
+    account: MemoryAccount,
+}
+
+impl Default for GeoPathAccumulator {
+    fn default() -> Self {
+        Self {
+            lat: TrackVec::new(),
+            lng: TrackVec::new(),
+            timestamp: TrackVec::new(),
+            account: MemoryAccount::default(),
+        }
+    }
+}
+
+impl Drop for GeoPathAccumulator {
+    fn drop(&mut self) {
+        self.account.measure(|| {
+            drop(std::mem::replace(&mut self.lat, TrackVec::new()));
+            drop(std::mem::replace(&mut self.lng, TrackVec::new()));
+            drop(std::mem::replace(&mut self.timestamp, TrackVec::new()));
+        });
+    }
 }
 
 impl GeoPathAccumulator {
@@ -134,36 +157,37 @@ impl DfAccumulator for GeoPathAccumulator {
         let ts_array = as_primitive_array::<TimestampNanosecondType>(&values[2])?;
 
         let size = lat_array.len();
-        self.lat.reserve(size);
-        self.lng.reserve(size);
+        self.account.measure(|| {
+            self.lat.reserve(size);
+            self.lng.reserve(size);
 
-        for idx in 0..size {
-            self.lat.push(if lat_array.is_null(idx) {
-                None
-            } else {
-                Some(lat_array.value(idx))
-            });
+            for idx in 0..size {
+                self.lat.push(if lat_array.is_null(idx) {
+                    None
+                } else {
+                    Some(lat_array.value(idx))
+                });
 
-            self.lng.push(if lng_array.is_null(idx) {
-                None
-            } else {
-                Some(lng_array.value(idx))
-            });
+                self.lng.push(if lng_array.is_null(idx) {
+                    None
+                } else {
+                    Some(lng_array.value(idx))
+                });
 
-            self.timestamp.push(if ts_array.is_null(idx) {
-                None
-            } else {
-                Some(ts_array.value(idx))
-            });
-        }
-
+                self.timestamp.push(if ts_array.is_null(idx) {
+                    None
+                } else {
+                    Some(ts_array.value(idx))
+                });
+            }
+        });
         Ok(())
     }
 
     fn evaluate(&mut self) -> DfResult<ScalarValue> {
-        let unordered_lng_array = Float64Array::from(self.lng.clone());
-        let unordered_lat_array = Float64Array::from(self.lat.clone());
-        let ts_array = Int64Array::from(self.timestamp.clone());
+        let unordered_lng_array = Float64Array::from_iter(self.lng.iter().copied());
+        let unordered_lat_array = Float64Array::from_iter(self.lat.iter().copied());
+        let ts_array = Int64Array::from_iter(self.timestamp.iter().copied());
 
         let ordered_indices = sort_to_indices(&ts_array, None, None)?;
         let lat_array = compute::take(&unordered_lat_array, &ordered_indices, None)?;
@@ -194,27 +218,19 @@ impl DfAccumulator for GeoPathAccumulator {
     }
 
     fn size(&self) -> usize {
-        // Base size of GeoPathAccumulator struct fields
-        let mut total_size = std::mem::size_of::<Self>();
-
-        // Size of vectors (approximation)
-        total_size += self.lat.capacity() * std::mem::size_of::<Option<f64>>();
-        total_size += self.lng.capacity() * std::mem::size_of::<Option<f64>>();
-        total_size += self.timestamp.capacity() * std::mem::size_of::<Option<i64>>();
-
-        total_size
+        std::mem::size_of::<Self>() + self.account.requested()
     }
 
     fn state(&mut self) -> datafusion::error::Result<Vec<ScalarValue>> {
-        let lat_array = Arc::new(ListArray::from_iter_primitive::<Float64Type, _, _>(vec![
-            Some(self.lat.clone()),
-        ]));
-        let lng_array = Arc::new(ListArray::from_iter_primitive::<Float64Type, _, _>(vec![
-            Some(self.lng.clone()),
-        ]));
-        let ts_array = Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(vec![
-            Some(self.timestamp.clone()),
-        ]));
+        let lat_array = Arc::new(ListArray::from_iter_primitive::<Float64Type, _, _>([Some(
+            self.lat.iter().copied(),
+        )]));
+        let lng_array = Arc::new(ListArray::from_iter_primitive::<Float64Type, _, _>([Some(
+            self.lng.iter().copied(),
+        )]));
+        let ts_array = Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>([Some(
+            self.timestamp.iter().copied(),
+        )]));
 
         let state_struct = StructArray::new(
             vec![
@@ -250,27 +266,28 @@ impl DfAccumulator for GeoPathAccumulator {
             )));
         }
 
-        let state = as_struct_array(&states[0])?;
-        let lat_lists = as_list_array(state.column(0))?;
-        let lng_lists = as_list_array(state.column(1))?;
-        let ts_lists = as_list_array(state.column(2))?;
-        for row in 0..state.len() {
-            if state.is_null(row) {
-                continue;
-            }
-            let lat_list = lat_lists.value(row);
-            let lng_list = lng_lists.value(row);
-            let ts_list = ts_lists.value(row);
+        self.account.measure(|| -> DfResult<()> {
+            let state = as_struct_array(&states[0])?;
+            let lat_lists = as_list_array(state.column(0))?;
+            let lng_lists = as_list_array(state.column(1))?;
+            let ts_lists = as_list_array(state.column(2))?;
+            (0..state.len()).try_for_each(|row| {
+                if state.is_null(row) {
+                    return Ok(());
+                }
+                let lat_list = lat_lists.value(row);
+                let lng_list = lng_lists.value(row);
+                let ts_list = ts_lists.value(row);
 
-            self.lat
-                .extend(as_primitive_array::<Float64Type>(&lat_list)?);
-            self.lng
-                .extend(as_primitive_array::<Float64Type>(&lng_list)?);
-            self.timestamp
-                .extend(as_primitive_array::<Int64Type>(&ts_list)?);
-        }
-
-        Ok(())
+                self.lat
+                    .extend(as_primitive_array::<Float64Type>(&lat_list)?);
+                self.lng
+                    .extend(as_primitive_array::<Float64Type>(&lng_list)?);
+                self.timestamp
+                    .extend(as_primitive_array::<Int64Type>(&ts_list)?);
+                Ok(())
+            })
+        })
     }
 }
 
@@ -392,6 +409,12 @@ mod tests {
             .unwrap();
 
         // Get states
+        let mut accumulator1 = std::thread::spawn(move || {
+            assert!(accumulator1.size() > std::mem::size_of::<GeoPathAccumulator>());
+            accumulator1
+        })
+        .join()
+        .unwrap();
         let state1 = accumulator1.state().unwrap();
         let state2 = accumulator2.state().unwrap();
 
@@ -411,7 +434,15 @@ mod tests {
 
         // States from different partitions arrive as rows of one batch
         let states = compute::concat(&[state_array1.as_ref(), state_array2.as_ref()]).unwrap();
-        merged.merge_batch(&[states]).unwrap();
+        let account = merged.account.clone();
+        let empty_size = merged.size();
+        merged = std::thread::spawn(move || {
+            merged.merge_batch(&[states]).unwrap();
+            merged
+        })
+        .join()
+        .unwrap();
+        assert!(merged.size() > empty_size);
 
         // Evaluate merged result
         let result = merged.evaluate().unwrap();
@@ -435,5 +466,7 @@ mod tests {
         } else {
             panic!("Expected Struct scalar value");
         }
+        std::thread::spawn(move || drop(merged)).join().unwrap();
+        assert_eq!(account.requested(), 0);
     }
 }

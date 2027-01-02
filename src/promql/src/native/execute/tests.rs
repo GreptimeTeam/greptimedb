@@ -12118,9 +12118,9 @@ fn a_parameterized_window_bills_a_shared_raw_buffer_once() {
     drop(independent_output);
 }
 
-/// A drain keeps the allocation map's capacity charged while it still holds chunks, gives the map
-/// and the deque back with the last chunk, and returns that chunk's own charge rather than the
-/// container its drain released.
+/// A drain keeps the map storage charged while it still holds chunks, gives the map and the
+/// deque back with the last chunk, and returns that chunk's own charge rather than the container
+/// its drain released.
 #[test]
 fn draining_a_held_input_keeps_the_allocation_map_until_the_last_chunk() {
     let pool = pool();
@@ -12140,8 +12140,9 @@ fn draining_a_held_input_keeps_the_allocation_map_until_the_last_chunk() {
         )
         .unwrap();
     }
-    let entry = std::mem::size_of::<(usize, (usize, usize))>();
     let map_capacity = held.allocations.capacity();
+    let map_allocation = held.allocations.allocation_size();
+    assert!(map_allocation > 0, "the map storage is empty");
     while held.chunks.len() > 1 {
         let (_, charge, released) = held.pop().expect("the queue holds multiple chunks");
         assert_eq!(
@@ -12155,7 +12156,8 @@ fn draining_a_held_input_keeps_the_allocation_map_until_the_last_chunk() {
         "the allocation map has no spare capacity, so charging it is not what this checks"
     );
     assert_eq!(
-        held.charged_capacity, map_capacity,
+        held.allocations.allocation_size(),
+        map_allocation,
         "the partial drain released storage still owned by the allocation map"
     );
     assert_eq!(
@@ -12164,8 +12166,8 @@ fn draining_a_held_input_keeps_the_allocation_map_until_the_last_chunk() {
         "the node's reservation is not what the held queue still bills"
     );
     let owed = held.bytes;
-    let container =
-        held.chunks.capacity() * std::mem::size_of::<HeldChunk>() + map_capacity * entry;
+    let container = held.chunks.capacity() * std::mem::size_of::<HeldChunk>() + map_allocation;
+    assert_eq!(held.container_bytes(), container);
     let (_, charge, released) = held.pop().expect("the queue holds one more chunk");
     assert_eq!(
         released, owed,
@@ -12181,7 +12183,7 @@ fn draining_a_held_input_keeps_the_allocation_map_until_the_last_chunk() {
         "the last chunk's charge did not leave out the container"
     );
     assert_eq!(held.bytes, 0, "the drained queue kept a charge");
-    assert_eq!(held.charged_capacity, 0);
+    assert_eq!(held.allocations.allocation_size(), 0);
     state.buffer.shrink(released).unwrap();
     assert_eq!(pool.reserved(), 0, "the drained queue kept its map");
 }
@@ -15631,6 +15633,10 @@ fn a_node_waiting_for_a_dynamic_scalar_bills_its_input_allocation_once() {
     let values = Float64Array::from_iter_values((0..POINTS).map(|at| at as f64));
     let allocation = POINTS * std::mem::size_of::<f64>();
     for (root, expected) in cases {
+        let folds = matches!(
+            &root.expr,
+            NativeExpr::Binary { .. } | NativeExpr::ParameterizedMap { .. }
+        );
         let tree = NativeTree::try_new(root).unwrap();
         let pool = bounded_pool(64 << 20);
         let mut execution = executor(&tree, Arc::clone(&pool));
@@ -15669,6 +15675,58 @@ fn a_node_waiting_for_a_dynamic_scalar_bills_its_input_allocation_once() {
         }
         drop(execution);
         assert_eq!(pool.reserved(), 0);
+
+        if folds {
+            // A slice retains the entire allocation during the fold, not just its visible values.
+            let allocation = 8 << 20;
+            let values = Float64Array::from_iter_values(
+                (0..allocation / std::mem::size_of::<f64>()).map(|at| at as f64),
+            );
+            let input = || {
+                evaluated_array_chunk_of(
+                    &schema,
+                    named_metric("x", "a"),
+                    0,
+                    values.slice(0, LEN),
+                    true,
+                )
+            };
+            let pool = bounded_pool(allocation + allocation / 2);
+            let mut execution = executor(&tree, Arc::clone(&pool));
+            let x = execution.state().input_ids(0).next().unwrap();
+            let y = execution.state().input_ids(1).next().unwrap();
+            execution.push_evaluated(x, input()).unwrap();
+            assert!(execution.next_chunk().unwrap().is_none());
+            execution
+                .push_evaluated(
+                    y,
+                    evaluated_chunk_of(
+                        &schema,
+                        named_metric("y", "b"),
+                        0,
+                        vec![Some(2.0); POINTS],
+                        true,
+                    ),
+                )
+                .unwrap();
+            let constrained: Vec<_> = execution
+                .finish()
+                .unwrap()
+                .iter()
+                .flat_map(sample_values)
+                .collect();
+            assert_eq!(constrained, answered[..LEN]);
+            drop(execution);
+            assert_eq!(pool.reserved(), 0);
+
+            let pool = bounded_pool(allocation / 2);
+            let mut execution = executor(&tree, Arc::clone(&pool));
+            let x = execution.state().input_ids(0).next().unwrap();
+            let error = execution.push_evaluated(x, input()).unwrap_err();
+            assert!(is_resources_exhausted(&error), "{error}");
+            drop(execution);
+            assert_eq!(pool.reserved(), 0);
+        }
     }
 }
 

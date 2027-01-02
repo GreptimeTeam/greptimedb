@@ -2322,6 +2322,7 @@ dependencies = [
  "common-catalog",
  "common-error",
  "common-macro",
+ "common-memory-manager",
  "common-meta",
  "common-query",
  "common-sketch",
@@ -2343,6 +2344,7 @@ dependencies = [
  "geo-types",
  "geohash",
  "h3o",
+ "hashbrown 0.16.1",
  "hyperloglogplus",
  "jsonb",
  "memchr",
@@ -2470,8 +2472,10 @@ dependencies = [
 name = "common-memory-manager"
 version = "1.4.0-beta.1"
 dependencies = [
+ "allocator-api2",
  "common-error",
  "common-macro",
+ "hashbrown 0.16.1",
  "humantime",
  "serde",
  "snafu 0.8.6",
@@ -11358,6 +11362,7 @@ dependencies = [
  "bytemuck",
  "common-error",
  "common-macro",
+ "common-memory-manager",
  "common-query",
  "common-recordbatch",
  "common-runtime",
@@ -11369,6 +11374,7 @@ dependencies = [
  "datatypes",
  "futures",
  "greptime-proto",
+ "hashbrown 0.16.1",
  "lazy_static",
  "mito-codec",
  "postcard",

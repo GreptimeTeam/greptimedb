@@ -22,15 +22,18 @@ mod error;
 mod granularity;
 mod guard;
 mod manager;
+mod memory_tracking;
 mod policy;
 
 #[cfg(test)]
 mod tests;
 
+pub use allocator_api2::vec as track_vec;
 pub use error::{Error, Result};
 pub use granularity::PermitGranularity;
 pub use guard::MemoryGuard;
 pub use manager::{MemoryManager, MemoryMetrics};
+pub use memory_tracking::{CollectionInit, MemoryAccount, TrackAlloc, TrackVec};
 pub use policy::{DEFAULT_MEMORY_WAIT_TIMEOUT, OnExhaustedPolicy};
 
 /// No-op metrics implementation for testing.

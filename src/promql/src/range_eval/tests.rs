@@ -106,10 +106,10 @@ fn expiration_probe_matches_full_search() {
 #[test]
 fn accumulate_positioning_comparison_counts() {
     fn count(samples: usize, points: usize, window_samples: usize, cadence: i64) -> u64 {
-        let field = FieldSamples {
-            timestamps: (0..samples as i64).map(|sample| sample * cadence).collect(),
-            ..Default::default()
-        };
+        let mut field = FieldSamples::new(false);
+        field
+            .timestamps
+            .extend((0..samples as i64).map(|sample| sample * cadence));
         let mut pending = PendingBatch::with_fields(1);
         POSITION_COMPARISONS.with(|count| count.set(0));
         for point in 0..points {
@@ -1714,7 +1714,7 @@ fn an_evicted_histogram_releases_its_payload() {
         &schema,
         grid(0, 10_000, 3),
         // 20 s of window over 10 s of step: the histogram at 0 is inside the window of the second
-        // point but outside the third's, so the second push evicts it.
+        // point but outside the third's, so advancing to that point evicts it.
         RangeWindow {
             range_ms: 20_000,
             offset_ms: 0,
@@ -1734,10 +1734,22 @@ fn an_evicted_histogram_releases_its_payload() {
          the {payload} bytes of buckets it holds",
     );
 
+    let actual = evaluator.fields[0].histograms[0].1.heap_bytes();
+    assert_eq!(evaluator.histogram_bytes, actual);
+    evaluator
+        .push(&histogram_chunk(&schema, 4, 10_000))
+        .unwrap();
+    assert_eq!(evaluator.fields[0].histograms.len(), 1);
+    let remaining = evaluator.fields[0].histograms[0].1.heap_bytes();
+    assert!(remaining > 0 && remaining < actual);
+    assert_eq!(evaluator.histogram_bytes, remaining);
+
     // The float chunk keeps the series open, so only the window drops the histogram.
     evaluator
         .push(&chunk(&[(30_000, vec![Some(1.0)])], 1, 0, false))
         .unwrap();
+    assert!(evaluator.fields[0].histograms.is_empty());
+    assert_eq!(evaluator.histogram_bytes, 0);
     let evicted = evaluator.retained_bytes();
     assert!(
         retained.saturating_sub(evicted) >= payload / 2,
@@ -2670,6 +2682,40 @@ fn offset_overflow_fails_unless_the_sample_is_stale() {
         evaluator.push(&chunk(&[(late, vec![Some(1.0)])], 1, 0, true)),
         Err(DataFusionError::Execution(_))
     ));
+
+    let mut evaluator = probe_evaluator(1, grid(0, 10, 4), window);
+    let account = evaluator.account.clone();
+    let before = account.requested();
+    let (sent, received) = std::sync::mpsc::channel();
+    let (proceed, wait) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let rows: Vec<_> = (0..64).map(|ts| (ts, vec![Some(1.0)])).collect();
+        evaluator.push(&chunk(&rows, 1, 0, false)).unwrap();
+        assert!(sent.send(evaluator).is_ok());
+        let mut evaluator: RangeEvaluator = wait.recv().unwrap();
+        let rows: Vec<_> = ((i64::MAX - 4096)..i64::MAX)
+            .map(|ts| (ts, vec![Some(1.0)]))
+            .collect();
+        execution_error(evaluator.push(&chunk(&rows, 1, 0, true)));
+        assert!(sent.send(evaluator).is_ok());
+        assert!(wait.recv().is_err());
+    });
+    let evaluator = received.recv().unwrap();
+    let scratch = evaluator.bulk_scratch.as_ref().unwrap();
+    let capacity = scratch.timestamps.capacity();
+    let grown = account.requested();
+    assert!(capacity >= 64);
+    assert!(grown >= before + capacity * size_of::<i64>());
+    assert!(proceed.send(evaluator).is_ok());
+    let evaluator = received.recv().unwrap();
+    let scratch = evaluator.bulk_scratch.as_ref().unwrap();
+    let error_capacity = scratch.timestamps.capacity();
+    assert!(error_capacity > capacity);
+    assert!(account.requested() >= grown + (error_capacity - capacity) * size_of::<i64>());
+    drop(evaluator);
+    assert_eq!(account.requested(), 0);
+    drop(proceed);
+    worker.join().unwrap();
 
     let mut evaluator = probe_evaluator(1, grid(0, 10, 4), window);
     let rows = [(1, vec![Some(1.0)]), (late, vec![Some(stale())])];
