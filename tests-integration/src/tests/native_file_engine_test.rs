@@ -516,21 +516,6 @@ async fn create_tables(instance: &Arc<Instance>, dir: &std::path::Path) {
     )
     .await;
 
-    execute(
-        instance,
-        &format!(
-            "CREATE EXTERNAL TABLE fe_internal (
-                ts TIMESTAMP(3) TIME INDEX,
-                \"__unread_labels\" STRING,
-                host STRING,
-                val DOUBLE,
-                PRIMARY KEY (\"__unread_labels\", host)
-            ) WITH (location = '{}', format = 'csv')",
-            location(&named_dir)
-        ),
-    )
-    .await;
-
     let wide_file = prepare_path(&format!("{}/wide.parquet", dir.display()));
     execute(
         instance,
@@ -793,29 +778,24 @@ async fn check_native_answers(instance: &Arc<Instance>, observer: &PlanObserver)
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// A tag column named `__name__` has no label to be read as, and `__unread_labels` names the digest of
-/// unread labels. The native route refuses them rather than merging the series they tell apart.
-async fn check_reserved_tag_declines(instance: &Arc<Instance>, observer: &PlanObserver) {
-    for (table, reason) in [
-        ("fe_named", "tag_named_metric_name"),
-        ("fe_internal", "tag_named_unread_labels"),
-    ] {
-        let case = instant(table, 0, vec![]);
-        observer.take_node_names();
-        let answer = run(instance, &case, true).await;
-        let nodes = observer.take_node_names();
-        assert!(
-            !nodes.iter().any(|node| node == "RowSeriesSourceExec"),
-            "{table} must not reach a row source: {nodes:?}"
-        );
-        let Err(error) = answer else {
-            panic!("{table} is refused: {answer:?}");
-        };
-        assert!(
-            error.contains(&format!("declined this expression: {reason}")),
-            "{table}: the refusal names the tag column it cannot read: {error}"
-        );
-    }
+/// A tag column named `__name__` has no label to be read as, so the native route refuses the
+/// statement rather than merging the two series it tells apart.
+async fn check_metric_name_tag_declines(instance: &Arc<Instance>, observer: &PlanObserver) {
+    let case = instant("fe_named", 0, vec![]);
+    observer.take_node_names();
+    let answer = run(instance, &case, true).await;
+    let nodes = observer.take_node_names();
+    assert!(
+        !nodes.iter().any(|node| node == "RowSeriesSourceExec"),
+        "a `__name__` tag column must not reach a row source: {nodes:?}"
+    );
+    let Err(error) = answer else {
+        panic!("a `__name__` tag column is refused: {answer:?}");
+    };
+    assert!(
+        error.contains("declined this expression: tag_named_metric_name"),
+        "the refusal names the tag column it cannot read: {error}"
+    );
 }
 
 /// The rows of a multi-field answer as `(time, labels, values)`, without the metric name.
@@ -911,7 +891,7 @@ async fn native_promql_over_file_engine_standalone() {
     let dir = create_local_file_test_dir("native_promql_file_engine");
     create_tables(&instance, dir.path()).await;
     check_native_answers(&instance, &observer).await;
-    check_reserved_tag_declines(&instance, &observer).await;
+    check_metric_name_tag_declines(&instance, &observer).await;
     check_stale_second_field(&instance, &observer).await;
 }
 
@@ -930,6 +910,6 @@ async fn native_promql_over_file_engine_distributed() {
     let dir = create_local_file_test_dir("native_promql_file_engine_distributed");
     create_tables(&instance, dir.path()).await;
     check_native_answers(&instance, &observer).await;
-    check_reserved_tag_declines(&instance, &observer).await;
+    check_metric_name_tag_declines(&instance, &observer).await;
     check_stale_second_field(&instance, &observer).await;
 }

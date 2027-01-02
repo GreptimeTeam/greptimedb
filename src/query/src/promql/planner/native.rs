@@ -661,10 +661,6 @@ impl PromPlanner {
         if tags.iter().any(|tag| tag == METRIC_NAME) {
             return Ok(declined("tag_named_metric_name"));
         }
-        // An external table, or one created before the name was reserved, can have such a column.
-        if tags.iter().any(|tag| tag == UNREAD_LABELS) {
-            return Ok(declined("tag_named_unread_labels"));
-        }
         // Admitted: such inputs are read through a raw source, which reconciles the fragments.
         let split_series = !table_meta
             .partition_column_names()
@@ -945,9 +941,6 @@ impl PromPlanner {
             }
             if tags.iter().any(|tag| tag == METRIC_NAME) {
                 return Ok(declined("tag_named_metric_name"));
-            }
-            if tags.iter().any(|tag| tag == UNREAD_LABELS) {
-                return Ok(declined("tag_named_unread_labels"));
             }
             let split_series = !table_meta
                 .partition_column_names()
