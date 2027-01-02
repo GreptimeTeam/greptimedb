@@ -12,11 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use api::v1::meta::MailboxMessage;
 use common_meta::instruction::{
-    Instruction, InstructionReply, OpenRegion, OpenRegionReason, SimpleReply,
+    CloseRegion, Instruction, InstructionReply, OpenRegion, OpenRegionReason, SimpleReply,
 };
 use common_meta::key::datanode_table::RegionInfo;
 use common_meta::peer::Peer;
@@ -88,7 +89,10 @@ impl<'a> RegionRequest<'a> {
             server_addr,
             peer,
             RequestKind::CloseFollower(id),
-            &Instruction::CloseRegions(vec![ident(peer.id, id, info.engine.clone())]),
+            &Instruction::CloseRegions(vec![CloseRegion {
+                region_ident: ident(peer.id, id, info.engine.clone()),
+                owner_term: None,
+            }]),
             None,
         )
     }
@@ -98,11 +102,15 @@ impl<'a> RegionRequest<'a> {
         server_addr: &str,
         peer: &Peer,
         ids: &'a [RegionId],
+        owner_terms: &HashMap<RegionId, u64>,
     ) -> Result<Self> {
         // The datanode only uses the region id for close.
         let regions = ids
             .iter()
-            .map(|&id| ident(peer.id, id, String::new()))
+            .map(|&id| CloseRegion {
+                region_ident: ident(peer.id, id, String::new()),
+                owner_term: owner_terms.get(&id).copied(),
+            })
             .collect();
         Self::new(
             server_addr,
@@ -258,7 +266,8 @@ mod tests {
             )];
             let (open, regions) =
                 RegionRequest::open_candidate("meta", &peer, &ids, batch).unwrap();
-            let close = RegionRequest::close_downgraded("meta", &peer, &ids).unwrap();
+            let owner_terms = [(ids[0], 7)].into();
+            let close = RegionRequest::close_downgraded("meta", &peer, &ids, &owner_terms).unwrap();
             let expected = OpenRegion {
                 region_ident: RegionIdent {
                     datanode_id: peer.id,
@@ -272,6 +281,7 @@ mod tests {
                 skip_wal_replay: true,
                 reason: Some(OpenRegionReason::RegionMigration),
                 requirements: RegionRequirements::object_storage(),
+                owner_term: None,
             };
             assert_eq!(regions, std::slice::from_ref(&expected));
             assert_eq!(
@@ -280,9 +290,12 @@ mod tests {
             );
             assert_eq!(
                 HeartbeatMailbox::json_instruction(&close.message).unwrap(),
-                Instruction::CloseRegions(vec![RegionIdent {
-                    engine: String::new(),
-                    ..expected.region_ident.clone()
+                Instruction::CloseRegions(vec![CloseRegion {
+                    region_ident: RegionIdent {
+                        engine: String::new(),
+                        ..expected.region_ident.clone()
+                    },
+                    owner_term: Some(7),
                 }])
             );
             for request in [open, close] {
@@ -295,7 +308,10 @@ mod tests {
                 let close = RegionRequest::close_follower("meta", &peer, ids[0], &info).unwrap();
                 assert_eq!(
                     HeartbeatMailbox::json_instruction(&close.message).unwrap(),
-                    Instruction::CloseRegions(vec![expected.region_ident.clone()])
+                    Instruction::CloseRegions(vec![CloseRegion {
+                        region_ident: expected.region_ident.clone(),
+                        owner_term: None,
+                    }])
                 );
                 assert_eq!(
                     HeartbeatMailbox::json_instruction(&open.message).unwrap(),

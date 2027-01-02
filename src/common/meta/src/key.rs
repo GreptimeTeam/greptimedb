@@ -149,7 +149,7 @@ pub use schema_metadata_manager::{SchemaMetadataManager, SchemaMetadataManagerRe
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use snafu::{OptionExt, ResultExt, ensure};
-use store_api::storage::RegionNumber;
+use store_api::storage::{RegionId, RegionNumber};
 use table::metadata::{TableId, TableInfo};
 use table::table_name::TableName;
 use table_info::{TableInfoKey, TableInfoManager, TableInfoValue};
@@ -1850,19 +1850,20 @@ impl TableMetadataManager {
     ///
     /// Marking a leader as downgrading issues a new ownership term, also when it already is
     /// downgrading: the last term may belong to another migration target. Clearing the mark
-    /// issues one too.
+    /// issues one too. Returns the issued terms.
     pub async fn update_leader_region_status<F>(
         &self,
         table_id: TableId,
         current_table_route_value: &DeserializedValueWithBytes<TableRouteValue>,
         next_region_route_status: F,
-    ) -> Result<()>
+    ) -> Result<HashMap<RegionId, u64>>
     where
         F: Fn(&RegionRoute) -> Option<Option<LeaderState>>,
     {
         let mut new_region_routes = current_table_route_value.region_routes()?.clone();
 
         let mut updated = 0;
+        let mut owner_terms = HashMap::new();
         for route in &mut new_region_routes {
             let Some(state) = next_region_route_status(route) else {
                 continue;
@@ -1870,7 +1871,7 @@ impl TableMetadataManager {
             let issues_term =
                 state == Some(LeaderState::Downgrading) || route.is_leader_downgrading();
             if issues_term {
-                route.issue_owner_term();
+                owner_terms.insert(route.region.id, route.issue_owner_term());
             }
             if route.set_leader_state(state) || issues_term {
                 updated += 1;
@@ -1879,7 +1880,7 @@ impl TableMetadataManager {
 
         if updated == 0 {
             warn!("No leader status updated");
-            return Ok(());
+            return Ok(owner_terms);
         }
 
         // Updates the table_route.
@@ -1905,7 +1906,7 @@ impl TableMetadataManager {
             ensure_values!(remote_table_route, new_table_route_value, op_name);
         }
 
-        Ok(())
+        Ok(owner_terms)
     }
 }
 
@@ -2820,7 +2821,7 @@ mod tests {
         .await
         .unwrap();
 
-        table_metadata_manager
+        let owner_terms = table_metadata_manager
             .update_leader_region_status(table_id, &current_table_route_value, |region_route| {
                 if region_route.leader_state.is_some() {
                     None
@@ -2867,6 +2868,57 @@ mod tests {
             .ownership
             .unwrap();
         assert_eq!(first.leader_start_term, first.owner_term);
+        let region_id = region_routes[1].region.id;
+        assert_eq!(owner_terms, HashMap::from([(region_id, first.owner_term)]));
+    }
+
+    #[tokio::test]
+    async fn test_update_leader_region_status_returns_terms_of_same_stored_value() {
+        let manager = TableMetadataManager::new(Arc::new(MemoryKvBackend::default()));
+        let table_info = new_test_table_info();
+        let table_id = table_info.ident.table_id;
+        // The clock is behind the term and `leader_down_since` does not change, so both calls
+        // build the same value.
+        let region_routes = vec![RegionRoute {
+            leader_state: Some(LeaderState::Downgrading),
+            leader_down_since: Some(1),
+            ownership: Some(RegionOwnership {
+                owner_term: 1 << 60,
+                leader_start_term: 5,
+            }),
+            ..new_test_region_route()
+        }];
+        let region_id = region_routes[0].region.id;
+        create_physical_table_metadata(&manager, table_info, region_routes, HashMap::new())
+            .await
+            .unwrap();
+        let storage = manager.table_route_manager().table_route_storage();
+        let current = storage.get_with_raw_bytes(table_id).await.unwrap().unwrap();
+
+        // The second call loses the comparison against the value of the first one.
+        for _ in 0..2 {
+            let owner_terms = manager
+                .update_leader_region_status(table_id, &current, |_| {
+                    Some(Some(LeaderState::Downgrading))
+                })
+                .await
+                .unwrap();
+            assert_eq!(owner_terms, HashMap::from([(region_id, (1 << 60) + 1)]));
+        }
+        let stored = storage.get(table_id).await.unwrap().unwrap();
+        assert_eq!(
+            stored.region_routes().unwrap()[0]
+                .ownership
+                .unwrap()
+                .owner_term,
+            (1 << 60) + 1
+        );
+
+        let owner_terms = manager
+            .update_leader_region_status(table_id, &current, |_| None)
+            .await
+            .unwrap();
+        assert!(owner_terms.is_empty());
     }
 
     async fn assert_datanode_table(

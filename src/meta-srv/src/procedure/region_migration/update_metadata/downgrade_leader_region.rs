@@ -54,7 +54,7 @@ impl UpdateMetadata {
             let _guard = ctx_provider.acquire_lock(&table_lock).await;
 
             let current_table_route_value = ctx.get_table_route_value(table_id).await?;
-            if let Err(err) = table_metadata_manager
+            let owner_terms = table_metadata_manager
                 .update_leader_region_status(table_id, &current_table_route_value, |route| {
                     if regions.contains(&route.region.id)
                         && route
@@ -69,17 +69,17 @@ impl UpdateMetadata {
                 })
                 .await
                 .context(error::TableMetadataManagerSnafu)
-            {
-                error!(err; "Failed to update the table route during the downgrading leader region, regions: {regions:?}, from_peer_id: {from_peer_id}");
-                return Err(BoxedError::new(err)).with_context(|_| error::RetryLaterWithSourceSnafu {
+                .inspect_err(|err| error!(err; "Failed to update the table route during the downgrading leader region, regions: {regions:?}, from_peer_id: {from_peer_id}"))
+                .map_err(BoxedError::new)
+                .with_context(|_| error::RetryLaterWithSourceSnafu {
                     reason: format!(
                         "Failed to update the table route during the downgrading leader region, regions: {regions:?}, from_peer_id: {from_peer_id}"
                     ),
-                });
-            }
+                })?;
             info!(
-                "Downgrading leader region table route success, table_id: {table_id}, regions: {regions:?}, from_peer_id: {from_peer_id}"
+                "Downgrading leader region table route success, table_id: {table_id}, regions: {regions:?}, from_peer_id: {from_peer_id}, owner_terms: {owner_terms:?}"
             );
+            ctx.volatile_ctx.owner_terms.extend(owner_terms);
         }
 
         Ok(())

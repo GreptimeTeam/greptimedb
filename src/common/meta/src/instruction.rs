@@ -306,6 +306,10 @@ pub struct OpenRegion {
     pub reason: Option<OpenRegionReason>,
     #[serde(default)]
     pub requirements: RegionRequirements,
+    /// The owner term in the region route when a migration builds the instruction. `None` when a
+    /// follower is opened, or if the term is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_term: Option<u64>,
 }
 
 impl OpenRegion {
@@ -326,8 +330,21 @@ impl OpenRegion {
             skip_wal_replay,
             reason,
             requirements,
+            owner_term: None,
         }
     }
+}
+
+/// The instruction of closing a region. In JSON, the fields of `region_ident` and `owner_term` are
+/// on the same level.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CloseRegion {
+    #[serde(flatten)]
+    pub region_ident: RegionIdent,
+    /// The owner term that the migration issued to its candidate, when it closes the old leader.
+    /// `None` when a follower is closed, or if the term is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_term: Option<u64>,
 }
 
 /// The instruction of downgrading leader region.
@@ -340,6 +357,10 @@ pub struct DowngradeRegion {
     /// `None` stands for don't flush before downgrading the region, with no timeout.
     #[serde(default)]
     pub flush_timeout: Option<Duration>,
+    /// The owner term that the migration issued to its candidate. `None` means that the
+    /// term is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_term: Option<u64>,
 }
 
 impl Display for DowngradeRegion {
@@ -378,6 +399,10 @@ pub struct UpgradeRegion {
     /// The candidate lease id of the migration's registration of this target region.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate_lease_id: Option<u64>,
+    /// The owner term that the migration issued to its candidate. `None` means that the
+    /// term is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_term: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1059,7 +1084,7 @@ pub enum Instruction {
     OpenRegions(Vec<OpenRegion>),
     /// Closes regions.
     #[serde(deserialize_with = "single_or_multiple_from", alias = "CloseRegion")]
-    CloseRegions(Vec<RegionIdent>),
+    CloseRegions(Vec<CloseRegion>),
     /// Upgrades regions.
     #[serde(deserialize_with = "single_or_multiple_from", alias = "UpgradeRegion")]
     UpgradeRegions(Vec<UpgradeRegion>),
@@ -1754,11 +1779,14 @@ mod tests {
             serialized
         );
 
-        let close_region = Instruction::CloseRegions(vec![RegionIdent {
-            datanode_id: 2,
-            table_id: 1024,
-            region_number: 1,
-            engine: "mito2".to_string(),
+        let close_region = Instruction::CloseRegions(vec![CloseRegion {
+            region_ident: RegionIdent {
+                datanode_id: 2,
+                table_id: 1024,
+                region_number: 1,
+                engine: "mito2".to_string(),
+            },
+            owner_term: None,
         }]);
 
         let serialized = serde_json::to_string(&close_region).unwrap();
@@ -1776,6 +1804,7 @@ mod tests {
             replay_entry_id: None,
             metadata_replay_entry_id: None,
             candidate_lease_id: None,
+            owner_term: None,
         }]);
 
         let serialized = serde_json::to_string(&upgrade_region).unwrap();
@@ -1886,11 +1915,14 @@ mod tests {
         let close_region_instruction = r#"{"CloseRegion":{"datanode_id":2,"table_id":1024,"region_number":1,"engine":"mito2"}}"#;
         let close_region_instruction: Instruction =
             serde_json::from_str(close_region_instruction).unwrap();
-        let close_region = Instruction::CloseRegions(vec![RegionIdent {
-            datanode_id: 2,
-            table_id: 1024,
-            region_number: 1,
-            engine: "mito2".to_string(),
+        let close_region = Instruction::CloseRegions(vec![CloseRegion {
+            region_ident: RegionIdent {
+                datanode_id: 2,
+                table_id: 1024,
+                region_number: 1,
+                engine: "mito2".to_string(),
+            },
+            owner_term: None,
         }]);
         assert_eq!(close_region_instruction, close_region);
 
@@ -1901,6 +1933,7 @@ mod tests {
         let downgrade_region = Instruction::DowngradeRegions(vec![DowngradeRegion {
             region_id: RegionId::new(1024, 1),
             flush_timeout: Some(Duration::from_millis(1000)),
+            owner_term: None,
         }]);
         assert_eq!(downgrade_region_instruction, downgrade_region);
 
@@ -1917,6 +1950,7 @@ mod tests {
             replay_entry_id: None,
             metadata_replay_entry_id: None,
             candidate_lease_id: None,
+            owner_term: None,
         }]);
         assert_eq!(upgrade_region_instruction, upgrade_region);
     }
@@ -1935,6 +1969,43 @@ mod tests {
             serde_json::from_value::<UpgradeRegion>(json).unwrap(),
             upgrade_region
         );
+    }
+
+    #[test]
+    fn test_instruction_owner_term_wire() {
+        let legacy: &[u8] = include_bytes!(
+            "../../../../tests/compatibility/wire/owner_term/legacy_instructions.json"
+        );
+        let mut instructions: Vec<Instruction> = serde_json::from_slice(legacy).unwrap();
+        assert_eq!(serde_json::to_vec(&instructions).unwrap(), legacy);
+
+        for instruction in &mut instructions {
+            let owner_term = match instruction {
+                Instruction::OpenRegions(regions) => &mut regions[0].owner_term,
+                Instruction::CloseRegions(regions) => &mut regions[0].owner_term,
+                Instruction::DowngradeRegions(regions) => &mut regions[0].owner_term,
+                Instruction::UpgradeRegions(regions) => &mut regions[0].owner_term,
+                _ => unreachable!(),
+            };
+            assert_eq!(*owner_term, None);
+            *owner_term = Some(1766880000000);
+        }
+        let encoded = serde_json::to_value(&instructions).unwrap();
+        assert_eq!(
+            serde_json::from_value::<Vec<Instruction>>(encoded.clone()).unwrap(),
+            instructions
+        );
+
+        // The term only adds its own key to each region.
+        let mut expected: serde_json::Value = serde_json::from_slice(legacy).unwrap();
+        for instruction in expected.as_array_mut().unwrap() {
+            for regions in instruction.as_object_mut().unwrap().values_mut() {
+                regions[0]["owner_term"] = 1766880000000u64.into();
+            }
+        }
+        assert_eq!(encoded, expected);
+        // A close instruction carried bare idents before it had a term.
+        serde_json::from_value::<Vec<RegionIdent>>(encoded[1]["CloseRegions"].clone()).unwrap();
     }
 
     #[test]
@@ -2056,6 +2127,7 @@ mod tests {
             skip_wal_replay: false,
             reason: None,
             requirements: RegionRequirements::empty(),
+            owner_term: None,
         };
         assert_eq!(expected, deserialized);
     }

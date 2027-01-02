@@ -16,14 +16,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use api::v1::meta::MailboxMessage;
-use api::v1::meta::mailbox_message::Payload;
 use common_meta::DatanodeId;
 use common_meta::affinity::NoopAffinity;
-use common_meta::instruction::{
-    DowngradeRegionReply, DowngradeRegionsReply, FlushRegionReply, Instruction, InstructionReply,
-    SimpleReply, UpgradeRegionReply, UpgradeRegionsReply,
-};
 use common_meta::key::TableMetadataManagerRef;
 use common_meta::key::table_route::TableRouteValue;
 use common_meta::key::test_utils::new_test_table_info;
@@ -37,6 +31,7 @@ use common_wal::options::{KafkaWalOptions, WalOptions};
 use store_api::storage::RegionId;
 
 use crate::error::Result;
+use crate::handler::HeartbeatMailbox;
 use crate::metasrv::{SelectorContext, SelectorRef};
 use crate::node_scheduling::NodeSchedulingManagerRef;
 use crate::procedure::drain_datanode::manager::DrainDatanodeManager;
@@ -49,7 +44,7 @@ use crate::procedure::region_migration::manager::{
 use crate::procedure::region_migration::test_util::{
     TestRegionFollowerMigrationProcedureFactory, TestingEnv,
 };
-use crate::procedure::test_util::{MockHeartbeatReceiver, new_open_region_reply};
+use crate::procedure::test_util::{MockHeartbeatReceiver, mock_instruction_reply};
 use crate::selector::round_robin::RoundRobinSelector;
 use crate::service::mailbox::{Channel, MailboxRef};
 use crate::test_util::{create_meta_peer_client, new_node_scheduling_discovery, put_datanodes};
@@ -215,79 +210,12 @@ pub(super) fn spawn_mock_datanode(mailbox: MailboxRef, mut rx: MockHeartbeatRece
     common_runtime::spawn_global(async move {
         while let Some(Ok(response)) = rx.recv().await {
             let message = response.mailbox_message.unwrap();
-            if let Some(reply) = mock_instruction_reply(&message) {
+            let instruction = HeartbeatMailbox::json_instruction(&message).unwrap();
+            if let Some(reply) = mock_instruction_reply(message.id, instruction) {
                 mailbox.on_recv(message.id, Ok(reply)).await.unwrap();
             }
         }
     });
-}
-
-/// Returns the reply of `message`, or `None` if the instruction needs no reply.
-fn mock_instruction_reply(message: &MailboxMessage) -> Option<MailboxMessage> {
-    let Some(Payload::Json(payload)) = message.payload.as_ref() else {
-        panic!("unexpected mailbox payload of message {}", message.id);
-    };
-    let instruction: Instruction = serde_json::from_str(payload).unwrap();
-    let reply = match instruction {
-        Instruction::OpenRegions(_) => {
-            return Some(new_open_region_reply(message.id, true, None));
-        }
-        Instruction::CloseRegions(_) => InstructionReply::CloseRegions(SimpleReply {
-            result: true,
-            error: None,
-        }),
-        Instruction::FlushRegions(flush) => {
-            InstructionReply::FlushRegions(FlushRegionReply::from_results(
-                flush
-                    .region_ids
-                    .into_iter()
-                    .map(|region_id| (region_id, Ok(())))
-                    .collect(),
-            ))
-        }
-        Instruction::DowngradeRegions(regions) => {
-            InstructionReply::DowngradeRegions(DowngradeRegionsReply::new(
-                regions
-                    .into_iter()
-                    .map(|region| DowngradeRegionReply {
-                        region_id: region.region_id,
-                        last_entry_id: Some(1),
-                        metadata_last_entry_id: Some(1),
-                        exists: true,
-                        error: None,
-                        has_skip_wal_writes: false,
-                        write_fence_unconfirmed: false,
-                    })
-                    .collect(),
-            ))
-        }
-        Instruction::UpgradeRegions(regions) => {
-            InstructionReply::UpgradeRegions(UpgradeRegionsReply::new(
-                regions
-                    .into_iter()
-                    .map(|region| UpgradeRegionReply {
-                        region_id: region.region_id,
-                        ready: true,
-                        exists: true,
-                        error: None,
-                    })
-                    .collect(),
-            ))
-        }
-        // One-way instruction: the meta server does not await a reply.
-        Instruction::InvalidateCaches(_) => return None,
-        other => panic!("unexpected instruction: {other:?}"),
-    };
-
-    Some(MailboxMessage {
-        id: message.id,
-        subject: "mock".to_string(),
-        from: "datanode".to_string(),
-        to: "meta".to_string(),
-        timestamp_millis: current_time_millis(),
-        payload: Some(Payload::Json(serde_json::to_string(&reply).unwrap())),
-        header: None,
-    })
 }
 
 pub(super) async fn wait_for_terminal_state(

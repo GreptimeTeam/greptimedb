@@ -34,6 +34,7 @@ impl DowngradeRegionsHandler {
         DowngradeRegion {
             region_id,
             flush_timeout,
+            owner_term: _,
         }: DowngradeRegion,
     ) -> DowngradeRegionReply {
         let Some(writable) = ctx.region_server.is_region_leader(region_id) else {
@@ -301,6 +302,7 @@ mod tests {
                     vec![DowngradeRegion {
                         region_id,
                         flush_timeout,
+                        owner_term: None,
                     }],
                 )
                 .await;
@@ -346,6 +348,7 @@ mod tests {
                     vec![DowngradeRegion {
                         region_id,
                         flush_timeout,
+                        owner_term: None,
                     }],
                 )
                 .await;
@@ -383,6 +386,7 @@ mod tests {
                 vec![DowngradeRegion {
                     region_id,
                     flush_timeout: Some(flush_timeout),
+                    owner_term: None,
                 }],
             )
             .await;
@@ -424,6 +428,7 @@ mod tests {
                     vec![DowngradeRegion {
                         region_id,
                         flush_timeout,
+                        owner_term: None,
                     }],
                 )
                 .await;
@@ -440,6 +445,7 @@ mod tests {
                 vec![DowngradeRegion {
                     region_id,
                     flush_timeout: Some(Duration::from_millis(500)),
+                    owner_term: None,
                 }],
             )
             .await;
@@ -488,6 +494,7 @@ mod tests {
                     vec![DowngradeRegion {
                         region_id,
                         flush_timeout,
+                        owner_term: None,
                     }],
                 )
                 .await;
@@ -503,6 +510,7 @@ mod tests {
                 vec![DowngradeRegion {
                     region_id,
                     flush_timeout: Some(Duration::from_millis(500)),
+                    owner_term: None,
                 }],
             )
             .await;
@@ -540,6 +548,7 @@ mod tests {
                 vec![DowngradeRegion {
                     region_id,
                     flush_timeout: None,
+                    owner_term: None,
                 }],
             )
             .await;
@@ -573,6 +582,7 @@ mod tests {
                 vec![DowngradeRegion {
                     region_id,
                     flush_timeout: None,
+                    owner_term: None,
                 }],
             )
             .await;
@@ -751,6 +761,7 @@ mod tests {
                     vec![DowngradeRegion {
                         region_id,
                         flush_timeout,
+                        owner_term: None,
                     }],
                 )
                 .await;
@@ -827,6 +838,7 @@ mod tests {
                 vec![DowngradeRegion {
                     region_id,
                     flush_timeout: Some(Duration::from_secs(10)),
+                    owner_term: None,
                 }],
             )
             .await;
@@ -867,10 +879,12 @@ mod tests {
             DowngradeRegion {
                 region_id,
                 flush_timeout: Some(Duration::from_secs(1)),
+                owner_term: None,
             },
             DowngradeRegion {
                 region_id: region_id1,
                 flush_timeout: None,
+                owner_term: None,
             },
         ]);
         let mut heartbeat_env = HeartbeatResponseTestEnv::new();
@@ -928,6 +942,7 @@ mod tests {
                 vec![DowngradeRegion {
                     region_id,
                     flush_timeout: Some(Duration::from_secs(1)),
+                    owner_term: None,
                 }],
             )
             .await;
@@ -1000,6 +1015,7 @@ mod tests {
             .map(|number| DowngradeRegion {
                 region_id: RegionId::new(1024, number),
                 flush_timeout: Some(Duration::from_secs(10)),
+                owner_term: None,
             })
             .collect();
         let reply = DowngradeRegionsHandler
@@ -1089,6 +1105,7 @@ mod tests {
                 vec![DowngradeRegion {
                     region_id,
                     flush_timeout: Some(Duration::from_millis(200)),
+                    owner_term: None,
                 }],
             ),
         )

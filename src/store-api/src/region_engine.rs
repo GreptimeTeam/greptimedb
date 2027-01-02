@@ -21,7 +21,10 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use api::greptime_proto::v1::meta::{GrantedRegion as PbGrantedRegion, RegionRole as PbRegionRole};
+use api::greptime_proto::v1::meta::{
+    GrantedRegion as PbGrantedRegion, RegionOwnership as PbRegionOwnership,
+    RegionRole as PbRegionRole,
+};
 use api::region::RegionResponse;
 use api::v1::SemanticType;
 use async_trait::async_trait;
@@ -193,6 +196,36 @@ impl SetRegionRoleStateResponse {
     }
 }
 
+/// The ownership term of a region and the first term of its current leader.
+///
+/// The region route stores it as JSON, so the field names are part of a persisted format.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+pub struct RegionOwnership {
+    /// The last term issued for the region: to the migration target when the leader was marked as
+    /// downgrading, to the leader when that mark was cleared or replaced by staging.
+    pub owner_term: u64,
+    /// The term from which the current leader has led without a break.
+    pub leader_start_term: u64,
+}
+
+impl From<RegionOwnership> for PbRegionOwnership {
+    fn from(value: RegionOwnership) -> Self {
+        PbRegionOwnership {
+            owner_term: value.owner_term,
+            leader_start_term: value.leader_start_term,
+        }
+    }
+}
+
+impl From<PbRegionOwnership> for RegionOwnership {
+    fn from(value: PbRegionOwnership) -> Self {
+        RegionOwnership {
+            owner_term: value.owner_term,
+            leader_start_term: value.leader_start_term,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrantedRegion {
     pub region_id: RegionId,
@@ -204,6 +237,10 @@ pub struct GrantedRegion {
     /// migration's catchup made writable and that still awaits a Leader or StagingLeader lease.
     /// Engines must not interpret its value.
     pub candidate_lease_id: Option<u64>,
+    /// The terms in the region route, on a lease for any role. `None` means that they are unknown.
+    /// A lease does not grant the owner term to its receiver: the lease of a downgrading leader
+    /// carries the term of the migration target.
+    pub ownership: Option<RegionOwnership>,
     pub extensions: HashMap<String, Vec<u8>>,
 }
 
@@ -213,6 +250,7 @@ impl GrantedRegion {
             region_id,
             region_role,
             candidate_lease_id: None,
+            ownership: None,
             extensions: HashMap::new(),
         }
     }
@@ -224,6 +262,7 @@ impl From<GrantedRegion> for PbGrantedRegion {
             region_id: value.region_id.as_u64(),
             role: PbRegionRole::from(value.region_role).into(),
             candidate_lease_id: value.candidate_lease_id.unwrap_or_default(),
+            ownership: value.ownership.map(Into::into),
             extensions: value.extensions,
         }
     }
@@ -236,6 +275,7 @@ impl From<PbGrantedRegion> for GrantedRegion {
             region_role: value.role().into(),
             // 0 means the lease carries no candidate lease id.
             candidate_lease_id: (value.candidate_lease_id != 0).then_some(value.candidate_lease_id),
+            ownership: value.ownership.map(Into::into),
             extensions: value.extensions,
         }
     }
@@ -1667,6 +1707,26 @@ mod tests {
             GrantedRegion::from(PbGrantedRegion::decode(bytes).unwrap()),
             granted
         );
+    }
+
+    #[test]
+    fn test_granted_region_ownership_wire() {
+        use prost::Message;
+
+        let bytes: &[u8] =
+            include_bytes!("../../../tests/compatibility/wire/owner_term/granted_region.pb");
+        let granted = GrantedRegion::from(PbGrantedRegion::decode(bytes).unwrap());
+        assert_eq!(
+            granted,
+            GrantedRegion {
+                ownership: Some(RegionOwnership {
+                    owner_term: 1766880000000,
+                    leader_start_term: 1766793600000,
+                }),
+                ..GrantedRegion::new(RegionId::new(1024, 1), RegionRole::DowngradingLeader)
+            }
+        );
+        assert_eq!(PbGrantedRegion::from(granted).encode_to_vec(), bytes);
     }
 
     #[test]

@@ -66,6 +66,7 @@ impl CloseDowngradedRegion {
             ctx.server_addr(),
             downgrade_leader_datanode,
             region_ids,
+            &ctx.volatile_ctx.owner_terms,
         )?;
         let SimpleReply { result, error } = request
             .send(

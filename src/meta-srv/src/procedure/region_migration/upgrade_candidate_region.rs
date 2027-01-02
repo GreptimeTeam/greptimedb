@@ -179,6 +179,7 @@ impl UpgradeCandidateRegion {
                 replay_entry_id: checkpoint.map(|c| c.entry_id),
                 metadata_replay_entry_id: checkpoint.and_then(|c| c.metadata_entry_id),
                 candidate_lease_id,
+                owner_term: ctx.volatile_ctx.owner_terms.get(&region_id).copied(),
             });
         }
 
@@ -860,6 +861,7 @@ mod tests {
 
         let mut env = TestingEnv::new();
         let mut ctx = env.context_factory().new_context(persistent_context);
+        ctx.volatile_ctx.owner_terms = HashMap::from([(upgraded, 7), (replaying, 8)]);
         prepare_table_metadata(&ctx, HashMap::default()).await;
         let mailbox_ctx = env.mailbox_context();
         let mailbox = mailbox_ctx.mailbox().clone();
@@ -878,17 +880,17 @@ mod tests {
                 else {
                     unreachable!()
                 };
-                let region_ids = upgrade_regions
+                let regions = upgrade_regions
                     .iter()
-                    .map(|upgrade_region| upgrade_region.region_id)
+                    .map(|region| (region.region_id, region.owner_term))
                     .collect::<Vec<_>>();
-                let replies = region_ids
+                let replies = regions
                     .iter()
-                    .map(|region_id| {
+                    .map(|(region_id, _)| {
                         new_region_reply(*region_id, *region_id == upgraded || ready, true)
                     })
                     .collect();
-                instructed.push(region_ids);
+                instructed.push(regions);
                 mailbox
                     .on_recv(msg.id, Ok(new_upgrade_regions_reply(msg.id, replies)))
                     .await
@@ -904,7 +906,10 @@ mod tests {
         assert_matches!(update_metadata, UpdateMetadata::Upgrade);
         assert_eq!(
             instructed.await.unwrap(),
-            vec![vec![upgraded, replaying], vec![replaying]]
+            vec![
+                vec![(upgraded, Some(7)), (replaying, Some(8))],
+                vec![(replaying, Some(8))],
+            ]
         );
     }
 

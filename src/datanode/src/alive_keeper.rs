@@ -589,6 +589,7 @@ mod test {
             region_id: region_id.as_u64(),
             role: api::v1::meta::RegionRole::Leader.into(),
             candidate_lease_id: 0,
+            ownership: None,
             extensions: HashMap::new(),
         };
         handle_lease_response(&alive_keeper, vec![grant]).await;
@@ -623,6 +624,7 @@ mod test {
             region_id: region_id.as_u64(),
             role: api::v1::meta::RegionRole::Follower.into(),
             candidate_lease_id: 7,
+            ownership: None,
             extensions: HashMap::new(),
         };
         handle_lease_response(&alive_keeper, vec![grant]).await;
@@ -679,6 +681,7 @@ mod test {
             region_id: region_id.as_u64(),
             role: api::v1::meta::RegionRole::Leader.into(),
             candidate_lease_id: 0,
+            ownership: None,
             extensions: HashMap::new(),
         };
         handle_lease_response(&alive_keeper, vec![grant.clone()]).await;
@@ -754,6 +757,7 @@ mod test {
                     region_id: region_id.as_u64(),
                     role: api::v1::meta::RegionRole::Leader.into(),
                     candidate_lease_id: 0,
+                    ownership: None,
                     extensions: HashMap::new(),
                 }],
                 Instant::now(),
@@ -861,6 +865,7 @@ mod test {
                     region_id: region_id.as_u64(),
                     role: api::v1::meta::RegionRole::StagingLeader.into(),
                     candidate_lease_id: 0,
+                    ownership: None,
                     extensions: HashMap::new(),
                 }],
                 Instant::now(),
@@ -911,6 +916,7 @@ mod test {
                     region_id: region_id.as_u64(),
                     role: api::v1::meta::RegionRole::Leader.into(),
                     candidate_lease_id: 0,
+                    ownership: None,
                     extensions: HashMap::new(),
                 }],
                 Instant::now(),
@@ -955,6 +961,7 @@ mod test {
                     region_id: region_id.as_u64(),
                     role: api::v1::meta::RegionRole::StagingLeader.into(),
                     candidate_lease_id: 0,
+                    ownership: None,
                     extensions: HashMap::new(),
                 }],
                 Instant::now(),

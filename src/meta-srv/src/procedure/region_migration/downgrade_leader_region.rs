@@ -136,6 +136,7 @@ impl DowngradeLeaderRegion {
             downgrade_regions.push(DowngradeRegion {
                 region_id: *region_id,
                 flush_timeout: Some(flush_timeout),
+                owner_term: ctx.volatile_ctx.owner_terms.get(region_id).copied(),
             });
         }
 

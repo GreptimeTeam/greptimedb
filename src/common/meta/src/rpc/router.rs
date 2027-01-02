@@ -18,6 +18,7 @@ use common_time::util::current_time_millis;
 use derive_builder::Builder;
 use serde::ser::SerializeSeq;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+pub use store_api::region_engine::RegionOwnership;
 use store_api::region_engine::RegionRole;
 use store_api::storage::{RegionId, RegionNumber};
 use strum::AsRefStr;
@@ -193,16 +194,6 @@ pub struct RegionRoute {
     pub ownership: Option<RegionOwnership>,
 }
 
-/// The ownership term of a region and the first term of its current leader.
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
-pub struct RegionOwnership {
-    /// The last term issued for the region: to the migration target when the leader was marked as
-    /// downgrading, to the leader when that mark was cleared or replaced by staging.
-    pub owner_term: u64,
-    /// The term from which the current leader has led without a break.
-    pub leader_start_term: u64,
-}
-
 impl RegionRouteBuilder {
     fn default_leader_down_since(&self) -> Option<i64> {
         match self.leader_state {
@@ -356,16 +347,16 @@ impl RegionRoute {
         updated
     }
 
-    /// Issues a new ownership term.
+    /// Issues a new ownership term and returns it.
     ///
     /// The term is at least the current time in milliseconds, so it also exceeds the earlier
     /// terms if the stored one was lost, provided that the clock is past the last issued term.
-    pub(crate) fn issue_owner_term(&mut self) {
-        self.issue_owner_term_at(current_time_millis().max(0) as u64);
+    pub(crate) fn issue_owner_term(&mut self) -> u64 {
+        self.issue_owner_term_at(current_time_millis().max(0) as u64)
     }
 
-    fn issue_owner_term_at(&mut self, now: u64) {
-        self.ownership = Some(match self.ownership {
+    fn issue_owner_term_at(&mut self, now: u64) -> u64 {
+        let ownership = match self.ownership {
             Some(ownership) => RegionOwnership {
                 owner_term: now.max(ownership.owner_term.saturating_add(1)),
                 ..ownership
@@ -374,7 +365,9 @@ impl RegionRoute {
                 owner_term: now,
                 leader_start_term: now,
             },
-        });
+        };
+        self.ownership = Some(ownership);
+        ownership.owner_term
     }
 }
 
