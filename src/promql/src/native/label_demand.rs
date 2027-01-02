@@ -37,8 +37,8 @@ use store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME;
 use crate::grid_series::METADATA_LABELS;
 use crate::histogram_eval::BUCKET_LABEL;
 use crate::native::plan::{
-    BoundVectorOp, Grouping, MapOp, NativeExpr, NativeNode, NativeTree, fused_output_tags,
-    metadata_labels_keep_series_apart, unifies_its_own_contributions,
+    BoundVectorOp, Grouping, MapOp, NativeExpr, NativeNode, NativeTree,
+    unifies_its_own_contributions,
 };
 use crate::vector_match::{BinaryMatching, Cardinality, FillValues, MatchingLabels, SetOp};
 
@@ -105,11 +105,6 @@ impl LabelDemand {
         let Self::Only { labels, compared } = self else {
             return None;
         };
-        // A query that names a stand-in label must still find its own labels.
-        if labels.iter().any(|label| is_stand_in(label)) || tags.iter().any(|tag| is_stand_in(tag))
-        {
-            return None;
-        }
         let dropped = tags
             .iter()
             .filter(|tag| tag.as_str() != "__name__" && !labels.contains(tag.as_str()))
@@ -176,6 +171,9 @@ impl DroppedLabels {
 /// `source_tags` and `source_metrics` are those of
 /// [`merge_label_rewrites`](crate::native::canonicalize::merge_label_rewrites), which must have
 /// run: a label set that two series can share is handled by the merge it adds.
+///
+/// Empty when the query or a source has a label of its own with the name of a stand-in, so that no
+/// input is narrowed.
 pub fn source_label_demands(
     tree: &NativeTree,
     output: &LabelDemand,
@@ -186,9 +184,13 @@ pub fn source_label_demands(
         source_tags,
         source_metrics,
         sources: HashMap::new(),
+        names_stand_in: source_tags.iter().flatten().any(|tag| is_stand_in(tag)),
     };
     demands.visit(tree.root(), output);
-    demands.sources
+    match demands.names_stand_in {
+        true => HashMap::new(),
+        false => demands.sources,
+    }
 }
 
 /// The source whose series `tree` answers with, labels unchanged except for the metric name, and
@@ -209,10 +211,6 @@ pub fn result_series_source(tree: &NativeTree) -> Option<(usize, bool)> {
             {
                 input
             }
-            NativeExpr::Set { left, op, .. } if op.op != SetOp::Or => {
-                drops_series = true;
-                left
-            }
             NativeExpr::Binary {
                 left,
                 right,
@@ -222,26 +220,10 @@ pub fn result_series_source(tree: &NativeTree) -> Option<(usize, bool)> {
                     left.output.samples().is_none(),
                     right.output.samples().is_none(),
                 );
-                let fills = matching.fill != FillValues::default();
-                match (scalars, &matching.cardinality) {
-                    ((true, true), _) => return None,
-                    ((true, false), _) => {
-                        drops_series |= !matching.drops_metric_name();
-                        right
-                    }
-                    ((false, true), _) => {
-                        drops_series |= !matching.drops_metric_name();
-                        left
-                    }
-                    // A grouped match without copied labels answers with the "many" series.
-                    (_, Cardinality::ManyToOne(include)) if include.is_empty() && !fills => {
-                        drops_series = true;
-                        left
-                    }
-                    (_, Cardinality::OneToMany(include)) if include.is_empty() && !fills => {
-                        drops_series = true;
-                        right
-                    }
+                drops_series |= !matching.drops_metric_name();
+                match scalars {
+                    (true, false) => right,
+                    (false, true) => left,
                     _ => return None,
                 }
             }
@@ -251,7 +233,10 @@ pub fn result_series_source(tree: &NativeTree) -> Option<(usize, bool)> {
 }
 
 /// The labels a vector operation reads from its left and right operands, when it must answer
-/// `output` and the "many" side may hold any labels.
+/// `output`.
+///
+/// Two results of a grouped match with one label set are an error, so its "many" side compares
+/// labels even if `output` does not.
 pub fn matching_label_demands(
     matching: &BinaryMatching,
     output: &LabelDemand,
@@ -264,8 +249,12 @@ pub fn matching_label_demands(
             let one = none.with(on);
             match &matching.cardinality {
                 Cardinality::OneToOne => (one.clone(), one),
-                Cardinality::ManyToOne(include) => (output.with(on), one.with(include)),
-                Cardinality::OneToMany(include) => (one.with(include), output.with(on)),
+                Cardinality::ManyToOne(include) => {
+                    (output.comparing(include).with(on), one.with(include))
+                }
+                Cardinality::OneToMany(include) => {
+                    (one.with(include), output.comparing(include).with(on))
+                }
             }
         }
         MatchingLabels::Ignoring(ignored) => {
@@ -281,26 +270,30 @@ pub fn matching_label_demands(
 }
 
 /// The labels a set operation reads from its left and right operands to answer `output`.
+///
+/// Two results with one label set are an error, so an operand that results come from compares
+/// labels even for a match `on` a few.
 fn set_label_demands(
     op: SetOp,
     labels: &MatchingLabels,
     output: &LabelDemand,
 ) -> (LabelDemand, LabelDemand) {
-    let matched = |demand: &LabelDemand| match labels {
-        MatchingLabels::On(on) => demand.with(on),
-        MatchingLabels::Ignoring(ignored) => demand.comparing(ignored),
+    let (MatchingLabels::On(names) | MatchingLabels::Ignoring(names)) = labels;
+    let answers = output.comparing(names);
+    let right = match (op, labels) {
+        (SetOp::Or, _) => answers.clone(),
+        (_, MatchingLabels::On(on)) => LabelDemand::only(on),
+        (_, MatchingLabels::Ignoring(ignored)) => LabelDemand::none().comparing(ignored),
     };
-    let right = match op {
-        SetOp::And | SetOp::Unless => &LabelDemand::none(),
-        SetOp::Or => output,
-    };
-    (matched(output), matched(right))
+    (answers, right)
 }
 
 struct Demands<'a> {
     source_tags: &'a [Vec<String>],
     source_metrics: &'a [Option<Arc<str>>],
     sources: HashMap<usize, LabelDemand>,
+    /// Whether the query or a source has a label that a stand-in could be taken for.
+    names_stand_in: bool,
 }
 
 impl Demands<'_> {
@@ -311,6 +304,9 @@ impl Demands<'_> {
     }
 
     fn visit_within_stack(&mut self, node: &NativeNode, demand: &LabelDemand) {
+        if let LabelDemand::Only { labels, .. } = demand {
+            self.names_stand_in |= labels.iter().any(|label| is_stand_in(label));
+        }
         // The first child is the vector and the others are scalar parameters, unless the arm says
         // otherwise. A scalar has no labels.
         let input = match &node.expr {
@@ -348,9 +344,8 @@ impl Demands<'_> {
                         // `label_replace` keeps the destination when its expression does not match.
                         demand = demand.with_names(rewrite.source_labels());
                         let destination = rewrite.destination();
-                        if is_stand_in(destination) {
-                            demand = LabelDemand::All;
-                        } else if demand.compares() {
+                        self.names_stand_in |= is_stand_in(destination);
+                        if demand.compares() {
                             demand = demand.with_names([destination]);
                         }
                     }
@@ -364,6 +359,7 @@ impl Demands<'_> {
                 // `absent` takes its labels from the matchers.
                 BoundVectorOp::Absent { .. } => LabelDemand::none(),
                 BoundVectorOp::CountValues { label, group } => {
+                    self.names_stand_in |= is_stand_in(label);
                     grouping_demand(group, &demand.with(std::slice::from_ref(label)))
                 }
                 BoundVectorOp::Sort(_) => demand.clone(),
@@ -396,20 +392,7 @@ impl Demands<'_> {
                     if left.output.samples().is_none() || right.output.samples().is_none() {
                         (demand.clone(), demand.clone())
                     } else {
-                        let keeps_apart = match &matching.cardinality {
-                            Cardinality::OneToOne => true,
-                            Cardinality::ManyToOne(include) => {
-                                self.many_side_stays_apart(left, matching, include)
-                            }
-                            Cardinality::OneToMany(include) => {
-                                self.many_side_stays_apart(right, matching, include)
-                            }
-                        };
-                        // Two results with one label set are an error.
-                        match keeps_apart {
-                            true => matching_label_demands(matching, demand),
-                            false => matching_label_demands(matching, &demand.comparing(&[])),
-                        }
+                        matching_label_demands(matching, demand)
                     };
                 self.visit(left, &left_demand);
                 self.visit(right, &right_demand);
@@ -423,24 +406,6 @@ impl Demands<'_> {
         for parameter in children {
             self.visit(parameter, &LabelDemand::none());
         }
-    }
-
-    /// Whether the result labels of a grouped match differ for any two series of its "many" side.
-    /// Otherwise two results can share a label set, which is an error that needs all the labels.
-    fn many_side_stays_apart(
-        &self,
-        many: &NativeNode,
-        matching: &crate::vector_match::BinaryMatching,
-        include: &[Arc<str>],
-    ) -> bool {
-        let Some(tags) = fused_output_tags(many, self.source_tags) else {
-            return false;
-        };
-        !include
-            .iter()
-            .any(|label| tags.iter().any(|tag| tag == label.as_ref()))
-            && (!matching.drops_metric_name()
-                || metadata_labels_keep_series_apart(many, self.source_tags, self.source_metrics))
     }
 }
 

@@ -83,6 +83,18 @@ pub fn unread_labels_value(digest: u128) -> String {
     format!("{digest:032x}")
 }
 
+/// The digest that [`unread_labels_value`] wrote as `value`. No two values have the same one, so a
+/// label that a user gave this name keeps its values apart as well.
+fn unread_labels_digest(value: &str) -> Option<u128> {
+    let written = value.len() == 32
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+    written
+        .then(|| u128::from_str_radix(value, 16).ok())
+        .flatten()
+}
+
 /// The PromQL-visible labels of one series: an optional metric name (`__name__`)
 /// plus its name-sorted ordinary labels.
 ///
@@ -583,7 +595,7 @@ impl SeriesLabels {
                 return;
             }
             let label = match name {
-                UNREAD_LABELS => u128::from_str_radix(value, 16).ok(),
+                UNREAD_LABELS => unread_labels_digest(value),
                 _ => None,
             };
             digest = digest.wrapping_add(label.unwrap_or_else(|| label_digest(name, value)));

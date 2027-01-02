@@ -1448,7 +1448,7 @@ pub(crate) fn map_writes_only_fresh_ordinary_labels(
 ///
 /// `false` when `node`'s labels are not derivable. [`duplicates_canonical_labels`] and
 /// [`unifies_its_own_contributions`] both use this, so planning and runtime agree on a merge.
-pub(crate) fn metadata_labels_keep_series_apart(
+fn metadata_labels_keep_series_apart(
     node: &NativeNode,
     source_tags: &[Vec<String>],
     source_metrics: &[Option<Arc<str>>],

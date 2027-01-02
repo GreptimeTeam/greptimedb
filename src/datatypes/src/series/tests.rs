@@ -525,4 +525,8 @@ fn a_digest_ignores_empty_values_and_follows_dropped_labels() {
     ] {
         assert_ne!(complete.digest(all), other.digest(all), "{other:?}");
     }
+    // A user can name a label like this. Its values stay apart.
+    let digest = |value| series(&[(UNREAD_LABELS, value)]).digest(all);
+    assert_ne!(digest("1"), digest("01"));
+    assert_ne!(digest(&"A".repeat(32)), digest(&"a".repeat(32)));
 }

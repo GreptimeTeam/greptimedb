@@ -2194,7 +2194,8 @@ impl PromPlanner {
         let demands =
             source_label_demands(&tree, demand, &runtime_source_tags, &runtime_source_metrics);
         let mut bare_scans = bare_scans;
-        read_only_needed_labels(&mut inputs, &mut bare_scans, demands, !per_source_inputs)?;
+        let narrowed =
+            read_only_needed_labels(&mut inputs, &mut bare_scans, demands, !per_source_inputs)?;
         let tags = inputs
             .iter()
             .find(|input| !is_typed_empty_input(&input.scan))
@@ -2204,7 +2205,8 @@ impl PromPlanner {
             .iter()
             .map(|input| input_tag_layout(input, multi_input))
             .collect::<Vec<_>>();
-        if format == FusedOutputFormat::PlainRows
+        if narrowed
+            && format == FusedOutputFormat::PlainRows
             && fused_output_tags(root, &source_tags)
                 .is_some_and(|tags| tags.iter().any(|tag| is_stand_in(tag)))
         {
@@ -3858,12 +3860,14 @@ fn fused_output_schema(
 /// compares label sets, for which the scan still reads them, and [`SERIES_ID_LABEL`] otherwise.
 /// Inputs that are `shared` must keep one tag list, so each of them gets the labels any of them
 /// needs.
+///
+/// Returns whether any input was narrowed.
 fn read_only_needed_labels(
     inputs: &mut [PreparedInput],
     bare_scans: &mut [LogicalPlan],
     mut demands: HashMap<usize, LabelDemand>,
     shared: bool,
-) -> Result<()> {
+) -> Result<bool> {
     if shared
         && let Some(all) = demands
             .values()
@@ -3874,6 +3878,7 @@ fn read_only_needed_labels(
             .values_mut()
             .for_each(|demand| *demand = all.clone());
     }
+    let mut narrowed = false;
     for (index, (input, bare_scan)) in inputs.iter_mut().zip(bare_scans).enumerate() {
         if !input.verified_narthex {
             continue;
@@ -3887,8 +3892,9 @@ fn read_only_needed_labels(
         input.scan = drop_labels(&input.scan, &dropped)?;
         *bare_scan = drop_labels(bare_scan, &dropped)?;
         input.tags = dropped.kept(&input.tags);
+        narrowed = true;
     }
-    Ok(())
+    Ok(narrowed)
 }
 
 /// Rebuilds a prepared Narthex input so that its series do not have the `dropped` labels, and its

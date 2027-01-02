@@ -760,8 +760,9 @@ impl PreparedData {
                     preparation_metrics.columnar_prepare_candidates += started.elapsed();
                     continue;
                 }
-                // The set only saves work, so a scan that cannot afford it goes on without it.
+                // The set only saves work in the sources that follow.
                 if let Some(discovered) = &discovered
+                    && !series.is_empty()
                     && discovered_reservation
                         .try_grow(fresh.len() * DiscoveredSeries::SERIES_BYTES)
                         .is_ok()

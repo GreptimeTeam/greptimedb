@@ -6727,29 +6727,22 @@ async fn native_scans_read_only_the_labels_a_statement_needs() {
         ("m_a unless on(tag_0) m_b", &[ALL, &["tag_0"]]),
         ("m_a or on(tag_0) m_b", &[ALL, ALL]),
         ("m_a and m_b", &[ALL, ALL]),
-        (
-            "sum by (tag_1) (m_a and on(tag_0) m_b)",
-            &[&["tag_0", "tag_1"], &["tag_0"]],
-        ),
-        (
-            "sum by (tag_1) (m_a or on(tag_0) m_b)",
-            &[&["tag_0", "tag_1"], &["tag_0", "tag_1"]],
-        ),
+        ("sum by (tag_1) (m_a and on(tag_0) m_b)", &[ALL, &["tag_0"]]),
+        ("sum by (tag_1) (m_a or on(tag_0) m_b)", &[ALL, ALL]),
         ("m_a / on(tag_0) m_b", &[&["tag_0"], &["tag_0"]]),
         ("m_a / m_b", &[ALL, ALL]),
         ("m_a * on(tag_0) group_left(tag_9) m_b", &[ALL, &["tag_0"]]),
         (
             "sum by (tag_9) (m_a * on(tag_0) group_left(tag_9) m_b)",
-            &[&["tag_0"], &["tag_0"]],
+            &[ALL, &["tag_0"]],
         ),
-        // The copied label overwrites one that can tell the many side's series apart.
         (
             "sum by (tag_1) (m_a * on(tag_0) group_left(tag_1) m_b)",
             &[ALL, &["tag_0", "tag_1"]],
         ),
         (
             "sum by (tag_1) (m_a * on(tag_0) group_right() m_b)",
-            &[&["tag_0"], &["tag_0", "tag_1"]],
+            &[&["tag_0"], ALL],
         ),
         ("absent(m_a)", &[&[]]),
         ("scalar(m_a)", &[&[]]),
@@ -6769,6 +6762,14 @@ async fn native_scans_read_only_the_labels_a_statement_needs() {
         // The user's own `__tsid` is not a label of any series.
         ("m_a and on(__tsid) m_b", &[ALL, ALL]),
         ("quantile by (__tsid) (0.5, m_a)", &[ALL]),
+        (
+            "count(m_a and on(tag_0) label_replace(m_b, \"__unread_labels\", \"1\", \"tag_0\", \".*\"))",
+            &[ALL, ALL],
+        ),
+        (
+            "label_replace(m_a, \"__unread_labels\", \"1\", \"tag_0\", \".*\")",
+            &[ALL],
+        ),
     ] {
         for state in [&proven, &unproven, &standalone] {
             let specs = ["m_a", "m_b"]
@@ -6826,6 +6827,26 @@ async fn native_sources_bind_a_digest_of_the_labels_they_only_compare() {
         ("quantile(0.5, m_a and m_b)", &[DIGEST, DIGEST]),
         ("quantile(0.5, m_a or m_b)", &[DIGEST, DIGEST]),
         ("quantile(0.5, m_a / m_b)", &[DIGEST, DIGEST]),
+        // Results that come from `m_a` must differ in their labels. `m_b` only filters, or is the
+        // "one" side.
+        (
+            "quantile(0.5, m_a and on(tag_0) m_b)",
+            &[&["__unread_labels", "tag_0"], &["__tsid", "tag_0"]],
+        ),
+        (
+            "quantile(0.5, m_a * on(tag_0) group_left(tag_1) m_b)",
+            &[
+                &["__unread_labels", "tag_0", "tag_1"],
+                &["__tsid", "tag_0", "tag_1"],
+            ],
+        ),
+        (
+            "quantile(0.5, m_b * on(tag_0) group_right(tag_1) m_a)",
+            &[
+                &["__tsid", "tag_0", "tag_1"],
+                &["__unread_labels", "tag_0", "tag_1"],
+            ],
+        ),
         (
             "quantile by (tag_1) (0.5, m_a / ignoring(tag_0) m_b)",
             &[
@@ -6880,8 +6901,10 @@ async fn native_sources_bind_a_digest_of_the_labels_they_only_compare() {
         })
         .unwrap();
         assert_eq!(expected, bound, "{query}: {display}");
-        for scan in table_scans(&plan) {
-            assert_eq!(ALL, projected_tags(&scan, ALL), "{query}: {display}");
+        for (scan, bound) in table_scans(&plan).iter().zip(&bound) {
+            if !bound.iter().any(|tag| tag == "__tsid") {
+                assert_eq!(ALL, projected_tags(scan, ALL), "{query}: {display}");
+            }
         }
     }
 }
@@ -7255,8 +7278,6 @@ async fn native_binary_aggregate_operands_project_and_preserve_filters() {
         assert_eq!(
             if many_is_aggregate {
                 vec!["job", "pod"]
-            } else if query.starts_with("count(") {
-                vec!["job"]
             } else {
                 tags.to_vec()
             },

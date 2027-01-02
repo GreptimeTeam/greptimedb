@@ -23827,11 +23827,23 @@ async fn setup_wide_label_database(instance: &Arc<Instance>, db: &str, narthex: 
         )
         .await;
     }
-    for metric in ["wide_a", "wide_b", "wide_info"] {
+    for metric in ["wide_a", "wide_b", "wide_info", "wide_empty"] {
         execute_all(
             instance,
             &format!(
                 "CREATE TABLE {metric} ({columns}) ENGINE=metric WITH ('on_physical_table'='phy')"
+            ),
+            ctx.clone(),
+        )
+        .await;
+    }
+    // Prometheus sees one label set in these two series, but the storage keeps them apart.
+    for (columns, values) in [("pod", "'p0'"), ("pod, label_00", "'p0', ''")] {
+        execute_all(
+            instance,
+            &format!(
+                "INSERT INTO wide_empty ({columns}, ts, val) VALUES ({values}, 60000, 1), \
+                 ({values}, 120000, 1)"
             ),
             ctx.clone(),
         )
@@ -23946,11 +23958,32 @@ async fn assert_wide_label_queries_match_reference(instance: &Arc<Instance>) {
             );
         }
     }
-    // Two series of one match group differ only in a label that the scan does not read.
-    for query in [
-        "wide_a * on(pod) group_left() wide_info",
-        "sum(wide_a * on(pod) group_left() wide_info)",
-        "count(wide_a / on(pod) wide_b)",
+    // The labels that tell two series apart, or fail to, are not among those the query names.
+    for (query, expected) in [
+        ("wide_a * on(pod) group_left() wide_info", "match"),
+        ("sum(wide_a * on(pod) group_left() wide_info)", "match"),
+        ("count(wide_a / on(pod) wide_b)", "match"),
+        (
+            "count(wide_a{pod=\"p0\"} * on(pod) group_left(label_00, label_01) wide_b{pod=\"p0\"})",
+            "grouping labels must ensure unique matches",
+        ),
+        (
+            "count(wide_b{pod=\"p0\"} * on(pod) group_right(label_00, label_01) wide_a{pod=\"p0\"})",
+            "grouping labels must ensure unique matches",
+        ),
+        (
+            "count(wide_empty * on(pod) group_left() wide_info)",
+            "grouping labels must ensure unique matches",
+        ),
+        ("count(wide_empty and on(pod) wide_info)", "same labelset"),
+        (
+            "count(wide_empty unless on(pod) wide_info{pod=\"p1\"})",
+            "same labelset",
+        ),
+        (
+            "count(wide_info{pod=\"p1\"} or on(pod) wide_empty)",
+            "same labelset",
+        ),
     ] {
         let mut ctx = QueryContext::with_db_name(Some("wide_narthex"));
         ctx.set_extension(NATIVE_PROMQL_EXTENSION_KEY, "true".to_string());
@@ -23976,7 +24009,7 @@ async fn assert_wide_label_queries_match_reference(instance: &Arc<Instance>) {
             Err(error) => error.output_msg(),
         };
         assert!(
-            error.contains("match") && !error.contains("__tsid"),
+            error.contains(expected) && !error.contains("__tsid"),
             "{}: {error}",
             query.query
         );

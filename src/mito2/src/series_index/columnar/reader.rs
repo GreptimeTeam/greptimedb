@@ -28,12 +28,13 @@ use datatypes::arrow::array::{
 use datatypes::arrow::datatypes::{DataType, Field, Schema, SchemaRef, UInt32Type};
 use datatypes::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datatypes::value::{Value, ValueRef};
-use futures::TryStreamExt;
 use futures::stream::BoxStream;
+use futures::{StreamExt, TryStreamExt};
 use mito_codec::row_converter::{SparseOffsetsCache, SparsePrimaryKeyCodec};
 use object_store::ObjectStore;
 use snafu::ResultExt;
 use tokio::sync::Semaphore;
+use tokio::task::JoinHandle;
 
 use crate::cache::columnar::{
     self as metadata_cache, MetadataIdentity, NarthexCache, NarthexPartKey, ObjectReader, PartArea,
@@ -390,34 +391,24 @@ impl FormatReader for ColumnarReader {
                 });
         let projection = Arc::new(projection);
         let request = Arc::new(request);
-        let mut leaves = self.leaf_pages(LeafRead::Query(request.clone()));
+        let mut reporter = SeriesReadMetrics::for_scan(request.metrics.as_ref());
+        // The blocks count their reads here too, after the last page was read.
+        let io = reporter.source_io();
+        let mut leaves = self.leaf_pages(LeafRead::Query(request.clone()), io).fuse();
         Ok(Box::pin(async_stream::try_stream! {
-            let mut reporter = SeriesReadMetrics::for_scan(request.metrics.as_ref());
             let metrics = &mut reporter.data;
-            let (sender, mut pages) = tokio::sync::mpsc::channel(PAGE_READ_AHEAD);
-            let leaves = common_runtime::spawn_query(async move {
-                while let Some(page) = leaves.try_next().await? {
-                    if sender.send(page).await.is_err() {
-                        break;
-                    }
-                }
-                Ok::<_, Error>(())
-            });
-            let _abort_leaves = AbortOnDrop(leaves.abort_handle());
             let mut selected = VecDeque::new();
             // The read-ahead spans pages because a page may hold a single block: the descriptors of
             // a block with thousands of tags fill it.
-            let mut blocks = VecDeque::new();
+            let mut blocks: VecDeque<(JoinHandle<Result<_>>, _, _)> = VecDeque::new();
             loop {
                 while blocks.len() < BLOCK_READ_AHEAD {
                     if selected.is_empty() {
-                        // Wait for a page only if there is no block to consume meanwhile.
-                        let page = if blocks.is_empty() {
-                            pages.recv().await
-                        } else {
-                            pages.try_recv().ok()
-                        };
-                        let Some((area, page)) = page else { break; };
+                        // Do not hold back a finished block to read another page.
+                        if blocks.front().is_some_and(|(task, _, _)| task.is_finished()) {
+                            break;
+                        }
+                        let Some((area, page)) = leaves.try_next().await? else { break; };
                         for (i, block) in page.blocks()?.iter().enumerate() {
                             if matches_range(block.first_id(), block.last_id(), &request)
                                 && matches_statistics(block, &request.filters)
@@ -470,8 +461,6 @@ impl FormatReader for ColumnarReader {
                     }
                 }
             }
-            // The channel also closes when reading a page fails.
-            leaves.await.context(JoinSnafu)??;
         }))
     }
 }
@@ -627,7 +616,7 @@ impl ColumnarReader {
         &self,
         file_range: FileTimeRange,
     ) -> BoxStream<'static, Result<MergeBlock>> {
-        let mut pages = self.leaf_pages(LeafRead::Merge);
+        let mut pages = self.leaf_pages(LeafRead::Merge, None);
         let manifest = self.manifest.clone();
         Box::pin(async_stream::try_stream! {
             let mut reporter = SeriesReadMetrics::for_scan(None);
@@ -700,14 +689,17 @@ impl ColumnarReader {
     }
 
     /// Traverses validated metadata pages in SST order for queries and merges.
-    fn leaf_pages(&self, read: LeafRead) -> BoxStream<'static, Result<(PartArea, Arc<Page>)>> {
+    fn leaf_pages(
+        &self,
+        read: LeafRead,
+        io: Option<SourceIoRef>,
+    ) -> BoxStream<'static, Result<(PartArea, Arc<Page>)>> {
         let reader = self.clone();
         Box::pin(async_stream::try_stream! {
             let mut reporter = SeriesReadMetrics::for_scan(match &read {
                 LeafRead::Query(request) => request.metrics.as_ref(),
                 LeafRead::Merge => None,
             });
-            let io = reporter.source_io();
             let metrics = &mut reporter.data;
             for part in &reader.manifest.files {
                 if part.num_series == 0 || !read.includes(part) {
@@ -1465,8 +1457,6 @@ async fn get_query_column(
 
 /// Blocks whose columns are read before the query consumes them.
 const BLOCK_READ_AHEAD: usize = 4;
-/// Leaf pages that wait for the blocks before them.
-const PAGE_READ_AHEAD: usize = BLOCK_READ_AHEAD;
 /// Bounds the tasks and decoded blocks that all queries of the process hold ahead of consumption.
 /// A read that gets no permit waits until it is needed.
 pub(crate) static READ_AHEAD_PERMITS: LazyLock<Semaphore> =

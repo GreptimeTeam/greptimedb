@@ -120,16 +120,15 @@ pub(super) fn with_late_labels(
                 ids.insert(id);
                 batch.push((id, chunk));
             }
-            Ok::<_, DataFusionError>((!batch.is_empty()).then_some((batch, (chunks, open))))
+            Ok::<_, DataFusionError>((!batch.is_empty()).then_some(((batch, ids), (chunks, open))))
         },
     );
     batches
-        .and_then(move |mut batch| {
+        .and_then(move |(mut batch, ids)| {
             let reader = Arc::clone(&reader);
             async move {
-                let mut ids = batch.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+                let mut ids = ids.into_iter().collect::<Vec<_>>();
                 ids.sort_unstable();
-                ids.dedup();
                 let labels = reader
                     .read_labels(&ids)
                     .await

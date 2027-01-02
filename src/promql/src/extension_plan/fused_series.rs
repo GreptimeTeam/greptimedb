@@ -3201,8 +3201,8 @@ const ROW_BATCH_OFFSET_BYTES: usize = 8 << 20;
 /// Converts the evaluated series that have rows to batches.
 ///
 /// A batch has an array per tag column, so a batch per series would take far more memory than its
-/// labels. The first answer still leaves without waiting for a series behind it: each batch holds
-/// up to twice the rows of the one before.
+/// labels. The first answer still leaves without waiting for a series behind it: each batch aims
+/// for twice the rows of the one before, and ends with a whole chunk.
 fn row_batches(
     chunks: BoxStream<'static, DataFusionResult<EvaluatedChunk>>,
     classification: Arc<[OutputColumn]>,
