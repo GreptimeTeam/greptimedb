@@ -352,10 +352,15 @@ async fn test_metadata_count_logical_metric_skips_other_table_footers() {
 }
 
 #[rstest::rstest]
-#[case::enabled(true)]
-#[case::disabled(false)]
+#[case::seq_enabled(false, true)]
+#[case::seq_disabled(false, false)]
+#[case::unordered_enabled(true, true)]
+#[case::unordered_disabled(true, false)]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_metadata_min_max_ts_distributed_empty_exact_and_split(#[case] enabled: bool) {
+async fn test_metadata_min_max_ts_distributed_empty_exact_and_split(
+    #[case] append: bool,
+    #[case] enabled: bool,
+) {
     let cluster = GreptimeDbClusterBuilder::new("metadata_min_max_ts_dist")
         .await
         .with_datanodes(2)
@@ -367,12 +372,15 @@ async fn test_metadata_min_max_ts_distributed_empty_exact_and_split(#[case] enab
         .build(false)
         .await;
     let frontend = cluster.fe_instance();
+    let scanner = if append { "UnorderedScan:" } else { "SeqScan:" };
     execute_sql(
         frontend,
-        "CREATE TABLE ts_extrema (
-            host STRING PRIMARY KEY, ts TIMESTAMP TIME INDEX, v BIGINT
-        ) PARTITION ON COLUMNS (host) (host < 'm', host >= 'm')
-        ENGINE=mito WITH (append_mode = 'false', 'memtable.type' = 'bulk')",
+        &format!(
+            "CREATE TABLE ts_extrema (
+                host STRING PRIMARY KEY, ts TIMESTAMP TIME INDEX, v BIGINT
+            ) PARTITION ON COLUMNS (host) (host < 'm', host >= 'm')
+            ENGINE=mito WITH (append_mode = '{append}', 'memtable.type' = 'bulk')"
+        ),
     )
     .await;
 
@@ -414,7 +422,9 @@ async fn test_metadata_min_max_ts_distributed_empty_exact_and_split(#[case] enab
     assert_eq!(query_triple(frontend, all_sql).await, (0, None, None));
     let empty_plan = explain_count(frontend, all_sql).await;
     assert!(
-        !empty_plan.contains("SeqScan:") && empty_plan.contains("PlaceholderRowExec"),
+        !empty_plan.contains("SeqScan:")
+            && !empty_plan.contains("UnorderedScan:")
+            && empty_plan.contains("PlaceholderRowExec"),
         "unexpected empty plan:\n{empty_plan}"
     );
 
@@ -439,7 +449,7 @@ async fn test_metadata_min_max_ts_distributed_empty_exact_and_split(#[case] enab
     );
     let exact_plan = explain_count(frontend, all_sql).await;
     assert_eq!(
-        exact_plan.contains("SeqScan:"),
+        exact_plan.contains(scanner),
         !enabled,
         "unexpected settled plan:\n{exact_plan}"
     );
@@ -456,11 +466,19 @@ async fn test_metadata_min_max_ts_distributed_empty_exact_and_split(#[case] enab
         (6, Some(900), Some(3500))
     );
     let split_plan = explain_count(frontend, filtered_sql).await;
+    assert_eq!(split_plan.matches(scanner).count(), 2, "{split_plan}");
     assert!(split_plan.contains("__count_state"), "{split_plan}");
     assert!(split_plan.contains("__min_state"), "{split_plan}");
     assert!(split_plan.contains("__max_state"), "{split_plan}");
     assert_eq!(
         split_plan.matches("PartialStatAggrExec").count(),
+        if enabled { 2 } else { 0 },
+        "{split_plan}"
+    );
+    // Remote ANALYZE reports the aggregate node name and the scanner's
+    // actual ranges. Both regions should only scan their unflushed rows.
+    assert_eq!(
+        split_plan.matches(r#""file_ranges":0"#).count(),
         if enabled { 2 } else { 0 },
         "{split_plan}"
     );

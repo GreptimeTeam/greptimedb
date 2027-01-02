@@ -1,0 +1,99 @@
+CREATE TABLE unordered_statistics_split (
+  host STRING PRIMARY KEY,
+  ts TIMESTAMP(3) TIME INDEX,
+  v BIGINT
+) ENGINE=mito WITH (append_mode='true', 'memtable.type'='bulk');
+
+Affected Rows: 0
+
+INSERT INTO unordered_statistics_split VALUES ('a', 10000, 1), ('a', 15000, 2), ('a', 20000, 3);
+
+Affected Rows: 3
+
+ADMIN FLUSH_TABLE('unordered_statistics_split');
+
++-------------------------------------------------+
+| ADMIN FLUSH_TABLE('unordered_statistics_split') |
++-------------------------------------------------+
+| 0                                               |
++-------------------------------------------------+
+
+INSERT INTO unordered_statistics_split VALUES ('a', 2000, 4), ('a', 8000, 5);
+
+Affected Rows: 2
+
+ADMIN FLUSH_TABLE('unordered_statistics_split');
+
++-------------------------------------------------+
+| ADMIN FLUSH_TABLE('unordered_statistics_split') |
++-------------------------------------------------+
+| 0                                               |
++-------------------------------------------------+
+
+-- The predicate covers one SST and selects a single row from the other.
+SELECT count(*), min(ts), max(ts) FROM unordered_statistics_split;
+
++----------+------------------------------------+------------------------------------+
+| count(*) | min(unordered_statistics_split.ts) | max(unordered_statistics_split.ts) |
++----------+------------------------------------+------------------------------------+
+| 5        | 1970-01-01T00:00:02                | 1970-01-01T00:00:20                |
++----------+------------------------------------+------------------------------------+
+
+SELECT count(*), min(ts), max(ts) FROM unordered_statistics_split WHERE ts >= 5000;
+
++----------+------------------------------------+------------------------------------+
+| count(*) | min(unordered_statistics_split.ts) | max(unordered_statistics_split.ts) |
++----------+------------------------------------+------------------------------------+
+| 4        | 1970-01-01T00:00:08                | 1970-01-01T00:00:20                |
++----------+------------------------------------+------------------------------------+
+
+-- Both extrema now come from memory. The repeated (host, ts) counts twice.
+INSERT INTO unordered_statistics_split VALUES ('a', 1000, 6), ('a', 15000, 7), ('a', 30000, 8);
+
+Affected Rows: 3
+
+SELECT count(*) FROM unordered_statistics_split;
+
++----------+
+| count(*) |
++----------+
+| 8        |
++----------+
+
+SELECT count(*), min(ts), max(ts) FROM unordered_statistics_split;
+
++----------+------------------------------------+------------------------------------+
+| count(*) | min(unordered_statistics_split.ts) | max(unordered_statistics_split.ts) |
++----------+------------------------------------+------------------------------------+
+| 8        | 1970-01-01T00:00:01                | 1970-01-01T00:00:30                |
++----------+------------------------------------+------------------------------------+
+
+SELECT count(ts), min(ts), max(ts) FROM unordered_statistics_split WHERE ts >= 5000;
+
++--------------------------------------+------------------------------------+------------------------------------+
+| count(unordered_statistics_split.ts) | min(unordered_statistics_split.ts) | max(unordered_statistics_split.ts) |
++--------------------------------------+------------------------------------+------------------------------------+
+| 6                                    | 1970-01-01T00:00:08                | 1970-01-01T00:00:30                |
++--------------------------------------+------------------------------------+------------------------------------+
+
+-- Only the second SST contributes, even though the memtable spans the window.
+SELECT count(*), min(ts), max(ts) FROM unordered_statistics_split WHERE ts BETWEEN 2000 AND 8000;
+
++----------+------------------------------------+------------------------------------+
+| count(*) | min(unordered_statistics_split.ts) | max(unordered_statistics_split.ts) |
++----------+------------------------------------+------------------------------------+
+| 2        | 1970-01-01T00:00:02                | 1970-01-01T00:00:08                |
++----------+------------------------------------+------------------------------------+
+
+SELECT count(*), min(ts), max(ts) FROM unordered_statistics_split WHERE ts >= 11000 AND ts < 14000;
+
++----------+------------------------------------+------------------------------------+
+| count(*) | min(unordered_statistics_split.ts) | max(unordered_statistics_split.ts) |
++----------+------------------------------------+------------------------------------+
+| 0        |                                    |                                    |
++----------+------------------------------------+------------------------------------+
+
+DROP TABLE unordered_statistics_split;
+
+Affected Rows: 0
+

@@ -494,7 +494,7 @@ impl RegionScanner for UnorderedScan {
         let matched = self.stream_ctx.add_dyn_filter_to_predicate(filter_exprs);
         if matched.iter().copied().any(std::convert::identity) {
             self.properties.mask_for_dyn_filters();
-            // Prepared counts did not see the dynamic predicate.
+            // Prepared splits did not see the dynamic predicate.
             self.split = None;
         }
         matched
