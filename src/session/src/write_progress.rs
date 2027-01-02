@@ -83,6 +83,11 @@ impl WriteProgress {
         self.reservation.as_ref().map_or(0, |(bytes, _)| *bytes)
     }
 
+    /// Returns whether this progress object owns opaque external attachments.
+    pub fn has_opaque_attachments(&self) -> bool {
+        self.reservation.is_some() || self.on_write.is_some()
+    }
+
     pub fn add_written(&self, rows: usize) {
         self.written.fetch_add(rows as u64, Ordering::Relaxed);
         self.observe(rows as u64);

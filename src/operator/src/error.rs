@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use common_datasource::file_format::Format;
 use common_error::define_into_tonic_status;
-use common_error::ext::{BoxedError, ErrorExt, RetryHint};
+use common_error::ext::{BoxedError, ErrorExt, RetryHint, StackError};
 use common_error::status_code::StatusCode;
 use common_macro::stack_trace_debug;
 use common_query::error::Error as QueryResult;
@@ -25,7 +25,7 @@ use datafusion::parquet;
 use datafusion_common::DataFusionError;
 use datatypes::arrow::error::ArrowError;
 use object_store::error::retry_hint_from_opendal_error;
-use snafu::{Location, Snafu};
+use snafu::{IntoError, Location, Snafu};
 use table::metadata::TableType;
 
 #[derive(Snafu)]
@@ -1066,6 +1066,40 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug, Snafu)]
+#[snafu(display(
+    "Write queue closed before any Region write RPC was issued for this insert batch. This batch may be resubmitted."
+))]
+struct WriteQueueUnavailable;
+
+impl StackError for WriteQueueUnavailable {
+    fn debug_fmt(&self, layer: usize, buf: &mut Vec<String>) {
+        buf.push(format!("{layer}: {self}"));
+    }
+
+    fn next(&self) -> Option<&dyn StackError> {
+        None
+    }
+}
+
+impl ErrorExt for WriteQueueUnavailable {
+    fn status_code(&self) -> StatusCode {
+        StatusCode::StorageUnavailable
+    }
+
+    fn retry_hint(&self) -> RetryHint {
+        RetryHint::Retryable
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+pub(crate) fn write_queue_unavailable() -> Error {
+    ExternalSnafu.into_error(BoxedError::new(WriteQueueUnavailable))
+}
 
 impl ErrorExt for Error {
     fn status_code(&self) -> StatusCode {

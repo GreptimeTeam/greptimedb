@@ -274,6 +274,7 @@ impl FrontendBuilder {
                 self.options.auto_create_physical_table_timestamp_unit,
             )
             .with_write_dispatcher(write_dispatcher.clone())
+            .with_distributed_writes(self.options.meta_client.is_some())
         };
         // The execution-only inserter owns no batchers, avoiding an Arc cycle.
         let bulk_inserter = Arc::new(create_inserter());
