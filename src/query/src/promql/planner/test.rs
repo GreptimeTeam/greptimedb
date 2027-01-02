@@ -55,8 +55,8 @@ use datafusion::execution::context::SessionContext;
 use datafusion::logical_expr::{Distinct, Extension, UserDefinedLogicalNodeCore, col};
 use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::{ColumnSchema, Schema, is_metric_name_field};
-use datatypes::series::SeriesOrdering;
 use datatypes::series::frame::{FrameContent, FrameLabelMode, SeriesFrameDeclaration};
+use datatypes::series::{OMITTED_LABELS_DIGEST, SeriesOrdering};
 use datatypes::value::Value;
 use moka::future::CacheBuilder;
 use partition::cache::new_partition_info_cache;
@@ -6659,8 +6659,8 @@ async fn native_group_projection_follows_partial_label_dependencies() {
         .and_then(partial_below)
         .unwrap_or_else(|| panic!("the two-field count must split: {display}"));
     assert!(
-        partial.binding().tags.contains(&"tag_0".to_string()),
-        "a two-field count keeps its bound tags: {display}"
+        partial.binding().tags.is_empty(),
+        "a two-field count binds no tag: {display}"
     );
     let [LogicalPlan::TableScan(scan)] = partial.inputs()[..] else {
         panic!("the two-field count keeps the bare scan: {display}");
@@ -6677,8 +6677,8 @@ async fn native_group_projection_follows_partial_label_dependencies() {
     fields.sort_unstable();
     assert_eq!(vec!["field_0", "field_1"], fields, "{display}");
 
-    // Without a complete-series route proof the count reads through a RawSeriesSource, whose own
-    // tags remain complete.
+    // Without a complete-series route proof the count reads through a RawSeriesSource. It drops the
+    // tag too, and binds the series ID, by which the frontend puts a split series together.
     let unproven = build_dist_query_engine_state();
     let plan = build_dist_count_projection_plan(
         "count(some_metric)",
@@ -6690,10 +6690,6 @@ async fn native_group_projection_follows_partial_label_dependencies() {
     let partial = find_final_split(&plan)
         .and_then(partial_below)
         .unwrap_or_else(|| panic!("the unproven count must split: {display}"));
-    assert!(
-        partial.binding().tags.contains(&"tag_0".to_string()),
-        "an unproven route keeps bound tags: {display}"
-    );
     let [LogicalPlan::Extension(Extension { node })] = partial.inputs()[..] else {
         panic!("the unproven route reads through a raw source: {display}");
     };
@@ -6701,11 +6697,240 @@ async fn native_group_projection_follows_partial_label_dependencies() {
         .as_any()
         .downcast_ref::<RawSeriesSource>()
         .unwrap_or_else(|| panic!("the unproven route reads through RawSeriesSource: {display}"));
-    assert!(
-        source.tags().contains(&"tag_0".to_string()),
-        "the raw source keeps complete tags: {display}"
-    );
+    assert_eq!(["__tsid"], source.tags(), "{display}");
     assert!(!source.merges_label_sets(), "{display}");
+}
+
+/// The names of `tags` that `scan` projects.
+fn projected_tags<'a>(
+    scan: &datafusion::logical_expr::TableScan,
+    tags: &[&'a str],
+) -> Vec<&'a str> {
+    let schema = scan.projected_schema.as_arrow();
+    tags.iter()
+        .copied()
+        .filter(|tag| schema.column_with_name(tag).is_some())
+        .collect()
+}
+
+/// Every selector of a statement reads only the labels the statement needs from it, on every
+/// placement. Shapes that compare whole label sets, or publish them, read all.
+#[tokio::test]
+async fn native_scans_read_only_the_labels_a_statement_needs() {
+    const ALL: &[&str] = &["tag_0", "tag_1", "tag_2"];
+    let proven = build_dist_proven_state(COUNT_PROJECTION_PHYSICAL_TABLE_ID).await;
+    let unproven = build_dist_query_engine_state();
+    let standalone = build_query_engine_state();
+    for (query, expected) in [
+        ("m_a", &[ALL][..]),
+        ("m_a and on(tag_0) m_b", &[ALL, &["tag_0"]]),
+        ("m_a unless on(tag_0) m_b", &[ALL, &["tag_0"]]),
+        ("m_a or on(tag_0) m_b", &[ALL, ALL]),
+        ("m_a and m_b", &[ALL, ALL]),
+        ("sum by (tag_1) (m_a and on(tag_0) m_b)", &[ALL, &["tag_0"]]),
+        ("sum by (tag_1) (m_a or on(tag_0) m_b)", &[ALL, ALL]),
+        ("m_a / on(tag_0) m_b", &[&["tag_0"], &["tag_0"]]),
+        ("m_a / m_b", &[ALL, ALL]),
+        ("m_a * on(tag_0) group_left(tag_9) m_b", &[ALL, &["tag_0"]]),
+        (
+            "sum by (tag_9) (m_a * on(tag_0) group_left(tag_9) m_b)",
+            &[ALL, &["tag_0"]],
+        ),
+        (
+            "sum by (tag_1) (m_a * on(tag_0) group_left(tag_1) m_b)",
+            &[ALL, &["tag_0", "tag_1"]],
+        ),
+        (
+            "sum by (tag_1) (m_a * on(tag_0) group_right() m_b)",
+            &[&["tag_0"], ALL],
+        ),
+        ("absent(m_a)", &[&[]]),
+        ("scalar(m_a)", &[&[]]),
+        ("m_a * scalar(m_b)", &[ALL, &[]]),
+        ("quantile by (tag_0) (0.5, m_a)", &[&["tag_0"]]),
+        ("quantile(0.5, rate(m_a[5m]))", &[&[]]),
+        ("count(m_a > 0)", &[&[]]),
+        ("group by (tag_0) (m_a)", &[&["tag_0"]]),
+        ("sum without (tag_0) (m_a)", &[&["tag_1", "tag_2"]]),
+        ("count_values by (tag_0) (\"v\", m_a)", &[&["tag_0"]]),
+        ("topk by (tag_0) (1, m_a)", &[ALL]),
+        ("sum by (tag_0) (topk(1, m_a))", &[ALL]),
+        ("stdvar(sort(m_a))", &[ALL]),
+        ("stdvar(sort_by_label(m_a, \"tag_0\"))", &[ALL]),
+        (
+            "quantile by (dst) (0.5, label_replace(m_a, \"dst\", \"$1\", \"tag_1\", \"(.*)\"))",
+            &[&["tag_1"]],
+        ),
+        // The user's own `__tsid` is not a label of any series.
+        ("m_a and on(__tsid) m_b", &[ALL, ALL]),
+        ("quantile by (__tsid) (0.5, m_a)", &[ALL]),
+        (
+            "count(m_a and on(tag_0) label_replace(m_b, \"__tsid\", \"1\", \"tag_0\", \".*\"))",
+            &[ALL, ALL],
+        ),
+    ] {
+        for state in [&proven, &unproven, &standalone] {
+            let specs = ["m_a", "m_b"]
+                .map(|name| ((DEFAULT_SCHEMA_NAME.to_string(), name.to_string()), 3, 1));
+            let tag_names = vec![ALL.iter().map(|tag| tag.to_string()).collect::<Vec<_>>(); 2];
+            let provider = build_test_table_provider_with_tsid_tag_fields_and_ctx(
+                &specs,
+                &tag_names,
+                None,
+                &["timestamp".to_string(), "timestamp".to_string()],
+                vec![],
+                QueryContext::arc(),
+                true,
+            )
+            .await
+            .0;
+            let plan = build_dist_count_projection_plan(query, provider, state).await;
+            let display = plan.display_indent_schema().to_string();
+            let read = table_scans(&plan)
+                .iter()
+                .map(|scan| projected_tags(scan, ALL))
+                .collect::<Vec<_>>();
+            // A regional `Partial` of `without` is the one producer that reads fewer.
+            if query.contains("without") && !std::ptr::eq(state, &proven) {
+                assert_eq!(vec![ALL.to_vec()], read, "{query}: {display}");
+            } else {
+                assert_eq!(expected, read, "{query}: {display}");
+            }
+            assert!(
+                !plan
+                    .schema()
+                    .fields()
+                    .iter()
+                    .any(|field| field.name() == "__tsid"),
+                "{query}: {display}"
+            );
+        }
+    }
+}
+
+/// A selector whose labels are only compared binds a digest of the labels that nothing names. Its
+/// scan still reads them all.
+#[tokio::test]
+async fn native_sources_bind_a_digest_of_the_labels_they_only_compare() {
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+
+    const ALL: &[&str] = &["tag_0", "tag_1", "tag_2"];
+    const DIGEST: &[&str] = &[OMITTED_LABELS_DIGEST];
+    let state = build_query_engine_state();
+    for (query, expected) in [
+        ("m_a and m_b", &[ALL, DIGEST][..]),
+        ("m_a unless m_b", &[ALL, DIGEST]),
+        ("m_a or m_b", &[ALL, ALL]),
+        ("m_a / m_b", &[ALL, DIGEST]),
+        ("quantile(0.5, m_a and m_b)", &[DIGEST, DIGEST]),
+        ("quantile(0.5, m_a or m_b)", &[DIGEST, DIGEST]),
+        ("quantile(0.5, m_a / m_b)", &[DIGEST, DIGEST]),
+        // Results that come from `m_a` must differ in their labels. `m_b` only filters, or is the
+        // "one" side.
+        (
+            "quantile(0.5, m_a and on(tag_0) m_b)",
+            &[&[OMITTED_LABELS_DIGEST, "tag_0"], &["__tsid", "tag_0"]],
+        ),
+        (
+            "quantile(0.5, m_a * on(tag_0) group_left(tag_1) m_b)",
+            &[
+                &[OMITTED_LABELS_DIGEST, "tag_0", "tag_1"],
+                &["__tsid", "tag_0", "tag_1"],
+            ],
+        ),
+        (
+            "quantile(0.5, m_b * on(tag_0) group_right(tag_1) m_a)",
+            &[
+                &["__tsid", "tag_0", "tag_1"],
+                &[OMITTED_LABELS_DIGEST, "tag_0", "tag_1"],
+            ],
+        ),
+        (
+            "quantile by (tag_1) (0.5, m_a / ignoring(tag_0) m_b)",
+            &[
+                &[OMITTED_LABELS_DIGEST, "tag_0", "tag_1"],
+                &[OMITTED_LABELS_DIGEST, "tag_0"],
+            ],
+        ),
+        (
+            "quantile(0.5, sum without (tag_0) (m_a))",
+            &[&[OMITTED_LABELS_DIGEST, "tag_0"]],
+        ),
+        (
+            "quantile(0.5, label_replace(m_a, \"tag_2\", \"$1\", \"tag_1\", \"(.*)\") and m_b)",
+            &[&[OMITTED_LABELS_DIGEST, "tag_1", "tag_2"], DIGEST],
+        ),
+    ] {
+        let specs =
+            ["m_a", "m_b"].map(|name| ((DEFAULT_SCHEMA_NAME.to_string(), name.to_string()), 3, 1));
+        let tag_names = vec![ALL.iter().map(|tag| tag.to_string()).collect::<Vec<_>>(); 2];
+        let provider = build_test_table_provider_with_tsid_tag_fields_and_ctx(
+            &specs,
+            &tag_names,
+            None,
+            &["timestamp".to_string(), "timestamp".to_string()],
+            vec![],
+            QueryContext::arc(),
+            true,
+        )
+        .await
+        .0;
+        let plan = build_dist_count_projection_plan(query, provider, &state).await;
+        let display = plan.display_indent_schema().to_string();
+        let mut bound = Vec::new();
+        plan.apply(|plan| {
+            if let LogicalPlan::Extension(Extension { node }) = plan
+                && let [LogicalPlan::TableScan(_)] = plan.inputs()[..]
+            {
+                let node = node.as_any();
+                let mut tags = match node.downcast_ref::<RawSeriesSource>() {
+                    Some(source) => source.tags().to_vec(),
+                    None => node
+                        .downcast_ref::<FusedSeries>()
+                        .unwrap()
+                        .binding()
+                        .tags
+                        .clone(),
+                };
+                tags.sort();
+                bound.push(tags);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        assert_eq!(expected, bound, "{query}: {display}");
+        for (scan, bound) in table_scans(&plan).iter().zip(&bound) {
+            if !bound.iter().any(|tag| tag == "__tsid") {
+                assert_eq!(ALL, projected_tags(scan, ALL), "{query}: {display}");
+            }
+        }
+    }
+}
+
+/// `rate` and `increase` choose their kernel by the OTLP temporality label, so its column is read
+/// even when no consumer above them asks for it.
+#[tokio::test]
+async fn native_unsplit_scans_keep_the_temporality_label() {
+    let temporality = OTLP_AGGREGATION_TEMPORALITY_LABEL;
+    let tags = ["tag_0", temporality];
+    for (query, expected) in [
+        ("quantile(0.5, rate(some_metric[5m]))", &[temporality][..]),
+        ("quantile(0.5, irate(some_metric[5m]))", &[]),
+        ("absent(increase(some_metric[5m]))", &[temporality]),
+    ] {
+        let plan = build_dist_count_projection_plan(
+            query,
+            count_projection_metric_provider(&tags, true).await,
+            &build_dist_query_engine_state(),
+        )
+        .await;
+        let display = plan.display_indent_schema().to_string();
+        let read = table_scans(&plan)
+            .iter()
+            .map(|scan| projected_tags(scan, &tags))
+            .collect::<Vec<_>>();
+        assert_eq!(vec![expected.to_vec()], read, "{query}: {display}");
+    }
 }
 
 /// The `Partial` split is placed by the complete-series route proof; projection pruning only
@@ -6802,10 +7027,16 @@ async fn native_partial_projection_keeps_dependencies_and_drops_unrelated_tags()
             partial.binding().metric_name.as_deref(),
             "{display}"
         );
+        // `without` needs every label it does not name, so its binding stays complete and only the
+        // scan narrows.
+        let mut bound = partial.binding().tags.clone();
+        bound.sort();
+        if query.contains("without") {
+            expected = ["tag_0", "tag_1", "tag_2"].map(String::from).to_vec();
+        }
         assert_eq!(
-            ["tag_0", "tag_1", "tag_2"],
-            partial.binding().tags.as_slice(),
-            "`{query}` keeps the full label binding: {display}"
+            expected, bound,
+            "`{query}` binds the tags it reads: {display}"
         );
         assert!(
             scan.filters
@@ -7086,8 +7317,11 @@ async fn native_binary_aggregate_operands_project_and_preserve_filters() {
                 partial.binding().metric_name.as_deref(),
                 "{query}: {display}"
             );
+            let [LogicalPlan::TableScan(scan)] = partial.inputs()[..] else {
+                panic!("{query}: {display}");
+            };
             assert_eq!(
-                tags.to_vec(),
+                projected_tags(scan),
                 partial
                     .binding()
                     .tags
@@ -7149,17 +7383,13 @@ async fn native_binary_aggregate_projection_keeps_unproven_inputs() {
             "{query}: a proven route places the Partial on the regions and only a verified Narthex \
              rewrite narrows its scan, while an unproven route keeps no regional Partial: {display}"
         );
-        for scan in table_scans(&plan) {
-            for tag in tags {
-                assert!(
-                    scan.projected_schema
-                        .fields()
-                        .iter()
-                        .any(|field| field.name() == tag),
-                    "{query}: {display}"
-                );
-            }
-        }
+        let read = table_scans(&plan)
+            .iter()
+            .map(|scan| projected_tags(scan, &tags))
+            .collect::<Vec<_>>();
+        // The unproven Narthex input still reads only the label the aggregate groups by.
+        let aggregate = if narthex { vec!["job"] } else { tags.to_vec() };
+        assert_eq!(vec![tags.to_vec(), aggregate], read, "{query}: {display}");
     }
     let state = build_dist_proven_state(COUNT_PROJECTION_PHYSICAL_TABLE_ID).await;
     for query in [

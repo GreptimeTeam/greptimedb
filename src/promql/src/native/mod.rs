@@ -25,6 +25,7 @@ pub mod batch;
 pub mod canonicalize;
 pub mod display;
 pub mod execute;
+pub mod label_demand;
 pub mod metrics;
 pub mod plan;
 pub mod segment;

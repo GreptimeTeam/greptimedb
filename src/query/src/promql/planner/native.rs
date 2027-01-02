@@ -46,15 +46,19 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::Expr as DfExpr;
 use datafusion_expr::Expr;
 use datatypes::data_type::DataType as _;
-use datatypes::series::SeriesOrdering;
 use datatypes::series::frame::FrameLabelMode;
 use datatypes::series::samples::{FieldSpec, SeriesSchema};
 use datatypes::series::time::EvalGrid;
+use datatypes::series::{OMITTED_LABELS_DIGEST, SeriesOrdering};
 use futures::future::BoxFuture;
 use promql::extension_plan::{
     FieldKind, FrameRedeclare, FusedOutputFormat, FusedSeries, FusedSeriesBinding, FusedSeriesExec,
     InputLocality, RawSeriesSource, RowSeriesSource, input_locality, keys_survive_metadata_drop,
     matching_operands_drop_key,
+};
+use promql::native::label_demand::{
+    DroppedLabels, LabelDemand, SERIES_ID_LABEL, is_stand_in, matching_label_demands,
+    source_label_demands,
 };
 use promql::native::plan::{
     BoundInput, InstantValue, NativeExpr, NativeNode, NativeTree, NativeType,
@@ -94,7 +98,7 @@ use crate::promql::error::{
 use crate::promql::native_compile::{
     CompiledInput, CompiledInputOrigin, CompiledTree, InfoInput, bind_evaluated_binary,
     bind_evaluated_broadcast, compile_selectors_with_grid, compile_statement_with_grid, info_input,
-    statement_grid, subquery_child_grid,
+    native_vector_matching, statement_grid, subquery_child_grid,
 };
 use crate::promql::planner::{
     DB_COLUMN_MATCHER, DEFAULT_FIELD_COLUMN, DEFAULT_TIME_INDEX_COLUMN, FIELD_COLUMN_MATCHER,
@@ -774,6 +778,7 @@ impl PromPlanner {
         let mut selector_tags: Vec<String> = Vec::new();
         let mut discovered_partitioned = false;
         let mut discovered_split_series = false;
+        let mut discovered_narthex = true;
         for table in metrics {
             let info = table.table_info();
             let logical_name = info.name.as_str();
@@ -975,6 +980,8 @@ impl PromPlanner {
             });
             discovered_partitioned |= partitioned;
             discovered_split_series |= split_series;
+            discovered_narthex &= table_meta.engine == METRIC_ENGINE_NAME
+                && table_meta.options.is_narthex_physical_table();
             selector_tags.extend(tags.iter().cloned());
             selector_tags.push(METRIC_NAME.to_string());
             let key = (physical_info.meta.engine == METRIC_ENGINE_NAME
@@ -1087,7 +1094,7 @@ impl PromPlanner {
                 tags: selector_tags,
                 partitioned: discovered_partitioned,
                 split_series: discovered_split_series,
-                verified_narthex: false,
+                verified_narthex: discovered_narthex,
             },
             regional,
         )))
@@ -1336,7 +1343,7 @@ impl PromPlanner {
         // A cause recorded before this offer cannot describe it.
         let _ = take_native_decline();
         let planned = self
-            .try_plan_native(prom_expr, query_engine_state, format)
+            .try_plan_native(prom_expr, query_engine_state, format, &LabelDemand::All)
             .await?;
         match (format, planned) {
             (FusedOutputFormat::PlainRows, Some(NativePlanned::Rows(plan))) => Ok(Some(plan)),
@@ -1360,11 +1367,14 @@ impl PromPlanner {
     ///
     /// Boxed because it recurses through [`Self::try_plan_native_composed_binary`], and polled
     /// through [`GrownStack`], which grows the stack for that recursion.
+    ///
+    /// `demand` is the labels the caller reads from the answer. A frame can lack the others.
     fn try_plan_native<'a>(
         &'a mut self,
         prom_expr: &'a PromExpr,
         query_engine_state: &'a QueryEngineState,
         format: FusedOutputFormat,
+        demand: &'a LabelDemand,
     ) -> BoxFuture<'a, Result<Option<NativePlanned>>> {
         #[cfg(test)]
         NATIVE_ATTEMPTS.with(|attempts| attempts.set(attempts.get() + 1));
@@ -1374,6 +1384,7 @@ impl PromPlanner {
                 prom_expr,
                 query_engine_state,
                 format,
+                demand,
             ))
             .await;
             self.ctx = saved.clone();
@@ -1419,6 +1430,14 @@ impl PromPlanner {
         if left_scalar && right_scalar {
             return Ok(None);
         }
+        let demands = if left_scalar || right_scalar {
+            [LabelDemand::All, LabelDemand::All]
+        } else {
+            match native_vector_matching(binary) {
+                Some(matching) => matching_label_demands(&matching, &LabelDemand::All).into(),
+                None => [LabelDemand::All, LabelDemand::All],
+            }
+        };
         let mut frames: [Option<NativeFramePlan>; 2] = [None, None];
         for (index, operand) in [&binary.lhs, &binary.rhs].into_iter().enumerate() {
             if is_scalar(operand) {
@@ -1426,7 +1445,12 @@ impl PromPlanner {
             }
             let _ = take_native_decline();
             let planned = self
-                .try_plan_native(operand, query_engine_state, FusedOutputFormat::SeriesFrame)
+                .try_plan_native(
+                    operand,
+                    query_engine_state,
+                    FusedOutputFormat::SeriesFrame,
+                    &demands[index],
+                )
                 .await;
             let cause = take_native_decline();
             self.ctx = saved.clone();
@@ -1674,6 +1698,7 @@ impl PromPlanner {
         prom_expr: &PromExpr,
         query_engine_state: &QueryEngineState,
         format: FusedOutputFormat,
+        demand: &LabelDemand,
     ) -> Result<Option<NativePlanned>> {
         // 1. Statement: the evaluation grid, effective expression, and selector occurrences.
         // The whole expression, even when a subquery root compiles only its inner one.
@@ -2164,6 +2189,32 @@ impl PromPlanner {
                     && (any_partitioned
                         || required_placement
                         || inputs.iter().any(|input| is_typed_empty_input(&input.scan)))));
+        // Every proof above used the complete labels. From here on the inputs read only the labels
+        // the tree needs. One node over several bare scans binds one tag list for all of them.
+        let demands =
+            source_label_demands(&tree, demand, &runtime_source_tags, &runtime_source_metrics);
+        let mut bare_scans = bare_scans;
+        let narrowed =
+            read_only_needed_labels(&mut inputs, &mut bare_scans, demands, !per_source_inputs)?;
+        let tags = inputs
+            .iter()
+            .find(|input| !is_typed_empty_input(&input.scan))
+            .or_else(|| inputs.first())
+            .map_or(tags, |input| input.tags.clone());
+        let source_tags = inputs
+            .iter()
+            .map(|input| input_tag_layout(input, multi_input))
+            .collect::<Vec<_>>();
+        if narrowed
+            && format == FusedOutputFormat::PlainRows
+            && fused_output_tags(root, &source_tags)
+                .is_some_and(|tags| tags.iter().any(|tag| is_stand_in(tag)))
+        {
+            return Err(DataFusionError::Internal(format!(
+                "`{expression}` publishes the label that stands for its omitted labels"
+            )))
+            .context(DataFusionPlanningSnafu);
+        }
         let any_split_series = !regional_scan && inputs.iter().any(|input| input.split_series);
         let per_source = inputs
             .iter()
@@ -2237,20 +2288,23 @@ impl PromPlanner {
                 {
                     sources
                         .into_iter()
-                        .map(segment::DiscoveredRawSource::from)
-                        .collect()
+                        .map(|source| partial_source(source, narrowable[0], &partial))
+                        .collect::<Result<Vec<_>>>()?
                 } else {
                     let Some(rawinput) = children.into_iter().next() else {
                         return Ok(declined("split_aggregate_has_no_input"));
                     };
+                    let mut tags = tags.clone();
                     let rawinput = if narrow_partial_projection {
-                        narrow_partial_scan(rawinput, &partial, &tags)?
+                        let scan = narrow_partial_scan(rawinput, &partial, &tags)?;
+                        tags.retain(|tag| tag != SERIES_ID_LABEL);
+                        scan
                     } else {
                         rawinput
                     };
                     vec![segment::DiscoveredRawSource {
                         input: rawinput,
-                        tags: tags.clone(),
+                        tags,
                         metric: metric.clone(),
                     }]
                 };
@@ -3799,6 +3853,111 @@ fn fused_output_schema(
         .context(DataFusionPlanningSnafu)
 }
 
+/// Drops the labels that `demands` does not name from the verified Narthex inputs, and from the
+/// bare scans they were built from.
+///
+/// A narrowed input gains a label that stands for the dropped ones: [`OMITTED_LABELS_DIGEST`] if the tree
+/// compares label sets, for which the scan still reads them, and [`SERIES_ID_LABEL`] otherwise.
+/// Inputs that are `shared` must keep one tag list, so each of them gets the labels any of them
+/// needs.
+///
+/// Returns whether any input was narrowed.
+fn read_only_needed_labels(
+    inputs: &mut [PreparedInput],
+    bare_scans: &mut [LogicalPlan],
+    mut demands: HashMap<usize, LabelDemand>,
+    shared: bool,
+) -> Result<bool> {
+    if shared
+        && let Some(all) = demands
+            .values()
+            .cloned()
+            .reduce(|left, right| left.union(&right))
+    {
+        demands
+            .values_mut()
+            .for_each(|demand| *demand = all.clone());
+    }
+    let mut narrowed = false;
+    for (index, (input, bare_scan)) in inputs.iter_mut().zip(bare_scans).enumerate() {
+        if !input.verified_narthex {
+            continue;
+        }
+        let Some(dropped) = demands
+            .get(&index)
+            .and_then(|demand| demand.dropped(&input.tags))
+        else {
+            continue;
+        };
+        input.scan = drop_labels(&input.scan, &dropped)?;
+        *bare_scan = drop_labels(bare_scan, &dropped)?;
+        input.tags = dropped.kept(&input.tags);
+        narrowed = true;
+    }
+    Ok(narrowed)
+}
+
+/// Rebuilds a prepared Narthex input so that its series do not have the `dropped` labels, and its
+/// scans read them only to compare them. The region digests every label column that the scan
+/// projects and the series do not have, so the projection then stays complete.
+///
+/// Filters stay: a region resolves a filter's columns without projecting them.
+fn drop_labels(plan: &LogicalPlan, dropped: &DroppedLabels) -> Result<LogicalPlan> {
+    if let LogicalPlan::TableScan(scan) = plan {
+        if dropped.compared {
+            return Ok(plan.clone());
+        }
+        let schema = scan.source.schema();
+        let mut projection = scan
+            .projection
+            .clone()
+            .unwrap_or_else(|| (0..schema.fields().len()).collect());
+        projection.retain(|&index| !dropped.labels.contains(schema.field(index).name()));
+        let tsid = schema
+            .index_of(SERIES_ID_LABEL)
+            .map_err(DataFusionError::from)
+            .context(DataFusionPlanningSnafu)?;
+        if !projection.contains(&tsid) {
+            projection.push(tsid);
+        }
+        return TableScanBuilder::from(scan.clone())
+            .with_projection(Some(projection))
+            .build()
+            .map(LogicalPlan::TableScan)
+            .context(DataFusionPlanningSnafu);
+    }
+    let inputs = plan
+        .inputs()
+        .into_iter()
+        .map(|input| drop_labels(input, dropped))
+        .collect::<Result<Vec<_>>>()?;
+    if let LogicalPlan::Extension(extension) = plan
+        && let Some(source) = extension.node.as_any().downcast_ref::<RawSeriesSource>()
+        && let [input] = inputs.as_slice()
+    {
+        let source = source.with_tags(dropped.kept(source.tags()), input.clone());
+        return Ok(LogicalPlan::Extension(Extension {
+            node: Arc::new(source),
+        }));
+    }
+    plan.with_new_exprs(plan.expressions(), inputs)
+        .context(DataFusionPlanningSnafu)
+}
+
+/// The region input of one metric's `Partial` producer, narrowed when its rewrite is verified.
+fn partial_source(
+    source: &RawSeriesSource,
+    narrow: bool,
+    partial: &NativeTree,
+) -> Result<segment::DiscoveredRawSource> {
+    let mut source = segment::DiscoveredRawSource::from(source);
+    if narrow {
+        source.input = narrow_partial_scan(source.input, partial, &source.tags)?;
+        source.tags.retain(|tag| tag != SERIES_ID_LABEL);
+    }
+    Ok(source)
+}
+
 /// Narrows a verified regional `Partial` producer's table scan to the columns its prefix reads.
 ///
 /// The scan keeps its existing source indices, their field-first order, its non-tag columns and
@@ -3811,10 +3970,18 @@ fn narrow_partial_scan(
     let LogicalPlan::TableScan(scan) = rawinput else {
         return Ok(rawinput);
     };
+    // The region digests the labels that the scan projects and `tags` lacks.
+    if tags.iter().any(|tag| tag == OMITTED_LABELS_DIGEST) {
+        return Ok(LogicalPlan::TableScan(scan));
+    }
     let Some(needed) = FusedSeries::local_partial_reads(partial, tags) else {
         return Ok(LogicalPlan::TableScan(scan));
     };
-    let bound_labels: HashSet<&str> = tags.iter().map(String::as_str).collect();
+    let bound_labels: HashSet<&str> = tags
+        .iter()
+        .map(String::as_str)
+        .filter(|tag| *tag != SERIES_ID_LABEL)
+        .collect();
     let source_schema = scan.source.schema();
     let read_indices = scan
         .projection
@@ -3928,19 +4095,7 @@ fn plan_state_cut(
         };
         discovered
             .into_iter()
-            .map(|source| {
-                let source = segment::DiscoveredRawSource::from(source);
-                let input = if narrow {
-                    narrow_partial_scan(source.input, &partial, &source.tags)?
-                } else {
-                    source.input
-                };
-                Ok(segment::DiscoveredRawSource {
-                    input,
-                    tags: source.tags,
-                    metric: source.metric,
-                })
-            })
+            .map(|source| partial_source(source, narrow, &partial))
             .collect::<Result<Vec<_>>>()?
     } else if is_sourced_plan(child) {
         vec![segment::DiscoveredRawSource {

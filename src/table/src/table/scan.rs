@@ -66,10 +66,10 @@ use datafusion_physical_plan::{
 };
 use datatypes::arrow::datatypes::SchemaRef as ArrowSchemaRef;
 use datatypes::schema::Schema;
-use datatypes::series::SeriesOrdering;
 use datatypes::series::frame::{FrameLabelMode, LabelDecodeSpec, SeriesIdentityEncoding};
 use datatypes::series::raw::RawSeriesChunk;
 use datatypes::series::samples::{FieldSpec, SeriesSchema};
+use datatypes::series::{OMITTED_LABELS_DIGEST, SeriesOrdering};
 use futures::{Stream, StreamExt};
 use store_api::metadata::{ColumnMetadata, RegionMetadataRef};
 use store_api::metric_engine_consts::{
@@ -78,9 +78,10 @@ use store_api::metric_engine_consts::{
 use store_api::region_engine::{
     BoundTag, DictionaryCountBatch, DictionaryCountStream, ExactValueStat, MetadataAggrStats,
     PartitionRange, PrepareRequest, QueryScanContext, RawLabelSource, RawSeriesStream,
-    RegionScannerRef, ScanSplit, ScanSplitKind, SendableRawSeriesStream, TableScanProgress,
-    TimeRangeRows,
+    RegionScannerRef, ScanSplit, ScanSplitKind, SendableRawSeriesStream, SeriesLabelReader,
+    TableScanProgress, TimeRangeRows,
 };
+use store_api::storage::consts::ReservedColumnId;
 use store_api::storage::{ColumnId, ScanRequest, TimeSeriesDistribution};
 
 use crate::table::metrics::StreamMetrics;
@@ -873,6 +874,8 @@ impl RegionScanExec {
         let (metadata, expected_field_ids, fields, tags) = {
             let scanner = self.scanner.read().unwrap();
             let metadata = scanner.metadata();
+            let identified_by_tsid =
+                scanner.raw_series_identity_encoding() == SeriesIdentityEncoding::MetricId;
             let primary_key_ids = metadata
                 .primary_key_columns()
                 .map(|column| column.column_id)
@@ -881,6 +884,22 @@ impl RegionScanExec {
             let mut column_ids = HashSet::new();
             let mut tags = Vec::with_capacity(logical_tags.len());
             for name in logical_tags {
+                // A planner that drops labels binds the TSID to keep the series apart, or a digest
+                // of the dropped labels to compare them.
+                let reserved = match name.as_str() {
+                    DATA_SCHEMA_TSID_COLUMN_NAME => Some(ReservedColumnId::tsid()),
+                    OMITTED_LABELS_DIGEST => Some(ReservedColumnId::omitted_labels()),
+                    _ => None,
+                };
+                if let Some(column_id) = reserved.filter(|_| identified_by_tsid)
+                    && names.insert(name.as_str())
+                {
+                    tags.push(BoundTag {
+                        column_id,
+                        name: Arc::from(name.as_str()),
+                    });
+                    continue;
+                }
                 if !names.insert(name.as_str())
                     || name == "__name__"
                     || store_api::metric_engine_consts::is_metric_engine_internal_column(name)
@@ -1032,6 +1051,7 @@ impl RegionScanExec {
             arrow_schema,
             ordering,
             properties,
+            late_labels: None,
         })))
     }
 }
@@ -1046,6 +1066,9 @@ pub struct SeriesScanExec {
     arrow_schema: ArrowSchemaRef,
     ordering: SeriesOrdering,
     properties: Arc<PlanProperties>,
+    /// The binding of the labels that the node above reads for the series it keeps. The scan then
+    /// returns fewer labels and the TSID.
+    late_labels: Option<RawLabelSource>,
 }
 
 impl std::fmt::Debug for SeriesScanExec {
@@ -1069,6 +1092,96 @@ impl SeriesScanExec {
     /// Returns the immutable label binding supplied to the storage scan.
     pub fn scan_binding(&self) -> &RawLabelSource {
         &self.scan_binding
+    }
+
+    /// Returns this scan with only the `early` labels and the TSID. The node above must read the
+    /// others with [`Self::series_label_reader`]. `None` when the scanner cannot serve that.
+    pub fn with_late_labels(&self, early: &[String]) -> DfResult<Option<Arc<Self>>> {
+        let RawLabelSource::PrimaryKey {
+            metric_name,
+            physical_metadata,
+            logical_tags,
+        } = &self.scan_binding
+        else {
+            return Ok(None);
+        };
+        if !self.is_logical_region()
+            || logical_tags
+                .iter()
+                .any(|tag| ReservedColumnId::is_reserved(tag.column_id))
+            || self
+                .label_reader(0, &TaskContext::default(), &self.scan_binding)?
+                .is_none()
+        {
+            return Ok(None);
+        }
+        let tags = logical_tags
+            .iter()
+            .filter(|tag| early.iter().any(|name| name.as_str() == tag.name.as_ref()))
+            .cloned()
+            .chain(std::iter::once(BoundTag {
+                column_id: ReservedColumnId::tsid(),
+                name: Arc::from(DATA_SCHEMA_TSID_COLUMN_NAME),
+            }))
+            .collect::<Vec<_>>();
+        let binding = RawLabelSource::PrimaryKey {
+            metric_name: metric_name.clone(),
+            physical_metadata: physical_metadata.clone(),
+            logical_tags: tags.into(),
+        };
+        let Some(scan) = self.scan.clone().try_to_series_scan(binding)? else {
+            return Ok(None);
+        };
+        if scan.arrow_schema != self.arrow_schema {
+            return Ok(None);
+        }
+        Ok(Some(Arc::new(Self {
+            label_source: scan.label_source.clone(),
+            scan: self.scan.clone(),
+            scan_binding: scan.scan_binding.clone(),
+            series_schema: self.series_schema.clone(),
+            arrow_schema: self.arrow_schema.clone(),
+            ordering: self.ordering,
+            properties: self.properties.clone(),
+            late_labels: Some(self.scan_binding.clone()),
+        })))
+    }
+
+    /// Returns the binding of the labels that this scan leaves to the node above.
+    pub fn late_labels(&self) -> Option<&RawLabelSource> {
+        self.late_labels.as_ref()
+    }
+
+    /// Returns a reader of the labels that this scan leaves to the node above.
+    pub fn series_label_reader(
+        &self,
+        partition: usize,
+        context: &TaskContext,
+    ) -> DfResult<Arc<dyn SeriesLabelReader>> {
+        self.late_labels
+            .as_ref()
+            .map(|labels| self.label_reader(partition, context, labels))
+            .transpose()?
+            .flatten()
+            .ok_or_else(|| {
+                DataFusionError::Execution("series labels cannot be read after the scan".into())
+            })
+    }
+
+    fn label_reader(
+        &self,
+        partition: usize,
+        context: &TaskContext,
+        labels: &RawLabelSource,
+    ) -> DfResult<Option<Arc<dyn SeriesLabelReader>>> {
+        let ctx = QueryScanContext {
+            explain_verbose: self.scan.explain_verbose,
+            memory_pool: context.memory_pool().clone(),
+        };
+        let scanner = self.scan.scanner.read().unwrap();
+        scanner
+            .series_label_reader(&ctx, partition, labels)
+            .map_err(|e| DataFusionError::External(Box::new(e)))
     }
 
     /// Returns the label representation carried by output frames.
@@ -1378,6 +1491,9 @@ impl DisplayAs for SeriesScanExec {
             self.series_schema.fields.len(),
             self.properties.output_partitioning().partition_count()
         )?;
+        if self.late_labels.is_some() {
+            f.write_str(", labels=late")?;
+        }
         if matches!(t, DisplayFormatType::Verbose) {
             f.write_str(", ")?;
             self.scan.fmt_as(t, f)?;

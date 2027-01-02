@@ -2418,7 +2418,7 @@ fn rejects_invalid_explicit_labels() {
 }
 
 #[test]
-fn decode_raw_explicit_reuses_previous_row_label_strings() {
+fn decode_raw_explicit_shares_names_and_reads_slices() {
     let schema = test_schema(&["value"]);
     let expected = [
         metric(Some("cpu"), &[("host", "a"), ("zone", "west")]),
@@ -2445,6 +2445,10 @@ fn decode_raw_explicit_reuses_previous_row_label_strings() {
         })
         .collect::<Vec<_>>();
     let batch = concat_batches(&frames[0].schema(), &frames).unwrap();
+    // A slice keeps the labels of every row in its child arrays.
+    let slice = decode_batches(&schema, FrameLabelMode::Explicit, &[batch.slice(1, 2)]);
+    let labels = slice.iter().map(|row| row.metric.as_ref().unwrap());
+    assert!(labels.eq(&expected[1..3]));
     let rows = decode_batches(&schema, FrameLabelMode::Explicit, &[batch]);
     let labels: Vec<_> = rows.iter().map(|r| r.metric.as_ref().unwrap()).collect();
     assert!(labels.iter().copied().eq(expected.iter()));
@@ -2456,10 +2460,7 @@ fn decode_raw_explicit_reuses_previous_row_label_strings() {
     );
     assert!(Arc::ptr_eq(a_name, b_name));
     assert!(Arc::ptr_eq(&a.tags()[0].name, &b.tags()[0].name));
-    assert!(Arc::ptr_eq(&b.tags()[0].value, &c.tags()[0].value));
     assert!(!Arc::ptr_eq(b_name, c_name));
-    assert!(!Arc::ptr_eq(&b.tags()[1].name, &c.tags()[1].name));
-    assert!(!Arc::ptr_eq(&b.tags()[1].value, &c.tags()[1].value));
     let d = labels[3];
     assert_eq!(c.get("host"), Some("a"));
     assert_eq!(d.get("host"), Some("b"));
@@ -2467,7 +2468,7 @@ fn decode_raw_explicit_reuses_previous_row_label_strings() {
 }
 
 #[test]
-fn decode_evaluated_reuses_previous_row_label_strings() {
+fn decode_evaluated_shares_names() {
     let base = test_schema(&["value"]);
     let schema = SeriesSchema {
         fields: base.fields,
@@ -2522,19 +2523,12 @@ fn decode_evaluated_reuses_previous_row_label_strings() {
     );
     assert!(Arc::ptr_eq(a_name, b_name));
     assert!(Arc::ptr_eq(&a.tags()[0].name, &b.tags()[0].name));
-    assert!(Arc::ptr_eq(&a.tags()[0].value, &b.tags()[0].value));
     assert!(Arc::ptr_eq(&a.tags()[1].name, &b.tags()[1].name));
-    assert!(Arc::ptr_eq(&a.tags()[1].value, &b.tags()[1].value));
     assert!(!Arc::ptr_eq(b_name, c_name));
     assert!(Arc::ptr_eq(&b.tags()[0].name, &c.tags()[0].name));
-    assert!(Arc::ptr_eq(&b.tags()[0].value, &c.tags()[0].value));
-    assert!(!Arc::ptr_eq(&b.tags()[1].name, &c.tags()[1].name));
-    assert!(!Arc::ptr_eq(&b.tags()[1].value, &c.tags()[1].value));
     assert!(Arc::ptr_eq(c_name, d_name));
     assert!(Arc::ptr_eq(&c.tags()[0].name, &d.tags()[0].name));
-    assert!(!Arc::ptr_eq(&c.tags()[0].value, &d.tags()[0].value));
     assert!(Arc::ptr_eq(&c.tags()[1].name, &d.tags()[1].name));
-    assert!(Arc::ptr_eq(&c.tags()[1].value, &d.tags()[1].value));
     assert_eq!(c.get("host"), Some("a"));
     assert_eq!(d.get("host"), Some("b"));
 }

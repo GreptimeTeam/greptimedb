@@ -583,13 +583,7 @@ impl Drop for NodeBuffer {
 
 /// The bytes a metric name holds: its name and each tag's name and value, one row per label.
 fn metric_bytes(metric: &SeriesLabels) -> usize {
-    metric.name().map_or(0, |name| name.len())
-        + std::mem::size_of_val(metric.tags())
-        + metric
-            .tags()
-            .iter()
-            .map(|tag| tag.name.len() + tag.value.len())
-            .sum::<usize>()
+    metric.name().map_or(0, |name| name.len()) + crate::grid_series::label_bytes(metric)
 }
 
 /// What a map node applies.
@@ -1958,7 +1952,7 @@ fn vector_workspace_bytes(op: &BoundVectorOp, schema: &SeriesSchema, series: &[S
                 |total, item| {
                     total
                         .saturating_add(per_series)
-                        .saturating_add((item.metric.tags().len() + 1).saturating_mul(label))
+                        .saturating_add((item.metric.tag_sizes().0 + 1).saturating_mul(label))
                         .saturating_add(item.time.len().saturating_mul(row))
                 },
             );
@@ -1973,7 +1967,7 @@ fn vector_workspace_bytes(op: &BoundVectorOp, schema: &SeriesSchema, series: &[S
                 + std::mem::size_of::<Series>()
                 + fields * std::mem::size_of::<Samples>();
             let groups = series.iter().fold(0usize, |total, item| {
-                let labels = 2 * (item.metric.tags().len() + 2) * label + value;
+                let labels = 2 * (item.metric.tag_sizes().0 + 2) * label + value;
                 let samples = item.time.len().saturating_mul(fields);
                 total.saturating_add(samples.saturating_mul(group_bytes + labels))
             });
@@ -2005,7 +1999,7 @@ fn vector_workspace_bytes(op: &BoundVectorOp, schema: &SeriesSchema, series: &[S
     let label = std::mem::size_of::<(Arc<str>, Arc<str>)>();
     series.iter().fold(0usize, |total, item| {
         let rows = item.time.len();
-        let labels = item.metric.tags().len() + 1;
+        let labels = item.metric.tag_sizes().0 + 1;
         let histograms = item
             .fields
             .iter()
@@ -2481,7 +2475,7 @@ fn assembly_bytes(fields: usize, segments: usize, metric: &SeriesLabels) -> Opti
         .checked_add(8)?
         .checked_mul(std::mem::size_of::<Samples>())?;
     descriptors
-        .checked_add(std::mem::size_of_val(metric.tags()))?
+        .checked_add(metric.tag_sizes().0 * std::mem::size_of::<datatypes::series::Label>())?
         .checked_add(BUFFER_HEADER_BYTES + std::mem::size_of::<Series>())
 }
 

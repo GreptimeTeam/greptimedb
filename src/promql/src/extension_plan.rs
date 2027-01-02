@@ -18,6 +18,7 @@ mod frame_redeclare;
 mod fused_series;
 mod histogram_fold;
 mod instant_manipulate;
+mod late_labels;
 mod normalize;
 mod planner;
 mod range_manipulate;

@@ -24,7 +24,7 @@ use datatypes::series::raw::SeriesIdentity;
 use datatypes::series::raw::{RawSeriesChunk, RawTimestamps};
 use datatypes::series::samples::{SampleRef, Samples, SeriesFields, SeriesSchema};
 
-use crate::grid_series::{label_set, render_label_set};
+use crate::grid_series::{label_set, label_set_key, render_label_set};
 use crate::source::is_stale_sample;
 
 /// Rebuilds one raw series from every piece of one complete physical identity. Calls `reserve`
@@ -86,12 +86,12 @@ pub(crate) fn merge_raw_label_set_charging(
         .as_ref()
         .ok_or_else(|| invalid("raw label set chunk has no explicit labels"))?
         .clone();
-    let expected = label_set(&labels);
+    let expected = label_set_key(&labels);
     for chunk in chunks.iter() {
         if chunk
             .metric
             .as_ref()
-            .is_none_or(|metric| label_set(metric) != expected)
+            .is_none_or(|metric| label_set_key(metric) != expected)
         {
             return Err(invalid(
                 "raw label set chunks have different or missing labels",

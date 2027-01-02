@@ -27,15 +27,15 @@ use rand::{Rng, SeedableRng};
 
 use super::{
     BinaryMatching, BinaryOp, Budget, Cardinality, FillValues, MatchingLabels, ResultRows, Results,
-    SetOp, binary_vectors, binary_vectors_with_reservation, key_of, merge_fields,
-    merge_multi_field, merge_single_field, set_vectors, set_vectors_with_reservation,
+    SetOp, binary_vectors, binary_vectors_with_reservation, merge_fields, merge_multi_field,
+    merge_single_field, set_vectors, set_vectors_with_reservation,
 };
 use crate::grid_series::reference::{
     Dense, Labels, OwnedHistogram, Points, assert_histogram_close, assert_result_eq,
     canonical_bits, close, field_schema, golden_cases, labels_of, metric_of, mixed_series,
     points_of, random_dense, run_ranges, sparse_series, vector_golden_cases,
 };
-use crate::grid_series::{GridSample, GridSeriesBuilder};
+use crate::grid_series::{GridSample, GridSeriesBuilder, label_set_key};
 use crate::histogram_eval::float_histogram::FloatHistogram;
 
 const OPS: [BinaryOp; 13] = [
@@ -3604,7 +3604,7 @@ fn merge_input() -> Results {
                 .map(|(_, value)| value.map(GridSample::Float))
                 .collect(),
         };
-        results.series.insert(key_of(&metric), filed);
+        results.series.insert(label_set_key(&metric), filed);
     }
     results
 }
@@ -3696,7 +3696,7 @@ fn sort_rows_matches_stepwise_duplicate_detection() {
         )
         .unwrap();
         (
-            key_of(&metric),
+            label_set_key(&metric),
             ResultRows {
                 metric,
                 points: entries.iter().map(|(point, _)| *point).collect(),
@@ -3733,13 +3733,13 @@ fn sort_rows_matches_stepwise_duplicate_detection() {
                             same_group |= !groups.insert(group);
                         }
                     }
-                    (count >= 2).then(|| (point, same_group, key.clone()))
+                    (count >= 2).then_some((point, same_group, *key))
                 })
                 .max_by_key(|(_, same_group, _)| *same_group)
         });
         let actual = results
             .sort_rows()
-            .map(|d| (d.point, d.within_group, d.key));
+            .map(|d| (d.point, d.within_group, label_set_key(&d.metric)));
         assert_eq!(actual, expected);
         assert!(results.series.values().all(|rows| rows.points.is_sorted()));
     }

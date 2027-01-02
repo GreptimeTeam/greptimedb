@@ -41,8 +41,8 @@ use datatypes::arrow::datatypes::DataType as ArrowDataType;
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::SchemaRef;
-use datatypes::series::SeriesOrdering;
 use datatypes::series::samples::{FieldSpec, SeriesSchema};
+use datatypes::series::{OMITTED_LABELS_DIGEST, SeriesOrdering};
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use smallvec::SmallVec;
 use snafu::{IntoError, OptionExt, ResultExt, ensure};
@@ -50,7 +50,7 @@ use store_api::metadata::RegionMetadataRef;
 use store_api::metric_engine_consts::is_metric_engine_internal_column;
 use store_api::region_engine::{
     PartitionRange, PrepareRequest, QueryScanContext, RawLabelSource, RegionScanner, ScanSplit,
-    ScanSplitKind, ScannerProperties, SendableRawSeriesStream,
+    ScanSplitKind, ScannerProperties, SendableRawSeriesStream, SeriesLabelReader,
 };
 use store_api::storage::TimeSeriesRowSelector;
 use store_api::storage::consts::{ReservedColumnId, is_internal_column};
@@ -281,17 +281,27 @@ impl SeriesScan {
                 }
                 let mut ids = HashSet::new();
                 let mut names = HashSet::new();
+                let binds_tsid = input.requires_narthex_preparation();
                 for tag in logical_tags.iter() {
+                    if binds_tsid
+                        && tag.column_id == ReservedColumnId::omitted_labels()
+                        && tag.name.as_ref() == OMITTED_LABELS_DIGEST
+                        && ids.insert(tag.column_id)
+                    {
+                        continue;
+                    }
                     let column = metadata.column_by_id(tag.column_id).filter(|column| {
                         column.semantic_type == SemanticType::Tag
                             && metadata.primary_key.contains(&tag.column_id)
                     });
                     let valid = column.is_some_and(|column| {
+                        let tsid = binds_tsid && tag.column_id == ReservedColumnId::tsid();
                         column.column_schema.name == tag.name.as_ref()
-                            && tag.name.as_ref() != "__name__"
-                            && !is_internal_column(tag.name.as_ref())
-                            && !is_metric_engine_internal_column(tag.name.as_ref())
-                            && !ReservedColumnId::is_reserved(tag.column_id)
+                            && (tsid
+                                || tag.name.as_ref() != "__name__"
+                                    && !is_internal_column(tag.name.as_ref())
+                                    && !is_metric_engine_internal_column(tag.name.as_ref())
+                                    && !ReservedColumnId::is_reserved(tag.column_id))
                     });
                     let unique_id = valid && ids.insert(tag.column_id);
                     let unique_name = unique_id && names.insert(tag.name.as_ref());
@@ -984,6 +994,30 @@ impl RegionScanner for SeriesScan {
             .map_err(BoxedError::new)
             .and_then(|_| self.prepare_raw_scan(label_source));
         self.prepare_series_with_raw(ctx, metrics_set, label_source, 0, preparation)
+    }
+
+    fn series_label_reader(
+        &self,
+        ctx: &QueryScanContext,
+        partition: usize,
+        label_source: &RawLabelSource,
+    ) -> Result<Option<Arc<dyn SeriesLabelReader>>, BoxedError> {
+        if self.mode != SeriesScanMode::Prepared
+            || !is_sparse_metric_metadata(self.stream_ctx.input.region_metadata())
+        {
+            return Ok(None);
+        }
+        let ranges = self.properties.partitions.iter().flatten().copied();
+        let reader = prepared::PreparedLabelReader::try_new(
+            self.prepared.clone(),
+            self.stream_ctx.clone(),
+            ranges.collect(),
+            label_source,
+            (self.metrics_list.clone(), partition),
+            ctx.memory_pool.clone(),
+        )
+        .map_err(BoxedError::new)?;
+        Ok(reader.map(|reader| Arc::new(reader) as _))
     }
 
     fn prepare(&mut self, request: PrepareRequest) -> Result<(), BoxedError> {

@@ -32,7 +32,7 @@ use datatypes::series::time::{EvalGrid, GridRange, TimeAxis, union_positions};
 use datatypes::series::{Label, SeriesLabels};
 
 use crate::go_sort;
-use crate::grid_series::{GridSeriesBuilder, external};
+use crate::grid_series::{GridSeriesBuilder, LabelSetKey, external};
 
 #[cfg(test)]
 mod tests;
@@ -89,20 +89,14 @@ pub fn topk_at(
     single_field(schema, "topk/bottomk")?;
     let points = grid_points(schema, series)?;
     let mut order: Vec<usize> = (0..series.len()).collect();
-    // Built once per series and shared by the sort and the grouping.
-    let mut label_sets: Vec<Vec<(Arc<str>, Arc<str>)>> = series
-        .iter()
-        .map(|item| labels_with_name(&item.metric))
-        .collect();
-    order.sort_by(|&a, &b| label_sets[a].cmp(&label_sets[b]));
-    let mut groups: HashMap<GroupKey, Vec<usize>> = HashMap::new();
+    order.sort_by(|&a, &b| compare_labels(&series[a].metric, &series[b].metric));
+    let mut groups: HashMap<LabelSetKey, Vec<usize>> = HashMap::new();
     for &index in &order {
         groups
-            .entry(group_key_from(&label_sets[index], grouping))
+            .entry(group_key(&series[index].metric, grouping))
             .or_default()
             .push(index);
     }
-    label_sets.clear();
     // `order` becomes the order the result is emitted in.
     order.clear();
 
@@ -189,7 +183,7 @@ pub fn topk_at(
         for (point, row) in sorted {
             builder.push(point, &[cursor_value(&mut cursor, row)?])?;
         }
-        result.extend(builder.finish(series[index].metric.clone())?);
+        result.extend(builder.finish(series[index].metric.detached())?);
     }
     Ok(result)
 }
@@ -218,7 +212,7 @@ pub fn limitk(
             .cmp(&hashes[b])
             .then_with(|| compare_labels(&series[a].metric, &series[b].metric))
     });
-    let mut groups: HashMap<GroupKey, Vec<usize>> = HashMap::new();
+    let mut groups: HashMap<LabelSetKey, Vec<usize>> = HashMap::new();
     for &index in &order {
         groups
             .entry(group_key(&series[index].metric, grouping))
@@ -261,7 +255,7 @@ pub fn limitk(
             let sample = cursor.at(row);
             builder.push_refs(point, &[sample])?;
         }
-        result.extend(builder.finish(series[index].metric.clone())?);
+        result.extend(builder.finish(series[index].metric.detached())?);
     }
     Ok(result)
 }
@@ -302,7 +296,7 @@ pub fn limit_ratio(ratio: f64, schema: &SeriesSchema, series: &[Series]) -> Resu
             }
             builder.push_refs(point, &row)?;
         }
-        result.extend(builder.finish(item.metric.clone())?);
+        result.extend(builder.finish(item.metric.detached())?);
     }
     Ok(result)
 }
@@ -311,12 +305,12 @@ pub fn limit_ratio(ratio: f64, schema: &SeriesSchema, series: &[Series]) -> Resu
 /// name and value prefixed by its length. `limit_ratio` and `limitk` both select by it.
 fn label_hash(metric: &SeriesLabels) -> u64 {
     let mut data = Vec::new();
-    for (name, value) in labels_with_name(metric) {
+    for (name, value) in labels_in_name_order(metric) {
         // Prometheus label sets hold no empty value.
         if value.is_empty() {
             continue;
         }
-        for text in [&name, &value] {
+        for text in [name, value] {
             let len = text.len();
             if len < 255 {
                 data.push(len as u8);
@@ -636,43 +630,15 @@ pub(crate) fn validate_topk_parameters(values: &[Option<f64>]) -> Result<()> {
     Ok(())
 }
 
-/// Label pairs identifying a group; empty values are absent, as in Prometheus.
-type GroupKey = Vec<(Arc<str>, Arc<str>)>;
-
-fn group_key(metric: &SeriesLabels, grouping: &Grouping) -> GroupKey {
-    group_key_from(&labels_with_name(metric), grouping)
-}
-
-fn group_key_from(labels: &[(Arc<str>, Arc<str>)], grouping: &Grouping) -> GroupKey {
-    let mut key: Vec<_> = labels
-        .iter()
-        .filter(|(name, value)| {
-            !value.is_empty()
-                && match grouping {
-                    Grouping::By(names) => names.contains(name),
-                    Grouping::Without(names) => &**name != "__name__" && !names.contains(name),
-                }
-        })
-        .cloned()
-        .collect();
-    key.sort();
-    key
-}
-
-/// The label pairs of `metric` with `__name__` among them, sorted by name.
-fn labels_with_name(metric: &SeriesLabels) -> Vec<(Arc<str>, Arc<str>)> {
-    #[cfg(test)]
-    calls::record_label_list();
-    let mut labels: Vec<_> = metric
-        .tags()
-        .iter()
-        .map(|tag| (tag.name.clone(), tag.value.clone()))
-        .collect();
-    if let Some(name) = metric.name() {
-        labels.push((Arc::from("__name__"), Arc::from(name)));
+/// The group of a series; empty values are absent, as in Prometheus.
+fn group_key(metric: &SeriesLabels, grouping: &Grouping) -> LabelSetKey {
+    let listed = |names: &[Arc<str>], label: &str| names.iter().any(|name| name.as_ref() == label);
+    match grouping {
+        Grouping::By(names) => metric.digest(|label| listed(names, label)),
+        Grouping::Without(names) => {
+            metric.digest(|label| label != "__name__" && !listed(names, label))
+        }
     }
-    labels.sort();
-    labels
 }
 
 /// Prometheus `labels.Compare`: label pairs in name order, then the shorter set first.
@@ -680,19 +646,12 @@ fn compare_labels(a: &SeriesLabels, b: &SeriesLabels) -> Ordering {
     labels_in_name_order(a).cmp(labels_in_name_order(b))
 }
 
-/// `SeriesLabels::tags` is sorted by name and excludes `__name__`.
+/// `SeriesLabels::iter_tags` is sorted by name and excludes `__name__`.
 fn labels_in_name_order(metric: &SeriesLabels) -> impl Iterator<Item = (&str, &str)> {
-    let tags = metric.tags();
-    let at = tags.partition_point(|tag| tag.name.as_ref() < "__name__");
-    tags[..at]
-        .iter()
-        .map(|tag| (tag.name.as_ref(), tag.value.as_ref()))
+    let before = |tag: &(&str, &str)| tag.0 < "__name__";
+    (metric.iter_tags().take_while(before))
         .chain(metric.name().map(|name| ("__name__", name)))
-        .chain(
-            tags[at..]
-                .iter()
-                .map(|tag| (tag.name.as_ref(), tag.value.as_ref())),
-        )
+        .chain(metric.iter_tags().skip_while(before))
 }
 
 /// `github.com/facette/natsort.Compare`, which `sort_by_label` uses: digit runs compare as
@@ -795,27 +754,17 @@ fn cursor_value(cursor: &mut RowCursor<'_>, row: usize) -> Result<Option<f64>> {
     into_value(cursor.at(row))
 }
 
-/// Per-thread counts of label lists built and candidates compared, so tests can bound `topk`'s work.
+/// Per-thread count of candidates compared, so tests can bound `topk`'s work.
 #[cfg(test)]
 pub(crate) mod calls {
     use std::cell::Cell;
 
     thread_local! {
-        static LABEL_LISTS: Cell<usize> = const { Cell::new(0) };
         static RANKS: Cell<usize> = const { Cell::new(0) };
-    }
-
-    pub(crate) fn record_label_list() {
-        LABEL_LISTS.with(|lists| lists.set(lists.get() + 1));
     }
 
     pub(crate) fn record_rank() {
         RANKS.with(|ranks| ranks.set(ranks.get() + 1));
-    }
-
-    /// Returns and resets the count.
-    pub(crate) fn take_label_lists() -> usize {
-        LABEL_LISTS.with(|lists| lists.replace(0))
     }
 
     /// Returns and resets the count.

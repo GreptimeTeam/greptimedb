@@ -43,7 +43,9 @@ use datatypes::series::time::{GridSpan, TimeAxis};
 
 use crate::functions::kahan_inc;
 use crate::go_format::format_float_f;
-use crate::grid_series::{GridSeriesBuilder, external, merge_same_labelset};
+use crate::grid_series::{
+    GridSeriesBuilder, LabelSetKey, external, label_set_key, merge_same_labelset,
+};
 use crate::histogram_eval::float_histogram::FloatHistogram;
 use crate::histogram_eval::histogram_string;
 use crate::map::{drop_metric_name, rebuild_labels, validate_grid_series, validate_scalar};
@@ -103,7 +105,7 @@ pub struct FloatAggregator {
     /// `by` (true) or `without`, and its labels.
     by: bool,
     labels: Vec<Arc<str>>,
-    group_index: HashMap<LabelKey, usize>,
+    group_index: HashMap<LabelSetKey, usize>,
     groups: Vec<Group>,
     retained: usize,
 }
@@ -233,9 +235,9 @@ impl FloatAggregator {
         let map_capacity = self.group_index.capacity();
         // One admission, before any allocation, for everything the fold may allocate before
         // writing samples, including new-group costs whether or not a group opens. The grouping
-        // copy with its workspace, the group's labels, and its key are each bounded by one label
-        // workspace, hence three.
-        let label_workspace = grouping_workspace_bytes(&series.metric);
+        // copy, its workspace and the group's labels are each bounded by the series' labels, hence
+        // three.
+        let label_workspace = metric_bytes(&series.metric);
         budget(
             existing_bytes
                 .saturating_add(label_workspace.saturating_mul(3))
@@ -268,10 +270,7 @@ impl FloatAggregator {
             Grouping::Without(&labels)
         };
         let metric = grouping.key(&series.metric)?;
-        let key = label_key(&metric);
-        let key_retained = key
-            .capacity()
-            .saturating_mul(size_of::<(Arc<str>, Arc<str>)>());
+        let key = label_set_key(&metric);
         let new_group = !self.group_index.contains_key(&key);
         let old_map_backing = hash_map_backing_bytes(map_capacity);
         let group_capacity_growth = if new_group && self.groups.len() == group_capacity {
@@ -302,7 +301,6 @@ impl FloatAggregator {
             self.retained = self
                 .retained
                 .saturating_add(metric_bytes(&metric))
-                .saturating_add(key_retained)
                 .saturating_add(
                     self.groups
                         .capacity()
@@ -384,12 +382,6 @@ impl FloatAggregator {
                     .saturating_mul(std::mem::size_of::<Arc<str>>()),
             )
             .saturating_add(hash_map_backing_bytes(self.group_index.capacity()))
-            .saturating_add(self.group_index.keys().fold(0usize, |bytes, key| {
-                bytes.saturating_add(
-                    key.capacity()
-                        .saturating_mul(size_of::<(Arc<str>, Arc<str>)>()),
-                )
-            }))
             .saturating_add(
                 self.labels
                     .iter()
@@ -766,10 +758,12 @@ pub fn aggregate_quantile(
     let mut groups: Vec<(SeriesLabels, Vec<&Series>)> = Vec::new();
     for series in input {
         let metric = grouping.key(&series.metric)?;
-        let index = *group_index.entry(label_key(&metric)).or_insert_with(|| {
-            groups.push((metric, Vec::new()));
-            groups.len() - 1
-        });
+        let index = *group_index
+            .entry(label_set_key(&metric))
+            .or_insert_with(|| {
+                groups.push((metric, Vec::new()));
+                groups.len() - 1
+            });
         groups[index].1.push(series);
     }
     let width = schema.fields.len();
@@ -895,10 +889,13 @@ pub fn count_values(
                         let mut metric = series.metric.clone();
                         metric.set(label, Arc::from(text)).map_err(external)?;
                         let metric = grouping.key(&metric)?;
-                        let index = *group_index.entry(label_key(&metric)).or_insert_with(|| {
-                            groups.push((metric, BTreeMap::new()));
-                            groups.len() - 1
-                        });
+                        let index =
+                            *group_index
+                                .entry(label_set_key(&metric))
+                                .or_insert_with(|| {
+                                    groups.push((metric, BTreeMap::new()));
+                                    groups.len() - 1
+                                });
                         *entry.insert(index)
                     }
                 };
@@ -1013,9 +1010,8 @@ fn grouping_labels_budgeted(
     for series in &mut output {
         if series
             .metric
-            .tags()
-            .iter()
-            .any(|label| matches!(label.name.as_ref(), "__type__" | "__unit__"))
+            .iter_tags()
+            .any(|(name, _)| matches!(name, "__type__" | "__unit__"))
         {
             series.metric = drop_metric_name(&series.metric)?;
             dropped = true;
@@ -1039,38 +1035,12 @@ fn grouping_labels_budgeted(
     merge_same_labelset(schema, output)
 }
 
-type LabelKey = Vec<(Arc<str>, Arc<str>)>;
-
 fn metric_bytes(metric: &SeriesLabels) -> usize {
     metric
         .name()
         .map_or(0, str::len)
-        .saturating_add(
-            metric
-                .tags()
-                .iter()
-                .map(|tag| tag.name.len() + tag.value.len())
-                .sum::<usize>(),
-        )
-        .saturating_add(
-            metric
-                .tags()
-                .len()
-                .saturating_mul(std::mem::size_of::<(Arc<str>, Arc<str>)>()),
-        )
+        .saturating_add(crate::grid_series::label_bytes(metric))
         .saturating_add(std::mem::size_of::<SeriesLabels>())
-}
-
-fn grouping_workspace_bytes(metric: &SeriesLabels) -> usize {
-    metric_bytes(metric)
-        .saturating_add(
-            metric
-                .tags()
-                .len()
-                .saturating_add(1)
-                .saturating_mul(std::mem::size_of::<(Arc<str>, Arc<str>)>()),
-        )
-        .saturating_add(std::mem::size_of::<LabelKey>())
 }
 
 /// An upper bound on the bytes the group index holds for `capacity` entries.
@@ -1080,7 +1050,7 @@ fn grouping_workspace_bytes(metric: &SeriesLabels) -> usize {
 fn hash_map_backing_bytes(capacity: usize) -> usize {
     capacity
         .saturating_mul(3)
-        .saturating_mul(size_of::<(LabelKey, usize)>() + 1)
+        .saturating_mul(size_of::<(LabelSetKey, usize)>() + 1)
 }
 
 /// An upper bound on the capacity a map holding `capacity` entries grows to.
@@ -1123,20 +1093,6 @@ fn grouping_bytes(grouping: Grouping<'_>) -> usize {
         .iter()
         .map(|label| label.len() + std::mem::size_of::<Arc<str>>())
         .sum::<usize>()
-}
-
-fn label_key(metric: &SeriesLabels) -> LabelKey {
-    let mut labels = Vec::with_capacity(metric.tags().len() + 1);
-    if let Some(name) = metric.name() {
-        labels.push((Arc::from("__name__"), Arc::from(name)));
-    }
-    labels.extend(
-        metric
-            .tags()
-            .iter()
-            .map(|label| (label.name.clone(), label.value.clone())),
-    );
-    labels
 }
 
 /// Grid points per state block. Blocks are allocated on first sample, so sparse input never

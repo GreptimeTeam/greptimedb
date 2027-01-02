@@ -42,7 +42,7 @@ pub(crate) use aggregate::{HistogramAggregate, sum_or_avg};
 use crate::go_format::format_open_metrics_float;
 use crate::go_sort;
 use crate::grid_series::{
-    GridSeriesBuilder, LabelSet, METADATA_LABELS, external, label_set, merge_same_labelset,
+    GridSeriesBuilder, LabelSetKey, METADATA_LABELS, external, label_set_key, merge_same_labelset,
 };
 use crate::map::{drop_metric_name, validate_grid_series};
 
@@ -122,10 +122,10 @@ pub(crate) fn evaluate_histograms_with_annotations(
     collector: Option<&PromqlAnnotationCollector>,
 ) -> Result<Vec<Series>> {
     // Groups keep first-arrival order so the output order is deterministic.
-    let mut index: HashMap<LabelSet, usize> = HashMap::new();
+    let mut index: HashMap<LabelSetKey, usize> = HashMap::new();
     let mut groups: Vec<Group<'_>> = Vec::new();
     let mut group_of = |metric: SeriesLabels| {
-        *index.entry(label_set(&metric)).or_insert_with(|| {
+        *index.entry(label_set_key(&metric)).or_insert_with(|| {
             groups.push(Group::new(metric));
             groups.len() - 1
         })

@@ -126,8 +126,8 @@ use common_error::ext::BoxedError;
 use common_query::series_frame::{
     BufferedFrameStream, PendingBatching, SendableEvaluatedSeriesStream,
     pack_evaluated_series_with, pack_raw_series_with_buffered,
-    raw_series_frame_schema_with_ordering, series_frame_ordering, unpack_evaluated_series,
-    unpack_raw_series,
+    raw_series_frame_schema_with_ordering, series_frame_ordering, unpack_evaluated_series_in,
+    unpack_raw_series_in,
 };
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
@@ -159,7 +159,7 @@ use crate::extension_plan::series_execution::{
     HandedSeriesChunk, SendableSeriesStream, SeriesCharge, SeriesChunk, SeriesExecutionPlan,
     checked_series_stream, series_execution_plan,
 };
-use crate::grid_series::{LabelSet, label_set, merge_same_labelset};
+use crate::grid_series::{LabelSetKey, label_set_key, merge_same_labelset};
 use crate::native::execute::{field_segments, merge_workspace_bytes, operand_chunk_bytes};
 use crate::native::state::{StateChunk, state_bytes, state_row_of};
 use crate::source::{merge_raw_identity_charging, merge_raw_label_set_charging};
@@ -289,15 +289,17 @@ fn routed_input(
     // declaration, and a partition declaring another frame is refused here rather than routed
     // under labels it does not carry.
     Ok(match content {
-        FrameContent::Evaluated => RoutedInput::Evaluated(unpack_evaluated_series(
+        FrameContent::Evaluated => RoutedInput::Evaluated(unpack_evaluated_series_in(
             frames,
             Some(Arc::clone(series_schema)),
+            &context.runtime_env().memory_pool,
         )?),
         FrameContent::Raw => {
             // The node publishes labels, so a child that names them by its key is decoded here,
             // where the frames are already unpacked. An already-labelled stream passes through
             // untouched.
-            let stream = unpack_raw_series(frames, Some(Arc::clone(series_schema)))?;
+            let pool = &context.runtime_env().memory_pool;
+            let stream = unpack_raw_series_in(frames, Some(Arc::clone(series_schema)), pool)?;
             let stream = crate::source::materialize_raw_labels(stream)
                 .map_err(|error| DataFusionError::External(Box::new(error)))?;
             RoutedInput::Raw(stream)
@@ -2479,18 +2481,24 @@ struct QueuedStateChunk {
     child: Option<Arc<Vec<Arc<MemoryReservation>>>>,
 }
 
-type ExactIdentity = (Option<Arc<str>>, Vec<(Arc<str>, Arc<str>)>);
+/// Orders a series by its labels, without a copy of them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ExactIdentity(SeriesLabels);
+
+impl Ord for ExactIdentity {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.0.name().cmp(&other.0.name()))
+            .then_with(|| self.0.iter_tags().cmp(other.0.iter_tags()))
+    }
+}
+impl PartialOrd for ExactIdentity {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
 
 fn exact_identity(series: &Series) -> ExactIdentity {
-    (
-        series.metric.name().map(Arc::<str>::from),
-        series
-            .metric
-            .tags()
-            .iter()
-            .map(|tag| (Arc::clone(&tag.name), Arc::clone(&tag.value)))
-            .collect(),
-    )
+    ExactIdentity(series.metric.clone())
 }
 
 /// Turns an owner's evaluated publications into the evaluated stream the packer consumes.
@@ -2598,7 +2606,7 @@ enum OwnerKey {
     Raw(SeriesIdentity),
     /// The Prometheus label set every stored series of one [`SeriesRouting::RawLabelSet`] owner
     /// shares.
-    RawLabelSet(LabelSet),
+    RawLabelSet(LabelSetKey),
 }
 
 impl OwnerKey {
@@ -2614,7 +2622,7 @@ fn raw_identity(chunk: &RawSeriesChunk, by_label_set: bool) -> DataFusionResult<
         let labels = chunk.metric.as_ref().ok_or_else(|| {
             DataFusionError::Execution("a label-routed raw chain carries no labels".into())
         })?;
-        return Ok(OwnerKey::RawLabelSet(label_set(labels)));
+        return Ok(OwnerKey::RawLabelSet(label_set_key(labels)));
     }
     // A frame slice can pin every other key for the lifetime of the owner.
     Ok(OwnerKey::Raw(match &chunk.identity {
@@ -2633,11 +2641,7 @@ fn raw_chunk_slice_bytes(chunk: &RawSeriesChunk) -> DataFusionResult<usize> {
         metric
             .name()
             .map_or(0, |name| name.len())
-            .saturating_add(metric.tags().iter().fold(0usize, |bytes, tag| {
-                bytes
-                    .saturating_add(tag.name.len())
-                    .saturating_add(tag.value.len())
-            }))
+            .saturating_add(metric.tag_sizes().1)
     });
     // A field is one or more dense segments - a merged chunk carries one per source piece - so this
     // walks them and measures each. Asking the field for a single dense view instead answered `None`
@@ -3304,28 +3308,13 @@ impl Stream for RepartitionStream {
                             let metadata = MemoryConsumer::new("SeriesRepartitionIdentity")
                                 .register(&this.pool);
                             let key_bytes = match vacant.key() {
-                                OwnerKey::Evaluated((name, tags)) => {
+                                OwnerKey::Evaluated(ExactIdentity(labels)) => {
                                     std::mem::size_of::<ExactIdentity>()
-                                        .saturating_add(name.as_ref().map_or(0, |name| name.len()))
-                                        .saturating_add(tags.capacity().saturating_mul(
-                                            std::mem::size_of::<(Arc<str>, Arc<str>)>(),
-                                        ))
-                                        .saturating_add(
-                                            tags.iter()
-                                                .map(|(n, v)| n.len().saturating_add(v.len()))
-                                                .sum::<usize>(),
-                                        )
+                                        .saturating_add(labels.name().map_or(0, str::len))
+                                        .saturating_add(crate::grid_series::label_bytes(labels))
                                 }
                                 OwnerKey::Raw(key) => key.retained_bytes(),
-                                OwnerKey::RawLabelSet(labels) => labels
-                                    .capacity()
-                                    .saturating_mul(std::mem::size_of::<(Arc<str>, Arc<str>)>())
-                                    .saturating_add(
-                                        labels
-                                            .iter()
-                                            .map(|(n, v)| n.len().saturating_add(v.len()))
-                                            .sum::<usize>(),
-                                    ),
+                                OwnerKey::RawLabelSet(_) => 0,
                             };
                             let bytes = std::mem::size_of::<PendingGroup>()
                                 .saturating_add(std::mem::size_of::<OwnerKey>())
@@ -3494,15 +3483,14 @@ impl Routing {
         let mut hasher = XxHash64::with_seed(self.seed);
         match &self.policy {
             SeriesRouting::CanonicalLabels | SeriesRouting::RawLabelSet => {
-                label_set(metric).hash(&mut hasher)
+                label_set_key(metric).hash(&mut hasher)
             }
             SeriesRouting::CanonicalLabelsExcept(excluded) => {
-                let mut labels = label_set(metric);
-                labels.retain(|(name, _)| !excluded.contains(name));
-                labels.hash(&mut hasher);
+                let included = |label: &str| !excluded.iter().any(|name| name.as_ref() == label);
+                metric.digest(included).hash(&mut hasher);
             }
             SeriesRouting::Matching(policy) => {
-                crate::vector_match::group_key(metric, policy).hash(&mut hasher)
+                crate::vector_match::match_key(metric, policy).hash(&mut hasher)
             }
             SeriesRouting::RawPrimaryKey => {
                 debug_assert!(

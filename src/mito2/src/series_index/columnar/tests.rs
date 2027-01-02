@@ -1019,8 +1019,8 @@ async fn wide_grouped_projection_serves_shuffled_partial_reads() {
     let batches = wide_read(&reader, req).await;
     let report: serde_json::Value = serde_json::from_str(&format!("{metrics:?}")).unwrap();
     let counts = &report["metrics"]["narthex_metrics"]["counts"];
-    // Include the single-column tail, TSID and the absent catalog tag.
-    assert_eq!(counts["series_projection_columns"], complete.len());
+    // Include the single-column tail and TSID, but not the catalog tag that no row stores.
+    assert_eq!(counts["series_projection_columns"], complete.len() - 1);
     assert_eq!(counts["series_block_projection"], 1);
     assert_eq!(check_wide_rows(&batches, &rows, &complete), [1, 2, 3, 4]);
     // The complete read fetches its tags group by group, not once per tag.
@@ -2334,17 +2334,23 @@ async fn opendal_reads_sparse_part_beyond_four_gib() {
     );
 }
 
-/// Holds reads of `gated` offsets until the gate opens.
+/// Reports reads that start in `watched`, and holds those in `gated` until the gate opens.
 struct GatedRead {
     inner: object_store::layers::mock::oio::Reader,
-    gated: std::ops::Range<u64>,
+    watched: [std::ops::Range<u64>; 2],
+    gated: [std::ops::Range<u64>; 2],
     waiting: Arc<tokio::sync::Notify>,
     gate: Arc<tokio::sync::Semaphore>,
 }
 impl GatedRead {
     async fn wait(&self, range: object_store::layers::mock::BytesRange) {
-        if self.gated.contains(&range.offset()) {
+        let within = |ranges: &[std::ops::Range<u64>]| {
+            ranges.iter().any(|gated| gated.contains(&range.offset()))
+        };
+        if within(&self.watched) {
             self.waiting.notify_one();
+        }
+        if within(&self.gated) {
             drop(self.gate.acquire().await.unwrap());
         }
     }
@@ -2369,9 +2375,13 @@ impl object_store::layers::mock::Read for GatedRead {
     }
 }
 
-/// Blocks loaded ahead hold cache initializers, so they must finish without their stream.
+/// Blocks loaded ahead hold cache initializers, so they must finish without their stream. They are
+/// loaded ahead also when a page holds a single block, as those of a wide table do.
+#[rstest::rstest]
+#[case::one_page(metadata::PAGE_TARGET)]
+#[case::page_per_block(64)]
 #[tokio::test]
-async fn paused_stream_does_not_stall_other_readers() {
+async fn paused_stream_does_not_stall_other_readers(#[case] page_bytes: usize) {
     use object_store::layers::mock::MockLayerBuilder;
 
     let store = store();
@@ -2381,83 +2391,94 @@ async fn paused_stream_does_not_stall_other_readers() {
         .collect::<Vec<_>>();
     let format = ColumnarSeriesFormat {
         block_rows: 1,
+        page_bytes,
         ..Default::default()
     };
-    let handle = build(&format, &store, &[batch(&keys, false, 0)]).await;
-    let catalog = manifest(&store, &handle).await;
-    let bytes = store.read(&part_path(&handle, 0)).await.unwrap().to_bytes();
-    let trailer = Trailer::decode(
-        &bytes[bytes.len() - metadata::TRAILER_SIZE as usize..],
-        bytes.len() as u64,
-    )
-    .unwrap();
-    let root = &trailer.root.payload;
-    let page = metadata::Page::decode(
-        &root
-            .unpack(&bytes[root.offset as usize..root.end().unwrap() as usize])
-            .unwrap(),
-        &trailer.root,
-        1,
-        trailer.payload_end,
-        &catalog.tags,
-        true,
-    )
-    .unwrap();
-    let second_block = page.blocks().unwrap()[1]
-        .columns
-        .iter()
-        .map(|column| column.payload.offset)
-        .min()
+    let payload_end = async |keys: &[Vec<u8>]| {
+        let handle = build(&format, &store, &[batch(keys, false, 0)]).await;
+        let bytes = store.read(&part_path(&handle, 0)).await.unwrap().to_bytes();
+        let trailer = Trailer::decode(
+            &bytes[bytes.len() - metadata::TRAILER_SIZE as usize..],
+            bytes.len() as u64,
+        )
         .unwrap();
+        assert_eq!(
+            page_bytes == metadata::PAGE_TARGET || keys.len() == 1,
+            trailer.depth == 1
+        );
+        let pages_end = trailer.root.payload.end().unwrap();
+        (handle, trailer.payload_end, pages_end)
+    };
+    let (_, second_block, first_page_end) = payload_end(&keys[..1]).await;
+    let (handle, end, _) = payload_end(&keys).await;
+    let second_page = end + first_page_end - second_block;
 
     let waiting = Arc::new(tokio::sync::Notify::new());
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
-    let layer = MockLayerBuilder::default()
-        .reader_factory({
-            let (waiting, gate) = (waiting.clone(), gate.clone());
-            let gated = second_block..trailer.payload_end;
-            Arc::new(move |_, _, inner| {
+    let open = async |watched: [std::ops::Range<u64>; 2], gated: [std::ops::Range<u64>; 2]| {
+        let (waiting, gate) = (waiting.clone(), gate.clone());
+        let layer = MockLayerBuilder::default()
+            .reader_factory(Arc::new(move |_, _, inner| {
                 Box::new(GatedRead {
                     inner,
+                    watched: watched.clone(),
                     gated: gated.clone(),
                     waiting: waiting.clone(),
                     gate: gate.clone(),
                 })
-            })
-        })
-        .build()
-        .unwrap();
-    let strategy = CacheStrategy::EnableAll(Arc::new(
-        CacheManager::builder()
-            .index_result_cache_size(1024 * 1024)
-            .build(),
-    ));
-    let reader = super::reader::ColumnarReader::open_cached(
-        store.layer(layer),
-        handle,
-        &region_dir(),
-        strategy.narthex_cache(),
-    )
-    .await
-    .unwrap();
-    // Without a permit, only the block in use is read.
+            }))
+            .build()
+            .unwrap();
+        let strategy = CacheStrategy::EnableAll(Arc::new(
+            CacheManager::builder()
+                .index_result_cache_size(1024 * 1024)
+                .build(),
+        ));
+        super::reader::ColumnarReader::open_cached(
+            store.clone().layer(layer),
+            handle.clone(),
+            &region_dir(),
+            strategy.narthex_cache(),
+        )
+        .await
+        .unwrap()
+    };
+    // Without a permit, only the block in use is read, and no page after its own.
+    let next_page = match page_bytes {
+        metadata::PAGE_TARGET => 0..0,
+        _ => second_page..second_page + 1,
+    };
+    let ahead = [second_block..end, next_page];
+    let reader = open(ahead.clone(), ahead).await;
     let budget = &super::reader::READ_AHEAD_PERMITS;
     let permits = budget
         .acquire_many(budget.available_permits() as u32)
         .await
         .unwrap();
     let mut limited = reader.read(request(&[TSID_COLUMN])).unwrap();
-    assert_eq!(1, limited.try_next().await.unwrap().unwrap().num_rows());
+    let first = tokio::time::timeout(Duration::from_secs(5), limited.try_next())
+        .await
+        .expect("the first block must not wait for what follows it");
+    assert_eq!(1, first.unwrap().unwrap().num_rows());
     tokio::time::timeout(Duration::from_millis(100), waiting.notified())
         .await
         .expect_err("a block must not be read ahead without a permit");
     drop((limited, permits));
 
+    // While the first block waits for its payload, the stream starts the next one.
+    let reader = open(
+        [second_block..end, 0..0],
+        [metadata::HEADER_SIZE..end, 0..0],
+    )
+    .await;
     let mut paused = reader.read(request(&[TSID_COLUMN])).unwrap();
-    assert_eq!(1, paused.try_next().await.unwrap().unwrap().num_rows());
-    tokio::time::timeout(Duration::from_secs(5), waiting.notified())
-        .await
-        .expect("the next block must be read ahead");
+    tokio::select! {
+        biased;
+        _ = paused.try_next() => panic!("the first block is held"),
+        started = tokio::time::timeout(Duration::from_secs(5), waiting.notified()) => {
+            started.expect("the next block must be read ahead");
+        }
+    }
     gate.add_permits(1);
 
     let batches = tokio::time::timeout(
