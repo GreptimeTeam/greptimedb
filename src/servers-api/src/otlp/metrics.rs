@@ -18,7 +18,7 @@ use api::greptime_proto::io::prometheus::write::v2::histogram::{
 };
 use api::greptime_proto::io::prometheus::write::v2::{BucketSpan, Histogram as PromHistogram};
 use api::v1::value::ValueData;
-use api::v1::{ColumnSchema, RowInsertRequests, SemanticType, Value};
+use api::v1::{ColumnDataType, ColumnSchema, RowInsertRequests, SemanticType, Value};
 use common_grpc::precision::Precision;
 use common_query::native_histogram::{
     encode_native_histogram, native_histogram_column_schema, native_histogram_value_type,
@@ -1311,22 +1311,37 @@ fn encode_histogram(
                 by_bucket[bucket].push(exemplar);
             }
         }
+        // Only the upper bound and cumulative count vary across a point's buckets.
+        let mut template = bucket_table.alloc_one_row();
+        write_tags_and_timestamp(
+            bucket_table,
+            &mut template,
+            resource_attrs,
+            scope_attrs,
+            Some(&data_point.attributes),
+            data_point.time_unix_nano as i64,
+            metric_ctx,
+        )?;
+        write_temporality_tag(bucket_table, &mut template, is_delta)?;
+        let le_index = bucket_table.ensure_column_by_name(
+            HISTOGRAM_LE_COLUMN,
+            ColumnDataType::String,
+            SemanticType::Tag,
+        )?;
+        let value_index = bucket_table.ensure_column_by_name(
+            greptime_value(),
+            ColumnDataType::Float64,
+            SemanticType::Field,
+        )?;
+        template.resize(bucket_table.num_columns(), Value::default());
+        // A user-supplied "le" tag is overwritten on every bucket.
+        template[le_index].value_data = None;
+        let bucket_rows = std::iter::repeat_n(template, bucket_values.len());
         let mut by_bucket = by_bucket.into_iter();
-        for (bound, value) in bucket_values {
-            let mut bucket_row = bucket_table.alloc_one_row();
-            write_tags_and_timestamp(
-                bucket_table,
-                &mut bucket_row,
-                resource_attrs,
-                scope_attrs,
-                Some(data_point.attributes.as_ref()),
-                data_point.time_unix_nano as i64,
-                metric_ctx,
-            )?;
-            write_temporality_tag(bucket_table, &mut bucket_row, is_delta)?;
+        for ((bound, value), mut bucket_row) in bucket_values.into_iter().zip(bucket_rows) {
             // Preserve existing OTLP series identities, including the "inf" bucket.
-            row_writer::write_tag(bucket_table, HISTOGRAM_LE_COLUMN, bound, &mut bucket_row)?;
-            row_writer::write_f64(bucket_table, greptime_value(), value, &mut bucket_row)?;
+            bucket_row[le_index].value_data = Some(ValueData::StringValue(bound.to_string()));
+            bucket_row[value_index].value_data = Some(ValueData::F64Value(value));
 
             if let Some(bucket_exemplars) = by_bucket.next() {
                 exemplars::append(
@@ -1561,7 +1576,6 @@ fn encode_summary(
 
 #[cfg(test)]
 mod tests {
-    use api::v1::ColumnDataType;
     use common_query::prelude::set_default_prefix;
     use otel_arrow_rust::proto::opentelemetry::common::v1::any_value::Value as Val;
     use otel_arrow_rust::proto::opentelemetry::common::v1::{
@@ -2610,6 +2624,55 @@ mod tests {
                 OTLP_AGGREGATION_TEMPORALITY_LABEL,
                 greptime_value()
             ]
+        );
+    }
+
+    #[test]
+    fn test_histogram_bucket_labels_are_scoped_to_each_point() {
+        let mut tables = MultiTableData::default();
+        let histogram = Histogram {
+            aggregation_temporality: AggregationTemporality::Cumulative as i32,
+            data_points: vec![
+                HistogramDataPoint {
+                    attributes: vec![keyvalue("le", "first"), keyvalue("host", "a")],
+                    time_unix_nano: 1_000_000,
+                    count: 5,
+                    explicit_bounds: vec![0.5, 2.0],
+                    bucket_counts: vec![1, 2, 2],
+                    ..Default::default()
+                },
+                HistogramDataPoint {
+                    attributes: vec![keyvalue("le", "second"), keyvalue("host", "b")],
+                    time_unix_nano: 2_000_000,
+                    count: 7,
+                    ..Default::default()
+                },
+            ],
+        };
+        encode_histogram(
+            &mut tables,
+            "latency",
+            &histogram,
+            None,
+            None,
+            &OtlpMetricCtx::default(),
+            &mut MetricsIngestOutcome::default(),
+            &mut Vec::new(),
+        )
+        .unwrap();
+
+        let (requests, _) = tables.into_row_insert_requests();
+        assert_eq!(
+            tag_values(&requests, "latency_bucket", "le"),
+            ["0.5", "2", "inf", "inf"]
+        );
+        assert_eq!(
+            tag_values(&requests, "latency_bucket", "host"),
+            ["a", "a", "a", "b"]
+        );
+        assert_eq!(
+            tag_values(&requests, "latency_count", "le"),
+            ["first", "second"]
         );
     }
 
