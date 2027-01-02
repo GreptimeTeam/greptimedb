@@ -35,7 +35,7 @@ use crate::extension_plan::FusedSeriesExec;
 use crate::grid_series::{METADATA_LABELS, series_bytes};
 use crate::map::drop_metric_name;
 use crate::native::label_demand::{
-    LabelDemand, SERIES_ID_LABEL, result_series_source, source_label_demands,
+    LabelDemand, ResultSeries, SERIES_ID_LABEL, result_series_source, source_label_demands,
 };
 use crate::native::plan::NativeTree;
 
@@ -53,7 +53,11 @@ pub(super) fn late_label_source(
     metric: Option<&Arc<str>>,
     sources: usize,
 ) -> Option<(usize, Vec<String>)> {
-    let (source, drops_series) = result_series_source(tree)?;
+    let ResultSeries {
+        source,
+        drops_series,
+        ..
+    } = result_series_source(tree)?;
     // An operator that drops the metric name drops the metadata labels too, which would come back.
     let metadata = tags
         .iter()
@@ -94,10 +98,12 @@ pub(super) fn late_label_scan(input: &Arc<dyn ExecutionPlan>) -> Option<&SeriesS
 
 /// Replaces the labels of evaluated `chunks` with those that `reader` has for their series.
 ///
-/// A series without a sample needs no labels, so its chunks are dropped.
+/// A series without a sample needs no labels, so its chunks are dropped. `drops_empty_labels` is
+/// that of the tree that evaluated the chunks.
 pub(super) fn with_late_labels(
     chunks: impl Stream<Item = DataFusionResult<EvaluatedChunk>> + Send + 'static,
     reader: Arc<dyn SeriesLabelReader>,
+    drops_empty_labels: bool,
 ) -> BoxStream<'static, DataFusionResult<EvaluatedChunk>> {
     let batches = futures::stream::try_unfold(
         (chunks.boxed(), HashSet::new()),
@@ -143,12 +149,13 @@ pub(super) fn with_late_labels(
                 }
                 let labels: HashMap<u64, SeriesLabels> = ids.into_iter().zip(labels).collect();
                 for (id, chunk) in &mut batch {
-                    let labels = &labels[id];
-                    chunk.series.metric = match chunk.series.metric.name() {
-                        Some(_) => labels.clone(),
-                        // An operator dropped the name, and the empty labels with it.
-                        None => drop_metric_name(labels)?,
-                    };
+                    let mut metric = labels[id].clone();
+                    if drops_empty_labels {
+                        metric = drop_metric_name(&metric)?;
+                    } else if chunk.series.metric.name().is_none() {
+                        metric.remove_all(&METADATA_LABELS);
+                    }
+                    chunk.series.metric = metric;
                 }
                 let chunks = batch.into_iter().map(|(_, chunk)| Ok(chunk));
                 Ok(futures::stream::iter(chunks))

@@ -2482,7 +2482,7 @@ struct QueuedStateChunk {
 }
 
 /// Orders a series by its labels, without a copy of them.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct ExactIdentity(SeriesLabels);
 
 impl Ord for ExactIdentity {
@@ -2496,12 +2496,6 @@ impl PartialOrd for ExactIdentity {
         Some(self.cmp(other))
     }
 }
-impl PartialEq for ExactIdentity {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other).is_eq()
-    }
-}
-impl Eq for ExactIdentity {}
 
 fn exact_identity(series: &Series) -> ExactIdentity {
     ExactIdentity(series.metric.clone())

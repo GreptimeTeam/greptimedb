@@ -37,7 +37,7 @@ use store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME;
 use crate::grid_series::METADATA_LABELS;
 use crate::histogram_eval::BUCKET_LABEL;
 use crate::native::plan::{
-    BoundVectorOp, Grouping, MapOp, NativeExpr, NativeNode, NativeTree,
+    BoundVectorOp, Grouping, InstantValue, MapOp, NativeExpr, NativeNode, NativeTree,
     unifies_its_own_contributions,
 };
 use crate::vector_match::{BinaryMatching, Cardinality, FillValues, MatchingLabels, SetOp};
@@ -193,22 +193,46 @@ pub fn source_label_demands(
     }
 }
 
-/// The source whose series `tree` answers with, labels unchanged except for the metric name, and
-/// whether the tree can drop some of them. `None` when a result can have other labels.
-pub fn result_series_source(tree: &NativeTree) -> Option<(usize, bool)> {
+/// The source whose series a tree answers with.
+pub struct ResultSeries {
+    pub source: usize,
+    /// Whether the tree can drop some of the series.
+    pub drops_series: bool,
+    /// Whether an operator drops the empty labels of the series with their metric name. A window
+    /// drops the name and keeps the empty labels.
+    pub drops_empty_labels: bool,
+}
+
+/// The source whose series `tree` answers with, labels unchanged except for the metric name and
+/// empty labels. `None` when a result can have other labels.
+pub fn result_series_source(tree: &NativeTree) -> Option<ResultSeries> {
     let mut node = tree.root();
     let mut drops_series = false;
+    let mut drops_empty_labels = false;
     loop {
         node = match &node.expr {
-            NativeExpr::Input(input) => return Some((input.source_index, drops_series)),
-            NativeExpr::Instant { input, .. }
-            | NativeExpr::Timestamp { input }
-            | NativeExpr::ParameterizedMap { input, .. }
-            | NativeExpr::Window { input, .. }
-            | NativeExpr::ParameterizedWindow { input, .. } => input,
+            NativeExpr::Input(input) => {
+                return Some(ResultSeries {
+                    source: input.source_index,
+                    drops_series,
+                    drops_empty_labels,
+                });
+            }
+            NativeExpr::Instant { input, op } => {
+                drops_empty_labels |= op.value == InstantValue::Timestamp;
+                input
+            }
+            NativeExpr::Timestamp { input } | NativeExpr::ParameterizedMap { input, .. } => {
+                drops_empty_labels = true;
+                input
+            }
+            NativeExpr::Window { input, .. } | NativeExpr::ParameterizedWindow { input, .. } => {
+                input
+            }
             NativeExpr::Map { input, op }
                 if !op.ops.iter().any(|op| matches!(op, MapOp::Label(_))) =>
             {
+                drops_empty_labels |= !op.ops.is_empty();
                 input
             }
             NativeExpr::Binary {
@@ -221,6 +245,7 @@ pub fn result_series_source(tree: &NativeTree) -> Option<(usize, bool)> {
                     right.output.samples().is_none(),
                 );
                 drops_series |= !matching.drops_metric_name();
+                drops_empty_labels |= matching.drops_metric_name();
                 match scalars {
                     (true, false) => right,
                     (false, true) => left,

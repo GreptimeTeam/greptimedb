@@ -7030,8 +7030,10 @@ async fn native_partial_projection_keeps_dependencies_and_drops_unrelated_tags()
         // `without` needs every label it does not name, so its binding stays complete and only the
         // scan narrows.
         let mut bound = partial.binding().tags.clone();
-        bound.retain(|tag| !query.contains("without") || kept.contains(tag));
         bound.sort();
+        if query.contains("without") {
+            expected = ["tag_0", "tag_1", "tag_2"].map(String::from).to_vec();
+        }
         assert_eq!(
             expected, bound,
             "`{query}` binds the tags it reads: {display}"

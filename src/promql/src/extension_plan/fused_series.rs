@@ -114,6 +114,7 @@ use crate::extension_plan::{RawSeriesSourceExec, SeriesRouting};
 use crate::grid_series::METADATA_LABELS;
 use crate::histogram_eval::HISTOGRAM_ROUTING_EXCLUDED_LABELS;
 use crate::native::execute::{InputId, NativeExecutionState, NativeExecutor, SourceFacts};
+use crate::native::label_demand::result_series_source;
 use crate::native::metrics::NodeMetricsSnapshot;
 use crate::native::plan::{
     AggregateStage, AggregateStateSchema, BoundInput, BoundMap, Grouping, InstantValue, MapOp,
@@ -2978,7 +2979,11 @@ impl FusedSeriesExec {
             .iter()
             .find_map(|(input, _, _)| late_label_scan(input));
         Ok(match scan {
-            Some(scan) => with_late_labels(chunks, scan.series_label_reader(partition, &context)?),
+            Some(scan) => with_late_labels(
+                chunks,
+                scan.series_label_reader(partition, &context)?,
+                result_series_source(&self.tree).is_some_and(|result| result.drops_empty_labels),
+            ),
             None => chunks.boxed(),
         })
     }

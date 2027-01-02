@@ -23851,18 +23851,6 @@ async fn setup_wide_label_database(instance: &Arc<Instance>, db: &str, narthex: 
         )
         .await;
     }
-    // Prometheus sees one label set in these two series, but the storage keeps them apart.
-    for (columns, values) in [("pod", "'p0'"), ("pod, label_00", "'p0', ''")] {
-        execute_all(
-            instance,
-            &format!(
-                "INSERT INTO wide_empty ({columns}, ts, val) VALUES ({values}, 60000, 1), \
-                 ({values}, 120000, 1)"
-            ),
-            ctx.clone(),
-        )
-        .await;
-    }
     // `wide_a` has two series per pod that differ in one wide label only. `wide_info` has one
     // series per pod, except for two on `p7`, which make a match on `pod` ambiguous.
     for (times, flush) in [(0u32..=300, true), (330..=600, false)] {
@@ -23901,10 +23889,88 @@ async fn setup_wide_label_database(instance: &Arc<Instance>, db: &str, narthex: 
                 }
             }
         }
+        // Prometheus sees one label set in these two series, but the storage keeps them apart.
+        let times = if flush { [60, 120] } else { [540, 600] };
+        for (columns, values) in [("pod", "'p0'"), ("pod, label_00", "'p0', ''")] {
+            execute_all(
+                instance,
+                &format!(
+                    "INSERT INTO wide_empty ({columns}, ts, val) VALUES ({values}, {}000, 1), \
+                     ({values}, {}000, 1)",
+                    times[0], times[1]
+                ),
+                ctx.clone(),
+            )
+            .await;
+        }
         if flush {
             execute_all(instance, "ADMIN FLUSH_TABLE('phy')", ctx.clone()).await;
         }
     }
+}
+
+/// Queries over the two series of `wide_empty`, and whether their results keep its empty label.
+/// A window drops only the metric name, while a function on a vector drops empty labels too.
+const EMPTY_LABEL_QUERIES: [(&str, bool); 15] = [
+    ("wide_empty", true),
+    ("last_over_time(wide_empty[2m])", true),
+    ("sum_over_time(wide_empty[2m])", true),
+    ("rate(wide_empty[2m])", true),
+    (
+        "quantile_over_time(scalar(wide_info{pod=\"p0\"}), wide_empty[2m])",
+        true,
+    ),
+    ("abs(wide_empty)", false),
+    ("timestamp(wide_empty)", false),
+    ("wide_empty * 2", false),
+    ("wide_empty * scalar(wide_info{pod=\"p0\"})", false),
+    ("wide_empty > bool 0", false),
+    (
+        "clamp_min(wide_empty, scalar(wide_info{pod=\"p0\"}))",
+        false,
+    ),
+    ("abs(sum_over_time(wide_empty[2m]))", false),
+    ("rate(wide_empty[2m]) * 2", false),
+    ("timestamp(sum_over_time(wide_empty[2m]))", false),
+    ("sum_over_time(abs(wide_empty)[2m:1m])", false),
+];
+
+/// The rows of a native `TQL EVAL`, sorted, with an empty label distinct from a missing one.
+async fn native_rows_with_empty_labels(
+    instance: &Arc<Instance>,
+    range: &str,
+    query: &str,
+) -> Vec<Vec<Option<String>>> {
+    let mut ctx = QueryContext::with_db_name(Some("wide_narthex"));
+    ctx.set_extension(NATIVE_PROMQL_EXTENSION_KEY, "true".to_string());
+    let output = instance
+        .do_query(&format!("TQL EVAL ({range}) {query}"), Arc::new(ctx))
+        .await
+        .remove(0)
+        .unwrap();
+    let OutputData::Stream(stream) = output.data else {
+        panic!("{query}: expected a stream")
+    };
+    let mut rows = Vec::new();
+    for batch in collect_batches(stream).await.unwrap().iter() {
+        let batch = batch.df_record_batch();
+        let columns = batch
+            .columns()
+            .iter()
+            .map(|column| cast(column.as_ref(), &DataType::Utf8).unwrap())
+            .collect::<Vec<_>>();
+        rows.extend((0..batch.num_rows()).map(|row| {
+            columns
+                .iter()
+                .map(|column| {
+                    let column = column.as_any().downcast_ref::<StringArray>().unwrap();
+                    column.is_valid(row).then(|| column.value(row).to_string())
+                })
+                .collect::<Vec<_>>()
+        }));
+    }
+    rows.sort();
+    rows
 }
 
 /// Queries whose scans drop labels answer like the same rows in the default storage format, and
@@ -23986,34 +24052,21 @@ async fn assert_wide_label_queries_match_reference(instance: &Arc<Instance>) {
             assert_eq!(actual, name, "{query}: {labels:?}");
         }
     }
-    // `abs` drops empty labels with the metric name, also when labels are read after evaluation.
-    for (query, keeps_empty) in [
-        ("wide_empty", true),
-        ("wide_empty > 0", true),
-        ("abs(wide_empty)", false),
-        ("abs(wide_empty) > 0", false),
-    ] {
-        let mut ctx = QueryContext::with_db_name(Some("wide_narthex"));
-        ctx.set_extension(NATIVE_PROMQL_EXTENSION_KEY, "true".to_string());
-        let output = instance
-            .do_query(&format!("TQL EVAL (60, 60, '60s') {query}"), Arc::new(ctx))
-            .await
-            .remove(0)
-            .unwrap();
-        let OutputData::Stream(stream) = output.data else {
-            panic!("{query}: expected a stream")
-        };
-        let batches = collect_batches(stream).await.unwrap();
-        let labels = batches
-            .iter()
-            .filter_map(|batch| batch.df_record_batch().column_by_name("label_00"))
-            .map(|column| cast(column.as_ref(), &DataType::Utf8).unwrap())
-            .collect::<Vec<_>>();
-        let empty = labels
-            .iter()
-            .flat_map(|column| column.as_any().downcast_ref::<StringArray>().unwrap())
-            .any(|value| value == Some(""));
-        assert_eq!(empty, keeps_empty, "{query}: {labels:?}");
+    // A comparison that keeps every sample reads the labels after evaluation and changes nothing.
+    // The ranges evaluate flushed rows, memtable rows, and both.
+    for (query, keeps_empty) in EMPTY_LABEL_QUERIES {
+        for range in ["120, 120, '60s'", "600, 600, '60s'", "60, 600, '60s'"] {
+            let rows = native_rows_with_empty_labels(instance, range, query).await;
+            let has_empty = rows
+                .iter()
+                .flatten()
+                .any(|cell| cell.as_deref() == Some(""));
+            assert!(!rows.is_empty(), "{query} over {range}");
+            assert_eq!(has_empty, keeps_empty, "{query} over {range}: {rows:?}");
+            let filtered = format!("{query} >= 0");
+            let late = native_rows_with_empty_labels(instance, range, &filtered).await;
+            assert_eq!(late, rows, "{filtered} over {range}");
+        }
     }
     // Both series of one label set count, on whichever side of a region boundary.
     for (query, expected) in [
@@ -24097,14 +24150,18 @@ async fn native_promql_over_wide_labels_matches_reference() {
         .await;
     assert_wide_label_queries_match_reference(standalone.fe_instance()).await;
     // The region reads the labels after evaluation when it can drop series itself.
+    let late_queries = EMPTY_LABEL_QUERIES.map(|(query, _)| (format!("{query} >= 0"), true));
     for (query, late) in [
         ("wide_a > 20", true),
-        ("abs(wide_empty) > 0", true),
         ("wide_a unless on(pod) wide_info", false),
         ("wide_a", false),
         ("wide_a and wide_b", false),
         ("topk(3, wide_a)", false),
-    ] {
+    ]
+    .map(|(query, late)| (query.to_string(), late))
+    .into_iter()
+    .chain(late_queries)
+    {
         let mut ctx = QueryContext::with_db_name(Some("wide_narthex"));
         ctx.set_extension(NATIVE_PROMQL_EXTENSION_KEY, "true".to_string());
         let output = standalone
