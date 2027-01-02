@@ -228,14 +228,6 @@ impl fmt::Display for LabelRewriteError {
     }
 }
 
-impl std::error::Error for LabelRewriteError {}
-
-impl From<LabelRewriteError> for DataFusionError {
-    fn from(error: LabelRewriteError) -> Self {
-        DataFusionError::Plan(error.to_string())
-    }
-}
-
 impl LabelRewrite {
     /// The labels whose values this rewrite reads from the input series.
     pub(crate) fn source_labels(&self) -> impl Iterator<Item = &str> + '_ {

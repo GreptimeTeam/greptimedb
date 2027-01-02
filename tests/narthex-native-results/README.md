@@ -50,8 +50,11 @@ any answer is read.
   The refused shapes and their reasons are listed in #10772; the goldens record the decline.
 - An input error reaches the client with a different status and wording than the mainline planner
   (`end < start` becomes `statement_grid_unavailable`; a zero subquery step becomes `Internal error
-  during building DataFusion plan`). An empty `label_join` source label and an invalid
-  `label_replace` regex answer `InvalidArguments`, as the mainline planner does. Tracked in #10772.
+  during building DataFusion plan`). An invalid `label_replace` regex, an empty `label_join` source
+  label and an empty destination label answer `InvalidArguments`; the mainline planner answers the
+  same except for an empty `label_join` destination, which it accepts. A string literal at the
+  expression root answers `InvalidArguments` with Prometheus's range-query wording, while the
+  mainline planner evaluates it as a string. Tracked in #10772.
 - The `scalar` golden drops `cpu2` at `00:03:20` in `count(...) by (cpu)`: on this route an all-NULL
   row removes the group, while the mainline keeps it as a zero-valued row. Recorded as it is;
   tracked in #10772.

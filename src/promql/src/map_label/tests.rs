@@ -15,7 +15,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use datafusion::error::Result;
+use datafusion::error::{DataFusionError, Result};
 use datatypes::series::samples::{Series, SeriesSchema};
 use datatypes::series::time::{EvalGrid, GridSpec};
 
@@ -31,7 +31,7 @@ fn rewrite(
     mut series: Vec<Series>,
     rewrite: std::result::Result<LabelRewrite, LabelRewriteError>,
 ) -> Result<Vec<Series>> {
-    let rewrite = rewrite?;
+    let rewrite = rewrite.map_err(|error| DataFusionError::Plan(error.to_string()))?;
     for series in &mut series {
         rewrite.apply(&mut series.metric)?;
     }

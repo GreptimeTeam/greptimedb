@@ -311,9 +311,10 @@ fn take_native_decline() -> Option<&'static str> {
 
 /// The planner's error for a failure of the native compiler.
 ///
-/// A statement's own arguments - an invalid `label_replace` expression, an empty `label_join`
-/// source - are its error rather than a planning failure, so the compiler carries them as
-/// [`Error`] and they are reported unchanged.
+/// A statement's own arguments - an invalid `label_replace` expression, an empty destination
+/// label, an empty `label_join` source, or a string literal at the expression root - are its
+/// error rather than a planning failure, so the compiler carries them as [`Error`] and they are
+/// reported unchanged.
 fn native_compile_failure(error: DataFusionError) -> Error {
     use snafu::IntoError;
 

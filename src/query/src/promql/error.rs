@@ -236,16 +236,18 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Invalid destination label name in label_replace(): {}", label_name))]
+    #[snafu(display("Invalid destination label name in {function}(): {label_name}"))]
     InvalidDestinationLabelName {
+        function: &'static str,
         label_name: String,
         #[snafu(implicit)]
         location: Location,
     },
 
-    #[snafu(display("a string literal is not a PromQL expression: {:?}", literal))]
+    #[snafu(display(
+        "invalid expression type \"string\" for range query, must be Scalar or instant Vector"
+    ))]
     StringLiteralExpression {
-        literal: String,
         #[snafu(implicit)]
         location: Location,
     },

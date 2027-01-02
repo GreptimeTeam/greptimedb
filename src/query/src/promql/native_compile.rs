@@ -61,7 +61,10 @@ use promql_parser::parser::{
     VectorMatchCardinality, VectorMatchFillValues, VectorSelector, token,
 };
 
-use crate::promql::error::{FunctionInvalidArgumentSnafu, InvalidRegularExpressionSnafu};
+use crate::promql::error::{
+    FunctionInvalidArgumentSnafu, InvalidDestinationLabelNameSnafu, InvalidRegularExpressionSnafu,
+    StringLiteralExpressionSnafu,
+};
 use crate::promql::label_values::signed_millis_since_epoch;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -358,14 +361,12 @@ fn compile_selectors_with_grid_and_value_field(
              series may not interleave",
         ));
     }
-    // A string is legal only as a function argument; as the expression it is a parse error in
-    // Prometheus, so it is the statement's own argument and not a shape this compiler lacks.
-    if let PromExpr::StringLiteral(literal) = unparen(&stmt.expr) {
+    // Prometheus returns a string literal at the expression root as a `String` for an instant
+    // query and refuses it in a range query. A native tree publishes samples or a scalar, so this
+    // route reports that refusal as the statement's own argument error.
+    if let PromExpr::StringLiteral(_) = unparen(&stmt.expr) {
         return Err(DataFusionError::External(Box::new(
-            crate::promql::error::StringLiteralExpressionSnafu {
-                literal: literal.val.clone(),
-            }
-            .build(),
+            StringLiteralExpressionSnafu.build(),
         )));
     }
     if !matches!(
@@ -2510,32 +2511,28 @@ fn label_rewrite<'a>(
         .collect::<Result<Vec<_>>>()?;
     let rewrite = match (name, strings.as_slice()) {
         ("label_replace", [dst, replacement, src, regex]) => {
-            LabelRewrite::replace(dst, replacement, src, regex).map_err(|error| match error {
-                // The expression is the statement's own argument, so it is reported as the
-                // existing planner reports it and not as a planning failure.
-                LabelRewriteError::Expression { regex } => {
-                    DataFusionError::from(InvalidRegularExpressionSnafu { regex }.build())
-                }
-                other => other.into(),
-            })?
+            LabelRewrite::replace(dst, replacement, src, regex)
         }
-        ("label_join", [dst, separator, src @ ..]) => LabelRewrite::join(dst, separator, src)
-            .map_err(|error| match error {
-                LabelRewriteError::Source { .. } => DataFusionError::from(
-                    FunctionInvalidArgumentSnafu {
-                        fn_name: name.to_string(),
-                    }
-                    .build(),
-                ),
-                other => other.into(),
-            })?,
+        ("label_join", [dst, separator, src @ ..]) => LabelRewrite::join(dst, separator, src),
         _ => {
             return Err(not_implemented(&format!(
                 "a call to `{name}` with {} argument(s)",
                 arguments.len()
             )));
         }
-    };
+    }
+    .map_err(|error| match error {
+        LabelRewriteError::Expression { regex } => InvalidRegularExpressionSnafu { regex }.build(),
+        LabelRewriteError::Source { .. } => FunctionInvalidArgumentSnafu {
+            fn_name: name.to_string(),
+        }
+        .build(),
+        LabelRewriteError::Destination { function } => InvalidDestinationLabelNameSnafu {
+            function,
+            label_name: String::new(),
+        }
+        .build(),
+    })?;
     Ok(Some((rewrite, vector)))
 }
 
