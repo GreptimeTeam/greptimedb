@@ -708,6 +708,44 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_phrase_requests_differ_by_tokenizer() {
+        use common_base::tokenizer::register_tokenizer;
+        use common_base::tokenizer::testing::LowercaseAlnum;
+        use common_function::function_registry::FUNCTION_REGISTRY;
+        use common_function::scalars::token_phrase::register_phrase_function;
+
+        // Names of equal length, so the memory estimate in the result cache key
+        // cannot tell the requests apart.
+        let requests = ["builder_tk_a", "builder_tk_b"].map(|tokenizer| {
+            assert!(register_tokenizer(tokenizer, Arc::new(LowercaseAlnum)));
+            let function = format!("{tokenizer}_phrase");
+            assert!(register_phrase_function(&function, tokenizer));
+            let mut metadata = mock_metadata_without_fulltext();
+            metadata.column_metadatas[0]
+                .column_schema
+                .set_fulltext_options(&FulltextOptions {
+                    enable: true,
+                    backend: FulltextBackend::Tantivy,
+                    tokenizer: Some(tokenizer.to_string()),
+                    ..Default::default()
+                })
+                .unwrap();
+            let metadata = RegionMetadataBuilder::from_existing(metadata)
+                .build()
+                .unwrap();
+            let udf = FUNCTION_REGISTRY
+                .get_function(&function)
+                .unwrap()
+                .provide(Default::default());
+            let expr = Arc::new(udf).call(vec![datafusion_expr::col("text"), "conn".lit()]);
+            let mut requests = BTreeMap::new();
+            FulltextIndexApplierBuilder::extract_requests(&expr, &metadata, &mut requests);
+            requests.remove(&IndexTarget::ColumnId(1)).unwrap()
+        });
+        assert_ne!(requests[0], requests[1]);
+    }
+
     fn json_expr(path: &str, ty: Option<ScalarValue>) -> Expr {
         let mut args = vec![datafusion_expr::col("attrs"), datafusion_expr::lit(path)];
         if let Some(ty) = ty {
