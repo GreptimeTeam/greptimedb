@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use common_telemetry::{error, info, warn};
 use partition::expr::PartitionExpr;
 use snafu::{OptionExt, ensure};
-use store_api::region_engine::RegionRole;
+use store_api::region_engine::{RegionRole, SplitPhase};
 use store_api::region_request::StagingPartitionDirective;
 use store_api::storage::RegionId;
 
@@ -33,12 +33,12 @@ use crate::error::{
 };
 use crate::lease::{Deadline, NodeLease, lease_nanos};
 use crate::manifest::action::RegionManifest;
-use crate::manifest::manager::RegionManifestManager;
 use crate::region::state::{self, AtomicRegionState, RoleTransition};
 use crate::region::{
     Admission, LeaderState, RegionAction, RegionState, SplitBase, SplitExport,
     StagingPartitionInfo, StagingReentry,
 };
+use crate::remap_manifest::split_manifest_prefix;
 
 /// Owns the state and promotion fence of one open region. Callers perform
 /// manifest I/O outside the fence and report its result to this instance.
@@ -114,6 +114,7 @@ impl RegionStateControl {
                 staging_started_at: Instant::now(),
                 staging_session_id: 0,
                 split_export: None,
+                private_split: None,
                 reload_pending: false,
                 catching_up: false,
                 stopped: false,
@@ -303,20 +304,24 @@ impl RegionStateControl {
     /// 3. [RegionState::Follower] if the leader lease has expired.
     /// 4. [LeaderState::NORMAL] (writable) if the commit succeeded.
     /// 5. [LeaderState::STAGING] otherwise. Only this case retains the partition info for a retry.
-    pub(crate) fn finish_staging_commit(&self, outcome: StagingCommitOutcome) -> RegionState {
+    pub(crate) fn finish_staging_commit(
+        &self,
+        outcome: StagingCommitOutcome,
+    ) -> StagingCommitDecision {
         let fence = self.promotion_fence.lock().unwrap();
         let lease_expired = self.node_lease.is_enabled() && self.is_leader_lease_expired();
-        let next_state = outcome.next_state(fence.downgrade_during_commit, lease_expired);
+        let decision = outcome.resolve(fence.downgrade_during_commit, lease_expired);
+        let next_state = decision.next_state();
         // Role changes leave a region that is ending staging alone.
         self.state.store(next_state);
-        if next_state != RegionState::Leader(LeaderState::STAGING) {
+        if let StagingCommitDecision::Finish(_) = decision {
             self.clear_staging_partition_info();
         }
         info!(
             "Region {} finished staging commit with {:?}, next state: {:?}",
             self.region_id, outcome, next_state
         );
-        next_state
+        decision
     }
 
     /// Returns the partition information for the current staging session.
@@ -355,6 +360,81 @@ impl RegionStateControl {
             Admission::Proceed
         ) && !fence.stopped)
             .then_some(fence.staging_session_id)
+    }
+
+    /// Makes a region that was just created reject writes until a private split publishes it. It
+    /// accepts split manifests only in this staging session: a region that is opened again does not
+    /// know what it imported.
+    pub(crate) fn begin_private_split(&self) -> Result<()> {
+        self.begin_staging_entry()?;
+        self.finish_staging_entry(StagingPartitionInfo::from_partition_directive(
+            StagingPartitionDirective::RejectAllWrites,
+        ))?;
+        let mut fence = self.promotion_fence.lock().unwrap();
+        fence.private_split = Some(PrivateSplit {
+            staging_session_id: fence.staging_session_id,
+            last_import: None,
+        });
+        Ok(())
+    }
+
+    /// Returns whether the region is a private split target that can import manifests.
+    pub(crate) fn is_private_split(&self) -> bool {
+        let fence = self.promotion_fence.lock().unwrap();
+        self.private_split(&fence).is_some()
+    }
+
+    /// Returns whether a private split target still has to import the manifest at `path`, which
+    /// `source` exported. Fails unless `path` is the next manifest to import, or the last one that
+    /// it imported.
+    pub(crate) fn check_split_import(
+        &self,
+        phase: SplitPhase,
+        source: RegionId,
+        path: &str,
+    ) -> Result<bool> {
+        let region_id = self.region_id;
+        let fence = self.promotion_fence.lock().unwrap();
+        let split = self.private_split(&fence).context(InvalidRequestSnafu {
+            region_id,
+            reason: "Region is not the target of a private split",
+        })?;
+        match (&split.last_import, phase) {
+            (Some(last), _) if last.phase == phase && last.path == path => Ok(false),
+            (None, SplitPhase::Base) => Ok(true),
+            (Some(last), SplitPhase::Delta)
+                if last.phase == SplitPhase::Base
+                    && last
+                        .path
+                        .starts_with(&split_manifest_prefix(SplitPhase::Base, source)) =>
+            {
+                Ok(true)
+            }
+            (last, _) => {
+                let last = last.as_ref().map_or("nothing", |last| last.path.as_str());
+                InvalidRequestSnafu {
+                    region_id,
+                    reason: format!("Cannot import {path}, the last import is {last}"),
+                }
+                .fail()
+            }
+        }
+    }
+
+    /// Records an import that [Self::check_split_import] asked for, under the same manifest lock.
+    pub(crate) fn record_split_import(&self, phase: SplitPhase, path: String) {
+        let mut fence = self.promotion_fence.lock().unwrap();
+        if let Some(split) = &mut fence.private_split {
+            split.last_import = Some(SplitImport { phase, path });
+        }
+    }
+
+    /// Ends a private split whose target became an ordinary leader. Returns whether there was one.
+    pub(crate) fn finish_private_split(&self) -> bool {
+        let mut fence = self.promotion_fence.lock().unwrap();
+        // A target whose lease ran out is a follower, which a later lease can still promote.
+        self.current_state().reported_role() == RegionRole::Leader
+            && fence.private_split.take().is_some()
     }
 
     /// Applies a direct role change without checking the reload or catchup fence.
@@ -455,6 +535,21 @@ impl RegionStateControl {
         }
     }
 
+    /// Blocks lease and catchup promotions before the region cancels its tasks.
+    pub(crate) fn mark_stopped(&self) {
+        self.promotion_fence.lock().unwrap().stopped = true;
+    }
+
+    /// Prevents a lease from ending the split while the caller prepares its checkpoint wait.
+    pub(crate) fn with_current_split_base<T>(
+        &self,
+        export: &Arc<SplitExport>,
+        prepare: impl FnOnce() -> T,
+    ) -> Result<T> {
+        let _fence = self.lock_for_split_base(export)?;
+        Ok(prepare())
+    }
+
     /// Records the start of a downgrade and requests the Downgrading role.
     pub(crate) fn begin_downgrade(&self) {
         let mut fence = self.promotion_fence.lock().unwrap();
@@ -488,11 +583,6 @@ impl RegionStateControl {
     /// Returns whether the region is waiting for a reload after [Self::fence_for_reload].
     pub(crate) fn is_reload_pending(&self) -> bool {
         self.promotion_fence.lock().unwrap().reload_pending
-    }
-
-    /// Blocks lease and catchup promotions before replay cancellation.
-    pub(crate) fn mark_stopped(&self) {
-        self.promotion_fence.lock().unwrap().stopped = true;
     }
 
     /// Returns whether the region was stopped, so no catchup promotes it.
@@ -655,6 +745,17 @@ impl RegionStateControl {
         Ok(())
     }
 
+    /// Scheduling maintenance never has the downgrade exception of a final flush.
+    pub(crate) fn ensure_leader_lease(&self) -> Result<()> {
+        ensure!(
+            !self.awaits_leader_lease(),
+            RegionLeaseNotReceivedSnafu {
+                region_id: self.region_id
+            }
+        );
+        Ok(())
+    }
+
     /// Returns whether [Self::ensure_leader_lease_or_downgrading] fails.
     pub(crate) fn is_commit_blocked_by_lease_wait(&self) -> bool {
         self.awaits_leader_lease()
@@ -695,18 +796,6 @@ impl RegionStateControl {
         drop(fence);
         drop(replaced);
         Ok(SplitBase::Started(export))
-    }
-
-    /// Returns the checkpoint barrier of `manager` for the base of `export`. Fails if that base can
-    /// no longer complete, because checkpoints may then run again and must not be cancelled.
-    pub(crate) fn split_checkpoint_barrier(
-        &self,
-        export: &Arc<SplitExport>,
-        manager: &RegionManifestManager,
-    ) -> Result<impl Future<Output = ()> + Send + use<>> {
-        // Held until the barrier exists, so that no lease ends the export in between.
-        let _fence = self.lock_for_split_base(export)?;
-        Ok(manager.checkpoint_barrier())
     }
 
     /// Fails if the base of `export` can no longer complete.
@@ -804,6 +893,15 @@ impl RegionStateControl {
     #[cfg(test)]
     pub(crate) fn end_leader_lease_wait_for_test(&self) -> Option<Duration> {
         self.record_leader_lease(Instant::now())
+    }
+
+    /// Returns the private split of the current staging session.
+    fn private_split<'a>(&self, fence: &'a PromotionFence) -> Option<&'a PrivateSplit> {
+        fence.private_split.as_ref().filter(|split| {
+            self.current_state() == RegionState::Leader(LeaderState::STAGING)
+                && !fence.stopped
+                && split.staging_session_id == fence.staging_session_id
+        })
     }
 
     /// Changes the state only if the region still has the expected leader state.
@@ -999,13 +1097,35 @@ impl StagingCommitOutcome {
         }
     }
 
-    fn next_state(self, downgrade_started: bool, lease_expired: bool) -> RegionState {
+    fn resolve(self, downgrade_started: bool, lease_expired: bool) -> StagingCommitDecision {
         match self {
-            Self::MustBecomeFollower => RegionState::Follower,
-            _ if downgrade_started => RegionState::Leader(LeaderState::DOWNGRADING),
-            _ if lease_expired => RegionState::Follower,
-            Self::Committed => RegionState::Leader(LeaderState::NORMAL),
-            Self::MayResumeStaging => RegionState::Leader(LeaderState::STAGING),
+            Self::MustBecomeFollower => StagingCommitDecision::Finish(RegionState::Follower),
+            _ if downgrade_started => {
+                StagingCommitDecision::Finish(RegionState::Leader(LeaderState::DOWNGRADING))
+            }
+            _ if lease_expired => StagingCommitDecision::Finish(RegionState::Follower),
+            Self::Committed => {
+                StagingCommitDecision::Finish(RegionState::Leader(LeaderState::NORMAL))
+            }
+            Self::MayResumeStaging => StagingCommitDecision::Retry,
+        }
+    }
+}
+
+/// Only a retry retains both the partition information and the staged manifest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StagingCommitDecision {
+    /// Keeps the staging session intact for another commit attempt.
+    Retry,
+    /// Ends the session and transitions to the supplied state.
+    Finish(RegionState),
+}
+
+impl StagingCommitDecision {
+    fn next_state(self) -> RegionState {
+        match self {
+            Self::Retry => RegionState::Leader(LeaderState::STAGING),
+            Self::Finish(state) => state,
         }
     }
 }
@@ -1016,6 +1136,19 @@ struct PromotionOutcome {
     applied: bool,
     /// The state the promotion replaced, as [RegionStateControl::set_role] returns it.
     replaced_state: Option<RegionState>,
+}
+
+/// State of a region that a private split created and has not published yet.
+#[derive(Debug)]
+struct PrivateSplit {
+    staging_session_id: u64,
+    last_import: Option<SplitImport>,
+}
+
+#[derive(Debug)]
+struct SplitImport {
+    phase: SplitPhase,
+    path: String,
 }
 
 /// Per-instance checks for Leader leases and catchup promotions.
@@ -1039,6 +1172,8 @@ struct PromotionFence {
     staging_session_id: u64,
     /// The split export in progress, with the guard that pauses compaction for it.
     split_export: Option<(Arc<SplitExport>, CompactionGuard)>,
+    /// Set while the region is an unpublished target of a private split.
+    private_split: Option<PrivateSplit>,
     /// Whether a reload must replace this instance.
     reload_pending: bool,
     /// Whether a catchup runs on this instance. Until it ends, a Leader lease does not promote
@@ -1081,7 +1216,7 @@ mod tests {
             let source = RegionState::Leader(idle);
             state_control.store_state_for_test(source);
             let active = begin(&state_control).unwrap();
-            assert_eq!(idle.mode(), active.mode());
+            assert_eq!(Some(idle), active.resume());
             assert_eq!(Some(operation), active.operation());
             assert_eq!(RegionState::Leader(active), state_control.current_state());
 
@@ -1194,7 +1329,7 @@ mod tests {
             (StagingCommitOutcome::MustBecomeFollower, [follower; 4]),
         ] {
             let actual = [(false, false), (false, true), (true, false), (true, true)]
-                .map(|(downgrade, expired)| outcome.next_state(downgrade, expired));
+                .map(|(downgrade, expired)| outcome.resolve(downgrade, expired).next_state());
             assert_eq!(actual, expected, "{outcome:?}");
         }
     }
@@ -1262,8 +1397,10 @@ mod tests {
                 state_control.current_state(),
                 RegionState::Leader(LeaderState::ENDING_STAGING)
             );
-            let state =
+            let decision =
                 state_control.finish_staging_commit(StagingCommitOutcome::from_result(result));
+            let state = state_control.current_state();
+            assert_eq!(decision == StagingCommitDecision::Retry, state == staging);
             // Only a return to staging keeps the partition info for the retry.
             assert_eq!(
                 state_control.staging_partition_info().is_some(),

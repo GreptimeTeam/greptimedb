@@ -35,10 +35,10 @@ use datafusion_execution::memory_pool::MemoryPool;
 use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion_physical_plan::{DisplayAs, DisplayFormatType, PhysicalExpr};
 use datatypes::schema::SchemaRef;
-use datatypes::series::SeriesOrdering;
 use datatypes::series::frame::LabelDecodeSpec;
 use datatypes::series::raw::RawSeriesChunk;
 use datatypes::series::samples::SeriesSchema;
+use datatypes::series::{SeriesLabels, SeriesOrdering};
 use futures::FutureExt;
 use futures::Stream;
 use futures::future::{BoxFuture, join_all};
@@ -868,6 +868,13 @@ pub trait PreparedSeriesSource: Send + Sync {
     ) -> Result<SendableRawSeriesStream, BoxedError>;
 }
 
+/// Reads the labels of series that a scan has returned without them.
+#[async_trait]
+pub trait SeriesLabelReader: Send + Sync {
+    /// Returns the labels of the series with these sorted, unique TSIDs, in their order.
+    async fn read_labels(&self, tsids: &[u64]) -> Result<Vec<SeriesLabels>, BoxedError>;
+}
+
 /// Opaque identity of the rows a scan reads in a time range. See
 /// [RegionScanner::time_range_fingerprints].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -1110,6 +1117,18 @@ pub trait RegionScanner: Debug + DisplayAs + Send + Sync {
         Result<Option<Arc<dyn PreparedSeriesSource>>, BoxedError>,
     > {
         Box::pin(async { Ok(None) })
+    }
+
+    /// Returns a reader of the labels that `label_source` binds, for series that a raw scan of this
+    /// scanner returns under another binding. `None` means unsupported, which does not change
+    /// between planning and execution.
+    fn series_label_reader(
+        &self,
+        _ctx: &QueryScanContext,
+        _partition: usize,
+        _label_source: &RawLabelSource,
+    ) -> Result<Option<Arc<dyn SeriesLabelReader>>, BoxedError> {
+        Ok(None)
     }
 
     /// Check if there is any predicate exclude region partition exprs that may be executed in this scanner.
@@ -1946,9 +1965,8 @@ pub struct RemapManifestsResponse {
     /// central region's staging blob storage, and should be passed to
     /// [`ApplyStagingManifestRequest`](RegionRequest::ApplyStagingManifest) to finalize the repartition.
     ///
-    /// With a split phase, each path is relative to the staging blob storage of its new region. Do
-    /// not import these manifests with `ApplyStagingManifestRequest`: it would end the staging of
-    /// the new region and drop the committed sequence.
+    /// With a split phase, each path is relative to the staging blob storage of its new region, which
+    /// has to be the target of a private split to import it.
     pub manifest_paths: HashMap<RegionId, String>,
 }
 

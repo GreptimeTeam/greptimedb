@@ -990,7 +990,7 @@ async fn test_metadata_aggr_falls_back_after_legacy_checkpoint_rewrite() {
 
     let (version, mut file) = {
         let region = engine.get_region(region_id).unwrap();
-        let manager = region.region_ctx.manifest_manager.read().await;
+        let manager = region.region_ctx.manifest_lock_for_test().read().await;
         let manifest = manager.manifest();
         let version = manifest.manifest_version;
         assert_eq!(manifest.files.len(), 1);
@@ -1394,7 +1394,7 @@ async fn test_metadata_aggr_cold_residual_footer_falls_back_without_reads() {
     let engine = env
         .create_engine(MitoConfig {
             experimental_metadata_aggr: true,
-            enable_write_cache: false,
+            enable_write_cache: Some(false),
             ..Default::default()
         })
         .await;
@@ -1623,7 +1623,7 @@ async fn test_metadata_aggr_time_pruning_skips_cold_footers() {
     let mut env = TestEnv::new().await.with_mock_layer(layer);
     let config = MitoConfig {
         experimental_metadata_aggr: true,
-        enable_write_cache: false,
+        enable_write_cache: Some(false),
         preload_index_cache: false,
         schedule_compaction_after_edit: false,
         ..Default::default()

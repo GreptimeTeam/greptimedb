@@ -503,6 +503,58 @@ impl Equivalent<Vec<(String, String)>> for SeriesKeyLookup<'_> {
     }
 }
 
+/// The positions of the non-null tags of each row, in column order.
+///
+/// A physical table can have thousands of tags while a series has a few dozen, so looking for the
+/// labels of each row in every column costs far more than the labels themselves.
+struct SparseTags {
+    /// The tags of row `i` are `tags[ends[i - 1]..ends[i]]`.
+    ends: Vec<usize>,
+    tags: Vec<u32>,
+}
+
+impl SparseTags {
+    /// Returns `None` if most of the cells have a value, as looking at all of them is cheaper then.
+    fn try_new(columns: &[&ArrayRef], rows: usize) -> Option<Self> {
+        let values = columns
+            .iter()
+            .map(|column| rows - column.null_count())
+            .sum::<usize>();
+        if values.saturating_mul(2) >= columns.len().saturating_mul(rows) {
+            return None;
+        }
+        let cells = || {
+            columns.iter().enumerate().flat_map(|(tag, column)| {
+                let rows = match column.nulls() {
+                    Some(nulls) => Either::Left(nulls.valid_indices()),
+                    None => Either::Right(0..rows),
+                };
+                rows.map(move |row| (tag as u32, row))
+            })
+        };
+        let mut ends = vec![0; rows];
+        cells().for_each(|(_, row)| ends[row] += 1);
+        // Turn the counts into the start of each row. Filling the row moves it to the end.
+        let mut start = 0;
+        for end in &mut ends {
+            start += std::mem::replace(end, start);
+        }
+        let mut tags = vec![0; values];
+        for (tag, row) in cells() {
+            tags[ends[row]] = tag;
+            ends[row] += 1;
+        }
+        Some(Self { ends, tags })
+    }
+
+    fn row(&self, row: usize) -> impl Iterator<Item = usize> + '_ {
+        let start = row.checked_sub(1).map_or(0, |previous| self.ends[previous]);
+        self.tags[start..self.ends[row]]
+            .iter()
+            .map(|tag| *tag as usize)
+    }
+}
+
 /// Merge the rows of one batch into the per-series sample buffer.
 fn merge_batch(
     buffer: &mut IndexMap<Vec<(String, String)>, PromSeriesSamples>,
@@ -517,11 +569,14 @@ fn merge_batch(
     let mut tags: Vec<(&str, &str)> = Vec::with_capacity(layout.tag_column_indices.len() + 1);
 
     // prepare things...
-    let tag_columns = layout
+    // A tag that no row of the batch has is neither a label nor a boundary between runs.
+    let (tag_columns, tag_names): (Vec<_>, Vec<_>) = layout
         .tag_column_indices
         .iter()
-        .map(|i| batch.column(*i))
-        .collect::<Vec<_>>();
+        .zip(&layout.tag_names)
+        .map(|(i, name)| (batch.column(*i), name.as_str()))
+        .filter(|(column, _)| column.null_count() < batch.num_rows())
+        .unzip();
     // The plan's own name column replaces the one name derived from the statement, because the rows
     // of one result may carry different names. It is a label of the series it names, so the runs of
     // rows sharing their labels break where it changes.
@@ -567,6 +622,11 @@ fn merge_batch(
         Either::Left(label_runs(&run_columns, batch.num_rows())?.into_iter())
     } else {
         Either::Right((0..batch.num_rows()).map(|row| row..row + 1))
+    };
+
+    let sparse_tags = match &label_runs {
+        Either::Left(_) => None,
+        Either::Right(_) => SparseTags::try_new(&tag_columns, batch.num_rows()),
     };
 
     // assemble rows
@@ -617,12 +677,14 @@ fn merge_batch(
                     } else if let Some(metric_name) = metric_name {
                         tags.push((METRIC_NAME, metric_name));
                     }
-                    for (tag_column, tag_name) in tag_columns.iter().zip(layout.tag_names.iter()) {
-                        if let Some(tag_value) = string_array_value_at_index(tag_column, row_index)
-                        {
-                            tags.push((tag_name.as_str(), tag_value));
-                        }
-                    }
+                    let row_tags = match &sparse_tags {
+                        Some(sparse) => Either::Left(sparse.row(row_index)),
+                        None => Either::Right(0..tag_columns.len()),
+                    };
+                    tags.extend(row_tags.filter_map(|tag| {
+                        string_array_value_at_index(tag_columns[tag], row_index)
+                            .map(|value| (tag_names[tag], value))
+                    }));
 
                     // Borrowed and owned labels hash the same: both
                     // hash their `str` contents, so this hash serves the
@@ -1547,25 +1609,16 @@ mod tests {
         };
 
         assert_eq!(series.len(), 1);
-        let input_values = [0.0, -0.0, 1.25, 1e30, 1e-7, f64::MAX];
-        // Keep this expected-value generation independent from the production
-        // formatter while still asserting the Arrow/batch-to-Prometheus path.
-        let expected = input_values
-            .into_iter()
-            .enumerate()
-            .map(|(index, value)| {
-                let expected_value = if value.is_finite() {
-                    let mut buffer = Buffer::new();
-                    buffer.format_finite(value).to_string()
-                } else {
-                    value.to_string()
-                };
-                ((index + 1) as f64, expected_value)
-            })
-            .collect::<Vec<_>>();
         assert_eq!(
             serde_json::to_value(&series[0].values).unwrap(),
-            serde_json::to_value(expected).unwrap()
+            serde_json::json!([
+                [1.0, "0.0"],
+                [2.0, "-0.0"],
+                [3.0, "1.25"],
+                [4.0, "1e30"],
+                [5.0, "1e-7"],
+                [6.0, "1.7976931348623157e308"]
+            ])
         );
     }
 
@@ -1766,6 +1819,69 @@ mod tests {
             );
         }
         assert!(expected.is_empty());
+    }
+
+    #[test]
+    fn sparse_tags_report_the_labels_of_each_row() {
+        const TAGS: usize = 40;
+        // Row `i` has tag `i`, every row has tag 39, row 2 has an empty tag and row 3 only tag 39.
+        let value = |tag: usize, row: usize| match (tag, row) {
+            (39, _) => Some("all"),
+            (7, 2) => Some(""),
+            (_, 3) => None,
+            _ => (tag == row).then_some("own"),
+        };
+        let mut columns = vec![
+            ColumnSchema::new(
+                "timestamp",
+                ConcreteDataType::timestamp_millisecond_datatype(),
+                false,
+            ),
+            ColumnSchema::new("value", ConcreteDataType::float64_datatype(), false),
+        ];
+        let mut vectors: Vec<VectorRef> = vec![
+            Arc::new(TimestampMillisecondVector::from_values([0; 4])),
+            Arc::new(Float64Vector::from_values([0.0, 1.0, 2.0, 3.0])),
+        ];
+        for tag in 0..TAGS {
+            columns.push(ColumnSchema::new(
+                format!("t{tag:02}"),
+                ConcreteDataType::string_datatype(),
+                true,
+            ));
+            let values = (0..4).map(|row| value(tag, row)).collect::<Vec<_>>();
+            vectors.push(Arc::new(StringVector::from(values)));
+        }
+        let schema = Arc::new(Schema::new(columns));
+        let batch = RecordBatch::new(schema.clone(), vectors).unwrap();
+        let tags = (2..TAGS + 2).map(|i| batch.column(i)).collect::<Vec<_>>();
+        assert!(SparseTags::try_new(&tags, 4).is_some());
+        assert!(SparseTags::try_new(&tags[39..], 4).is_none());
+
+        let response = PrometheusJsonResponse::record_batches_to_data(
+            RecordBatches::try_new(schema, vec![batch]).unwrap(),
+            None,
+            ValueType::Vector,
+        )
+        .unwrap();
+        let PrometheusResponse::PromData(PromData {
+            result: PromQueryResult::Vector(series),
+            ..
+        }) = response
+        else {
+            panic!("expected vector response");
+        };
+        let labels = series.into_iter().map(|s| s.metric).collect::<Vec<_>>();
+        let label = |name: &str, value: &str| (name.to_string(), value.to_string());
+        assert_eq!(
+            vec![
+                BTreeMap::from([label("t00", "own"), label("t39", "all")]),
+                BTreeMap::from([label("t01", "own"), label("t39", "all")]),
+                BTreeMap::from([label("t02", "own"), label("t07", ""), label("t39", "all")]),
+                BTreeMap::from([label("t39", "all")]),
+            ],
+            labels
+        );
     }
 
     #[test]

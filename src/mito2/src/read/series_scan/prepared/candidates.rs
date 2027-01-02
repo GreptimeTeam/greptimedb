@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use std::cmp::Ordering;
-use std::sync::Arc;
 
 use datafusion::execution::memory_pool::MemoryReservation;
 use snafu::ResultExt;
@@ -143,23 +142,9 @@ impl CandidateRuns {
         self.run.len() + self.stack.iter().map(|(run, _)| run.len()).sum::<usize>()
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
     /// Readers whose keys went backwards at least once.
     pub(crate) fn unsorted_runs(&self) -> u64 {
         self.unsorted_runs
-    }
-
-    /// Snapshots the keys selected so far in key order. The current run must be finished
-    /// and the stack collapsed.
-    pub(crate) fn keys(&self) -> Arc<[MetricSeriesId]> {
-        debug_assert!(self.run.is_empty() && self.stack.len() <= 1);
-        self.stack
-            .first()
-            .map(|(run, _)| run.iter().map(|c| c.key).collect())
-            .unwrap_or_else(|| Arc::from([]))
     }
 
     /// Returns one candidate per ID in strictly increasing order, including in append mode. Their charge stays in `reservation`.
@@ -173,7 +158,7 @@ impl CandidateRuns {
         Ok(self.stack.pop().map(|(run, _)| run).unwrap_or_default())
     }
 
-    pub(crate) fn collapse(&mut self, reservation: &MemoryReservation) -> Result<()> {
+    fn collapse(&mut self, reservation: &MemoryReservation) -> Result<()> {
         while self.stack.len() > 1 {
             self.merge_top(reservation)?;
         }

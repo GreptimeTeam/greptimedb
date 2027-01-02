@@ -45,6 +45,12 @@ pub(crate) const PAGE_LIMIT: usize = 8 * 1024 * 1024;
 pub(crate) const PAGE_STORED_LIMIT: usize = PAGE_LIMIT + PAGE_TARGET;
 pub(crate) const ROOT_CAPACITY: usize = (PAGE_TARGET - 12) / PAGE_REFERENCE_BYTES;
 
+/// Encoded bytes of one optional `(min, max)` string pair, whose two `u64`
+/// byte-length prefixes precede the values.
+pub(crate) fn bounds_bytes(min: &str, max: &str) -> usize {
+    2 * std::mem::size_of::<u64>() + min.len() + max.len()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct PayloadReference {
     pub(crate) offset: u64,
@@ -223,20 +229,21 @@ pub(crate) struct Block {
     pub(crate) columns: Vec<Column>,
 }
 impl Block {
-    pub(crate) fn column(&self, name: &str) -> Option<&Column> {
+    /// Index of the column `name` among the block's columns.
+    pub(crate) fn column_index(&self, name: &str) -> Option<usize> {
         self.columns
             .iter()
-            .find(|column| column.name.as_ref() == name)
+            .position(|column| column.name.as_ref() == name)
     }
 
-    pub(crate) fn tag_column(&self, ordinal: usize) -> Option<&Column> {
+    /// Index of the tag column with `ordinal`, located in one search even when the catalog
+    /// ordinals are sparse.
+    pub(crate) fn tag_column_index(&self, ordinal: usize) -> Option<usize> {
         // Fixed columns have no ordinal; tag ordinals are validated as strictly increasing.
         let ordinal = u32::try_from(ordinal).ok()?;
-        let index = self
-            .columns
+        self.columns
             .binary_search_by_key(&Some(ordinal), |column| column.ordinal)
-            .ok()?;
-        self.columns.get(index)
+            .ok()
     }
 
     pub(crate) fn first_id(&self) -> MetricSeriesId {
@@ -254,6 +261,18 @@ impl Block {
     /// Fixed bytes in a block descriptor, excluding the optional string pairs.
     pub(crate) fn encoded_size_without_bounds(&self) -> usize {
         block_min_bytes(4) + (self.columns.len() - 4) * (COLUMN_MIN_BYTES + 5)
+    }
+
+    /// Exact descriptor bytes [`Block::encode`] writes for a V2 (time-bounded)
+    /// block, adding each column's optional string bounds to the fixed size.
+    pub(crate) fn encoded_len(&self) -> usize {
+        let mut bytes = self.encoded_size_without_bounds();
+        for column in self.columns.iter().skip(4) {
+            if let Some((min, max)) = &column.bounds {
+                bytes += bounds_bytes(min, max);
+            }
+        }
+        bytes
     }
 
     pub(crate) fn encode(&self, out: &mut Vec<u8>) {

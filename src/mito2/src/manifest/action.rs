@@ -288,6 +288,33 @@ impl RegionManifest {
         self.files.values().chain(self.series_indexes.values())
     }
 
+    /// Returns the indexes touched by a partial truncate that no surviving sample overlaps.
+    pub(crate) fn series_indexes_to_retire(
+        &self,
+        files_to_remove: &[FileMeta],
+        ranges: &[file::FileTimeRange],
+    ) -> Vec<file::RegionFileId> {
+        let removed: HashSet<_> = files_to_remove.iter().map(|file| file.file_id).collect();
+        let surviving_ranges: Vec<_> = self
+            .files
+            .values()
+            .filter(|sample| !removed.contains(&sample.file_id))
+            .map(|sample| sample.time_range)
+            .collect();
+        self.series_indexes
+            .values()
+            .filter(|index| {
+                ranges
+                    .iter()
+                    .any(|range| file::overlaps(&index.time_range, range))
+                    && !surviving_ranges
+                        .iter()
+                        .any(|range| file::overlaps(&index.time_range, range))
+            })
+            .map(|index| index.file_id())
+            .collect()
+    }
+
     /// Returns the entry id after which node `node_id` replays its WAL when it opens
     /// the region. Entries up to it are flushed, discarded, left to the pending tails,
     /// or below the handoff floor of the node.

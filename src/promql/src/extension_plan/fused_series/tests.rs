@@ -103,7 +103,7 @@ mod frame_output;
 
 use super::{
     FieldKind, FusedOutputFormat, FusedSeries, FusedSeriesBinding, FusedSeriesExec, OutputColumn,
-    POLL_BUDGET, canonical_histogram, series_to_record_batch,
+    POLL_BUDGET, canonical_histogram, row_batches, series_to_record_batch,
 };
 use crate::evaluated::EvaluatedChunk;
 use crate::extension_plan::raw_series_source::tests::{per_series_scan, raw_source};
@@ -1406,7 +1406,7 @@ fn matching_name_partition(name: &str, partition_count: usize) -> usize {
     use twox_hash::XxHash64;
 
     let mut hasher = XxHash64::with_seed(0x517c_c1b7_2722_0a95);
-    crate::vector_match::group_key(
+    crate::vector_match::match_key(
         &metric(&[], Some(name)),
         &MatchingLabels::On(vec![Arc::from("__name__")]),
     )
@@ -2715,7 +2715,7 @@ fn renamed_reordered_value_columns_keep_field_identity_after_decode() {
         true,
     )
     .unwrap();
-    let batch = series_to_record_batch(&classification, &tags, &schema, &chunk).unwrap();
+    let batch = series_to_record_batch(&classification, &tags, &schema, &[chunk]).unwrap();
     for (name, expected) in [(OTHER, 20.0), (VALUE, 10.0)] {
         let values = batch
             .column_by_name(&format!("{PROMQL}.{name}"))
@@ -5995,6 +5995,142 @@ async fn a_ready_batch_is_returned_before_later_input_is_read() {
     assert!(total > 1, "the fixture has to outlast the first answer");
 }
 
+#[test]
+fn absent_tags_share_a_null_array_but_empty_strings_are_present() {
+    let chunk = EvaluatedChunk::try_new(
+        Series {
+            metric: metric(&[(ZONE, "")], None),
+            time: TimeAxis::from_grid_spans(grid(), vec![GridSpan::new(0, 2)]).unwrap(),
+            fields: SeriesFields::one(Samples::from_float(Float64Array::from(vec![1.0, 2.0]))),
+        },
+        true,
+    )
+    .unwrap();
+    let tags = [HOST.to_string(), ZONE.to_string(), NAME.to_string()];
+    let schema = Arc::new(Schema::new(
+        tags.iter()
+            .map(|t| Field::new(t, DataType::Utf8, true))
+            .collect::<Vec<_>>(),
+    ));
+    let batch = series_to_record_batch(
+        &[
+            OutputColumn::Tag(0),
+            OutputColumn::Tag(1),
+            OutputColumn::Tag(2),
+        ],
+        &tags,
+        &schema,
+        &[chunk],
+    )
+    .unwrap();
+    assert!(Arc::ptr_eq(batch.column(0), batch.column(2)));
+    assert_eq!(batch.column(0).null_count(), 2);
+    let zone = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    assert_eq!(zone.null_count(), 0);
+    assert_eq!(zone.value(0), "");
+}
+
+/// Long labels end a batch before its rows do, and the series that did not fit starts the next one.
+#[tokio::test]
+async fn a_batch_holds_a_bounded_size_of_labels() {
+    let (long, other) = ("x".repeat(20 << 20), "x".repeat(17 << 20));
+    let chunks = ["a", long.as_str(), other.as_str(), "b"].map(|host| {
+        EvaluatedChunk::try_new(
+            Series {
+                metric: metric(&[(HOST, host)], None),
+                time: TimeAxis::from_grid_spans(grid(), vec![GridSpan::new(0, 1)]).unwrap(),
+                fields: SeriesFields::one(Samples::from_float(Float64Array::from(vec![1.0]))),
+            },
+            true,
+        )
+    });
+    let schema = Arc::new(Schema::new(vec![Field::new(HOST, DataType::Utf8, true)]));
+    let batches: Vec<_> = row_batches(
+        futures::stream::iter(chunks).boxed(),
+        Arc::from([OutputColumn::Tag(0)]),
+        Arc::from([HOST.to_string()]),
+        schema,
+    )
+    .try_collect()
+    .await
+    .unwrap();
+    let lengths = batches.iter().map(|batch| {
+        let hosts = batch.column(0).as_any().downcast_ref::<StringArray>();
+        let hosts = hosts.unwrap().iter().flatten();
+        hosts.map(str::len).collect::<Vec<_>>()
+    });
+    assert_eq!(
+        vec![vec![1], vec![20 << 20], vec![17 << 20, 1]],
+        lengths.collect::<Vec<_>>()
+    );
+}
+
+/// Series of one batch keep their own labels and rows, and a tag that only some have is null for the
+/// others.
+#[test]
+fn a_batch_of_several_series_keeps_each_row_with_its_labels() {
+    let chunk = |tags: &[(&str, &str)], spans: &[(usize, usize)], values: Vec<f64>| {
+        let spans = spans.iter().map(|(start, len)| GridSpan::new(*start, *len));
+        EvaluatedChunk::try_new(
+            Series {
+                metric: metric(tags, Some(METRIC)),
+                time: TimeAxis::from_grid_spans(grid(), spans.collect()).unwrap(),
+                fields: SeriesFields::one(Samples::from_float(Float64Array::from(values))),
+            },
+            true,
+        )
+        .unwrap()
+    };
+    let batch = series_to_record_batch(
+        &[
+            OutputColumn::Field {
+                index: 0,
+                kind: FieldKind::Float,
+            },
+            OutputColumn::Tag(0),
+            OutputColumn::Tag(1),
+            OutputColumn::Time,
+        ],
+        &[HOST.to_string(), ZONE.to_string()],
+        &Arc::new(Schema::new(vec![
+            Field::new(VALUE, DataType::Float64, true),
+            Field::new(HOST, DataType::Utf8, true),
+            Field::new(ZONE, DataType::Utf8, true),
+            Field::new(TIME, DataType::Timestamp(TimeUnit::Millisecond, None), true),
+        ])),
+        &[
+            chunk(&[(HOST, "a")], &[(1, 1)], vec![1.0]),
+            chunk(&[(ZONE, "z"), ("other", "x")], &[(0, 2)], vec![2.0, 3.0]),
+            chunk(
+                &[(HOST, "b"), (ZONE, "")],
+                &[(0, 1), (3, 1)],
+                vec![4.0, 5.0],
+            ),
+        ],
+    )
+    .unwrap();
+    let grid = grid();
+    let times = grid.timestamps().unwrap();
+    let strings = |index: usize| {
+        let column = batch.column(index).as_any().downcast_ref::<StringArray>();
+        column.unwrap().iter().collect::<Vec<_>>()
+    };
+    assert_eq!(strings(1), [Some("a"), None, None, Some("b"), Some("b")]);
+    assert_eq!(strings(2), [None, Some("z"), Some("z"), Some(""), Some("")]);
+    assert_eq!(
+        batch.column(0).as_ref(),
+        &Float64Array::from(vec![1.0, 2.0, 3.0, 4.0, 5.0])
+    );
+    assert_eq!(
+        batch.column(3).as_ref(),
+        &TimestampMillisecondArray::from(vec![times[1], times[0], times[1], times[0], times[3]])
+    );
+}
+
 /// A chunk whose rows form several runs is converted row by row from the rows it carries.
 ///
 /// A sparse result is one chunk holding two runs with a hole between them
@@ -6039,7 +6175,7 @@ fn a_chunk_of_several_runs_converts_its_own_rows_only() {
         ],
         &[HOST.to_string(), NAME.to_string()],
         &output_schema(),
-        &chunk,
+        &[chunk],
     )
     .expect("the chunk converts");
 
@@ -10871,9 +11007,10 @@ async fn a_handed_state_chunk_holds_its_charge_until_it_is_dropped() {
         SeriesRepartitionExec::try_new(state_producer(), 2)
             .expect("the producer declares aggregate-state frames"),
     );
+    // The only group of the export hashes to this owner.
     let mut chunks = series_execution_plan(plan.as_ref())
         .expect("the router hands its rows over")
-        .execute_series(0, Arc::clone(&context))
+        .execute_series(1, Arc::clone(&context))
         .expect("the output is claimed once");
 
     let first = futures::future::poll_fn(|cx| chunks.as_mut().poll_next(cx))

@@ -235,7 +235,7 @@ async fn test_metadata_count_logical_metric_skips_other_table_footers() {
         .with_mito_config(MitoConfig {
             experimental_metadata_aggr: true,
             sst_meta_cache_size: ReadableSize::mb(64),
-            enable_write_cache: false,
+            enable_write_cache: Some(false),
             preload_index_cache: false,
             schedule_compaction_after_edit: false,
             ..Default::default()

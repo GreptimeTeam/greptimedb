@@ -20,7 +20,7 @@ use api::v1::{BulkWalEntry, Mutation, OpType, Rows, WalEntry, WriteHint};
 use common_telemetry::error;
 use common_time::Timestamp;
 use futures::stream::{FuturesUnordered, StreamExt};
-use itertools::Itertools;
+use itertools::{Either, Itertools};
 use prost::Message;
 use smallvec::{SmallVec, smallvec};
 use snafu::ResultExt;
@@ -162,6 +162,8 @@ pub(crate) struct RegionWriteCtx {
     /// The region and its Leader deadline when the write was prepared, if the write needs a
     /// lease.
     pub(crate) lease: Option<(MitoRegionRef, u64)>,
+    /// The fewest conversion tasks of [Self::write_mutations], if there are as many mutations.
+    min_tasks: usize,
 }
 
 impl RegionWriteCtx {
@@ -202,6 +204,7 @@ impl RegionWriteCtx {
             bulk_parts: vec![],
             written_bytes,
             lease: None,
+            min_tasks: MIN_TASKS,
         }
     }
 
@@ -246,6 +249,14 @@ impl RegionWriteCtx {
             Ok(OpType::Put) => self.put_num += num_rows,
             Err(_) => (),
         }
+    }
+
+    /// Skips the sequences of a replayed write that fails its checks and is not applied. They are
+    /// still published with the entry, like those of a write that the memtable refuses.
+    pub(crate) fn skip_rejected(&mut self, sequence: SequenceNumber, num_rows: usize) {
+        debug_assert_eq!(self.source, WriteSource::WalReplay);
+        self.next_sequence = sequence;
+        self.advance_sequence(num_rows);
     }
 
     /// Encode and add WAL entry to the writer.
@@ -358,6 +369,13 @@ impl RegionWriteCtx {
             self.next_entry_id = current.last_entry_id + 1;
         }
         self.version = current.version;
+    }
+
+    /// Gives the region its share of [MIN_TASKS]: of the `engine_bytes` of writes in flight in the
+    /// engine, `region_bytes` are for this region. Without this call it gets all of them.
+    pub(crate) fn set_load(&mut self, region_bytes: usize, engine_bytes: usize) {
+        let min_tasks = (MIN_TASKS * region_bytes).div_ceil(engine_bytes.max(1));
+        self.min_tasks = min_tasks.clamp(1, MIN_TASKS);
     }
 
     pub(crate) fn version(&self) -> &VersionRef {
@@ -530,19 +548,8 @@ impl RegionWriteCtx {
             for group in group_writes(writes, mutable.partitions(), MAX_SHARED_BYTES) {
                 match group {
                     Group::Mutations(group, _) => {
-                        if group.len() > 1
-                            && let Some(result) = mutable.partitions().write_shared(&group)
-                        {
-                            // Don't write the mutations again after an error. The memtable may
-                            // already have the part, so its rows would be there twice.
-                            let result = result.map(|_| 0).map_err(Arc::new);
-                            results.extend(iter::repeat_n(result, group.len()));
-                        } else {
-                            // If the mutations can't be converted together, nothing is written
-                            // yet. Alone, each of them gets its own result.
-                            let write_one = |kvs| mutable.write(&kvs).map(|_| 0).map_err(Arc::new);
-                            results.extend(group.into_iter().map(write_one));
-                        }
+                        let written = write_group(mutable.partitions(), group);
+                        results.extend(written.map(|result| result.map(|_| 0)));
                     }
                     Group::Bulk(part) => {
                         let num_rows = part.num_rows();
@@ -581,7 +588,8 @@ impl RegionWriteCtx {
         }
     }
 
-    /// Consumes mutations and writes them into mutable memtables.
+    /// Consumes mutations and writes them into mutable memtables. The tasks of [split_mutations] run
+    /// in parallel, and the mutations of a task can share a part.
     async fn write_mutations(&mut self) {
         debug_assert_eq!(self.wal_notifiers.len(), self.wal_entry.mutations.len());
 
@@ -591,31 +599,38 @@ impl RegionWriteCtx {
 
         let mutable_memtable = self.version.memtables.mutable.clone();
 
-        let mut mutations = take_mutations(
+        let (mut notifiers, mutations): (Vec<_>, Vec<_>) = take_mutations(
             &self.version.metadata,
             &mut self.wal_entry.mutations,
             &mut self.wal_notifiers,
             &mut self.memtable_mutations,
         )
-        .collect::<Vec<_>>();
+        .unzip();
 
         if mutations.len() == 1 {
-            if let Err(err) = mutable_memtable.write(&mutations[0].1) {
-                mutations[0].0.err = Some(Arc::new(err));
+            if let Err(err) = mutable_memtable.write(&mutations[0]) {
+                notifiers[0].err = Some(Arc::new(err));
             }
         } else {
+            let mut notifiers = &mut notifiers[..];
             let mut tasks = FuturesUnordered::new();
-            for (notify, kvs) in mutations {
+            let partitions = mutable_memtable.partitions();
+            for mutations in split_mutations(mutations, partitions, self.min_tasks) {
+                let (task_notifiers, rest) = notifiers.split_at_mut(mutations.len());
+                notifiers = rest;
                 let mutable = mutable_memtable.clone();
                 // use tokio runtime to schedule tasks.
-                let task = common_runtime::spawn_blocking_global(move || mutable.write(&kvs));
-                tasks.push(async move { (notify, task.await) });
+                let task = common_runtime::spawn_blocking_global(move || {
+                    write_groups(mutable.partitions(), mutations)
+                });
+                tasks.push(async move { (task_notifiers, task.await) });
             }
 
-            while let Some((notify, result)) = tasks.next().await {
-                // First unwrap the result from `spawn` above.
-                if let Err(err) = result.unwrap() {
-                    notify.err = Some(Arc::new(err));
+            while let Some((notifiers, results)) = tasks.next().await {
+                for (notify, result) in notifiers.iter_mut().zip(results.unwrap()) {
+                    if let Err(err) = result {
+                        notify.err = Some(err);
+                    }
                 }
             }
         }
@@ -747,6 +762,42 @@ fn take_mutations<'a>(
         .filter_map(|(mutation, notify)| Some((notify, KeyValues::new(metadata, mutation)?)))
 }
 
+/// Writes adjacent mutations, which can share parts, see [group_writes]. Returns the result of each.
+fn write_groups(
+    partitions: &TimePartitions,
+    mutations: SmallVec<[KeyValues; 1]>,
+) -> SmallVec<[Result<(), Arc<Error>>; 1]> {
+    if mutations.len() == 1 {
+        return write_group(partitions, mutations).collect();
+    }
+    let writes = mutations.into_iter().map(Write::Mutation);
+    let groups = group_writes(writes, partitions, MAX_SHARED_BYTES);
+    let write = |group| match group {
+        Group::Mutations(group, _) => write_group(partitions, group),
+        Group::Bulk(_) => unreachable!("bulk writes are not among the mutations"),
+    };
+    groups.flat_map(write).collect()
+}
+
+/// Writes adjacent mutations to one part if they can be converted together. Yields the result of
+/// each.
+fn write_group(
+    partitions: &TimePartitions,
+    group: SmallVec<[KeyValues; 1]>,
+) -> impl Iterator<Item = Result<(), Arc<Error>>> {
+    if group.len() > 1
+        && let Some(result) = partitions.write_shared(&group)
+    {
+        // Don't write the mutations again after an error. The memtable may already have the part,
+        // so its rows would be there twice.
+        return Either::Left(iter::repeat_n(result.map_err(Arc::new), group.len()));
+    }
+    // If the mutations can't be converted together, nothing is written yet. Alone, each of them
+    // gets its own result.
+    let write_one = |kvs| partitions.write(&kvs).map_err(Arc::new);
+    Either::Right(group.into_iter().map(write_one))
+}
+
 enum Write {
     Mutation(KeyValues),
     Bulk(BulkPart),
@@ -770,11 +821,20 @@ struct GroupSize {
 /// at most `i32::MAX` bytes.
 const MAX_SHARED_BYTES: usize = 1 << 30;
 
+/// The most rows of the mutations that share a task in [RegionWriteCtx::write_mutations], so that a
+/// region with more rows still converts them in parallel.
+const MAX_MERGED_ROWS: usize = 256;
+
+/// The target for the conversion tasks of all regions with writes in flight, so that merging the
+/// mutations of a few small requests leaves some to convert in parallel. A region keeps at least its
+/// share of the target, see [RegionWriteCtx::set_load], unless it has fewer mutations.
+const MIN_TASKS: usize = 4;
+
 /// Groups adjacent mutations of one time partition that have fewer than [UNORDERED_PART_THRESHOLD]
 /// rows each, until a group has [UNORDERED_COMPACT_THRESHOLD] rows. These are the default row
 /// counts with which a memtable buffers small parts and merges them.
 fn group_writes(
-    writes: Vec<Write>,
+    writes: impl IntoIterator<Item = Write>,
     partitions: &TimePartitions,
     max_shared_bytes: usize,
 ) -> impl Iterator<Item = Group> {
@@ -809,6 +869,37 @@ fn group_writes(
         }
     };
     writes.into_iter().map(to_group).coalesce(join)
+}
+
+/// Splits mutations among tasks by their rows. A task gets one mutation, or adjacent ones that have
+/// at most [MAX_MERGED_ROWS] rows together. At least `min_tasks` tasks remain if there are as many
+/// mutations. Which mutations of a task share a part is up to [group_writes].
+fn split_mutations(
+    mutations: Vec<KeyValues>,
+    partitions: &TimePartitions,
+    min_tasks: usize,
+) -> impl Iterator<Item = SmallVec<[KeyValues; 1]>> {
+    let can_join = mutations.len() > min_tasks && partitions.can_share_parts();
+    let (mut max_joins, max_rows) = if can_join {
+        let num_rows = mutations.iter().map(|kvs| kvs.num_rows()).sum::<usize>();
+        // Each join leaves one task less.
+        let max_joins = mutations.len() - min_tasks;
+        (max_joins, MAX_MERGED_ROWS.min(num_rows / min_tasks))
+    } else {
+        (0, 0)
+    };
+    let join = move |(rows, mut task): (_, SmallVec<_>), (next_rows, mut next)| {
+        if max_joins > 0 && rows + next_rows <= max_rows {
+            max_joins -= 1;
+            task.append(&mut next);
+            Ok((rows + next_rows, task))
+        } else {
+            Err(((rows, task), (next_rows, next)))
+        }
+    };
+    let to_task = |kvs: KeyValues| (kvs.num_rows(), smallvec![kvs]);
+    let tasks = mutations.into_iter().map(to_task).coalesce(join);
+    tasks.map(|(_, task)| task)
 }
 
 /// Converts mutations to bulk parts in request order. Adjacent ones can share a part, see
@@ -2110,7 +2201,6 @@ mod tests {
         partitions: &TimePartitions,
         max_shared_bytes: usize,
     ) -> Vec<usize> {
-        let writes = writes.into_iter().collect();
         let groups = group_writes(writes, partitions, max_shared_bytes);
         let sizes = groups.map(|group| match group {
             Group::Mutations(group, _) => group.len(),
@@ -2186,8 +2276,14 @@ mod tests {
         let builder = Arc::new(TimeSeriesMemtableBuilder::default());
         let no_bulk_insert = TimePartitions::new(metadata, builder, 0, None);
         for partitions in [json2, no_bulk_insert] {
-            let writes = [0, 1].map(|ts| Write::Mutation(mutation([ts].into_iter())));
+            let mutations = || [0, 1].map(|ts| mutation([ts].into_iter()));
+            let writes = mutations().map(Write::Mutation);
             assert_eq!(vec![1, 1], group_sizes(writes, &partitions, usize::MAX));
+            // They are also written in parallel.
+            assert_eq!(
+                2,
+                split_mutations(mutations().into(), &partitions, 1).count()
+            );
         }
     }
 
@@ -2388,14 +2484,15 @@ mod tests {
     }
 
     /// A write that can't be converted, or whose timestamp no time partition holds, fails alone,
-    /// wherever it is among small writes.
+    /// wherever it is among small writes and whether or not they are converted ahead.
     #[tokio::test]
     async fn test_failed_small_write_leaves_the_others() {
-        for failed in 0..4 {
+        for (failed, is_ahead) in (0..4).cartesian_product([true, false]) {
             for is_broken in [true, false] {
                 let builder = Arc::new(BulkMemtableBuilder::default());
                 let region = new_region_with(builder, MergeMode::LastRow);
                 let mut ctx = new_object_wal_ctx(&region);
+                ctx.set_load(1, MIN_TASKS);
                 let mut waiters = vec![push_value(&mut ctx, Via::Wal, &[0], Some(1.0))];
                 for i in 0..4 {
                     // No time partition can hold the largest timestamp.
@@ -2406,7 +2503,9 @@ mod tests {
                         break_last_mutation(&mut ctx);
                     }
                 }
-                convert_ahead(&mut ctx);
+                if is_ahead {
+                    convert_ahead(&mut ctx);
+                }
                 ctx.write_memtables().await;
                 drop(ctx);
                 assert_eq!(4, region.current().version.memtables.num_rows());
@@ -2416,6 +2515,77 @@ mod tests {
                     assert_eq!(i as i64 != failed + 1, result.is_ok(), "{i}: {result:?}");
                 }
             }
+        }
+    }
+
+    /// Small writes that are not converted ahead also share parts, and are not written again after
+    /// the memtable refused their part.
+    #[tokio::test]
+    async fn test_small_writes_share_parts() {
+        let memtable = Arc::new(EmptyMemtable::new(0).fail_first_bulk_write());
+        let builder = Arc::new(SingleMemtableBuilder(memtable.clone()));
+        let mut ctx = new_write_ctx(&new_region_with(builder, MergeMode::LastRow));
+        let waiters = [0; 8].map(|ts| push_value(&mut ctx, Via::Wal, &[ts], Some(1.0)));
+        ctx.write_memtables().await;
+        drop(ctx);
+        // The parts of two writes enter the memtable in any order, and it refuses the first one.
+        let mut parts = memtable.bulk_writes();
+        let refused = parts[0];
+        parts.sort_unstable();
+        assert_eq!(vec![2, 4, 6, 8], parts);
+        for (i, waiter) in waiters.into_iter().enumerate() {
+            let result = waiter.await.unwrap();
+            if refused.div_ceil(2) == i as u64 / 2 + 1 {
+                let error = format!("{:?}", result.unwrap_err());
+                assert!(error.contains("injected bulk write failure"), "{error}");
+            } else {
+                assert_eq!(1, result.unwrap(), "write {i}");
+            }
+        }
+    }
+
+    /// A region with most of the load converts a few small writes in parallel, and one with little
+    /// of it merges them.
+    #[tokio::test]
+    async fn test_small_writes_share_parts_by_load() {
+        for (region_bytes, engine_bytes, rows, expected) in [
+            (1, 1, &[50; 4][..], 4),
+            (1, 1, &[50; 7], 7),
+            (1, 1, &[50; 8], 4),
+            (1, 1, &[31; 32], 4),
+            // More rows than the fewest tasks can take.
+            (1, 1, &[31; 80], 10),
+            (1, 1, &[250; 32], 32),
+            // One write has most of the rows.
+            (1, 1, &[15, 15, 15, 135], 4),
+            (1, 1, &[15, 15, 15, 15, 180], 4),
+            (1, 1, &[180, 1, 1, 1, 1, 1, 1, 1], 4),
+            // The load is even among 2 or 8 regions.
+            (1, 2, &[50; 4], 2),
+            (1, 8, &[50; 4], 1),
+            (1, 8, &[250; 32], 32),
+            // 128 rows can join 128 others, but not 129.
+            (1, 8, &[128, 128, 129, 128], 3),
+            // The other regions have little load.
+            (90, 97, &[50; 4], 4),
+            (90, 97, &[15, 15, 15, 135], 4),
+            (90, 97, &[15, 15, 15, 15, 180], 4),
+            (1, 97, &[50; 4], 1),
+        ] {
+            let memtable = Arc::new(EmptyMemtable::new(0).fail_first_bulk_write());
+            let builder = Arc::new(SingleMemtableBuilder(memtable.clone()));
+            let mut ctx = new_write_ctx(&new_region_with(builder, MergeMode::LastRow));
+            ctx.set_load(region_bytes, engine_bytes);
+            for num_rows in rows {
+                let timestamps = (0..*num_rows).collect::<Vec<_>>();
+                drop(push_value(&mut ctx, Via::Wal, &timestamps, Some(1.0)));
+            }
+            ctx.write_memtables().await;
+            let num_parts = memtable.bulk_writes().len();
+            assert_eq!(
+                expected, num_parts,
+                "{rows:?}, load {region_bytes}/{engine_bytes}"
+            );
         }
     }
 

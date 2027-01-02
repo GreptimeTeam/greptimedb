@@ -36,6 +36,7 @@ use crate::ddl::utils::{
 };
 use crate::error::{self, Result};
 use crate::key::DroppedTableMetadata;
+use crate::key::datanode_table::RegionInfo;
 use crate::key::table_route::TableRouteValue;
 use crate::lock_key::TableLock;
 use crate::rpc::ddl::PurgeDroppedTableTask;
@@ -170,9 +171,8 @@ impl PurgeDroppedTableProcedure {
                 .on_cleanup_regions_offline(
                     &self.context.node_manager,
                     &self.context.leader_region_registry,
-                    self.data.table_info(),
                     region_routes,
-                    &self.data.region_wal_options,
+                    &self.data.region_info(),
                 )
                 .await?;
             self.context
@@ -343,8 +343,11 @@ impl PurgeDroppedTableData {
         self.table_route_value.as_ref().unwrap()
     }
 
-    fn table_info(&self) -> &TableInfo {
-        self.table_info.as_ref().unwrap()
+    fn region_info(&self) -> RegionInfo {
+        RegionInfo::new(
+            self.table_info.as_ref().unwrap(),
+            self.region_wal_options.clone(),
+        )
     }
 
     fn purge_target_info(&self) -> String {

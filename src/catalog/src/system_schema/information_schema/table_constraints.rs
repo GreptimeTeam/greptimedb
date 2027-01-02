@@ -47,6 +47,7 @@ use crate::system_schema::SystemTable;
 use crate::system_schema::information_schema::{
     InformationSchemaTableScope, InformationTable, TABLE_CONSTRAINTS,
 };
+use crate::system_schema::utils;
 use crate::system_schema::visibility::{MetadataObject, RowVisibility};
 
 /// The `TABLE_CONSTRAINTS` table describes which tables have constraints.
@@ -144,7 +145,7 @@ impl SystemTable for InformationSchemaTableConstraints {
                     .make_table_constraints(Some(request))
                     .await
                     .map(|x| x.into_df_record_batch())
-                    .map_err(Into::into)
+                    .map_err(utils::map_stream_error)
             }),
         ));
         Ok(Box::pin(
@@ -311,7 +312,7 @@ impl DfPartitionStream for InformationSchemaTableConstraints {
                     .make_table_constraints(None)
                     .await
                     .map(|x| x.into_df_record_batch())
-                    .map_err(Into::into)
+                    .map_err(utils::map_stream_error)
             }),
         ))
     }

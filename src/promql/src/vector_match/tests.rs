@@ -27,15 +27,15 @@ use rand::{Rng, SeedableRng};
 
 use super::{
     BinaryMatching, BinaryOp, Budget, Cardinality, FillValues, MatchingLabels, ResultRows, Results,
-    SetOp, binary_vectors, binary_vectors_with_reservation, key_of, merge_fields,
-    merge_multi_field, merge_single_field, set_vectors, set_vectors_with_reservation,
+    SetOp, binary_vectors, binary_vectors_with_reservation, merge_fields, merge_multi_field,
+    merge_single_field, set_vectors, set_vectors_with_reservation,
 };
 use crate::grid_series::reference::{
     Dense, Labels, OwnedHistogram, Points, assert_histogram_close, assert_result_eq,
     canonical_bits, close, field_schema, golden_cases, labels_of, metric_of, mixed_series,
     points_of, random_dense, run_ranges, sparse_series, vector_golden_cases,
 };
-use crate::grid_series::{GridSample, GridSeriesBuilder};
+use crate::grid_series::{GridSample, GridSeriesBuilder, label_set_key};
 use crate::histogram_eval::float_histogram::FloatHistogram;
 
 const OPS: [BinaryOp; 13] = [
@@ -573,6 +573,31 @@ fn rejects_operands_on_other_grids_and_unpaired_or_fields() {
         ),
         Err(DataFusionError::NotImplemented(_))
     ));
+}
+
+#[test]
+fn first_step_duplicate_skips_candidate_pairs() {
+    let schema = field_schema(1, &budget_grid(1));
+    let matching = budget_matching(BinaryOp::Div, MatchingLabels::On(vec![Arc::from("job")]));
+    let side = |prefix: &str| {
+        (0..64)
+            .map(|i| budget_operand(&schema, &format!("{prefix}{i}"), &[0]))
+            .collect::<Vec<_>>()
+    };
+    super::reset_visited_pairs();
+    let (result, _) = budgeted(
+        &matching,
+        &schema,
+        &side("l"),
+        &schema,
+        &side("r"),
+        usize::MAX,
+    );
+    assert_eq!(
+        violation_of(&result.unwrap_err()),
+        Violation::DuplicateOneSide
+    );
+    assert_eq!(super::visited_pairs(), 0);
 }
 
 /// Prometheus fails at the first failing step: a grouping violation at the first point wins
@@ -1113,6 +1138,30 @@ fn a_failed_pair_leaves_its_sample_to_the_fill() {
         result[0].fields.as_slice()[0].sample(0),
         SampleRef::Float(value) if value == 12.0
     ));
+}
+
+/// A group that meets only a fill value has no one-side series to name it in the error.
+#[test]
+fn implicit_many_to_one_names_the_group_without_a_one_side_series() {
+    let schema = field_schema(1, &budget_grid(2));
+    let lhs = [
+        jobbed_operand(&schema, "a", "matched", &[0, 1]),
+        jobbed_operand(&schema, "a", "absent1", &[0, 1]),
+        jobbed_operand(&schema, "a", "absent2", &[0, 1]),
+        jobbed_operand(&schema, "b", "absent2", &[1]),
+    ];
+    let rhs = [jobbed_operand(&schema, "c", "matched", &[0, 1])];
+    let mut matching = budget_matching(BinaryOp::Add, MatchingLabels::On(vec![Arc::from("job")]));
+    matching.fill.rhs = Some(0.0);
+    let error = binary_vectors(&matching, &schema, &lhs, &schema, &rhs)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(
+            r#"multiple matches for labels {job="absent2"} at 1 ms: many-to-one matching must be explicit"#
+        ),
+        "{error}"
+    );
 }
 
 /// A pair a fill value made is a pair the operation is run on, so an unsupported histogram pairing
@@ -3555,7 +3604,7 @@ fn merge_input() -> Results {
                 .map(|(_, value)| value.map(GridSample::Float))
                 .collect(),
         };
-        results.series.insert(key_of(&metric), filed);
+        results.series.insert(label_set_key(&metric), filed);
     }
     results
 }
@@ -3647,7 +3696,7 @@ fn sort_rows_matches_stepwise_duplicate_detection() {
         )
         .unwrap();
         (
-            key_of(&metric),
+            label_set_key(&metric),
             ResultRows {
                 metric,
                 points: entries.iter().map(|(point, _)| *point).collect(),
@@ -3684,13 +3733,13 @@ fn sort_rows_matches_stepwise_duplicate_detection() {
                             same_group |= !groups.insert(group);
                         }
                     }
-                    (count >= 2).then(|| (point, same_group, key.clone()))
+                    (count >= 2).then_some((point, same_group, *key))
                 })
                 .max_by_key(|(_, same_group, _)| *same_group)
         });
         let actual = results
             .sort_rows()
-            .map(|d| (d.point, d.within_group, d.key));
+            .map(|d| (d.point, d.within_group, label_set_key(&d.metric)));
         assert_eq!(actual, expected);
         assert!(results.series.values().all(|rows| rows.points.is_sorted()));
     }

@@ -287,6 +287,7 @@ macro_rules! http_tests {
                 test_elasticsearch_logs,
                 test_elasticsearch_logs_with_index,
                 test_elasticsearch_logs_with_new_field,
+                test_elasticsearch_custom_time_index,
                 test_elasticsearch_pipeline_version,
                 test_splunk_logs,
                 test_splunk_raw,
@@ -5717,7 +5718,6 @@ experimental_compaction_on_exhausted = "wait"
 experimental_compaction_output_parallelism = 1
 auto_flush_interval = "10m"
 default_region_write_buffer_size = "0KiB"
-enable_write_cache = false
 write_cache_path = ""
 write_cache_size = "5GiB"
 preload_index_cache = true
@@ -16517,7 +16517,7 @@ pub async fn test_pipeline_ignore_errors_config(storage_type: StorageType) {
                 if effective {
                     StatusCode::OK
                 } else {
-                    StatusCode::INTERNAL_SERVER_ERROR
+                    StatusCode::BAD_REQUEST
                 }
             );
             if effective {
@@ -21481,6 +21481,33 @@ pub async fn test_elasticsearch_logs(store_type: StorageType) {
 
     let client = TestClient::new(app).await;
 
+    // The 7.x Java client parses the root response before its first request; the 8.x Java
+    // client parses it in `info()`.
+    let res = client.get("/v1/elasticsearch/").send().await;
+    assert_eq!(StatusCode::OK, res.status());
+    assert_eq!(
+        res.headers().get("x-elastic-product").unwrap(),
+        "Elasticsearch"
+    );
+    let root = res.json::<Value>().await;
+    assert_eq!(root["tagline"], "You Know, for Search");
+    assert_eq!(root["version"]["build_flavor"], "default");
+    for field in ["name", "cluster_name", "cluster_uuid"] {
+        assert!(root[field].is_string(), "{field}");
+    }
+    for field in [
+        "number",
+        "build_type",
+        "build_hash",
+        "build_date",
+        "lucene_version",
+        "minimum_wire_compatibility_version",
+        "minimum_index_compatibility_version",
+    ] {
+        assert!(root["version"][field].is_string(), "version.{field}");
+    }
+    assert!(root["version"]["build_snapshot"].is_boolean());
+
     let body = r#"
         {"create":{"_index":"test","_id":"1"}}
         {"foo":"foo_value1", "bar":"value1"}
@@ -21614,6 +21641,117 @@ pub async fn test_elasticsearch_logs_with_new_field(store_type: StorageType) {
         &client,
         "select a, b from es_new_field order by coalesce(a, b);",
         expected,
+    )
+    .await;
+
+    guard.remove_all().await;
+}
+
+pub async fn test_elasticsearch_custom_time_index(store_type: StorageType) {
+    common_telemetry::init_default_ut_logging();
+    let (app, mut guard) =
+        setup_test_http_app_with_frontend(store_type, "test_elasticsearch_custom_time_index").await;
+
+    let client = TestClient::new(app).await;
+
+    let body = r#"
+        {"create":{"_index":"es_event_time"}}
+        {"@timestamp":"2001-09-09T01:46:40.000Z","msg":"old"}
+        {"create":{"_index":"es_event_time"}}
+        {"@timestamp":"2041-01-01T00:00:00.123Z","msg":"future"}
+    "#;
+
+    let res = send_req(
+        &client,
+        vec![(
+            HeaderName::from_static("content-type"),
+            HeaderValue::from_static("application/json"),
+        )],
+        "/v1/elasticsearch/_bulk?custom_time_index=%40timestamp%3Bdatestr%3B%25%2B",
+        body.as_bytes().to_vec(),
+        false,
+    )
+    .await;
+
+    assert_eq!(StatusCode::OK, res.status());
+    let response: Value = serde_json::from_str(&res.text().await).unwrap();
+    assert_eq!(response["errors"], json!(false));
+
+    let expected = r#"[[1000000000000000000,"old"],[2240611200123000000,"future"]]"#;
+    validate_data(
+        "test_elasticsearch_custom_time_index",
+        &client,
+        "select \"@timestamp\", msg from es_event_time order by 1;",
+        expected,
+    )
+    .await;
+
+    // A table created without the parameter keeps `greptime_timestamp` as its time index
+    // and `@timestamp` as a string; writing to it with the parameter must report the failure.
+    let old = r#"
+        {"create":{"_index":"es_ingest_time"}}
+        {"@timestamp":"2001-09-09T01:46:40.000Z","msg":"old"}
+    "#;
+    let headers = || {
+        vec![(
+            HeaderName::from_static("content-type"),
+            HeaderValue::from_static("application/json"),
+        )]
+    };
+    let res = send_req(
+        &client,
+        headers(),
+        "/v1/elasticsearch/_bulk",
+        old.as_bytes().to_vec(),
+        false,
+    )
+    .await;
+    assert_eq!(StatusCode::OK, res.status());
+    let res = send_req(
+        &client,
+        headers(),
+        "/v1/elasticsearch/_bulk?custom_time_index=%40timestamp%3Bdatestr%3B%25%2B",
+        old.as_bytes().to_vec(),
+        false,
+    )
+    .await;
+    assert_eq!(StatusCode::BAD_REQUEST, res.status());
+    let response: Value = serde_json::from_str(&res.text().await).unwrap();
+    assert_eq!(response["errors"], json!(true), "{response}");
+
+    let bad_time = r#"
+        {"create":{"_index":"es_event_time"}}
+        {"@timestamp":"not a date","msg":"bad"}
+    "#;
+    let res = send_req(
+        &client,
+        headers(),
+        "/v1/elasticsearch/_bulk?custom_time_index=%40timestamp%3Bdatestr%3B%25%2B",
+        bad_time.as_bytes().to_vec(),
+        false,
+    )
+    .await;
+    assert_eq!(StatusCode::BAD_REQUEST, res.status());
+
+    // With `msg_field`, the time field is read from the JSON the message holds.
+    let wrapped = r#"
+        {"create":{"_index":"es_wrapped_time"}}
+        {"message":"{\"@timestamp\":\"2001-09-09T01:46:40.000Z\",\"msg\":\"wrapped\"}"}
+    "#;
+    let res = send_req(
+        &client,
+        headers(),
+        "/v1/elasticsearch/_bulk?msg_field=message&custom_time_index=%40timestamp%3Bdatestr%3B%25%2B",
+        wrapped.as_bytes().to_vec(),
+        false,
+    )
+    .await;
+    assert_eq!(StatusCode::OK, res.status());
+    validate_data(
+        "test_elasticsearch_custom_time_index_msg_field",
+        &client,
+        "select \"@timestamp\", msg from es_wrapped_time;",
+        r#"[[1000000000000000000,"wrapped"]]"#,
     )
     .await;
 
@@ -23078,6 +23216,91 @@ pub async fn test_jaeger_search_limit_returns_latest_traces(store_type: StorageT
         assert_eq!(found, expected);
     }
 
+    // Trace A matches at `now - 30s` and has an unrelated later span at `now - 10s`;
+    // Trace B matches at `now - 20s`. Stage 2 must preserve Stage 1 ranking (`B` before `A`).
+    let trace_a = "a0000000000000000000000000000001";
+    let trace_b = "b0000000000000000000000000000002";
+    let rank_req: ExportTraceServiceRequest = serde_json::from_value(json!({
+        "resourceSpans": [{
+            "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "svc_rank"}}]},
+            "scopeSpans": [{
+                "scope": {"name": "s"},
+                "spans": [
+                    {
+                        "traceId": trace_a,
+                        "spanId": "0000000000000001",
+                        "name": "target",
+                        "kind": 2,
+                        "startTimeUnixNano": (now - 30_000_000_000).to_string(),
+                        "endTimeUnixNano": (now - 30_000_000_000 + 1_000).to_string(),
+                    },
+                    {
+                        "traceId": trace_a,
+                        "spanId": "0000000000000002",
+                        "name": "unrelated_later",
+                        "kind": 2,
+                        "startTimeUnixNano": (now - 10_000_000_000).to_string(),
+                        "endTimeUnixNano": (now - 10_000_000_000 + 1_000).to_string(),
+                    },
+                    {
+                        "traceId": trace_b,
+                        "spanId": "0000000000000003",
+                        "name": "target",
+                        "kind": 2,
+                        "startTimeUnixNano": (now - 20_000_000_000).to_string(),
+                        "endTimeUnixNano": (now - 20_000_000_000 + 1_000).to_string(),
+                    },
+                ],
+            }],
+        }]
+    }))
+    .unwrap();
+    let res = send_req(
+        &client,
+        vec![
+            (
+                HeaderName::from_static("content-type"),
+                HeaderValue::from_static("application/x-protobuf"),
+            ),
+            (
+                HeaderName::from_static("x-greptime-pipeline-name"),
+                HeaderValue::from_static(GREPTIME_INTERNAL_TRACE_PIPELINE_V1_NAME),
+            ),
+        ],
+        "/v1/otlp/v1/traces",
+        rank_req.encode_to_vec(),
+        false,
+    )
+    .await;
+    assert_eq!(StatusCode::OK, res.status());
+
+    for user_agent in ["Jaeger", "Grafana"] {
+        for (limit, expected_order) in [(1, vec![trace_b]), (2, vec![trace_b, trace_a])] {
+            let rank_path = format!(
+                "/v1/jaeger/api/traces?service=svc_rank&operation=target&start={}&end={}&limit={limit}",
+                (now - 60_000_000_000) / 1_000,
+                now / 1_000
+            );
+            let res = client
+                .get(&rank_path)
+                .header("user-agent", user_agent)
+                .send()
+                .await;
+            assert_eq!(StatusCode::OK, res.status());
+            let resp: Value = serde_json::from_str(&res.text().await).unwrap();
+            let found = resp["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|trace| trace["traceID"].as_str().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                found, expected_order,
+                "user_agent={user_agent} limit={limit}"
+            );
+        }
+    }
+
     guard.remove_all().await;
 }
 
@@ -23957,7 +24180,7 @@ pub async fn test_jaeger_query_api_for_trace_v1(store_type: StorageType) {
     assert_eq!(StatusCode::OK, res.status());
 
     let expected = r#"
-{"data":[{"processes":{"p1":{"serviceName":"test-jaeger-query-api","tags":[]}},"spans":[{"duration":100000,"logs":[],"operationName":"access-redis","processID":"p1","references":[],"spanID":"ffa03416a7b9ea48","startTime":1738726754492422,"tags":[{"key":"net.peer.ip","type":"string","value":"1.2.3.4"},{"key":"operation.type","type":"string","value":"access-redis"},{"key":"otel.scope.name","type":"string","value":"test-jaeger-query-api"},{"key":"otel.scope.version","type":"string","value":"1.0.0"},{"key":"otel.status_description","type":"string","value":"success"},{"key":"peer.service","type":"string","value":"test-jaeger-query-api"},{"key":"span.kind","type":"string","value":"server"}],"traceID":"5611dce1bc9ebed65352d99a027b08ea"}],"traceID":"5611dce1bc9ebed65352d99a027b08ea"},{"processes":{"p1":{"serviceName":"test-jaeger-query-api","tags":[]}},"spans":[{"duration":100000,"logs":[],"operationName":"access-pg","processID":"p1","references":[],"spanID":"ffa03416a7b9ea49","startTime":1738726754492423,"tags":[{"key":"operation.type","type":"string","value":"access-pg"},{"key":"otel.scope.name","type":"string","value":"test-jaeger-find-traces"},{"key":"otel.scope.version","type":"string","value":"1.0.0"},{"key":"otel.status_description","type":"string","value":"success"},{"key":"span.kind","type":"string","value":"server"}],"traceID":"5611dce1bc9ebed65352d99a027b08fa"}],"traceID":"5611dce1bc9ebed65352d99a027b08fa"}],"errors":[],"limit":0,"offset":0,"total":0}
+{"data":[{"processes":{"p1":{"serviceName":"test-jaeger-query-api","tags":[]}},"spans":[{"duration":100000,"logs":[],"operationName":"access-pg","processID":"p1","references":[],"spanID":"ffa03416a7b9ea49","startTime":1738726754492423,"tags":[{"key":"operation.type","type":"string","value":"access-pg"},{"key":"otel.scope.name","type":"string","value":"test-jaeger-find-traces"},{"key":"otel.scope.version","type":"string","value":"1.0.0"},{"key":"otel.status_description","type":"string","value":"success"},{"key":"span.kind","type":"string","value":"server"}],"traceID":"5611dce1bc9ebed65352d99a027b08fa"}],"traceID":"5611dce1bc9ebed65352d99a027b08fa"},{"processes":{"p1":{"serviceName":"test-jaeger-query-api","tags":[]}},"spans":[{"duration":100000,"logs":[],"operationName":"access-redis","processID":"p1","references":[],"spanID":"ffa03416a7b9ea48","startTime":1738726754492422,"tags":[{"key":"net.peer.ip","type":"string","value":"1.2.3.4"},{"key":"operation.type","type":"string","value":"access-redis"},{"key":"otel.scope.name","type":"string","value":"test-jaeger-query-api"},{"key":"otel.scope.version","type":"string","value":"1.0.0"},{"key":"otel.status_description","type":"string","value":"success"},{"key":"peer.service","type":"string","value":"test-jaeger-query-api"},{"key":"span.kind","type":"string","value":"server"}],"traceID":"5611dce1bc9ebed65352d99a027b08ea"}],"traceID":"5611dce1bc9ebed65352d99a027b08ea"}],"errors":[],"limit":0,"offset":0,"total":0}
     "#;
 
     let resp: Value = serde_json::from_str(&res.text().await).unwrap();

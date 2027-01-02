@@ -755,6 +755,11 @@ fn vector_matching(binary: &BinaryExpr, op: BinaryOp) -> Result<BinaryMatching> 
     })
 }
 
+/// How a binary operation matches two vectors, or `None` when it has no kernel.
+pub(crate) fn native_vector_matching(binary: &BinaryExpr) -> Option<BinaryMatching> {
+    vector_matching(binary, binary_op(&binary.op)?).ok()
+}
+
 /// The set operator a PromQL token denotes, or `None` when it is not one.
 fn set_op(op: &TokenType) -> Option<SetOp> {
     match op.id() {

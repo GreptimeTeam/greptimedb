@@ -1110,6 +1110,7 @@ columnar_metrics! {
             series_blocks_read,
             series_column_reads,
             series_columns_served,
+            series_discovered_skipped,
             series_filter_columns,
             series_parts,
             series_payload_reads,
@@ -1167,6 +1168,11 @@ impl SeriesReadMetrics {
     }
 }
 
+// Tail accounting is additive so existing `decoded_rows` keeps its block-level meaning.
+// `last_row_tail_blocks` counts blocks whose selected rows `strict_put_tail` clipped to the
+// final two rows, and `last_row_tail_value_decoded_rows` counts the Float64 value rows the
+// real decoder reconstructed for those blocks after successful decoding. Selected and output
+// rows are not decode counts.
 columnar_metrics! {
     SamplesReadMetrics, SamplesReadReporter, samples {
         counts: [
@@ -1182,6 +1188,8 @@ columnar_metrics! {
             float_put_blocks,
             ipc_flat_batches,
             ipc_group_read,
+            last_row_tail_blocks,
+            last_row_tail_value_decoded_rows,
             output_rows,
             payload_cache_hits,
             payload_cache_misses,
@@ -1376,6 +1384,10 @@ impl PartitionMetricsList {
             list.resize(partition + 1, None);
         }
         list[partition] = Some(metrics);
+    }
+
+    pub(crate) fn get(&self, partition: usize) -> Option<PartitionMetrics> {
+        self.0.lock().unwrap().get(partition).cloned().flatten()
     }
 
     /// Format verbose metrics for each partition for explain.

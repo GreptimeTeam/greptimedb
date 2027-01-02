@@ -18,6 +18,7 @@ snapshot isolation). It implements the `RegionEngine` trait from `store-api`.
 | --- | --- | --- |
 | `engine` | `src/mito2/src/engine.rs` | `MitoEngine` (the `RegionEngine` impl) and request dispatch |
 | `worker` | `src/mito2/src/worker.rs`, `src/mito2/src/worker/` | Per-region worker loop; write/alter/flush handlers |
+| `region/context` | `src/mito2/src/region/context.rs`, `src/mito2/src/region/context/manifest.rs` | `RegionContext` coordinates state and publication. Its `ManifestWriter` accepts operation-specific inputs. The private fields and raw manager guards stay in the region module. Catchup and GC use `PinnedManifest` to exclude commits across steps. |
 | `region` | `src/mito2/src/region.rs`, `src/mito2/src/region/{state,state_control,version}.rs` | `RegionState` predicates, `RegionStateControl` transitions and copy-on-write `VersionControl` snapshots |
 | `request` | `src/mito2/src/request.rs` | `WriteRequest`/`RegionRequest` types and result channels |
 | `wal` | `src/mito2/src/wal.rs` | Write-ahead log wrapper over `log-store` |
@@ -60,8 +61,12 @@ it is queued, which is every batch in the `enqueued` mode, starts no conversion.
 to no memtable.
 A round applies the ready batches at the front of the queue: it answers
 the waiters of the `RegionWriteCtx`s that failed, then merges the others of each region, including
-those that skip the WAL, into one. Each of its waiters gets the result of its own write after the
-memtable writes finish.
+those that skip the WAL, into one. For memtables that take bulk parts, row writes that were not
+converted ahead are converted now. Small ones can share a conversion task and a part unless
+`TimePartitions::can_share_parts` excludes the region. A region with much of the load in flight
+keeps several tasks (`RegionWriteCtx::write_mutations`). `last_non_null` regions write theirs in
+sequence order instead. Each waiter gets the result of its own write after the memtable writes
+finish.
 Every region state or schema change the worker makes drains the writes in flight first
 (`drain_writes`). Of the worker's own changes, only a memtable freeze may happen while a write is in
 flight, so a write applies to the region's current mutable memtable. Ending staging runs outside the
@@ -252,10 +257,12 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   enters staging, so rows it took in a staging that a restart ended are below it. Files the
   region already has keep their sequence. A region with `preserve_row_sequence` gives imported
   files its next sequence instead: an exact sequence scan that continues from a checkpoint
-  taken before the import must still read them.
+  taken before the import must still read them. The target of a private split has no rows of
+  its own yet and continues the sequences of the source instead (`split_import_edit`).
 - Manifest version is monotonic — never reset or skip it. Staging takes no version:
   its actions stay in memory (`manifest/manager.rs`) and are committed once, as the
-  next version, when staging ends (`MitoRegion::end_staging_locked`).
+  next version, when staging ends (`MitoRegion::end_staging_locked`). The target of a private
+  split stages nothing: it commits its base and its delta as one version each.
 - In regions whose writes require a lease and whose WAL is the object store WAL,
   each manifest version has one fixed object name, created conditionally. A late
   create can succeed again once checkpoint cleanup frees the name, so a commit
@@ -323,7 +330,7 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   role change makes the region writable, or when it registers a region created or opened
   as a writable leader. Each tail goes into its own SSTs, since an
   SST can give all its rows its largest sequence. The task commits outside the edit queue
-  (`RegionContext::update_manifest_for_tails`) and always reports its end, which
+  (`ManifestWriter::replay_tails`) and always reports its end, which
   lets the worker start the next replay or reload a fenced region. The edit that records
   tails must raise the committed sequence to theirs, or writes accepted during the replay
   lose to replayed rows. This node's later entry ids must be above every tail's `upto`, and
@@ -332,7 +339,7 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   from flushes, and their chunk memory within the global write buffer (`TailReplayLimits`).
   Replayed SSTs build indexes as flushed ones (`IndexBuildType::Flush`), under
   `create_on_flush`. `RegionRequest::DiscardPendingTails` discards one node's tails
-  without replaying them; it commits through `update_manifest_for_tails` too
+  without replaying them; it commits through `ManifestWriter::discard_tails`
   (`worker/handle_tail_replay.rs`) and raises the flushed entry id to the largest
   discarded `upto`, so the same entry id rule applies.
 - Lock ordering: take the manifest lock before updating `version_control`; the
@@ -456,6 +463,11 @@ path entry points, or alter a persisted format (manifest, SST, WAL).
 
 A new `FileMeta` field (`sst/file.rs`) must stay optional and fail closed when
 absent, and needs manifest fixture coverage.
+`inherits_source_sequence` changes the sequence domain, not the SST owner.
+A region that holds SSTs of another region must not delete them itself: check
+`gc_deletes_files` (`sst/file_purger.rs`), which also selects the file purger.
+Keep Parquet reads, exact sequence filtering and scan cache keys in sync.
+See `test_private_split_sequence_domain_compatibility` for the legacy default.
 
 Independent Narthex sample and index writers are exported from `access_layer`.
 `MitoEngine::ingest_narthex_group` uses the same ingest path as paired writes.

@@ -137,8 +137,6 @@ pub(crate) struct ColumnarWriter {
     outputs: Outputs,
     tags: Vec<(u32, std::sync::Arc<str>)>,
     offsets: SparseOffsetsCache,
-    buffer: Vec<u8>,
-    descriptor_scratch: Vec<u8>,
     write_buf: Vec<u8>,
     ordinals: TagOrdinals,
     block: SeriesBlock,
@@ -206,8 +204,6 @@ impl ColumnarWriter {
             },
             tags,
             offsets: SparseOffsetsCache::new(),
-            buffer: Vec::new(),
-            descriptor_scratch: Vec::new(),
             write_buf: Vec::new(),
             leaves: Vec::new(),
             leaf_bytes: 12,
@@ -294,17 +290,8 @@ impl ColumnarWriter {
 
         // Only the first row of a new series needs its labels decoded.
         let mut view = SparsePrimaryKeyView::new(key, &mut self.offsets).context(DecodeSnafu)?;
-        let row = self.block.tsids.len();
-        let block = &mut self.block;
-        visit_series_labels(
-            &mut view,
-            &self.ordinals,
-            &mut self.buffer,
-            |ordinal, value| {
-                block.column(ordinal).append(row, value);
-            },
-        )?;
-        block.push(id.tsid, stats);
+        self.block.append_labels(&mut view, &self.ordinals)?;
+        self.block.push(id.tsid, stats);
         Ok(())
     }
 
@@ -448,9 +435,7 @@ impl ColumnarWriter {
     }
 
     async fn write_block(&mut self, mut block: Block, payload: Payload<'_>) -> Result<()> {
-        self.descriptor_scratch.clear();
-        block.encode(&mut self.descriptor_scratch);
-        let descriptor_len = self.descriptor_scratch.len();
+        let descriptor_len = block.encoded_len();
         require(
             descriptor_len + 12 <= metadata::PAGE_LIMIT,
             "series descriptor exceeds leaf limit",
@@ -688,6 +673,22 @@ pub(crate) fn timestamp_values(
 }
 
 impl SeriesBlock {
+    /// Decodes and appends a new series' sparse labels into the block's shared
+    /// scratch, taken out for the `&mut self` callback and put back afterwards.
+    fn append_labels(
+        &mut self,
+        view: &mut SparsePrimaryKeyView<'_, '_>,
+        ordinals: &TagOrdinals,
+    ) -> Result<()> {
+        let row = self.tsids.len();
+        let mut scratch = std::mem::take(&mut self.encode_scratch);
+        let appended = visit_series_labels(view, ordinals, &mut scratch, |ordinal, value| {
+            self.column(ordinal).append(row, value);
+        });
+        self.encode_scratch = scratch;
+        appended
+    }
+
     fn column(&mut self, ordinal: usize) -> &mut DictionaryBuilder {
         let slot = &mut self.slots[ordinal];
         if *slot == usize::MAX {
@@ -833,7 +834,7 @@ impl SeriesBlock {
         // Bounds are optional. Keep them only when the descriptor fits in a metadata page.
         let bounds_size: usize = tag_bounds
             .iter()
-            .map(|(min, max)| 2 * size_of::<u64>() + min.len() + max.len())
+            .map(|&(min, max)| metadata::bounds_bytes(min, max))
             .sum();
         if 12 + block.encoded_size_without_bounds() + bounds_size <= metadata::PAGE_LIMIT {
             for (column, (min, max)) in block.columns.iter_mut().skip(4).zip(tag_bounds) {
@@ -850,6 +851,10 @@ impl SeriesBlock {
         self.mins.clear();
         self.maxs.clear();
         self.value_bytes = 0;
+        // One oversized series must not raise the memory kept for later blocks.
+        if self.encode_scratch.capacity() > BLOCK_BYTE_BUDGET {
+            self.encode_scratch = Vec::new();
+        }
         self.builders.truncate(self.active.len());
         for index in self.active.drain(..) {
             self.slots[index] = usize::MAX;
@@ -921,7 +926,6 @@ pub(crate) struct BulkSeriesEncoder {
     options: ColumnarSeriesFormat,
     ordinals: TagOrdinals,
     offsets: SparseOffsetsCache,
-    buffer: Vec<u8>,
     block: SeriesBlock,
 }
 
@@ -941,7 +945,6 @@ impl BulkSeriesEncoder {
             },
             options: ColumnarSeriesFormat::default(),
             offsets: Default::default(),
-            buffer: Vec::new(),
         }
     }
 
@@ -961,15 +964,7 @@ impl BulkSeriesEncoder {
             self.output.push_block(encoded, payload);
         }
         let mut view = SparsePrimaryKeyView::new(key, &mut self.offsets).context(DecodeSnafu)?;
-        let row = block.tsids.len();
-        visit_series_labels(
-            &mut view,
-            &self.ordinals,
-            &mut self.buffer,
-            |ordinal, value| {
-                block.column(ordinal).append(row, value);
-            },
-        )?;
+        block.append_labels(&mut view, &self.ordinals)?;
         block.push(id.tsid, stats);
         Ok(())
     }
@@ -1101,6 +1096,48 @@ mod tests {
         assert_eq!(
             encoded.columns[4].bounds,
             Some(("new".into(), "new".into()))
+        );
+    }
+
+    #[test]
+    fn oversized_label_releases_scratch_even_when_the_last_column_is_small() {
+        let tags = [(1, "a".into()), (2, "b".into())];
+        let options = ColumnarSeriesFormat::default();
+        let mut block = SeriesBlock {
+            slots: vec![usize::MAX; tags.len()],
+            ..Default::default()
+        };
+
+        let mut encode = |label: &str| {
+            block.column(0).append(0, label);
+            // The last tag stays small, so a retained oversized buffer is invisible in `len`.
+            block.column(1).append(0, "tail");
+            block.push(
+                1,
+                SeriesStats {
+                    count: 1,
+                    min: 0,
+                    max: 0,
+                },
+            );
+            let (encoded, _) = block.encode(&tags, &options).unwrap();
+            let mut serialized = Vec::new();
+            encoded.encode(&mut serialized);
+            assert_eq!(encoded.encoded_len(), serialized.len());
+            (encoded, block.encode_scratch.capacity())
+        };
+
+        let oversized = "x".repeat(BLOCK_BYTE_BUDGET + 1);
+        let (oversized_block, oversized_capacity) = encode(oversized.as_str());
+        assert_eq!(oversized_capacity, 0);
+        assert!(oversized_block.columns[4].bounds.is_none());
+
+        let (small_block, small_capacity) = encode("small");
+        assert!(small_capacity > 0);
+        assert!(small_capacity <= BLOCK_BYTE_BUDGET);
+        assert_eq!(
+            small_block.columns[4].bounds,
+            Some(("small".into(), "small".into()))
         );
     }
 }

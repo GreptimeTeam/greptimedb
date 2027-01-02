@@ -243,20 +243,26 @@ fn remove_all_leaves_unchanged_labels_shared() {
     );
 }
 
+/// A batch whose names are exactly those of `columns`.
+fn label_batch(
+    rows: usize,
+    columns: Vec<(&str, arrow::array::ArrayRef)>,
+    owner: Arc<dyn std::any::Any + Send + Sync>,
+) -> crate::error::Result<Arc<super::SeriesLabelBatch>> {
+    let (names, arrays): (Vec<_>, Vec<_>) = columns.into_iter().unzip();
+    let names = super::LabelNames::try_new(names.into_iter().map(Arc::from).collect())?;
+    let arrays = arrays.into_iter().enumerate().collect();
+    super::SeriesLabelBatch::try_new(names, rows, arrays, owner).map(Arc::new)
+}
+
 #[test]
 fn batch_labels_borrow_values_and_retain_owner() {
-    use super::{LabelStorage, SeriesLabelBatch};
+    use super::LabelStorage;
     use arrow::array::{ArrayRef, StringArray};
-    use arrow::record_batch::RecordBatch;
     let owner = Arc::new(());
     let weak = Arc::downgrade(&owner);
-    let batch = RecordBatch::try_from_iter(vec![(
-        "host",
-        Arc::new(StringArray::from(vec![Some(""), None, Some("node")])) as ArrayRef,
-    )])
-    .unwrap();
-    let batch =
-        Arc::new(SeriesLabelBatch::try_new(batch, vec![(Arc::from("host"), 0)], owner).unwrap());
+    let hosts = Arc::new(StringArray::from(vec![Some(""), None, Some("node")])) as ArrayRef;
+    let batch = label_batch(3, vec![("host", hosts)], owner).unwrap();
     let empty = SeriesLabels::from_batch(Some(Arc::from("cpu")), batch.clone(), 0).unwrap();
     let absent = SeriesLabels::from_batch(None, batch.clone(), 1).unwrap();
     assert!(SeriesLabels::from_batch(None, batch.clone(), 3).is_err());
@@ -299,19 +305,18 @@ fn batch_labels_borrow_values_and_retain_owner() {
 #[test]
 fn local_labels_share_names_only_within_a_reader() {
     use arrow::array::{ArrayRef, StringArray};
-    use arrow::record_batch::RecordBatch;
 
-    use super::{LocalLabels, SeriesLabelBatch};
+    use super::{LabelNames, LocalLabels, SeriesLabelBatch};
 
     let name: Arc<str> = Arc::from("cpu");
     let host: Arc<str> = Arc::from("host");
+    let names = LabelNames::try_new(vec![host.clone()]).unwrap();
     let series: Vec<_> = [vec![Some("a"), None], vec![Some(""), Some("b")]]
         .into_iter()
         .flat_map(|hosts| {
             let hosts = Arc::new(StringArray::from(hosts)) as ArrayRef;
-            let batch = RecordBatch::try_from_iter([("host", hosts)]).unwrap();
-            let columns = vec![(host.clone(), 0)];
-            let batch = Arc::new(SeriesLabelBatch::try_new(batch, columns, Arc::new(())).unwrap());
+            let batch = SeriesLabelBatch::try_new(names.clone(), 2, vec![(0, hosts)], Arc::new(()));
+            let batch = Arc::new(batch.unwrap());
             [0, 1].map(|row| {
                 SeriesLabels::from_batch(Some(name.clone()), batch.clone(), row).unwrap()
             })
@@ -344,10 +349,8 @@ fn local_labels_share_names_only_within_a_reader() {
 
     // Other names replace the copies.
     let jobs = Arc::new(StringArray::from(vec!["a"])) as ArrayRef;
-    let batch = RecordBatch::try_from_iter([("job", jobs)]).unwrap();
-    let batch = SeriesLabelBatch::try_new(batch, vec![(Arc::from("job"), 0)], Arc::new(()));
-    let renamed =
-        SeriesLabels::from_batch(Some(Arc::from("memory")), Arc::new(batch.unwrap()), 0).unwrap();
+    let batch = label_batch(1, vec![("job", jobs)], Arc::new(())).unwrap();
+    let renamed = SeriesLabels::from_batch(Some(Arc::from("memory")), batch, 0).unwrap();
     let renamed = reader.localize(&renamed);
     assert_eq!(renamed.name(), Some("memory"));
     assert_eq!(renamed.get("host"), None);
@@ -356,10 +359,8 @@ fn local_labels_share_names_only_within_a_reader() {
 
 #[test]
 fn batch_labels_mix_plain_and_dictionary_strings() {
-    use super::SeriesLabelBatch;
     use arrow::array::{ArrayRef, DictionaryArray, StringArray, UInt32Array};
     use arrow::datatypes::UInt32Type;
-    use arrow::record_batch::RecordBatch;
 
     let hosts = DictionaryArray::<UInt32Type>::try_new(
         UInt32Array::from(vec![Some(2), None, Some(0), Some(1), Some(2)]),
@@ -368,9 +369,7 @@ fn batch_labels_mix_plain_and_dictionary_strings() {
     .unwrap();
     let make_batch = |host: ArrayRef| {
         let zone = Arc::new(StringArray::from(vec!["west"; 5])) as ArrayRef;
-        let batch = RecordBatch::try_from_iter([("zone", zone), ("host", host)]).unwrap();
-        let columns = vec![(Arc::from("zone"), 0), (Arc::from("host"), 1)];
-        Arc::new(SeriesLabelBatch::try_new(batch, columns, Arc::new(())).unwrap())
+        label_batch(5, vec![("host", host), ("zone", zone)], Arc::new(())).unwrap()
     };
     let mixed = make_batch(Arc::new(hosts));
     let plain = make_batch(Arc::new(StringArray::from(vec![
@@ -391,34 +390,84 @@ fn batch_labels_mix_plain_and_dictionary_strings() {
 
 #[test]
 fn batch_labels_reject_non_string_dictionary_values() {
-    use super::SeriesLabelBatch;
-    use arrow::array::{ArrayRef, DictionaryArray, UInt32Array};
+    use arrow::array::{DictionaryArray, UInt32Array};
     use arrow::datatypes::UInt32Type;
-    use arrow::record_batch::RecordBatch;
 
     let hosts = DictionaryArray::<UInt32Type>::try_new(
         UInt32Array::from(vec![0]),
         Arc::new(UInt32Array::from(vec![42])),
     )
     .unwrap();
-    let batch = RecordBatch::try_from_iter([("host", Arc::new(hosts) as ArrayRef)]).unwrap();
-    assert!(SeriesLabelBatch::try_new(batch, vec![(Arc::from("host"), 0)], Arc::new(())).is_err());
+    assert!(label_batch(1, vec![("host", Arc::new(hosts))], Arc::new(())).is_err());
+}
+
+#[test]
+fn sparse_batch_labels_keep_only_existing_labels() {
+    use arrow::array::{Array, ArrayRef, DictionaryArray, StringArray, UInt32Array};
+    use arrow::datatypes::UInt32Type;
+
+    use super::{BatchLayout, LabelNames, SeriesLabelBatch};
+
+    const ROWS: usize = 512;
+    const TAGS: usize = 300;
+    let names = (0..TAGS).map(|tag| Arc::from(format!("tag_{tag:03}")));
+    let names = LabelNames::try_new(names.collect()).unwrap();
+    // Row `r` has tags `r % 100` and `r % 100 + 100`. No row has the last 100 tags.
+    let value = |tag: usize, row: usize| {
+        (tag < 200 && row % 100 == tag % 100).then(|| match row % 3 {
+            0 => String::new(),
+            _ => format!("v{}", row % 200),
+        })
+    };
+    let dictionary = |tag: usize| {
+        let strings = StringArray::from_iter((0..ROWS).map(|row| value(tag, row)));
+        let keys = UInt32Array::from_iter(
+            (0..ROWS as u32).map(|row| strings.is_valid(row as usize).then_some(row)),
+        );
+        Arc::new(DictionaryArray::<UInt32Type>::try_new(keys, Arc::new(strings)).unwrap())
+    };
+    let columns = (0..TAGS)
+        .map(|tag| match tag % 2 {
+            0 => (tag, dictionary(tag) as ArrayRef),
+            _ => {
+                let strings = StringArray::from_iter((0..ROWS).map(|row| value(tag, row)));
+                (tag, Arc::new(strings) as ArrayRef)
+            }
+        })
+        .collect();
+    let batch = Arc::new(SeriesLabelBatch::try_new(names, ROWS, columns, Arc::new(())).unwrap());
+    let BatchLayout::SparseRows { cells, .. } = &batch.layout else {
+        panic!("sparse labels must not keep columns")
+    };
+    assert_eq!(cells.len(), 2 * ROWS);
+    for row in 0..ROWS {
+        let labels = SeriesLabels::from_batch(None, batch.clone(), row).unwrap();
+        for tag in 0..TAGS {
+            let expected = value(tag, row);
+            assert_eq!(labels.get(&format!("tag_{tag:03}")), expected.as_deref());
+        }
+        let expected = (0..TAGS)
+            .filter_map(|tag| Some(label(&format!("tag_{tag:03}"), &value(tag, row)?)))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            labels.logical_byte_size(),
+            expected
+                .iter()
+                .map(|label| label.name.len() + label.value.len())
+                .sum::<usize>()
+        );
+        assert_eq!(labels.tags(), expected);
+    }
 }
 
 #[test]
 fn detached_batch_labels_release_the_batch() {
-    use super::{LabelStorage, SeriesLabelBatch};
+    use super::LabelStorage;
     use arrow::array::{ArrayRef, StringArray};
-    use arrow::record_batch::RecordBatch;
     let owner = Arc::new(());
     let weak = Arc::downgrade(&owner);
-    let batch = RecordBatch::try_from_iter(vec![(
-        "host",
-        Arc::new(StringArray::from(vec![Some("node")])) as ArrayRef,
-    )])
-    .unwrap();
-    let batch =
-        Arc::new(SeriesLabelBatch::try_new(batch, vec![(Arc::from("host"), 0)], owner).unwrap());
+    let hosts = Arc::new(StringArray::from(vec![Some("node")])) as ArrayRef;
+    let batch = label_batch(1, vec![("host", hosts)], owner).unwrap();
     let view = SeriesLabels::from_batch(Some(Arc::from("cpu")), batch.clone(), 0).unwrap();
     assert!(matches!(view.tags, LabelStorage::Batch { .. }));
 
@@ -445,4 +494,82 @@ fn detached_batch_labels_release_the_batch() {
         panic!("expected owned labels")
     };
     assert!(Arc::ptr_eq(a, b));
+}
+
+/// The chunks of a series come as rows of different batches, and each is compared with the last.
+#[test]
+fn batch_labels_compare_without_expanding() {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    use arrow::array::StringArray;
+
+    let view = |host: &str| {
+        let columns: Vec<(&str, arrow::array::ArrayRef)> = vec![
+            ("host", Arc::new(StringArray::from(vec![host]))),
+            ("pod", Arc::new(StringArray::from(vec![None::<&str>]))),
+        ];
+        let batch = label_batch(1, columns, Arc::new(())).unwrap();
+        SeriesLabels::from_batch(Some(Arc::from("cpu")), batch, 0).unwrap()
+    };
+    let hash = |labels: &SeriesLabels| {
+        let mut hasher = DefaultHasher::new();
+        labels.hash(&mut hasher);
+        hasher.finish()
+    };
+    let owned = SeriesLabels::try_new(Some(Arc::from("cpu")), vec![label("host", "a")]).unwrap();
+    let (a, again, b) = (view("a"), view("a"), view("b"));
+    assert_eq!(a, again);
+    assert_eq!(a, owned);
+    assert_ne!(a, b);
+    assert_eq!(hash(&a), hash(&owned));
+    assert_eq!(format!("{a:?}"), format!("{owned:?}"));
+    for labels in [&a, &again, &b] {
+        assert!(labels.owned_tags().is_none());
+    }
+}
+
+/// A narrowed series compares equal to a complete one, whichever labels it dropped.
+#[test]
+fn a_digest_ignores_empty_values_and_follows_dropped_labels() {
+    use super::{OMITTED_LABELS_DIGEST, label_digest, omitted_labels_value};
+
+    let all = |_: &str| true;
+    let series = |tags: &[(&str, &str)]| {
+        let tags = tags.iter().map(|(name, value)| label(name, value));
+        SeriesLabels::try_new(Some(Arc::from("m")), tags.collect()).unwrap()
+    };
+    let complete = series(&[("a", "1"), ("b", "2"), ("c", "3")]);
+    let dropped = label_digest("a", "1").wrapping_add(label_digest("c", "3"));
+    let narrowed = |id| {
+        series(&[
+            ("b", "2"),
+            (OMITTED_LABELS_DIGEST, &omitted_labels_value(dropped, id)),
+        ])
+    };
+    assert_eq!(complete.digest(all), narrowed(Some(7)).digest(all));
+    assert_ne!(narrowed(Some(7)), narrowed(None));
+    let narrowed = narrowed(None);
+    assert_eq!(complete.digest(all), narrowed.digest(all));
+    assert_eq!(
+        complete.digest(|name| name != "b"),
+        narrowed.digest(|name| name != "b")
+    );
+    assert_eq!(
+        complete.digest(all),
+        series(&[("a", "1"), ("b", "2"), ("c", "3"), ("d", "")]).digest(all)
+    );
+    // A query can write this label too. A value the scan does not write is digested as text.
+    let digest = omitted_labels_value(dropped, None);
+    let written = ["-a", "-b"].map(|suffix| {
+        let value = format!("{digest}{suffix}");
+        series(&[(OMITTED_LABELS_DIGEST, &value)]).digest(all)
+    });
+    assert_ne!(written[0], written[1]);
+    for other in [
+        series(&[("a", "2"), ("b", "1"), ("c", "3")]),
+        series(&[("a", "1"), ("b", "2")]),
+        series(&[("a", "12"), ("b", ""), ("c", "3")]),
+    ] {
+        assert_ne!(complete.digest(all), other.digest(all), "{other:?}");
+    }
 }

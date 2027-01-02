@@ -249,6 +249,182 @@ async fn memtable_series_readers_share_a_schema_of_needed_tags() {
     assert_eq!(["tag_0"], tags.as_slice());
 }
 
+/// Every tag left in the projection costs a decoded value per row, and a physical table can have
+/// thousands of tags.
+#[tokio::test]
+async fn memtable_samples_leave_tags_to_the_series() {
+    let (_env, engine, region) = authoritative_fixture("last_row").await;
+    for (tsid, tag) in [(0, "a0"), (1, "a1")] {
+        write_with_tags(&engine, &region, tsid, 1000, Some(1.0), &[tag, "x"]).await;
+    }
+
+    for (filters, rows) in [(vec![], 2), (vec![col("tag_0").eq(lit("a1"))], 1)] {
+        let input = crate::read::scan_region::ScanRegion::new(
+            region.version(),
+            region.access_layer.clone(),
+            ScanRequest {
+                filters,
+                ..Default::default()
+            },
+            crate::cache::CacheStrategy::Disabled,
+        )
+        .scan_input()
+        .await
+        .unwrap();
+        let metadata = input.region_metadata().clone();
+        let mut read = 0;
+        for index in 0..input.num_memtables() {
+            for range in input.build_mem_ranges(crate::read::range::RowGroupIndex {
+                index,
+                row_group_index: -1,
+            }) {
+                for batch in range.build_record_batch_iter(None, None).unwrap() {
+                    let batch = batch.unwrap();
+                    for field in batch.schema().fields() {
+                        let column = metadata.column_by_name(field.name());
+                        assert!(
+                            column.is_none_or(|c| c.semantic_type != SemanticType::Tag),
+                            "decoded {}",
+                            field.name()
+                        );
+                    }
+                    read += batch.num_rows();
+                }
+            }
+        }
+        assert_eq!(rows, read);
+    }
+}
+
+/// A long-lived series is in most of the sources, which must not decode its labels again.
+#[rstest::rstest]
+#[case::index(true)]
+#[case::encoded_memtable(false)]
+#[tokio::test]
+async fn series_sources_skip_discovered_series(#[case] flush: bool) {
+    let (_env, engine, region) = authoritative_fixture("last_row").await;
+    for (tsid, tag) in [(1, "a1"), (2, "a2")] {
+        write_with_tags(&engine, &region, tsid, 1000, Some(1.0), &[tag, "x"]).await;
+    }
+    if flush {
+        flush_region(&engine, region.region_id, None).await;
+    }
+    let mut input = scan_input(&region, vec![]);
+    input.memtables = mem_ranges(&region);
+    let context = StreamContext::seq_scan_ctx(input);
+    let pool: Arc<dyn MemoryPool> =
+        Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default());
+    let (_, series) = narthex::open_sources(
+        &context,
+        &context.partition_ranges(),
+        &["tag_0".to_string()].into(),
+        &[],
+        None,
+        &pool,
+    )
+    .await
+    .unwrap();
+    assert!(!series.is_empty());
+
+    let discovered = Arc::new(DiscoveredSeries::default());
+    for (known, expected) in [(None, vec![1, 2]), (Some(1), vec![2]), (Some(2), vec![])] {
+        discovered.extend(known.map(|tsid| MetricSeriesId { table_id: 10, tsid }));
+        let mut found = Vec::new();
+        for (reader, _) in &series {
+            let batches = reader
+                .read(SeriesReadRequest {
+                    projection: vec![
+                        DATA_SCHEMA_TABLE_ID_COLUMN_NAME.to_string(),
+                        DATA_SCHEMA_TSID_COLUMN_NAME.to_string(),
+                        "tag_0".to_string(),
+                    ],
+                    discovered: Some(discovered.clone()),
+                    ..Default::default()
+                })
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            for batch in batches {
+                found.extend_from_slice(
+                    batch
+                        .column(1)
+                        .as_any()
+                        .downcast_ref::<UInt64Array>()
+                        .unwrap()
+                        .values(),
+                );
+            }
+        }
+        found.sort_unstable();
+        assert_eq!(expected, found);
+    }
+}
+
+/// The label readers of a scan share the keys that raw memtables have for the selected series.
+#[rstest::rstest]
+#[case::all_series(vec![], vec![vec![3], vec![1, 2]], 4)]
+#[case::one_of_many(vec![col("tag_0").eq(lit("a3"))], vec![vec![3], vec![3]], 2)]
+#[tokio::test]
+async fn label_readers_look_up_selected_raw_memtable_series(
+    #[case] filters: Vec<datafusion_expr::Expr>,
+    #[case] batches: Vec<Vec<u64>>,
+    #[case] missing: u64,
+) {
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+
+    let (_env, engine, region) = authoritative_fixture("last_row").await;
+    for (timestamp, tsids) in [(1000, [3, 1, 2]), (2000, [2, 3, 1])] {
+        for tsid in tsids {
+            let tag = format!("a{tsid}");
+            write_with_tags(&engine, &region, tsid, timestamp, Some(1.0), &[&tag, "x"]).await;
+        }
+    }
+    let selected = batches.concat().into_iter().collect::<BTreeSet<_>>();
+    let mut input = scan_input(
+        &region,
+        (0..region.metadata().column_metadatas.len()).collect(),
+    );
+    input.memtables = mem_ranges(&region);
+    let table = col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME).eq(lit(10_u32));
+    let filters = std::iter::once(table).chain(filters).collect::<Vec<_>>();
+    input.predicate = PredicateGroup::new(&region.metadata(), &filters).unwrap();
+    let scan = SeriesScan::new(input);
+    let binding = labels(scan.metadata());
+    let ctx = QueryScanContext {
+        explain_verbose: false,
+        memory_pool: Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024)),
+    };
+    let source = scan
+        .prepare_series(&ctx, &ExecutionPlanMetricsSet::new(), &binding)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(selected.len(), source.num_series());
+    let prepared = ctx.memory_pool.reserved();
+
+    let mut readers = Vec::new();
+    for tsids in batches {
+        let reader = scan
+            .series_label_reader(&ctx, 0, &binding)
+            .unwrap()
+            .unwrap();
+        for (tsid, labels) in tsids.iter().zip(reader.read_labels(&tsids).await.unwrap()) {
+            assert_eq!(Some(format!("a{tsid}").as_str()), labels.get("tag_0"));
+            assert_eq!(Some("x"), labels.get("tag_1"));
+        }
+        assert!(reader.read_labels(&[missing]).await.is_err());
+        readers.push(reader);
+        assert_eq!(
+            prepared + selected.len() * size_of::<Option<bytes::Bytes>>(),
+            ctx.memory_pool.reserved()
+        );
+    }
+    drop((readers, source, scan));
+    assert_eq!(0, ctx.memory_pool.reserved());
+    engine.stop().await.unwrap();
+}
+
 async fn parquet_fixture() -> (TestEnv, MitoEngine, MitoRegionRef) {
     let mut env = TestEnv::with_prefix("prepared-columnar").await;
     let mut metadata = sst_region_metadata_with_encoding(PrimaryKeyEncoding::Sparse);
@@ -2556,16 +2732,13 @@ fn sparse_labels_prune_unused_large_value_and_preserve_null_and_empty() {
     ]));
     let keys = UInt32Array::from(vec![Some(1), Some(2), None, Some(3), Some(3)]);
     let dict: ArrayRef = Arc::new(DictionaryArray::<UInt32Type>::try_new(keys, values).unwrap());
-    let dense = RecordBatch::try_from_iter([("tag", dict.clone())]).unwrap();
-    let dense = compact_label_dictionaries(dense).unwrap();
-    assert!(Arc::ptr_eq(dense.column(0), &dict));
-    let fresh = take_record_batch(&dense, &UInt64Array::from(vec![1, 2, 3, 4])).unwrap();
+    let dense = compact_label_dictionary(dict.clone()).unwrap();
+    assert!(Arc::ptr_eq(&dense, &dict));
+    let fresh = take(&dense, &UInt32Array::from(vec![1, 2, 3, 4]), None).unwrap();
     // More rows than non-null slots, but the largest value is no longer referenced.
     for sparse in [fresh, dense.slice(1, 4)] {
-        let retained = compact_label_dictionaries(sparse).unwrap();
-        assert!(Arc::ptr_eq(retained.schema_ref(), dense.schema_ref()));
+        let retained = compact_label_dictionary(sparse).unwrap();
         let dict = retained
-            .column(0)
             .as_any()
             .downcast_ref::<DictionaryArray<UInt32Type>>()
             .unwrap();
@@ -2591,13 +2764,11 @@ fn label_dictionary_shares_dense_values_and_prunes_sparse_values() {
         (0..1024).map(|id| format!("{id:0256}")),
     ));
     let keys = UInt32Array::from_iter_values(0..1024);
-    let dict: ArrayRef =
+    let labels: ArrayRef =
         Arc::new(DictionaryArray::<UInt32Type>::try_new(keys, values.clone()).unwrap());
-    let batch = RecordBatch::try_from_iter([("tag", dict)]).unwrap();
     for (rows, shared) in [(768, true), (512, true), (256, false)] {
-        let retained = compact_label_dictionaries(batch.slice(0, rows)).unwrap();
+        let retained = compact_label_dictionary(labels.slice(0, rows)).unwrap();
         let dict = retained
-            .column(0)
             .as_any()
             .downcast_ref::<DictionaryArray<UInt32Type>>()
             .unwrap();
@@ -2616,14 +2787,12 @@ fn one_fresh_label_does_not_pin_a_dense_dictionary() {
     ]));
     let keys = UInt32Array::from(vec![1, 2, 3]);
     let dict: ArrayRef = Arc::new(DictionaryArray::<UInt32Type>::try_new(keys, values).unwrap());
-    let batch = RecordBatch::try_from_iter([("tag", dict.clone())]).unwrap();
-    let full = compact_label_dictionaries(batch).unwrap();
-    assert!(Arc::ptr_eq(full.column(0), &dict));
-    let fresh = take_record_batch(&full, &UInt64Array::from(vec![2])).unwrap();
+    let full = compact_label_dictionary(dict.clone()).unwrap();
+    assert!(Arc::ptr_eq(&full, &dict));
+    let fresh = take(&full, &UInt32Array::from(vec![2]), None).unwrap();
     for sparse in [fresh, full.slice(2, 1)] {
-        let retained = compact_label_dictionaries(sparse).unwrap();
+        let retained = compact_label_dictionary(sparse).unwrap();
         let dict = retained
-            .column(0)
             .as_any()
             .downcast_ref::<DictionaryArray<UInt32Type>>()
             .unwrap();
@@ -2644,12 +2813,10 @@ fn one_fresh_label_does_not_pin_a_dense_dictionary() {
 fn small_key_slice_keeps_shared_label_values() {
     let values: ArrayRef = Arc::new(StringArray::from(vec![None, Some("a")]));
     let keys = UInt32Array::from(vec![1; 1024]);
-    let dict: ArrayRef =
+    let labels: ArrayRef =
         Arc::new(DictionaryArray::<UInt32Type>::try_new(keys, values.clone()).unwrap());
-    let batch = RecordBatch::try_from_iter([("tag", dict)]).unwrap();
-    let retained = compact_label_dictionaries(batch.slice(0, 1)).unwrap();
+    let retained = compact_label_dictionary(labels.slice(0, 1)).unwrap();
     let dict = retained
-        .column(0)
         .as_any()
         .downcast_ref::<DictionaryArray<UInt32Type>>()
         .unwrap();
@@ -2828,6 +2995,55 @@ async fn overlapping_indexes_deduplicate_by_id() {
     build(&engine, &region).await;
     let chunks = prepared_raw_chunks(&engine, region.region_id).await;
     assert_eq!(samples(&chunks), vec![(1000, 2.0)]);
+    engine.stop().await.unwrap();
+}
+
+/// A scan that reads only series IDs also skips the series that an earlier index has returned.
+#[tokio::test]
+async fn id_only_discovery_skips_series_of_earlier_indexes() {
+    let (_env, engine, region) = authoritative_fixture("last_row").await;
+    for timestamp in [1000, 2000] {
+        write(&engine, &region, 7, timestamp, Some(1.0)).await;
+        flush_region(&engine, region.region_id, None).await;
+    }
+    assert_eq!(2, region.version().ssts.series_indexes().len());
+
+    let metadata = region.metadata();
+    let mut input = scan_input(&region, (0..metadata.column_metadatas.len()).collect());
+    input.predicate = PredicateGroup::new(&metadata, &[]).unwrap();
+    let scan = SeriesScan::new(input);
+    let binding = RawLabelSource::PrimaryKey {
+        metric_name: Arc::from("fixture"),
+        physical_metadata: scan.metadata(),
+        logical_tags: vec![BoundTag {
+            column_id: ReservedColumnId::tsid(),
+            name: Arc::from(DATA_SCHEMA_TSID_COLUMN_NAME),
+        }]
+        .into(),
+    };
+    let ctx = QueryScanContext {
+        explain_verbose: true,
+        ..Default::default()
+    };
+    // Without read-ahead the second index opens after the first one is consumed.
+    let permits = READ_AHEAD_PERMITS.available_permits() as u32;
+    let _permits = READ_AHEAD_PERMITS.acquire_many(permits).await.unwrap();
+    let source = scan
+        .prepare_series(&ctx, &ExecutionPlanMetricsSet::new(), &binding)
+        .await
+        .unwrap()
+        .unwrap();
+    let chunks = source
+        .read_series(0..source.num_series())
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(vec![(1000, 1.0), (2000, 1.0)], samples(&chunks));
+    assert_eq!(
+        1,
+        narthex_count(&verbose_metrics(&scan), "series_discovered_skipped")
+    );
     engine.stop().await.unwrap();
 }
 
@@ -5193,6 +5409,120 @@ async fn narrow_primary_key_binding_keeps_filter_and_partition_dependencies(
     assert_eq!(
         identities,
         [(10u32, 1u64, 1000i64), (10, 2, 2000), (11, 1, 4000)]
+    );
+    engine.stop().await.unwrap();
+}
+
+fn bind(metadata: store_api::metadata::RegionMetadataRef, tags: &[(u32, &str)]) -> RawLabelSource {
+    RawLabelSource::PrimaryKey {
+        metric_name: Arc::from("fixture"),
+        physical_metadata: metadata,
+        logical_tags: tags
+            .iter()
+            .map(|(column_id, name)| BoundTag {
+                column_id: *column_id,
+                name: Arc::from(*name),
+            })
+            .collect::<Vec<_>>()
+            .into(),
+    }
+}
+
+/// A scan that leaves labels out tells its series apart by the TSID, or compares them by the digest
+/// of the labels it left out. The labels themselves can be read later for some of the series, from
+/// the series index or a memtable.
+#[tokio::test]
+async fn narrowed_series_keep_their_identity_and_late_labels() {
+    use datatypes::series::OMITTED_LABELS_DIGEST;
+
+    let (_env, engine, region) = authoritative_fixture("last_row").await;
+    // Series 3 has an empty label, which is an absent one.
+    let tags = [["a", "x"], ["a", "y"], ["b", "x"], ["a", ""]];
+    for (id, tags) in tags.iter().enumerate() {
+        write_with_tags(&engine, &region, id as u64, 1000, Some(1.0), tags).await;
+        if id == 1 {
+            flush_region(&engine, region.region_id, None).await;
+            build(&engine, &region).await;
+        }
+    }
+    let table = || col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME).eq(lit(10_u32));
+    let scan = SeriesScan::new(projection_scan_input(&region, vec![table()]));
+    let metadata = scan.metadata();
+    let ctx = QueryScanContext::default();
+    let read = async |labels: &RawLabelSource| {
+        let scan = SeriesScan::new(projection_scan_input(&region, vec![table()]));
+        let source = scan
+            .prepare_series(&ctx, &ExecutionPlanMetricsSet::new(), labels)
+            .await
+            .unwrap()
+            .unwrap();
+        let chunks = source
+            .read_series(0..source.num_series())
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        chunks
+            .iter()
+            .map(|chunk| (metric_id(chunk).1, chunk.metric.clone().unwrap()))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let complete = read(&labels(metadata.clone())).await;
+    assert_eq!(complete.len(), tags.len());
+
+    let tsid = ReservedColumnId::tsid();
+    let narrowed = bind(
+        metadata.clone(),
+        &[(0, "tag_0"), (tsid, DATA_SCHEMA_TSID_COLUMN_NAME)],
+    );
+    let by_id = read(&narrowed).await;
+    for (id, series) in &by_id {
+        assert_eq!(series.get("tag_0"), complete[id].get("tag_0"));
+        assert_eq!(series.get("tag_1"), None);
+        assert_eq!(
+            series.get(DATA_SCHEMA_TSID_COLUMN_NAME),
+            Some(id.to_string().as_str())
+        );
+    }
+
+    let omitted = ReservedColumnId::omitted_labels();
+    for (bound, name) in [(0, "tag_0"), (1, "tag_1")] {
+        let digests = read(&bind(
+            metadata.clone(),
+            &[(bound, name), (omitted, OMITTED_LABELS_DIGEST)],
+        ))
+        .await;
+        for (id, series) in &digests {
+            assert_eq!(series.digest(|_| true), complete[id].digest(|_| true));
+        }
+    }
+
+    // As in a query, the scan that returns the series does not read `tag_1`.
+    let reader = scan
+        .series_label_reader(&ctx, 0, &labels(metadata.clone()))
+        .unwrap()
+        .expect("the scan reads one logical table");
+    scan.prepare_series(&ctx, &ExecutionPlanMetricsSet::new(), &narrowed)
+        .await
+        .unwrap()
+        .unwrap();
+    for ids in [&[1, 2][..], &[0, 1, 2, 3], &[3], &[]] {
+        let late = reader.read_labels(ids).await.unwrap();
+        assert_eq!(late.len(), ids.len());
+        for (id, late) in ids.iter().zip(late) {
+            assert_eq!(late, complete[id]);
+        }
+    }
+    let error = reader.read_labels(&[1, 9]).await.unwrap_err();
+    assert!(format!("{error:?}").contains("no labels for series 9"));
+
+    // A TSID names no single series when the scan reads several tables.
+    let physical = SeriesScan::new(projection_scan_input(&region, vec![]));
+    assert!(
+        physical
+            .series_label_reader(&ctx, 0, &labels(metadata))
+            .unwrap()
+            .is_none()
     );
     engine.stop().await.unwrap();
 }

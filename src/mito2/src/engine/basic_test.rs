@@ -873,15 +873,16 @@ async fn test_sparse_delete_rejects_invalid_time_index() {
     let RegionRequest::Put(put) = sparse_metric_put(key, 0, None) else {
         unreachable!()
     };
+    // The encoded primary key stays first, as a sparse write must have it there.
+    let mut misplaced_ts = put.rows.clone();
+    misplaced_ts.schema.swap(1, 2);
+    misplaced_ts.rows[0].values.swap(1, 2);
     let mut rows = put.rows;
     rows.schema.truncate(2);
     rows.rows[0].values.truncate(2);
 
-    let mut null_ts = rows.clone();
+    let mut null_ts = rows;
     null_ts.rows[0].values[1].value_data = None;
-    let mut misplaced_ts = rows;
-    misplaced_ts.schema.swap(0, 1);
-    misplaced_ts.rows[0].values.swap(0, 1);
     for (rows, reason) in [
         (null_ts, "column ts is not null but input has null"),
         (misplaced_ts, "time index column ts in the second column"),
@@ -1181,6 +1182,24 @@ async fn test_engine_with_write_cache_with_format(flat_format: bool) {
         .next()
         .expect("write-cache flushed SST")
         .clone();
+    let batches =
+        futures::StreamExt::collect::<Vec<_>>(engine.scan_ssts_cache(&[], 1, true, true)).await;
+    let [entry] = batches[0].as_slice() else {
+        panic!("expected a single flushed SST")
+    };
+    assert_eq!(entry.file_id, file.meta_ref().file_id);
+    assert!(entry.file_size > 0);
+    assert_eq!(entry.cached_size, entry.file_size);
+    assert_eq!(entry.cached_index_size, entry.index_file_size);
+    let budgets = engine.inspect_caches(&[]);
+    let data = budgets
+        .iter()
+        .find(|row| row.cache_name == "write_cache_data")
+        .unwrap();
+    assert_eq!(data.used, entry.file_size);
+    assert_eq!(data.entries, 1);
+    assert!(data.capacity >= data.used);
+
     let reader = region
         .access_layer
         .read_sst(file)
@@ -2315,7 +2334,7 @@ async fn test_manifest_scan_region_filter() {
     // Region pruning must happen before acquiring a manifest snapshot. Holding
     // another region's write lock would deadlock an unpruned enumeration.
     let unrelated = engine.get_region(RegionId::new(11, 0)).unwrap();
-    let guard = unrelated.region_ctx.manifest_manager.write().await;
+    let guard = unrelated.region_ctx.manifest_lock_for_test().write().await;
     // Node and directory predicates also reject candidates before opening any
     // manifest; otherwise the locked region would block these empty scans.
     for predicate in [
@@ -2429,7 +2448,7 @@ async fn add_manifest_scan_region(
     };
     region
         .region_ctx
-        .manifest_manager
+        .manifest_lock_for_test()
         .write()
         .await
         .update(
@@ -2461,7 +2480,7 @@ async fn test_manifest_scan_table_filter() {
     // A table predicate must exclude other tables before locking their manifests,
     // while keeping every region of the selected table (including the same number).
     let unrelated = engine.get_region(unrelated_id).unwrap();
-    let guard = unrelated.region_ctx.manifest_manager.write().await;
+    let guard = unrelated.region_ctx.manifest_lock_for_test().write().await;
     let batches = tokio::time::timeout(
         Duration::from_secs(5),
         engine

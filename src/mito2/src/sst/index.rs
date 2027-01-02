@@ -1619,7 +1619,8 @@ impl IndexBuildTask {
         };
         let publication = self
             .region_ctx
-            .update_manifest_for_index(&self.source, updated)
+            .manifest_writer()
+            .index(&self.source, updated)
             .await?;
         if let IndexPublication::Committed {
             manifest_version, ..

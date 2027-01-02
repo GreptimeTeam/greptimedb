@@ -15,12 +15,9 @@
 use std::sync::{Arc, Weak};
 
 use common_catalog::consts::INFORMATION_SCHEMA_COMPACTION_TASKS_TABLE_ID;
-use common_error::ext::BoxedError;
 use common_recordbatch::SendableRecordBatchStream;
-use common_recordbatch::adapter::AsyncRecordBatchStreamAdapter;
 use datafusion::physical_plan::ExecutionPlan;
 use datatypes::schema::SchemaRef;
-use snafu::ResultExt;
 use store_api::compaction_task::CompactionTaskEntry;
 use store_api::storage::{ScanRequest, TableId};
 
@@ -67,23 +64,12 @@ impl SystemTable for InformationSchemaCompactionTasks {
     }
 
     fn to_stream(&self, request: ScanRequest) -> Result<SendableRecordBatchStream> {
-        let schema = utils::projected_schema(&self.schema, &request)?;
-
-        let info_ext = utils::information_extension(&self.catalog_manager)?;
-        let req =
-            utils::inspect_request(DatanodeInspectKind::CompactionTasks, &self.schema, request)?;
-
-        let future = async move {
-            info_ext
-                .inspect_datanode(req)
-                .await
-                .map_err(BoxedError::new)
-                .context(common_recordbatch::error::ExternalSnafu)
-        };
-        Ok(Box::pin(AsyncRecordBatchStreamAdapter::new(
-            schema,
-            Box::pin(future),
-        )))
+        utils::inspect_stream(
+            &self.catalog_manager,
+            DatanodeInspectKind::CompactionTasks,
+            &self.schema,
+            request,
+        )
     }
 
     fn scan_plan(&self, request: ScanRequest) -> Result<Option<Arc<dyn ExecutionPlan>>> {

@@ -29,9 +29,7 @@ use crate::key::table_name::TableNameKey;
 use crate::key::table_route::TableRouteKey;
 use crate::key::tombstone::to_tombstone_key;
 use crate::key::view_info::ViewInfoKey;
-use crate::key::{
-    MetadataKey, drop_generation_key, dropped_at_key, purging_key, retention_expires_at_key,
-};
+use crate::key::{MetadataKey, tombstone_marker_keys};
 
 /// KvBackend cache invalidator
 #[async_trait::async_trait]
@@ -107,12 +105,7 @@ where
                     let key = ViewInfoKey::new(*table_id);
                     self.invalidate_key(&key.to_bytes()).await;
 
-                    for key in [
-                        dropped_at_key(*table_id),
-                        retention_expires_at_key(*table_id),
-                        drop_generation_key(*table_id),
-                        purging_key(*table_id),
-                    ] {
+                    for key in tombstone_marker_keys(*table_id) {
                         self.invalidate_key(&to_tombstone_key(&key)).await;
                     }
                 }

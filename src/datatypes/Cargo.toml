@@ -38,6 +38,7 @@ serde_json.workspace = true
 snafu.workspace = true
 sqlparser.workspace = true
 sqlparser_derive = "0.1"
+twox-hash.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true

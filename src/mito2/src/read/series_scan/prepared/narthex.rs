@@ -14,14 +14,17 @@
 
 //! Authoritative narthex inputs for scanner-wide series preparation.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
 use api::v1::SemanticType;
+use bytes::Bytes;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion_expr::Expr;
-use datatypes::arrow::array::{ArrayRef, StringBuilder, UInt32Array, UInt64Array};
+use datatypes::arrow::array::{
+    ArrayBuilder, ArrayRef, StringBuilder, UInt32Array, UInt64Array, new_null_array,
+};
 use datatypes::arrow::compute::filter_record_batch;
 use datatypes::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datatypes::arrow::record_batch::RecordBatch;
@@ -33,8 +36,9 @@ use mito_codec::row_converter::{CompositeValues, PrimaryKeyCodec, SparsePrimaryK
 use snafu::ResultExt;
 use store_api::metadata::RegionMetadataRef;
 use store_api::region_engine::PartitionRange;
-use store_api::storage::MetadataTagScan;
 use store_api::storage::consts::{ReservedColumnId, SEQUENCE_COLUMN_NAME, is_internal_column};
+use store_api::storage::{MetadataTagScan, TableId};
+use tokio::sync::OnceCell;
 
 use crate::cache::columnar::NarthexCache;
 use crate::error::{
@@ -46,8 +50,9 @@ use crate::extension::{ExtensionRange, NarthexReadRequest, NarthexReader};
 use crate::read::range::RowGroupIndex;
 use crate::read::scan_region::{ScanInput, StreamContext};
 use crate::read::scan_util::PartitionMetrics;
-use crate::read::series_scan::prepared::{PreparedSamplesSource, SeriesDiscovery, invalid};
-use crate::series_index::ROW_COUNT_COLUMN;
+use crate::read::series_scan::prepared::{
+    Candidate, PreparedSamplesSource, SeriesDiscovery, invalid,
+};
 use crate::series_index::columnar::reader::ColumnarReader;
 use crate::series_index::format::{
     FormatReader, MergeSamples, PutSequence, SamplesBatch, SamplesFormatReader, SamplesReadRequest,
@@ -55,6 +60,7 @@ use crate::series_index::format::{
 };
 use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::samples::reader::SamplesReader;
+use crate::series_index::{MetricSeriesId, ROW_COUNT_COLUMN};
 use crate::sst::file::{FileTimeRange, overlaps};
 use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME as TABLE_ID_COLUMN,
@@ -711,6 +717,8 @@ fn convert_batch(
     ))
 }
 
+const MAX_CONCURRENT_OPENS: usize = 16;
+
 /// Opens the sample and series sources of a scan. Memtable series sources expose only the tags in
 /// `columns` or read by `conjuncts`; series indexes keep their stored schema.
 pub(crate) async fn open_sources(
@@ -722,29 +730,18 @@ pub(crate) async fn open_sources(
     pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
 ) -> Result<(Vec<PreparedSamplesSource>, SeriesDiscovery)> {
     let mut indices = file_indices(context, ranges)?;
-    let indexes = context
-        .input
-        .narthex_series_indexes
-        .iter()
-        .positions(|file| {
-            let index_range = file.time_range();
-            indices
-                .iter()
-                .any(|i| overlaps(&index_range, &context.input.files[*i].time_range()))
-        })
-        .collect::<Vec<_>>();
+    let mut indexes = covering_series_indexes(context, &indices);
+    // Discovery skips the series that it already has, so the index that covers the most goes first.
+    let files = &context.input.narthex_series_indexes;
+    indexes.sort_by_key(|i| std::cmp::Reverse(files[*i].num_rows()));
     // Only the index discovers persisted series. An empty partition rebuild
     // can leave sample files behind, even when the region ID was reused.
     if indexes.is_empty() {
         indices.clear();
     }
-    const MAX_CONCURRENT_OPENS: usize = 16;
     // Consume readers in input order to preserve source order during the merge.
     let (indexes, mut samples) = futures::try_join!(
-        stream::iter(indexes)
-            .map(|i| open_series_index(context, i, metrics))
-            .buffered(MAX_CONCURRENT_OPENS)
-            .try_collect::<Vec<_>>(),
+        open_series_indexes(context, indexes, metrics),
         stream::iter(indices)
             .map(|i| async move {
                 let file = &context.input.files[i];
@@ -763,6 +760,93 @@ pub(crate) async fn open_sources(
     for (reader, range) in indexes {
         series.push_back((Box::new(reader), Some(range)));
     }
+    for (discovery, time_range) in open_memtables(context, ranges, columns, conjuncts, pool) {
+        samples.push(PreparedSamplesSource {
+            reader: discovery.samples.clone(),
+            file_id: None,
+            time_range,
+        });
+        series.push_back((Box::new(discovery), None));
+    }
+    Ok((samples, series))
+}
+
+/// Opens the series sources of a scan to look up series by ID. A series has the same tags in every
+/// source, so the sources that hold the latest series come first and the memtables come last.
+pub(super) async fn open_series(
+    context: &StreamContext,
+    ranges: &[PartitionRange],
+    table_id: TableId,
+    candidates: &Arc<Vec<Candidate>>,
+    columns: &HashSet<String>,
+    metrics: Option<&PartitionMetrics>,
+    pool: &Arc<dyn MemoryPool>,
+) -> Result<Vec<Box<dyn FormatReader>>> {
+    let indexes = covering_series_indexes(context, &file_indices(context, ranges)?);
+    let mut indexes = open_series_indexes(context, indexes, metrics).await?;
+    indexes.sort_by_key(|(_, (_, end))| std::cmp::Reverse(*end));
+    let mut series: Vec<Box<dyn FormatReader>> = Vec::new();
+    for (reader, _) in indexes {
+        series.push(Box::new(reader));
+    }
+    let mut raw = Vec::new();
+    for (reader, _) in open_memtables(context, ranges, columns, &[], pool) {
+        // Encoded memtables find a series by the ID ranges of their blocks.
+        match reader.samples.encoded.is_some() {
+            true => series.push(Box::new(reader)),
+            false => raw.push(reader),
+        }
+    }
+    if let Some(reader) = raw.first() {
+        series.push(Box::new(RawSeriesLookup {
+            schema: reader.schema.clone(),
+            keys: Arc::new(RawSeriesKeys {
+                table_id,
+                memtables: raw.into_iter().map(|reader| reader.samples).collect(),
+                candidates: candidates.clone(),
+                pool: pool.clone(),
+                slots: OnceCell::new(),
+            }),
+        }));
+    }
+    Ok(series)
+}
+
+/// Returns the series indexes that overlap any of the sample files in `files`.
+fn covering_series_indexes(context: &StreamContext, files: &BTreeSet<usize>) -> Vec<usize> {
+    context
+        .input
+        .narthex_series_indexes
+        .iter()
+        .positions(|index| {
+            let index_range = index.time_range();
+            files
+                .iter()
+                .any(|i| overlaps(&index_range, &context.input.files[*i].time_range()))
+        })
+        .collect()
+}
+
+async fn open_series_indexes(
+    context: &StreamContext,
+    indexes: Vec<usize>,
+    metrics: Option<&PartitionMetrics>,
+) -> Result<Vec<(ColumnarReader, FileTimeRange)>> {
+    stream::iter(indexes)
+        .map(|i| open_series_index(context, i, metrics))
+        .buffered(MAX_CONCURRENT_OPENS)
+        .try_collect()
+        .await
+}
+
+fn open_memtables(
+    context: &StreamContext,
+    ranges: &[PartitionRange],
+    columns: &HashSet<String>,
+    conjuncts: &[&Expr],
+    pool: &Arc<dyn MemoryPool>,
+) -> Vec<(MemtableSeriesReader, Option<FileTimeRange>)> {
+    let mut readers = Vec::new();
     let mut seen = BTreeSet::new();
     let mut series_schema = None;
     for range in ranges {
@@ -776,14 +860,9 @@ pub(crate) async fn open_sources(
                         memtable_series_schema(context.input.region_metadata(), columns, conjuncts)
                     })
                     .clone();
-                let discovery =
+                let reader =
                     MemtableSeriesReader::new(&context.input, source, schema, pool.clone());
-                samples.push(PreparedSamplesSource {
-                    reader: discovery.samples.clone(),
-                    file_id: None,
-                    time_range,
-                });
-                series.push_back((Box::new(discovery), None));
+                readers.push((reader, time_range));
             };
             #[cfg(feature = "enterprise")]
             if let Some(ExtensionRange::Narthex(reader)) =
@@ -798,7 +877,7 @@ pub(crate) async fn open_sources(
             }
         }
     }
-    Ok((samples, series))
+    readers
 }
 
 async fn open_series_index(
@@ -898,30 +977,37 @@ fn selected_ranges(
     use crate::read::flat_merge::FlatMergeIterator;
 
     let schema = input.mapper.input_arrow_schema(false);
-    let projection: Arc<Vec<_>> = Arc::new(
+    let projection: Vec<_> = schema
+        .fields()
+        .iter()
+        .enumerate()
+        .filter(|(_, field)| {
+            input
+                .region_metadata()
+                .column_by_name(field.name())
+                .is_none_or(|c| c.semantic_type != SemanticType::Tag)
+        })
+        .map(|(index, _)| index)
+        .collect();
+    let schema = Arc::new(schema.project(&projection).context(ComputeArrowSnafu)?);
+    let columns: Arc<Vec<_>> = Arc::new(
         schema
             .fields()
             .iter()
-            .enumerate()
-            .filter(|(_, field)| {
-                input
-                    .region_metadata()
-                    .column_by_name(field.name())
-                    .is_none_or(|c| c.semantic_type != SemanticType::Tag)
-            })
-            .map(|(index, _)| index)
+            .map(|field| field.name().clone())
             .collect(),
     );
     let ids: Arc<[_]> = ids.into();
     let mut iters = Vec::<BoxedRecordBatchIterator>::with_capacity(ranges.len());
     for range in ranges {
         let iter = range.build_selected_iter(ids.clone())?;
-        let columns = projection.clone();
+        let columns = columns.clone();
         let selection = crate::series_index::format::SampleSelection::SelectedIds(ids.clone());
         iters.push(Box::new(iter.filter_map(move |batch| {
             batch
                 .and_then(|batch| {
-                    let batch = batch.project(&columns).context(ComputeArrowSnafu)?;
+                    let projection = projection_indices(batch.schema_ref(), &columns)?;
+                    let batch = batch.project(&projection).context(ComputeArrowSnafu)?;
                     select_samples(batch, &selection)
                 })
                 .transpose()
@@ -930,7 +1016,6 @@ fn selected_ranges(
     if iters.len() == 1 {
         return Ok(iters.remove(0));
     }
-    let schema = Arc::new(schema.project(&projection).context(ComputeArrowSnafu)?);
     Ok(Box::new(FlatMergeIterator::new(
         schema,
         iters,
@@ -946,7 +1031,7 @@ fn select_samples(
     use crate::series_index::samples::{SampleIds, encode_metric_prefix};
     use crate::sst::parquet::flat_format::primary_key_column_index;
     use datatypes::arrow::array::{
-        ArrayBuilder, BinaryBuilder, BooleanArray, BooleanBufferBuilder, DictionaryArray,
+        BinaryBuilder, BooleanArray, BooleanBufferBuilder, DictionaryArray,
     };
     use datatypes::arrow::datatypes::UInt32Type;
 
@@ -1185,7 +1270,7 @@ impl FormatReader for MemtableSeriesReader {
                 if previous == Some(key.id()) { continue; }
                 previous = Some(key.id());
                 if request.ids.as_ref().is_some_and(|ids| !ids.contains(&key.id())) { continue; }
-                if request.discovered_ids.as_ref().is_some_and(|keys| keys.binary_search(&key.id()).is_ok()) {
+                if request.discovered.as_ref().is_some_and(|ids| ids.contains(&key.id())) {
                     duplicates += 1;
                     continue;
                 }
@@ -1207,6 +1292,86 @@ impl FormatReader for MemtableSeriesReader {
                 metrics.prepare_fallback_duplicate_keys += duplicates;
             }
         }))
+    }
+}
+
+struct RawSeriesLookup {
+    schema: SchemaRef,
+    keys: Arc<RawSeriesKeys>,
+}
+
+impl FormatReader for RawSeriesLookup {
+    fn schema(&self) -> SchemaRef {
+        self.schema.clone()
+    }
+
+    fn read(&self, request: SeriesReadRequest) -> Result<BoxStream<'static, Result<RecordBatch>>> {
+        let (schema, tags) = sparse_projection(&self.schema, &request)?;
+        let keys = self.keys.clone();
+        Ok(Box::pin(async_stream::try_stream! {
+            let ids = request
+                .ids
+                .as_ref()
+                .ok_or_else(|| invalid("a series lookup without IDs"))?;
+            let (slots, _) = keys
+                .slots
+                .get_or_try_init(|| keys.read(request.metrics.clone()))
+                .await?;
+            let found = ids
+                .iter()
+                .filter_map(|id| {
+                    let key = slots[keys.slot(*id)?].as_ref()?;
+                    Some(ExactSeriesKey::from_encoded(*id, key.clone()))
+                })
+                .collect::<Vec<_>>();
+            for found in found.chunks(1024) {
+                yield series_batch(&schema, &tags, found, &request)?;
+            }
+        }))
+    }
+}
+
+/// The keys that raw memtables have for the series of a scan. Raw memtables have no order to find a
+/// series by. The first lookup reads all their keys, so that lookups in many small batches do not.
+struct RawSeriesKeys {
+    table_id: TableId,
+    memtables: Vec<Arc<NarthexMemtableReader>>,
+    /// The series that the scan selected, in ID order.
+    candidates: Arc<Vec<Candidate>>,
+    pool: Arc<dyn MemoryPool>,
+    /// The key of each candidate that a raw memtable has. It borrows the buffer of the memtable.
+    slots: OnceCell<(Vec<Option<Bytes>>, MemoryReservation)>,
+}
+
+impl RawSeriesKeys {
+    fn slot(&self, id: MetricSeriesId) -> Option<usize> {
+        self.candidates
+            .binary_search_by_key(&id, |candidate| candidate.key)
+            .ok()
+    }
+
+    async fn read(
+        &self,
+        metrics: Option<PartitionMetrics>,
+    ) -> Result<(Vec<Option<Bytes>>, MemoryReservation)> {
+        let reservation = MemoryConsumer::new("RawSeriesKeys").register(&self.pool);
+        reservation
+            .try_grow(self.candidates.len() * size_of::<Option<Bytes>>())
+            .context(ScanMemoryExhaustedSnafu)?;
+        let mut slots = vec![None; self.candidates.len()];
+        for memtable in &self.memtables {
+            let mut keys = memtable.read_series_keys(
+                TableIdSelection::Singleton(self.table_id),
+                Some(self.pool.clone()),
+                metrics.clone(),
+            )?;
+            while let Some(key) = keys.try_next().await? {
+                if let Some(slot) = self.slot(key.id()) {
+                    slots[slot].get_or_insert_with(|| key.into_bytes());
+                }
+            }
+        }
+        Ok((slots, reservation))
     }
 }
 
@@ -1241,23 +1406,31 @@ fn series_batch(
     request: &SeriesReadRequest,
 ) -> Result<RecordBatch> {
     let codec = SparsePrimaryKeyCodec::schemaless();
-    let mut values: Vec<_> = tags
-        .iter()
-        .map(|_| StringBuilder::with_capacity(keys.len(), 0))
-        .collect();
-    for key in keys {
+    let positions: HashMap<u32, usize> = tags.iter().copied().zip(0..).collect();
+    // A key has a few of the tags that a physical table can have thousands of, so a column exists
+    // once a key has its tag.
+    let mut values: Vec<Option<StringBuilder>> = tags.iter().map(|_| None).collect();
+    for (row, key) in keys.iter().enumerate() {
         let CompositeValues::Sparse(decoded) = codec.decode(key.bytes()).context(DecodeSnafu)?
         else {
             return Err(invalid("narthex series requires sparse keys"));
         };
-        for (id, column) in tags.iter().zip(&mut values) {
-            match decoded.get_or_null(*id) {
-                Value::String(value) => column.append_value(value.as_utf8()),
-                Value::Null => column.append_null(),
+        for (id, value) in decoded.iter() {
+            let Some(position) = positions.get(id) else {
+                continue;
+            };
+            let value = match value {
+                Value::String(value) => value.as_utf8(),
+                Value::Null => continue,
                 _ => return Err(invalid("narthex series requires string tags")),
-            }
+            };
+            let column = values[*position]
+                .get_or_insert_with(|| StringBuilder::with_capacity(keys.len(), 0));
+            column.append_nulls(row - column.len());
+            column.append_value(value);
         }
     }
+    let nulls = new_null_array(&DataType::Utf8, keys.len());
     let mut columns: Vec<ArrayRef> = vec![
         Arc::new(UInt32Array::from(
             keys.iter().map(|key| key.id().table_id).collect::<Vec<_>>(),
@@ -1267,11 +1440,13 @@ fn series_batch(
         )),
         Arc::new(UInt64Array::from(vec![1; keys.len()])),
     ];
-    columns.extend(
-        values
-            .iter_mut()
-            .map(|column| Arc::new(column.finish()) as ArrayRef),
-    );
+    columns.extend(values.into_iter().map(|column| match column {
+        Some(mut column) => {
+            column.append_nulls(keys.len() - column.len());
+            Arc::new(column.finish()) as ArrayRef
+        }
+        None => nulls.clone(),
+    }));
     let batch = RecordBatch::try_new(schema.clone(), columns).context(NewRecordBatchSnafu)?;
     project_series(batch, request)
 }

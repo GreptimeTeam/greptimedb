@@ -2207,52 +2207,12 @@ fn a_refused_merge_leaves_the_retained_figure_unchanged() {
     );
 }
 
-/// Building a label key copies the metric name, so the merge admits it even for a group and block
-/// it already has.
+/// The group's labels hold the metric name, and the key that finds the group does not.
 #[test]
-fn merge_admits_the_key_even_for_an_existing_group() {
-    let schema = schema(&["value"]);
-    let series = input(&schema, metric("m", &[("job", "a")]), 0, &[vec![Some(1.0)]]);
-    let partial = || {
-        let mut aggregator =
-            FloatAggregator::try_new(&schema, AggregateOp::Sum, Grouping::By(&[])).unwrap();
-        aggregator.update(&series).unwrap();
-        aggregator.finish_partial().unwrap()
-    };
-    let mut merger = FloatMerger::try_new(&schema, AggregateOp::Sum, Grouping::By(&[])).unwrap();
-    merge_partial(&mut merger, &schema, partial());
-    let retained = merger.state_bytes();
-    let mut calls = 0;
-    let result = merge_partial_budgeted(&mut merger, &schema, partial(), |_| {
-        calls += 1;
-        Err(DataFusionError::Execution("pool exhausted".into()))
-    });
-    assert!(result.is_err());
-    assert!(calls > 0, "the key was built without an admission");
-    assert_eq!(merger.state_bytes(), retained, "a refused key was kept");
-
-    // An existing group and block allocate no block, but the key still is admitted.
-    let mut merger = FloatMerger::try_new(&schema, AggregateOp::Sum, Grouping::By(&[])).unwrap();
-    merge_partial(&mut merger, &schema, partial());
-    let mut calls = 0;
-    merge_partial_budgeted(&mut merger, &schema, partial(), |_| {
-        calls += 1;
-        Ok(())
-    })
-    .unwrap();
-    assert!(
-        calls > 0,
-        "an existing group was merged without an admission"
-    );
-}
-
-/// The merge holds two allocations of the metric name: its group's labels, and the copy its label
-/// key made. Only one of them is why a longer name costs twice as much.
-#[test]
-fn a_long_metric_name_is_held_by_the_group_and_by_its_key() {
+fn a_long_metric_name_is_charged_once() {
     let schema = schema(&["value"]);
     let retained = |name: &str| {
-        // One point, so the group and its key are both opened; the block it needs is the same for
+        // One point, so the group is opened; the block it needs is the same for
         // both names and cancels in the difference.
         let partial = PartialAggregate {
             op: AggregateOp::Sum,
@@ -2272,11 +2232,7 @@ fn a_long_metric_name_is_held_by_the_group_and_by_its_key() {
     const EXTRA: usize = 1000;
     let long = format!("m{}", "x".repeat(EXTRA));
     let delta = retained(&long) - retained("m");
-    assert_eq!(
-        delta,
-        2 * EXTRA,
-        "the name is held once by the group and once by the key"
-    );
+    assert_eq!(delta, EXTRA);
 }
 
 /// Partial states merged in any partition and merge order give the serial result, within the

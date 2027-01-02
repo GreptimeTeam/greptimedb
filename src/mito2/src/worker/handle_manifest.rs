@@ -34,15 +34,13 @@ use crate::error::{
     EditRegionSnafu, RegionBusySnafu, RegionNotFoundSnafu, RegionStateSnafu,
     RejectWriteInStagingSnafu, Result,
 };
-use crate::manifest::action::{
-    RegionChange, RegionEdit, RegionMetaAction, RegionMetaActionList, RegionTruncate, TruncateKind,
-};
+use crate::manifest::action::{RegionChange, RegionEdit, RegionTruncate, TruncateKind};
 use crate::memtable::MemtableBuilderProvider;
 use crate::metrics::{EDIT_STAGE_ELAPSED, NARTHEX_INGEST_PAIRS};
 use crate::region::opener::{sanitize_region_options, version_builder_from_manifest_fields};
 use crate::region::options::RegionOptions;
 use crate::region::version::VersionControlRef;
-use crate::region::{LeaderMode, LeaderState, MitoRegionRef, RegionState, parse_partition_expr};
+use crate::region::{LeaderState, MitoRegionRef, RegionState, parse_partition_expr};
 use crate::request::{
     BackgroundNotify, BuildIndexRequest, DiscardUnflushedResult, OptionOutputTx,
     RegionChangeResult, RegionEditKind, RegionEditOutcome, RegionEditRequest, RegionEditResult,
@@ -411,12 +409,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             });
             return;
         }
-        // A region waiting for a reload recovers its files when the reload replaces it. A fence
-        // stops the manager and sets the mark under the manifest lock, so read both under it.
-        let requires_reopen = edit_result.result.is_err() && {
-            let manager = region.region_ctx.manifest_manager.read().await;
-            manager.is_stopped() && !region.state_control().is_reload_pending()
-        };
+        let requires_reopen = edit_result.result.is_err()
+            && region.region_ctx.requires_reopen_after_edit_failure().await;
         if let Err(error) = &edit_result.result
             && requires_reopen
         {
@@ -430,10 +424,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             });
             return;
         }
-        let need_compaction = if edit_result
-            .editing
-            .is_some_and(|editing| editing.mode() == LeaderMode::Staging)
-        {
+        let need_compaction = if edit_result.editing.is_some_and(LeaderState::is_staged_edit) {
             // Staged files stay invisible until the staging commit.
             false
         } else {
@@ -540,18 +531,15 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             let result = match durable {
                 Ok(()) if retire_series_indexes => {
                     region_ctx
-                        .update_manifest_for_partial_truncate(truncate.clone(), &ranges)
+                        .manifest_writer()
+                        .partial_truncate(truncate.clone(), &ranges)
                         .await
                 }
-                Ok(()) => {
-                    let actions = RegionMetaActionList::with_action(RegionMetaAction::Truncate(
-                        truncate.clone(),
-                    ));
-                    region_ctx
-                        .update_committed(LeaderState::TRUNCATING, actions)
-                        .await
-                        .map(|_| Vec::new())
-                }
+                Ok(()) => region_ctx
+                    .manifest_writer()
+                    .truncate(truncate.clone())
+                    .await
+                    .map(|_| Vec::new()),
                 Err(e) => Err(e),
             };
 
@@ -597,22 +585,13 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             // The frontier moves to the last written entry and sequence, so replaying the
             // WAL after a restart skips everything the memtables held. The WAL must be
             // durable through that entry before the manifest names it.
-            let edit = RegionEdit {
-                files_to_add: Vec::new(),
-                files_to_remove: Vec::new(),
-                timestamp_ms: None,
-                compaction_time_window: None,
-                flushed_entry_id: Some(discarded_entry_id),
-                flushed_sequence: Some(discarded_sequence),
-                committed_sequence: None,
-                ..Default::default()
-            };
-            let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit));
             let result = match durability_barrier.wait(discarded_entry_id).await {
-                Ok(()) => region_ctx
-                    .update_committed(LeaderState::TRUNCATING, action_list)
-                    .await
-                    .map(|_| ()),
+                Ok(()) => {
+                    region_ctx
+                        .manifest_writer()
+                        .discard_unflushed(discarded_entry_id, discarded_sequence)
+                        .await
+                }
                 Err(e) => Err(e),
             };
 
@@ -655,14 +634,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // Now the region is in altering state.
         common_runtime::spawn_global(async move {
             let new_meta = change.metadata.clone();
-            let action_list = RegionMetaActionList::with_action(RegionMetaAction::Change(change));
-
-            let result = region
-                .region_ctx
-                // Only a writable region starts altering, never a staging one.
-                .update_committed(LeaderState::ALTERING, action_list)
-                .await
-                .map(|_| ());
+            let result = region.region_ctx.manifest_writer().alter(change).await;
             let notify = WorkerRequest::Background {
                 region_id: region.region_id,
                 notify: BackgroundNotify::RegionChange(RegionChangeResult {
@@ -759,9 +731,13 @@ fn prepare_region_edit(
             reason: "Unsupported SST level",
         }
     );
-    if is_ingest {
+    if external {
         for index in &mut edit.series_indexes_to_add {
-            index.make_mut().partition_expr = ingest_scope.clone();
+            let index = index.make_mut();
+            index.inherits_source_sequence = false;
+            if is_ingest {
+                index.partition_expr = ingest_scope.clone();
+            }
         }
     }
     // A grouped ingest has just one shared index. Only the FIFO coalescer
@@ -802,6 +778,7 @@ fn prepare_region_edit(
             file.row_sequence_provenance = None;
             file.copied_row_sequence = None;
             file.sequence = NonZeroU64::new(last);
+            file.inherits_source_sequence = false;
             file.preserve_row_sequence = false;
             file.dedup_marker_trusted = false;
             bytes = bytes.saturating_add(file.file_size);
@@ -841,6 +818,7 @@ fn prepare_region_edit(
             let is_samples = matches!(file.format, file::FileFormat::NarthexSamples(_));
             if !external || is_samples {
                 file.sequence = existing.sequence;
+                file.inherits_source_sequence = existing.inherits_source_sequence;
                 file.preserve_row_sequence = existing.preserve_row_sequence;
                 file.copied_row_sequence = existing.copied_row_sequence;
                 if is_samples {
@@ -865,6 +843,7 @@ fn prepare_region_edit(
             }
         }
         assigns_sequence = true;
+        file.inherits_source_sequence = false;
         file.sequence = next_sequence.and_then(NonZeroU64::new);
         file.preserve_row_sequence = false;
         file.dedup_marker_trusted = !external && file.dedup_marker_trusted;
@@ -928,24 +907,12 @@ async fn edit_region(
     }
 
     region.region_ctx.intern_edit_partition_exprs(edit);
-    let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
-    let result = region
+    region
         .region_ctx
-        .update_manifest_for_edit(editing, action_list)
-        .await;
-    if let Err(error) = &result
-        && error.may_have_persisted_manifest_update()
-    {
-        // Recover the file list before accepting another edit after an uncertain write.
-        region
-            .region_ctx
-            .manifest_manager
-            .write()
-            .await
-            .stop()
-            .await;
-    }
-    result.map(|_| ())
+        .manifest_writer()
+        .edit(editing, edit.clone())
+        .await
+        .map(|_| ())
 }
 
 #[cfg(test)]
@@ -981,6 +948,7 @@ mod tests {
             FileMeta {
                 region_id,
                 file_id,
+                inherits_source_sequence: true,
                 row_sequence_provenance: Some(RowSequenceProvenance::Original),
                 ..Default::default()
             }
@@ -1000,6 +968,7 @@ mod tests {
         )
         .unwrap();
         assert!(!proved(&external), "an external caller proves nothing");
+        assert!(!external.files_to_add[0].inherits_source_sequence);
         assert!(original.has_original_row_sequences());
         assert!(original.sequence.is_none());
 
@@ -1018,6 +987,10 @@ mod tests {
         assert!(
             proved(&inventory),
             "a staging or copy route keeps the proof its inventory states"
+        );
+        assert!(
+            !inventory.files_to_add[0].inherits_source_sequence,
+            "a newly imported SST does not inherit the sender's sequence domain"
         );
         assert_eq!(
             allocation,
@@ -1064,7 +1037,14 @@ mod tests {
         let error = edit_region(&region, &mut edit, editing).await.unwrap_err();
         assert!(matches!(error, crate::error::Error::InvalidRequest { .. }));
         assert_eq!(manifest_version, region.region_ctx.manifest_version().await);
-        assert!(!region.region_ctx.manifest_manager.read().await.is_stopped());
+        assert!(
+            !region
+                .region_ctx
+                .manifest_lock_for_test()
+                .read()
+                .await
+                .is_stopped()
+        );
         assert!(
             region
                 .version()
@@ -1076,10 +1056,8 @@ mod tests {
         // A rejected edit must not poison the manager for a subsequent valid update.
         region
             .region_ctx
-            .update_manifest_for_edit(
-                LeaderState::EDITING,
-                RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit::default())),
-            )
+            .manifest_writer()
+            .edit(LeaderState::EDITING, RegionEdit::default())
             .await
             .unwrap();
         assert_eq!(
