@@ -19,6 +19,7 @@ use moka::future::Cache;
 use table::metadata::TableId;
 use table::table_name::TableName;
 
+use crate::cache::container::BatchConcurrency;
 use crate::cache::{CacheContainer, Initializer};
 use crate::instruction::CacheIdent;
 use crate::key::table_name::{TableNameKey, TableNameManager, TableNameManagerRef};
@@ -45,8 +46,7 @@ pub fn new_table_name_cache_with_concurrency(
     kv_backend: KvBackendRef,
     concurrency: Option<NonZeroU16>,
 ) -> TableNameCache {
-    let default_concurrency = NonZeroU16::new(8).unwrap_or(NonZeroU16::MIN);
-    let concurrency = concurrency.unwrap_or(default_concurrency);
+    let concurrency = concurrency.unwrap_or(crate::cache::table::DEFAULT_BATCH_CONCURRENCY);
     let table_name_manager = Arc::new(TableNameManager::new(kv_backend));
     let init = init_factory(table_name_manager.clone());
 
@@ -63,7 +63,7 @@ pub fn new_table_name_cache_with_concurrency(
                         .collect())
                 })
             }),
-            concurrency,
+            BatchConcurrency::Fixed(concurrency),
         )
 }
 

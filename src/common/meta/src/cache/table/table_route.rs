@@ -18,6 +18,7 @@ use moka::future::Cache;
 use snafu::OptionExt;
 use store_api::storage::TableId;
 
+use crate::cache::container::BatchConcurrency;
 use crate::cache::{CacheContainer, Initializer};
 use crate::error;
 use crate::instruction::CacheIdent;
@@ -36,24 +37,40 @@ pub fn new_table_route_cache(
     cache: Cache<(usize, TableId), Arc<TableRoute>>,
     kv_backend: KvBackendRef,
 ) -> TableRouteCache {
+    new_table_route_cache_with_concurrency(
+        name,
+        cache,
+        kv_backend,
+        BatchConcurrency::Progressive(super::DEFAULT_BATCH_CONCURRENCY),
+    )
+}
+
+pub(super) fn new_table_route_cache_with_concurrency(
+    name: String,
+    cache: Cache<(usize, TableId), Arc<TableRoute>>,
+    kv_backend: KvBackendRef,
+    concurrency: BatchConcurrency,
+) -> TableRouteCache {
     let table_route_manager = Arc::new(TableRouteManager::new(kv_backend));
     let init = init_factory(table_route_manager.clone());
 
-    CacheContainer::new(name, cache, init, CacheIdent::table_id_key).with_batch_initializer(
-        Arc::new(move |ids| {
-            let manager = table_route_manager.clone();
-            Box::pin(async move {
-                let routes = manager.table_route_storage().batch_get(&ids).await?;
-                Ok(ids
-                    .into_iter()
-                    .zip(routes)
-                    .filter_map(|(id, route)| {
-                        route.map(|route| (id, Arc::new(TableRoute::from(route))))
-                    })
-                    .collect())
-            })
-        }),
-    )
+    CacheContainer::new(name, cache, init, CacheIdent::table_id_key)
+        .with_cross_request_batch_initializer(
+            Arc::new(move |ids| {
+                let manager = table_route_manager.clone();
+                Box::pin(async move {
+                    Ok(manager
+                        .table_route_storage()
+                        .batch_get_results(&ids)
+                        .await?
+                        .map(|result| {
+                            result.map(|value| value.map(|value| Arc::new(TableRoute::from(value))))
+                        })
+                        .collect())
+                })
+            }),
+            concurrency,
+        )
 }
 
 fn init_factory(

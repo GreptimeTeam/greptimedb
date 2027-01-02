@@ -178,7 +178,7 @@ use crate::kv_backend::KvBackendRef;
 use crate::kv_backend::txn::{Txn, TxnOp};
 use crate::rpc::KeyValue;
 use crate::rpc::router::{LeaderState, RegionRoute, region_distribution};
-use crate::rpc::store::{BatchDeleteRequest, PutRequest};
+use crate::rpc::store::{BatchDeleteRequest, BatchGetRequest, PutRequest};
 use crate::state_store::PoisonValue;
 use crate::wal_provider::RegionWalOptions;
 
@@ -1997,6 +1997,28 @@ impl_metadata_value! {
 impl_optional_metadata_value! {
     CatalogNameValue,
     SchemaNameValue
+}
+
+/// Restores input order, including missing and repeated keys. Only the KV read
+/// can fail the whole batch. Each caller receives its own decode result.
+async fn batch_get_results<T: MetadataValue>(
+    backend: &KvBackendRef,
+    keys: Vec<Vec<u8>>,
+) -> Result<impl Iterator<Item = Result<Option<T>>> + use<T>> {
+    let response = backend
+        .batch_get(BatchGetRequest { keys: keys.clone() })
+        .await?;
+    let values = response
+        .kvs
+        .into_iter()
+        .map(|kv| (kv.key, kv.value))
+        .collect::<HashMap<_, _>>();
+    Ok(keys.into_iter().map(move |key| {
+        values
+            .get(&key)
+            .map(|v| T::try_from_raw_value(v))
+            .transpose()
+    }))
 }
 
 #[cfg(test)]

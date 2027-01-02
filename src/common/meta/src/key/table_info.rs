@@ -214,6 +214,18 @@ impl TableInfoManager {
             .transpose()
     }
 
+    /// Returns one result per table ID in input order, isolating missing and malformed values.
+    pub(crate) async fn batch_get_results(
+        &self,
+        ids: &[TableId],
+    ) -> Result<impl Iterator<Item = Result<Option<TableInfoValue>>> + use<>> {
+        let keys = ids
+            .iter()
+            .map(|id| TableInfoKey::new(*id).to_bytes())
+            .collect();
+        crate::key::batch_get_results(&self.kv_backend, keys).await
+    }
+
     pub async fn batch_get(
         &self,
         table_ids: &[TableId],
