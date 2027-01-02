@@ -22,16 +22,14 @@ use api::v1::OpType;
 use async_stream::try_stream;
 use common_telemetry::debug;
 use datatypes::arrow::array::{
-    Array, ArrayRef, BinaryArray, BooleanArray, BooleanBufferBuilder, UInt8Array, UInt64Array,
-    make_comparator,
+    Array, ArrayAccessor, ArrayRef, BinaryArray, BooleanArray, BooleanBufferBuilder, UInt8Array,
+    UInt64Array, make_comparator,
 };
 use datatypes::arrow::buffer::BooleanBuffer;
 use datatypes::arrow::compute::kernels::cmp::distinct;
 use datatypes::arrow::compute::kernels::partition::{Partitions, partition};
 use datatypes::arrow::compute::kernels::take::take;
-use datatypes::arrow::compute::{
-    SortOptions, TakeOptions, concat_batches, filter_record_batch, take_record_batch,
-};
+use datatypes::arrow::compute::{SortOptions, TakeOptions, concat_batches, filter_record_batch};
 use datatypes::arrow::error::ArrowError;
 use datatypes::arrow::record_batch::RecordBatch;
 use futures::{Stream, TryStreamExt};
@@ -202,41 +200,40 @@ impl FlatLastRow {
 
         let num_columns = batch.num_columns();
         let timestamps = batch.column(time_index_column_index(num_columns));
-        // Checks duplications based on the timestamp.
-        let mask = find_boundaries(timestamps).context(ComputeArrowSnafu)?;
-        if mask.count_set_bits() == num_rows - 1 {
-            // Fast path: No duplication.
+        let time_boundaries = find_boundaries(timestamps).context(ComputeArrowSnafu)?;
+        if time_boundaries.count_set_bits() == num_rows - 1 {
             return Ok(batch);
         }
 
-        // The batch has duplicated timestamps, but it doesn't mean it must
-        // has duplicated rows.
-        // Partitions the batch by the primary key and time index.
-        let columns: Vec<_> = [
-            primary_key_column_index(num_columns),
-            time_index_column_index(num_columns),
-        ]
-        .iter()
-        .map(|index| batch.column(*index).clone())
-        .collect();
-        let partitions = partition(&columns).context(ComputeArrowSnafu)?;
-
-        Self::dedup_by_partitions(batch, &partitions)
-    }
-
-    /// Remove duplications for each partition.
-    fn dedup_by_partitions(batch: RecordBatch, partitions: &Partitions) -> Result<RecordBatch> {
-        let ranges = partitions.ranges();
-        // Each range at least has 1 row.
-        let num_duplications: usize = ranges.iter().map(|r| r.end - r.start - 1).sum();
-        if num_duplications == 0 {
-            // Fast path, no duplications.
-            return Ok(batch);
+        let primary_keys = batch.column(primary_key_column_index(num_columns));
+        let mut keep = BooleanBufferBuilder::new(num_rows);
+        if let Some(pk) = primary_keys
+            .as_any()
+            .downcast_ref::<PrimaryKeyArray>()
+            .and_then(|dict| dict.downcast_dict::<BinaryArray>())
+            && pk.keys().null_count() == 0
+            && pk.values().null_count() == 0
+        {
+            // Only compare keys at equal timestamps. Different dictionary keys can
+            // encode the same series, so fall back to comparing the key bytes.
+            keep.append_n(num_rows, true);
+            for i in (!&time_boundaries).set_indices() {
+                if pk.keys().value(i) == pk.keys().value(i + 1) || pk.value(i) == pk.value(i + 1) {
+                    keep.set_bit(i + 1, false);
+                }
+            }
+        } else {
+            // Use Arrow's value and null semantics for other key representations.
+            let key_boundaries = find_boundaries(primary_keys).context(ComputeArrowSnafu)?;
+            keep.append(true);
+            keep.append_buffer(&(&time_boundaries | &key_boundaries));
         }
 
-        // Always takes the first row in each range.
-        let take_indices: UInt64Array = ranges.iter().map(|r| Some(r.start as u64)).collect();
-        take_record_batch(&batch, &take_indices).context(ComputeArrowSnafu)
+        let keep = keep.finish();
+        if keep.count_set_bits() == num_rows {
+            return Ok(batch);
+        }
+        filter_record_batch(&batch, &BooleanArray::new(keep, None)).context(ComputeArrowSnafu)
     }
 }
 
@@ -659,8 +656,6 @@ impl BatchLastRow {
     }
 }
 
-// TODO(yingwen): We only compares timestamp arrays, we can modify this function
-// to simplify the comparator.
 // Port from https://github.com/apache/arrow-rs/blob/55.0.0/arrow-ord/src/partition.rs#L155-L168
 /// Returns a mask with bits set whenever the value or nullability changes
 fn find_boundaries(v: &dyn Array) -> Result<BooleanBuffer, ArrowError> {
@@ -758,7 +753,7 @@ mod tests {
     use api::v1::OpType;
     use datatypes::arrow::array::{
         ArrayRef, BinaryDictionaryBuilder, Int64Array, StringDictionaryBuilder,
-        TimestampMillisecondArray, UInt8Array, UInt64Array,
+        TimestampMillisecondArray, UInt8Array, UInt32Array, UInt64Array,
     };
     use datatypes::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit, UInt32Type};
     use datatypes::arrow::record_batch::RecordBatch;
@@ -970,6 +965,35 @@ mod tests {
         check_record_batches_equal(&input, &result);
         assert_eq!(0, dedup_iter.metrics.num_unselected_rows);
         assert_eq!(0, dedup_iter.metrics.num_deleted_rows);
+    }
+
+    #[test]
+    fn test_flat_last_row_sliced_identity_dictionary() {
+        // Like wrap_pk_binary_to_dict, give each row a distinct dictionary key.
+        let keys: &[&[u8]] = &[b"a", b"a", b"a", b"b", b"b", b"b", b"c", b"c"];
+        let batch = new_record_batch(
+            keys,
+            &[0, 1, 1, 1, 2, 2, 2, 3],
+            &[1, 4, 3, 5, 7, 6, 8, 9],
+            &[OpType::Put; 8],
+            &[0, 10, 11, 20, 21, 22, 30, 31],
+        );
+        let mut columns = batch.columns().to_vec();
+        columns[primary_key_column_index(batch.num_columns())] = Arc::new(PrimaryKeyArray::new(
+            UInt32Array::from_iter_values(0..keys.len() as u32),
+            Arc::new(BinaryArray::from_iter_values(keys)),
+        ));
+        let batch = RecordBatch::try_new(batch.schema(), columns).unwrap();
+
+        let actual = FlatLastRow::dedup_one_batch(batch.slice(1, 6)).unwrap();
+        let expected = new_record_batch(
+            &[b"a", b"b", b"b", b"c"],
+            &[1, 1, 2, 2],
+            &[4, 5, 7, 8],
+            &[OpType::Put; 4],
+            &[10, 20, 21, 30],
+        );
+        assert_eq!(expected, actual);
     }
 
     #[test]
