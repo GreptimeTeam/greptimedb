@@ -682,10 +682,7 @@ where
         let mut results = smallvec![];
         let mut stats = SourceStats::default();
         let dedup_mode = source.dedup_mode();
-        let sst_schema = to_flat_sst_arrow_schema(
-            &self.metadata,
-            &FlatSchemaOptions::from_encoding(self.metadata.primary_key_encoding),
-        );
+        let sst_schema = to_flat_sst_arrow_schema(&self.metadata, &FlatSchemaOptions::default());
 
         loop {
             let start = Instant::now();

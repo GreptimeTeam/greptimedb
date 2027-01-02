@@ -114,30 +114,41 @@ impl FlatWriteFormat {
     }
 }
 
-/// Renames the columns of a flat `batch` to the names of `sst_schema` by
-/// position, keeping their types and field metadata. Compaction passes through
-/// the batches of its input files, which keep the names they had before a
-/// column rename, while the SST metadata, the index creators and the readers
-/// use the current names.
+/// Renames the columns of a flat `batch` to the names of `sst_schema`, keeping
+/// their types and field metadata. Compaction passes through the batches of its
+/// input files, which keep the names they had before a column rename, while
+/// the SST metadata, the index creators and the readers use the current names.
+///
+/// `sst_schema` has the raw primary key columns. Columns are matched from the
+/// end, as a batch may leave out those leading columns.
 pub(crate) fn with_sst_column_names(
     batch: RecordBatch,
     sst_schema: &Schema,
 ) -> Result<RecordBatch> {
     let schema = batch.schema();
-    debug_assert_eq!(schema.fields().len(), sst_schema.fields().len());
-    let names = sst_schema.fields().iter().map(|field| field.name());
-    if schema.fields().iter().map(|field| field.name()).eq(names) {
+    let Some(offset) = sst_schema.fields().len().checked_sub(schema.fields().len()) else {
+        debug_assert!(false, "batch {schema:?} is wider than {sst_schema:?}");
+        return Ok(batch);
+    };
+    let sst_fields = &sst_schema.fields()[offset..];
+    if schema
+        .fields()
+        .iter()
+        .zip(sst_fields)
+        .all(|(field, sst_field)| field.name() == sst_field.name())
+    {
         return Ok(batch);
     }
     let fields: Vec<_> = schema
         .fields()
         .iter()
-        .zip(sst_schema.fields())
+        .zip(sst_fields)
         .map(|(field, sst_field)| field.as_ref().clone().with_name(sst_field.name()))
         .collect();
+    let (schema, columns, _) = batch.into_parts();
     RecordBatch::try_new(
         Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())),
-        batch.columns().to_vec(),
+        columns,
     )
     .context(NewRecordBatchSnafu)
 }
@@ -1311,6 +1322,45 @@ mod tests {
         FlatSchemaOptions, PARQUET_FIELD_ID_KEY, PRIMARY_KEY_PARQUET_FIELD_ID,
         flat_sst_arrow_schema_column_num, override_pk_field_to_binary, to_flat_sst_arrow_schema,
     };
+
+    #[test]
+    fn test_with_sst_column_names_matches_columns_from_the_end() {
+        let sst_schema = Schema::new(
+            ["tag", "f1", "f2", "ts", "pk", "seq", "op"]
+                .map(|name| Field::new(name, ArrowDataType::Int64, true))
+                .to_vec(),
+        );
+        // A full batch, and a batch without the raw primary key column, both
+        // with the names of `f1` and `f2` swapped.
+        for names in [
+            &["tag", "f2", "f1", "ts", "pk", "seq", "op"][..],
+            &["f2", "f1", "ts", "pk", "seq", "op"][..],
+        ] {
+            let fields: Vec<_> = names
+                .iter()
+                .map(|name| Field::new(*name, ArrowDataType::Int64, true))
+                .collect();
+            let columns: Vec<ArrayRef> = (0..names.len())
+                .map(|i| Arc::new(Int64Array::from(vec![i as i64])) as ArrayRef)
+                .collect();
+            let batch =
+                RecordBatch::try_new(Arc::new(Schema::new(fields)), columns.clone()).unwrap();
+            let renamed = with_sst_column_names(batch, &sst_schema).unwrap();
+            let offset = sst_schema.fields().len() - names.len();
+            let expected: Vec<_> = sst_schema.fields()[offset..]
+                .iter()
+                .map(|field| field.name().clone())
+                .collect();
+            let actual: Vec<_> = renamed
+                .schema()
+                .fields()
+                .iter()
+                .map(|field| field.name().clone())
+                .collect();
+            assert_eq!(actual, expected);
+            assert_eq!(renamed.columns(), columns.as_slice());
+        }
+    }
 
     #[test]
     fn dense_tag_columns_match_eager_decoding() {
