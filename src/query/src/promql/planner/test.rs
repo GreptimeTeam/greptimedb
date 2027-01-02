@@ -6755,6 +6755,8 @@ async fn native_scans_read_only_the_labels_a_statement_needs() {
         ("count_values by (tag_0) (\"v\", m_a)", &[&["tag_0"]]),
         ("topk by (tag_0) (1, m_a)", &[ALL]),
         ("sum by (tag_0) (topk(1, m_a))", &[ALL]),
+        ("stdvar(sort(m_a))", &[ALL]),
+        ("stdvar(sort_by_label(m_a, \"tag_0\"))", &[ALL]),
         (
             "quantile by (dst) (0.5, label_replace(m_a, \"dst\", \"$1\", \"tag_1\", \"(.*)\"))",
             &[&["tag_1"]],

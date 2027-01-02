@@ -373,10 +373,10 @@ impl Demands<'_> {
                     self.name(label);
                     grouping_demand(group, &demand.with(std::slice::from_ref(label)))
                 }
-                BoundVectorOp::Sort(_) => demand.clone(),
                 BoundVectorOp::Histogram(_) => bucket_demand(demand),
-                // These order series by their labels.
-                BoundVectorOp::TopK { .. }
+                // These order series by their labels, and a float fold above depends on the order.
+                BoundVectorOp::Sort(_)
+                | BoundVectorOp::TopK { .. }
                 | BoundVectorOp::LimitK { .. }
                 | BoundVectorOp::LimitRatio { .. } => LabelDemand::All,
             },

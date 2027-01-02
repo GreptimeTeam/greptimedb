@@ -643,19 +643,10 @@ impl PreparedData {
             Ok((columns, reader.read(request)?, elapsed))
         };
         let mut read_ahead = VecDeque::new();
-        // Skipping a series saves an index its labels, and a memtable also the key.
-        let index_labels = metadata.primary_key_columns().any(|column| {
-            !ReservedColumnId::is_reserved(column.column_id)
-                && required.contains(&column.column_schema.name)
-        });
+        // A reader drops the series found before it in its own tasks. Their rows would otherwise
+        // all pass through this loop, and most series are in most sources.
         let discovered_reservation = reservation.new_empty();
-        let discovered = (index_labels || series.iter().any(|(_, range)| range.is_none()))
-            .then(|| Arc::new(DiscoveredSeries::default()));
-        let skipped = |index_range: Option<FileTimeRange>| {
-            discovered
-                .clone()
-                .filter(|_| index_labels || index_range.is_none())
-        };
+        let discovered = (series.len() > 1).then(|| Arc::new(DiscoveredSeries::default()));
         while let Some((reader, index_range)) = series.pop_front() {
             if index_range.is_some() {
                 preparation_metrics.prepare_index_readers += 1;
@@ -667,7 +658,7 @@ impl PreparedData {
                 Some(prefetched) => prefetched,
                 None => {
                     let (columns, stream, elapsed) =
-                        prepare_reader(reader.as_ref(), index_range, skipped(index_range))?;
+                        prepare_reader(reader.as_ref(), index_range, discovered.clone())?;
                     (columns, Some(stream), elapsed, None)
                 }
             };
@@ -683,7 +674,7 @@ impl PreparedData {
                     break;
                 };
                 let (next_columns, mut next_batches, elapsed) =
-                    prepare_reader(next.as_ref(), *next_range, skipped(*next_range))?;
+                    prepare_reader(next.as_ref(), *next_range, discovered.clone())?;
                 // Read the first batch ahead while consuming the current index.
                 let task = common_runtime::spawn_query(async move {
                     let batch = next_batches.try_next().await;
