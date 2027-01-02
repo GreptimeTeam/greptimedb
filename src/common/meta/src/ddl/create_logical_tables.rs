@@ -133,27 +133,9 @@ impl CreateLogicalTablesProcedure {
             task.sort_columns();
         }
 
-        let names = self
-            .data
-            .tasks
-            .iter()
-            .zip(&self.data.table_ids_already_exists)
-            .filter(|(_, existing)| existing.is_none())
-            .flat_map(|(task, _)| {
-                task.table_info
-                    .meta
-                    .schema
-                    .column_schemas()
-                    .iter()
-                    .map(|c| c.name.as_str())
-            });
-        self.data.column_ids = MetricColumnIds::prepare(
-            &self.context.node_manager,
-            &physical,
-            &routes,
-            names.collect(),
-        )
-        .await?;
+        let names = create_column_names(&self.data.tasks, &self.data.table_ids_already_exists);
+        self.data.column_ids =
+            MetricColumnIds::prepare(&self.context.node_manager, &physical, &routes, names).await?;
         // A retryable calibration failure must not consume another batch of IDs.
         self.allocate_table_ids().await?;
         self.data.state = CreateTablesState::DatanodeCreateRegions;
@@ -170,6 +152,20 @@ impl CreateLogicalTablesProcedure {
             .await?;
 
         let routes = &physical_table_route.region_routes;
+        if self.data.column_ids.needs_prepare() {
+            let names = create_column_names(&self.data.tasks, &self.data.table_ids_already_exists);
+            self.data.column_ids = MetricColumnIds::prepare_for_recovery(
+                &self.context,
+                self.data.physical_table_id,
+                routes,
+                names,
+            )
+            .await?;
+            if self.data.column_ids.has_mapping() {
+                // Persist the reconstructed mapping before any region write can land.
+                return Ok(Status::executing(true));
+            }
+        }
         let mut requests = Vec::new();
         for peer in find_leaders(routes) {
             if let Some(request) = self.make_request(&peer, routes)? {
@@ -388,4 +384,23 @@ pub enum CreateTablesState {
     DatanodeCreateRegions,
     /// Creates metadata
     CreateMetadata,
+}
+
+fn create_column_names<'a>(
+    tasks: &'a [CreateTableTask],
+    existing_table_ids: &[Option<TableId>],
+) -> Vec<&'a str> {
+    tasks
+        .iter()
+        .zip(existing_table_ids)
+        .filter(|(_, existing)| existing.is_none())
+        .flat_map(|(task, _)| {
+            task.table_info
+                .meta
+                .schema
+                .column_schemas()
+                .iter()
+                .map(|c| c.name.as_str())
+        })
+        .collect()
 }

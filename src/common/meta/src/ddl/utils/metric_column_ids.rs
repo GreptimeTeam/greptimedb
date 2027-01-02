@@ -61,6 +61,9 @@ pub(crate) struct MetricColumnIds {
     /// Legacy nodes cannot honor a gap in the assigned sequence.
     #[serde(skip)]
     legacy_compatible: bool,
+    /// Distinguishes a live legacy batch (empty `ids`) from a restored checkpoint.
+    #[serde(skip)]
+    prepared: bool,
 }
 
 impl MetricColumnIds {
@@ -71,6 +74,35 @@ impl MetricColumnIds {
         routes: &[RegionRoute],
         names: Vec<&str>,
     ) -> Result<Self> {
+        Self::prepare_with_calibration(nodes, physical, routes, names, false).await
+    }
+
+    /// Reconstructs column IDs when a pre-mapping checkpoint resumes after `Prepare`.
+    /// Always calibrates against live leaders using the latest catalog state.
+    pub(crate) async fn prepare_for_recovery(
+        ddl: &DdlContext,
+        table_id: TableId,
+        routes: &[RegionRoute],
+        names: Vec<&str>,
+    ) -> Result<Self> {
+        let physical = ddl
+            .table_metadata_manager
+            .table_info_manager()
+            .get(table_id)
+            .await?
+            .with_context(|| crate::error::TableInfoNotFoundSnafu {
+                table: format!("table id - {table_id}"),
+            })?;
+        Self::prepare_with_calibration(&ddl.node_manager, &physical, routes, names, true).await
+    }
+
+    async fn prepare_with_calibration(
+        nodes: &NodeManagerRef,
+        physical: &TableInfoValue,
+        routes: &[RegionRoute],
+        names: Vec<&str>,
+        force_calibrate: bool,
+    ) -> Result<Self> {
         let table = &physical.table_info;
         let table_id = table.ident.table_id;
         check_routes(table_id, routes)?;
@@ -79,7 +111,8 @@ impl MetricColumnIds {
         let mut legacy_next = next_column_id(meta.column_ids.iter().copied());
         // A restarted leader can keep its ID but run an older binary. Only
         // consecutive IDs agree with legacy allocation from the physical schema.
-        if !physical.column_ids_verified
+        if force_calibrate
+            || !physical.column_ids_verified
             || meta.column_ids.len() != meta.schema.num_columns()
             || meta.next_column_id > legacy_next
         {
@@ -89,6 +122,7 @@ impl MetricColumnIds {
                 return Ok(Self {
                     baseline: Some(actual),
                     mapping_unchanged: true,
+                    prepared: true,
                     ..Default::default()
                 });
             };
@@ -132,12 +166,18 @@ impl MetricColumnIds {
                 .collect(),
             legacy_compatible: meta.next_column_id <= legacy_next,
             mapping_unchanged: true,
+            prepared: true,
         })
     }
 
     /// Legacy batches have no assigned physical column IDs.
     pub(crate) fn has_mapping(&self) -> bool {
         !self.ids.is_empty()
+    }
+
+    /// Returns whether a recovered checkpoint lacks both persisted IDs and live preparation.
+    pub(crate) fn needs_prepare(&self) -> bool {
+        !self.has_mapping() && !self.prepared
     }
 
     /// Replaces a logical ordinal with the assigned physical column ID.

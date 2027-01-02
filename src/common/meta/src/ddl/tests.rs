@@ -24,3 +24,4 @@ mod drop_flow;
 mod drop_table;
 mod drop_view;
 mod event;
+mod metric_column_ids_recovery;

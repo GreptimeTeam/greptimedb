@@ -86,6 +86,20 @@ fn build_executor_from_alter_expr<'a>(data: &'a AlterTablesData) -> AlterLogical
     AlterLogicalTablesExecutor::new(alters, &data.column_ids)
 }
 
+fn add_column_names<'a>(tasks: impl Iterator<Item = &'a AlterTableTask>) -> Vec<&'a str> {
+    tasks
+        .flat_map(|task| {
+            let Some(api::v1::alter_table_expr::Kind::AddColumns(add)) = &task.alter_table.kind
+            else {
+                unreachable!("validated logical ALTER")
+            };
+            add.add_columns
+                .iter()
+                .filter_map(|c| c.column_def.as_ref().map(|def| def.name.as_str()))
+        })
+        .collect()
+}
+
 impl AlterLogicalTablesProcedure {
     pub const TYPE_NAME: &'static str = "metasrv-procedure::AlterLogicalTables";
 
@@ -158,26 +172,19 @@ impl AlterLogicalTablesProcedure {
         }
 
         // A failed calibration retries Prepare with the original pinned table IDs.
-        let names = self
-            .data
-            .tasks
-            .iter()
-            .zip(&skip_alter)
-            .filter(|(_, skip)| !**skip)
-            .flat_map(|(task, _)| {
-                let Some(api::v1::alter_table_expr::Kind::AddColumns(add)) = &task.alter_table.kind
-                else {
-                    unreachable!("validated logical ALTER")
-                };
-                add.add_columns
-                    .iter()
-                    .filter_map(|c| c.column_def.as_ref().map(|def| def.name.as_str()))
-            });
+        let names = add_column_names(
+            self.data
+                .tasks
+                .iter()
+                .zip(&skip_alter)
+                .filter(|(_, skip)| !**skip)
+                .map(|(task, _)| task),
+        );
         self.data.column_ids = MetricColumnIds::prepare(
             &self.context.node_manager,
             &physical_table_info,
             &physical_table_route.region_routes,
-            names.collect(),
+            names,
         )
         .await?;
         retain_unskipped(&mut self.data.tasks, &skip_alter);
@@ -199,6 +206,20 @@ impl AlterLogicalTablesProcedure {
         self.fetch_physical_table_route_if_non_exist().await?;
         // Safety: fetched in `fetch_physical_table_route_if_non_exist`.
         let region_routes = &self.physical_table_route.as_ref().unwrap().region_routes;
+        if self.data.column_ids.needs_prepare() {
+            let names = add_column_names(self.data.tasks.iter());
+            self.data.column_ids = MetricColumnIds::prepare_for_recovery(
+                &self.context,
+                self.data.physical_table_id,
+                region_routes,
+                names,
+            )
+            .await?;
+            if self.data.column_ids.has_mapping() {
+                // Persist the reconstructed mapping before any region write can land.
+                return Ok(Status::executing(true));
+            }
+        }
 
         let executor = build_executor_from_alter_expr(&self.data);
         let distribution = region_distribution(region_routes);
