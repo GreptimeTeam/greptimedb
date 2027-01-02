@@ -16,6 +16,7 @@
 
 use std::sync::Arc;
 
+use common_base::tokenizer::TokenizerRef;
 use common_error::ext::BoxedError;
 use common_telemetry::warn;
 use futures::io::Cursor;
@@ -86,6 +87,18 @@ impl NativeIndexBuilder {
             running_bytes: 0,
             temp,
             spill: None,
+        }
+    }
+
+    /// A builder of the postings of a column with a registered tokenizer.
+    pub(crate) fn with_tokenizer(
+        tokenizer: TokenizerRef,
+        budget: usize,
+        temp: Arc<TempFileProvider>,
+    ) -> Self {
+        Self {
+            writer: Some(NativeIndexWriter::with_tokenizer(tokenizer, budget)),
+            ..Self::new(false, false, budget, temp)
         }
     }
 

@@ -53,7 +53,7 @@ use snafu::{IntoError, ResultExt};
 pub use statistics::{Statistics, TimerGuard};
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::metadata::RegionMetadataRef;
-use store_api::storage::{FileId, RegionId};
+use store_api::storage::{ColumnId, FileId, RegionId};
 use strum::IntoStaticStr;
 use tokio::sync::mpsc::Sender;
 
@@ -1298,6 +1298,16 @@ impl IndexBuildTask {
     /// A budget skip may omit a new kind, but must not erase an existing one.
     fn check_rebuild_indexer(&self, indexer: &Indexer) -> Result<(), Arc<Error>> {
         indexer.check_success()?;
+        // The fulltext creator leaves out a column whose tokenizer this node
+        // lacks, and doesn't record it as a skip, so a node with the
+        // tokenizer still rebuilds it.
+        if let Some(column) = self.unbuildable_indexed_tokenizer_column() {
+            warn!(
+                "Preserving previous index generation, the tokenizer of an indexed column is not registered, region_id: {}, file_id: {}, column_id: {}",
+                self.region_id, self.source.file_meta.file_id, column
+            );
+            return Err(Arc::new(OperateAbortedIndexSnafu.build()));
+        }
         if let Some((kind, target)) = indexer
             .skipped
             .iter()
@@ -1340,6 +1350,27 @@ impl IndexBuildTask {
             return Err(Arc::new(OperateAbortedIndexSnafu.build()));
         }
         Ok(())
+    }
+
+    /// Returns a column the source indexes with a tokenizer this node lacks.
+    fn unbuildable_indexed_tokenizer_column(&self) -> Option<ColumnId> {
+        self.target_region_metadata
+            .column_metadatas
+            .iter()
+            .find(|column| {
+                column
+                    .column_schema
+                    .fulltext_options()
+                    .ok()
+                    .flatten()
+                    .and_then(|options| options.enable.then_some(options.tokenizer?))
+                    .is_some_and(|name| common_base::tokenizer::tokenizer(&name).is_none())
+                    && self.source_has_target(
+                        IndexKind::Fulltext,
+                        &IndexTarget::ColumnId(column.column_id),
+                    )
+            })
+            .map(|column| column.column_id)
     }
 
     fn source_has_target(&self, kind: IndexKind, target: &IndexTarget) -> bool {
@@ -4635,6 +4666,54 @@ mod tests {
             0,
         );
         assert!(task.check_rebuild_indexer(&indexer).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_rebuild_preserves_index_of_unregistered_tokenizer() {
+        use datatypes::schema::FulltextBackend;
+
+        let env = SchedulerEnv::new().await;
+        let (mut task, _, _rx) =
+            json_rebuild_task(&env, vec![json_hint("a")], IndexBuildType::Manual).await;
+        let mut metadata = (*task.target_region_metadata).clone();
+        let column = metadata
+            .column_metadatas
+            .iter_mut()
+            .find(|column| column.column_id == 1)
+            .unwrap();
+        column
+            .column_schema
+            .set_fulltext_options(&FulltextOptions {
+                enable: true,
+                backend: FulltextBackend::Tantivy,
+                tokenizer: Some("rebuild_test_unregistered".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        task.target_region_metadata = Arc::new(metadata);
+        let indexer = Indexer::default();
+        for (indexes, preserved) in [
+            (vec![], false),
+            (
+                vec![ColumnIndexMetadata {
+                    column_id: 1,
+                    json_path: None,
+                    created_indexes: smallvec![IndexType::FulltextIndex],
+                    fulltext_bloom_version: FULLTEXT_NATIVE_VERSION,
+                    fulltext_positions: true,
+                }],
+                true,
+            ),
+        ] {
+            task.source = IndexBuildSource::new(
+                FileMeta {
+                    indexes,
+                    ..Default::default()
+                },
+                0,
+            );
+            assert_eq!(task.check_rebuild_indexer(&indexer).is_err(), preserved);
+        }
     }
 
     #[tokio::test]

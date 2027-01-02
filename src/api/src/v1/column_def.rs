@@ -93,7 +93,7 @@ pub fn try_as_column_schema(column_def: &ColumnDef) -> Result<ColumnSchema> {
             })?
     {
         fulltext
-            .check_positions()
+            .check_native_options()
             .context(error::InvalidColumnFulltextSnafu {
                 column: &column_def.name,
             })?;

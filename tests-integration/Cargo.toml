@@ -84,6 +84,7 @@ catalog = { workspace = true, features = ["testing"] }
 chrono.workspace = true
 clap.workspace = true
 cli.workspace = true
+common-base = { workspace = true, features = ["testing"] }
 common-frontend.workspace = true
 common-memory-manager.workspace = true
 common-meta = { workspace = true, features = ["testing"] }

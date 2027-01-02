@@ -45,6 +45,7 @@ use crate::sst::index::fulltext_index::{
     INDEX_BLOB_TYPE_BLOOM_V1 as FULLTEXT_BLOOM_V1_BLOB_TYPE,
     INDEX_BLOB_TYPE_BLOOM_V2 as FULLTEXT_BLOOM_V2_BLOB_TYPE,
     INDEX_BLOB_TYPE_NATIVE as FULLTEXT_NATIVE_BLOB_TYPE,
+    INDEX_BLOB_TYPE_NATIVE_TOKENIZER as FULLTEXT_NATIVE_TOKENIZER_BLOB_TYPE,
     INDEX_BLOB_TYPE_TANTIVY as FULLTEXT_TANTIVY_BLOB_TYPE,
 };
 use crate::sst::index::inverted_index::INDEX_BLOB_TYPE as INVERTED_BLOB_TYPE;
@@ -485,6 +486,16 @@ impl<'a> BlobIndexTypeTargetKey<'a> {
             ))
         } else if let Some(target_key) =
             Self::target_key_from_blob(blob_type, FULLTEXT_NATIVE_BLOB_TYPE)
+        {
+            Some(BlobIndexTypeTargetKey::FulltextOther(
+                target_key,
+                PUFFIN_INDEX_TYPE_FULLTEXT_INVERTED,
+            ))
+        // `<prefix>-<tokenizer>-<target>`; tokenizer names have no `-`.
+        } else if let Some(target_key) =
+            Self::target_key_from_blob(blob_type, FULLTEXT_NATIVE_TOKENIZER_BLOB_TYPE)
+                .and_then(|key| key.split_once('-'))
+                .map(|(_, target_key)| target_key)
         {
             Some(BlobIndexTypeTargetKey::FulltextOther(
                 target_key,

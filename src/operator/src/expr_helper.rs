@@ -45,9 +45,10 @@ use datatypes::schema::{
     COLUMN_FULLTEXT_OPT_KEY_ANALYZER, COLUMN_FULLTEXT_OPT_KEY_BACKEND,
     COLUMN_FULLTEXT_OPT_KEY_CASE_SENSITIVE, COLUMN_FULLTEXT_OPT_KEY_FALSE_POSITIVE_RATE,
     COLUMN_FULLTEXT_OPT_KEY_GRANULARITY, COLUMN_FULLTEXT_OPT_KEY_POSITIONS,
-    COLUMN_SKIPPING_INDEX_OPT_KEY_FALSE_POSITIVE_RATE, COLUMN_SKIPPING_INDEX_OPT_KEY_GRANULARITY,
-    COLUMN_SKIPPING_INDEX_OPT_KEY_TYPE, COMMENT_KEY, ColumnDefaultConstraint, ColumnSchema,
-    FulltextAnalyzer, FulltextBackend, Schema, SkippingIndexType,
+    COLUMN_FULLTEXT_OPT_KEY_TOKENIZER, COLUMN_SKIPPING_INDEX_OPT_KEY_FALSE_POSITIVE_RATE,
+    COLUMN_SKIPPING_INDEX_OPT_KEY_GRANULARITY, COLUMN_SKIPPING_INDEX_OPT_KEY_TYPE, COMMENT_KEY,
+    ColumnDefaultConstraint, ColumnSchema, FulltextAnalyzer, FulltextBackend, Schema,
+    SkippingIndexType,
 };
 use file_engine::FileOptions;
 use query::sql::{
@@ -595,6 +596,12 @@ pub fn expr_to_create(expr: &CreateTableExpr, quote_style: Option<char>) -> Resu
                 map.insert(
                     COLUMN_FULLTEXT_OPT_KEY_POSITIONS.to_string(),
                     opt.positions.to_string(),
+                );
+            }
+            if let Some(tokenizer) = &opt.tokenizer {
+                map.insert(
+                    COLUMN_FULLTEXT_OPT_KEY_TOKENIZER.to_string(),
+                    tokenizer.clone(),
                 );
             }
             extensions.fulltext_index_options = Some(map.into());
@@ -1200,6 +1207,18 @@ pub(crate) fn to_alter_table_expr(
         }
         AlterTableOperation::SetIndex { options } => {
             let option = match options {
+                sql::statements::alter::SetIndexOperation::Fulltext {
+                    column_name,
+                    options,
+                } if options.tokenizer.is_some() => {
+                    return NotSupportedSnafu {
+                        feat: format!(
+                            "setting 'tokenizer' of column {} in ALTER TABLE",
+                            column_name.value
+                        ),
+                    }
+                    .fail();
+                }
                 sql::statements::alter::SetIndexOperation::Fulltext {
                     column_name,
                     options,

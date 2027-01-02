@@ -12,9 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::{Arc, Once};
 use std::time::Duration;
 
 use common_base::readable_size::ReadableSize;
+use common_base::tokenizer::testing::LowercaseAlnum;
 use common_query::{Output, OutputData};
 use common_recordbatch::RecordBatches;
 use datatypes::arrow::array::Int64Array;
@@ -1377,5 +1379,127 @@ async fn check_fulltext_time_topk(frontend: &Instance) {
             })
             .sum();
         assert_eq!(skipped > 0, narrowed, "{sql}: {plan}");
+    }
+}
+
+/// Registers the tokenizer `test_alnum`. Must run before any instance is
+/// built.
+fn register_test_tokenizer() {
+    static REGISTER: Once = Once::new();
+    REGISTER.call_once(|| {
+        assert!(common_base::tokenizer::register_tokenizer(
+            "test_alnum",
+            Arc::new(LowercaseAlnum)
+        ));
+    });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fulltext_tokenizer_ddl() {
+    common_telemetry::init_default_ut_logging();
+    register_test_tokenizer();
+    let standalone = GreptimeDbStandaloneBuilder::new("fulltext_tokenizer_ddl")
+        .build()
+        .await;
+    let frontend: &Instance = standalone.fe_instance();
+    for (table, index) in [
+        (
+            "ft_tok",
+            "FULLTEXT INDEX WITH (backend = 'inverted', tokenizer = 'test_alnum')",
+        ),
+        ("ft_tok_truth", ""),
+    ] {
+        execute_sql(
+            frontend,
+            &format!(
+                "CREATE TABLE {table} (ts TIMESTAMP TIME INDEX, msg STRING {index}) ENGINE=mito"
+            ),
+        )
+        .await;
+    }
+    let show = execute_sql(frontend, "SHOW CREATE TABLE ft_tok")
+        .await
+        .data
+        .pretty_print()
+        .await;
+    assert!(show.contains("tokenizer = 'test_alnum'"), "{show}");
+
+    // A flush indexes the column with the tokenizer.
+    execute_sql(
+        frontend,
+        "INSERT INTO ft_tok VALUES (1000, 'connection reset')",
+    )
+    .await;
+    execute_sql(frontend, "ADMIN FLUSH_TABLE('ft_tok')").await;
+    let indexes = execute_sql(
+        frontend,
+        "SELECT index_type FROM information_schema.ssts_index_meta WHERE table_id = \
+         (SELECT table_id FROM information_schema.tables WHERE table_name = 'ft_tok')",
+    )
+    .await
+    .data
+    .pretty_print()
+    .await;
+    assert!(indexes.contains("fulltext_inverted"), "{indexes}");
+
+    // A tokenizer index always records positions, so a rebuild leaves a
+    // column that asks for them consistent.
+    for sql in [
+        "CREATE TABLE ft_tok_pos (ts TIMESTAMP TIME INDEX, msg STRING FULLTEXT INDEX \
+         WITH (backend = 'inverted', tokenizer = 'test_alnum', positions = 'true')) ENGINE=mito",
+        "INSERT INTO ft_tok_pos VALUES (1000, 'connection reset')",
+        "ADMIN FLUSH_TABLE('ft_tok_pos')",
+        "ADMIN BUILD_INDEX('ft_tok_pos')",
+    ] {
+        execute_sql(frontend, sql).await;
+    }
+
+    // ALTER can't carry a tokenizer, so setting the index again keeps it,
+    // also after the index was unset.
+    for sql in [
+        "ALTER TABLE ft_tok MODIFY COLUMN msg SET FULLTEXT INDEX WITH (backend = 'inverted')",
+        "ALTER TABLE ft_tok MODIFY COLUMN msg UNSET FULLTEXT INDEX",
+        "ALTER TABLE ft_tok MODIFY COLUMN msg SET FULLTEXT INDEX WITH (backend = 'inverted')",
+    ] {
+        execute_sql(frontend, sql).await;
+    }
+    let show = execute_sql(frontend, "SHOW CREATE TABLE ft_tok")
+        .await
+        .data
+        .pretty_print()
+        .await;
+    assert!(show.contains("tokenizer = 'test_alnum'"), "{show}");
+
+    // DDL that would leave a column indexed with an unknown tokenizer, set
+    // one through ALTER, move an inherited one to Bloom, or give a JSON path
+    // one, fails.
+    for (sql, expected) in [
+        (
+            "CREATE TABLE ft_tok_unknown (ts TIMESTAMP TIME INDEX, msg STRING \
+             FULLTEXT INDEX WITH (backend = 'inverted', tokenizer = 'missing'))",
+            "unknown tokenizer 'missing'",
+        ),
+        (
+            "ALTER TABLE ft_tok_truth MODIFY COLUMN msg SET FULLTEXT INDEX \
+             WITH (backend = 'inverted', tokenizer = 'test_alnum')",
+            "setting 'tokenizer'",
+        ),
+        (
+            "ALTER TABLE ft_tok MODIFY COLUMN msg SET FULLTEXT INDEX WITH (backend = 'bloom')",
+            "tokenizer requires backend 'inverted'",
+        ),
+        (
+            "CREATE TABLE ft_tok_json (ts TIMESTAMP TIME INDEX, j JSON2 (msg STRING \
+             FULLTEXT INDEX WITH (backend = 'inverted', tokenizer = 'test_alnum')))",
+            "does not support 'tokenizer'",
+        ),
+    ] {
+        let err = SqlQueryHandler::do_query(frontend, sql, QueryContext::arc())
+            .await
+            .remove(0)
+            .err()
+            .unwrap_or_else(|| panic!("{sql} succeeded"));
+        let err = format!("{err:?}");
+        assert!(err.contains(expected), "{sql}: {err}");
     }
 }

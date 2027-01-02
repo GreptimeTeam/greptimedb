@@ -41,6 +41,7 @@ sqlparser_derive = "0.1"
 twox-hash.workspace = true
 
 [dev-dependencies]
+common-base = { workspace = true, features = ["testing"] }
 criterion.workspace = true
 
 [[bench]]

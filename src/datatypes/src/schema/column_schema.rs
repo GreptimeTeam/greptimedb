@@ -81,6 +81,7 @@ pub const COLUMN_FULLTEXT_OPT_KEY_BACKEND: &str = "backend";
 pub const COLUMN_FULLTEXT_OPT_KEY_GRANULARITY: &str = "granularity";
 pub const COLUMN_FULLTEXT_OPT_KEY_FALSE_POSITIVE_RATE: &str = "false_positive_rate";
 pub const COLUMN_FULLTEXT_OPT_KEY_POSITIONS: &str = "positions";
+pub const COLUMN_FULLTEXT_OPT_KEY_TOKENIZER: &str = "tokenizer";
 
 /// Keys used in SKIPPING index options
 pub const COLUMN_SKIPPING_INDEX_OPT_KEY_GRANULARITY: &str = "granularity";
@@ -910,6 +911,12 @@ pub struct FulltextOptions {
     /// without it keep their serialized form.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub positions: bool,
+    /// The registered tokenizer (`common_base::tokenizer`) the native index
+    /// uses instead of the `matches_term` terms. Not checked on
+    /// deserialization, so a region still opens where the tokenizer is not
+    /// registered; files written there have no index for the column.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokenizer: Option<String>,
 }
 
 fn fulltext_options_default_granularity() -> u32 {
@@ -971,19 +978,21 @@ impl FulltextOptions {
             granularity,
             false_positive_rate_in_10000: (false_positive_rate * 10000.0) as u32,
             positions: false,
+            tokenizer: None,
         }
     }
 
     /// Sets whether the index records term positions.
     pub fn with_positions(mut self, positions: bool) -> Result<Self> {
         self.positions = positions;
-        self.check_positions()?;
+        self.check_native_options()?;
         Ok(self)
     }
 
     /// Rejects positions on the Bloom backend, which can't record them, and
     /// on case-sensitive columns, whose phrases no query reads by position.
-    pub fn check_positions(&self) -> Result<()> {
+    /// Rejects a tokenizer that is not on a case-insensitive native index.
+    pub fn check_native_options(&self) -> Result<()> {
         ensure!(
             !self.positions || self.backend != FulltextBackend::Bloom,
             error::InvalidFulltextOptionSnafu {
@@ -996,6 +1005,15 @@ impl FulltextOptions {
                 msg: "positions require 'case_sensitive' = 'false'".to_string(),
             }
         );
+        if self.tokenizer.is_some() {
+            ensure!(
+                self.backend != FulltextBackend::Bloom && !self.case_sensitive,
+                error::InvalidFulltextOptionSnafu {
+                    msg: "tokenizer requires backend 'inverted' and 'case_sensitive' = 'false'"
+                        .to_string(),
+                }
+            );
+        }
         Ok(())
     }
 
@@ -1133,7 +1151,18 @@ impl TryFrom<HashMap<String, String>> for FulltextOptions {
                 }
             }
         }
-        fulltext_options.check_positions()?;
+        if let Some(tokenizer) = options.get(COLUMN_FULLTEXT_OPT_KEY_TOKENIZER) {
+            // Checked where users write the option. Other nodes, such as the
+            // metasrv converting an ALTER, may not register tokenizers.
+            ensure!(
+                common_base::tokenizer::tokenizer(tokenizer).is_some(),
+                error::InvalidFulltextOptionSnafu {
+                    msg: format!("unknown tokenizer '{tokenizer}'"),
+                }
+            );
+            fulltext_options.tokenizer = Some(tokenizer.clone());
+        }
+        fulltext_options.check_native_options()?;
 
         if fulltext_options.backend == FulltextBackend::Bloom {
             // Parse granularity with default value 10240
@@ -2122,6 +2151,48 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn test_fulltext_options_tokenizer() {
+        use std::sync::Arc;
+
+        use common_base::tokenizer::{register_tokenizer, testing::LowercaseAlnum};
+
+        register_tokenizer("schema_test_alnum", Arc::new(LowercaseAlnum));
+        let parse = |pairs: &[(&str, &str)]| {
+            FulltextOptions::try_from(
+                pairs
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect::<HashMap<_, _>>(),
+            )
+        };
+        let options =
+            parse(&[("backend", "inverted"), ("tokenizer", "schema_test_alnum")]).unwrap();
+        assert_eq!(options.tokenizer.as_deref(), Some("schema_test_alnum"));
+        let json = serde_json::to_string(&options).unwrap();
+        assert!(
+            json.ends_with(",\"tokenizer\":\"schema_test_alnum\"}"),
+            "{json}"
+        );
+        let plain = serde_json::to_string(&parse(&[("backend", "inverted")]).unwrap()).unwrap();
+        assert!(!plain.contains("tokenizer"), "{plain}");
+
+        assert!(parse(&[("backend", "inverted"), ("tokenizer", "missing")]).is_err());
+        assert!(parse(&[("backend", "bloom"), ("tokenizer", "schema_test_alnum")]).is_err());
+        assert!(
+            parse(&[
+                ("backend", "inverted"),
+                ("case_sensitive", "true"),
+                ("tokenizer", "schema_test_alnum")
+            ])
+            .is_err()
+        );
+        // A schema persisted with a tokenizer this node lacks still loads.
+        let unknown = json.replace("schema_test_alnum", "missing");
+        let options = serde_json::from_str::<FulltextOptions>(&unknown).unwrap();
+        assert_eq!(options.tokenizer.as_deref(), Some("missing"));
     }
 
     #[test]

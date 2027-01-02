@@ -1806,12 +1806,14 @@ fn entity_option_referencing<'a>(options: &'a TableOptions, column: &str) -> Opt
 /// Options not allowed to modify:
 /// * analyzer
 /// * case_sensitive
+/// * tokenizer: files indexed before would keep the old one's terms
 fn set_column_fulltext_options(
     column_schema: &mut ColumnSchema,
     column_name: &str,
     options: &FulltextOptions,
     current_options: Option<FulltextOptions>,
 ) -> Result<()> {
+    let mut options = options.clone();
     if let Some(current_options) = current_options {
         ensure!(
             current_options.analyzer == options.analyzer
@@ -1824,10 +1826,25 @@ fn set_column_fulltext_options(
                 ),
             }
         );
+        // ALTER can't carry a tokenizer, so a request without one keeps it.
+        if options.tokenizer.is_none() {
+            options.tokenizer = current_options.tokenizer.clone();
+        }
+        ensure!(
+            current_options.tokenizer == options.tokenizer,
+            error::InvalidColumnOptionSnafu {
+                column_name,
+                msg: "Cannot change tokenizer if FULLTEXT index is set before".to_string(),
+            }
+        );
     }
 
+    // An inherited tokenizer must still fit the requested backend.
+    options
+        .check_native_options()
+        .context(error::SetFulltextOptionsSnafu { column_name })?;
     column_schema
-        .set_fulltext_options(options)
+        .set_fulltext_options(&options)
         .context(error::SetFulltextOptionsSnafu { column_name })?;
 
     Ok(())
