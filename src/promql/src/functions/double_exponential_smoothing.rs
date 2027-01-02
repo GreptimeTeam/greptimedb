@@ -135,7 +135,7 @@ impl DoubleExponentialSmoothing {
     fn double_exponential_smoothing(
         input: &[ColumnarValue],
     ) -> Result<ColumnarValue, DataFusionError> {
-        error::ensure(
+        error::ensure!(
             input.len() == 4,
             DataFusionError::Plan(
                 "prom_double_exponential_smoothing function should have 4 inputs".to_string(),
@@ -151,7 +151,7 @@ impl DoubleExponentialSmoothing {
         let value_range: RangeArray = RangeArray::try_new(value_array.to_data().into())?;
         let num_rows = ts_range.len();
 
-        error::ensure(
+        error::ensure!(
             num_rows == value_range.len(),
             DataFusionError::Execution(format!(
                 "{}: input arrays should have the same length, found {} and {}",
@@ -160,7 +160,7 @@ impl DoubleExponentialSmoothing {
                 value_range.len()
             )),
         )?;
-        error::ensure(
+        error::ensure!(
             ts_range.value_type() == DataType::Timestamp(TimeUnit::Millisecond, None),
             DataFusionError::Execution(format!(
                 "{}: expect TimestampMillisecond as time index array's type, found {}",
@@ -168,7 +168,7 @@ impl DoubleExponentialSmoothing {
                 ts_range.value_type()
             )),
         )?;
-        error::ensure(
+        error::ensure!(
             value_range.value_type() == DataType::Float64,
             DataFusionError::Execution(format!(
                 "{}: expect Float64 as value array's type, found {}",
@@ -195,7 +195,7 @@ impl DoubleExponentialSmoothing {
                 .downcast_ref::<Float64Array>()
                 .unwrap()
                 .values();
-            error::ensure(
+            error::ensure!(
                 timestamps.len() == values.len(),
                 DataFusionError::Execution(format!(
                     "{}: input arrays should have the same length, found {} and {}",

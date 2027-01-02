@@ -50,7 +50,7 @@ impl Round {
     }
 
     fn round(input: &[ColumnarValue]) -> Result<ColumnarValue, DataFusionError> {
-        error::ensure(
+        error::ensure!(
             input.len() == 2,
             DataFusionError::Plan("prom_round function should have 2 inputs".to_string()),
         )?;
@@ -74,7 +74,7 @@ impl Round {
             ColumnarValue::Array(nearest_array) => {
                 let value_array = value_array.as_primitive::<Float64Type>();
                 let nearest_array = nearest_array.as_primitive::<Float64Type>();
-                error::ensure(
+                error::ensure!(
                     value_array.len() == nearest_array.len(),
                     DataFusionError::Execution(format!(
                         "input arrays should have the same length, found {} and {}",

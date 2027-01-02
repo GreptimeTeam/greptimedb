@@ -67,7 +67,7 @@ impl<const IS_RATE: bool> IDelta<IS_RATE> {
 
         let ts_range: RangeArray = RangeArray::try_new(ts_array.to_data().into())?;
         let value_range: RangeArray = RangeArray::try_new(value_array.to_data().into())?;
-        error::ensure(
+        error::ensure!(
             ts_range.len() == value_range.len(),
             DataFusionError::Execution(format!(
                 "{}: input arrays should have the same length, found {} and {}",
@@ -76,7 +76,7 @@ impl<const IS_RATE: bool> IDelta<IS_RATE> {
                 value_range.len()
             )),
         )?;
-        error::ensure(
+        error::ensure!(
             ts_range.value_type() == DataType::Timestamp(TimeUnit::Millisecond, None),
             DataFusionError::Execution(format!(
                 "{}: expect TimestampMillisecond as time index array's type, found {}",
@@ -84,7 +84,7 @@ impl<const IS_RATE: bool> IDelta<IS_RATE> {
                 ts_range.value_type()
             )),
         )?;
-        error::ensure(
+        error::ensure!(
             value_range.value_type() == DataType::Float64,
             DataFusionError::Execution(format!(
                 "{}: expect Float64 as value array's type, found {}",
@@ -112,7 +112,7 @@ impl<const IS_RATE: bool> IDelta<IS_RATE> {
         for index in 0..ts_range.len() {
             let (ts_offset, len) = ts_range.get_offset_length(index).unwrap();
             let (value_offset, value_len) = value_range.get_offset_length(index).unwrap();
-            error::ensure(
+            error::ensure!(
                 len == value_len,
                 DataFusionError::Execution(format!(
                     "{}: input arrays should have the same length, found {} and {}",
@@ -201,7 +201,25 @@ mod test {
     use datafusion::arrow::buffer::NullBuffer;
 
     use super::*;
-    use crate::functions::test_util::simple_range_udf_runner;
+    use crate::functions::test_util::{
+        assert_execution_error, invoke_range_udf, simple_range_udf_runner,
+    };
+
+    #[test]
+    fn irate_rejects_a_length_mismatch_after_a_valid_window() {
+        let times = Arc::new(TimestampMillisecondArray::from_iter_values([0, 1000, 2000]));
+        let values = Arc::new(Float64Array::from(vec![1.0, 2.0, 3.0]));
+        let error = invoke_range_udf(
+            IDelta::<true>::scalar_udf(),
+            RangeArray::from_ranges(times, [(0, 2), (1, 2)]).unwrap(),
+            RangeArray::from_ranges(values, [(0, 2), (1, 1)]).unwrap(),
+        )
+        .unwrap_err();
+        assert_execution_error(
+            error,
+            "prom_irate: input arrays should have the same length, found 2 and 1",
+        );
+    }
 
     #[test]
     fn basic_idelta_and_irate() {

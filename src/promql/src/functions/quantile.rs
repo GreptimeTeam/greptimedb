@@ -54,7 +54,7 @@ impl QuantileOverTime {
     }
 
     fn quantile_over_time(input: &[ColumnarValue]) -> Result<ColumnarValue, DataFusionError> {
-        error::ensure(
+        error::ensure!(
             input.len() == 3,
             DataFusionError::Plan(
                 "prom_quantile_over_time function should have 3 inputs".to_string(),
@@ -67,7 +67,7 @@ impl QuantileOverTime {
 
         let ts_range: RangeArray = RangeArray::try_new(ts_array.to_data().into())?;
         let value_range: RangeArray = RangeArray::try_new(value_array.to_data().into())?;
-        error::ensure(
+        error::ensure!(
             ts_range.len() == value_range.len(),
             DataFusionError::Execution(format!(
                 "{}: input arrays should have the same length, found {} and {}",
@@ -76,7 +76,7 @@ impl QuantileOverTime {
                 value_range.len()
             )),
         )?;
-        error::ensure(
+        error::ensure!(
             ts_range.value_type() == DataType::Timestamp(TimeUnit::Millisecond, None),
             DataFusionError::Execution(format!(
                 "{}: expect TimestampMillisecond as time index array's type, found {}",
@@ -84,7 +84,7 @@ impl QuantileOverTime {
                 ts_range.value_type()
             )),
         )?;
-        error::ensure(
+        error::ensure!(
             value_range.value_type() == DataType::Float64,
             DataFusionError::Execution(format!(
                 "{}: expect Float64 as value array's type, found {}",
@@ -115,7 +115,7 @@ impl QuantileOverTime {
                 for index in 0..ts_range.len() {
                     let (_, ts_len) = ts_range.get_offset_length(index).unwrap();
                     let (value_offset, value_len) = value_range.get_offset_length(index).unwrap();
-                    error::ensure(
+                    error::ensure!(
                         ts_len == value_len,
                         DataFusionError::Execution(format!(
                             "{}: time and value arrays in a group should have the same length, found {} and {}",
@@ -150,7 +150,7 @@ impl QuantileOverTime {
                         ))
                     })?;
 
-                error::ensure(
+                error::ensure!(
                     quantile_array.len() == ts_range.len(),
                     DataFusionError::Execution(format!(
                         "{}: quantile array should have the same length as other columns, found {} and {}",
@@ -162,7 +162,7 @@ impl QuantileOverTime {
                 for index in 0..ts_range.len() {
                     let (_, ts_len) = ts_range.get_offset_length(index).unwrap();
                     let (value_offset, value_len) = value_range.get_offset_length(index).unwrap();
-                    error::ensure(
+                    error::ensure!(
                         ts_len == value_len,
                         DataFusionError::Execution(format!(
                             "{}: time and value arrays in a group should have the same length, found {} and {}",
