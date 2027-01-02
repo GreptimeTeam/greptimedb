@@ -18,6 +18,8 @@ use std::sync::Arc;
 use ahash::{HashMap, HashMapExt};
 use api::v1::helper::time_index_column_schema;
 use api::v1::{ColumnDataType, Row, RowInsertRequest, Rows, Value};
+use common_query::prelude::greptime_value;
+use common_telemetry::warn;
 use common_time::timestamp::TimeUnit;
 use pipeline::{
     ContextOpt, ContextReq, DispatchedTo, GREPTIME_INTERNAL_IDENTITY_PIPELINE_NAME, Pipeline,
@@ -146,7 +148,22 @@ async fn run_custom_pipeline(
         TransformerMode::GreptimeTransformer(transformer) if transformer.has_json_transform()
     );
 
+    let mut warned_nan = false;
     for pipeline_map in pipeline_maps {
+        // A processor can replace the original value, so identify the sample before processing.
+        let is_nan = pipeline_ctx.channel == Channel::Prometheus
+            && pipeline_map
+                .as_object()
+                .and_then(|map| map.get(greptime_value()))
+                .and_then(pipeline::decode_f64_bits)
+                .is_some();
+        let mut skip_failed_sample = || {
+            if is_nan && !warned_nan {
+                warn!("Skipping NaN samples rejected by the pipeline for table {table_name}");
+                warned_nan = true;
+            }
+            skip_error || is_nan
+        };
         let result = pipeline
             .process_mut(pipeline_map)
             .inspect_err(|_| {
@@ -156,7 +173,7 @@ async fn run_custom_pipeline(
             })
             .context(PipelineSnafu);
 
-        match unwrap_or_continue_if_err!(result, skip_error) {
+        match unwrap_or_continue_if_err!(result, skip_failed_sample()) {
             PipelineProcessOutput::Processed(value) => {
                 if needs_json_settings {
                     // JSON2 coercion must use settings from the final routed table.
@@ -184,7 +201,7 @@ async fn run_custom_pipeline(
                     })
                     .context(PipelineSnafu);
                 let TransformedOutput { rows_by_context } =
-                    unwrap_or_continue_if_err!(result, skip_error);
+                    unwrap_or_continue_if_err!(result, skip_failed_sample());
 
                 // Process each ContextOpt group separately
                 for (opt, rows_with_suffix) in rows_by_context {
