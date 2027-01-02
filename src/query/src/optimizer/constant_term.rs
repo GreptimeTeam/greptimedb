@@ -17,7 +17,9 @@ use std::fmt::Formatter;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use arrow::array::BooleanArray;
+use arrow::array::{ArrayRef, AsArray, BooleanArray};
+use arrow::downcast_dictionary_array;
+use arrow_schema::DataType;
 use common_base::term_token::extract_term_probes;
 use common_function::scalars::matches_term::MatchesTermFinder;
 use datafusion::config::ConfigOptions;
@@ -97,19 +99,10 @@ impl PhysicalExpr for PreCompiledMatchesTermExpr {
         let text_value = self.text.evaluate(batch)?;
         let array = text_value.into_array(num_rows)?;
 
-        let mut result = BooleanArray::builder(num_rows);
-        for index in 0..array.len() {
-            match string_array_value_at_index(&array, index) {
-                Some(text) => {
-                    result.append_value(self.finder.find(text));
-                }
-                None => {
-                    result.append_null();
-                }
-            }
-        }
-
-        Ok(ColumnarValue::Array(Arc::new(result.finish())))
+        Ok(ColumnarValue::Array(Arc::new(match_array(
+            &array,
+            &self.finder,
+        ))))
     }
 
     fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
@@ -130,6 +123,40 @@ impl PhysicalExpr for PreCompiledMatchesTermExpr {
 
     fn fmt_sql(&self, f: &mut Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self)
+    }
+}
+
+/// Match a constant term on plain strings or dictionary-encoded strings.
+fn match_array(array: &ArrayRef, finder: &MatchesTermFinder) -> BooleanArray {
+    let matches = |text: Option<&str>| text.map(|text| finder.find(text));
+    downcast_dictionary_array! {
+        array => {
+            let values = array.values();
+            if !values.data_type().is_string() {
+                return BooleanArray::new_null(array.len());
+            }
+            let evaluate = |key| matches(string_array_value_at_index(values, key));
+            // Cache only when there are at least two rows per dictionary slot.
+            // A small slice can still reference a very large dictionary.
+            if values.len() > array.len() / 2 {
+                let mut result = BooleanArray::builder(array.len());
+                for key in array.keys_iter() {
+                    result.append_option(key.and_then(evaluate));
+                }
+                return result.finish();
+            }
+
+            // Only search referenced values. Cache null values too, separately
+            // from null keys and entries that have not been visited yet.
+            let mut cache = vec![None; values.len()];
+            array.keys_iter().map(|key| {
+                key.and_then(|i| *cache[i].get_or_insert_with(|| evaluate(i)))
+            }).collect()
+        },
+        DataType::Utf8 => array.as_string::<i32>().iter().map(matches).collect(),
+        DataType::LargeUtf8 => array.as_string::<i64>().iter().map(matches).collect(),
+        DataType::Utf8View => array.as_string_view().iter().map(matches).collect(),
+        _ => BooleanArray::new_null(array.len()),
     }
 }
 
@@ -230,8 +257,11 @@ impl PhysicalOptimizerRule for MatchesConstantTermOptimizer {
 mod tests {
     use std::sync::Arc;
 
-    use arrow::array::{ArrayRef, StringArray, StringDictionaryBuilder};
-    use arrow::datatypes::{DataType, Field, Schema, UInt32Type};
+    use arrow::array::{
+        DictionaryArray, Int8Array, LargeStringArray, StringArray, StringDictionaryBuilder,
+        StringViewArray,
+    };
+    use arrow::datatypes::{Field, Schema, UInt32Type};
     use arrow::record_batch::RecordBatch;
     use catalog::RegisterTableRequest;
     use catalog::memory::MemoryCatalogManager;
@@ -361,6 +391,52 @@ mod tests {
 
         // The predicate should be a PreCompiledMatchesTermExpr
         assert!(predicate.is::<PreCompiledMatchesTermExpr>());
+    }
+
+    #[test]
+    fn test_match_array_nulls_and_sliced_dictionaries() {
+        let finder = MatchesTermFinder::new("error");
+        let input = vec![Some("error"), Some("errors"), None, Some("日志_error")];
+        let arrays: [ArrayRef; 3] = [
+            Arc::new(StringArray::from(input.clone())),
+            Arc::new(LargeStringArray::from(input.clone())),
+            Arc::new(StringViewArray::from(input)),
+        ];
+        for values in arrays {
+            assert_eq!(
+                match_array(&values, &finder),
+                BooleanArray::from(vec![Some(true), Some(false), None, Some(true)])
+            );
+            let keys = Int8Array::from(vec![
+                Some(0),
+                Some(3),
+                Some(2),
+                None,
+                Some(1),
+                Some(3),
+                Some(2),
+                Some(1),
+                Some(3),
+            ]);
+            let dict: ArrayRef = Arc::new(DictionaryArray::try_new(keys, values).unwrap());
+            let expected = BooleanArray::from(vec![
+                Some(true),
+                None,
+                None,
+                Some(false),
+                Some(true),
+                None,
+                Some(false),
+                Some(true),
+            ]);
+            // The longer slice reuses keys. The shorter one retains unused values.
+            for len in [0, 2, 7, 8] {
+                assert_eq!(
+                    match_array(&dict.slice(1, len), &finder),
+                    expected.slice(0, len)
+                );
+            }
+        }
     }
 
     #[test]
