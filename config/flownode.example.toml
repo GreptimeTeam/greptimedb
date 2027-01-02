@@ -17,6 +17,9 @@ node_id = 14
 #+experimental_enable_incremental_read=false
 ## Read preference of the Frontend client.
 #+read_preference="Leader"
+## The maximum number of batching flows executed concurrently on this node.
+## Zero means unlimited; flows beyond the limit wait in the queue.
+#+max_concurrent_flows=0
 [flow.batching_mode.frontend_tls]
 ## Whether to enable TLS for client.
 #+enabled=false

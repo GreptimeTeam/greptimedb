@@ -44,7 +44,7 @@ use store_api::metric_engine_consts::is_metric_engine_internal_column;
 use store_api::mito_engine_options::APPEND_MODE_KEY;
 use store_api::storage::{RegionId, TableId};
 use table::table_reference::TableReference;
-use tokio::sync::{RwLock, oneshot};
+use tokio::sync::{RwLock, Semaphore, oneshot};
 
 use crate::batching_mode::BatchingModeOptions;
 use crate::batching_mode::eval_schedule::EvalSchedule;
@@ -75,6 +75,7 @@ pub struct BatchingEngine {
     /// Batching mode options for control how batching mode query works
     ///
     pub(crate) batch_opts: Arc<BatchingModeOptions>,
+    execution_limiter: Option<Arc<Semaphore>>,
     execution_factory: Option<Arc<dyn crate::BatchingExecutionFactory>>,
 }
 
@@ -155,6 +156,13 @@ impl BatchingEngine {
         batch_opts: BatchingModeOptions,
         execution_factory: Option<Arc<dyn crate::BatchingExecutionFactory>>,
     ) -> Self {
+        let execution_limiter = if batch_opts.max_concurrent_flows == 0 {
+            None
+        } else {
+            Some(Arc::new(Semaphore::new(
+                batch_opts.max_concurrent_flows.min(Semaphore::MAX_PERMITS),
+            )))
+        };
         Self {
             runtime: Default::default(),
             frontend_client,
@@ -163,6 +171,7 @@ impl BatchingEngine {
             catalog_manager,
             query_engine,
             batch_opts: Arc::new(batch_opts),
+            execution_limiter,
             execution_factory,
         }
     }
@@ -784,11 +793,14 @@ impl BatchingEngine {
             .get(common_meta::ddl::create_flow::INTERNAL_ALLOW_SINK_CREATE_KEY)
             .map(String::as_str)
             != Some("false");
-        let task = BatchingTask::try_new_with_exact_sequence_range_required(
+        let mut task = BatchingTask::try_new_with_exact_sequence_range_required(
             task_args,
             exact_sequence_range_required,
         )?
         .with_allow_sink_create(allow_sink_create);
+        if let Some(execution_limiter) = &self.execution_limiter {
+            task = task.with_execution_limiter(execution_limiter.clone());
+        }
 
         if task.config.exact_sequence_range_required {
             ensure!(
@@ -1136,6 +1148,8 @@ impl FlowEngine for BatchingEngine {
 
 #[cfg(test)]
 mod tests {
+    use std::task::Poll;
+
     use api::v1::flow::{DirtyWindowRequest, TimeRange};
     use catalog::RegisterTableRequest;
     use catalog::memory::{MemoryCatalogManager, new_memory_catalog_manager};
@@ -1154,6 +1168,7 @@ mod tests {
 
     use super::*;
     use crate::ExecuteOnceOutcome;
+    use crate::batching_mode::eval_schedule::{FlowMissedTickPolicy, FlowScheduleConfig};
     use crate::test_utils::create_test_query_engine;
 
     struct DropNotify(Option<oneshot::Sender<()>>);
@@ -1281,6 +1296,14 @@ mod tests {
     async fn new_test_engine_with_execution(
         execution_factory: Option<Arc<dyn crate::BatchingExecutionFactory>>,
     ) -> BatchingEngine {
+        new_test_engine_with_execution_and_opts(execution_factory, BatchingModeOptions::default())
+            .await
+    }
+
+    async fn new_test_engine_with_execution_and_opts(
+        execution_factory: Option<Arc<dyn crate::BatchingExecutionFactory>>,
+        batch_opts: BatchingModeOptions,
+    ) -> BatchingEngine {
         let kv_backend = Arc::new(MemoryKvBackend::new());
         let table_meta = Arc::new(TableMetadataManager::new(kv_backend.clone()));
         table_meta.init().await.unwrap();
@@ -1296,7 +1319,7 @@ mod tests {
             flow_meta,
             table_meta,
             catalog_manager,
-            BatchingModeOptions::default(),
+            batch_opts,
             execution_factory,
         );
         engine
@@ -1389,6 +1412,252 @@ mod tests {
             query_ctx: Some(QueryContext::arc().as_ref().clone()),
             eval_schedule: None,
         }
+    }
+
+    #[derive(Default)]
+    struct GateLog {
+        entered: std::sync::Mutex<Vec<FlowId>>,
+        release_gates: std::sync::Mutex<HashMap<FlowId, Arc<Notify>>>,
+    }
+
+    impl GateLog {
+        fn gate(
+            gates: &std::sync::Mutex<HashMap<FlowId, Arc<Notify>>>,
+            flow_id: FlowId,
+        ) -> Arc<Notify> {
+            gates.lock().unwrap().entry(flow_id).or_default().clone()
+        }
+
+        fn release(&self, flow_id: FlowId) {
+            Self::gate(&self.release_gates, flow_id).notify_one();
+        }
+
+        fn entered(&self) -> Vec<FlowId> {
+            self.entered.lock().unwrap().clone()
+        }
+    }
+
+    struct GateExecution {
+        flow_id: FlowId,
+        log: Arc<GateLog>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::BatchingExecution for GateExecution {
+        async fn execute_once(
+            self: Arc<Self>,
+            _guard: crate::BatchingExecutionGuard,
+            _task: &BatchingTask,
+            _engine: &QueryEngineRef,
+            _frontend: &Arc<FrontendClient>,
+            _max_window_cnt: Option<usize>,
+        ) -> ExecuteOnceOutcome {
+            self.log.entered.lock().unwrap().push(self.flow_id);
+            let release = GateLog::gate(&self.log.release_gates, self.flow_id);
+            release.notified().await;
+            ExecuteOnceOutcome {
+                new_query: None,
+                result: Ok(None),
+            }
+        }
+    }
+
+    struct GateExecutionFactory {
+        log: Arc<GateLog>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::BatchingExecutionFactory for GateExecutionFactory {
+        async fn create(
+            &self,
+            task: &BatchingTask,
+            _sink: table::TableRef,
+            _engine: &QueryEngineRef,
+            _frontend: &Arc<FrontendClient>,
+        ) -> crate::Result<Option<Arc<dyn crate::BatchingExecution>>> {
+            Ok(Some(Arc::new(GateExecution {
+                flow_id: task.config.flow_id,
+                log: self.log.clone(),
+            })))
+        }
+    }
+
+    fn future_scheduled_flow_args(flow_id: FlowId, sink: &str) -> CreateFlowArgs {
+        let mut args = flow_create_args(flow_id, sink);
+        let interval_secs = 86_400;
+        args.eval_interval = Some(interval_secs);
+        args.eval_schedule = Some(FlowScheduleConfig {
+            anchor_secs: 0,
+            // Far-future midnight boundary on the 86400s lattice so the
+            // background scheduled loop remains idle during the test.
+            start_secs: 4_102_444_800,
+            missed_tick_policy: FlowMissedTickPolicy::BoundedCatchUp,
+            catchup_max_runs: 3,
+            catchup_max_lag_secs: 900,
+        });
+        args
+    }
+
+    async fn gate_engine(log: &Arc<GateLog>, max_concurrent_flows: usize) -> BatchingEngine {
+        let engine = new_test_engine_with_execution_and_opts(
+            Some(Arc::new(GateExecutionFactory { log: log.clone() })),
+            BatchingModeOptions {
+                max_concurrent_flows,
+                ..Default::default()
+            },
+        )
+        .await;
+        register_sink_with_schema(&engine, "gate_sink");
+        engine
+    }
+
+    async fn register_gate_flows(
+        engine: &BatchingEngine,
+        flow_ids: &[FlowId],
+    ) -> Vec<BatchingTask> {
+        for flow_id in flow_ids {
+            engine
+                .create_flow_inner(future_scheduled_flow_args(*flow_id, "gate_sink"))
+                .await
+                .unwrap();
+        }
+        let runtime = engine.runtime.read().await;
+        flow_ids
+            .iter()
+            .map(|flow_id| {
+                runtime
+                    .tasks
+                    .get(flow_id)
+                    .cloned()
+                    .expect("created flow should be registered")
+            })
+            .collect()
+    }
+
+    async fn remove_test_flows(
+        engine: &BatchingEngine,
+        flow_ids: impl IntoIterator<Item = FlowId>,
+    ) {
+        for flow_id in flow_ids {
+            engine.remove_flow_inner(flow_id).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn test_max_concurrent_flows_limits_distinct_flows_and_runs_queued() {
+        let log = Arc::new(GateLog::default());
+        let engine = gate_engine(&log, 2).await;
+        let tasks = register_gate_flows(&engine, &[1, 2, 3]).await;
+        let query_engine = engine.query_engine();
+        let frontend = engine.frontend_client.clone();
+
+        let mut first = Box::pin(tasks[0].execute_once_serialized(&query_engine, &frontend, None));
+        let mut second = Box::pin(tasks[1].execute_once_serialized(&query_engine, &frontend, None));
+        assert!(matches!(futures::poll!(first.as_mut()), Poll::Pending));
+        assert!(matches!(futures::poll!(second.as_mut()), Poll::Pending));
+        assert_eq!(
+            log.entered(),
+            vec![1, 2],
+            "two flows must run concurrently under a limit of two"
+        );
+
+        let mut third = Box::pin(tasks[2].execute_once_serialized(&query_engine, &frontend, None));
+        assert!(matches!(futures::poll!(third.as_mut()), Poll::Pending));
+        assert_eq!(
+            log.entered(),
+            vec![1, 2],
+            "the third flow must wait before entering execution"
+        );
+
+        log.release(1);
+        tokio::time::timeout(Duration::from_secs(1), first)
+            .await
+            .expect("flow 1 should finish")
+            .unwrap();
+        assert!(matches!(futures::poll!(third.as_mut()), Poll::Pending));
+        assert_eq!(
+            log.entered(),
+            vec![1, 2, 3],
+            "the queued flow should enter after one permit is released"
+        );
+
+        log.release(3);
+        tokio::time::timeout(Duration::from_secs(1), third)
+            .await
+            .expect("flow 3 should finish")
+            .unwrap();
+        log.release(2);
+        tokio::time::timeout(Duration::from_secs(1), second)
+            .await
+            .expect("flow 2 should finish")
+            .unwrap();
+
+        remove_test_flows(&engine, [1, 2, 3]).await;
+    }
+
+    #[tokio::test]
+    async fn test_stopped_flow_waiting_for_permit_never_enters_execution() {
+        for (case, or_replace) in [("remove", false), ("or_replace", true)] {
+            let log = Arc::new(GateLog::default());
+            let engine = gate_engine(&log, 1).await;
+            let tasks = register_gate_flows(&engine, &[1, 2]).await;
+            let query_engine = engine.query_engine();
+            let frontend = engine.frontend_client.clone();
+
+            let mut first =
+                Box::pin(tasks[0].execute_once_serialized(&query_engine, &frontend, None));
+            let mut second =
+                Box::pin(tasks[1].execute_once_serialized(&query_engine, &frontend, None));
+            assert!(matches!(futures::poll!(first.as_mut()), Poll::Pending));
+            assert!(matches!(futures::poll!(second.as_mut()), Poll::Pending));
+            assert_eq!(log.entered(), vec![1], "case={case}");
+
+            if or_replace {
+                let mut args = future_scheduled_flow_args(2, "gate_sink");
+                args.or_replace = true;
+                engine.create_flow_inner(args).await.unwrap();
+            } else {
+                engine.remove_flow_inner(2).await.unwrap();
+            }
+
+            log.release(1);
+            tokio::time::timeout(Duration::from_secs(1), first)
+                .await
+                .expect("flow 1 should finish")
+                .unwrap();
+
+            let outcome = tokio::time::timeout(Duration::from_secs(1), second)
+                .await
+                .expect("a stopped queued flow should finish once the permit is released");
+            assert!(
+                matches!(outcome, Err(Error::FlowNotFound { id: 2, .. })),
+                "case={case}: stopped flow must report not found, got {outcome:?}"
+            );
+            assert_eq!(
+                log.entered(),
+                vec![1],
+                "case={case}: a stopped flow must never enter execution"
+            );
+
+            if or_replace {
+                remove_test_flows(&engine, [1, 2]).await;
+            } else {
+                remove_test_flows(&engine, [1]).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_max_concurrent_flows_clamps_to_semaphore_capacity() {
+        let engine = gate_engine(&Arc::new(GateLog::default()), usize::MAX).await;
+        assert_eq!(
+            engine
+                .execution_limiter
+                .as_ref()
+                .unwrap()
+                .available_permits(),
+            Semaphore::MAX_PERMITS
+        );
     }
 
     struct TestExecution {
