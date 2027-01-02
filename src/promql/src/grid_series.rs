@@ -27,7 +27,7 @@ use datatypes::series::samples::{
     DenseSamplesRef, HistogramSamples, SampleRef, Samples, Series, SeriesFields, SeriesSchema,
 };
 use datatypes::series::time::{EvalGrid, GridRange, GridSpan, TimeAxis};
-use datatypes::series::{OMITTED_LABELS_DIGEST, SeriesLabels};
+use datatypes::series::{Label, OMITTED_LABELS_DIGEST, SeriesLabels};
 
 use crate::histogram_eval::float_histogram::FloatHistogram;
 
@@ -51,15 +51,7 @@ pub(crate) fn series_bytes(series: &Series) -> usize {
         )
         .saturating_add(fields_bytes(&series.fields))
         .saturating_add(series.metric.name().map_or(0, str::len))
-        .saturating_add(std::mem::size_of_val(series.metric.tags()))
-        .saturating_add(
-            series
-                .metric
-                .tags()
-                .iter()
-                .map(|tag| tag.name.len() + tag.value.len())
-                .sum::<usize>(),
-        )
+        .saturating_add(label_bytes(&series.metric))
 }
 
 pub(crate) fn fields_bytes(fields: &SeriesFields) -> usize {
@@ -542,6 +534,12 @@ impl FieldBuilder {
 
 /// Prometheus `schema.IsMetadataLabel`: the labels removed with the metric name.
 pub(crate) const METADATA_LABELS: [&str; 3] = ["__name__", "__type__", "__unit__"];
+
+/// The label structs and the text of the labels of a series.
+pub(crate) fn label_bytes(metric: &SeriesLabels) -> usize {
+    let (count, text) = metric.tag_sizes();
+    count * std::mem::size_of::<Label>() + text
+}
 
 pub(crate) type LabelSet = Vec<(Arc<str>, Arc<str>)>;
 

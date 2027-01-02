@@ -455,7 +455,7 @@ fn widest_metric<'a>(operand: &'a Operand<'_>) -> Option<&'a SeriesLabels> {
         .series
         .iter()
         .map(|series| &series.metric)
-        .max_by_key(|metric| metric.tags().len())
+        .max_by_key(|metric| metric.tag_sizes().0)
 }
 
 /// The scratch one pairing allocates before it files a row: the result label set `result_metric`
@@ -469,7 +469,7 @@ fn pair_bytes(
     include: &[Arc<str>],
 ) -> usize {
     let labels = 3usize
-        .saturating_mul(many.tags().len().saturating_add(include.len()))
+        .saturating_mul(many.tag_sizes().0.saturating_add(include.len()))
         .saturating_mul(std::mem::size_of::<Label>());
     // Only one-to-one collects the matching names; `group_*` copies the included labels instead.
     let names = match (&matching.cardinality, &matching.labels) {
@@ -500,8 +500,8 @@ fn copied_bytes(one: &SeriesLabels, include: &[Arc<str>]) -> usize {
 /// result-table entry.
 fn result_set_bytes(metric: &SeriesLabels, one: &SeriesLabels, include: &[Arc<str>]) -> usize {
     metric
-        .tags()
-        .len()
+        .tag_sizes()
+        .0
         .saturating_mul(std::mem::size_of::<Label>())
         .saturating_add(copied_bytes(one, include))
         .saturating_add(RESULT_SLOT_BYTES)
@@ -537,10 +537,10 @@ fn label_text_bytes(metric: &SeriesLabels) -> usize {
     let named = metric
         .name()
         .map_or(0, |name| name.len().saturating_add(10));
-    metric.tags().iter().fold(named, |bytes, tag| {
+    metric.iter_tags().fold(named, |bytes, (name, value)| {
         bytes
-            .saturating_add(tag.name.len())
-            .saturating_add(tag.value.len())
+            .saturating_add(name.len())
+            .saturating_add(value.len())
             .saturating_add(6)
     })
 }

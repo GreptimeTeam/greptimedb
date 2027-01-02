@@ -499,7 +499,8 @@ impl FloatMerger {
         let key = label_set_key(metric);
         match self.group_index.get(&key).copied() {
             Some(index) => Ok(index),
-            None => self.open_group(metric.clone(), key, budget),
+            // A group outlives the frame that its first row came in.
+            None => self.open_group(metric.detached(), key, budget),
         }
     }
 

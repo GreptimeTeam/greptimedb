@@ -1010,9 +1010,8 @@ fn grouping_labels_budgeted(
     for series in &mut output {
         if series
             .metric
-            .tags()
-            .iter()
-            .any(|label| matches!(label.name.as_ref(), "__type__" | "__unit__"))
+            .iter_tags()
+            .any(|(name, _)| matches!(name, "__type__" | "__unit__"))
         {
             series.metric = drop_metric_name(&series.metric)?;
             dropped = true;
@@ -1040,19 +1039,7 @@ fn metric_bytes(metric: &SeriesLabels) -> usize {
     metric
         .name()
         .map_or(0, str::len)
-        .saturating_add(
-            metric
-                .tags()
-                .iter()
-                .map(|tag| tag.name.len() + tag.value.len())
-                .sum::<usize>(),
-        )
-        .saturating_add(
-            metric
-                .tags()
-                .len()
-                .saturating_mul(std::mem::size_of::<(Arc<str>, Arc<str>)>()),
-        )
+        .saturating_add(crate::grid_series::label_bytes(metric))
         .saturating_add(std::mem::size_of::<SeriesLabels>())
 }
 

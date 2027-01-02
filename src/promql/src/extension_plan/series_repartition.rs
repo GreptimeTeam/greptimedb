@@ -2479,18 +2479,30 @@ struct QueuedStateChunk {
     child: Option<Arc<Vec<Arc<MemoryReservation>>>>,
 }
 
-type ExactIdentity = (Option<Arc<str>>, Vec<(Arc<str>, Arc<str>)>);
+/// Orders a series by its labels, without a copy of them.
+#[derive(Clone, Debug)]
+struct ExactIdentity(SeriesLabels);
+
+impl Ord for ExactIdentity {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.0.name().cmp(&other.0.name()))
+            .then_with(|| self.0.iter_tags().cmp(other.0.iter_tags()))
+    }
+}
+impl PartialOrd for ExactIdentity {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl PartialEq for ExactIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+impl Eq for ExactIdentity {}
 
 fn exact_identity(series: &Series) -> ExactIdentity {
-    (
-        series.metric.name().map(Arc::<str>::from),
-        series
-            .metric
-            .tags()
-            .iter()
-            .map(|tag| (Arc::clone(&tag.name), Arc::clone(&tag.value)))
-            .collect(),
-    )
+    ExactIdentity(series.metric.clone())
 }
 
 /// Turns an owner's evaluated publications into the evaluated stream the packer consumes.
@@ -2633,11 +2645,7 @@ fn raw_chunk_slice_bytes(chunk: &RawSeriesChunk) -> DataFusionResult<usize> {
         metric
             .name()
             .map_or(0, |name| name.len())
-            .saturating_add(metric.tags().iter().fold(0usize, |bytes, tag| {
-                bytes
-                    .saturating_add(tag.name.len())
-                    .saturating_add(tag.value.len())
-            }))
+            .saturating_add(metric.tag_sizes().1)
     });
     // A field is one or more dense segments - a merged chunk carries one per source piece - so this
     // walks them and measures each. Asking the field for a single dense view instead answered `None`
@@ -3304,17 +3312,10 @@ impl Stream for RepartitionStream {
                             let metadata = MemoryConsumer::new("SeriesRepartitionIdentity")
                                 .register(&this.pool);
                             let key_bytes = match vacant.key() {
-                                OwnerKey::Evaluated((name, tags)) => {
+                                OwnerKey::Evaluated(ExactIdentity(labels)) => {
                                     std::mem::size_of::<ExactIdentity>()
-                                        .saturating_add(name.as_ref().map_or(0, |name| name.len()))
-                                        .saturating_add(tags.capacity().saturating_mul(
-                                            std::mem::size_of::<(Arc<str>, Arc<str>)>(),
-                                        ))
-                                        .saturating_add(
-                                            tags.iter()
-                                                .map(|(n, v)| n.len().saturating_add(v.len()))
-                                                .sum::<usize>(),
-                                        )
+                                        .saturating_add(labels.name().map_or(0, str::len))
+                                        .saturating_add(crate::grid_series::label_bytes(labels))
                                 }
                                 OwnerKey::Raw(key) => key.retained_bytes(),
                                 OwnerKey::RawLabelSet(_) => 0,

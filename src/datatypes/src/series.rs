@@ -294,6 +294,26 @@ impl SeriesLabelBatch {
         })
     }
 
+    /// A batch whose rows end at `row_ends` in `cells`, which are sorted by name within a row and
+    /// point into `values`.
+    fn from_cells(
+        names: LabelNames,
+        row_ends: Vec<u32>,
+        cells: Vec<(u32, u32)>,
+        values: StringArray,
+    ) -> Self {
+        Self {
+            names,
+            rows: row_ends.len(),
+            layout: BatchLayout::SparseRows {
+                row_ends,
+                cells,
+                values,
+            },
+            _owner: Arc::new(()),
+        }
+    }
+
     /// Estimates retained buffers and one row view per batch row, including lazy
     /// owned-label materialization. Shared buffers are conservatively counted per
     /// array. Additional independent views of a row need their own reservation. The names,
@@ -322,13 +342,13 @@ impl SeriesLabelBatch {
             .saturating_add(std::mem::size_of::<Self>() + arc_header)
             .saturating_add(row_views);
         for row in 0..self.rows {
-            self.for_each(row, |_, value| {
+            for (_, value) in self.labels(row) {
                 // Vec-to-Arc conversion may temporarily retain both label arrays.
                 bytes = bytes
                     .saturating_add(2 * std::mem::size_of::<Label>())
                     .saturating_add(value.len())
                     .saturating_add(arc_header + std::mem::align_of::<usize>());
-            });
+            }
         }
         bytes
     }
@@ -355,26 +375,26 @@ impl SeriesLabelBatch {
         }
     }
 
-    /// Visits the labels of a row in name order, each with its position in the names.
-    fn for_each<'a>(&'a self, row: usize, mut f: impl FnMut(usize, &'a str)) {
-        match &self.layout {
-            BatchLayout::Columnar(columns) => {
-                for column in columns {
-                    if let Some(slot) = column.slot(row) {
-                        f(column.name as usize, column.values.value(slot));
-                    }
-                }
-            }
+    /// The labels of a row in name order, each with its position in the names.
+    fn labels(&self, row: usize) -> impl Iterator<Item = (usize, &str)> {
+        let (columns, sparse) = match &self.layout {
+            BatchLayout::Columnar(columns) => (columns.as_slice(), None),
             BatchLayout::SparseRows {
                 row_ends,
                 cells,
                 values,
-            } => {
-                for (name, slot) in &cells[row_range(row_ends, row)] {
-                    f(*name as usize, values.value(*slot as usize));
-                }
-            }
-        }
+            } => (&[][..], Some((&cells[row_range(row_ends, row)], values))),
+        };
+        let columns = columns.iter().filter_map(move |column| {
+            let slot = column.slot(row)?;
+            Some((column.name as usize, column.values.value(slot)))
+        });
+        let sparse = sparse.into_iter().flat_map(|(cells, values)| {
+            cells
+                .iter()
+                .map(|(name, slot)| (*name as usize, values.value(*slot as usize)))
+        });
+        columns.chain(sparse)
     }
 }
 
@@ -525,14 +545,13 @@ impl BatchLabels {
     /// The label array this row materializes to, shared by every reader that needs owned labels.
     fn materialized(&self, names: &LabelNames) -> &Arc<[Label]> {
         self.materialized.get_or_init(|| {
-            let mut labels = Vec::new();
-            self.batch.for_each(self.row, |name, value| {
-                labels.push(Label {
+            self.batch
+                .labels(self.row)
+                .map(|(name, value)| Label {
                     name: names.0[name].clone(),
                     value: Arc::from(value),
                 })
-            });
-            labels.into()
+                .collect()
         })
     }
 }
@@ -583,22 +602,32 @@ impl SeriesLabels {
 
     /// Returns the bytes of the metric name and ordinary label strings.
     pub fn logical_byte_size(&self) -> usize {
-        let mut bytes = self.name().map_or(0, str::len);
-        self.for_each_tag(|name, value| {
-            bytes = bytes.saturating_add(name.len()).saturating_add(value.len());
-        });
-        bytes
+        self.name().map_or(0, str::len) + self.tag_sizes().1
     }
 
-    /// Visits the ordinary labels by name. Unlike [`Self::tags`], a view of a batch keeps no copy of
-    /// them.
-    pub fn for_each_tag<'a>(&'a self, mut f: impl FnMut(&'a str, &'a str)) {
-        match &self.tags {
-            LabelStorage::Owned(tags) => tags.iter().for_each(|tag| f(&tag.name, &tag.value)),
-            LabelStorage::Batch { names, row } => row
-                .batch
-                .for_each(row.row, |name, value| f(&names.0[name], value)),
-        }
+    /// The ordinary labels by name. Unlike [`Self::tags`], a view of a batch keeps no copy of them.
+    pub fn iter_tags(&self) -> impl Iterator<Item = (&str, &str)> {
+        let (owned, view) = match &self.tags {
+            LabelStorage::Owned(tags) => (&tags[..], None),
+            LabelStorage::Batch { names, row } => (&[][..], Some((names, row))),
+        };
+        let owned = owned
+            .iter()
+            .map(|tag| (tag.name.as_ref(), tag.value.as_ref()));
+        let view = view.into_iter().flat_map(|(names, row)| {
+            row.batch
+                .labels(row.row)
+                .map(|(name, value)| (names.0[name].as_ref(), value))
+        });
+        owned.chain(view)
+    }
+
+    /// The number of ordinary labels and the bytes of their names and values.
+    pub fn tag_sizes(&self) -> (usize, usize) {
+        self.iter_tags()
+            .fold((0, 0), |(count, bytes), (name, value)| {
+                (count + 1, bytes + name.len() + value.len())
+            })
     }
 
     /// The digest of the labels whose names pass `included`, `__name__` among them. Empty values are
@@ -621,7 +650,7 @@ impl SeriesLabels {
         if let Some(name) = self.name() {
             add("__name__", name);
         }
-        self.for_each_tag(add);
+        self.iter_tags().for_each(|(name, value)| add(name, value));
         digest
     }
 
@@ -737,11 +766,7 @@ impl SeriesLabels {
         }
         // Nothing to drop leaves the shared label array as the answer, so scan once and
         // return instead of building a copy of it only to throw that copy away.
-        if !self
-            .tags()
-            .iter()
-            .any(|tag| !labels.contains(&tag.name.as_ref()))
-        {
+        if !self.iter_tags().any(|(name, _)| !labels.contains(&name)) {
             return;
         }
         let kept: Vec<_> = self
@@ -760,11 +785,7 @@ impl SeriesLabels {
         }
         // As in `keep_only`: with no selected label present the existing array is already
         // the result, so keep sharing it rather than cloning it into a discarded vector.
-        if !self
-            .tags()
-            .iter()
-            .any(|tag| labels.contains(&tag.name.as_ref()))
-        {
+        if !self.iter_tags().any(|(name, _)| labels.contains(&name)) {
             return;
         }
         let kept: Vec<_> = self

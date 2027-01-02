@@ -330,24 +330,16 @@ fn map_float_fields(
 /// does. Empty values are dropped too: Prometheus has no empty labels, and keeping them would hide
 /// a same-labelset collision from the caller.
 pub(crate) fn drop_metric_name(metric: &SeriesLabels) -> Result<SeriesLabels> {
-    let tags = metric.tags();
-    let reject = |label: &Label| {
-        label.value.is_empty() || matches!(label.name.as_ref(), "__type__" | "__unit__")
-    };
-    let Some(first) = tags.iter().position(reject) else {
+    let reject =
+        |name: &str, value: &str| value.is_empty() || matches!(name, "__type__" | "__unit__");
+    if !metric.iter_tags().any(|(name, value)| reject(name, value)) {
         let mut result = metric.clone();
         result.remove("__name__");
         return Ok(result);
-    };
-
-    let mut kept = tags[..first].to_vec();
-    kept.extend(
-        tags[first + 1..]
-            .iter()
-            .filter(|label| !reject(label))
-            .cloned(),
-    );
-    SeriesLabels::try_new(None, kept).map_err(series_error)
+    }
+    let kept = metric.tags().iter();
+    let kept = kept.filter(|label| !reject(&label.name, &label.value));
+    SeriesLabels::try_new(None, kept.cloned().collect()).map_err(series_error)
 }
 
 /// Builds a label set from the selected nonempty tags and the supplied metric name.
@@ -356,11 +348,8 @@ pub(crate) fn rebuild_labels(
     name: Option<Arc<str>>,
     keep: impl Fn(&str) -> bool,
 ) -> Result<SeriesLabels> {
-    let tags = metric.tags();
-    if !tags
-        .iter()
-        .any(|label| label.value.is_empty() || !keep(&label.name))
-    {
+    let kept = |(name, value): &(&str, &str)| !value.is_empty() && keep(name);
+    if metric.iter_tags().all(|label| kept(&label)) {
         // Nothing to drop: the shared label array already is the result, so hand it on
         // instead of copying it into a vector that the caller would then discard. A group key
         // outlives the scan, so it takes the materialized array rather than the batch view that
@@ -376,10 +365,13 @@ pub(crate) fn rebuild_labels(
         return Ok(unchanged);
     }
 
-    let tags = tags
-        .iter()
-        .filter(|label| !label.value.is_empty() && keep(&label.name))
-        .cloned()
+    let tags = metric
+        .iter_tags()
+        .filter(kept)
+        .map(|(name, value)| Label {
+            name: Arc::from(name),
+            value: Arc::from(value),
+        })
         .collect();
     SeriesLabels::try_new(name, tags).map_err(series_error)
 }

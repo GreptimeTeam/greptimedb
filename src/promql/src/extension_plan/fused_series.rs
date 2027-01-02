@@ -3232,8 +3232,8 @@ fn row_batches(
                     continue;
                 }
                 let metric = &chunk.series.metric;
-                let mut row_bytes = metric.name().map_or(0, str::len);
-                metric.for_each_tag(|_, value| row_bytes += value.len());
+                let tags = metric.iter_tags().map(|(_, value)| value.len());
+                let row_bytes = metric.name().map_or(0, str::len) + tags.sum::<usize>();
                 bytes += chunk_rows * row_bytes;
                 if !batch.is_empty() && bytes > ROW_BATCH_LABEL_BYTES {
                     held = Some(chunk);
@@ -3367,7 +3367,9 @@ fn tag_columns(
         if let Some(name) = chunk.series.metric.name() {
             append(METRIC_NAME, name);
         }
-        chunk.series.metric.for_each_tag(append);
+        for (name, value) in chunk.series.metric.iter_tags() {
+            append(name, value);
+        }
         start += times.len();
     }
     let absent: ArrayRef = Arc::new(StringArray::new_null(rows));
