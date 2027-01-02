@@ -23,7 +23,10 @@ use api::v1::{ColumnDataType, SemanticType};
 use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME};
 use common_procedure::store::poison_store::PoisonStore;
 use common_procedure::{Procedure, Status};
-use common_procedure_test::{MockContextProvider, new_test_procedure_context};
+use common_procedure_test::{
+    MockContextProvider, execute_procedure_until_done, new_test_procedure_context,
+};
+use datatypes::schema::COMMENT_KEY;
 use store_api::metadata::ColumnMetadata;
 use store_api::metric_engine_consts::{ALTER_PHYSICAL_EXTENSION_KEY, MANIFEST_INFO_EXTENSION_KEY};
 use store_api::region_engine::RegionManifestInfo;
@@ -32,6 +35,7 @@ use store_api::storage::consts::ReservedColumnId;
 use tokio::sync::mpsc;
 
 use crate::ddl::alter_logical_tables::AlterLogicalTablesProcedure;
+use crate::ddl::comment_on::CommentOnProcedure;
 use crate::ddl::test_util::alter_table::TestAlterTableExprBuilder;
 use crate::ddl::test_util::columns::TestColumnDefBuilder;
 use crate::ddl::test_util::datanode_handler::DatanodeWatcher;
@@ -47,7 +51,7 @@ use crate::error::Result;
 use crate::key::table_name::TableNameKey;
 use crate::key::table_route::{PhysicalTableRouteValue, TableRouteValue};
 use crate::lock_key::TableLock;
-use crate::rpc::ddl::AlterTableTask;
+use crate::rpc::ddl::{AlterTableTask, CommentObjectType, CommentOnTask};
 use crate::rpc::router::{Region, RegionRoute};
 use crate::test_util::{MockDatanodeManager, new_ddl_context};
 
@@ -392,6 +396,96 @@ async fn test_on_update_metadata() {
             3
         ]
     );
+}
+
+/// Comments `value` on a physical table, adds a column through a logical table,
+/// and returns the comment of `value` in the physical table info afterwards.
+///
+/// `region_comments` holds the comment each physical region reports for `value`.
+async fn physical_comment_after_logical_alter(
+    region_comments: &[Option<&'static str>],
+) -> Option<String> {
+    let (tx, _rx) = mpsc::channel(8);
+    let comments = region_comments.to_vec();
+    let handler = DatanodeWatcher::new(tx).with_handler(move |peer: Peer, request| {
+        let mut columns = test_column_metadatas(&["new_col"]);
+        if let Some(comment) = comments[peer.id as usize - 1] {
+            columns[1]
+                .column_schema
+                .mut_metadata()
+                .insert(COMMENT_KEY.to_string(), comment.to_string());
+        }
+        make_alters_request_handler(columns)(peer, request)
+    });
+    let node_manager = Arc::new(MockDatanodeManager::new(handler));
+    let ddl_context = new_ddl_context(node_manager);
+
+    let phy_id = 1000u32;
+    let region_routes = (1..=region_comments.len() as u32)
+        .map(|number| RegionRoute {
+            region: Region::new_test(RegionId::new(phy_id, number)),
+            leader_peer: Some(Peer::empty(number as u64)),
+            ..Default::default()
+        })
+        .collect();
+    let mut physical_task = test_create_physical_table_task("phy");
+    physical_task.set_table_id(phy_id);
+    create_physical_table_metadata(
+        &ddl_context,
+        physical_task.table_info.clone(),
+        TableRouteValue::Physical(PhysicalTableRouteValue::new(region_routes)),
+    )
+    .await;
+    create_logical_table(ddl_context.clone(), phy_id, "table1").await;
+
+    let comment_task = CommentOnTask {
+        catalog_name: DEFAULT_CATALOG_NAME.to_string(),
+        schema_name: DEFAULT_SCHEMA_NAME.to_string(),
+        object_type: CommentObjectType::Column,
+        object_name: "phy".to_string(),
+        column_name: Some("value".to_string()),
+        object_id: None,
+        comment: Some("stored".to_string()),
+    };
+    let mut comment_on = CommentOnProcedure::new(comment_task, ddl_context.clone());
+    execute_procedure_until_done(&mut comment_on).await;
+
+    let tasks = vec![make_alter_logical_table_add_column_task(
+        None,
+        "table1",
+        vec!["new_col".to_string()],
+    )];
+    let mut procedure =
+        AlterLogicalTablesProcedure::new(tasks, phy_id, vec![], ddl_context.clone());
+    procedure.on_prepare().await.unwrap();
+    procedure
+        .execute(&new_test_procedure_context())
+        .await
+        .unwrap();
+    procedure.update_physical_table_metadata().await.unwrap();
+
+    let table_info = get_raw_table_info(&ddl_context, phy_id).await;
+    table_info
+        .meta
+        .schema
+        .column_schema_by_name("value")
+        .unwrap()
+        .column_comment()
+        .cloned()
+}
+
+#[tokio::test]
+async fn test_logical_alter_keeps_physical_column_comment() {
+    // `COMMENT ON COLUMN` never reaches the region, no repartition involved.
+    let comment = physical_comment_after_logical_alter(&[None]).await;
+    assert_eq!(comment.as_deref(), Some("stored"));
+}
+
+#[tokio::test]
+async fn test_logical_alter_with_different_region_comments() {
+    // The second region was created by a split, after `COMMENT ON COLUMN`.
+    let comment = physical_comment_after_logical_alter(&[None, Some("stored")]).await;
+    assert_eq!(comment.as_deref(), Some("stored"));
 }
 
 #[tokio::test]

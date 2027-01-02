@@ -33,7 +33,7 @@ use common_procedure::{Procedure, ProcedureId, Status, StringKey};
 use common_procedure_test::{MockContextProvider, execute_procedure_until_done};
 use common_wal::options::{KafkaWalOptions, ObjectStoreWalOptions, WalOptions};
 use datatypes::prelude::ConcreteDataType;
-use datatypes::schema::{ColumnDefaultConstraint, ColumnSchema};
+use datatypes::schema::{COMMENT_KEY, ColumnDefaultConstraint, ColumnSchema};
 use datatypes::value::Value;
 use store_api::metadata::ColumnMetadata;
 use store_api::metric_engine_consts::{
@@ -470,6 +470,61 @@ fn alter_request_handler(_peer: Peer, request: RegionRequest) -> Result<RegionRe
     }
 
     Ok(RegionResponse::new(0))
+}
+
+#[tokio::test]
+async fn test_on_submit_alter_request_with_different_column_comments() {
+    let (tx, _rx) = mpsc::channel(8);
+    let datanode_handler = DatanodeWatcher::new(tx).with_handler(|peer, request| {
+        // The region on peer 2 was created by a split, after `COMMENT ON COLUMN`.
+        let is_split_region = peer.id == 2;
+        let mut response = alter_request_handler(peer, request)?;
+        if is_split_region
+            && let Some(bytes) = response
+                .extensions
+                .get_mut(TABLE_COLUMN_METADATA_EXTENSION_KEY)
+        {
+            let mut columns = ColumnMetadata::decode_list(bytes).unwrap();
+            columns[1]
+                .column_schema
+                .mut_metadata()
+                .insert(COMMENT_KEY.to_string(), "added later".to_string());
+            *bytes = ColumnMetadata::encode_list(&columns).unwrap();
+        }
+        Ok(response)
+    });
+    let node_manager = Arc::new(MockDatanodeManager::new(datanode_handler));
+    let ddl_context = new_ddl_context(node_manager);
+    let table_id = 1024;
+    let table_name = "foo";
+    let task = test_create_table_task(table_name, table_id);
+    ddl_context
+        .table_metadata_manager
+        .create_table_metadata(
+            task.table_info.clone(),
+            prepare_table_route(table_id),
+            HashMap::new(),
+        )
+        .await
+        .unwrap();
+
+    let provider = Arc::new(MockContextProvider::default());
+    let mut procedure = AlterTableProcedure::new(
+        table_id,
+        test_alter_table_task(table_name),
+        ddl_context.clone(),
+    )
+    .unwrap();
+    procedure.on_prepare().await.unwrap();
+    procedure
+        .submit_alter_region_requests(ProcedureId::random(), provider.as_ref())
+        .await
+        .unwrap();
+
+    assert_column_name_and_id(
+        procedure.data().column_metadatas(),
+        &[("ts", 0), ("host", 1)],
+    );
 }
 
 #[tokio::test]

@@ -54,6 +54,7 @@ use crate::key::table_name::TableNameKey;
 use crate::key::table_route::TableRouteValue;
 use crate::key::{TableMetadataManager, TableMetadataManagerRef};
 use crate::peer::Peer;
+use crate::reconciliation::utils::column_metadatas_eq_ignoring_comment;
 use crate::rpc::ddl::CreateTableTask;
 use crate::rpc::router::{RegionRoute, find_follower_regions, find_followers};
 use crate::wal_provider::RegionWalOptions;
@@ -503,8 +504,12 @@ pub fn extract_column_metadatas(
         let column_metadata = s
             .map(|bytes| ColumnMetadata::decode_list(&bytes).context(DecodeJsonSnafu))
             .transpose()?;
+        let is_same = match (&column_metadata, &first_column_metadatas) {
+            (Some(current), Some(first)) => column_metadatas_eq_ignoring_comment(current, first),
+            (current, first) => current == first,
+        };
         ensure!(
-            column_metadata == first_column_metadatas,
+            is_same,
             MetadataCorruptionSnafu {
                 err_msg: format!(
                     "The table column metadata schemas from datanodes are not the same. First: {:?}, Current: {:?}",
@@ -518,10 +523,71 @@ pub fn extract_column_metadatas(
 
 #[cfg(test)]
 mod tests {
+    use api::v1::SemanticType;
     use common_error::mock::MockError;
     use common_error::status_code::StatusCode;
+    use datatypes::prelude::ConcreteDataType;
+    use datatypes::schema::{COMMENT_KEY, ColumnSchema};
 
     use super::*;
+
+    fn host_column(data_type: ConcreteDataType, metadata: &[(&str, &str)]) -> ColumnMetadata {
+        let mut column_schema = ColumnSchema::new("host", data_type, true);
+        for (key, value) in metadata {
+            column_schema
+                .mut_metadata()
+                .insert(key.to_string(), value.to_string());
+        }
+        ColumnMetadata {
+            column_schema,
+            semantic_type: SemanticType::Field,
+            column_id: 1,
+        }
+    }
+
+    fn extract_from_two_regions(
+        first: ColumnMetadata,
+        second: ColumnMetadata,
+    ) -> Result<Option<Vec<ColumnMetadata>>> {
+        let mut results = [first, second].map(|column| {
+            let mut response = RegionResponse::new(0);
+            response.extensions.insert(
+                "columns".to_string(),
+                ColumnMetadata::encode_list(&[column]).unwrap(),
+            );
+            response
+        });
+        extract_column_metadatas(&mut results, "columns")
+    }
+
+    #[test]
+    fn test_extract_column_metadatas_ignores_comments() {
+        let string = ConcreteDataType::string_datatype;
+        for other in [
+            host_column(string(), &[(COMMENT_KEY, "new")]),
+            host_column(string(), &[]),
+        ] {
+            let first = host_column(string(), &[(COMMENT_KEY, "old")]);
+            let columns = extract_from_two_regions(first.clone(), other).unwrap();
+            assert_eq!(columns, Some(vec![first]));
+        }
+    }
+
+    #[test]
+    fn test_extract_column_metadatas_rejects_other_differences() {
+        let string = ConcreteDataType::string_datatype;
+        for other in [
+            host_column(ConcreteDataType::int32_datatype(), &[(COMMENT_KEY, "new")]),
+            host_column(
+                string(),
+                &[(COMMENT_KEY, "new"), ("greptime:inverted_index", "true")],
+            ),
+        ] {
+            let first = host_column(string(), &[(COMMENT_KEY, "old")]);
+            let err = extract_from_two_regions(first, other).unwrap_err();
+            assert!(matches!(err, Error::MetadataCorruption { .. }), "{err:?}");
+        }
+    }
 
     fn external_error(retryable: bool) -> Error {
         let source = MockError::new(StatusCode::Internal);
