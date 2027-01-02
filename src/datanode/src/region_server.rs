@@ -173,8 +173,6 @@ impl RegionServer {
         concurrent_query_limiter_timeout: Duration,
         flight_compression: FlightCompression,
     ) -> Self {
-        #[cfg(feature = "query-token")]
-        query::query_cpu::init();
         Self {
             inner: Arc::new(RegionServerInner::new(
                 query_engine,
@@ -2511,10 +2509,7 @@ impl RegionServerInner {
         query_ctx: QueryContextRef,
     ) -> Result<SendableRecordBatchStream> {
         let execute = |ctx| self.execute_region_read(request, ctx);
-        #[cfg(feature = "query-token")]
-        return query::query_cpu::profile_region(query_ctx, execute).await;
-        #[cfg(not(feature = "query-token"))]
-        execute(query_ctx).await
+        query::query_cpu::profile_region(query_ctx, execute).await
     }
 
     async fn execute_region_read(
@@ -5404,7 +5399,7 @@ mod tests {
         }
     }
 
-    #[cfg(all(feature = "query-token", target_os = "linux"))]
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn handle_read_drains_stream_under_region_token() {
         use common_pprof::token::Token;
@@ -5423,7 +5418,6 @@ mod tests {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", &test, "--nocapture"])
                 .env(CHILD, "1")
-                .env("GREPTIME_EXPERIMENTAL_QUERY_TOKEN", "1")
                 .output()
                 .unwrap();
             assert!(
@@ -5434,6 +5428,7 @@ mod tests {
             return;
         }
 
+        query::query_cpu::init();
         fn execute() -> Output {
             let region = Token::current();
             assert_ne!(region, Token(0));

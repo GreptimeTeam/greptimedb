@@ -18,6 +18,7 @@ use async_trait::async_trait;
 use common_error::ext::ErrorExt;
 use common_error::status_code::StatusCode;
 use common_mem_prof::{activate_heap_profile, enable_background_threads};
+use common_options::profiling::ProfilingOptions;
 use common_stat::{get_total_cpu_millicores, get_total_memory_bytes};
 use common_telemetry::{error, info, warn};
 
@@ -224,5 +225,11 @@ pub fn maybe_activate_heap_profile(memory_options: &common_options::memory::Memo
                 }
             }
         }
+    }
+}
+
+fn maybe_init_query_attribution(profiling_options: &ProfilingOptions) {
+    if profiling_options.experimental_enable_query_attribution {
+        query::query_cpu::init();
     }
 }

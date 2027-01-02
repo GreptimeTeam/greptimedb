@@ -1968,9 +1968,8 @@ impl QueryExecutor for DatafusionQueryEngine {
         plan: &Arc<dyn ExecutionPlan>,
     ) -> Result<SendableRecordBatchStream> {
         let query_ctx = ctx.query_ctx();
-        #[cfg(feature = "query-token")]
-        common_pprof::token::Token::current().record_plan(|| {
-            datafusion::physical_plan::displayable(plan.as_ref())
+        common_pprof::token::Token::current().record_plan(plan, |plan| {
+            datafusion::physical_plan::displayable(plan)
                 .indent(false)
                 .to_string()
         });

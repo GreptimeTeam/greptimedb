@@ -19,6 +19,7 @@ use std::time::Duration;
 use common_base::readable_size::ReadableSize;
 use common_config::{Configurable, DEFAULT_DATA_HOME};
 use common_options::memory::MemoryOptions;
+use common_options::profiling::ProfilingOptions;
 pub use common_procedure::options::ProcedureConfig;
 use common_telemetry::logging::{LoggingOptions, TracingOptions};
 use common_wal::config::DatanodeWalConfig;
@@ -103,6 +104,8 @@ pub struct DatanodeOptions {
     pub tracing: TracingOptions,
     pub query: QueryOptions,
     pub memory: MemoryOptions,
+    /// The profiling options.
+    pub profiling: ProfilingOptions,
 
     /// Environment variable keys to read and report in heartbeat messages.
     /// The values of these env vars at startup will be sent to metasrv.
@@ -162,6 +165,7 @@ impl Default for DatanodeOptions {
             tracing: TracingOptions::default(),
             query: QueryOptions::default(),
             memory: MemoryOptions::default(),
+            profiling: ProfilingOptions::default(),
             heartbeat_env_vars: vec![],
 
             // Deprecated options

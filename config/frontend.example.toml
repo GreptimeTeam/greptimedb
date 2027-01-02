@@ -590,6 +590,15 @@ ttl = "90d"
 ## Default is true.
 enable_heap_profiling = true
 
+## The profiling options.
+[profiling]
+## Whether to enable experimental query attribution for CPU profiles.
+## When enabled on Linux, `/debug/prof/cpu` labels samples from HTTP SQL and
+## PromQL queries with their query ID, statement number, and local physical plan.
+## Plans are formatted only for CPU captures and may contain unredacted literals.
+## Requires a restart. Default is true.
+experimental_enable_query_attribution = true
+
 ## The pipeline options.
 [pipeline]
 ## Time to live of the frontend-local pipeline cache. A pipeline created or deleted on

@@ -16,7 +16,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use uuid::Uuid;
 
 thread_local! {
@@ -36,26 +36,44 @@ impl Token {
             .unwrap_or(Self(0))
     }
 
-    /// Format outside the registry lock, and only for an attributed execution.
-    pub fn record_plan(self, display: impl FnOnce() -> String) {
+    /// Keep only a weak reference between captures. A second distinct plan
+    /// makes this execution ambiguous, even if the earlier plan has expired.
+    pub fn record_plan<T: ?Sized + Send + Sync + 'static>(
+        self,
+        plan: &Arc<T>,
+        display: fn(&T) -> String,
+    ) {
         if self.0 == 0 {
             return;
         }
-        let plan = display();
-        let mut registry = REGISTRY.lock().unwrap();
+        let mut registry = self.registry();
+        let capturing = registry.finished.is_some();
         let Some(meta) = registry.active.get_mut(&self.0) else {
             return;
         };
-        // Never label a retry or subquery with another execution's plan.
-        if !meta.conflicting {
-            match &meta.plan {
-                None => meta.plan = Some(plan),
-                Some(previous) if *previous != plan => {
-                    meta.plan = None;
-                    meta.conflicting = true;
-                }
-                _ => {}
+        // The weak reference keeps the allocation address unique, but not its contents.
+        let address = Arc::as_ptr(plan).cast::<()>() as usize;
+        if let Some(previous) = &meta.plan {
+            if previous.address != address {
+                meta.plan = None;
+                meta.conflicting = true;
             }
+            return;
+        }
+        if meta.conflicting {
+            return;
+        }
+        let weak = Arc::downgrade(plan);
+        let mut lazy = Plan {
+            address,
+            display: Arc::new(move || weak.upgrade().map(|p| display(&p))),
+            snapshot: None,
+        };
+        let pending = capturing.then(|| lazy.prepare());
+        meta.plan = Some(lazy);
+        drop(registry);
+        if let Some((format, snapshot)) = pending {
+            snapshot.get_or_init(|| format());
         }
     }
 
@@ -79,60 +97,126 @@ impl Token {
     }
 }
 
-// Bound metadata even if the user requests a very long profile. Never recycle
-// a key or guess an identity when the budget is exhausted.
-const MAX_ENTRIES: usize = 65536;
-#[derive(Clone)]
+type Formatter = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+type Snapshot = Arc<OnceLock<Option<String>>>;
+
+struct Plan {
+    address: usize,
+    display: Formatter,
+    snapshot: Option<Snapshot>,
+}
+
+impl Plan {
+    // Each capture gets a new cell. A late formatter cannot write into a
+    // later window, nor does it need to re-enter the registry.
+    fn prepare(&mut self) -> (Formatter, Snapshot) {
+        let snapshot = Snapshot::default();
+        self.snapshot = Some(snapshot.clone());
+        (self.display.clone(), snapshot)
+    }
+}
+
+#[cfg_attr(not(all(unix, feature = "pprof")), allow(dead_code))]
 struct Metadata {
-    owners: usize,
     query_id: Uuid,
     statement_number: usize,
-    plan: Option<String>,
+    plan: Option<Plan>,
     conflicting: bool,
 }
 type Statements = HashMap<u64, Metadata>;
+
+// Tokens encode a generation and a slot. Only the first and last owner
+// touch a shard for lifecycle management. Its children share one atomic, not a registry lock.
+const SHARDS: usize = 64;
+const MAX_ENTRIES: usize = 1 << 16;
+const PER_SHARD: usize = MAX_ENTRIES / SHARDS;
+const COUNT_BITS: u32 = 24;
+const COUNT_MASK: u64 = (1 << COUNT_BITS) - 1;
+
 #[derive(Default)]
 struct Registry {
-    next_id: u64,
+    allocated: usize,
+    free: Vec<usize>,
     active: Statements,
     finished: Option<Statements>,
 }
-static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(Mutex::default);
 
-/// Keep a statement registered through its result stream, including when it
-/// started before the profiler. Neither polling nor SIGPROF touches this map.
+#[repr(align(64))]
+struct Shard(Mutex<Registry>);
+static REGISTRY: LazyLock<[Shard; SHARDS]> =
+    LazyLock::new(|| std::array::from_fn(|_| Shard(Mutex::default())));
+// Each word packs the slot generation (high 40 bits) and owner count (low 24).
+// Registration publishes both together; zero owners means the slot is closed.
+static OWNERS: [AtomicU64; MAX_ENTRIES] = [const { AtomicU64::new(0) }; MAX_ENTRIES];
+
+impl Token {
+    fn slot(self) -> usize {
+        self.0 as usize % MAX_ENTRIES
+    }
+    fn registry(self) -> std::sync::MutexGuard<'static, Registry> {
+        REGISTRY[self.slot() / PER_SHARD].0.lock().unwrap()
+    }
+}
+
+#[cfg(test)]
+static TEST_REGISTRY: Mutex<()> = Mutex::new(());
+
 pub struct Registration(Token);
 
 impl Registration {
     pub fn new(query_id: Uuid, statement_number: usize) -> Self {
-        let mut registry = REGISTRY.lock().unwrap();
-        if registry.active.len() >= MAX_ENTRIES {
-            return Self(Token(0));
+        // Spread requests from one thread across shards too: their children
+        // may be running on different workers and outlive the submitter.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        thread_local! {
+            static CURSOR: std::cell::Cell<usize> = std::cell::Cell::new(NEXT.fetch_add(1, Ordering::Relaxed));
         }
-        let Some(id) = registry.next_id.checked_add(1) else {
-            return Self(Token(0));
-        };
-        registry.next_id = id;
-        registry.active.insert(
-            id,
-            Metadata {
-                owners: 1,
-                query_id,
-                statement_number,
-                plan: None,
-                conflicting: false,
-            },
-        );
-        Self(Token(id))
+        let start =
+            CURSOR.with(|cursor| cursor.replace(cursor.get().wrapping_add(1) % SHARDS) % SHARDS);
+        for offset in 0..SHARDS {
+            let shard = (start + offset) % SHARDS;
+            let mut registry = REGISTRY[shard].0.lock().unwrap();
+            let slot = if let Some(slot) = registry.free.pop() {
+                slot
+            } else if registry.allocated < PER_SHARD {
+                let slot = shard * PER_SHARD + registry.allocated;
+                registry.allocated += 1;
+                slot
+            } else {
+                continue;
+            };
+            let generation = (OWNERS[slot].load(Ordering::Relaxed) >> COUNT_BITS) + 1;
+            let id = generation * MAX_ENTRIES as u64 + slot as u64;
+            registry.active.insert(
+                id,
+                Metadata {
+                    query_id,
+                    statement_number,
+                    plan: None,
+                    conflicting: false,
+                },
+            );
+            OWNERS[slot].store((generation << COUNT_BITS) | 1, Ordering::Release);
+            return Self(Token(id));
+        }
+        Self(Token(0))
     }
-    /// DataFusion children may outlive the result stream. Capture only a
-    /// token in each child; update ownership at spawn/drop, never per poll.
+
     pub fn inherit() -> Option<Self> {
         let token = Token::current();
         if token.0 == 0 {
             return None;
         }
-        REGISTRY.lock().unwrap().active.get_mut(&token.0)?.owners += 1;
+        let generation = token.0 / MAX_ENTRIES as u64;
+        // Match generation and increment the live count in one operation. A
+        // stale token must never revive a released slot or join its successor.
+        OWNERS[token.slot()]
+            .try_update(Ordering::Acquire, Ordering::Relaxed, |state| {
+                let count = state & COUNT_MASK;
+                (state >> COUNT_BITS == generation && count != 0 && count < COUNT_MASK)
+                    .then(|| state + 1)
+            })
+            .ok()?;
         Some(Self(token))
     }
 
@@ -142,41 +226,66 @@ impl Registration {
 }
 impl Drop for Registration {
     fn drop(&mut self) {
-        let id = self.0.0;
-        if id == 0 {
+        let token = self.0;
+        if token.0 == 0 {
             return;
         }
-        let mut registry = REGISTRY.lock().unwrap();
-        let meta = registry.active.get_mut(&id).unwrap();
-        meta.owners -= 1;
-        if meta.owners != 0 {
+        let slot = token.slot();
+        let previous = OWNERS[slot].fetch_sub(1, Ordering::AcqRel);
+        if previous & COUNT_MASK != 1 {
             return;
         }
-        if let Some(labels) = registry.active.remove(&id)
+        let mut registry = token.registry();
+        // Retire rather than wrap a slot's generation.
+        if previous >> COUNT_BITS < u64::MAX >> COUNT_BITS {
+            registry.free.push(slot);
+        }
+        if let Some(labels) = registry.active.remove(&token.0)
             && let Some(finished) = registry.finished.as_mut()
-            && finished.len() < MAX_ENTRIES
+            && finished.len() < PER_SHARD
         {
-            finished.insert(id, labels);
+            finished.insert(token.0, labels);
         }
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "pprof"))]
 pub(crate) mod capture {
     use super::*;
+    use std::sync::atomic::AtomicBool;
 
-    /// One owner, matching the process-wide profiler guard. Cancellation must also
-    /// discard finished statements; there is no global query history.
-    pub(crate) struct Capture;
+    static CAPTURING: AtomicBool = AtomicBool::new(false);
+    pub(crate) struct Capture(());
     impl Capture {
         pub(crate) fn begin() -> pprof::Result<Self> {
-            let mut registry = REGISTRY.lock().unwrap();
-            if registry.finished.is_some() {
+            if CAPTURING.swap(true, Ordering::Acquire) {
                 return Err(pprof::Error::Running);
             }
-            registry.finished = Some(HashMap::new());
-            Ok(Self)
+            let guard = Self(());
+            // Finish installing all windows before starting the sampler.
+            for shard in REGISTRY.iter() {
+                let pending = {
+                    let mut registry = shard.0.lock().unwrap();
+                    registry.finished = Some(HashMap::new());
+                    registry
+                        .active
+                        .values_mut()
+                        .filter_map(|meta| meta.plan.as_mut().map(Plan::prepare))
+                        .collect::<Vec<_>>()
+                };
+                for (format, snapshot) in pending {
+                    snapshot.get_or_init(|| format());
+                }
+            }
+            // No samples exist yet. A busy shard may have filled its entire
+            // retention budget while other shards were formatting plans.
+            for shard in REGISTRY.iter() {
+                let expired = shard.0.lock().unwrap().finished.replace(HashMap::new());
+                drop(expired);
+            }
+            Ok(guard)
         }
+
         pub(crate) fn resolve(&self, report: &mut pprof::Report) {
             let sampled: std::collections::HashSet<_> = report
                 .data
@@ -184,24 +293,31 @@ pub(crate) mod capture {
                 .map(|k| k.sample_context)
                 .filter(|id| *id != 0)
                 .collect();
-            let mut registry = REGISTRY.lock().unwrap();
-            let mut finished = std::mem::take(registry.finished.as_mut().unwrap());
-            for id in &sampled {
-                if let Some(active) = registry.active.get(id) {
-                    finished.insert(*id, active.clone());
-                }
-            }
-            drop(registry);
             let labels = sampled
                 .into_iter()
                 .filter_map(|id| {
-                    let meta = finished.remove(&id)?;
-                    let mut fields = vec![("query_id", meta.query_id.to_string())];
-                    if meta.statement_number != 0 {
-                        fields.push(("statement_number", meta.statement_number.to_string()));
+                    let (query_id, number, snapshot) = {
+                        let registry = Token(id).registry();
+                        let meta = registry
+                            .active
+                            .get(&id)
+                            .or_else(|| registry.finished.as_ref()?.get(&id))?;
+                        (
+                            meta.query_id,
+                            meta.statement_number,
+                            meta.plan.as_ref().and_then(|p| p.snapshot.clone()),
+                        )
+                    };
+                    let mut fields = vec![("query_id", query_id.to_string())];
+                    if number != 0 {
+                        fields.push(("statement_number", number.to_string()));
                     }
-                    if let Some(plan) = meta.plan {
-                        fields.push(("physical_plan", plan));
+                    if let Some(plan) = snapshot
+                        .as_ref()
+                        .and_then(|s| s.get())
+                        .and_then(Option::as_ref)
+                    {
+                        fields.push(("physical_plan", plan.clone()));
                     }
                     Some((id, fields))
                 })
@@ -211,45 +327,24 @@ pub(crate) mod capture {
     }
     impl Drop for Capture {
         fn drop(&mut self) {
-            let _finished = REGISTRY.lock().unwrap().finished.take();
+            for shard in REGISTRY.iter() {
+                let mut registry = shard.0.lock().unwrap();
+                let finished = registry.finished.take();
+                for plan in registry.active.values_mut().filter_map(|m| m.plan.as_mut()) {
+                    plan.snapshot = None;
+                }
+                drop(registry);
+                drop(finished);
+            }
+            CAPTURING.store(false, Ordering::Release);
         }
     }
 
-    #[test]
-    fn child_outlives_parent_and_cancelled_capture_releases_metadata() {
-        let parent = Registration::new(Default::default(), 1);
-        let token = parent.token();
-        let child = token.enter(Registration::inherit).unwrap();
-        drop(parent);
-        let capture = Capture::begin().unwrap();
-        assert!(REGISTRY.lock().unwrap().active.contains_key(&token.0));
-        drop(child);
-        assert!(
-            REGISTRY
-                .lock()
-                .unwrap()
-                .finished
-                .as_ref()
-                .unwrap()
-                .contains_key(&token.0)
-        );
-        assert!(matches!(Capture::begin(), Err(pprof::Error::Running)));
-        drop(capture);
-        assert!(REGISTRY.lock().unwrap().finished.is_none());
-        assert!(token.enter(Registration::inherit).is_none());
-
-        // No history from the cancelled capture. Both statements below share
-        // one request ID but only one has completed at report time.
-        let query_id = Uuid::default();
-        let first = Registration::new(query_id, 1);
-        let first_id = first.token();
-        let capture = Capture::begin().unwrap();
-        first_id.record_plan(|| "EmptyExec".into());
-        drop(first);
-        let second = Registration::new(query_id, 2);
-        let mut report = pprof::Report {
-            data: [token, first_id, second.token()]
-                .into_iter()
+    #[cfg(test)]
+    fn sample_report(ids: &[Token]) -> pprof::Report {
+        pprof::Report {
+            data: ids
+                .iter()
                 .map(|id| {
                     (
                         pprof::Frames {
@@ -266,26 +361,68 @@ pub(crate) mod capture {
             timing: Default::default(),
             sample_label: Some("query_id"),
             context_labels: None,
-        };
+        }
+    }
+
+    #[cfg(test)]
+    fn physical_plan(report: &pprof::Report, token: Token) -> Option<String> {
+        report
+            .context_labels
+            .as_ref()?
+            .get(&token.0)?
+            .iter()
+            .find_map(|(key, value)| (*key == "physical_plan").then(|| value.clone()))
+    }
+
+    #[test]
+    fn capture_keeps_only_its_own_snapshots() {
+        let _test = TEST_REGISTRY.lock().unwrap();
+        let parent = Registration::new(Default::default(), 1);
+        let token = parent.token();
+        let child = token.enter(Registration::inherit).unwrap();
+        drop(parent);
+        let plan = Arc::new(AtomicU64::new(0));
+        token.record_plan(&plan, |p| p.fetch_add(1, Ordering::Relaxed).to_string());
+        assert_eq!(Arc::strong_count(&plan), 1);
+        assert_eq!(plan.load(Ordering::Relaxed), 0);
+        let cancelled = Capture::begin().unwrap();
+        assert!(matches!(Capture::begin(), Err(pprof::Error::Running)));
+        drop(cancelled);
+        let capture = Capture::begin().unwrap();
+        let weak = Arc::downgrade(&plan);
+        drop(plan);
+        assert!(weak.upgrade().is_none());
+        drop(child);
+        let second = Registration::new(Default::default(), 2);
+        let live = Arc::new(42);
+        second.token().record_plan(&live, ToString::to_string);
+        let conflict = Registration::new(Default::default(), 3);
+        conflict.token().record_plan(&live, ToString::to_string);
+        conflict
+            .token()
+            .record_plan(&Arc::new(43), ToString::to_string);
+        let mut report = sample_report(&[token, second.token(), conflict.token()]);
         capture.resolve(&mut report);
-        drop(capture);
+        assert_eq!(physical_plan(&report, token).as_deref(), Some("1"));
+        assert_eq!(
+            physical_plan(&report, second.token()).as_deref(),
+            Some("42")
+        );
+        assert_eq!(physical_plan(&report, conflict.token()), None);
         let labels = report.context_labels.unwrap();
-        assert!(!labels.contains_key(&token.0));
         assert_eq!(
-            labels[&first_id.0],
-            vec![
-                ("query_id", query_id.to_string()),
-                ("statement_number", "1".to_string()),
-                ("physical_plan", "EmptyExec".to_string())
-            ]
+            labels[&token.0][0],
+            ("query_id", Uuid::default().to_string())
         );
         assert_eq!(
-            labels[&second.token().0],
-            vec![
-                ("query_id", query_id.to_string()),
-                ("statement_number", "2".to_string())
-            ]
+            labels[&second.token().0][1],
+            ("statement_number", "2".into())
         );
+        drop(capture);
+        let next = Capture::begin().unwrap();
+        let mut report = sample_report(&[token]);
+        next.resolve(&mut report);
+        assert!(report.context_labels.unwrap().is_empty());
     }
 }
 
@@ -309,22 +446,76 @@ mod tests {
     }
 
     #[test]
-    fn conflicting_plans_do_not_mislabel_the_statement() {
-        Token(0).record_plan(|| panic!("unbound plans must not be formatted"));
-        let first = Registration::new(Default::default(), 1);
-        let region = Registration::new(Default::default(), 1);
-        let plan = |r: &Registration| REGISTRY.lock().unwrap().active[&r.token().0].plan.clone();
-        first.token().enter(|| {
-            Token::current().record_plan(|| "MergeScanExec".into());
-            region
+    fn stale_token_cannot_inherit_reused_slot() {
+        let _test = TEST_REGISTRY.lock().unwrap();
+        let old = Registration::new(Uuid::default(), 1).token();
+        // Register until the same slot is reused. Keep this test isolated
+        // from concurrent registrations in the other tests.
+        let replacement = (0..SHARDS)
+            .map(|_| Registration::new(Uuid::default(), 2))
+            .find(|r| r.token().slot() == old.slot())
+            .unwrap();
+        assert_ne!(old, replacement.token());
+        assert!(old.enter(Registration::inherit).is_none());
+        assert_eq!(
+            replacement
                 .token()
-                .enter(|| Token::current().record_plan(|| "SeqScan".into()));
-            Token::current().record_plan(|| "MergeScanExec".into());
+                .enter(Registration::inherit)
+                .unwrap()
+                .token(),
+            replacement.token()
+        );
+    }
+
+    #[test]
+    fn last_release_races_with_inheritance() {
+        let _test = TEST_REGISTRY.lock().unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Token>(0);
+        std::thread::scope(|scope| {
+            let gate = &barrier;
+            scope.spawn(move || {
+                for token in rx {
+                    gate.wait();
+                    if let Some(child) = token.enter(Registration::inherit) {
+                        assert_eq!(child.token(), token);
+                        assert!(token.registry().active.contains_key(&token.0));
+                    }
+                    gate.wait();
+                }
+            });
+            for _ in 0..SHARDS * 4 {
+                let parent = Registration::new(Uuid::default(), 1);
+                let token = parent.token();
+                tx.send(token).unwrap();
+                barrier.wait();
+                drop(parent);
+                barrier.wait();
+                assert!(!token.registry().active.contains_key(&token.0));
+                assert!(token.enter(Registration::inherit).is_none());
+            }
+            drop(tx);
         });
-        assert_eq!(plan(&first).as_deref(), Some("MergeScanExec"));
-        assert_eq!(plan(&region).as_deref(), Some("SeqScan"));
-        first.token().record_plan(|| "EmptyExec".into());
-        first.token().record_plan(|| "MergeScanExec".into());
-        assert_eq!(plan(&first), None);
+    }
+
+    #[test]
+    fn children_need_no_metadata_lock() {
+        let _test = TEST_REGISTRY.lock().unwrap();
+        let parent = Registration::new(Uuid::default(), 1);
+        let token = parent.token();
+        let children = std::thread::scope(|scope| {
+            let _lock = token.registry();
+            let tasks: Vec<_> = (0..4)
+                .map(|_| scope.spawn(|| token.enter(Registration::inherit).unwrap()))
+                .collect();
+            tasks
+                .into_iter()
+                .map(|t| t.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        drop(parent);
+        assert!(token.enter(Registration::inherit).is_some());
+        drop(children);
+        assert!(token.enter(Registration::inherit).is_none());
     }
 }

@@ -85,7 +85,6 @@ use promql_parser::util::ExprVisitor;
 use query::QueryEngineRef;
 use query::metrics::OnDone;
 use query::parser::{PromQuery, QueryStatement};
-#[cfg(feature = "query-token")]
 use query::query_cpu;
 use query::query_engine::DescribeResult;
 use query::query_engine::options::{QueryOptions, validate_catalog_and_schema};
@@ -1170,14 +1169,11 @@ impl Instance {
                     };
 
                     let execution = |ctx| self.query_statement(stmt.clone(), ctx);
-                    #[cfg(feature = "query-token")]
                     let result = if query_ctx.channel() == Channel::HttpSql {
                         query_cpu::profile(stmt_ctx, results.len() + 1, execution).await
                     } else {
                         execution(stmt_ctx).await
                     };
-                    #[cfg(not(feature = "query-token"))]
-                    let result = execution(stmt_ctx).await;
                     match result {
                         Ok(output) => {
                             let output_result =
@@ -2305,13 +2301,9 @@ impl PrometheusHandler for Instance {
         query: ParsedPromQuery,
         query_ctx: QueryContextRef,
     ) -> server_error::Result<Output> {
-        #[cfg(feature = "query-token")]
         // Metric expansion can execute several plans for one PromQL statement.
         // Each invocation gets its own profile, not a new statement number.
-        return query_cpu::profile(query_ctx, 1, |ctx| self.execute_parsed_promql(query, ctx))
-            .await;
-        #[cfg(not(feature = "query-token"))]
-        self.execute_parsed_promql(query, query_ctx).await
+        query_cpu::profile(query_ctx, 1, |ctx| self.execute_parsed_promql(query, ctx)).await
     }
 
     async fn pre_execute_unplanned(

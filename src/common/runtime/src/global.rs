@@ -174,19 +174,14 @@ macro_rules! define_spawn {
 // Capture at submission, not on the worker's first poll. The submitting
 // statement can finish before a region read starts.
 fn propagate_query_token<F: Future>(future: F) -> impl Future<Output = F::Output> {
-    #[cfg(feature = "query-token")]
-    {
-        let registration = common_pprof::token::Registration::inherit();
-        async move {
-            let Some(registration) = registration else {
-                return future.await;
-            };
-            let mut future = std::pin::pin!(future);
-            std::future::poll_fn(|cx| registration.token().enter(|| future.as_mut().poll(cx))).await
-        }
+    let registration = common_pprof::token::Registration::inherit();
+    async move {
+        let Some(registration) = registration else {
+            return future.await;
+        };
+        let mut future = std::pin::pin!(future);
+        std::future::poll_fn(|cx| registration.token().enter(|| future.as_mut().poll(cx))).await
     }
-    #[cfg(not(feature = "query-token"))]
-    future
 }
 
 macro_rules! define_scheduled_spawn {
@@ -732,7 +727,6 @@ mod tests {
         assert_eq!(1, stats.classes[&WRITE_TASK_CLASS].polls);
     }
 
-    #[cfg(feature = "query-token")]
     #[test]
     fn test_spawn_query_propagates_query_token() {
         use common_pprof::token::{Registration, Token};
@@ -776,7 +770,6 @@ mod tests {
         assert_eq!(Token(0), unbound);
     }
 
-    #[cfg(feature = "query-token")]
     #[test]
     fn test_scheduled_spawn_query_propagates_query_token() {
         use common_pprof::token::{Registration, Token};

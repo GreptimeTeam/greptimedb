@@ -24,8 +24,7 @@ use common_pprof::token::Registration;
 use common_query::{Output, OutputData};
 use common_recordbatch::adapter::RecordBatchMetrics;
 use common_recordbatch::{OrderOption, RecordBatch, RecordBatchStream, SendableRecordBatchStream};
-use common_telemetry::tracing_context::TracingContext;
-use common_telemetry::{info, warn};
+use common_telemetry::warn;
 use datafusion::common::runtime::{JoinSetTracer, set_join_set_tracer};
 use datatypes::schema::SchemaRef;
 use futures::Stream;
@@ -63,9 +62,6 @@ impl JoinSetTracer for PartitionTracer {
 
 pub fn init() {
     common_pprof::init_query_attribution(|| {
-        if std::env::var("GREPTIME_EXPERIMENTAL_QUERY_TOKEN").as_deref() != Ok("1") {
-            return false;
-        }
         if let Err(err) = set_join_set_tracer(&PartitionTracer) {
             warn!("Query token disabled: {err}");
             return false;
@@ -118,10 +114,6 @@ pub async fn profile<E, F: Future<Output = Result<Output, E>>>(
     };
     let registration = Registration::new(query_id.into(), statement_number);
     Arc::make_mut(&mut ctx).set_extension(PROFILE_STATEMENT_NUMBER, statement_number.to_string());
-    let traceparent = TracingContext::from_current_span()
-        .to_w3c()
-        .remove("traceparent");
-    info!(query_id = %query_id, statement_number, traceparent = ?traceparent, "HTTP query execution");
     run(registration, execute(ctx)).await
 }
 
@@ -193,7 +185,6 @@ mod tests {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", &test, "--nocapture"])
                 .env(CHILD, "1")
-                .env("GREPTIME_EXPERIMENTAL_QUERY_TOKEN", "1")
                 .output()
                 .unwrap();
             assert!(output.status.success(), "{output:?}");
@@ -207,11 +198,10 @@ mod tests {
         let request = session::context::QueryContext::arc();
         let query_id = request.remote_query_id_value().unwrap();
         let mut tokens = Vec::new();
-        for plan in ["ProjectionExec: a", "ProjectionExec: b"] {
+        for _ in 0..2 {
             let captured = &mut tokens;
             profile(request.clone(), 1, |ctx| async move {
                 assert_eq!(ctx.remote_query_id_value(), Some(query_id));
-                Token::current().record_plan(|| plan.into());
                 let id = Token::current();
                 assert_ne!(id, Token(0));
                 captured.push(id);
@@ -227,7 +217,6 @@ mod tests {
                 let remote = session::context::QueryContext::try_from(wire).unwrap();
                 profile_region(Arc::new(remote), |region| async move {
                     assert_eq!(region_identity(&region), Some((query_id, 1)));
-                    Token::current().record_plan(|| "RegionScanExec".into());
                     let child = Token::current();
                     assert_ne!(child, id);
                     assert_ne!(child, Token(0));

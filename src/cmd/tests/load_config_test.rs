@@ -1677,3 +1677,60 @@ fn test_datanode_enable_write_cache_distinguishes_unset_and_explicit_values() {
         assert_eq!(mito.enable_write_cache, expected, "toml:\n{toml_str}");
     }
 }
+
+#[test]
+fn test_query_attribution_startup_options() {
+    let mut file = create_named_temp_file();
+    writeln!(
+        file,
+        "[profiling]\nexperimental_enable_query_attribution = false"
+    )
+    .unwrap();
+    let global = strict_options();
+    let frontend = cmd::frontend::Command::parse_from(start_args("frontend", file.path()))
+        .load_options(&global)
+        .unwrap();
+    let datanode = cmd::datanode::Command::parse_from(
+        start_args("datanode", file.path())
+            .into_iter()
+            .chain(["--node-id", "42"]),
+    )
+    .load_options(&global)
+    .unwrap();
+    let standalone = cmd::standalone::Command::parse_from(start_args("standalone", file.path()))
+        .load_options(&global)
+        .unwrap();
+    for opts in [
+        frontend.component.profiling,
+        datanode.component.profiling,
+        standalone.component.frontend_options().profiling,
+        standalone.component.datanode_options().profiling,
+        standalone.component.profiling,
+    ] {
+        assert!(!opts.experimental_enable_query_attribution);
+    }
+}
+
+#[test]
+fn test_query_attribution_env_and_file_precedence() {
+    let prefix = "PROFILING_ENV_UT";
+    let key = [prefix, "PROFILING", "EXPERIMENTAL_ENABLE_QUERY_ATTRIBUTION"].join(ENV_VAR_SEP);
+    let load = |path| {
+        GreptimeOptions::<StandaloneOptions>::load_layered_options(path, prefix)
+            .unwrap()
+            .component
+            .profiling
+            .experimental_enable_query_attribution
+    };
+    assert!(load(None));
+    let mut file = create_named_temp_file();
+    writeln!(
+        file,
+        "[profiling]\nexperimental_enable_query_attribution = true"
+    )
+    .unwrap();
+    temp_env::with_var(key, Some("false"), || {
+        assert!(!load(None));
+        assert!(load(file.path().to_str()));
+    });
+}

@@ -29,7 +29,7 @@ use crate::datanode::{APP_NAME, DatanodeOptions, Instance};
 use crate::error::{MetaClientInitSnafu, MissingConfigSnafu, Result, StartDatanodeSnafu};
 use crate::{
     create_resource_limit_metrics, log_versions, maybe_activate_heap_profile,
-    maybe_enable_jemalloc_background_threads,
+    maybe_enable_jemalloc_background_threads, maybe_init_query_attribution,
 };
 
 /// Builder for Datanode instance.
@@ -79,6 +79,7 @@ impl InstanceBuilder {
         log_versions(verbose_version(), short_version(), APP_NAME);
         maybe_enable_jemalloc_background_threads();
         maybe_activate_heap_profile(&dn_opts.memory);
+        maybe_init_query_attribution(&dn_opts.profiling);
         create_resource_limit_metrics(APP_NAME);
 
         plugins::setup_datanode_plugins_pre_build(plugins, &opts.plugins, dn_opts)

@@ -43,14 +43,19 @@ impl Profiling {
         self.capture(true).await
     }
 
-    async fn capture(&self, _attribute: bool) -> Result<pprof::Report> {
+    async fn capture(&self, attribute: bool) -> Result<pprof::Report> {
         let builder = pprof::ProfilerGuardBuilder::default().frequency(self.frequency);
-        #[cfg(feature = "query-token")]
-        let capture = (_attribute && crate::query_attribution_enabled())
-            .then(crate::token::capture::Capture::begin)
-            .transpose()
-            .context(PprofSnafu)?;
-        #[cfg(feature = "query-token")]
+        // Snapshotting plans already running at capture start can be expensive.
+        let capture = if attribute && crate::query_attribution_enabled() {
+            Some(
+                tokio::task::spawn_blocking(crate::token::capture::Capture::begin)
+                    .await
+                    .context(ReportJoinSnafu)?
+                    .context(PprofSnafu)?,
+            )
+        } else {
+            None
+        };
         let builder = if capture.is_some() {
             // SAFETY: the callback only loads a native, const-initialized TLS atomic without
             // initialization, allocation, locking or unwinding in SIGPROF.
@@ -71,13 +76,10 @@ impl Profiling {
         // Symbolizing thousands of stacks can monopolize an RPC worker for
         // seconds. Keep the guard and its metadata together until resolution.
         tokio::task::spawn_blocking(move || {
-            let report = guard.report().build().context(PprofSnafu)?;
+            let mut report = guard.report().build().context(PprofSnafu)?;
             drop(guard);
-            #[cfg(feature = "query-token")]
             if let Some(capture) = capture {
-                let mut report = report;
                 capture.resolve(&mut report);
-                return Ok(report);
             }
             Ok(report)
         })

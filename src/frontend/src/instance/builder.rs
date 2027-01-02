@@ -480,9 +480,6 @@ impl FrontendBuilder {
             None => None,
         };
 
-        #[cfg(feature = "query-token")]
-        super::query_cpu::init();
-
         Ok(Instance {
             server_memory_limiter,
             logical_batcher: Default::default(),

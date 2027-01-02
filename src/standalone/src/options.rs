@@ -20,6 +20,7 @@ use common_config::{Configurable, KvBackendConfig};
 use common_event_recorder::EventRecorderOptions;
 use common_memory_manager::OnExhaustedPolicy;
 use common_options::memory::MemoryOptions;
+use common_options::profiling::ProfilingOptions;
 use common_telemetry::logging::{LoggingOptions, SlowQueryOptions, TracingOptions};
 use common_time::timestamp::TimeUnit;
 use common_wal::config::DatanodeWalConfig;
@@ -103,6 +104,8 @@ pub struct StandaloneOptions {
     pub slow_query: SlowQueryOptions,
     pub query: QueryOptions,
     pub memory: MemoryOptions,
+    /// The profiling options.
+    pub profiling: ProfilingOptions,
     /// The pipeline options.
     pub pipeline: PipelineOptions,
     /// The event recorder options.
@@ -152,6 +155,7 @@ impl Default for StandaloneOptions {
             slow_query: SlowQueryOptions::default(),
             query: QueryOptions::default(),
             memory: MemoryOptions::default(),
+            profiling: ProfilingOptions::default(),
             pipeline: PipelineOptions::default(),
             event_recorder: EventRecorderOptions::default(),
             promql_rollup_cache: PromqlRollupCacheOptions::default(),
@@ -217,6 +221,7 @@ impl StandaloneOptions {
             user_provider: cloned_opts.user_provider,
             query: cloned_opts.query,
             slow_query: cloned_opts.slow_query,
+            profiling: cloned_opts.profiling,
             pipeline: cloned_opts.pipeline,
             event_recorder: cloned_opts.event_recorder,
             promql_rollup_cache: cloned_opts.promql_rollup_cache,
@@ -239,6 +244,7 @@ impl StandaloneOptions {
             max_concurrent_queries: cloned_opts.max_concurrent_queries,
             concurrent_query_limiter_timeout: cloned_opts.concurrent_query_limiter_timeout,
             query: cloned_opts.query,
+            profiling: cloned_opts.profiling,
             heartbeat_env_vars: cloned_opts.heartbeat_env_vars,
             ..Default::default()
         }

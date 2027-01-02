@@ -20,7 +20,6 @@ path = "src/bin/query_regression_runner.rs"
 required-features = ["dev-tools"]
 
 [features]
-query-token = ["datanode/query-token", "frontend/query-token", "servers/pprof"]
 default = [
     "ai_functions",
     "hdfs-object-store",

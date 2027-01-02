@@ -12,10 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "pprof"))]
 pub mod nix;
 
-#[cfg(feature = "query-token")]
 pub mod token;
 
 static QUERY_ATTRIBUTION: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -24,7 +23,8 @@ static QUERY_ATTRIBUTION: std::sync::OnceLock<bool> = std::sync::OnceLock::new()
 pub fn init_query_attribution(install: impl FnOnce() -> bool) {
     // Only enable the signal callback with native, preallocated executable TLS.
     // For example, Darwin can allocate on first TLS access inside SIGPROF.
-    QUERY_ATTRIBUTION.get_or_init(|| cfg!(target_os = "linux") && install());
+    QUERY_ATTRIBUTION
+        .get_or_init(|| cfg!(all(target_os = "linux", feature = "pprof")) && install());
 }
 
 /// Whether the SQL task tracer is installed in this process.
@@ -32,6 +32,7 @@ pub fn query_attribution_enabled() -> bool {
     QUERY_ATTRIBUTION.get().copied().unwrap_or(false)
 }
 
+#[cfg(feature = "pprof")]
 pub mod error {
     use std::any::Any;
 
@@ -86,7 +87,7 @@ pub mod error {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(all(not(unix), feature = "pprof"))]
 pub mod dummy {
     use std::time::Duration;
 
@@ -119,7 +120,7 @@ pub mod dummy {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(all(not(unix), feature = "pprof"))]
 pub use dummy::Profiling;
-#[cfg(unix)]
+#[cfg(all(unix, feature = "pprof"))]
 pub use nix::Profiling;

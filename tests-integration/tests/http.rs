@@ -5801,6 +5801,9 @@ allow_server_credentials = true
 [memory]
 enable_heap_profiling = true
 
+[profiling]
+experimental_enable_query_attribution = true
+
 [pipeline]
 cache_ttl = "10s"
 allow_vrl_host_access = false
