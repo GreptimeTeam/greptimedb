@@ -90,6 +90,7 @@ services:
     volumes:
       - ~/apps/postgres:/var/lib/postgresql/data
       - ./certs:/tmp/certs:ro
+      - ./postgres/reader.sql:/docker-entrypoint-initdb.d/01-reader.sql:ro
       - ./postgres/tls/pg_hba.conf:/var/lib/postgresql/pg_hba.conf
     environment:
       - POSTGRES_USER=greptimedb

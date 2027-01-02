@@ -35,6 +35,7 @@ use crate::error::{self, Result};
 pub struct RemoteStorageAccess {
     /// Operation context with the restricted HTTP transport, if allowed hosts are set.
     restricted_context: Option<OperationContext>,
+    hosts: Option<Arc<HostAllowlist>>,
     allow_server_credentials: bool,
 }
 
@@ -43,16 +44,17 @@ impl RemoteStorageAccess {
     pub fn unrestricted() -> Self {
         Self {
             restricted_context: None,
+            hosts: None,
             allow_server_credentials: true,
         }
     }
 
     /// Creates the access policy. An empty `allowed_hosts` means no host restriction.
     pub fn new(allowed_hosts: &[String], allow_server_credentials: bool) -> Result<Self> {
-        let restricted_context = if allowed_hosts.is_empty() {
-            None
+        let (restricted_context, hosts) = if allowed_hosts.is_empty() {
+            (None, None)
         } else {
-            let allowlist = HostAllowlist::parse(allowed_hosts)?;
+            let allowlist = Arc::new(HostAllowlist::parse(allowed_hosts)?);
             // Redirects are not followed, otherwise the client could reach a host
             // that was never checked. Other settings match the default transport
             // used for SQL object stores without a restriction.
@@ -62,13 +64,28 @@ impl RemoteStorageAccess {
                 .context(error::BuildHttpClientSnafu)?;
             let transport = AllowlistTransport {
                 inner: ReqwestTransport::new(client),
-                allowlist: Arc::new(allowlist),
+                allowlist: allowlist.clone(),
             };
-            Some(OperationContext::new().with_http_transport(HttpTransporter::new(transport)))
+            (
+                Some(OperationContext::new().with_http_transport(HttpTransporter::new(transport))),
+                Some(allowlist),
+            )
         };
         Ok(Self {
             restricted_context,
+            hosts,
             allow_server_credentials,
+        })
+    }
+
+    /// Check a normalized host and port before opening a non-HTTP connection.
+    pub fn allows_host(&self, host: &url::Host<String>, port: u16) -> bool {
+        self.hosts.as_ref().is_none_or(|list| {
+            list.allows(
+                &host.to_string(),
+                port,
+                matches!(host, url::Host::Domain(_)),
+            )
         })
     }
 
@@ -128,6 +145,21 @@ impl HostAllowlist {
         Ok(Self { entries })
     }
 
+    fn allows(&self, host: &str, port: u16, is_domain: bool) -> bool {
+        self.entries.iter().any(|entry| {
+            let host_matches = match &entry.host {
+                HostPattern::Exact(expected) => host == expected,
+                HostPattern::Subdomain(domain) => {
+                    is_domain
+                        && host
+                            .strip_suffix(domain.as_str())
+                            .is_some_and(|prefix| prefix.len() > 1 && prefix.ends_with('.'))
+                }
+            };
+            host_matches && entry.port.is_none_or(|expected| expected == port)
+        })
+    }
+
     /// Checks the URL a request is sent to.
     fn check(&self, target: &str) -> opendal::Result<()> {
         let url = Url::parse(target).map_err(|err| {
@@ -140,18 +172,7 @@ impl HostAllowlist {
             ));
         };
         let is_domain = matches!(url.host(), Some(url::Host::Domain(_)));
-        let allowed = self.entries.iter().any(|entry| {
-            let host_matches = match &entry.host {
-                HostPattern::Exact(expected) => host == expected,
-                HostPattern::Subdomain(domain) => {
-                    is_domain
-                        && host
-                            .strip_suffix(domain.as_str())
-                            .is_some_and(|prefix| prefix.len() > 1 && prefix.ends_with('.'))
-                }
-            };
-            host_matches && entry.port.is_none_or(|expected| expected == port)
-        });
+        let allowed = self.allows(host, port, is_domain);
         if allowed {
             Ok(())
         } else {

@@ -9,3 +9,5 @@ workspace = true
 
 [dependencies]
 datatypes.workspace = true
+mysql_async.workspace = true
+tokio-postgres.workspace = true

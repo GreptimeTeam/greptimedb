@@ -15,7 +15,7 @@
 //! Remote connection helpers for the relational engine's scan path.
 //!
 //! `build_mysql_opts` / `resolve_host_ips` / `box_foreign_error` are moved from
-//! `operator/src/relational.rs` verbatim (only the error type changes) so the
+//! `operator/src/relational/mysql.rs` verbatim (only the error type changes) so the
 //! scan path does not depend on the operator crate. Keep the two copies in
 //! sync — a shared crate is tracked in the tracking issue.
 
@@ -24,10 +24,10 @@ use std::time::Duration;
 
 use common_error::ext::{BoxedError, PlainError};
 use common_error::status_code::StatusCode;
-use snafu::{ResultExt, ensure};
+use snafu::ResultExt;
 use table::requests::redact_connection;
 
-use crate::error::{ConnectRemoteSnafu, InvalidRemoteTableSnafu, MissingRemoteSchemaSnafu, Result};
+use crate::error::{ConnectRemoteSnafu, Result};
 
 /// Connect + handshake timeout for the scan; a silently dropping host would
 /// otherwise hang the query until the OS timeout.
@@ -122,14 +122,6 @@ pub(crate) fn box_timeout_error(what: &str, timeout: Duration) -> BoxedError {
     ))
 }
 
-/// Copied from `operator::relational`; keep in sync.
-fn split_remote_table(remote_table: &str) -> (Option<&str>, &str) {
-    match remote_table.rfind('.') {
-        Some(i) => (Some(&remote_table[..i]), &remote_table[i + 1..]),
-        None => (None, remote_table),
-    }
-}
-
 /// Quotes a MySQL identifier with backticks, escaping embedded backticks by
 /// doubling them. MySQL does not use ANSI double quotes (except in
 /// `ANSI_QUOTES` mode), so [`datafusion_common::utils::quote_identifier`] must
@@ -143,32 +135,13 @@ pub(crate) fn quote_ident(ident: &str) -> String {
 /// Only the remote columns in `select_names` (already in region-schema order,
 /// synthetic columns excluded) are selected; the optional `where_clause` (the
 /// rendered predicate body, without the `WHERE` keyword) is appended verbatim
-/// when pushdown produced one. The table is schema-qualified using the
-/// `remote_table` qualifier or, when absent, the connection's default database.
+/// when pushdown produced one.
 pub(crate) fn build_select_sql(
-    remote_table: &str,
-    opts: &mysql_async::Opts,
+    schema: &str,
+    table: &str,
     select_names: &[String],
     where_clause: Option<&str>,
-) -> Result<String> {
-    let (schema, table) = split_remote_table(remote_table);
-    ensure!(
-        !table.is_empty(),
-        InvalidRemoteTableSnafu {
-            remote_table: remote_table.to_string(),
-        }
-    );
-    let schema = schema
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| opts.db_name().map(str::to_string))
-        .ok_or_else(|| {
-            MissingRemoteSchemaSnafu {
-                remote_table: remote_table.to_string(),
-            }
-            .build()
-        })?;
-
+) -> String {
     // When the projection references no real remote column (e.g. only the
     // synthetic time index, or an empty `COUNT(*)` projection), still fetch one
     // row per remote row so the count is right; the synthetic columns are filled
@@ -185,11 +158,11 @@ pub(crate) fn build_select_sql(
     let where_suffix = where_clause
         .map(|clause| format!(" WHERE {clause}"))
         .unwrap_or_default();
-    Ok(format!(
+    format!(
         "SELECT {cols} FROM {}.{}{where_suffix}",
-        quote_ident(&schema),
+        quote_ident(schema),
         quote_ident(table)
-    ))
+    )
 }
 
 #[cfg(test)]
@@ -200,16 +173,6 @@ mod tests {
     fn test_quote_ident() {
         assert_eq!(quote_ident("plain"), "`plain`");
         assert_eq!(quote_ident("a`b"), "`a``b`");
-    }
-
-    #[test]
-    fn test_split_remote_table() {
-        assert_eq!(split_remote_table("table"), (None, "table"));
-        assert_eq!(
-            split_remote_table("schema.table"),
-            (Some("schema"), "table")
-        );
-        assert_eq!(split_remote_table("a.b.c"), (Some("a.b"), "c"));
     }
 
     #[tokio::test]
@@ -227,32 +190,64 @@ mod tests {
 
     #[test]
     fn test_build_select_sql_empty_projection() {
-        let opts = mysql_async::Opts::from_url("mysql://user:pw@host:3306/mydb").unwrap();
-        let sql = build_select_sql("remote_table", &opts, &[], None).unwrap();
+        let sql = build_select_sql("mydb", "remote_table", &[], None);
         assert_eq!(sql, "SELECT 1 FROM `mydb`.`remote_table`");
     }
 
     #[test]
     fn test_build_select_sql_quotes_reserved_and_backtick() {
-        let opts = mysql_async::Opts::from_url("mysql://user:pw@host:3306/mydb").unwrap();
         let cols = vec!["from".to_string(), "a`b".to_string()];
-        let sql = build_select_sql("select", &opts, &cols, None).unwrap();
+        let sql = build_select_sql("mydb", "select", &cols, None);
         assert_eq!(sql, "SELECT `from`, `a``b` FROM `mydb`.`select`");
     }
 
     #[test]
     fn test_build_select_sql_schema_qualified() {
-        let opts = mysql_async::Opts::from_url("mysql://user:pw@host:3306/mydb").unwrap();
         let cols = vec!["col".to_string()];
-        let sql = build_select_sql("schema.table", &opts, &cols, None).unwrap();
+        let sql = build_select_sql("schema", "table", &cols, None);
         assert_eq!(sql, "SELECT `col` FROM `schema`.`table`");
     }
 
     #[test]
     fn test_build_select_sql_with_where() {
-        let opts = mysql_async::Opts::from_url("mysql://user:pw@host:3306/mydb").unwrap();
         let cols = vec!["id".to_string()];
-        let sql = build_select_sql("orders", &opts, &cols, Some("`id` = ?")).unwrap();
+        let sql = build_select_sql("mydb", "orders", &cols, Some("`id` = ?"));
         assert_eq!(sql, "SELECT `id` FROM `mydb`.`orders` WHERE `id` = ?");
+    }
+
+    #[test]
+    fn mysql_target_and_scan_use_identical_qualification() {
+        use common_relational::RemoteTable;
+        for (uri, name, expected) in [
+            (
+                "mysql://reader@host/business",
+                "orders",
+                "`business`.`orders`",
+            ),
+            (
+                "mysql://reader@host/business",
+                ".orders",
+                "`business`.`orders`",
+            ),
+            (
+                "mysql://reader@host/business",
+                "sales.orders",
+                "`sales`.`orders`",
+            ),
+            ("mysql://reader@host", "a.b.c", "`a.b`.`c`"),
+            ("mysql://reader@host", "a`b.s`t", "`a``b`.`s``t`"),
+        ] {
+            let RemoteTable::MySql {
+                database, table, ..
+            } = RemoteTable::parse(uri, name).unwrap()
+            else {
+                unreachable!()
+            };
+            let sql = build_select_sql(&database, &table, &["select".into()], Some("`id` > ?"));
+            assert_eq!(
+                sql,
+                format!("SELECT `select` FROM {expected} WHERE `id` > ?")
+            );
+        }
     }
 }

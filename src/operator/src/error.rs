@@ -1004,6 +1004,12 @@ pub enum Error {
         source: BoxedError,
     },
 
+    #[snafu(display("PostgreSQL requires schema USAGE and SELECT on each selected column"))]
+    RemotePermissionDenied {
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Remote table not found: `{}`", table))]
     RemoteTableNotFound {
         table: String,
@@ -1224,6 +1230,7 @@ impl ErrorExt for Error {
             | Error::RelationalTimeIndexNotSupported { .. }
             | Error::InvalidRemoteTable { .. }
             | Error::MissingRemoteSchema { .. } => StatusCode::InvalidArguments,
+            Error::RemotePermissionDenied { .. } => StatusCode::PermissionDenied,
             Error::FetchMetadata { .. } => StatusCode::Internal,
             Error::RemoteTableNotFound { .. } => StatusCode::TableNotFound,
             #[cfg(feature = "enterprise")]

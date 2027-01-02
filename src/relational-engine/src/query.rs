@@ -18,6 +18,7 @@
 use std::sync::Arc;
 
 use common_recordbatch::SendableRecordBatchStream;
+use common_relational::{RemoteTable, TargetError};
 use datatypes::schema::SchemaRef;
 use snafu::{ResultExt, ensure};
 use store_api::storage::ScanRequest;
@@ -54,6 +55,33 @@ impl RelationalScanPlan {
 impl RelationalRegion {
     pub async fn prepare_scan(&self, request: ScanRequest) -> Result<RelationalScanPlan> {
         let options = self.relational_options()?;
+
+        use crate::error::{InvalidRemoteTableSnafu, MissingRemoteSchemaSnafu, UnsupportedSnafu};
+        let target = RemoteTable::parse(&options.connection, &options.remote_table).map_err(
+            |err| match err {
+                TargetError::MissingDatabase => MissingRemoteSchemaSnafu {
+                    remote_table: options.remote_table.clone(),
+                }
+                .build(),
+                TargetError::InvalidTable => InvalidRemoteTableSnafu {
+                    remote_table: options.remote_table.clone(),
+                }
+                .build(),
+                _ => UnsupportedSnafu {
+                    operation: "Invalid relational connection or target".to_string(),
+                }
+                .build(),
+            },
+        )?;
+        let RemoteTable::MySql {
+            database, table, ..
+        } = target
+        else {
+            return UnsupportedSnafu {
+                operation: "PostgreSQL external table scans are not supported yet".to_string(),
+            }
+            .fail();
+        };
 
         // Eagerly parse the DSN and resolve the host, so a bad connection
         // surfaces here rather than as a first-batch stream error.
@@ -107,12 +135,8 @@ impl RelationalRegion {
             .collect();
 
         let (where_clause, params) = filter::build_where(&request.filters, &self.metadata.schema);
-        let sql = connection::build_select_sql(
-            &options.remote_table,
-            &opts,
-            &select_names,
-            where_clause.as_deref(),
-        )?;
+        let sql =
+            connection::build_select_sql(&database, &table, &select_names, where_clause.as_deref());
 
         Ok(RelationalScanPlan {
             opts,

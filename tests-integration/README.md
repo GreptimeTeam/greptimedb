@@ -106,3 +106,19 @@ If you need to regenerate the mysql and postgres certificates:
 ```
 
 **Note**: The checked-in certificates are for testing purposes only and should never be used in production.
+## PostgreSQL external table DDL
+
+Run the focused suite from the repository root with
+`cargo nextest run -p tests-integration --test main -E 'test(test_postgres_external_table_)'`.
+
+The failed-handshake test uses only a local TCP listener. The catalog and
+lifecycle test needs `GT_POSTGRES_ENDPOINTS` set to one PostgreSQL URI for
+a disposable database. Use a trusted local server without TLS. The account
+needs permission to create a schema and objects within it. The fixture
+creates a unique schema and drops it with its contents after the test.
+
+For the privileges test also set `GT_POSTGRES_READER_URI` to a different
+login on the same database. It must not be a superuser, inherit the owner
+role, or have global read privileges. The test grants access only within
+its temporary schema. No roles are created or dropped. Missing environment
+variables skip the corresponding external-service cases.
