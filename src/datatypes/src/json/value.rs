@@ -173,6 +173,97 @@ impl JsonVariant {
         }
     }
 
+    /// Infers the [`JsonNativeType`] for a dynamic leaf, returning `None` if it requires
+    /// lossless Variant storage (contains an empty object, or an array whose merged object types
+    /// would synthesize `null` fields).
+    pub(crate) fn dynamic_leaf_type(&self) -> Option<JsonNativeType> {
+        fn merge_object_into(
+            target: &mut BTreeMap<String, JsonNativeType>,
+            object: &BTreeMap<String, JsonVariant>,
+        ) -> bool {
+            if object.is_empty() || target.len() != object.len() {
+                return false;
+            }
+            for (k, v) in object {
+                let Some(slot) = target.get_mut(k) else {
+                    return false;
+                };
+                if !merge_into(slot, v) {
+                    return false;
+                }
+            }
+            true
+        }
+
+        fn merge_into(target: &mut JsonNativeType, value: &JsonVariant) -> bool {
+            if matches!(target, JsonNativeType::Variant) || matches!(value, JsonVariant::Null) {
+                return true;
+            }
+            match (target, value) {
+                (slot @ JsonNativeType::Null, v) => {
+                    let Some(next) = v.dynamic_leaf_type() else {
+                        return false;
+                    };
+                    *slot = next;
+                    true
+                }
+                (JsonNativeType::Object(a), JsonVariant::Object(b)) => merge_object_into(a, b),
+                (JsonNativeType::Array(a), JsonVariant::Array(items)) => {
+                    for item in items {
+                        if matches!(a.as_ref(), JsonNativeType::Variant) {
+                            break;
+                        }
+                        if !merge_into(a, item) {
+                            return false;
+                        }
+                    }
+                    true
+                }
+                (slot, v) => {
+                    let Some(next) = v.dynamic_leaf_type() else {
+                        return false;
+                    };
+                    slot.merge(&next);
+                    true
+                }
+            }
+        }
+
+        match self {
+            JsonVariant::Null => Some(JsonNativeType::Null),
+            JsonVariant::Bool(_) => Some(JsonNativeType::Bool),
+            JsonVariant::Number(n) => Some(n.native_type()),
+            JsonVariant::String(_) => Some(JsonNativeType::String),
+            JsonVariant::Variant(_) => Some(JsonNativeType::Variant),
+            JsonVariant::Object(object) => {
+                if object.is_empty() {
+                    return None;
+                }
+                let mut fields = BTreeMap::new();
+                for (k, v) in object {
+                    fields.insert(k.clone(), v.dynamic_leaf_type()?);
+                }
+                Some(JsonNativeType::Object(fields))
+            }
+            JsonVariant::Array(items) => {
+                let mut iter = items.iter();
+                let Some(first) = iter.next() else {
+                    return Some(JsonNativeType::Array(Box::new(JsonNativeType::Null)));
+                };
+                let mut item_type = first.dynamic_leaf_type()?;
+                for item in iter {
+                    if matches!(item_type, JsonNativeType::Variant) {
+                        break;
+                    }
+                    if !merge_into(&mut item_type, item) {
+                        return None;
+                    }
+                }
+                Some(JsonNativeType::Array(Box::new(item_type)))
+            }
+        }
+    }
+
     fn as_ref(&self) -> JsonVariantRef<'_> {
         match self {
             JsonVariant::Null => JsonVariantRef::Null,
