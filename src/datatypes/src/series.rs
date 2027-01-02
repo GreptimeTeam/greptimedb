@@ -301,6 +301,7 @@ impl SeriesLabelBatch {
         row_ends: Vec<u32>,
         cells: Vec<(u32, u32)>,
         values: StringArray,
+        owner: Arc<dyn Any + Send + Sync>,
     ) -> Self {
         Self {
             names,
@@ -310,7 +311,7 @@ impl SeriesLabelBatch {
                 cells,
                 values,
             },
-            _owner: Arc::new(()),
+            _owner: owner,
         }
     }
 
@@ -320,6 +321,25 @@ impl SeriesLabelBatch {
     /// which batches share, and their copies in each [`LocalLabels`] are not included.
     /// This is a reservation estimate, not an allocator-exact accounting contract.
     pub fn estimated_size(&self) -> usize {
+        let arc_header = 2 * std::mem::size_of::<usize>();
+        let row_views = self
+            .rows
+            .saturating_mul(std::mem::size_of::<BatchLabels>() + 2 * arc_header);
+        let mut bytes = self.shared_size().saturating_add(row_views);
+        for row in 0..self.rows {
+            for (_, value) in self.labels(row) {
+                // Vec-to-Arc conversion may temporarily retain both label arrays.
+                bytes = bytes
+                    .saturating_add(2 * std::mem::size_of::<Label>())
+                    .saturating_add(value.len())
+                    .saturating_add(arc_header + std::mem::align_of::<usize>());
+            }
+        }
+        bytes
+    }
+
+    /// The part of [`Self::estimated_size`] that the rows share.
+    fn shared_size(&self) -> usize {
         let arc_header = 2 * std::mem::size_of::<usize>();
         let retained = match &self.layout {
             BatchLayout::Columnar(columns) => columns.iter().fold(0, |bytes: usize, column| {
@@ -335,22 +355,7 @@ impl SeriesLabelBatch {
                 .saturating_add(std::mem::size_of_val(cells.as_slice()))
                 .saturating_add(values.get_array_memory_size()),
         };
-        let row_views = self
-            .rows
-            .saturating_mul(std::mem::size_of::<BatchLabels>() + 2 * arc_header);
-        let mut bytes = retained
-            .saturating_add(std::mem::size_of::<Self>() + arc_header)
-            .saturating_add(row_views);
-        for row in 0..self.rows {
-            for (_, value) in self.labels(row) {
-                // Vec-to-Arc conversion may temporarily retain both label arrays.
-                bytes = bytes
-                    .saturating_add(2 * std::mem::size_of::<Label>())
-                    .saturating_add(value.len())
-                    .saturating_add(arc_header + std::mem::align_of::<usize>());
-            }
-        }
-        bytes
+        retained.saturating_add(std::mem::size_of::<Self>() + arc_header)
     }
 
     fn value(&self, name: usize, row: usize) -> Option<&str> {
@@ -665,6 +670,17 @@ impl SeriesLabels {
                 .cloned()
                 .collect(),
         }
+    }
+
+    /// The bytes that every view of the batch behind these labels keeps, its label names among them.
+    /// Zero for owned labels.
+    pub fn batch_size(&self) -> usize {
+        let LabelStorage::Batch { row, .. } = &self.tags else {
+            return 0;
+        };
+        let name = std::mem::size_of::<Arc<str>>() + 2 * std::mem::size_of::<usize>();
+        let names = row.batch.names.0.iter().map(|text| name + text.len());
+        row.batch.shared_size() + names.sum::<usize>()
     }
 
     /// The number of ordinary labels and the bytes of their names and values.

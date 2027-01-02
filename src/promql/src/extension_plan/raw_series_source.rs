@@ -35,6 +35,7 @@ use common_error::ext::BoxedError;
 use common_query::series_frame::{
     PendingBatching, frame_schema_with, pack_raw_series_with,
     raw_series_frame_schema_with_ordering, series_frame_ordering, unpack_raw_series,
+    unpack_raw_series_in,
 };
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
@@ -911,15 +912,17 @@ impl SeriesExecutionPlan for RawSeriesSourceExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DataFusionResult<SendableSeriesStream> {
-        let raw =
-            if let Some(raw) = typed_scan_raw_chunks(self.input.as_ref(), partition, &context)? {
-                raw
-            } else {
-                let frames = self.child_frames(partition, context)?;
-                let raw = unpack_raw_series(frames, Some(Arc::clone(&self.series_schema)))?;
-                materialize_raw_labels(raw)
-                    .map_err(|error| DataFusionError::External(Box::new(error)))?
-            };
+        let raw = if let Some(raw) =
+            typed_scan_raw_chunks(self.input.as_ref(), partition, &context)?
+        {
+            raw
+        } else {
+            let pool = Arc::clone(&context.runtime_env().memory_pool);
+            let frames = self.child_frames(partition, context)?;
+            let raw = unpack_raw_series_in(frames, Some(Arc::clone(&self.series_schema)), &pool)?;
+            materialize_raw_labels(raw)
+                .map_err(|error| DataFusionError::External(Box::new(error)))?
+        };
         if !self.bindings.0.is_empty() {
             return Ok(restore_bound_names(raw, Arc::clone(&self.bindings.0)));
         }

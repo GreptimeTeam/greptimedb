@@ -75,6 +75,7 @@
 #[cfg(test)]
 mod tests;
 
+use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::mem::size_of;
 use std::sync::Arc;
@@ -1797,15 +1798,16 @@ fn measure_row(row: &FrameRow) -> Result<usize> {
             checked_offset(name.len())?;
             bytes = add_checked(bytes, name.len())?;
         }
-        let count = metric.iter_tags().count();
-        checked_offset(count)?;
-        bytes = add_checked(bytes, mul_checked(count, 16)?)?;
+        let mut count = 0usize;
         let mut names = 0usize;
         let mut values = 0usize;
         for (name, value) in metric.iter_tags() {
+            count += 1;
             names = add_checked(names, name.len())?;
             values = add_checked(values, value.len())?;
         }
+        checked_offset(count)?;
+        bytes = add_checked(bytes, mul_checked(count, 16)?)?;
         checked_offset(names)?;
         checked_offset(values)?;
         bytes = add_checked(bytes, names)?;
@@ -2793,7 +2795,7 @@ impl SeriesFrameDecoder {
         }
         let cols = batch.columns();
         let (names, labels) = explicit_label_columns(cols)?;
-        label_views(names, labels)?
+        label_views(names, labels, Arc::new(()))?
             .into_iter()
             .map(|view| view.ok_or_else(|| err("null required aggregate state label")))
             .collect()
@@ -2814,7 +2816,7 @@ impl SeriesFrameDecoder {
         let time = down::<StructArray>(&cols[2], "time")?;
         let fields = down::<StructArray>(&cols[3], "fields")?;
         let (names, labels) = explicit_label_columns(cols)?;
-        let views = label_views(names, labels)?;
+        let views = label_views(names, labels, Arc::new(()))?;
         let grid = self
             .schema
             .eval_grid
@@ -2902,6 +2904,15 @@ impl SeriesFrameDecoder {
     /// Every row is decoded before any chunk is built, so a structural defect in any row is
     /// reported ahead of an earlier row's chunk-level one.
     pub fn decode_raw(&self, batch: &RecordBatch) -> Result<Vec<RawSeriesChunk>> {
+        self.decode_raw_with_owner(batch, Arc::new(()))
+    }
+
+    /// [`Self::decode_raw`] whose explicit labels keep `owner` for as long as any of them is alive.
+    pub fn decode_raw_with_owner(
+        &self,
+        batch: &RecordBatch,
+        owner: Arc<dyn Any + Send + Sync>,
+    ) -> Result<Vec<RawSeriesChunk>> {
         if self.shape.content != FrameContent::Raw {
             return invalid_series("a raw frame decoder cannot read an evaluated frame");
         }
@@ -2917,7 +2928,7 @@ impl SeriesFrameDecoder {
             FrameLabelMode::Explicit => Some(explicit_label_columns(cols)?),
         };
         let mut explicit = explicit
-            .map(|(names, labels)| label_views(names, labels))
+            .map(|(names, labels)| label_views(names, labels, owner))
             .transpose()?;
         let times = down::<ListArray>(time_struct.column(0), "timestamps")?;
         let time_values = down::<Int64Array>(times.values(), "timestamp values")?;
@@ -2980,6 +2991,15 @@ impl SeriesFrameDecoder {
     /// positions, and whether this chunk closed the chain. A row that carries no position is kept, so
     /// a closing chunk with no value still reaches the consumer that has to see it.
     pub fn decode_evaluated(&self, batch: &RecordBatch) -> Result<Vec<(Series, bool)>> {
+        self.decode_evaluated_with_owner(batch, Arc::new(()))
+    }
+
+    /// [`Self::decode_evaluated`] whose labels keep `owner` for as long as any of them is alive.
+    pub fn decode_evaluated_with_owner(
+        &self,
+        batch: &RecordBatch,
+        owner: Arc<dyn Any + Send + Sync>,
+    ) -> Result<Vec<(Series, bool)>> {
         if self.shape.content != FrameContent::Evaluated {
             return invalid_series("an evaluated frame decoder cannot read a raw frame");
         }
@@ -2997,7 +3017,7 @@ impl SeriesFrameDecoder {
         // `series_frame_schema` refuses an evaluated frame in key mode, so every evaluated decoder
         // reads explicit labels.
         let (names, labels) = explicit_label_columns(cols)?;
-        let views = label_views(names, labels)?;
+        let views = label_views(names, labels, owner)?;
         let spans_list = down::<ListArray>(time_struct.column(0), "spans")?;
         let payloads = field_columns(fs)?;
         let mut rows = Vec::with_capacity(batch.num_rows());
@@ -3260,7 +3280,11 @@ fn explicit_label_columns(cols: &[ArrayRef]) -> Result<(&StringArray, &ListArray
 ///
 /// The batch copies the label text. The arrays of a received frame can share one allocation, which
 /// labels that outlive the samples would otherwise keep.
-fn label_views(names: &StringArray, labels: &ListArray) -> Result<Vec<Option<SeriesLabels>>> {
+fn label_views(
+    names: &StringArray,
+    labels: &ListArray,
+    owner: Arc<dyn Any + Send + Sync>,
+) -> Result<Vec<Option<SeriesLabels>>> {
     let children = down::<StructArray>(labels.values(), "labels")?;
     let label_names = down::<StringArray>(children.column(0), "label names")?;
     let label_values = down::<StringArray>(children.column(1), "label values")?;
@@ -3330,6 +3354,7 @@ fn label_views(names: &StringArray, labels: &ListArray) -> Result<Vec<Option<Ser
         row_ends,
         cells,
         values,
+        owner,
     ));
     let mut metric: Option<Arc<str>> = None;
     (0..labels.len())

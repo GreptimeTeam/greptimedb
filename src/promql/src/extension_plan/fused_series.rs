@@ -60,7 +60,8 @@ use common_query::promql_annotations::PromqlAnnotationCollector;
 use common_query::series_frame::{
     SendableEvaluatedSeriesStream, SendableStateSeriesStream, ensure_frame_matches_label_source,
     frame_schema_with, pack_aggregate_state, pack_evaluated_series, series_frame_ordering,
-    unpack_aggregate_state, unpack_evaluated_series, unpack_raw_series,
+    unpack_aggregate_state, unpack_evaluated_series, unpack_evaluated_series_in, unpack_raw_series,
+    unpack_raw_series_in,
 };
 use common_recordbatch::adapter::{NATIVE_TREE_METRIC, NativeTreeMetric, NativeTreeMetrics};
 use datafusion::arrow::array::{
@@ -3111,9 +3112,10 @@ impl FusedSeriesExec {
             let frames = input.execute(partition, Arc::clone(&context))?;
             match kind {
                 FusedInputKind::Evaluated => {
-                    let decoded = unpack_evaluated_series(
+                    let decoded = unpack_evaluated_series_in(
                         frames,
                         Some(Arc::clone(&self.series_schemas[source])),
+                        &context.runtime_env().memory_pool,
                     )?;
                     streams.push(
                         decoded
@@ -3155,8 +3157,11 @@ impl FusedSeriesExec {
                     );
                 }
                 FusedInputKind::Raw => {
-                    let raw =
-                        unpack_raw_series(frames, Some(Arc::clone(&self.series_schemas[source])))?;
+                    let raw = unpack_raw_series_in(
+                        frames,
+                        Some(Arc::clone(&self.series_schemas[source])),
+                        &context.runtime_env().memory_pool,
+                    )?;
                     let raw = materialize_raw_labels(raw)
                         .map_err(|error| DataFusionError::External(Box::new(error)))?;
                     streams.push(

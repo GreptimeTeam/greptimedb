@@ -34,12 +34,12 @@ use std::sync::Arc;
 
 use datafusion::error::{DataFusionError, Result};
 use datatypes::arrow::array::{Float64Array, Float64Builder, UInt32Builder};
+use datatypes::series::SeriesLabels;
 use datatypes::series::histogram::{HistogramBatchBuilder, HistogramView};
 use datatypes::series::samples::{
     DenseSamplesRef, HistogramSamples, SampleRef, Samples, Series, SeriesFields, SeriesSchema,
 };
 use datatypes::series::time::{GridRange, TimeAxis};
-use datatypes::series::SeriesLabels;
 
 use crate::histogram_eval::float_histogram::FloatHistogram;
 

@@ -126,8 +126,8 @@ use common_error::ext::BoxedError;
 use common_query::series_frame::{
     BufferedFrameStream, PendingBatching, SendableEvaluatedSeriesStream,
     pack_evaluated_series_with, pack_raw_series_with_buffered,
-    raw_series_frame_schema_with_ordering, series_frame_ordering, unpack_evaluated_series,
-    unpack_raw_series,
+    raw_series_frame_schema_with_ordering, series_frame_ordering, unpack_evaluated_series_in,
+    unpack_raw_series_in,
 };
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
@@ -289,15 +289,17 @@ fn routed_input(
     // declaration, and a partition declaring another frame is refused here rather than routed
     // under labels it does not carry.
     Ok(match content {
-        FrameContent::Evaluated => RoutedInput::Evaluated(unpack_evaluated_series(
+        FrameContent::Evaluated => RoutedInput::Evaluated(unpack_evaluated_series_in(
             frames,
             Some(Arc::clone(series_schema)),
+            &context.runtime_env().memory_pool,
         )?),
         FrameContent::Raw => {
             // The node publishes labels, so a child that names them by its key is decoded here,
             // where the frames are already unpacked. An already-labelled stream passes through
             // untouched.
-            let stream = unpack_raw_series(frames, Some(Arc::clone(series_schema)))?;
+            let pool = &context.runtime_env().memory_pool;
+            let stream = unpack_raw_series_in(frames, Some(Arc::clone(series_schema)), pool)?;
             let stream = crate::source::materialize_raw_labels(stream)
                 .map_err(|error| DataFusionError::External(Box::new(error)))?;
             RoutedInput::Raw(stream)
