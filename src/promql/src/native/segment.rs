@@ -389,6 +389,13 @@ fn identity_preserving_placement(
     }
 }
 
+/// Whether a candidate ranking over `node` ranks float samples. `topk` and `bottomk` rank floats
+/// and skip native histograms, so a histogram-valued ranking stays a whole-vector operation on the
+/// frontend.
+fn ranks_floats(node: &NativeNode, kind: FieldKind) -> bool {
+    node.output_field_kind(Some(kind)) == Some(FieldKind::Float)
+}
+
 /// The prefix a node continues without changing the grid or the keys it carries.
 fn continued_placement(placement: Placement) -> Placement {
     match placement {
@@ -425,10 +432,10 @@ fn split_boundary(mut node: NativeNode, depth: u64, source: usize) -> (NativeNod
     (node, cut)
 }
 
-/// Places a float tree, cutting each safe per-series prefix into a regional producer. A canonical
-/// merge keeps to the frontend over the prefix it reads. `routes` is indexed by selector
-/// occurrence, and `source_tags` gives each occurrence's runtime labels, including `__name__` for
-/// a named scan. `allow_candidates` admits a fixed-`k` `topk` or `bottomk` over a placed per-series
+/// Places safe per-series prefixes of a float or native histogram tree on regions. A canonical
+/// merge stays on the frontend. `routes` and `source_tags` are indexed by selector occurrence;
+/// runtime tags include `__name__` for a named scan. `kind` describes the input fields.
+/// `allow_candidates` admits a fixed-`k` `topk` or `bottomk` over a placed per-series float
 /// prefix as a candidate: the region ranks its own whole series and the frontend keeps the same
 /// ranking over the frames it publishes. The candidate proves that from its own source's route,
 /// which must be one named bare scan, so the other operands of the statement place as they would
@@ -447,19 +454,23 @@ fn split_boundary(mut node: NativeNode, depth: u64, source: usize) -> (NativeNod
 pub fn regional_placement(
     tree: &NativeTree,
     routes: &[SelectorRoute],
+    kind: FieldKind,
     source_tags: &[Vec<String>],
     allow_candidates: bool,
 ) -> datafusion::common::Result<Option<RegionalPlacement>> {
     let mut sources = Vec::new();
     collect_segment_inputs(tree.root(), &mut sources);
     let mut placement_fold = PlacementFold {
+        kind,
         routes,
         source_tags,
         cuts: Vec::new(),
         state_cuts: Vec::new(),
         several_sources: sources.len() > 1,
     };
-    let pair_node = regional_match_node(tree.root(), source_tags);
+    let pair_node = (kind == FieldKind::Float)
+        .then(|| regional_match_node(tree.root(), source_tags))
+        .flatten();
     let (root, placement) = placement_fold.fold(tree.root(), pair_node, allow_candidates);
     let PlacementFold {
         mut cuts,
@@ -515,6 +526,7 @@ pub fn regional_placement(
 /// The state one [`regional_placement`] fold carries through a tree: the per-source facts it reads,
 /// the cuts it decides, and the stage rules this statement admits.
 struct PlacementFold<'a> {
+    kind: FieldKind,
     routes: &'a [SelectorRoute],
     source_tags: &'a [Vec<String>],
     cuts: Vec<RegionalCut>,
@@ -547,7 +559,9 @@ impl PlacementFold<'_> {
         pair_node: Option<&NativeNode>,
         allow_candidates: bool,
     ) -> (NativeNode, Placement) {
-        if self.several_sources
+        let kind = self.kind;
+        if kind == FieldKind::Float
+            && self.several_sources
             && let Some(cut) = fold_state(node, self.routes)
         {
             // The frontend folds this subtree's state, so the statement above reads its evaluated
@@ -579,6 +593,7 @@ impl PlacementFold<'_> {
         };
         if allow_candidates
             && isolated_candidate_ranking(node)
+            && ranks_floats(node, kind)
             && let Some(source) = candidate_source
             && self
                 .routes
@@ -667,6 +682,13 @@ impl PlacementFold<'_> {
                 }
                 _ => Placement::NotRegionLocal,
             },
+            // A histogram range window that records warnings and infos does so through the
+            // process-local annotation collector; keep it where the response reads that collector.
+            NativeExpr::Window { op, .. }
+                if kind == FieldKind::Histogram && op.function.records_histogram_annotations() =>
+            {
+                Placement::NotRegionLocal
+            }
             NativeExpr::Window { op, .. } if op.input_grid.is_none() => match children[0].1 {
                 Placement::Raw(source)
                     if !op.function.drops_metric_name() || keys_survive(self.routes, source) =>
@@ -698,10 +720,13 @@ impl PlacementFold<'_> {
             },
             // A label rewrite that writes a carried or metadata label can collapse two series onto
             // one canonical label set, so the canonical boundary that judges that overlap stays
-            // above it.
+            // above it. Histogram maps drop metadata labels, so the remaining keys must be unique.
             NativeExpr::Map { input, op } => {
                 let child = child_placement(0);
-                if op.ops.iter().all(|op| matches!(op, MapOp::Math(_)))
+                if op
+                    .ops
+                    .iter()
+                    .all(|op| matches!(op, MapOp::Math(_) | MapOp::Histogram(_)))
                     || (matches!(
                         child,
                         Placement::Evaluated(_) | Placement::RegionalBinaryPair(_)
@@ -733,6 +758,15 @@ impl PlacementFold<'_> {
             }
             NativeExpr::Binary { .. } if regional_pair.is_some() => {
                 Placement::RegionalBinaryPair(regional_pair.unwrap_or_default())
+            }
+            // An operator with no histogram form drops a histogram operand, and the binary records
+            // that in the process that runs it; keep the binary on the frontend and cut its safe
+            // operands.
+            NativeExpr::Binary { left, right, .. }
+                if left.output_field_kind(Some(kind)) == Some(FieldKind::Histogram)
+                    || right.output_field_kind(Some(kind)) == Some(FieldKind::Histogram) =>
+            {
+                Placement::NotRegionLocal
             }
             NativeExpr::Binary { matching, .. }
                 if !matching.op.is_comparison() || matching.return_bool =>
@@ -966,6 +1000,7 @@ fn is_global_consumer(node: &NativeNode) -> bool {
         node.expr,
         NativeExpr::Aggregate { .. }
             | NativeExpr::ParameterizedAggregate { .. }
+            | NativeExpr::ParameterizedHistogram { .. }
             | NativeExpr::Vector { .. }
     ) && matches!(input_locality(node), InputLocality::SinglePartition)
 }
@@ -2164,6 +2199,7 @@ mod tests {
     use datatypes::series::time::{EvalGrid, GridSpec};
 
     use super::*;
+    use crate::histogram_eval::{HistogramFunction, NativeHistogramFunction};
     use crate::map::MathOp;
     use crate::native::plan::{
         AggregateKind, AggregateStage, BoundAggregate, BoundInput, BoundInstant, BoundMap,
@@ -2564,6 +2600,33 @@ mod tests {
         }
     }
 
+    fn window_over_raw(grid: &Arc<EvalGrid>, function: RangeFunction) -> NativeNode {
+        NativeNode {
+            expr: NativeExpr::Window {
+                input: Box::new(raw_input_node(0)),
+                op: BoundWindow {
+                    function,
+                    window: RangeWindow {
+                        range_ms: 60_000,
+                        offset_ms: 0,
+                        anchor_ms: None,
+                        modifier: None,
+                    },
+                    input_grid: None,
+                    output_grid: Arc::clone(grid),
+                },
+            },
+            output: evaluated(grid),
+        }
+    }
+
+    fn proven(keys_survive_metadata_drop: bool) -> SelectorRoute {
+        SelectorRoute {
+            keys_survive_metadata_drop,
+            ..proven_route()
+        }
+    }
+
     #[test]
     fn regional_placement_cuts_both_operands_when_the_match_key_is_computed() {
         let grid = grid();
@@ -2601,23 +2664,35 @@ mod tests {
         };
         let routes = [route.clone(), route];
         let tags = vec![vec![METRIC_NAME.to_string(), "host".to_string()]; 2];
-        let place = |labels| {
+        let place = |labels, kind| {
             let root = binary(
                 product(0),
                 BinaryOp::Add,
                 MatchingLabels::On(labels),
                 product(1),
             );
-            regional_placement(&NativeTree::try_new(root).unwrap(), &routes, &tags, false)
-                .unwrap()
-                .unwrap()
+            regional_placement(
+                &NativeTree::try_new(root).unwrap(),
+                &routes,
+                kind,
+                &tags,
+                false,
+            )
+            .unwrap()
+            .unwrap()
         };
-        let cut = place(vec![Arc::from(METRIC_NAME), Arc::from("host")]);
+        let cut = place(
+            vec![Arc::from(METRIC_NAME), Arc::from("host")],
+            FieldKind::Float,
+        );
         assert!(!cut.is_regional_pair());
         assert!(
             matches!(cuts(&cut).as_slice(), [(0, left), (1, right)] if exportable(left) && exportable(right))
         );
-        assert!(place(vec![Arc::from("host")]).is_regional_pair());
+        assert!(place(vec![Arc::from("host")], FieldKind::Float).is_regional_pair());
+        let histogram_pair = place(vec![Arc::from("host")], FieldKind::Histogram);
+        assert!(!histogram_pair.is_regional_pair());
+        assert_eq!(2, histogram_pair.cuts.len());
     }
 
     /// A composed statement ranks the candidate's frame in a stage of its own, whichever operand
@@ -2668,7 +2743,7 @@ mod tests {
                 (selected(0), ranking(1))
             };
             let tree = NativeTree::try_new(product(left, right)).unwrap();
-            let placement = regional_placement(&tree, &routes, &tags, true)
+            let placement = regional_placement(&tree, &routes, FieldKind::Float, &tags, true)
                 .unwrap()
                 .expect("a composed ranking places its prefix");
             // Both operands place, so the cut list holds one entry per source in either order:
@@ -2735,6 +2810,7 @@ mod tests {
         let placement = regional_placement(
             &NativeTree::try_new(composed).unwrap(),
             &routes[..1],
+            FieldKind::Float,
             &tags[..1],
             true,
         )
@@ -2761,21 +2837,267 @@ mod tests {
         let grid = grid();
         let instant = selection(raw_input_node(0), evaluated(&grid));
         let tree = NativeTree::try_new(instant).unwrap();
-        let placement = regional_placement(
-            &tree,
-            &[SelectorRoute {
-                whole_series: true,
-                keys_survive_metadata_drop: true,
-                ..Default::default()
-            }],
-            &[],
-            true,
-        )
-        .unwrap()
-        .expect("an instant selection over a proven raw input places in the region");
+        let placement = regional_placement(&tree, &[proven(true)], FieldKind::Float, &[], true)
+            .unwrap()
+            .expect("an instant selection over a proven raw input places in the region");
         assert!(
             placement.at_root(),
             "the whole per-series instant prefix is one regional producer"
+        );
+    }
+
+    fn scalar_on(grid: &Arc<EvalGrid>, value: f64) -> NativeNode {
+        NativeNode {
+            expr: NativeExpr::Scalar(BoundScalar { value }),
+            output: NativeType::Scalar(Arc::clone(grid)),
+        }
+    }
+
+    fn multiplied_by_scalar(left: NativeNode, grid: &Arc<EvalGrid>) -> NativeNode {
+        NativeNode {
+            expr: NativeExpr::Binary {
+                left: Box::new(left),
+                right: Box::new(scalar_on(grid, 2.0)),
+                matching: BinaryMatching {
+                    op: BinaryOp::Mul,
+                    return_bool: false,
+                    labels: MatchingLabels::Ignoring(Vec::new()),
+                    cardinality: Cardinality::OneToOne,
+                    fill: FillValues::default(),
+                },
+            },
+            output: evaluated(grid),
+        }
+    }
+
+    fn histogram_count_of(input: NativeNode, grid: &Arc<EvalGrid>) -> NativeNode {
+        NativeNode {
+            expr: NativeExpr::Map {
+                input: Box::new(input),
+                op: BoundMap {
+                    ops: vec![MapOp::Histogram(NativeHistogramFunction::Count)].into(),
+                },
+            },
+            output: evaluated(grid),
+        }
+    }
+
+    fn topk_over(input: NativeNode, grid: &Arc<EvalGrid>) -> NativeNode {
+        NativeNode {
+            expr: NativeExpr::Vector {
+                input: Box::new(input),
+                op: BoundVectorOp::TopK {
+                    k: 1.0,
+                    top: true,
+                    group: Grouping::By(Arc::from([])),
+                },
+            },
+            output: evaluated(grid),
+        }
+    }
+
+    /// A histogram-valued per-series prefix is a safe evaluated frame: frames carry histogram
+    /// fields. A route that may split a series across regions keeps the raw source.
+    #[test]
+    fn regional_placement_publishes_histogram_valued_prefixes() {
+        let grid = grid();
+        for (what, node) in [
+            (
+                "an instant selection",
+                selection(raw_input_node(0), evaluated(&grid)),
+            ),
+            (
+                "last_over_time",
+                window_over_raw(&grid, RangeFunction::LastOverTime),
+            ),
+            (
+                "first_over_time",
+                window_over_raw(&grid, RangeFunction::FirstOverTime),
+            ),
+        ] {
+            let tree = NativeTree::try_new(node).unwrap();
+            let placement =
+                regional_placement(&tree, &[proven(true)], FieldKind::Histogram, &[], false)
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("{what} is a safe evaluated frame: {tree}"));
+            assert!(placement.at_root(), "{what} runs as the regional producer");
+            assert!(placement.cuts.is_empty(), "{what} needs no cut");
+        }
+
+        let split_route = [SelectorRoute {
+            whole_series: false,
+            ..proven_route()
+        }];
+        for (what, node) in [
+            (
+                "an instant selection",
+                selection(raw_input_node(0), evaluated(&grid)),
+            ),
+            (
+                "last_over_time",
+                window_over_raw(&grid, RangeFunction::LastOverTime),
+            ),
+        ] {
+            let tree = NativeTree::try_new(node).unwrap();
+            let placement =
+                regional_placement(&tree, &split_route, FieldKind::Histogram, &[], false).unwrap();
+            assert!(
+                placement.is_none(),
+                "{what} may span regions and stays a raw source"
+            );
+        }
+    }
+
+    /// A proved histogram map runs as the regional producer; without the metadata-drop proof the
+    /// map stays on the frontend while its histogram-valued instant prefix is published as a frame.
+    #[test]
+    fn regional_placement_places_float_and_histogram_prefixes_of_a_histogram_statement() {
+        let grid = grid();
+        let raw_selection = selection(raw_input_node(0), evaluated(&grid));
+        let count = histogram_count_of(raw_selection, &grid);
+        let tree = NativeTree::try_new(count.clone()).unwrap();
+        let placement =
+            regional_placement(&tree, &[proven(true)], FieldKind::Histogram, &[], false)
+                .unwrap()
+                .expect("a proved histogram map places regionally");
+        assert!(placement.at_root(), "the map runs as the regional producer");
+        let placement =
+            regional_placement(&tree, &[proven(false)], FieldKind::Histogram, &[], false)
+                .unwrap()
+                .expect("the instant prefix under an unproved map is still placed");
+        assert!(!placement.at_root(), "the map stays on the frontend");
+        assert_eq!(1, placement.cuts.len(), "the histogram instant is the cut");
+        assert!(
+            matches!(&placement.cuts[0].node.expr, NativeExpr::Instant { .. }),
+            "the cut runs the instant selection, not the map"
+        );
+        let frontend = placement
+            .frontend
+            .as_ref()
+            .expect("the frontend keeps the unproved map");
+        assert!(
+            matches!(&frontend.root().expr, NativeExpr::Map { .. }),
+            "the frontend keeps the map above the histogram frame"
+        );
+
+        // `histogram_count(h) * 2`: both operands answer floats, so no operand can be dropped.
+        let tree = NativeTree::try_new(multiplied_by_scalar(count, &grid)).unwrap();
+        let placement =
+            regional_placement(&tree, &[proven(true)], FieldKind::Histogram, &[], false)
+                .unwrap()
+                .expect("a binary over floats places regionally");
+        assert!(placement.at_root(), "both operands answer floats");
+
+        // A histogram window that drops the metric name needs the key proof.
+        for function in [
+            RangeFunction::CountOverTime,
+            RangeFunction::PresentOverTime,
+            RangeFunction::Resets,
+            RangeFunction::Changes,
+        ] {
+            let tree = NativeTree::try_new(window_over_raw(&grid, function)).unwrap();
+            let placement =
+                regional_placement(&tree, &[proven(true)], FieldKind::Histogram, &[], false)
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("{function:?} answers floats"));
+            assert!(placement.at_root(), "{function:?} answers floats");
+            let placement =
+                regional_placement(&tree, &[proven(false)], FieldKind::Histogram, &[], false)
+                    .unwrap();
+            assert!(
+                placement.is_none(),
+                "{function:?} drops the metric name and needs a key proof"
+            );
+        }
+    }
+
+    /// A candidate ranking ranks floats; a histogram-valued ranking stays on the frontend over its
+    /// histogram frame rather than being ranked in the region.
+    #[test]
+    fn regional_placement_ranks_only_float_candidates() {
+        let grid = grid();
+        let count = window_over_raw(&grid, RangeFunction::CountOverTime);
+        let tree = NativeTree::try_new(topk_over(count, &grid)).unwrap();
+        let placement = regional_placement(&tree, &[proven(true)], FieldKind::Histogram, &[], true)
+            .unwrap()
+            .expect("a ranking of floats places regionally");
+        assert!(
+            !placement.at_root(),
+            "the frontend keeps the ranking above the region's candidates"
+        );
+        assert_eq!(1, placement.cuts.len());
+        assert!(
+            matches!(
+                &placement.cuts[0].node.expr,
+                NativeExpr::Vector {
+                    op: BoundVectorOp::TopK { .. },
+                    ..
+                }
+            ),
+            "the region ranks float samples as the candidate"
+        );
+
+        let raw_selection = selection(raw_input_node(0), evaluated(&grid));
+        let tree = NativeTree::try_new(topk_over(raw_selection, &grid)).unwrap();
+        let placement = regional_placement(&tree, &[proven(true)], FieldKind::Histogram, &[], true)
+            .unwrap()
+            .expect("the histogram prefix under the ranking is a frame cut");
+        assert!(
+            !placement.at_root(),
+            "the frontend keeps the ranking of histograms"
+        );
+        assert_eq!(1, placement.cuts.len());
+        assert!(
+            matches!(&placement.cuts[0].node.expr, NativeExpr::Instant { .. }),
+            "a ranking of histograms is not a float candidate"
+        );
+        let frontend = placement
+            .frontend
+            .as_ref()
+            .expect("the frontend keeps the ranking");
+        assert!(
+            matches!(
+                &frontend.root().expr,
+                NativeExpr::Vector {
+                    op: BoundVectorOp::TopK { .. },
+                    ..
+                }
+            ),
+            "the frontend ranks the histogram frame"
+        );
+    }
+
+    #[test]
+    fn a_parameterized_histogram_consumer_is_a_global_consumer() {
+        let grid = grid();
+        let output = evaluated(&grid);
+        let source = NativeNode {
+            expr: NativeExpr::Input(BoundInput {
+                output: output.clone(),
+                source_index: 0,
+                ordering: SeriesOrdering::Contiguous,
+                time_unit: Default::default(),
+            }),
+            output: output.clone(),
+        };
+        let parameterized = NativeNode {
+            expr: NativeExpr::ParameterizedHistogram {
+                input: Box::new(selection(source, output.clone())),
+                op: BoundVectorOp::Histogram(HistogramFunction::Quantile(0.0)),
+                parameters: vec![NativeNode {
+                    expr: NativeExpr::EvalTime { date: None },
+                    output: NativeType::Scalar(Arc::clone(&grid)),
+                }],
+            },
+            output,
+        };
+        assert!(
+            contains_global_consumer(&parameterized),
+            "a histogram function with a per-point parameter reads the whole vector"
+        );
+        assert!(
+            contains_global_consumer(&map_over(parameterized)),
+            "a pointwise parent must not hide the histogram consumer's gather"
         );
     }
 
@@ -2849,16 +3171,23 @@ mod tests {
                 "an equal output grid point count folds on the regions too",
             ),
         ] {
-            let placed = regional_placement(&window_tree(output_grid), &routes, &[], true)
-                .unwrap()
-                .expect("a proven subquery window places");
+            let placed = regional_placement(
+                &window_tree(output_grid),
+                &routes,
+                FieldKind::Float,
+                &[],
+                true,
+            )
+            .unwrap()
+            .expect("a proven subquery window places");
             assert!(placed.at_root(), "{message}");
             assert!(placed.cuts.is_empty(), "{message}");
         }
 
-        let placement = regional_placement(&window_tree(&wider), &routes, &[], true)
-            .unwrap()
-            .expect("the inner evaluated prefix still places");
+        let placement =
+            regional_placement(&window_tree(&wider), &routes, FieldKind::Float, &[], true)
+                .unwrap()
+                .expect("the inner evaluated prefix still places");
         assert!(
             !placement.at_root(),
             "a wider output grid keeps the inner cut"
@@ -2893,9 +3222,15 @@ mod tests {
             .unwrap()
         };
 
-        let kept = regional_placement(&window_tree(RangeFunction::MaxOverTime), &routes, &[], true)
-            .unwrap()
-            .expect("the inner evaluated prefix places without the name");
+        let kept = regional_placement(
+            &window_tree(RangeFunction::MaxOverTime),
+            &routes,
+            FieldKind::Float,
+            &[],
+            true,
+        )
+        .unwrap()
+        .expect("the inner evaluated prefix places without the name");
         assert!(
             !kept.at_root(),
             "a name-dropping window whose keys collide stays above the cut"
@@ -2908,6 +3243,7 @@ mod tests {
         let kept_name = regional_placement(
             &window_tree(RangeFunction::LastOverTime),
             &routes,
+            FieldKind::Float,
             &[],
             true,
         )
@@ -2940,7 +3276,7 @@ mod tests {
             .unwrap()
         };
 
-        let folded = regional_placement(&chain(&coarse), &routes, &[], true)
+        let folded = regional_placement(&chain(&coarse), &routes, FieldKind::Float, &[], true)
             .unwrap()
             .expect("a name-keeping window chain places");
         assert!(
@@ -2949,7 +3285,7 @@ mod tests {
         );
         assert!(folded.cuts.is_empty());
 
-        let tied = regional_placement(&chain(&middle_grid), &routes, &[], true)
+        let tied = regional_placement(&chain(&middle_grid), &routes, FieldKind::Float, &[], true)
             .unwrap()
             .expect("an equal-grid outer window joins the chain");
         assert!(
@@ -2958,9 +3294,10 @@ mod tests {
         );
         assert!(tied.cuts.is_empty());
 
-        let placement = regional_placement(&chain(&inner_grid), &routes, &[], true)
-            .unwrap()
-            .expect("the name-keeping inner window still places");
+        let placement =
+            regional_placement(&chain(&inner_grid), &routes, FieldKind::Float, &[], true)
+                .unwrap()
+                .expect("the name-keeping inner window still places");
         assert!(
             !placement.at_root(),
             "an outer grid wider than its input keeps the inner boundary"
@@ -2999,7 +3336,7 @@ mod tests {
             .unwrap()
         };
 
-        let folded = regional_placement(&chain(&coarse), &routes, &[], true)
+        let folded = regional_placement(&chain(&coarse), &routes, FieldKind::Float, &[], true)
             .unwrap()
             .expect("a proven window chain places");
         assert!(
@@ -3008,7 +3345,7 @@ mod tests {
         );
         assert!(folded.cuts.is_empty());
 
-        let kept = regional_placement(&chain(&middle), &routes, &[], true)
+        let kept = regional_placement(&chain(&middle), &routes, FieldKind::Float, &[], true)
             .unwrap()
             .expect("a chain with a 20-point outer grid still places");
         assert!(
@@ -3025,7 +3362,7 @@ mod tests {
             "the cut hands over the evaluated 10-point grid, not the wider window or its 20-point consumer"
         );
 
-        let growing = regional_placement(&chain(&too_wide), &routes, &[], true)
+        let growing = regional_placement(&chain(&too_wide), &routes, FieldKind::Float, &[], true)
             .unwrap()
             .expect("a chain whose grids only widen still places its cheapest cut");
         assert!(!growing.at_root());
@@ -3076,6 +3413,7 @@ mod tests {
         let placement = regional_placement(
             &NativeTree::try_new(comparison).unwrap(),
             &routes,
+            FieldKind::Float,
             &[],
             true,
         )
@@ -3119,10 +3457,15 @@ mod tests {
             },
             output: evaluated(&wide),
         };
-        let placement =
-            regional_placement(&NativeTree::try_new(product).unwrap(), &routes, &[], true)
-                .unwrap()
-                .expect("the evaluated grid below a scalar-left multiplication places");
+        let placement = regional_placement(
+            &NativeTree::try_new(product).unwrap(),
+            &routes,
+            FieldKind::Float,
+            &[],
+            true,
+        )
+        .unwrap()
+        .expect("the evaluated grid below a scalar-left multiplication places");
         assert!(
             !placement.at_root(),
             "the multiplication keeps the boundary the window chose below it"
@@ -3178,7 +3521,7 @@ mod tests {
             !region_local_segment(tree.root()),
             "the outer window folds an input that may hand over fragments"
         );
-        let placement = regional_placement(&tree, &[proven_route()], &[], true)
+        let placement = regional_placement(&tree, &[proven_route()], FieldKind::Float, &[], true)
             .unwrap()
             .expect("the inner raw window still places");
         assert!(!placement.at_root());
@@ -3205,6 +3548,7 @@ mod tests {
                 keys_survive_metadata_drop: true,
                 ..Default::default()
             }],
+            FieldKind::Float,
             &[],
             true,
         )
@@ -3232,6 +3576,7 @@ mod tests {
         let placed = regional_placement(
             &NativeTree::try_new(map_over(window(&coarse))).unwrap(),
             &routes,
+            FieldKind::Float,
             &[],
             true,
         )
@@ -3254,6 +3599,7 @@ mod tests {
         let gathered = regional_placement(
             &NativeTree::try_new(aggregate(&coarse)).unwrap(),
             &routes,
+            FieldKind::Float,
             &[],
             true,
         )
@@ -3275,6 +3621,7 @@ mod tests {
         let gathered_inner = regional_placement(
             &NativeTree::try_new(aggregate(&wider)).unwrap(),
             &routes,
+            FieldKind::Float,
             &[],
             true,
         )

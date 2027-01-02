@@ -9591,6 +9591,195 @@ async fn native_ceil_maps_raw_float_input() {
     );
 }
 
+/// Two scalar filters on the same grouped aggregation of a bare selector read it once.
+#[tokio::test]
+async fn native_fused_same_aggregate_scalar_filters_scan_once() {
+    let provider = || native_tables_provider(&[("metric", &["host", "job"], "timestamp", "value")]);
+    for op in ["sum", "avg", "min", "max", "count"] {
+        let aggregate = format!(r#"{op} by (host, job) (metric{{host=~".+",job="api"}})"#);
+        for query in [
+            format!("{aggregate} == 5 and {aggregate} == 3000"),
+            format!("{aggregate} >= 5 and {aggregate} <= 30"),
+            format!("{aggregate} == 5 and {aggregate} == 5"),
+            format!("5 == {aggregate} and 3000 == {aggregate}"),
+        ] {
+            let plan = build_native_fused_plan_with_provider(&query, true, provider()).await;
+            assert_eq!(1, table_scans(&plan).len(), "{query}: {plan}");
+            assert_eq!(
+                expected_native_column_names(&query, &["host", "job", "__name__"]),
+                sorted_column_names(&plan),
+                "{query}: {plan}"
+            );
+            let expression = parser::parse(&query).unwrap().to_string();
+            assert!(
+                plan.schema().fields().iter().any(|field| {
+                    field.name().as_str() == expression
+                        && field.data_type() == &ArrowDataType::Float64
+                }),
+                "{query}: the value column stays Float64: {plan}"
+            );
+            assert!(find_final_split(&plan).is_some(), "{query}: {plan}");
+        }
+    }
+}
+
+/// A guarded division folds the repeated denominator into one filter, keeping two scans.
+#[tokio::test]
+async fn native_fused_guarded_division_scan_twice() {
+    let provider = || native_tables_provider(&[("metric", &["host", "job"], "timestamp", "value")]);
+    let mut queries = Vec::new();
+    for op in ["sum", "avg", "min", "max", "count"] {
+        let aggregate = format!(r#"{op} by (host, job) (metric)"#);
+        queries.push(format!("{aggregate} / {aggregate} > 5 and {aggregate} > 0"));
+    }
+    queries.extend([
+        "sum by (host, job) (rate(metric[5m])) / sum by (host, job) (rate(metric[5m])) > 5 and sum by (host, job) (rate(metric[5m])) > 0".to_string(),
+        "sum by (host, job) (metric) / sum by (host, job) (metric offset 1m) > 5 and sum by (host, job) (metric offset 1m) > 0".to_string(),
+        "sum by (host, job) (rate(metric[5m])) / avg by (host, job) (metric) > 5 and avg by (host, job) (metric) > 0".to_string(),
+    ]);
+    for query in queries {
+        let plan = build_native_fused_plan_with_provider(&query, true, provider()).await;
+        assert_eq!(2, table_scans(&plan).len(), "{query}: {plan}");
+        assert_eq!(
+            expected_native_column_names(&query, &["host", "job", "__name__"]),
+            sorted_column_names(&plan),
+            "{query}: {plan}"
+        );
+        let expression = parser::parse(&query).unwrap().to_string();
+        assert!(
+            plan.schema().fields().iter().any(|field| {
+                field.name().as_str() == expression && field.data_type() == &ArrowDataType::Float64
+            }),
+            "{query}: the value column stays Float64: {plan}"
+        );
+    }
+}
+
+/// The dist planner keeps one scan and moves the `Partial` to the regions under the frontend Final.
+#[tokio::test]
+async fn native_fused_same_aggregate_scalar_filters_distributed_stages() {
+    for op in ["sum", "avg", "min", "max", "count"] {
+        let aggregate = format!(r#"{op} by (job) (some_metric{{host=~".+",job="api"}})"#);
+        let query = format!("{aggregate} >= 5 and {aggregate} <= 30");
+        let provider = count_projection_metric_provider(&["host", "job"], true).await;
+        let state = build_dist_proven_state(COUNT_PROJECTION_PHYSICAL_TABLE_ID).await;
+        let plan = analyzed_dist_plan(&query, provider, state).await;
+        let display = plan.display_indent().to_string();
+        let final_node = find_final_split(&plan).unwrap_or_else(|| panic!("{query}: {display}"));
+        assert!(
+            final_node.tree().root().any(&|node| matches!(
+                &node.expr,
+                NativeExpr::Aggregate { op, .. } if op.stage == AggregateStage::Final
+            )),
+            "{query}: the Final stays on the frontend: {display}"
+        );
+        let [child] = final_node.children() else {
+            panic!("{query}: one Final input: {display}");
+        };
+        let LogicalPlan::Extension(extension) = child else {
+            panic!("{query}: the Final reads a merge scan: {display}");
+        };
+        let merge_scan = extension
+            .node
+            .as_any()
+            .downcast_ref::<MergeScanLogicalPlan>()
+            .unwrap_or_else(|| panic!("{query}: the Final reads a merge scan: {display}"));
+        let partial = find_fused_series(merge_scan.input())
+            .unwrap_or_else(|| panic!("{query}: the region runs a Partial: {display}"));
+        assert!(
+            matches!(&partial.tree().root().expr, NativeExpr::Aggregate { op, .. }
+                if op.stage == AggregateStage::Partial),
+            "{query}: the region runs the Partial stage: {display}"
+        );
+        let mut regions = Vec::new();
+        merge_scan_remote_inputs(&plan, &mut regions);
+        assert_eq!(1, regions.len(), "{query}: {display}");
+        assert_eq!(
+            1,
+            table_scans(regions[0]).len(),
+            "{query}: one scan: {display}"
+        );
+    }
+}
+
+/// Shapes the chain cannot prove stay on their original plan.
+#[tokio::test]
+async fn native_fused_same_aggregate_scalar_filters_keeps_other_shapes() {
+    let provider = || native_tables_provider(&[("metric", &["host", "job"], "timestamp", "value")]);
+    let aggregate = r#"sum by (host, job) (metric)"#;
+    for query in [
+        format!("{aggregate} == bool 5 and {aggregate} == bool 3000"),
+        format!("{aggregate} == 5 and on() {aggregate} == 3000"),
+        format!("{aggregate} == 5 and ignoring() {aggregate} == 3000"),
+        format!("{aggregate} == 5 and avg by (host, job) (metric) == 5"),
+        "sum by (__name__, host, job) (metric) == 5 and sum by (__name__, host, job) (metric) == 5"
+            .to_string(),
+        format!("{aggregate} == 5 and sum by (host, job) (metric offset 1m) == 5"),
+        "sum(metric / 0) > 0 and sum(metric / -0) > 0".to_string(),
+        "stdvar by (host, job) (metric) == 5 and stdvar by (host, job) (metric) == 5".to_string(),
+    ] {
+        let plan = build_native_fused_plan_with_provider(&query, true, provider()).await;
+        assert_eq!(2, table_scans(&plan).len(), "{query}: {plan}");
+    }
+    let query = "sum(hist) > 0 and sum(hist) < 10";
+    let plan =
+        build_native_fused_plan_with_provider(query, true, native_mixed_kind_provider().await)
+            .await;
+    assert_eq!(2, table_scans(&plan).len(), "{query}: {plan}");
+    // A bare sum over a multi-field selector keeps the set operator's refusal.
+    assert_eq!(
+        "no_kernel_for_the_operator_pair",
+        native_decline_reason(
+            "sum(metric) > 0 and sum(metric) < 10",
+            native_two_value_field_provider(),
+        )
+        .await
+    );
+}
+
+/// Guarded division shapes that cannot prove the guard or its inputs stay on three scans.
+#[tokio::test]
+async fn native_fused_guarded_division_keeps_other_shapes() {
+    let provider = || native_tables_provider(&[("metric", &["host", "job"], "timestamp", "value")]);
+    let aggregate = r#"sum by (host, job) (metric)"#;
+    for query in [
+        // `and` keeps the left guard's value, so the reversed order is not the guarded division.
+        format!("{aggregate} > 0 and {aggregate} / {aggregate} > 5"),
+        format!("{aggregate} / {aggregate} > bool 5 and {aggregate} > 0"),
+        format!("{aggregate} / {aggregate} > 5 and {aggregate} > bool 0"),
+        format!("{aggregate} / {aggregate} > 5 and on() {aggregate} > 0"),
+        format!("{aggregate} / on() {aggregate} > 5 and {aggregate} > 0"),
+        format!("sum by (host, job) (metric / 0) / {aggregate} > 5 and {aggregate} > 0"),
+        format!("{aggregate} / sum(metric / 0) > 5 and sum(metric / -0) > 0"),
+        "metric / metric > 5 and metric > 0".to_string(),
+        "sum without (host) (metric) / sum without (host) (metric) > 5 and sum without (host) (metric) > 0".to_string(),
+        "sum by (host, job) (rate(metric[5m])) / sum by (host, job) (rate(metric[5m] offset 1m)) > 5 and sum by (host, job) (rate(metric[5m])) > 0".to_string(),
+    ] {
+        let plan = build_native_fused_plan_with_provider(&query, true, provider()).await;
+        assert_eq!(3, table_scans(&plan).len(), "{query}: {plan}");
+    }
+    // Metadata labels leave arithmetic's output but not the set match key: keep their plan.
+    let metadata_provider = || {
+        native_tables_provider(&[(
+            "metric",
+            &["host", "job", "__unit__", "__type__"],
+            "timestamp",
+            "value",
+        )])
+    };
+    for label in ["__name__", "__unit__", "__type__"] {
+        let aggregate = format!(r#"sum by ({label}, host, job) (metric)"#);
+        let query = format!("{aggregate} / {aggregate} > 5 and {aggregate} > 0");
+        let plan = build_native_fused_plan_with_provider(&query, true, metadata_provider()).await;
+        assert_eq!(3, table_scans(&plan).len(), "{query}: {plan}");
+    }
+    let query = "count(hist) / count(hist) > 5 and count(hist) > 0";
+    let plan =
+        build_native_fused_plan_with_provider(query, true, native_mixed_kind_provider().await)
+            .await;
+    assert_eq!(3, table_scans(&plan).len(), "{query}: {plan}");
+}
+
 /// Independent selector occurrences remain distinct scans in the native tree.
 #[tokio::test]
 async fn native_fused_binary_keeps_independent_scan_occurrences() {
@@ -23413,8 +23602,11 @@ fn build_dist_query_engine_state() -> QueryEngineState {
 
 /// The plan of `query` over `provider` after the real analyzer ran, which is where the merge scan
 /// boundaries are decided.
-async fn analyzed_dist_plan(query: &str, provider: DfTableSourceProvider) -> LogicalPlan {
-    let state = build_dist_query_engine_state();
+async fn analyzed_dist_plan(
+    query: &str,
+    provider: DfTableSourceProvider,
+    state: QueryEngineState,
+) -> LogicalPlan {
     let plan = PromPlanner::stmt_to_plan_with_annotations(
         provider,
         &build_eval_stmt(query),
@@ -23496,7 +23688,7 @@ async fn distributed_cross_series_segments_read_the_frames_above_the_merge() {
         } else {
             build_native_fused_table_provider().await
         };
-        let plan = analyzed_dist_plan(query, provider).await;
+        let plan = analyzed_dist_plan(query, provider, build_dist_query_engine_state()).await;
         assert!(
             find_fused_series(&plan).is_some(),
             "`{query}` is still planned natively: {plan}"
