@@ -545,7 +545,7 @@ impl crate::batching_mode::frontend_client::GrpcQueryHandlerWithBoxedError
 }
 
 #[tokio::test]
-async fn test_scheduled_and_regular_execution_share_max_concurrent_queries_limit() {
+async fn test_scheduled_and_regular_execution_share_max_concurrent_flows_limit() {
     let parts1 =
         new_test_task_engine_and_plan_with_query("SELECT number, ts FROM numbers_with_ts", "sink")
             .await;

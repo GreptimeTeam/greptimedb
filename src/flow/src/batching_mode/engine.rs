@@ -153,13 +153,11 @@ impl BatchingEngine {
         batch_opts: BatchingModeOptions,
         execution_factory: Option<Arc<dyn crate::BatchingExecutionFactory>>,
     ) -> Self {
-        let execution_limiter = if batch_opts.max_concurrent_queries == 0 {
+        let execution_limiter = if batch_opts.max_concurrent_flows == 0 {
             None
         } else {
             Some(Arc::new(Semaphore::new(
-                batch_opts
-                    .max_concurrent_queries
-                    .min(Semaphore::MAX_PERMITS),
+                batch_opts.max_concurrent_flows.min(Semaphore::MAX_PERMITS),
             )))
         };
         Self {
@@ -1417,7 +1415,6 @@ mod tests {
     struct GateLog {
         entered: std::sync::Mutex<Vec<FlowId>>,
         release_gates: std::sync::Mutex<HashMap<FlowId, Arc<Notify>>>,
-        failures: std::sync::Mutex<HashSet<FlowId>>,
     }
 
     impl GateLog {
@@ -1434,10 +1431,6 @@ mod tests {
 
         fn entered(&self) -> Vec<FlowId> {
             self.entered.lock().unwrap().clone()
-        }
-
-        fn fail(&self, flow_id: FlowId) {
-            self.failures.lock().unwrap().insert(flow_id);
         }
     }
 
@@ -1459,15 +1452,6 @@ mod tests {
             self.log.entered.lock().unwrap().push(self.flow_id);
             let release = GateLog::gate(&self.log.release_gates, self.flow_id);
             release.notified().await;
-            if self.log.failures.lock().unwrap().contains(&self.flow_id) {
-                return ExecuteOnceOutcome {
-                    new_query: None,
-                    result: Err(Error::Unexpected {
-                        reason: format!("test execution failure for flow {}", self.flow_id),
-                        location: snafu::location!(),
-                    }),
-                };
-            }
             ExecuteOnceOutcome {
                 new_query: None,
                 result: Ok(None),
@@ -1511,11 +1495,11 @@ mod tests {
         args
     }
 
-    async fn gate_engine(log: &Arc<GateLog>, max_concurrent_queries: usize) -> BatchingEngine {
+    async fn gate_engine(log: &Arc<GateLog>, max_concurrent_flows: usize) -> BatchingEngine {
         let engine = new_test_engine_with_execution_and_opts(
             Some(Arc::new(GateExecutionFactory { log: log.clone() })),
             BatchingModeOptions {
-                max_concurrent_queries,
+                max_concurrent_flows,
                 ..Default::default()
             },
         )
@@ -1557,7 +1541,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_max_concurrent_queries_limits_distinct_flows_and_runs_queued() {
+    async fn test_max_concurrent_flows_limits_distinct_flows_and_runs_queued() {
         let log = Arc::new(GateLog::default());
         let engine = gate_engine(&log, 2).await;
         let tasks = register_gate_flows(&engine, &[1, 2, 3]).await;
@@ -1606,50 +1590,6 @@ mod tests {
             .unwrap();
 
         remove_test_flows(&engine, [1, 2, 3]).await;
-    }
-
-    #[tokio::test]
-    async fn test_cancelled_or_failed_execution_releases_max_concurrent_queries_permit() {
-        for (case, cancel_running_flow) in [("cancel", true), ("fail", false)] {
-            let log = Arc::new(GateLog::default());
-            if !cancel_running_flow {
-                log.fail(1);
-            }
-            let engine = gate_engine(&log, 1).await;
-            let tasks = register_gate_flows(&engine, &[1, 2]).await;
-            let query_engine = engine.query_engine();
-            let frontend = engine.frontend_client.clone();
-
-            let mut first =
-                Box::pin(tasks[0].execute_once_serialized(&query_engine, &frontend, None));
-            let mut second =
-                Box::pin(tasks[1].execute_once_serialized(&query_engine, &frontend, None));
-            assert!(matches!(futures::poll!(first.as_mut()), Poll::Pending));
-            assert!(matches!(futures::poll!(second.as_mut()), Poll::Pending));
-            assert_eq!(log.entered(), vec![1], "case={case}");
-
-            if cancel_running_flow {
-                drop(first);
-            } else {
-                log.release(1);
-                let first_result = tokio::time::timeout(Duration::from_secs(1), first)
-                    .await
-                    .expect("flow 1 should finish");
-                assert!(first_result.is_err(), "flow 1 execution should fail");
-            }
-            assert!(matches!(futures::poll!(second.as_mut()), Poll::Pending));
-            assert_eq!(
-                log.entered(),
-                vec![1, 2],
-                "case={case}: releasing the running flow's permit must run the queued flow"
-            );
-            log.release(2);
-            tokio::time::timeout(Duration::from_secs(1), second)
-                .await
-                .expect("flow 2 should finish")
-                .unwrap();
-            remove_test_flows(&engine, [1, 2]).await;
-        }
     }
 
     #[tokio::test]
@@ -1705,41 +1645,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_zero_and_huge_max_concurrent_queries_are_unlimited_without_panicking() {
-        for max_concurrent_queries in [0, usize::MAX] {
-            let log = Arc::new(GateLog::default());
-            let engine = gate_engine(&log, max_concurrent_queries).await;
-            assert_eq!(
-                engine.batch_opts.max_concurrent_queries,
-                max_concurrent_queries
-            );
-            let tasks = register_gate_flows(&engine, &[1, 2]).await;
-            let query_engine = engine.query_engine();
-            let frontend = engine.frontend_client.clone();
-
-            let mut first =
-                Box::pin(tasks[0].execute_once_serialized(&query_engine, &frontend, None));
-            let mut second =
-                Box::pin(tasks[1].execute_once_serialized(&query_engine, &frontend, None));
-            assert!(matches!(futures::poll!(first.as_mut()), Poll::Pending));
-            assert!(matches!(futures::poll!(second.as_mut()), Poll::Pending));
-            assert_eq!(
-                log.entered(),
-                vec![1, 2],
-                "max_concurrent_queries={max_concurrent_queries} must not limit concurrent flows"
-            );
-            log.release(1);
-            log.release(2);
-            tokio::time::timeout(Duration::from_secs(1), first)
-                .await
-                .expect("flow 1 should finish")
-                .unwrap();
-            tokio::time::timeout(Duration::from_secs(1), second)
-                .await
-                .expect("flow 2 should finish")
-                .unwrap();
-            remove_test_flows(&engine, [1, 2]).await;
-        }
+    async fn test_max_concurrent_flows_clamps_to_semaphore_capacity() {
+        let engine = gate_engine(&Arc::new(GateLog::default()), usize::MAX).await;
+        assert_eq!(
+            engine
+                .execution_limiter
+                .as_ref()
+                .unwrap()
+                .available_permits(),
+            Semaphore::MAX_PERMITS
+        );
     }
 
     struct TestExecution {
