@@ -37,21 +37,25 @@ use common_meta::node_manager::NodeManagerRef;
 use common_meta::peer::Peer;
 use common_meta::region_registry::LeaderRegionRegistryRef;
 use common_meta::rpc::router::RegionRoute;
+use common_meta::wal_provider::RegionWalOptions;
 use common_procedure::error::{FromJsonSnafu, ToJsonSnafu};
 use common_procedure::{
     Context as ProcedureContext, Error as ProcedureError, EventContext, EventTrigger, LockKey,
     Procedure, ProcedureId, Result as ProcedureResult, Status, StringKey,
 };
 use common_telemetry::{error, info};
+use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
 use store_api::storage::{RegionId, TableId};
+use table::metadata::TableInfo;
 use uuid::Uuid;
 
 use crate::error::{self, Result};
 use crate::event::repartition::{REPARTITION_GROUP_EVENT_TYPE, RepartitionGroupEvent};
 use crate::procedure::repartition;
 use crate::procedure::repartition::group::repartition_start::RepartitionStart;
+use crate::procedure::repartition::group::update_metadata::UpdateMetadata;
 use crate::procedure::repartition::plan::{SourceRegionDescriptor, TargetRegionDescriptor};
 use crate::service::mailbox::MailboxRef;
 
@@ -183,6 +187,13 @@ impl RepartitionGroupProcedure {
         }
     }
 
+    /// Sets the placement of the new regions, which makes the group switch the routes last.
+    #[cfg_attr(not(test), expect(dead_code, reason = "no repartition uses it yet"))]
+    pub(crate) fn with_private_split(mut self, split: PrivateSplit) -> Self {
+        self.context.volatile_ctx.private_split = Some(Box::new(split));
+        self
+    }
+
     pub fn from_json<F>(json: &str, ctx_factory: F) -> ProcedureResult<Self>
     where
         F: FnOnce(PersistentContext) -> Context,
@@ -231,7 +242,15 @@ impl Procedure for RepartitionGroupProcedure {
                 Ok(status)
             }
             Err(e) => {
-                if e.is_retryable() {
+                // A private split retries only its metadata requests. Retrying another step could
+                // reuse partly prepared targets, and after the fence it would prolong the time
+                // without writes. Once the group ends, the parent reads the routes. Unless the
+                // split was committed, it drops the targets and lets the source take writes again.
+                let state = state.as_any();
+                let single_attempt = self.context.persistent_ctx.is_private_split()
+                    && (matches!(e, error::Error::AllocateRegions { .. })
+                        || !state.is::<RepartitionStart>() && !state.is::<UpdateMetadata>());
+                if e.is_retryable() && !single_attempt {
                     Err(ProcedureError::retry_later(e))
                 } else {
                     error!(
@@ -303,6 +322,32 @@ pub struct VolatileContext {
     pub metrics: Metrics,
     /// After recovery, remap falls back to standalone blobs unless staging is negotiated again.
     pub use_remap_staging_blob: bool,
+    private_split: Option<Box<PrivateSplit>>,
+}
+
+/// The new regions of a split that imports their files before the routes switch to them.
+///
+/// It is not persisted: after a restart the parent decides by the routes whether the split committed.
+#[derive(Debug, Clone)]
+pub(crate) struct PrivateSplit {
+    /// Version of the table route that the placement was made for.
+    pub(crate) original_version: u64,
+    pub(crate) table_info: TableInfo,
+    pub(crate) target_routes: Vec<RegionRoute>,
+    pub(crate) wal_options: RegionWalOptions,
+}
+
+impl PrivateSplit {
+    fn check_version(&self, value: &TableRouteValue, staged: bool) -> Result<()> {
+        let expected = self.original_version + u64::from(staged);
+        snafu::ensure!(
+            matches!(value, TableRouteValue::Physical(route) if route.version() == expected),
+            error::UnexpectedSnafu {
+                violated: format!("Split source route changed, expected version {expected}"),
+            }
+        );
+        Ok(())
+    }
 }
 
 impl Context {
@@ -379,6 +424,19 @@ pub struct PersistentContext {
 }
 
 impl PersistentContext {
+    /// Returns true if the only source is retired and the targets are the new regions. An ordinary
+    /// split reuses its source as a target.
+    fn is_private_split(&self) -> bool {
+        self.sources.len() == 1
+            && self.pending_deallocate_region_ids == [self.sources[0].region_id()]
+            && self
+                .targets
+                .iter()
+                .map(|target| target.region_id)
+                .sorted()
+                .eq(self.allocated_region_ids.iter().copied().sorted())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         group_id: GroupId,
@@ -626,26 +684,49 @@ pub(crate) trait State: Sync + Send + Debug {
 #[cfg(test)]
 mod tests {
     use std::assert_matches;
-    use std::collections::HashSet;
+    use std::collections::{BTreeMap, HashMap, HashSet};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
+    use api::region::RegionResponse;
+    use api::v1::meta::mailbox_message::Payload;
+    use api::v1::region::RegionRequest;
+    use api::v1::region::region_request::Body;
     use common_event_recorder::EventTypeFilter;
+    use common_meta::ddl::test_util::datanode_handler::DatanodeWatcher;
+    use common_meta::instruction::{
+        ApplyStagingManifestReply, ApplyStagingManifestsReply, EnterStagingRegionReply,
+        EnterStagingRegionsReply, FlushRegionReply, Instruction, InstructionError,
+        InstructionReply, RemapManifest, RemapManifestReply, SPLIT_BASE_PREFIX, SPLIT_DELTA_PREFIX,
+        StagingPartitionDirective, split_phase_of_manifest,
+    };
     use common_meta::key::TableMetadataManager;
     use common_meta::kv_backend::test_util::MockKvBackendBuilder;
     use common_meta::lock_key::RegionLock;
+    use common_meta::node_manager::NodeManagerRef;
+    use common_meta::peer::Peer;
+    use common_meta::test_util::MockDatanodeManager;
     use common_procedure::{
         EventContext, EventTrigger, LockKey, Procedure, ProcedureId, ProcedureState,
+        Result as ProcedureResult,
     };
+    use futures::{FutureExt, StreamExt};
+    use store_api::region_engine::SplitPhase;
+    use store_api::region_request::PRIVATE_SPLIT_OPTION;
     use store_api::storage::RegionId;
+    use tokio::sync::mpsc;
+    use tokio_stream::wrappers::ReceiverStream;
 
     use crate::error::Error;
     use crate::event::repartition::REPARTITION_GROUP_EVENT_TYPE;
+    use crate::handler::HeartbeatMailbox;
     use crate::procedure::repartition::group::repartition_start::RepartitionStart;
     use crate::procedure::repartition::group::{PersistentContext, RepartitionGroupProcedure};
     use crate::procedure::repartition::plan::{SourceRegionDescriptor, TargetRegionDescriptor};
     use crate::procedure::repartition::test_util::{
-        TestingEnv, new_persistent_context, range_expr,
+        TestingEnv, new_persistent_context, new_private_split, range_expr,
     };
+    use crate::service::mailbox::Channel;
 
     #[test]
     fn test_lock_key_covers_allocated_targets() {
@@ -672,6 +753,26 @@ mod tests {
         let locked: Vec<_> = keys.keys_to_lock().cloned().collect();
         for region_id in [source, allocated] {
             assert!(locked.contains(&RegionLock::Write(region_id).into()));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_private_split_retires_its_source_and_creates_every_target() {
+        let (mut split, _) = new_private_split(&TestingEnv::new(), 1024).await;
+        assert!(split.is_private_split());
+        split.allocated_region_ids.reverse();
+        assert!(split.is_private_split());
+
+        let mut other_retired = split.clone();
+        other_retired.pending_deallocate_region_ids = vec![RegionId::new(1024, 5)];
+        let mut reused_target = split.clone();
+        reused_target.allocated_region_ids.pop();
+        let mut other_allocated = split.clone();
+        other_allocated.allocated_region_ids[0] = RegionId::new(1024, 5);
+        let mut merge = split.clone();
+        merge.sources.push(split.sources[0].clone());
+        for ordinary in [other_retired, reused_target, other_allocated, merge] {
+            assert!(!ordinary.is_private_split());
         }
     }
 
@@ -771,5 +872,310 @@ mod tests {
                 .event(&event_context(EventTypeFilter::Only(HashSet::new())))
                 .is_none()
         );
+    }
+
+    /// Runs a split until it ends or cannot be retried. Returns the steps that the datanodes were
+    /// asked for, and the routes at the end as region numbers and staging marks. A step to
+    /// import files counts once, however many regions it asks.
+    ///
+    /// The first read of the metadata and the first request of the step `failing` fail with an
+    /// error that can be retried. Every update of the metadata is applied, but its reply is lost.
+    async fn run_private_split(
+        node_manager: NodeManagerRef,
+        failing: Option<&str>,
+    ) -> (ProcedureResult<()>, Vec<String>, Vec<(u32, bool)>) {
+        let mut env = TestingEnv::new();
+        let mut received = vec![];
+        for datanode in [1, 12, 14] {
+            let (tx, rx) = mpsc::channel(8);
+            env.mailbox_ctx
+                .insert_heartbeat_response_receiver(Channel::Datanode(datanode), tx)
+                .await;
+            received.push(ReceiverStream::new(rx).map(move |response| (datanode, response)));
+        }
+        let mut received = futures::stream::select_all(received);
+        let (persistent_ctx, split) = new_private_split(&env, 1024).await;
+        let source = persistent_ctx.sources[0].region_id();
+        let targets = persistent_ctx.allocated_region_ids.clone();
+        let leaders: HashMap<_, _> = split
+            .target_routes
+            .iter()
+            .map(|route| (route.region.id, route.leader_peer.as_ref().unwrap().id))
+            .collect();
+        let export = |phase| RemapManifest {
+            region_id: source,
+            input_regions: vec![source],
+            region_mapping: HashMap::from([(source, targets.clone())]),
+            new_partition_exprs: split
+                .target_routes
+                .iter()
+                .map(|route| (route.region.id, route.region.partition_expr.clone()))
+                .collect(),
+            split_phase: Some(phase),
+            ..Default::default()
+        };
+        let exports = [SplitPhase::Base, SplitPhase::Delta].map(export);
+        let mut context = env.create_context_with_node_manager(persistent_ctx, node_manager);
+        let [reads, batch_reads, writes] = [(); 3].map(|_| env.kv_backend.clone());
+        let read_failed = AtomicBool::new(false);
+        let kv = MockKvBackendBuilder::default()
+            .range_fn(Arc::new(move |req| {
+                if !read_failed.swap(true, Ordering::Relaxed) {
+                    return common_meta::error::UnexpectedSnafu {
+                        err_msg: "metadata is not available",
+                    }
+                    .fail();
+                }
+                reads.range(req).now_or_never().unwrap()
+            }))
+            .batch_get_fn(Arc::new(move |req| {
+                batch_reads.batch_get(req).now_or_never().unwrap()
+            }))
+            .txn(Arc::new(move |txn| {
+                writes.txn(txn).now_or_never().unwrap()?;
+                common_meta::error::UnexpectedSnafu {
+                    err_msg: "lost reply",
+                }
+                .fail()
+            }))
+            .build()
+            .unwrap();
+        context.table_metadata_manager = Arc::new(TableMetadataManager::new(Arc::new(kv)));
+        let mut group = RepartitionGroupProcedure {
+            state: Box::new(RepartitionStart),
+            context,
+        }
+        .with_private_split(split);
+
+        let routes = || async {
+            let (_, route) = env
+                .table_metadata_manager
+                .table_route_manager()
+                .get_physical_table_route(1024)
+                .await
+                .unwrap();
+            route.region_routes
+        };
+        let mut staged = routes().await;
+        staged[0].set_leader_staging();
+        let path = |phase, region_id: RegionId| {
+            let prefix = match phase {
+                SplitPhase::Base => SPLIT_BASE_PREFIX,
+                SplitPhase::Delta => SPLIT_DELTA_PREFIX,
+            };
+            format!("{prefix}{}", region_id.region_number())
+        };
+        let mut steps: Vec<String> = vec![];
+        let mut imported = HashMap::new();
+        let mut failed = false;
+        let mut fails = |step: &str| Some(step) == failing && !std::mem::replace(&mut failed, true);
+        let answer = async {
+            while let Some((datanode, response)) = received.next().await {
+                let mut msg = response.unwrap().mailbox_message.unwrap();
+                let instruction = HeartbeatMailbox::json_instruction(&msg).unwrap();
+                if matches!(instruction, Instruction::InvalidateCaches(_)) {
+                    continue;
+                }
+                // Clients still see the whole source, whatever the datanodes are asked to do.
+                assert_eq!(routes().await, staged);
+                let reply = match instruction {
+                    Instruction::FlushRegions(flush) => {
+                        let region_id = flush.region_ids[0];
+                        let step = format!("flush {}", region_id.region_number());
+                        let result = if fails(&step) {
+                            Err(InstructionError::legacy_internal_retryable(
+                                "source is busy",
+                            ))
+                        } else {
+                            Ok(())
+                        };
+                        steps.push(step);
+                        InstructionReply::FlushRegions(FlushRegionReply::from_results(vec![(
+                            region_id, result,
+                        )]))
+                    }
+                    Instruction::RemapManifest(remap) => {
+                        let phase = remap.split_phase.unwrap();
+                        assert!(exports.contains(&remap), "{remap:?}");
+                        let step = format!("export {phase:?}");
+                        let error = fails(&step).then(|| {
+                            InstructionError::legacy_internal_retryable("export is interrupted")
+                        });
+                        steps.push(step);
+                        imported.clear();
+                        InstructionReply::RemapManifest(RemapManifestReply {
+                            exists: true,
+                            manifest_paths: remap
+                                .new_partition_exprs
+                                .into_keys()
+                                .map(|id| (id, path(phase, id)))
+                                .collect(),
+                            error,
+                        })
+                    }
+                    Instruction::ApplyPrivateSplitManifests(imports) => {
+                        let import = &imports[0];
+                        let phase = split_phase_of_manifest(&import.manifest_path).unwrap();
+                        assert_eq!(import.manifest_path, path(phase, import.region_id));
+                        assert_eq!(import.central_region_id, source);
+                        assert_eq!(
+                            import.partition_expr,
+                            exports[0].new_partition_exprs[&import.region_id]
+                        );
+                        let step = format!("import {phase:?}");
+                        let ready = !fails(&step);
+                        if steps.last() != Some(&step) {
+                            steps.push(step);
+                        }
+                        if ready {
+                            imported.insert(import.region_id, datanode);
+                        }
+                        InstructionReply::ApplyPrivateSplitManifests(
+                            ApplyStagingManifestsReply::new(vec![ApplyStagingManifestReply {
+                                region_id: import.region_id,
+                                exists: true,
+                                ready,
+                                error: None,
+                            }]),
+                        )
+                    }
+                    Instruction::EnterStagingRegions(regions) => {
+                        assert_eq!(imported, leaders);
+                        assert_eq!(regions.len(), 1);
+                        let region = &regions[0];
+                        assert_eq!(
+                            region.partition_directive,
+                            StagingPartitionDirective::RejectAllWrites
+                        );
+                        let step = format!("fence {}", region.region_id.region_number());
+                        let ready = !fails(&step);
+                        steps.push(step);
+                        InstructionReply::EnterStagingRegions(EnterStagingRegionsReply::new(vec![
+                            EnterStagingRegionReply {
+                                region_id: region.region_id,
+                                ready,
+                                exists: true,
+                                error: None,
+                            },
+                        ]))
+                    }
+                    other => panic!("unexpected instruction: {other}"),
+                };
+                msg.payload = Some(Payload::Json(serde_json::to_string(&reply).unwrap()));
+                let mailbox = env.mailbox_ctx.mailbox();
+                mailbox.on_recv(msg.id, Ok(msg)).await.unwrap();
+            }
+            unreachable!()
+        };
+        let execute = async {
+            for _ in 0..16 {
+                match group.execute(&TestingEnv::procedure_context()).await {
+                    Ok(status) if status.is_done() => return Ok(()),
+                    Err(err) if !err.is_retry_later() => return Err(err),
+                    _ => {}
+                }
+            }
+            panic!("the split does not end");
+        };
+        let result = tokio::select! {
+            result = execute => result,
+            () = answer => unreachable!(),
+        };
+        if result.is_ok() {
+            assert_eq!(imported, leaders);
+        }
+        assert_eq!(failed, failing.is_some());
+        let marks = routes()
+            .await
+            .iter()
+            .map(|r| (r.region.id.region_number(), r.is_leader_staging()))
+            .collect();
+        (result, steps, marks)
+    }
+
+    #[tokio::test]
+    async fn test_private_split_imports_the_files_before_the_routes_switch() {
+        let (tx, mut requests) = mpsc::channel(64);
+        let node_manager = Arc::new(MockDatanodeManager::new(DatanodeWatcher::new(tx)));
+        let (result, steps, routes) = run_private_split(node_manager, None).await;
+        result.unwrap();
+        assert_eq!(
+            steps,
+            [
+                "flush 1",
+                "export Base",
+                "import Base",
+                "fence 1",
+                "export Delta",
+                "import Delta",
+            ]
+        );
+        assert_eq!(routes, [(7, false), (2, false), (3, false), (4, false)]);
+
+        let mut created = BTreeMap::new();
+        for _ in 0..3 {
+            let (peer, request) = requests.recv().await.unwrap();
+            let Some(Body::Create(create)) = request.body else {
+                panic!("expected a create request");
+            };
+            assert_eq!(create.options[PRIVATE_SPLIT_OPTION], "true");
+            let region_id = RegionId::from_u64(create.region_id);
+            created.insert(region_id.region_number(), peer.id);
+        }
+        assert_eq!(created, BTreeMap::from([(2, 1), (3, 12), (4, 14)]));
+        let (peer, request) = requests.recv().await.unwrap();
+        assert_eq!(peer.id, 1);
+        assert_matches!(request.body, Some(Body::Drop(drop)) if drop.region_id == RegionId::new(1024, 1).as_u64());
+    }
+
+    #[tokio::test]
+    async fn test_private_split_leaves_its_regions_to_the_parent_after_a_failure() {
+        // Waits until the group and its background tasks are gone.
+        async fn assert_only_creates(mut requests: mpsc::Receiver<(Peer, RegionRequest)>) {
+            let mut creates = 0;
+            while let Some((_, request)) = requests.recv().await {
+                assert_matches!(request.body, Some(Body::Create(_)));
+                creates += 1;
+            }
+            assert_eq!(creates, 3);
+        }
+
+        let (tx, requests) = mpsc::channel(64);
+        let watcher = DatanodeWatcher::new(tx).with_handler(|peer, _| {
+            if peer.id == 14 {
+                let busy = common_meta::error::UnexpectedSnafu {
+                    err_msg: "datanode is busy",
+                };
+                return Err(common_meta::error::Error::retry_later(busy.build()));
+            }
+            Ok(RegionResponse::new(0))
+        });
+        let node_manager = Arc::new(MockDatanodeManager::new(watcher));
+        let (result, steps, routes) = run_private_split(node_manager, None).await;
+        let err = format!("{:?}", result.unwrap_err());
+        assert!(err.contains("datanode is busy"), "{err}");
+        assert!(steps.is_empty());
+        assert_eq!(routes, [(1, false), (7, false)]);
+        assert_only_creates(requests).await;
+
+        let steps_and_reasons = [
+            ("flush 1", "source is busy"),
+            ("export Base", "export is interrupted"),
+            ("import Base", "is still applying staging manifest"),
+            ("fence 1", "is still entering staging state"),
+            ("export Delta", "export is interrupted"),
+            ("import Delta", "is still applying staging manifest"),
+        ];
+        let all_steps = steps_and_reasons.map(|(step, _)| step);
+        for (index, (failing, reason)) in steps_and_reasons.into_iter().enumerate() {
+            let (tx, requests) = mpsc::channel(64);
+            let node_manager = Arc::new(MockDatanodeManager::new(DatanodeWatcher::new(tx)));
+            let (result, steps, routes) = run_private_split(node_manager, Some(failing)).await;
+            let err = format!("{:?}", result.unwrap_err());
+            assert!(err.contains(reason), "{err}");
+            assert_eq!(steps, all_steps[..=index]);
+            assert_eq!(routes, [(1, true), (7, false)]);
+            assert_only_creates(requests).await;
+        }
     }
 }

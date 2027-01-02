@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use snafu::{OptionExt, ensure};
 
 use crate::error::{self, Result};
+use crate::procedure::repartition::allocate_region::AllocateRegion;
 use crate::procedure::repartition::group::repartition_end::RepartitionEnd;
 use crate::procedure::repartition::group::sync_region::SyncRegion;
 use crate::procedure::repartition::group::update_metadata::UpdateMetadata;
@@ -163,23 +164,70 @@ impl State for RepartitionStart {
         let region_routes = region_routes(table_id, &table_route_value)?;
         // ExitStaging records everything before its route update, so a committed group has
         // nothing left to do; checking the old expressions below would fail it and make the
-        // parent roll it back after its retired sources are gone.
-        if is_group_committed(
-            region_routes,
-            &ctx.persistent_ctx.pending_deallocate_region_ids,
-        ) {
+        // parent roll it back after its retired sources are gone. A private split is dispatched
+        // only once, before it committed anything.
+        let private = ctx.persistent_ctx.is_private_split();
+        if !private
+            && is_group_committed(
+                region_routes,
+                &ctx.persistent_ctx.pending_deallocate_region_ids,
+            )
+        {
             info!(
                 "Repartition group {} already finished before it was dispatched again, table_id: {}",
                 group_id, table_id
             );
             return Ok((Box::new(RepartitionEnd), Status::executing(false)));
         }
-        let group_prepare_result = Self::ensure_route_present(
+        let mut group_prepare_result = Self::ensure_route_present(
             group_id,
             region_routes,
             &ctx.persistent_ctx.sources,
-            &ctx.persistent_ctx.targets,
+            if private {
+                &[]
+            } else {
+                &ctx.persistent_ctx.targets
+            },
         )?;
+        if private {
+            let split =
+                ctx.volatile_ctx
+                    .private_split
+                    .as_mut()
+                    .context(error::UnexpectedSnafu {
+                        violated: "Cannot redispatch a partially applied private split",
+                    })?;
+            split.check_version(&table_route_value, false)?;
+            // The commit replaces the source with the placed regions, so a target without a
+            // placement would lose its rows.
+            let targets = &ctx.persistent_ctx.targets;
+            let placed: HashSet<_> = split.target_routes.iter().map(|r| r.region.id).collect();
+            ensure!(
+                split.target_routes.len() == targets.len()
+                    && targets
+                        .iter()
+                        .all(|target| placed.contains(&target.region_id)),
+                error::UnexpectedSnafu {
+                    violated: "Private split requires a placement for every target",
+                }
+            );
+            ensure!(
+                group_prepare_result.source_routes[0].leader_state.is_none()
+                    && !region_routes.iter().any(|r| placed.contains(&r.region.id)),
+                error::UnexpectedSnafu {
+                    violated: "Private split requires a writable source and fresh targets",
+                }
+            );
+            AllocateRegion::allocate_regions(
+                &ctx.node_manager,
+                &split.table_info,
+                &split.target_routes,
+                &split.wal_options,
+                true,
+            )
+            .await?;
+            group_prepare_result.target_routes = std::mem::take(&mut split.target_routes);
+        }
         ctx.persistent_ctx.group_prepare_result = Some(group_prepare_result);
         debug!(
             "Repartition group {}: captured {} sources, {} targets",
@@ -227,9 +275,14 @@ impl State for RepartitionStart {
 #[cfg(test)]
 mod tests {
     use std::assert_matches;
+    use std::collections::HashMap;
+    use std::sync::Arc;
 
+    use common_meta::ddl::test_util::datanode_handler::DatanodeWatcher;
     use common_meta::peer::Peer;
-    use common_meta::rpc::router::{Region, RegionRoute};
+    use common_meta::rpc::router::{LeaderState, Region, RegionRoute};
+    use common_meta::test_util::MockDatanodeManager;
+    use common_wal::options::WalOptions;
     use store_api::storage::RegionId;
     use uuid::Uuid;
 
@@ -239,9 +292,9 @@ mod tests {
     use crate::procedure::repartition::group::repartition_start::RepartitionStart;
     use crate::procedure::repartition::plan::{SourceRegionDescriptor, TargetRegionDescriptor};
     use crate::procedure::repartition::test_util::{
-        TestingEnv, new_persistent_context, range_expr, test_region_route,
+        TestingEnv, new_persistent_context, new_private_split, range_expr, test_region_route,
     };
-    use crate::procedure::repartition::utils::is_group_committed;
+    use crate::procedure::repartition::utils::{is_group_committed, update_table_route};
 
     #[test]
     fn test_ensure_route_present_missing_source_region() {
@@ -466,5 +519,93 @@ mod tests {
             .unwrap();
 
         assert!(state.as_any().is::<RepartitionEnd>());
+    }
+
+    #[tokio::test]
+    async fn test_private_split_does_not_create_targets_for_a_changed_route() {
+        let env = TestingEnv::new();
+        let (persistent_ctx, split) = new_private_split(&env, 1024).await;
+        let (tx, mut requests) = tokio::sync::mpsc::channel(8);
+        let node_manager = Arc::new(MockDatanodeManager::new(DatanodeWatcher::new(tx)));
+        let mut ctx = env.create_context_with_node_manager(persistent_ctx, node_manager);
+        let placed_at = split.original_version;
+        ctx.volatile_ctx.private_split = Some(Box::new(split));
+
+        // First the source is not writable, then it is again but the placement is outdated.
+        for (state, version) in [
+            (Some(LeaderState::Staging), placed_at + 1),
+            (Some(LeaderState::Downgrading), placed_at + 2),
+            (None, placed_at),
+        ] {
+            let current = ctx.get_table_route_value().await.unwrap();
+            ctx.table_metadata_manager
+                .update_leader_region_status(1024, &current, |_| Some(state))
+                .await
+                .unwrap();
+            let split = ctx.volatile_ctx.private_split.as_mut().unwrap();
+            split.original_version = version;
+            RepartitionStart
+                .next(&mut ctx, &TestingEnv::procedure_context())
+                .await
+                .unwrap_err();
+        }
+
+        // One target is in the route, first beside the source and then without it.
+        let source = ctx.get_table_route_value().await.unwrap();
+        let source = source.region_routes().unwrap()[0].clone();
+        let split = ctx.volatile_ctx.private_split.as_ref().unwrap();
+        let target = split.target_routes[0].clone();
+        for (routes, version) in [
+            (vec![source, target.clone()], placed_at + 4),
+            (vec![target], placed_at + 5),
+        ] {
+            let current = ctx.get_table_route_value().await.unwrap();
+            let new_options = HashMap::from([(2, WalOptions::RaftEngine)]);
+            let new_options = if routes.len() == 2 {
+                new_options
+            } else {
+                HashMap::new()
+            };
+            update_table_route(
+                &ctx.table_metadata_manager,
+                1024,
+                &current,
+                routes,
+                new_options,
+            )
+            .await
+            .unwrap();
+            let split = ctx.volatile_ctx.private_split.as_mut().unwrap();
+            split.original_version = version;
+            RepartitionStart
+                .next(&mut ctx, &TestingEnv::procedure_context())
+                .await
+                .unwrap_err();
+        }
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn test_private_split_requires_a_placement_for_every_target() {
+        let env = TestingEnv::new();
+        let (persistent_ctx, split) = new_private_split(&env, 1024).await;
+        let (tx, mut requests) = tokio::sync::mpsc::channel(8);
+        let node_manager = Arc::new(MockDatanodeManager::new(DatanodeWatcher::new(tx)));
+        let mut ctx = env.create_context_with_node_manager(persistent_ctx, node_manager);
+
+        let mut missing = split.clone();
+        missing.target_routes.pop();
+        let mut other = split.clone();
+        other.target_routes[2].region.id = RegionId::new(1024, 5);
+        let mut extra = split.clone();
+        extra.target_routes.push(other.target_routes[2].clone());
+        for placement in [missing, other, extra] {
+            ctx.volatile_ctx.private_split = Some(Box::new(placement));
+            RepartitionStart
+                .next(&mut ctx, &TestingEnv::procedure_context())
+                .await
+                .unwrap_err();
+        }
+        assert!(requests.try_recv().is_err());
     }
 }

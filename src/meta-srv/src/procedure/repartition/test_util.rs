@@ -32,6 +32,7 @@ use common_meta::test_util::new_ddl_context_with_kv_backend;
 use common_meta::wal_provider::RegionWalOptions;
 use common_procedure::{Context as ProcedureContext, ProcedureId, Status};
 use common_procedure_test::MockContextProvider;
+use common_wal::options::WalOptions;
 use datatypes::value::Value;
 use partition::expr::{PartitionExpr, col};
 use store_api::storage::{RegionId, TableId};
@@ -40,7 +41,9 @@ use uuid::Uuid;
 
 use crate::cache_invalidator::MetasrvCacheInvalidator;
 use crate::metasrv::MetasrvInfo;
-use crate::procedure::repartition::group::{Context, PersistentContext, VolatileContext};
+use crate::procedure::repartition::group::{
+    Context, PersistentContext, PrivateSplit, VolatileContext,
+};
 use crate::procedure::repartition::plan::{SourceRegionDescriptor, TargetRegionDescriptor};
 use crate::procedure::repartition::{
     Context as ParentContext, PersistentContext as ParentPersistentContext, RepartitionProcedure,
@@ -211,6 +214,66 @@ pub fn test_region_route(region_id: RegionId, partition_expr: &str) -> RegionRou
         leader_peer: Some(Peer::empty(1)),
         ..Default::default()
     }
+}
+
+/// Creates a table with the regions 1 and 7, and returns a split of region 1 into the regions 2,
+/// 3 and 4 with their placement.
+pub(crate) async fn new_private_split(
+    env: &TestingEnv,
+    table_id: TableId,
+) -> (PersistentContext, PrivateSplit) {
+    let source = RegionId::new(table_id, 1);
+    let source_expr = range_expr("x", 0, 100);
+    let other_expr = range_expr("x", 100, 200).as_json_str().unwrap();
+    let mut other = test_region_route(RegionId::new(table_id, 7), &other_expr);
+    other.leader_peer = Some(Peer::empty(14));
+    env.create_physical_table_metadata_for_repartition(
+        table_id,
+        vec![
+            test_region_route(source, &source_expr.as_json_str().unwrap()),
+            other,
+        ],
+        [1, 7].map(|n| (n, WalOptions::RaftEngine)).into(),
+    )
+    .await;
+    let mut targets = vec![];
+    let mut target_routes = vec![];
+    for (number, datanode, start, end) in [(2, 1, 0, 50), (3, 12, 50, 80), (4, 14, 80, 100)] {
+        let region_id = RegionId::new(table_id, number);
+        let partition_expr = range_expr("x", start, end);
+        let mut route = test_region_route(region_id, &partition_expr.as_json_str().unwrap());
+        route.leader_peer = Some(Peer::empty(datanode));
+        route.set_leader_staging();
+        target_routes.push(route);
+        targets.push(TargetRegionDescriptor {
+            region_id,
+            partition_expr,
+        });
+    }
+    let target_ids: Vec<_> = targets.iter().map(|target| target.region_id).collect();
+    let mut persistent_ctx = new_persistent_context(
+        table_id,
+        vec![SourceRegionDescriptor::partitioned(source, source_expr)],
+        targets,
+    );
+    persistent_ctx.region_mapping = HashMap::from([(source, target_ids.clone())]);
+    persistent_ctx.allocated_region_ids = target_ids;
+    persistent_ctx.pending_deallocate_region_ids = vec![source];
+
+    let manager = &env.table_metadata_manager;
+    let table_info = manager.table_info_manager().get(table_id).await.unwrap();
+    let (_, route) = manager
+        .table_route_manager()
+        .get_physical_table_route(table_id)
+        .await
+        .unwrap();
+    let split = PrivateSplit {
+        original_version: route.version(),
+        table_info: table_info.unwrap().into_inner().table_info,
+        target_routes,
+        wal_options: [2, 3, 4].map(|n| (n, WalOptions::RaftEngine)).into(),
+    };
+    (persistent_ctx, split)
 }
 
 pub async fn current_parent_region_routes(ctx: &ParentContext) -> Vec<RegionRoute> {

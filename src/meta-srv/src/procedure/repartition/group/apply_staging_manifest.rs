@@ -16,7 +16,7 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use common_meta::instruction::{ApplyStagingManifestsReply, Instruction, InstructionReply};
+use common_meta::instruction::{Instruction, InstructionReply};
 use common_meta::peer::Peer;
 use common_meta::rpc::router::RegionRoute;
 use common_procedure::{Context as ProcedureContext, Status};
@@ -24,7 +24,7 @@ use common_telemetry::info;
 use common_telemetry::tracing_context::TracingContext;
 use futures::future::join_all;
 use serde::{Deserialize, Serialize};
-use snafu::{OptionExt, ResultExt};
+use snafu::{OptionExt, ResultExt, ensure};
 use store_api::storage::RegionId;
 
 use crate::error::{self, Result};
@@ -48,9 +48,7 @@ impl State for ApplyStagingManifest {
         ctx: &mut Context,
         _procedure_ctx: &ProcedureContext,
     ) -> Result<(Box<dyn State>, Status)> {
-        let timer = Instant::now();
         self.apply_staging_manifests(ctx).await?;
-        ctx.update_apply_staging_manifest_elapsed(timer.elapsed());
 
         Ok((
             Box::new(UpdateMetadata::ExitStaging),
@@ -128,7 +126,8 @@ impl ApplyStagingManifest {
         })
     }
 
-    async fn apply_staging_manifests(&self, ctx: &mut Context) -> Result<()> {
+    pub(crate) async fn apply_staging_manifests(&self, ctx: &mut Context) -> Result<()> {
+        let timer = Instant::now();
         let table_id = ctx.persistent_ctx.table_id;
         let group_id = ctx.persistent_ctx.group_id;
         let staging_manifest_paths = &ctx.persistent_ctx.staging_manifest_paths;
@@ -152,6 +151,7 @@ impl ApplyStagingManifest {
                     operation: "Apply staging manifests",
                 })?;
 
+        let private_split = ctx.persistent_ctx.is_private_split();
         let instruction_region_count: usize = instructions.values().map(|v| v.len()).sum();
         let (peers, tasks): (Vec<_>, Vec<_>) = instructions
             .iter()
@@ -163,6 +163,7 @@ impl ApplyStagingManifest {
                         &ctx.server_addr,
                         peer,
                         apply_staging_manifests,
+                        private_split,
                         operation_timeout,
                     ),
                 )
@@ -194,11 +195,13 @@ impl ApplyStagingManifest {
                 &ctx.server_addr,
                 &peer,
                 &[instruction],
+                private_split,
                 operation_timeout,
             )
             .await?;
         }
 
+        ctx.update_apply_staging_manifest_elapsed(timer.elapsed());
         Ok(())
     }
 
@@ -207,9 +210,14 @@ impl ApplyStagingManifest {
         server_addr: &str,
         peer: &Peer,
         apply_staging_manifests: &[common_meta::instruction::ApplyStagingManifest],
+        private_split: bool,
         timeout: Duration,
     ) -> Result<()> {
-        let instruction = Instruction::ApplyStagingManifests(apply_staging_manifests.to_vec());
+        let instruction = if private_split {
+            Instruction::ApplyPrivateSplitManifests(apply_staging_manifests.to_vec())
+        } else {
+            Instruction::ApplyStagingManifests(apply_staging_manifests.to_vec())
+        };
         let message = crate::procedure::utils::build_message(
             server_addr,
             peer,
@@ -234,16 +242,34 @@ impl ApplyStagingManifest {
         .await?;
         let reply = HeartbeatMailbox::json_reply(&msg)?;
         let elapsed = now.elapsed();
-        let InstructionReply::ApplyStagingManifests(ApplyStagingManifestsReply { replies }) = reply
-        else {
-            return error::UnexpectedInstructionReplySnafu {
-                mailbox_message: msg.to_string(),
-                reason: "expect apply staging manifests reply",
+        let replies = match reply {
+            InstructionReply::ApplyPrivateSplitManifests(reply) if private_split => reply.replies,
+            InstructionReply::ApplyStagingManifests(reply) if !private_split => reply.replies,
+            _ => {
+                return error::UnexpectedInstructionReplySnafu {
+                    mailbox_message: msg.to_string(),
+                    reason: if private_split {
+                        "expect apply private split manifests reply"
+                    } else {
+                        "expect apply staging manifests reply"
+                    },
+                }
+                .fail();
             }
-            .fail();
         };
         let total = replies.len();
         let region_ids = replies.iter().map(|r| r.region_id).collect::<Vec<_>>();
+        ensure!(
+            !private_split
+                || apply_staging_manifests
+                    .iter()
+                    .map(|r| &r.region_id)
+                    .eq(&region_ids),
+            error::UnexpectedInstructionReplySnafu {
+                mailbox_message: msg.to_string(),
+                reason: "expect one reply per requested region, in request order",
+            }
+        );
         for reply in replies {
             RegionReply::ApplyStaging(&reply).check(peer, &now)?;
         }
@@ -253,5 +279,99 @@ impl ApplyStagingManifest {
         );
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use api::v1::meta::mailbox_message::Payload;
+    use common_meta::instruction::{
+        ApplyStagingManifestReply, ApplyStagingManifestsReply, SPLIT_BASE_PREFIX,
+    };
+
+    use super::*;
+    use crate::procedure::repartition::group::GroupPrepareResult;
+    use crate::procedure::repartition::test_util::{
+        TestingEnv, new_private_split, test_region_route,
+    };
+    use crate::service::mailbox::Channel;
+
+    #[tokio::test]
+    async fn test_import_requires_the_matching_reply_for_every_target() {
+        let mut env = TestingEnv::new();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        env.mailbox_ctx
+            .insert_heartbeat_response_receiver(Channel::Datanode(11), tx)
+            .await;
+        let (mut persistent_ctx, mut split) = new_private_split(&env, 1024).await;
+        let source = persistent_ctx.sources[0].region_id();
+        for route in &mut split.target_routes {
+            route.leader_peer = Some(Peer::empty(11));
+        }
+        let targets = persistent_ctx.allocated_region_ids.clone();
+        persistent_ctx.staging_manifest_paths = targets
+            .iter()
+            .map(|id| (*id, format!("{SPLIT_BASE_PREFIX}{id}")))
+            .collect();
+        persistent_ctx.group_prepare_result = Some(GroupPrepareResult {
+            source_routes: vec![test_region_route(source, "")],
+            target_routes: split.target_routes,
+            central_region: source,
+            central_region_datanode: Peer::empty(1),
+        });
+        let mut ctx = env.create_context(persistent_ctx);
+        let mailbox = ctx.mailbox.clone();
+
+        let replies = |region_ids: &[RegionId]| {
+            ApplyStagingManifestsReply::new(
+                region_ids
+                    .iter()
+                    .map(|region_id| ApplyStagingManifestReply {
+                        region_id: *region_id,
+                        exists: true,
+                        ready: true,
+                        error: None,
+                    })
+                    .collect(),
+            )
+        };
+        let repeated = [targets[0], targets[1], targets[1]];
+        let reordered = [targets[0], targets[2], targets[1]];
+        let ordinary = InstructionReply::ApplyStagingManifests;
+        let private = InstructionReply::ApplyPrivateSplitManifests;
+        for (is_private, reply, accepted) in [
+            (true, ordinary(replies(&targets)), false),
+            (true, private(replies(&targets[..2])), false),
+            (true, private(replies(&repeated)), false),
+            (true, private(replies(&reordered)), false),
+            (true, private(replies(&targets)), true),
+            (false, private(replies(&targets)), false),
+            (false, ordinary(replies(&targets)), true),
+            (false, ordinary(replies(&reordered)), true),
+        ] {
+            // An ordinary split does not retire its source.
+            let retired = is_private.then_some(source).into_iter().collect();
+            ctx.persistent_ctx.pending_deallocate_region_ids = retired;
+            let respond = async {
+                let mut msg = rx.recv().await.unwrap().unwrap().mailbox_message.unwrap();
+                match HeartbeatMailbox::json_instruction(&msg).unwrap() {
+                    Instruction::ApplyPrivateSplitManifests(_) => assert!(is_private),
+                    Instruction::ApplyStagingManifests(_) => assert!(!is_private),
+                    other => panic!("unexpected instruction: {other}"),
+                }
+                msg.payload = Some(Payload::Json(serde_json::to_string(&reply).unwrap()));
+                mailbox.on_recv(msg.id, Ok(msg)).await.unwrap();
+            };
+            let import = async {
+                tokio::join!(
+                    ApplyStagingManifest.apply_staging_manifests(&mut ctx),
+                    respond
+                )
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(10), import)
+                .await
+                .unwrap_or_else(|_| panic!("no request was sent for {reply:?}"));
+            assert_eq!(result.is_ok(), accepted, "{reply:?}: {result:?}");
+        }
     }
 }
